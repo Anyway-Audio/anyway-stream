@@ -76,12 +76,56 @@ From the above, and to be checked against questions 2 and 3:
 
 1. Be a card whose clock *is* the PTP media clock, so that programs are
    slaved to the network and nothing is resampled. This is the one thing
-   the PipeWire route cannot give as it stands. (PipeWire can also clock a
-   node from outside; whether that gets the same result without a driver
-   is an open question, and the first thing to find out.)
+   the PipeWire route cannot give as it stands. (Whether PipeWire can give
+   it without a driver is answered below: on paper, yes.)
 2. Lower latency: a few milliseconds each way rather than 25.
 3. Exist without a sound server, for programs that open ALSA directly.
 
 If the answer to the question in 1 is yes, a PipeWire node may be the
 product for most users, as the brief suggests, and the kernel driver is
 for the rest.
+
+## Can PipeWire run a card from the network's clock?
+
+Read, not built (PipeWire 1.6.12: its shipped `pipewire-aes67.conf`, and
+`doc/dox/internals/driver.dox` and `scheduling.dox`).
+
+**PipeWire has an AES67 setup of its own.** `pipewire-aes67.conf` runs a
+driver node (`support.node.driver`) from a kernel clock, RTP sink and
+source modules, and SAP. The driver's clock is, in order of precedence, a
+PTP hardware clock device (`clock.device = /dev/ptp0`), a network
+interface whose hardware clock it looks up (`clock.interface`), or a
+kernel clock id (`clock.id = tai`). It asks `ptp4l` (linuxptp) which
+grandmaster it follows. So it needs a network card with a PTP hardware
+clock, or the system clock disciplined to PTP, and linuxptp. The laptop
+used here has neither a `/dev/ptp*` device nor linuxptp, and the bench's
+USB adapter offers software timestamps only (`ethtool -T`), so it cannot
+be tried on this bench. This belongs under question 2 (what already
+exists) and has not been run or compared.
+
+**It only takes kernel clocks.** Paradiso's PTP clock is a model held in
+the program (network time as a function of the monotonic clock), so
+PipeWire's driver node cannot follow it. Three ways across, none tried:
+
+1. *Paradiso as the driver.* Any node with `node.driver = true` is a
+   candidate to start the graph's cycles, the highest `priority.driver`
+   wins, and a client that is driving "calls trigger_process() to start
+   the graph". A driver may follow a clock other than the monotonic one by
+   pacing a monotonic timer to it and reporting the rate difference; the
+   documents describe exactly this. Paradiso's clock model is that
+   mapping. Programs playing to such a node would run at the network's
+   rate with nothing resampled on their path, and PipeWire's own adaptive
+   resampler would match any real sound card in the same graph. It needs
+   PipeWire's native interface (not ALSA through cpal), so a Linux-only
+   dependency, best kept optional.
+2. *Discipline a kernel clock.* Steer the system's TAI clock from
+   Paradiso's follower and set `clock.id = tai`. Needs the privilege to
+   set the clock and fights NTP (chrony runs here by default).
+3. *A PTP hardware clock that software steers.* The kernel's mock PTP
+   clock module is not built for Fedora's kernel (no `ptp_mock`), so this
+   would itself be kernel work.
+
+Open, for route 1: how steadily a program can start cycles (it is the
+graph's timing), the latency at a small quantum, and what happens when a
+program plays to the network card and the speakers at once (which driver
+wins, and where the resampling then happens).
