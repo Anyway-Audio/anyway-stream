@@ -32,6 +32,12 @@ const SMOOTHING_S: f64 = 0.25;
 const MAX_CORRECTION: f64 = 1000e-6;
 /// An error this large is a discontinuity, not drift: jump instead of slew.
 const RESYNC_S: f64 = 0.05;
+/// An error this large is more than callback timing noise (under 1 ms
+/// measured): it is left out of the loop, and if it lasts [`STEP_BLOCKS`]
+/// blocks it is a step, jumped instead of steered out. Steered at the rate
+/// limit, a 10 ms step takes 10 s, all of it 1000 ppm off pitch.
+const STEP_S: f64 = 0.002;
+const STEP_BLOCKS: u32 = 3;
 
 /// Source frames of working space set aside up front.
 const RESERVED_FRAMES: usize = 16_384;
@@ -56,6 +62,8 @@ pub struct Playout {
     position: Option<(u32, f64)>,
     integral: f64,
     smoothed_error_s: f64,
+    /// Blocks in a row whose error was beyond [`STEP_S`].
+    off_blocks: u32,
     block: Vec<f32>,
     stats: PlayoutStats,
 }
@@ -73,6 +81,7 @@ impl Playout {
             position: None,
             integral: 0.0,
             smoothed_error_s: 0.0,
+            off_blocks: 0,
             // Room for any block a sound card is likely to ask for, so
             // that rendering does not have to ask for memory.
             block: Vec::with_capacity(RESERVED_FRAMES * channels),
@@ -111,13 +120,24 @@ impl Playout {
         let error_s = self.position.map(|(whole, fraction)| {
             (target.0.wrapping_sub(whole) as i32 as f64 + (target.1 - fraction)) / self.stream_rate
         });
+        self.off_blocks = match error_s {
+            Some(error_s) if error_s.abs() > STEP_S => self.off_blocks + 1,
+            _ => 0,
+        };
         let (whole, fraction) = match (self.position, error_s) {
-            (Some(position), Some(error_s)) if error_s.abs() <= RESYNC_S => {
-                let blend = 1.0 - (-block_s / SMOOTHING_S).exp();
-                self.smoothed_error_s += (error_s - self.smoothed_error_s) * blend;
+            (Some(position), Some(error_s))
+                if error_s.abs() <= RESYNC_S && self.off_blocks < STEP_BLOCKS =>
+            {
+                // An error beyond timing noise is not drift: keep it out of
+                // the loop until it either goes away or proves a step.
+                if self.off_blocks == 0 {
+                    let blend = 1.0 - (-block_s / SMOOTHING_S).exp();
+                    self.smoothed_error_s += (error_s - self.smoothed_error_s) * blend;
+                }
                 position
             }
             _ => {
+                self.off_blocks = 0;
                 // First block, or the clock or stream jumped. The rate
                 // already learned is still right, so keep it.
                 if self.position.is_some() {
@@ -638,5 +658,41 @@ mod tests {
         assert_eq!(silence, 0);
         assert_eq!(offset.raises(), 1);
         assert!(offset.frames() >= 44 * MS, "{} frames", offset.frames());
+    }
+
+    /// Renders blocks of 512 at a target that advances with them, with
+    /// `shift(block)` frames added to the target of each block.
+    fn steady(blocks: usize, shift: impl Fn(usize) -> i64) -> (Playout, Vec<f64>) {
+        let mut stream = Stream::new();
+        stream.deliver_until(20_000.0 + 512.0 * (blocks as f64 + 10.0));
+        let mut playout = Playout::new(1, RATE, RATE);
+        let mut block = [0f32; 512];
+        let mut corrections = Vec::new();
+        for n in 0..blocks {
+            let target = (10_000 + 512 * n as i64 + shift(n)) as u32;
+            playout.render(&mut stream.reader, (target, 0.0), &mut block);
+            corrections.push(playout.stats().correction_ppm);
+        }
+        (playout, corrections)
+    }
+
+    #[test]
+    fn a_step_of_one_block_is_jumped_not_steered() {
+        // PipeWire sometimes reports a start-up block as playing one block
+        // early. Steered at the rate limit, that was 10 s of a tone 1 Hz
+        // flat; it should cost one jump.
+        let (playout, corrections) = steady(400, |n| if n >= 3 { -512 } else { 0 });
+        assert_eq!(playout.stats().resyncs, 1);
+        assert_eq!(playout.position(), Some((10_000 + 512 * 400 - 512, 0.0)));
+        let worst = corrections.iter().fold(0f64, |w, c| w.max(c.abs()));
+        assert!(worst < 50.0, "rate pushed to {worst:.0} ppm");
+    }
+
+    #[test]
+    fn one_late_callback_is_neither_jumped_nor_steered() {
+        let (playout, corrections) = steady(400, |n| if n == 100 { 240 } else { 0 });
+        assert_eq!(playout.stats().resyncs, 0);
+        let worst = corrections.iter().fold(0f64, |w, c| w.max(c.abs()));
+        assert!(worst < 50.0, "rate pushed to {worst:.0} ppm");
     }
 }
