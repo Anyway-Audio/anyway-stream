@@ -134,6 +134,26 @@ capture of both announcements for comparison:
 | 4.2 | `paradiso ptp --grandmaster --priority1 100 --interface A` | Whether the AVIO follows an outside PTPv2 master (watch Clock Status in Dante Controller). Either answer is a result. Paradiso's identity should come from the adapter's hardware address and be the same every run. |
 | 4.3 | With 3.2 running, pull the AVIO's network cable for 10 s. | Paradiso reports it, relocks, and carries on without a restart. |
 
+### 5. Receiving over Wi-Fi (not yet run)
+
+For a laptop that only needs to hear or measure a stream. The laptop's
+Wi-Fi must be on the same network as the stream: multicast does not
+cross between networks unless it is routed. Nothing here follows PTP, so
+the delay is steady but unknown, and the output does not line up with
+other devices.
+
+| # | Do | Pass |
+|---|---|---|
+| 5.1 | `paradiso receive "name" --interface W --stream-clock --play` (W is the Wi-Fi address) | Says "Timing from the stream's own packets". Within 10 s the line reads "stream-timed" with a rate in ppm that settles and stays. |
+| 5.2 | 5.1 for one hour | After the first minute: no "Delay raised" line, resyncs unchanged. Lost audio shows as "lost" and "gaps faded", not as clicks. |
+| 5.3 | 5.1 with `--device` naming a loopback device that a measurement program reads | The program's delay finder gives the same delay at the start and end of 5.2. |
+| 5.4 | 5.3 with `--hold-delay`, when the reference signal reaches the measurement program by another path | Phase at high frequencies drifts more slowly than without it. |
+
+If the stream is not found, the announcements (SAP) may not be reaching
+Wi-Fi: give the description directly with `--rtsp` or `--sdp`. If no
+packets come, the access point may be holding multicast back; look for a
+setting that sends multicast to each client separately.
+
 ## The Linux sound card driver (starting now)
 
 The aim: Paradiso appears on Linux as a sound card, so any program can
