@@ -1,0 +1,24 @@
+//! AES67 audio over IP.
+//!
+//! The protocol logic is plain state machines with no I/O, so it can be
+//! tested without a network and driven from any runtime:
+//!
+//! * [`follower`]: follows a PTP grandmaster using software timestamps
+//! * [`clock`]: maps local time to PTP time, and PTP time to RTP timestamps
+//! * [`receiver`]: reorders packets and plays them out against the media clock
+//! * [`sender`]: turns audio into RTP packets
+//! * [`discovery`]: tracks the streams announced over SAP
+//!
+//! [`net`] and [`ptp_service`] connect those to real sockets and threads;
+//! [`realtime`] gets those threads scheduled on time.
+
+pub mod clock;
+pub mod discovery;
+pub mod follower;
+pub mod net;
+pub mod ptp_service;
+pub mod realtime;
+pub mod receiver;
+pub mod sender;
+
+pub use aes67_proto as proto;

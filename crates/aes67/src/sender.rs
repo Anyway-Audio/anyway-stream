@@ -1,0 +1,74 @@
+//! Turns audio into RTP packets.
+
+use aes67_proto::pcm::{self, Encoding};
+use aes67_proto::rtp::{RtpHeader, HEADER_LEN};
+
+pub struct Packetizer {
+    payload_type: u8,
+    encoding: Encoding,
+    channels: usize,
+    ssrc: u32,
+    sequence: u16,
+}
+
+impl Packetizer {
+    pub fn new(
+        payload_type: u8,
+        encoding: Encoding,
+        channels: usize,
+        ssrc: u32,
+        first_sequence: u16,
+    ) -> Self {
+        Packetizer {
+            payload_type,
+            encoding,
+            channels,
+            ssrc,
+            sequence: first_sequence,
+        }
+    }
+
+    /// Builds the packet whose first frame has RTP timestamp `timestamp`
+    /// from interleaved `samples`, replacing the contents of `out`.
+    pub fn packet(&mut self, timestamp: u32, samples: &[f32], out: &mut Vec<u8>) {
+        debug_assert_eq!(samples.len() % self.channels, 0);
+        let payload_len = samples.len() * self.encoding.bytes_per_sample();
+        out.clear();
+        out.resize(HEADER_LEN + payload_len, 0);
+        RtpHeader {
+            marker: false,
+            payload_type: self.payload_type,
+            sequence: self.sequence,
+            timestamp,
+            ssrc: self.ssrc,
+        }
+        .write(out);
+        pcm::encode_f32(self.encoding, samples, &mut out[HEADER_LEN..]);
+        self.sequence = self.sequence.wrapping_add(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aes67_proto::rtp::RtpPacket;
+
+    #[test]
+    fn packets_carry_the_audio_and_count_up() {
+        let mut packetizer = Packetizer::new(97, Encoding::L24, 2, 7, u16::MAX);
+        let mut out = Vec::new();
+        packetizer.packet(4800, &[0.5, -0.5, 0.25, -0.25], &mut out);
+        let p = RtpPacket::parse(&out).unwrap();
+        assert_eq!(p.header.sequence, u16::MAX);
+        assert_eq!(
+            (p.header.timestamp, p.header.ssrc, p.header.payload_type),
+            (4800, 7, 97)
+        );
+        assert_eq!(p.payload, &[0x40, 0, 0, 0xc0, 0, 0, 0x20, 0, 0, 0xe0, 0, 0]);
+
+        packetizer.packet(4802, &[0.0, 0.0], &mut out);
+        let p = RtpPacket::parse(&out).unwrap();
+        assert_eq!(p.header.sequence, 0);
+        assert_eq!(p.payload.len(), 6);
+    }
+}

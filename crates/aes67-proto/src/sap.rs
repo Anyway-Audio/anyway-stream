@@ -1,0 +1,198 @@
+//! Session Announcement Protocol (RFC 2974), IPv4 and IPv6 origins,
+//! without authentication, encryption or compression.
+
+use core::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+/// The UDP port announcements are sent to.
+pub const PORT: u16 = 9875;
+/// The administratively scoped group AES67 devices announce on.
+pub const MULTICAST: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 255);
+
+const SDP_MIME: &str = "application/sdp";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SapError {
+    Truncated,
+    BadVersion(u8),
+    /// Encrypted or compressed payloads are not supported.
+    Unsupported,
+    /// Payload is not valid UTF-8.
+    NotText,
+}
+
+impl fmt::Display for SapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SapError::Truncated => write!(f, "SAP packet truncated"),
+            SapError::BadVersion(v) => write!(f, "SAP version {v}, expected 1"),
+            SapError::Unsupported => write!(f, "SAP packet is encrypted or compressed"),
+            SapError::NotText => write!(f, "SAP payload is not UTF-8 text"),
+        }
+    }
+}
+
+impl std::error::Error for SapError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SapPacket<'a> {
+    /// True when this packet withdraws a session rather than announcing it.
+    pub deletion: bool,
+    /// With the origin, identifies one version of one announcement.
+    pub id_hash: u16,
+    pub origin: IpAddr,
+    /// MIME type if the packet carried one; absent means SDP.
+    pub payload_type: Option<&'a str>,
+    pub payload: &'a str,
+}
+
+impl<'a> SapPacket<'a> {
+    pub fn parse(buf: &'a [u8]) -> Result<Self, SapError> {
+        if buf.len() < 4 {
+            return Err(SapError::Truncated);
+        }
+        let flags = buf[0];
+        let version = flags >> 5;
+        if version != 1 {
+            return Err(SapError::BadVersion(version));
+        }
+        if flags & 0x03 != 0 {
+            return Err(SapError::Unsupported);
+        }
+        let ipv6 = flags & 0x10 != 0;
+        let deletion = flags & 0x04 != 0;
+        let auth_len = buf[1] as usize * 4;
+        let id_hash = u16::from_be_bytes([buf[2], buf[3]]);
+
+        let origin_len = if ipv6 { 16 } else { 4 };
+        let body_start = 4 + origin_len + auth_len;
+        if buf.len() < body_start {
+            return Err(SapError::Truncated);
+        }
+        let origin = if ipv6 {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&buf[4..20]);
+            IpAddr::V6(Ipv6Addr::from(octets))
+        } else {
+            IpAddr::V4(Ipv4Addr::new(buf[4], buf[5], buf[6], buf[7]))
+        };
+
+        let body = &buf[body_start..];
+        // The payload type is optional; SDP always starts with "v=0".
+        let (payload_type, payload) = if body.starts_with(b"v=0") {
+            (None, body)
+        } else {
+            match body.iter().position(|&b| b == 0) {
+                Some(nul) => {
+                    let mime = core::str::from_utf8(&body[..nul]).map_err(|_| SapError::NotText)?;
+                    (Some(mime), &body[nul + 1..])
+                }
+                None => (None, body),
+            }
+        };
+        let payload = core::str::from_utf8(payload).map_err(|_| SapError::NotText)?;
+
+        Ok(SapPacket {
+            deletion,
+            id_hash,
+            origin,
+            payload_type,
+            payload,
+        })
+    }
+}
+
+/// Builds an announcement (or deletion) carrying `payload` as SDP.
+///
+/// For a deletion the payload is the session's `o=` line.
+pub fn write(deletion: bool, id_hash: u16, origin: Ipv4Addr, payload: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + SDP_MIME.len() + 1 + payload.len());
+    out.push(0x20 | if deletion { 0x04 } else { 0 });
+    out.push(0);
+    out.extend_from_slice(&id_hash.to_be_bytes());
+    out.extend_from_slice(&origin.octets());
+    out.extend_from_slice(SDP_MIME.as_bytes());
+    out.push(0);
+    out.extend_from_slice(payload.as_bytes());
+    out
+}
+
+/// A 16-bit hash of a session description, never zero, for the message
+/// identifier field. It changes whenever the description changes.
+pub fn id_hash(sdp: &str) -> u16 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in sdp.bytes() {
+        hash ^= byte as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let folded = ((hash >> 16) ^ hash) as u16;
+    if folded == 0 {
+        1
+    } else {
+        folded
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SDP: &str = "v=0\r\no=- 1 1 IN IP4 10.0.0.5\r\ns=Test\r\n";
+
+    #[test]
+    fn round_trip() {
+        let origin = Ipv4Addr::new(10, 0, 0, 5);
+        let bytes = write(false, 0xabcd, origin, SDP);
+        let p = SapPacket::parse(&bytes).unwrap();
+        assert!(!p.deletion);
+        assert_eq!(p.id_hash, 0xabcd);
+        assert_eq!(p.origin, IpAddr::V4(origin));
+        assert_eq!(p.payload_type, Some("application/sdp"));
+        assert_eq!(p.payload, SDP);
+
+        let bytes = write(true, 0xabcd, origin, "o=- 1 1 IN IP4 10.0.0.5\r\n");
+        assert!(SapPacket::parse(&bytes).unwrap().deletion);
+    }
+
+    #[test]
+    fn payload_type_is_optional() {
+        let mut bytes = vec![0x20, 0, 0, 1, 10, 0, 0, 5];
+        bytes.extend_from_slice(SDP.as_bytes());
+        let p = SapPacket::parse(&bytes).unwrap();
+        assert_eq!(p.payload_type, None);
+        assert_eq!(p.payload, SDP);
+    }
+
+    #[test]
+    fn skips_authentication_data() {
+        let mut bytes = vec![0x20, 1, 0, 1, 10, 0, 0, 5, 0xaa, 0xbb, 0xcc, 0xdd];
+        bytes.extend_from_slice(SDP.as_bytes());
+        assert_eq!(SapPacket::parse(&bytes).unwrap().payload, SDP);
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        assert_eq!(SapPacket::parse(&[0x20, 0]), Err(SapError::Truncated));
+        assert_eq!(
+            SapPacket::parse(&[0x40, 0, 0, 0, 0, 0, 0, 0]),
+            Err(SapError::BadVersion(2))
+        );
+        assert_eq!(
+            SapPacket::parse(&[0x21, 0, 0, 0, 0, 0, 0, 0]),
+            Err(SapError::Unsupported)
+        );
+        assert_eq!(
+            SapPacket::parse(&[0x20, 9, 0, 0, 0, 0, 0, 0]),
+            Err(SapError::Truncated)
+        );
+    }
+
+    #[test]
+    fn hash_tracks_content() {
+        assert_ne!(id_hash(SDP), 0);
+        assert_ne!(
+            id_hash(SDP),
+            id_hash("v=0\r\no=- 1 2 IN IP4 10.0.0.5\r\ns=Test\r\n")
+        );
+    }
+}

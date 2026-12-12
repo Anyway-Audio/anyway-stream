@@ -1,0 +1,189 @@
+//! The set of streams currently announced over SAP.
+
+use std::net::IpAddr;
+
+use aes67_proto::sap::SapPacket;
+use aes67_proto::sdp::{Sdp, StreamInfo};
+
+/// Announcements repeat about every 30 seconds; a session not heard for
+/// this long is taken to have gone.
+pub const EXPIRY_NS: i64 = 300_000_000_000;
+
+#[derive(Debug, Clone)]
+pub struct Session {
+    pub origin: IpAddr,
+    pub id_hash: u16,
+    pub sdp: String,
+    pub streams: Vec<StreamInfo>,
+    pub last_seen_ns: i64,
+}
+
+impl Session {
+    pub fn name(&self) -> &str {
+        self.streams.first().map_or("", |s| s.name.as_str())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Event {
+    /// A session not seen before, or a new version of one.
+    Added(Session),
+    Removed(Session),
+}
+
+#[derive(Default)]
+pub struct Directory {
+    sessions: Vec<Session>,
+}
+
+impl Directory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn sessions(&self) -> &[Session] {
+        &self.sessions
+    }
+
+    /// Feeds one SAP packet. Repeats of a known announcement return `None`.
+    pub fn handle_packet(&mut self, buf: &[u8], now_ns: i64) -> Option<Event> {
+        let packet = SapPacket::parse(buf).ok()?;
+        if packet
+            .payload_type
+            .is_some_and(|mime| !mime.eq_ignore_ascii_case("application/sdp"))
+        {
+            return None;
+        }
+        let known = self
+            .sessions
+            .iter()
+            .position(|s| s.origin == packet.origin && s.id_hash == packet.id_hash);
+
+        if packet.deletion {
+            return known.map(|index| Event::Removed(self.sessions.remove(index)));
+        }
+        if let Some(index) = known {
+            self.sessions[index].last_seen_ns = now_ns;
+            return None;
+        }
+
+        let sdp = Sdp::parse(packet.payload).ok()?;
+        let streams = sdp.streams();
+        if streams.is_empty() {
+            return None;
+        }
+        // A changed description arrives under a new hash; it replaces the
+        // old version of the same session rather than sitting beside it.
+        let session_id = streams[0].session_id;
+        self.sessions.retain(|s| {
+            !(s.origin == packet.origin
+                && s.streams.first().map(|x| x.session_id) == Some(session_id))
+        });
+        let session = Session {
+            origin: packet.origin,
+            id_hash: packet.id_hash,
+            sdp: packet.payload.to_string(),
+            streams,
+            last_seen_ns: now_ns,
+        };
+        self.sessions.push(session.clone());
+        Some(Event::Added(session))
+    }
+
+    /// Drops sessions that have stopped announcing, returning them.
+    pub fn expire(&mut self, now_ns: i64) -> Vec<Session> {
+        let (alive, gone): (Vec<Session>, Vec<Session>) = self
+            .sessions
+            .drain(..)
+            .partition(|s| now_ns - s.last_seen_ns <= EXPIRY_NS);
+        self.sessions = alive;
+        gone
+    }
+
+    /// The first stream whose name contains `text`, ignoring case.
+    pub fn find(&self, text: &str) -> Option<&StreamInfo> {
+        let text = text.to_lowercase();
+        self.sessions
+            .iter()
+            .flat_map(|s| s.streams.iter())
+            .find(|s| s.name.to_lowercase().contains(&text))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aes67_proto::sap;
+    use std::net::Ipv4Addr;
+
+    const ORIGIN: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 5);
+
+    fn sdp(name: &str, version: u32) -> String {
+        format!(
+            "v=0\r\no=- 77 {version} IN IP4 10.0.0.5\r\ns={name}\r\nc=IN IP4 239.69.0.5/32\r\n\
+             t=0 0\r\nm=audio 5004 RTP/AVP 97\r\na=rtpmap:97 L24/48000/2\r\na=ptime:1\r\n"
+        )
+    }
+
+    fn announce(text: &str) -> Vec<u8> {
+        sap::write(false, sap::id_hash(text), ORIGIN, text)
+    }
+
+    #[test]
+    fn tracks_announcements_updates_and_deletions() {
+        let mut directory = Directory::new();
+        let first = sdp("Stage Left", 1);
+
+        assert!(matches!(
+            directory.handle_packet(&announce(&first), 0),
+            Some(Event::Added(_))
+        ));
+        assert!(
+            directory.handle_packet(&announce(&first), 1).is_none(),
+            "a repeat"
+        );
+        assert_eq!(directory.sessions().len(), 1);
+        assert_eq!(directory.find("stage").unwrap().name, "Stage Left");
+        assert!(directory.find("monitor").is_none());
+
+        // A new version of the same session replaces the old one.
+        let second = sdp("Stage Right", 2);
+        assert!(matches!(
+            directory.handle_packet(&announce(&second), 2),
+            Some(Event::Added(_))
+        ));
+        assert_eq!(directory.sessions().len(), 1);
+        assert_eq!(directory.sessions()[0].name(), "Stage Right");
+
+        let deletion = sap::write(
+            true,
+            sap::id_hash(&second),
+            ORIGIN,
+            "o=- 77 2 IN IP4 10.0.0.5\r\n",
+        );
+        assert!(matches!(
+            directory.handle_packet(&deletion, 3),
+            Some(Event::Removed(_))
+        ));
+        assert!(directory.sessions().is_empty());
+        assert!(directory.handle_packet(&deletion, 4).is_none());
+    }
+
+    #[test]
+    fn silent_sessions_expire() {
+        let mut directory = Directory::new();
+        directory.handle_packet(&announce(&sdp("A", 1)), 0);
+        assert!(directory.expire(EXPIRY_NS).is_empty());
+        assert_eq!(directory.expire(EXPIRY_NS + 1).len(), 1);
+        assert!(directory.sessions().is_empty());
+    }
+
+    #[test]
+    fn ignores_what_it_cannot_use() {
+        let mut directory = Directory::new();
+        assert!(directory.handle_packet(b"junk", 0).is_none());
+        let video = "v=0\r\no=- 1 1 IN IP4 10.0.0.5\r\ns=V\r\nc=IN IP4 239.1.1.1/32\r\n\
+                     m=video 6000 RTP/AVP 100\r\na=rtpmap:100 raw/90000\r\n";
+        assert!(directory.handle_packet(&announce(video), 0).is_none());
+    }
+}
