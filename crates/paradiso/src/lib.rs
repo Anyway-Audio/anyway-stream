@@ -11,6 +11,7 @@
 //! * [`playout`], [`capture`] and [`resample`]: connect a sound card whose clock is
 //!   not the network's
 //! * [`discovery`]: tracks the streams announced over SAP
+//! * [`ravenna`]: finds the streams RAVENNA devices list over DNS-SD and RTSP
 //! * [`ring`]: shares audio with a sound card's callback without locks
 //!
 //! [`net`] and [`ptp_service`] connect those to real sockets and threads;
@@ -24,6 +25,7 @@ pub mod net;
 pub mod ordinary_clock;
 pub mod playout;
 pub mod ptp_service;
+pub mod ravenna;
 pub mod realtime;
 pub mod receiver;
 pub mod resample;

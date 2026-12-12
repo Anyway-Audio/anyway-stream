@@ -13,8 +13,8 @@ The library: `paradiso = "0.1.0-alpha.1"`.
 
 | Crate | What it is |
 |---|---|
-| `crates/paradiso-proto` | Wire formats with no I/O and no dependencies: RTP, L16/L24 PCM, SDP (with the RFC 7273 clock attributes), SAP, PTPv2 messages |
-| `crates/paradiso` | The engine: PTP ordinary clock (follower and grandmaster), clock model, receiver, packetizer, SAP directory, clock-locked sound card playout and capture, plus sockets and real-time threads |
+| `crates/paradiso-proto` | Wire formats with no I/O and no dependencies: RTP, L16/L24 PCM, SDP (with the RFC 7273 clock attributes), SAP, PTPv2 messages, multicast DNS, RTSP DESCRIBE |
+| `crates/paradiso` | The engine: PTP ordinary clock (follower and grandmaster), clock model, receiver, packetizer, SAP directory, RAVENNA session browser, clock-locked sound card playout and capture, plus sockets and real-time threads |
 | `tools/paradiso-cli` | The `paradiso` command: `interfaces`, `devices`, `discover`, `ptp`, `receive`, `send` |
 
 ## Trying it against hardware
@@ -25,7 +25,7 @@ switched on in Dante Controller.
 
 ```
 cargo build --release
-target/release/paradiso discover                      # streams announced over SAP
+target/release/paradiso discover                      # streams announced over SAP or listed by RAVENNA devices
 target/release/paradiso ptp                           # follow the grandmaster
 target/release/paradiso receive "name" --wav out.wav  # record a stream, report its health
 target/release/paradiso send                           # announce and send a 1 kHz tone
@@ -49,6 +49,12 @@ with the network threads through atomics, so it never waits on them.
 
 Tested by simulation only: sound card capture into a stream.
 
+RAVENNA sessions are found over multicast DNS and their descriptions
+fetched over RTSP, so `discover` and `receive` see devices that do not
+announce over SAP. This has been tried against macOS's own DNS responder
+and a stand-in RTSP server, not yet against a RAVENNA device. Paradiso's
+own streams are still announced over SAP only.
+
 Not yet proven: anything against a real device, as grandmaster or follower.
 
 `--grandmaster` is a clock of last resort: its default priority (254)
@@ -62,6 +68,6 @@ Arrival times come from the kernel (macOS; the Linux variant compiles but
 has not been run). Departure times are still read by the program, which is
 now the larger share of the clock's noise.
 
-Not built yet: RAVENNA discovery (mDNS and RTSP), kernel or hardware
+Not built yet: listing its own streams the RAVENNA way, kernel or hardware
 transmit timestamps, redundant streams (ST 2022-7), a virtual sound
 card, control (AES70, NMOS), sound cards that are not 32-bit float.
