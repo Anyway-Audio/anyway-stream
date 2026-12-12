@@ -125,7 +125,48 @@ PipeWire's driver node cannot follow it. Three ways across, none tried:
    clock module is not built for Fedora's kernel (no `ptp_mock`), so this
    would itself be kernel work.
 
-Open, for route 1: how steadily a program can start cycles (it is the
-graph's timing), the latency at a small quantum, and what happens when a
-program plays to the network card and the speakers at once (which driver
-wins, and where the resampling then happens).
+### Route 1 tried: it works (2026-12-12)
+
+A trial program of about a hundred lines of C (not in the repository): a
+PipeWire stream that is an `Audio/Sink` with `PW_STREAM_FLAG_DRIVER`,
+`node.driver = true` and `priority.driver = 30000`, whose own thread
+calls `pw_stream_trigger_process()` from a timer set deliberately fast or
+slow against the system clock, standing in for a network clock. `pw-play`
+played a 1 kHz tone at -20 dBFS into it; the program kept the samples it
+was handed. PipeWire 1.6.12, pipewire-devel installed, no privileges.
+
+| Pretend clock | Block | Frames taken per system second | The tone, in the samples received |
+|---|---|---|---|
+| +200 ppm | 512 | 48,009.6 (+200.1 ppm, over 18 s) | 1000.003 Hz, -20.00 dBFS, THD+N -129.4 dB |
+| -150 ppm | 128 | 47,990.7 (-194 ppm, over 12.6 s) | 999.966 Hz, -20.00 dBFS, THD+N -126.3 dB |
+| -150 ppm | 48 (1 ms) | 47,992.8 (-150.0 ppm, over 12.6 s) | 1000.005 Hz, -20.00 dBFS, THD+N -129.3 dB |
+
+So the player was slaved to the pretend clock and its samples arrived
+untouched: no resampling on the program's path, which is what a card at
+the network's rate means. Every trigger produced a cycle of exactly the
+block asked for, down to 1 ms. (The rate figures are from callback times
+that jitter by under a millisecond, so over 12 s they are good to a few
+tens of ppm; the -194 is that, not a fault.)
+
+With the laptop's speakers joined to the same graph (a `pw-loopback` from
+the trial sink's monitor to the ALSA sink, carrying silence), the trial
+node stayed the driver: the ALSA sink, the loopback and the player all
+reported it as theirs (`node.driver-id`), and the cycles went on
+unchanged. PipeWire's adaptive resampler is then what keeps the real
+card in step; how well it did was not measured (nothing audible was
+played).
+
+Not good yet, and not yet known:
+
+- The trial's timer thread is an ordinary thread: cycles came 10.67 ms
+  apart on average but anywhere from 9.8 to 11.8 ms, and at 1 ms from 0.3
+  to 1.7 ms. A real one needs real-time priority, as Paradiso's sender
+  already has.
+- The trial does not tell the graph its rate: `rate_diff` in the graph's
+  clock stayed 0. A stream driver may not be able to fill in the clock the
+  way a native (SPA) driver node does; followers that match rates from
+  that field, real cards among them, may need it. To be read up.
+- Latency from a program to the wire, and the recording direction.
+- Whether the speakers' audio is clean while following such a driver.
+- What the desktop does when two drivers compete (the trial's priority
+  was picked to win).
