@@ -53,6 +53,14 @@ impl MediaClock {
         (ptp_ns as i128 * self.sample_rate as i128).div_euclid(1_000_000_000) as i64
     }
 
+    /// The frame current at a PTP time, and how far through it that time
+    /// is (0.0..1.0).
+    pub fn position(&self, ptp_ns: i64) -> (i64, f64) {
+        let scaled = ptp_ns as i128 * self.sample_rate as i128;
+        let frame = scaled.div_euclid(1_000_000_000) as i64;
+        (frame, scaled.rem_euclid(1_000_000_000) as f64 / 1e9)
+    }
+
     /// The PTP time at which `frame` begins, rounded up to a nanosecond.
     pub fn ptp_ns(&self, frame: i64) -> i64 {
         let rate = self.sample_rate as i128;
