@@ -59,7 +59,9 @@ anything on Linux.
     cargo test --release          # first run of the tests on Linux: record every failure
     cargo build --release
 
-The firewall will silently drop what Paradiso listens for. For the test
+The firewall will silently drop what Paradiso listens for. Fedora
+Workstation's default zone already opens UDP ports 1025 and up, so there
+only the PTP line is needed; the rest are for stricter zones. For the test
 session, on the wired interface's zone:
 
     sudo firewall-cmd --add-port=319-320/udp     # PTP
@@ -70,10 +72,19 @@ session, on the wired interface's zone:
 (Without `--permanent` these last until the firewall reloads.) If a step
 below hears nothing, check this first, then IGMP snooping on the switch.
 
-Real-time scheduling needs permission; without it `paradiso send` says it
-was refused and timing is looser:
+Two things need permission on Linux, and one command gives both:
 
-    sudo setcap cap_sys_nice+ep target/release/paradiso
+    sudo setcap cap_net_bind_service,cap_sys_nice+ep target/release/paradiso
+
+- PTP's ports (319 and 320) are below 1024, which Linux keeps for root.
+  Without `cap_net_bind_service`, anything that follows or serves the
+  clock (`ptp`, and `receive` or `send` of a PTP stream) stops with an
+  error naming the ports. macOS does not ask.
+- Real-time scheduling. Without `cap_sys_nice`, `paradiso send` says it
+  was refused and timing is looser.
+
+A second `setcap` replaces the first rather than adding to it, and a
+rebuild removes both: build first, then run it again.
 
 ## The checks, in order
 
