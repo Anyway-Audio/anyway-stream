@@ -104,7 +104,8 @@ impl<'a> SapPacket<'a> {
 
 /// Builds an announcement (or deletion) carrying `payload` as SDP.
 ///
-/// For a deletion the payload is the session's `o=` line.
+/// For a deletion, send the description being withdrawn, as Dante devices
+/// do; Dante Controller ignores a deletion that carries only the `o=` line.
 pub fn write(deletion: bool, id_hash: u16, origin: Ipv4Addr, payload: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + SDP_MIME.len() + 1 + payload.len());
     out.push(0x20 | if deletion { 0x04 } else { 0 });
