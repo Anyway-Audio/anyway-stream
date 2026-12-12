@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use paradiso::clock::{ClockModel, MediaClock};
+use paradiso::clock::{ClockModel, ClockSource, MediaClock};
 use paradiso::discovery::{Directory, Event};
 use paradiso::follower::LockState;
 use paradiso::net::{self, local_now_ns};
@@ -29,12 +29,18 @@ use paradiso::ravenna::{RavennaBrowser, RavennaEvent};
 use paradiso::receiver::{Receiver, ReceiverConfig};
 use paradiso::resample::TAPS;
 use paradiso::sender::Packetizer;
+use paradiso::stream_clock::{SharedStreamClock, StreamClock};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 /// What a link offset leaves for the audio's trip across the network, on
 /// top of whatever the sound card itself needs.
 const NETWORK_ALLOWANCE_MS: f64 = 10.0;
+/// The same when the stream is timed from its own packets, which is what
+/// a receiver on Wi-Fi does: packets there come in bursts.
+const STREAM_ALLOWANCE_MS: f64 = 60.0;
+/// How far behind such a stream a recording reads it.
+const STREAM_RECORD_BEHIND_MS: f64 = 250.0;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -123,6 +129,14 @@ enum Command {
         /// Play on this output: an id, or part of a name that fits one device (see `paradiso devices`)
         #[arg(long)]
         device: Option<String>,
+        /// Time the stream from its own packets and ignore PTP: for Wi-Fi.
+        /// The delay is steady but not tied to the network's clock
+        #[arg(long)]
+        stream_clock: bool,
+        /// With the stream clock, follow changes in the network's delay ten
+        /// times more slowly
+        #[arg(long)]
+        hold_delay: bool,
     },
     /// Send a test tone as an announced stream (L24, 48 kHz, 1 ms packets)
     Send {
@@ -245,6 +259,8 @@ fn run(cli: Cli) -> Result<()> {
             link_offset_ms,
             play,
             device,
+            stream_clock,
+            hold_delay,
         } => {
             let output = match (play, device) {
                 (_, Some(name)) => Output::Named(name),
@@ -267,6 +283,8 @@ fn run(cli: Cli) -> Result<()> {
                 seconds,
                 link_offset_ms,
                 output,
+                stream_clock,
+                hold_delay,
             )
         }
         Command::Send {
@@ -332,6 +350,36 @@ fn ptp_line(status: &ClockStatus) -> String {
 }
 
 /// Waits for the PTP clock to have a time, reporting progress.
+/// What a received stream is timed by.
+#[derive(Debug, PartialEq)]
+enum Timing {
+    /// The PTP clock the stream names.
+    Ptp,
+    /// The stream's own packets (see [`paradiso::stream_clock`]).
+    Stream { why: String },
+}
+
+/// Decides, once, before anything is played. A lock with more jitter than
+/// a wire gives (16 to 100 µs measured) is a lock over Wi-Fi or worse, and
+/// would move the audio about more than it steadies it.
+fn choose_timing(forced: bool, names_ptp: bool, locked: bool, jitter_ns: f64) -> Timing {
+    let why = if forced {
+        "--stream-clock".to_string()
+    } else if !names_ptp {
+        "the stream names no PTP clock".to_string()
+    } else if !locked {
+        "no PTP lock in 15 s".to_string()
+    } else if jitter_ns > 1_000_000.0 {
+        format!(
+            "the PTP lock is too noisy (jitter {:.1} ms)",
+            jitter_ns / 1e6
+        )
+    } else {
+        return Timing::Ptp;
+    };
+    Timing::Stream { why }
+}
+
 fn wait_for_lock(ptp: &PtpService, seconds: u64) -> Option<ClockModel> {
     let give_up = local_now_ns() + seconds as i64 * 1_000_000_000;
     let mut last = String::new();
@@ -558,6 +606,7 @@ enum StreamSource {
     SdpFile(PathBuf),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn receive(
     interface: Ipv4Addr,
     options: PtpOptions,
@@ -566,6 +615,8 @@ fn receive(
     seconds: Option<u64>,
     link_offset_ms: Option<f64>,
     output: Output,
+    stream_clock: bool,
+    hold_delay: bool,
 ) -> Result<()> {
     let first_stream = |sdp: &str| -> Result<StreamInfo> {
         Ok(Sdp::parse(sdp)?
@@ -587,47 +638,87 @@ fn receive(
 
     let rate = stream.sample_rate;
     let channels = stream.channels as usize;
-    let media = MediaClock {
-        sample_rate: rate,
-        offset: stream.media_clock_offset.unwrap_or(0),
-    };
     let ms_to_frames = |ms: f64| (ms * rate as f64 / 1000.0).round() as u32;
-    // The offset this loop reads the stream at, for the file and the
-    // level; the sound card keeps its own (see `audio::start_playback`).
-    let link_offset = ms_to_frames(link_offset_ms.unwrap_or(NETWORK_ALLOWANCE_MS));
     let frames_to_ms = |frames: f64| frames * 1000.0 / rate as f64;
 
     // The stream's timestamps mean something only against the clock it
-    // names. Without that clock, play out relative to arrival instead.
-    let ptp = match &stream.ref_clock {
-        RefClock::Ptp {
-            domain: stream_domain,
-            ..
-        } => {
-            let options = PtpOptions {
-                domain: *stream_domain,
+    // names. Where that clock cannot be had, or cannot be trusted (over
+    // Wi-Fi, say), the stream is timed from its own packets instead.
+    let names_ptp = matches!(
+        stream.ref_clock,
+        RefClock::Ptp { .. } | RefClock::PtpTraceable
+    );
+    let ptp = if names_ptp && !stream_clock {
+        let options = match &stream.ref_clock {
+            RefClock::Ptp { domain, .. } => PtpOptions {
+                domain: *domain,
                 ..options
-            };
-            Some(Arc::new(PtpService::start(interface, options)?))
-        }
-        RefClock::PtpTraceable => Some(Arc::new(PtpService::start(interface, options)?)),
-        _ => None,
+            },
+            _ => options,
+        };
+        Some(Arc::new(PtpService::start(interface, options)?))
+    } else {
+        None
     };
-    if let Some(ptp) = &ptp {
-        if wait_for_lock(ptp, 15).is_none() {
-            eprintln!("No PTP lock; playing out relative to packet arrival instead.");
-        } else if let RefClock::Ptp { grandmaster, .. } = &stream.ref_clock {
-            if ptp.status().grandmaster() != Some(*grandmaster) {
-                eprintln!(
-                    "warning: the stream is timed by grandmaster {grandmaster}, \
-                     but this network's grandmaster is {}",
-                    ptp.status().grandmaster().unwrap_or_default()
-                );
+    let locked = ptp
+        .as_ref()
+        .is_some_and(|ptp| wait_for_lock(ptp, 15).is_some());
+    let jitter_ns = ptp
+        .as_ref()
+        .map_or(0.0, |ptp| ptp.status().follower.jitter_ns);
+    let timing = choose_timing(stream_clock, names_ptp, locked, jitter_ns);
+    let stream_timed = matches!(timing, Timing::Stream { .. });
+    match &timing {
+        Timing::Ptp => {
+            if let (Some(ptp), RefClock::Ptp { grandmaster, .. }) = (&ptp, &stream.ref_clock) {
+                if ptp.status().grandmaster() != Some(*grandmaster) {
+                    eprintln!(
+                        "warning: the stream is timed by grandmaster {grandmaster}, \
+                         but this network's grandmaster is {}",
+                        ptp.status().grandmaster().unwrap_or_default()
+                    );
+                }
             }
         }
-    } else {
-        eprintln!("The stream names no PTP clock; playing out relative to packet arrival.");
+        Timing::Stream { why } => eprintln!("Timing from the stream's own packets: {why}."),
     }
+    if hold_delay && !stream_timed {
+        eprintln!(
+            "--hold-delay applies only when the stream is timed from its own packets; ignored."
+        );
+    }
+    // A lock that comes after all is worth a word.
+    let mut awaiting_lock = stream_timed && ptp.is_some() && !locked;
+
+    // The clock playback and this loop ask for the time. Recovered from the
+    // stream, it counts in the stream's own timestamps.
+    let recovered = Arc::new(SharedStreamClock::new());
+    let settled = Arc::new(AtomicBool::new(false));
+    let (clock, media): (Arc<dyn ClockSource>, MediaClock) = match &ptp {
+        Some(ptp) if !stream_timed => (
+            ptp.clone(),
+            MediaClock {
+                sample_rate: rate,
+                offset: stream.media_clock_offset.unwrap_or(0),
+            },
+        ),
+        _ => (
+            recovered.clone(),
+            MediaClock {
+                sample_rate: rate,
+                offset: 0,
+            },
+        ),
+    };
+    // The offset this loop reads the stream at, for the file and the
+    // level; the sound card keeps its own (see `audio::start_playback`).
+    // A recording has no need to be prompt, so over Wi-Fi it reads well
+    // behind.
+    let link_offset = ms_to_frames(link_offset_ms.unwrap_or(if stream_timed {
+        STREAM_RECORD_BEHIND_MS
+    } else {
+        NETWORK_ALLOWANCE_MS
+    }));
 
     let receiver = Receiver::new(ReceiverConfig {
         payload_type: stream.payload_type,
@@ -645,7 +736,10 @@ fn receive(
     net::enable_rx_timestamps(&socket);
     {
         let receiver = receiver.clone();
-        let ptp = ptp.clone();
+        let clock = clock.clone();
+        let recovered = recovered.clone();
+        let settled = settled.clone();
+        let mut recovering = stream_timed.then(|| StreamClock::new(rate, hold_delay));
         std::thread::Builder::new()
             .name("rtp-receive".into())
             .spawn(move || {
@@ -656,15 +750,20 @@ fn receive(
                 while !stopped() {
                     if let Ok(received) = net::recv_timestamped(&socket, &mut buf) {
                         let (length, arrival) = (received.length, received.arrival_ns);
-                        let arrival_timestamp = ptp
-                            .as_ref()
-                            .and_then(|p| p.clock())
+                        let arrival_timestamp = clock
+                            .clock()
                             .map(|model| media.timestamp_at(model.ptp_ns(arrival)));
-                        let _ = receiver.lock().unwrap().push(
+                        let taken = receiver.lock().unwrap().push(
                             &buf[..length],
                             arrival,
                             arrival_timestamp,
                         );
+                        if let (Some(recovering), Ok(Some(timestamp))) = (&mut recovering, taken) {
+                            if recovering.packet(arrival, timestamp) {
+                                recovered.publish(recovering.model());
+                                settled.store(recovering.settled(), Ordering::Relaxed);
+                            }
+                        }
                     }
                 }
             })?;
@@ -684,10 +783,23 @@ fn receive(
         Some(name) => {
             let offset = match link_offset_ms {
                 Some(ms) => LinkOffset::fixed(rate, ms_to_frames(ms)),
-                None => LinkOffset::automatic(rate, ms_to_frames(NETWORK_ALLOWANCE_MS)),
+                None => LinkOffset::automatic(
+                    rate,
+                    ms_to_frames(if stream_timed {
+                        STREAM_ALLOWANCE_MS
+                    } else {
+                        NETWORK_ALLOWANCE_MS
+                    }),
+                ),
             };
-            let player =
-                audio::start_playback(name, reader.clone(), ptp.clone(), media, offset, channels)?;
+            let player = audio::start_playback(
+                name,
+                reader.clone(),
+                clock.clone(),
+                media,
+                offset,
+                channels,
+            )?;
             eprintln!("Playing on {}", player.description);
             Some(player)
         }
@@ -704,21 +816,23 @@ fn receive(
     let mut frames_written = 0u64;
     let mut last = receiver.lock().unwrap().stats();
     let mut last_gaps = 0u64;
+    let mut last_faded = 0u64;
+    let mut last_raises = 0u64;
+    // A clock that goes away is carried on from the last it gave.
+    let mut held: Option<ClockModel> = None;
     let mut next_report = local_now_ns() + 1_000_000_000;
 
     while !stopped() && local_now_ns() < until {
         std::thread::sleep(Duration::from_millis(5));
         let now = local_now_ns();
-        let model = ptp.as_ref().and_then(|p| p.clock());
+        let current = clock.clock();
+        held = current.or(held);
 
-        let target = match model {
-            Some(model) => Some(
-                media
-                    .timestamp_at(model.ptp_ns(now))
-                    .wrapping_sub(link_offset),
-            ),
-            None => reader.head().map(|head| head.wrapping_sub(link_offset)),
-        };
+        let target = held.map(|model| {
+            media
+                .timestamp_at(model.ptp_ns(now))
+                .wrapping_sub(link_offset)
+        });
         began = began.or(reader.head());
         let waiting = match (began, target) {
             (Some(began), Some(target)) => (target.wrapping_sub(began) as i32) < 0,
@@ -751,7 +865,13 @@ fn receive(
                 let mut receiver = receiver.lock().unwrap();
                 (receiver.stats(), receiver.take_transit())
             };
-            let clock = match (&ptp, model) {
+            let timed = match (&ptp, current) {
+                (_, Some(model)) if stream_timed && settled.load(Ordering::Relaxed) => format!(
+                    "stream-timed, {:+.1} ppm{}",
+                    model.drift * 1e6,
+                    if hold_delay { ", holding delay" } else { "" }
+                ),
+                _ if stream_timed => "stream-timed, settling".to_string(),
                 (Some(ptp), Some(_)) => match ptp.status().role {
                     Role::Master => "PTP grandmaster".to_string(),
                     _ => format!(
@@ -759,9 +879,12 @@ fn receive(
                         ptp.status().follower.jitter_ns / 1e3
                     ),
                 },
-                (Some(_), None) => "PTP unlocked".to_string(),
-                (None, _) => "arrival-timed".to_string(),
+                _ => "PTP unlocked".to_string(),
             };
+            if awaiting_lock && ptp.as_ref().is_some_and(|ptp| ptp.clock().is_some()) {
+                awaiting_lock = false;
+                eprintln!("PTP lock is now available; restart to use it.");
+            }
             // Audio is read one link offset behind the clock, so a packet
             // must be in by then. Senders that stamp audio with the time it
             // was captured (a sound card input) can be tens of
@@ -810,6 +933,22 @@ fn receive(
                 }
                 None => String::new(),
             };
+            // A raised delay undoes any measurement made across it.
+            if let Some((ms, raises)) = player.as_ref().and_then(|p| p.stats.offset()) {
+                if raises > last_raises {
+                    last_raises = raises;
+                    eprintln!(
+                        "Delay raised to {ms:.1} ms: audio was arriving late, \
+                         or the sound card needed longer."
+                    );
+                }
+            }
+            let faded = player.as_ref().map_or(0, |p| p.stats.gaps());
+            let fades = match faded - last_faded {
+                0 => String::new(),
+                n => format!(" | {n} gaps faded"),
+            };
+            last_faded = faded;
             // What the sound card played as silence, when there is one;
             // otherwise what this loop read as silence.
             let gaps = match &player {
@@ -817,8 +956,8 @@ fn receive(
                 None => reader.underrun_frames(),
             };
             println!(
-                "{clock} | {} pkt/s  lost {}  late {}  reordered {} | arrival jitter {:.3} ms | \
-                 transit {transit} | gaps {:.1} ms | peak {level}{card}{others}",
+                "{timed} | {} pkt/s  lost {}  late {}  reordered {} | arrival jitter {:.3} ms | \
+                 transit {transit} | gaps {:.1} ms | peak {level}{card}{others}{fades}",
                 stats.packets - last.packets,
                 stats.lost,
                 stats.too_late,
@@ -845,6 +984,9 @@ fn receive(
             None => String::new(),
         },
     );
+    if last_faded > 0 {
+        eprintln!("{last_faded} gaps in the audio played were faded at their edges.");
+    }
     if let Some(wav) = wav {
         wav.finish()?;
     }
@@ -1206,6 +1348,58 @@ fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stream_clock_is_chosen_when_ptp_cannot_be_trusted() {
+        let why = |forced, names_ptp, locked, jitter_ns| match choose_timing(
+            forced, names_ptp, locked, jitter_ns,
+        ) {
+            Timing::Ptp => None,
+            Timing::Stream { why } => Some(why),
+        };
+        assert_eq!(why(false, true, true, 60_000.0), None);
+        assert_eq!(why(false, true, true, 1_000_000.0), None);
+        assert_eq!(
+            why(false, true, true, 1_000_001.0).as_deref(),
+            Some("the PTP lock is too noisy (jitter 1.0 ms)")
+        );
+        assert_eq!(
+            why(false, true, false, 0.0).as_deref(),
+            Some("no PTP lock in 15 s")
+        );
+        assert_eq!(
+            why(false, false, false, 0.0).as_deref(),
+            Some("the stream names no PTP clock")
+        );
+        // Asked for, it wins over a good lock.
+        assert_eq!(
+            why(true, true, true, 60_000.0).as_deref(),
+            Some("--stream-clock")
+        );
+    }
+
+    #[test]
+    fn receive_accepts_the_wifi_options() {
+        let cli =
+            Cli::try_parse_from(["paradiso", "receive", "x", "--stream-clock", "--hold-delay"]);
+        match cli.map(|cli| cli.command) {
+            Ok(Command::Receive {
+                stream_clock,
+                hold_delay,
+                ..
+            }) => assert!(stream_clock && hold_delay),
+            _ => panic!("not parsed as receive"),
+        }
+        let cli = Cli::try_parse_from(["paradiso", "receive", "x"]);
+        match cli.map(|cli| cli.command) {
+            Ok(Command::Receive {
+                stream_clock,
+                hold_delay,
+                ..
+            }) => assert!(!stream_clock && !hold_delay),
+            _ => panic!("not parsed as receive"),
+        }
+    }
 
     #[test]
     fn streams_from_one_machine_get_different_addresses() {
