@@ -7,6 +7,10 @@ The name: Dante wrote the *Inferno* first. This is the other end of the poem.
 
 Dual-licensed under MIT or Apache-2.0.
 
+On crates.io as alpha releases while it is tested against hardware; expect
+the interfaces to change. The command: `cargo install paradiso-cli@0.1.0-alpha.1`.
+The library: `paradiso = "0.1.0-alpha.1"`.
+
 | Crate | What it is |
 |---|---|
 | `crates/paradiso-proto` | Wire formats with no I/O and no dependencies: RTP, L16/L24 PCM, SDP (with the RFC 7273 clock attributes), SAP, PTPv2 messages |
