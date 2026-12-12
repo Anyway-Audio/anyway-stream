@@ -9,7 +9,7 @@ use cpal::{InputCallbackInfo, OutputCallbackInfo, SampleFormat};
 use paradiso::capture::{self, CaptureReader};
 use paradiso::clock::MediaClock;
 use paradiso::net::local_now_ns;
-use paradiso::playout::Playout;
+use paradiso::playout::{LinkOffset, OffsetStep, Playout};
 use paradiso::ptp_service::PtpService;
 use paradiso::resample::TAPS;
 use paradiso::ring::RingReader;
@@ -156,6 +156,11 @@ pub struct PlayerStats {
     margin_us: AtomicI64,
     /// Frames played as silence because they had not arrived.
     underrun_frames: AtomicU64,
+    /// The link offset in use, in microseconds; 0 while the card is still
+    /// being learned.
+    offset_us: AtomicI64,
+    /// Times the offset had to be raised.
+    offset_raises: AtomicU64,
 }
 
 impl PlayerStats {
@@ -166,6 +171,12 @@ impl PlayerStats {
             self.error_us.load(Ordering::Relaxed) as f64 / 1e3,
             self.resyncs.load(Ordering::Relaxed),
         )
+    }
+
+    /// (link offset in ms, times raised), once the card has been learned.
+    pub fn offset(&self) -> Option<(f64, u64)> {
+        let us = self.offset_us.load(Ordering::Relaxed);
+        (us > 0).then(|| (us as f64 / 1e3, self.offset_raises.load(Ordering::Relaxed)))
     }
 
     /// Frames played as silence so far because they had not arrived.
@@ -198,8 +209,10 @@ const RESERVED_FRAMES: usize = 8192;
 ///
 /// With a locked PTP clock, the frame with timestamp T leaves the converter
 /// `link_offset` frames after T on the network clock; the offset has to
-/// cover the network, the card's own buffering and one block, and the
-/// margin figure says whether it does. Without a PTP clock there is no
+/// cover the network, the card's own buffering and one block. The card's
+/// part is measured on every block from the time it says the block will
+/// play, and the offset is raised, never lowered, when that or late audio
+/// shows it is short (see [`LinkOffset`]). Without a PTP clock there is no
 /// absolute time to hit, so each block ends `link_offset` behind the newest
 /// packet.
 pub fn start_playback(
@@ -207,7 +220,7 @@ pub fn start_playback(
     mut receiver: RingReader,
     ptp: Option<Arc<PtpService>>,
     media: MediaClock,
-    link_offset: u32,
+    mut link_offset: LinkOffset,
     stream_channels: usize,
 ) -> Result<Player> {
     let host = cpal::default_host();
@@ -240,6 +253,9 @@ pub fn start_playback(
     let mut playout = Playout::new(stream_channels, media.sample_rate, device_rate);
     let mut scratch: Vec<f32> = Vec::with_capacity(RESERVED_FRAMES * stream_channels);
     let mut model = ptp.as_ref().and_then(|p| p.clock());
+    // The newest frame received as of the block before, to tell a stream
+    // that is late from one that has stopped.
+    let mut last_newest: Option<u32> = None;
 
     let stream = device.build_output_stream(
         config,
@@ -258,17 +274,37 @@ pub fn start_playback(
             if let Some(latest) = ptp.as_ref().and_then(|p| p.try_clock()) {
                 model = latest;
             }
+            // What the card needs before audio can be late: with a clock,
+            // its delay to playing this block, the block, and the
+            // resampler's reach ahead; without one, everything this block
+            // reads must already be here.
+            let block = (frames as f64 * rate_ratio).ceil() as u32;
+            let card = match model {
+                Some(_) => {
+                    let delay = (ahead as f64 * media.sample_rate as f64 / 1e9).ceil() as u32;
+                    delay + block + (TAPS / 2) as u32
+                }
+                None => block + TAPS as u32,
+            };
+            match link_offset.before_block(card, block) {
+                OffsetStep::Settling => {
+                    data.fill(0.0);
+                    return;
+                }
+                OffsetStep::Play { raised } => {
+                    if raised {
+                        playout.restart();
+                    }
+                }
+            }
+            let offset = link_offset.frames();
             let target = match model {
                 Some(model) => {
                     let (frame, fraction) = media.position(model.ptp_ns(play_local));
-                    (media.timestamp(frame).wrapping_sub(link_offset), fraction)
+                    (media.timestamp(frame).wrapping_sub(offset), fraction)
                 }
                 None => match receiver.head() {
-                    Some(head) => {
-                        // Everything this block reads must already be here.
-                        let block = (frames as f64 * rate_ratio).ceil() as u32 + TAPS as u32;
-                        (head.wrapping_sub(link_offset + block), 0.0)
-                    }
+                    Some(head) => (head.wrapping_sub(offset), 0.0),
                     None => {
                         data.fill(0.0);
                         return;
@@ -284,10 +320,22 @@ pub fn start_playback(
                 .store(receiver.underrun_frames(), Ordering::Relaxed);
             if let (Some(newest), Some((next, _))) = (newest, playout.position()) {
                 let needed = next.wrapping_add((TAPS / 2) as u32);
-                let margin = newest.wrapping_sub(needed) as i32 as i64;
-                let margin_us = margin * 1_000_000 / media.sample_rate as i64;
+                let margin = newest.wrapping_sub(needed) as i32;
+                let margin_us = margin as i64 * 1_000_000 / media.sample_rate as i64;
                 shared.margin_us.fetch_min(margin_us, Ordering::Relaxed);
+                // Late while the stream keeps arriving: move the offset
+                // rather than play part of every block as silence.
+                let arrived = newest.wrapping_sub(last_newest.unwrap_or(newest));
+                last_newest = Some(newest);
+                if link_offset.after_block(margin, arrived, block) {
+                    playout.restart();
+                }
             }
+            let offset_us = link_offset.frames() as i64 * 1_000_000 / media.sample_rate as i64;
+            shared.offset_us.store(offset_us, Ordering::Relaxed);
+            shared
+                .offset_raises
+                .store(link_offset.raises() as u64, Ordering::Relaxed);
 
             // Stream channels map to device channels in order; a mono
             // stream goes to every channel.

@@ -32,6 +32,12 @@ const SMOOTHING_S: f64 = 0.25;
 const MAX_CORRECTION: f64 = 1000e-6;
 /// An error this large is a discontinuity, not drift: jump instead of slew.
 const RESYNC_S: f64 = 0.05;
+/// An error this large is more than callback timing noise (under 1 ms
+/// measured): it is left out of the loop, and if it lasts [`STEP_BLOCKS`]
+/// blocks it is a step, jumped instead of steered out. Steered at the rate
+/// limit, a 10 ms step takes 10 s, all of it 1000 ppm off pitch.
+const STEP_S: f64 = 0.002;
+const STEP_BLOCKS: u32 = 3;
 
 /// Source frames of working space set aside up front.
 const RESERVED_FRAMES: usize = 16_384;
@@ -56,6 +62,8 @@ pub struct Playout {
     position: Option<(u32, f64)>,
     integral: f64,
     smoothed_error_s: f64,
+    /// Blocks in a row whose error was beyond [`STEP_S`].
+    off_blocks: u32,
     block: Vec<f32>,
     stats: PlayoutStats,
 }
@@ -73,6 +81,7 @@ impl Playout {
             position: None,
             integral: 0.0,
             smoothed_error_s: 0.0,
+            off_blocks: 0,
             // Room for any block a sound card is likely to ask for, so
             // that rendering does not have to ask for memory.
             block: Vec::with_capacity(RESERVED_FRAMES * channels),
@@ -82,6 +91,13 @@ impl Playout {
 
     pub fn stats(&self) -> PlayoutStats {
         self.stats
+    }
+
+    /// Jumps to the next block's target instead of steering toward it,
+    /// keeping the rate already learned. For a deliberate change of target,
+    /// such as a raised link offset; not counted as a resync.
+    pub fn restart(&mut self) {
+        self.position = None;
     }
 
     /// The stream position of the next frame to be produced.
@@ -104,13 +120,24 @@ impl Playout {
         let error_s = self.position.map(|(whole, fraction)| {
             (target.0.wrapping_sub(whole) as i32 as f64 + (target.1 - fraction)) / self.stream_rate
         });
+        self.off_blocks = match error_s {
+            Some(error_s) if error_s.abs() > STEP_S => self.off_blocks + 1,
+            _ => 0,
+        };
         let (whole, fraction) = match (self.position, error_s) {
-            (Some(position), Some(error_s)) if error_s.abs() <= RESYNC_S => {
-                let blend = 1.0 - (-block_s / SMOOTHING_S).exp();
-                self.smoothed_error_s += (error_s - self.smoothed_error_s) * blend;
+            (Some(position), Some(error_s))
+                if error_s.abs() <= RESYNC_S && self.off_blocks < STEP_BLOCKS =>
+            {
+                // An error beyond timing noise is not drift: keep it out of
+                // the loop until it either goes away or proves a step.
+                if self.off_blocks == 0 {
+                    let blend = 1.0 - (-block_s / SMOOTHING_S).exp();
+                    self.smoothed_error_s += (error_s - self.smoothed_error_s) * blend;
+                }
                 position
             }
             _ => {
+                self.off_blocks = 0;
                 // First block, or the clock or stream jumped. The rate
                 // already learned is still right, so keep it.
                 if self.position.is_some() {
@@ -145,6 +172,179 @@ impl Playout {
         self.position = Some((whole.wrapping_add(end.floor() as u32), end - end.floor()));
         self.stats.error_frames = self.smoothed_error_s * self.stream_rate;
         self.stats.correction_ppm = correction * 1e6;
+    }
+}
+
+/// How long the card is listened to before playing: long enough to see
+/// its first blocks, which can play sooner than the rest.
+const SETTLE_MS: u32 = 200;
+/// Room left above what the card needs when an offset has to be raised:
+/// enough for a packet's transit on a local network.
+const HEADROOM_MS: u32 = 2;
+/// Late audio raises the offset once it has lasted this long with the
+/// stream still arriving.
+const LATE_MS: u32 = 20;
+/// No offset is raised beyond this; the receiver's buffer holds twice it.
+pub const MAX_OFFSET_MS: u32 = 250;
+
+/// The link offset: how far behind the network clock audio leaves the
+/// sound card, in stream frames.
+///
+/// It must cover the card's own delay (from asking for a block to playing
+/// it), the block, and the network. When it does not, the frames a block
+/// needs have not arrived and part of every block is played as silence:
+/// a tone comes out chopped at the block rate. So the offset is raised as
+/// soon as the card's delay or late audio shows it is short, never lowered,
+/// and each raise asks the caller to [`Playout::restart`] once rather than
+/// play partial blocks.
+#[derive(Debug, Clone)]
+pub struct LinkOffset {
+    frames: u32,
+    /// Added to the card's delay to make an automatic offset; `None` when
+    /// the offset was chosen.
+    network: Option<u32>,
+    settle_left: u32,
+    settle_need: u32,
+    headroom: u32,
+    ceiling: u32,
+    raises: u32,
+    late: Late,
+    late_window: u32,
+}
+
+/// The run of late blocks being weighed by [`LinkOffset::after_block`].
+#[derive(Debug, Clone, Copy, Default)]
+struct Late {
+    /// Stream frames the blocks covered.
+    blocks: u32,
+    /// Stream frames that arrived while they played.
+    arrived: u32,
+    /// The furthest any of them was behind, in frames.
+    worst: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OffsetStep {
+    /// Still learning the card: play silence.
+    Settling,
+    /// Play at [`LinkOffset::frames`]; `raised` asks for a
+    /// [`Playout::restart`].
+    Play { raised: bool },
+}
+
+impl LinkOffset {
+    /// The card's delay, as learned while settling, plus `network_frames`
+    /// for the audio's trip.
+    pub fn automatic(sample_rate: u32, network_frames: u32) -> Self {
+        Self::new(sample_rate, 0, Some(network_frames))
+    }
+
+    /// The offset given, raised only if the card cannot meet it.
+    pub fn fixed(sample_rate: u32, frames: u32) -> Self {
+        Self::new(sample_rate, frames, None)
+    }
+
+    fn new(sample_rate: u32, frames: u32, network: Option<u32>) -> Self {
+        let per_ms = sample_rate / 1000;
+        LinkOffset {
+            frames,
+            network,
+            settle_left: SETTLE_MS * per_ms,
+            settle_need: 0,
+            headroom: HEADROOM_MS * per_ms,
+            ceiling: MAX_OFFSET_MS * per_ms,
+            raises: 0,
+            late: Late::default(),
+            late_window: LATE_MS * per_ms,
+        }
+    }
+
+    pub fn frames(&self) -> u32 {
+        self.frames
+    }
+
+    /// Times the offset was raised after it was set.
+    pub fn raises(&self) -> u32 {
+        self.raises
+    }
+
+    /// Before each block. `card_frames` is what the card needs, in stream
+    /// frames: its delay from this request to playing the block's first
+    /// frame, the block, and the resampler's reach ahead. `block_frames` is
+    /// the block's length in stream frames.
+    pub fn before_block(&mut self, card_frames: u32, block_frames: u32) -> OffsetStep {
+        if self.settle_left > 0 {
+            self.settle_need = self.settle_need.max(card_frames);
+            self.settle_left = self.settle_left.saturating_sub(block_frames.max(1));
+            if self.settle_left > 0 {
+                return OffsetStep::Settling;
+            }
+            match self.network {
+                Some(network) => self.frames = self.settle_need + network,
+                None => {
+                    if self.settle_need + self.headroom > self.frames {
+                        self.frames = self.settle_need + self.headroom;
+                        self.raises += 1;
+                    }
+                }
+            }
+            self.frames = self.frames.min(self.ceiling);
+            return OffsetStep::Play { raised: false };
+        }
+        if card_frames + self.headroom > self.frames {
+            let more = self.network.unwrap_or(self.headroom);
+            return OffsetStep::Play {
+                raised: self.raise_to(card_frames + more),
+            };
+        }
+        OffsetStep::Play { raised: false }
+    }
+
+    /// After each block: by how many frames the newest audio was ahead of
+    /// the last frame the block needed. Negative means part of the block
+    /// was silence. Returns whether the offset was raised.
+    ///
+    /// `arrived_frames` is how far the newest audio moved on since the
+    /// block before, and `block_frames` the block's length, both in stream
+    /// frames. Late audio counts against the offset only while the stream
+    /// keeps arriving: a stream that has stopped, or a burst of lost
+    /// packets, is late however large the offset, and raising for it would
+    /// leave playout needlessly far behind for good. So the offset is
+    /// raised after [`LATE_MS`] of blocks that were all late and through
+    /// which audio arrived at close to its usual rate, by the worst of them.
+    pub fn after_block(
+        &mut self,
+        margin_frames: i32,
+        arrived_frames: u32,
+        block_frames: u32,
+    ) -> bool {
+        if margin_frames >= 0 || self.settle_left > 0 {
+            self.late = Late::default();
+            return false;
+        }
+        self.late.blocks += block_frames.max(1);
+        self.late.arrived = self.late.arrived.saturating_add(arrived_frames);
+        self.late.worst = self.late.worst.max(margin_frames.unsigned_abs());
+        if self.late.blocks < self.late_window {
+            return false;
+        }
+        let late = std::mem::take(&mut self.late);
+        // At least three quarters of the audio these blocks played arrived
+        // while they did.
+        if (late.arrived as u64) * 4 < (late.blocks as u64) * 3 {
+            return false;
+        }
+        self.raise_to(self.frames + late.worst + self.headroom)
+    }
+
+    fn raise_to(&mut self, frames: u32) -> bool {
+        let frames = frames.min(self.ceiling);
+        if frames <= self.frames {
+            return false;
+        }
+        self.frames = frames;
+        self.raises += 1;
+        true
     }
 }
 
@@ -324,5 +524,269 @@ mod tests {
         playout.render(&mut stream.reader, (35_024, 0.25), &mut block);
         assert_eq!(playout.stats().resyncs, 1);
         assert_eq!(playout.position(), Some((35_536, 0.25)));
+    }
+
+    // ---- The link offset -------------------------------------------------
+
+    const MS: u32 = 48; // stream frames per millisecond at 48 kHz
+
+    fn settle(offset: &mut LinkOffset, card: &[u32]) -> OffsetStep {
+        let mut step = OffsetStep::Settling;
+        for &frames in card.iter().cycle().take(40) {
+            step = offset.before_block(frames, 512);
+        }
+        step
+    }
+
+    #[test]
+    fn plays_silence_while_it_learns_the_card() {
+        let mut offset = LinkOffset::automatic(RATE, 10 * MS);
+        assert_eq!(offset.before_block(1500, 512), OffsetStep::Settling);
+    }
+
+    #[test]
+    fn an_automatic_offset_covers_the_card_and_the_network() {
+        let mut offset = LinkOffset::automatic(RATE, 10 * MS);
+        // The first block plays sooner than the rest, as PipeWire's does.
+        let step = settle(&mut offset, &[1024 + 512, 1536 + 512, 1510 + 512]);
+        assert_eq!(step, OffsetStep::Play { raised: false });
+        assert_eq!(offset.frames(), 1536 + 512 + 10 * MS);
+        assert_eq!(offset.raises(), 0);
+    }
+
+    #[test]
+    fn a_chosen_offset_is_kept_when_the_card_can_meet_it() {
+        let mut offset = LinkOffset::fixed(RATE, 60 * MS);
+        settle(&mut offset, &[2000]);
+        assert_eq!(offset.frames(), 60 * MS);
+        assert_eq!(offset.raises(), 0);
+    }
+
+    #[test]
+    fn a_chosen_offset_the_card_cannot_meet_is_raised() {
+        let mut offset = LinkOffset::fixed(RATE, 40 * MS);
+        settle(&mut offset, &[2100]);
+        assert!(offset.frames() > 2100, "{}", offset.frames());
+        assert_eq!(offset.raises(), 1);
+    }
+
+    #[test]
+    fn a_card_that_falls_further_behind_raises_the_offset_before_audio_is_late() {
+        let mut offset = LinkOffset::automatic(RATE, 10 * MS);
+        settle(&mut offset, &[2000]);
+        let before = offset.frames();
+        assert_eq!(
+            offset.before_block(2000 + 5 * MS, 512),
+            OffsetStep::Play { raised: false }
+        );
+        assert_eq!(
+            offset.frames(),
+            before,
+            "still covered by the network allowance"
+        );
+        assert_eq!(
+            offset.before_block(before + MS, 512),
+            OffsetStep::Play { raised: true }
+        );
+        assert!(offset.frames() > before + MS);
+    }
+
+    #[test]
+    fn late_audio_raises_the_offset_and_it_never_comes_down() {
+        let mut offset = LinkOffset::fixed(RATE, 40 * MS);
+        settle(&mut offset, &[1000]);
+        assert!(!offset.after_block(5 * MS as i32, 512, 512));
+        assert_eq!(offset.frames(), 40 * MS);
+        // Late in every block while the stream keeps arriving: short.
+        assert!(!offset.after_block(-(4 * MS as i32), 480, 512));
+        assert!(offset.after_block(-(4 * MS as i32), 528, 512));
+        assert!(offset.frames() > 44 * MS, "{}", offset.frames());
+        let raised = offset.frames();
+        assert!(!offset.after_block(30 * MS as i32, 512, 512));
+        assert_eq!(offset.frames(), raised);
+        assert_eq!(offset.raises(), 1);
+    }
+
+    #[test]
+    fn the_offset_has_a_ceiling() {
+        let mut offset = LinkOffset::fixed(RATE, 40 * MS);
+        settle(&mut offset, &[1000]);
+        offset.after_block(-(10_000 * MS as i32), 512, 512);
+        offset.after_block(-(10_000 * MS as i32), 512, 512);
+        assert_eq!(offset.frames(), MAX_OFFSET_MS * MS);
+    }
+
+    #[test]
+    fn a_stream_that_stops_does_not_raise_the_offset() {
+        // Found on the Mac: when the sender stopped, every block was "late"
+        // and the offset climbed to its ceiling for good. Audio that is not
+        // arriving is not an offset that is too short.
+        let mut offset = LinkOffset::fixed(RATE, 40 * MS);
+        settle(&mut offset, &[1000]);
+        // The block the stream stops in gets part of its audio.
+        assert!(!offset.after_block(-200, 312, 512));
+        for block in 1..200 {
+            assert!(!offset.after_block(-200 - 512 * block, 0, 512));
+        }
+        assert_eq!(offset.frames(), 40 * MS);
+        assert_eq!(offset.raises(), 0);
+    }
+
+    #[test]
+    fn a_burst_of_lost_packets_does_not_raise_the_offset() {
+        let mut offset = LinkOffset::fixed(RATE, 40 * MS);
+        settle(&mut offset, &[1000]);
+        for _ in 0..3 {
+            for block in 0..5 {
+                assert!(!offset.after_block(-100 - 512 * block, 0, 512));
+            }
+            // The stream is back, all at once, and in time again.
+            for _ in 0..20 {
+                assert!(!offset.after_block(5 * MS as i32, 512, 512));
+            }
+        }
+        assert_eq!(offset.raises(), 0);
+    }
+
+    #[test]
+    fn late_audio_is_raised_by_the_worst_of_the_blocks_that_showed_it() {
+        let mut offset = LinkOffset::fixed(RATE, 40 * MS);
+        settle(&mut offset, &[1000]);
+        assert!(!offset.after_block(-(6 * MS as i32), 512, 512));
+        assert!(offset.after_block(-(3 * MS as i32), 512, 512));
+        assert!(offset.frames() >= 46 * MS, "{}", offset.frames());
+    }
+
+    #[test]
+    fn a_restart_jumps_to_the_target_without_counting_a_resync() {
+        let mut stream = Stream::new();
+        stream.deliver_until(60_000.0);
+        let mut playout = Playout::new(1, RATE, RATE);
+        let mut block = [0f32; 512];
+        playout.render(&mut stream.reader, (10_000, 0.0), &mut block);
+        playout.restart();
+        playout.render(&mut stream.reader, (10_100, 0.5), &mut block);
+        assert_eq!(playout.position(), Some((10_612, 0.5)));
+        assert_eq!(playout.stats().resyncs, 0);
+    }
+
+    /// The speaker case found on Linux: the card plays each block 31.3 ms
+    /// after asking for it, blocks are 512 frames, and audio is in 1.1 ms
+    /// after its timestamp. A 40 ms offset is about 4 ms short.
+    fn speaker_case(mut offset: LinkOffset, seconds: f64) -> (u64, LinkOffset, Playout) {
+        let (silence, playout) = speaker_case_with(&mut offset, seconds, true);
+        (silence, offset, playout)
+    }
+
+    /// With `follow` false the offset is used as first set and never
+    /// raised: how playout behaved before.
+    fn speaker_case_with(offset: &mut LinkOffset, seconds: f64, follow: bool) -> (u64, Playout) {
+        let mut stream = Stream::new();
+        let mut playout = Playout::new(1, RATE, RATE);
+        let mut block = [0f32; 512];
+        let ahead = 31.3e-3 * RATE as f64;
+        let transit = 1.1e-3 * RATE as f64;
+        let mut callback = 1.0 * RATE as f64;
+        let end = callback + seconds * RATE as f64;
+        let mut silence_after_settling = 0u64;
+        let mut settled = false;
+        let mut previous: Option<u32> = None;
+        while callback < end {
+            stream.deliver_until(callback - transit);
+            let card = (ahead + 512.0).ceil() as u32 + (TAPS / 2) as u32;
+            match offset.before_block(card, 512) {
+                OffsetStep::Settling => block.fill(0.0),
+                OffsetStep::Play { raised } => {
+                    if raised || !settled {
+                        playout.restart();
+                    }
+                    settled = true;
+                    let used = if follow { offset.frames() } else { 40 * MS };
+                    let target = callback + ahead - used as f64;
+                    let before = stream.reader.underrun_frames();
+                    playout.render(
+                        &mut stream.reader,
+                        (target.floor() as u32, target - target.floor()),
+                        &mut block,
+                    );
+                    silence_after_settling += stream.reader.underrun_frames() - before;
+                    let (next, _) = playout.position().unwrap();
+                    let needed = next.wrapping_add((TAPS / 2) as u32);
+                    let newest = stream.reader.head().unwrap();
+                    let arrived = newest.wrapping_sub(previous.unwrap_or(newest));
+                    previous = Some(newest);
+                    if offset.after_block(newest.wrapping_sub(needed) as i32, arrived, 512)
+                        && follow
+                    {
+                        playout.restart();
+                    }
+                }
+            }
+            callback += 512.0;
+        }
+        (silence_after_settling, playout)
+    }
+
+    #[test]
+    fn the_speaker_case_at_a_fixed_40_ms_plays_silence_in_every_block() {
+        // The behaviour this replaces, as a check on the harness.
+        let mut offset = LinkOffset::fixed(RATE, 40 * MS);
+        let (silence, _) = speaker_case_with(&mut offset, 5.0, false);
+        let blocks = (5.0 * RATE as f64 / 512.0) as u64 - 20;
+        assert!(
+            silence >= blocks * 100,
+            "{silence} frames of silence in {blocks} blocks"
+        );
+    }
+
+    #[test]
+    fn the_speaker_case_plays_no_silence_with_an_automatic_offset() {
+        let (silence, offset, _) = speaker_case(LinkOffset::automatic(RATE, 10 * MS), 5.0);
+        assert_eq!(silence, 0);
+        assert_eq!(offset.raises(), 0);
+    }
+
+    #[test]
+    fn the_speaker_case_with_40_ms_chosen_is_raised_before_it_plays() {
+        let (silence, offset, _) = speaker_case(LinkOffset::fixed(RATE, 40 * MS), 5.0);
+        assert_eq!(silence, 0);
+        assert_eq!(offset.raises(), 1);
+        assert!(offset.frames() >= 44 * MS, "{} frames", offset.frames());
+    }
+
+    /// Renders blocks of 512 at a target that advances with them, with
+    /// `shift(block)` frames added to the target of each block.
+    fn steady(blocks: usize, shift: impl Fn(usize) -> i64) -> (Playout, Vec<f64>) {
+        let mut stream = Stream::new();
+        stream.deliver_until(20_000.0 + 512.0 * (blocks as f64 + 10.0));
+        let mut playout = Playout::new(1, RATE, RATE);
+        let mut block = [0f32; 512];
+        let mut corrections = Vec::new();
+        for n in 0..blocks {
+            let target = (10_000 + 512 * n as i64 + shift(n)) as u32;
+            playout.render(&mut stream.reader, (target, 0.0), &mut block);
+            corrections.push(playout.stats().correction_ppm);
+        }
+        (playout, corrections)
+    }
+
+    #[test]
+    fn a_step_of_one_block_is_jumped_not_steered() {
+        // PipeWire sometimes reports a start-up block as playing one block
+        // early. Steered at the rate limit, that was 10 s of a tone 1 Hz
+        // flat; it should cost one jump.
+        let (playout, corrections) = steady(400, |n| if n >= 3 { -512 } else { 0 });
+        assert_eq!(playout.stats().resyncs, 1);
+        assert_eq!(playout.position(), Some((10_000 + 512 * 400 - 512, 0.0)));
+        let worst = corrections.iter().fold(0f64, |w, c| w.max(c.abs()));
+        assert!(worst < 50.0, "rate pushed to {worst:.0} ppm");
+    }
+
+    #[test]
+    fn one_late_callback_is_neither_jumped_nor_steered() {
+        let (playout, corrections) = steady(400, |n| if n == 100 { 240 } else { 0 });
+        assert_eq!(playout.stats().resyncs, 0);
+        let worst = corrections.iter().fold(0f64, |w, c| w.max(c.abs()));
+        assert!(worst < 50.0, "rate pushed to {worst:.0} ppm");
     }
 }
