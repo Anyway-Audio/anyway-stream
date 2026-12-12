@@ -331,7 +331,15 @@ fn find_stream(interface: Ipv4Addr, text: &str) -> Result<StreamInfo> {
 
 fn ptp(interface: Ipv4Addr, options: PtpOptions, seconds: Option<u64>) -> Result<()> {
     let service = PtpService::start(interface, options)?;
-    eprintln!("PTP domain {}...", options.domain);
+    eprintln!(
+        "PTP domain {}, arrivals stamped by {}",
+        options.domain,
+        if service.kernel_timestamps() {
+            "the kernel"
+        } else {
+            "this program"
+        }
+    );
     let until = deadline(seconds);
     while !stopped() && local_now_ns() < until {
         std::thread::sleep(Duration::from_secs(1));
@@ -428,6 +436,7 @@ fn receive(
     })));
 
     let socket = net::open_receiver(stream.destination, stream.port, interface, true)?;
+    net::enable_rx_timestamps(&socket);
     {
         let receiver = receiver.clone();
         let ptp = ptp.clone();
@@ -436,8 +445,8 @@ fn receive(
             .spawn(move || {
                 let mut buf = [0u8; 2048];
                 while !stopped() {
-                    if let Ok((length, _)) = socket.recv_from(&mut buf) {
-                        let arrival = local_now_ns();
+                    if let Ok(received) = net::recv_timestamped(&socket, &mut buf) {
+                        let (length, arrival) = (received.length, received.arrival_ns);
                         let arrival_timestamp = ptp
                             .as_ref()
                             .and_then(|p| p.clock())

@@ -44,6 +44,7 @@ impl PtpOptions {
 pub struct PtpService {
     clock: Arc<Mutex<OrdinaryClock>>,
     stop: Arc<AtomicBool>,
+    kernel_timestamps: bool,
 }
 
 fn random_identity() -> PortIdentity {
@@ -92,6 +93,9 @@ impl PtpService {
         for socket in [&event, &general] {
             net::configure_sending(&SockRef::from(socket), interface, 1, net::DSCP_CLOCK)?;
         }
+        // Only event messages are timed, but stamping both costs nothing.
+        let kernel_timestamps = net::enable_rx_timestamps(&event);
+        net::enable_rx_timestamps(&general);
 
         let config = ClockConfig {
             domain: options.domain,
@@ -126,13 +130,23 @@ impl PtpService {
                     }
                 })?;
         }
-        Ok(PtpService { clock, stop })
+        Ok(PtpService {
+            clock,
+            stop,
+            kernel_timestamps,
+        })
     }
 
     /// The current map from local time to PTP time: once locked to a
     /// master, or immediately when this machine is the grandmaster.
     pub fn clock(&self) -> Option<ClockModel> {
         self.clock.lock().unwrap().clock()
+    }
+
+    /// Whether arrivals are stamped by the kernel rather than read by this
+    /// program after it wakes.
+    pub fn kernel_timestamps(&self) -> bool {
+        self.kernel_timestamps
     }
 
     pub fn status(&self) -> ClockStatus {
@@ -161,13 +175,12 @@ fn spawn_receiver(
             crate::realtime::promote_current_thread(125_000_000, 100_000);
             let mut buf = [0u8; 1500];
             while !stop.load(Ordering::Relaxed) {
-                match socket.recv_from(&mut buf) {
-                    Ok((length, _)) => {
-                        let arrival = local_now_ns();
+                match net::recv_timestamped(&socket, &mut buf) {
+                    Ok(received) => {
                         let replies = clock
                             .lock()
                             .unwrap()
-                            .handle_message(&buf[..length], arrival);
+                            .handle_message(&buf[..received.length], received.arrival_ns);
                         sockets.send(&clock, replies);
                     }
                     Err(error) if net::is_timeout(&error) => {}
