@@ -55,6 +55,8 @@ by reading at a steered fractional rate through a 64-tap windowed sinc
 (error below -110 dB to 21 kHz), so no sample is ever skipped or repeated.
 The sound card's callback takes no lock: it shares the audio and the clock
 with the network threads through atomics, so it never waits on them.
+Sound cards with 16-, 24- or 32-bit integer samples work as well as float
+ones (tried on one 32-bit card on Linux; 16- and 24-bit by test only).
 
 Tested by simulation only: sound card capture into a stream.
 
@@ -90,4 +92,4 @@ now the larger share of the clock's noise.
 Not built yet: listing its own streams the RAVENNA way, unicast stream
 setup and unicast PTP, kernel or hardware
 transmit timestamps, redundant streams (ST 2022-7), a virtual sound
-card, control (AES70, NMOS), sound cards that are not 32-bit float.
+card, control (AES70, NMOS).
