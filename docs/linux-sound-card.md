@@ -66,9 +66,60 @@ What this does not show:
   tried as a recording source in a program.
 - **More than two channels, and more than one stream.**
 
-### snd-aloop: not yet tried
+### snd-aloop clocked by a timer a program ticks: works (2026-12-12)
 
-Needs `sudo modprobe snd-aloop`.
+The kernel's loopback card can take its clock from an ALSA timer, and
+since 6.12 a program can make and tick such a timer (see "What the
+kernel already has" below). Tried on Fedora 44's kernel 7.3.8, which has
+both, with a trial program of forty lines of C (not in the repository)
+standing in for Paradiso's clock.
+
+Setup, the only steps that need root:
+
+    sudo modprobe snd-aloop
+    echo "-1.4.0" | sudo tee /proc/asound/Loopback/timer_source
+
+`-1.4.0` is "no card, user-space timers, timer 0". The second line can be
+given at any time, with no reload; an empty string puts the card back on
+the system's clock. The trial then opens `/dev/snd/timer` as an ordinary
+user, creates a timer with `SNDRV_TIMER_IOCTL_CREATE` (resolution
+1,000,000 ns; it was given id 0) and calls `SNDRV_TIMER_IOCTL_TRIGGER` on
+it from a timer set fast or slow against the system clock. `aplay` played
+a 1 kHz tone at -20 dBFS into `hw:Loopback,0,0` and `arecord` recorded
+`hw:Loopback,1,0`, both with a period of 48 frames.
+
+| Timer ticked at | Frames the recorder took per system second (21 s) | The tone, in the samples recorded |
+|---|---|---|
+| +1000 ppm | 48,048.0 (+1000 ppm) | -20.00 dBFS, THD+N -129.4 dB |
+| -1000 ppm | 47,952.0 (-1001 ppm) | the same |
+| 0 | 48,000.0 | the same |
+
+(The tone figures are from runs at +200 and -150 ppm and with a 10 ms
+period; the rate figures from the runs in the table.) So programs on the
+card run at the timer's rate with their samples untouched: a card at the
+network's rate for programs that open ALSA directly, with no kernel code
+of ours. The same card on the system's clock, before the timer was set,
+gave the same tone figures.
+
+What it costs:
+
+- **One period for everyone.** Each tick is one period, and the driver
+  checks that the timer's resolution is exactly the period the program
+  asked for. `aplay` asking for 480 frames against a 1 ms timer underran
+  without end, and `plughw:` with its defaults chose 6,000. A program
+  must be told the period (48 frames for a timer ticked once a packet),
+  or the card reached through something that sets it: an ALSA
+  configuration entry, or PipeWire's settings for the card.
+- **No timer, no card.** With the source set and nothing ticking, opening
+  the card fails ("No such device"). The card is only there while
+  Paradiso runs.
+- **Root, twice**, as above, and the module is not loaded by default.
+- The timer's number is the kernel's choice (the first free one), and the
+  card must be told it, by root.
+
+Not measured: latency through the loopback, the timing of ticks from a
+real-time thread, anything with Paradiso's own clock or its sender, and
+PipeWire using the card.
 
 ## What a kernel driver would have to do better
 
@@ -270,7 +321,8 @@ what it is for. Fedora 44's kernel (7.3.8) has both
 (`CONFIG_SND_UTIMER=y`, `CONFIG_SND_ALOOP=m`). So a card that programs
 open through ALSA directly, running at the network's rate, needs no new
 kernel code: Paradiso would tick the timer from its clock and take the
-audio from the loopback's other side. Not tried; `modprobe` needs root.
+audio from the loopback's other side. Tried with a stand-in clock: see
+question 1 above.
 
 **Rust in the kernel's sound tree:** nothing merged; abstractions were
 posted as an RFC in October 2026 and the maintainer has an unsubmitted
@@ -280,9 +332,10 @@ branch. A Rust driver would wait on those.
 
 1. The PipeWire card (above) is the product for a desktop, and needs no
    one's acceptance.
-2. For programs that bypass PipeWire, try `snd-aloop` with a timer
-   Paradiso ticks. That is the remaining half of question 1 and the
-   kernel's own answer to this problem.
+2. For programs that bypass PipeWire, `snd-aloop` with a timer Paradiso
+   ticks: the kernel's own answer to this problem, and shown to work
+   above. What it would take in Paradiso is the timer (two ioctls) and
+   reading the loopback's other side.
 3. A kernel driver of our own is not worth designing unless 2 falls
    short in a way that can be shown, and then the likely contribution is
    a small improvement to `snd-aloop` or the timers, not a new driver.
