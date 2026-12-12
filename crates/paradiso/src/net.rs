@@ -328,6 +328,8 @@ mod stamps {
                 tv_nsec: 0,
             };
             libc::clock_gettime(libc::CLOCK_REALTIME, &mut wall);
+            // The fields are narrower than 64 bits on 32-bit systems.
+            #[allow(clippy::unnecessary_cast)]
             let age = (wall.tv_sec as i64 - stamp.tv_sec as i64) * 1_000_000_000
                 + (wall.tv_nsec as i64 - stamp.tv_nsec as i64);
             Some(now_ns - age)
