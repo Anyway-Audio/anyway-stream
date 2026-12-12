@@ -114,7 +114,7 @@ enum Command {
         /// Play the stream on the default sound card output
         #[arg(long)]
         play: bool,
-        /// Play on the output whose name contains this (see `paradiso devices`)
+        /// Play on this output: an id, or part of a name that fits one device (see `paradiso devices`)
         #[arg(long)]
         device: Option<String>,
     },
@@ -142,7 +142,7 @@ enum Command {
         /// Send the default sound card input instead of a tone
         #[arg(long)]
         input: bool,
-        /// Send the input whose name contains this (see `paradiso devices`)
+        /// Send this input: an id, or part of a name that fits one device (see `paradiso devices`)
         #[arg(long)]
         input_device: Option<String>,
         /// How long after capture a sample is sent; must cover the sound
