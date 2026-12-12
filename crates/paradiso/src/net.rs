@@ -334,19 +334,81 @@ mod stamps {
         }
     }
 
-    pub fn enable(socket: &UdpSocket) -> bool {
-        let on: libc::c_int = 1;
+    fn set(socket: &UdpSocket, on: bool) -> bool {
+        let value: libc::c_int = on.into();
         // SAFETY: sets one integer option on a socket this process owns.
         let result = unsafe {
             libc::setsockopt(
                 socket.as_raw_fd(),
                 libc::SOL_SOCKET,
                 platform::OPTION,
-                &on as *const _ as *const libc::c_void,
-                std::mem::size_of_val(&on) as libc::socklen_t,
+                &value as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&value) as libc::socklen_t,
             )
         };
         result == 0
+    }
+
+    pub fn enable(socket: &UdpSocket) -> bool {
+        if !set(socket, true) {
+            return false;
+        }
+        if cfg!(target_os = "macos") || arrivals_are_stamped() {
+            return true;
+        }
+        // Stamps that might be read times are worse than none: they
+        // would pass for arrival times.
+        set(socket, false);
+        false
+    }
+
+    /// Whether the kernel now stamps datagrams when they arrive.
+    ///
+    /// Linux turns arrival stamping on for the whole system a moment after
+    /// the first socket asks for it, and until then stamps a datagram when
+    /// it is read, with nothing to say so. This sends datagrams to itself
+    /// over loopback, each read a few milliseconds late, until one carries
+    /// a stamp older than its reading. The switch is system-wide, so once
+    /// one socket sees it on, every socket that asked does.
+    fn arrivals_are_stamped() -> bool {
+        use std::net::{Ipv4Addr, SocketAddrV4};
+        use std::time::{Duration, Instant};
+
+        const HELD: Duration = Duration::from_millis(3);
+        const GIVE_UP: Duration = Duration::from_secs(1);
+        let bind = || UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+        let (Ok(receiver), Ok(sender)) = (bind(), bind()) else {
+            return false;
+        };
+        let Ok(target) = receiver.local_addr() else {
+            return false;
+        };
+        if !set(&receiver, true)
+            || receiver
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .is_err()
+        {
+            return false;
+        }
+        let started = Instant::now();
+        let mut buf = [0u8; 1];
+        while started.elapsed() < GIVE_UP {
+            if sender.send_to(&[0], target).is_err() {
+                return false;
+            }
+            std::thread::sleep(HELD);
+            match recv(&receiver, &mut buf) {
+                Ok(probe) if probe.kernel_stamped => {
+                    let age = local_now_ns() - probe.arrival_ns;
+                    if age >= HELD.as_nanos() as i64 / 2 {
+                        return true;
+                    }
+                }
+                Ok(_) => return false,
+                Err(_) => return false,
+            }
+        }
+        false
     }
 
     pub fn recv(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<Received> {

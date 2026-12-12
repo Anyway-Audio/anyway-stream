@@ -23,36 +23,124 @@ fn device_name(device: &cpal::Device) -> String {
         .unwrap_or_else(|_| "unknown".into())
 }
 
+fn device_id(device: &cpal::Device) -> String {
+    device
+        .id()
+        .map(|id| id.to_string())
+        .unwrap_or_else(|_| "unknown".into())
+}
+
+/// What tells devices apart when their names are the same: on Linux, ALSA
+/// offers one card under many names (hw, plughw, front, surround51, ...),
+/// all described alike, and the second line of the description says which
+/// one this is.
+fn device_hint(device: &cpal::Device) -> Option<String> {
+    let description = device.description().ok()?;
+    let hint = description.extended().nth(1)?.to_string();
+    (hint != description.name()).then_some(hint)
+}
+
+/// A device as `--device` sees it.
+#[derive(Debug, Clone, PartialEq)]
+struct Candidate {
+    name: String,
+    /// Unique and stable, such as `alsa:hw:CARD=1,DEV=0`.
+    id: String,
+    hint: Option<String>,
+}
+
+impl Candidate {
+    fn of(device: &cpal::Device) -> Self {
+        Candidate {
+            name: device_name(device),
+            id: device_id(device),
+            hint: device_hint(device),
+        }
+    }
+}
+
+/// Which device `wanted` means: an id, whole or without its `host:`
+/// prefix, or else part of exactly one device's name. A part that fits
+/// several devices is refused, with their ids, rather than guessed at.
+fn choose(candidates: &[Candidate], wanted: &str) -> std::result::Result<usize, String> {
+    let without_host = |id: &str| {
+        id.split_once(':')
+            .map_or(id.to_string(), |(_, rest)| rest.to_string())
+    };
+    if let Some(index) = candidates
+        .iter()
+        .position(|c| c.id == wanted || without_host(&c.id) == wanted)
+    {
+        return Ok(index);
+    }
+    let part = wanted.to_lowercase();
+    let matches: Vec<usize> = (0..candidates.len())
+        .filter(|&i| candidates[i].name.to_lowercase().contains(&part))
+        .collect();
+    match matches.as_slice() {
+        [] => Err(format!(
+            "no device named like \"{wanted}\" (see `paradiso devices`)"
+        )),
+        [only] => Ok(*only),
+        several => {
+            let mut message = format!(
+                "\"{wanted}\" fits {} devices; name one by its id:",
+                several.len()
+            );
+            for &i in several {
+                let c = &candidates[i];
+                message.push_str(&format!("\n  {}  \"{}\"", c.id, c.name));
+                if let Some(hint) = &c.hint {
+                    message.push_str(&format!("  ({hint})"));
+                }
+            }
+            Err(message)
+        }
+    }
+}
+
+fn find_device(
+    devices: impl Iterator<Item = cpal::Device>,
+    wanted: &str,
+    direction: &str,
+) -> Result<cpal::Device> {
+    let mut devices: Vec<cpal::Device> = devices.collect();
+    let candidates: Vec<Candidate> = devices.iter().map(Candidate::of).collect();
+    let index = choose(&candidates, wanted).map_err(|e| format!("{direction}: {e}"))?;
+    Ok(devices.swap_remove(index))
+}
+
 pub fn list_devices() -> Result<()> {
     let host = cpal::default_host();
-    let default = host.default_output_device().map(|d| device_name(&d));
+    let show = |direction: &str, device: &cpal::Device, config, default: &Option<String>| {
+        let c = Candidate::of(device);
+        let config = match config {
+            Ok(c) => {
+                let c: &cpal::SupportedStreamConfig = &c;
+                format!("{} Hz, {} channels", c.sample_rate(), c.channels())
+            }
+            Err(_) => "unavailable".to_string(),
+        };
+        let mark = if Some(&c.id) == default.as_ref() {
+            "  (default)"
+        } else {
+            ""
+        };
+        let hint = c.hint.map(|h| format!("  ({h})")).unwrap_or_default();
+        println!(
+            "{direction:<6}  {:<40}  \"{}\"  {config}{mark}{hint}",
+            c.id, c.name
+        );
+    };
+    let default = host.default_output_device().map(|d| device_id(&d));
     for device in host.output_devices()? {
-        let name = device_name(&device);
-        let config = match device.default_output_config() {
-            Ok(c) => format!("{} Hz, {} channels", c.sample_rate(), c.channels()),
-            Err(_) => "unavailable".to_string(),
-        };
-        let mark = if Some(&name) == default.as_ref() {
-            "  (default)"
-        } else {
-            ""
-        };
-        println!("output  \"{name}\"  {config}{mark}");
+        show("output", &device, device.default_output_config(), &default);
     }
-    let default = host.default_input_device().map(|d| device_name(&d));
+    let default = host.default_input_device().map(|d| device_id(&d));
     for device in host.input_devices()? {
-        let name = device_name(&device);
-        let config = match device.default_input_config() {
-            Ok(c) => format!("{} Hz, {} channels", c.sample_rate(), c.channels()),
-            Err(_) => "unavailable".to_string(),
-        };
-        let mark = if Some(&name) == default.as_ref() {
-            "  (default)"
-        } else {
-            ""
-        };
-        println!("input   \"{name}\"  {config}{mark}");
+        show("input", &device, device.default_input_config(), &default);
     }
+    println!("\n--device and --input-device take an id, or part of a name that fits one device.");
     Ok(())
 }
 
@@ -124,12 +212,7 @@ pub fn start_playback(
 ) -> Result<Player> {
     let host = cpal::default_host();
     let device = match device_name_part {
-        Some(part) => {
-            let part = part.to_lowercase();
-            host.output_devices()?
-                .find(|d| device_name(d).to_lowercase().contains(&part))
-                .ok_or_else(|| format!("no output device named like \"{part}\""))?
-        }
+        Some(part) => find_device(host.output_devices()?, part, "output")?,
         None => host
             .default_output_device()
             .ok_or("no default output device")?,
@@ -254,12 +337,7 @@ pub struct Recorder {
 pub fn start_capture(device_name_part: Option<&str>, stream_channels: usize) -> Result<Recorder> {
     let host = cpal::default_host();
     let device = match device_name_part {
-        Some(part) => {
-            let part = part.to_lowercase();
-            host.input_devices()?
-                .find(|d| device_name(d).to_lowercase().contains(&part))
-                .ok_or_else(|| format!("no input device named like \"{part}\""))?
-        }
+        Some(part) => find_device(host.input_devices()?, part, "input")?,
         None => host
             .default_input_device()
             .ok_or("no default input device")?,
@@ -314,4 +392,100 @@ pub fn start_capture(device_name_part: Option<&str>, stream_channels: usize) -> 
         device_rate,
         description,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn linux() -> Vec<Candidate> {
+        [
+            (
+                "PipeWire Sound Server",
+                "alsa:pipewire",
+                "PipeWire Sound Server",
+            ),
+            (
+                "HD-Audio Generic, ALC285 Analog",
+                "alsa:sysdefault:CARD=Generic_1",
+                "Default Audio Device",
+            ),
+            (
+                "HD-Audio Generic, ALC285 Analog",
+                "alsa:front:CARD=Generic_1,DEV=0",
+                "Front output / input",
+            ),
+            (
+                "HD-Audio Generic, ALC285 Analog",
+                "alsa:hw:CARD=1,DEV=0",
+                "Direct hardware device without any conversions",
+            ),
+            (
+                "HD-Audio Generic, HDMI 0",
+                "alsa:hdmi:CARD=Generic,DEV=0",
+                "HDMI Audio Output",
+            ),
+        ]
+        .into_iter()
+        .map(|(name, id, hint)| Candidate {
+            name: name.into(),
+            id: id.into(),
+            hint: Some(hint.into()),
+        })
+        .collect()
+    }
+
+    #[test]
+    fn an_exact_id_picks_that_device() {
+        assert_eq!(choose(&linux(), "alsa:hw:CARD=1,DEV=0"), Ok(3));
+        assert_eq!(choose(&linux(), "alsa:front:CARD=Generic_1,DEV=0"), Ok(2));
+    }
+
+    #[test]
+    fn an_id_without_its_host_prefix_is_enough() {
+        assert_eq!(choose(&linux(), "hw:CARD=1,DEV=0"), Ok(3));
+    }
+
+    #[test]
+    fn a_name_matching_one_device_picks_it() {
+        assert_eq!(choose(&linux(), "pipewire"), Ok(0));
+        assert_eq!(choose(&linux(), "HDMI 0"), Ok(4));
+    }
+
+    #[test]
+    fn a_name_matching_several_devices_is_refused_with_their_ids() {
+        let error = choose(&linux(), "ALC285").unwrap_err();
+        for id in [
+            "alsa:sysdefault:CARD=Generic_1",
+            "alsa:front:CARD=Generic_1,DEV=0",
+            "alsa:hw:CARD=1,DEV=0",
+        ] {
+            assert!(error.contains(id), "{error}");
+        }
+        assert!(error.contains("Front output / input"), "{error}");
+        assert!(!error.contains("alsa:pipewire"), "{error}");
+    }
+
+    #[test]
+    fn a_name_matching_nothing_says_so() {
+        let error = choose(&linux(), "Dante").unwrap_err();
+        assert!(error.contains("no device"), "{error}");
+    }
+
+    #[test]
+    fn unique_names_elsewhere_still_match_by_part() {
+        let mac = vec![
+            Candidate {
+                name: "MacBook Pro Speakers".into(),
+                id: "coreaudio:BuiltInSpeakerDevice".into(),
+                hint: None,
+            },
+            Candidate {
+                name: "Dante USB I/O Module".into(),
+                id: "coreaudio:AppleUSBAudioEngine:Audinate".into(),
+                hint: None,
+            },
+        ];
+        assert_eq!(choose(&mac, "dante"), Ok(1));
+    }
 }
