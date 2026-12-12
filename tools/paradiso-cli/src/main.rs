@@ -685,6 +685,9 @@ fn receive(
 
     let until = deadline(seconds);
     let mut cursor: Option<u32> = None;
+    // Where the stream stood when its first packet came: nothing before
+    // that can be read, and its absence is not a gap.
+    let mut began: Option<u32> = None;
     let mut audio = Vec::new();
     let mut peak = 0f32;
     let mut frames_written = 0u64;
@@ -705,7 +708,14 @@ fn receive(
             ),
             None => reader.head().map(|head| head.wrapping_sub(link_offset)),
         };
-        if let Some(target) = target {
+        began = began.or(reader.head());
+        let waiting = match (began, target) {
+            (Some(began), Some(target)) => (target.wrapping_sub(began) as i32) < 0,
+            _ => true,
+        };
+        if waiting {
+            cursor = None;
+        } else if let Some(target) = target {
             let from = cursor.unwrap_or(target);
             let frames = target.wrapping_sub(from) as i32;
             if frames < 0 || frames > rate as i32 {
@@ -741,6 +751,11 @@ fn receive(
                 (Some(_), None) => "PTP unlocked".to_string(),
                 (None, _) => "arrival-timed".to_string(),
             };
+            // Audio is read one link offset behind the clock, so a packet
+            // must be in by then. Senders that stamp audio with the time it
+            // was captured (a sound card input) can be tens of
+            // milliseconds behind.
+            let needed = transit.map(|(_, high)| high + stream.frames_per_packet as i32);
             let transit = match transit {
                 Some((low, high)) => format!(
                     "{:.2} to {:.2} ms",
@@ -748,6 +763,17 @@ fn receive(
                     frames_to_ms(high as f64)
                 ),
                 None => "n/a".to_string(),
+            };
+            let transit = match needed {
+                Some(needed) if needed > link_offset as i32 && player.is_none() => format!(
+                    "{transit} (audio arrives after it is read: raise --link-offset-ms to {:.0})",
+                    (frames_to_ms(needed as f64) + 2.0).ceil()
+                ),
+                _ => transit,
+            };
+            let others = match stats.other_senders - last.other_senders {
+                0 => String::new(),
+                n => format!(" | {n} pkt/s ignored from another sender on this address"),
             };
             let level = if peak > 0.0 {
                 format!("{:.1} dBFS", 20.0 * peak.log10())
@@ -779,7 +805,7 @@ fn receive(
             };
             println!(
                 "{clock} | {} pkt/s  lost {}  late {}  reordered {} | arrival jitter {:.3} ms | \
-                 transit {transit} | gaps {:.1} ms | peak {level}{card}",
+                 transit {transit} | gaps {:.1} ms | peak {level}{card}{others}",
                 stats.packets - last.packets,
                 stats.lost,
                 stats.too_late,
@@ -813,6 +839,20 @@ fn receive(
 }
 
 // -------------------------------------------------------------------- send
+
+/// The multicast address a stream is sent to when none is given: in the
+/// range Dante devices accept (239.69.x.x), and settled by the sender's
+/// address and the stream's name, so that it is the same every run and two
+/// streams from one machine do not share an address.
+fn default_group(interface: Ipv4Addr, name: &str) -> Ipv4Addr {
+    // FNV-1a.
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in interface.octets().iter().chain(name.as_bytes()) {
+        hash = (hash ^ *byte as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let folded = (hash ^ (hash >> 16) ^ (hash >> 32) ^ (hash >> 48)) as u16;
+    Ipv4Addr::new(239, 69, (folded >> 8) as u8, folded as u8)
+}
 
 /// What a sent stream carries.
 enum Source {
@@ -880,8 +920,7 @@ fn send(
         ),
     };
 
-    let octets = interface.octets();
-    let destination = dest.unwrap_or(Ipv4Addr::new(239, 69, octets[2], octets[3]));
+    let destination = dest.unwrap_or_else(|| default_group(interface, &name));
     if !destination.is_multicast() {
         return Err(format!("{destination} is not a multicast address").into());
     }
@@ -963,6 +1002,7 @@ fn send(
     }
     let mut next_report = local_now_ns() + 1_000_000_000;
     let (mut sent, mut resyncs, mut worst_late) = (0u64, 0u64, 0i64);
+    let (mut late_sum, mut late_count, mut over_quarter) = (0i64, 0u32, 0u32);
 
     while !stopped() && local_now_ns() < until {
         if let Some(locked) = ptp.as_ref().and_then(|p| p.clock()) {
@@ -978,7 +1018,11 @@ fn send(
             continue;
         }
         net::sleep_until(due);
-        worst_late = worst_late.max(local_now_ns() - due);
+        let late = local_now_ns() - due;
+        worst_late = worst_late.max(late);
+        late_sum += late;
+        late_count += 1;
+        over_quarter += (late > 250_000) as u32;
 
         // A packet's timestamp is when its first sample was taken. A tone
         // is "taken" now; captured audio was taken a little while ago.
@@ -1065,10 +1109,12 @@ fn send(
                 None => String::new(),
             };
             println!(
-                "{clock} | {sent} packets sent | worst send lateness {:.2} ms | resyncs {resyncs}{input}",
+                "{clock} | {sent} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over 0.25 ms | resyncs {resyncs}{input}",
+                late_sum as f64 / late_count.max(1) as f64 / 1e6,
                 worst_late as f64 / 1e6
             );
             worst_late = 0;
+            (late_sum, late_count, over_quarter) = (0, 0, 0);
             peak = 0.0;
             margin_frames = i32::MAX;
         }
@@ -1081,4 +1127,22 @@ fn send(
     );
     eprintln!("Stopped after {sent} packets; announcement withdrawn.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streams_from_one_machine_get_different_addresses() {
+        let here = Ipv4Addr::new(192, 0, 2, 130);
+        let a = default_group(here, "Paradiso test");
+        let b = default_group(here, "AVIO input loop");
+        assert_ne!(a, b);
+        assert_eq!(a.octets()[..2], [239, 69]);
+        // The same every run, so a subscription survives a restart.
+        assert_eq!(a, default_group(here, "Paradiso test"));
+        // And different on another machine sending the same name.
+        assert_ne!(a, default_group(Ipv4Addr::new(192, 0, 2, 131), "Paradiso test"));
+    }
 }

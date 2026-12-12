@@ -43,6 +43,9 @@ pub struct ReceiverStats {
     pub too_late: u64,
     /// Packets with the wrong payload type or a payload that is not whole frames.
     pub rejected: u64,
+    /// Packets from a sender other than the one being played (another
+    /// stream sent to the same address and port).
+    pub other_senders: u64,
     /// Arrival jitter as RFC 3550 defines it, in nanoseconds.
     pub jitter_ns: f64,
     /// Smallest and largest (arrival − packet timestamp) seen, in frames,
@@ -54,6 +57,10 @@ pub struct ReceiverStats {
 pub struct Receiver {
     config: ReceiverConfig,
     ring: RingWriter,
+    /// The sender being played, and how many packets in a row came from
+    /// someone else.
+    sender: Option<u32>,
+    foreign_run: u32,
     next_sequence: Option<u16>,
     stale_run: u32,
     last_arrival: Option<(i64, u32)>,
@@ -67,6 +74,8 @@ impl Receiver {
         Receiver {
             config,
             ring,
+            sender: None,
+            foreign_run: 0,
             next_sequence: None,
             stale_run: 0,
             last_arrival: None,
@@ -106,6 +115,23 @@ impl Receiver {
             self.stats.rejected += 1;
             return Ok(());
         }
+        // One sender at a time. Two streams sent to the same address would
+        // otherwise be woven together. A sender that restarts comes back
+        // with a new identity, so a long enough run of strangers with
+        // nothing from the old sender is taken to be its successor.
+        match self.sender {
+            Some(sender) if sender != packet.header.ssrc => {
+                self.stats.other_senders += 1;
+                self.foreign_run += 1;
+                if self.foreign_run < RESTART_AFTER {
+                    return Ok(());
+                }
+                self.reset();
+            }
+            _ => {}
+        }
+        self.sender = Some(packet.header.ssrc);
+        self.foreign_run = 0;
         self.stats.packets += 1;
         let timestamp = packet.header.timestamp;
 
@@ -251,6 +277,49 @@ mod tests {
         assert_eq!((stats.packets, stats.lost, stats.reordered), (10, 0, 0));
         assert!(stats.jitter_ns < 1.0);
         assert_eq!(r.head(), Some(start.wrapping_add(480)));
+    }
+
+    fn packets_from(ssrc: u32, start: u32, count: usize, scale: f32) -> Vec<Vec<u8>> {
+        let mut packetizer = Packetizer::new(97, Encoding::L24, CHANNELS, ssrc, 7);
+        (0..count)
+            .map(|p| {
+                let first = start.wrapping_add((p * FRAMES) as u32);
+                let audio = vec![scale; FRAMES * CHANNELS];
+                let mut out = Vec::new();
+                packetizer.packet(first, &audio, &mut out);
+                out
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_second_sender_on_the_same_address_is_ignored() {
+        let ours = packets(1000, 200);
+        let theirs = packets_from(0x9999, 500_000, 200, 0.5);
+        let mut r = receiver();
+        for (a, b) in ours.iter().zip(&theirs) {
+            r.push(a, 0, None).unwrap();
+            r.push(b, 0, None).unwrap();
+        }
+        let stats = r.stats();
+        assert_eq!((stats.packets, stats.lost, stats.reordered), (200, 0, 0));
+        assert_eq!(stats.other_senders, 200);
+        check(&r, 1000 + 190 * FRAMES as u32, 10 * FRAMES, &[]);
+    }
+
+    #[test]
+    fn a_sender_that_restarts_with_a_new_identity_is_followed() {
+        let mut r = receiver();
+        for p in packets(1000, 5) {
+            r.push(&p, 0, None).unwrap();
+        }
+        for p in packets_from(0x9999, 500_000, RESTART_AFTER as usize + 10, 0.5) {
+            r.push(&p, 0, None).unwrap();
+        }
+        let newest = 500_000 + (RESTART_AFTER + 9) * FRAMES as u32;
+        let mut out = vec![9.0f32; FRAMES * CHANNELS];
+        r.reader().read(newest, &mut out);
+        assert!(out.iter().all(|s| (s - 0.5).abs() < 1e-6), "{out:?}");
     }
 
     #[test]
