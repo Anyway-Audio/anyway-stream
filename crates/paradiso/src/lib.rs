@@ -4,6 +4,7 @@
 //! tested without a network and driven from any runtime:
 //!
 //! * [`follower`]: follows a PTP grandmaster using software timestamps
+//! * [`ordinary_clock`]: follows the best clock, or serves as grandmaster
 //! * [`clock`]: maps local time to PTP time, and PTP time to RTP timestamps
 //! * [`receiver`]: reorders packets and plays them out against the media clock
 //! * [`sender`]: turns audio into RTP packets
@@ -19,6 +20,7 @@ pub mod clock;
 pub mod discovery;
 pub mod follower;
 pub mod net;
+pub mod ordinary_clock;
 pub mod playout;
 pub mod ptp_service;
 pub mod realtime;

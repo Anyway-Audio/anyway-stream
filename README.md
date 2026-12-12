@@ -10,7 +10,7 @@ Dual-licensed under MIT or Apache-2.0.
 | Crate | What it is |
 |---|---|
 | `crates/paradiso-proto` | Wire formats with no I/O and no dependencies: RTP, L16/L24 PCM, SDP (with the RFC 7273 clock attributes), SAP, PTPv2 messages |
-| `crates/paradiso` | The engine: PTP follower, clock model, receiver, packetizer, SAP directory, clock-locked sound card playout and capture, plus sockets and real-time threads |
+| `crates/paradiso` | The engine: PTP ordinary clock (follower and grandmaster), clock model, receiver, packetizer, SAP directory, clock-locked sound card playout and capture, plus sockets and real-time threads |
 | `tools/paradiso-cli` | The `paradiso` command: `interfaces`, `devices`, `discover`, `ptp`, `receive`, `send` |
 
 ## Trying it against hardware
@@ -28,21 +28,25 @@ target/release/paradiso send                           # announce and send a 1 k
 target/release/paradiso devices                        # sound card inputs and outputs
 target/release/paradiso receive "name" --play          # play a stream on the default output
 target/release/paradiso send --input                   # send the default input
+target/release/paradiso send --grandmaster             # also serve the PTP clock if nothing better does
 ```
 
 ## State
 
 Working and tested without hardware: every wire format, the PTP follower
 against a simulated master, the receiver under loss and reordering, a
-send → discover → receive loop on one machine, and playing a received
-stream on a real sound card. Sound card clocks are matched to the network
+send → discover → receive loop on one machine, playing a received stream
+on a real sound card, and a PTP-timed stream between two processes with
+one serving as grandmaster. Sound card clocks are matched to the network
 by reading at a steered fractional rate through a 64-tap windowed sinc
 (error below -110 dB to 21 kHz), so no sample is ever skipped or repeated.
 
 Tested by simulation only: sound card capture into a stream.
 
-Not yet proven: anything against a real PTP grandmaster or a real device.
+Not yet proven: anything against a real device, as grandmaster or follower.
 
-Not built yet: RAVENNA discovery (mDNS and RTSP), acting as PTP grandmaster,
-kernel packet timestamps, redundant streams (ST 2022-7), a virtual sound
+`--grandmaster` is a clock of last resort: its default priority (254)
+yields to any real device, and it never serves time unless asked to.
+
+Not built yet: RAVENNA discovery (mDNS and RTSP), kernel packet timestamps, redundant streams (ST 2022-7), a virtual sound
 card, control (AES70, NMOS), sound cards that are not 32-bit float.
