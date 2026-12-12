@@ -55,18 +55,27 @@ pub fn sleep_until(deadline_ns: i64) {
 }
 
 /// The IPv4 interfaces that are up, without loopback: (name, address).
+///
+/// Interfaces with an address they were given come first. After them come
+/// those that picked their own (169.254.x.x), which is what every device
+/// does on an audio network with no DHCP server, or on a cable run
+/// straight from a computer to a device.
 pub fn interfaces() -> Vec<(String, Ipv4Addr)> {
-    let mut found = Vec::new();
-    for interface in if_addrs::get_if_addrs().unwrap_or_default() {
-        if interface.is_loopback() {
-            continue;
-        }
-        if let std::net::IpAddr::V4(address) = interface.ip() {
-            if !address.is_link_local() {
-                found.push((interface.name.clone(), address));
-            }
-        }
-    }
+    let all = if_addrs::get_if_addrs().unwrap_or_default();
+    in_order(
+        all.iter()
+            .filter(|i| !i.is_loopback())
+            .filter_map(|i| match i.ip() {
+                std::net::IpAddr::V4(address) => Some((i.name.clone(), address)),
+                std::net::IpAddr::V6(_) => None,
+            }),
+    )
+}
+
+fn in_order(found: impl Iterator<Item = (String, Ipv4Addr)>) -> Vec<(String, Ipv4Addr)> {
+    let mut found: Vec<_> = found.collect();
+    // Stable, so each group keeps the system's order.
+    found.sort_by_key(|(_, address)| address.is_link_local());
     found
 }
 
@@ -411,6 +420,22 @@ mod stamps {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, SocketAddrV4};
+
+    #[test]
+    fn self_assigned_addresses_are_listed_after_given_ones() {
+        let listed = in_order(
+            [
+                ("en7", Ipv4Addr::new(169, 254, 20, 7)),
+                ("en0", Ipv4Addr::new(192, 168, 3, 68)),
+                ("en8", Ipv4Addr::new(169, 254, 1, 1)),
+                ("en5", Ipv4Addr::new(10, 0, 0, 5)),
+            ]
+            .into_iter()
+            .map(|(name, address)| (name.to_string(), address)),
+        );
+        let names: Vec<&str> = listed.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["en0", "en5", "en7", "en8"]);
+    }
 
     #[test]
     fn reads_the_dns_server_from_the_system_list() {
