@@ -17,7 +17,7 @@ use paradiso::discovery::{Directory, Event};
 use paradiso::follower::LockState;
 use paradiso::net::{self, local_now_ns};
 use paradiso::ordinary_clock::{ClockStatus, Role};
-use paradiso::playout::Playout;
+use paradiso::playout::{LinkOffset, Playout};
 use paradiso::proto::dns;
 use paradiso::proto::pcm::Encoding;
 use paradiso::proto::ptp::ClockIdentity;
@@ -30,6 +30,10 @@ use paradiso::resample::TAPS;
 use paradiso::sender::Packetizer;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+/// What a link offset leaves for the audio's trip across the network, on
+/// top of whatever the sound card itself needs.
+const NETWORK_ALLOWANCE_MS: f64 = 10.0;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -107,8 +111,9 @@ enum Command {
         /// Stop after this long (default: until Ctrl-C)
         #[arg(long)]
         seconds: Option<u64>,
-        /// Delay from a sample's timestamp to its playout (default: 10, or
-        /// 40 when playing, to cover the sound card's own buffering)
+        /// Delay from a sample's timestamp to its playout (default: 10; when
+        /// playing, the sound card's own delay, measured, plus 10). Raised
+        /// when playing if the card cannot meet it
         #[arg(long)]
         link_offset_ms: Option<f64>,
         /// Play the stream on the default sound card output
@@ -240,10 +245,6 @@ fn run(cli: Cli) -> Result<()> {
                 (true, None) => Output::Default,
                 (false, None) => Output::None,
             };
-            let link_offset_ms = link_offset_ms.unwrap_or(match output {
-                Output::None => 10.0,
-                _ => 40.0,
-            });
             let source = match (sdp, rtsp, stream) {
                 (Some(path), ..) => StreamSource::SdpFile(path),
                 (None, Some(url), _) => StreamSource::Rtsp(url),
@@ -554,7 +555,7 @@ fn receive(
     source: StreamSource,
     wav_path: Option<PathBuf>,
     seconds: Option<u64>,
-    link_offset_ms: f64,
+    link_offset_ms: Option<f64>,
     output: Output,
 ) -> Result<()> {
     let first_stream = |sdp: &str| -> Result<StreamInfo> {
@@ -581,7 +582,10 @@ fn receive(
         sample_rate: rate,
         offset: stream.media_clock_offset.unwrap_or(0),
     };
-    let link_offset = (link_offset_ms * rate as f64 / 1000.0).round() as u32;
+    let ms_to_frames = |ms: f64| (ms * rate as f64 / 1000.0).round() as u32;
+    // The offset this loop reads the stream at, for the file and the
+    // level; the sound card keeps its own (see `audio::start_playback`).
+    let link_offset = ms_to_frames(link_offset_ms.unwrap_or(NETWORK_ALLOWANCE_MS));
     let frames_to_ms = |frames: f64| frames * 1000.0 / rate as f64;
 
     // The stream's timestamps mean something only against the clock it
@@ -669,14 +673,12 @@ fn receive(
     };
     let player = match device_name {
         Some(name) => {
-            let player = audio::start_playback(
-                name,
-                reader.clone(),
-                ptp.clone(),
-                media,
-                link_offset,
-                channels,
-            )?;
+            let offset = match link_offset_ms {
+                Some(ms) => LinkOffset::fixed(rate, ms_to_frames(ms)),
+                None => LinkOffset::automatic(rate, ms_to_frames(NETWORK_ALLOWANCE_MS)),
+            };
+            let player =
+                audio::start_playback(name, reader.clone(), ptp.clone(), media, offset, channels)?;
             eprintln!("Playing on {}", player.description);
             Some(player)
         }
@@ -784,15 +786,17 @@ fn receive(
                 Some(player) => {
                     let (ppm, error_ms, resyncs) = player.stats.read();
                     let margin = match player.stats.take_margin_ms() {
-                        Some(ms) if ms < 0.0 => format!(
-                            "{ms:+.1} ms (audio arrives too late: raise --link-offset-ms by {:.0})",
-                            (-ms).ceil() + 2.0
-                        ),
+                        Some(ms) if ms < 0.0 => format!("{ms:+.1} ms (audio arrived late)"),
                         Some(ms) => format!("{ms:+.1} ms"),
                         None => "n/a".to_string(),
                     };
+                    let offset = match player.stats.offset() {
+                        None => "offset learning the card".to_string(),
+                        Some((ms, 0)) => format!("offset {ms:.1} ms"),
+                        Some((ms, raised)) => format!("offset {ms:.1} ms (raised {raised}x)"),
+                    };
                     format!(
-                        " | card {ppm:+.1} ppm, off {error_ms:+.3} ms, resyncs {resyncs}, margin {margin}"
+                        " | card {ppm:+.1} ppm, off {error_ms:+.3} ms, resyncs {resyncs}, {offset}, margin {margin}"
                     )
                 }
                 None => String::new(),
@@ -1143,6 +1147,9 @@ mod tests {
         // The same every run, so a subscription survives a restart.
         assert_eq!(a, default_group(here, "Paradiso test"));
         // And different on another machine sending the same name.
-        assert_ne!(a, default_group(Ipv4Addr::new(192, 0, 2, 131), "Paradiso test"));
+        assert_ne!(
+            a,
+            default_group(Ipv4Addr::new(192, 0, 2, 131), "Paradiso test")
+        );
     }
 }
