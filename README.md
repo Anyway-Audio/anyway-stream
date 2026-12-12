@@ -40,6 +40,8 @@ on a real sound card, and a PTP-timed stream between two processes with
 one serving as grandmaster. Sound card clocks are matched to the network
 by reading at a steered fractional rate through a 64-tap windowed sinc
 (error below -110 dB to 21 kHz), so no sample is ever skipped or repeated.
+The sound card's callback takes no lock: it shares the audio and the clock
+with the network threads through atomics, so it never waits on them.
 
 Tested by simulation only: sound card capture into a stream.
 
