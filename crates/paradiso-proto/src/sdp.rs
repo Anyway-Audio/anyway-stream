@@ -372,6 +372,23 @@ impl StreamInfo {
         text.trim_end_matches('0').to_string()
     }
 
+    /// Records that the stream's PTP clock now comes from `grandmaster`.
+    /// Returns whether that changed the description; if so it is a new
+    /// version of the same session and must be announced again. A stream
+    /// that does not name a grandmaster is left alone.
+    pub fn follow_grandmaster(&mut self, grandmaster: ClockIdentity) -> bool {
+        match &mut self.ref_clock {
+            RefClock::Ptp {
+                grandmaster: named, ..
+            } if *named != grandmaster => {
+                *named = grandmaster;
+                self.session_version += 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// The `o=` line, which is also the payload of a SAP deletion.
     pub fn origin_line(&self) -> String {
         format!(
@@ -446,6 +463,34 @@ impl fmt::Display for StreamInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_grandmaster_makes_a_new_version_of_the_session() {
+        let mut stream = Sdp::parse(DANTE).unwrap().streams().remove(0);
+        let first = ClockIdentity::parse("00-1D-C1-FF-FE-12-34-56").unwrap();
+        let second = ClockIdentity::parse("00-0B-72-FF-FE-00-00-09").unwrap();
+        let before = stream.to_sdp();
+
+        assert!(!stream.follow_grandmaster(first), "the one already named");
+        assert_eq!(stream.to_sdp(), before);
+
+        assert!(stream.follow_grandmaster(second));
+        let after = Sdp::parse(&stream.to_sdp()).unwrap().streams().remove(0);
+        assert_eq!(
+            after.ref_clock,
+            RefClock::Ptp {
+                grandmaster: second,
+                domain: 0
+            }
+        );
+        assert_eq!(after.session_id, 1311738121);
+        assert_eq!(after.session_version, 1311738122);
+
+        // A stream that names no grandmaster has nothing to change.
+        stream.ref_clock = RefClock::PtpTraceable;
+        assert!(!stream.follow_grandmaster(first));
+        assert_eq!(stream.session_version, 1311738122);
+    }
 
     // In the form a Dante device in AES67 mode announces.
     const DANTE: &str = "v=0\r\n\

@@ -28,6 +28,15 @@ pub struct PtpOptions {
     pub grandmaster: bool,
     /// Lower wins the election. Devices default to 128.
     pub priority1: u8,
+    /// This clock's identity, when the default will not do. By default a
+    /// clock that may become grandmaster takes its identity from the
+    /// network card, as devices do, so that it is the same clock each
+    /// time it runs; a clock that only follows is never named by anyone
+    /// and takes an identity unique to this run, as does any clock whose
+    /// card's address the system will not give (Wi-Fi on macOS). Two clocks on one
+    /// network must not share an identity, so give one here when running
+    /// two grandmaster-capable clocks on one network card.
+    pub identity: Option<ClockIdentity>,
 }
 
 impl PtpOptions {
@@ -37,6 +46,7 @@ impl PtpOptions {
             domain,
             grandmaster: false,
             priority1: 255,
+            identity: None,
         }
     }
 }
@@ -83,15 +93,20 @@ pub struct PtpService {
     kernel_timestamps: bool,
 }
 
-fn random_identity() -> PortIdentity {
-    // Unique per run, which is all the protocol needs.
-    let mut id = RandomState::new().build_hasher().finish().to_be_bytes();
-    id[3] = 0xff;
-    id[4] = 0xfe;
-    PortIdentity {
-        clock: ClockIdentity(id),
-        port: 1,
-    }
+/// This clock's identity on the network; see [`PtpOptions::identity`].
+fn identity(interface: Ipv4Addr, options: &PtpOptions) -> PortIdentity {
+    let from_card = || {
+        net::hardware_address(interface)
+            .filter(|_| options.grandmaster)
+            .map(ClockIdentity::from_mac)
+    };
+    let clock = options.identity.or_else(from_card).unwrap_or_else(|| {
+        let mut id = RandomState::new().build_hasher().finish().to_be_bytes();
+        id[3] = 0xff;
+        id[4] = 0xfe;
+        ClockIdentity(id)
+    });
+    PortIdentity { clock, port: 1 }
 }
 
 struct Sockets {
@@ -135,7 +150,7 @@ impl PtpService {
 
         let config = ClockConfig {
             domain: options.domain,
-            identity: random_identity(),
+            identity: identity(interface, &options),
             master_capable: options.grandmaster,
             priority1: options.priority1,
             priority2: 128,

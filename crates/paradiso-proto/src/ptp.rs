@@ -62,6 +62,12 @@ impl ClockIdentity {
         }
         parts.next().is_none().then_some(ClockIdentity(id))
     }
+
+    /// The identity a device with this hardware (MAC) address has: the
+    /// address with `FF-FE` set in the middle.
+    pub fn from_mac(mac: [u8; 6]) -> Self {
+        ClockIdentity([mac[0], mac[1], mac[2], 0xff, 0xfe, mac[3], mac[4], mac[5]])
+    }
 }
 
 impl fmt::Display for ClockIdentity {
@@ -348,6 +354,16 @@ mod tests {
     }
 
     const NOW_NS: i64 = 1_797_000_000_123_456_789;
+
+    #[test]
+    fn a_clock_identity_comes_from_a_hardware_address() {
+        let identity = ClockIdentity::from_mac([0x00, 0x1d, 0xc1, 0x12, 0x34, 0x56]);
+        assert_eq!(identity.to_string(), "00-1D-C1-FF-FE-12-34-56");
+        assert_eq!(
+            ClockIdentity::parse("00:1d:c1:ff:fe:12:34:56"),
+            Some(identity)
+        );
+    }
 
     #[test]
     fn every_message_round_trips() {

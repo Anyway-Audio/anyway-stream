@@ -70,6 +70,74 @@ pub fn interfaces() -> Vec<(String, Ipv4Addr)> {
     found
 }
 
+/// The hardware (MAC) address of the interface that has `address`, when
+/// the system will say. macOS keeps a Wi-Fi card's address from ordinary
+/// programs, answering with a placeholder that is treated here as none.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn hardware_address(address: Ipv4Addr) -> Option<[u8; 6]> {
+    use std::ffi::CStr;
+
+    struct List(*mut libc::ifaddrs);
+    impl Drop for List {
+        fn drop(&mut self) {
+            // SAFETY: the list came from getifaddrs and is freed once.
+            unsafe { libc::freeifaddrs(self.0) };
+        }
+    }
+    let mut list = List(std::ptr::null_mut());
+    // SAFETY: getifaddrs fills in a list that `List` frees.
+    if unsafe { libc::getifaddrs(&mut list.0) } != 0 {
+        return None;
+    }
+    // SAFETY: every entry, its name and its address stay valid until the
+    // list is freed, and each address is read as the type its family says.
+    unsafe {
+        let entries = || std::iter::successors(list.0.as_ref(), |entry| entry.ifa_next.as_ref());
+        let family = |entry: &libc::ifaddrs| entry.ifa_addr.as_ref().map(|a| a.sa_family as i32);
+        let name = entries()
+            .find(|entry| {
+                family(entry) == Some(libc::AF_INET)
+                    && (*(entry.ifa_addr as *const libc::sockaddr_in))
+                        .sin_addr
+                        .s_addr
+                        == u32::from_ne_bytes(address.octets())
+            })
+            .map(|entry| CStr::from_ptr(entry.ifa_name))?;
+        let mut mac = [0u8; 6];
+        #[cfg(target_os = "macos")]
+        {
+            let entry = entries().find(|entry| {
+                family(entry) == Some(libc::AF_LINK) && CStr::from_ptr(entry.ifa_name) == name
+            })?;
+            let link = entry.ifa_addr as *const libc::sockaddr_dl;
+            if (*link).sdl_alen != 6 {
+                return None;
+            }
+            // The address follows the interface's name in the data field.
+            let data = std::ptr::addr_of!((*link).sdl_data) as *const u8;
+            std::ptr::copy_nonoverlapping(data.add((*link).sdl_nlen as usize), mac.as_mut_ptr(), 6);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let entry = entries().find(|entry| {
+                family(entry) == Some(libc::AF_PACKET) && CStr::from_ptr(entry.ifa_name) == name
+            })?;
+            let link = entry.ifa_addr as *const libc::sockaddr_ll;
+            if (*link).sll_halen != 6 {
+                return None;
+            }
+            mac.copy_from_slice(&(&(*link).sll_addr)[..6]);
+        }
+        const HIDDEN: [u8; 6] = [2, 0, 0, 0, 0, 0];
+        (mac != [0; 6] && mac != HIDDEN).then_some(mac)
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn hardware_address(_address: Ipv4Addr) -> Option<[u8; 6]> {
+    None
+}
+
 /// Opens a socket receiving datagrams sent to `destination:port`, joining
 /// the group on `interface` when the destination is multicast.
 ///
@@ -327,6 +395,29 @@ mod stamps {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, SocketAddrV4};
+
+    #[test]
+    fn finds_the_hardware_address_of_a_network_card() {
+        assert_eq!(hardware_address(Ipv4Addr::LOCALHOST), None);
+        assert_eq!(hardware_address(Ipv4Addr::new(203, 0, 113, 77)), None);
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            // Tunnels have no hardware address; a card does, and two
+            // cards never share one.
+            let found: Vec<[u8; 6]> = interfaces()
+                .iter()
+                .filter_map(|(_, address)| hardware_address(*address))
+                .collect();
+            for (index, mac) in found.iter().enumerate() {
+                assert_ne!(*mac, [0xff; 6]);
+                assert_ne!(
+                    *mac,
+                    [2, 0, 0, 0, 0, 0],
+                    "the placeholder for a hidden address"
+                );
+                assert!(!found[..index].contains(mac), "two cards share {mac:02x?}");
+            }
+        }
+    }
 
     #[test]
     fn a_received_datagram_carries_a_believable_arrival_time() {

@@ -19,6 +19,7 @@ use paradiso::net::{self, local_now_ns};
 use paradiso::ordinary_clock::{ClockStatus, Role};
 use paradiso::playout::Playout;
 use paradiso::proto::pcm::Encoding;
+use paradiso::proto::ptp::ClockIdentity;
 use paradiso::proto::sap;
 use paradiso::proto::sdp::{RefClock, Sdp, StreamInfo};
 use paradiso::ptp_service::{PtpOptions, PtpService};
@@ -50,6 +51,12 @@ struct Cli {
     /// devices default to 128, so the default here yields to any of them
     #[arg(long, global = true, default_value_t = 254)]
     priority1: u8,
+    /// This machine's PTP clock identity, as eight hex bytes
+    /// (02-00-00-FF-FE-00-00-01). By default it comes from the network
+    /// card when --grandmaster is given; set it to run two such clocks on
+    /// one machine
+    #[arg(long, global = true)]
+    clock_id: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -163,10 +170,18 @@ fn run(cli: Cli) -> Result<()> {
             address
         }
     };
+    let identity = match &cli.clock_id {
+        Some(text) => Some(
+            ClockIdentity::parse(text)
+                .ok_or("--clock-id takes eight hex bytes, like 02-00-00-FF-FE-00-00-01")?,
+        ),
+        None => None,
+    };
     let options = PtpOptions {
         domain: cli.domain,
         grandmaster: cli.grandmaster,
         priority1: cli.priority1,
+        identity,
     };
     match cli.command {
         Command::Interfaces | Command::Devices => Ok(()),
@@ -702,7 +717,7 @@ fn send(
         return Err(format!("{destination} is not a multicast address").into());
     }
     let session = net::system_tai_ns() as u64 / 1_000_000_000;
-    let stream = StreamInfo {
+    let mut stream = StreamInfo {
         name,
         origin: interface,
         session_id: session,
@@ -719,8 +734,8 @@ fn send(
         media_clock_offset: Some(0),
         source: None,
     };
-    let sdp = stream.to_sdp();
-    let sap_hash = sap::id_hash(&sdp);
+    let mut sdp = stream.to_sdp();
+    let mut sap_hash = sap::id_hash(&sdp);
     let sap_to = SocketAddrV4::new(sap::MULTICAST, sap::PORT);
     let sap_socket = net::open_sender(interface, stream.ttl as u32, 0)?;
     eprintln!("Sending {stream}");
@@ -832,6 +847,17 @@ fn send(
         frame += FRAMES;
 
         let now = local_now_ns();
+        if now >= next_report {
+            // The description names the grandmaster, so a new one means a
+            // new version of the session, announced straight away.
+            let grandmaster = ptp.as_ref().and_then(|p| p.status().grandmaster());
+            if grandmaster.is_some_and(|g| stream.follow_grandmaster(g)) {
+                sdp = stream.to_sdp();
+                sap_hash = sap::id_hash(&sdp);
+                (next_sap, announcements) = (0, 0);
+                eprintln!("The grandmaster changed. Now sending {stream}");
+            }
+        }
         if now >= next_sap {
             let wait = SAP_BURST_S.get(announcements).map(|s| s * 1_000_000_000);
             next_sap = now + wait.unwrap_or(SAP_INTERVAL_NS);
