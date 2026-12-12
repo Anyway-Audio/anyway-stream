@@ -2,80 +2,99 @@
 //! the network's rate.
 //!
 //! The card delivers blocks at its own rate, each stamped with when its
-//! first frame was captured. [`CaptureBuffer`] keeps the audio addressed by
-//! the card's running frame count and remembers that stamp, so it can say
+//! first frame was captured. The buffer keeps the audio addressed by the
+//! card's running frame count and remembers that stamp, so it can say
 //! which frame was being captured at any moment. A sender asks for the
 //! position at the instant a packet's first sample represents and reads
 //! from there with [`crate::playout::Playout`], which absorbs the difference
 //! between the two clocks.
+//!
+//! The buffer comes as two halves. The [`CaptureWriter`] goes to the sound
+//! card's callback and the [`CaptureReader`] to the sender; they share the
+//! audio without a lock (see [`crate::ring`]), so the callback never waits.
+
+use std::sync::Arc;
 
 use crate::playout::FrameSource;
+use crate::ring::{self, RingReader, RingWriter, Snapshot};
 
-pub struct CaptureBuffer {
-    ring: Vec<f32>,
-    mask: usize,
+/// Makes a capture buffer of `capacity_frames` frames (rounded up to a
+/// power of two) for a card running at `device_rate`.
+pub fn buffer(
     channels: usize,
-    device_rate: f64,
-    /// The card's frame count: one past the newest frame held.
-    head: u32,
-    /// A frame number and the local time it was captured.
-    anchor: Option<(u32, i64)>,
+    device_rate: u32,
+    capacity_frames: usize,
+) -> (CaptureWriter, CaptureReader) {
+    let (ring, reader) = ring::ring(channels, capacity_frames);
+    let anchor = Arc::new(Snapshot::new([0; 3]));
+    (
+        CaptureWriter {
+            ring,
+            anchor: anchor.clone(),
+            head: 0,
+        },
+        CaptureReader {
+            ring: reader,
+            anchor,
+            device_rate: device_rate as f64,
+        },
+    )
 }
 
-impl CaptureBuffer {
-    /// `capacity_frames` is rounded up to a power of two.
-    pub fn new(channels: usize, device_rate: u32, capacity_frames: usize) -> Self {
-        let capacity = capacity_frames.max(64).next_power_of_two();
-        CaptureBuffer {
-            ring: vec![0.0; capacity * channels],
-            mask: capacity - 1,
-            channels,
-            device_rate: device_rate as f64,
-            head: 0,
-            anchor: None,
-        }
-    }
+/// The sound card's side of a capture buffer.
+pub struct CaptureWriter {
+    ring: RingWriter,
+    /// Whether a block has arrived, then a frame number and the local time
+    /// it was captured.
+    anchor: Arc<Snapshot<3>>,
+    /// The card's frame count: one past the newest frame held.
+    head: u32,
+}
 
+impl CaptureWriter {
     /// Appends a block (interleaved) whose first frame was captured at
-    /// `first_frame_local_ns`.
+    /// `first_frame_local_ns`. Never waits and never asks for memory.
     pub fn write(&mut self, samples: &[f32], first_frame_local_ns: i64) {
-        self.anchor = Some((self.head, first_frame_local_ns));
-        for frame in samples.chunks_exact(self.channels) {
-            let slot = (self.head as usize & self.mask) * self.channels;
-            self.ring[slot..slot + self.channels].copy_from_slice(frame);
-            self.head = self.head.wrapping_add(1);
-        }
+        self.anchor
+            .write([1, self.head as u64, first_frame_local_ns as u64]);
+        self.ring.put(self.head, samples);
+        self.head = self.ring.head().unwrap_or(self.head);
     }
+}
 
+/// The sender's side of a capture buffer.
+pub struct CaptureReader {
+    ring: RingReader,
+    anchor: Arc<Snapshot<3>>,
+    device_rate: f64,
+}
+
+impl CaptureReader {
     /// One past the newest frame held.
     pub fn head(&self) -> u32 {
-        self.head
+        self.ring.head().unwrap_or(0)
     }
 
     /// The frame, whole and fraction, that was (or will be) captured at
     /// `local_ns`, judged from the latest block's timestamp. `None` until a
     /// block has arrived.
     pub fn position_at(&self, local_ns: i64) -> Option<(u32, f64)> {
-        let (frame, at_ns) = self.anchor?;
-        let offset = (local_ns - at_ns) as f64 * self.device_rate / 1e9;
+        let [present, frame, at_ns] = self.anchor.read();
+        if present == 0 {
+            return None;
+        }
+        let offset = (local_ns - at_ns as i64) as f64 * self.device_rate / 1e9;
         let whole = offset.floor();
-        Some((frame.wrapping_add(whole as i64 as u32), offset - whole))
+        Some((
+            (frame as u32).wrapping_add(whole as i64 as u32),
+            offset - whole,
+        ))
     }
 }
 
-impl FrameSource for CaptureBuffer {
+impl FrameSource for CaptureReader {
     fn read_frames(&mut self, position: u32, out: &mut [f32]) {
-        let capacity = self.mask + 1;
-        for (index, frame) in out.chunks_exact_mut(self.channels).enumerate() {
-            let at = position.wrapping_add(index as u32);
-            let age = self.head.wrapping_sub(at) as i32;
-            if age > 0 && age as usize <= capacity {
-                let slot = (at as usize & self.mask) * self.channels;
-                frame.copy_from_slice(&self.ring[slot..slot + self.channels]);
-            } else {
-                frame.fill(0.0);
-            }
-        }
+        self.ring.read(position, out);
     }
 }
 
@@ -86,11 +105,12 @@ mod tests {
 
     #[test]
     fn holds_audio_by_frame_count_and_knows_when_each_was_captured() {
-        let mut buffer = CaptureBuffer::new(2, 48_000, 256);
+        let (mut writer, mut buffer) = buffer(2, 48_000, 256);
         assert_eq!(buffer.position_at(0), None);
+        assert_eq!(buffer.head(), 0);
         let block: Vec<f32> = (0..100).flat_map(|n| [n as f32, -(n as f32)]).collect();
-        buffer.write(&block, 1_000_000_000);
-        buffer.write(&block, 1_000_000_000 + 100 * 20_833);
+        writer.write(&block, 1_000_000_000);
+        writer.write(&block, 1_000_000_000 + 100 * 20_833);
         assert_eq!(buffer.head(), 200);
 
         let mut out = [9f32; 8];
@@ -122,7 +142,7 @@ mod tests {
         let device_true = 44_100.0 * (1.0 - 80e-6);
         let tone = |seconds: f64| 0.5 * (std::f64::consts::TAU * 1_000.0 * seconds).sin();
 
-        let mut buffer = CaptureBuffer::new(1, 44_100, 8192);
+        let (mut writer, mut buffer) = buffer(1, 44_100, 8192);
         let mut reader = Playout::new(1, 44_100, 48_000);
         let mut captured = 0u64; // device frames delivered
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
@@ -143,7 +163,7 @@ mod tests {
                 seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
                 let noise_ns = ((seed >> 33) % 400_000) as i64 - 200_000; // ±0.2 ms
                 let stamp = (captured as f64 / device_true * 1e9) as i64 + noise_ns;
-                buffer.write(&block, stamp);
+                writer.write(&block, stamp);
                 captured += 512;
             }
             let target = buffer.position_at((audio_time * 1e9) as i64).unwrap();

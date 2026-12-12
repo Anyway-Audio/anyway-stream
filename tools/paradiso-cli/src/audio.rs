@@ -2,17 +2,17 @@
 
 use std::error::Error;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{InputCallbackInfo, OutputCallbackInfo, SampleFormat};
-use paradiso::capture::CaptureBuffer;
+use paradiso::capture::{self, CaptureReader};
 use paradiso::clock::MediaClock;
 use paradiso::net::local_now_ns;
 use paradiso::playout::Playout;
 use paradiso::ptp_service::PtpService;
-use paradiso::receiver::Receiver;
 use paradiso::resample::TAPS;
+use paradiso::ring::RingReader;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -66,6 +66,8 @@ pub struct PlayerStats {
     /// newest frame received, in microseconds; negative means silence was
     /// played. `i64::MAX` when no block has run since it was last read.
     margin_us: AtomicI64,
+    /// Frames played as silence because they had not arrived.
+    underrun_frames: AtomicU64,
 }
 
 impl PlayerStats {
@@ -76,6 +78,11 @@ impl PlayerStats {
             self.error_us.load(Ordering::Relaxed) as f64 / 1e3,
             self.resyncs.load(Ordering::Relaxed),
         )
+    }
+
+    /// Frames played as silence so far because they had not arrived.
+    pub fn underrun_frames(&self) -> u64 {
+        self.underrun_frames.load(Ordering::Relaxed)
     }
 
     /// The tightest margin, in ms, since this was last called: how long
@@ -93,7 +100,13 @@ pub struct Player {
     pub description: String,
 }
 
-/// Starts playing `receiver`'s stream on an output device.
+/// The largest block, in device frames, that space is set aside for. A
+/// larger one still plays, but the callback has to ask for memory once.
+const RESERVED_FRAMES: usize = 8192;
+
+/// Starts playing a stream on an output device, reading it through
+/// `receiver`. The device's callback takes no lock and, once running, asks
+/// for no memory.
 ///
 /// With a locked PTP clock, the frame with timestamp T leaves the converter
 /// `link_offset` frames after T on the network clock; the offset has to
@@ -103,7 +116,7 @@ pub struct Player {
 /// packet.
 pub fn start_playback(
     device_name_part: Option<&str>,
-    receiver: Arc<Mutex<Receiver>>,
+    mut receiver: RingReader,
     ptp: Option<Arc<PtpService>>,
     media: MediaClock,
     link_offset: u32,
@@ -142,7 +155,8 @@ pub fn start_playback(
     let rate_ratio = media.sample_rate as f64 / device_rate as f64;
     let shared = stats.clone();
     let mut playout = Playout::new(stream_channels, media.sample_rate, device_rate);
-    let mut scratch: Vec<f32> = Vec::new();
+    let mut scratch: Vec<f32> = Vec::with_capacity(RESERVED_FRAMES * stream_channels);
+    let mut model = ptp.as_ref().and_then(|p| p.clock());
 
     let stream = device.build_output_stream(
         config,
@@ -156,8 +170,11 @@ pub fn start_playback(
             let play_local = local_now_ns() + ahead;
 
             let frames = data.len() / device_channels;
-            let model = ptp.as_ref().and_then(|p| p.clock());
-            let mut receiver = receiver.lock().unwrap();
+            // If the clock is being updated this instant, the last answer
+            // is as good.
+            if let Some(latest) = ptp.as_ref().and_then(|p| p.try_clock()) {
+                model = latest;
+            }
             let target = match model {
                 Some(model) => {
                     let (frame, fraction) = media.position(model.ptp_ns(play_local));
@@ -177,9 +194,11 @@ pub fn start_playback(
             };
 
             scratch.resize(frames * stream_channels, 0.0);
-            playout.render(&mut *receiver, target, &mut scratch);
+            playout.render(&mut receiver, target, &mut scratch);
             let newest = receiver.head();
-            drop(receiver);
+            shared
+                .underrun_frames
+                .store(receiver.underrun_frames(), Ordering::Relaxed);
             if let (Some(newest), Some((next, _))) = (newest, playout.position()) {
                 let needed = next.wrapping_add((TAPS / 2) as u32);
                 let margin = newest.wrapping_sub(needed) as i32 as i64;
@@ -224,14 +243,14 @@ pub fn start_playback(
 /// A running input stream. Capture stops when this is dropped.
 pub struct Recorder {
     _stream: cpal::Stream,
-    pub buffer: Arc<Mutex<CaptureBuffer>>,
+    pub buffer: CaptureReader,
     pub device_rate: u32,
     pub description: String,
 }
 
 /// Starts capturing an input device into a buffer of `stream_channels`
 /// channels. Device channels map to stream channels in order; a mono
-/// device feeds every channel.
+/// device feeds every channel. The device's callback takes no lock.
 pub fn start_capture(device_name_part: Option<&str>, stream_channels: usize) -> Result<Recorder> {
     let host = cpal::default_host();
     let device = match device_name_part {
@@ -262,13 +281,9 @@ pub fn start_capture(device_name_part: Option<&str>, stream_channels: usize) -> 
     );
 
     // Two seconds of audio: far more than any capture delay.
-    let buffer = Arc::new(Mutex::new(CaptureBuffer::new(
-        stream_channels,
-        device_rate,
-        device_rate as usize * 2,
-    )));
-    let shared = buffer.clone();
-    let mut scratch: Vec<f32> = Vec::new();
+    let (mut writer, buffer) =
+        capture::buffer(stream_channels, device_rate, device_rate as usize * 2);
+    let mut scratch: Vec<f32> = Vec::with_capacity(RESERVED_FRAMES * stream_channels);
 
     let stream = device.build_input_stream(
         config,
@@ -287,7 +302,7 @@ pub fn start_capture(device_name_part: Option<&str>, stream_channels: usize) -> 
                     scratch.push(*frame.get(channel).unwrap_or(&frame[0]));
                 }
             }
-            shared.lock().unwrap().write(&scratch, captured_at);
+            writer.write(&scratch, captured_at);
         },
         |error| eprintln!("audio device: {error}"),
         None,

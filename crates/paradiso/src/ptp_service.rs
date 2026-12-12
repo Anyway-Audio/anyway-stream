@@ -15,6 +15,7 @@ use socket2::SockRef;
 use crate::clock::ClockModel;
 use crate::net::{self, local_now_ns};
 use crate::ordinary_clock::{ClockConfig, ClockStatus, OrdinaryClock, Port, Transmit};
+use crate::ring::Snapshot;
 
 /// How often the sending thread looks for work.
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
@@ -27,6 +28,15 @@ pub struct PtpOptions {
     pub grandmaster: bool,
     /// Lower wins the election. Devices default to 128.
     pub priority1: u8,
+    /// This clock's identity, when the default will not do. By default a
+    /// clock that may become grandmaster takes its identity from the
+    /// network card, as devices do, so that it is the same clock each
+    /// time it runs; a clock that only follows is never named by anyone
+    /// and takes an identity unique to this run, as does any clock whose
+    /// card's address the system will not give (Wi-Fi on macOS). Two clocks on one
+    /// network must not share an identity, so give one here when running
+    /// two grandmaster-capable clocks on one network card.
+    pub identity: Option<ClockIdentity>,
 }
 
 impl PtpOptions {
@@ -36,26 +46,67 @@ impl PtpOptions {
             domain,
             grandmaster: false,
             priority1: 255,
+            identity: None,
         }
     }
 }
 
+/// The clock, and a copy of its time that can be read without the lock.
+struct Shared {
+    clock: Mutex<OrdinaryClock>,
+    /// Whether there is a time to give, then the three parts of the
+    /// [`ClockModel`].
+    model: Snapshot<4>,
+}
+
+impl Shared {
+    /// Runs `f` on the clock, then publishes the time it now gives.
+    fn with<R>(&self, f: impl FnOnce(&mut OrdinaryClock) -> R) -> R {
+        let mut clock = self.clock.lock().unwrap();
+        let result = f(&mut clock);
+        // Still under the lock, so writes to the snapshot take turns.
+        self.model.write(match clock.clock() {
+            Some(model) => [
+                1,
+                model.local_ref as u64,
+                model.ptp_ref as u64,
+                model.drift.to_bits(),
+            ],
+            None => [0; 4],
+        });
+        result
+    }
+}
+
+fn model_from([present, local_ref, ptp_ref, drift]: [u64; 4]) -> Option<ClockModel> {
+    (present != 0).then_some(ClockModel {
+        local_ref: local_ref as i64,
+        ptp_ref: ptp_ref as i64,
+        drift: f64::from_bits(drift),
+    })
+}
+
 /// A PTP clock on one interface. Stops when dropped.
 pub struct PtpService {
-    clock: Arc<Mutex<OrdinaryClock>>,
+    clock: Arc<Shared>,
     stop: Arc<AtomicBool>,
     kernel_timestamps: bool,
 }
 
-fn random_identity() -> PortIdentity {
-    // Unique per run, which is all the protocol needs.
-    let mut id = RandomState::new().build_hasher().finish().to_be_bytes();
-    id[3] = 0xff;
-    id[4] = 0xfe;
-    PortIdentity {
-        clock: ClockIdentity(id),
-        port: 1,
-    }
+/// This clock's identity on the network; see [`PtpOptions::identity`].
+fn identity(interface: Ipv4Addr, options: &PtpOptions) -> PortIdentity {
+    let from_card = || {
+        net::hardware_address(interface)
+            .filter(|_| options.grandmaster)
+            .map(ClockIdentity::from_mac)
+    };
+    let clock = options.identity.or_else(from_card).unwrap_or_else(|| {
+        let mut id = RandomState::new().build_hasher().finish().to_be_bytes();
+        id[3] = 0xff;
+        id[4] = 0xfe;
+        ClockIdentity(id)
+    });
+    PortIdentity { clock, port: 1 }
 }
 
 struct Sockets {
@@ -65,7 +116,7 @@ struct Sockets {
 
 impl Sockets {
     /// Sends messages, reporting departure times, until nothing more follows.
-    fn send(&self, clock: &Mutex<OrdinaryClock>, mut queue: Vec<Transmit>) {
+    fn send(&self, clock: &Shared, mut queue: Vec<Transmit>) {
         while !queue.is_empty() {
             let transmit = queue.remove(0);
             let (socket, port) = match transmit.port {
@@ -77,7 +128,7 @@ impl Sockets {
             if let (Ok(_), Some(report)) = (sent, transmit.report) {
                 // The packet left somewhere inside the call.
                 let departure = (before + local_now_ns()) / 2;
-                queue.extend(clock.lock().unwrap().sent(report, departure));
+                queue.extend(clock.with(|clock| clock.sent(report, departure)));
             }
         }
     }
@@ -99,7 +150,7 @@ impl PtpService {
 
         let config = ClockConfig {
             domain: options.domain,
-            identity: random_identity(),
+            identity: identity(interface, &options),
             master_capable: options.grandmaster,
             priority1: options.priority1,
             priority2: 128,
@@ -107,7 +158,10 @@ impl PtpService {
         // If this becomes grandmaster with nothing to carry on from, it
         // serves the system clock's idea of the time.
         let own_time = ClockModel::fixed(local_now_ns(), net::system_tai_ns());
-        let clock = Arc::new(Mutex::new(OrdinaryClock::new(config, own_time)));
+        let clock = Arc::new(Shared {
+            clock: Mutex::new(OrdinaryClock::new(config, own_time)),
+            model: Snapshot::new([0; 4]),
+        });
         let stop = Arc::new(AtomicBool::new(false));
         let sockets = Arc::new(Sockets {
             event: event.try_clone()?,
@@ -124,7 +178,7 @@ impl PtpService {
                     // On time, so a Sync's departure is stamped close to when it left.
                     crate::realtime::promote_current_thread(125_000_000, 100_000);
                     while !stop.load(Ordering::Relaxed) {
-                        let due = clock.lock().unwrap().poll(local_now_ns());
+                        let due = clock.with(|clock| clock.poll(local_now_ns()));
                         sockets.send(&clock, due);
                         std::thread::sleep(POLL_INTERVAL);
                     }
@@ -140,7 +194,14 @@ impl PtpService {
     /// The current map from local time to PTP time: once locked to a
     /// master, or immediately when this machine is the grandmaster.
     pub fn clock(&self) -> Option<ClockModel> {
-        self.clock.lock().unwrap().clock()
+        model_from(self.clock.model.read())
+    }
+
+    /// The same as [`PtpService::clock`], for a real-time thread: it never
+    /// waits. The outer `None` means the clock was being updated at that
+    /// instant; carry on with the last answer.
+    pub fn try_clock(&self) -> Option<Option<ClockModel>> {
+        self.clock.model.try_read().map(model_from)
     }
 
     /// Whether arrivals are stamped by the kernel rather than read by this
@@ -150,7 +211,7 @@ impl PtpService {
     }
 
     pub fn status(&self) -> ClockStatus {
-        self.clock.lock().unwrap().status()
+        self.clock.clock.lock().unwrap().status()
     }
 }
 
@@ -163,7 +224,7 @@ impl Drop for PtpService {
 fn spawn_receiver(
     name: &str,
     socket: UdpSocket,
-    clock: &Arc<Mutex<OrdinaryClock>>,
+    clock: &Arc<Shared>,
     sockets: &Arc<Sockets>,
     stop: &Arc<AtomicBool>,
 ) -> io::Result<()> {
@@ -177,10 +238,9 @@ fn spawn_receiver(
             while !stop.load(Ordering::Relaxed) {
                 match net::recv_timestamped(&socket, &mut buf) {
                     Ok(received) => {
-                        let replies = clock
-                            .lock()
-                            .unwrap()
-                            .handle_message(&buf[..received.length], received.arrival_ns);
+                        let replies = clock.with(|clock| {
+                            clock.handle_message(&buf[..received.length], received.arrival_ns)
+                        });
                         sockets.send(&clock, replies);
                     }
                     Err(error) if net::is_timeout(&error) => {}

@@ -11,6 +11,7 @@
 //! * [`playout`], [`capture`] and [`resample`]: connect a sound card whose clock is
 //!   not the network's
 //! * [`discovery`]: tracks the streams announced over SAP
+//! * [`ring`]: shares audio with a sound card's callback without locks
 //!
 //! [`net`] and [`ptp_service`] connect those to real sockets and threads;
 //! [`realtime`] gets those threads scheduled on time.
@@ -26,6 +27,7 @@ pub mod ptp_service;
 pub mod realtime;
 pub mod receiver;
 pub mod resample;
+pub mod ring;
 pub mod sender;
 
 pub use paradiso_proto as proto;

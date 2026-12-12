@@ -6,9 +6,16 @@
 //! silence. The reader asks for the frames at a given timestamp; choosing
 //! that timestamp (the media clock minus the link offset) is the caller's
 //! job, which keeps this type free of any clock.
+//!
+//! The [`Receiver`] is the writing side and belongs to the thread that
+//! reads the socket. Audio comes out through readers ([`Receiver::reader`])
+//! that any other thread can hold, a sound card's callback included: they
+//! share the ring without a lock (see [`crate::ring`]).
 
 use paradiso_proto::pcm::{self, Encoding};
 use paradiso_proto::rtp::{RtpError, RtpPacket};
+
+use crate::ring::{self, RingReader, RingWriter};
 
 /// Consecutive packets too old to store before the stream is taken to have
 /// restarted with new timestamps.
@@ -36,8 +43,6 @@ pub struct ReceiverStats {
     pub too_late: u64,
     /// Packets with the wrong payload type or a payload that is not whole frames.
     pub rejected: u64,
-    /// Frames the reader asked for that had not arrived yet.
-    pub underrun_frames: u64,
     /// Arrival jitter as RFC 3550 defines it, in nanoseconds.
     pub jitter_ns: f64,
     /// Smallest and largest (arrival − packet timestamp) seen, in frames,
@@ -48,10 +53,7 @@ pub struct ReceiverStats {
 
 pub struct Receiver {
     config: ReceiverConfig,
-    ring: Vec<f32>,
-    mask: usize,
-    /// The timestamp one past the newest frame stored.
-    head: Option<u32>,
+    ring: RingWriter,
     next_sequence: Option<u16>,
     stale_run: u32,
     last_arrival: Option<(i64, u32)>,
@@ -61,12 +63,10 @@ pub struct Receiver {
 
 impl Receiver {
     pub fn new(config: ReceiverConfig) -> Self {
-        let capacity = config.capacity_frames.max(64).next_power_of_two();
+        let (ring, _) = ring::ring(config.channels, config.capacity_frames);
         Receiver {
             config,
-            ring: vec![0.0; capacity * config.channels],
-            mask: capacity - 1,
-            head: None,
+            ring,
             next_sequence: None,
             stale_run: 0,
             last_arrival: None,
@@ -76,7 +76,14 @@ impl Receiver {
     }
 
     pub fn capacity_frames(&self) -> usize {
-        self.mask + 1
+        self.ring.capacity_frames()
+    }
+
+    /// A reader of this stream's audio, for this or any other thread.
+    /// Frames that have not arrived, or that are older than the ring
+    /// holds, read as silence. Each reader counts its own underruns.
+    pub fn reader(&self) -> RingReader {
+        self.ring.reader()
     }
 
     /// Stores one packet. `arrival_local_ns` feeds the jitter figure;
@@ -133,84 +140,38 @@ impl Receiver {
             });
         }
 
-        // Placement.
-        let capacity = self.capacity_frames();
-        let head = *self.head.get_or_insert(timestamp);
-        let ahead = timestamp.wrapping_sub(head) as i32;
-        if ahead >= 0 {
-            // Silence whatever was skipped so stale audio never replays.
-            self.clear(head, (ahead as usize).min(capacity));
-            self.head = Some(timestamp.wrapping_add(frames as u32));
-            self.stale_run = 0;
-        } else if ahead.unsigned_abs() as usize > capacity {
-            self.stats.too_late += 1;
-            self.stale_run += 1;
-            if self.stale_run >= RESTART_AFTER {
-                self.reset();
-            }
-            return Ok(());
-        } else {
-            self.stale_run = 0;
-            let end = timestamp.wrapping_add(frames as u32);
-            if end.wrapping_sub(head) as i32 > 0 {
-                self.head = Some(end);
+        // Placement. A packet behind the newest lands in its own slot if
+        // the ring still covers it.
+        if let Some(head) = self.ring.head() {
+            let behind = head.wrapping_sub(timestamp) as i32;
+            if behind > 0 && behind as usize > self.capacity_frames() {
+                self.stats.too_late += 1;
+                self.stale_run += 1;
+                if self.stale_run >= RESTART_AFTER {
+                    self.reset();
+                }
+                return Ok(());
             }
         }
+        self.stale_run = 0;
 
         self.scratch.resize(frames * self.config.channels, 0.0);
         pcm::decode_f32(self.config.encoding, packet.payload, &mut self.scratch);
-        let channels = self.config.channels;
-        for frame in 0..frames {
-            let slot = (timestamp.wrapping_add(frame as u32) as usize & self.mask) * channels;
-            self.ring[slot..slot + channels]
-                .copy_from_slice(&self.scratch[frame * channels..(frame + 1) * channels]);
-        }
+        self.ring.put(timestamp, &self.scratch);
         Ok(())
-    }
-
-    fn clear(&mut self, from: u32, frames: usize) {
-        let channels = self.config.channels;
-        for frame in 0..frames {
-            let slot = (from.wrapping_add(frame as u32) as usize & self.mask) * channels;
-            self.ring[slot..slot + channels].fill(0.0);
-        }
     }
 
     /// Forgets the stream position, for a sender that restarted.
     pub fn reset(&mut self) {
-        self.ring.fill(0.0);
-        self.head = None;
+        self.ring.reset();
         self.next_sequence = None;
         self.stale_run = 0;
         self.last_arrival = None;
     }
 
-    /// Copies the frames starting at `timestamp` into `out` (interleaved,
-    /// `out.len()` a multiple of the channel count). Frames that have not
-    /// arrived, or that are older than the ring holds, come out as silence.
-    pub fn read(&mut self, timestamp: u32, out: &mut [f32]) {
-        let channels = self.config.channels;
-        let capacity = self.capacity_frames();
-        for (index, frame) in out.chunks_exact_mut(channels).enumerate() {
-            let at = timestamp.wrapping_add(index as u32);
-            let age = self.head.map(|head| head.wrapping_sub(at) as i32);
-            match age {
-                Some(age) if age > 0 && age as usize <= capacity => {
-                    let slot = (at as usize & self.mask) * channels;
-                    frame.copy_from_slice(&self.ring[slot..slot + channels]);
-                }
-                Some(age) if age > 0 => frame.fill(0.0),
-                _ => {
-                    frame.fill(0.0);
-                    self.stats.underrun_frames += 1;
-                }
-            }
-        }
-    }
-
     /// One past the newest timestamp received.
     pub fn head(&self) -> Option<u32> {
-        self.head
+        self.ring.head()
     }
 
     pub fn stats(&self) -> ReceiverStats {
@@ -264,9 +225,9 @@ mod tests {
             .collect()
     }
 
-    fn check(receiver: &mut Receiver, from: u32, frames: usize, missing: &[u32]) {
+    fn check(receiver: &Receiver, from: u32, frames: usize, missing: &[u32]) {
         let mut out = vec![9.0f32; frames * CHANNELS];
-        receiver.read(from, &mut out);
+        receiver.reader().read(from, &mut out);
         for (i, frame) in out.as_chunks::<CHANNELS>().0.iter().enumerate() {
             let at = from.wrapping_add(i as u32);
             let expect = if missing.contains(&at) {
@@ -285,10 +246,9 @@ mod tests {
         for (i, p) in packets(start, 10).iter().enumerate() {
             r.push(p, i as i64 * 1_000_000, None).unwrap();
         }
-        check(&mut r, start, 10 * FRAMES, &[]);
+        check(&r, start, 10 * FRAMES, &[]);
         let stats = r.stats();
         assert_eq!((stats.packets, stats.lost, stats.reordered), (10, 0, 0));
-        assert_eq!(stats.underrun_frames, 0);
         assert!(stats.jitter_ns < 1.0);
         assert_eq!(r.head(), Some(start.wrapping_add(480)));
     }
@@ -300,7 +260,7 @@ mod tests {
         for i in [0, 2, 1, 5, 4, 3] {
             r.push(&all[i], 0, None).unwrap();
         }
-        check(&mut r, 1000, 6 * FRAMES, &[]);
+        check(&r, 1000, 6 * FRAMES, &[]);
         let stats = r.stats();
         assert_eq!((stats.lost, stats.reordered), (0, 3));
     }
@@ -313,7 +273,7 @@ mod tests {
             r.push(&all[i], 0, None).unwrap();
         }
         let missing: Vec<u32> = (1096..1144).collect();
-        check(&mut r, 1000, 5 * FRAMES, &missing);
+        check(&r, 1000, 5 * FRAMES, &missing);
         assert_eq!(r.stats().lost, 1);
     }
 
@@ -322,13 +282,14 @@ mod tests {
         let all = packets(1000, 2);
         let mut r = receiver();
         r.push(&all[0], 0, None).unwrap();
+        let mut reader = r.reader();
         let mut out = vec![9.0f32; 2 * FRAMES * CHANNELS];
-        r.read(1000, &mut out);
+        reader.read(1000, &mut out);
         assert!(out[FRAMES * CHANNELS..].iter().all(|&s| s == 0.0));
-        assert_eq!(r.stats().underrun_frames, FRAMES as u64);
+        assert_eq!(reader.underrun_frames(), FRAMES as u64);
         // The late packet still lands, for a reader that asks again.
         r.push(&all[1], 0, None).unwrap();
-        check(&mut r, 1000, 2 * FRAMES, &[]);
+        check(&r, 1000, 2 * FRAMES, &[]);
     }
 
     #[test]
@@ -339,11 +300,12 @@ mod tests {
         // A jump of several ring lengths: the slot is reused.
         let later = 1000 + 3 * capacity;
         r.push(&packets(later, 1)[0], 0, None).unwrap();
-        check(&mut r, later, FRAMES, &[]);
+        check(&r, later, FRAMES, &[]);
+        let mut reader = r.reader();
         let mut out = vec![9.0f32; FRAMES * CHANNELS];
-        r.read(later - capacity, &mut out);
+        reader.read(later - capacity, &mut out);
         assert!(out.iter().all(|&s| s == 0.0), "the gap is silent");
-        r.read(1000, &mut out);
+        reader.read(1000, &mut out);
         assert!(out.iter().all(|&s| s == 0.0), "beyond the ring is silent");
     }
 
@@ -360,7 +322,7 @@ mod tests {
         }
         assert_eq!(r.stats().too_late, RESTART_AFTER as u64);
         let resumed = 1000 + RESTART_AFTER * FRAMES as u32;
-        check(&mut r, resumed, 4 * FRAMES, &[]);
+        check(&r, resumed, 4 * FRAMES, &[]);
     }
 
     #[test]

@@ -11,7 +11,6 @@
 //! The same loop runs the other way for capture (see [`crate::capture`]):
 //! the source is then the sound card's audio and the output is the stream.
 
-use crate::receiver::Receiver;
 use crate::resample::{SincKernel, TAPS};
 
 /// Audio that can be read by frame number: a received stream by RTP
@@ -20,12 +19,6 @@ pub trait FrameSource {
     /// Copies the frames starting at `position` into `out` (interleaved),
     /// with silence for any that are not held.
     fn read_frames(&mut self, position: u32, out: &mut [f32]);
-}
-
-impl FrameSource for Receiver {
-    fn read_frames(&mut self, position: u32, out: &mut [f32]) {
-        self.read(position, out);
-    }
 }
 
 /// Loop natural frequency, rad/s. Slow enough that timing noise in the
@@ -39,6 +32,9 @@ const SMOOTHING_S: f64 = 0.25;
 const MAX_CORRECTION: f64 = 1000e-6;
 /// An error this large is a discontinuity, not drift: jump instead of slew.
 const RESYNC_S: f64 = 0.05;
+
+/// Source frames of working space set aside up front.
+const RESERVED_FRAMES: usize = 16_384;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PlayoutStats {
@@ -77,7 +73,9 @@ impl Playout {
             position: None,
             integral: 0.0,
             smoothed_error_s: 0.0,
-            block: Vec::new(),
+            // Room for any block a sound card is likely to ask for, so
+            // that rendering does not have to ask for memory.
+            block: Vec::with_capacity(RESERVED_FRAMES * channels),
             stats: PlayoutStats::default(),
         }
     }
@@ -94,12 +92,7 @@ impl Playout {
     /// Fills `out` (interleaved, the stream's channel count) with the audio
     /// that belongs at `target`: the source position, as a whole frame and
     /// a fraction, that should be playing when this block's first frame is.
-    pub fn render<S: FrameSource>(
-        &mut self,
-        receiver: &mut S,
-        target: (u32, f64),
-        out: &mut [f32],
-    ) {
+    pub fn render<S: FrameSource>(&mut self, source: &mut S, target: (u32, f64), out: &mut [f32]) {
         let channels = self.channels;
         let frames = out.len() / channels;
         if frames == 0 {
@@ -140,7 +133,7 @@ impl Playout {
         let source_frames = end.ceil() as usize + TAPS;
         self.block.resize(source_frames * channels, 0.0);
         let first = whole.wrapping_sub((TAPS / 2 - 1) as u32);
-        receiver.read_frames(first, &mut self.block);
+        source.read_frames(first, &mut self.block);
 
         for (index, frame) in out.chunks_exact_mut(channels).enumerate() {
             let at = fraction + index as f64 * step;
@@ -158,7 +151,8 @@ impl Playout {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::receiver::ReceiverConfig;
+    use crate::receiver::{Receiver, ReceiverConfig};
+    use crate::ring::RingReader;
     use crate::sender::Packetizer;
     use paradiso_proto::pcm::Encoding;
 
@@ -170,20 +164,23 @@ mod tests {
     /// delivered to a receiver just ahead of where playout reads.
     struct Stream {
         receiver: Receiver,
+        reader: RingReader,
         packetizer: Packetizer,
         next: u32,
     }
 
     impl Stream {
         fn new() -> Self {
+            let receiver = Receiver::new(ReceiverConfig {
+                payload_type: 97,
+                encoding: Encoding::L24,
+                channels: 1,
+                sample_rate: RATE,
+                capacity_frames: 8192,
+            });
             Stream {
-                receiver: Receiver::new(ReceiverConfig {
-                    payload_type: 97,
-                    encoding: Encoding::L24,
-                    channels: 1,
-                    sample_rate: RATE,
-                    capacity_frames: 8192,
-                }),
+                reader: receiver.reader(),
+                receiver,
                 packetizer: Packetizer::new(97, Encoding::L24, 1, 1, 0),
                 next: 0,
             }
@@ -232,7 +229,7 @@ mod tests {
             stream.deliver_until(true_time * RATE as f64 + 96.0);
             let target = media - LINK_OFFSET;
             playout.render(
-                &mut stream.receiver,
+                &mut stream.reader,
                 (target.floor() as u32, target - target.floor()),
                 &mut block,
             );
@@ -320,11 +317,11 @@ mod tests {
         stream.deliver_until(60_000.0);
         let mut playout = Playout::new(1, RATE, RATE);
         let mut block = [0f32; 512];
-        playout.render(&mut stream.receiver, (10_000, 0.0), &mut block);
-        playout.render(&mut stream.receiver, (10_512, 0.0), &mut block);
+        playout.render(&mut stream.reader, (10_000, 0.0), &mut block);
+        playout.render(&mut stream.reader, (10_512, 0.0), &mut block);
         assert_eq!(playout.stats().resyncs, 0);
         // The clock steps by half a second.
-        playout.render(&mut stream.receiver, (35_024, 0.25), &mut block);
+        playout.render(&mut stream.reader, (35_024, 0.25), &mut block);
         assert_eq!(playout.stats().resyncs, 1);
         assert_eq!(playout.position(), Some((35_536, 0.25)));
     }

@@ -19,6 +19,7 @@ use paradiso::net::{self, local_now_ns};
 use paradiso::ordinary_clock::{ClockStatus, Role};
 use paradiso::playout::Playout;
 use paradiso::proto::pcm::Encoding;
+use paradiso::proto::ptp::ClockIdentity;
 use paradiso::proto::sap;
 use paradiso::proto::sdp::{RefClock, Sdp, StreamInfo};
 use paradiso::ptp_service::{PtpOptions, PtpService};
@@ -50,6 +51,12 @@ struct Cli {
     /// devices default to 128, so the default here yields to any of them
     #[arg(long, global = true, default_value_t = 254)]
     priority1: u8,
+    /// This machine's PTP clock identity, as eight hex bytes
+    /// (02-00-00-FF-FE-00-00-01). By default it comes from the network
+    /// card when --grandmaster is given; set it to run two such clocks on
+    /// one machine
+    #[arg(long, global = true)]
+    clock_id: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -85,9 +92,10 @@ enum Command {
         /// Stop after this long (default: until Ctrl-C)
         #[arg(long)]
         seconds: Option<u64>,
-        /// Delay from a sample's timestamp to its playout
-        #[arg(long, default_value_t = 10.0)]
-        link_offset_ms: f64,
+        /// Delay from a sample's timestamp to its playout (default: 10, or
+        /// 40 when playing, to cover the sound card's own buffering)
+        #[arg(long)]
+        link_offset_ms: Option<f64>,
         /// Play the stream on the default sound card output
         #[arg(long)]
         play: bool,
@@ -162,10 +170,18 @@ fn run(cli: Cli) -> Result<()> {
             address
         }
     };
+    let identity = match &cli.clock_id {
+        Some(text) => Some(
+            ClockIdentity::parse(text)
+                .ok_or("--clock-id takes eight hex bytes, like 02-00-00-FF-FE-00-00-01")?,
+        ),
+        None => None,
+    };
     let options = PtpOptions {
         domain: cli.domain,
         grandmaster: cli.grandmaster,
         priority1: cli.priority1,
+        identity,
     };
     match cli.command {
         Command::Interfaces | Command::Devices => Ok(()),
@@ -185,6 +201,10 @@ fn run(cli: Cli) -> Result<()> {
                 (true, None) => Output::Default,
                 (false, None) => Output::None,
             };
+            let link_offset_ms = link_offset_ms.unwrap_or(match output {
+                Output::None => 10.0,
+                _ => 40.0,
+            });
             receive(
                 interface,
                 options,
@@ -427,13 +447,17 @@ fn receive(
         eprintln!("The stream names no PTP clock; playing out relative to packet arrival.");
     }
 
-    let receiver = Arc::new(Mutex::new(Receiver::new(ReceiverConfig {
+    let receiver = Receiver::new(ReceiverConfig {
         payload_type: stream.payload_type,
         encoding: stream.encoding,
         channels,
         sample_rate: rate,
         capacity_frames: (rate as usize / 2).max(link_offset as usize * 2),
-    })));
+    });
+    // Audio is read without this lock; it guards only the counters, which
+    // are looked at once a second.
+    let mut reader = receiver.reader();
+    let receiver = Arc::new(Mutex::new(receiver));
 
     let socket = net::open_receiver(stream.destination, stream.port, interface, true)?;
     net::enable_rx_timestamps(&socket);
@@ -443,6 +467,9 @@ fn receive(
         std::thread::Builder::new()
             .name("rtp-receive".into())
             .spawn(move || {
+                // Woken promptly, so a packet is in the ring well before
+                // the sound card needs it.
+                paradiso::realtime::promote_current_thread(1_000_000, 100_000);
                 let mut buf = [0u8; 2048];
                 while !stopped() {
                     if let Ok(received) = net::recv_timestamped(&socket, &mut buf) {
@@ -475,7 +502,7 @@ fn receive(
         Some(name) => {
             let player = audio::start_playback(
                 name,
-                receiver.clone(),
+                reader.clone(),
                 ptp.clone(),
                 media,
                 link_offset,
@@ -493,6 +520,7 @@ fn receive(
     let mut peak = 0f32;
     let mut frames_written = 0u64;
     let mut last = receiver.lock().unwrap().stats();
+    let mut last_gaps = 0u64;
     let mut next_report = local_now_ns() + 1_000_000_000;
 
     while !stopped() && local_now_ns() < until {
@@ -506,11 +534,7 @@ fn receive(
                     .timestamp_at(model.ptp_ns(now))
                     .wrapping_sub(link_offset),
             ),
-            None => receiver
-                .lock()
-                .unwrap()
-                .head()
-                .map(|head| head.wrapping_sub(link_offset)),
+            None => reader.head().map(|head| head.wrapping_sub(link_offset)),
         };
         if let Some(target) = target {
             let from = cursor.unwrap_or(target);
@@ -519,7 +543,7 @@ fn receive(
                 cursor = Some(target); // the clock or the stream jumped
             } else if frames > 0 {
                 audio.resize(frames as usize * channels, 0.0);
-                receiver.lock().unwrap().read(from, &mut audio);
+                reader.read(from, &mut audio);
                 peak = audio.iter().fold(peak, |p, s| p.max(s.abs()));
                 if let Some(wav) = &mut wav {
                     wav.write(&audio)?;
@@ -578,6 +602,12 @@ fn receive(
                 }
                 None => String::new(),
             };
+            // What the sound card played as silence, when there is one;
+            // otherwise what this loop read as silence.
+            let gaps = match &player {
+                Some(player) => player.stats.underrun_frames(),
+                None => reader.underrun_frames(),
+            };
             println!(
                 "{clock} | {} pkt/s  lost {}  late {}  reordered {} | arrival jitter {:.3} ms | \
                  transit {transit} | gaps {:.1} ms | peak {level}{card}",
@@ -586,9 +616,10 @@ fn receive(
                 stats.too_late,
                 stats.reordered,
                 stats.jitter_ns / 1e6,
-                frames_to_ms((stats.underrun_frames - last.underrun_frames) as f64),
+                frames_to_ms((gaps - last_gaps) as f64),
             );
             last = stats;
+            last_gaps = gaps;
             peak = 0.0;
         }
     }
@@ -686,7 +717,7 @@ fn send(
         return Err(format!("{destination} is not a multicast address").into());
     }
     let session = net::system_tai_ns() as u64 / 1_000_000_000;
-    let stream = StreamInfo {
+    let mut stream = StreamInfo {
         name,
         origin: interface,
         session_id: session,
@@ -703,8 +734,8 @@ fn send(
         media_clock_offset: Some(0),
         source: None,
     };
-    let sdp = stream.to_sdp();
-    let sap_hash = sap::id_hash(&sdp);
+    let mut sdp = stream.to_sdp();
+    let mut sap_hash = sap::id_hash(&sdp);
     let sap_to = SocketAddrV4::new(sap::MULTICAST, sap::PORT);
     let sap_socket = net::open_sender(interface, stream.ttl as u32, 0)?;
     eprintln!("Sending {stream}");
@@ -786,10 +817,10 @@ fn send(
             Some((recorder, reader, delay_frames)) => {
                 let first_frame = frame - *delay_frames;
                 let taken_at = model.local_ns(media.ptp_ns(first_frame));
-                let mut buffer = recorder.buffer.lock().unwrap();
+                let buffer = &mut recorder.buffer;
                 match buffer.position_at(taken_at) {
                     Some(target) => {
-                        reader.render(&mut *buffer, target, &mut samples);
+                        reader.render(buffer, target, &mut samples);
                         if let Some((next, _)) = reader.position() {
                             let needed = next.wrapping_add((TAPS / 2) as u32);
                             let margin = buffer.head().wrapping_sub(needed) as i32;
@@ -816,6 +847,17 @@ fn send(
         frame += FRAMES;
 
         let now = local_now_ns();
+        if now >= next_report {
+            // The description names the grandmaster, so a new one means a
+            // new version of the session, announced straight away.
+            let grandmaster = ptp.as_ref().and_then(|p| p.status().grandmaster());
+            if grandmaster.is_some_and(|g| stream.follow_grandmaster(g)) {
+                sdp = stream.to_sdp();
+                sap_hash = sap::id_hash(&sdp);
+                (next_sap, announcements) = (0, 0);
+                eprintln!("The grandmaster changed. Now sending {stream}");
+            }
+        }
         if now >= next_sap {
             let wait = SAP_BURST_S.get(announcements).map(|s| s * 1_000_000_000);
             next_sap = now + wait.unwrap_or(SAP_INTERVAL_NS);

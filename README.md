@@ -40,6 +40,8 @@ on a real sound card, and a PTP-timed stream between two processes with
 one serving as grandmaster. Sound card clocks are matched to the network
 by reading at a steered fractional rate through a 64-tap windowed sinc
 (error below -110 dB to 21 kHz), so no sample is ever skipped or repeated.
+The sound card's callback takes no lock: it shares the audio and the clock
+with the network threads through atomics, so it never waits on them.
 
 Tested by simulation only: sound card capture into a stream.
 
@@ -47,6 +49,10 @@ Not yet proven: anything against a real device, as grandmaster or follower.
 
 `--grandmaster` is a clock of last resort: its default priority (254)
 yields to any real device, and it never serves time unless asked to.
+Its identity comes from the network card, so it is the same clock each
+run (except over Wi-Fi on macOS, which hides the card's address;
+`--clock-id` sets one by hand). When the grandmaster changes, a sender
+announces a new version of its stream that names the new one.
 
 Arrival times come from the kernel (macOS; the Linux variant compiles but
 has not been run). Departure times are still read by the program, which is
