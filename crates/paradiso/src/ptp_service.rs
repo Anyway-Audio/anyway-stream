@@ -134,10 +134,38 @@ impl Sockets {
     }
 }
 
+/// Says which PTP port could not be opened and, when the system refused it,
+/// why and what to do. PTP's ports are fixed by the standard and are below
+/// 1024, which Linux keeps for root unless the program is given leave.
+fn port_error(error: io::Error, port: u16) -> io::Error {
+    let message = if error.kind() == io::ErrorKind::PermissionDenied {
+        let remedy = if cfg!(target_os = "linux") {
+            " Give this program leave to use them, again after each rebuild: \
+             sudo setcap cap_net_bind_service+ep <path to this program> \
+             (add ,cap_sys_nice before +ep to keep real-time scheduling)."
+        } else {
+            " Run with the privilege this system asks for to use them."
+        };
+        format!(
+            "PTP needs UDP ports {} and {}, and this system refused port {port}: \
+             ports below 1024 are reserved.{remedy}",
+            ptp::EVENT_PORT,
+            ptp::GENERAL_PORT
+        )
+    } else {
+        format!("could not open PTP port {port}: {error}")
+    };
+    io::Error::new(error.kind(), message)
+}
+
 impl PtpService {
     pub fn start(interface: Ipv4Addr, options: PtpOptions) -> io::Result<Self> {
-        let event = net::open_receiver(ptp::MULTICAST, ptp::EVENT_PORT, interface, false)?;
-        let general = net::open_receiver(ptp::MULTICAST, ptp::GENERAL_PORT, interface, false)?;
+        let open = |port| {
+            net::open_receiver(ptp::MULTICAST, port, interface, false)
+                .map_err(|error| port_error(error, port))
+        };
+        let event = open(ptp::EVENT_PORT)?;
+        let general = open(ptp::GENERAL_PORT)?;
         // Messages leave from the sockets bound to the PTP ports, so they
         // carry those ports as their source. Loopback stays on so that
         // other programs on this machine hear them.
@@ -249,4 +277,30 @@ fn spawn_receiver(
             }
         })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_ptp_port_says_which_port_and_what_to_do() {
+        let refused = io::Error::from(io::ErrorKind::PermissionDenied);
+        let error = port_error(refused, ptp::EVENT_PORT);
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        let message = error.to_string();
+        assert!(message.contains("319"), "{message}");
+        assert!(message.contains("below 1024"), "{message}");
+        if cfg!(target_os = "linux") {
+            assert!(message.contains("setcap cap_net_bind_service"), "{message}");
+        }
+    }
+
+    #[test]
+    fn other_socket_errors_pass_through_with_the_port() {
+        let busy = io::Error::from(io::ErrorKind::AddrInUse);
+        let error = port_error(busy, ptp::GENERAL_PORT);
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+        assert!(error.to_string().contains("320"), "{error}");
+    }
 }
