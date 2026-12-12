@@ -235,7 +235,9 @@ impl Bench {
         }
         let (frame, fraction) = self.media.position(model.ptp_ns(now + AHEAD_NS));
         let target = (
-            self.media.timestamp(frame).wrapping_sub(self.offset.frames()),
+            self.media
+                .timestamp(frame)
+                .wrapping_sub(self.offset.frames()),
             fraction,
         );
         self.playout.render(&mut self.reader, target, &mut self.out);
@@ -319,9 +321,15 @@ fn a_sender_pause_and_resume_recovers_without_raising_the_delay() {
         ..Trouble::default()
     });
     bench.run(29 * SECOND);
-    assert!(!bench.sounding, "still sounding nine seconds into the pause");
+    assert!(
+        !bench.sounding,
+        "still sounding nine seconds into the pause"
+    );
     bench.run(33 * SECOND);
-    assert!(bench.sounding, "not playing three seconds after the sender came back");
+    assert!(
+        bench.sounding,
+        "not playing three seconds after the sender came back"
+    );
     assert_eq!(bench.clock.restarts(), 1);
     // Once settled again, it stays put.
     bench.run(40 * SECOND);
