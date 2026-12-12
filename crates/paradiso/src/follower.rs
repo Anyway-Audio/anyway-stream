@@ -12,7 +12,7 @@
 
 use std::collections::VecDeque;
 
-use aes67_proto::ptp::{self, Announce, ClockIdentity, Header, Message, PortIdentity};
+use paradiso_proto::ptp::{self, Announce, ClockIdentity, Header, Message, PortIdentity};
 
 use crate::clock::ClockModel;
 

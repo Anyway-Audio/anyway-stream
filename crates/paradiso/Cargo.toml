@@ -1,5 +1,5 @@
 [package]
-name = "aes67"
+name = "paradiso"
 description = "AES67 audio over IP: PTP-locked sending and receiving, with stream discovery."
 edition.workspace = true
 license.workspace = true
@@ -7,7 +7,7 @@ version.workspace = true
 publish.workspace = true
 
 [dependencies]
-aes67-proto = { path = "../aes67-proto" }
+paradiso-proto = { path = "../paradiso-proto" }
 socket2 = { version = "0.5", features = ["all"] }
 if-addrs = "0.13"
 

@@ -1,7 +1,7 @@
 //! Turns audio into RTP packets.
 
-use aes67_proto::pcm::{self, Encoding};
-use aes67_proto::rtp::{RtpHeader, HEADER_LEN};
+use paradiso_proto::pcm::{self, Encoding};
+use paradiso_proto::rtp::{RtpHeader, HEADER_LEN};
 
 pub struct Packetizer {
     payload_type: u8,
@@ -51,7 +51,7 @@ impl Packetizer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aes67_proto::rtp::RtpPacket;
+    use paradiso_proto::rtp::RtpPacket;
 
     #[test]
     fn packets_carry_the_audio_and_count_up() {
