@@ -1,0 +1,184 @@
+# Testing against hardware
+
+How to check Paradiso against a real device, what has been checked so far,
+and how to carry on from another machine. Written so that someone (or an
+assistant) starting cold on a Linux laptop has everything needed.
+
+## The bench
+
+- A Dante AVIO USB-C adapter: a 2-in/2-out Dante device with one network
+  jack, in AES67 mode. It is the only AES67 device on the bench.
+- A managed switch network with DHCP (UniFi), IGMP snooping on.
+- One USB 2.5 Gb network adapter (Realtek RTL8156), moved between computers.
+- A Mac and a Linux laptop (Fedora). Dante Controller runs on the Mac only.
+
+Before unplugging the network adapter from the Mac: Dante Controller must
+still be able to reach the AVIO, so put the Mac's Wi-Fi on the same network
+(VLAN) as the AVIO first. Without that, the steps that need Dante
+Controller (routing Paradiso's stream to the AVIO, watching its clock
+status) cannot be done while the adapter is on the Linux machine.
+
+## What has been checked (2026-12-12, macOS, through one switch)
+
+| Check | Result |
+|---|---|
+| Follow the AVIO's PTP clock | Pass. Locks in a few seconds; jitter 40-100 µs with the USB adapter and kernel arrival timestamps. The AVIO announces priority 249/120, class 248. |
+| Find its stream over SAP | Pass. Listed as L24/48000/2, 1 ms, port 5004, group 239.69.x.x. |
+| Receive it with a tone playing into the AVIO, 45 s | Pass. 44,980 packets, none lost, late or reordered, no gaps; PTP jitter 25-33 µs. The received tone is 1000.0000 Hz at -20.0 dBFS with no breaks. The AVIO's USB side is 16-bit, so a 24-bit file is rounded on the way in. |
+| Send to the AVIO | Open. Paradiso's announcement is on the wire and well formed, but Dante Controller did not list it. See "Known problems". |
+
+Not yet checked: the AVIO accepting our stream, clock roles, long runs,
+anything on Linux.
+
+## Known problems
+
+- **The AVIO does not appear as a sound card on a Mac when it is powered
+  over PoE.** It then supplies power down its USB-C cable; the Mac charges
+  from it (10 W) and never starts USB. An iPhone works. Fix, confirmed:
+  PoE off on the AVIO's switch port, so the computer powers it. It then
+  appears as "Dante USB I/O Module". Expect the same on Linux; check with
+  `lsusb` and `aplay -l`.
+- **Dante Controller did not list Paradiso's stream.** Found so far: with
+  both Wi-Fi and the wired adapter up, Dante Controller on the Mac had
+  joined the announcement group (239.255.255.255, port 9875) on Wi-Fi
+  only, so it never heard announcements made on the wired network. Not
+  yet confirmed as the whole cause. Compared with the AVIO's own
+  announcement, ours differs only in lacking `a=keywds:Dante` and an `i=`
+  line, in attribute order, and in ending lines with LF or CRLF.
+- **Send timing is uneven on the Mac.** Most seconds the worst packet
+  leaves 0.05 ms late; some seconds reach 9-12 ms (on battery). Compare on
+  Linux with real-time permission granted.
+- **The first status line of `paradiso receive` shows gaps of about 18 ms.**
+  Start-up only: reading begins before the first packets are in. To fix.
+
+## Setting up the Linux machine
+
+    sudo dnf install -y gcc alsa-lib-devel git ethtool tcpdump alsa-utils
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh     # if Rust is not installed
+    git clone https://github.com/TheChaseFiore/paradiso && cd paradiso
+    cargo test --release          # first run of the tests on Linux: record every failure
+    cargo build --release
+
+The firewall will silently drop what Paradiso listens for. For the test
+session, on the wired interface's zone:
+
+    sudo firewall-cmd --add-port=319-320/udp     # PTP
+    sudo firewall-cmd --add-port=9875/udp        # SAP
+    sudo firewall-cmd --add-port=5004/udp        # the audio
+    sudo firewall-cmd --add-port=5353/udp        # multicast DNS (RAVENNA browsing)
+
+(Without `--permanent` these last until the firewall reloads.) If a step
+below hears nothing, check this first, then IGMP snooping on the switch.
+
+Real-time scheduling needs permission; without it `paradiso send` says it
+was refused and timing is looser:
+
+    sudo setcap cap_sys_nice+ep target/release/paradiso
+
+## The checks, in order
+
+`A` below is the wired adapter's address, from `target/release/paradiso
+interfaces`. Every command takes `--interface A`. Keep the exact command and
+its last ten lines for each step.
+
+### 1. Linux itself
+
+1. `cargo test --release` passes. Also run the one test that needs the
+   internet: `cargo test -p paradiso --release -- --ignored real_dns`.
+2. `ethtool -T <adapter>`: record what timestamps the adapter offers. This
+   decides whether hardware timestamps can be built with this bench.
+3. `lsusb` and `aplay -l` with the AVIO's USB plugged in: is it a sound
+   card here? With PoE on and with PoE off.
+4. `target/release/paradiso devices`: are the AVIO's input and output
+   listed, and at 48000 Hz? (PipeWire may own the card; that is fine if
+   it is listed.)
+
+### 2. Listen only (nothing is sent that could disturb the network)
+
+| # | Do | Pass |
+|---|---|---|
+| 2.1 | `paradiso ptp --interface A --seconds 120` | Says "arrivals stamped by the kernel" (first real run of that path on Linux). Locks within 15 s. Record delay, jitter, drift; compare with the Mac's 40-100 µs. |
+| 2.2 | `paradiso discover --interface A` | The AVIO's flow is listed within 35 s. |
+| 2.3 | Play a tone into the AVIO: `speaker-test -D <AVIO device> -c 2 -t sine -f 1000` (set a modest level with `alsamixer`). Then `paradiso receive "AVIO" --interface A --wav avio.wav --seconds 60` | 1000 pkt/s, lost 0, late 0, gaps 0 after the first line. Peak is not "silent". The WAV holds an unbroken 1 kHz tone. |
+| 2.4 | 2.3 with `--play --device "<built-in speakers>"` | Margin stays positive at the default 40 ms; resyncs 0; sounds clean. |
+| 2.5 | 2.3 for one hour (`--seconds 3600`) | Same figures throughout; the "card" ppm figure settles and stays. |
+
+### 3. Send to the AVIO (needs Dante Controller on the Mac)
+
+| # | Do | Pass |
+|---|---|---|
+| 3.1 | `paradiso send --interface A --name "Paradiso test" --level -20` | Dante Controller lists "Paradiso test" as an AES67 source. First proof that a real device accepts our announcement. |
+| 3.2 | Route it to the AVIO's two receive channels. Record the AVIO's input: `arecord -D <AVIO device> -f S24_3LE -r 48000 -c 2 -d 30 in.wav` | Subscription goes green; no clock or late-packet warnings; the recording is a clean tone. |
+| 3.3 | Leave 3.2 running an hour; read the subscription's latency histogram. | No late packets. |
+
+If 3.1 fails, keep the output, a screenshot of Dante Controller, and a
+capture of both announcements for comparison:
+`sudo tcpdump -i <adapter> -w sap.pcap udp port 9875`.
+
+### 4. Clock roles
+
+| # | Do | What we learn |
+|---|---|---|
+| 4.1 | `paradiso ptp --grandmaster --interface A` | Paradiso should stay a follower: the AVIO (priority 249) outranks the default 254. |
+| 4.2 | `paradiso ptp --grandmaster --priority1 100 --interface A` | Whether the AVIO follows an outside PTPv2 master (watch Clock Status in Dante Controller). Either answer is a result. Paradiso's identity should come from the adapter's hardware address and be the same every run. |
+| 4.3 | With 3.2 running, pull the AVIO's network cable for 10 s. | Paradiso reports it, relocks, and carries on without a restart. |
+
+## The Linux sound card driver (starting now)
+
+The aim: Paradiso appears on Linux as a sound card, so any program can
+play to and record from the network. The maintainer wants this part in
+the Linux kernel eventually, once it is tested and ready. Nothing about
+its shape is decided, so this starts with finding out and agreeing a
+design, and only then code.
+
+What is already settled:
+
+- Everything that speaks the network stays in user space, in the existing
+  crates: PTP, discovery, SDP, RTP. A kernel driver would hold only the
+  sound card and its timing.
+- The audio path is lock-free already (`crates/paradiso/src/ring.rs`): a
+  single-writer ring addressed by RTP timestamp. A driver exchanges audio
+  with that, not with sockets.
+- The card's clock is the PTP media clock, not a local crystal. Programs
+  must see a card that runs at the network's rate.
+
+What to find out first, in this order, writing the answers down:
+
+1. What a user-space-only card gives us today. Two candidates need no
+   kernel code: a PipeWire node (Fedora's sound server; can be clocked by
+   an outside source) and the in-kernel loopback card `snd-aloop`
+   (`sudo modprobe snd-aloop`; its rate can be nudged through a control).
+   Build the smallest thing that plays a tone from `aplay` out through
+   `paradiso send`, and measure latency and drift. This may be the product
+   for most users, and it defines what a kernel driver must do better.
+2. What already exists. Read, do not copy: the out-of-tree RAVENNA ALSA
+   module used by aes67-linux-daemon (its licence and why it was never
+   merged), `snd-aloop` and `snd-dummy` in `sound/drivers/`, and PipeWire's
+   own AES67 modules. Note what each gets wrong for us.
+3. What the kernel would accept. Sound drivers go through the alsa-devel
+   list and its maintainers, and are written in C; check the current state
+   of Rust for sound drivers before assuming either way. Check whether a
+   driver whose data comes from a user-space program is acceptable at all,
+   and what interface it would use to exchange audio and timing.
+4. Then write a short design (one page: what is in the kernel, what is
+   not, the interface between them, how the clock is carried, how it is
+   tested without hardware) and take it to the maintainer before code.
+
+Keep kernel work in its own directory with its own licence (the kernel
+needs GPL-2.0 compatible code; this repository is not GPL), and say so in
+the design.
+
+## What this bench cannot check
+
+RAVENNA devices, unicast audio (Dante's AES67 mode is multicast only),
+redundant streams, a second real grandmaster. A second network adapter
+would allow Paradiso against Paradiso through the switch, unicast included.
+
+## Working conventions
+
+- Fix what the tests find on a branch, with a test that fails first where
+  one can be written. Commit locally; the maintainer says when to push and
+  open a pull request.
+- New network features must have a way to work without multicast.
+- Results that name addresses or devices stay out of the repository
+  (`.superpowers/` is ignored by git; keep notes there).
