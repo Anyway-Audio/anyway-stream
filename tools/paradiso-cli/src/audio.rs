@@ -253,6 +253,9 @@ pub fn start_playback(
     let mut playout = Playout::new(stream_channels, media.sample_rate, device_rate);
     let mut scratch: Vec<f32> = Vec::with_capacity(RESERVED_FRAMES * stream_channels);
     let mut model = ptp.as_ref().and_then(|p| p.clock());
+    // The newest frame received as of the block before, to tell a stream
+    // that is late from one that has stopped.
+    let mut last_newest: Option<u32> = None;
 
     let stream = device.build_output_stream(
         config,
@@ -320,9 +323,11 @@ pub fn start_playback(
                 let margin = newest.wrapping_sub(needed) as i32;
                 let margin_us = margin as i64 * 1_000_000 / media.sample_rate as i64;
                 shared.margin_us.fetch_min(margin_us, Ordering::Relaxed);
-                // Late: move the offset now rather than play part of every
-                // block as silence.
-                if link_offset.after_block(margin) {
+                // Late while the stream keeps arriving: move the offset
+                // rather than play part of every block as silence.
+                let arrived = newest.wrapping_sub(last_newest.unwrap_or(newest));
+                last_newest = Some(newest);
+                if link_offset.after_block(margin, arrived, block) {
                     playout.restart();
                 }
             }

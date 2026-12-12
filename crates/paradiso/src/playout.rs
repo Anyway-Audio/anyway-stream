@@ -181,6 +181,9 @@ const SETTLE_MS: u32 = 200;
 /// Room left above what the card needs when an offset has to be raised:
 /// enough for a packet's transit on a local network.
 const HEADROOM_MS: u32 = 2;
+/// Late audio raises the offset once it has lasted this long with the
+/// stream still arriving.
+const LATE_MS: u32 = 20;
 /// No offset is raised beyond this; the receiver's buffer holds twice it.
 pub const MAX_OFFSET_MS: u32 = 250;
 
@@ -205,6 +208,19 @@ pub struct LinkOffset {
     headroom: u32,
     ceiling: u32,
     raises: u32,
+    late: Late,
+    late_window: u32,
+}
+
+/// The run of late blocks being weighed by [`LinkOffset::after_block`].
+#[derive(Debug, Clone, Copy, Default)]
+struct Late {
+    /// Stream frames the blocks covered.
+    blocks: u32,
+    /// Stream frames that arrived while they played.
+    arrived: u32,
+    /// The furthest any of them was behind, in frames.
+    worst: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,6 +254,8 @@ impl LinkOffset {
             headroom: HEADROOM_MS * per_ms,
             ceiling: MAX_OFFSET_MS * per_ms,
             raises: 0,
+            late: Late::default(),
+            late_window: LATE_MS * per_ms,
         }
     }
 
@@ -285,11 +303,38 @@ impl LinkOffset {
     /// After each block: by how many frames the newest audio was ahead of
     /// the last frame the block needed. Negative means part of the block
     /// was silence. Returns whether the offset was raised.
-    pub fn after_block(&mut self, margin_frames: i32) -> bool {
+    ///
+    /// `arrived_frames` is how far the newest audio moved on since the
+    /// block before, and `block_frames` the block's length, both in stream
+    /// frames. Late audio counts against the offset only while the stream
+    /// keeps arriving: a stream that has stopped, or a burst of lost
+    /// packets, is late however large the offset, and raising for it would
+    /// leave playout needlessly far behind for good. So the offset is
+    /// raised after [`LATE_MS`] of blocks that were all late and through
+    /// which audio arrived at close to its usual rate, by the worst of them.
+    pub fn after_block(
+        &mut self,
+        margin_frames: i32,
+        arrived_frames: u32,
+        block_frames: u32,
+    ) -> bool {
         if margin_frames >= 0 || self.settle_left > 0 {
+            self.late = Late::default();
             return false;
         }
-        self.raise_to(self.frames + margin_frames.unsigned_abs() + self.headroom)
+        self.late.blocks += block_frames.max(1);
+        self.late.arrived = self.late.arrived.saturating_add(arrived_frames);
+        self.late.worst = self.late.worst.max(margin_frames.unsigned_abs());
+        if self.late.blocks < self.late_window {
+            return false;
+        }
+        let late = std::mem::take(&mut self.late);
+        // At least three quarters of the audio these blocks played arrived
+        // while they did.
+        if (late.arrived as u64) * 4 < (late.blocks as u64) * 3 {
+            return false;
+        }
+        self.raise_to(self.frames + late.worst + self.headroom)
     }
 
     fn raise_to(&mut self, frames: u32) -> bool {
@@ -550,12 +595,14 @@ mod tests {
     fn late_audio_raises_the_offset_and_it_never_comes_down() {
         let mut offset = LinkOffset::fixed(RATE, 40 * MS);
         settle(&mut offset, &[1000]);
-        assert!(!offset.after_block(5 * MS as i32));
+        assert!(!offset.after_block(5 * MS as i32, 512, 512));
         assert_eq!(offset.frames(), 40 * MS);
-        assert!(offset.after_block(-(4 * MS as i32)));
+        // Late in every block while the stream keeps arriving: short.
+        assert!(!offset.after_block(-(4 * MS as i32), 480, 512));
+        assert!(offset.after_block(-(4 * MS as i32), 528, 512));
         assert!(offset.frames() > 44 * MS, "{}", offset.frames());
         let raised = offset.frames();
-        assert!(!offset.after_block(30 * MS as i32));
+        assert!(!offset.after_block(30 * MS as i32, 512, 512));
         assert_eq!(offset.frames(), raised);
         assert_eq!(offset.raises(), 1);
     }
@@ -564,8 +611,50 @@ mod tests {
     fn the_offset_has_a_ceiling() {
         let mut offset = LinkOffset::fixed(RATE, 40 * MS);
         settle(&mut offset, &[1000]);
-        offset.after_block(-(10_000 * MS as i32));
+        offset.after_block(-(10_000 * MS as i32), 512, 512);
+        offset.after_block(-(10_000 * MS as i32), 512, 512);
         assert_eq!(offset.frames(), MAX_OFFSET_MS * MS);
+    }
+
+    #[test]
+    fn a_stream_that_stops_does_not_raise_the_offset() {
+        // Found on the Mac: when the sender stopped, every block was "late"
+        // and the offset climbed to its ceiling for good. Audio that is not
+        // arriving is not an offset that is too short.
+        let mut offset = LinkOffset::fixed(RATE, 40 * MS);
+        settle(&mut offset, &[1000]);
+        // The block the stream stops in gets part of its audio.
+        assert!(!offset.after_block(-200, 312, 512));
+        for block in 1..200 {
+            assert!(!offset.after_block(-200 - 512 * block, 0, 512));
+        }
+        assert_eq!(offset.frames(), 40 * MS);
+        assert_eq!(offset.raises(), 0);
+    }
+
+    #[test]
+    fn a_burst_of_lost_packets_does_not_raise_the_offset() {
+        let mut offset = LinkOffset::fixed(RATE, 40 * MS);
+        settle(&mut offset, &[1000]);
+        for _ in 0..3 {
+            for block in 0..5 {
+                assert!(!offset.after_block(-100 - 512 * block, 0, 512));
+            }
+            // The stream is back, all at once, and in time again.
+            for _ in 0..20 {
+                assert!(!offset.after_block(5 * MS as i32, 512, 512));
+            }
+        }
+        assert_eq!(offset.raises(), 0);
+    }
+
+    #[test]
+    fn late_audio_is_raised_by_the_worst_of_the_blocks_that_showed_it() {
+        let mut offset = LinkOffset::fixed(RATE, 40 * MS);
+        settle(&mut offset, &[1000]);
+        assert!(!offset.after_block(-(6 * MS as i32), 512, 512));
+        assert!(offset.after_block(-(3 * MS as i32), 512, 512));
+        assert!(offset.frames() >= 46 * MS, "{}", offset.frames());
     }
 
     #[test]
@@ -601,6 +690,7 @@ mod tests {
         let end = callback + seconds * RATE as f64;
         let mut silence_after_settling = 0u64;
         let mut settled = false;
+        let mut previous: Option<u32> = None;
         while callback < end {
             stream.deliver_until(callback - transit);
             let card = (ahead + 512.0).ceil() as u32 + (TAPS / 2) as u32;
@@ -623,7 +713,11 @@ mod tests {
                     let (next, _) = playout.position().unwrap();
                     let needed = next.wrapping_add((TAPS / 2) as u32);
                     let newest = stream.reader.head().unwrap();
-                    if offset.after_block(newest.wrapping_sub(needed) as i32) && follow {
+                    let arrived = newest.wrapping_sub(previous.unwrap_or(newest));
+                    previous = Some(newest);
+                    if offset.after_block(newest.wrapping_sub(needed) as i32, arrived, 512)
+                        && follow
+                    {
                         playout.restart();
                     }
                 }
