@@ -1,5 +1,5 @@
 [package]
-name = "aes67-proto"
+name = "paradiso-proto"
 description = "AES67 wire formats: RTP, linear PCM, SDP, SAP and PTPv2 messages. No I/O."
 edition.workspace = true
 license.workspace = true

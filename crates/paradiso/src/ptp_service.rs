@@ -7,7 +7,7 @@ use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use aes67_proto::ptp::{self, ClockIdentity, PortIdentity};
+use paradiso_proto::ptp::{self, ClockIdentity, PortIdentity};
 use socket2::SockRef;
 
 use crate::clock::ClockModel;

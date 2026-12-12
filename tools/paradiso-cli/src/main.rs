@@ -1,4 +1,4 @@
-//! `aes67`: discover streams, check the PTP clock, receive to a WAV file,
+//! `paradiso`: discover streams, check the PTP clock, receive to a WAV file,
 //! and send a test tone.
 
 mod wav;
@@ -10,17 +10,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use aes67::clock::{ClockModel, MediaClock};
-use aes67::discovery::{Directory, Event};
-use aes67::follower::{LockState, Status};
-use aes67::net::{self, local_now_ns};
-use aes67::proto::pcm::Encoding;
-use aes67::proto::sap;
-use aes67::proto::sdp::{RefClock, Sdp, StreamInfo};
-use aes67::ptp_service::PtpService;
-use aes67::receiver::{Receiver, ReceiverConfig};
-use aes67::sender::Packetizer;
 use clap::{Parser, Subcommand};
+use paradiso::clock::{ClockModel, MediaClock};
+use paradiso::discovery::{Directory, Event};
+use paradiso::follower::{LockState, Status};
+use paradiso::net::{self, local_now_ns};
+use paradiso::proto::pcm::Encoding;
+use paradiso::proto::sap;
+use paradiso::proto::sdp::{RefClock, Sdp, StreamInfo};
+use paradiso::ptp_service::PtpService;
+use paradiso::receiver::{Receiver, ReceiverConfig};
+use paradiso::sender::Packetizer;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -31,9 +31,9 @@ fn stopped() -> bool {
 }
 
 #[derive(Parser)]
-#[command(name = "aes67", version, about = "AES67 audio over IP tools")]
+#[command(name = "paradiso", version, about = "AES67 audio over IP tools")]
 struct Cli {
-    /// Address of the network interface to use (see `aes67 interfaces`)
+    /// Address of the network interface to use (see `paradiso interfaces`)
     #[arg(long, global = true)]
     interface: Option<Ipv4Addr>,
     /// PTP domain
@@ -79,7 +79,7 @@ enum Command {
     /// Send a test tone as an announced stream (L24, 48 kHz, 1 ms packets)
     Send {
         /// Announced stream name
-        #[arg(long, default_value = "aes67-rs tone")]
+        #[arg(long, default_value = "Paradiso tone")]
         name: String,
         /// Multicast group (default: 239.69.x.y from this machine's address)
         #[arg(long)]
@@ -601,7 +601,7 @@ fn send(
     let mut frame = next_packet(&model, local_now_ns());
     let mut next_sap = 0i64;
     let mut announcements = 0usize;
-    if !aes67::realtime::promote_current_thread(1_000_000, 100_000) {
+    if !paradiso::realtime::promote_current_thread(1_000_000, 100_000) {
         eprintln!("Real-time scheduling was refused; packet timing will be looser.");
     }
     let mut next_report = local_now_ns() + 1_000_000_000;

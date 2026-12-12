@@ -7,8 +7,8 @@
 //! that timestamp (the media clock minus the link offset) is the caller's
 //! job, which keeps this type free of any clock.
 
-use aes67_proto::pcm::{self, Encoding};
-use aes67_proto::rtp::{RtpError, RtpPacket};
+use paradiso_proto::pcm::{self, Encoding};
+use paradiso_proto::rtp::{RtpError, RtpPacket};
 
 /// Consecutive packets too old to store before the stream is taken to have
 /// restarted with new timestamps.

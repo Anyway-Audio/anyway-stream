@@ -21,4 +21,4 @@ pub mod realtime;
 pub mod receiver;
 pub mod sender;
 
-pub use aes67_proto as proto;
+pub use paradiso_proto as proto;

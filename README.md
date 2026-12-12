@@ -9,22 +9,22 @@ Dual-licensed under MIT or Apache-2.0.
 
 | Crate | What it is |
 |---|---|
-| `crates/aes67-proto` | Wire formats with no I/O and no dependencies: RTP, L16/L24 PCM, SDP (with the RFC 7273 clock attributes), SAP, PTPv2 messages |
-| `crates/aes67` | The engine: PTP follower, clock model, receiver, packetizer, SAP directory, plus sockets and real-time threads |
-| `tools/aes67-cli` | The `aes67` command: `interfaces`, `discover`, `ptp`, `receive`, `send` |
+| `crates/paradiso-proto` | Wire formats with no I/O and no dependencies: RTP, L16/L24 PCM, SDP (with the RFC 7273 clock attributes), SAP, PTPv2 messages |
+| `crates/paradiso` | The engine: PTP follower, clock model, receiver, packetizer, SAP directory, plus sockets and real-time threads |
+| `tools/paradiso-cli` | The `paradiso` command: `interfaces`, `discover`, `ptp`, `receive`, `send` |
 
 ## Trying it against hardware
 
-Use a wired interface on the same switch as the devices (`aes67 interfaces`
+Use a wired interface on the same switch as the devices (`paradiso interfaces`
 lists addresses; pass one with `--interface`). Dante devices need AES67 mode
 switched on in Dante Controller.
 
 ```
 cargo build --release
-target/release/aes67 discover                      # streams announced over SAP
-target/release/aes67 ptp                           # follow the grandmaster
-target/release/aes67 receive "name" --wav out.wav  # record a stream, report its health
-target/release/aes67 send                          # announce and send a 1 kHz tone
+target/release/paradiso discover                      # streams announced over SAP
+target/release/paradiso ptp                           # follow the grandmaster
+target/release/paradiso receive "name" --wav out.wav  # record a stream, report its health
+target/release/paradiso send                          # announce and send a 1 kHz tone
 ```
 
 ## State

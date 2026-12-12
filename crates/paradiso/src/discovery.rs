@@ -2,8 +2,8 @@
 
 use std::net::IpAddr;
 
-use aes67_proto::sap::SapPacket;
-use aes67_proto::sdp::{Sdp, StreamInfo};
+use paradiso_proto::sap::SapPacket;
+use paradiso_proto::sdp::{Sdp, StreamInfo};
 
 /// Announcements repeat about every 30 seconds; a session not heard for
 /// this long is taken to have gone.
@@ -113,7 +113,7 @@ impl Directory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aes67_proto::sap;
+    use paradiso_proto::sap;
     use std::net::Ipv4Addr;
 
     const ORIGIN: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 5);
