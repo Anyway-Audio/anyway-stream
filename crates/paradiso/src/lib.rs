@@ -31,5 +31,6 @@ pub mod receiver;
 pub mod resample;
 pub mod ring;
 pub mod sender;
+pub mod stream_clock;
 
 pub use paradiso_proto as proto;
