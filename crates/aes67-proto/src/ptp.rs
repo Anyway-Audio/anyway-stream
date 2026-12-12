@@ -1,0 +1,440 @@
+//! IEEE 1588-2008 (PTPv2) messages over UDP/IPv4.
+//!
+//! Covers the messages an end-to-end ordinary clock exchanges: Announce,
+//! Sync, Follow_Up, Delay_Req and Delay_Resp. Other message types parse to
+//! [`Message::Other`]. Times are nanoseconds on the PTP timescale (TAI) held
+//! in an `i64`, which is good until the year 2262.
+
+use core::fmt;
+use std::net::Ipv4Addr;
+
+/// Port for event messages (Sync, Delay_Req), which are timestamped.
+pub const EVENT_PORT: u16 = 319;
+/// Port for general messages (Announce, Follow_Up, Delay_Resp).
+pub const GENERAL_PORT: u16 = 320;
+/// The primary PTP multicast group.
+pub const MULTICAST: Ipv4Addr = Ipv4Addr::new(224, 0, 1, 129);
+
+pub const HEADER_LEN: usize = 34;
+/// Flag: the Sync's precise time follows in a Follow_Up.
+pub const FLAG_TWO_STEP: u16 = 0x0200;
+
+pub const SYNC: u8 = 0x0;
+pub const DELAY_REQ: u8 = 0x1;
+pub const FOLLOW_UP: u8 = 0x8;
+pub const DELAY_RESP: u8 = 0x9;
+pub const ANNOUNCE: u8 = 0xb;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PtpError {
+    Truncated,
+    /// Not PTP version 2. Dante's native clock is PTPv1 on the same group, so
+    /// this is routine on mixed networks.
+    UnsupportedVersion(u8),
+}
+
+impl fmt::Display for PtpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PtpError::Truncated => write!(f, "PTP message truncated"),
+            PtpError::UnsupportedVersion(v) => write!(f, "PTP version {v}, expected 2"),
+        }
+    }
+}
+
+impl std::error::Error for PtpError {}
+
+/// An EUI-64 clock identity, shown as `00-1D-C1-FF-FE-12-34-56`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub struct ClockIdentity(pub [u8; 8]);
+
+impl ClockIdentity {
+    /// Parses eight hex bytes separated by `-` or `:`.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut id = [0u8; 8];
+        let mut parts = text.split(['-', ':']);
+        for byte in &mut id {
+            let part = parts.next()?;
+            if part.len() != 2 {
+                return None;
+            }
+            *byte = u8::from_str_radix(part, 16).ok()?;
+        }
+        parts.next().is_none().then_some(ClockIdentity(id))
+    }
+}
+
+impl fmt::Display for ClockIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, byte) in self.0.iter().enumerate() {
+            if i > 0 {
+                write!(f, "-")?;
+            }
+            write!(f, "{byte:02X}")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for ClockIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PortIdentity {
+    pub clock: ClockIdentity,
+    pub port: u16,
+}
+
+impl PortIdentity {
+    fn read(b: &[u8]) -> Self {
+        let mut clock = [0u8; 8];
+        clock.copy_from_slice(&b[..8]);
+        PortIdentity {
+            clock: ClockIdentity(clock),
+            port: u16::from_be_bytes([b[8], b[9]]),
+        }
+    }
+
+    fn write(&self, out: &mut [u8]) {
+        out[..8].copy_from_slice(&self.clock.0);
+        out[8..10].copy_from_slice(&self.port.to_be_bytes());
+    }
+}
+
+fn read_timestamp_ns(b: &[u8]) -> i64 {
+    let seconds = u64::from_be_bytes([0, 0, b[0], b[1], b[2], b[3], b[4], b[5]]);
+    let nanos = u32::from_be_bytes([b[6], b[7], b[8], b[9]]);
+    (seconds as i64)
+        .wrapping_mul(1_000_000_000)
+        .wrapping_add(nanos as i64)
+}
+
+fn write_timestamp_ns(ns: i64, out: &mut [u8]) {
+    let ns = ns.max(0);
+    let seconds = (ns / 1_000_000_000) as u64;
+    let nanos = (ns % 1_000_000_000) as u32;
+    out[..6].copy_from_slice(&seconds.to_be_bytes()[2..]);
+    out[6..10].copy_from_slice(&nanos.to_be_bytes());
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Header {
+    pub message_type: u8,
+    pub domain: u8,
+    pub flags: u16,
+    /// Correction field as sent: nanoseconds scaled by 2^16.
+    pub correction: i64,
+    pub source: PortIdentity,
+    pub sequence_id: u16,
+    /// Log2 of the message interval in seconds; 0x7f when not applicable.
+    pub log_interval: i8,
+}
+
+impl Header {
+    /// The correction field in whole nanoseconds.
+    pub fn correction_ns(&self) -> i64 {
+        self.correction >> 16
+    }
+
+    pub fn two_step(&self) -> bool {
+        self.flags & FLAG_TWO_STEP != 0
+    }
+}
+
+/// The grandmaster description carried in an Announce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Announce {
+    pub origin_ns: i64,
+    pub utc_offset: i16,
+    pub priority1: u8,
+    pub clock_class: u8,
+    pub clock_accuracy: u8,
+    pub variance: u16,
+    pub priority2: u8,
+    pub grandmaster: ClockIdentity,
+    pub steps_removed: u16,
+    pub time_source: u8,
+}
+
+impl Announce {
+    /// Ordering key for the best master clock comparison: lower is better.
+    pub fn rank(&self) -> (u8, u8, u8, u16, u8, ClockIdentity) {
+        (
+            self.priority1,
+            self.clock_class,
+            self.clock_accuracy,
+            self.variance,
+            self.priority2,
+            self.grandmaster,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Message {
+    Sync {
+        origin_ns: i64,
+    },
+    DelayReq {
+        origin_ns: i64,
+    },
+    FollowUp {
+        precise_origin_ns: i64,
+    },
+    DelayResp {
+        receive_ns: i64,
+        requesting: PortIdentity,
+    },
+    Announce(Announce),
+    Other,
+}
+
+/// Parses one PTPv2 message.
+pub fn parse(buf: &[u8]) -> Result<(Header, Message), PtpError> {
+    if buf.len() < HEADER_LEN {
+        return Err(PtpError::Truncated);
+    }
+    let version = buf[1] & 0x0f;
+    if version != 2 {
+        return Err(PtpError::UnsupportedVersion(version));
+    }
+    let length = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+    if length < HEADER_LEN || length > buf.len() {
+        return Err(PtpError::Truncated);
+    }
+    let header = Header {
+        message_type: buf[0] & 0x0f,
+        domain: buf[4],
+        flags: u16::from_be_bytes([buf[6], buf[7]]),
+        correction: i64::from_be_bytes([
+            buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+        ]),
+        source: PortIdentity::read(&buf[20..30]),
+        sequence_id: u16::from_be_bytes([buf[30], buf[31]]),
+        log_interval: buf[33] as i8,
+    };
+    let body = &buf[HEADER_LEN..length];
+    let need = |n: usize| {
+        if body.len() < n {
+            Err(PtpError::Truncated)
+        } else {
+            Ok(())
+        }
+    };
+
+    let message = match header.message_type {
+        SYNC => {
+            need(10)?;
+            Message::Sync {
+                origin_ns: read_timestamp_ns(body),
+            }
+        }
+        DELAY_REQ => {
+            need(10)?;
+            Message::DelayReq {
+                origin_ns: read_timestamp_ns(body),
+            }
+        }
+        FOLLOW_UP => {
+            need(10)?;
+            Message::FollowUp {
+                precise_origin_ns: read_timestamp_ns(body),
+            }
+        }
+        DELAY_RESP => {
+            need(20)?;
+            Message::DelayResp {
+                receive_ns: read_timestamp_ns(body),
+                requesting: PortIdentity::read(&body[10..20]),
+            }
+        }
+        ANNOUNCE => {
+            need(30)?;
+            let mut grandmaster = [0u8; 8];
+            grandmaster.copy_from_slice(&body[19..27]);
+            Message::Announce(Announce {
+                origin_ns: read_timestamp_ns(body),
+                utc_offset: i16::from_be_bytes([body[10], body[11]]),
+                priority1: body[13],
+                clock_class: body[14],
+                clock_accuracy: body[15],
+                variance: u16::from_be_bytes([body[16], body[17]]),
+                priority2: body[18],
+                grandmaster: ClockIdentity(grandmaster),
+                steps_removed: u16::from_be_bytes([body[27], body[28]]),
+                time_source: body[29],
+            })
+        }
+        _ => Message::Other,
+    };
+    Ok((header, message))
+}
+
+/// Serialises a message. `header.message_type` is taken from `message`.
+///
+/// Returns `None` for [`Message::Other`], which has no defined body.
+pub fn write(header: &Header, message: &Message) -> Option<Vec<u8>> {
+    let (message_type, control, body_len) = match message {
+        Message::Sync { .. } => (SYNC, 0, 10),
+        Message::DelayReq { .. } => (DELAY_REQ, 1, 10),
+        Message::FollowUp { .. } => (FOLLOW_UP, 2, 10),
+        Message::DelayResp { .. } => (DELAY_RESP, 3, 20),
+        Message::Announce(_) => (ANNOUNCE, 5, 30),
+        Message::Other => return None,
+    };
+    let length = HEADER_LEN + body_len;
+    let mut out = vec![0u8; length];
+    out[0] = message_type;
+    out[1] = 2;
+    out[2..4].copy_from_slice(&(length as u16).to_be_bytes());
+    out[4] = header.domain;
+    out[6..8].copy_from_slice(&header.flags.to_be_bytes());
+    out[8..16].copy_from_slice(&header.correction.to_be_bytes());
+    header.source.write(&mut out[20..30]);
+    out[30..32].copy_from_slice(&header.sequence_id.to_be_bytes());
+    out[32] = control;
+    out[33] = header.log_interval as u8;
+
+    let body = &mut out[HEADER_LEN..];
+    match message {
+        Message::Sync { origin_ns } | Message::DelayReq { origin_ns } => {
+            write_timestamp_ns(*origin_ns, body)
+        }
+        Message::FollowUp { precise_origin_ns } => write_timestamp_ns(*precise_origin_ns, body),
+        Message::DelayResp {
+            receive_ns,
+            requesting,
+        } => {
+            write_timestamp_ns(*receive_ns, body);
+            requesting.write(&mut body[10..20]);
+        }
+        Message::Announce(a) => {
+            write_timestamp_ns(a.origin_ns, body);
+            body[10..12].copy_from_slice(&a.utc_offset.to_be_bytes());
+            body[13] = a.priority1;
+            body[14] = a.clock_class;
+            body[15] = a.clock_accuracy;
+            body[16..18].copy_from_slice(&a.variance.to_be_bytes());
+            body[18] = a.priority2;
+            body[19..27].copy_from_slice(&a.grandmaster.0);
+            body[27..29].copy_from_slice(&a.steps_removed.to_be_bytes());
+            body[29] = a.time_source;
+        }
+        Message::Other => unreachable!(),
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header(message_type: u8) -> Header {
+        Header {
+            message_type,
+            domain: 0,
+            flags: FLAG_TWO_STEP,
+            correction: 1234 << 16,
+            source: PortIdentity {
+                clock: ClockIdentity([0x00, 0x1d, 0xc1, 0xff, 0xfe, 0x12, 0x34, 0x56]),
+                port: 1,
+            },
+            sequence_id: 0xbeef,
+            log_interval: -3,
+        }
+    }
+
+    const NOW_NS: i64 = 1_797_000_000_123_456_789;
+
+    #[test]
+    fn every_message_round_trips() {
+        let announce = Announce {
+            origin_ns: 0,
+            utc_offset: 37,
+            priority1: 127,
+            clock_class: 248,
+            clock_accuracy: 0xfe,
+            variance: 0xffff,
+            priority2: 128,
+            grandmaster: ClockIdentity([1, 2, 3, 4, 5, 6, 7, 8]),
+            steps_removed: 1,
+            time_source: 0xa0,
+        };
+        let cases = [
+            (SYNC, Message::Sync { origin_ns: NOW_NS }),
+            (DELAY_REQ, Message::DelayReq { origin_ns: 0 }),
+            (
+                FOLLOW_UP,
+                Message::FollowUp {
+                    precise_origin_ns: NOW_NS,
+                },
+            ),
+            (
+                DELAY_RESP,
+                Message::DelayResp {
+                    receive_ns: NOW_NS,
+                    requesting: header(0).source,
+                },
+            ),
+            (ANNOUNCE, Message::Announce(announce)),
+        ];
+        for (message_type, message) in cases {
+            let bytes = write(&header(message_type), &message).unwrap();
+            let (h, m) = parse(&bytes).unwrap();
+            assert_eq!(h, header(message_type));
+            assert_eq!(m, message);
+            assert_eq!(h.correction_ns(), 1234);
+            assert!(h.two_step());
+        }
+    }
+
+    #[test]
+    fn sync_layout_matches_the_standard() {
+        let bytes = write(
+            &header(SYNC),
+            &Message::Sync {
+                origin_ns: 5_000_000_007,
+            },
+        )
+        .unwrap();
+        assert_eq!(bytes.len(), 44);
+        assert_eq!(
+            &bytes[..8],
+            &[0x00, 0x02, 0x00, 0x2c, 0x00, 0x00, 0x02, 0x00]
+        );
+        assert_eq!(
+            &bytes[20..30],
+            &[0x00, 0x1d, 0xc1, 0xff, 0xfe, 0x12, 0x34, 0x56, 0, 1]
+        );
+        assert_eq!(&bytes[30..34], &[0xbe, 0xef, 0x00, 0xfd]);
+        assert_eq!(&bytes[34..], &[0, 0, 0, 0, 0, 5, 0, 0, 0, 7]);
+    }
+
+    #[test]
+    fn rejects_version_one_and_short_input() {
+        let mut bytes = write(&header(SYNC), &Message::Sync { origin_ns: 0 }).unwrap();
+        assert_eq!(parse(&bytes[..43]), Err(PtpError::Truncated));
+        assert_eq!(parse(&bytes[..20]), Err(PtpError::Truncated));
+        bytes[1] = 1;
+        assert_eq!(parse(&bytes), Err(PtpError::UnsupportedVersion(1)));
+    }
+
+    #[test]
+    fn unknown_types_parse_as_other() {
+        let mut bytes = write(&header(SYNC), &Message::Sync { origin_ns: 0 }).unwrap();
+        bytes[0] = 0x0c; // signalling
+        assert_eq!(parse(&bytes).unwrap().1, Message::Other);
+    }
+
+    #[test]
+    fn clock_identity_text() {
+        let id = ClockIdentity([0x00, 0x1d, 0xc1, 0xff, 0xfe, 0x12, 0x34, 0x56]);
+        assert_eq!(id.to_string(), "00-1D-C1-FF-FE-12-34-56");
+        assert_eq!(ClockIdentity::parse("00-1d-c1-ff-fe-12-34-56"), Some(id));
+        assert_eq!(ClockIdentity::parse("00-1D-C1-FF-FE-12-34"), None);
+        assert_eq!(ClockIdentity::parse("00-1D-C1-FF-FE-12-34-56-78"), None);
+    }
+}

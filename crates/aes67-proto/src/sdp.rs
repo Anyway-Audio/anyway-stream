@@ -1,0 +1,576 @@
+//! Session descriptions (RFC 4566) with the clock attributes AES67 relies
+//! on (RFC 7273): `ts-refclk` names the reference clock and `mediaclk` ties
+//! RTP timestamps to it.
+//!
+//! [`Sdp`] is the description as written. [`StreamInfo`] is the view a
+//! receiver needs of one audio stream, and can be turned back into SDP.
+
+use core::fmt;
+use std::net::Ipv4Addr;
+
+use crate::pcm::Encoding;
+use crate::ptp::ClockIdentity;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SdpError(pub String);
+
+impl fmt::Display for SdpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SDP: {}", self.0)
+    }
+}
+
+impl std::error::Error for SdpError {}
+
+fn err<T>(message: impl Into<String>) -> Result<T, SdpError> {
+    Err(SdpError(message.into()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    pub username: String,
+    pub session_id: u64,
+    pub session_version: u64,
+    pub address: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Connection {
+    pub address: Ipv4Addr,
+    pub ttl: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attribute {
+    pub name: String,
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Media {
+    pub kind: String,
+    pub port: u16,
+    pub protocol: String,
+    pub formats: Vec<String>,
+    pub info: Option<String>,
+    pub connection: Option<Connection>,
+    pub attributes: Vec<Attribute>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sdp {
+    pub origin: Origin,
+    pub name: String,
+    pub info: Option<String>,
+    pub connection: Option<Connection>,
+    pub attributes: Vec<Attribute>,
+    pub media: Vec<Media>,
+}
+
+fn find<'a>(attributes: &'a [Attribute], name: &str) -> Option<&'a Attribute> {
+    attributes.iter().find(|a| a.name == name)
+}
+
+fn parse_connection(value: &str) -> Result<Connection, SdpError> {
+    let mut fields = value.split_whitespace();
+    let (net, kind, address) = (fields.next(), fields.next(), fields.next());
+    if net != Some("IN") || kind != Some("IP4") {
+        return err(format!("unsupported connection `{value}` (only IN IP4)"));
+    }
+    let mut parts = address.unwrap_or("").split('/');
+    let address = parts
+        .next()
+        .and_then(|a| a.parse().ok())
+        .ok_or_else(|| SdpError(format!("bad connection address in `{value}`")))?;
+    let ttl = parts.next().and_then(|t| t.parse().ok());
+    Ok(Connection { address, ttl })
+}
+
+impl Sdp {
+    pub fn parse(text: &str) -> Result<Sdp, SdpError> {
+        let mut version_seen = false;
+        let mut origin = None;
+        let mut name = String::new();
+        let mut info = None;
+        let mut connection = None;
+        let mut attributes = Vec::new();
+        let mut media: Vec<Media> = Vec::new();
+
+        for line in text.lines() {
+            let line = line.trim_end_matches('\r');
+            if line.is_empty() {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                return err(format!("line without `=`: `{line}`"));
+            };
+            match key {
+                "v" => {
+                    if value.trim() != "0" {
+                        return err(format!("version `{value}`, expected 0"));
+                    }
+                    version_seen = true;
+                }
+                "o" => {
+                    let f: Vec<&str> = value.split_whitespace().collect();
+                    if f.len() != 6 {
+                        return err(format!("origin needs six fields: `{value}`"));
+                    }
+                    let number = |s: &str| {
+                        s.parse::<u64>()
+                            .map_err(|_| SdpError(format!("bad origin number `{s}`")))
+                    };
+                    origin = Some(Origin {
+                        username: f[0].to_string(),
+                        session_id: number(f[1])?,
+                        session_version: number(f[2])?,
+                        address: f[5].to_string(),
+                    });
+                }
+                "s" => name = value.to_string(),
+                "i" => match media.last_mut() {
+                    Some(m) => m.info = Some(value.to_string()),
+                    None => info = Some(value.to_string()),
+                },
+                "c" => {
+                    let c = parse_connection(value)?;
+                    match media.last_mut() {
+                        Some(m) => m.connection = Some(c),
+                        None => connection = Some(c),
+                    }
+                }
+                "m" => {
+                    let f: Vec<&str> = value.split_whitespace().collect();
+                    if f.len() < 4 {
+                        return err(format!("media line too short: `{value}`"));
+                    }
+                    let port = f[1]
+                        .split('/')
+                        .next()
+                        .and_then(|p| p.parse().ok())
+                        .ok_or_else(|| SdpError(format!("bad media port `{}`", f[1])))?;
+                    media.push(Media {
+                        kind: f[0].to_string(),
+                        port,
+                        protocol: f[2].to_string(),
+                        formats: f[3..].iter().map(|s| s.to_string()).collect(),
+                        info: None,
+                        connection: None,
+                        attributes: Vec::new(),
+                    });
+                }
+                "a" => {
+                    let attribute = match value.split_once(':') {
+                        Some((n, v)) => Attribute {
+                            name: n.to_string(),
+                            value: Some(v.to_string()),
+                        },
+                        None => Attribute {
+                            name: value.to_string(),
+                            value: None,
+                        },
+                    };
+                    match media.last_mut() {
+                        Some(m) => m.attributes.push(attribute),
+                        None => attributes.push(attribute),
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if !version_seen {
+            return err("missing v= line");
+        }
+        let origin = origin.ok_or_else(|| SdpError("missing o= line".into()))?;
+        Ok(Sdp {
+            origin,
+            name,
+            info,
+            connection,
+            attributes,
+            media,
+        })
+    }
+
+    /// The audio streams this description offers that use an encoding this
+    /// crate handles. Other media sections are skipped.
+    pub fn streams(&self) -> Vec<StreamInfo> {
+        self.media.iter().filter_map(|m| self.stream(m)).collect()
+    }
+
+    fn stream(&self, media: &Media) -> Option<StreamInfo> {
+        if media.kind != "audio" {
+            return None;
+        }
+        let attribute = |name: &str| {
+            find(&media.attributes, name)
+                .or_else(|| find(&self.attributes, name))
+                .and_then(|a| a.value.as_deref())
+        };
+
+        let payload_type: u8 = media.formats.first()?.parse().ok()?;
+        // rtpmap:<pt> <encoding>/<rate>[/<channels>]
+        let rtpmap = media.attributes.iter().find_map(|a| {
+            let value = (a.name == "rtpmap").then_some(a.value.as_deref()?)?;
+            let (pt, format) = value.split_once(' ')?;
+            (pt.parse::<u8>().ok()? == payload_type).then_some(format.trim())
+        })?;
+        let mut parts = rtpmap.split('/');
+        let encoding = Encoding::from_name(parts.next()?)?;
+        let sample_rate: u32 = parts.next()?.parse().ok()?;
+        let channels: u16 = match parts.next() {
+            Some(c) => c.parse().ok()?,
+            None => 1,
+        };
+        if sample_rate == 0 || channels == 0 {
+            return None;
+        }
+
+        let frames_per_packet = attribute("ptime")
+            .and_then(|p| p.trim().parse::<f64>().ok())
+            .map(|ms| (ms * sample_rate as f64 / 1000.0).round() as u32)
+            .filter(|&frames| frames > 0)
+            .unwrap_or(sample_rate / 1000);
+
+        let connection = media.connection.or(self.connection)?;
+        let ref_clock = attribute("ts-refclk")
+            .map(RefClock::parse)
+            .unwrap_or(RefClock::Unknown);
+        let media_clock_offset = attribute("mediaclk").and_then(|value| {
+            let digits = value.trim().strip_prefix("direct=")?;
+            let end = digits
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(digits.len());
+            digits[..end].parse::<u32>().ok()
+        });
+        // source-filter: incl IN IP4 <dest> <source>
+        let source = attribute("source-filter")
+            .and_then(|v| v.split_whitespace().last())
+            .and_then(|s| s.parse().ok());
+
+        Some(StreamInfo {
+            name: self.name.clone(),
+            origin: self.origin.address.parse().unwrap_or(Ipv4Addr::UNSPECIFIED),
+            session_id: self.origin.session_id,
+            session_version: self.origin.session_version,
+            destination: connection.address,
+            port: media.port,
+            ttl: connection.ttl.unwrap_or(1),
+            payload_type,
+            encoding,
+            sample_rate,
+            channels,
+            frames_per_packet,
+            ref_clock,
+            media_clock_offset,
+            source,
+        })
+    }
+}
+
+/// The reference clock a stream's timestamps are taken from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefClock {
+    /// A specific PTP grandmaster in a specific domain.
+    Ptp {
+        grandmaster: ClockIdentity,
+        domain: u8,
+    },
+    /// Any PTP clock traceable to a primary reference (such as GPS).
+    PtpTraceable,
+    /// The sender's own free-running clock.
+    Local,
+    /// Something else, kept as written.
+    Other(String),
+    /// The description did not say.
+    Unknown,
+}
+
+impl RefClock {
+    fn parse(value: &str) -> RefClock {
+        let value = value.trim();
+        if value == "local" {
+            return RefClock::Local;
+        }
+        if let Some(ptp) = value.strip_prefix("ptp=") {
+            // <version>:<grandmaster>[:<domain>]  or  <version>:traceable
+            let mut parts = ptp.split(':');
+            let _version = parts.next();
+            match parts.next() {
+                Some("traceable") => return RefClock::PtpTraceable,
+                Some(id) => {
+                    if let Some(grandmaster) = ClockIdentity::parse(id) {
+                        let domain = parts.next().and_then(|d| d.parse().ok()).unwrap_or(0);
+                        return RefClock::Ptp {
+                            grandmaster,
+                            domain,
+                        };
+                    }
+                }
+                None => {}
+            }
+        }
+        RefClock::Other(value.to_string())
+    }
+}
+
+impl fmt::Display for RefClock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RefClock::Ptp {
+                grandmaster,
+                domain,
+            } => {
+                write!(f, "ptp=IEEE1588-2008:{grandmaster}:{domain}")
+            }
+            RefClock::PtpTraceable => write!(f, "ptp=IEEE1588-2008:traceable"),
+            RefClock::Local => write!(f, "local"),
+            RefClock::Other(text) => write!(f, "{text}"),
+            RefClock::Unknown => Ok(()),
+        }
+    }
+}
+
+/// What a receiver needs to know about one audio stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamInfo {
+    pub name: String,
+    /// The announcing device's address.
+    pub origin: Ipv4Addr,
+    pub session_id: u64,
+    pub session_version: u64,
+    /// Where the audio is sent: a multicast group, or a unicast address.
+    pub destination: Ipv4Addr,
+    pub port: u16,
+    pub ttl: u8,
+    pub payload_type: u8,
+    pub encoding: Encoding,
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// Audio frames in each packet: 48 for 1 ms at 48 kHz.
+    pub frames_per_packet: u32,
+    pub ref_clock: RefClock,
+    /// RTP timestamp at the reference clock's epoch (`mediaclk:direct=`).
+    pub media_clock_offset: Option<u32>,
+    /// The sender's address when the description restricts the source.
+    pub source: Option<Ipv4Addr>,
+}
+
+impl StreamInfo {
+    /// Packet time in microseconds.
+    pub fn packet_time_us(&self) -> u64 {
+        self.frames_per_packet as u64 * 1_000_000 / self.sample_rate as u64
+    }
+
+    fn ptime(&self) -> String {
+        let us = self.packet_time_us();
+        if us.is_multiple_of(1000) {
+            return (us / 1000).to_string();
+        }
+        let text = format!("{:.3}", us as f64 / 1000.0);
+        text.trim_end_matches('0').to_string()
+    }
+
+    /// The `o=` line, which is also the payload of a SAP deletion.
+    pub fn origin_line(&self) -> String {
+        format!(
+            "o=- {} {} IN IP4 {}\r\n",
+            self.session_id, self.session_version, self.origin
+        )
+    }
+
+    /// Writes the description in the form AES67 devices expect.
+    pub fn to_sdp(&self) -> String {
+        let mut sdp = String::from("v=0\r\n");
+        sdp += &self.origin_line();
+        sdp += &format!("s={}\r\n", self.name);
+        sdp += &format!("c=IN IP4 {}/{}\r\n", self.destination, self.ttl);
+        sdp += "t=0 0\r\n";
+        sdp += &format!("m=audio {} RTP/AVP {}\r\n", self.port, self.payload_type);
+        sdp += &format!(
+            "a=rtpmap:{} {}/{}/{}\r\n",
+            self.payload_type,
+            self.encoding.name(),
+            self.sample_rate,
+            self.channels
+        );
+        sdp += "a=recvonly\r\n";
+        sdp += &format!("a=ptime:{}\r\n", self.ptime());
+        if self.ref_clock != RefClock::Unknown {
+            sdp += &format!("a=ts-refclk:{}\r\n", self.ref_clock);
+        }
+        if let Some(offset) = self.media_clock_offset {
+            sdp += &format!("a=mediaclk:direct={offset}\r\n");
+        }
+        if let Some(source) = self.source {
+            sdp += &format!(
+                "a=source-filter: incl IN IP4 {} {}\r\n",
+                self.destination, source
+            );
+        }
+        sdp
+    }
+}
+
+impl fmt::Display for StreamInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let us = self.packet_time_us();
+        write!(
+            f,
+            "\"{}\"  {}:{}  {}/{}/{}  {}.{:03} ms",
+            self.name,
+            self.destination,
+            self.port,
+            self.encoding.name(),
+            self.sample_rate,
+            self.channels,
+            us / 1000,
+            us % 1000,
+        )?;
+        match &self.ref_clock {
+            RefClock::Ptp {
+                grandmaster,
+                domain,
+            } => {
+                write!(f, "  PTP {grandmaster} domain {domain}")
+            }
+            RefClock::PtpTraceable => write!(f, "  PTP traceable"),
+            RefClock::Local => write!(f, "  local clock"),
+            RefClock::Other(text) => write!(f, "  clock {text}"),
+            RefClock::Unknown => write!(f, "  clock not stated"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // In the form a Dante device in AES67 mode announces.
+    const DANTE: &str = "v=0\r\n\
+        o=- 1311738121 1311738121 IN IP4 192.168.1.50\r\n\
+        s=Stagebox : 2\r\n\
+        c=IN IP4 239.69.83.67/32\r\n\
+        t=0 0\r\n\
+        a=keywds:Dante\r\n\
+        m=audio 5004 RTP/AVP 97\r\n\
+        i=2 channels: Left, Right\r\n\
+        a=recvonly\r\n\
+        a=rtpmap:97 L24/48000/2\r\n\
+        a=ptime:1\r\n\
+        a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-FE-12-34-56:0\r\n\
+        a=mediaclk:direct=142410716\r\n";
+
+    // In the form a RAVENNA device announces: clock at session level,
+    // sub-millisecond packets, source filter.
+    const RAVENNA: &str = "v=0\n\
+        o=- 5 7 IN IP4 10.0.0.9\n\
+        s=Console out\n\
+        t=0 0\n\
+        a=clock-domain:PTPv2 0\n\
+        a=ts-refclk:ptp=IEEE1588-2008:traceable\n\
+        a=mediaclk:direct=0 rate=48000/1\n\
+        m=audio 5004/1 RTP/AVP 98\n\
+        c=IN IP4 239.1.2.3/15\n\
+        a=source-filter: incl IN IP4 239.1.2.3 10.0.0.9\n\
+        a=rtpmap:98 L24/48000/8\n\
+        a=framecount:6\n\
+        a=ptime:0.125\n\
+        a=sync-time:0\n\
+        m=video 6000 RTP/AVP 100\n\
+        a=rtpmap:100 raw/90000\n";
+
+    #[test]
+    fn reads_a_dante_announcement() {
+        let sdp = Sdp::parse(DANTE).unwrap();
+        assert_eq!(
+            sdp.media[0].info.as_deref(),
+            Some("2 channels: Left, Right")
+        );
+        let streams = sdp.streams();
+        assert_eq!(streams.len(), 1);
+        let s = &streams[0];
+        assert_eq!(s.name, "Stagebox : 2");
+        assert_eq!(s.origin, Ipv4Addr::new(192, 168, 1, 50));
+        assert_eq!(s.destination, Ipv4Addr::new(239, 69, 83, 67));
+        assert_eq!((s.port, s.ttl, s.payload_type), (5004, 32, 97));
+        assert_eq!(
+            (s.encoding, s.sample_rate, s.channels),
+            (Encoding::L24, 48_000, 2)
+        );
+        assert_eq!(s.frames_per_packet, 48);
+        assert_eq!(
+            s.ref_clock,
+            RefClock::Ptp {
+                grandmaster: ClockIdentity([0x00, 0x1d, 0xc1, 0xff, 0xfe, 0x12, 0x34, 0x56]),
+                domain: 0
+            }
+        );
+        assert_eq!(s.media_clock_offset, Some(142_410_716));
+        assert_eq!(s.source, None);
+    }
+
+    #[test]
+    fn reads_a_ravenna_announcement() {
+        let streams = Sdp::parse(RAVENNA).unwrap().streams();
+        assert_eq!(streams.len(), 1, "the video section is skipped");
+        let s = &streams[0];
+        assert_eq!(s.destination, Ipv4Addr::new(239, 1, 2, 3));
+        assert_eq!((s.ttl, s.payload_type, s.channels), (15, 98, 8));
+        assert_eq!(s.frames_per_packet, 6);
+        assert_eq!(s.packet_time_us(), 125);
+        assert_eq!(s.ref_clock, RefClock::PtpTraceable);
+        assert_eq!(s.media_clock_offset, Some(0));
+        assert_eq!(s.source, Some(Ipv4Addr::new(10, 0, 0, 9)));
+    }
+
+    #[test]
+    fn generated_sdp_reads_back_the_same() {
+        for text in [DANTE, RAVENNA] {
+            let original = Sdp::parse(text).unwrap().streams().remove(0);
+            let again = Sdp::parse(&original.to_sdp()).unwrap().streams().remove(0);
+            assert_eq!(original, again);
+        }
+    }
+
+    #[test]
+    fn packet_times_are_written_exactly() {
+        let mut s = Sdp::parse(DANTE).unwrap().streams().remove(0);
+        for (frames, text) in [
+            (48, "1"),
+            (6, "0.125"),
+            (12, "0.25"),
+            (16, "0.333"),
+            (192, "4"),
+        ] {
+            s.frames_per_packet = frames;
+            assert_eq!(s.ptime(), text);
+            let back = Sdp::parse(&s.to_sdp()).unwrap().streams().remove(0);
+            assert_eq!(back.frames_per_packet, frames);
+        }
+    }
+
+    #[test]
+    fn defaults_and_odd_clocks() {
+        let text = "v=0\no=- 1 1 IN IP4 10.0.0.1\ns=x\nc=IN IP4 10.0.0.2\n\
+                    m=audio 5004 RTP/AVP 96\na=rtpmap:96 L16/44100\n\
+                    a=ts-refclk:localmac=00-11-22-33-44-55\n";
+        let s = Sdp::parse(text).unwrap().streams().remove(0);
+        assert_eq!((s.encoding, s.channels, s.ttl), (Encoding::L16, 1, 1));
+        assert_eq!(s.frames_per_packet, 44, "1 ms when ptime is absent");
+        assert_eq!(
+            s.ref_clock,
+            RefClock::Other("localmac=00-11-22-33-44-55".into())
+        );
+        assert_eq!(s.media_clock_offset, None);
+    }
+
+    #[test]
+    fn rejects_malformed_descriptions() {
+        assert!(Sdp::parse("o=- 1 1 IN IP4 10.0.0.1\ns=x\n").is_err());
+        assert!(Sdp::parse("v=0\ns=x\n").is_err());
+        assert!(Sdp::parse("v=0\no=- 1 1 IN IP4 10.0.0.1\nnonsense\n").is_err());
+        assert!(Sdp::parse("v=0\no=- 1 1 IN IP4 10.0.0.1\nc=IN IP6 ff02::1\n").is_err());
+    }
+}

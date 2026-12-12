@@ -1,0 +1,660 @@
+//! A PTPv2 follower (slave-only ordinary clock, end-to-end delay mechanism)
+//! built for software timestamps.
+//!
+//! It never adjusts a clock. It keeps a [`ClockModel`] that maps this
+//! machine's monotonic time to PTP time, which is all a sender or receiver
+//! needs and works on systems where the system clock cannot be steered.
+//!
+//! The caller owns the sockets: pass every received message to
+//! [`Follower::handle_message`] with its arrival time, send what
+//! [`Follower::poll_delay_req`] returns, and report when it left with
+//! [`Follower::delay_req_sent`].
+
+use std::collections::VecDeque;
+
+use aes67_proto::ptp::{self, Announce, ClockIdentity, Header, Message, PortIdentity};
+
+use crate::clock::ClockModel;
+
+/// Sync measurements kept for the fit.
+const MAX_SAMPLES: usize = 256;
+/// Oldest Sync measurement kept, in nanoseconds.
+const WINDOW_NS: i64 = 16_000_000_000;
+/// Shortest span of measurements from which drift is estimated.
+const DRIFT_MIN_SPAN_NS: i64 = 2_000_000_000;
+/// Largest drift accepted; crystals are well inside this.
+const DRIFT_LIMIT: f64 = 500e-6;
+/// A measurement this far from the fit suggests the master's time stepped.
+const STEP_NS: i64 = 50_000_000;
+/// Consecutive such measurements before the fit is restarted.
+const STEP_STRIKES: u32 = 3;
+/// Path delay measurements kept; the smallest is used.
+const DELAY_WINDOW: usize = 16;
+/// Sync measurements needed, with a path delay, to call the clock locked.
+const LOCK_SAMPLES: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockState {
+    /// No master has announced itself in this domain.
+    NoMaster,
+    /// A master is present; measurements are still being gathered.
+    Locking,
+    Locked,
+}
+
+/// A snapshot for display and logging.
+#[derive(Debug, Clone, Copy)]
+pub struct Status {
+    pub state: LockState,
+    pub grandmaster: Option<ClockIdentity>,
+    pub master: Option<PortIdentity>,
+    pub announce: Option<Announce>,
+    /// One-way network delay to the master.
+    pub path_delay_ns: Option<i64>,
+    /// Scatter of Sync arrivals around the fit (RMS). This is the timestamp
+    /// noise the fit averages away, not the error of the clock itself.
+    pub jitter_ns: f64,
+    /// Master rate relative to the local clock, in parts per million.
+    pub drift_ppm: f64,
+    pub sync_count: u64,
+}
+
+struct Master {
+    port: PortIdentity,
+    announce: Announce,
+    last_seen_ns: i64,
+    timeout_ns: i64,
+}
+
+/// A least-squares line through (arrival time, origin time − arrival time).
+#[derive(Clone, Copy)]
+struct Fit {
+    x0: i64,
+    y0: i64,
+    drift: f64,
+    rms_ns: f64,
+}
+
+impl Fit {
+    fn at(&self, local_ns: i64) -> i64 {
+        self.y0 + ((local_ns - self.x0) as f64 * self.drift).round() as i64
+    }
+}
+
+pub struct Follower {
+    domain: u8,
+    identity: PortIdentity,
+    master: Option<Master>,
+    /// A two-step Sync waiting for its Follow_Up: sequence, arrival, correction.
+    pending_sync: Option<(u16, i64, i64)>,
+    /// (arrival, origin − arrival) for each Sync. Not corrected for path
+    /// delay, so the fit through them reads low by exactly that delay.
+    samples: VecDeque<(i64, i64)>,
+    fit: Option<Fit>,
+    step_strikes: u32,
+    delays: VecDeque<i64>,
+    delay_ns: Option<i64>,
+    delay_sequence: u16,
+    /// A Delay_Req waiting for its response: sequence, departure.
+    pending_delay: Option<(u16, i64)>,
+    next_delay_req_ns: i64,
+    delay_interval_ns: i64,
+    sync_count: u64,
+}
+
+impl Follower {
+    pub fn new(domain: u8, identity: PortIdentity) -> Self {
+        Follower {
+            domain,
+            identity,
+            master: None,
+            pending_sync: None,
+            samples: VecDeque::new(),
+            fit: None,
+            step_strikes: 0,
+            delays: VecDeque::new(),
+            delay_ns: None,
+            delay_sequence: 0,
+            pending_delay: None,
+            next_delay_req_ns: 0,
+            delay_interval_ns: 1_000_000_000,
+            sync_count: 0,
+        }
+    }
+
+    /// Feeds one message from either PTP port. `rx_local_ns` is when it
+    /// arrived; it only matters for Sync but should always be supplied.
+    /// Messages that are malformed, PTPv1, or from another domain are ignored.
+    pub fn handle_message(&mut self, buf: &[u8], rx_local_ns: i64) {
+        let Ok((header, message)) = ptp::parse(buf) else {
+            return;
+        };
+        if header.domain != self.domain || header.source == self.identity {
+            return;
+        }
+        if let Message::Announce(announce) = message {
+            self.handle_announce(&header, announce, rx_local_ns);
+            return;
+        }
+        if self.master.as_ref().map(|m| m.port) != Some(header.source) {
+            return;
+        }
+        match message {
+            Message::Sync { origin_ns } => {
+                if header.two_step() {
+                    self.pending_sync =
+                        Some((header.sequence_id, rx_local_ns, header.correction_ns()));
+                } else {
+                    self.add_sample(origin_ns + header.correction_ns(), rx_local_ns);
+                }
+            }
+            Message::FollowUp { precise_origin_ns } => {
+                if let Some((sequence, rx, correction)) = self.pending_sync {
+                    if sequence == header.sequence_id {
+                        self.pending_sync = None;
+                        let origin = precise_origin_ns + correction + header.correction_ns();
+                        self.add_sample(origin, rx);
+                    }
+                }
+            }
+            Message::DelayResp {
+                receive_ns,
+                requesting,
+            } => {
+                if requesting != self.identity {
+                    return;
+                }
+                let Some((sequence, tx)) = self.pending_delay else {
+                    return;
+                };
+                if sequence != header.sequence_id {
+                    return;
+                }
+                self.pending_delay = None;
+                // The master states how often it will accept requests.
+                let log = header.log_interval.clamp(-3, 3);
+                self.delay_interval_ns = (1_000_000_000f64 * 2f64.powi(log as i32)) as i64;
+                self.add_delay(receive_ns - header.correction_ns(), tx);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_announce(&mut self, header: &Header, announce: Announce, now_ns: i64) {
+        let adopt = match &self.master {
+            None => true,
+            Some(m) => m.port == header.source || announce.rank() < m.announce.rank(),
+        };
+        if !adopt {
+            return;
+        }
+        if self.master.as_ref().map(|m| m.port) != Some(header.source) {
+            self.reset_measurements();
+        }
+        let interval_s = 2f64.powi(header.log_interval.clamp(-4, 4) as i32);
+        let timeout_ns = ((4.0 * interval_s).max(6.0) * 1e9) as i64;
+        self.master = Some(Master {
+            port: header.source,
+            announce,
+            last_seen_ns: now_ns,
+            timeout_ns,
+        });
+    }
+
+    fn reset_measurements(&mut self) {
+        self.pending_sync = None;
+        self.pending_delay = None;
+        self.samples.clear();
+        self.fit = None;
+        self.step_strikes = 0;
+        self.delays.clear();
+        self.delay_ns = None;
+    }
+
+    /// Records a Sync that left the master at `origin_ns` (PTP time) and
+    /// arrived at `rx_ns` (local time).
+    fn add_sample(&mut self, origin_ns: i64, rx_ns: i64) {
+        let y = origin_ns - rx_ns;
+        if let Some(fit) = &self.fit {
+            if (y - fit.at(rx_ns)).abs() > STEP_NS {
+                self.step_strikes += 1;
+                if self.step_strikes < STEP_STRIKES {
+                    return;
+                }
+                // The master's time really moved: start again from here.
+                self.reset_measurements();
+            } else {
+                self.step_strikes = 0;
+            }
+        }
+        self.sync_count += 1;
+        self.samples.push_back((rx_ns, y));
+        while self.samples.len() > MAX_SAMPLES
+            || self
+                .samples
+                .front()
+                .is_some_and(|&(x, _)| rx_ns - x > WINDOW_NS)
+        {
+            self.samples.pop_front();
+        }
+        self.fit = Some(self.compute_fit());
+    }
+
+    fn compute_fit(&self) -> Fit {
+        let &(x0, y_base) = self.samples.back().expect("at least one sample");
+        let points: Vec<(f64, f64)> = self
+            .samples
+            .iter()
+            .map(|&(x, y)| ((x - x0) as f64, (y - y_base) as f64))
+            .collect();
+        let span_ns = x0 - self.samples.front().map_or(x0, |&(x, _)| x);
+        let with_drift = points.len() >= 4 && span_ns >= DRIFT_MIN_SPAN_NS;
+
+        let line = |points: &[(f64, f64)]| -> (f64, f64) {
+            let n = points.len() as f64;
+            let mean_x = points.iter().map(|p| p.0).sum::<f64>() / n;
+            let mean_y = points.iter().map(|p| p.1).sum::<f64>() / n;
+            let sxx: f64 = points.iter().map(|p| (p.0 - mean_x).powi(2)).sum();
+            let sxy: f64 = points.iter().map(|p| (p.0 - mean_x) * (p.1 - mean_y)).sum();
+            let slope = if with_drift && sxx > 0.0 {
+                (sxy / sxx).clamp(-DRIFT_LIMIT, DRIFT_LIMIT)
+            } else {
+                0.0
+            };
+            (slope, mean_y - slope * mean_x)
+        };
+        let rms = |points: &[(f64, f64)], (slope, intercept): (f64, f64)| -> f64 {
+            let sum: f64 = points
+                .iter()
+                .map(|p| (p.1 - (intercept + slope * p.0)).powi(2))
+                .sum();
+            (sum / points.len() as f64).sqrt()
+        };
+
+        let mut fitted = line(&points);
+        let mut scatter = rms(&points, fitted);
+        // Fit again without the stragglers: a packet delayed in a switch or
+        // in this machine's network stack lands far from the line.
+        if scatter > 0.0 {
+            let (slope, intercept) = fitted;
+            let kept: Vec<(f64, f64)> = points
+                .iter()
+                .copied()
+                .filter(|p| (p.1 - (intercept + slope * p.0)).abs() <= 2.0 * scatter)
+                .collect();
+            if kept.len() >= 4 && kept.len() < points.len() {
+                fitted = line(&kept);
+                scatter = rms(&kept, fitted);
+            }
+        }
+        Fit {
+            x0,
+            y0: y_base + fitted.1.round() as i64,
+            drift: fitted.0,
+            rms_ns: scatter,
+        }
+    }
+
+    /// Records a delay exchange: our request left at `tx_ns` (local time)
+    /// and reached the master at `receive_ns` (PTP time).
+    fn add_delay(&mut self, receive_ns: i64, tx_ns: i64) {
+        let Some(fit) = &self.fit else {
+            return;
+        };
+        // The fit reads (true offset − delay), and the request measures
+        // (true offset + delay), so the difference is twice the delay.
+        let delay = ((receive_ns - tx_ns) - fit.at(tx_ns)) / 2;
+        self.delays.push_back(delay.max(0));
+        if self.delays.len() > DELAY_WINDOW {
+            self.delays.pop_front();
+        }
+        // Queueing only ever adds delay, so the smallest is nearest the truth.
+        self.delay_ns = self.delays.iter().copied().min();
+    }
+
+    /// Returns a Delay_Req to send to the master's event port when one is
+    /// due, with its sequence number. Also drops a master that has gone
+    /// quiet, so call this regularly even when nothing is received.
+    pub fn poll_delay_req(&mut self, now_local_ns: i64) -> Option<(Vec<u8>, u16)> {
+        if self
+            .master
+            .as_ref()
+            .is_some_and(|m| now_local_ns - m.last_seen_ns > m.timeout_ns)
+        {
+            self.master = None;
+            self.reset_measurements();
+        }
+        self.master.as_ref()?;
+        if self.fit.is_none() || now_local_ns < self.next_delay_req_ns {
+            return None;
+        }
+        self.next_delay_req_ns = now_local_ns + self.delay_interval_ns;
+        self.delay_sequence = self.delay_sequence.wrapping_add(1);
+        let header = Header {
+            message_type: ptp::DELAY_REQ,
+            domain: self.domain,
+            flags: 0,
+            correction: 0,
+            source: self.identity,
+            sequence_id: self.delay_sequence,
+            log_interval: 0x7f,
+        };
+        let bytes = ptp::write(&header, &Message::DelayReq { origin_ns: 0 })?;
+        Some((bytes, self.delay_sequence))
+    }
+
+    /// Reports when the Delay_Req with this sequence number left.
+    pub fn delay_req_sent(&mut self, sequence: u16, tx_local_ns: i64) {
+        self.pending_delay = Some((sequence, tx_local_ns));
+    }
+
+    /// The current map from local time to PTP time, once any Sync has been
+    /// measured. Before the first delay exchange it reads late by the
+    /// network delay.
+    pub fn clock(&self) -> Option<ClockModel> {
+        let fit = self.fit.as_ref()?;
+        Some(ClockModel {
+            local_ref: fit.x0,
+            ptp_ref: fit.x0 + fit.y0 + self.delay_ns.unwrap_or(0),
+            drift: fit.drift,
+        })
+    }
+
+    pub fn locked(&self) -> bool {
+        self.master.is_some() && self.samples.len() >= LOCK_SAMPLES && self.delay_ns.is_some()
+    }
+
+    pub fn status(&self) -> Status {
+        let state = match &self.master {
+            None => LockState::NoMaster,
+            Some(_) if self.locked() => LockState::Locked,
+            Some(_) => LockState::Locking,
+        };
+        Status {
+            state,
+            grandmaster: self.master.as_ref().map(|m| m.announce.grandmaster),
+            master: self.master.as_ref().map(|m| m.port),
+            announce: self.master.as_ref().map(|m| m.announce),
+            path_delay_ns: self.delay_ns,
+            jitter_ns: self.fit.map_or(0.0, |f| f.rms_ns),
+            drift_ppm: self.fit.map_or(0.0, |f| f.drift * 1e6),
+            sync_count: self.sync_count,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PTP_START: i64 = 1_797_000_000_000_000_000;
+    const DELAY_NS: i64 = 150_000;
+
+    fn port(last: u8) -> PortIdentity {
+        PortIdentity {
+            clock: ClockIdentity([0, 0x1d, 0xc1, 0xff, 0xfe, 0, 0, last]),
+            port: 1,
+        }
+    }
+
+    fn announce(priority1: u8, grandmaster: PortIdentity) -> Announce {
+        Announce {
+            origin_ns: 0,
+            utc_offset: 37,
+            priority1,
+            clock_class: 248,
+            clock_accuracy: 0xfe,
+            variance: 0xffff,
+            priority2: 128,
+            grandmaster: grandmaster.clock,
+            steps_removed: 0,
+            time_source: 0xa0,
+        }
+    }
+
+    /// A master whose clock runs `drift` fast relative to the follower's,
+    /// reached over a link with a fixed delay plus random receive lateness.
+    struct Network {
+        master: PortIdentity,
+        priority1: u8,
+        drift: f64,
+        jitter_ns: i64,
+        two_step: bool,
+        sequence: u16,
+        seed: u64,
+    }
+
+    impl Network {
+        fn new(master: PortIdentity) -> Self {
+            Network {
+                master,
+                priority1: 128,
+                drift: 0.0,
+                jitter_ns: 0,
+                two_step: true,
+                sequence: 0,
+                seed: 0x9e37_79b9_7f4a_7c15,
+            }
+        }
+
+        fn ptp_at(&self, local_ns: i64) -> i64 {
+            PTP_START + local_ns + (local_ns as f64 * self.drift) as i64
+        }
+
+        fn lateness(&mut self) -> i64 {
+            if self.jitter_ns == 0 {
+                return 0;
+            }
+            self.seed = self
+                .seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            ((self.seed >> 33) as i64) % self.jitter_ns
+        }
+
+        fn header(&self, message_type: u8, sequence: u16) -> Header {
+            Header {
+                message_type,
+                domain: 0,
+                flags: if self.two_step { ptp::FLAG_TWO_STEP } else { 0 },
+                correction: 0,
+                source: self.master,
+                sequence_id: sequence,
+                log_interval: -3,
+            }
+        }
+
+        fn send_announce(&self, follower: &mut Follower, now: i64) {
+            let message = Message::Announce(announce(self.priority1, self.master));
+            let bytes = ptp::write(&self.header(ptp::ANNOUNCE, 0), &message).unwrap();
+            follower.handle_message(&bytes, now);
+        }
+
+        /// One Sync sent at local time `now`, and a delay exchange if due.
+        fn tick(&mut self, follower: &mut Follower, now: i64) {
+            self.sequence = self.sequence.wrapping_add(1);
+            let origin = self.ptp_at(now);
+            let arrival = now + DELAY_NS + self.lateness();
+            if self.two_step {
+                let sync = ptp::write(
+                    &self.header(ptp::SYNC, self.sequence),
+                    &Message::Sync { origin_ns: 0 },
+                )
+                .unwrap();
+                follower.handle_message(&sync, arrival);
+                let follow_up = ptp::write(
+                    &self.header(ptp::FOLLOW_UP, self.sequence),
+                    &Message::FollowUp {
+                        precise_origin_ns: origin,
+                    },
+                )
+                .unwrap();
+                follower.handle_message(&follow_up, arrival + 1_000);
+            } else {
+                let sync = ptp::write(
+                    &self.header(ptp::SYNC, self.sequence),
+                    &Message::Sync { origin_ns: origin },
+                )
+                .unwrap();
+                follower.handle_message(&sync, arrival);
+            }
+
+            if let Some((request, sequence)) = follower.poll_delay_req(arrival) {
+                let (request_header, _) = ptp::parse(&request).unwrap();
+                assert_eq!(request_header.message_type, ptp::DELAY_REQ);
+                follower.delay_req_sent(sequence, arrival);
+                let late = self.lateness();
+                let received = self.ptp_at(arrival + DELAY_NS + late);
+                let mut response_header = self.header(ptp::DELAY_RESP, sequence);
+                response_header.log_interval = 0;
+                let response = ptp::write(
+                    &response_header,
+                    &Message::DelayResp {
+                        receive_ns: received,
+                        requesting: request_header.source,
+                    },
+                )
+                .unwrap();
+                follower.handle_message(&response, arrival + 2 * DELAY_NS);
+            }
+        }
+
+        /// Runs Sync at 8 per second from `start` for `seconds`.
+        fn run(&mut self, follower: &mut Follower, start: i64, seconds: i64) -> i64 {
+            let mut now = start;
+            for step in 0..seconds * 8 {
+                if step % 8 == 0 {
+                    self.send_announce(follower, now);
+                }
+                self.tick(follower, now);
+                now += 125_000_000;
+            }
+            now
+        }
+    }
+
+    fn error_ns(follower: &Follower, network: &Network, local_ns: i64) -> i64 {
+        follower.clock().unwrap().ptp_ns(local_ns) - network.ptp_at(local_ns)
+    }
+
+    #[test]
+    fn locks_exactly_on_a_clean_link() {
+        for two_step in [true, false] {
+            let mut network = Network::new(port(1));
+            network.drift = 23e-6;
+            network.two_step = two_step;
+            let mut follower = Follower::new(0, port(9));
+            assert_eq!(follower.status().state, LockState::NoMaster);
+            let end = network.run(&mut follower, 0, 10);
+
+            assert!(follower.locked());
+            let status = follower.status();
+            assert_eq!(status.state, LockState::Locked);
+            assert_eq!(status.grandmaster, Some(port(1).clock));
+            assert!((status.path_delay_ns.unwrap() - DELAY_NS).abs() < 100);
+            assert!(
+                (status.drift_ppm - 23.0).abs() < 0.1,
+                "drift {}",
+                status.drift_ppm
+            );
+            // Now, and predicted half a second ahead.
+            assert!(error_ns(&follower, &network, end).abs() < 500);
+            assert!(error_ns(&follower, &network, end + 500_000_000).abs() < 500);
+        }
+    }
+
+    #[test]
+    fn rides_through_software_timestamp_noise() {
+        let mut network = Network::new(port(1));
+        network.drift = -41e-6;
+        network.jitter_ns = 300_000; // each arrival up to 0.3 ms late
+        let mut follower = Follower::new(0, port(9));
+        let end = network.run(&mut follower, 0, 20);
+
+        let status = follower.status();
+        assert!(follower.locked());
+        assert!(
+            (status.drift_ppm + 41.0).abs() < 5.0,
+            "drift {}",
+            status.drift_ppm
+        );
+        // Lateness is one-sided, so the fit sits about its mean (150 µs)
+        // late, less what the delay measurement absorbs.
+        let error = error_ns(&follower, &network, end);
+        assert!(error.abs() < 200_000, "error {error} ns");
+    }
+
+    #[test]
+    fn ignores_other_domains_and_lesser_masters() {
+        let mut best = Network::new(port(1));
+        best.priority1 = 100;
+        let mut lesser = Network::new(port(2));
+        lesser.priority1 = 200;
+        let mut follower = Follower::new(0, port(9));
+
+        // The lesser master is heard first and followed.
+        lesser.run(&mut follower, 0, 2);
+        assert_eq!(follower.status().master, Some(port(2)));
+        // A better one appears and takes over; the old one's Sync is ignored.
+        let end = best.run(&mut follower, 2_000_000_000, 4);
+        assert_eq!(follower.status().master, Some(port(1)));
+        let count = follower.status().sync_count;
+        lesser.send_announce(&mut follower, end);
+        lesser.tick(&mut follower, end);
+        assert_eq!(follower.status().master, Some(port(1)));
+        assert_eq!(follower.status().sync_count, count);
+
+        // Another domain is never heard at all.
+        let mut other = Follower::new(5, port(9));
+        best.run(&mut other, 0, 2);
+        assert_eq!(other.status().state, LockState::NoMaster);
+        assert!(other.clock().is_none());
+    }
+
+    #[test]
+    fn drops_a_master_that_goes_quiet() {
+        let mut network = Network::new(port(1));
+        let mut follower = Follower::new(0, port(9));
+        let end = network.run(&mut follower, 0, 5);
+        assert!(follower.locked());
+        assert!(follower.poll_delay_req(end + 7_000_000_000).is_none());
+        assert_eq!(follower.status().state, LockState::NoMaster);
+        assert!(follower.clock().is_none());
+    }
+
+    #[test]
+    fn follows_a_step_in_the_masters_time() {
+        let mut network = Network::new(port(1));
+        let mut follower = Follower::new(0, port(9));
+        let mut now = network.run(&mut follower, 0, 5);
+        assert!(error_ns(&follower, &network, now).abs() < 500);
+
+        // The master jumps one second; a new Network continues its identity.
+        let mut stepped = Network::new(port(1));
+        stepped.sequence = network.sequence;
+        let jump = 1_000_000_000;
+        let ptp_at = |local: i64| PTP_START + jump + local;
+        for _ in 0..40 {
+            stepped.sequence = stepped.sequence.wrapping_add(1);
+            let sync = ptp::write(
+                &stepped.header(ptp::SYNC, stepped.sequence),
+                &Message::Sync { origin_ns: 0 },
+            )
+            .unwrap();
+            follower.handle_message(&sync, now + DELAY_NS);
+            let follow_up = ptp::write(
+                &stepped.header(ptp::FOLLOW_UP, stepped.sequence),
+                &Message::FollowUp {
+                    precise_origin_ns: ptp_at(now),
+                },
+            )
+            .unwrap();
+            follower.handle_message(&follow_up, now + DELAY_NS);
+            now += 125_000_000;
+        }
+        // No delay exchange has run since the step, so the model reads late
+        // by the path delay and nothing more.
+        let error = follower.clock().unwrap().ptp_ns(now) - ptp_at(now);
+        assert!((error + DELAY_NS).abs() < 500, "error {error} ns");
+    }
+}
