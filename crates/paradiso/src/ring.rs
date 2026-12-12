@@ -10,7 +10,7 @@
 //!
 //! Neither uses `unsafe`: every shared word is an atomic.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::playout::FrameSource;
@@ -25,6 +25,9 @@ const NO_HEAD: u64 = u64::MAX;
 
 struct Shared {
     samples: Box<[AtomicU32]>,
+    /// For each frame slot, whether audio was put there: silence that
+    /// was sent is audio, silence left where a packet never came is not.
+    written: Box<[AtomicBool]>,
     mask: usize,
     channels: usize,
     /// One past the newest frame held, or `NO_HEAD`.
@@ -47,6 +50,7 @@ pub fn ring(channels: usize, capacity_frames: usize) -> (RingWriter, RingReader)
         samples: (0..capacity * channels)
             .map(|_| AtomicU32::new(0))
             .collect(),
+        written: (0..capacity).map(|_| AtomicBool::new(false)).collect(),
         mask: capacity - 1,
         channels,
         head: AtomicU64::new(NO_HEAD),
@@ -168,8 +172,9 @@ impl RingWriter {
     fn store(&self, position: u32, samples: &[f32]) {
         let shared = &*self.shared;
         for (index, frame) in samples.chunks_exact(shared.channels).enumerate() {
-            let slot =
-                (position.wrapping_add(index as u32) as usize & shared.mask) * shared.channels;
+            let frame_slot = position.wrapping_add(index as u32) as usize & shared.mask;
+            shared.written[frame_slot].store(true, ORDER);
+            let slot = frame_slot * shared.channels;
             for (cell, sample) in shared.samples[slot..slot + shared.channels]
                 .iter()
                 .zip(frame)
@@ -182,7 +187,9 @@ impl RingWriter {
     fn clear(&self, from: u32, frames: usize) {
         let shared = &*self.shared;
         for index in 0..frames {
-            let slot = (from.wrapping_add(index as u32) as usize & shared.mask) * shared.channels;
+            let frame_slot = from.wrapping_add(index as u32) as usize & shared.mask;
+            shared.written[frame_slot].store(false, ORDER);
+            let slot = frame_slot * shared.channels;
             for cell in &shared.samples[slot..slot + shared.channels] {
                 cell.store(0, ORDER);
             }
@@ -257,9 +264,41 @@ impl RingReader {
     }
 }
 
+impl RingReader {
+    /// Marks, for the frames starting at `position`, audio that was lost:
+    /// frames the ring holds, behind the newest, that were never written.
+    /// Frames that have not come yet are not lost, nor are frames from
+    /// before the ring's oldest. Counts no underruns.
+    pub fn lost_frames(&self, position: u32, lost: &mut [bool]) {
+        let shared = &*self.shared;
+        let Some(head) = self.head() else {
+            lost.fill(false);
+            return;
+        };
+        for (index, lost) in lost.iter_mut().enumerate() {
+            let at = position.wrapping_add(index as u32);
+            let age = head.wrapping_sub(at) as i32;
+            *lost = age > 0
+                && age as usize <= shared.capacity()
+                && !shared.written[at as usize & shared.mask].load(ORDER);
+        }
+        // As in `read`: anything now below the floor is not held.
+        let floor = shared.floor.load(ORDER);
+        let stale = floor.wrapping_sub(position) as i32;
+        if stale > 0 {
+            let stale = (stale as usize).min(lost.len());
+            lost[..stale].fill(false);
+        }
+    }
+}
+
 impl FrameSource for RingReader {
     fn read_frames(&mut self, position: u32, out: &mut [f32]) {
         self.read(position, out);
+    }
+
+    fn lost_frames(&mut self, position: u32, lost: &mut [bool]) {
+        RingReader::lost_frames(self, position, lost);
     }
 }
 
@@ -398,6 +437,29 @@ mod tests {
         let got = read(&mut reader, 160, 100);
         assert!((0..36).all(|i| got[i] == 0.0));
         assert!((36..100).all(|i| got[i] == value(160 + i as u32)));
+    }
+
+    #[test]
+    fn the_reader_marks_lost_frames_but_not_future_ones() {
+        let (mut writer, reader) = ring(1, 64);
+        // Real silence is audio like any other.
+        writer.put(0, &[0.0; 8]);
+        writer.put(16, &[0.5; 8]);
+        let mut lost = [true; 32];
+        reader.lost_frames(0, &mut lost);
+        for (frame, lost) in lost.iter().enumerate() {
+            assert_eq!(*lost, (8..16).contains(&frame), "frame {frame}");
+        }
+        assert_eq!(reader.underrun_frames(), 0);
+        // A late packet fills the hole.
+        writer.put(8, &[0.5; 8]);
+        reader.lost_frames(0, &mut lost);
+        assert_eq!(lost, [false; 32]);
+        // Before the first frame ever written, nothing was lost.
+        let (mut writer, reader) = ring(1, 64);
+        writer.put(100, &[0.5; 8]);
+        reader.lost_frames(90, &mut lost);
+        assert_eq!(lost, [false; 32]);
     }
 
     #[test]
