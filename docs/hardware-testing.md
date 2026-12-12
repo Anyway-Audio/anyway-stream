@@ -24,18 +24,30 @@ status) cannot be done while the adapter is on the Linux machine.
 |---|---|
 | Follow the AVIO's PTP clock | Pass. Locks in a few seconds; jitter 40-100 µs with the USB adapter and kernel arrival timestamps. The AVIO announces priority 249/120, class 248. |
 | Find its stream over SAP | Pass. Listed as L24/48000/2, 1 ms, port 5004, group 239.69.x.x. |
-| Receive it for 30 s | Pass on transport: 29,976 packets, none lost, late or reordered; packets arrive 1-2 ms after their timestamps. Audio was silent (see below). |
+| Receive it with a tone playing into the AVIO, 45 s | Pass. 44,980 packets, none lost, late or reordered, no gaps; PTP jitter 25-33 µs. The received tone is 1000.0000 Hz at -20.0 dBFS with no breaks. The AVIO's USB side is 16-bit, so a 24-bit file is rounded on the way in. |
+| Send to the AVIO | Open. Paradiso's announcement is on the wire and well formed, but Dante Controller did not list it. See "Known problems". |
 
-Not yet checked: receiving real audio, sending to the AVIO, clock roles,
-long runs, anything on Linux.
+Not yet checked: the AVIO accepting our stream, clock roles, long runs,
+anything on Linux.
 
 ## Known problems
 
 - **The AVIO does not appear as a sound card on a Mac when it is powered
   over PoE.** It then supplies power down its USB-C cable; the Mac charges
-  from it (10 W) and never starts USB. An iPhone works. Untested fix: PoE
-  off on the AVIO's switch port, so the computer powers it. Check the same
-  thing on Linux with `lsusb` and `aplay -l`.
+  from it (10 W) and never starts USB. An iPhone works. Fix, confirmed:
+  PoE off on the AVIO's switch port, so the computer powers it. It then
+  appears as "Dante USB I/O Module". Expect the same on Linux; check with
+  `lsusb` and `aplay -l`.
+- **Dante Controller did not list Paradiso's stream.** Found so far: with
+  both Wi-Fi and the wired adapter up, Dante Controller on the Mac had
+  joined the announcement group (239.255.255.255, port 9875) on Wi-Fi
+  only, so it never heard announcements made on the wired network. Not
+  yet confirmed as the whole cause. Compared with the AVIO's own
+  announcement, ours differs only in lacking `a=keywds:Dante` and an `i=`
+  line, in attribute order, and in ending lines with LF or CRLF.
+- **Send timing is uneven on the Mac.** Most seconds the worst packet
+  leaves 0.05 ms late; some seconds reach 9-12 ms (on battery). Compare on
+  Linux with real-time permission granted.
 - **The first status line of `paradiso receive` shows gaps of about 18 ms.**
   Start-up only: reading begins before the first packets are in. To fix.
 
@@ -110,6 +122,51 @@ capture of both announcements for comparison:
 | 4.1 | `paradiso ptp --grandmaster --interface A` | Paradiso should stay a follower: the AVIO (priority 249) outranks the default 254. |
 | 4.2 | `paradiso ptp --grandmaster --priority1 100 --interface A` | Whether the AVIO follows an outside PTPv2 master (watch Clock Status in Dante Controller). Either answer is a result. Paradiso's identity should come from the adapter's hardware address and be the same every run. |
 | 4.3 | With 3.2 running, pull the AVIO's network cable for 10 s. | Paradiso reports it, relocks, and carries on without a restart. |
+
+## The Linux sound card driver (starting now)
+
+The aim: Paradiso appears on Linux as a sound card, so any program can
+play to and record from the network. The maintainer wants this part in
+the Linux kernel eventually, once it is tested and ready. Nothing about
+its shape is decided, so this starts with finding out and agreeing a
+design, and only then code.
+
+What is already settled:
+
+- Everything that speaks the network stays in user space, in the existing
+  crates: PTP, discovery, SDP, RTP. A kernel driver would hold only the
+  sound card and its timing.
+- The audio path is lock-free already (`crates/paradiso/src/ring.rs`): a
+  single-writer ring addressed by RTP timestamp. A driver exchanges audio
+  with that, not with sockets.
+- The card's clock is the PTP media clock, not a local crystal. Programs
+  must see a card that runs at the network's rate.
+
+What to find out first, in this order, writing the answers down:
+
+1. What a user-space-only card gives us today. Two candidates need no
+   kernel code: a PipeWire node (Fedora's sound server; can be clocked by
+   an outside source) and the in-kernel loopback card `snd-aloop`
+   (`sudo modprobe snd-aloop`; its rate can be nudged through a control).
+   Build the smallest thing that plays a tone from `aplay` out through
+   `paradiso send`, and measure latency and drift. This may be the product
+   for most users, and it defines what a kernel driver must do better.
+2. What already exists. Read, do not copy: the out-of-tree RAVENNA ALSA
+   module used by aes67-linux-daemon (its licence and why it was never
+   merged), `snd-aloop` and `snd-dummy` in `sound/drivers/`, and PipeWire's
+   own AES67 modules. Note what each gets wrong for us.
+3. What the kernel would accept. Sound drivers go through the alsa-devel
+   list and its maintainers, and are written in C; check the current state
+   of Rust for sound drivers before assuming either way. Check whether a
+   driver whose data comes from a user-space program is acceptable at all,
+   and what interface it would use to exchange audio and timing.
+4. Then write a short design (one page: what is in the kernel, what is
+   not, the interface between them, how the clock is carried, how it is
+   tested without hardware) and take it to the maintainer before code.
+
+Keep kernel work in its own directory with its own licence (the kernel
+needs GPL-2.0 compatible code; this repository is not GPL), and say so in
+the design.
 
 ## What this bench cannot check
 
