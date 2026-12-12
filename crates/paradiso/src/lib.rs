@@ -7,18 +7,23 @@
 //! * [`clock`]: maps local time to PTP time, and PTP time to RTP timestamps
 //! * [`receiver`]: reorders packets and plays them out against the media clock
 //! * [`sender`]: turns audio into RTP packets
+//! * [`playout`], [`capture`] and [`resample`]: connect a sound card whose clock is
+//!   not the network's
 //! * [`discovery`]: tracks the streams announced over SAP
 //!
 //! [`net`] and [`ptp_service`] connect those to real sockets and threads;
 //! [`realtime`] gets those threads scheduled on time.
 
+pub mod capture;
 pub mod clock;
 pub mod discovery;
 pub mod follower;
 pub mod net;
+pub mod playout;
 pub mod ptp_service;
 pub mod realtime;
 pub mod receiver;
+pub mod resample;
 pub mod sender;
 
 pub use paradiso_proto as proto;

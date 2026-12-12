@@ -1,6 +1,7 @@
 //! `paradiso`: discover streams, check the PTP clock, receive to a WAV file,
 //! and send a test tone.
 
+mod audio;
 mod wav;
 
 use std::error::Error;
@@ -15,11 +16,13 @@ use paradiso::clock::{ClockModel, MediaClock};
 use paradiso::discovery::{Directory, Event};
 use paradiso::follower::{LockState, Status};
 use paradiso::net::{self, local_now_ns};
+use paradiso::playout::Playout;
 use paradiso::proto::pcm::Encoding;
 use paradiso::proto::sap;
 use paradiso::proto::sdp::{RefClock, Sdp, StreamInfo};
 use paradiso::ptp_service::PtpService;
 use paradiso::receiver::{Receiver, ReceiverConfig};
+use paradiso::resample::TAPS;
 use paradiso::sender::Packetizer;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -47,6 +50,8 @@ struct Cli {
 enum Command {
     /// List the network interfaces that can be used
     Interfaces,
+    /// List the sound card inputs and outputs
+    Devices,
     /// List the streams announced on the network
     Discover {
         /// How long to listen; devices repeat announcements about every 30 s
@@ -75,6 +80,12 @@ enum Command {
         /// Delay from a sample's timestamp to its playout
         #[arg(long, default_value_t = 10.0)]
         link_offset_ms: f64,
+        /// Play the stream on the default sound card output
+        #[arg(long)]
+        play: bool,
+        /// Play on the output whose name contains this (see `paradiso devices`)
+        #[arg(long)]
+        device: Option<String>,
     },
     /// Send a test tone as an announced stream (L24, 48 kHz, 1 ms packets)
     Send {
@@ -97,6 +108,16 @@ enum Command {
         /// Send without a PTP master, timed by this machine's clock
         #[arg(long)]
         free_run: bool,
+        /// Send the default sound card input instead of a tone
+        #[arg(long)]
+        input: bool,
+        /// Send the input whose name contains this (see `paradiso devices`)
+        #[arg(long)]
+        input_device: Option<String>,
+        /// How long after capture a sample is sent; must cover the sound
+        /// card's block size
+        #[arg(long, default_value_t = 25.0)]
+        capture_delay_ms: f64,
         /// Stop after this long (default: until Ctrl-C)
         #[arg(long)]
         seconds: Option<u64>,
@@ -119,6 +140,9 @@ fn run(cli: Cli) -> Result<()> {
         }
         return Ok(());
     }
+    if let Command::Devices = cli.command {
+        return audio::list_devices();
+    }
     let interface = match cli.interface {
         Some(address) => address,
         None => {
@@ -131,7 +155,7 @@ fn run(cli: Cli) -> Result<()> {
         }
     };
     match cli.command {
-        Command::Interfaces => Ok(()),
+        Command::Interfaces | Command::Devices => Ok(()),
         Command::Discover { seconds } => discover(interface, seconds),
         Command::Ptp { seconds } => ptp(interface, cli.domain, seconds),
         Command::Receive {
@@ -140,15 +164,25 @@ fn run(cli: Cli) -> Result<()> {
             wav,
             seconds,
             link_offset_ms,
-        } => receive(
-            interface,
-            cli.domain,
-            stream,
-            sdp,
-            wav,
-            seconds,
-            link_offset_ms,
-        ),
+            play,
+            device,
+        } => {
+            let output = match (play, device) {
+                (_, Some(name)) => Output::Named(name),
+                (true, None) => Output::Default,
+                (false, None) => Output::None,
+            };
+            receive(
+                interface,
+                cli.domain,
+                stream,
+                sdp,
+                wav,
+                seconds,
+                link_offset_ms,
+                output,
+            )
+        }
         Command::Send {
             name,
             dest,
@@ -157,14 +191,24 @@ fn run(cli: Cli) -> Result<()> {
             tone,
             level,
             free_run,
+            input,
+            input_device,
+            capture_delay_ms,
             seconds,
         } => {
-            let tone = Tone {
-                frequency: tone,
-                level_db: level,
+            let source = if input || input_device.is_some() {
+                Source::Input {
+                    device: input_device,
+                    delay_ms: capture_delay_ms,
+                }
+            } else {
+                Source::Tone {
+                    frequency: tone,
+                    level_db: level,
+                }
             };
             send(
-                interface, cli.domain, name, dest, port, channels, tone, free_run, seconds,
+                interface, cli.domain, name, dest, port, channels, source, free_run, seconds,
             )
         }
     }
@@ -287,6 +331,14 @@ fn ptp(interface: Ipv4Addr, domain: u8, seconds: Option<u64>) -> Result<()> {
 
 // ----------------------------------------------------------------- receive
 
+/// Where received audio is played.
+enum Output {
+    None,
+    Default,
+    Named(String),
+}
+
+#[allow(clippy::too_many_arguments)]
 fn receive(
     interface: Ipv4Addr,
     domain: u8,
@@ -295,6 +347,7 @@ fn receive(
     wav_path: Option<PathBuf>,
     seconds: Option<u64>,
     link_offset_ms: f64,
+    output: Output,
 ) -> Result<()> {
     let stream = match (sdp_path, name) {
         (Some(path), _) => Sdp::parse(&std::fs::read_to_string(&path)?)?
@@ -380,6 +433,27 @@ fn receive(
         None => None,
     };
 
+    let device_name = match &output {
+        Output::None => None,
+        Output::Default => Some(None),
+        Output::Named(name) => Some(Some(name.as_str())),
+    };
+    let player = match device_name {
+        Some(name) => {
+            let player = audio::start_playback(
+                name,
+                receiver.clone(),
+                ptp.clone(),
+                media,
+                link_offset,
+                channels,
+            )?;
+            eprintln!("Playing on {}", player.description);
+            Some(player)
+        }
+        None => None,
+    };
+
     let until = deadline(seconds);
     let mut cursor: Option<u32> = None;
     let mut audio = Vec::new();
@@ -450,9 +524,26 @@ fn receive(
             } else {
                 "silent".to_string()
             };
+            let card = match &player {
+                Some(player) => {
+                    let (ppm, error_ms, resyncs) = player.stats.read();
+                    let margin = match player.stats.take_margin_ms() {
+                        Some(ms) if ms < 0.0 => format!(
+                            "{ms:+.1} ms (audio arrives too late: raise --link-offset-ms by {:.0})",
+                            (-ms).ceil() + 2.0
+                        ),
+                        Some(ms) => format!("{ms:+.1} ms"),
+                        None => "n/a".to_string(),
+                    };
+                    format!(
+                        " | card {ppm:+.1} ppm, off {error_ms:+.3} ms, resyncs {resyncs}, margin {margin}"
+                    )
+                }
+                None => String::new(),
+            };
             println!(
                 "{clock} | {} pkt/s  lost {}  late {}  reordered {} | arrival jitter {:.3} ms | \
-                 transit {transit} | gaps {:.1} ms | peak {level}",
+                 transit {transit} | gaps {:.1} ms | peak {level}{card}",
                 stats.packets - last.packets,
                 stats.lost,
                 stats.too_late,
@@ -486,9 +577,16 @@ fn receive(
 
 // -------------------------------------------------------------------- send
 
-struct Tone {
-    frequency: f64,
-    level_db: f64,
+/// What a sent stream carries.
+enum Source {
+    Tone {
+        frequency: f64,
+        level_db: f64,
+    },
+    Input {
+        device: Option<String>,
+        delay_ms: f64,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -499,7 +597,7 @@ fn send(
     dest: Option<Ipv4Addr>,
     port: u16,
     channels: u16,
-    tone: Tone,
+    source: Source,
     free_run: bool,
     seconds: Option<u64>,
 ) -> Result<()> {
@@ -587,8 +685,28 @@ fn send(
         (seed >> 32) as u16,
     );
 
-    let amplitude = 10f64.powf(tone.level_db / 20.0);
-    let phase_step = std::f64::consts::TAU * tone.frequency / RATE as f64;
+    let (amplitude, phase_step) = match &source {
+        Source::Tone {
+            frequency,
+            level_db,
+        } => (
+            10f64.powf(level_db / 20.0),
+            std::f64::consts::TAU * frequency / RATE as f64,
+        ),
+        Source::Input { .. } => (0.0, 0.0),
+    };
+    // A sound card input, read at the network's rate.
+    let mut capture = match &source {
+        Source::Input { device, delay_ms } => {
+            let recorder = audio::start_capture(device.as_deref(), channels as usize)?;
+            eprintln!("Capturing from {}", recorder.description);
+            let reader = Playout::new(channels as usize, recorder.device_rate, RATE);
+            let delay_frames = (delay_ms * RATE as f64 / 1000.0).round() as i64;
+            Some((recorder, reader, delay_frames))
+        }
+        Source::Tone { .. } => None,
+    };
+    let (mut peak, mut margin_frames) = (0f32, i32::MAX);
     let mut phase = 0f64;
     let mut samples = vec![0f32; FRAMES as usize * channels as usize];
     let mut packet = Vec::new();
@@ -623,11 +741,36 @@ fn send(
         net::sleep_until(due);
         worst_late = worst_late.max(local_now_ns() - due);
 
-        for frame_samples in samples.chunks_exact_mut(channels as usize) {
-            frame_samples.fill((amplitude * phase.sin()) as f32);
-            phase = (phase + phase_step) % std::f64::consts::TAU;
-        }
-        packetizer.packet(media.timestamp(frame), &samples, &mut packet);
+        // A packet's timestamp is when its first sample was taken. A tone
+        // is "taken" now; captured audio was taken a little while ago.
+        let first_frame = match &mut capture {
+            Some((recorder, reader, delay_frames)) => {
+                let first_frame = frame - *delay_frames;
+                let taken_at = model.local_ns(media.ptp_ns(first_frame));
+                let mut buffer = recorder.buffer.lock().unwrap();
+                match buffer.position_at(taken_at) {
+                    Some(target) => {
+                        reader.render(&mut *buffer, target, &mut samples);
+                        if let Some((next, _)) = reader.position() {
+                            let needed = next.wrapping_add((TAPS / 2) as u32);
+                            let margin = buffer.head().wrapping_sub(needed) as i32;
+                            margin_frames = margin_frames.min(margin);
+                        }
+                    }
+                    None => samples.fill(0.0),
+                }
+                peak = samples.iter().fold(peak, |p, s| p.max(s.abs()));
+                first_frame
+            }
+            None => {
+                for frame_samples in samples.chunks_exact_mut(channels as usize) {
+                    frame_samples.fill((amplitude * phase.sin()) as f32);
+                    phase = (phase + phase_step) % std::f64::consts::TAU;
+                }
+                frame
+            }
+        };
+        packetizer.packet(media.timestamp(first_frame), &samples, &mut packet);
         if socket.send_to(&packet, to).is_ok() {
             sent += 1;
         }
@@ -646,11 +789,38 @@ fn send(
                 Some(ptp) => ptp_line(&ptp.status()),
                 None => "free-running".to_string(),
             };
+            let input = match &capture {
+                Some((recorder, reader, _)) => {
+                    let level = if peak > 0.0 {
+                        format!("{:.1} dBFS", 20.0 * peak.log10())
+                    } else {
+                        "silent".to_string()
+                    };
+                    let margin_ms = margin_frames as f64 * 1000.0 / recorder.device_rate as f64;
+                    let margin = if margin_frames == i32::MAX {
+                        "n/a".to_string()
+                    } else if margin_ms < 0.0 {
+                        format!(
+                            "{margin_ms:+.1} ms (audio captured too late: raise --capture-delay-ms by {:.0})",
+                            (-margin_ms).ceil() + 2.0
+                        )
+                    } else {
+                        format!("{margin_ms:+.1} ms")
+                    };
+                    format!(
+                        " | input {:+.1} ppm, margin {margin}, peak {level}",
+                        reader.stats().correction_ppm
+                    )
+                }
+                None => String::new(),
+            };
             println!(
-                "{clock} | {sent} packets sent | worst send lateness {:.2} ms | resyncs {resyncs}",
+                "{clock} | {sent} packets sent | worst send lateness {:.2} ms | resyncs {resyncs}{input}",
                 worst_late as f64 / 1e6
             );
             worst_late = 0;
+            peak = 0.0;
+            margin_frames = i32::MAX;
         }
     }
 
