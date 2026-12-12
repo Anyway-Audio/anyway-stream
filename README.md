@@ -60,6 +60,12 @@ ones (tried on one 32-bit card on Linux; 16- and 24-bit by test only).
 
 Tested by simulation only: sound card capture into a stream.
 
+On Linux, `paradiso send --card` makes a sound card in PipeWire that
+programs can play to and that runs at the network's rate, so nothing is
+resampled. It is a first version behind the `pipewire` build feature,
+tried only on one machine over loopback: see
+[docs/linux-sound-card.md](docs/linux-sound-card.md).
+
 RAVENNA sessions are found over multicast DNS and their descriptions
 fetched over RTSP, so `discover` and `receive` see devices that do not
 announce over SAP. This has been tried against macOS's own DNS responder
@@ -92,4 +98,4 @@ now the larger share of the clock's noise.
 Not built yet: listing its own streams the RAVENNA way, unicast stream
 setup and unicast PTP, kernel or hardware
 transmit timestamps, redundant streams (ST 2022-7), a virtual sound
-card, control (AES70, NMOS).
+card on macOS or one programs can record from, control (AES70, NMOS).

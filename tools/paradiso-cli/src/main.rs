@@ -2,6 +2,7 @@
 //! and send a test tone.
 
 mod audio;
+mod card;
 mod wav;
 
 use std::error::Error;
@@ -154,6 +155,11 @@ enum Command {
         /// card's block size
         #[arg(long, default_value_t = 25.0)]
         capture_delay_ms: f64,
+        /// Send what programs play to a sound card made in PipeWire and
+        /// clocked by the network; the card takes this name (Linux, in
+        /// builds with the `pipewire` feature)
+        #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "Paradiso")]
+        card: Option<String>,
         /// Stop after this long (default: until Ctrl-C)
         #[arg(long)]
         seconds: Option<u64>,
@@ -274,9 +280,12 @@ fn run(cli: Cli) -> Result<()> {
             input,
             input_device,
             capture_delay_ms,
+            card,
             seconds,
         } => {
-            let source = if input || input_device.is_some() {
+            let source = if let Some(name) = card {
+                Source::Card { name }
+            } else if input || input_device.is_some() {
                 Source::Input {
                     device: input_device,
                     delay_ms: capture_delay_ms,
@@ -868,6 +877,10 @@ enum Source {
         device: Option<String>,
         delay_ms: f64,
     },
+    /// What programs play to a card this sender clocks (see [`card`]).
+    Card {
+        name: String,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -975,7 +988,7 @@ fn send(
             10f64.powf(level_db / 20.0),
             std::f64::consts::TAU * frequency / RATE as f64,
         ),
-        Source::Input { .. } => (0.0, 0.0),
+        Source::Input { .. } | Source::Card { .. } => (0.0, 0.0),
     };
     // A sound card input, read at the network's rate.
     let mut capture = match &source {
@@ -986,7 +999,17 @@ fn send(
             let delay_frames = (delay_ms * RATE as f64 / 1000.0).round() as i64;
             Some((recorder, reader, delay_frames))
         }
-        Source::Tone { .. } => None,
+        Source::Tone { .. } | Source::Card { .. } => None,
+    };
+    // A card in the sound server that runs when this loop says so: one
+    // cycle, and so one packet of audio, each time a packet is due.
+    let mut card = match &source {
+        Source::Card { name } => {
+            let card = card::start(name, channels as usize, RATE, FRAMES as u32)?;
+            eprintln!("Programs can play to {}", card.description);
+            Some(card)
+        }
+        _ => None,
     };
     let (mut peak, mut margin_frames) = (0f32, i32::MAX);
     let mut phase = 0f64;
@@ -1031,6 +1054,15 @@ fn send(
         // A packet's timestamp is when its first sample was taken. A tone
         // is "taken" now; captured audio was taken a little while ago.
         let first_frame = match &mut capture {
+            None if card.is_some() => {
+                // The block the last cycle produced was played "now" by
+                // the network's clock; then the next cycle starts.
+                let card = card.as_mut().expect("checked above");
+                card.feed.take(&mut samples);
+                card.start_cycle();
+                peak = samples.iter().fold(peak, |p, s| p.max(s.abs()));
+                frame
+            }
             Some((recorder, reader, delay_frames)) => {
                 let first_frame = frame - *delay_frames;
                 let taken_at = model.local_ns(media.ptp_ns(first_frame));
@@ -1110,7 +1142,21 @@ fn send(
                         reader.stats().correction_ppm
                     )
                 }
-                None => String::new(),
+                None => match &card {
+                    Some(card) => {
+                        let level = if peak > 0.0 {
+                            format!("{:.1} dBFS", 20.0 * peak.log10())
+                        } else {
+                            "silent".to_string()
+                        };
+                        format!(
+                            " | card: {} packets without audio in time, {} blocks passed over, peak {level}",
+                            card.feed.missed(),
+                            card.feed.skipped()
+                        )
+                    }
+                    None => String::new(),
+                },
             };
             println!(
                 "{clock} | {sent} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over 0.25 ms | resyncs {resyncs}{input}",

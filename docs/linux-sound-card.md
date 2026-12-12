@@ -170,3 +170,129 @@ Not good yet, and not yet known:
 - Whether the speakers' audio is clean while following such a driver.
 - What the desktop does when two drivers compete (the trial's priority
   was picked to win).
+
+### Route 1 in Paradiso: `paradiso send --card` (2026-12-12)
+
+A first version, behind a build feature so that the default build gains
+no dependency:
+
+    sudo dnf install -y pipewire-devel clang-devel
+    cargo build --release -p paradiso-cli --features pipewire
+    paradiso send --card            # the card is named "Paradiso"
+    paradiso send --card "Studio"   # or as you like
+
+(`clang-devel` is for the PipeWire binding, which reads PipeWire's C
+headers when it is built. The builds measured here used a libclang from
+elsewhere; the package itself was not installed or tried.)
+
+"Paradiso" then appears as an output in every program. It is a PipeWire
+stream that drives its graph (`PW_STREAM_FLAG_DRIVER`, `node.driver`,
+`priority.driver = 30000`, a forced quantum of 48 frames). The sender's
+loop, which already wakes when each packet is due by the network's
+clock, starts one cycle each time; the cycle hands back one packet's
+worth of audio, which goes out in the next packet with nothing
+resampled. If a cycle is late its packet is silence and the late block
+is passed over, so the audio never falls behind; both are counted in the
+status line.
+
+Measured over loopback with a free-running sender, `pw-play` as the
+program, the same laptop as above:
+
+| | The card | The null sink and `--input-device` (above) |
+|---|---|---|
+| 1 kHz at -20 dBFS, 28 s received into a file | 1000.0000 Hz, -20.00 dBFS, THD+N -129.4 dB | -20.00 dBFS, THD+N -113.2 dB |
+| Packets without audio in time, in 50 s | 0 | does not apply |
+| Into the card, across the network, out of a second null sink | **34.4 ms** median (34.3 to 34.6, 43 bursts) | 58.2 ms (57.8 to 59.0) |
+| Send lateness with the card running | 0.052 ms typical, 0.11 ms worst | not compared |
+
+Of the 34 ms, 22 is the receiver's link offset and about 11 PipeWire at
+the far end, as before; the card and the network between them come to
+about 1 ms.
+
+Found on the way: starting a cycle before PipeWire has finished setting
+the stream up crashed inside PipeWire's converter (a null call in
+`libspa-audioconvert`, 1.6.12; one start in about six). The card now
+waits for the stream to report that it is running; 30 starts in a row
+were then clean. Not reported to PipeWire yet, and a change of format
+while running has not been tried.
+
+Not done or not known:
+
+- Timed by a real PTP grandmaster. Only the free-running clock was
+  tried, which is this machine's own; the trial above is the evidence
+  that an outside rate is followed.
+- The recording direction (a card programs can record a network stream
+  from), and more than one card.
+- Real sound cards in the same graph: whether their audio is clean while
+  following the card, and the graph's `rate_diff`, which is still not
+  filled in.
+- A quantum of 48 frames makes every program playing to the card run a
+  1 ms cycle. No load was measured.
+- More than two channels are placed as AUX0 upward; untried.
+- macOS has no equivalent here.
+
+## 2 and 3. What exists, and what the maintainers would take
+
+Read on 2026-12-12 from mirrors of the kernel mailing lists (marc.info,
+lkml.iu.edu; lore.kernel.org would not serve an automated reader). Two
+items were read a second time directly: the reply of 2026-12-10 and the
+utimer document. The rest is one reading and should be checked before it
+is relied on.
+
+**A driver with RTP and PTP inside it has no realistic way in.**
+
+- Merging's `ravenna-alsa-lkm` is such a driver: RTP, a PTP follower and
+  the ALSA card in a kernel module, configuration in a daemon. It has
+  been out of tree since 2017 and is still maintained. No submission to
+  the kernel lists was found. `aes67-linux-daemon` (GPL-3.0) replaces
+  Merging's closed daemon and carries a patched copy of the module.
+- The nearest thing ever posted, Henrik Austad's TSN driver with an ALSA
+  shim (2016), was turned down on its architecture by the PTP maintainer
+  ("leave all of the format and encoding task to the userland") and not
+  merged.
+- AVTP audio went in instead as a user-space alsa-lib plugin (the AAF
+  plugin, alsa-plugins, 2018).
+
+**A thin kernel card fed from user space was turned down two days before
+this was written.** To an RFC for a PCM front end to a user-space audio
+engine, Takashi Iwai (the sound maintainer) replied on 2026-12-10 that a
+thin module bridging ALSA's kernel interface to a user-space daemon is
+"nothing for upstream", and pointed to alsa-lib's plugins or CUSE. That
+is one message, not a long argument, but it is the default answer.
+
+**What the kernel already has for this:** `snd-aloop`, the loopback
+card, can be clocked by an ALSA timer (`timer_source`, since 5.5), and
+since 6.12 a program can create and tick such a timer itself
+(`CONFIG_SND_UTIMER`: `SNDRV_TIMER_IOCTL_CREATE` and
+`SNDRV_TIMER_IOCTL_TRIGGER` on `/dev/snd/timer`). The kernel's own
+document gives PTP clocks and a network program feeding `snd-aloop` as
+what it is for. Fedora 44's kernel (7.3.8) has both
+(`CONFIG_SND_UTIMER=y`, `CONFIG_SND_ALOOP=m`). So a card that programs
+open through ALSA directly, running at the network's rate, needs no new
+kernel code: Paradiso would tick the timer from its clock and take the
+audio from the loopback's other side. Not tried; `modprobe` needs root.
+
+**Rust in the kernel's sound tree:** nothing merged; abstractions were
+posted as an RFC in October 2026 and the maintainer has an unsubmitted
+branch. A Rust driver would wait on those.
+
+### What this means for the plan
+
+1. The PipeWire card (above) is the product for a desktop, and needs no
+   one's acceptance.
+2. For programs that bypass PipeWire, try `snd-aloop` with a timer
+   Paradiso ticks. That is the remaining half of question 1 and the
+   kernel's own answer to this problem.
+3. A kernel driver of our own is not worth designing unless 2 falls
+   short in a way that can be shown, and then the likely contribution is
+   a small improvement to `snd-aloop` or the timers, not a new driver.
+
+Sources: Merging's README
+(bitbucket.org/MergingTechnologies/ravenna-alsa-lkm);
+github.com/bondagit/aes67-linux-daemon; the TSN threads
+(lkml.iu.edu/hypermail/linux/kernel/1606.1/04384.html and
+1612.2/00780.html); the AAF plugin
+(github.com/alsa-project/alsa-plugins, doc/aaf.txt); the reply of
+2026-12-10 (marc.info/?l=linux-sound&m=179690811390000); utimers
+(docs.kernel.org/sound/utimers.html); the Rust RFC
+(marc.info/?l=linux-sound&m=179172365215630).
