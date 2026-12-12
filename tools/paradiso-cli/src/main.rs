@@ -23,6 +23,7 @@ use paradiso::proto::ptp::ClockIdentity;
 use paradiso::proto::sap;
 use paradiso::proto::sdp::{RefClock, Sdp, StreamInfo};
 use paradiso::ptp_service::{PtpOptions, PtpService};
+use paradiso::ravenna::{RavennaBrowser, RavennaEvent};
 use paradiso::receiver::{Receiver, ReceiverConfig};
 use paradiso::resample::TAPS;
 use paradiso::sender::Packetizer;
@@ -303,9 +304,19 @@ fn wait_for_lock(ptp: &PtpService, seconds: u64) -> Option<ClockModel> {
 
 // ---------------------------------------------------------------- discover
 
+/// Starts looking for the sessions RAVENNA devices list. Streams announced
+/// over SAP are still found if this cannot start.
+fn browse_ravenna(interface: Ipv4Addr) -> Option<RavennaBrowser> {
+    RavennaBrowser::start(interface)
+        .map_err(|error| eprintln!("Not looking for RAVENNA sessions: {error}"))
+        .ok()
+}
+
 fn discover(interface: Ipv4Addr, seconds: u64) -> Result<()> {
     let socket = net::open_receiver(sap::MULTICAST, sap::PORT, interface, true)?;
-    eprintln!("Listening for announcements for {seconds} s...");
+    let ravenna = browse_ravenna(interface);
+    eprintln!("Listening for SAP announcements and RAVENNA sessions for {seconds} s...");
+    let mut ravenna_sessions: Vec<String> = Vec::new();
     let mut directory = Directory::new();
     let mut buf = [0u8; 4096];
     let until = deadline(Some(seconds));
@@ -323,14 +334,41 @@ fn discover(interface: Ipv4Addr, seconds: u64) -> Result<()> {
             Err(error) if net::is_timeout(&error) => {}
             Err(error) => return Err(error.into()),
         }
+        while let Some(event) = ravenna.as_ref().and_then(|r| r.next_event()) {
+            match event {
+                RavennaEvent::Added(session) => {
+                    for stream in &session.streams {
+                        println!(
+                            "+ {stream}  from {} (RAVENNA session \"{}\")",
+                            session.address, session.name
+                        );
+                    }
+                    if !ravenna_sessions.contains(&session.name) {
+                        ravenna_sessions.push(session.name);
+                    }
+                }
+                RavennaEvent::Removed(name) => {
+                    println!("- \"{name}\" withdrawn (RAVENNA session)");
+                    ravenna_sessions.retain(|held| *held != name);
+                }
+            }
+        }
     }
-    eprintln!("{} session(s) announced.", directory.sessions().len());
+    eprintln!(
+        "{} session(s) announced over SAP, {} listed by RAVENNA devices.",
+        directory.sessions().len(),
+        ravenna_sessions.len()
+    );
     Ok(())
 }
 
-/// Listens for announcements until one names a stream containing `text`.
+/// Listens for announcements, and looks for RAVENNA sessions, until one
+/// names a stream containing `text`.
 fn find_stream(interface: Ipv4Addr, text: &str) -> Result<StreamInfo> {
     let socket = net::open_receiver(sap::MULTICAST, sap::PORT, interface, true)?;
+    let ravenna = browse_ravenna(interface);
+    let wanted = text.to_lowercase();
+    let mut listed: Vec<String> = Vec::new();
     eprintln!("Looking for a stream named like \"{text}\" (up to 35 s)...");
     let mut directory = Directory::new();
     let mut buf = [0u8; 4096];
@@ -342,8 +380,22 @@ fn find_stream(interface: Ipv4Addr, text: &str) -> Result<StreamInfo> {
                 return Ok(stream.clone());
             }
         }
+        while let Some(event) = ravenna.as_ref().and_then(|r| r.next_event()) {
+            let RavennaEvent::Added(session) = event else {
+                continue;
+            };
+            // A device may list a session under one name and describe
+            // its stream under another; either will do.
+            let by_session = session.name.to_lowercase().contains(&wanted);
+            let named = |s: &&StreamInfo| by_session || s.name.to_lowercase().contains(&wanted);
+            if let Some(stream) = session.streams.iter().find(named) {
+                return Ok(stream.clone());
+            }
+            listed.push(session.name);
+        }
     }
-    let heard: Vec<&str> = directory.sessions().iter().map(|s| s.name()).collect();
+    let mut heard: Vec<&str> = directory.sessions().iter().map(|s| s.name()).collect();
+    heard.extend(listed.iter().map(String::as_str));
     Err(format!("no stream named like \"{text}\" was announced; heard: {heard:?}").into())
 }
 
