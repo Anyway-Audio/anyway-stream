@@ -18,6 +18,7 @@ use paradiso::follower::LockState;
 use paradiso::net::{self, local_now_ns};
 use paradiso::ordinary_clock::{ClockStatus, Role};
 use paradiso::playout::Playout;
+use paradiso::proto::dns;
 use paradiso::proto::pcm::Encoding;
 use paradiso::proto::ptp::ClockIdentity;
 use paradiso::proto::sap;
@@ -58,6 +59,15 @@ struct Cli {
     /// one machine
     #[arg(long, global = true)]
     clock_id: Option<String>,
+    /// Find streams without multicast: ask a DNS server for the RAVENNA
+    /// sessions listed in this domain (such as audio.example.com). SAP
+    /// and multicast DNS are then not used
+    #[arg(long, global = true)]
+    dns_domain: Option<String>,
+    /// The DNS server to ask, as an address or address:port (default:
+    /// the one this machine uses)
+    #[arg(long, global = true)]
+    dns_server: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -87,6 +97,10 @@ enum Command {
         /// Read the stream's description from an SDP file instead
         #[arg(long)]
         sdp: Option<PathBuf>,
+        /// Fetch the stream's description from its device instead, with
+        /// no searching: rtsp://<device>/by-name/<session>
+        #[arg(long)]
+        rtsp: Option<String>,
         /// Record to this 24-bit WAV file
         #[arg(long)]
         wav: Option<PathBuf>,
@@ -184,13 +198,37 @@ fn run(cli: Cli) -> Result<()> {
         priority1: cli.priority1,
         identity,
     };
+    let lookup = match (cli.dns_domain, cli.dns_server) {
+        (Some(domain), server) => {
+            let server = match server {
+                Some(text) => text
+                    .parse::<SocketAddrV4>()
+                    .or_else(|_| {
+                        text.parse()
+                            .map(|ip| SocketAddrV4::new(ip, dns::SERVER_PORT))
+                    })
+                    .map_err(|_| "--dns-server takes an address, or address:port")?,
+                None => SocketAddrV4::new(
+                    net::system_dns_server()
+                        .ok_or("this machine lists no DNS server; give one with --dns-server")?,
+                    dns::SERVER_PORT,
+                ),
+            };
+            Lookup::Dns { server, domain }
+        }
+        (None, Some(_)) => {
+            return Err("--dns-server needs --dns-domain, the domain whose sessions to list".into())
+        }
+        (None, None) => Lookup::Multicast,
+    };
     match cli.command {
         Command::Interfaces | Command::Devices => Ok(()),
-        Command::Discover { seconds } => discover(interface, seconds),
+        Command::Discover { seconds } => discover(interface, seconds, &lookup),
         Command::Ptp { seconds } => ptp(interface, options, seconds),
         Command::Receive {
             stream,
             sdp,
+            rtsp,
             wav,
             seconds,
             link_offset_ms,
@@ -206,11 +244,18 @@ fn run(cli: Cli) -> Result<()> {
                 Output::None => 10.0,
                 _ => 40.0,
             });
+            let source = match (sdp, rtsp, stream) {
+                (Some(path), ..) => StreamSource::SdpFile(path),
+                (None, Some(url), _) => StreamSource::Rtsp(url),
+                (None, None, Some(name)) => StreamSource::Named(name, lookup),
+                (None, None, None) => {
+                    return Err("name a stream, or give --rtsp <url> or --sdp <file>".into())
+                }
+            };
             receive(
                 interface,
                 options,
-                stream,
-                sdp,
+                source,
                 wav,
                 seconds,
                 link_offset_ms,
@@ -304,37 +349,96 @@ fn wait_for_lock(ptp: &PtpService, seconds: u64) -> Option<ClockModel> {
 
 // ---------------------------------------------------------------- discover
 
-/// Starts looking for the sessions RAVENNA devices list. Streams announced
-/// over SAP are still found if this cannot start.
-fn browse_ravenna(interface: Ipv4Addr) -> Option<RavennaBrowser> {
-    RavennaBrowser::start(interface)
-        .map_err(|error| eprintln!("Not looking for RAVENNA sessions: {error}"))
-        .ok()
+/// Where to look for streams.
+enum Lookup {
+    /// On the local network, with multicast: SAP announcements, and
+    /// multicast DNS for the sessions RAVENNA devices list.
+    Multicast,
+    /// By asking a DNS server for the sessions listed in a domain. Nothing
+    /// is sent to, or heard from, a multicast group.
+    Dns {
+        server: SocketAddrV4,
+        domain: String,
+    },
 }
 
-fn discover(interface: Ipv4Addr, seconds: u64) -> Result<()> {
-    let socket = net::open_receiver(sap::MULTICAST, sap::PORT, interface, true)?;
-    let ravenna = browse_ravenna(interface);
-    eprintln!("Listening for SAP announcements and RAVENNA sessions for {seconds} s...");
+/// The ways streams are being looked for.
+struct Search {
+    sap: Option<std::net::UdpSocket>,
+    ravenna: Option<RavennaBrowser>,
+    directory: Directory,
+}
+
+impl Search {
+    fn start(interface: Ipv4Addr, lookup: &Lookup) -> Result<Self> {
+        let (sap, ravenna) = match lookup {
+            Lookup::Multicast => (
+                Some(net::open_receiver(
+                    sap::MULTICAST,
+                    sap::PORT,
+                    interface,
+                    true,
+                )?),
+                // Streams announced over SAP are still found without this.
+                RavennaBrowser::start(interface)
+                    .map_err(|error| eprintln!("Not looking for RAVENNA sessions: {error}"))
+                    .ok(),
+            ),
+            Lookup::Dns { server, domain } => (
+                None,
+                Some(RavennaBrowser::start_with_server(*server, domain)?),
+            ),
+        };
+        Ok(Search {
+            sap,
+            ravenna,
+            directory: Directory::new(),
+        })
+    }
+
+    /// Waits a moment for a SAP announcement, and says what it changed.
+    fn sap_event(&mut self) -> Result<Option<Event>> {
+        let Some(socket) = &self.sap else {
+            std::thread::sleep(Duration::from_millis(50));
+            return Ok(None);
+        };
+        let mut buf = [0u8; 4096];
+        match socket.recv_from(&mut buf) {
+            Ok((length, _)) => Ok(self.directory.handle_packet(&buf[..length], local_now_ns())),
+            Err(error) if net::is_timeout(&error) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn ravenna_event(&self) -> Option<RavennaEvent> {
+        self.ravenna.as_ref().and_then(|r| r.next_event())
+    }
+}
+
+fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
+    let mut search = Search::start(interface, lookup)?;
+    match lookup {
+        Lookup::Multicast => {
+            eprintln!("Listening for SAP announcements and RAVENNA sessions for {seconds} s...")
+        }
+        Lookup::Dns { server, domain } => eprintln!(
+            "Asking the DNS server {server} for RAVENNA sessions in {domain} for {seconds} s \
+             (no multicast)..."
+        ),
+    }
     let mut ravenna_sessions: Vec<String> = Vec::new();
-    let mut directory = Directory::new();
-    let mut buf = [0u8; 4096];
     let until = deadline(Some(seconds));
     while !stopped() && local_now_ns() < until {
-        match socket.recv_from(&mut buf) {
-            Ok((length, _)) => match directory.handle_packet(&buf[..length], local_now_ns()) {
-                Some(Event::Added(session)) => {
-                    for stream in &session.streams {
-                        println!("+ {stream}  from {}", session.origin);
-                    }
+        match search.sap_event()? {
+            Some(Event::Added(session)) => {
+                for stream in &session.streams {
+                    println!("+ {stream}  from {}", session.origin);
                 }
-                Some(Event::Removed(session)) => println!("- \"{}\" withdrawn", session.name()),
-                None => {}
-            },
-            Err(error) if net::is_timeout(&error) => {}
-            Err(error) => return Err(error.into()),
+            }
+            Some(Event::Removed(session)) => println!("- \"{}\" withdrawn", session.name()),
+            None => {}
         }
-        while let Some(event) = ravenna.as_ref().and_then(|r| r.next_event()) {
+        while let Some(event) = search.ravenna_event() {
             match event {
                 RavennaEvent::Added(session) => {
                     for stream in &session.streams {
@@ -356,31 +460,25 @@ fn discover(interface: Ipv4Addr, seconds: u64) -> Result<()> {
     }
     eprintln!(
         "{} session(s) announced over SAP, {} listed by RAVENNA devices.",
-        directory.sessions().len(),
+        search.directory.sessions().len(),
         ravenna_sessions.len()
     );
     Ok(())
 }
 
-/// Listens for announcements, and looks for RAVENNA sessions, until one
-/// names a stream containing `text`.
-fn find_stream(interface: Ipv4Addr, text: &str) -> Result<StreamInfo> {
-    let socket = net::open_receiver(sap::MULTICAST, sap::PORT, interface, true)?;
-    let ravenna = browse_ravenna(interface);
+/// Looks for streams until one is named like `text`.
+fn find_stream(interface: Ipv4Addr, text: &str, lookup: &Lookup) -> Result<StreamInfo> {
+    let mut search = Search::start(interface, lookup)?;
     let wanted = text.to_lowercase();
     let mut listed: Vec<String> = Vec::new();
     eprintln!("Looking for a stream named like \"{text}\" (up to 35 s)...");
-    let mut directory = Directory::new();
-    let mut buf = [0u8; 4096];
     let until = deadline(Some(35));
     while !stopped() && local_now_ns() < until {
-        if let Ok((length, _)) = socket.recv_from(&mut buf) {
-            directory.handle_packet(&buf[..length], local_now_ns());
-            if let Some(stream) = directory.find(text) {
-                return Ok(stream.clone());
-            }
+        search.sap_event()?;
+        if let Some(stream) = search.directory.find(text) {
+            return Ok(stream.clone());
         }
-        while let Some(event) = ravenna.as_ref().and_then(|r| r.next_event()) {
+        while let Some(event) = search.ravenna_event() {
             let RavennaEvent::Added(session) = event else {
                 continue;
             };
@@ -394,9 +492,14 @@ fn find_stream(interface: Ipv4Addr, text: &str) -> Result<StreamInfo> {
             listed.push(session.name);
         }
     }
-    let mut heard: Vec<&str> = directory.sessions().iter().map(|s| s.name()).collect();
+    let mut heard: Vec<&str> = search
+        .directory
+        .sessions()
+        .iter()
+        .map(|s| s.name())
+        .collect();
     heard.extend(listed.iter().map(String::as_str));
-    Err(format!("no stream named like \"{text}\" was announced; heard: {heard:?}").into())
+    Err(format!("no stream named like \"{text}\" was found; heard: {heard:?}").into())
 }
 
 // --------------------------------------------------------------------- ptp
@@ -436,25 +539,39 @@ enum Output {
     Named(String),
 }
 
-#[allow(clippy::too_many_arguments)]
+/// How the stream to receive is described.
+enum StreamSource {
+    /// Found by name on the network.
+    Named(String, Lookup),
+    /// Fetched from its device, whose address is known.
+    Rtsp(String),
+    SdpFile(PathBuf),
+}
+
 fn receive(
     interface: Ipv4Addr,
     options: PtpOptions,
-    name: Option<String>,
-    sdp_path: Option<PathBuf>,
+    source: StreamSource,
     wav_path: Option<PathBuf>,
     seconds: Option<u64>,
     link_offset_ms: f64,
     output: Output,
 ) -> Result<()> {
-    let stream = match (sdp_path, name) {
-        (Some(path), _) => Sdp::parse(&std::fs::read_to_string(&path)?)?
+    let first_stream = |sdp: &str| -> Result<StreamInfo> {
+        Ok(Sdp::parse(sdp)?
             .streams()
             .into_iter()
             .next()
-            .ok_or("the SDP file describes no L16 or L24 audio stream")?,
-        (None, Some(name)) => find_stream(interface, &name)?,
-        (None, None) => return Err("name a stream, or give --sdp <file>".into()),
+            .ok_or("the description holds no L16 or L24 audio stream")?)
+    };
+    let stream = match source {
+        StreamSource::SdpFile(path) => first_stream(&std::fs::read_to_string(&path)?)?,
+        StreamSource::Rtsp(url) => {
+            let sdp = paradiso::ravenna::describe_url(&url, Duration::from_secs(3))
+                .map_err(|error| format!("could not fetch {url}: {error}"))?;
+            first_stream(&sdp)?
+        }
+        StreamSource::Named(name, lookup) => find_stream(interface, &name, &lookup)?,
     };
     eprintln!("Receiving {stream}");
 

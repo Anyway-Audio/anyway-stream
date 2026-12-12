@@ -1,12 +1,15 @@
-//! DNS messages as multicast DNS uses them (RFC 1035, RFC 6762), for
-//! finding services with DNS-SD (RFC 6763): questions, and the pointer,
-//! service, text and address records.
+//! DNS messages (RFC 1035), as multicast DNS uses them (RFC 6762) and as
+//! an ordinary DNS server does, for finding services with DNS-SD
+//! (RFC 6763): questions, and the pointer, service, text and address
+//! records.
 
 use core::fmt;
 use std::net::Ipv4Addr;
 
 /// The UDP port multicast DNS uses.
 pub const PORT: u16 = 5353;
+/// The port an ordinary DNS server listens on, UDP and TCP.
+pub const SERVER_PORT: u16 = 53;
 /// The group multicast DNS uses.
 pub const MULTICAST: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 
@@ -14,6 +17,8 @@ pub const TYPE_A: u16 = 1;
 pub const TYPE_PTR: u16 = 12;
 pub const TYPE_TXT: u16 = 16;
 pub const TYPE_SRV: u16 = 33;
+/// Not a real record: it carries the sender's limits (RFC 6891).
+const TYPE_OPT: u16 = 41;
 
 const CLASS_IN: u16 = 1;
 /// In a question: answer me directly. In a record: this replaces what you
@@ -21,6 +26,8 @@ const CLASS_IN: u16 = 1;
 const CLASS_TOP_BIT: u16 = 0x8000;
 const FLAG_RESPONSE: u16 = 0x8000;
 const FLAG_AUTHORITATIVE: u16 = 0x0400;
+const FLAG_TRUNCATED: u16 = 0x0200;
+const FLAG_RECURSION_DESIRED: u16 = 0x0100;
 const MAX_LABEL: usize = 63;
 const MAX_NAME: usize = 255;
 
@@ -185,6 +192,14 @@ pub struct Record {
 pub struct Message {
     pub id: u16,
     pub response: bool,
+    /// The answer did not fit and has been cut short. Ask again over TCP.
+    pub truncated: bool,
+    /// Asks a DNS server to find the answer if it does not hold it.
+    /// Multicast DNS leaves this off.
+    pub recursion_desired: bool,
+    /// The largest UDP message the sender will accept, when it says.
+    /// Without this a DNS server keeps its answers to 512 bytes.
+    pub udp_payload_size: Option<u16>,
     pub questions: Vec<Question>,
     /// Every record in the message. Multicast DNS puts records a reader
     /// will want next in the "additional" section, so the sections are
@@ -233,6 +248,7 @@ impl Message {
         }
 
         let mut records = Vec::new();
+        let mut udp_payload_size = None;
         for _ in 0..record_count {
             let (name, next) = Name::read(buf, at)?;
             let record_type = u16_at(buf, next)?;
@@ -241,6 +257,11 @@ impl Message {
             let length = u16_at(buf, next + 8)? as usize;
             let start = next + 10;
             let data = buf.get(start..start + length).ok_or(DnsError::Truncated)?;
+            at = start + length;
+            if record_type == TYPE_OPT {
+                udp_payload_size = Some(class);
+                continue;
+            }
             let data = match record_type {
                 TYPE_A if length == 4 => {
                     RecordData::A(Ipv4Addr::new(data[0], data[1], data[2], data[3]))
@@ -273,12 +294,14 @@ impl Message {
                 cache_flush: class & CLASS_TOP_BIT != 0,
                 data,
             });
-            at = start + length;
         }
 
         Ok(Message {
             id: u16_at(buf, 0)?,
             response: flags & FLAG_RESPONSE != 0,
+            truncated: flags & FLAG_TRUNCATED != 0,
+            recursion_desired: flags & FLAG_RECURSION_DESIRED != 0,
+            udp_payload_size,
             questions,
             records,
         })
@@ -290,15 +313,22 @@ impl Message {
     pub fn write(&self) -> Option<Vec<u8>> {
         let mut out = Vec::new();
         out.extend_from_slice(&self.id.to_be_bytes());
-        let flags = if self.response {
-            FLAG_RESPONSE | FLAG_AUTHORITATIVE
-        } else {
-            0
-        };
+        let mut flags = 0;
+        for (set, flag) in [
+            (self.response, FLAG_RESPONSE | FLAG_AUTHORITATIVE),
+            (self.truncated, FLAG_TRUNCATED),
+            (self.recursion_desired, FLAG_RECURSION_DESIRED),
+        ] {
+            if set {
+                flags |= flag;
+            }
+        }
         out.extend_from_slice(&flags.to_be_bytes());
         out.extend_from_slice(&(self.questions.len() as u16).to_be_bytes());
         out.extend_from_slice(&(self.records.len() as u16).to_be_bytes());
-        out.extend_from_slice(&[0; 4]);
+        let additional = self.udp_payload_size.is_some() as u16;
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(&additional.to_be_bytes());
 
         for question in &self.questions {
             question.name.write(&mut out)?;
@@ -354,6 +384,14 @@ impl Message {
             out.extend_from_slice(&(data.len() as u16).to_be_bytes());
             out.extend_from_slice(&data);
         }
+        if let Some(size) = self.udp_payload_size {
+            // The root name, the type, the size where a class would be,
+            // then no flags and no options.
+            out.push(0);
+            out.extend_from_slice(&TYPE_OPT.to_be_bytes());
+            out.extend_from_slice(&size.to_be_bytes());
+            out.extend_from_slice(&[0; 6]);
+        }
         Some(out)
     }
 }
@@ -406,12 +444,40 @@ mod tests {
                 record(host, RecordData::A(Ipv4Addr::new(10, 0, 0, 9))),
                 record(instance.clone(), RecordData::Txt(vec![])),
             ],
+            ..Message::default()
         };
         let bytes = message.write().unwrap();
         assert_eq!(Message::parse(&bytes).unwrap(), message);
         // The instance's first label keeps its dot and its spaces.
         assert_eq!(instance.0[0], "Stage Left. Mix 1");
         assert_eq!(instance.0.len(), 4);
+    }
+
+    /// As an ordinary DNS server expects to be asked.
+    #[test]
+    fn a_query_to_a_server_states_its_limits() {
+        let name = Name::new("_rtsp._tcp.example.com");
+        let query = Message {
+            id: 0x1234,
+            recursion_desired: true,
+            udp_payload_size: Some(4096),
+            ..Message::query(&[(&name, TYPE_PTR)])
+        };
+        let bytes = query.write().unwrap();
+        assert_eq!(bytes[..12], [0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(
+            bytes[bytes.len() - 11..],
+            [0, 0, 41, 0x10, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(Message::parse(&bytes).unwrap(), query);
+
+        let cut_short = Message {
+            response: true,
+            truncated: true,
+            ..query
+        };
+        let parsed = Message::parse(&cut_short.write().unwrap()).unwrap();
+        assert!(parsed.truncated && parsed.response);
     }
 
     #[test]

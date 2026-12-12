@@ -35,6 +35,15 @@ target/release/paradiso send --input                   # send the default input
 target/release/paradiso send --grandmaster             # also serve the PTP clock if nothing better does
 ```
 
+On a network that keeps multicast down, streams can be found without it:
+
+```
+target/release/paradiso discover --dns-domain audio.example.com         # ask the DNS server for the sessions in a domain
+target/release/paradiso receive "name" --dns-domain audio.example.com   # the same, then receive one
+target/release/paradiso receive --rtsp rtsp://10.0.0.20/by-name/Mix     # no searching: ask the device itself
+target/release/paradiso receive --sdp stream.sdp                        # no network at all: a description on file
+```
+
 ## State
 
 Working and tested without hardware: every wire format, the PTP follower
@@ -55,6 +64,16 @@ announce over SAP. This has been tried against macOS's own DNS responder
 and a stand-in RTSP server, not yet against a RAVENNA device. Paradiso's
 own streams are still announced over SAP only.
 
+Finding streams does not need multicast. With `--dns-domain` the same
+session records are asked of an ordinary DNS server (wide-area DNS-SD),
+over UDP and over TCP when the answer is long, and with `--rtsp` a device
+is asked directly; in both cases nothing is sent to or heard from a
+multicast group. Tried against a real DNS server on the internet and an
+independent DNS server (dnslib) holding session records. The audio and
+the clock are another matter: a stream described as unicast is received
+as it is, but asking a device to send unicast (RTSP SETUP or SIP), and
+unicast PTP, are not built.
+
 Not yet proven: anything against a real device, as grandmaster or follower.
 
 `--grandmaster` is a clock of last resort: its default priority (254)
@@ -68,6 +87,7 @@ Arrival times come from the kernel (macOS; the Linux variant compiles but
 has not been run). Departure times are still read by the program, which is
 now the larger share of the clock's noise.
 
-Not built yet: listing its own streams the RAVENNA way, kernel or hardware
+Not built yet: listing its own streams the RAVENNA way, unicast stream
+setup and unicast PTP, kernel or hardware
 transmit timestamps, redundant streams (ST 2022-7), a virtual sound
 card, control (AES70, NMOS), sound cards that are not 32-bit float.
