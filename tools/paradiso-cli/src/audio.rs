@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{InputCallbackInfo, OutputCallbackInfo, SampleFormat};
+use cpal::{FromSample, InputCallbackInfo, OutputCallbackInfo, SampleFormat, SizedSample, I24};
 use paradiso::capture::{self, CaptureReader};
 use paradiso::clock::MediaClock;
 use paradiso::net::local_now_ns;
@@ -203,6 +203,153 @@ pub struct Player {
 /// larger one still plays, but the callback has to ask for memory once.
 const RESERVED_FRAMES: usize = 8192;
 
+/// Writes float samples to a sound card's own sample type. Values beyond
+/// full scale clip.
+fn to_device<T: FromSample<f32>>(floats: &[f32], out: &mut [T]) {
+    for (out, float) in out.iter_mut().zip(floats) {
+        *out = T::from_sample_(*float);
+    }
+}
+
+/// Reads a sound card's own sample type as floats.
+fn from_device<T: Copy>(samples: &[T], out: &mut [f32])
+where
+    f32: FromSample<T>,
+{
+    for (out, sample) in out.iter_mut().zip(samples) {
+        *out = f32::from_sample_(*sample);
+    }
+}
+
+/// The block size to ask a card for: the power of two nearest above 10 ms,
+/// within what the card allows. `None` when the card does not say what it
+/// allows, and the choice is left to it.
+fn block_frames(sample_rate: u32, allowed: &cpal::SupportedBufferSize) -> Option<u32> {
+    match allowed {
+        cpal::SupportedBufferSize::Range { min, max } => {
+            Some((sample_rate / 100).next_power_of_two().clamp(*min, *max))
+        }
+        cpal::SupportedBufferSize::Unknown => None,
+    }
+}
+
+/// The configuration to open a card with. Left to itself a raw ALSA device
+/// can choose blocks of 16,384 frames (a third of a second), far more than
+/// any link offset should cover, so on Linux a block of about 10 ms is
+/// asked for. PipeWire already uses that and is unchanged by the request.
+fn stream_config(supported: cpal::SupportedStreamConfig) -> cpal::StreamConfig {
+    let block = block_frames(supported.sample_rate(), supported.buffer_size());
+    let mut config: cpal::StreamConfig = supported.into();
+    if let (true, Some(frames)) = (cfg!(target_os = "linux"), block) {
+        config.buffer_size = cpal::BufferSize::Fixed(frames);
+    }
+    config
+}
+
+fn report(error: cpal::Error) {
+    eprintln!("audio device: {error}");
+}
+
+/// An output stream on a card of any supported sample type. `fill` always
+/// writes floats; for an integer card they are converted on the way out,
+/// through space set aside here so the callback asks for no memory.
+fn output_stream<F>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    format: SampleFormat,
+    mut fill: F,
+) -> Result<cpal::Stream>
+where
+    F: FnMut(&mut [f32], &OutputCallbackInfo) + Send + 'static,
+{
+    fn converting<T, F>(
+        device: &cpal::Device,
+        config: cpal::StreamConfig,
+        mut fill: F,
+    ) -> Result<cpal::Stream>
+    where
+        T: SizedSample + FromSample<f32>,
+        F: FnMut(&mut [f32], &OutputCallbackInfo) + Send + 'static,
+    {
+        let mut floats: Vec<f32> = Vec::with_capacity(RESERVED_FRAMES * config.channels as usize);
+        Ok(device.build_output_stream(
+            config,
+            move |data: &mut [T], info: &OutputCallbackInfo| {
+                floats.resize(data.len(), 0.0);
+                fill(&mut floats, info);
+                to_device(&floats, data);
+            },
+            report,
+            None,
+        )?)
+    }
+    match format {
+        SampleFormat::F32 => Ok(device.build_output_stream(
+            config,
+            move |data: &mut [f32], info: &OutputCallbackInfo| fill(data, info),
+            report,
+            None,
+        )?),
+        SampleFormat::I32 => converting::<i32, F>(device, config, fill),
+        SampleFormat::I24 => converting::<I24, F>(device, config, fill),
+        SampleFormat::I16 => converting::<i16, F>(device, config, fill),
+        other => Err(format!(
+            "output device uses {other} samples; float and 16-, 24- and 32-bit integer are supported"
+        )
+        .into()),
+    }
+}
+
+/// An input stream on a card of any supported sample type; `take` always
+/// reads floats.
+fn input_stream<F>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    format: SampleFormat,
+    mut take: F,
+) -> Result<cpal::Stream>
+where
+    F: FnMut(&[f32], &InputCallbackInfo) + Send + 'static,
+{
+    fn converting<T, F>(
+        device: &cpal::Device,
+        config: cpal::StreamConfig,
+        mut take: F,
+    ) -> Result<cpal::Stream>
+    where
+        T: SizedSample,
+        f32: FromSample<T>,
+        F: FnMut(&[f32], &InputCallbackInfo) + Send + 'static,
+    {
+        let mut floats: Vec<f32> = Vec::with_capacity(RESERVED_FRAMES * config.channels as usize);
+        Ok(device.build_input_stream(
+            config,
+            move |data: &[T], info: &InputCallbackInfo| {
+                floats.resize(data.len(), 0.0);
+                from_device(data, &mut floats);
+                take(&floats, info);
+            },
+            report,
+            None,
+        )?)
+    }
+    match format {
+        SampleFormat::F32 => Ok(device.build_input_stream(
+            config,
+            move |data: &[f32], info: &InputCallbackInfo| take(data, info),
+            report,
+            None,
+        )?),
+        SampleFormat::I32 => converting::<i32, F>(device, config, take),
+        SampleFormat::I24 => converting::<I24, F>(device, config, take),
+        SampleFormat::I16 => converting::<i16, F>(device, config, take),
+        other => Err(format!(
+            "input device uses {other} samples; float and 16-, 24- and 32-bit integer are supported"
+        )
+        .into()),
+    }
+}
+
 /// Starts playing a stream on an output device, reading it through
 /// `receiver`. The device's callback takes no lock and, once running, asks
 /// for no memory.
@@ -231,18 +378,12 @@ pub fn start_playback(
             .ok_or("no default output device")?,
     };
     let supported = device.default_output_config()?;
-    if supported.sample_format() != SampleFormat::F32 {
-        return Err(format!(
-            "output device uses {} samples; only 32-bit float devices are supported so far",
-            supported.sample_format()
-        )
-        .into());
-    }
-    let config: cpal::StreamConfig = supported.into();
+    let format = supported.sample_format();
+    let config = stream_config(supported);
     let device_channels = config.channels as usize;
     let device_rate = config.sample_rate;
     let description = format!(
-        "\"{}\" at {device_rate} Hz, {device_channels} channels",
+        "\"{}\" at {device_rate} Hz, {device_channels} channels, {format} samples",
         device_name(&device)
     );
 
@@ -254,8 +395,10 @@ pub fn start_playback(
     let mut scratch: Vec<f32> = Vec::with_capacity(RESERVED_FRAMES * stream_channels);
     let mut model = ptp.as_ref().and_then(|p| p.clock());
 
-    let stream = device.build_output_stream(
+    let stream = output_stream(
+        &device,
         config,
+        format,
         move |data: &mut [f32], info: &OutputCallbackInfo| {
             // When this block's first frame reaches the converter.
             let timestamp = info.timestamp();
@@ -355,8 +498,6 @@ pub fn start_playback(
             shared.error_us.store(error_us as i64, Ordering::Relaxed);
             shared.resyncs.store(s.resyncs, Ordering::Relaxed);
         },
-        |error| eprintln!("audio device: {error}"),
-        None,
     )?;
     stream.play()?;
     Ok(Player {
@@ -386,18 +527,12 @@ pub fn start_capture(device_name_part: Option<&str>, stream_channels: usize) -> 
             .ok_or("no default input device")?,
     };
     let supported = device.default_input_config()?;
-    if supported.sample_format() != SampleFormat::F32 {
-        return Err(format!(
-            "input device uses {} samples; only 32-bit float devices are supported so far",
-            supported.sample_format()
-        )
-        .into());
-    }
-    let config: cpal::StreamConfig = supported.into();
+    let format = supported.sample_format();
+    let config = stream_config(supported);
     let device_channels = config.channels as usize;
     let device_rate = config.sample_rate;
     let description = format!(
-        "\"{}\" at {device_rate} Hz, {device_channels} channels",
+        "\"{}\" at {device_rate} Hz, {device_channels} channels, {format} samples",
         device_name(&device)
     );
 
@@ -406,8 +541,10 @@ pub fn start_capture(device_name_part: Option<&str>, stream_channels: usize) -> 
         capture::buffer(stream_channels, device_rate, device_rate as usize * 2);
     let mut scratch: Vec<f32> = Vec::with_capacity(RESERVED_FRAMES * stream_channels);
 
-    let stream = device.build_input_stream(
+    let stream = input_stream(
+        &device,
         config,
+        format,
         move |data: &[f32], info: &InputCallbackInfo| {
             // When this block's first frame left the converter.
             let timestamp = info.timestamp();
@@ -425,8 +562,6 @@ pub fn start_capture(device_name_part: Option<&str>, stream_channels: usize) -> 
             }
             writer.write(&scratch, captured_at);
         },
-        |error| eprintln!("audio device: {error}"),
-        None,
     )?;
     stream.play()?;
     Ok(Recorder {
@@ -530,5 +665,67 @@ mod tests {
             },
         ];
         assert_eq!(choose(&mac, "dante"), Ok(1));
+    }
+
+    #[test]
+    fn floats_become_integer_samples_at_full_scale() {
+        let mut out = [0i16; 5];
+        to_device(&[0.0, 0.5, -0.5, 1.0, -1.0], &mut out);
+        assert_eq!(out, [0, 16384, -16384, i16::MAX, i16::MIN]);
+    }
+
+    #[test]
+    fn floats_beyond_full_scale_clip_rather_than_wrap() {
+        let mut out = [0i32; 2];
+        to_device(&[1.5, -1.5], &mut out);
+        assert_eq!(out, [i32::MAX, i32::MIN]);
+    }
+
+    #[test]
+    fn a_24_bit_stream_passes_through_32_bit_samples_unchanged() {
+        // Every 24-bit value survives the trip to a 32-bit card and back.
+        let values: Vec<f32> = [-8_388_608i32, -8_388_607, -1, 0, 1, 12_345, 8_388_607]
+            .iter()
+            .map(|v| *v as f32 / 8_388_608.0)
+            .collect();
+        let mut device = vec![0i32; values.len()];
+        to_device(&values, &mut device);
+        let mut back = vec![0f32; values.len()];
+        from_device(&device, &mut back);
+        assert_eq!(back, values);
+        assert_eq!(device[5], 12_345 << 8);
+    }
+
+    #[test]
+    fn integer_samples_become_floats() {
+        let mut out = [0f32; 3];
+        from_device(&[0i16, 16384, i16::MIN], &mut out);
+        assert_eq!(out, [0.0, 0.5, -1.0]);
+    }
+
+    #[test]
+    fn asks_for_blocks_of_about_ten_milliseconds() {
+        let any = cpal::SupportedBufferSize::Range {
+            min: 16,
+            max: 262_144,
+        };
+        assert_eq!(block_frames(48_000, &any), Some(512));
+        assert_eq!(block_frames(44_100, &any), Some(512));
+        assert_eq!(block_frames(96_000, &any), Some(1024));
+    }
+
+    #[test]
+    fn keeps_the_block_within_what_the_card_allows() {
+        let coarse = cpal::SupportedBufferSize::Range {
+            min: 2048,
+            max: 8192,
+        };
+        assert_eq!(block_frames(48_000, &coarse), Some(2048));
+        let fine = cpal::SupportedBufferSize::Range { min: 16, max: 256 };
+        assert_eq!(block_frames(48_000, &fine), Some(256));
+        assert_eq!(
+            block_frames(48_000, &cpal::SupportedBufferSize::Unknown),
+            None
+        );
     }
 }
