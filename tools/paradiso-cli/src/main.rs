@@ -8,7 +8,7 @@ mod wav;
 use std::error::Error;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -350,6 +350,59 @@ fn ptp_line(status: &ClockStatus) -> String {
 }
 
 /// Waits for the PTP clock to have a time, reporting progress.
+/// Where the loop that records a stream and reads its level has got to.
+#[derive(Default)]
+struct ReadCursor {
+    /// Where the stream stood when its first packet came: nothing before
+    /// that can be read, and its absence is not a gap.
+    began: Option<u32>,
+    /// The next frame to read.
+    cursor: Option<u32>,
+}
+
+impl ReadCursor {
+    /// The frames to read now, as (first, count). `head` is one past the
+    /// newest frame received and `target` where reading should have
+    /// reached by now.
+    fn advance(
+        &mut self,
+        head: Option<u32>,
+        target: Option<u32>,
+        rate: u32,
+    ) -> Option<(u32, usize)> {
+        self.began = self.began.or(head);
+        let (Some(began), Some(target)) = (self.began, target) else {
+            self.cursor = None;
+            return None;
+        };
+        // More than a second out is no wait and no backlog: the clock or
+        // the stream has jumped, and reading begins again from here.
+        let begin_again = |reading: &mut ReadCursor| {
+            reading.began = Some(target);
+            reading.cursor = Some(target);
+            None
+        };
+        match self.cursor {
+            Some(from) => match target.wrapping_sub(from) as i32 {
+                frames if frames < 0 || frames > rate as i32 => begin_again(self),
+                0 => None,
+                frames => {
+                    self.cursor = Some(target);
+                    Some((from, frames as usize))
+                }
+            },
+            None => match target.wrapping_sub(began) as i32 {
+                ahead if ahead < -(rate as i32) => begin_again(self),
+                ahead if ahead < 0 => None,
+                _ => {
+                    self.cursor = Some(target);
+                    None
+                }
+            },
+        }
+    }
+}
+
 /// What a received stream is timed by.
 #[derive(Debug, PartialEq)]
 enum Timing {
@@ -694,6 +747,8 @@ fn receive(
     // stream, it counts in the stream's own timestamps.
     let recovered = Arc::new(SharedStreamClock::new());
     let settled = Arc::new(AtomicBool::new(false));
+    // How late packets have been running, in frames, for playback to allow.
+    let running_late = Arc::new(AtomicU32::new(0));
     let (clock, media): (Arc<dyn ClockSource>, MediaClock) = match &ptp {
         Some(ptp) if !stream_timed => (
             ptp.clone(),
@@ -739,6 +794,7 @@ fn receive(
         let clock = clock.clone();
         let recovered = recovered.clone();
         let settled = settled.clone();
+        let running_late = running_late.clone();
         let mut recovering = stream_timed.then(|| StreamClock::new(rate, hold_delay));
         std::thread::Builder::new()
             .name("rtp-receive".into())
@@ -762,6 +818,8 @@ fn receive(
                             if recovering.packet(arrival, timestamp) {
                                 recovered.publish(recovering.model());
                                 settled.store(recovering.settled(), Ordering::Relaxed);
+                                let late = recovering.lateness_ns() * rate as i64 / 1_000_000_000;
+                                running_late.store(late as u32, Ordering::Relaxed);
                             }
                         }
                     }
@@ -783,19 +841,14 @@ fn receive(
         Some(name) => {
             let offset = match link_offset_ms {
                 Some(ms) => LinkOffset::fixed(rate, ms_to_frames(ms)),
-                None => LinkOffset::automatic(
-                    rate,
-                    ms_to_frames(if stream_timed {
-                        STREAM_ALLOWANCE_MS
-                    } else {
-                        NETWORK_ALLOWANCE_MS
-                    }),
-                ),
+                None if stream_timed => LinkOffset::told(rate, ms_to_frames(STREAM_ALLOWANCE_MS)),
+                None => LinkOffset::automatic(rate, ms_to_frames(NETWORK_ALLOWANCE_MS)),
             };
             let player = audio::start_playback(
                 name,
                 reader.clone(),
                 clock.clone(),
+                running_late.clone(),
                 media,
                 offset,
                 channels,
@@ -807,10 +860,7 @@ fn receive(
     };
 
     let until = deadline(seconds);
-    let mut cursor: Option<u32> = None;
-    // Where the stream stood when its first packet came: nothing before
-    // that can be read, and its absence is not a gap.
-    let mut began: Option<u32> = None;
+    let mut reading = ReadCursor::default();
     let mut audio = Vec::new();
     let mut peak = 0f32;
     let mut frames_written = 0u64;
@@ -833,30 +883,14 @@ fn receive(
                 .timestamp_at(model.ptp_ns(now))
                 .wrapping_sub(link_offset)
         });
-        began = began.or(reader.head());
-        let waiting = match (began, target) {
-            (Some(began), Some(target)) => (target.wrapping_sub(began) as i32) < 0,
-            _ => true,
-        };
-        if waiting {
-            cursor = None;
-        } else if let Some(target) = target {
-            let from = cursor.unwrap_or(target);
-            let frames = target.wrapping_sub(from) as i32;
-            if frames < 0 || frames > rate as i32 {
-                cursor = Some(target); // the clock or the stream jumped
-            } else if frames > 0 {
-                audio.resize(frames as usize * channels, 0.0);
-                reader.read(from, &mut audio);
-                peak = audio.iter().fold(peak, |p, s| p.max(s.abs()));
-                if let Some(wav) = &mut wav {
-                    wav.write(&audio)?;
-                }
-                frames_written += frames as u64;
-                cursor = Some(target);
-            } else {
-                cursor = Some(from);
+        if let Some((from, frames)) = reading.advance(reader.head(), target, rate) {
+            audio.resize(frames * channels, 0.0);
+            reader.read(from, &mut audio);
+            peak = audio.iter().fold(peak, |p, s| p.max(s.abs()));
+            if let Some(wav) = &mut wav {
+                wav.write(&audio)?;
             }
+            frames_written += frames as u64;
         }
 
         if now >= next_report {
@@ -938,7 +972,7 @@ fn receive(
                 if raises > last_raises {
                     last_raises = raises;
                     eprintln!(
-                        "Delay raised to {ms:.1} ms: audio was arriving late, \
+                        "Delay raised to {ms:.1} ms: packets were running late, \
                          or the sound card needed longer."
                     );
                 }
@@ -1375,6 +1409,33 @@ mod tests {
         assert_eq!(
             why(true, true, true, 60_000.0).as_deref(),
             Some("--stream-clock")
+        );
+    }
+
+    #[test]
+    fn recording_carries_on_after_the_stream_starts_again_elsewhere() {
+        let mut reading = ReadCursor::default();
+        // Nothing from before the stream's first packet.
+        assert_eq!(reading.advance(Some(1480), Some(1000), 48_000), None);
+        assert_eq!(reading.advance(Some(2000), Some(1480), 48_000), None);
+        assert_eq!(
+            reading.advance(Some(2480), Some(1960), 48_000),
+            Some((1480, 480))
+        );
+        // The sender starts again with timestamps half the range away.
+        let base = 1960u32.wrapping_sub(1 << 31).wrapping_add(7);
+        assert_eq!(reading.advance(Some(base + 480), Some(base), 48_000), None);
+        assert_eq!(
+            reading.advance(Some(base + 960), Some(base + 480), 48_000),
+            Some((base, 480))
+        );
+        // The same while still waiting for the first audio.
+        let mut reading = ReadCursor::default();
+        assert_eq!(reading.advance(Some(1480), Some(1000), 48_000), None);
+        assert_eq!(reading.advance(Some(base + 480), Some(base), 48_000), None);
+        assert_eq!(
+            reading.advance(Some(base + 960), Some(base + 480), 48_000),
+            Some((base, 480))
         );
     }
 

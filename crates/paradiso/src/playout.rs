@@ -267,6 +267,8 @@ const HEADROOM_MS: u32 = 2;
 const LATE_MS: u32 = 20;
 /// No offset is raised beyond this; the receiver's buffer holds twice it.
 pub const MAX_OFFSET_MS: u32 = 250;
+/// What is allowed beyond the latest packets seen.
+const SPARE_MS: u32 = 5;
 
 /// The link offset: how far behind the network clock audio leaves the
 /// sound card, in stream frames.
@@ -291,6 +293,11 @@ pub struct LinkOffset {
     raises: u32,
     late: Late,
     late_window: u32,
+    /// Allowed beyond the latest packets seen (see
+    /// [`LinkOffset::cover_network`]).
+    spare: u32,
+    /// Whether lateness is told rather than judged from late audio.
+    told: bool,
 }
 
 /// The run of late blocks being weighed by [`LinkOffset::after_block`].
@@ -320,6 +327,16 @@ impl LinkOffset {
         Self::new(sample_rate, 0, Some(network_frames))
     }
 
+    /// As [`LinkOffset::automatic`], for a caller that will say how late
+    /// packets run (see [`LinkOffset::cover_network`]): late audio then
+    /// raises nothing by itself.
+    pub fn told(sample_rate: u32, network_frames: u32) -> Self {
+        LinkOffset {
+            told: true,
+            ..Self::automatic(sample_rate, network_frames)
+        }
+    }
+
     /// The offset given, raised only if the card cannot meet it.
     pub fn fixed(sample_rate: u32, frames: u32) -> Self {
         Self::new(sample_rate, frames, None)
@@ -337,6 +354,8 @@ impl LinkOffset {
             raises: 0,
             late: Late::default(),
             late_window: LATE_MS * per_ms,
+            spare: SPARE_MS * per_ms,
+            told: false,
         }
     }
 
@@ -399,7 +418,7 @@ impl LinkOffset {
         arrived_frames: u32,
         block_frames: u32,
     ) -> bool {
-        if margin_frames >= 0 || self.settle_left > 0 {
+        if margin_frames >= 0 || self.settle_left > 0 || self.told {
             self.late = Late::default();
             return false;
         }
@@ -416,6 +435,29 @@ impl LinkOffset {
             return false;
         }
         self.raise_to(self.frames + late.worst + self.headroom)
+    }
+
+    /// Told how late packets have been running, in frames (see
+    /// [`crate::stream_clock::StreamClock::lateness_ns`]): an automatic
+    /// offset that allows the network less grows to allow that much and
+    /// 5 ms more. Late
+    /// audio alone cannot show this when packets come in bunches, since
+    /// nothing arrives while a block waits. Returns whether the offset was
+    /// raised.
+    pub fn cover_network(&mut self, late_frames: u32) -> bool {
+        let Some(network) = self.network else {
+            return false;
+        };
+        // Only once what is allowed has been outrun, and then with room,
+        // so that a figure creeping up does not mean a raise each time.
+        if late_frames <= network {
+            return false;
+        }
+        let needed = late_frames + self.spare;
+        self.network = Some(needed);
+        // While the card is still being learned, the offset is yet to be
+        // set and will take this into account.
+        self.settle_left == 0 && self.raise_to(self.settle_need + needed)
     }
 
     fn raise_to(&mut self, frames: u32) -> bool {
@@ -444,6 +486,61 @@ mod tests {
         }
         writer.put(at, &vec![1.0; (end - at) as usize]);
         reader
+    }
+
+    #[test]
+    fn an_offset_told_how_late_packets_run_does_not_guess_from_late_audio() {
+        // Late audio while the stream arrives raises an ordinary offset...
+        let late_run = |offset: &mut LinkOffset| {
+            for _ in 0..25 {
+                offset.before_block(752, 480);
+            }
+            (0..10).any(|_| offset.after_block(-4800, 480, 480))
+        };
+        assert!(late_run(&mut LinkOffset::automatic(48_000, 2880)));
+        // ...but not one that is told: a stream whose timestamps stepped
+        // looks just the same, and no offset would cover that.
+        let mut told = LinkOffset::told(48_000, 2880);
+        assert!(!late_run(&mut told));
+        assert_eq!(told.frames(), 752 + 2880);
+        assert!(told.cover_network(5000));
+    }
+
+    #[test]
+    fn the_offset_grows_to_cover_how_late_packets_run() {
+        let mut offset = LinkOffset::automatic(48_000, 2880);
+        for _ in 0..25 {
+            offset.before_block(752, 480);
+        }
+        assert_eq!(offset.frames(), 752 + 2880);
+        // Within what is already allowed, with 5 ms to spare: no change.
+        assert!(!offset.cover_network(2000));
+        assert_eq!(offset.frames(), 752 + 2880);
+        assert!(offset.cover_network(5000));
+        assert_eq!(offset.frames(), 752 + 5000 + 240);
+        assert_eq!(offset.raises(), 1);
+        assert!(!offset.cover_network(5000));
+        assert!(!offset.cover_network(100));
+        // Never beyond the ceiling.
+        assert!(offset.cover_network(48_000));
+        assert_eq!(offset.frames(), 12_000);
+
+        // Known before the card is: allowed for from the first block played.
+        let mut early = LinkOffset::automatic(48_000, 2880);
+        assert!(!early.cover_network(5000));
+        for _ in 0..25 {
+            early.before_block(752, 480);
+        }
+        assert_eq!(early.frames(), 752 + 5000 + 240);
+        assert_eq!(early.raises(), 0);
+
+        // An offset set by hand is left alone.
+        let mut fixed = LinkOffset::fixed(48_000, 1920);
+        for _ in 0..25 {
+            fixed.before_block(752, 480);
+        }
+        assert!(!fixed.cover_network(5000));
+        assert_eq!(fixed.frames(), 1920);
     }
 
     #[test]

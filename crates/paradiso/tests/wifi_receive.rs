@@ -45,6 +45,11 @@ struct Trouble {
     loss: Option<(i64, i64)>,
     /// The sender is silent.
     pause: Option<(i64, i64)>,
+    /// From a local time on, timestamps are this many frames further on.
+    step: Option<(i64, i32)>,
+    /// Packets are held and delivered together this often, as an access
+    /// point does with multicast when a client is saving power.
+    bunch: Option<i64>,
 }
 
 /// What was seen of the output over a stretch of time.
@@ -55,6 +60,8 @@ struct Seen {
     delay: (f64, f64),
     /// Largest rate correction, in parts per million.
     correction: f64,
+    /// Blocks played that held no sound.
+    silent_blocks: u32,
 }
 
 impl Seen {
@@ -63,6 +70,7 @@ impl Seen {
             step: 0.0,
             delay: (f64::MAX, f64::MIN),
             correction: 0.0,
+            silent_blocks: 0,
         }
     }
 }
@@ -115,7 +123,7 @@ impl Bench {
             receiver,
             clock: StreamClock::new(RATE, false),
             playout: Playout::new(1, RATE, RATE),
-            offset: LinkOffset::automatic(RATE, ALLOWANCE),
+            offset: LinkOffset::told(RATE, ALLOWANCE),
             media: MediaClock {
                 sample_rate: RATE,
                 offset: 0,
@@ -164,7 +172,9 @@ impl Bench {
         }
         self.losing = false;
         let held = sent >= 7 * SECOND && sent % (7 * SECOND) < 30_000_000;
-        let arrival = if held {
+        let arrival = if let Some(every) = self.trouble.bunch {
+            ((sent + 2_000_000) / every + 1) * every
+        } else if held {
             sent - sent % (7 * SECOND) + 32_000_000
         } else {
             sent + 2_000_000 + jitter as i64
@@ -204,7 +214,11 @@ impl Bench {
                     // at a packet's edge is as large as a cut can be.
                     *sample = LEVEL * (phase * std::f32::consts::TAU).cos();
                 }
-                let timestamp = FIRST.wrapping_add(first as u32);
+                let stepped = match self.trouble.step {
+                    Some((from, frames)) if Self::sent_ns(packet) >= from => frames as u32,
+                    _ => 0,
+                };
+                let timestamp = FIRST.wrapping_add(first as u32).wrapping_add(stepped);
                 self.packetizer.packet(timestamp, &payload, &mut bytes);
                 if let Ok(Some(timestamp)) = self.receiver.push(&bytes, arrival, None) {
                     self.clock.packet(arrival, timestamp);
@@ -232,6 +246,10 @@ impl Bench {
                     self.playout.restart();
                 }
             }
+        }
+        let late = (self.clock.lateness_ns() * RATE as i64 / SECOND) as u32;
+        if self.offset.cover_network(late) {
+            self.playout.restart();
         }
         let (frame, fraction) = self.media.position(model.ptp_ns(now + AHEAD_NS));
         let target = (
@@ -263,6 +281,9 @@ impl Bench {
             self.last_sample = *sample;
         }
         self.sounding = self.out.iter().any(|sample| sample.abs() > LEVEL / 2.0);
+        if !self.sounding {
+            self.seen.silent_blocks += 1;
+        }
     }
 }
 
@@ -311,6 +332,44 @@ fn lost_packets_become_counted_faded_gaps() {
     assert!(bench.lost_runs > 200, "only {} runs lost", bench.lost_runs);
     assert_eq!(bench.playout.stats().gaps, bench.lost_runs);
     assert!(seen.step < SMOOTH, "a step of {}", seen.step);
+    assert_eq!(bench.offset.raises(), 0);
+}
+
+#[test]
+fn packets_delivered_in_bunches_play_without_gaps() {
+    // Every beacon of an access point: 102.4 ms, more than is allowed for
+    // the network to begin with.
+    let mut bench = Bench::new(Trouble {
+        bunch: Some(102_400_000),
+        ..Trouble::default()
+    });
+    bench.run(20 * SECOND);
+    let (raises, resyncs) = (bench.offset.raises(), bench.playout.stats().resyncs);
+    assert!(
+        raises > 0,
+        "the delay was never raised to cover the bunches"
+    );
+    let seen = bench.run(40 * SECOND);
+    assert_eq!(seen.silent_blocks, 0);
+    assert!(seen.step < SMOOTH, "a step of {}", seen.step);
+    assert_eq!(bench.offset.raises(), raises);
+    assert_eq!(bench.playout.stats().resyncs, resyncs);
+    let moved_ms = (seen.delay.1 - seen.delay.0) / 48.0;
+    assert!(moved_ms < 0.3, "the delay moved {moved_ms} ms");
+}
+
+#[test]
+fn a_timestamp_step_of_half_a_second_is_played_through() {
+    // The sender's timestamps fall back 500 ms mid-stream.
+    let mut bench = Bench::new(Trouble {
+        step: Some((20 * SECOND, -24_000)),
+        ..Trouble::default()
+    });
+    bench.run(30 * SECOND);
+    assert_eq!(bench.clock.restarts(), 1);
+    assert_eq!(bench.offset.raises(), 0);
+    let seen = bench.run(40 * SECOND);
+    assert_eq!(seen.silent_blocks, 0);
     assert_eq!(bench.offset.raises(), 0);
 }
 

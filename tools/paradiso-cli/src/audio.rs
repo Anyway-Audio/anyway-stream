@@ -1,7 +1,7 @@
 //! Sound card input and output through the system's audio API.
 
 use std::error::Error;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -365,12 +365,15 @@ where
 /// stream. The offset has to cover the network, the card's own buffering
 /// and one block. The card's part is measured on every block from the time
 /// it says the block will play, and the offset is raised, never lowered,
-/// when that or late audio shows it is short (see [`LinkOffset`]). Until
+/// when that or late audio shows it is short (see [`LinkOffset`]), or
+/// when `running_late` (frames; zero when the clock is the network's) says
+/// packets are running later than it allows. Until
 /// the clock has given a time, silence is played.
 pub fn start_playback(
     device_name_part: Option<&str>,
     mut receiver: RingReader,
     clock: Arc<dyn ClockSource>,
+    running_late: Arc<AtomicU32>,
     media: MediaClock,
     mut link_offset: LinkOffset,
     stream_channels: usize,
@@ -444,6 +447,10 @@ pub fn start_playback(
                         playout.restart();
                     }
                 }
+            }
+            // Packets that come in bunches need more than the card does.
+            if link_offset.cover_network(running_late.load(Ordering::Relaxed)) {
+                playout.restart();
             }
             let offset = link_offset.frames();
             let (frame, fraction) = media.position(model.ptp_ns(play_local));

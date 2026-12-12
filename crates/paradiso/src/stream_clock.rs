@@ -40,6 +40,14 @@ const HOLD_SLEW_NS: f64 = SLEW_NS / 10.0;
 /// one put it, and the stream is taken to have started again.
 const SILENCE_NS: i64 = 2_000_000_000;
 const JUMP_S: i64 = 1;
+/// A smaller step shows as a second's earliest arrival this far from
+/// where the clock put it: far more than a path changes by, and more than
+/// the slow limit would take up in hours. This many such seconds in a row
+/// and the stream is taken to have started again.
+const STEP_NS: f64 = 20e6;
+const STEP_WINDOWS: u32 = 3;
+/// Seconds over which the latest arrival is remembered.
+const LATE_WINDOWS: usize = 10;
 
 /// See the module's description.
 #[derive(Debug)]
@@ -58,6 +66,12 @@ pub struct StreamClock {
     minima: VecDeque<(i64, i64)>,
     slopes: Vec<f64>,
     windows: u32,
+    /// Windows in a row whose earliest arrival was a step away.
+    off_windows: u32,
+    /// How far behind the clock the latest packet of the current window
+    /// came, and of the windows before it.
+    window_late: i64,
+    late: VecDeque<i64>,
     /// Local time gained per unit of stream time.
     slope: f64,
     /// The offset the model uses, at stream time anchor.
@@ -80,6 +94,9 @@ impl StreamClock {
             minima: VecDeque::with_capacity(HISTORY),
             slopes: Vec::with_capacity(HISTORY),
             windows: 0,
+            off_windows: 0,
+            window_late: 0,
+            late: VecDeque::with_capacity(LATE_WINDOWS),
             slope: 0.0,
             phase: 0.0,
             anchor: 0,
@@ -100,6 +117,14 @@ impl StreamClock {
         self.windows >= SETTLE_WINDOWS
     }
 
+    /// How late packets have been running: the furthest behind the
+    /// earliest arrivals that any came in the last ten whole seconds, in
+    /// nanoseconds. What a receiver must allow for the network. A second
+    /// that turned out to be a step in the stream is left out.
+    pub fn lateness_ns(&self) -> i64 {
+        self.late.iter().copied().max().unwrap_or(0)
+    }
+
     /// How often the stream was taken to have started again.
     pub fn restarts(&self) -> u32 {
         self.restarts
@@ -110,10 +135,12 @@ impl StreamClock {
         let rate = self.sample_rate as i64;
         let frames = match self.newest {
             Some((last_timestamp, last_frames, last_arrival)) => {
+                // Arrival stamps a few microseconds apart can come out
+                // reversed; that is not time running backwards.
                 let waited = arrival_local_ns - last_arrival;
                 let ahead = timestamp.wrapping_sub(last_timestamp) as i32 as i64;
-                let expected = (waited as i128 * rate as i128 / 1_000_000_000) as i64;
-                if !(0..SILENCE_NS).contains(&waited) || (ahead - expected).abs() > JUMP_S * rate {
+                let expected = (waited.max(0) as i128 * rate as i128 / 1_000_000_000) as i64;
+                if waited.abs() >= SILENCE_NS || (ahead - expected).abs() > JUMP_S * rate {
                     self.restart();
                     timestamp as i64
                 } else if ahead <= 0 {
@@ -146,8 +173,15 @@ impl StreamClock {
             self.anchor = media_ns;
             changed = true;
         }
+        self.window_late = self
+            .window_late
+            .max(offset - self.predicted(media_ns).round() as i64);
         if media_ns - self.window_start >= WINDOW_NS {
-            self.close_window(media_ns);
+            if self.close_window(media_ns) {
+                // A step: begin again with this packet.
+                self.restart();
+                return self.packet(arrival_local_ns, timestamp);
+            }
             changed = true;
         }
         if changed {
@@ -161,12 +195,23 @@ impl StreamClock {
         self.phase + self.slope * (media_ns - self.anchor) as f64
     }
 
-    fn close_window(&mut self, media_ns: i64) {
+    /// Ends a window. True when the stream has stepped and the clock
+    /// should begin again.
+    fn close_window(&mut self, media_ns: i64) -> bool {
         self.window_start = media_ns;
         let Some((least, at)) = self.window_min.take() else {
-            return;
+            return false;
         };
+        let late = std::mem::take(&mut self.window_late);
         if self.settled() {
+            // A whole second whose best packet is far from where the
+            // clock put it is no change of path. Leave it out of the
+            // clock, and if it goes on, start again.
+            if (least as f64 - self.predicted(at)).abs() > STEP_NS {
+                self.off_windows += 1;
+                return self.off_windows >= STEP_WINDOWS;
+            }
+            self.off_windows = 0;
             let slew = if self.hold && self.minima.len() == HISTORY {
                 HOLD_SLEW_NS
             } else {
@@ -177,6 +222,10 @@ impl StreamClock {
             self.anchor = at;
         }
         self.windows += 1;
+        if self.late.len() == LATE_WINDOWS {
+            self.late.pop_front();
+        }
+        self.late.push_back(late);
         if self.minima.len() == HISTORY {
             self.minima.pop_front();
         }
@@ -198,6 +247,7 @@ impl StreamClock {
             self.slopes.sort_unstable_by(f64::total_cmp);
             self.slope = self.slopes[self.slopes.len() / 2].clamp(-MAX_RATE, MAX_RATE);
         }
+        false
     }
 
     fn publish(&mut self, media_ns: i64) {
@@ -213,6 +263,9 @@ impl StreamClock {
         self.window_min = None;
         self.minima.clear();
         self.windows = 0;
+        self.off_windows = 0;
+        self.window_late = 0;
+        self.late.clear();
         self.slope = 0.0;
         self.restarts += 1;
     }
@@ -512,6 +565,78 @@ mod tests {
         }
         assert_eq!(clock.restarts(), 1);
         assert!(clock.model().unwrap().drift.abs() < 100e-6);
+    }
+
+    /// Runs 20 s, moves the stream's timestamps by `frames`, runs 10 s
+    /// more, and returns the clock and how far it then is from the path.
+    fn after_a_timestamp_step(frames: i32) -> (StreamClock, i64) {
+        let mut path = Path::new(15.0);
+        let mut clock = StreamClock::new(RATE, false);
+        run(&mut clock, &mut path, 0, 20_000);
+        path.first = path.first.wrapping_add(frames as u32);
+        let at = run(&mut clock, &mut path, 20_000, 30_000);
+        let error = path.error_ns(&clock, at) + path.base_ns;
+        (clock, error)
+    }
+
+    #[test]
+    fn a_timestamp_step_under_a_second_restarts_the_clock() {
+        for frames in [-24_000, -4_800, 4_800, 24_000] {
+            let (clock, error) = after_a_timestamp_step(frames);
+            assert_eq!(clock.restarts(), 1, "a step of {frames} frames");
+            assert!(error.abs() < 300_000, "{frames} frames: off by {error} ns");
+        }
+    }
+
+    #[test]
+    fn a_local_time_step_under_a_second_restarts_the_clock() {
+        let mut path = Path::new(15.0);
+        let mut clock = StreamClock::new(RATE, false);
+        run(&mut clock, &mut path, 0, 20_000);
+        let mut at = 0;
+        for k in 20_000..30_000u64 {
+            at = path.arrival(k).unwrap();
+            clock.packet(at + 500_000_000, path.timestamp(k));
+        }
+        assert_eq!(clock.restarts(), 1);
+        let error =
+            clock.model().unwrap().ptp_ns(at + 500_000_000) - path.true_ns(at) + path.base_ns;
+        assert!(error.abs() < 300_000, "off by {error} ns");
+    }
+
+    #[test]
+    fn a_slower_path_is_followed_not_restarted() {
+        // 5 ms more is a change of path, to be followed slowly; it is not
+        // a new stream.
+        let mut path = Path::new(15.0);
+        let mut clock = StreamClock::new(RATE, false);
+        run(&mut clock, &mut path, 0, 20_000);
+        path.base_ns += 5_000_000;
+        run(&mut clock, &mut path, 20_000, 40_000);
+        assert_eq!(clock.restarts(), 0);
+    }
+
+    #[test]
+    fn an_arrival_a_nanosecond_early_is_not_a_restart() {
+        let mut path = Path::new(15.0);
+        let mut clock = StreamClock::new(RATE, false);
+        let at = run(&mut clock, &mut path, 0, 10_000);
+        // Two packets microseconds apart, their arrival stamps reversed.
+        clock.packet(at - 1, path.timestamp(10_000));
+        run(&mut clock, &mut path, 10_001, 12_000);
+        assert_eq!(clock.restarts(), 0);
+        assert!(clock.settled());
+    }
+
+    #[test]
+    fn lateness_is_how_far_behind_the_latest_packets_run() {
+        let mut path = Path::new(15.0);
+        let mut clock = StreamClock::new(RATE, false);
+        assert_eq!(clock.lateness_ns(), 0);
+        run(&mut clock, &mut path, 0, 20_000);
+        // The path's packets come up to 8 ms after the earliest.
+        let late = clock.lateness_ns();
+        assert!((6_000_000..8_500_000).contains(&late), "{late} ns");
     }
 
     #[test]
