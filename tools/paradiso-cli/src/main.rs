@@ -1143,8 +1143,10 @@ fn send(
 
     // Tell receivers the stream is gone rather than leaving them to time
     // out. Said three times, since one lost packet would leave the stream
-    // listed until then.
-    let withdrawal = sap::write(true, sap_hash, interface, &stream.origin_line());
+    // listed until then. The withdrawal carries the whole description, as
+    // a Dante device's does: Dante Controller ignores one that carries only
+    // the origin line.
+    let withdrawal = sap::write(true, sap_hash, interface, &sdp);
     for n in 0..3 {
         if n > 0 {
             std::thread::sleep(Duration::from_millis(20));

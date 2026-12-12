@@ -389,7 +389,7 @@ impl StreamInfo {
         }
     }
 
-    /// The `o=` line, which is also the payload of a SAP deletion.
+    /// The `o=` line, which identifies the session and its version.
     pub fn origin_line(&self) -> String {
         format!(
             "o=- {} {} IN IP4 {}\r\n",
