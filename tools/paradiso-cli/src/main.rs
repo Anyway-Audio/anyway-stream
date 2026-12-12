@@ -963,6 +963,7 @@ fn send(
     }
     let mut next_report = local_now_ns() + 1_000_000_000;
     let (mut sent, mut resyncs, mut worst_late) = (0u64, 0u64, 0i64);
+    let (mut late_sum, mut late_count, mut over_quarter) = (0i64, 0u32, 0u32);
 
     while !stopped() && local_now_ns() < until {
         if let Some(locked) = ptp.as_ref().and_then(|p| p.clock()) {
@@ -978,7 +979,11 @@ fn send(
             continue;
         }
         net::sleep_until(due);
-        worst_late = worst_late.max(local_now_ns() - due);
+        let late = local_now_ns() - due;
+        worst_late = worst_late.max(late);
+        late_sum += late;
+        late_count += 1;
+        over_quarter += (late > 250_000) as u32;
 
         // A packet's timestamp is when its first sample was taken. A tone
         // is "taken" now; captured audio was taken a little while ago.
@@ -1065,10 +1070,12 @@ fn send(
                 None => String::new(),
             };
             println!(
-                "{clock} | {sent} packets sent | worst send lateness {:.2} ms | resyncs {resyncs}{input}",
+                "{clock} | {sent} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over 0.25 ms | resyncs {resyncs}{input}",
+                late_sum as f64 / late_count.max(1) as f64 / 1e6,
                 worst_late as f64 / 1e6
             );
             worst_late = 0;
+            (late_sum, late_count, over_quarter) = (0, 0, 0);
             peak = 0.0;
             margin_frames = i32::MAX;
         }
