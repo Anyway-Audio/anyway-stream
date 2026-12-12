@@ -14,13 +14,14 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use paradiso::clock::{ClockModel, MediaClock};
 use paradiso::discovery::{Directory, Event};
-use paradiso::follower::{LockState, Status};
+use paradiso::follower::LockState;
 use paradiso::net::{self, local_now_ns};
+use paradiso::ordinary_clock::{ClockStatus, Role};
 use paradiso::playout::Playout;
 use paradiso::proto::pcm::Encoding;
 use paradiso::proto::sap;
 use paradiso::proto::sdp::{RefClock, Sdp, StreamInfo};
-use paradiso::ptp_service::PtpService;
+use paradiso::ptp_service::{PtpOptions, PtpService};
 use paradiso::receiver::{Receiver, ReceiverConfig};
 use paradiso::resample::TAPS;
 use paradiso::sender::Packetizer;
@@ -42,6 +43,13 @@ struct Cli {
     /// PTP domain
     #[arg(long, global = true, default_value_t = 0)]
     domain: u8,
+    /// Serve as PTP grandmaster when no better clock is on the network
+    #[arg(long, global = true)]
+    grandmaster: bool,
+    /// Election priority when --grandmaster is given; lower wins, and
+    /// devices default to 128, so the default here yields to any of them
+    #[arg(long, global = true, default_value_t = 254)]
+    priority1: u8,
     #[command(subcommand)]
     command: Command,
 }
@@ -154,10 +162,15 @@ fn run(cli: Cli) -> Result<()> {
             address
         }
     };
+    let options = PtpOptions {
+        domain: cli.domain,
+        grandmaster: cli.grandmaster,
+        priority1: cli.priority1,
+    };
     match cli.command {
         Command::Interfaces | Command::Devices => Ok(()),
         Command::Discover { seconds } => discover(interface, seconds),
-        Command::Ptp { seconds } => ptp(interface, cli.domain, seconds),
+        Command::Ptp { seconds } => ptp(interface, options, seconds),
         Command::Receive {
             stream,
             sdp,
@@ -174,7 +187,7 @@ fn run(cli: Cli) -> Result<()> {
             };
             receive(
                 interface,
-                cli.domain,
+                options,
                 stream,
                 sdp,
                 wav,
@@ -208,7 +221,7 @@ fn run(cli: Cli) -> Result<()> {
                 }
             };
             send(
-                interface, cli.domain, name, dest, port, channels, source, free_run, seconds,
+                interface, options, name, dest, port, channels, source, free_run, seconds,
             )
         }
     }
@@ -218,26 +231,31 @@ fn deadline(seconds: Option<u64>) -> i64 {
     seconds.map_or(i64::MAX, |s| local_now_ns() + s as i64 * 1_000_000_000)
 }
 
-fn ptp_line(status: &Status) -> String {
+fn ptp_line(status: &ClockStatus) -> String {
+    let follower = &status.follower;
     let grandmaster = status
-        .grandmaster
+        .grandmaster()
         .map(|g| g.to_string())
         .unwrap_or_default();
-    match status.state {
-        LockState::NoMaster => "PTP no master".to_string(),
-        LockState::Locking => {
-            format!("PTP locking to {grandmaster} ({} syncs)", status.sync_count)
-        }
-        LockState::Locked => format!(
+    match (status.role, follower.state) {
+        (Role::Master, _) => format!("PTP grandmaster (this machine) {grandmaster}"),
+        (Role::Listening, _) => "PTP no master".to_string(),
+        (Role::Follower, LockState::Locked) => format!(
             "PTP locked {grandmaster}  delay {:.1} µs  jitter {:.1} µs  drift {:+.2} ppm",
-            status.path_delay_ns.unwrap_or(0) as f64 / 1e3,
-            status.jitter_ns / 1e3,
-            status.drift_ppm,
+            follower.path_delay_ns.unwrap_or(0) as f64 / 1e3,
+            follower.jitter_ns / 1e3,
+            follower.drift_ppm,
         ),
+        (Role::Follower, _) => {
+            format!(
+                "PTP locking to {grandmaster} ({} syncs)",
+                follower.sync_count
+            )
+        }
     }
 }
 
-/// Waits for the PTP clock to lock, reporting progress.
+/// Waits for the PTP clock to have a time, reporting progress.
 fn wait_for_lock(ptp: &PtpService, seconds: u64) -> Option<ClockModel> {
     let give_up = local_now_ns() + seconds as i64 * 1_000_000_000;
     let mut last = String::new();
@@ -247,12 +265,12 @@ fn wait_for_lock(ptp: &PtpService, seconds: u64) -> Option<ClockModel> {
             return Some(model);
         }
         let status = ptp.status();
-        let line = match status.state {
-            LockState::NoMaster => "PTP: waiting for a master...".to_string(),
-            _ => format!(
+        let line = match status.role {
+            Role::Follower => format!(
                 "PTP: locking to {}...",
-                status.grandmaster.unwrap_or_default()
+                status.grandmaster().unwrap_or_default()
             ),
+            _ => "PTP: listening for a master...".to_string(),
         };
         if line != last {
             eprintln!("{line}");
@@ -311,15 +329,15 @@ fn find_stream(interface: Ipv4Addr, text: &str) -> Result<StreamInfo> {
 
 // --------------------------------------------------------------------- ptp
 
-fn ptp(interface: Ipv4Addr, domain: u8, seconds: Option<u64>) -> Result<()> {
-    let service = PtpService::start(interface, domain)?;
-    eprintln!("Following PTP domain {domain}...");
+fn ptp(interface: Ipv4Addr, options: PtpOptions, seconds: Option<u64>) -> Result<()> {
+    let service = PtpService::start(interface, options)?;
+    eprintln!("PTP domain {}...", options.domain);
     let until = deadline(seconds);
     while !stopped() && local_now_ns() < until {
         std::thread::sleep(Duration::from_secs(1));
         let status = service.status();
         println!("{}", ptp_line(&status));
-        if let (LockState::Locking, Some(a)) = (status.state, status.announce) {
+        if let (LockState::Locking, Some(a)) = (status.follower.state, status.follower.announce) {
             println!(
                 "  grandmaster priority {}/{} class {} accuracy 0x{:02x} steps {}",
                 a.priority1, a.priority2, a.clock_class, a.clock_accuracy, a.steps_removed
@@ -341,7 +359,7 @@ enum Output {
 #[allow(clippy::too_many_arguments)]
 fn receive(
     interface: Ipv4Addr,
-    domain: u8,
+    options: PtpOptions,
     name: Option<String>,
     sdp_path: Option<PathBuf>,
     wav_path: Option<PathBuf>,
@@ -375,19 +393,25 @@ fn receive(
         RefClock::Ptp {
             domain: stream_domain,
             ..
-        } => Some(Arc::new(PtpService::start(interface, *stream_domain)?)),
-        RefClock::PtpTraceable => Some(Arc::new(PtpService::start(interface, domain)?)),
+        } => {
+            let options = PtpOptions {
+                domain: *stream_domain,
+                ..options
+            };
+            Some(Arc::new(PtpService::start(interface, options)?))
+        }
+        RefClock::PtpTraceable => Some(Arc::new(PtpService::start(interface, options)?)),
         _ => None,
     };
     if let Some(ptp) = &ptp {
         if wait_for_lock(ptp, 15).is_none() {
             eprintln!("No PTP lock; playing out relative to packet arrival instead.");
         } else if let RefClock::Ptp { grandmaster, .. } = &stream.ref_clock {
-            if ptp.status().grandmaster != Some(*grandmaster) {
+            if ptp.status().grandmaster() != Some(*grandmaster) {
                 eprintln!(
                     "warning: the stream is timed by grandmaster {grandmaster}, \
                      but this network's grandmaster is {}",
-                    ptp.status().grandmaster.unwrap_or_default()
+                    ptp.status().grandmaster().unwrap_or_default()
                 );
             }
         }
@@ -505,9 +529,13 @@ fn receive(
                 (receiver.stats(), receiver.take_transit())
             };
             let clock = match (&ptp, model) {
-                (Some(ptp), Some(_)) => {
-                    format!("PTP locked, jitter {:.0} µs", ptp.status().jitter_ns / 1e3)
-                }
+                (Some(ptp), Some(_)) => match ptp.status().role {
+                    Role::Master => "PTP grandmaster".to_string(),
+                    _ => format!(
+                        "PTP locked, jitter {:.0} µs",
+                        ptp.status().follower.jitter_ns / 1e3
+                    ),
+                },
                 (Some(_), None) => "PTP unlocked".to_string(),
                 (None, _) => "arrival-timed".to_string(),
             };
@@ -592,7 +620,7 @@ enum Source {
 #[allow(clippy::too_many_arguments)]
 fn send(
     interface: Ipv4Addr,
-    domain: u8,
+    options: PtpOptions,
     name: String,
     dest: Option<Ipv4Addr>,
     port: u16,
@@ -618,15 +646,17 @@ fn send(
     let ptp = if free_run {
         None
     } else {
-        Some(PtpService::start(interface, domain)?)
+        Some(PtpService::start(interface, options)?)
     };
     let (mut model, ref_clock) = match &ptp {
         Some(ptp) => {
             let model = wait_for_lock(ptp, 15).ok_or(
                 "no PTP master on this network; AES67 receivers need one. \
-                 To send anyway, timed by this machine's clock, add --free-run",
+                 Add --grandmaster to serve the clock from this machine, or \
+                 --free-run to send without one",
             )?;
-            let grandmaster = ptp.status().grandmaster.unwrap_or_default();
+            let grandmaster = ptp.status().grandmaster().unwrap_or_default();
+            let domain = options.domain;
             (
                 model,
                 RefClock::Ptp {

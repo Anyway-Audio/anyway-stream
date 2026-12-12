@@ -1,4 +1,5 @@
-//! Runs a [`Follower`] on real sockets, in two background threads.
+//! Runs an [`OrdinaryClock`] on real sockets, in three background threads:
+//! one per PTP port to receive, and one to send what is due.
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
@@ -6,25 +7,48 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use paradiso_proto::ptp::{self, ClockIdentity, PortIdentity};
 use socket2::SockRef;
 
 use crate::clock::ClockModel;
-use crate::follower::{Follower, Status};
 use crate::net::{self, local_now_ns};
+use crate::ordinary_clock::{ClockConfig, ClockStatus, OrdinaryClock, Port, Transmit};
 
-/// A PTP follower listening on one interface. Stops when dropped.
+/// How often the sending thread looks for work.
+const POLL_INTERVAL: Duration = Duration::from_millis(2);
+
+/// How this machine takes part in PTP.
+#[derive(Debug, Clone, Copy)]
+pub struct PtpOptions {
+    pub domain: u8,
+    /// Become grandmaster when no better clock is present.
+    pub grandmaster: bool,
+    /// Lower wins the election. Devices default to 128.
+    pub priority1: u8,
+}
+
+impl PtpOptions {
+    /// Follow only, never serve time.
+    pub fn follow(domain: u8) -> Self {
+        PtpOptions {
+            domain,
+            grandmaster: false,
+            priority1: 255,
+        }
+    }
+}
+
+/// A PTP clock on one interface. Stops when dropped.
 pub struct PtpService {
-    follower: Arc<Mutex<Follower>>,
+    clock: Arc<Mutex<OrdinaryClock>>,
     stop: Arc<AtomicBool>,
 }
 
 fn random_identity() -> PortIdentity {
-    // Unique per run. A follower never becomes master, so its identity only
-    // has to differ from every other clock on the network.
-    let bits = RandomState::new().build_hasher().finish().to_be_bytes();
-    let mut id = bits;
+    // Unique per run, which is all the protocol needs.
+    let mut id = RandomState::new().build_hasher().finish().to_be_bytes();
     id[3] = 0xff;
     id[4] = 0xfe;
     PortIdentity {
@@ -33,44 +57,86 @@ fn random_identity() -> PortIdentity {
     }
 }
 
+struct Sockets {
+    event: UdpSocket,
+    general: UdpSocket,
+}
+
+impl Sockets {
+    /// Sends messages, reporting departure times, until nothing more follows.
+    fn send(&self, clock: &Mutex<OrdinaryClock>, mut queue: Vec<Transmit>) {
+        while !queue.is_empty() {
+            let transmit = queue.remove(0);
+            let (socket, port) = match transmit.port {
+                Port::Event => (&self.event, ptp::EVENT_PORT),
+                Port::General => (&self.general, ptp::GENERAL_PORT),
+            };
+            let before = local_now_ns();
+            let sent = socket.send_to(&transmit.bytes, SocketAddrV4::new(ptp::MULTICAST, port));
+            if let (Ok(_), Some(report)) = (sent, transmit.report) {
+                // The packet left somewhere inside the call.
+                let departure = (before + local_now_ns()) / 2;
+                queue.extend(clock.lock().unwrap().sent(report, departure));
+            }
+        }
+    }
+}
+
 impl PtpService {
-    pub fn start(interface: Ipv4Addr, domain: u8) -> io::Result<Self> {
+    pub fn start(interface: Ipv4Addr, options: PtpOptions) -> io::Result<Self> {
         let event = net::open_receiver(ptp::MULTICAST, ptp::EVENT_PORT, interface, false)?;
         let general = net::open_receiver(ptp::MULTICAST, ptp::GENERAL_PORT, interface, false)?;
-        // Delay requests leave from the event socket, so they carry the
-        // event port as their source.
-        {
-            let socket = SockRef::from(&event);
-            net::configure_sending(&socket, interface, 1, net::DSCP_CLOCK)?;
-            socket.set_multicast_loop_v4(false)?;
+        // Messages leave from the sockets bound to the PTP ports, so they
+        // carry those ports as their source. Loopback stays on so that
+        // other programs on this machine hear them.
+        for socket in [&event, &general] {
+            net::configure_sending(&SockRef::from(socket), interface, 1, net::DSCP_CLOCK)?;
         }
 
-        let follower = Arc::new(Mutex::new(Follower::new(domain, random_identity())));
+        let config = ClockConfig {
+            domain: options.domain,
+            identity: random_identity(),
+            master_capable: options.grandmaster,
+            priority1: options.priority1,
+            priority2: 128,
+        };
+        // If this becomes grandmaster with nothing to carry on from, it
+        // serves the system clock's idea of the time.
+        let own_time = ClockModel::fixed(local_now_ns(), net::system_tai_ns());
+        let clock = Arc::new(Mutex::new(OrdinaryClock::new(config, own_time)));
         let stop = Arc::new(AtomicBool::new(false));
+        let sockets = Arc::new(Sockets {
+            event: event.try_clone()?,
+            general: general.try_clone()?,
+        });
 
-        spawn("ptp-event", event, follower.clone(), stop.clone(), true)?;
-        spawn(
-            "ptp-general",
-            general,
-            follower.clone(),
-            stop.clone(),
-            false,
-        )?;
-        Ok(PtpService { follower, stop })
-    }
-
-    /// The current map from local time to PTP time, once the clock is locked.
-    pub fn clock(&self) -> Option<ClockModel> {
-        let follower = self.follower.lock().unwrap();
-        if follower.locked() {
-            follower.clock()
-        } else {
-            None
+        spawn_receiver("ptp-event", event, &clock, &sockets, &stop)?;
+        spawn_receiver("ptp-general", general, &clock, &sockets, &stop)?;
+        {
+            let (clock, sockets, stop) = (clock.clone(), sockets.clone(), stop.clone());
+            std::thread::Builder::new()
+                .name("ptp-timer".into())
+                .spawn(move || {
+                    // On time, so a Sync's departure is stamped close to when it left.
+                    crate::realtime::promote_current_thread(125_000_000, 100_000);
+                    while !stop.load(Ordering::Relaxed) {
+                        let due = clock.lock().unwrap().poll(local_now_ns());
+                        sockets.send(&clock, due);
+                        std::thread::sleep(POLL_INTERVAL);
+                    }
+                })?;
         }
+        Ok(PtpService { clock, stop })
     }
 
-    pub fn status(&self) -> Status {
-        self.follower.lock().unwrap().status()
+    /// The current map from local time to PTP time: once locked to a
+    /// master, or immediately when this machine is the grandmaster.
+    pub fn clock(&self) -> Option<ClockModel> {
+        self.clock.lock().unwrap().clock()
+    }
+
+    pub fn status(&self) -> ClockStatus {
+        self.clock.lock().unwrap().status()
     }
 }
 
@@ -80,14 +146,14 @@ impl Drop for PtpService {
     }
 }
 
-fn spawn(
+fn spawn_receiver(
     name: &str,
     socket: UdpSocket,
-    follower: Arc<Mutex<Follower>>,
-    stop: Arc<AtomicBool>,
-    sends_delay_requests: bool,
+    clock: &Arc<Mutex<OrdinaryClock>>,
+    sockets: &Arc<Sockets>,
+    stop: &Arc<AtomicBool>,
 ) -> io::Result<()> {
-    let master = SocketAddrV4::new(ptp::MULTICAST, ptp::EVENT_PORT);
+    let (clock, sockets, stop) = (clock.clone(), sockets.clone(), stop.clone());
     std::thread::Builder::new()
         .name(name.to_string())
         .spawn(move || {
@@ -98,25 +164,14 @@ fn spawn(
                 match socket.recv_from(&mut buf) {
                     Ok((length, _)) => {
                         let arrival = local_now_ns();
-                        follower
+                        let replies = clock
                             .lock()
                             .unwrap()
                             .handle_message(&buf[..length], arrival);
+                        sockets.send(&clock, replies);
                     }
                     Err(error) if net::is_timeout(&error) => {}
-                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
-                }
-                if !sends_delay_requests {
-                    continue;
-                }
-                let request = follower.lock().unwrap().poll_delay_req(local_now_ns());
-                if let Some((bytes, sequence)) = request {
-                    let before = local_now_ns();
-                    if socket.send_to(&bytes, master).is_ok() {
-                        // The packet left somewhere inside the call.
-                        let sent = (before + local_now_ns()) / 2;
-                        follower.lock().unwrap().delay_req_sent(sequence, sent);
-                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(50)),
                 }
             }
         })?;
