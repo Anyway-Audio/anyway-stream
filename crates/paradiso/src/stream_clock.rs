@@ -13,7 +13,8 @@
 
 use std::collections::VecDeque;
 
-use crate::clock::ClockModel;
+use crate::clock::{ClockModel, ClockSource};
+use crate::ring::Snapshot;
 
 /// The earliest arrival is taken over this much stream time.
 const WINDOW_NS: i64 = 1_000_000_000;
@@ -214,6 +215,41 @@ impl StreamClock {
         self.windows = 0;
         self.slope = 0.0;
         self.restarts += 1;
+    }
+}
+
+/// A [`StreamClock`]'s model, for the threads that play the stream: read
+/// without waiting, written by the one thread that receives packets.
+pub struct SharedStreamClock {
+    model: Snapshot<4>,
+}
+
+impl SharedStreamClock {
+    pub fn new() -> Self {
+        SharedStreamClock {
+            model: Snapshot::new(ClockModel::to_words(None)),
+        }
+    }
+
+    /// Call from one thread only.
+    pub fn publish(&self, model: Option<ClockModel>) {
+        self.model.write(ClockModel::to_words(model));
+    }
+}
+
+impl Default for SharedStreamClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClockSource for SharedStreamClock {
+    fn clock(&self) -> Option<ClockModel> {
+        ClockModel::from_words(self.model.read())
+    }
+
+    fn try_clock(&self) -> Option<Option<ClockModel>> {
+        self.model.try_read().map(ClockModel::from_words)
     }
 }
 
@@ -476,6 +512,24 @@ mod tests {
         }
         assert_eq!(clock.restarts(), 1);
         assert!(clock.model().unwrap().drift.abs() < 100e-6);
+    }
+
+    #[test]
+    fn a_published_model_is_read_back_exactly() {
+        use crate::clock::ClockSource;
+        let shared = SharedStreamClock::new();
+        assert_eq!(shared.clock(), None);
+        assert_eq!(shared.try_clock(), Some(None));
+        let model = ClockModel {
+            local_ref: -5_000_000_123,
+            ptp_ref: -77,
+            drift: -37e-6,
+        };
+        shared.publish(Some(model));
+        assert_eq!(shared.clock(), Some(model));
+        assert_eq!(shared.try_clock(), Some(Some(model)));
+        shared.publish(None);
+        assert_eq!(shared.clock(), None);
     }
 
     #[test]

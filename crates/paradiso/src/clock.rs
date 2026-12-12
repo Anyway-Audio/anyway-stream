@@ -39,6 +39,41 @@ impl ClockModel {
     }
 }
 
+impl ClockModel {
+    /// The model, or its absence, as four words for a
+    /// [`crate::ring::Snapshot`].
+    pub(crate) fn to_words(model: Option<ClockModel>) -> [u64; 4] {
+        match model {
+            Some(model) => [
+                1,
+                model.local_ref as u64,
+                model.ptp_ref as u64,
+                model.drift.to_bits(),
+            ],
+            None => [0; 4],
+        }
+    }
+
+    pub(crate) fn from_words([present, local_ref, ptp_ref, drift]: [u64; 4]) -> Option<Self> {
+        (present != 0).then_some(ClockModel {
+            local_ref: local_ref as i64,
+            ptp_ref: ptp_ref as i64,
+            drift: f64::from_bits(drift),
+        })
+    }
+}
+
+/// Something that knows what time it is on a stream's clock: a PTP
+/// service, or a clock recovered from the stream itself.
+pub trait ClockSource: Send + Sync {
+    /// The current model, if there is a time to give.
+    fn clock(&self) -> Option<ClockModel>;
+    /// The same for a real-time thread: it never waits. The outer `None`
+    /// means the clock was being updated at that instant; carry on with
+    /// the last answer.
+    fn try_clock(&self) -> Option<Option<ClockModel>>;
+}
+
 /// Converts between PTP time and a stream's frame count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MediaClock {
