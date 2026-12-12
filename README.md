@@ -48,5 +48,10 @@ Not yet proven: anything against a real device, as grandmaster or follower.
 `--grandmaster` is a clock of last resort: its default priority (254)
 yields to any real device, and it never serves time unless asked to.
 
-Not built yet: RAVENNA discovery (mDNS and RTSP), kernel packet timestamps, redundant streams (ST 2022-7), a virtual sound
+Arrival times come from the kernel (macOS; the Linux variant compiles but
+has not been run). Departure times are still read by the program, which is
+now the larger share of the clock's noise.
+
+Not built yet: RAVENNA discovery (mDNS and RTSP), kernel or hardware
+transmit timestamps, redundant streams (ST 2022-7), a virtual sound
 card, control (AES70, NMOS), sound cards that are not 32-bit float.

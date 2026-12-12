@@ -11,5 +11,5 @@ paradiso-proto = { path = "../paradiso-proto" }
 socket2 = { version = "0.5", features = ["all"] }
 if-addrs = "0.13"
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
