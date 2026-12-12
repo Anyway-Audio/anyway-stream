@@ -849,13 +849,27 @@ fn receive(
 /// address and the stream's name, so that it is the same every run and two
 /// streams from one machine do not share an address.
 fn default_group(interface: Ipv4Addr, name: &str) -> Ipv4Addr {
-    // FNV-1a.
+    let hash = stream_hash(interface, name);
+    let folded = (hash ^ (hash >> 16) ^ (hash >> 32) ^ (hash >> 48)) as u16;
+    Ipv4Addr::new(239, 69, (folded >> 8) as u8, folded as u8)
+}
+
+/// The number that identifies a sent stream's session (the `o=` line). A
+/// receiver takes a new number for a new stream, so it must not change
+/// from run to run.
+fn session_id(interface: Ipv4Addr, name: &str) -> u64 {
+    let hash = stream_hash(interface, name);
+    ((hash ^ (hash >> 32)) as u32).max(1) as u64
+}
+
+/// A hash (FNV-1a) of what tells one sent stream from another: the address
+/// it is sent from and its name.
+fn stream_hash(interface: Ipv4Addr, name: &str) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in interface.octets().iter().chain(name.as_bytes()) {
         hash = (hash ^ *byte as u64).wrapping_mul(0x0000_0100_0000_01b3);
     }
-    let folded = (hash ^ (hash >> 16) ^ (hash >> 32) ^ (hash >> 48)) as u16;
-    Ipv4Addr::new(239, 69, (folded >> 8) as u8, folded as u8)
+    hash
 }
 
 /// What a sent stream carries.
@@ -928,12 +942,15 @@ fn send(
     if !destination.is_multicast() {
         return Err(format!("{destination} is not a multicast address").into());
     }
-    let session = net::system_tai_ns() as u64 / 1_000_000_000;
+    // The same session every run, so that a receiver takes a restart as a
+    // new version of the stream it knows and not as another stream. The
+    // version is the time, so each run's is higher than the last.
+    let session_id = session_id(interface, &name);
     let mut stream = StreamInfo {
         name,
         origin: interface,
-        session_id: session,
-        session_version: session,
+        session_id,
+        session_version: net::system_tai_ns() as u64 / 1_000_000_000,
         destination,
         port,
         ttl: 32,
@@ -958,7 +975,7 @@ fn send(
     };
     let socket = net::open_sender(interface, stream.ttl as u32, net::DSCP_MEDIA)?;
     let to = SocketAddrV4::new(destination, port);
-    let seed = local_now_ns() as u64 ^ session;
+    let seed = local_now_ns() as u64 ^ stream.session_version;
     let mut packetizer = Packetizer::new(
         stream.payload_type,
         stream.encoding,
@@ -1124,11 +1141,16 @@ fn send(
         }
     }
 
-    // Tell receivers the stream is gone rather than leaving them to time out.
-    let _ = sap_socket.send_to(
-        &sap::write(true, sap_hash, interface, &stream.origin_line()),
-        sap_to,
-    );
+    // Tell receivers the stream is gone rather than leaving them to time
+    // out. Said three times, since one lost packet would leave the stream
+    // listed until then.
+    let withdrawal = sap::write(true, sap_hash, interface, &stream.origin_line());
+    for n in 0..3 {
+        if n > 0 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = sap_socket.send_to(&withdrawal, sap_to);
+    }
     eprintln!("Stopped after {sent} packets; announcement withdrawn.");
     Ok(())
 }
@@ -1151,5 +1173,21 @@ mod tests {
             a,
             default_group(Ipv4Addr::new(192, 0, 2, 131), "Paradiso test")
         );
+    }
+
+    #[test]
+    fn a_stream_keeps_its_session_identity_from_run_to_run() {
+        // Found with Dante Controller: each run of one stream was listed as
+        // another stream, because its session id was the time it started.
+        let here = Ipv4Addr::new(192, 0, 2, 130);
+        let id = session_id(here, "Paradiso test");
+        assert_eq!(id, session_id(here, "Paradiso test"));
+        assert_ne!(id, session_id(here, "Paradiso loop"));
+        assert_ne!(
+            id,
+            session_id(Ipv4Addr::new(192, 0, 2, 131), "Paradiso test")
+        );
+        // A number any SDP reader takes: not zero, and within 32 bits.
+        assert!(id != 0 && id <= u32::MAX as u64);
     }
 }
