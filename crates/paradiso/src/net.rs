@@ -138,6 +138,22 @@ pub fn hardware_address(_address: Ipv4Addr) -> Option<[u8; 6]> {
     None
 }
 
+/// The first IPv4 DNS server this machine is set up to use, where the
+/// system lists them in `/etc/resolv.conf`.
+pub fn system_dns_server() -> Option<Ipv4Addr> {
+    let text = std::fs::read_to_string("/etc/resolv.conf").ok()?;
+    dns_server_in(&text)
+}
+
+fn dns_server_in(resolv_conf: &str) -> Option<Ipv4Addr> {
+    resolv_conf.lines().find_map(|line| {
+        let mut words = line.split_whitespace();
+        (words.next() == Some("nameserver"))
+            .then(|| words.next()?.parse().ok())
+            .flatten()
+    })
+}
+
 /// Opens a socket receiving datagrams sent to `destination:port`, joining
 /// the group on `interface` when the destination is multicast.
 ///
@@ -395,6 +411,14 @@ mod stamps {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, SocketAddrV4};
+
+    #[test]
+    fn reads_the_dns_server_from_the_system_list() {
+        let text = "# comment\nsearch example.com\nnameserver fe80::1%en0\n\
+                    nameserver 10.0.0.53\nnameserver 10.0.0.54\n";
+        assert_eq!(dns_server_in(text), Some(Ipv4Addr::new(10, 0, 0, 53)));
+        assert_eq!(dns_server_in("search example.com\n"), None);
+    }
 
     #[test]
     fn finds_the_hardware_address_of_a_network_card() {

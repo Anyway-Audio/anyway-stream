@@ -6,12 +6,20 @@
 //! `/by-name/<session name>` (RAVENNA Operating Principles, 3.5).
 //!
 //! [`Browser`] is the DNS-SD side as a state machine with no I/O: pass in
-//! what arrives on the multicast DNS group and send what it asks for.
-//! [`describe`] fetches one description. [`RavennaBrowser`] runs both on a
-//! thread and reports the streams found.
+//! what arrives and send what it asks for. [`describe`] fetches one
+//! description. [`RavennaBrowser`] runs both on a thread and reports the
+//! streams found.
+//!
+//! None of this needs multicast. On a small network the questions go to
+//! the multicast DNS group and every device answers for itself. On a
+//! network that keeps multicast down, the same records are held by an
+//! ordinary DNS server (RFC 6763 calls this wide-area DNS-SD) and the
+//! questions go to it alone: see [`Browser::in_domain`] and
+//! [`RavennaBrowser::start_with_server`]. And a session whose address is
+//! already known needs no browsing at all: see [`describe_url`].
 
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -31,7 +39,12 @@ const BROWSE_MAX_NS: i64 = 60 * SECOND_NS;
 /// Questions about one session start this far apart and double up to
 /// [`RESOLVE_MAX_NS`].
 const RESOLVE_FIRST_NS: i64 = SECOND_NS / 2;
-const RESOLVE_MAX_NS: i64 = 8 * SECOND_NS;
+const RESOLVE_MAX_NS: i64 = 60 * SECOND_NS;
+/// A DNS server is asked for the list again at least this often, since
+/// it does not say when a session goes.
+const SERVER_BROWSE_MAX_NS: i64 = 30 * SECOND_NS;
+/// The largest answer accepted from a DNS server over UDP.
+const UDP_PAYLOAD: u16 = 4096;
 
 /// A session a device lists, and where its description can be fetched.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,8 +80,15 @@ impl Entry {
     }
 }
 
-/// Browses for RAVENNA sessions over multicast DNS.
+/// Browses for RAVENNA sessions, over multicast DNS or through a DNS
+/// server.
 pub struct Browser {
+    /// Questions go to a DNS server rather than to the multicast group.
+    server: bool,
+    next_id: u16,
+    /// The ids of the latest questions that asked a DNS server for the
+    /// list of sessions.
+    list_ids: Vec<u16>,
     sessions: Name,
     rtsp: Name,
     entries: Vec<Entry>,
@@ -84,10 +104,40 @@ impl Default for Browser {
 }
 
 impl Browser {
+    /// Browses the local network: questions go to the multicast DNS group.
     pub fn new() -> Self {
+        Self::for_service(
+            Name::new("_ravenna_session._sub._rtsp._tcp.local"),
+            Name::new("_rtsp._tcp.local"),
+            false,
+        )
+    }
+
+    /// Browses `domain` (such as "audio.example.com") by asking a DNS
+    /// server that holds its records. Nothing is sent to a multicast
+    /// group. The server does not announce changes, so the list is asked
+    /// for again every so often, and a session missing from the answer is
+    /// taken to have gone.
+    pub fn in_domain(domain: &str) -> Self {
+        let within = |service: &str| {
+            let mut name = Name::new(service);
+            name.0.extend(Name::new(domain).0);
+            name
+        };
+        Self::for_service(
+            within("_ravenna_session._sub._rtsp._tcp"),
+            within("_rtsp._tcp"),
+            true,
+        )
+    }
+
+    fn for_service(sessions: Name, rtsp: Name, server: bool) -> Self {
         Browser {
-            sessions: Name::new("_ravenna_session._sub._rtsp._tcp.local"),
-            rtsp: Name::new("_rtsp._tcp.local"),
+            server,
+            next_id: 0,
+            list_ids: Vec::new(),
+            sessions,
+            rtsp,
             entries: Vec::new(),
             hosts: Vec::new(),
             next_browse_ns: i64::MIN,
@@ -95,13 +145,18 @@ impl Browser {
         }
     }
 
-    /// The questions due now, each a message to send to the multicast DNS
-    /// group. Call a few times a second.
+    /// The questions due now, each a message to send: to the multicast
+    /// DNS group, or to the DNS server. Call a few times a second.
     pub fn poll(&mut self, now_ns: i64) -> Vec<Vec<u8>> {
         let mut questions: Vec<(&Name, u16)> = Vec::new();
         if now_ns >= self.next_browse_ns {
             self.next_browse_ns = now_ns + self.browse_interval_ns;
-            self.browse_interval_ns = (self.browse_interval_ns * 2).min(BROWSE_MAX_NS);
+            let longest = if self.server {
+                SERVER_BROWSE_MAX_NS
+            } else {
+                BROWSE_MAX_NS
+            };
+            self.browse_interval_ns = (self.browse_interval_ns * 2).min(longest);
             questions.push((&self.sessions, dns::TYPE_PTR));
         }
         // A responder usually sends everything with its first answer.
@@ -121,19 +176,54 @@ impl Browser {
                 Some((host, _)) => questions.push((host, dns::TYPE_A)),
             }
         }
-        questions
-            .chunks(8)
-            .filter_map(|group| Message::query(group).write())
-            .collect()
+        if !self.server {
+            return questions
+                .chunks(8)
+                .filter_map(|group| Message::query(group).write())
+                .collect();
+        }
+        // A DNS server answers one question a message, will look the
+        // answer up elsewhere if asked to, and keeps to 512 bytes unless
+        // told more is welcome.
+        let mut messages = Vec::new();
+        for question in questions {
+            self.next_id = self.next_id.wrapping_add(1);
+            if *question.0 == self.sessions {
+                self.list_ids.push(self.next_id);
+                if self.list_ids.len() > 4 {
+                    self.list_ids.remove(0);
+                }
+            }
+            let message = Message {
+                id: self.next_id,
+                recursion_desired: true,
+                udp_payload_size: Some(UDP_PAYLOAD),
+                ..Message::query(&[question])
+            };
+            messages.extend(message.write());
+        }
+        messages
     }
 
-    /// Feeds one message heard on the multicast DNS group, sent from
-    /// `source`.
+    /// Feeds one message heard on the multicast DNS group, or received
+    /// from the DNS server, sent from `source`.
     pub fn handle_packet(&mut self, buf: &[u8], source: Ipv4Addr, now_ns: i64) -> Vec<BrowseEvent> {
+        match Message::parse(buf) {
+            Ok(message) => self.handle_message(&message, source, now_ns),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// As [`Browser::handle_packet`], for a message already read. An answer
+    /// a DNS server cut short ([`Message::truncated`]) is best left out and
+    /// asked for again over TCP.
+    pub fn handle_message(
+        &mut self,
+        message: &Message,
+        source: Ipv4Addr,
+        now_ns: i64,
+    ) -> Vec<BrowseEvent> {
         let mut events = Vec::new();
-        let Ok(message) = Message::parse(buf) else {
-            return events;
-        };
         if !message.response {
             return events;
         }
@@ -159,9 +249,31 @@ impl Browser {
                     expires_ns,
                     target: None,
                     reported: None,
-                    next_ask_ns: now_ns + RESOLVE_FIRST_NS,
+                    // A device answering for itself usually sends the
+                    // rest unasked; a DNS server has to be asked.
+                    next_ask_ns: now_ns + if self.server { 0 } else { RESOLVE_FIRST_NS },
                     ask_interval_ns: RESOLVE_FIRST_NS,
                 }),
+            }
+        }
+        // A DNS server's answer to the browse question is the whole list.
+        // It is known by the id of the question it answers.
+        let is_list = self.list_ids.contains(&message.id);
+        if self.server && is_list && !message.truncated {
+            let listed = |instance: &Name| {
+                message
+                    .records
+                    .iter()
+                    .any(|r| r.name == self.sessions && r.data == RecordData::Ptr(instance.clone()))
+            };
+            let gone: Vec<Name> = self
+                .entries
+                .iter()
+                .filter(|entry| !listed(&entry.instance))
+                .map(|entry| entry.instance.clone())
+                .collect();
+            for instance in gone {
+                self.remove(&instance, &mut events);
             }
         }
         for record in &message.records {
@@ -214,8 +326,14 @@ impl Browser {
     }
 
     /// Drops sessions whose records have run out without being renewed.
+    /// With a DNS server this does nothing: a record's lifetime there says
+    /// how long to trust the answer, not how long the session lasts, and
+    /// the list is asked for again anyway.
     pub fn expire(&mut self, now_ns: i64) -> Vec<BrowseEvent> {
         let mut events = Vec::new();
+        if self.server {
+            return events;
+        }
         let gone: Vec<Name> = self
             .entries
             .iter()
@@ -244,11 +362,48 @@ const MAX_RESPONSE: usize = 64 * 1024;
 /// Fetches the description (SDP) of the session called `name` from the
 /// RTSP server at `address:port`.
 pub fn describe(address: Ipv4Addr, port: u16, name: &str, timeout: Duration) -> io::Result<String> {
-    let mut stream = TcpStream::connect_timeout(&SocketAddrV4::new(address, port).into(), timeout)?;
+    describe_url(
+        &rtsp::session_url(&address.to_string(), port, name),
+        timeout,
+    )
+}
+
+/// The port an RTSP URL means when it names none.
+const RTSP_PORT: u16 = 554;
+
+/// Fetches the description (SDP) of the session at an RTSP URL, such as
+/// `rtsp://192.168.1.20/by-name/Stage%20Left` or `rtsp://desk:8554/by-id/1`.
+/// This is all it takes to receive from a device whose address is known:
+/// one TCP connection to that device, and nothing sent to anyone else.
+pub fn describe_url(url: &str, timeout: Duration) -> io::Result<String> {
+    let bad_url = || io::Error::new(io::ErrorKind::InvalidInput, "not an rtsp:// URL");
+    let scheme = url.get(..7).filter(|s| s.eq_ignore_ascii_case("rtsp://"));
+    let rest = &url[scheme.ok_or_else(bad_url)?.len()..];
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, port.parse().map_err(|_| bad_url())?),
+        None => (authority, RTSP_PORT),
+    };
+    if host.is_empty() {
+        return Err(bad_url());
+    }
+    let mut last_error = io::Error::new(io::ErrorKind::NotFound, "the host has no IPv4 address");
+    let mut connected = None;
+    for address in (host, port).to_socket_addrs()?.filter(SocketAddr::is_ipv4) {
+        match TcpStream::connect_timeout(&address, timeout) {
+            Ok(stream) => {
+                connected = Some(stream);
+                break;
+            }
+            Err(error) => last_error = error,
+        }
+    }
+    let Some(mut stream) = connected else {
+        return Err(last_error);
+    };
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
-    let url = rtsp::session_url(&address.to_string(), port, name);
-    stream.write_all(rtsp::describe_request(&url, 1).as_bytes())?;
+    stream.write_all(rtsp::describe_request(url, 1).as_bytes())?;
 
     let mut received = Vec::new();
     let mut chunk = [0u8; 2048];
@@ -276,6 +431,23 @@ pub fn describe(address: Ipv4Addr, port: u16, name: &str, timeout: Duration) -> 
     Ok(String::from_utf8_lossy(&response.body).into_owned())
 }
 
+/// Asks a DNS server a question over TCP, which carries answers too long
+/// for UDP. `query` and the result are whole DNS messages.
+pub fn ask_over_tcp(server: SocketAddrV4, query: &[u8], timeout: Duration) -> io::Result<Vec<u8>> {
+    let mut stream = TcpStream::connect_timeout(&server.into(), timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    // Over TCP each message follows its length.
+    let mut framed = (query.len() as u16).to_be_bytes().to_vec();
+    framed.extend_from_slice(query);
+    stream.write_all(&framed)?;
+    let mut length = [0u8; 2];
+    stream.read_exact(&mut length)?;
+    let mut answer = vec![0u8; u16::from_be_bytes(length) as usize];
+    stream.read_exact(&mut answer)?;
+    Ok(answer)
+}
+
 /// A session found on the network, with its description.
 #[derive(Debug, Clone)]
 pub struct RavennaSession {
@@ -301,19 +473,40 @@ const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// until it is next announced.
 const DESCRIBE_TRIES: u32 = 5;
 
-/// Browses for RAVENNA sessions on one interface, on a background thread,
-/// and fetches the description of each. Stops when dropped.
+/// Questions remembered in case their answers come back cut short.
+const SENT_KEPT: usize = 64;
+/// How long a DNS server is given to answer over TCP.
+const TCP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Browses for RAVENNA sessions on a background thread and fetches the
+/// description of each. Stops when dropped.
 pub struct RavennaBrowser {
     events: mpsc::Receiver<RavennaEvent>,
     stop: Arc<AtomicBool>,
 }
 
 impl RavennaBrowser {
+    /// Browses the local network on `interface`, with multicast DNS.
     pub fn start(interface: Ipv4Addr) -> io::Result<Self> {
         // Shares the port with the system's own multicast DNS service.
         let socket = net::open_receiver(dns::MULTICAST, dns::PORT, interface, false)?;
         // Multicast DNS stays on the local link, and says so with this TTL.
         net::configure_sending(&SockRef::from(&socket), interface, 255, 0)?;
+        let group = SocketAddrV4::new(dns::MULTICAST, dns::PORT);
+        Self::run(socket, group, Browser::new())
+    }
+
+    /// Browses `domain` by asking the DNS `server` that holds its records.
+    /// Nothing is sent to a multicast group: every question goes to the
+    /// server, and every description is fetched from its device.
+    pub fn start_with_server(server: SocketAddrV4, domain: &str) -> io::Result<Self> {
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        socket.set_read_timeout(Some(Duration::from_millis(50)))?;
+        Self::run(socket, server, Browser::in_domain(domain))
+    }
+
+    /// Sends the browser's questions to `to` and feeds it what comes back.
+    fn run(socket: UdpSocket, to: SocketAddrV4, mut browser: Browser) -> io::Result<Self> {
         let (sender, events) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
@@ -321,22 +514,44 @@ impl RavennaBrowser {
         std::thread::Builder::new()
             .name("ravenna-browse".into())
             .spawn(move || {
-                let group = SocketAddrV4::new(dns::MULTICAST, dns::PORT);
-                let mut browser = Browser::new();
                 // Sessions whose description is still to be fetched: the
                 // session, when to try, and tries so far.
                 let mut pending: Vec<(FoundSession, i64, u32)> = Vec::new();
                 let mut announced: Vec<String> = Vec::new();
+                let mut sent: Vec<Vec<u8>> = Vec::new();
                 let mut buf = [0u8; 9000];
 
                 while !stopped.load(Ordering::Relaxed) {
                     let now = local_now_ns();
                     for question in browser.poll(now) {
-                        let _ = socket.send_to(&question, group);
+                        let _ = socket.send_to(&question, to);
+                        // Kept in case the answer has to be asked for again.
+                        sent.push(question);
+                        if sent.len() > SENT_KEPT {
+                            sent.remove(0);
+                        }
                     }
                     let mut events = match socket.recv_from(&mut buf) {
+                        // A DNS server's answers come from the server.
+                        Ok((_, SocketAddr::V4(from))) if browser.server && from != to => Vec::new(),
                         Ok((length, SocketAddr::V4(from))) => {
-                            browser.handle_packet(&buf[..length], *from.ip(), now)
+                            match Message::parse(&buf[..length]) {
+                                Ok(message) if message.truncated && browser.server => {
+                                    // Too long for UDP: the same question
+                                    // again, over TCP. A cut-short answer
+                                    // need not repeat the question, so the
+                                    // one that was sent is found by its id.
+                                    sent.iter()
+                                        .find(|query| query[..2] == message.id.to_be_bytes())
+                                        .and_then(|query| ask_over_tcp(to, query, TCP_TIMEOUT).ok())
+                                        .map(|answer| {
+                                            browser.handle_packet(&answer, *from.ip(), now)
+                                        })
+                                        .unwrap_or_default()
+                                }
+                                Ok(message) => browser.handle_message(&message, *from.ip(), now),
+                                Err(_) => Vec::new(),
+                            }
                         }
                         Ok(_) => Vec::new(),
                         Err(error) if net::is_timeout(&error) => Vec::new(),
@@ -616,6 +831,205 @@ mod tests {
         assert_eq!(browser.handle_packet(&camera, DEVICE, 0), []);
         assert_eq!(browser.handle_packet(&[0xff; 40], DEVICE, 0), []);
         assert_eq!(browser.expire(i64::MAX), []);
+    }
+
+    #[test]
+    fn a_dns_server_is_asked_one_question_at_a_time_and_at_once() {
+        let mut browser = Browser::in_domain("audio.example.com.");
+        let sessions = Name::new("_ravenna_session._sub._rtsp._tcp.audio.example.com");
+        let instance = Name::instance("Mix", &Name::new("_rtsp._tcp.audio.example.com"));
+        let host = Name::new("desk.example.com");
+        // An answer to a question the browser sent, found by what it asks.
+        let answer = |sent: &[Vec<u8>], name: &Name, records: Vec<Record>| {
+            let query = sent
+                .iter()
+                .map(|bytes| Message::parse(bytes).unwrap())
+                .find(|query| query.questions[0].name == *name)
+                .expect("the browser asked");
+            Message {
+                response: true,
+                recursion_desired: false,
+                udp_payload_size: None,
+                records,
+                ..query
+            }
+            .write()
+            .unwrap()
+        };
+
+        let first = browser.poll(0);
+        assert_eq!(first.len(), 1);
+        let query = Message::parse(&first[0]).unwrap();
+        assert!(query.recursion_desired && query.id != 0);
+        assert_eq!(query.udp_payload_size, Some(4096));
+        assert_eq!(query.questions.len(), 1);
+        assert_eq!(query.questions[0].name, sessions);
+
+        // The server lists the session and nothing more.
+        let list = answer(
+            &first,
+            &sessions,
+            vec![record(&sessions, 60, RecordData::Ptr(instance.clone()))],
+        );
+        assert_eq!(browser.handle_packet(&list, DEVICE, 0), []);
+        // So the rest is asked for straight away, one question a message.
+        let next = browser.poll(1);
+        assert_eq!(asked(&next), [(instance.to_string(), dns::TYPE_SRV)]);
+        let service = answer(
+            &next,
+            &instance,
+            vec![record(
+                &instance,
+                60,
+                RecordData::Srv {
+                    priority: 0,
+                    weight: 0,
+                    port: 8554,
+                    target: host.clone(),
+                },
+            )],
+        );
+        assert_eq!(browser.handle_packet(&service, DEVICE, 2), []);
+        let next = browser.poll(SECOND_NS);
+        assert!(asked(&next).contains(&(host.to_string(), dns::TYPE_A)));
+        assert!(next
+            .iter()
+            .all(|m| Message::parse(m).unwrap().questions.len() == 1));
+        let address = answer(&next, &host, vec![record(&host, 60, RecordData::A(DEVICE))]);
+        assert_eq!(
+            browser.handle_packet(&address, Ipv4Addr::new(10, 0, 0, 53), SECOND_NS),
+            [found("Mix", 8554)]
+        );
+
+        // Its records' lifetimes do not end the session...
+        assert_eq!(browser.expire(3_600 * SECOND_NS), []);
+        // ...a cut-short list does not either...
+        // ...nor does a cut-short list, which may not even repeat the
+        // question...
+        let again = browser.poll(3 * SECOND_NS);
+        let cut = Message {
+            truncated: true,
+            questions: Vec::new(),
+            ..Message::parse(&answer(&again, &sessions, vec![])).unwrap()
+        };
+        assert_eq!(browser.handle_message(&cut, DEVICE, 3 * SECOND_NS), []);
+        // ...nor an answer to some other question...
+        let other = answer(&next, &host, vec![]);
+        assert_eq!(browser.handle_packet(&other, DEVICE, 3 * SECOND_NS), []);
+        // ...but a full list without it does.
+        let empty = answer(&again, &sessions, vec![]);
+        assert_eq!(
+            browser.handle_packet(&empty, DEVICE, 3 * SECOND_NS),
+            [BrowseEvent::Lost("Mix".into())]
+        );
+    }
+
+    #[test]
+    fn the_list_is_asked_of_a_dns_server_at_least_every_half_minute() {
+        let mut browser = Browser::in_domain("example.com");
+        let mut asked_at = Vec::new();
+        for tenth in 0..1_000 {
+            let now = tenth * SECOND_NS / 10;
+            if !browser.poll(now).is_empty() {
+                asked_at.push(now / SECOND_NS);
+            }
+        }
+        assert_eq!(asked_at, [0, 1, 3, 7, 15, 31, 61, 91]);
+    }
+
+    #[test]
+    fn asks_a_dns_server_over_tcp() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let SocketAddr::V4(server) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let serving = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut length = [0u8; 2];
+            stream.read_exact(&mut length).unwrap();
+            let mut query = vec![0u8; u16::from_be_bytes(length) as usize];
+            stream.read_exact(&mut query).unwrap();
+            // Answers with the question, twice over, in two pieces.
+            let answer = [&query[..], &query[..]].concat();
+            stream
+                .write_all(&(answer.len() as u16).to_be_bytes())
+                .unwrap();
+            stream.write_all(&answer[..3]).unwrap();
+            stream.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            stream.write_all(&answer[3..]).unwrap();
+            query
+        });
+        let answer = ask_over_tcp(server, b"question", Duration::from_secs(2)).unwrap();
+        assert_eq!(answer, b"questionquestion");
+        assert_eq!(serving.join().unwrap(), b"question");
+    }
+
+    /// A real DNS server takes the questions as they are written here and
+    /// its answer reads back, over UDP and over TCP. Needs the internet,
+    /// so it is run by hand:
+    /// `cargo test -p paradiso --release -- --ignored real_dns`
+    #[test]
+    #[ignore]
+    fn a_real_dns_server_answers() {
+        let server = SocketAddrV4::new(net::system_dns_server().expect("a DNS server"), 53);
+        let name = Name::new("_imaps._tcp.gmail.com");
+        let query = Message {
+            id: 0x4d2,
+            recursion_desired: true,
+            udp_payload_size: Some(UDP_PAYLOAD),
+            ..Message::query(&[(&name, dns::TYPE_SRV)])
+        }
+        .write()
+        .unwrap();
+
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        socket.send_to(&query, server).unwrap();
+        let mut buf = [0u8; 9000];
+        let (length, _) = socket.recv_from(&mut buf).unwrap();
+        let over_tcp = ask_over_tcp(server, &query, Duration::from_secs(3)).unwrap();
+
+        for bytes in [&buf[..length], &over_tcp[..]] {
+            let answer = Message::parse(bytes).unwrap();
+            println!("{:?}", answer.records);
+            assert!(answer.response && answer.id == 0x4d2);
+            assert_eq!(answer.questions[0].name, name);
+            let service = answer.records.iter().find(|r| r.name == name).unwrap();
+            let RecordData::Srv { port, target, .. } = &service.data else {
+                panic!("not a service record: {service:?}");
+            };
+            assert_eq!(*port, 993);
+            assert!(target.to_string().ends_with("gmail.com"), "{target}");
+        }
+    }
+
+    #[test]
+    fn an_rtsp_url_says_where_to_connect() {
+        let (port, server) =
+            serve_once(b"RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 5\r\n\r\nv=0\r\n");
+        let url = format!("RTSP://localhost:{port}/by-id/1");
+        assert_eq!(
+            describe_url(&url, Duration::from_secs(2)).unwrap(),
+            "v=0\r\n"
+        );
+        // The URL is passed on as given.
+        assert!(server
+            .join()
+            .unwrap()
+            .starts_with(&format!("DESCRIBE {url} RTSP/1.0\r\n")));
+
+        for bad in [
+            "http://desk/by-id/1",
+            "rtsp://",
+            "rtsp://desk:port/x",
+            "desk",
+        ] {
+            let error = describe_url(bad, Duration::from_millis(100)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{bad}");
+        }
     }
 
     /// An RTSP server that answers one request with `answer` and reports
