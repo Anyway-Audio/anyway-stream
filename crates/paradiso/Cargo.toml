@@ -10,7 +10,7 @@ categories.workspace = true
 readme = "../../README.md"
 
 [dependencies]
-paradiso-proto = { path = "../paradiso-proto", version = "0.1.0" }
+paradiso-proto = { path = "../paradiso-proto", version = "0.1.0-alpha.1" }
 socket2 = { version = "0.5", features = ["all"] }
 if-addrs = "0.13"
 
