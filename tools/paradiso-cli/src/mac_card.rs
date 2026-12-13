@@ -1288,19 +1288,11 @@ fn open_sends(
 ) -> crate::Result<Vec<SendSlot>> {
     let mut sends = Vec::with_capacity(mapping.sends.len());
     for map in &mapping.sends {
-        let session = SendSession::open(
-            interface,
-            SendConfig {
-                name: map.name.clone(),
-                destination: map.destination,
-                port: map.port.unwrap_or(5004),
-                channels: map.channels.size() as u16,
-                domain,
-                session_id: None,
-            },
-            ptp.clone(),
-            model,
-        )?;
+        let mut config = SendConfig::new(map.name.clone(), map.channels.size() as u16);
+        config.destination = map.destination;
+        config.port = map.port.unwrap_or(5004);
+        config.domain = domain;
+        let session = SendSession::open(interface, config, ptp.clone(), model)?;
         eprintln!("Sending {} from outputs {}", session.stream(), map.channels);
         sends.push(SendSlot {
             session,
