@@ -63,6 +63,9 @@ const FOREIGN_MASTER_THRESHOLD: usize = 2;
 const FOREIGN_MASTER_WINDOW: i64 = 4;
 /// Foreign masters remembered while they qualify; more is a strange network.
 const MAX_FOREIGN: usize = 16;
+/// An Announce that has passed through this many boundary clocks or more is
+/// not considered at all (1588-2008 9.3.2.5; TO VERIFY).
+const MAX_STEPS_REMOVED: u16 = 255;
 
 /// The announce interval to assume for a master: the longest of the one it
 /// states (held to the profile's range), this program's own, and the gap
@@ -330,6 +333,9 @@ impl Follower {
     }
 
     fn handle_announce(&mut self, header: &Header, announce: Announce, now_ns: i64) {
+        if announce.steps_removed >= MAX_STEPS_REMOVED {
+            return;
+        }
         let current = self
             .master
             .as_ref()
@@ -871,6 +877,26 @@ pub(crate) mod tests {
             );
         }
         out
+    }
+
+    #[test]
+    fn an_announce_255_steps_removed_is_ignored() {
+        let network = Network::new(port(1));
+        let mut follower = Follower::new(0, port(9));
+        let mut header = network.header(ptp::ANNOUNCE, 0);
+        header.log_interval = 0;
+        let mut far = announce(1, port(1));
+        far.steps_removed = 255;
+        let bytes = ptp::write(&header, &Message::Announce(far)).unwrap();
+        for second in 0..5 {
+            follower.handle_message(&bytes, second * 1_000_000_000);
+        }
+        assert_eq!(follower.status().state, LockState::NoMaster);
+        // One step fewer is a master like any other.
+        far.steps_removed = 254;
+        let bytes = ptp::write(&header, &Message::Announce(far)).unwrap();
+        follower.handle_message(&bytes, 5_000_000_000);
+        assert_eq!(follower.status().state, LockState::Locking);
     }
 
     #[test]

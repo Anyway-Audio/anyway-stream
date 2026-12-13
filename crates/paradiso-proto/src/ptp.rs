@@ -181,6 +181,14 @@ pub struct Announce {
 
 impl Announce {
     /// Ordering key for the best master clock comparison: lower is better.
+    ///
+    /// This is the comparison of two different grandmasters only. Not
+    /// implemented: the topology comparison for two Announces naming the
+    /// same grandmaster (stepsRemoved, then the identities of sender and
+    /// receiver; 1588-2008 9.3.4, Figures 27 and 28; TO VERIFY), and the
+    /// rule that an Announce with stepsRemoved of 255 or more is not
+    /// considered at all (9.3.2.5; TO VERIFY), which callers apply
+    /// themselves.
     pub fn rank(&self) -> (u8, u8, u8, u16, u8, ClockIdentity) {
         (
             self.priority1,
