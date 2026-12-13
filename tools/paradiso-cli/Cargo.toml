@@ -20,8 +20,9 @@ ctrlc = "3"
 paradiso-audio = { path = "../../crates/paradiso-audio", version = "0.1.0-alpha.1" }
 
 [features]
-# A sound card in PipeWire that the sender clocks from the network
-# (`paradiso send --card`). Linux only; needs PipeWire's development files
+# Sound cards in PipeWire that run at the network's rate: one programs
+# play to (`paradiso send --card`) and one they record a stream from
+# (`paradiso receive --card`). Linux only; needs PipeWire's development files
 # and libclang to build.
 pipewire = ["dep:pipewire"]
 
