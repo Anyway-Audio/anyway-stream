@@ -407,17 +407,21 @@ impl Mixer {
         // A feed whose first audio plays now takes its outputs from the
         // feeds before it, which fade out on them as it fades in. Until
         // then they keep them, and they keep them for good if it never
-        // plays.
+        // plays, or is removed before it sounds. An earlier feed that has
+        // not started yet has nothing to fade: it is silent there at once.
         for index in 0..self.feeds.len() {
             let (earlier, rest) = self.feeds.split_at_mut(index);
             let feed = &mut rest[0];
-            if !std::mem::take(&mut feed.just_started) {
+            if !std::mem::take(&mut feed.just_started) || feed.removing {
                 continue;
             }
             for other in earlier {
-                for (output, taken) in other.output_taken.iter_mut().enumerate() {
+                for output in 0..other.output_taken.len() {
                     if other.map[output].is_some() && feed.map[output].is_some() {
-                        *taken = true;
+                        other.output_taken[output] = true;
+                        if !other.started {
+                            other.output_levels[output] = 0;
+                        }
                     }
                 }
             }
@@ -815,6 +819,63 @@ mod tests {
         assert!(step <= allowed, "step of {step}, {allowed} allowed");
         let error = db(amplitude(&out[out.len() - 10 * BLOCK..], 2000.0)) - db(0.25);
         assert!(error.abs() < 0.1, "second feed {error} dB off");
+    }
+
+    #[test]
+    fn an_earlier_feed_whose_output_was_taken_before_it_played_stays_unheard() {
+        let mut bench = Bench::new(1);
+        bench.add(1, 1000.0, 0.5, 1, vec![Some(0)]);
+        // The earlier feed's audio arrives only long after the later
+        // feed has taken the output.
+        bench.start_late(2 * SETTLED as i64);
+        bench.add(2, 2000.0, 0.25, 1, vec![Some(0)]);
+        bench.run(3 * SETTLED + 20);
+
+        let mut alone = Bench::new(1);
+        alone.add(2, 2000.0, 0.25, 1, vec![Some(0)]);
+        alone.run(3 * SETTLED + 20);
+        let error = db(amplitude(
+            &alone.out[0][alone.out[0].len() - 10 * BLOCK..],
+            2000.0,
+        )) - db(0.25);
+        assert!(error.abs() < 0.1, "the later feed alone is {error} dB off");
+        assert!(
+            bench.out[0] == alone.out[0],
+            "the earlier feed was heard on an output already taken from it"
+        );
+    }
+
+    #[test]
+    fn a_feed_removed_in_the_block_it_starts_takes_nothing() {
+        // The block in which the later feed's first audio plays.
+        let mut probe = Bench::new(1);
+        probe.run(SETTLED);
+        probe.add(2, 2000.0, 0.25, 1, vec![Some(0)]);
+        probe.start_late(SETTLED as i64);
+        probe.run(2 * SETTLED);
+        let first_audio = probe.out[0]
+            .iter()
+            .position(|s| *s != 0.0)
+            .expect("the later feed never played");
+        let starts = first_audio / BLOCK;
+
+        let mut bench = Bench::new(1);
+        bench.add(1, 1000.0, 0.5, 1, vec![Some(0)]);
+        bench.run(SETTLED);
+        bench.add(2, 2000.0, 0.25, 1, vec![Some(0)]);
+        bench.start_late(SETTLED as i64);
+        bench.run(starts - SETTLED);
+        // Its removal arrives with its first audio.
+        bench.remove(2);
+        bench.run(SETTLED);
+        let out = &bench.out[0];
+        let error = db(amplitude(&out[out.len() - 10 * BLOCK..], 1000.0)) - db(0.5);
+        assert!(error.abs() < 0.1, "the earlier feed is {error} dB off");
+        let retired = bench
+            .retired
+            .try_recv()
+            .expect("the later feed was not retired");
+        assert_eq!(retired.id(), Some(FeedId(2)));
     }
 
     #[test]
