@@ -257,6 +257,12 @@ pub struct ClockConfig {
     /// a clock that is itself kept to UTC, such as a system clock that NTP
     /// keeps; otherwise followers are told not to trust the offset.
     pub utc_offset_valid: bool,
+    /// Mixed into where this clock's Announce numbers start, and into its
+    /// waits after an identity clash, with its seed time. Give each
+    /// process a different value (`PtpService` takes a random one), so that
+    /// two clocks that share an identity and start in the same nanosecond
+    /// still number apart. 0 by default.
+    pub sequence_seed: u64,
 }
 
 impl ClockConfig {
@@ -289,6 +295,7 @@ impl ClockConfig {
             priority1: LAST_RESORT_PRIORITY,
             priority2: LAST_RESORT_PRIORITY,
             utc_offset_valid,
+            sequence_seed: 0,
         }
     }
 
@@ -307,6 +314,7 @@ impl ClockConfig {
             priority1,
             priority2,
             utc_offset_valid: false,
+            sequence_seed: 0,
         }
     }
 
@@ -320,6 +328,7 @@ impl ClockConfig {
             priority1: LAST_RESORT_PRIORITY,
             priority2: LAST_RESORT_PRIORITY,
             utc_offset_valid: false,
+            sequence_seed: 0,
         }
     }
 
@@ -455,8 +464,8 @@ pub struct OrdinaryClock {
 /// Where this clock's Announce numbers start: from its seed time, so that
 /// two clocks that share an identity and started apart are unlikely to send
 /// the same numbers, and the clash shows even without multicast loopback.
-fn first_sequence(own_time: &ClockModel) -> u16 {
-    let t = own_time.ptp_ref as u64;
+fn first_sequence(own_time: &ClockModel, seed: u64) -> u16 {
+    let t = own_time.ptp_ref as u64 ^ seed;
     (t ^ (t >> 16) ^ (t >> 32) ^ (t >> 48)) as u16
 }
 
@@ -502,11 +511,11 @@ impl OrdinaryClock {
             twin_heard: VecDeque::new(),
             clash: false,
             clashes_cleared: 0,
-            seed: mix(own_time.ptp_ref as u64),
+            seed: mix(own_time.ptp_ref as u64 ^ config.sequence_seed),
             listen_until: None,
             next_announce: 0,
             next_sync: 0,
-            announce_sequence: first_sequence(&own_time),
+            announce_sequence: first_sequence(&own_time, config.sequence_seed),
             sync_sequence: 0,
         }
     }
@@ -1940,6 +1949,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn twins_started_in_the_same_nanosecond_number_apart() {
+        let first = |seed: u64| {
+            let mut config = config(1, true, 128);
+            config.sequence_seed = seed;
+            let mut clock = OrdinaryClock::new(config, ClockModel::fixed(0, 1_000));
+            first_announce(&mut clock).0.sequence_id
+        };
+        assert_eq!(first(7), first(7));
+        assert_ne!(first(7), first(8));
     }
 
     #[test]

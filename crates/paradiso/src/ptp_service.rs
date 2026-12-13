@@ -189,6 +189,9 @@ impl PtpService {
         // As this has always announced it; whether the system clock is
         // kept to UTC is not asked yet.
         config.utc_offset_valid = true;
+        // Two processes on one card that start in the same instant still
+        // number their Announces apart.
+        config.sequence_seed = RandomState::new().build_hasher().finish();
         // If this becomes grandmaster with nothing to carry on from, it
         // serves the system clock's idea of the time.
         let own_time = ClockModel::fixed(local_now_ns(), net::system_tai_ns());
