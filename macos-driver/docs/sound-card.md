@@ -894,7 +894,7 @@ writes `macos-driver/target/bundle`; on a refusal it removes
 call finds their own folder.
 
 **A failure part-way** leaves the old driver or the new one installed.
-From the first change on, a trap on a failed command, INT or TERM acts on
+From the first change on, a trap on a failed command, INT, TERM or HUP acts on
 the stage the script had reached. Before the new driver is in place it
 removes the half-made new copy, renames the old driver back if it had been
 renamed aside, and puts the saved copy back as it was (renaming the

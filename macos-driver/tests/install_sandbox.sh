@@ -92,6 +92,9 @@ mk_bundle Clink C
 # three is a fixture name or - for none.
 new_sandbox() {
     S="$BASE/$1"
+    # A folder an earlier run left unreadable (mode 0002, say) is opened
+    # up first, so that it can be removed.
+    if [ -d "$S" ]; then /bin/chmod -R u+rwx "$S" 2>/dev/null || true; fi
     /bin/rm -rf "$S"
     /bin/mkdir -p "$S/build" "$S/Plug-Ins"
     P="$S/Plug-Ins"
@@ -291,7 +294,7 @@ echo "== fix round 1"
 # in the sandbox, the user running the test) and not writable by group or
 # other.
 for LEVEL in Plug-Ins Plug-Ins/HAL; do
-    for MODE in 775 757; do
+    for MODE in 775 757 0002 0007; do
         NAME="r1-$(echo "$LEVEL" | /usr/bin/tr / -)-$MODE"
         new_sandbox "$NAME" A B C
         /bin/chmod "$MODE" "$S/$LEVEL"
@@ -303,11 +306,14 @@ for LEVEL in Plug-Ins Plug-Ins/HAL; do
         check "r1 $LEVEL $MODE: saved is still A" is "$P/Paradiso.driver.previous" A
     done
 done
-new_sandbox r1-755 A B C
-/bin/chmod 755 "$P" "$P/HAL"
-run_install
-check "r1 both folders 755: installed" ok
-check "r1 both folders 755: the driver is C" is "$P/HAL/Paradiso.driver" C
+for MODE in 755 0700; do
+    new_sandbox "r1-accept-$MODE" A B C
+    /bin/chmod "$MODE" "$P" "$P/HAL"
+    run_install
+    /bin/chmod 755 "$P" "$P/HAL"
+    check "r1 both folders $MODE: installed" ok
+    check "r1 both folders $MODE: the driver is C" is "$P/HAL/Paradiso.driver" C
+done
 # 3. An interrupt with stdout and stderr closed still puts the saved copy back.
 new_sandbox r3 A B C
 run_install PARADISO_TEST_STOP=save-placed PARADISO_TEST_CLOSE_OUTPUT=yes
@@ -335,6 +341,15 @@ new_sandbox r6 A B C
 run_install_waiting save-placed lock_plugins PARADISO_TEST_STOP=save-placed
 /bin/chmod 755 "$P"
 check "r6 could not put the saved copy back: gives the commands" said "sudo /bin/mv $P/Paradiso.driver.previous $P/.Paradiso.driver.previous.new && sudo /bin/mv $P/.Paradiso.driver.previous.old $P/Paradiso.driver.previous"
+
+echo "== fix round 2"
+# 2. A second Ctrl-C while the trap puts things back is ignored: stopped at
+# save-placed, then interrupted again inside the trap (the point put-back).
+new_sandbox r2-second A B C
+run_install PARADISO_TEST_STOP="save-placed put-back"
+check "r2 a second Ctrl-C in the trap: saved is back as A" is "$P/Paradiso.driver.previous" A
+check "r2 a second Ctrl-C in the trap: installed is still B" is "$P/HAL/Paradiso.driver" B
+check "r2 a second Ctrl-C in the trap: no leftovers" no_leftovers
 
 echo
 if [ "$FAILS" -ne 0 ]; then

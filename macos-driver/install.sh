@@ -90,8 +90,10 @@
 # check, chown root:wheel (of the saved copy and of the new copy) and the
 # restart of Core Audio (killall coreaudiod). Only with --sandbox are these
 # read: PARADISO_TEST_WAIT=NAME (at the point NAME the script makes
-# DIR/wait.NAME and waits until it is removed), PARADISO_TEST_STOP=NAME (at
-# the point NAME the script interrupts itself as Ctrl-C would; with
+# DIR/wait.NAME and waits until it is removed), PARADISO_TEST_STOP=NAME
+# (a list of names, split by spaces: at each point named the script
+# interrupts itself as Ctrl-C would, put-back being a point inside the
+# trap; with
 # PARADISO_TEST_CLOSE_OUTPUT=yes it first closes its stdout and stderr) and
 # PARADISO_TEST_ONLY=check-saved (run only the put-back command's test of the
 # saved copy and exit with its verdict). Without --sandbox none of this
@@ -161,12 +163,14 @@ point() {
             /bin/sleep 0.1
         done
     fi
-    if [ "$STOP_AT" = "$1" ]; then
-        if [ "$CLOSE_AT_STOP" = yes ]; then
-            exec >&- 2>&-
-        fi
-        kill -INT $$
-    fi
+    case " $STOP_AT " in
+        *" $1 "*)
+            if [ "$CLOSE_AT_STOP" = yes ]; then
+                exec >&- 2>&-
+            fi
+            kill -INT $$
+            ;;
+    esac
 }
 
 # Refuses unless folder $1 is owned by $OWNER_UID (root; the test seam's
@@ -183,14 +187,16 @@ safe_folder() {
     F_MODE="${INFO##* }"
     F_USER="${INFO#* }"
     F_USER="${F_USER% *}"
-    F_GROUP_DIGIT="${F_MODE%?}"
-    F_GROUP_DIGIT="${F_GROUP_DIGIT#"${F_GROUP_DIGIT%?}"}"
-    F_OTHER_DIGIT="${F_MODE#"${F_MODE%?}"}"
-    case "$F_GROUP_DIGIT$F_OTHER_DIGIT" in
-        [2367]? | ?[2367]) F_WRITABLE=yes ;;
-        *) F_WRITABLE=no ;;
+    # %Lp is octal with no leading zeros (mode 0002 reads as 2), so the
+    # group and other write bits are tested as a number, not as digits.
+    case "$F_MODE" in
+        '' | *[!0-7]*)
+            echo "could not read the mode of $1: refusing to install" >&2
+            exit 1
+            ;;
     esac
-    if [ "$F_UID" != "$OWNER_UID" ] || [ "$F_WRITABLE" = yes ]; then
+    F_MODE="$(printf '%04o' "$((0$F_MODE))")"
+    if [ "$F_UID" != "$OWNER_UID" ] || [ $((0$F_MODE & 022)) -ne 0 ]; then
         echo "$1 is owned by $F_USER with mode $F_MODE: the installer will not install into a folder other users can change (it must be owned by $OWNER_NAME and not writable by group or other); refusing to install" >&2
         exit 1
     fi
@@ -449,6 +455,7 @@ stopped_before_install() {
     else
         note "stopped before the new driver was put in place: no driver was installed, and none is"
     fi
+    point put-back
     # A rename that a signal came during has been made when this runs (the
     # trap waits for it), but the stage was not yet updated: whether it was
     # made is read from what is on disk. .Paradiso.driver.previous.old
@@ -498,9 +505,9 @@ stopped_after_install() {
 
 finish() {
     RC=$?
-    trap - EXIT INT TERM HUP
-    # Nor may a lost terminal stop the putting back.
-    trap '' HUP PIPE
+    trap - EXIT
+    # Neither a second Ctrl-C nor a lost terminal may stop the putting back.
+    trap '' INT TERM HUP PIPE
     if [ "$RC" -ne 0 ]; then
         # As above: a signal during the rename of the new copy into HAL
         # runs this once the rename is made. In step 3 nothing removes the
