@@ -385,11 +385,14 @@ inject_acl() { /bin/chmod +a "everyone allow write" "$P/.Paradiso.driver.new/Con
 inject_xattr() { /usr/bin/xattr -w com.example.test 1 "$P/.Paradiso.driver.new/Contents/MacOS/Paradiso"; }
 inject_setuid() { /bin/chmod u+s "$P/.Paradiso.driver.new/Contents/MacOS/Paradiso"; }
 inject_groupwrite() { /bin/chmod g+w "$P/.Paradiso.driver.new/Contents/MacOS/Paradiso"; }
-inject_provenance() { /usr/bin/xattr -w com.apple.provenance x "$P/.Paradiso.driver.new/Contents/MacOS/Paradiso"; }
-new_sandbox h1-provenance A B C
-run_install_waiting copied inject_provenance
-check "h1 com.apple.provenance on the copy (put there by macOS itself): accepted" ok
-for ACTION in inject_acl inject_xattr inject_setuid inject_groupwrite; do
+# An extended attribute does not let another user change a file: one left
+# on the copy is named in a note, and the install goes on.
+new_sandbox h1-inject_xattr A B C
+run_install_waiting copied inject_xattr
+check "h1 inject_xattr on the copy: installed" ok
+check "h1 inject_xattr on the copy: the driver is C" is "$P/HAL/Paradiso.driver" C
+check "h1 inject_xattr on the copy: a note names the file and the attribute" sh -c '/usr/bin/grep -E "^note: .*Contents/MacOS/Paradiso.*com\.example\.test" "$1" >/dev/null' - "$S/out"
+for ACTION in inject_acl inject_setuid inject_groupwrite; do
     new_sandbox "h1-$ACTION" A B C
     run_install_waiting copied "$ACTION"
     check "h1 $ACTION on the copy: refused" failed

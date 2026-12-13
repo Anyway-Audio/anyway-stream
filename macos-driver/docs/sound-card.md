@@ -890,10 +890,12 @@ attribute), owned by root, cleared of ACLs (`chmod -R -N`), of setuid,
 setgid and sticky bits and of group and other write, and every check that
 matters is made again on those bytes, which are the ones installed: the
 same SHA-256 of the whole tree (so no file added, removed or changed, and
-no symbolic link); nothing with an ACL, an extended attribute (other than
-`com.apple.provenance`, which macOS may add to a file a program writes), a
-special mode bit or group or other write (found with `find -acl`,
-`find -xattr` and `find -perm`); `codesign --verify`; and the check of the
+no symbolic link); nothing with an ACL, a special mode bit or group or other
+write (found with `find -acl` and `find -perm`), any of which would let
+another user change the installed files. Extended attributes are removed as
+far as possible (`xattr -rc`); one still there, such as one macOS adds and
+will not let root remove, does not let another user change a file, so it
+is named in one `note:` line and the install goes on; `codesign --verify`; and the check of the
 binary. The saved copy is made and checked the same way. What no script can close: `install.sh` is in a folder
 you can write, and root runs whatever is there; run it only from a
 checkout you trust.

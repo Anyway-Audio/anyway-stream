@@ -35,14 +35,16 @@
 #  1. The new bundle is copied to /Library/Audio/Plug-Ins/.Paradiso.driver.new
 #     (outside HAL, on the same disk) with cp -RX (no extended attribute),
 #     owned by root, cleared of ACLs (chmod -N), of setuid, setgid and
-#     sticky bits and of group and other write, and only then checked again
-#     on those root-owned bytes: the SHA-256 of the whole copy is the one
-#     taken of the bundle checked (no file added, removed or changed,
-#     nothing but folders and regular files), nothing in it has an ACL, an
-#     extended attribute (but com.apple.provenance, which macOS may add), a
-#     special mode bit or group or other write, and codesign --verify and
-#     the check of the binary pass. A refusal here leaves the installed
-#     driver and the saved copy as they were.
+#     sticky bits, of group and other write and, as far as it can, of
+#     extended attributes, and only then checked again on those root-owned
+#     bytes: the SHA-256 of the whole copy is the one taken of the bundle
+#     checked (no file added, removed or changed, nothing but folders and
+#     regular files), nothing in it has an ACL, a special mode bit or group
+#     or other write, and codesign --verify and the check of the binary
+#     pass. An extended attribute still there (macOS adds some of its own,
+#     which root cannot always remove) does not let another user change the
+#     file: it is named in a note and the install goes on. A refusal here
+#     leaves the installed driver and the saved copy as they were.
 #  2. The installed driver, if there is one and it is not this same build
 #     (the same SHA-256 of the whole bundle), is copied, cleared and
 #     checked the same way, to
@@ -257,18 +259,20 @@ safe_folder() {
 }
 
 # Clears what a copy can carry beyond its bytes, on the tree at $1: ACLs
-# (chmod -N), setuid, setgid and sticky bits, and group and other write.
-# (The copies are made with cp -RX, which carries no extended attribute.)
+# (chmod -N), setuid, setgid and sticky bits, and group and other write;
+# and, as far as it can, extended attributes (the copies are made with
+# cp -RX, which carries none, but macOS can add some of its own, and may
+# not let even root remove them: that is not an error, see xattr_note).
 scrub() {
     /bin/chmod -R -N "$1"
     /bin/chmod -R go-w,a-st "$1"
+    /usr/bin/xattr -rc "$1" 2>/dev/null || true
 }
 
 # Fails, and says what on stderr, if anything in the tree at $1 has an ACL,
-# a setuid, setgid or sticky bit, group or other write, or an extended
-# attribute other than com.apple.provenance (which macOS itself may put on
-# a file a program writes). macOS's find has -acl and -xattr, which test
-# these directly, so nothing is read from ls's output.
+# a setuid, setgid or sticky bit, or group or other write: any of these
+# would let another user change the installed files. macOS's find has
+# -acl, which tests it directly, so nothing is read from ls's output.
 tree_clean() {
     if ! BAD="$(/usr/bin/find "$1" \( -acl -o -perm -4000 -o -perm -2000 -o -perm -1000 -o -perm -0020 -o -perm -0002 \) -print)"; then
         echo "could not look through $1" >&2
@@ -279,26 +283,27 @@ tree_clean() {
         printf '%s\n' "$BAD" >&2
         return 1
     fi
-    if ! WITH="$(/usr/bin/find "$1" -xattr -print)"; then
-        echo "could not look through $1" >&2
-        return 1
-    fi
+}
+
+# Names, in one line of output, the extended attributes still on the tree
+# at $1 ($2 says which copy), if any. They do not let another user change a
+# file, so they are a note and never a refusal; nothing here can fail.
+xattr_note() {
+    WITH="$(/usr/bin/find "$1" -xattr -print 2>/dev/null)" || WITH=
     [ -n "$WITH" ] || return 0
-    (
-        NL='
+    LINE=
+    NL='
 '
-        set -f
-        IFS=$NL
-        for F in $WITH; do
-            NAMES="$(/usr/bin/xattr "$F")" || exit 1
-            for A in $NAMES; do
-                if [ "$A" != com.apple.provenance ]; then
-                    echo "$F has the extended attribute $A" >&2
-                    exit 1
-                fi
-            done
-        done
-    )
+    OLD_IFS=$IFS
+    set -f
+    IFS=$NL
+    for F in $WITH; do
+        NAMES="$(/usr/bin/xattr "$F" 2>/dev/null | /usr/bin/tr '\n' ' ')" || NAMES=
+        LINE="$LINE $F: ${NAMES:-(names not readable)};"
+    done
+    IFS=$OLD_IFS
+    set +f
+    echo "note: extended attributes left on $2 (they do not let another user change it, so the install goes on):$LINE" || true
 }
 
 # Owns $1 by root (skipped by the test seam).
@@ -741,6 +746,7 @@ if [ "$(tree_sum "$NEW")" != "$TREE_SUM" ] ||
     echo "the copy is not the bundle checked: refusing to install; the installed driver and the saved copy are untouched" >&2
     exit 1
 fi
+xattr_note "$NEW" "the new copy, $NEW"
 
 # 2. Save the installed driver: made whole under a temporary name, then
 # renamed in; the earlier saved copy is set aside, and removed in step 3.
@@ -752,9 +758,10 @@ if [ "$SAVE" = yes ]; then
     own_root "$SAVING"
     scrub "$SAVING"
     if ! tree_clean "$SAVING"; then
-        echo "the saved copy could not be cleaned of ACLs, extended attributes or special mode bits: refusing to install; the installed driver and the saved copy are untouched" >&2
+        echo "the saved copy could not be cleaned of ACLs, special mode bits or group or other write: refusing to install; the installed driver and the saved copy are untouched" >&2
         exit 1
     fi
+    xattr_note "$SAVING" "the saved copy, $SAVING"
     SAVE_STAGE=made
     point save-made
     if [ -e "$SAVED" ]; then
