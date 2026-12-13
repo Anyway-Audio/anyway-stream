@@ -245,6 +245,72 @@ new crate, `crates/paradiso-dns`, with its own version line
   one (with the version property) that is not installed.
 - The files under `macos-driver/` are not rustfmt-clean in a fresh
   checkout, so CI's format check leaves that workspace out.
+- PTP serve-when-alone (branch `ptp-serve`): a better clock that sends
+  Announce but never Sync is followed with no time, and an endpoint never
+  serves while it keeps announcing; streams that need a clock wait. The
+  rule that would fix it: require a Sync within a few Sync intervals of
+  adopting a master (say 8, 1 s at the AES67 default), or drop it and bar
+  it from being followed for a while (say a minute).
+- PTP serve-when-alone, following: for a follow-only user it is as in
+  0.1.0-alpha.4, pinned by tests against alpha.4's measured figures (a
+  master dropped 6 s after its last Announce at 1 s, 8 s at 2 s, 16 s at
+  4 s; lock kept through 5 lost Announces at 1 s; a better master
+  followed on its first Announce), with three differences. When the
+  master times out, another qualified clock still announcing is followed
+  at once. Gaps known to be short are not lengthened by an outage. And
+  the largest of a master's last four measured gaps (at most 16 s)
+  lengthens its time-out, also for a master dropped before its gaps were
+  known, judged by the gap that brings it back: a master that says 1 s
+  and sends every 8, 16 or 30 s is dropped once in 600 s (alpha.4: 19
+  times). That last is the one way a follower can do worse than alpha.4:
+  a dead master whose gaps are not yet known, or that understated its
+  interval, is held longer than 6 s, extrapolating time and not failing
+  over. Heard once, back after a gap of G s and then dead: 4 x G (12, 28,
+  40 s for 3, 7, 10 s), 64 s for G from 16 to 64 s, 6 s from 65 s on;
+  stating 1 s and sending every 8, 16, 30 s, then dead: 32, 64, 64 s; a
+  new device reusing a slow master's port identity within 64 s inherits
+  its record. Bound 64 s.
+- PTP serve-when-alone, unchanged from alpha.4: a stray better Announce
+  every 7 s (no Sync) keeps a follower unlocked almost all the time
+  (570 s of 600; alpha.4 560 s). The Sync rule above should bound it
+  (not tested).
+- PTP serve-when-alone, waiting to serve: a clock that would serve,
+  having no master, waits after a better clock's last Announce as long as
+  a follower would hold it (4 x the largest of its stated interval and
+  last four gaps, at least 6 s), or 48 s while fewer than two gaps of it
+  are known (status `NotServing::HeardBetterClock`); records go 64 s
+  after their last Announce. These costs fall only on a clock that would
+  serve: the network has no master for 48 s when a master heard once or
+  twice vanishes (a cable pulled just after it appeared), up to 64 s
+  when one returns from an outage and dies at once, and 59.5 s when a
+  1 s master dies within four Announces of a 15 s gap; one stray better
+  Announce delays serving from 6 s to 49 s. A device sending one better
+  Announce every 48 s or less keeps a listening endpoint from serving at
+  all, and unseats one already serving with three packets (108 to 110 s
+  of serving in 600 at 47 to 48 s). Same class as the Announce-without-
+  Sync item above, and cheaper than identity forgery; the same Sync rule
+  would bound it.
+- PTP serve-when-alone: irregular announcers (1 s and 7, 15 or 31 s in
+  turn, 2 and 14 s, 1, 1, 1, 13 s), once heard, are served beside at
+  most once, for at most 9 s in 600; joining mid-gap adds the serve
+  before the master is heard (2 serves and 14.2 s at 1, 1, 1, 13; 25 s
+  in a 31 s gap); with random gaps of 0.5 to 12 s, 0 to 22.7 s over 80 runs
+  before the master qualifies (the review saw 31.1 s; not a bound).
+  Followers lose such a master once, in its first long gap, except at 1,
+  1, 1, 13 s (37 times in 600 s, as alpha.4's rule gives). A master
+  announcing every 50 s (outside the AES67 profile) is served beside for
+  about 50 to 150 s of 600, depending on phase, before it first
+  qualifies. With Announces lost at
+  random, 0 s of two masters in 600 at 30% loss, 0 and 2 s at 50%. Twins
+  with one identity started in the same instant with the same
+  `sequence_seed` are never told apart (114 s of two masters in 120);
+  with the random seed `PtpService` gives each, equal first Announce
+  numbers are about 1 in 65,536.
+- PTP serve-when-alone: anyone on the network can send Announces with an
+  endpoint's own clock identity and keep it from serving (it takes them
+  for a twin). This is the same class as any forged PTP message, which
+  PTP without its security extensions cannot tell from a real one; known,
+  not planned.
 - GitHub's macOS runners do not deliver a multicast packet back to the
   interface that sent it; tests that send and listen are left out of the
   macOS job and run on Linux.

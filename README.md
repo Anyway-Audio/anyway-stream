@@ -43,7 +43,8 @@ What changed in 0.1.0-alpha.4, for a user of the library:
 
 Changes since 0.1.0-alpha.4, not yet published.
 
-For a user of the library (nothing is removed or changed in meaning):
+For a user of the library, receiving (nothing is removed or changed in
+meaning):
 
 - `delivery`: a playout counts every device frame it hands to the card
   once, as audio or as silence, whatever the block size and however far
@@ -79,6 +80,38 @@ For a user of the library (nothing is removed or changed in meaning):
   `arrivals`, `arrived_late_frames`, `mark_played` and `restarts`, and
   `RingWriter::note_restart`, `note_late` and `played`.
   `Receiver::reset` now counts as a restart.
+
+For a user of the library, PTP (the pure logic for serving when alone;
+not yet wired into `PtpService` or the command):
+
+- Breaking: `ordinary_clock::ClockConfig` and `ClockStatus` are
+  non-exhaustive. Make a `ClockConfig` with `ClockConfig::last_resort`
+  (priority 255/255, for serving only when nothing else does),
+  `ClockConfig::preferred(domain, identity, priority1, priority2)` or
+  `ClockConfig::follow_only`, then change fields. New fields:
+  `utc_offset_valid` (whether currentUtcOffsetValid is announced) and
+  `sequence_seed`. `ClockStatus` gains `generation` (up by one on each
+  step of the time given) and `not_serving`, with `serving()`.
+- `OrdinaryClock::events(&mut cursor)`: `PtpEvent`s (serving, following,
+  locked, master lost, slewing, time stepped, not serving), numbered and
+  timed. Yielding to a master within 1 ms (`SLEW_LIMIT_NS`) slews at
+  100 ppm (`SLEW_RATE`); beyond, the time steps once.
+- Breaking: `proto::ptp::PtpError` is non-exhaustive, with
+  `TimestampOutOfRange` for a used timestamp past `MAX_SECONDS`.
+- Behaviour: a clock listens 6 s before serving; a better master must
+  qualify (two Announces within four of its intervals, judged by the
+  longest of its stated, our own and its recent measured intervals)
+  before a serving clock yields (a follower switches on its first
+  Announce, as before); masters time out as before (four stated
+  intervals, at least 6 s), or later if the largest of their last four
+  measured gaps is longer (a dead master can then be held up to 64 s,
+  see the limits), and a qualified clock still announcing is followed
+  at once; a clock that could serve and has lost its master
+  waits before serving while a better clock heard lately may still be
+  there (`NotServing::HeardBetterClock`, up to 64 s); Announces 255 or more
+  steps removed are ignored; a clock that hears a twin using its
+  identity stops serving while it hears it. Limits are listed on
+  `ClockConfig::last_resort`.
 
 For a user of the `paradiso` command:
 
