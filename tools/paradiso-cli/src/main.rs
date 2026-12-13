@@ -1,7 +1,6 @@
 //! `paradiso`: discover streams, check the PTP clock, receive to a WAV file,
 //! and send a test tone.
 
-mod audio;
 mod card;
 mod wav;
 
@@ -32,6 +31,7 @@ use paradiso::resample::TAPS;
 use paradiso::send_session::{
     self, PacketSource, SendConfig, SendSession, Tone, FRAMES_PER_PACKET, SAMPLE_RATE,
 };
+use paradiso_audio as audio;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
