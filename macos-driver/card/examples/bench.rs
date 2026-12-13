@@ -161,6 +161,11 @@ struct Checker {
     /// the same number (the default, for paradiso-card loop).
     routes: Option<([Route; MAX_ROUTES], usize)>,
     delays: [Option<u64>; MAX_ROUTES],
+    pending: [Option<Pending>; MAX_ROUTES],
+    /// Frames that fit every route but on a round trip still being
+    /// checked: counted (exact or wrong) once it is taken or broken.
+    held: u64,
+    held_from: u64,
     class: Class,
 }
 
@@ -170,16 +175,38 @@ fn route_is(sig: Signal, f: &[f32], r: Route, played: u64) -> bool {
 }
 
 /// The round trip at which route r's channels in the frames from rest's
-/// first (input frame t) on are the signal: checked over up to VERIFY
-/// frames.
-fn find_delay(sig: Signal, rest: &[f32], ins: usize, r: Route, t: u64) -> Option<u64> {
+/// first (input frame t) on are the signal, and how many frames it was
+/// checked over: VERIFY, or fewer where the buffer ends sooner.
+fn find_delay(sig: Signal, rest: &[f32], ins: usize, r: Route, t: u64) -> Option<(u64, u64)> {
     let want = rest[r.inp].to_bits();
     let frames = (rest.len() / ins).min(VERIFY);
-    (0..=MAX_DELAY.min(t)).find(|&d| {
-        signal(sig, t - d, r.out as u32).to_bits() == want
-            && (0..frames)
-                .all(|j| route_is(sig, &rest[j * ins..(j + 1) * ins], r, t + j as u64 - d))
-    })
+    (0..=MAX_DELAY.min(t))
+        .find(|&d| {
+            signal(sig, t - d, r.out as u32).to_bits() == want
+                && (0..frames)
+                    .all(|j| route_is(sig, &rest[j * ins..(j + 1) * ins], r, t + j as u64 - d))
+        })
+        .map(|d| (d, frames as u64))
+}
+
+/// A round trip found on fewer than VERIFY frames because the buffer ended:
+/// checked on, frame by frame, into the next buffers before it is taken.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Pending {
+    delay: u64,
+    /// The frame it was found at.
+    from: u64,
+    /// The first frame not yet checked against it.
+    checked_to: u64,
+}
+
+/// How one frame fits one route.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fit {
+    Good,
+    /// On a round trip still being checked.
+    Pending,
+    Bad,
 }
 
 impl Checker {
@@ -189,6 +216,9 @@ impl Checker {
             signal,
             routes: None,
             delays: [None; MAX_ROUTES],
+            pending: [None; MAX_ROUTES],
+            held: 0,
+            held_from: 0,
             class: Class::Unknown,
         }
     }
@@ -232,7 +262,9 @@ impl Checker {
 
     /// Checks interleaved frames recorded from input sample time first on.
     /// Searches for a new delay at most once a call for each route (it costs
-    /// up to MAX_DELAY hashes).
+    /// up to MAX_DELAY hashes). A delay is taken only once VERIFY frames
+    /// have held it, across calls if the buffer ends sooner; the frames
+    /// meanwhile are counted when it is taken (exact) or broken (wrong).
     fn check(
         &mut self,
         first: u64,
@@ -248,51 +280,128 @@ impl Checker {
         let mut searched = 0u32;
         for (i, f) in samples.chunks_exact(ins).enumerate() {
             let t = first + i as u64;
-            let class = if f.iter().all(|s| s.to_bits() == 0) {
-                Class::Zero
-            } else {
-                let stray = f
-                    .iter()
-                    .enumerate()
-                    .any(|(c, s)| s.to_bits() != 0 && !routes.iter().any(|r| r.carries(c)));
-                if stray {
-                    n.stray += 1;
-                }
-                let mut ok = !stray && routes.iter().any(|r| r.len > 0);
-                for (g, &r) in routes.iter().enumerate() {
-                    if r.len == 0 {
-                        continue;
-                    }
-                    let mut good =
-                        self.delays[g].is_some_and(|d| t >= d && route_is(sig, f, r, t - d));
-                    if !good && searched & (1 << g) == 0 {
-                        searched |= 1 << g;
-                        if let Some(d) = find_delay(sig, &samples[i * ins..], ins, r, t) {
-                            if self.delays[g] != Some(d) {
-                                self.delays[g] = Some(d);
-                                ev(t, Ev::Delay(g, d));
-                            }
-                            good = true;
-                        }
-                    }
-                    ok &= good;
-                }
-                if ok {
-                    Class::Exact
-                } else {
-                    Class::Wrong
-                }
-            };
-            match class {
-                Class::Exact => n.exact += 1,
-                Class::Zero => n.zero += 1,
-                _ => n.wrong += 1,
+            if f.iter().all(|s| s.to_bits() == 0) {
+                self.break_pending(n, ev);
+                self.count(t, Class::Zero, n, ev);
+                continue;
             }
-            if class != self.class {
-                self.class = class;
-                ev(t, Ev::Class(class));
+            let stray = f
+                .iter()
+                .enumerate()
+                .any(|(c, s)| s.to_bits() != 0 && !routes.iter().any(|r| r.carries(c)));
+            if stray {
+                n.stray += 1;
+            }
+            let mut fits = [Fit::Good; MAX_ROUTES];
+            // Round trips taken on this frame: (found at, route, delay).
+            let mut taken = [(0u64, 0usize, 0u64); MAX_ROUTES];
+            let mut takes = 0;
+            for (g, &r) in routes.iter().enumerate() {
+                if r.len == 0 {
+                    continue;
+                }
+                if self.delays[g].is_some_and(|d| t >= d && route_is(sig, f, r, t - d)) {
+                    continue;
+                }
+                fits[g] = Fit::Bad;
+                if let Some(mut p) = self.pending[g] {
+                    if t < p.checked_to {
+                        fits[g] = Fit::Pending;
+                    } else if t >= p.delay && route_is(sig, f, r, t - p.delay) {
+                        p.checked_to = t + 1;
+                        self.pending[g] = Some(p);
+                        fits[g] = Fit::Pending;
+                    } else {
+                        // Broken: the frames held for it are wrong.
+                        self.pending[g] = None;
+                        self.release(Class::Wrong, n, ev);
+                    }
+                }
+                if fits[g] == Fit::Bad && searched & (1 << g) == 0 {
+                    searched |= 1 << g;
+                    if let Some((d, frames)) = find_delay(sig, &samples[i * ins..], ins, r, t) {
+                        self.pending[g] = Some(Pending {
+                            delay: d,
+                            from: t,
+                            checked_to: t + frames,
+                        });
+                        fits[g] = Fit::Pending;
+                    }
+                }
+                if let Some(p) = self.pending[g].filter(|p| p.checked_to - p.from >= VERIFY as u64)
+                {
+                    self.pending[g] = None;
+                    if self.delays[g] != Some(p.delay) {
+                        self.delays[g] = Some(p.delay);
+                        taken[takes] = (p.from, g, p.delay);
+                        takes += 1;
+                    }
+                    fits[g] = Fit::Good;
+                }
+            }
+            let fits = &fits[..count];
+            let none = !routes.iter().any(|r| r.len > 0);
+            if stray || none || fits.contains(&Fit::Bad) {
+                self.break_pending(n, ev);
+                for &(at, g, d) in &taken[..takes] {
+                    ev(at, Ev::Delay(g, d));
+                }
+                self.count(t, Class::Wrong, n, ev);
+            } else if fits.contains(&Fit::Pending) {
+                for &(at, g, d) in &taken[..takes] {
+                    ev(at, Ev::Delay(g, d));
+                }
+                if self.held == 0 {
+                    self.held_from = t;
+                }
+                self.held += 1;
+            } else {
+                // Every route good: the frames held were exact.
+                for &(at, g, d) in &taken[..takes] {
+                    ev(at, Ev::Delay(g, d));
+                }
+                self.release(Class::Exact, n, ev);
+                self.count(t, Class::Exact, n, ev);
             }
         }
+    }
+
+    /// Counts frames, noting a change of class at `t`.
+    fn count_many(
+        &mut self,
+        t: u64,
+        frames: u64,
+        class: Class,
+        n: &mut Counts,
+        ev: &mut dyn FnMut(u64, Ev),
+    ) {
+        match class {
+            Class::Exact => n.exact += frames,
+            Class::Zero => n.zero += frames,
+            _ => n.wrong += frames,
+        }
+        if frames > 0 && class != self.class {
+            self.class = class;
+            ev(t, Ev::Class(class));
+        }
+    }
+
+    fn count(&mut self, t: u64, class: Class, n: &mut Counts, ev: &mut dyn FnMut(u64, Ev)) {
+        self.count_many(t, 1, class, n, ev);
+    }
+
+    /// Counts the frames held, as `class`.
+    fn release(&mut self, class: Class, n: &mut Counts, ev: &mut dyn FnMut(u64, Ev)) {
+        let (from, held) = (self.held_from, self.held);
+        self.held = 0;
+        self.count_many(from, held, class, n, ev);
+    }
+
+    /// A frame that fits no round trip being checked: they are dropped,
+    /// and the frames held for them are wrong.
+    fn break_pending(&mut self, n: &mut Counts, ev: &mut dyn FnMut(u64, Ev)) {
+        self.pending = [None; MAX_ROUTES];
+        self.release(Class::Wrong, n, ev);
     }
 }
 
@@ -1541,6 +1650,71 @@ mod tests {
             assert_eq!(n.exact, 512, "{evs:?}");
             assert_eq!(evs[0], (t, Ev::Delay(0, 4_321)));
         }
+    }
+
+    #[test]
+    fn a_round_trip_found_where_a_buffer_ends_is_checked_on_into_the_next() {
+        let route = [Route {
+            out: 0,
+            inp: 0,
+            len: 1,
+        }];
+        let t = 30_000;
+        let mut ch = Checker::routes(S, &route);
+        let mut n = Counts::default();
+        let mut evs = Vec::new();
+        // The signal comes back 4 frames before the first buffer ends.
+        let first = routed(S, t, 4, 1, &[(0, 0, 1, 4_321)]);
+        ch.check(t, &first, 1, 1, &mut n, &mut |t, e| evs.push((t, e)));
+        assert!(evs.is_empty(), "taken on 4 frames: {evs:?}");
+        assert_eq!(n, Counts::default());
+        let next = routed(S, t + 4, 60, 1, &[(0, 0, 1, 4_321)]);
+        ch.check(t + 4, &next, 1, 1, &mut n, &mut |t, e| evs.push((t, e)));
+        assert_eq!(n.exact, 64);
+        assert_eq!((n.wrong, n.zero), (0, 0));
+        assert_eq!(
+            evs,
+            [(t, Ev::Delay(0, 4_321)), (t, Ev::Class(Class::Exact))]
+        );
+        // Buffers shorter than VERIFY frames still lock, across several.
+        let mut ch = Checker::routes(S, &route);
+        let mut n = Counts::default();
+        let mut evs = Vec::new();
+        for k in 0..16 {
+            let at = t + 5 * k;
+            let rec = routed(S, at, 5, 1, &[(0, 0, 1, 4_321)]);
+            ch.check(at, &rec, 1, 1, &mut n, &mut |t, e| evs.push((t, e)));
+        }
+        assert_eq!(n.exact, 80);
+        assert_eq!(evs[0], (t, Ev::Delay(0, 4_321)));
+    }
+
+    #[test]
+    fn a_short_match_at_a_buffers_end_is_not_taken_when_the_next_buffer_breaks_it() {
+        let route = [Route {
+            out: 0,
+            inp: 0,
+            len: 1,
+        }];
+        let t = 30_000;
+        let mut ch = Checker::routes(S, &route);
+        let mut n = Counts::default();
+        let mut evs = Vec::new();
+        // Four frames that fit a round trip of 300; then the true one.
+        let first = routed(S, t, 4, 1, &[(0, 0, 1, 300)]);
+        ch.check(t, &first, 1, 1, &mut n, &mut |t, e| evs.push((t, e)));
+        let next = routed(S, t + 4, 64, 1, &[(0, 0, 1, 4_321)]);
+        ch.check(t + 4, &next, 1, 1, &mut n, &mut |t, e| evs.push((t, e)));
+        assert!(!evs.contains(&(t, Ev::Delay(0, 300))), "{evs:?}");
+        assert_eq!((n.exact, n.wrong), (64, 4));
+        assert_eq!(
+            evs,
+            [
+                (t, Ev::Class(Class::Wrong)),
+                (t + 4, Ev::Delay(0, 4_321)),
+                (t + 4, Ev::Class(Class::Exact))
+            ]
+        );
     }
 
     #[test]

@@ -269,8 +269,22 @@ impl Card {
     }
 
     /// The card's latest zero timestamp (all zeros before the plug-in's first).
+    /// Its read may try many times while the plug-in writes it: not for a
+    /// real-time thread, which has [`Card::time_rt`].
     pub fn time(&self) -> CardTime {
         self.region.card_time()
+    }
+
+    /// [`Card::time`] for a real-time thread: None when the plug-in was in
+    /// the middle of writing it on each of a few tries.
+    pub fn time_rt(&self) -> Option<CardTime> {
+        self.region.card_time_rt()
+    }
+
+    /// Input frames the card found missing since it was set up, as
+    /// [`Status::input_missing`]: one atomic read, for a real-time thread.
+    pub fn input_missing(&self) -> u64 {
+        self.region.input_missing()
     }
 
     /// The card's frame count now, on the line of its latest zero timestamp.
