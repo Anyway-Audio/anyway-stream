@@ -2,7 +2,7 @@
 
 use paradiso_card::control::{plugin_status, set_channels};
 use paradiso_card::{AttachError, Card, Reconfigured, DEFAULT_INPUT_LEAD, DEFAULT_OUTPUT_LAG};
-use paradiso_card_tool::{peak_db, tone_block};
+use paradiso_card_tool::{make_thread_real_time, peak_db, tone_block};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -237,6 +237,11 @@ fn step(card: &Card, mode: &Mode, st: &mut State) -> Result<(), Reconfigured> {
 /// Owns the card and runs the loop until Ctrl-C; the exit code.
 fn own_loop(mode: Mode, ratio: f64) -> i32 {
     install_signal_handlers();
+    // Each pass runs every millisecond and must not fall behind the card's
+    // input lead (3 ms) when the Mac is busy.
+    if let Err(e) = make_thread_real_time(1_000_000, 250_000) {
+        eprintln!("could not make the loop real-time (kern_return {e}); it may fall behind when the Mac is busy");
+    }
     let mut card = match Card::own() {
         Ok(card) => card,
         Err(e) => {

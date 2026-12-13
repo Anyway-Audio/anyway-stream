@@ -1,4 +1,5 @@
-//! Signal helpers for the bench tool: a test tone and a peak meter.
+//! Helpers for the bench tool: a test tone, a peak meter, and real-time
+//! scheduling for its loop.
 
 /// The card's sample rate.
 const RATE: f64 = 48_000.0;
@@ -38,9 +39,84 @@ pub fn peak_db(samples: &[f32], channels: usize, channel: usize) -> f64 {
     20.0 * (peak as f64).log10()
 }
 
+/// Mach absolute-time ticks in `ns` nanoseconds, for a timebase of
+/// `numer`/`denom` nanoseconds per tick.
+fn ns_to_ticks(ns: u64, numer: u32, denom: u32) -> u32 {
+    (ns as u128 * denom as u128 / numer.max(1) as u128).min(u32::MAX as u128) as u32
+}
+
+/// Asks macOS to run the calling thread as real-time (the Mach time
+/// constraint policy): every `period_ns` it needs up to `computation_ns` of
+/// CPU, finished within the period. On a loaded Mac an ordinary thread was
+/// measured falling more than 3 ms behind, past the card's input lead, so
+/// the frames it wrote late were never heard. `Err` holds the kern_return_t.
+pub fn make_thread_real_time(period_ns: u64, computation_ns: u64) -> Result<(), i32> {
+    #[repr(C)]
+    struct Timebase {
+        numer: u32,
+        denom: u32,
+    }
+    #[repr(C)]
+    struct TimeConstraint {
+        period: u32,
+        computation: u32,
+        constraint: u32,
+        preemptible: i32,
+    }
+    extern "C" {
+        fn mach_timebase_info(info: *mut Timebase) -> i32;
+        fn mach_thread_self() -> u32;
+        fn mach_port_deallocate(task: u32, name: u32) -> i32;
+        static mach_task_self_: u32;
+        fn thread_policy_set(thread: u32, flavor: u32, info: *mut TimeConstraint, count: u32) -> i32;
+    }
+    const THREAD_TIME_CONSTRAINT_POLICY: u32 = 2;
+    const THREAD_TIME_CONSTRAINT_POLICY_COUNT: u32 = 4;
+    let mut tb = Timebase { numer: 0, denom: 0 };
+    unsafe { mach_timebase_info(&mut tb) };
+    let mut policy = TimeConstraint {
+        period: ns_to_ticks(period_ns, tb.numer, tb.denom),
+        computation: ns_to_ticks(computation_ns, tb.numer, tb.denom),
+        constraint: ns_to_ticks(period_ns, tb.numer, tb.denom),
+        preemptible: 1,
+    };
+    let st = unsafe {
+        let thread = mach_thread_self();
+        let st = thread_policy_set(
+            thread,
+            THREAD_TIME_CONSTRAINT_POLICY,
+            &mut policy,
+            THREAD_TIME_CONSTRAINT_POLICY_COUNT,
+        );
+        mach_port_deallocate(mach_task_self_, thread);
+        st
+    };
+    if st == 0 {
+        Ok(())
+    } else {
+        Err(st)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ticks_from_nanoseconds() {
+        // Apple silicon: 125/3 ns a tick, 24 MHz.
+        assert_eq!(ns_to_ticks(1_000_000, 125, 3), 24_000);
+        assert_eq!(ns_to_ticks(250_000, 125, 3), 6_000);
+        // Intel: 1 ns a tick.
+        assert_eq!(ns_to_ticks(1_000_000, 1, 1), 1_000_000);
+        assert_eq!(ns_to_ticks(u64::MAX, 1, 1), u32::MAX);
+    }
+
+    #[test]
+    fn a_thread_can_be_made_real_time() {
+        let r = std::thread::spawn(|| make_thread_real_time(1_000_000, 250_000)).join().unwrap();
+        assert_eq!(r, Ok(()));
+    }
 
     #[test]
     fn tone_is_phase_continuous_across_blocks() {
