@@ -15,6 +15,8 @@
 # line per check and exits 1 if any check failed.
 CDPATH=
 set -eu
+# Folders made here are 755, as the installer wants them.
+umask 022
 TESTS="$(cd "$(/usr/bin/dirname "$0")" && pwd)"
 D="$(cd "$TESTS/.." && pwd)"
 INSTALL="$D/install.sh"
@@ -283,6 +285,56 @@ for N in C hooks hooks2 exports noexport; do
     if [ "$RC" -eq 0 ]; then V2=pass; else V2=refuse; fi
     check "f5 fixture $N: build.sh --check ($V1) and install.sh ($V2) agree" [ "$V1" = "$V2" ]
 done
+
+echo "== fix round 1"
+# 1. The plug-in folder and HAL must be owned by the expected owner (root;
+# in the sandbox, the user running the test) and not writable by group or
+# other.
+for LEVEL in Plug-Ins Plug-Ins/HAL; do
+    for MODE in 775 757; do
+        NAME="r1-$(echo "$LEVEL" | /usr/bin/tr / -)-$MODE"
+        new_sandbox "$NAME" A B C
+        /bin/chmod "$MODE" "$S/$LEVEL"
+        run_install
+        /bin/chmod 755 "$S/$LEVEL"
+        check "r1 $LEVEL $MODE: refused" failed
+        check "r1 $LEVEL $MODE: says other users can change it" said "other users can change"
+        check "r1 $LEVEL $MODE: installed is still B" is "$P/HAL/Paradiso.driver" B
+        check "r1 $LEVEL $MODE: saved is still A" is "$P/Paradiso.driver.previous" A
+    done
+done
+new_sandbox r1-755 A B C
+/bin/chmod 755 "$P" "$P/HAL"
+run_install
+check "r1 both folders 755: installed" ok
+check "r1 both folders 755: the driver is C" is "$P/HAL/Paradiso.driver" C
+# 3. An interrupt with stdout and stderr closed still puts the saved copy back.
+new_sandbox r3 A B C
+run_install PARADISO_TEST_STOP=save-placed PARADISO_TEST_CLOSE_OUTPUT=yes
+check "r3 stopped with output closed: saved is back as A" is "$P/Paradiso.driver.previous" A
+check "r3 stopped with output closed: installed is still B" is "$P/HAL/Paradiso.driver" B
+check "r3 stopped with output closed: no leftovers" no_leftovers
+# 4. The bundle changing in build/ after it was hashed: the driver that was
+# installed (C) is never lost, neither replaced unsaved nor left unsaved.
+swap_source() {
+    /bin/rm -rf "$S/build/Paradiso.driver"
+    /bin/cp -R "$FIX/B.driver" "$S/build/Paradiso.driver"
+}
+new_sandbox r4 A C C
+run_install_waiting source-hashed swap_source
+check "r4 source changed after hashing: C is still installed or saved" sh -c '/usr/bin/diff -r "$1" "$3" >/dev/null 2>&1 || /usr/bin/diff -r "$2" "$3" >/dev/null 2>&1' - "$P/HAL/Paradiso.driver" "$P/Paradiso.driver.previous" "$FIX/C.driver"
+# 5. After the swap, the interrupt says where the saved copy is and how to
+# put it back.
+new_sandbox r5 A B C
+run_install PARADISO_TEST_STOP=swapped
+check "r5 stopped after the swap: names the saved copy" said "the saved copy is $P/Paradiso.driver.previous"
+check "r5 stopped after the swap: gives the put-back command" said "to put it back"
+# 6. A saved copy that cannot be put back: the message gives the commands.
+lock_plugins() { /bin/chmod 555 "$P"; }
+new_sandbox r6 A B C
+run_install_waiting save-placed lock_plugins PARADISO_TEST_STOP=save-placed
+/bin/chmod 755 "$P"
+check "r6 could not put the saved copy back: gives the commands" said "sudo /bin/mv $P/Paradiso.driver.previous $P/.Paradiso.driver.previous.new && sudo /bin/mv $P/.Paradiso.driver.previous.old $P/Paradiso.driver.previous"
 
 echo
 if [ "$FAILS" -ne 0 ]; then

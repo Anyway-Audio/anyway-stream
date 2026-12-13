@@ -86,7 +86,8 @@
 # restart of Core Audio (killall coreaudiod). Only with --sandbox are these
 # read: PARADISO_TEST_WAIT=NAME (at the point NAME the script makes
 # DIR/wait.NAME and waits until it is removed), PARADISO_TEST_STOP=NAME (at
-# the point NAME the script interrupts itself as Ctrl-C would) and
+# the point NAME the script interrupts itself as Ctrl-C would; with
+# PARADISO_TEST_CLOSE_OUTPUT=yes it first closes its stdout and stderr) and
 # PARADISO_TEST_ONLY=check-saved (run only the put-back command's test of the
 # saved copy and exit with its verdict). Without --sandbox none of this
 # changes anything.
@@ -97,6 +98,7 @@ SANDBOX=
 STOP_AT=
 WAIT_AT=
 TEST_ONLY=
+CLOSE_AT_STOP=
 if [ "${1:-}" = "--sandbox" ]; then
     if [ $# -ne 2 ] || [ ! -d "$2" ] || [ -L "$2" ]; then
         echo "usage: $0 --sandbox DIR (an existing folder; for tests only)" >&2
@@ -116,6 +118,7 @@ if [ "${1:-}" = "--sandbox" ]; then
     STOP_AT="${PARADISO_TEST_STOP:-}"
     WAIT_AT="${PARADISO_TEST_WAIT:-}"
     TEST_ONLY="${PARADISO_TEST_ONLY:-}"
+    CLOSE_AT_STOP="${PARADISO_TEST_CLOSE_OUTPUT:-}"
     SRC="$SANDBOX/build/Paradiso.driver"
     PLUGINS="$SANDBOX/Plug-Ins"
     PAUSE=0
@@ -150,6 +153,9 @@ point() {
         done
     fi
     if [ "$STOP_AT" = "$1" ]; then
+        if [ "$CLOSE_AT_STOP" = yes ]; then
+            exec >&- 2>&-
+        fi
         kill -INT $$
     fi
 }
@@ -289,6 +295,7 @@ if [ -z "$SUM" ]; then
     echo "could not take the SHA-256 of $BIN: refusing to install it" >&2
     exit 1
 fi
+point source-hashed
 TREE_SUM="$(tree_sum "$SRC")" || TREE_SUM=
 if [ -z "$TREE_SUM" ]; then
     echo "$SRC holds something that is not a folder or a regular file, or a name with a line break, or could not be read whole: refusing to install it; run $HERE/build.sh" >&2
