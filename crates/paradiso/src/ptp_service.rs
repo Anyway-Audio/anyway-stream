@@ -17,8 +17,8 @@ use paradiso_proto::ptp::{self, ClockIdentity, PortIdentity};
 use socket2::SockRef;
 
 use crate::clock::{ClockModel, ClockSource};
-use crate::net::{self, local_now_ns};
-use crate::ordinary_clock::{ClockConfig, ClockStatus, OrdinaryClock, Port, Transmit};
+use crate::net::{self, local_now_ns, LinkKind};
+use crate::ordinary_clock::{ClockConfig, ClockStatus, NotServing, OrdinaryClock, Port, Transmit};
 use crate::ring::Snapshot;
 
 /// How often the sending thread looks for work.
@@ -52,6 +52,39 @@ impl PtpOptions {
             priority1: 255,
             identity: None,
         }
+    }
+}
+
+/// Whether, and how, a clock may serve time to the network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Serve {
+    /// Follow only, never serve ([`NotServing::FollowOnly`]).
+    Never,
+    /// Serve as a clock of last resort when no other master is heard
+    /// ([`ClockConfig::last_resort`]: priority1 and priority2 255, so any
+    /// configured clock outranks it), and only on a link known to be
+    /// wired. On Wi-Fi ([`NotServing::Wireless`]), or a link whose kind
+    /// cannot be told ([`NotServing::UnknownLink`]), it only follows.
+    IfAlone,
+    /// Serve with this priority1 (priority2 128) when no better clock is
+    /// heard: for a clock meant to be master, or to stand behind a chosen
+    /// one. Deliberate, so a link whose kind cannot be told does not stop
+    /// it; Wi-Fi does ([`NotServing::Wireless`]).
+    Prefer { priority1: u8 },
+}
+
+/// Why a clock asked to `serve` on a link of kind `link` will only follow,
+/// or `None` when it may serve.
+// Used by the service from the next change on.
+#[cfg_attr(not(test), allow(dead_code))]
+fn refusal(serve: Serve, link: LinkKind) -> Option<NotServing> {
+    match (serve, link) {
+        (Serve::Never, _) => Some(NotServing::FollowOnly),
+        (_, LinkKind::Wireless) => Some(NotServing::Wireless),
+        (Serve::IfAlone, LinkKind::Wired) => None,
+        (Serve::IfAlone, _) => Some(NotServing::UnknownLink),
+        (Serve::Prefer { .. }, _) => None,
     }
 }
 
@@ -364,6 +397,32 @@ mod tests {
         let _ = service.status();
         // Updates through the lock carry on too.
         let _ = service.clock.with(|clock| clock.status());
+    }
+
+    #[test]
+    fn serving_is_refused_on_wireless() {
+        let prefer = Serve::Prefer { priority1: 100 };
+        for serve in [Serve::IfAlone, prefer] {
+            assert_eq!(
+                refusal(serve, LinkKind::Wireless),
+                Some(NotServing::Wireless)
+            );
+            assert_eq!(refusal(serve, LinkKind::Wired), None);
+        }
+        // Serving when alone needs a link known to be wired; a deliberate
+        // preference is refused on Wi-Fi only.
+        for link in [LinkKind::Unknown, LinkKind::Absent] {
+            assert_eq!(refusal(Serve::IfAlone, link), Some(NotServing::UnknownLink));
+            assert_eq!(refusal(prefer, link), None);
+        }
+        for link in [
+            LinkKind::Wired,
+            LinkKind::Wireless,
+            LinkKind::Unknown,
+            LinkKind::Absent,
+        ] {
+            assert_eq!(refusal(Serve::Never, link), Some(NotServing::FollowOnly));
+        }
     }
 
     #[test]

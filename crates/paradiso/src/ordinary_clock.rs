@@ -163,6 +163,17 @@ pub enum NotServing {
     /// [`PtpEvent::Following`] or [`PtpEvent::Serving`] ends it. Only a
     /// clock that could serve waits so; following is not held back.
     HeardBetterClock,
+    /// The interface is on Wi-Fi, or built on it: a master there would give
+    /// wired followers milliseconds of offset (Wi-Fi delays packets by tens
+    /// to hundreds of milliseconds), so this clock only follows. Never set
+    /// by an [`OrdinaryClock`] itself: `PtpService` says it, from
+    /// [`crate::net::link_kind`] read when it starts.
+    Wireless,
+    /// What kind of link the interface is on could not be told (a tether,
+    /// a tunnel, macOS loopback, an address no interface holds), so this
+    /// clock does not serve when alone and only follows. Never set by an
+    /// [`OrdinaryClock`] itself; see [`NotServing::Wireless`].
+    UnknownLink,
 }
 
 /// What happened to this clock, for hosts that must react: see

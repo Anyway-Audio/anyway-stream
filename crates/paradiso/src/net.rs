@@ -925,6 +925,30 @@ mod tests {
         assert_eq!(sysfs.kind("v8"), LinkKind::Unknown);
     }
 
+    #[test]
+    fn loopback_is_not_wireless() {
+        let kind = link_kind(Ipv4Addr::LOCALHOST);
+        assert_ne!(kind, LinkKind::Wireless);
+        assert_ne!(kind, LinkKind::Absent);
+        if cfg!(target_os = "linux") {
+            assert_eq!(kind, LinkKind::Wired);
+        }
+    }
+
+    /// A bench check: the interface holding the address in
+    /// `PARADISO_WIFI_ADDRESS` (an address this machine has on Wi-Fi)
+    /// reads `Wireless`.
+    /// `PARADISO_WIFI_ADDRESS=<address> cargo test -p paradiso --lib wifi_interface_reports_wireless -- --ignored`
+    #[test]
+    #[ignore = "needs a Wi-Fi interface, named by PARADISO_WIFI_ADDRESS"]
+    fn wifi_interface_reports_wireless() {
+        let address: Ipv4Addr = std::env::var("PARADISO_WIFI_ADDRESS")
+            .expect("PARADISO_WIFI_ADDRESS names this machine's Wi-Fi address")
+            .parse()
+            .expect("PARADISO_WIFI_ADDRESS is an IPv4 address");
+        assert_eq!(link_kind(address), LinkKind::Wireless);
+    }
+
     /// Not a check: prints what [`link_kind`] says of every interface, to
     /// be read on a machine whose links are known (the bench Mac):
     /// `cargo test -p paradiso --lib link_kind_of_every_interface -- --ignored --nocapture`

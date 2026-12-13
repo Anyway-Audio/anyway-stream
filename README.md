@@ -112,6 +112,10 @@ not yet wired into `PtpService` or the command):
   steps removed are ignored; a clock that hears a twin using its
   identity stops serving while it hears it. Limits are listed on
   `ClockConfig::last_resort`.
+- `ordinary_clock::NotServing` gains `Wireless` and `UnknownLink`, and
+  `ptp_service::Serve` (`Never`, `IfAlone`, `Prefer { priority1 }`) says
+  whether a clock may serve: serving when alone only on a link
+  `net::link_kind` reads as wired, a preferred clock anywhere but Wi-Fi.
 
 For a user of the `paradiso` command:
 
