@@ -655,7 +655,10 @@ fn health_change(told: &mut Health, now: Health) -> Option<String> {
     }
     let line = match (&*told, &now) {
         (_, Health::Failing { error }) => {
-            format!("Reading from the network is failing: {error}.")
+            format!(
+                "Reading from the network is failing: {}.",
+                error.trim_end_matches('.')
+            )
         }
         (Health::Failing { .. }, Health::Running) => {
             "Reading from the network works again.".to_string()
@@ -1365,11 +1368,9 @@ fn send(
         eprintln!("{line}");
     }
     if send_failed_entirely(session.sent(), failed) {
-        return Err(
-            "no packet could be sent: the network refused every one. Check that \
+        return Err("no packet could be sent. Check that \
                     the interface is up and has a route to the destination"
-                .into(),
-        );
+            .into());
     }
     Ok(())
 }
@@ -1379,6 +1380,7 @@ fn send(
 fn failed_status(failed: u64) -> String {
     match failed {
         0 => String::new(),
+        1 => " | 1 packet failed to send".to_string(),
         n => format!(" | {n} packets failed to send"),
     }
 }
@@ -1387,7 +1389,9 @@ fn failed_status(failed: u64) -> String {
 fn failed_summary(sent: u64, failed: u64) -> Option<String> {
     match (sent, failed) {
         (_, 0) => None,
+        (0, 1) => Some("The 1 packet failed to send.".to_string()),
         (0, n) => Some(format!("All {n} packets failed to send.")),
+        (_, 1) => Some("1 packet failed to send.".to_string()),
         (_, n) => Some(format!("{n} packets failed to send.")),
     }
 }
@@ -1446,7 +1450,16 @@ mod tests {
     fn a_send_that_is_failing_says_so_and_one_that_is_not_is_as_before() {
         assert_eq!(failed_status(0), "");
         assert_eq!(failed_status(3), " | 3 packets failed to send");
+        assert_eq!(failed_status(1), " | 1 packet failed to send");
         assert_eq!(failed_summary(100, 0), None);
+        assert_eq!(
+            failed_summary(100, 1).as_deref(),
+            Some("1 packet failed to send.")
+        );
+        assert_eq!(
+            failed_summary(0, 1).as_deref(),
+            Some("The 1 packet failed to send.")
+        );
         assert_eq!(
             failed_summary(100, 4).as_deref(),
             Some("4 packets failed to send.")
@@ -1474,6 +1487,12 @@ mod tests {
         assert_eq!(health_change(&mut told, Health::Running), None);
         let line = health_change(&mut told, failing("network is down")).unwrap();
         assert!(line.contains("failing: network is down"), "{line}");
+        let mut dotted = Health::Running;
+        let line = health_change(&mut dotted, failing("the link is down.")).unwrap();
+        assert_eq!(
+            line,
+            "Reading from the network is failing: the link is down."
+        );
         // Not again while it stays failing, even as the error changes.
         assert_eq!(health_change(&mut told, failing("network is down")), None);
         assert_eq!(health_change(&mut told, failing("no route")), None);

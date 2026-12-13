@@ -48,9 +48,10 @@ What changes in the next version, for a user of the `paradiso` command:
   the other counted); it counted by name alone. The text of its lines is
   unchanged.
 - `paradiso send` says when packets fail to send: its status line ends
-  with ` | N packets failed to send` once any have (nothing is added
-  before), the exit summary gains a line `N packets failed to send.` (or
-  `All N packets failed to send.`), and the command exits with status 1
+  with ` | N packets failed to send` (`1 packet` for one) once any have
+  (nothing is added before), the exit summary gains a line `N packets
+  failed to send.` (`1 packet failed to send.`; `All N packets failed to
+  send.` or `The 1 packet failed to send.` if none were sent), and the command exits with status 1
   and an error when every packet failed. It said nothing, and exited 0.
 - `paradiso receive` says, once for each change, when reading from the
   network starts failing (`Reading from the network is failing: ...`),
