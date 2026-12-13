@@ -110,13 +110,16 @@ fn a_session_of_256_channels_starts() {
 }
 
 fn config(destination: Option<Ipv4Addr>, channels: u16) -> SendConfig {
-    SendConfig {
-        name: "session test".to_string(),
-        destination,
-        port: 5004,
-        channels,
-        domain: 0,
-    }
+    let mut config = SendConfig::new("session test", channels);
+    config.destination = destination;
+    config
+}
+
+/// `config` with the changes made by `change`: the way a caller outside
+/// the crate sets the fields it wants, as `SendConfig` is non-exhaustive.
+fn with(mut config: SendConfig, change: impl FnOnce(&mut SendConfig)) -> SendConfig {
+    change(&mut config);
+    config
 }
 
 fn free_running() -> ClockModel {
@@ -193,6 +196,128 @@ fn bad_send_requests_are_refused() {
 }
 
 #[test]
+fn a_session_id_of_zero_or_past_32_bits_is_refused() {
+    let Some(interface) = interface() else { return };
+    for id in [0, u32::MAX as u64 + 1, u64::MAX] {
+        let refused = SendSession::open(
+            interface,
+            with(config(Some(Ipv4Addr::new(239, 69, 250, 10)), 2), |c| {
+                c.session_id = Some(id)
+            }),
+            None,
+            free_running(),
+        );
+        match refused {
+            Err(error @ SendError::SessionId(asked)) => {
+                assert_eq!(asked, id);
+                assert_eq!(
+                    error.to_string(),
+                    format!("session id {id} is out of range: it must be 1 to 4294967295")
+                );
+            }
+            Err(error) => panic!("refused for another reason: {error}"),
+            Ok(_) => panic!("session id {id} accepted"),
+        }
+    }
+    // The ends of the range are taken.
+    for id in [1, u32::MAX as u64] {
+        let session = SendSession::open(
+            interface,
+            with(config(Some(Ipv4Addr::new(239, 69, 250, 10)), 2), |c| {
+                c.session_id = Some(id)
+            }),
+            None,
+            free_running(),
+        )
+        .expect("the sender opens");
+        assert_eq!(session.stream().session_id, id);
+    }
+}
+
+#[test]
+fn a_given_session_id_is_announced() {
+    let Some(interface) = interface() else { return };
+    let listener = net::open_receiver(sap::MULTICAST, sap::PORT, interface, true)
+        .expect("the announcements can be heard");
+    let id = 0x5eed_0001;
+    let mut sender = SendSession::open(
+        interface,
+        with(config(Some(Ipv4Addr::new(239, 69, 250, 11)), 2), |c| {
+            c.name = "session given id".to_string();
+            c.session_id = Some(id);
+        }),
+        None,
+        free_running(),
+    )
+    .expect("the sender opens");
+    assert_eq!(sender.stream().session_id, id);
+    // Not the one derived from the address and the name.
+    assert_ne!(
+        paradiso::send_session::session_id(interface, "session given id"),
+        id
+    );
+
+    let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
+    sender.send_next(&mut tone);
+    let until = Instant::now() + Duration::from_secs(1);
+    let mut buf = [0u8; 2048];
+    let mut heard = None;
+    while heard.is_none() && Instant::now() < until {
+        let Ok(length) = listener.recv(&mut buf) else {
+            continue;
+        };
+        let Ok(packet) = SapPacket::parse(&buf[..length]) else {
+            continue;
+        };
+        if !packet.deletion && packet.payload.contains("session given id") {
+            heard = Some(packet.payload.to_string());
+        }
+    }
+    let sdp = heard.expect("the stream was announced");
+    let origin = sdp
+        .lines()
+        .find(|line| line.starts_with("o="))
+        .expect("an origin line");
+    assert_eq!(origin.split(' ').nth(1), Some(id.to_string().as_str()));
+    sender.withdraw();
+}
+
+#[test]
+fn a_restart_with_the_same_id_announces_a_higher_version() {
+    let Some(interface) = interface() else { return };
+    let id = 0x5eed_0002;
+    let open = || {
+        SendSession::open(
+            interface,
+            with(config(Some(Ipv4Addr::new(239, 69, 250, 13)), 2), |c| {
+                c.name = "session restarted".to_string();
+                c.session_id = Some(id);
+            }),
+            None,
+            free_running(),
+        )
+        .expect("the sender opens")
+    };
+    let first = open();
+    let (origin, version) = (first.stream().origin, first.stream().session_version);
+    drop(first);
+    // The version is the time in whole seconds: a restart within the same
+    // second would announce the same version, so wait for the next one.
+    while net::system_tai_ns() as u64 / 1_000_000_000 <= version {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let second = open();
+    let stream = second.stream();
+    assert_eq!((stream.session_id, stream.origin), (id, origin));
+    assert!(stream.session_version > version);
+    let sdp = stream.to_sdp();
+    assert!(
+        sdp.contains(&format!("o=- {id} {} IN IP4 ", stream.session_version)),
+        "{sdp}"
+    );
+}
+
+#[test]
 fn a_stall_is_rejoined_without_a_burst() {
     let Some(interface) = interface() else { return };
     let mut sender = SendSession::open(
@@ -239,10 +364,9 @@ fn a_stream_is_withdrawn_once_however_it_ends() {
     let open = |name: &str, last: u8| {
         SendSession::open(
             interface,
-            SendConfig {
-                name: name.to_string(),
-                ..config(Some(Ipv4Addr::new(239, 69, 250, last)), 2)
-            },
+            with(config(Some(Ipv4Addr::new(239, 69, 250, last)), 2), |c| {
+                c.name = name.to_string()
+            }),
             None,
             free_running(),
         )
@@ -277,10 +401,9 @@ fn a_sent_stream_is_found_and_lost() {
     let Some(interface) = interface() else { return };
     let mut sender = SendSession::open(
         interface,
-        SendConfig {
-            name: "browse test".to_string(),
-            ..config(Some(Ipv4Addr::new(239, 69, 250, 7)), 2)
-        },
+        with(config(Some(Ipv4Addr::new(239, 69, 250, 7)), 2), |c| {
+            c.name = "browse test".to_string()
+        }),
         None,
         free_running(),
     )

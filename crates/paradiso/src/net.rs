@@ -215,6 +215,228 @@ pub fn hardware_address(_address: Ipv4Addr) -> Option<[u8; 6]> {
     None
 }
 
+/// What kind of link an interface is on. AES67 over Wi-Fi stalls for
+/// hundreds of milliseconds at a time, so a sender may want to refuse it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LinkKind {
+    /// Not a wireless interface, nor built on one. On Linux that includes
+    /// loopback and tunnels, which have no device under them to follow
+    /// (on macOS loopback reports no media and is `Unknown`).
+    Wired,
+    /// Wi-Fi.
+    Wireless,
+    /// No interface holds the address.
+    Absent,
+    /// The interface is there, but this system does not say, or this is
+    /// a system it is not asked on.
+    Unknown,
+}
+
+/// The kind of link the interface holding `address` is on. `Absent` when
+/// no interface holds it; `Unknown` when the interfaces cannot be listed.
+///
+/// On Linux, `Wireless` when sysfs marks the interface, or any device it
+/// is built on (a bridge's port, a bond's member, a VLAN's parent), as
+/// wireless; see `sysfs_link_kind` in the source for each case. Tested
+/// against a fake sysfs, and on a laptop's Wi-Fi.
+///
+/// On macOS, `Wireless` when the interface's media word (`SIOCGIFMEDIA`)
+/// has the IEEE 802.11 network type; an interface that reports no media
+/// is `Unknown`, loopback among them (on Linux loopback reads `Wired`).
+/// Run on a Mac on 2026-12-13 (macOS 27.2.1, Apple silicon, at commit
+/// 8e5d5c0). With Wi-Fi and a USB Ethernet adapter both up: Wi-Fi read
+/// `Wireless`, the adapter `Wired`, loopback `Unknown`. With only Wi-Fi up:
+/// `Wireless` (the adapter's interface was gone from the system). With only
+/// the adapter up: `Wired`. With Wi-Fi switched off its interface stays
+/// present but holds no address, so `link_kind` of the address it had is
+/// `Absent` (reasoned from the code, not called directly). Not tried: a
+/// built-in or Thunderbolt Ethernet port, a phone tether or personal
+/// hotspot, a VPN tunnel interface, a bridge. A tether or a tunnel that
+/// reads `Wired` would let a send that should be refused go out, so callers
+/// should not rely on this for those. The ignored test
+/// `link_kind_of_every_interface` prints what each interface reads.
+///
+/// Elsewhere `Unknown` for any interface that holds the address.
+pub fn link_kind(address: Ipv4Addr) -> LinkKind {
+    let listing = if_addrs::get_if_addrs()
+        .map(|all| all.into_iter().map(|i| (i.name.clone(), i.ip())).collect());
+    held_link_kind(listing, address, interface_link_kind)
+}
+
+/// The kind of link of the interface holding `address` in `listing`
+/// (names and addresses), as `kind_of` tells it by name. A listing that
+/// failed says nothing about the address: `Unknown`, not `Absent`.
+fn held_link_kind(
+    listing: io::Result<Vec<(String, std::net::IpAddr)>>,
+    address: Ipv4Addr,
+    kind_of: impl Fn(&str) -> LinkKind,
+) -> LinkKind {
+    let Ok(listing) = listing else {
+        return LinkKind::Unknown;
+    };
+    match listing
+        .iter()
+        .find(|(_, held)| *held == std::net::IpAddr::V4(address))
+    {
+        Some((name, _)) => kind_of(name),
+        None => LinkKind::Absent,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn interface_link_kind(name: &str) -> LinkKind {
+    sysfs_link_kind(std::path::Path::new("/sys/class/net"), name)
+}
+
+#[cfg(target_os = "macos")]
+fn interface_link_kind(name: &str) -> LinkKind {
+    media_link_kind(name)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn interface_link_kind(_name: &str) -> LinkKind {
+    LinkKind::Unknown
+}
+
+/// How far below the interface asked about its lower devices are
+/// followed: at most 8 layers (a VLAN on a bond in a bridge is three
+/// below the VLAN). A device further down, or a loop, is `Unknown`.
+const MAX_LOWER_DEPTH: usize = 8;
+
+/// The kind of link interface `name` is on, as Linux's sysfs (mounted at
+/// `class_net`, normally `/sys/class/net`) tells it.
+///
+/// sysfs marks only the physical Wi-Fi device (with `wireless` or
+/// `phy80211` in its directory), so the devices an interface is built on
+/// are followed too: its `lower_<name>` links (a VLAN's parent, a bond's
+/// members, a bridge's ports) and a bridge's `brif/` ports. Wireless if
+/// it or any device under it is. `Unknown` when sysfs does not list it,
+/// a device under it has gone, or its directory cannot be read (it went
+/// while being read). A device with neither a marker nor lower devices,
+/// such as loopback or a tunnel, is `Wired`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn sysfs_link_kind(class_net: &std::path::Path, name: &str) -> LinkKind {
+    sysfs_kind_at(class_net, name, 0)
+}
+
+fn sysfs_kind_at(class_net: &std::path::Path, name: &str, depth: usize) -> LinkKind {
+    if depth > MAX_LOWER_DEPTH {
+        return LinkKind::Unknown;
+    }
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        return LinkKind::Unknown;
+    }
+    let dir = class_net.join(name);
+    if !dir.is_dir() {
+        return LinkKind::Unknown;
+    }
+    if dir.join("wireless").exists() || dir.join("phy80211").exists() {
+        return LinkKind::Wireless;
+    }
+    let names = |dir: &std::path::Path| -> io::Result<Vec<String>> {
+        std::fs::read_dir(dir)?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect()
+    };
+    let mut lower: Vec<String> = match names(&dir) {
+        Ok(entries) => entries
+            .iter()
+            .filter_map(|entry| entry.strip_prefix("lower_").map(str::to_string))
+            .collect(),
+        Err(_) => return LinkKind::Unknown,
+    };
+    match names(&dir.join("brif")) {
+        Ok(ports) => lower.extend(ports),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return LinkKind::Unknown,
+    }
+    lower.sort();
+    lower.dedup();
+    let mut kind = LinkKind::Wired;
+    for device in &lower {
+        match sysfs_kind_at(class_net, device, depth + 1) {
+            LinkKind::Wireless => return LinkKind::Wireless,
+            LinkKind::Wired => {}
+            _ => kind = LinkKind::Unknown,
+        }
+    }
+    // Gone while it was read: what was read may be partial.
+    if !dir.is_dir() {
+        return LinkKind::Unknown;
+    }
+    kind
+}
+
+/// The kind of link interface `name` is on, from its media word.
+#[cfg(target_os = "macos")]
+fn media_link_kind(name: &str) -> LinkKind {
+    use libc::{c_char, c_int, c_ulong};
+
+    // `struct ifmediareq` from <net/if.h>, which the SDK packs to 4
+    // bytes; libc 0.2 does not declare it for Apple systems.
+    #[repr(C, packed(4))]
+    struct IfMediaReq {
+        ifm_name: [c_char; libc::IFNAMSIZ],
+        ifm_current: c_int,
+        ifm_mask: c_int,
+        ifm_status: c_int,
+        ifm_active: c_int,
+        ifm_count: c_int,
+        ifm_ulist: *mut c_int,
+    }
+    const _: () = assert!(std::mem::size_of::<IfMediaReq>() == 44);
+    // _IOWR('i', 56, struct ifmediareq) from <sys/sockio.h>: 0xc02c6938,
+    // the value libc 0.2.191 gives in its own sockio module.
+    const SIOCGIFMEDIA: c_ulong = 0xc000_0000
+        | ((std::mem::size_of::<IfMediaReq>() as c_ulong & 0x1fff) << 16)
+        | ((b'i' as c_ulong) << 8)
+        | 56;
+    const _: () = assert!(SIOCGIFMEDIA == 0xc02c_6938);
+    // From <net/if_media.h>: the network type in a media word.
+    const IFM_NMASK: c_int = 0x0000_00e0;
+    const IFM_IEEE80211: c_int = 0x0000_0080;
+
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() >= libc::IFNAMSIZ {
+        return LinkKind::Unknown;
+    }
+    let mut request = IfMediaReq {
+        ifm_name: [0; libc::IFNAMSIZ],
+        ifm_current: 0,
+        ifm_mask: 0,
+        ifm_status: 0,
+        ifm_active: 0,
+        ifm_count: 0,
+        ifm_ulist: std::ptr::null_mut(),
+    };
+    for (to, from) in request.ifm_name.iter_mut().zip(bytes) {
+        *to = *from as c_char;
+    }
+    // SAFETY: a socket only for the request, closed below; the request
+    // is a whole `ifmediareq` that the call fills in, and with a count of
+    // 0 and no list it writes nothing else.
+    let answered = unsafe {
+        let socket = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+        if socket < 0 {
+            return LinkKind::Unknown;
+        }
+        let result = libc::ioctl(socket, SIOCGIFMEDIA, &mut request as *mut IfMediaReq);
+        libc::close(socket);
+        result == 0
+    };
+    if !answered {
+        return LinkKind::Unknown;
+    }
+    // Copied out: the fields of a packed struct are read by value.
+    let (active, current) = (request.ifm_active, request.ifm_current);
+    let media = if active != 0 { active } else { current };
+    match media & IFM_NMASK {
+        IFM_IEEE80211 => LinkKind::Wireless,
+        _ => LinkKind::Wired,
+    }
+}
+
 /// The first IPv4 DNS server this machine is set up to use, where the
 /// system lists them in `/etc/resolv.conf`.
 pub fn system_dns_server() -> Option<Ipv4Addr> {
@@ -567,6 +789,190 @@ mod tests {
             },
         );
         naps
+    }
+
+    #[test]
+    fn link_kind_of_an_unheld_address_is_absent() {
+        // A documentation address no machine running the tests holds.
+        assert_eq!(link_kind(Ipv4Addr::new(192, 0, 2, 254)), LinkKind::Absent);
+        // An address this machine holds is some kind of link.
+        for (_, address) in interfaces() {
+            assert_ne!(link_kind(address), LinkKind::Absent, "{address}");
+        }
+    }
+
+    #[test]
+    fn a_failed_interface_listing_is_unknown_not_absent() {
+        let here = Ipv4Addr::new(192, 0, 2, 7);
+        let listing = |names: &[(&str, Ipv4Addr)]| {
+            Ok(names
+                .iter()
+                .map(|(name, address)| (name.to_string(), std::net::IpAddr::V4(*address)))
+                .collect())
+        };
+        let kind_of = |name: &str| match name {
+            "wlan0" => LinkKind::Wireless,
+            _ => LinkKind::Wired,
+        };
+        let failed = Err(std::io::Error::other("no listing"));
+        assert_eq!(held_link_kind(failed, here, kind_of), LinkKind::Unknown);
+        assert_eq!(
+            held_link_kind(
+                listing(&[("eth0", Ipv4Addr::new(192, 0, 2, 8))]),
+                here,
+                kind_of
+            ),
+            LinkKind::Absent
+        );
+        assert_eq!(
+            held_link_kind(
+                listing(&[("eth0", Ipv4Addr::new(192, 0, 2, 8)), ("wlan0", here)]),
+                here,
+                kind_of
+            ),
+            LinkKind::Wireless
+        );
+    }
+
+    /// A fake `/sys/class/net`: each interface with its markers (files or
+    /// directories by these names) and, as `lower_<name>` entries or
+    /// under `brif/`, its lower devices.
+    struct FakeSysfs(std::path::PathBuf);
+
+    impl FakeSysfs {
+        fn new(tag: &str) -> FakeSysfs {
+            FakeSysfs(std::env::temp_dir().join(format!(
+                "paradiso-sysfs-{tag}-{}-{}",
+                std::process::id(),
+                local_now_ns()
+            )))
+        }
+
+        fn interface(&self, name: &str, entries: &[&str]) -> &FakeSysfs {
+            let dir = self.0.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("mtu"), "1500\n").unwrap();
+            for entry in entries {
+                let path = dir.join(entry);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "").unwrap();
+            }
+            self
+        }
+
+        fn kind(&self, name: &str) -> LinkKind {
+            sysfs_link_kind(&self.0, name)
+        }
+    }
+
+    impl Drop for FakeSysfs {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_link_over_a_wireless_device_is_wireless() {
+        let sysfs = FakeSysfs::new("lower");
+        sysfs
+            .interface("wlan0", &["wireless"])
+            .interface("wlp2s0", &["phy80211"])
+            .interface("eth0", &[])
+            .interface("eth1", &[])
+            // A bridge with a Wi-Fi port, and one of wired ports only.
+            .interface("br0", &["brif/eth0", "brif/wlan0"])
+            .interface("br1", &["brif/eth0", "brif/eth1", "lower_eth0"])
+            // A bond with a Wi-Fi member; a VLAN on it; a VLAN on wire.
+            .interface("bond0", &["lower_eth1", "lower_wlp2s0"])
+            .interface("bond0.10", &["lower_bond0"])
+            .interface("eth0.20", &["lower_eth0"])
+            // A bridge whose port went while it was read.
+            .interface("br2", &["brif/eth0", "brif/gone0"])
+            // A tunnel and loopback: no lower devices, no markers.
+            .interface("tun0", &[])
+            .interface("lo", &[]);
+        assert_eq!(sysfs.kind("br0"), LinkKind::Wireless);
+        assert_eq!(sysfs.kind("br1"), LinkKind::Wired);
+        assert_eq!(sysfs.kind("bond0"), LinkKind::Wireless);
+        assert_eq!(sysfs.kind("bond0.10"), LinkKind::Wireless);
+        assert_eq!(sysfs.kind("eth0.20"), LinkKind::Wired);
+        assert_eq!(sysfs.kind("br2"), LinkKind::Unknown);
+        assert_eq!(sysfs.kind("tun0"), LinkKind::Wired);
+        assert_eq!(sysfs.kind("lo"), LinkKind::Wired);
+        // Wireless wins over a lower device that is gone.
+        sysfs.interface("br3", &["brif/gone0", "brif/wlan0"]);
+        assert_eq!(sysfs.kind("br3"), LinkKind::Wireless);
+    }
+
+    #[test]
+    fn lower_devices_in_a_loop_or_too_deep_are_unknown() {
+        let sysfs = FakeSysfs::new("deep");
+        sysfs
+            .interface("a", &["lower_b"])
+            .interface("b", &["lower_a"]);
+        assert_eq!(sysfs.kind("a"), LinkKind::Unknown);
+        let mut name = "eth0".to_string();
+        sysfs.interface(&name, &[]);
+        for depth in 0..20 {
+            let upper = format!("v{depth}");
+            sysfs.interface(&upper, &[&format!("lower_{name}")]);
+            name = upper;
+        }
+        assert_eq!(sysfs.kind(&name), LinkKind::Unknown);
+        assert_eq!(sysfs.kind("v2"), LinkKind::Wired);
+        // v7 has eth0 eight layers below it, the most followed; v8 nine.
+        assert_eq!(sysfs.kind("v7"), LinkKind::Wired);
+        assert_eq!(sysfs.kind("v8"), LinkKind::Unknown);
+    }
+
+    /// Not a check: prints what [`link_kind`] says of every interface, to
+    /// be read on a machine whose links are known (the bench Mac):
+    /// `cargo test -p paradiso --lib link_kind_of_every_interface -- --ignored --nocapture`
+    #[test]
+    #[ignore = "prints this machine's interfaces; run by hand"]
+    fn link_kind_of_every_interface() {
+        let all = if_addrs::get_if_addrs().expect("the interfaces are listed");
+        for interface in all {
+            if let std::net::IpAddr::V4(address) = interface.ip() {
+                println!(
+                    "{:<16} {:<15} {:?}",
+                    interface.name,
+                    address,
+                    link_kind(address)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sysfs_wireless_marks_wireless() {
+        let class_net = std::env::temp_dir().join(format!(
+            "paradiso-sysfs-{}-{}",
+            std::process::id(),
+            local_now_ns()
+        ));
+        for (name, marker) in [
+            ("wlan0", Some("wireless")),
+            ("wlp2s0", Some("phy80211")),
+            ("enp3s0", None),
+        ] {
+            let dir = class_net.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("mtu"), "1500\n").unwrap();
+            if let Some(marker) = marker {
+                std::fs::create_dir(dir.join(marker)).unwrap();
+            }
+        }
+        let kind = |name| sysfs_link_kind(&class_net, name);
+        assert_eq!(kind("wlan0"), LinkKind::Wireless);
+        assert_eq!(kind("wlp2s0"), LinkKind::Wireless);
+        assert_eq!(kind("enp3s0"), LinkKind::Wired);
+        // An interface sysfs does not list, or a name that is not one.
+        assert_eq!(kind("eth9"), LinkKind::Unknown);
+        assert_eq!(kind(".."), LinkKind::Unknown);
+        assert_eq!(kind("wlan0/wireless"), LinkKind::Unknown);
+        assert_eq!(kind(""), LinkKind::Unknown);
+        std::fs::remove_dir_all(&class_net).unwrap();
     }
 
     #[test]

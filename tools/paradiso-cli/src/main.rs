@@ -26,21 +26,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use paradiso::browse::{Browser, Lookup, StreamEvent, Via};
+use paradiso::browse::{Browser, Lookup, SessionKey, StreamEvent, Via};
+use paradiso::capture::{CaptureSource, DEFAULT_CAPTURE_DELAY_MS};
 use paradiso::clock::{ClockModel, MediaClock};
 use paradiso::follower::LockState;
 use paradiso::net::{self, local_now_ns};
 use paradiso::ordinary_clock::{ClockStatus, Role};
-use paradiso::playout::{LinkOffset, Playout};
+use paradiso::playout::LinkOffset;
 use paradiso::proto::dns;
 use paradiso::proto::ptp::ClockIdentity;
 use paradiso::proto::sdp::{RefClock, Sdp, StreamInfo};
 use paradiso::ptp_service::{PtpOptions, PtpService};
 use paradiso::receive_session::{
-    ReadCursor, ReceiveOptions, ReceiveSession, Timing, Why, NETWORK_ALLOWANCE_MS,
+    Health, ReadCursor, ReceiveOptions, ReceiveSession, Timing, Why, NETWORK_ALLOWANCE_MS,
     STREAM_ALLOWANCE_MS,
 };
-use paradiso::resample::TAPS;
 use paradiso::send_session::{
     self, PacketSource, SendConfig, SendSession, Tone, FRAMES_PER_PACKET, SAMPLE_RATE,
 };
@@ -185,7 +185,7 @@ enum Command {
         input_device: Option<String>,
         /// How long after capture a sample is sent; must cover the sound
         /// card's block size
-        #[arg(long, default_value_t = 25.0)]
+        #[arg(long, default_value_t = DEFAULT_CAPTURE_DELAY_MS)]
         capture_delay_ms: f64,
         /// Send what programs play to a sound card made in PipeWire and
         /// clocked by the network; the card takes this name (Linux, in
@@ -501,7 +501,7 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
              (no multicast)..."
         ),
     }
-    let mut ravenna_sessions: Vec<String> = Vec::new();
+    let mut ravenna_sessions: Vec<SessionKey> = Vec::new();
     let mut events = Vec::new();
     let until = deadline(Some(seconds));
     while !stopped() && local_now_ns() < until {
@@ -518,12 +518,10 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
                     stream,
                     from,
                     via: Via::Ravenna { session },
-                    ..
+                    key,
                 } => {
                     println!("+ {stream}  from {from} (RAVENNA session \"{session}\")");
-                    if !ravenna_sessions.contains(&session) {
-                        ravenna_sessions.push(session);
-                    }
+                    count_ravenna(&mut ravenna_sessions, key, true);
                 }
                 StreamEvent::Lost {
                     name,
@@ -533,10 +531,11 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
                 StreamEvent::Lost {
                     name,
                     via: Via::Ravenna { .. },
+                    key,
                     ..
                 } => {
                     println!("- \"{name}\" withdrawn (RAVENNA session)");
-                    ravenna_sessions.retain(|held| *held != name);
+                    count_ravenna(&mut ravenna_sessions, key, false);
                 }
             }
         }
@@ -547,6 +546,24 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
         ravenna_sessions.len()
     );
     Ok(())
+}
+
+/// Keeps the sessions RAVENNA devices list, one per announcement: a
+/// session is told apart by the name it is listed under and the device's
+/// address, so two devices that list one name count twice and one of them
+/// withdrawing leaves the other counted. `found` is false for a withdrawal.
+/// Streams of other kinds of session are not counted.
+fn count_ravenna(held: &mut Vec<SessionKey>, key: SessionKey, found: bool) {
+    if !matches!(key, SessionKey::Ravenna { .. }) {
+        return;
+    }
+    if found {
+        if !held.contains(&key) {
+            held.push(key);
+        }
+    } else {
+        held.retain(|other| *other != key);
+    }
 }
 
 /// Starts looking for streams, saying so when RAVENNA sessions cannot be
@@ -626,6 +643,34 @@ impl Quiet {
             )
         })
     }
+}
+
+/// Takes the session's health as it is now and gives something to say when
+/// it has changed kind since it was last taken, once per change: a read from
+/// the network that starts failing (and not again while the error's words
+/// change), working again, or the receiving thread ending, which is for good.
+fn health_change(told: &mut Health, now: Health) -> Option<String> {
+    if std::mem::discriminant(told) == std::mem::discriminant(&now) {
+        return None;
+    }
+    let line = match (&*told, &now) {
+        (_, Health::Failing { error }) => {
+            format!(
+                "Reading from the network is failing: {}.",
+                error.trim_end_matches('.')
+            )
+        }
+        (Health::Failing { .. }, Health::Running) => {
+            "Reading from the network works again.".to_string()
+        }
+        (_, Health::Stopped) => {
+            "The receiving thread has stopped; no more packets will arrive.".to_string()
+        }
+        // Stopped does not come back.
+        (_, Health::Running) => return None,
+    };
+    *told = now;
+    Some(line)
 }
 
 /// The delay a recording card should move to, when packets have been
@@ -828,6 +873,7 @@ fn receive(
     let mut last_faded = 0u64;
     let mut last_raises = 0u64;
     let mut quiet = Quiet::default();
+    let mut health = Health::Running;
     // A sound card's failure is said once, when it first appears.
     let mut told_failure = false;
     // A clock that goes away is carried on from the last it gave.
@@ -1040,6 +1086,9 @@ fn receive(
             if let Some(line) = quiet.second(stats.packets - last.packets) {
                 eprintln!("{line}");
             }
+            if let Some(line) = health_change(&mut health, session.health()) {
+                eprintln!("{line}");
+            }
             last = stats;
             last_gaps = gaps;
             peak = 0.0;
@@ -1090,38 +1139,28 @@ enum Source {
 
 /// A sound card input, read at the network's rate.
 struct InputSource {
-    recorder: audio::Recorder,
-    reader: Playout,
-    delay_frames: i64,
-    peak: f32,
-    margin_frames: i32,
+    /// Captures while held.
+    _input: audio::Input,
+    source: CaptureSource,
 }
 
-impl PacketSource for InputSource {
-    fn fill(
-        &mut self,
-        frame: i64,
-        model: &ClockModel,
-        media: &MediaClock,
-        samples: &mut [f32],
-    ) -> i64 {
-        let first_frame = frame - self.delay_frames;
-        let taken_at = model.local_ns(media.ptp_ns(first_frame));
-        let buffer = &mut self.recorder.buffer;
-        match buffer.position_at(taken_at) {
-            Some(target) => {
-                self.reader.render(buffer, target, samples);
-                if let Some((next, _)) = self.reader.position() {
-                    let needed = next.wrapping_add((TAPS / 2) as u32);
-                    let margin = buffer.head().wrapping_sub(needed) as i32;
-                    self.margin_frames = self.margin_frames.min(margin);
-                }
-            }
-            None => samples.fill(0.0),
-        }
-        self.peak = samples.iter().fold(self.peak, |p, s| p.max(s.abs()));
-        first_frame
-    }
+/// Prints an error the input device reported, as the command always has.
+/// It may run on the audio thread: it formats straight into `out`, asking
+/// for no memory, and takes only `out`'s lock, as `eprintln!` did.
+fn print_input_error(out: &mut impl std::io::Write, error: &dyn std::fmt::Display) {
+    let _ = writeln!(out, "audio device: {error}");
+}
+
+/// The device channels a stream of `channels` sends: in order, and the
+/// first where the device has too few, so that a mono device feeds every
+/// channel.
+fn input_pick(channels: u16, device_channels: usize) -> Vec<u16> {
+    (0..channels)
+        .map(|channel| match (channel as usize) < device_channels {
+            true => channel,
+            false => 0,
+        })
+        .collect()
 }
 
 /// A card in the sound server that runs when the sender says so: one
@@ -1183,18 +1222,11 @@ fn send(
         )?,
         None => ClockModel::fixed(local_now_ns(), net::system_tai_ns()),
     };
-    let mut session = SendSession::open(
-        interface,
-        SendConfig {
-            name,
-            destination: dest,
-            port,
-            channels,
-            domain: options.domain,
-        },
-        ptp.clone(),
-        model,
-    )?;
+    let mut config = SendConfig::new(name, channels);
+    config.destination = dest;
+    config.port = port;
+    config.domain = options.domain;
+    let mut session = SendSession::open(interface, config, ptp.clone(), model)?;
     eprintln!("Sending {}", session.stream());
 
     let mut feeding = match source {
@@ -1208,16 +1240,21 @@ fn send(
             channels as usize,
         )),
         Source::Input { device, delay_ms } => {
-            let recorder = audio::start_capture(device.as_deref(), channels as usize)?;
-            eprintln!("Capturing from {}", recorder.description);
-            let reader = Playout::new(channels as usize, recorder.device_rate, SAMPLE_RATE);
-            let delay_frames = (delay_ms * SAMPLE_RATE as f64 / 1000.0).round() as i64;
+            // Printed as the device reports them, fatal or passing.
+            let input = audio::Input::open_reporting(device.as_deref(), |error| {
+                print_input_error(&mut std::io::stderr().lock(), error)
+            })?;
+            eprintln!("Capturing from {}", input.description);
+            let source = CaptureSource::new(
+                input.reader(),
+                input.channels(),
+                input.rate(),
+                &input_pick(channels, input.channels()),
+                delay_ms,
+            )?;
             Feeding::Input(Box::new(InputSource {
-                recorder,
-                reader,
-                delay_frames,
-                peak: 0.0,
-                margin_frames: i32::MAX,
+                _input: input,
+                source,
             }))
         }
         Source::Card { name, cycle_ms } => {
@@ -1240,11 +1277,12 @@ fn send(
     let mut next_report = local_now_ns() + 1_000_000_000;
     let (mut resyncs, mut worst_late) = (0u64, 0i64);
     let (mut late_sum, mut late_count, mut over_quarter) = (0i64, 0u32, 0u32);
+    let mut failed = 0u64;
 
     while !stopped() && local_now_ns() < until {
         let source: &mut dyn PacketSource = match &mut feeding {
             Feeding::Tone(tone) => tone,
-            Feeding::Input(input) => input.as_mut(),
+            Feeding::Input(input) => &mut input.source,
             Feeding::Card(card) => card,
         };
         let sent = session.send_next(source);
@@ -1252,6 +1290,7 @@ fn send(
             resyncs += 1;
             continue;
         }
+        failed += sent.failed as u64;
         worst_late = worst_late.max(sent.late_ns);
         late_sum += sent.late_ns;
         late_count += 1;
@@ -1275,25 +1314,27 @@ fn send(
             };
             let input = match &mut feeding {
                 Feeding::Input(input) => {
-                    let level = level(input.peak);
-                    let margin_ms =
-                        input.margin_frames as f64 * 1000.0 / input.recorder.device_rate as f64;
-                    let margin = if input.margin_frames == i32::MAX {
-                        "n/a".to_string()
-                    } else if margin_ms < 0.0 {
-                        format!(
+                    let input = &mut input.source;
+                    let level = level(input.take_peak());
+                    let margin = match input.take_margin_ms() {
+                        None => "n/a".to_string(),
+                        Some(margin_ms) if margin_ms < 0.0 => format!(
                             "{margin_ms:+.1} ms (audio captured too late: raise --capture-delay-ms by {:.0})",
                             (-margin_ms).ceil() + 2.0
-                        )
-                    } else {
-                        format!("{margin_ms:+.1} ms")
+                        ),
+                        Some(margin_ms) => format!("{margin_ms:+.1} ms"),
                     };
-                    let line = format!(
-                        " | input {:+.1} ppm, margin {margin}, peak {level}",
-                        input.reader.stats().correction_ppm
-                    );
-                    (input.peak, input.margin_frames) = (0.0, i32::MAX);
-                    line
+                    // Never with the pick made above; said if it happens.
+                    let mismatched = match input.mismatched_packets() {
+                        0 => String::new(),
+                        n => format!(
+                            ", {n} packets silent: the stream's channels are not the input's pick"
+                        ),
+                    };
+                    format!(
+                        " | input {:+.1} ppm, margin {margin}, peak {level}{mismatched}",
+                        input.correction_ppm()
+                    )
                 }
                 Feeding::Card(source) => {
                     let level = level(source.peak);
@@ -1307,10 +1348,11 @@ fn send(
                 Feeding::Tone(_) => String::new(),
             };
             println!(
-                "{clock} | {} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over 0.25 ms | resyncs {resyncs}{input}",
+                "{clock} | {} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over 0.25 ms | resyncs {resyncs}{input}{}",
                 session.sent(),
                 late_sum as f64 / late_count.max(1) as f64 / 1e6,
-                worst_late as f64 / 1e6
+                worst_late as f64 / 1e6,
+                failed_status(failed)
             );
             worst_late = 0;
             (late_sum, late_count, over_quarter) = (0, 0, 0);
@@ -1322,12 +1364,175 @@ fn send(
         "Stopped after {} packets; announcement withdrawn.",
         session.sent()
     );
+    if let Some(line) = failed_summary(session.sent(), failed) {
+        eprintln!("{line}");
+    }
+    if send_failed_entirely(session.sent(), failed) {
+        return Err("no packet could be sent. Check that \
+                    the interface is up and has a route to the destination"
+            .into());
+    }
     Ok(())
+}
+
+/// What the status line adds once packets have failed to send: nothing
+/// before, then the count so far.
+fn failed_status(failed: u64) -> String {
+    match failed {
+        0 => String::new(),
+        1 => " | 1 packet failed to send".to_string(),
+        n => format!(" | {n} packets failed to send"),
+    }
+}
+
+/// What the exit summary adds when packets failed to send.
+fn failed_summary(sent: u64, failed: u64) -> Option<String> {
+    match (sent, failed) {
+        (_, 0) => None,
+        (0, 1) => Some("The 1 packet failed to send.".to_string()),
+        (0, n) => Some(format!("All {n} packets failed to send.")),
+        (_, 1) => Some("1 packet failed to send.".to_string()),
+        (_, n) => Some(format!("{n} packets failed to send.")),
+    }
+}
+
+/// Every packet that was tried failed. Like the other conditions that stop
+/// the command from doing what it was asked (no PTP master, an interface
+/// that cannot be used), that ends it with an error and status 1; some
+/// packets failing, as a link comes and goes, does not.
+fn send_failed_entirely(sent: u64, failed: u64) -> bool {
+    sent == 0 && failed > 0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn listed(name: &str, last: u8) -> SessionKey {
+        SessionKey::Ravenna {
+            session: name.to_string(),
+            address: Ipv4Addr::new(192, 0, 2, last),
+        }
+    }
+
+    #[test]
+    fn ravenna_sessions_are_counted_by_name_and_device() {
+        let mut held = Vec::new();
+        // Two streams of one session count once; a new version of it too.
+        count_ravenna(&mut held, listed("Mix", 1), true);
+        count_ravenna(&mut held, listed("Mix", 1), true);
+        assert_eq!(held.len(), 1);
+        // The same name from another device is another session.
+        count_ravenna(&mut held, listed("Mix", 2), true);
+        assert_eq!(held.len(), 2);
+        // One withdrawing leaves the other.
+        count_ravenna(&mut held, listed("Mix", 1), false);
+        assert_eq!(held, [listed("Mix", 2)]);
+        // A withdrawal of one never counted changes nothing.
+        count_ravenna(&mut held, listed("Other", 2), false);
+        assert_eq!(held.len(), 1);
+        count_ravenna(&mut held, listed("Mix", 2), false);
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn sap_sessions_are_not_counted_as_ravenna() {
+        let mut held = Vec::new();
+        let sap = SessionKey::Sap {
+            origin: "192.0.2.1".parse().unwrap(),
+            session_id: 7,
+        };
+        count_ravenna(&mut held, sap, true);
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn a_send_that_is_failing_says_so_and_one_that_is_not_is_as_before() {
+        assert_eq!(failed_status(0), "");
+        assert_eq!(failed_status(3), " | 3 packets failed to send");
+        assert_eq!(failed_status(1), " | 1 packet failed to send");
+        assert_eq!(failed_summary(100, 0), None);
+        assert_eq!(
+            failed_summary(100, 1).as_deref(),
+            Some("1 packet failed to send.")
+        );
+        assert_eq!(
+            failed_summary(0, 1).as_deref(),
+            Some("The 1 packet failed to send.")
+        );
+        assert_eq!(
+            failed_summary(100, 4).as_deref(),
+            Some("4 packets failed to send.")
+        );
+        assert_eq!(
+            failed_summary(0, 4).as_deref(),
+            Some("All 4 packets failed to send.")
+        );
+    }
+
+    #[test]
+    fn a_send_fails_as_a_command_only_when_every_packet_failed() {
+        assert!(send_failed_entirely(0, 1));
+        assert!(!send_failed_entirely(0, 0));
+        assert!(!send_failed_entirely(5, 1));
+        assert!(!send_failed_entirely(5, 0));
+    }
+
+    #[test]
+    fn a_change_of_health_is_said_once() {
+        let failing = |error: &str| Health::Failing {
+            error: error.to_string(),
+        };
+        let mut told = Health::Running;
+        assert_eq!(health_change(&mut told, Health::Running), None);
+        let line = health_change(&mut told, failing("network is down")).unwrap();
+        assert!(line.contains("failing: network is down"), "{line}");
+        let mut dotted = Health::Running;
+        let line = health_change(&mut dotted, failing("the link is down.")).unwrap();
+        assert_eq!(
+            line,
+            "Reading from the network is failing: the link is down."
+        );
+        // Not again while it stays failing, even as the error changes.
+        assert_eq!(health_change(&mut told, failing("network is down")), None);
+        assert_eq!(health_change(&mut told, failing("no route")), None);
+        let line = health_change(&mut told, Health::Running).unwrap();
+        assert!(line.contains("works again"), "{line}");
+        assert_eq!(health_change(&mut told, Health::Running), None);
+        // And it can fail again.
+        assert!(health_change(&mut told, failing("x")).is_some());
+    }
+
+    #[test]
+    fn a_receiving_thread_that_ended_is_said_once_and_stays_ended() {
+        let mut told = Health::Running;
+        let line = health_change(&mut told, Health::Stopped).unwrap();
+        assert!(line.contains("stopped"), "{line}");
+        assert_eq!(health_change(&mut told, Health::Stopped), None);
+        assert_eq!(health_change(&mut told, Health::Running), None);
+        assert_eq!(told, Health::Stopped);
+        // A failing session that then ends says that too.
+        let mut told = Health::Failing {
+            error: "x".to_string(),
+        };
+        assert!(health_change(&mut told, Health::Stopped).is_some());
+    }
+
+    #[test]
+    fn an_input_device_error_is_printed_as_it_always_was() {
+        let mut out = Vec::new();
+        print_input_error(&mut out, &"the device was unplugged");
+        assert_eq!(out, b"audio device: the device was unplugged\n");
+    }
+
+    #[test]
+    fn an_input_sends_its_channels_in_order_and_a_mono_one_on_every_channel() {
+        assert_eq!(input_pick(2, 2), [0, 1]);
+        assert_eq!(input_pick(2, 8), [0, 1]);
+        assert_eq!(input_pick(4, 1), [0, 0, 0, 0]);
+        // Channels the device lacks take its first, as they always have.
+        assert_eq!(input_pick(4, 2), [0, 1, 0, 0]);
+    }
 
     #[test]
     fn the_tool_keeps_its_words_for_why_the_stream_clock_is_used() {

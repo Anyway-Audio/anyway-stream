@@ -15,12 +15,12 @@ name = "paradiso"
 path = "src/main.rs"
 
 [dependencies]
-paradiso = { path = "../../crates/paradiso", version = "=0.1.0-alpha.3" }
+paradiso = { path = "../../crates/paradiso", version = "=0.1.0-alpha.4" }
 clap = { version = "4", features = ["derive"] }
 ctrlc = "3"
 toml = "0.8"
 serde = { version = "1", features = ["derive"] }
-paradiso-audio = { path = "../../crates/paradiso-audio", version = "=0.1.0-alpha.3" }
+paradiso-audio = { path = "../../crates/paradiso-audio", version = "=0.1.0-alpha.4" }
 
 [features]
 # Sound cards in PipeWire that run at the network's rate: one programs
@@ -31,7 +31,7 @@ pipewire = ["dep:pipewire"]
 
 # The Mac sound card (`paradiso card`): the library of the program that owns it.
 [target.'cfg(target_os = "macos")'.dependencies]
-paradiso-card = { path = "../../macos-driver/card", version = "=0.1.0-alpha.2" }
+paradiso-card = { path = "../../macos-driver/card", version = "=0.1.0-alpha.3" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 pipewire = { version = "0.10", optional = true }

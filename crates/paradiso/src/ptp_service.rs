@@ -95,6 +95,7 @@ pub struct PtpService {
     clock: Arc<Shared>,
     stop: Arc<AtomicBool>,
     kernel_timestamps: bool,
+    domain: u8,
 }
 
 /// This clock's identity on the network; see [`PtpOptions::identity`].
@@ -225,6 +226,7 @@ impl PtpService {
             clock,
             stop,
             kernel_timestamps,
+            domain: options.domain,
         })
     }
 
@@ -249,6 +251,33 @@ impl PtpService {
 
     pub fn status(&self) -> ClockStatus {
         recover(&self.clock.clock).status()
+    }
+
+    /// The PTP domain this clock follows (or serves), as it was started.
+    pub fn domain(&self) -> u8 {
+        self.domain
+    }
+
+    /// A service on `domain` with no sockets and no threads, which never
+    /// locks: for tests of what refuses an unlocked clock.
+    #[cfg(test)]
+    pub(crate) fn unstarted(domain: u8) -> PtpService {
+        let config = ClockConfig::follow_only(
+            domain,
+            PortIdentity {
+                clock: ClockIdentity([1; 8]),
+                port: 1,
+            },
+        );
+        PtpService {
+            clock: Arc::new(Shared {
+                clock: Mutex::new(OrdinaryClock::new(config, ClockModel::fixed(0, 0))),
+                model: Snapshot::new([0; 4]),
+            }),
+            stop: Arc::new(AtomicBool::new(true)),
+            kernel_timestamps: false,
+            domain,
+        }
     }
 }
 
@@ -330,6 +359,7 @@ mod tests {
             clock: shared,
             stop: Arc::new(AtomicBool::new(true)),
             kernel_timestamps: false,
+            domain: 0,
         };
         let _ = service.status();
         // Updates through the lock carry on too.
