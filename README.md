@@ -105,11 +105,16 @@ meaning):
   announcement and the description are written into buffers made by
   `open` (sized for the largest description the stream can have; one that
   would not fit is not announced and is counted, `announcement_overflows`),
-  the clock is read with `PtpService::try_clock`, and the grandmaster is
-  read from a value a thread of the session's own keeps up to date (one
-  look at the service a second, 64 KiB of stack, interim; a grandmaster
-  change is seen up to two seconds after it happens, and `open` can fail
-  if the thread cannot be started). Its documentation lists the system calls it
+  the clock is read with `PtpService::try_clock`, and the grandmaster with
+  the new `PtpService::try_status_snapshot`, on every packet: the
+  service's own threads publish it (a `StatusSnapshot`: grandmaster,
+  domain, locked, serving, generation) in a lock-free snapshot at the end
+  of each pass that changes it, so a grandmaster change is seen about 3 ms
+  after it happens (derived: the timer's 2 ms pass and a 1 ms packet),
+  where it was up to two seconds. A session starts no thread of its own
+  now (the interim `paradiso-grandmaster` thread, one per session with a
+  clock service, is gone), and `open` no longer fails for a thread. Its
+  documentation lists the system calls it
   makes. `SendSession::announced` counts announcements. New:
   `StreamInfo::write_sdp`, `sap::write_header`, `sap::set_deletion`,
   `sap::id_hash_of_bytes`, `sap::HEADER_LEN`.

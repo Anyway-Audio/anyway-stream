@@ -67,6 +67,7 @@ jobs:
         run: |
           cargo test -p paradiso --features test-hooks --lib a_test_clock_refuses_an_interface_other_than_loopback
           cargo test -p paradiso --features test-hooks --test ptp_master -- --ignored --nocapture
+          cargo test -p paradiso --features test-hooks --test send_no_alloc_clock -- --ignored --nocapture
       - name: paradiso-dns builds without the standard library
         run: cargo build -p paradiso-dns --target thumbv7em-none-eabihf
       - name: Docs

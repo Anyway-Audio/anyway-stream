@@ -36,7 +36,8 @@
 //! not yet measured.
 //!
 //! **Threads and memory.** Nothing here runs on an audio thread; hosts
-//! read the time with [`PtpService::try_clock`], which never waits. The
+//! read the time with [`PtpService::try_clock`] and the grandmaster, lock
+//! and role with [`PtpService::try_status_snapshot`], which never wait. The
 //! three PTP threads allocate: each message received that needs a reply,
 //! and each message sent, makes a small vector (the message's bytes and
 //! the list of what to send). That is a handful of allocations per message
@@ -285,12 +286,85 @@ pub struct TestNetwork {
     pub link: Option<LinkKind>,
 }
 
-/// The clock, and a copy of its time that can be read without the lock.
+/// The clock, and copies of what real-time threads read of it, which can
+/// be read without the lock.
 struct Shared {
     clock: Mutex<OrdinaryClock>,
     /// Whether there is a time to give, then the three parts of the
     /// [`ClockModel`].
     model: Snapshot<4>,
+    /// The [`StatusSnapshot`], as words.
+    status: Snapshot<3>,
+    domain: u8,
+}
+
+/// What a real-time thread can read of a [`PtpService`] without waiting,
+/// by [`PtpService::try_status_snapshot`]: what the clock was at the end of
+/// the last pass of its threads that changed it. Small and `Copy`; more
+/// fields may come.
+///
+/// It is what [`PtpService::status`] says of the same things, published by
+/// the service's own threads before they let go of the clock's lock, so it
+/// is never behind `status()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StatusSnapshot {
+    /// The clock the network's time comes from, if one is established:
+    /// this one when serving. As [`ClockStatus::grandmaster`]. The SDP of a
+    /// stream timed by the service names it.
+    pub grandmaster: Option<ClockIdentity>,
+    /// The PTP domain the clock follows or serves, as
+    /// [`PtpService::domain`]. It does not change while the service runs.
+    pub domain: u8,
+    /// Whether the clock has a time to give ([`ClockStatus::locked`]):
+    /// whether [`PtpService::try_clock`] gives `Some(Some(_))`.
+    pub locked: bool,
+    /// Whether this clock is the grandmaster, serving time
+    /// ([`ClockStatus::serving`]).
+    pub serving: bool,
+    /// As [`ClockStatus::generation`]: goes up when the time steps.
+    pub generation: u64,
+}
+
+impl StatusSnapshot {
+    const HAS_GRANDMASTER: u64 = 1;
+    const LOCKED: u64 = 2;
+    const SERVING: u64 = 4;
+
+    fn of(status: &ClockStatus, domain: u8) -> Self {
+        StatusSnapshot {
+            grandmaster: status.grandmaster(),
+            domain,
+            locked: status.locked(),
+            serving: status.serving(),
+            generation: status.generation,
+        }
+    }
+
+    /// Flags and domain, the grandmaster's identity, the generation.
+    fn to_words(self) -> [u64; 3] {
+        let flags = [
+            (self.grandmaster.is_some(), Self::HAS_GRANDMASTER),
+            (self.locked, Self::LOCKED),
+            (self.serving, Self::SERVING),
+        ]
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .fold(0, |all, (_, bit)| all | bit);
+        let identity = self.grandmaster.map_or(0, |id| u64::from_be_bytes(id.0));
+        [flags | (self.domain as u64) << 8, identity, self.generation]
+    }
+
+    fn from_words([flags, identity, generation]: [u64; 3]) -> Self {
+        StatusSnapshot {
+            grandmaster: (flags & Self::HAS_GRANDMASTER != 0)
+                .then(|| ClockIdentity(identity.to_be_bytes())),
+            domain: (flags >> 8) as u8,
+            locked: flags & Self::LOCKED != 0,
+            serving: flags & Self::SERVING != 0,
+            generation,
+        }
+    }
 }
 
 /// A lock whose holder panicked is taken as it stands: the clock's state
@@ -300,12 +374,30 @@ fn recover<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
-    /// Runs `f` on the clock, then publishes the time it now gives.
+    fn new(clock: OrdinaryClock, domain: u8) -> Shared {
+        let status = StatusSnapshot::of(&clock.status(), domain).to_words();
+        Shared {
+            clock: Mutex::new(clock),
+            model: Snapshot::new([0; 4]),
+            status: Snapshot::new(status),
+            domain,
+        }
+    }
+
+    /// Runs `f` on the clock, then publishes the time it now gives and
+    /// its status.
     fn with<R>(&self, f: impl FnOnce(&mut OrdinaryClock) -> R) -> R {
         let mut clock = recover(&self.clock);
         let result = f(&mut clock);
-        // Still under the lock, so writes to the snapshot take turns.
+        // Still under the lock, so writes to the snapshots take turns.
         self.model.write(ClockModel::to_words(clock.clock()));
+        let status = StatusSnapshot::of(&clock.status(), self.domain).to_words();
+        // Written only when it changes, so that a reader finds it being
+        // written as seldom as can be. Nothing else writes it, and the
+        // lock is held, so a read here finds no write under way.
+        if self.status.try_read() != Some(status) {
+            self.status.write(status);
+        }
         result
     }
 }
@@ -582,10 +674,10 @@ impl PtpService {
         // Two processes on one card that start in the same instant still
         // number their Announces apart.
         config.sequence_seed = RandomState::new().build_hasher().finish();
-        let clock = Arc::new(Shared {
-            clock: Mutex::new(OrdinaryClock::new(config, plan.own_time)),
-            model: Snapshot::new([0; 4]),
-        });
+        let clock = Arc::new(Shared::new(
+            OrdinaryClock::new(config, plan.own_time),
+            config.domain,
+        ));
         let stop = Arc::new(AtomicBool::new(false));
         let follow_ups_withheld = Arc::new(AtomicU64::new(0));
         let sockets = Arc::new(Sockets {
@@ -633,6 +725,25 @@ impl PtpService {
     /// instant; carry on with the last answer.
     pub fn try_clock(&self) -> Option<Option<ClockModel>> {
         self.clock.model.try_read().map(ClockModel::from_words)
+    }
+
+    /// The clock's grandmaster, domain, lock and role as the service's
+    /// threads last left them, for a real-time thread.
+    ///
+    /// Safe on a real-time thread: no lock, no allocation, no system call;
+    /// a few atomic loads, which a writer never makes wait. The service's
+    /// threads write the snapshot, while they hold the clock's lock, each
+    /// time a pass changes what it says (a message handled, or the timer's
+    /// look every 2 ms), so what it says is what [`PtpService::status`]
+    /// would say now, and a change is visible at the end of the pass that
+    /// made it. The value is never torn: all its fields are from one pass.
+    ///
+    /// `None` means a write was under way at that instant; carry on with
+    /// the last answer and ask again (the next call finds it written: a
+    /// write is a few stores). It is never `None` for any other reason: a
+    /// service that has no master gives `Some` with `grandmaster: None`.
+    pub fn try_status_snapshot(&self) -> Option<StatusSnapshot> {
+        self.clock.status.try_read().map(StatusSnapshot::from_words)
     }
 
     /// Whether arrivals are stamped by the kernel rather than read by this
@@ -692,10 +803,10 @@ impl PtpService {
             },
         );
         PtpService {
-            clock: Arc::new(Shared {
-                clock: Mutex::new(OrdinaryClock::new(config, ClockModel::fixed(0, 0))),
-                model: Snapshot::new([0; 4]),
-            }),
+            clock: Arc::new(Shared::new(
+                OrdinaryClock::new(config, ClockModel::fixed(0, 0)),
+                domain,
+            )),
             stop: Arc::new(AtomicBool::new(true)),
             kernel_timestamps: false,
             domain,
@@ -770,10 +881,7 @@ mod tests {
                 port: 1,
             },
         );
-        let shared = Arc::new(Shared {
-            clock: Mutex::new(OrdinaryClock::new(config, own_time)),
-            model: Snapshot::new([0; 4]),
-        });
+        let shared = Arc::new(Shared::new(OrdinaryClock::new(config, own_time), 0));
         let poisoner = shared.clone();
         let _ = std::thread::spawn(move || {
             let _guard = poisoner.clock.lock().unwrap();
@@ -913,10 +1021,10 @@ mod tests {
     /// A service with no sockets and no threads, run by hand.
     fn by_hand(plan: Plan) -> PtpService {
         PtpService {
-            clock: Arc::new(Shared {
-                clock: Mutex::new(OrdinaryClock::new(plan.clock, plan.own_time)),
-                model: Snapshot::new([0; 4]),
-            }),
+            clock: Arc::new(Shared::new(
+                OrdinaryClock::new(plan.clock, plan.own_time),
+                plan.clock.domain,
+            )),
             stop: Arc::new(AtomicBool::new(true)),
             kernel_timestamps: false,
             domain: plan.clock.domain,
@@ -1085,5 +1193,173 @@ mod tests {
         let error = port_error(busy, ptp::GENERAL_PORT);
         assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
         assert!(error.to_string().contains("320"), "{error}");
+    }
+
+    /// An Announce from the clock `byte`, better the lower `priority1`.
+    fn announce_from(byte: u8, priority1: u8, sequence_id: u16) -> Vec<u8> {
+        ptp::write(
+            &ptp::Header {
+                message_type: ptp::ANNOUNCE,
+                domain: 0,
+                flags: 0,
+                correction: 0,
+                source: port_identity(byte),
+                sequence_id,
+                log_interval: 0,
+            },
+            &ptp::Message::Announce(ptp::Announce {
+                origin_ns: 0,
+                utc_offset: 37,
+                priority1,
+                clock_class: 248,
+                clock_accuracy: 0xfe,
+                variance: 0xffff,
+                priority2: 128,
+                grandmaster: ClockIdentity([byte; 8]),
+                steps_removed: 0,
+                time_source: 0xa0,
+            }),
+        )
+        .unwrap()
+    }
+
+    /// What the snapshot should say of what `status()` says.
+    fn said_by(status: &ClockStatus, domain: u8) -> StatusSnapshot {
+        StatusSnapshot {
+            grandmaster: status.grandmaster(),
+            domain,
+            locked: status.locked(),
+            serving: status.serving(),
+            generation: status.generation,
+        }
+    }
+
+    #[test]
+    fn the_status_snapshot_follows_a_grandmaster_change_in_one_pass() {
+        // A follower, driven one pass at a time: after each, the snapshot
+        // says what `status()` says, with no waiting between.
+        let follower = by_hand(Plan::new(
+            &PtpConfig::follow(0),
+            LinkKind::Wired,
+            port_identity(0xf0),
+            false,
+        ));
+        let first = follower
+            .try_status_snapshot()
+            .expect("no write is under way");
+        assert_eq!(first, said_by(&follower.status(), 0));
+        assert_eq!(first.grandmaster, None);
+        assert!(!first.locked && !first.serving);
+
+        let mut now = 0;
+        let mut announce = |service: &PtpService, byte: u8, priority1: u8, seq: u16| {
+            now += 100_000_000;
+            let (bytes, at) = (announce_from(byte, priority1, seq), now);
+            service.clock.with(|clock| clock.handle_message(&bytes, at));
+            let seen = service.try_status_snapshot().unwrap();
+            assert_eq!(seen, said_by(&service.status(), 0));
+            seen
+        };
+        let one = announce(&follower, 0x10, 100, 1);
+        assert_eq!(one.grandmaster, Some(ClockIdentity([0x10; 8])));
+        // A better clock is followed on its first Announce.
+        let two = announce(&follower, 0x20, 50, 1);
+        assert_eq!(two.grandmaster, Some(ClockIdentity([0x20; 8])));
+        // The pass that loses the master (nothing heard for 10 s) says so.
+        let mut at = now;
+        for _ in 0..100 {
+            at += 100_000_000;
+            let _ = follower.clock.with(|clock| clock.poll(at));
+            assert_eq!(
+                follower.try_status_snapshot().unwrap(),
+                said_by(&follower.status(), 0)
+            );
+        }
+        assert_eq!(follower.try_status_snapshot().unwrap().grandmaster, None);
+    }
+
+    #[test]
+    fn a_serving_clock_is_serving_and_locked_in_the_snapshot() {
+        let plan = Plan::new(
+            &PtpConfig::serve_if_alone(3),
+            LinkKind::Wired,
+            port_identity(5),
+            false,
+        );
+        let service = by_hand(plan);
+        let before = service.try_status_snapshot().unwrap();
+        assert!(!before.serving && !before.locked);
+        assert_eq!(before.domain, 3);
+        let mut now = 0;
+        run(&service, &mut now, 10);
+        let after = service.try_status_snapshot().unwrap();
+        assert!(after.serving && after.locked);
+        assert_eq!(after.grandmaster, Some(ClockIdentity([5; 8])));
+        assert_eq!(after, said_by(&service.status(), 3));
+    }
+
+    #[test]
+    fn a_reader_never_waits_and_never_sees_a_torn_status() {
+        // One writer changes the grandmaster, the flags and the generation
+        // together, as "all bytes of one number"; a reader that sees any
+        // value must see one that was written whole.
+        let shared = Arc::new(Shared::new(
+            OrdinaryClock::new(
+                ClockConfig::follow_only(0, port_identity(1)),
+                ClockModel::fixed(0, 0),
+            ),
+            0,
+        ));
+        let done = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (shared, done) = (shared.clone(), done.clone());
+            std::thread::spawn(move || {
+                let mut n = 1u64;
+                while !done.load(Ordering::Relaxed) {
+                    let byte = (n % 250) as u8 + 1;
+                    shared.status.write(
+                        StatusSnapshot {
+                            grandmaster: Some(ClockIdentity([byte; 8])),
+                            domain: byte,
+                            locked: n.is_multiple_of(2),
+                            serving: n.is_multiple_of(3),
+                            generation: u64::from_be_bytes([byte; 8]),
+                        }
+                        .to_words(),
+                    );
+                    n += 1;
+                }
+                n
+            })
+        };
+        let (mut reads, mut busy) = (0u64, 0u64);
+        let mut slowest = std::time::Duration::ZERO;
+        let until = std::time::Instant::now() + Duration::from_secs(1);
+        while std::time::Instant::now() < until {
+            let started = std::time::Instant::now();
+            let seen = shared.status.try_read().map(StatusSnapshot::from_words);
+            slowest = slowest.max(started.elapsed());
+            match seen {
+                // The value it starts with, before the writer's first.
+                Some(snapshot) if snapshot.grandmaster.is_none() => reads += 1,
+                Some(snapshot) => {
+                    reads += 1;
+                    let byte = snapshot.domain;
+                    assert_eq!(snapshot.grandmaster, Some(ClockIdentity([byte; 8])));
+                    assert_eq!(snapshot.generation, u64::from_be_bytes([byte; 8]));
+                }
+                None => busy += 1,
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        let writes = writer.join().unwrap();
+        eprintln!(
+            "{reads} reads whole, {busy} while a write was under way, {writes} writes, \
+             slowest read {slowest:?}"
+        );
+        assert!(reads > 1_000, "{reads} reads");
+        // A read waits for nothing: it is a few loads, never a sleep or a
+        // lock. Generous, for a loaded machine.
+        assert!(slowest < Duration::from_millis(50), "{slowest:?}");
     }
 }

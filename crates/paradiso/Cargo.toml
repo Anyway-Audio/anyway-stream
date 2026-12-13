@@ -27,3 +27,7 @@ test-hooks = []
 [[test]]
 name = "ptp_master"
 required-features = ["test-hooks"]
+
+[[test]]
+name = "send_no_alloc_clock"
+required-features = ["test-hooks"]
