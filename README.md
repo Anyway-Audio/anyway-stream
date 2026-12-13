@@ -96,6 +96,13 @@ meaning):
   makes. `SendSession::announced` counts announcements. New:
   `StreamInfo::write_sdp`, `sap::write_header`, `sap::set_deletion`,
   `sap::id_hash_of_bytes`, `sap::HEADER_LEN`.
+- The session version in a stream's `o=` line rises with every open of the
+  same session (same id from the same address) in a process and with each
+  change of grandmaster, and the SAP message id hash, made from the
+  description, changes with it. Two opens in the same second announced
+  the same version before (a receiver that caches by version could take
+  the second for the first); now they are one apart. The first version of
+  a session in a process is, as before, the TAI time in whole seconds.
 
 For a user of the library, PTP (the pure logic for serving when alone;
 not yet wired into `PtpService` or the command):

@@ -5,11 +5,12 @@
 //! Sends one stream: paces its packets by the clock, announces it, and
 //! withdraws the announcement when it ends.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use crate::clock::{ClockModel, MediaClock};
@@ -135,8 +136,15 @@ pub struct SendConfig {
     /// by its origin and id.
     ///
     /// The version is the TAI time in whole seconds when the stream was
-    /// opened: two opens within the same second announce the same
-    /// version, and a receiver may take the second for the first.
+    /// opened, or, if this process has announced this session (this id
+    /// from this address) at that second or later, one higher than the
+    /// last it announced: so each open, and each change of grandmaster
+    /// while it is open, is a higher version than the one before, and
+    /// two opens within a second are told apart. A new process (or one
+    /// that opens it for the first time) has no such memory: it starts
+    /// from the time, and so announces a higher version than the run
+    /// before if the system clock is right, and the run before had not
+    /// raised the version more than once a second.
     pub session_id: Option<u64>,
 }
 
@@ -292,6 +300,29 @@ impl fmt::Write for Length {
         self.0 += text.len();
         Ok(())
     }
+}
+
+/// The version for the next stream opened with this origin and session id
+/// (its `o=` line): higher than any this process has announced for it, and
+/// at least the time in whole seconds (TAI), so that a restart of the
+/// program announces a higher one than the run before, when the clock is
+/// right. Within a process, two opens in the same second get the time and
+/// the time plus one, and not the same version: a receiver that caches by
+/// origin and version would take the second description for the first.
+/// Also the cell where the stream records the versions it goes on to
+/// announce.
+fn next_version(origin: Ipv4Addr, session_id: u64, now_s: u64) -> (u64, Arc<AtomicU64>) {
+    type Versions = Mutex<HashMap<(Ipv4Addr, u64), Arc<AtomicU64>>>;
+    static VERSIONS: OnceLock<Versions> = OnceLock::new();
+    let mut versions = VERSIONS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let last = versions.entry((origin, session_id)).or_default();
+    // A session still open may raise it, for a new grandmaster, at any time.
+    let version = now_s.max(last.load(Ordering::Relaxed) + 1);
+    last.fetch_max(version, Ordering::Relaxed);
+    (version, last.clone())
 }
 
 /// The stream's description and the SAP packet that carries it, both in
@@ -476,6 +507,8 @@ impl Drop for GrandmasterWatch {
 pub struct SendSession {
     announcement: Announcement,
     watch: Option<GrandmasterWatch>,
+    /// The newest version of this session announced in this process.
+    announced_version: Arc<AtomicU64>,
     sap_socket: UdpSocket,
     sap_to: SocketAddrV4,
     socket: UdpSocket,
@@ -535,11 +568,16 @@ impl SendSession {
         if !destination.is_multicast() {
             return Err(SendError::NotMulticast(destination));
         }
+        let (session_version, announced_version) = next_version(
+            interface,
+            session_id,
+            net::system_tai_ns() as u64 / 1_000_000_000,
+        );
         let stream = StreamInfo {
             name,
             origin: interface,
             session_id,
-            session_version: net::system_tai_ns() as u64 / 1_000_000_000,
+            session_version,
             destination,
             port: config.port,
             ttl: 32,
@@ -568,6 +606,7 @@ impl SendSession {
         Ok(SendSession {
             announcement: Announcement::new(interface, stream),
             watch,
+            announced_version,
             sap_socket,
             sap_to: SocketAddrV4::new(sap::MULTICAST, sap::PORT),
             socket,
@@ -714,6 +753,8 @@ impl SendSession {
             // new version of the session, announced straight away.
             let grandmaster = self.watch.as_ref().and_then(|watch| watch.grandmaster());
             if grandmaster.is_some_and(|g| self.announcement.follow_grandmaster(g)) {
+                self.announced_version
+                    .fetch_max(self.announcement.stream.session_version, Ordering::Relaxed);
                 (self.next_sap, self.announcements) = (0, 0);
                 grandmaster_changed = true;
             }
@@ -904,6 +945,27 @@ mod tests {
         assert_eq!(announcement.stream, stream, "the stream is as announced");
         // A description that does not fit even the first time is refused.
         assert!(Announcement::with_capacity(stream.origin, stream, exact - 1).is_none());
+    }
+
+    #[test]
+    fn a_version_is_higher_than_any_announced_before_it() {
+        let origin = Ipv4Addr::new(192, 0, 2, 140);
+        let (first, cell) = next_version(origin, 1, 1_800_000_000);
+        assert_eq!(first, 1_800_000_000);
+        // The same second, and a clock set back: one higher each time.
+        assert_eq!(next_version(origin, 1, 1_800_000_000).0, 1_800_000_001);
+        assert_eq!(next_version(origin, 1, 1_700_000_000).0, 1_800_000_002);
+        // A grandmaster change in an open session raises the next open's.
+        cell.fetch_max(1_800_000_010, Ordering::Relaxed);
+        assert_eq!(next_version(origin, 1, 1_800_000_000).0, 1_800_000_011);
+        // Later, the time again.
+        assert_eq!(next_version(origin, 1, 1_800_001_000).0, 1_800_001_000);
+        // Another session, or the same id from another address, is its own.
+        assert_eq!(next_version(origin, 2, 1_800_000_000).0, 1_800_000_000);
+        assert_eq!(
+            next_version(Ipv4Addr::new(192, 0, 2, 141), 1, 1_800_000_000).0,
+            1_800_000_000
+        );
     }
 
     #[test]

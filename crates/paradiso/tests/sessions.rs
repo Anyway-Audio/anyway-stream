@@ -369,11 +369,7 @@ fn a_restart_with_the_same_id_announces_a_higher_version() {
     let first = open();
     let (origin, version) = (first.stream().origin, first.stream().session_version);
     drop(first);
-    // The version is the time in whole seconds: a restart within the same
-    // second would announce the same version, so wait for the next one.
-    while net::system_tai_ns() as u64 / 1_000_000_000 <= version {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    // At once, in the same second: still a higher version.
     let second = open();
     let stream = second.stream();
     assert_eq!((stream.session_id, stream.origin), (id, origin));
