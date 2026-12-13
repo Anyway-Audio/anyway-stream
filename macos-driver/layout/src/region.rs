@@ -42,7 +42,7 @@ pub(crate) struct Header {
     /// Chosen by the plug-in at each load, so a program can tell restarts apart.
     instance: AtomicU64,
     /// Process id of the program that owns the card's streams; 0 when none.
-    owner: AtomicU64,
+    pub(crate) owner: AtomicU64,
     /// One past the newest frame the program has written into the input ring.
     pub(crate) input_head: AtomicU64,
     /// One past the newest frame the plug-in has written into the output ring.

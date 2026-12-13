@@ -181,6 +181,17 @@ impl Region {
             .store((s | 1).wrapping_add(1), Ordering::Release);
     }
 
+    /// Host time of the owner's latest heartbeat: the last `publish_target`
+    /// or fresh claim. 0 after init.
+    pub(crate) fn heartbeat(&self) -> u64 {
+        self.header().heartbeat.load(Ordering::Acquire)
+    }
+
+    /// Stamps the heartbeat without publishing a target (a fresh claim).
+    pub(crate) fn set_heartbeat(&self, now_ticks: u64) {
+        self.header().heartbeat.store(now_ticks, Ordering::Release);
+    }
+
     /// Plug-in side: the owner's target, or None if it was never published
     /// in this generation, its heartbeat is more than `STALE_TICKS_SECS` old,
     /// or the owner is in the middle of writing it.
