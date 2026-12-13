@@ -46,8 +46,8 @@ use paradiso_card::{
 use crate::bridge::{assemble_inputs, CardIo, InputFeed, Line, LineState, OutputHistory, Stale};
 use crate::card_report::{
     after_reattach, card_idle, may_hear, names_our_ptp, noisy, predict_timing, settle_why,
-    status_line, AfterStale, CardClock, CardLine, ClockLine, Hearing, Offer, Reattached, Silence,
-    Stopped, StreamLine, StreamState,
+    status_line, AfterStale, CardClock, CardLine, ClockLine, Hearing, Offer, Reattached,
+    SettleTimer, Silence, Stopped, StreamLine, StreamState,
 };
 use crate::mapping::{self, Mapping, Range};
 
@@ -1372,7 +1372,7 @@ fn main_loop(
     thread: &std::thread::JoinHandle<Engine<Card>>,
 ) -> crate::Result<()> {
     let until = crate::deadline(args.seconds);
-    let mut settling_since = None;
+    let mut settle = SettleTimer::default();
     let needs = needs(mapping);
     let mut events = Vec::new();
     let mut next_report = local_now_ns() + 1_000_000_000;
@@ -1449,25 +1449,21 @@ fn main_loop(
         }
         next_report += 1_000_000_000;
         let line_state = shared.line_state.load(Ordering::Relaxed);
-        let settling = match line_state {
-            1 => *settling_since.get_or_insert(now),
-            _ => {
-                settling_since = None;
-                now
-            }
-        };
+        let settled_for = settle.settling_for(line_state == 1, main.clock, now);
         let clock = match (line_state, main.clock) {
             (0, _) => ClockLine::Waiting,
             (1, CardClock::Waiting) => ClockLine::Held,
-            (1, clock) if now - settling > LONG_SETTLE_NS => ClockLine::SettlingLong {
-                clock,
-                seconds: ((now - settling) / 1_000_000_000) as u64,
-                why: settle_why(
-                    shared.card_idle.load(Ordering::Relaxed),
+            (1, clock) if settled_for.is_some_and(|ns| ns > LONG_SETTLE_NS) => {
+                ClockLine::SettlingLong {
                     clock,
-                    main.ptp.as_ref().map(|ptp| ptp.status().follower.jitter_ns),
-                ),
-            },
+                    seconds: (settled_for.unwrap_or(0) / 1_000_000_000) as u64,
+                    why: settle_why(
+                        shared.card_idle.load(Ordering::Relaxed),
+                        clock,
+                        main.ptp.as_ref().map(|ptp| ptp.status().follower.jitter_ns),
+                    ),
+                }
+            }
             (1, clock) => ClockLine::Settling(clock),
             (_, CardClock::Ptp) => match &main.ptp {
                 Some(ptp) => ClockLine::Ptp(crate::ptp_line(&ptp.status())),

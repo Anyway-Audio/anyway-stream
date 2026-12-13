@@ -53,6 +53,32 @@ pub fn settle_why(card_idle: bool, clock: CardClock, ptp_jitter_ns: Option<f64>)
     }
 }
 
+/// How long the card has been settling on the clock it follows now: a
+/// change of clock (PTP taking over from a stream's own clock) starts the
+/// count again, so a long-settle reason is about the clock named.
+#[derive(Debug, Default)]
+pub struct SettleTimer {
+    since: Option<(i64, CardClock)>,
+}
+
+impl SettleTimer {
+    /// Nanoseconds the card has been settling on clock at now (local
+    /// nanoseconds), or None when it is not settling.
+    pub fn settling_for(&mut self, settling: bool, clock: CardClock, now: i64) -> Option<i64> {
+        if !settling {
+            self.since = None;
+            return None;
+        }
+        match self.since {
+            Some((start, on)) if on == clock => Some(now - start),
+            _ => {
+                self.since = Some((now, clock));
+                Some(0)
+            }
+        }
+    }
+}
+
 /// What the card's clock follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CardClock {
@@ -342,10 +368,18 @@ impl fmt::Display for ClockLine {
                     ),
                     SettleWhy::Unsteady {
                         jitter_ns: Some(jitter),
-                    } => write!(
+                    } if noisy(*jitter) => write!(
                         f,
                         "the clock is too unsteady to follow (PTP jitter {:.1} ms; a wired \
                          network gives well under 1 ms)",
+                        jitter / 1e6
+                    ),
+                    SettleWhy::Unsteady {
+                        jitter_ns: Some(jitter),
+                    } => write!(
+                        f,
+                        "the card has not settled on it yet, though PTP jitter is low \
+                         ({:.2} ms)",
                         jitter / 1e6
                     ),
                     SettleWhy::Unsteady { jitter_ns: None } => {
@@ -847,6 +881,43 @@ mod tests {
             stream.contains("too unsteady") && !stream.contains("jitter"),
             "{stream}"
         );
+    }
+
+    #[test]
+    fn settling_is_counted_from_the_clock_the_card_settles_on() {
+        let s = 1_000_000_000;
+        let mut timer = SettleTimer::default();
+        assert_eq!(timer.settling_for(false, CardClock::Waiting, 0), None);
+        assert_eq!(timer.settling_for(true, CardClock::Stream, 5 * s), Some(0));
+        assert_eq!(
+            timer.settling_for(true, CardClock::Stream, 7 * s),
+            Some(2 * s)
+        );
+        // PTP takes over while the card settles on the stream: a new start.
+        assert_eq!(timer.settling_for(true, CardClock::Ptp, 8 * s), Some(0));
+        assert_eq!(
+            timer.settling_for(true, CardClock::Ptp, 19 * s),
+            Some(11 * s)
+        );
+        // Settled, then settling again on the same clock: a new start too.
+        assert_eq!(timer.settling_for(false, CardClock::Ptp, 20 * s), None);
+        assert_eq!(timer.settling_for(true, CardClock::Ptp, 30 * s), Some(0));
+    }
+
+    #[test]
+    fn a_long_settle_with_low_jitter_is_not_called_unsteady_jitter() {
+        // Seen live: a grandmaster that had just started, PTP jitter not
+        // yet measured (0.0) or tens of microseconds.
+        let low = ClockLine::SettlingLong {
+            clock: CardClock::Ptp,
+            seconds: 10,
+            why: SettleWhy::Unsteady {
+                jitter_ns: Some(0.0),
+            },
+        }
+        .to_string();
+        assert!(!low.contains("too unsteady"), "{low}");
+        assert!(low.contains("PTP jitter is low (0.00 ms)"), "{low}");
     }
 
     #[test]
