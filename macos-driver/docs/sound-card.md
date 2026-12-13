@@ -711,12 +711,12 @@ What changed:
   --free-run --receive` on a stream that does not exist (nothing played or
   sent) owned the card and released it as before.
 
-Built with `macos-driver/build.sh` at 2026-12-13 02:34 EST from commit
-c78f0be (the review fixes; an earlier bundle of 01:49 from 8ab8b68 is
-replaced): `macos-driver/build/Paradiso.driver`, ready for `install.sh`.
-The binary's SHA-256 is
-f56647a8097a5c5b8b62a309aa91bac8e355379cbb2e50d620ecc5fea258179c; it is
-built without the test hooks and exports only `ParadisoCard_Create`. Installing it restarts Core
+Built with `macos-driver/build.sh` at 2026-12-13 02:42 EST from commit
+12a0c7f (the plug-in's code as of c78f0be; earlier bundles of 01:49 and
+02:34 are replaced): `macos-driver/build/Paradiso.driver`, ready for
+`install.sh`. The binary's SHA-256 is
+e232cedb7e33514f886a4fe97bdde8b63fb089a3c8636a96a143ab3e8eaea94e; build.sh
+checked it carries no test hooks and exports only `ParadisoCard_Create`. Installing it restarts Core
 Audio.
 
 To measure after the reinstall, with no program using the card unless
