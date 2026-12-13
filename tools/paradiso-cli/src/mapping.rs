@@ -12,6 +12,9 @@ use serde::Deserialize;
 /// The most channels a card has.
 const MAX_CHANNEL: u32 = 256;
 
+/// The fewest channels a card has, in each direction.
+const MIN_CARD: u32 = 2;
+
 /// Channels first to last, counted from 1, both included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "RangeText")]
@@ -114,6 +117,12 @@ pub enum MappingError {
     Toml(String),
     /// Nothing to receive or send.
     Empty,
+    /// A stream's range outside 1 to 256, or running backwards.
+    StreamRangeOutside { stream: String, channels: Range },
+    /// A stated card size the card cannot have.
+    CardSize { side: &'static str, count: u32 },
+    /// A channel name that is empty.
+    EmptyChannelName { stream: String },
     /// A stream with no name.
     NoName { kind: &'static str },
     /// A stream on channels the card has not been told to have.
@@ -152,6 +161,17 @@ impl fmt::Display for MappingError {
                 f,
                 "channels \"{text}\" are not within 1 to {MAX_CHANNEL}, first to last"
             ),
+            MappingError::StreamRangeOutside { stream, channels } => write!(
+                f,
+                "\"{stream}\" is on channels {channels}, which are not within 1 to {MAX_CHANNEL}, first to last"
+            ),
+            MappingError::CardSize { side, count } => write!(
+                f,
+                "the card cannot have {count} {side}s: it has {MIN_CARD} to {MAX_CHANNEL}"
+            ),
+            MappingError::EmptyChannelName { stream } => {
+                write!(f, "\"{stream}\" has a channel name that is empty")
+            }
             MappingError::BadFlag(text) => write!(
                 f,
                 "\"{text}\" is not NAME@CHANNELS (for example \"Atmos 1-8@1-8\")"
@@ -235,7 +255,7 @@ pub fn parse_flag(text: &str) -> Result<(String, Range), MappingError> {
     if name.trim().is_empty() {
         return Err(MappingError::BadFlag(text.to_string()));
     }
-    Ok((name.to_string(), parse_range(range)?))
+    Ok((name.trim().to_string(), parse_range(range)?))
 }
 
 /// Reads a mapping file.
@@ -284,6 +304,13 @@ impl Mapping {
     pub fn check(&self) -> Result<(), MappingError> {
         if self.receives.is_empty() && self.sends.is_empty() {
             return Err(MappingError::Empty);
+        }
+        for (side, stated) in [("input", self.inputs), ("output", self.outputs)] {
+            if let Some(count) = stated {
+                if !(MIN_CARD..=MAX_CHANNEL).contains(&count) {
+                    return Err(MappingError::CardSize { side, count });
+                }
+            }
         }
         for r in &self.receives {
             check_one(
@@ -384,8 +411,9 @@ fn check_one(
         return Err(MappingError::NoName { kind });
     }
     if channels.first < 1 || channels.last > MAX_CHANNEL || channels.first > channels.last {
-        return Err(MappingError::RangeOutside {
-            text: channels.to_string(),
+        return Err(MappingError::StreamRangeOutside {
+            stream: name.to_string(),
+            channels,
         });
     }
     if let Some(count) = stated {
@@ -399,6 +427,11 @@ fn check_one(
         }
     }
     if let Some(names) = names {
+        if names.iter().any(|n| n.trim().is_empty()) {
+            return Err(MappingError::EmptyChannelName {
+                stream: name.to_string(),
+            });
+        }
         if names.len() != channels.size() as usize {
             return Err(MappingError::NamesCount {
                 stream: name.to_string(),
@@ -415,7 +448,7 @@ fn channel_names(stream: &str, channels: Range, names: Option<&[String]>) -> Vec
         .enumerate()
         .map(|(i, channel)| {
             let name = match names.and_then(|n| n.get(i)) {
-                Some(given) => given.clone(),
+                Some(given) => given.trim().to_string(),
                 None if channels.size() == 1 => stream.to_string(),
                 None => format!("{stream} {}", i + 1),
             };
@@ -549,11 +582,83 @@ port = 5004
 
     #[test]
     fn unknown_keys_are_refused() {
-        assert!(from_toml("speed = 3\n[[receive]]\nstream = \"a\"\nchannels = \"1\"\n").is_err());
-        assert!(
-            from_toml("[[receive]]\nstream = \"a\"\nchannels = \"1\"\ncolour = \"red\"\n").is_err()
+        for (text, key) in [
+            (
+                "speed = 3\n[[receive]]\nstream = \"a\"\nchannels = \"1\"\n",
+                "speed",
+            ),
+            (
+                "[[receive]]\nstream = \"a\"\nchannels = \"1\"\ncolour = \"red\"\n",
+                "colour",
+            ),
+            ("[[send]]\nname = \"a\"\nchannels = \"1\"\nttl = 4\n", "ttl"),
+        ] {
+            let error = from_toml(text).unwrap_err();
+            assert!(error.to_string().contains(key), "{error}");
+        }
+    }
+
+    #[test]
+    fn bad_channels_in_a_file_are_refused() {
+        for value in ["0", "257", "-3", "\"0\"", "\"-3\"", "\"1-257\"", "1.5"] {
+            let text = format!("[[receive]]\nstream = \"a\"\nchannels = {value}\n");
+            assert!(from_toml(&text).is_err(), "{value} should be refused");
+        }
+    }
+
+    #[test]
+    fn stated_sizes_must_be_two_to_256() {
+        for count in [0, 1, 257, 100_000] {
+            for text in [
+                format!("inputs = {count}\n[[receive]]\nstream = \"a\"\nchannels = \"1\"\n"),
+                format!("outputs = {count}\n[[send]]\nname = \"a\"\nchannels = \"1\"\n"),
+            ] {
+                let error = from_toml(&text).unwrap().check().unwrap_err();
+                assert!(matches!(error, MappingError::CardSize { .. }), "{count}");
+                assert!(error.to_string().contains(&count.to_string()), "{error}");
+            }
+            let mut mapping = receiving(vec![receive("a", 1, 1)]);
+            mapping.merge_flags(&[], &[], Some(count), None).unwrap();
+            assert!(matches!(
+                mapping.check(),
+                Err(MappingError::CardSize { side: "input", .. })
+            ));
+            let mut mapping = sending(vec![send("a", 1, 1)]);
+            mapping.merge_flags(&[], &[], None, Some(count)).unwrap();
+            assert!(matches!(
+                mapping.check(),
+                Err(MappingError::CardSize { side: "output", .. })
+            ));
+        }
+        for count in [2, 256] {
+            let mut mapping = receiving(vec![receive("a", 1, 1)]);
+            mapping.inputs = Some(count);
+            mapping.check().unwrap();
+        }
+    }
+
+    #[test]
+    fn channel_names_may_not_be_empty_and_are_trimmed() {
+        for bad in ["", "  "] {
+            let mut map = receive("A", 1, 2);
+            map.names = Some(vec!["L".into(), bad.into()]);
+            let error = receiving(vec![map]).check().unwrap_err();
+            assert!(matches!(error, MappingError::EmptyChannelName { .. }));
+            assert!(error.to_string().contains("\"A\""));
+        }
+        let mut map = send("B", 1, 2);
+        map.names = Some(vec![" L ".into(), "R".into()]);
+        let mapping = sending(vec![map]);
+        mapping.check().unwrap();
+        assert_eq!(mapping.output_names()[0], (1, "L".to_string()));
+    }
+
+    #[test]
+    fn a_flags_stream_name_is_trimmed() {
+        assert_eq!(
+            parse_flag(" Atmos @1-8").unwrap(),
+            ("Atmos".to_string(), range(1, 8))
         );
-        assert!(from_toml("[[send]]\nname = \"a\"\nchannels = \"1\"\nttl = 4\n").is_err());
     }
 
     #[test]
@@ -615,21 +720,15 @@ port = 5004
 
     #[test]
     fn a_range_outside_the_card_is_refused() {
-        let mapping = receiving(vec![receive("A", 250, 257)]);
-        assert!(matches!(
-            mapping.check(),
-            Err(MappingError::RangeOutside { .. })
-        ));
-        let mapping = sending(vec![send("A", 0, 2)]);
-        assert!(matches!(
-            mapping.check(),
-            Err(MappingError::RangeOutside { .. })
-        ));
-        let mapping = receiving(vec![receive("A", 5, 3)]);
-        assert!(matches!(
-            mapping.check(),
-            Err(MappingError::RangeOutside { .. })
-        ));
+        for mapping in [
+            receiving(vec![receive("Atmos", 250, 257)]),
+            sending(vec![send("Atmos", 0, 2)]),
+            receiving(vec![receive("Atmos", 5, 3)]),
+        ] {
+            let error = mapping.check().unwrap_err();
+            assert!(matches!(error, MappingError::StreamRangeOutside { .. }));
+            assert!(error.to_string().contains("\"Atmos\""), "{error}");
+        }
     }
 
     #[test]
