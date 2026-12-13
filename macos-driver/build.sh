@@ -9,8 +9,9 @@
 # The plug-in is built into target/bundle, a target directory nothing else
 # uses, so no other build (a test build, which turns on the plug-in's
 # test-hooks feature) can replace the library between the build and the
-# copy. The copied binary is then refused, and removed, if it carries the
-# test hooks' text or exports anything but ParadisoCard_Create.
+# copy. The bundle is then refused, and the whole of build/Paradiso.driver
+# removed, if its binary carries the test hooks' text or exports anything
+# but ParadisoCard_Create, so no half-made bundle is left for install.sh.
 set -e
 cd "$(/usr/bin/dirname "$0")"
 
@@ -60,10 +61,11 @@ mkdir -p "$B/Contents/MacOS"
 cp Info.plist "$B/Contents/Info.plist"
 cp "$T/release/libparadiso_card_plugin.dylib" "$B/Contents/MacOS/Paradiso"
 if ! check "$B/Contents/MacOS/Paradiso"; then
-    rm -f "$B/Contents/MacOS/Paradiso"
-    echo "refusing the bundle: its binary is removed; build.sh builds it without test hooks" >&2
+    rm -rf "$B"
+    echo "refusing the bundle: $B is removed; build.sh builds it without test hooks" >&2
     exit 1
 fi
-codesign --force --sign - "$B"
-codesign --verify --verbose "$B"
+/usr/bin/codesign --force --sign - "$B"
+/usr/bin/codesign --verify --verbose "$B"
+/usr/bin/shasum -a 256 "$B/Contents/MacOS/Paradiso"
 echo "built $PWD/$B"
