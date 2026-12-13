@@ -19,8 +19,9 @@ use paradiso::ring::RingReader;
 pub trait CardIo {
     /// (inputs, outputs).
     fn channels(&self) -> (usize, usize);
-    /// The card's frame count now.
-    fn frame_now(&self) -> f64;
+    /// The card's frame count at local time `local_ns` (the library's
+    /// local clock), on the card's latest line.
+    fn frame_at(&self, local_ns: i64) -> f64;
     /// Card frame `frame` should fall at host time `local_ns` (the
     /// library's local clock), running at `ratio`.
     fn publish_line(&self, local_ns: i64, frame: f64, ratio: f64);
@@ -117,11 +118,24 @@ impl Line {
     /// [`RESYNC_FRAMES`] from the line it drops back to settling and counts
     /// a resync.
     ///
-    /// Read `now_local_ns` just before the call: the card's frame is read
-    /// inside it, and the two are taken as the same instant.
+    /// The card's frame is taken at `now_local_ns` itself, so the rate is
+    /// measured against exactly the times given. A card frame that is not a
+    /// number is no reading: the line settles (counting one resync if it was
+    /// locked), publishes nothing and measures nothing until the card reads
+    /// again.
     pub fn tick(&mut self, card: &dyn CardIo, model: &ClockModel, now_local_ns: i64) -> LineState {
         let ratio = 1.0 + model.drift;
-        let card_now = card.frame_now();
+        let card_now = card.frame_at(now_local_ns);
+        if !card_now.is_finite() {
+            if self.offset.is_some() {
+                self.unlock();
+            } else {
+                self.held = 0;
+                self.newest = 0;
+                self.calm_since = None;
+            }
+            return LineState::Settling;
+        }
         let (media, fraction) = MEDIA.position(model.ptp_ns(now_local_ns));
 
         if let Some(offset) = self.offset {
@@ -222,6 +236,9 @@ pub struct InputFeed {
 /// card's width writes nothing. `scratch` holds one read from a feed's ring;
 /// one smaller than the block is used in pieces. A `block` shorter than
 /// `frames` frames is filled as far as it goes.
+///
+/// Returns how many feeds were left silent because `scratch` cannot hold
+/// one of their frames.
 pub fn assemble_inputs(
     line: &Line,
     feeds: &mut [InputFeed],
@@ -230,16 +247,17 @@ pub fn assemble_inputs(
     frames: usize,
     block: &mut [f32],
     scratch: &mut [f32],
-) {
+) -> usize {
     if card_inputs == 0 {
-        return;
+        return 0;
     }
     let frames = frames.min(block.len() / card_inputs);
     let block = &mut block[..frames * card_inputs];
     block.fill(0.0);
     let Some(media_first) = line.media_frame(first as i64) else {
-        return;
+        return 0;
     };
+    let mut skipped = 0;
     for feed in feeds {
         let width = feed.channels;
         let past_card = feed
@@ -251,6 +269,7 @@ pub fn assemble_inputs(
         }
         let piece = scratch.len() / width;
         if piece == 0 {
+            skipped += 1;
             continue;
         }
         let start = feed
@@ -270,6 +289,7 @@ pub fn assemble_inputs(
             done += n;
         }
     }
+    skipped
 }
 
 /// Frames of the card's output an [`OutputHistory`] holds: 200 ms.
@@ -360,7 +380,10 @@ impl OutputHistory {
         }
         let mut real = 0;
         for (index, dest) in out.chunks_exact_mut(n).enumerate() {
-            let at = frame + index as i64;
+            // Past the last frame number: not held.
+            let Some(at) = frame.checked_add(index as i64) else {
+                continue;
+            };
             if at < 0 || (at as u64) < self.start || at as u64 >= self.end {
                 continue;
             }
@@ -397,6 +420,8 @@ mod tests {
         ratio: f64,
         line: Option<(i64, f64, f64)>,
         now: i64,
+        /// Gives a frame that is not a number, as a broken card might.
+        broken: bool,
     }
 
     impl Fake {
@@ -414,6 +439,7 @@ mod tests {
                     ratio: 1.0,
                     line: None,
                     now: local_ns,
+                    broken: false,
                 }),
             }
         }
@@ -442,15 +468,32 @@ mod tests {
         fn ratio(&self) -> f64 {
             self.state.borrow().ratio
         }
+
+        /// The card's frame at the time it was last advanced to.
+        fn frame_now(&self) -> f64 {
+            let s = self.state.borrow();
+            s.frame_on(s.now)
+        }
+
+        fn frame_on(&self, t: i64) -> f64 {
+            self.state.borrow().frame_on(t)
+        }
+
+        fn break_frames(&self, broken: bool) {
+            self.state.borrow_mut().broken = broken;
+        }
     }
 
     impl CardIo for FakeCard {
         fn channels(&self) -> (usize, usize) {
             (6, 6)
         }
-        fn frame_now(&self) -> f64 {
+        fn frame_at(&self, local_ns: i64) -> f64 {
             let s = self.state.borrow();
-            s.frame_on(s.now)
+            if s.broken {
+                return f64::NAN;
+            }
+            s.frame_on(local_ns)
         }
         fn publish_line(&self, local_ns: i64, frame: f64, ratio: f64) {
             self.state.borrow_mut().line = Some((local_ns, frame, ratio));
@@ -621,6 +664,57 @@ mod tests {
     }
 
     #[test]
+    fn the_card_is_read_at_the_time_the_tick_is_given() {
+        let card = FakeCard::new(START, 1_000.0);
+        // The card's own clock has moved on past the tick's time.
+        card.advance(START + 5 * TICK_NS);
+        let mut line = Line::new();
+        line.tick(&card, &model(0.0), START + TICK_NS);
+        let (at, frame, _) = card.state.borrow().line.unwrap();
+        assert_eq!(at, START + TICK_NS);
+        assert_eq!(frame, card.frame_on(START + TICK_NS));
+        assert_ne!(frame, card.frame_now());
+    }
+
+    #[test]
+    fn a_card_frame_that_is_not_a_number_counts_one_resync_and_publishes_nothing() {
+        let card = FakeCard::new(START, 3_000_000.0);
+        let model = model(30e-6);
+        let mut line = Line::new();
+        let (mut now, state) = run(
+            &mut line,
+            &card,
+            &model,
+            START,
+            START + 20 * SECOND,
+            LineState::Locked,
+        );
+        assert_eq!(state, LineState::Locked);
+        let published = card.state.borrow().line;
+        card.break_frames(true);
+        for _ in 0..500 {
+            now += TICK_NS;
+            card.advance(now);
+            assert_eq!(line.tick(&card, &model, now), LineState::Settling);
+            assert_eq!(card.state.borrow().line, published, "a line was published");
+        }
+        assert_eq!(line.resyncs(), 1);
+        assert_eq!(line.card_frame(0), None);
+        // A card that reads again settles again, with no more resyncs.
+        card.break_frames(false);
+        let (_, state) = run(
+            &mut line,
+            &card,
+            &model,
+            now,
+            now + 20 * SECOND,
+            LineState::Locked,
+        );
+        assert_eq!(state, LineState::Locked);
+        assert_eq!(line.resyncs(), 1);
+    }
+
+    #[test]
     fn unlock_counts_a_resync_and_settles_again() {
         let card = FakeCard::new(START, 3_000_000.0);
         let model = model(30e-6);
@@ -764,7 +858,7 @@ mod tests {
         let mut block = vec![7.0f32; frames * 6];
         // Smaller than the block: the rings are read in pieces.
         let mut scratch = vec![0.0f32; 2 * 64];
-        assemble_inputs(
+        let skipped = assemble_inputs(
             &line,
             &mut feeds,
             6,
@@ -773,6 +867,7 @@ mod tests {
             &mut block,
             &mut scratch,
         );
+        assert_eq!(skipped, 0);
         for (i, frame) in block.as_chunks::<6>().0.iter().enumerate() {
             let ts_a = start_a.wrapping_add(i as u32);
             let ts_b = start_b.wrapping_add(i as u32);
@@ -828,6 +923,28 @@ mod tests {
         assert_eq!(block[0], value(0, 1_000, 0));
     }
 
+    #[test]
+    fn a_feed_wider_than_the_scratch_is_silent_and_counted() {
+        let mut feeds = [
+            feed(0, 0, (0, 0), 1_000, 100),
+            feed(1, 2, (0, 0), 1_000, 100),
+        ];
+        let mut block = vec![7.0f32; 64 * 6];
+        // Less than one frame of a two-channel feed.
+        let mut scratch = vec![0.0f32; 1];
+        let skipped = assemble_inputs(
+            &locked(0),
+            &mut feeds,
+            6,
+            1_000,
+            64,
+            &mut block,
+            &mut scratch,
+        );
+        assert_eq!(skipped, 2);
+        assert!(block.iter().all(|&s| s == 0.0));
+    }
+
     fn output(frame: u64, channel: usize) -> f32 {
         (frame % 1_000_000) as f32 + 1.0 + channel as f32 * 0.25
     }
@@ -870,6 +987,10 @@ mod tests {
         assert!(out.iter().all(|&s| s == 0.0));
         // Negative frames are never held.
         assert_eq!(history.take(-20, 40, 0, 2, &mut out), 0);
+        // Nor frames past the last a frame number can name.
+        out.fill(9.0);
+        assert_eq!(history.take(i64::MAX - 5, 40, 0, 2, &mut out), 0);
+        assert!(out.iter().all(|&s| s == 0.0));
 
         // Pushed on until the first frames are too old.
         let mut at = 1_200u64;

@@ -1,12 +1,16 @@
 //! `paradiso`: discover streams, check the PTP clock, receive to a WAV file,
 //! and send a test tone.
 
-// The card command, a later task, uses the bridge; until then only its tests do.
-#[allow(dead_code)]
+// The Mac sound card command's parts; only macOS has the card, but they
+// are built and tested everywhere.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod bridge;
 mod card;
-// The card command, a later task, uses the mapping; until then nothing does.
-#[allow(dead_code)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod card_report;
+#[cfg(target_os = "macos")]
+mod mac_card;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod mapping;
 mod wav;
 
@@ -193,6 +197,43 @@ enum Command {
         #[arg(long)]
         seconds: Option<u64>,
     },
+    /// Put streams on the Mac sound card's inputs and send its outputs,
+    /// with the card on the network's clock (macOS)
+    Card {
+        /// A mapping file (TOML) of the streams and the card's size
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Receive a stream onto input channels: "NAME@1-8" (repeatable)
+        #[arg(long, value_name = "NAME@CHANNELS")]
+        receive: Vec<String>,
+        /// Send output channels as a stream: "NAME@1-2" (repeatable)
+        #[arg(long, value_name = "NAME@CHANNELS")]
+        send: Vec<String>,
+        /// The card's input channels (default: as it is, grown to fit)
+        #[arg(long)]
+        inputs: Option<u32>,
+        /// The card's output channels (default: as it is, grown to fit)
+        #[arg(long)]
+        outputs: Option<u32>,
+        /// Run without a PTP master: sends are timed by this Mac's clock
+        #[arg(long)]
+        free_run: bool,
+        /// Time received streams from their own packets and ignore PTP: for
+        /// Wi-Fi
+        #[arg(long)]
+        stream_clock: bool,
+        /// With the stream clock, follow changes in the network's delay ten
+        /// times more slowly
+        #[arg(long)]
+        hold_delay: bool,
+        /// Delay from a received sample's timestamp to the card's input
+        /// (default: 10, or 250 when timed from the stream's packets)
+        #[arg(long)]
+        link_offset_ms: Option<f64>,
+        /// Stop after this long (default: until Ctrl-C)
+        #[arg(long)]
+        seconds: Option<u64>,
+    },
 }
 
 fn main() {
@@ -339,6 +380,62 @@ fn run(cli: Cli) -> Result<()> {
             send(
                 interface, options, name, dest, port, channels, source, free_run, seconds,
             )
+        }
+        #[cfg(target_os = "macos")]
+        Command::Card {
+            file,
+            receive,
+            send,
+            inputs,
+            outputs,
+            free_run,
+            stream_clock,
+            hold_delay,
+            link_offset_ms,
+            seconds,
+        } => mac_card::run(
+            interface,
+            options,
+            lookup,
+            mac_card::CardArgs {
+                file,
+                receives: receive,
+                sends: send,
+                inputs,
+                outputs,
+                free_run,
+                stream_clock,
+                hold_delay,
+                link_offset_ms,
+                seconds,
+            },
+        ),
+        #[cfg(not(target_os = "macos"))]
+        Command::Card {
+            file,
+            receive,
+            send,
+            inputs,
+            outputs,
+            free_run,
+            stream_clock,
+            hold_delay,
+            link_offset_ms,
+            seconds,
+        } => {
+            let _ = (
+                file,
+                receive,
+                send,
+                inputs,
+                outputs,
+                free_run,
+                stream_clock,
+                hold_delay,
+                link_offset_ms,
+                seconds,
+            );
+            Err(card_report::NOT_MACOS.into())
         }
     }
 }

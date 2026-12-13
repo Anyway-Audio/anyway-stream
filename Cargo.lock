@@ -796,6 +796,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "paradiso-card"
+version = "0.1.0-alpha.2"
+dependencies = [
+ "libc",
+ "paradiso-card-layout",
+]
+
+[[package]]
+name = "paradiso-card-layout"
+version = "0.1.0-alpha.2"
+
+[[package]]
 name = "paradiso-cli"
 version = "0.1.0-alpha.2"
 dependencies = [
@@ -803,6 +815,7 @@ dependencies = [
  "ctrlc",
  "paradiso",
  "paradiso-audio",
+ "paradiso-card",
  "pipewire",
  "serde",
  "toml 0.8.23",

@@ -15,5 +15,5 @@ name = "paradiso-card"
 path = "src/main.rs"
 
 [dependencies]
-paradiso-card = { path = "../card" }
+paradiso-card = { path = "../card", version = "0.1.0-alpha.2" }
 libc = "0.2"
