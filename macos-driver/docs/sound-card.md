@@ -306,8 +306,9 @@ Everything measured above this section was measured on the earlier build. What c
   the same ramp, a run at up to +600 ppm to work off the 106 frames lost on
   the way up, then under 1 frame and 1 ppm from about 40 s on, with no
   ringing; with the owner gone, the rate falls 20 ppm a period to exactly
-  0 (25 periods from +500), never below. The plug-in runs only when Core
-  Audio asks for a zero timestamp; each ask steps every period since the
+  0 (25 periods from +500), never below. This build's plug-in runs only when Core
+  Audio asks for a zero timestamp (the build of 2026-12-13, "The clock with
+  no program" below, also steps it with no IO); each ask steps every period since the
   last one by itself, each at its own rate, so for gaps of up to 64 periods
   the card's timeline is identical, period for period, to one asked every
   period (a test checks this against random gaps), whatever the cadence:
@@ -389,8 +390,9 @@ prints one status line: the clock, resyncs, the card's input frames missing
 and the owner's lead, and for each stream its packets a second, lost and
 late packets and peak, or why it is silent.
 
-**The command locks only once a program uses the card.** The plug-in's clock
-moves only while some program plays or records through the card (Core Audio
+**The command locks only once a program uses the card** (true of the
+plug-in installed for these runs, the build of 2026-12-12). That plug-in's
+clock moves only while some program plays or records through the card (Core Audio
 asks it for timestamps only then), so the command cannot settle the card on
 the network's clock before that: it prints "settling on PTP", and after 10 s
 "waiting for a program to use the card". Start the program, then judge. In
@@ -399,10 +401,11 @@ runs started about 4 s after the previous bench had stopped, the line had
 locked before the new bench began; why was not looked into. The likely
 cause, from reading the code and not from a run: the card's frame is
 extrapolated from its last zero timestamp without limit while the card is
-idle, and the plug-in's rate does not decay without IO, so a few seconds
+idle, and that plug-in's rate does not decay without IO, so a few seconds
 after a previous run the idle card still reads as running at the network's
 rate and the line measures as settled. A plug-in that
-moves its clock without IO would remove the wait; it is not built.
+moves its clock without IO would remove the wait: it is now built ("The
+clock with no program" below) but not installed or measured.
 
 What was run, on this Mac (the one in "Measured", macOS 27.2.1), on the
 wired USB 2.5 Gb adapter en3 (`--interface <wired address>`) on the same
@@ -642,6 +645,91 @@ a loaded Mac they are where a stall would come from.
 - A Wi-Fi receive: `paradiso --interface <Wi-Fi address> card --stream-clock
   --receive "NAME@1-2"` with a program recording from the card.
 
+## The clock with no program (built 2026-12-13, NOT installed)
+
+Built on branch `card-overnight` on 2026-12-13. **Built and tested in
+process only: it is not installed, and nothing in this section was measured
+live.** The installed plug-in is still the 2026-12-12 build ("This build"
+above), and everything measured in this document was measured on that one
+or an earlier one.
+
+What changed:
+
+- **The clock runs with no program using the card.** A thread of the
+  plug-in's own ("paradiso-card-clock"), started at Initialize, wakes every
+  quarter of a zero period (85 ms) and steps the clock when no program runs
+  IO, as GetZeroTimeStamp does during IO: the published card time is never
+  more than about 1.25 periods (0.43 s) old, the rate follows the owner's
+  target at 20 ppm a period (correction cap 100 ppm) and comes home at the
+  same slew when the owner goes, all with no program open. When a program
+  starts IO, Core Audio's zero timestamps carry on along the same timeline:
+  the frame and host-time pairs it gets after an idle stretch are the ones a
+  card asked every period would have given (a test checks this against a
+  reference clock); no step and no new seed.
+- **Who steps the clock.** One claim (an atomic flag): its holder alone
+  steps the clock, publishes the card time and records the zero timestamp.
+  GetZeroTimeStamp and the thread only ever try for it with a
+  compare-exchange and never wait; a GetZeroTimeStamp that loses returns
+  the last zero timestamp recorded, the thread that loses tries again at its
+  next wake. The thread does not try while a program has IO started, unless
+  the latest zero timestamp is more than two periods old (Core Audio stopped
+  asking). A channel change takes the claim while it changes the generation
+  and the seed. The clock steps exactly the periods that ended since its
+  latest zero timestamp, so no order of these calls steps a period twice or
+  skips one (a stress test with IO starting and stopping under a busy
+  thread checks it, and fails against a claim released by a loser). The
+  rule is written out in `plugin/src/io.rs`.
+- **A long gap.** The host clock (`mach_absolute_time`) does not count
+  while the Mac sleeps, so sleep is no gap. A thread held off for longer
+  than 64 periods (22 s) gets the existing rule: the oldest periods at the
+  rate in force, the last 64 one at a time (bringing the rate home if the
+  owner is gone meanwhile); the frame count stays whole periods and never
+  goes back. Tested at ten hours.
+- **Idle cost:** one wake every 85 ms, a few atomic loads, and once a period
+  one step of the clock: microseconds. Nothing in the shared memory can make
+  it loop or spin: its waits are its own and the clock's step is bounded.
+- **If the thread cannot be made** the card works as earlier builds did (the
+  clock moves only during IO), and its status says "the clock moves only
+  during IO: no ticker thread".
+- **A UID lookup** ('uidd') whose qualifier is not a CFString now finds
+  nothing; before, it aborted the plug-in's process.
+- **`paradiso card`** has no change of logic. Its "waiting for a program to
+  use the card" reason (shown when the card time is more than 1 s old) stays
+  right against the 2026-12-12 plug-in, and cannot show against this one
+  while it runs, since its card time is never more than about 0.43 s old. A
+  14 s run of `paradiso card --free-run --receive` (a stream that does not
+  exist: nothing played or sent) against the installed old plug-in owned
+  the card and released it as before.
+
+Built with `macos-driver/build.sh` at 2026-12-13 01:49 EST from commit
+8ab8b68: `macos-driver/build/Paradiso.driver`, ready for `install.sh` (the
+binary's SHA-256 begins db30f0f745abf0e8). Installing it restarts Core
+Audio.
+
+To measure after the reinstall, with no program using the card unless
+said:
+
+1. **Lock time of `paradiso card` with no program open:** start it as in
+   "Loops on one Mac" (domain 100, this Mac the clock, and domain 0 on the
+   AVIO's clock) and time from the start to the first status line that is
+   no longer "settling". Expected: a few seconds after PTP locks, and never
+   "waiting for a program to use the card".
+2. **The +500 ppm ramp with no program open:** `paradiso-card clock 500`,
+   `paradiso-card status` every 0.3 s, no bench: +20 ppm each 0.34 s to
+   +500.0 in about 8.5 s, and after SIGINT down 20 a period to exactly 0.0,
+   never below; `frame now` advancing throughout.
+3. **A loop exact from the first callback:** with `paradiso card --send
+   "NAME@R" --receive "NAME@R'"` already locked, start `bench loop --steps24
+   --seconds 60`. Expected: zero frames only for the first round trip (480
+   card frames plus the bench's own buffer each way), then every frame
+   exact, against the 1,504 to 322,176 zero frames before the lock in "Loops
+   on one Mac".
+4. **Idle CPU of the driver helper:** with no program and no owner,
+   `ps -o time=` of "Core Audio Driver (Paradiso.driver)" over 60 s (as in
+   the channel-count table above). Expected: indistinguishable from 0 %.
+   Also check `paradiso-card status` shows `frame now` moving and the rate
+   at +0.0.
+
 ## Known gaps
 
 - **The latency margins are constants.** The owner's input lead (144 frames)
@@ -653,8 +741,10 @@ a loaded Mac they are where a stall would come from.
   another layout must be refused, so every change to it raises
   `LAYOUT_VERSION`.
 - **The one-hour run:** not done (see "Five minutes").
-- **The card's clock moves only during IO**, so `paradiso card` settles
-  only once a program uses the card (see "With the paradiso command").
+- **On the installed plug-in (2026-12-12) the card's clock moves only
+  during IO**, so `paradiso card` settles only once a program uses the card
+  (see "With the paradiso command"). The build that moves it always ("The
+  clock with no program") is built and tested in process, not installed.
 - **A stream timed by its own packets goes silent when PTP takes the card**
   (it would need resampling, not built).
 - **The card's shared memory is open to every local user account on the

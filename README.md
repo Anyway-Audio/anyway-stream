@@ -129,8 +129,9 @@ the card following the network's PTP clock so nothing is resampled. On a
 wired network, following the AVIO's clock, a stream sent from the card's
 outputs and received back onto its inputs came back bit for bit from the
 lock to the end of a ten-minute run, with the AVIO's own stream received
-beside it. The card's clock only moves while a program uses the card, so
-the command locks only then. On the Wi-Fi network tried, the PTP lock was
+beside it. On the card installed so far its clock only moves while a program
+uses the card, so the command locks only then; a build whose clock always
+runs is made and tested in process but not yet installed. On the Wi-Fi network tried, the PTP lock was
 too noisy for the card to follow and sends stayed silent. The card's shared
 memory is open to every local user account (mode 0666), so it is for
 single-user Macs for now. Not yet tried with a program other than a test client, or with
