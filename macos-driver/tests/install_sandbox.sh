@@ -1,0 +1,269 @@
+#!/bin/sh
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Checks install.sh's logic against fake bundles in a sandbox folder, never
+# against the system: install.sh runs only with its test seam,
+#   install.sh --sandbox DIR
+# which refuses root and any folder under /Library (see the top of
+# install.sh). Run by hand, as yourself (not root), from anywhere:
+#   sh macos-driver/tests/install_sandbox.sh [BASE]
+# BASE (made if missing; by default a new folder from mktemp -d) gets one
+# sandbox per case and the fixtures. It needs the command-line tools (clang,
+# codesign, nm, strings) and builds nothing of the driver: the fake bundles
+# hold a tiny dylib compiled here and are ad-hoc signed. Prints a PASS or FAIL
+# line per check and exits 1 if any check failed.
+CDPATH=
+set -eu
+TESTS="$(cd "$(/usr/bin/dirname "$0")" && pwd)"
+D="$(cd "$TESTS/.." && pwd)"
+INSTALL="$D/install.sh"
+BUILD="$D/build.sh"
+if [ "$(/usr/bin/id -u)" -eq 0 ]; then
+    echo "run this as yourself, not as root" >&2
+    exit 2
+fi
+if [ $# -ge 1 ]; then
+    /bin/mkdir -p "$1"
+    BASE="$(cd "$1" && pwd -P)"
+else
+    BASE="$(cd "$(/usr/bin/mktemp -d)" && pwd -P)"
+fi
+case "$BASE" in
+    / | /Library | /Library/* | /System | /System/*)
+        echo "$BASE is a system folder: refusing" >&2
+        exit 2
+        ;;
+esac
+echo "sandboxes in $BASE"
+FAILS=0
+pass() { echo "PASS: $1"; }
+SHOWN=
+fail() {
+    echo "FAIL: $1"
+    FAILS=$((FAILS + 1))
+    # What install.sh printed, once per sandbox.
+    if [ "${S:-}" != "$SHOWN" ] && [ -f "${S:-}/out" ]; then
+        SHOWN="$S"
+        /usr/bin/tail -n 8 "$S/out" | /usr/bin/sed 's/^/    | /'
+    fi
+}
+# check DESCRIPTION COMMAND...: PASS if the command succeeds.
+check() {
+    WHAT="$1"
+    shift
+    if "$@"; then pass "$WHAT"; else fail "$WHAT"; fi
+}
+
+# Fixtures: dylibs (A, B, C are three different good builds) and bundles.
+FIX="$BASE/fixtures"
+/bin/rm -rf "$FIX"
+/bin/mkdir -p "$FIX"
+cc_lib() { # NAME SOURCE
+    printf '%s\n' "$2" >"$FIX/$1.c"
+    /usr/bin/clang -dynamiclib -o "$FIX/$1.dylib" "$FIX/$1.c"
+}
+cc_lib A 'int ParadisoCard_Create(void) { return 1; }'
+cc_lib B 'int ParadisoCard_Create(void) { return 2; }'
+cc_lib C 'int ParadisoCard_Create(void) { return 3; }'
+cc_lib hooks 'int ParadisoCard_Create(void) { volatile const char *t = "a ticker panic for a test"; return t[0]; }'
+cc_lib hooks2 'int ParadisoCard_Create(void) { volatile const char *t = "spawn refused for a test"; return t[0]; }'
+cc_lib exports 'int ParadisoCard_Create(void) { return 0; } int ParadisoCard_Other(void) { return 1; }'
+cc_lib noexport '__attribute__((visibility("hidden"))) int ParadisoCard_Create(void) { return 0; }'
+mk_bundle() { # NAME DYLIB
+    B="$FIX/$1.driver"
+    /bin/mkdir -p "$B/Contents/MacOS"
+    /bin/cp "$FIX/$2.dylib" "$B/Contents/MacOS/Paradiso"
+    /bin/cp "$D/Info.plist" "$B/Contents/Info.plist"
+    /usr/bin/codesign --force --sign - "$B" 2>/dev/null
+}
+for N in A B C hooks hooks2 exports noexport; do
+    mk_bundle "$N" "$N"
+done
+# C with a symbolic link inside, signed with it.
+mk_bundle Clink C
+/bin/mkdir -p "$FIX/Clink.driver/Contents/Resources"
+/bin/ln -s /tmp "$FIX/Clink.driver/Contents/Resources/link"
+/usr/bin/codesign --force --sign - "$FIX/Clink.driver" 2>/dev/null
+
+# new_sandbox NAME [SAVED INSTALLED SOURCE]: a fresh sandbox; each of the
+# three is a fixture name or - for none.
+new_sandbox() {
+    S="$BASE/$1"
+    /bin/rm -rf "$S"
+    /bin/mkdir -p "$S/build" "$S/Plug-Ins"
+    P="$S/Plug-Ins"
+    if [ "${2:--}" != - ]; then /bin/cp -R "$FIX/$2.driver" "$P/Paradiso.driver.previous"; fi
+    if [ "${3:--}" != - ]; then
+        /bin/mkdir -p "$P/HAL"
+        /bin/cp -R "$FIX/$3.driver" "$P/HAL/Paradiso.driver"
+    fi
+    if [ "${4:--}" != - ]; then /bin/cp -R "$FIX/$4.driver" "$S/build/Paradiso.driver"; fi
+}
+# run_install [ENV=VALUE...]: runs install.sh on the sandbox $S; RC is its
+# exit code, $S/out what it printed.
+run_install() {
+    RC=0
+    /usr/bin/env "$@" /bin/sh "$INSTALL" --sandbox "$S" >"$S/out" 2>&1 || RC=$?
+}
+# run_install_waiting POINT ACTION [ENV=VALUE...]: as run_install with
+# PARADISO_TEST_WAIT=POINT; when the script waits there, runs the shell
+# function ACTION, then lets it go on.
+run_install_waiting() {
+    WPOINT="$1"
+    ACTION="$2"
+    shift 2
+    RC=0
+    # A job started with & ignores SIGINT, and a shell cannot trap a signal
+    # ignored when it started: perl puts SIGINT back to its default first,
+    # so that PARADISO_TEST_STOP's Ctrl-C reaches install.sh's trap.
+    /usr/bin/env PARADISO_TEST_WAIT="$WPOINT" "$@" /usr/bin/perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV or die' /bin/sh "$INSTALL" --sandbox "$S" >"$S/out" 2>&1 &
+    PID=$!
+    N=0
+    while [ ! -e "$S/wait.$WPOINT" ] && [ $N -lt 300 ] && /bin/kill -0 "$PID" 2>/dev/null; do
+        /bin/sleep 0.1
+        N=$((N + 1))
+    done
+    if [ -e "$S/wait.$WPOINT" ]; then
+        "$ACTION"
+        /bin/rm -f "$S/wait.$WPOINT"
+    else
+        echo "  (install.sh never reached the point $WPOINT)" >>"$S/out"
+    fi
+    wait "$PID" || RC=$?
+}
+is() { /usr/bin/diff -r "$1" "$FIX/$2.driver" >/dev/null 2>&1; } # PATH FIXTURE: same tree
+whole() { [ -f "$1/Contents/Info.plist" ] && [ -f "$1/Contents/MacOS/Paradiso" ] && /usr/bin/codesign --verify "$1" 2>/dev/null; }
+absent() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
+no_leftovers() {
+    absent "$P/.Paradiso.driver.new" && absent "$P/.Paradiso.driver.old" &&
+        absent "$P/.Paradiso.driver.previous.new" && absent "$P/.Paradiso.driver.previous.old"
+}
+failed() { [ "$RC" -ne 0 ]; }
+ok() { [ "$RC" -eq 0 ]; }
+said() { /usr/bin/grep -F -e "$1" "$S/out" >/dev/null; }
+
+echo "== installs"
+new_sandbox clean - - C
+run_install
+check "clean install into an empty sandbox: exit 0" ok
+check "clean install: the driver is the new bundle" is "$P/HAL/Paradiso.driver" C
+check "clean install: no saved copy, no leftovers" sh -c '[ ! -e "$1" ]' - "$P/Paradiso.driver.previous"
+check "clean install: no leftovers" no_leftovers
+
+new_sandbox over A B C
+run_install
+check "install over B (saved A): exit 0" ok
+check "install over B: the driver is C" is "$P/HAL/Paradiso.driver" C
+check "install over B: B is the saved copy" is "$P/Paradiso.driver.previous" B
+check "install over B: no leftovers" no_leftovers
+
+new_sandbox same A C C
+run_install
+check "repeat install of the same build: exit 0" ok
+check "repeat install: the saved copy is still A" is "$P/Paradiso.driver.previous" A
+
+echo "== finding 1: a new bundle that fails its check leaves saved and installed as they were"
+spoil_binary() { printf 'x' >>"$P/.Paradiso.driver.new/Contents/MacOS/Paradiso"; }
+new_sandbox f1 A B C
+run_install_waiting copied spoil_binary
+check "f1: refused" failed
+check "f1: installed is still B" is "$P/HAL/Paradiso.driver" B
+check "f1: saved is still A" is "$P/Paradiso.driver.previous" A
+check "f1: no leftovers" no_leftovers
+
+echo "== finding 2: an interrupt in the save never loses the only whole saved copy"
+for POINT in save-made save-aside save-placed; do
+    new_sandbox "f2-$POINT" A B C
+    run_install PARADISO_TEST_STOP="$POINT"
+    check "f2 $POINT: stopped" failed
+    check "f2 $POINT: the saved copy is whole" whole "$P/Paradiso.driver.previous"
+    check "f2 $POINT: saved is still A" is "$P/Paradiso.driver.previous" A
+    check "f2 $POINT: installed is still B" is "$P/HAL/Paradiso.driver" B
+    check "f2 $POINT: no leftovers" no_leftovers
+done
+# An interrupt while the copy being replaced is removed: what is being
+# removed is made half-deleted first (its Info.plist gone), then Ctrl-C.
+half_delete() {
+    if [ -d "$P/.Paradiso.driver.previous.old" ]; then
+        /bin/rm -f "$P/.Paradiso.driver.previous.old/Contents/Info.plist"
+    else
+        /bin/rm -f "$P/Paradiso.driver.previous/Contents/Info.plist"
+    fi
+}
+new_sandbox f2-save-removing A B C
+run_install_waiting save-removing half_delete PARADISO_TEST_STOP=save-removing
+check "f2 save-removing: stopped" failed
+check "f2 save-removing: the saved copy is whole" whole "$P/Paradiso.driver.previous"
+check "f2 save-removing: saved is B, the driver C replaced" is "$P/Paradiso.driver.previous" B
+check "f2 save-removing: installed is C" is "$P/HAL/Paradiso.driver" C
+check "f2 save-removing: no leftovers" no_leftovers
+new_sandbox f2-putback A - -
+run_install PARADISO_TEST_ONLY=check-saved
+check "f2 put-back: accepts a whole saved copy" ok
+/bin/rm "$P/Paradiso.driver.previous/Contents/Info.plist"
+run_install PARADISO_TEST_ONLY=check-saved
+check "f2 put-back: refuses a saved copy missing Info.plist" failed
+new_sandbox f2-putback-sig A - -
+/bin/rm -r "$P/Paradiso.driver.previous/Contents/_CodeSignature"
+run_install PARADISO_TEST_ONLY=check-saved
+check "f2 put-back: refuses a saved copy missing _CodeSignature" failed
+
+echo "== finding 3: an interrupt after the swap says the new driver is in place"
+new_sandbox f3 A B C
+run_install PARADISO_TEST_STOP=swapped
+check "f3: stopped" failed
+check "f3: installed is C" is "$P/HAL/Paradiso.driver" C
+check "f3: says the new driver is in place" said "the new driver is in place"
+check "f3: says to restart Core Audio" said "killall coreaudiod"
+check "f3: does not say the old one is in place" sh -c '! /usr/bin/grep -F "the old one" "$1" >/dev/null' - "$S/out"
+check "f3: no leftovers" no_leftovers
+
+echo "== finding 4: the root-owned copy must be the whole tree that was checked"
+spoil_plist() { printf '<!-- changed -->\n' >>"$P/.Paradiso.driver.new/Contents/Info.plist"; }
+add_unsealed() { printf 'x\n' >"$P/.Paradiso.driver.new/Contents/.DS_Store"; }
+add_link() {
+    /bin/mkdir -p "$P/.Paradiso.driver.new/Contents/Resources"
+    /bin/ln -s /tmp "$P/.Paradiso.driver.new/Contents/Resources/link"
+}
+for ACTION in spoil_plist add_unsealed add_link; do
+    new_sandbox "f4-$ACTION" A B C
+    run_install_waiting copied "$ACTION"
+    check "f4 $ACTION in the copy: refused" failed
+    check "f4 $ACTION in the copy: installed is still B" is "$P/HAL/Paradiso.driver" B
+    check "f4 $ACTION in the copy: saved is still A" is "$P/Paradiso.driver.previous" A
+done
+new_sandbox f4-srclink A B Clink
+run_install
+check "f4 a symbolic link inside the bundle: refused" failed
+check "f4 a symbolic link inside the bundle: installed is still B" is "$P/HAL/Paradiso.driver" B
+
+echo "== finding 5: the installer runs no other script, and its check is build.sh's"
+LONE="$BASE/lone"
+/bin/rm -rf "$LONE"
+/bin/mkdir -p "$LONE"
+/bin/cp "$INSTALL" "$LONE/install.sh"
+new_sandbox f5-lone - - C
+RC=0
+/bin/sh "$LONE/install.sh" --sandbox "$S" >"$S/out" 2>&1 || RC=$?
+check "f5: install.sh alone in a folder (no build.sh) installs a good bundle" ok
+check "f5: and the driver is C" is "$P/HAL/Paradiso.driver" C
+shared() { /usr/bin/sed -n '/^# ---- shared check: begin/,/^# ---- shared check: end/p' "$1"; }
+SHARED_BUILD="$(shared "$BUILD")"
+SHARED_INSTALL="$(shared "$INSTALL")"
+check "f5: build.sh has the shared check" [ -n "$SHARED_BUILD" ]
+check "f5: install.sh has the same shared check, byte for byte" sh -c '[ -n "$1" ] && [ "$1" = "$2" ]' - "$SHARED_INSTALL" "$SHARED_BUILD"
+for N in C hooks hooks2 exports noexport; do
+    if /bin/sh "$BUILD" --check "$FIX/$N.driver/Contents/MacOS/Paradiso" >/dev/null 2>&1; then V1=pass; else V1=refuse; fi
+    new_sandbox "f5-$N" - - "$N"
+    run_install
+    if [ "$RC" -eq 0 ]; then V2=pass; else V2=refuse; fi
+    check "f5 fixture $N: build.sh --check ($V1) and install.sh ($V2) agree" [ "$V1" = "$V2" ]
+done
+
+echo
+if [ "$FAILS" -ne 0 ]; then
+    echo "$FAILS check(s) FAILED"
+    exit 1
+fi
+echo "all checks passed"
