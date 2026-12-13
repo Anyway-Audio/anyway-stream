@@ -4,15 +4,16 @@
 //! plays every feed as [`crate::start_playback`] plays its one stream, and
 //! sums each into the output channels its map names. A feed added on an
 //! output another feed holds crossfades with it there once its first audio
-//! plays. It needs no sound card,
-//! so it can be driven block by block from a test.
+//! plays. It needs no sound card, so it can be driven block by block from
+//! a test.
 //!
 //! Feeds come and go through a channel of [`MixerCommand`]s. Everything a
 //! feed needs is set aside by [`feed_state`] before it is sent, and a feed
 //! that is done with is sent back out on the retired channel rather than
-//! dropped, so the callback takes no lock and, once running, asks for no
-//! memory and frees none. The channels are `std::sync::mpsc::sync_channel`s:
-//! sending and receiving on a bounded channel asks for no memory.
+//! dropped, so the callback, once running, asks for no memory and frees
+//! none. The channels are `std::sync::mpsc::sync_channel`s; it takes no lock
+//! only if they are used as [`Mixer::new`] says. Sending and receiving on a
+//! bounded channel asks for no memory.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -90,6 +91,9 @@ pub struct FeedState {
     /// The feed's gain, in frames of a fade: 0 is silent, `fade_frames`
     /// full.
     level: u32,
+    /// The ring's head when it was first seen to have one: every frame
+    /// from there on was received after the stream began.
+    first_head: Option<u32>,
     /// Whether the feed has played audio, and so is fading in.
     started: bool,
     /// Whether this block's play gave the feed its first audio: earlier
@@ -123,6 +127,11 @@ impl FeedState {
     fn play(&mut self, frames: usize, play_local: i64, ahead: i64) -> bool {
         let media = self.media;
         let stream_channels = self.stream_channels;
+        // Looked for from the first block on, settling or not, so that it
+        // is as close as can be seen to the stream's first frame.
+        if self.first_head.is_none() {
+            self.first_head = self.reader.head();
+        }
         // If the clock is being updated this instant, the last answer
         // is as good.
         // A clock that has gone away is carried on from the
@@ -193,10 +202,19 @@ impl FeedState {
         shared.error_us.store(error_us as i64, Ordering::Relaxed);
         shared.resyncs.store(s.resyncs, Ordering::Relaxed);
         shared.gaps.store(s.gaps, Ordering::Relaxed);
-        // Its first audio is playing: from here it fades in.
-        if newest.is_some() && !self.started {
-            self.started = true;
-            self.just_started = true;
+        // Its first audio is playing once the whole of a block, with the
+        // resampler's reach behind it, comes from frames received: from
+        // here it fades in. Before that the block may be silence read
+        // ahead of the stream's first frame, and a fade run over silence
+        // would leave the audio to come in at full gain.
+        if !self.started {
+            if let (Some(first), Some((next, _))) = (self.first_head, self.playout.position()) {
+                let block_start = next.wrapping_sub(block);
+                if block_start.wrapping_sub(first) as i32 >= TAPS as i32 {
+                    self.started = true;
+                    self.just_started = true;
+                }
+            }
         }
         true
     }
@@ -301,6 +319,7 @@ pub fn feed_state(
         stats,
         fade_frames,
         level: 0,
+        first_head: None,
         started: false,
         just_started: false,
         sounding: false,
@@ -332,6 +351,16 @@ impl Mixer {
     /// `device_rate`. Commands come in on `commands`; feeds it is done
     /// with, removed or refused, go out on `retired`, to be dropped by
     /// whoever receives them.
+    ///
+    /// [`Mixer::render`] uses only `try_recv` and `try_send` on them, but
+    /// a channel still takes a lock to wake a thread blocked on its other
+    /// end. So for render to take no lock:
+    /// - both channels are made by `std::sync::mpsc::sync_channel` with a
+    ///   capacity greater than 0 (a capacity of 0 locks on every operation,
+    ///   and cannot be told from here);
+    /// - whoever sends commands uses `try_send`, never `send`;
+    /// - whoever drains `retired` polls it with `try_recv`, never `recv`
+    ///   or `recv_timeout`.
     pub fn new(
         device_channels: usize,
         device_rate: u32,
@@ -351,8 +380,9 @@ impl Mixer {
     /// Fills `data` (interleaved, the device's channel count) with every
     /// feed's audio. `play_local_ns` is the local time at which the
     /// block's first frame reaches the converter, `ahead_ns` how long from
-    /// now that is. Takes no lock, and asks for no memory and frees none
-    /// for blocks of up to the reserved size.
+    /// now that is. Asks for no memory and frees none for blocks of up to
+    /// the reserved size, and takes no lock when the channels are used as
+    /// [`Mixer::new`] says.
     pub fn render(&mut self, data: &mut [f32], play_local_ns: i64, ahead_ns: i64) {
         self.send_retired();
         // A refused feed has to have somewhere to wait if the retired
@@ -575,6 +605,12 @@ mod tests {
                 .unwrap();
         }
 
+        /// The last tone added sends nothing until `blocks` blocks from now.
+        fn start_late(&mut self, blocks: i64) {
+            let start = self.now_frame() + blocks * BLOCK as i64;
+            self.tones.last_mut().unwrap().next = start;
+        }
+
         fn remove(&mut self, id: u32) {
             self.commands
                 .try_send(MixerCommand::Remove(FeedId(id)))
@@ -614,6 +650,19 @@ mod tests {
 
     fn db(amplitude: f64) -> f64 {
         20.0 * amplitude.log10()
+    }
+
+    /// The largest change between samples of a cosine of freq Hz.
+    fn tone_step(freq: f64, level: f32) -> f32 {
+        (level as f64 * 2.0 * (std::f64::consts::PI * freq / RATE as f64).sin()) as f32
+    }
+
+    /// Every millisecond from `from` on has a peak of at least `floor`.
+    fn assert_no_gap(out: &[f32], from: usize, floor: f32) {
+        for (ms, window) in out[from..].as_chunks::<48>().0.iter().enumerate() {
+            let peak = window.iter().fold(0.0f32, |p, s| p.max(s.abs()));
+            assert!(peak >= floor, "peak {peak} {ms} ms on");
+        }
     }
 
     fn largest_step(samples: &[f32]) -> f32 {
@@ -726,17 +775,46 @@ mod tests {
         // No gap: both tones peak together every millisecond, and through
         // a crossfade their sum never falls below the quieter one's peak,
         // less what the gains move within that millisecond (48 of 480).
-        let floor = 0.25 * (1.0 - 48.0 / 480.0) - 1e-6;
-        for (ms, window) in out[start - BLOCK..].as_chunks::<48>().0.iter().enumerate() {
-            let peak = window.iter().fold(0.0f32, |p, s| p.max(s.abs()));
-            assert!(peak >= floor, "peak {peak} {ms} ms before or after the Add");
-        }
+        assert_no_gap(out, start - BLOCK, 0.25 * (1.0 - 48.0 / 480.0) - 1e-6);
         let error = db(amplitude(&out[out.len() - 10 * BLOCK..], 2000.0)) - db(0.25);
         assert!(error.abs() < 0.1, "second feed {error} dB off");
         assert!(
             out[first_audio + BLOCK..] == second.out[0][first_audio + BLOCK..],
             "the first feed is still heard 10 ms after the second began"
         );
+    }
+
+    #[test]
+    fn a_feed_whose_audio_comes_late_fades_in_on_its_audio() {
+        let mut bench = Bench::new(1);
+        bench.add(1, 1000.0, 0.5, 1, vec![Some(0)]);
+        // Nothing arrives until long after the card has been learned.
+        bench.start_late(SETTLED as i64);
+        bench.run(2 * SETTLED + 20);
+        let out = &bench.out[0];
+        let allowed = tone_step(1000.0, 0.5) + 1.0 / 480.0 + 1e-6;
+        let step = largest_step(out);
+        assert!(step <= allowed, "step of {step}, {allowed} allowed");
+        let error = db(amplitude(&out[out.len() - 10 * BLOCK..], 1000.0)) - db(0.5);
+        assert!(error.abs() < 0.1, "{error} dB off");
+    }
+
+    #[test]
+    fn a_later_feed_whose_audio_comes_late_leaves_no_gap() {
+        let mut bench = Bench::new(1);
+        bench.add(1, 1000.0, 0.5, 1, vec![Some(0)]);
+        bench.run(SETTLED);
+        let start = bench.out[0].len();
+        bench.add(2, 2000.0, 0.25, 1, vec![Some(0)]);
+        bench.start_late(SETTLED as i64);
+        bench.run(2 * SETTLED + 20);
+        let out = &bench.out[0];
+        assert_no_gap(out, start - BLOCK, 0.25 * (1.0 - 48.0 / 480.0) - 1e-6);
+        let allowed = tone_step(1000.0, 0.5) + tone_step(2000.0, 0.25) + 1.0 / 480.0 + 1e-6;
+        let step = largest_step(&out[start - BLOCK..]);
+        assert!(step <= allowed, "step of {step}, {allowed} allowed");
+        let error = db(amplitude(&out[out.len() - 10 * BLOCK..], 2000.0)) - db(0.25);
+        assert!(error.abs() < 0.1, "second feed {error} dB off");
     }
 
     #[test]
