@@ -174,6 +174,11 @@ enum Command {
         /// builds with the `pipewire` feature)
         #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "Paradiso")]
         card: Option<String>,
+        /// With --card, how long each of the card's cycles is: the time
+        /// a program playing to it has to produce its audio, and delay
+        /// added to it. 1 leaves a program no room to wake late
+        #[arg(long, value_name = "MS", default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..=20))]
+        card_cycle_ms: u32,
         /// Stop after this long (default: until Ctrl-C)
         #[arg(long)]
         seconds: Option<u64>,
@@ -299,10 +304,14 @@ fn run(cli: Cli) -> Result<()> {
             input_device,
             capture_delay_ms,
             card,
+            card_cycle_ms,
             seconds,
         } => {
             let source = if let Some(name) = card {
-                Source::Card { name }
+                Source::Card {
+                    name,
+                    cycle_ms: card_cycle_ms,
+                }
             } else if input || input_device.is_some() {
                 Source::Input {
                     device: input_device,
@@ -1073,6 +1082,8 @@ enum Source {
     /// What programs play to a card this sender clocks (see [`card`]).
     Card {
         name: String,
+        /// The length of the card's cycle, in packets of one millisecond.
+        cycle_ms: u32,
     },
 }
 
@@ -1198,10 +1209,16 @@ fn send(
         Source::Tone { .. } | Source::Card { .. } => None,
     };
     // A card in the sound server that runs when this loop says so: one
-    // cycle, and so one packet of audio, each time a packet is due.
+    // cycle, and so a few packets of audio, every few packets.
+    let cycle_packets = match &source {
+        Source::Card { cycle_ms, .. } => *cycle_ms,
+        _ => 1,
+    };
+    let mut cycle_due = 0u32;
     let mut card = match &source {
-        Source::Card { name } => {
-            let card = card::start(name, channels as usize, RATE, FRAMES as u32)?;
+        Source::Card { name, .. } => {
+            let (packet, cycle) = (FRAMES as u32, FRAMES as u32 * cycle_packets);
+            let card = card::start(name, channels as usize, RATE, packet, cycle)?;
             eprintln!("Programs can play to {}", card.description);
             Some(card)
         }
@@ -1251,11 +1268,15 @@ fn send(
         // is "taken" now; captured audio was taken a little while ago.
         let first_frame = match &mut capture {
             None if card.is_some() => {
-                // The block the last cycle produced was played "now" by
-                // the network's clock; then the next cycle starts.
+                // A packet of what an earlier cycle produced was played
+                // "now" by the network's clock; and every few packets the
+                // next cycle starts.
                 let card = card.as_mut().expect("checked above");
                 card.feed.take(&mut samples);
-                card.start_cycle();
+                if cycle_due == 0 && card.start_cycle() {
+                    cycle_due = cycle_packets;
+                }
+                cycle_due = cycle_due.saturating_sub(1);
                 peak = samples.iter().fold(peak, |p, s| p.max(s.abs()));
                 frame
             }
@@ -1346,7 +1367,7 @@ fn send(
                             "silent".to_string()
                         };
                         format!(
-                            " | card: {} packets without audio in time, {} blocks passed over, peak {level}",
+                            " | card: {} packets without audio in time, {} passed over, peak {level}",
                             card.feed.missed(),
                             card.feed.skipped()
                         )
