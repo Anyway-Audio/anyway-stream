@@ -31,7 +31,8 @@ use crate::rules::{
     Silence,
 };
 use crate::state::{
-    feed_map, send_outputs, BridgeError, FeedId, FeedSpec, SendId, SendSpec, NO_CLOCK_FOR_SENDS,
+    feed_map, send_outputs, BridgeError, ClockPolicy, FeedId, FeedSpec, SendId, SendSpec,
+    NO_CLOCK_FOR_SENDS,
 };
 use crate::Span;
 
@@ -76,8 +77,6 @@ pub trait Network {
         with_ptp: bool,
         options: ReceiveOptions,
     ) -> Result<Self::Session, String>;
-    /// Opens the mapping's sends under the PTP service, on `model`.
-    fn open_sends(&mut self, model: ClockModel) -> Result<Vec<Self::Send>, String>;
     /// Opens one of the host's sends on `model`, under the PTP service if
     /// `with_ptp`; gives it and its description. Its outputs were checked
     /// ([`send_outputs`]).
@@ -149,6 +148,88 @@ pub fn stop_waiting_for_sends(asked_ns: i64, now_ns: i64) -> bool {
     now_ns - asked_ns >= SENDS_BACK_NS
 }
 
+/// Whether `policy` starts a PTP service, and with what grandmaster
+/// priority (none: not a grandmaster); whether one that cannot start is
+/// done without (else the start fails).
+pub fn ptp_to_start(policy: ClockPolicy) -> Option<(Option<u8>, bool)> {
+    match policy {
+        ClockPolicy::Ptp {
+            grandmaster_priority1,
+        } => Some((grandmaster_priority1, false)),
+        ClockPolicy::PtpOrStream {
+            grandmaster_priority1,
+        }
+        | ClockPolicy::PtpOrMac {
+            grandmaster_priority1,
+        } => Some((grandmaster_priority1, true)),
+        ClockPolicy::Mac | ClockPolicy::StreamClock => None,
+    }
+}
+
+/// How long the start waits for a PTP lock under `policy` (none: it does
+/// not look), given the configured `lock_wait_secs`. Under
+/// [`ClockPolicy::Ptp`] the lock is looked for at least once.
+pub fn lock_wait(policy: ClockPolicy, lock_wait_secs: u64) -> Option<u64> {
+    match policy {
+        ClockPolicy::Ptp { .. } => Some(lock_wait_secs),
+        ClockPolicy::PtpOrStream { .. } => (lock_wait_secs > 0).then_some(lock_wait_secs),
+        ClockPolicy::PtpOrMac { .. } | ClockPolicy::Mac | ClockPolicy::StreamClock => None,
+    }
+}
+
+/// The clock the card starts on under `policy`, given whether PTP was
+/// locked at the end of the wait: [`BridgeError::NoMaster`] under
+/// [`ClockPolicy::Ptp`] without a lock.
+pub fn start_clock(policy: ClockPolicy, locked: bool) -> Result<CardClock, BridgeError> {
+    match policy {
+        ClockPolicy::Ptp { .. } if locked => Ok(CardClock::Ptp),
+        ClockPolicy::Ptp { .. } => Err(BridgeError::NoMaster),
+        ClockPolicy::PtpOrStream { .. } if locked => Ok(CardClock::Ptp),
+        ClockPolicy::PtpOrStream { .. } | ClockPolicy::StreamClock => Ok(CardClock::Waiting),
+        ClockPolicy::PtpOrMac { .. } | ClockPolicy::Mac => Ok(CardClock::Mac),
+    }
+}
+
+/// How a wait for a PTP lock at the start ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Waited {
+    Locked,
+    TimedOut,
+    /// `watch` said to give up.
+    GaveUp,
+}
+
+/// Waits up to `seconds` for the PTP service of `net` to lock. After each
+/// look that found no lock: once the time is up it stops, else it asks
+/// `watch` whether to go on (false: give up) and `pause`s (the caller
+/// sleeps there and keeps the card's heartbeat up) before the next look.
+/// With no PTP service (one that could not start) it does not look, and
+/// `watch` is never called.
+pub fn wait_for_lock<N: Network>(
+    net: &N,
+    seconds: u64,
+    mut now: impl FnMut() -> i64,
+    mut pause: impl FnMut(),
+    mut watch: impl FnMut() -> bool,
+) -> Waited {
+    if !net.has_ptp() {
+        return Waited::TimedOut;
+    }
+    let give_up = now() + seconds as i64 * 1_000_000_000;
+    loop {
+        if net.ptp_model().is_some() {
+            return Waited::Locked;
+        }
+        if now() >= give_up {
+            return Waited::TimedOut;
+        }
+        if !watch() {
+            return Waited::GaveUp;
+        }
+        pause();
+    }
+}
+
 /// What the main thread has to tell, in the order it happened: the data
 /// behind each line the program prints, not the words.
 #[derive(Clone, Debug, PartialEq)]
@@ -179,9 +260,13 @@ pub enum Told {
     /// The sends just reopened are timed by a PTP lock noisier than
     /// receives accept.
     SendsOnNoisyLock { jitter_ns: f64 },
-    /// The sends could not be opened again under PTP: tried again in
-    /// `wait_ns`.
-    ReopenFailed { error: String, wait_ns: i64 },
+    /// Send `name` could not be opened again under PTP: tried again in
+    /// `wait_ns` (with the others that failed; those that opened carry on).
+    ReopenFailed {
+        name: String,
+        error: String,
+        wait_ns: i64,
+    },
     /// `stream` is received onto `range`; `as_clock`: the card will follow
     /// its own clock once it settles.
     Receiving {
@@ -344,7 +429,6 @@ pub struct Main<N: Network> {
     pub receives: Vec<Receive<N::Session>>,
     pub to_engine: SyncSender<ToEngine<N::Send>>,
     pub outbox: Outbox<N::Send>,
-    pub has_sends: bool,
     pub reopen: Reopen,
     pub late_ptp: LatePtp,
     /// Old sends that came back after the new ones were opened: kept, not
@@ -363,8 +447,7 @@ pub struct Main<N: Network> {
     /// The model of this Mac's clock, while the card follows it
     /// ([`CardClock::Mac`]): the host's sends are opened on it.
     pub mac_model: Option<ClockModel>,
-    /// The host's sends, by send slot; none for a free slot. (The
-    /// mapping's are the program's: see `has_sends`.)
+    /// The host's sends, by send slot; none for a free slot.
     pub sends: Vec<Option<HostSend>>,
     next_feed: u32,
     next_send: u32,
@@ -378,7 +461,6 @@ impl<N: Network> Main<N> {
         clock: CardClock,
         receives: Vec<Receive<N::Session>>,
         to_engine: SyncSender<ToEngine<N::Send>>,
-        has_sends: bool,
     ) -> Main<N> {
         let mut receives = receives;
         for (slot, receive) in receives.iter_mut().enumerate() {
@@ -398,7 +480,6 @@ impl<N: Network> Main<N> {
             receives,
             to_engine,
             outbox: Outbox::new(),
-            has_sends,
             reopen: Reopen::No,
             late_ptp: LatePtp::default(),
             superseded: Vec::new(),
@@ -438,12 +519,6 @@ impl<N: Network> Main<N> {
         self.reopen_sends(now);
         self.open_waiting_sends(now);
         self.outbox.flush(&self.to_engine);
-    }
-
-    /// Whether there are sends: the mapping's, or the host's (open or
-    /// waiting for a clock).
-    pub fn has_sends(&self) -> bool {
-        self.has_sends || self.sends.iter().any(Option::is_some)
     }
 
     /// Drops something the real-time thread let go of. A send removed (by
@@ -523,9 +598,8 @@ impl<N: Network> Main<N> {
         };
         let grandmaster = self.net.ptp_grandmaster();
         self.tell(ToEngine::Clock(Clock::Source(source)));
-        let has_sends = self.has_sends();
-        let on_engine =
-            self.has_sends || self.sends.iter().flatten().any(|s| s.description.is_some());
+        let has_sends = self.sends.iter().any(Option::is_some);
+        let on_engine = self.sends.iter().flatten().any(|s| s.description.is_some());
         if on_engine {
             self.tell(ToEngine::Sends(Vec::new()));
             self.reopen = Reopen::Withdrawing { asked_ns: now };
@@ -552,9 +626,9 @@ impl<N: Network> Main<N> {
     }
 
     /// Opens the sends again under PTP once the old ones are back (or were
-    /// waited for long enough) and PTP gives a model. A failed open is told
-    /// of and tried again later, waiting longer each time; the receives
-    /// carry on meanwhile.
+    /// waited for long enough) and PTP gives a model. Each send that fails
+    /// is told of and tried again later, waiting longer each time; the
+    /// sends that opened, and the receives, carry on meanwhile.
     pub fn reopen_sends(&mut self, now: i64) {
         if let Reopen::Withdrawing { asked_ns } = self.reopen {
             if stop_waiting_for_sends(asked_ns, now) {
@@ -575,43 +649,45 @@ impl<N: Network> Main<N> {
         let Some(model) = self.net.ptp_model() else {
             return;
         };
-        match self.open_every_send(model, now) {
-            Ok(false) => self.reopen = Reopen::No,
-            Ok(true) => {
+        let (opened, failed) = self.open_every_send(model);
+        if failed.is_empty() {
+            if opened {
                 self.to_tell.push(Told::SendsReopened);
                 let jitter_ns = self.net.ptp_jitter_ns();
                 if noisy(jitter_ns) {
                     self.to_tell.push(Told::SendsOnNoisyLock { jitter_ns });
                 }
-                self.reopen = Reopen::No;
             }
-            Err(error) => {
-                self.to_tell.push(Told::ReopenFailed { error, wait_ns });
-                self.reopen = Reopen::Due {
-                    next_try_ns: now + wait_ns,
-                    wait_ns: (wait_ns * 2).min(REOPEN_MOST_WAIT_NS),
-                };
-            }
+            self.reopen = Reopen::No;
+            return;
         }
+        for (name, error) in failed {
+            self.to_tell.push(Told::ReopenFailed {
+                name,
+                error,
+                wait_ns,
+            });
+        }
+        self.reopen = Reopen::Due {
+            next_try_ns: now + wait_ns,
+            wait_ns: (wait_ns * 2).min(REOPEN_MOST_WAIT_NS),
+        };
     }
 
-    /// Opens every send under PTP on `model` and hands them to the
-    /// real-time thread; whether any was opened. The mapping's go as one
-    /// list, and none is kept when one fails (the error). The host's go
-    /// each in its slot, independently: one that fails keeps its error and
-    /// is tried again by [`Main::open_waiting_sends`] after
-    /// [`REOPEN_FIRST_WAIT_NS`].
-    fn open_every_send(&mut self, model: ClockModel, now: i64) -> Result<bool, String> {
-        if self.has_sends {
-            let sends = self.net.open_sends(model)?;
-            self.tell(ToEngine::Sends(sends));
-            return Ok(true);
-        }
+    /// Opens every send not open yet under PTP on `model`, each in its
+    /// slot, and hands each to the real-time thread: whether any was
+    /// opened, and the name and error of each that failed (it keeps the
+    /// error, and is tried again by the next try of [`Main::reopen_sends`]).
+    fn open_every_send(&mut self, model: ClockModel) -> (bool, Vec<(String, String)>) {
         let mut any = false;
+        let mut failed = Vec::new();
         for slot in 0..self.sends.len() {
             let Some(host) = &self.sends[slot] else {
                 continue;
             };
+            if host.description.is_some() {
+                continue;
+            }
             let opened = self.net.open_send(&host.spec, true, model);
             let Some(host) = &mut self.sends[slot] else {
                 continue;
@@ -624,13 +700,12 @@ impl<N: Network> Main<N> {
                     self.tell(ToEngine::Send { slot, send });
                 }
                 Err(error) => {
-                    host.description = None;
-                    host.error = Some(error);
-                    host.retry_ns = now + REOPEN_FIRST_WAIT_NS;
+                    host.error = Some(error.clone());
+                    failed.push((host.spec.name.clone(), error));
                 }
             }
         }
-        Ok(any)
+        (any, failed)
     }
 
     /// The clock a send opened now goes on: PTP's model while the card
@@ -737,11 +812,7 @@ impl<N: Network> Main<N> {
         };
         let id = FeedId(self.next_feed);
         self.next_feed += 1;
-        let name = spec
-            .description
-            .as_ref()
-            .map_or_else(String::new, |stream| stream.name.clone());
-        let mut receive = Receive::mapped(name, map);
+        let mut receive = Receive::mapped(spec.name, map);
         receive.id = Some(id);
         self.receives[slot] = receive;
         self.net.describe(slot, spec.description);
@@ -750,7 +821,9 @@ impl<N: Network> Main<N> {
 
     /// Gives a host's feed its stream's description now (none: it is not
     /// found). A stream received under another description is left at
-    /// once, and joined again under this one on the next pass.
+    /// once, and joined again under this one on the next pass. For a host
+    /// that wants a change acted on at once; to keep a running stream until
+    /// its packets stop, use [`Main::remember_description`].
     pub fn describe_feed(
         &mut self,
         id: FeedId,
@@ -769,9 +842,22 @@ impl<N: Network> Main<N> {
             receive.told = None;
             receive.hold_until = 0;
         }
-        if let Some(stream) = &description {
-            self.receives[slot].name = stream.name.clone();
-        }
+        self.net.describe(slot, description);
+        Ok(())
+    }
+
+    /// Records the latest description of a host's feed's stream (none: not
+    /// found) and leaves a running stream alone: only its packets stopping
+    /// ends it, and it is joined again from the description remembered then.
+    /// For a host that follows a browser and wants a stream heard for as
+    /// long as its packets come (as `paradiso card` does); for a feed not
+    /// running it does what [`Main::describe_feed`] does.
+    pub fn remember_description(
+        &mut self,
+        id: FeedId,
+        description: Option<StreamInfo>,
+    ) -> Result<(), BridgeError> {
+        let slot = self.feed_slot(id)?;
         self.net.describe(slot, description);
         Ok(())
     }
@@ -1176,10 +1262,12 @@ mod tests {
         clocks: Vec<Arc<dyn ClockSource>>,
         /// Sessions start timed otherwise than predicted (the lock moved).
         timing_flips: bool,
-        /// Opens of the sends tried.
-        opens: usize,
         /// Opens to fail before one succeeds.
         failing_opens: usize,
+        /// The PTP service locks at this look at its model (from 1).
+        lock_at_look: Option<usize>,
+        /// Looks at the PTP service's model so far.
+        looks: Cell<usize>,
     }
 
     impl Network for FakeNet {
@@ -1189,7 +1277,12 @@ mod tests {
             self.ptp.is_some()
         }
         fn ptp_model(&self) -> Option<ClockModel> {
-            self.ptp.as_ref().filter(|p| p.locked).map(|_| model())
+            self.looks.set(self.looks.get() + 1);
+            let late = self.lock_at_look.is_some_and(|n| self.looks.get() >= n);
+            self.ptp
+                .as_ref()
+                .filter(|p| p.locked || late)
+                .map(|_| model())
         }
         fn ptp_jitter_ns(&self) -> f64 {
             self.ptp.as_ref().map_or(0.0, |p| p.jitter_ns)
@@ -1234,17 +1327,6 @@ mod tests {
             self.sessions.push(state.clone());
             self.clocks.push(clock.clone());
             Ok(FakeSession { ptp, state, clock })
-        }
-        fn open_sends(&mut self, _: ClockModel) -> Result<Vec<FakeSend>, String> {
-            self.opens += 1;
-            if self.failing_opens > 0 {
-                self.failing_opens -= 1;
-                return Err("no route to the group".into());
-            }
-            Ok(vec![FakeSend {
-                left_announced: Rc::default(),
-                withdrawn: Rc::default(),
-            }])
         }
         fn open_send(
             &mut self,
@@ -1304,8 +1386,11 @@ mod tests {
         returned: Receiver<Returned<FakeSend>>,
     }
 
-    /// The receives are 2 channels each, on inputs 1-2, 3-4...
-    fn bench(mut net: FakeNet, clock: CardClock, names: &[&str], has_sends: bool) -> Bench {
+    /// The receives are 2 channels each, on inputs 1-2, 3-4... With
+    /// `with_send`, one send ("S", outputs 1-2) added at start, opened on
+    /// the clock there is (if one; on this Mac's under `CardClock::Mac`),
+    /// its opening and its command forgotten.
+    fn bench(mut net: FakeNet, clock: CardClock, names: &[&str], with_send: bool) -> Bench {
         net.names = names.iter().map(|name| name.to_string()).collect();
         let (to_engine, commands) = sync_channel(64);
         let (back, returned) = sync_channel(64);
@@ -1324,13 +1409,39 @@ mod tests {
             clock,
             receives,
             to_engine,
-            has_sends,
         );
-        Bench {
+        let mut b = Bench {
             main,
             commands,
             back,
             returned,
+        };
+        if with_send {
+            b.main.capacity.sends = 1;
+            b.main.card_channels = (16, 16);
+            if clock == CardClock::Mac {
+                b.main.mac_model = Some(model());
+            }
+            let failing = std::mem::take(&mut b.main.net.failing_opens);
+            b.main.add_send(send_of("S", &[0, 1])).unwrap();
+            b.main.net.failing_opens = failing;
+            b.main.net.send_opens.clear();
+            b.sent();
+        }
+        b
+    }
+
+    /// Opens of the sends tried since the bench was made.
+    fn opens(b: &Bench) -> usize {
+        b.main.net.send_opens.len()
+    }
+
+    /// Send slot 0's old send, handed back after a takeover.
+    fn superseded(send: FakeSend) -> Returned<FakeSend> {
+        Returned::Send {
+            slot: 0,
+            send,
+            why: LetGo::Superseded,
         }
     }
 
@@ -1378,6 +1489,7 @@ mod tests {
     /// Stream `name` (2 channels, timed by PTP) onto inputs 1-2.
     fn feed_of(name: &str, version: u64) -> FeedSpec {
         FeedSpec {
+            name: name.into(),
             description: Some(stream(name, 2, version, RefClock::PtpTraceable)),
             map: vec![Some(0), Some(1)],
         }
@@ -1401,6 +1513,182 @@ mod tests {
     }
 
     #[test]
+    fn each_clock_policy_starts_ptp_waits_and_starts_the_card_as_it_says() {
+        let gm = Some(1);
+        let ptp = ClockPolicy::Ptp {
+            grandmaster_priority1: gm,
+        };
+        let or_stream = ClockPolicy::PtpOrStream {
+            grandmaster_priority1: None,
+        };
+        let or_mac = ClockPolicy::PtpOrMac {
+            grandmaster_priority1: gm,
+        };
+        // The PTP service, and whether one that cannot start is done without.
+        assert_eq!(ptp_to_start(ptp), Some((gm, false)));
+        assert_eq!(ptp_to_start(or_stream), Some((None, true)));
+        assert_eq!(ptp_to_start(or_mac), Some((gm, true)));
+        assert_eq!(ptp_to_start(ClockPolicy::Mac), None);
+        assert_eq!(ptp_to_start(ClockPolicy::StreamClock), None);
+        // The wait for a lock.
+        assert_eq!(lock_wait(ptp, 15), Some(15));
+        assert_eq!(lock_wait(ptp, 0), Some(0));
+        assert_eq!(lock_wait(or_stream, 15), Some(15));
+        assert_eq!(lock_wait(or_stream, 0), None);
+        assert_eq!(lock_wait(or_mac, 15), None);
+        assert_eq!(lock_wait(ClockPolicy::Mac, 15), None);
+        assert_eq!(lock_wait(ClockPolicy::StreamClock, 15), None);
+        // The clock the card starts on, locked or not.
+        assert_eq!(start_clock(ptp, true), Ok(CardClock::Ptp));
+        assert_eq!(start_clock(ptp, false), Err(BridgeError::NoMaster));
+        assert_eq!(start_clock(or_stream, true), Ok(CardClock::Ptp));
+        assert_eq!(start_clock(or_stream, false), Ok(CardClock::Waiting));
+        for locked in [false, true] {
+            assert_eq!(start_clock(or_mac, locked), Ok(CardClock::Mac));
+            assert_eq!(start_clock(ClockPolicy::Mac, locked), Ok(CardClock::Mac));
+            assert_eq!(
+                start_clock(ClockPolicy::StreamClock, locked),
+                Ok(CardClock::Waiting)
+            );
+        }
+    }
+
+    #[test]
+    fn the_start_waits_for_a_lock_asking_after_each_look_that_found_none() {
+        // A PTP service that could not start: no look, no watch.
+        let watched = Cell::new(0);
+        let net = FakeNet::default();
+        let waited = wait_for_lock(
+            &net,
+            15,
+            || T0,
+            || {},
+            || {
+                watched.set(watched.get() + 1);
+                true
+            },
+        );
+        assert_eq!((waited, watched.get()), (Waited::TimedOut, 0));
+        // Locked at the first look: never watched.
+        let net = FakeNet {
+            ptp: ptp(true, 1_000.0),
+            ..FakeNet::default()
+        };
+        let waited = wait_for_lock(
+            &net,
+            15,
+            || T0,
+            || {},
+            || {
+                watched.set(watched.get() + 1);
+                true
+            },
+        );
+        assert_eq!((waited, watched.get()), (Waited::Locked, 0));
+        // Locked at the second look: watched once, after the first and
+        // before the second, then paused.
+        let net = FakeNet {
+            ptp: ptp(false, 0.0),
+            lock_at_look: Some(2),
+            ..FakeNet::default()
+        };
+        let said = RefCell::new(Vec::new());
+        let waited = wait_for_lock(
+            &net,
+            15,
+            || T0,
+            || {
+                said.borrow_mut()
+                    .push(format!("pause after look {}", net.looks.get()))
+            },
+            || {
+                said.borrow_mut()
+                    .push(format!("watch after look {}", net.looks.get()));
+                true
+            },
+        );
+        assert_eq!(waited, Waited::Locked);
+        assert_eq!(*said.borrow(), ["watch after look 1", "pause after look 1"]);
+        assert_eq!(net.looks.get(), 2);
+        // Watch saying no gives the wait up at once.
+        let net = FakeNet {
+            ptp: ptp(false, 0.0),
+            ..FakeNet::default()
+        };
+        let paused = Cell::new(0);
+        let waited = wait_for_lock(&net, 15, || T0, || paused.set(paused.get() + 1), || false);
+        assert_eq!(
+            (waited, paused.get(), net.looks.get()),
+            (Waited::GaveUp, 0, 1)
+        );
+        // No lock in the time: watched after each look but the last.
+        let clock = Cell::new(T0);
+        let watched = Cell::new(0);
+        let waited = wait_for_lock(
+            &net,
+            1,
+            || clock.get(),
+            || clock.set(clock.get() + S / 10),
+            || {
+                watched.set(watched.get() + 1);
+                true
+            },
+        );
+        assert_eq!((waited, watched.get()), (Waited::TimedOut, 10));
+    }
+
+    #[test]
+    fn a_running_feed_whose_description_is_remembered_lost_runs_until_its_packets_stop() {
+        let net = FakeNet {
+            ptp: ptp(true, 1_000.0),
+            ..FakeNet::default()
+        };
+        let capacity = Capacity { feeds: 1, sends: 0 };
+        let mut b = host_bench(net, CardClock::Ptp, capacity);
+        let id = b.main.add_feed(feed_of("A", 1)).unwrap();
+        b.pass(T0);
+        assert_eq!(b.sent(), ["feed 0"]);
+        b.main.take_told();
+        // Lost from the browser while its packets come: it runs on.
+        b.main.remember_description(id, None).unwrap();
+        for s in 1..4 {
+            b.main.net.sessions[0].borrow_mut().last_packet_ns = Some(T0 + s * S);
+            b.pass(T0 + s * S);
+        }
+        assert!(b.sent().is_empty());
+        assert!(b.main.receives[0].running.is_some());
+        assert!(b.main.take_told().is_empty());
+        // Its packets stop: left, and said once; not joined while lost.
+        b.pass(T0 + 3 * S + QUIET_NS + 1);
+        assert_eq!(b.sent(), ["unfeed 0"]);
+        assert!(matches!(
+            &b.main.take_told()[..],
+            [Told::Silent { silence: Silence::Stopped, name, .. }] if name == "A"
+        ));
+        b.pass(T0 + 10 * S);
+        assert_eq!(b.starts(), 1);
+        assert_eq!(b.main.receives[0].silence, Silence::Stopped);
+        // Found again: joined quietly from the remembered description, and
+        // its packets said to arrive again.
+        b.main
+            .remember_description(id, feed_of("A", 1).description)
+            .unwrap();
+        b.pass(T0 + 11 * S);
+        assert_eq!(b.starts(), 2);
+        assert_eq!(b.sent(), ["feed 0"]);
+        b.main.net.sessions[1].borrow_mut().last_packet_ns = Some(T0 + 12 * S);
+        b.pass(T0 + 12 * S);
+        assert_eq!(
+            b.main.take_told(),
+            [Told::PacketsAgain { name: "A".into() }]
+        );
+        assert_eq!(
+            b.main.remember_description(FeedId(9), None),
+            Err(BridgeError::UnknownId)
+        );
+    }
+
+    #[test]
     fn a_feed_with_no_description_is_silent_not_found_and_joins_when_described() {
         let net = FakeNet {
             ptp: ptp(true, 1_000.0),
@@ -1409,6 +1697,7 @@ mod tests {
         let capacity = Capacity { feeds: 2, sends: 0 };
         let mut b = host_bench(net, CardClock::Ptp, capacity);
         let spec = FeedSpec {
+            name: "the host's A".into(),
             description: None,
             map: vec![Some(5), None],
         };
@@ -1420,6 +1709,8 @@ mod tests {
         assert!(b.sent().is_empty());
         assert_eq!(b.main.receives[0].id, Some(id));
         assert_eq!(b.main.receives[0].silence, Silence::NotFound);
+        // Named by the host, found or not.
+        assert_eq!(b.main.receives[0].name, "the host's A");
         let a = stream("A", 2, 1, RefClock::PtpTraceable);
         b.main.describe_feed(id, Some(a.clone())).unwrap();
         b.pass(T0 + 3 * S);
@@ -1563,6 +1854,7 @@ mod tests {
         b.main.remove_feed(a).unwrap();
         assert_eq!(b.sent(), ["unfeed 0"]);
         let past = FeedSpec {
+            name: "past".into(),
             description: None,
             map: vec![Some(16)],
         };
@@ -1753,7 +2045,24 @@ mod tests {
         b.main.net.failing_opens = 1;
         b.pass(T0 + SENDS_BACK_NS);
         assert_eq!(b.sent(), ["send 1"]);
-        assert_eq!(b.main.reopen, Reopen::No);
+        assert_eq!(
+            b.main.reopen,
+            Reopen::Due {
+                next_try_ns: T0 + SENDS_BACK_NS + REOPEN_FIRST_WAIT_NS,
+                wait_ns: 2 * REOPEN_FIRST_WAIT_NS
+            }
+        );
+        assert_eq!(
+            b.main.take_told()[1..],
+            [
+                Told::SendsNotBack,
+                Told::ReopenFailed {
+                    name: "A".into(),
+                    error: "no route to the group".into(),
+                    wait_ns: REOPEN_FIRST_WAIT_NS
+                }
+            ]
+        );
         let a = b.main.sends[0].as_ref().unwrap();
         assert!(a.description.is_none());
         assert_eq!(a.error.as_deref(), Some("no route to the group"));
@@ -1771,6 +2080,8 @@ mod tests {
         );
         let a = b.main.sends[0].as_ref().unwrap();
         assert!(a.description.is_some() && a.error.is_none());
+        assert_eq!(b.main.reopen, Reopen::No);
+        assert_eq!(b.main.take_told(), [Told::SendsReopened]);
     }
 
     #[test]
@@ -2062,7 +2373,7 @@ mod tests {
         assert_eq!(b.main.clock, CardClock::Stream);
         assert_eq!(b.main.reopen, Reopen::No);
         assert_eq!(b.starts(), 1);
-        assert_eq!(b.main.net.opens, 0);
+        assert_eq!(opens(&b), 0);
     }
 
     #[test]
@@ -2076,16 +2387,16 @@ mod tests {
         assert_eq!(b.sent(), ["clock", "sends 0"]);
         // Not while the old ones are on the card's thread.
         b.pass(T0 + S);
-        assert_eq!(b.main.net.opens, 0);
+        assert_eq!(opens(&b), 0);
         let left = Rc::new(Cell::new(false));
         let old = FakeSend {
             left_announced: left.clone(),
             withdrawn: Rc::default(),
         };
-        b.back.try_send(Returned::Sends(vec![old])).ok().unwrap();
+        b.back.try_send(superseded(old)).ok().unwrap();
         b.pass(T0 + S + 1);
-        assert_eq!(b.main.net.opens, 1);
-        assert_eq!(b.sent(), ["sends 1"]);
+        assert_eq!(opens(&b), 1);
+        assert_eq!(b.sent(), ["send 0"]);
         // Back before the new were opened: withdrawn as it dropped.
         assert!(!left.get());
         // The new ones' giving back of none changes nothing.
@@ -2093,7 +2404,7 @@ mod tests {
         for s in 2..10 {
             b.pass(T0 + s * S);
         }
-        assert_eq!(b.main.net.opens, 1);
+        assert_eq!(opens(&b), 1);
         assert_eq!(b.main.reopen, Reopen::No);
         assert!(b.sent().is_empty());
     }
@@ -2108,23 +2419,23 @@ mod tests {
         b.main.take_ptp(T0);
         assert_eq!(b.sent(), ["clock", "sends 0"]);
         b.pass(T0 + SENDS_BACK_NS - 1);
-        assert_eq!(b.main.net.opens, 0);
+        assert_eq!(opens(&b), 0);
         b.pass(T0 + SENDS_BACK_NS);
-        assert_eq!(b.main.net.opens, 1);
+        assert_eq!(opens(&b), 1);
         // Taken in order: the old ones' withdrawal before the new ones.
-        assert_eq!(b.sent(), ["sends 1"]);
+        assert_eq!(b.sent(), ["send 0"]);
         let left = Rc::new(Cell::new(false));
         let old = FakeSend {
             left_announced: left.clone(),
             withdrawn: Rc::default(),
         };
-        b.back.try_send(Returned::Sends(vec![old])).ok().unwrap();
+        b.back.try_send(superseded(old)).ok().unwrap();
         b.pass(T0 + SENDS_BACK_NS + 1);
         // Kept: neither withdrawn (that could take the new announcement
         // down) nor yet let go.
         assert!(!left.get());
         assert_eq!(b.main.superseded.len(), 1);
-        assert_eq!(b.main.net.opens, 1);
+        assert_eq!(opens(&b), 1);
         // The new one was announced: at the end the old one is left
         // announced, the new one's withdrawal taking the stream down.
         b.main.let_go_superseded(|_| true);
@@ -2144,13 +2455,13 @@ mod tests {
         let mut b = bench(net, CardClock::Mac, &[], true);
         b.main.take_ptp(T0);
         b.pass(T0 + SENDS_BACK_NS);
-        assert_eq!(b.sent(), ["clock", "sends 0", "sends 1"]);
+        assert_eq!(b.sent(), ["clock", "sends 0", "send 0"]);
         let (left, withdrawn) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
         let old = FakeSend {
             left_announced: left.clone(),
             withdrawn: withdrawn.clone(),
         };
-        b.back.try_send(Returned::Sends(vec![old])).ok().unwrap();
+        b.back.try_send(superseded(old)).ok().unwrap();
         b.pass(T0 + SENDS_BACK_NS + 1);
         assert!(!withdrawn.get());
         // The run ends before the new send's first packet.
@@ -2173,28 +2484,47 @@ mod tests {
         let mut b = bench(net, CardClock::Ptp, &["A"], true);
         b.pass(T0);
         assert_eq!(b.sent(), ["feed 0"]);
+        // As a takeover leaves it: withdrawn, to open again.
         b.main.reopen = Reopen::Withdrawing { asked_ns: T0 };
+        b.main.sends[0].as_mut().unwrap().description = None;
         b.back
-            .try_send(Returned::Sends(vec![FakeSend {
+            .try_send(superseded(FakeSend {
                 left_announced: Rc::default(),
                 withdrawn: Rc::default(),
-            }]))
+            }))
             .ok()
             .unwrap();
         let mut tries = Vec::new();
         for ms in (0..20_000).step_by(50) {
             let now = T0 + 1 + ms * 1_000_000;
             b.main.net.sessions[0].borrow_mut().last_packet_ns = Some(now);
-            let before = b.main.net.opens;
+            let before = opens(&b);
             b.pass(now);
-            if b.main.net.opens > before {
+            if opens(&b) > before {
                 tries.push(ms);
             }
         }
         // At once, then 1 s, 2 s and 4 s after each failure.
         assert_eq!(tries, [0, 1_000, 3_000, 7_000]);
         assert_eq!(b.main.reopen, Reopen::No);
-        assert_eq!(b.sent(), ["sends 1"]);
+        assert_eq!(b.sent(), ["send 0"]);
+        // Each failure told, with the send's name and the wait, then the
+        // reopen.
+        let told: Vec<_> = b
+            .main
+            .take_told()
+            .into_iter()
+            .filter(|told| matches!(told, Told::ReopenFailed { .. } | Told::SendsReopened))
+            .collect();
+        let failed = |wait_ns| Told::ReopenFailed {
+            name: "S".into(),
+            error: "no route to the group".into(),
+            wait_ns,
+        };
+        assert_eq!(
+            told,
+            [failed(S), failed(2 * S), failed(4 * S), Told::SendsReopened]
+        );
         // The receive ran on throughout.
         assert_eq!(b.starts(), 1);
         assert!(b.main.receives[0].running.is_some());
@@ -2209,6 +2539,7 @@ mod tests {
             ..FakeNet::default()
         };
         let mut b = bench(net, CardClock::Ptp, &[], true);
+        b.main.sends[0].as_mut().unwrap().description = None;
         let mut waits = Vec::new();
         for _ in 0..8 {
             b.main.reopen = reopen;
@@ -2267,6 +2598,7 @@ mod tests {
         let mut b = host_bench(net, CardClock::Ptp, capacity);
         assert_eq!(b.main.needs(), (0, 0));
         let wide = FeedSpec {
+            name: "wide".into(),
             description: None,
             map: vec![Some(9), None, Some(4)],
         };
@@ -2289,6 +2621,7 @@ mod tests {
         assert_eq!(b.main.needs(), (0, 2));
         // A feed hearing nothing needs no input.
         let silent = FeedSpec {
+            name: "silent".into(),
             description: None,
             map: vec![None, None],
         };

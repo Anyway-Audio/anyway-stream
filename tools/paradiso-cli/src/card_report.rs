@@ -10,6 +10,9 @@ use std::fmt;
 
 use paradiso_card_bridge::main_thread::Told;
 use paradiso_card_bridge::rules::*;
+use paradiso_card_bridge::state::{
+    BridgeState, ClockPolicy, ClockState, FeedId, FeedState, SendId,
+};
 
 use crate::mapping::Range;
 
@@ -57,7 +60,7 @@ pub fn told_words(told: &Told) -> String {
             "The sends are announced again, with the PTP clock in their descriptions.".to_string()
         }
         Told::SendsOnNoisyLock { jitter_ns } => noisy_sends_words(*jitter_ns),
-        Told::ReopenFailed { error, wait_ns } => format!(
+        Told::ReopenFailed { error, wait_ns, .. } => format!(
             "The sends could not be opened again under PTP: {error}. Trying again in \
              {} s; the receives carry on.",
             wait_ns / 1_000_000_000
@@ -341,6 +344,197 @@ pub fn status_line(card: &CardLine, streams: &[StreamLine]) -> String {
     line
 }
 
+/// How the card is clocked for the command's flags, as the bridge takes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Clocking {
+    pub policy: ClockPolicy,
+    pub lock_wait_secs: u64,
+    pub stream_timed_receives: bool,
+}
+
+/// How long the command waits for a PTP lock as it starts.
+pub const LOCK_WAIT_SECS: u64 = 15;
+
+/// The clocking for `--free-run`, `--stream-clock`, whether the mapping
+/// has sends, and the grandmaster priority (`--grandmaster`, then
+/// `--priority1`). With --stream-clock PTP is started only for sends
+/// (with --free-run, not at all: the sends are on this Mac's clock), and
+/// the receives are timed by their own packets; with --free-run PTP is
+/// not waited for, and takes the clock if it locks later. Without sends,
+/// no lock leaves the card on the first stream's own clock.
+pub fn clocking(
+    free_run: bool,
+    stream_clock: bool,
+    has_sends: bool,
+    grandmaster_priority1: Option<u8>,
+) -> Clocking {
+    let ptp = ClockPolicy::Ptp {
+        grandmaster_priority1,
+    };
+    let (policy, lock_wait_secs) = match (stream_clock, free_run, has_sends) {
+        (true, _, false) => (ClockPolicy::StreamClock, 0),
+        (true, true, true) => (ClockPolicy::Mac, 0),
+        (true, false, true) | (false, false, true) => (ptp, LOCK_WAIT_SECS),
+        (false, true, true) => (
+            ClockPolicy::PtpOrMac {
+                grandmaster_priority1,
+            },
+            0,
+        ),
+        (false, free_run, false) => (
+            ClockPolicy::PtpOrStream {
+                grandmaster_priority1,
+            },
+            if free_run { 0 } else { LOCK_WAIT_SECS },
+        ),
+    };
+    Clocking {
+        policy,
+        lock_wait_secs,
+        stream_timed_receives: stream_clock && has_sends,
+    }
+}
+
+/// Packets sent in the last second, from a count now and a second ago. A
+/// send reopened under PTP counts from 0 again (the real-time thread sets
+/// its count to 0 as it takes the new send), and so does a receive started
+/// again: its count then is all it sent or received since.
+pub fn packets_since(count: u64, before: u64) -> u64 {
+    if count >= before {
+        count - before
+    } else {
+        count
+    }
+}
+
+/// One of the command's streams on the status line: the bridge's id for it,
+/// its name and channels in the mapping, and its packet count a line ago.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Named<I> {
+    pub id: I,
+    pub name: String,
+    pub range: Range,
+    pub last: u64,
+}
+
+impl<I> Named<I> {
+    pub fn new(id: I, name: String, range: Range) -> Named<I> {
+        Named {
+            id,
+            name,
+            range,
+            last: 0,
+        }
+    }
+}
+
+/// The command's receives and sends, in the mapping's order, for the
+/// status line.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Streams {
+    pub feeds: Vec<Named<FeedId>>,
+    pub sends: Vec<Named<SendId>>,
+}
+
+impl Streams {
+    /// The clock, as the status line gives it, from the bridge's state and
+    /// the PTP service's line (`ptp_line`), if there is a service.
+    fn clock_line(&self, clock: &ClockState, ptp: Option<&str>) -> ClockLine {
+        match clock {
+            ClockState::None => ClockLine::Waiting,
+            ClockState::Settling {
+                clock,
+                for_ns,
+                why: Some(why),
+            } => ClockLine::SettlingLong {
+                clock: *clock,
+                seconds: (*for_ns / 1_000_000_000) as u64,
+                why: *why,
+            },
+            ClockState::Settling { clock, .. } => ClockLine::Settling(*clock),
+            ClockState::Ptp { .. } => match ptp {
+                Some(text) => ClockLine::Ptp(text.to_string()),
+                None => ClockLine::Settling(CardClock::Ptp),
+            },
+            ClockState::Stream { feed } => ClockLine::StreamTimed(
+                self.feeds
+                    .iter()
+                    .find(|named| named.id == *feed)
+                    .map(|named| named.name.clone())
+                    .unwrap_or_default(),
+            ),
+            ClockState::Mac => ClockLine::FreeRunning,
+            ClockState::Held => ClockLine::Held,
+        }
+    }
+
+    /// The line printed each second, from the bridge's state taken once a
+    /// second and the PTP service's line; the packet counts are kept for
+    /// the next.
+    pub fn status_line(&mut self, state: &BridgeState, ptp: Option<&str>) -> String {
+        let card = CardLine {
+            clock: self.clock_line(&state.clock, ptp),
+            resyncs: state.resyncs,
+            input_missing: state.input_missing,
+            lead_frames: state.lead_frames,
+            feeds_too_wide: state.feeds_too_wide,
+            waiting_for_card: state.waiting_for_card,
+        };
+        let mut streams = Vec::new();
+        for feed in &mut self.feeds {
+            let found = state.feeds.iter().find(|(id, _)| *id == feed.id);
+            let state = match found.map(|(_, state)| state) {
+                Some(FeedState::Receiving {
+                    packets,
+                    lost,
+                    late,
+                    peak,
+                }) => {
+                    let since = packets_since(*packets, feed.last);
+                    feed.last = *packets;
+                    StreamState::Receiving {
+                        packets: since,
+                        lost: *lost,
+                        late: *late,
+                        peak: *peak,
+                    }
+                }
+                Some(FeedState::Silent(silence)) => {
+                    feed.last = 0;
+                    StreamState::Silent(silence.clone())
+                }
+                None => {
+                    feed.last = 0;
+                    StreamState::Silent(Silence::NotFound)
+                }
+            };
+            streams.push(StreamLine {
+                name: feed.name.clone(),
+                range: feed.range,
+                state,
+            });
+        }
+        for send in &mut self.sends {
+            let found = state.sends.iter().find(|(id, _)| *id == send.id);
+            let (packets, peak, silent) = found.map_or((0, 0.0, 0), |(_, state)| {
+                (state.packets, state.peak, state.without_audio)
+            });
+            let since = packets_since(packets, send.last);
+            send.last = packets;
+            streams.push(StreamLine {
+                name: send.name.clone(),
+                range: send.range,
+                state: StreamState::Sending {
+                    packets: since,
+                    peak,
+                    silent,
+                },
+            });
+        }
+        status_line(&card, &streams)
+    }
+}
+
 /// What `paradiso card` says on a system other than macOS.
 #[cfg(not(target_os = "macos"))]
 pub const NOT_MACOS: &str = "paradiso card is for the Paradiso sound card on macOS. On Linux, \
@@ -450,6 +644,7 @@ mod tests {
             ),
             (
                 Told::ReopenFailed {
+                    name: "Resolve out".into(),
                     error: "no route to the group".into(),
                     wait_ns: 4_000_000_000,
                 },
@@ -724,6 +919,226 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    #[test]
+    fn each_flag_combination_has_its_clock_policy() {
+        let gm = Some(1);
+        let clocked = |policy, lock_wait_secs, stream_timed_receives| Clocking {
+            policy,
+            lock_wait_secs,
+            stream_timed_receives,
+        };
+        let ptp = ClockPolicy::Ptp {
+            grandmaster_priority1: gm,
+        };
+        // (--free-run, --stream-clock, sends)
+        let cases = [
+            (
+                false,
+                false,
+                false,
+                clocked(
+                    ClockPolicy::PtpOrStream {
+                        grandmaster_priority1: gm,
+                    },
+                    15,
+                    false,
+                ),
+            ),
+            (false, false, true, clocked(ptp, 15, false)),
+            (
+                true,
+                false,
+                false,
+                clocked(
+                    ClockPolicy::PtpOrStream {
+                        grandmaster_priority1: gm,
+                    },
+                    0,
+                    false,
+                ),
+            ),
+            (
+                true,
+                false,
+                true,
+                clocked(
+                    ClockPolicy::PtpOrMac {
+                        grandmaster_priority1: gm,
+                    },
+                    0,
+                    false,
+                ),
+            ),
+            (
+                false,
+                true,
+                false,
+                clocked(ClockPolicy::StreamClock, 0, false),
+            ),
+            (false, true, true, clocked(ptp, 15, true)),
+            (
+                true,
+                true,
+                false,
+                clocked(ClockPolicy::StreamClock, 0, false),
+            ),
+            (true, true, true, clocked(ClockPolicy::Mac, 0, true)),
+        ];
+        for (free_run, stream_clock, sends, want) in cases {
+            assert_eq!(
+                clocking(free_run, stream_clock, sends, gm),
+                want,
+                "--free-run {free_run}, --stream-clock {stream_clock}, sends {sends}"
+            );
+        }
+        // Without --grandmaster.
+        assert_eq!(
+            clocking(false, false, true, None).policy,
+            ClockPolicy::Ptp {
+                grandmaster_priority1: None
+            }
+        );
+    }
+
+    #[test]
+    fn the_status_line_from_a_bridge_state_is_the_line_the_command_printed() {
+        use paradiso_card_bridge::state::SendState;
+        let mut streams = Streams {
+            feeds: vec![Named::new(FeedId(0), "Paradiso Loop".into(), range(1, 2))],
+            sends: vec![Named::new(SendId(0), "Paradiso Loop".into(), range(1, 2))],
+        };
+        // Locked on PTP (this machine the grandmaster), one receive and one
+        // send: the line in sound-card.md, the second after the counts
+        // were 1000 and 1000.
+        streams.feeds[0].last = 1_000;
+        streams.sends[0].last = 1_000;
+        let peak = 10f32.powf(-80.0 / 20.0);
+        let locked = BridgeState {
+            clock: ClockState::Ptp {
+                grandmaster: "xx-xx-xx-FF-FE-xx-xx-xx".into(),
+                jitter_ns: 0.0,
+            },
+            input_missing: 1_464_792,
+            lead_frames: Some(85),
+            feeds: vec![(
+                FeedId(0),
+                FeedState::Receiving {
+                    packets: 2_016,
+                    lost: 0,
+                    late: 0,
+                    peak,
+                },
+            )],
+            sends: vec![(
+                SendId(0),
+                SendState {
+                    packets: 2_018,
+                    peak,
+                    without_audio: 4_942,
+                    open: true,
+                    error: None,
+                },
+            )],
+            ..BridgeState::default()
+        };
+        assert_eq!(
+            streams.status_line(
+                &locked,
+                Some("PTP grandmaster (this machine) xx-xx-xx-FF-FE-xx-xx-xx")
+            ),
+            "PTP grandmaster (this machine) xx-xx-xx-FF-FE-xx-xx-xx | resyncs 0 | card: input \
+             frames missing 1464792, lead 85 frames | \"Paradiso Loop\" in 1-2: 1016 pkt/s  \
+             lost 0 late 0 in all  peak -80.0 dBFS | \"Paradiso Loop\" out 1-2: 1018 pkt/s  \
+             peak -80.0 dBFS  4942 sent without the card's audio"
+        );
+        // Settling long, and why; a send reopened counts from 0 again.
+        let settling = BridgeState {
+            clock: ClockState::Settling {
+                clock: CardClock::Ptp,
+                for_ns: 12_500_000_000,
+                why: Some(SettleWhy::NoProgram),
+            },
+            resyncs: 1,
+            input_missing: 12,
+            feeds_too_wide: 2,
+            feeds: vec![(FeedId(0), FeedState::Silent(Silence::ClockSettling))],
+            sends: vec![(
+                SendId(0),
+                SendState {
+                    packets: 400,
+                    peak: 0.0,
+                    without_audio: 400,
+                    open: true,
+                    error: None,
+                },
+            )],
+            ..BridgeState::default()
+        };
+        assert_eq!(
+            streams.status_line(&settling, None),
+            "settling on PTP for 12 s: waiting for a program to use the card (this card's \
+             clock only moves while a program plays or records through it; a newer plug-in \
+             keeps the clock moving) | resyncs 1 | card: input frames missing 12, lead n/a, 2 \
+             feed reads too wide to make | \"Paradiso Loop\" in 1-2: silent: its clock is \
+             settling; the card will follow it | \"Paradiso Loop\" out 1-2: 400 pkt/s  peak \
+             silent  400 sent without the card's audio"
+        );
+        // Free-running, the receive silent; the card stale.
+        let mut free = Streams {
+            feeds: vec![Named::new(FeedId(3), "Atmos 9-16".into(), range(9, 16))],
+            sends: Vec::new(),
+        };
+        let free_running = BridgeState {
+            clock: ClockState::Mac,
+            waiting_for_card: true,
+            feeds: vec![(FeedId(3), FeedState::Silent(Silence::MacClock))],
+            ..BridgeState::default()
+        };
+        assert_eq!(
+            free.status_line(&free_running, None),
+            "free-running | resyncs 0 | card: waiting for the card to come back | \"Atmos \
+             9-16\" in 9-16: silent: the card runs on this Mac's clock (--free-run), which no \
+             received stream is timed by"
+        );
+        // Each clock state as the status line gave it.
+        let line = |clock: ClockState, ptp: Option<&str>| {
+            let state = BridgeState {
+                clock,
+                ..BridgeState::default()
+            };
+            let mut streams = Streams {
+                feeds: vec![Named::new(FeedId(0), "Wi-Fi mix".into(), range(1, 2))],
+                sends: Vec::new(),
+            };
+            let text = streams.status_line(&state, ptp);
+            text.split(" | ").next().unwrap().to_string()
+        };
+        assert_eq!(
+            line(ClockState::None, None),
+            "no clock yet (waiting for a stream)"
+        );
+        assert_eq!(
+            line(ClockState::Held, None),
+            "holding the last stream clock (its stream stopped)"
+        );
+        assert_eq!(
+            line(ClockState::Stream { feed: FeedId(0) }, None),
+            "stream-timed by \"Wi-Fi mix\""
+        );
+        let settling = ClockState::Settling {
+            clock: CardClock::Mac,
+            for_ns: 3_000_000_000,
+            why: None,
+        };
+        assert_eq!(line(settling, None), "settling on this Mac's clock");
+        let ptp = ClockState::Ptp {
+            grandmaster: "gm".into(),
+            jitter_ns: 0.0,
+        };
+        assert_eq!(line(ptp.clone(), Some("PTP locked gm")), "PTP locked gm");
+        assert_eq!(line(ptp, None), "settling on PTP");
     }
 
     #[test]

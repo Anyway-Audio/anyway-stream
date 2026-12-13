@@ -6,48 +6,29 @@
 //! receives onto its inputs and sends from its outputs at once, with the
 //! card following the network's clock.
 //!
-//! The real-time thread and the main thread's rules are the library's
-//! (`paradiso_card_bridge::rt` and `paradiso_card_bridge::main_thread`);
-//! this is the command around them: the mapping, the card's size, the PTP
-//! service and the browser, the words, and the status line each second.
+//! The bridge between the card and the network is the library's
+//! (`paradiso_card_bridge::bridge::Bridge`); this is the command around it:
+//! the mapping, the card's size, the browser that finds the streams, the
+//! words, and the status line each second.
 
-use std::fmt::Display;
+use std::collections::HashSet;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
-use std::sync::mpsc::{sync_channel, Receiver};
-use std::sync::Arc;
 use std::time::Duration;
 
-use paradiso::browse::{Browser, Lookup};
-use paradiso::clock::{ClockModel, ClockSource};
-use paradiso::net::{self, local_now_ns};
+use paradiso::browse::Lookup;
+use paradiso::net::local_now_ns;
 use paradiso::proto::sdp::StreamInfo;
-use paradiso::ptp_service::{PtpOptions, PtpService};
-use paradiso::receive_session::{ReceiveOptions, ReceiveSession};
-use paradiso::send_session::{SendConfig, SendSession};
-use paradiso_card::control;
-use paradiso_card::{AttachError, Card};
+use paradiso::ptp_service::PtpOptions;
+use paradiso_card::AttachError;
 
-use crate::card_report::{
-    noisy_sends_note, status_line, stopped_words, told_words, CardLine, ClockLine, StreamLine,
-    StreamState,
-};
+use crate::card_report::{clocking, noisy_sends_note, stopped_words, told_words, Named, Streams};
 use crate::mapping::{self, Mapping};
-use paradiso_card_bridge::bridge;
-use paradiso_card_bridge::main_thread::{Main, Network, Receive, Told};
-use paradiso_card_bridge::rt::{
-    queue_sizes, run_engine, take_peak, timebase, Capacity, Clock, Engine, HandBack, Returned,
-    RtCard, SendSlot, Shared, LEAST_DELAY,
-};
-use paradiso_card_bridge::rules::{settle_why, CardClock, SettleTimer};
-use paradiso_card_bridge::state::SendSpec;
-
-/// The card settling longer than this is worth saying why.
-const LONG_SETTLE_NS: i64 = 10_000_000_000;
-
-/// How long the card may take to change its size at start.
-const RESIZE_NS: i64 = 5_000_000_000;
+use paradiso_card_bridge::bridge::Bridge;
+use paradiso_card_bridge::main_thread::Told;
+use paradiso_card_bridge::rt::{Capacity, LEAST_DELAY};
+use paradiso_card_bridge::rules::CardClock;
+use paradiso_card_bridge::state::{BridgeConfig, BridgeError, Event, FeedSpec, SendSpec};
 
 /// What the command was given.
 pub struct CardArgs {
@@ -63,120 +44,18 @@ pub struct CardArgs {
     pub seconds: Option<u64>,
 }
 
-// ------------------------------------------------------------ the main side
-
-/// The command's network, as the main thread uses it: the PTP service if
-/// there is one, the browser if there are receives, and the mapping's sends.
-pub struct Live {
-    interface: Ipv4Addr,
-    domain: u8,
-    ptp: Option<Arc<PtpService>>,
-    browser: Option<Browser>,
-    mapping: Mapping,
-    /// The lines of the sends opened by the main thread, printed with what
-    /// it tells of them (see [`say_told`]).
-    opened: Vec<String>,
-}
-
-impl Network for Live {
-    type Session = ReceiveSession;
-    type Send = SendSlot;
-
-    fn has_ptp(&self) -> bool {
-        self.ptp.is_some()
-    }
-
-    fn ptp_model(&self) -> Option<ClockModel> {
-        self.ptp.as_ref().and_then(|ptp| ptp.clock())
-    }
-
-    fn ptp_jitter_ns(&self) -> f64 {
-        self.ptp
-            .as_ref()
-            .map_or(0.0, |ptp| ptp.status().follower.jitter_ns)
-    }
-
-    fn ptp_grandmaster(&self) -> String {
-        self.ptp
-            .as_ref()
-            .map(|ptp| ptp.status().grandmaster().unwrap_or_default().to_string())
-            .unwrap_or_default()
-    }
-
-    fn ptp_clock(&self) -> Option<Arc<dyn ClockSource>> {
-        self.ptp.clone().map(|ptp| ptp as Arc<dyn ClockSource>)
-    }
-
-    fn find(&self, slot: usize) -> Option<StreamInfo> {
-        let name = &self.mapping.receives.get(slot)?.stream;
-        self.browser.as_ref().and_then(|browser| browser.find(name))
-    }
-
-    /// The command finds its streams with its browser.
-    fn describe(&mut self, _: usize, _: Option<StreamInfo>) {}
-
-    fn start(
-        &mut self,
-        stream: &StreamInfo,
-        with_ptp: bool,
-        options: ReceiveOptions,
-    ) -> Result<ReceiveSession, String> {
-        let ptp = self.ptp.clone().filter(|_| with_ptp);
-        ReceiveSession::start(self.interface, stream, ptp, options).map_err(|e| e.to_string())
-    }
-
-    fn open_sends(&mut self, model: ClockModel) -> Result<Vec<SendSlot>, String> {
-        open_sends(
-            self.interface,
-            &self.mapping,
-            self.domain,
-            self.ptp.clone(),
-            model,
-            &mut self.opened,
-        )
-        .map_err(|e| e.to_string())
-    }
-
-    fn open_send(
-        &mut self,
-        spec: &SendSpec,
-        with_ptp: bool,
-        model: ClockModel,
-    ) -> Result<(SendSlot, StreamInfo), String> {
-        let ptp = self.ptp.clone().filter(|_| with_ptp);
-        bridge::open_send(self.interface, self.domain, ptp, spec, model)
-    }
-}
-
-/// Starts the PTP service; under --free-run, a service that cannot start
-/// (its ports taken, say) is done without, with a note to print, since free
-/// running is the way out then.
-fn ptp_unless_free_run<T, E: Display>(
-    started: Result<T, E>,
-    free_run: bool,
-) -> Result<(Option<T>, Option<String>), E> {
-    match started {
-        Ok(ptp) => Ok((Some(ptp), None)),
-        Err(error) if free_run => Ok((
-            None,
-            Some(format!(
-                "PTP could not start ({error}); free-running without it: the card and the \
-                 sends stay on this Mac's clock."
-            )),
-        )),
-        Err(error) => Err(error),
-    }
-}
-
-/// Packets sent in the last second, from a send's count now and a second
-/// ago. A send reopened under PTP counts from 0 again (the real-time thread
-/// sets its count to 0 as it takes the new sends): its count then is all
-/// it sent since.
-fn packets_since(sent: u64, before: u64) -> u64 {
-    if sent >= before {
-        sent - before
-    } else {
-        sent
+/// What to say about a PTP service that could not start (`error`, from
+/// the bridge's state): under --free-run it is done without, with a note to
+/// print, since free running is the way out then; otherwise the command
+/// stops with the error.
+fn ptp_unless_free_run(error: Option<&str>, free_run: bool) -> Result<Option<String>, String> {
+    match error {
+        None => Ok(None),
+        Some(error) if free_run => Ok(Some(format!(
+            "PTP could not start ({error}); free-running without it: the card and the \
+             sends stay on this Mac's clock."
+        ))),
+        Some(error) => Err(error.to_string()),
     }
 }
 
@@ -193,42 +72,39 @@ fn link_offset_raised(ms: f64) -> Option<String> {
     })
 }
 
-/// The highest (input, output) channel the mapping names.
-fn needs(mapping: &Mapping) -> (u32, u32) {
-    let inputs = mapping.receives.iter().map(|r| r.channels.last).max();
-    let outputs = mapping.sends.iter().map(|s| s.channels.last).max();
-    (inputs.unwrap_or(0), outputs.unwrap_or(0))
+/// The name of process `pid`, as `ps` gives it (its last path part).
+fn process_name(pid: u32) -> Option<String> {
+    let out = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let name = text.trim().rsplit('/').next()?.to_string();
+    (!name.is_empty()).then_some(name)
 }
 
-/// Sizes the card as the mapping asks, waiting for the change to land.
-fn size_card(card: &mut Card, mapping: &Mapping) -> crate::Result<()> {
-    let (inputs, outputs) = Card::channels(card);
-    let want = mapping.card_size((inputs as u32, outputs as u32));
-    if want == (inputs as u32, outputs as u32) {
-        return Ok(());
+/// The words for a card another program (`pid`, named `name` if known)
+/// owns; the Cielo engine is stopped with the Paradiso service.
+fn owned_words(pid: u32, name: Option<&str>) -> String {
+    let busy = AttachError::Busy { pid }.to_string();
+    match name {
+        Some("cielo") => format!("{busy} It is the Cielo engine: stop the Paradiso service first."),
+        _ => busy,
     }
-    control::set_channels(want.0, want.1)?;
-    eprintln!(
-        "Sizing the card to {} in, {} out (from {inputs} in, {outputs} out)...",
-        want.0, want.1
-    );
-    let give_up = local_now_ns() + RESIZE_NS;
-    while local_now_ns() < give_up {
-        // The heartbeat (it does nothing until the card is ours again).
-        card.publish_clock(1.0);
-        std::thread::sleep(Duration::from_millis(100));
-        match card.reattach() {
-            Ok(()) if Card::channels(card) == (want.0 as usize, want.1 as usize) => return Ok(()),
-            Ok(()) => {}
-            Err(error @ AttachError::Busy { .. }) => return Err(error.into()),
-            Err(_) => {}
-        }
+}
+
+/// The command's words for the bridge refusing.
+fn bridge_words(error: BridgeError) -> String {
+    match error {
+        BridgeError::NotInstalled => AttachError::NotInstalled.to_string(),
+        BridgeError::Owned { pid } => owned_words(pid, process_name(pid).as_deref()),
+        BridgeError::Card(text) | BridgeError::Ptp(text) | BridgeError::Send(text) => text,
+        BridgeError::NoMaster => "no PTP master on this network; AES67 receivers need one. \
+                                  Add --grandmaster to serve the clock from this machine, or \
+                                  --free-run to send without one"
+            .to_string(),
+        other => other.to_string(),
     }
-    Err(format!(
-        "the card did not take {} in, {} out within 5 s",
-        want.0, want.1
-    )
-    .into())
 }
 
 /// Reads and checks the mapping from the file and the flags.
@@ -261,295 +137,237 @@ pub fn run(
     args: CardArgs,
 ) -> crate::Result<()> {
     let mapping = read_mapping(&args)?;
-    if !control::installed() {
-        return Err(AttachError::NotInstalled.into());
+    let mut owned = Bridge::own().map_err(bridge_words)?;
+    // Sized as the mapping asks; the heartbeat is kept up by each call.
+    let (inputs, outputs) = owned.channels();
+    let want = mapping.card_size((inputs as u32, outputs as u32));
+    if want != (inputs as u32, outputs as u32) {
+        eprintln!(
+            "Sizing the card to {} in, {} out (from {inputs} in, {outputs} out)...",
+            want.0, want.1
+        );
+        owned.set_channels(want.0, want.1).map_err(bridge_words)?;
     }
-    let mut card = Card::own()?;
-    // From here until the real-time thread runs, the heartbeat is kept up
-    // by hand: another program may take a card whose owner is silent for 2 s.
-    size_card(&mut card, &mapping)?;
-    card.publish_clock(1.0);
-    let (inputs, outputs) = Card::channels(&card);
+    let (inputs, outputs) = owned.channels();
     eprintln!("Owning the Paradiso sound card: {inputs} in, {outputs} out.");
-    if let Err(error) = control::clear_names()
-        .and_then(|()| control::set_names(&mapping.input_names(), &mapping.output_names()))
+    if let Err(error) = owned
+        .clear_names()
+        .and_then(|()| owned.set_names(&mapping.input_names(), &mapping.output_names()))
     {
-        eprintln!("Channel names not set: {error}");
+        eprintln!("Channel names not set: {}", bridge_words(error));
     }
-    card.publish_clock(1.0);
 
-    // The clock. With --stream-clock PTP is started only for sends that
-    // need it; with --free-run it is started but not waited for, and takes
-    // the clock if it locks later.
-    let use_ptp = !args.stream_clock || (!mapping.sends.is_empty() && !args.free_run);
-    let ptp = match use_ptp {
-        true => {
-            let (ptp, note) =
-                ptp_unless_free_run(PtpService::start(interface, options), args.free_run)?;
-            if let Some(note) = note {
-                eprintln!("{note}");
-            }
-            ptp.map(Arc::new)
+    // The clock (see `clocking`).
+    let clocked = clocking(
+        args.free_run,
+        args.stream_clock,
+        !mapping.sends.is_empty(),
+        options.grandmaster.then_some(options.priority1),
+    );
+    let config = BridgeConfig {
+        interface,
+        domain: options.domain,
+        policy: clocked.policy,
+        clock_id: options.identity.map(|identity| identity.0),
+        capacity: Capacity {
+            feeds: mapping.receives.len(),
+            sends: mapping.sends.len(),
+        },
+        link_offset_ms: args.link_offset_ms,
+        hold_delay: args.hold_delay,
+        lock_wait_secs: clocked.lock_wait_secs,
+        stream_timed_receives: clocked.stream_timed_receives,
+    };
+    // Said once, after the first look that found no lock; Ctrl-C gives the
+    // wait up.
+    let seconds = config.lock_wait_secs;
+    let mut said = false;
+    let started = owned.start_watching(config, || {
+        if !said {
+            eprintln!("PTP: waiting up to {seconds} s for a lock...");
+            said = true;
         }
-        false => None,
-    };
-    let locked = match &ptp {
-        Some(ptp) if !args.free_run => wait_for_lock(&card, ptp, 15),
-        _ => None,
-    };
-    if crate::stopped() {
+        !crate::stopped()
+    });
+    if crate::stopped() || started.as_ref().is_err_and(|e| *e == BridgeError::GaveUp) {
         return Ok(());
     }
-    let (clock, engine_clock, send_model) = match (locked, &ptp) {
-        (Some(model), Some(ptp)) => (CardClock::Ptp, Clock::Source(ptp.clone()), Some(model)),
-        _ if mapping.sends.is_empty() => (CardClock::Waiting, Clock::None, None),
-        _ if args.free_run => {
-            let model = ClockModel::fixed(local_now_ns(), net::system_tai_ns());
-            (CardClock::Mac, Clock::Fixed(model), Some(model))
+    let bridge = started.map_err(bridge_words)?;
+    let ptp_error = bridge.state().ptp_error;
+    match ptp_unless_free_run(ptp_error.as_deref(), args.free_run) {
+        Ok(Some(note)) => eprintln!("{note}"),
+        Ok(None) => {}
+        Err(error) => {
+            let _ = bridge.stop();
+            return Err(error.into());
         }
-        _ => {
-            return Err("no PTP master on this network; AES67 receivers need one. \
-                        Add --grandmaster to serve the clock from this machine, or \
-                        --free-run to send without one"
-                .into())
-        }
-    };
+    }
+    let ptp = bridge.ptp_status();
     let later = match ptp.is_some() {
         true => " until PTP locks",
         false => "",
     };
-    match clock {
+    match bridge.started_on() {
+        CardClock::Ptp => {
+            if let Some(status) = &ptp {
+                eprintln!("{}", crate::ptp_line(status));
+            }
+        }
         CardClock::Waiting => {
             eprintln!("No PTP lock: the card follows the first stream's own clock{later}.")
         }
         CardClock::Mac => {
             eprintln!("Free-running: the card and the sends on this Mac's clock{later}.")
         }
-        _ => {}
+        CardClock::Stream => {}
     }
 
-    let sends = match send_model {
-        Some(model) => {
-            let mut opened = Vec::new();
-            let sends = open_sends(
-                interface,
-                &mapping,
-                options.domain,
-                ptp.clone().filter(|_| clock == CardClock::Ptp),
-                model,
-                &mut opened,
-            );
-            for line in opened {
-                eprintln!("{line}");
-            }
-            sends?
-        }
-        None => Vec::new(),
-    };
-    if clock == CardClock::Ptp && !sends.is_empty() {
-        if let Some(note) = ptp
-            .as_ref()
-            .and_then(|ptp| noisy_sends_note(ptp.status().follower.jitter_ns))
-        {
-            eprintln!("{note}");
-        }
-    }
-    card.publish_clock(1.0);
-    let browser = match mapping.receives.is_empty() {
-        true => None,
-        false => Some(crate::start_browser(interface, &lookup)?),
-    };
-    card.publish_clock(1.0);
-
-    // The real-time thread.
-    timebase();
-    // Room for exactly the mapping's receives and sends.
-    let capacity = Capacity {
-        feeds: mapping.receives.len(),
-        sends: mapping.sends.len(),
-    };
-    let shared = Arc::new(Shared::new(capacity));
-    let engine = Engine::new(RtCard::new(card), engine_clock, capacity, shared.clone());
-    let (commands_room, back_room) = queue_sizes(capacity);
-    let (to_engine, commands) = sync_channel(commands_room);
-    let (back, returned) = sync_channel(back_room);
-    let back = HandBack::new(back, capacity);
-    shared.set_needs(needs(&mapping));
-    let thread = std::thread::Builder::new()
-        .name("paradiso-card".into())
-        .spawn(move || run_engine(engine, sends, commands, back))?;
-
-    let mut main = Main::new(
-        Live {
-            interface,
-            domain: options.domain,
-            ptp,
-            browser,
-            mapping: mapping.clone(),
-            opened: Vec::new(),
-        },
-        options.domain,
-        ReceiveOptions {
-            stream_clock: args.stream_clock,
-            hold_delay: args.hold_delay,
-            read_behind_frames: args.link_offset_ms.map(|ms| (ms * 48.0).round() as u32),
-        },
-        clock,
-        mapping
-            .receives
-            .iter()
-            .map(|r| Receive::new(r.stream.clone(), r.channels.into()))
-            .collect(),
-        to_engine,
-        !mapping.sends.is_empty(),
-    );
-    let result = main_loop(&mut main, &shared, &mapping, &returned, &args, &thread);
-
-    // Stop the real-time thread (it drops the sends, withdrawing their
-    // announcements), then leave the streams, then release the card.
-    shared.stop.store(true, Ordering::Relaxed);
-    let joined = thread.join();
-    // A send that has sent a packet has announced itself (its first
-    // send_next announces); its count is set to 0 when it takes over.
-    main.let_go_superseded(|index| {
-        shared
-            .sends
-            .get(index)
-            .is_some_and(|counters| counters.sent.load(Ordering::Relaxed) > 0)
-    });
-    main.receives.clear();
-    while returned.try_recv().is_ok() {}
-    match joined {
-        Ok(engine) => {
-            drop(engine);
+    let result = bridge_run(&bridge, interface, &lookup, &mapping, &args);
+    // The sends withdrawn, the streams left, the card released.
+    match (bridge.stop(), result) {
+        (Ok(()), Started::Ran(result)) => {
             eprintln!("Stopped: sends withdrawn, streams left, card released.");
             result
         }
-        Err(_) => Err("the card's thread failed; the card is released".into()),
+        (Ok(()), Started::Refused(error)) => Err(error.into()),
+        (Err(error), _) => Err(bridge_words(error).into()),
     }
 }
 
-/// Waits up to `seconds` for a PTP lock, as `paradiso send` does, keeping
-/// the card's heartbeat up meanwhile.
-fn wait_for_lock(card: &Card, ptp: &PtpService, seconds: u64) -> Option<ClockModel> {
-    let give_up = local_now_ns() + seconds as i64 * 1_000_000_000;
-    let mut said = false;
-    while !crate::stopped() && local_now_ns() < give_up {
-        card.publish_clock(1.0);
-        if let Some(model) = ptp.clock() {
-            eprintln!("{}", crate::ptp_line(&ptp.status()));
-            return Some(model);
+/// How the run went: refused before it ran (a send that could not open,
+/// say: nothing else is said), or ran, and how it ended.
+enum Started {
+    Refused(String),
+    Ran(crate::Result<()>),
+}
+
+/// Adds the mapping's sends and receives to the bridge, then prints what
+/// it tells and the status line each second until stopped.
+fn bridge_run(
+    bridge: &Bridge,
+    interface: Ipv4Addr,
+    lookup: &Lookup,
+    mapping: &Mapping,
+    args: &CardArgs,
+) -> Started {
+    let mut streams = Streams::default();
+    for map in &mapping.sends {
+        let first = map.channels.first as u16 - 1;
+        let spec = SendSpec {
+            name: map.name.clone(),
+            destination: map.destination,
+            port: map.port.unwrap_or(5004),
+            outputs: (first..first + map.channels.size() as u16).collect(),
+            session_id: None,
+        };
+        let id = match bridge.add_send(spec) {
+            Ok(id) => id,
+            Err(error) => return Started::Refused(bridge_words(error)),
+        };
+        if let Some(description) = bridge.send_description(id) {
+            eprintln!("Sending {description} from outputs {}", map.channels);
         }
-        if !said {
-            eprintln!("PTP: waiting up to {seconds} s for a lock...");
-            said = true;
+        streams
+            .sends
+            .push(Named::new(id, map.name.clone(), map.channels));
+    }
+    if bridge.started_on() == CardClock::Ptp && !mapping.sends.is_empty() {
+        let jitter = bridge.ptp_status().map(|s| s.follower.jitter_ns);
+        if let Some(note) = jitter.and_then(noisy_sends_note) {
+            eprintln!("{note}");
         }
-        std::thread::sleep(Duration::from_millis(100));
+    }
+    let mut browser = match mapping.receives.is_empty() {
+        true => None,
+        false => match crate::start_browser(interface, lookup) {
+            Ok(browser) => Some(browser),
+            Err(error) => return Started::Refused(error.to_string()),
+        },
+    };
+    for receive in &mapping.receives {
+        let first = receive.channels.first as u16 - 1;
+        let spec = FeedSpec {
+            name: receive.stream.clone(),
+            description: None,
+            map: (first..first + receive.channels.size() as u16)
+                .map(Some)
+                .collect(),
+        };
+        match bridge.add_feed(spec) {
+            Ok(id) => streams
+                .feeds
+                .push(Named::new(id, receive.stream.clone(), receive.channels)),
+            Err(error) => return Started::Refused(bridge_words(error)),
+        }
+    }
+    Started::Ran(main_loop(bridge, browser.as_mut(), &mut streams, args))
+}
+
+/// Prints what the bridge told since last asked, in order; the stream it
+/// stopped for, if it did. A send opened again under PTP is printed just
+/// before the reopen is told of (reopened, or failed), where it came.
+fn say_events(bridge: &Bridge, streams: &Streams, said: &mut HashSet<u32>) -> Option<String> {
+    for event in bridge.events() {
+        let told = match event {
+            Event::Told(told) => told,
+            Event::Stopped(stopped) => return Some(stopped_words(&stopped)),
+            Event::CardStale | Event::Reattached => continue,
+        };
+        match told {
+            Told::TookPtp { .. } => said.clear(),
+            Told::SendsReopened | Told::ReopenFailed { .. } => {
+                for send in &streams.sends {
+                    if said.contains(&send.id.0) {
+                        continue;
+                    }
+                    if let Some(description) = bridge.send_description(send.id) {
+                        eprintln!("Sending {description} from outputs {}", send.range);
+                        said.insert(send.id.0);
+                    }
+                }
+            }
+            _ => {}
+        }
+        eprintln!("{}", told_words(&told));
     }
     None
 }
 
-/// Opens the mapping's sends on `model`, under `ptp` if given; the line
-/// to print for each send opened goes to `opened`, also when a later one
-/// fails.
-fn open_sends(
-    interface: Ipv4Addr,
-    mapping: &Mapping,
-    domain: u8,
-    ptp: Option<Arc<PtpService>>,
-    model: ClockModel,
-    opened: &mut Vec<String>,
-) -> crate::Result<Vec<SendSlot>> {
-    let mut sends = Vec::with_capacity(mapping.sends.len());
-    for map in &mapping.sends {
-        let session = SendSession::open(
-            interface,
-            SendConfig {
-                name: map.name.clone(),
-                destination: map.destination,
-                port: map.port.unwrap_or(5004),
-                channels: map.channels.size() as u16,
-                domain,
-            },
-            ptp.clone(),
-            model,
-        )?;
-        opened.push(format!(
-            "Sending {} from outputs {}",
-            session.stream(),
-            map.channels
-        ));
-        sends.push(SendSlot::new(
-            session,
-            (map.channels.first - 1) as usize,
-            map.channels.size() as usize,
-        ));
-    }
-    Ok(sends)
-}
-
-/// Prints what the main thread told since last asked, in order. The lines
-/// of sends it opened were kept by [`Live::open_sends`]: each open is told of
-/// (reopened, or failed) straight after, so they are printed just before
-/// that, where they came.
-fn say_told(main: &mut Main<Live>) {
-    for told in main.take_told() {
-        if matches!(told, Told::SendsReopened | Told::ReopenFailed { .. }) {
-            for line in main.net.opened.drain(..) {
-                eprintln!("{line}");
-            }
-        }
-        eprintln!("{}", told_words(&told));
-    }
-}
-
 fn main_loop(
-    main: &mut Main<Live>,
-    shared: &Shared,
-    mapping: &Mapping,
-    returned: &Receiver<Returned>,
+    bridge: &Bridge,
+    mut browser: Option<&mut paradiso::browse::Browser>,
+    streams: &mut Streams,
     args: &CardArgs,
-    thread: &std::thread::JoinHandle<Engine<RtCard>>,
 ) -> crate::Result<()> {
     let until = crate::deadline(args.seconds);
-    let mut settle = SettleTimer::default();
     let mut events = Vec::new();
     let mut next_report = local_now_ns() + 1_000_000_000;
-    let mut last_sent = vec![0u64; mapping.sends.len()];
+    // The sends whose line was printed since the last takeover.
+    let mut said: HashSet<u32> = streams.sends.iter().map(|send| send.id.0).collect();
+    // The description given each receive, as found by the browser.
+    let mut given: Vec<Option<StreamInfo>> = vec![None; streams.feeds.len()];
     let mut told_refused = false;
     while !crate::stopped() && local_now_ns() < until {
-        if let Some(stopped) = shared.stopped() {
-            return Err(stopped_words(&stopped).into());
+        if let Some(stopped) = say_events(bridge, streams, &mut said) {
+            return Err(stopped.into());
         }
-        if thread.is_finished() {
-            // It ends on its own only for a reason it gives, or by failing.
-            return Err(match shared.stopped() {
-                Some(stopped) => stopped_words(&stopped).into(),
-                None => "the card's thread ended unexpectedly".into(),
-            });
-        }
-        // What the real-time thread let go of is dropped here (sends
-        // dropped are withdrawn), a late PTP lock is judged, and the sends
-        // are opened again when due.
-        main.housekeeping(returned, local_now_ns());
-        say_told(main);
-        match &mut main.net.browser {
+        match &mut browser {
             Some(browser) => {
                 browser.poll(&mut events)?;
                 events.clear();
-                let now = local_now_ns();
-                for slot in 0..main.receives.len() {
-                    main.look_after(slot, now);
-                    say_told(main);
+                for (feed, given) in streams.feeds.iter().zip(&mut given) {
+                    let found = browser.find(&feed.name);
+                    // Remembered, not acted on: as before the bridge, a
+                    // running stream ends only when its packets stop.
+                    if found != *given {
+                        bridge
+                            .remember_description(feed.id, found.clone())
+                            .map_err(bridge_words)?;
+                        *given = found;
+                    }
                 }
             }
             None => std::thread::sleep(Duration::from_millis(50)),
-        }
-        if !told_refused && shared.realtime_refused.load(Ordering::Relaxed) {
-            told_refused = true;
-            eprintln!(
-                "Real-time scheduling was refused; the card may miss frames when the Mac is busy."
-            );
         }
 
         let now = local_now_ns();
@@ -557,85 +375,15 @@ fn main_loop(
             continue;
         }
         next_report += 1_000_000_000;
-        let line_state = shared.line_state.load(Ordering::Relaxed);
-        let settled_for = settle.settling_for(line_state == 1, main.clock, now);
-        let clock = match (line_state, main.clock) {
-            (0, _) => ClockLine::Waiting,
-            (1, CardClock::Waiting) => ClockLine::Held,
-            (1, clock) if settled_for.is_some_and(|ns| ns > LONG_SETTLE_NS) => {
-                ClockLine::SettlingLong {
-                    clock,
-                    seconds: (settled_for.unwrap_or(0) / 1_000_000_000) as u64,
-                    why: settle_why(
-                        shared.card_idle.load(Ordering::Relaxed),
-                        clock,
-                        main.net
-                            .ptp
-                            .as_ref()
-                            .map(|ptp| ptp.status().follower.jitter_ns),
-                    ),
-                }
-            }
-            (1, clock) => ClockLine::Settling(clock),
-            (_, CardClock::Ptp) => match &main.net.ptp {
-                Some(ptp) => ClockLine::Ptp(crate::ptp_line(&ptp.status())),
-                None => ClockLine::Settling(CardClock::Ptp),
-            },
-            (_, CardClock::Stream) => ClockLine::StreamTimed(
-                main.clock_owner
-                    .map(|slot| main.receives[slot].name.clone())
-                    .unwrap_or_default(),
-            ),
-            (_, CardClock::Mac) => ClockLine::FreeRunning,
-            (_, CardClock::Waiting) => ClockLine::Held,
-        };
-        let lead = shared.lead_min.swap(i64::MAX, Ordering::Relaxed);
-        let card = CardLine {
-            clock,
-            resyncs: shared.resyncs.load(Ordering::Relaxed),
-            input_missing: shared.input_missing.load(Ordering::Relaxed),
-            lead_frames: (lead != i64::MAX).then_some(lead),
-            feeds_too_wide: shared.too_wide.load(Ordering::Relaxed),
-            waiting_for_card: shared.waiting_for_card.load(Ordering::Relaxed),
-        };
-        let mut streams = Vec::new();
-        for (slot, receive) in main.receives.iter_mut().enumerate() {
-            let peak = take_peak(&shared.receive_peaks[slot]);
-            let state = match &receive.running {
-                Some(running) if running.fed => {
-                    let stats = running.session.stats();
-                    let state = StreamState::Receiving {
-                        packets: stats.packets - receive.last.packets,
-                        lost: stats.lost,
-                        late: stats.too_late,
-                        peak,
-                    };
-                    receive.last = stats;
-                    state
-                }
-                _ => StreamState::Silent(receive.silence.clone()),
-            };
-            streams.push(StreamLine {
-                name: receive.name.clone(),
-                range: receive.range.into(),
-                state,
-            });
+        let state = bridge.state();
+        if !told_refused && state.realtime_refused {
+            told_refused = true;
+            eprintln!(
+                "Real-time scheduling was refused; the card may miss frames when the Mac is busy."
+            );
         }
-        for (index, map) in mapping.sends.iter().enumerate() {
-            let counters = &shared.sends[index];
-            let sent = counters.sent.load(Ordering::Relaxed);
-            streams.push(StreamLine {
-                name: map.name.clone(),
-                range: map.channels,
-                state: StreamState::Sending {
-                    packets: packets_since(sent, last_sent[index]),
-                    peak: take_peak(&counters.peak),
-                    silent: counters.silent.load(Ordering::Relaxed),
-                },
-            });
-            last_sent[index] = sent;
-        }
-        println!("{}", status_line(&card, &streams));
+        let ptp = bridge.ptp_status().map(|status| crate::ptp_line(&status));
+        println!("{}", streams.status_line(&state, ptp.as_deref()));
     }
     Ok(())
 }
@@ -643,6 +391,7 @@ fn main_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::card_report::packets_since;
 
     #[test]
     fn a_link_offset_below_the_least_delay_is_said_to_be_raised() {
@@ -682,18 +431,29 @@ mod tests {
 
     #[test]
     fn under_free_run_ptp_that_cannot_start_is_done_without() {
-        let refused: Result<u8, &str> = Err("address in use");
-        let (ptp, note) = ptp_unless_free_run(refused, true).unwrap();
-        assert_eq!(ptp, None);
+        let note = ptp_unless_free_run(Some("address in use"), true).unwrap();
         assert!(note.unwrap().contains("address in use"));
-        assert_eq!(ptp_unless_free_run(refused, false), Err("address in use"));
         assert_eq!(
-            ptp_unless_free_run(Ok::<u8, &str>(7), true),
-            Ok((Some(7), None))
+            ptp_unless_free_run(Some("address in use"), false),
+            Err("address in use".to_string())
         );
+        assert_eq!(ptp_unless_free_run(None, true), Ok(None));
+        assert_eq!(ptp_unless_free_run(None, false), Ok(None));
+    }
+
+    #[test]
+    fn a_card_owned_by_the_cielo_engine_says_to_stop_the_paradiso_service() {
+        let other = owned_words(4242, Some("Logic Pro X"));
         assert_eq!(
-            ptp_unless_free_run(Ok::<u8, &str>(7), false),
-            Ok((Some(7), None))
+            other,
+            "Another program (process 4242) is using the Paradiso sound card."
+        );
+        assert_eq!(owned_words(4242, None), other);
+        let cielo = owned_words(4242, Some("cielo"));
+        assert!(cielo.starts_with(&other), "{cielo}");
+        assert!(
+            cielo.ends_with("stop the Paradiso service first."),
+            "{cielo}"
         );
     }
 }

@@ -33,9 +33,18 @@ pub enum ClockPolicy {
     /// `grandmaster_priority1`: serve the clock from this machine, with
     /// this election priority, when no better clock is present.
     Ptp { grandmaster_priority1: Option<u8> },
+    /// PTP, waited for up to `lock_wait_secs` as the bridge starts (0: not
+    /// waited for); without a lock the card follows the first received
+    /// stream's own clock, and a steady PTP lock takes over later. A PTP
+    /// service that cannot start is done without
+    /// ([`BridgeState::ptp_error`]).
+    PtpOrStream { grandmaster_priority1: Option<u8> },
     /// This Mac's own clock until PTP gives a steady lock, which then takes
-    /// over. A PTP service that cannot start is done without.
+    /// over; not waited for. A PTP service that cannot start is done without
+    /// ([`BridgeState::ptp_error`]).
     PtpOrMac { grandmaster_priority1: Option<u8> },
+    /// This Mac's own clock, with no PTP service at all.
+    Mac,
     /// No PTP: the card follows the first received stream's own clock.
     StreamClock,
 }
@@ -55,8 +64,13 @@ pub struct BridgeConfig {
     pub link_offset_ms: Option<f64>,
     /// Keep each receive's delay as it was first set.
     pub hold_delay: bool,
-    /// How long [`ClockPolicy::Ptp`] waits for a lock as the bridge starts.
+    /// How long [`ClockPolicy::Ptp`] and [`ClockPolicy::PtpOrStream`] wait
+    /// for a lock as the bridge starts.
     pub lock_wait_secs: u64,
+    /// Receives are timed by their own packets even while PTP or this
+    /// Mac's clock times the card (so they stay silent then, with the
+    /// reason); always so under [`ClockPolicy::StreamClock`].
+    pub stream_timed_receives: bool,
 }
 
 /// A feed, as the host names it: never used again for another feed.
@@ -70,6 +84,8 @@ pub struct SendId(pub u32);
 /// A stream to put on the card's inputs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FeedSpec {
+    /// The host's name for the feed: what the [`Told`]s about it name it.
+    pub name: String,
     /// The stream; `None` while it is not found: the feed is silent
     /// ([`Silence::NotFound`]) until described.
     pub description: Option<StreamInfo>,
@@ -156,6 +172,8 @@ pub struct BridgeState {
     pub feeds: Vec<(FeedId, FeedState)>,
     pub sends: Vec<(SendId, SendState)>,
     pub waiting_for_card: bool,
+    /// Feed reads too wide for the card's thread to make, since the start.
+    pub feeds_too_wide: u64,
     pub realtime_refused: bool,
     /// Why the bridge stopped by itself, if it did.
     pub stopped: Option<Stopped>,
@@ -174,6 +192,7 @@ impl Default for BridgeState {
             feeds: Vec::new(),
             sends: Vec::new(),
             waiting_for_card: false,
+            feeds_too_wide: 0,
             realtime_refused: false,
             stopped: None,
             ptp_error: None,
@@ -208,6 +227,9 @@ pub enum BridgeError {
     Ptp(String),
     /// No PTP lock within the wait ([`ClockPolicy::Ptp`]).
     NoMaster,
+    /// The host gave up the wait for a PTP lock (`Owned::start_watching`):
+    /// the card was released and the PTP service stopped.
+    GaveUp,
     /// No room: the capacity fixed at start is taken.
     Full {
         capacity: usize,
@@ -240,6 +262,7 @@ impl fmt::Display for BridgeError {
             BridgeError::Card(error) => write!(f, "the card: {error}"),
             BridgeError::Ptp(error) => write!(f, "PTP could not start: {error}"),
             BridgeError::NoMaster => write!(f, "no PTP master on this network"),
+            BridgeError::GaveUp => write!(f, "the wait for a PTP lock was given up"),
             BridgeError::Full { capacity } => write!(f, "no room: all {capacity} are taken"),
             BridgeError::UnknownId => write!(f, "no such feed or send"),
             BridgeError::SendOutputs => {
