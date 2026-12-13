@@ -8,12 +8,12 @@ mod wav;
 use std::error::Error;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use paradiso::clock::{ClockModel, ClockSource, MediaClock};
+use paradiso::clock::{ClockModel, MediaClock};
 use paradiso::discovery::{Directory, Event};
 use paradiso::follower::LockState;
 use paradiso::net::{self, local_now_ns};
@@ -26,21 +26,13 @@ use paradiso::proto::sap;
 use paradiso::proto::sdp::{RefClock, Sdp, StreamInfo};
 use paradiso::ptp_service::{PtpOptions, PtpService};
 use paradiso::ravenna::{RavennaBrowser, RavennaEvent};
-use paradiso::receiver::{Receiver, ReceiverConfig};
+use paradiso::receive_session::{
+    ReadCursor, ReceiveOptions, ReceiveSession, Timing, NETWORK_ALLOWANCE_MS, STREAM_ALLOWANCE_MS,
+};
 use paradiso::resample::TAPS;
 use paradiso::sender::Packetizer;
-use paradiso::stream_clock::{SharedStreamClock, StreamClock};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-
-/// What a link offset leaves for the audio's trip across the network, on
-/// top of whatever the sound card itself needs.
-const NETWORK_ALLOWANCE_MS: f64 = 10.0;
-/// The same when the stream is timed from its own packets, which is what
-/// a receiver on Wi-Fi does: packets there come in bursts.
-const STREAM_ALLOWANCE_MS: f64 = 60.0;
-/// How far behind such a stream a recording reads it.
-const STREAM_RECORD_BEHIND_MS: f64 = 250.0;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -350,89 +342,6 @@ fn ptp_line(status: &ClockStatus) -> String {
 }
 
 /// Waits for the PTP clock to have a time, reporting progress.
-/// Where the loop that records a stream and reads its level has got to.
-#[derive(Default)]
-struct ReadCursor {
-    /// Where the stream stood when its first packet came: nothing before
-    /// that can be read, and its absence is not a gap.
-    began: Option<u32>,
-    /// The next frame to read.
-    cursor: Option<u32>,
-}
-
-impl ReadCursor {
-    /// The frames to read now, as (first, count). `head` is one past the
-    /// newest frame received and `target` where reading should have
-    /// reached by now.
-    fn advance(
-        &mut self,
-        head: Option<u32>,
-        target: Option<u32>,
-        rate: u32,
-    ) -> Option<(u32, usize)> {
-        self.began = self.began.or(head);
-        let (Some(began), Some(target)) = (self.began, target) else {
-            self.cursor = None;
-            return None;
-        };
-        // More than a second out is no wait and no backlog: the clock or
-        // the stream has jumped, and reading begins again from here.
-        let begin_again = |reading: &mut ReadCursor| {
-            reading.began = Some(target);
-            reading.cursor = Some(target);
-            None
-        };
-        match self.cursor {
-            Some(from) => match target.wrapping_sub(from) as i32 {
-                frames if frames < 0 || frames > rate as i32 => begin_again(self),
-                0 => None,
-                frames => {
-                    self.cursor = Some(target);
-                    Some((from, frames as usize))
-                }
-            },
-            None => match target.wrapping_sub(began) as i32 {
-                ahead if ahead < -(rate as i32) => begin_again(self),
-                ahead if ahead < 0 => None,
-                _ => {
-                    self.cursor = Some(target);
-                    None
-                }
-            },
-        }
-    }
-}
-
-/// What a received stream is timed by.
-#[derive(Debug, PartialEq)]
-enum Timing {
-    /// The PTP clock the stream names.
-    Ptp,
-    /// The stream's own packets (see [`paradiso::stream_clock`]).
-    Stream { why: String },
-}
-
-/// Decides, once, before anything is played. A lock with more jitter than
-/// a wire gives (16 to 100 µs measured) is a lock over Wi-Fi or worse, and
-/// would move the audio about more than it steadies it.
-fn choose_timing(forced: bool, names_ptp: bool, locked: bool, jitter_ns: f64) -> Timing {
-    let why = if forced {
-        "--stream-clock".to_string()
-    } else if !names_ptp {
-        "the stream names no PTP clock".to_string()
-    } else if !locked {
-        "no PTP lock in 15 s".to_string()
-    } else if jitter_ns > 1_000_000.0 {
-        format!(
-            "the PTP lock is too noisy (jitter {:.1} ms)",
-            jitter_ns / 1e6
-        )
-    } else {
-        return Timing::Ptp;
-    };
-    Timing::Stream { why }
-}
-
 fn wait_for_lock(ptp: &PtpService, seconds: u64) -> Option<ClockModel> {
     let give_up = local_now_ns() + seconds as i64 * 1_000_000_000;
     let mut last = String::new();
@@ -694,9 +603,7 @@ fn receive(
     let ms_to_frames = |ms: f64| (ms * rate as f64 / 1000.0).round() as u32;
     let frames_to_ms = |frames: f64| frames * 1000.0 / rate as f64;
 
-    // The stream's timestamps mean something only against the clock it
-    // names. Where that clock cannot be had, or cannot be trusted (over
-    // Wi-Fi, say), the stream is timed from its own packets instead.
+    // The clock the stream names, if it is to be used at all.
     let names_ptp = matches!(
         stream.ref_clock,
         RefClock::Ptp { .. } | RefClock::PtpTraceable
@@ -716,12 +623,18 @@ fn receive(
     let locked = ptp
         .as_ref()
         .is_some_and(|ptp| wait_for_lock(ptp, 15).is_some());
-    let jitter_ns = ptp
-        .as_ref()
-        .map_or(0.0, |ptp| ptp.status().follower.jitter_ns);
-    let timing = choose_timing(stream_clock, names_ptp, locked, jitter_ns);
-    let stream_timed = matches!(timing, Timing::Stream { .. });
-    match &timing {
+    let session = ReceiveSession::start(
+        interface,
+        &stream,
+        ptp.clone(),
+        ReceiveOptions {
+            stream_clock,
+            hold_delay,
+            read_behind_frames: link_offset_ms.map(ms_to_frames),
+        },
+    )?;
+    let stream_timed = session.stream_timed();
+    match session.timing() {
         Timing::Ptp => {
             if let (Some(ptp), RefClock::Ptp { grandmaster, .. }) = (&ptp, &stream.ref_clock) {
                 if ptp.status().grandmaster() != Some(*grandmaster) {
@@ -743,92 +656,12 @@ fn receive(
     // A lock that comes after all is worth a word.
     let mut awaiting_lock = stream_timed && ptp.is_some() && !locked;
 
-    // The clock playback and this loop ask for the time. Recovered from the
-    // stream, it counts in the stream's own timestamps.
-    let recovered = Arc::new(SharedStreamClock::new());
-    let settled = Arc::new(AtomicBool::new(false));
-    // How late packets have been running, in frames, for playback to allow.
-    let running_late = Arc::new(AtomicU32::new(0));
-    let (clock, media): (Arc<dyn ClockSource>, MediaClock) = match &ptp {
-        Some(ptp) if !stream_timed => (
-            ptp.clone(),
-            MediaClock {
-                sample_rate: rate,
-                offset: stream.media_clock_offset.unwrap_or(0),
-            },
-        ),
-        _ => (
-            recovered.clone(),
-            MediaClock {
-                sample_rate: rate,
-                offset: 0,
-            },
-        ),
-    };
+    let (clock, media) = (session.clock(), session.media());
+    let running_late = session.running_late();
     // The offset this loop reads the stream at, for the file and the
-    // level; the sound card keeps its own (see `audio::start_playback`).
-    // A recording has no need to be prompt, so over Wi-Fi it reads well
-    // behind.
-    let link_offset = ms_to_frames(link_offset_ms.unwrap_or(if stream_timed {
-        STREAM_RECORD_BEHIND_MS
-    } else {
-        NETWORK_ALLOWANCE_MS
-    }));
-
-    let receiver = Receiver::new(ReceiverConfig {
-        payload_type: stream.payload_type,
-        encoding: stream.encoding,
-        channels,
-        sample_rate: rate,
-        // Twice the furthest the playout offset can be raised to, which
-        // is further when the stream is timed from its own packets.
-        capacity_frames: (rate as usize / if stream_timed { 1 } else { 2 })
-            .max(link_offset as usize * 2),
-    });
-    // Audio is read without this lock; it guards only the counters, which
-    // are looked at once a second.
-    let mut reader = receiver.reader();
-    let receiver = Arc::new(Mutex::new(receiver));
-
-    let socket = net::open_receiver(stream.destination, stream.port, interface, true)?;
-    net::enable_rx_timestamps(&socket);
-    {
-        let receiver = receiver.clone();
-        let clock = clock.clone();
-        let recovered = recovered.clone();
-        let settled = settled.clone();
-        let running_late = running_late.clone();
-        let mut recovering = stream_timed.then(|| StreamClock::new(rate, hold_delay));
-        std::thread::Builder::new()
-            .name("rtp-receive".into())
-            .spawn(move || {
-                // Woken promptly, so a packet is in the ring well before
-                // the sound card needs it.
-                paradiso::realtime::promote_current_thread(1_000_000, 100_000);
-                let mut buf = [0u8; 2048];
-                while !stopped() {
-                    if let Ok(received) = net::recv_timestamped(&socket, &mut buf) {
-                        let (length, arrival) = (received.length, received.arrival_ns);
-                        let arrival_timestamp = clock
-                            .clock()
-                            .map(|model| media.timestamp_at(model.ptp_ns(arrival)));
-                        let taken = receiver.lock().unwrap().push(
-                            &buf[..length],
-                            arrival,
-                            arrival_timestamp,
-                        );
-                        if let (Some(recovering), Ok(Some(timestamp))) = (&mut recovering, taken) {
-                            if recovering.packet(arrival, timestamp) {
-                                recovered.publish(recovering.model());
-                                settled.store(recovering.settled(), Ordering::Relaxed);
-                                let late = recovering.lateness_ns() * rate as i64 / 1_000_000_000;
-                                running_late.store(late as u32, Ordering::Relaxed);
-                            }
-                        }
-                    }
-                }
-            })?;
-    }
+    // level; the sound card keeps its own (see audio::start_playback).
+    let link_offset = session.read_behind_frames();
+    let mut reader = session.reader();
 
     let mut wav = match &wav_path {
         Some(path) => Some(wav::WavWriter::create(path, stream.channels, rate)?),
@@ -867,7 +700,7 @@ fn receive(
     let mut audio = Vec::new();
     let mut peak = 0f32;
     let mut frames_written = 0u64;
-    let mut last = receiver.lock().unwrap().stats();
+    let mut last = session.stats();
     let mut last_gaps = 0u64;
     let mut last_faded = 0u64;
     let mut last_raises = 0u64;
@@ -898,12 +731,9 @@ fn receive(
 
         if now >= next_report {
             next_report += 1_000_000_000;
-            let (stats, transit) = {
-                let mut receiver = receiver.lock().unwrap();
-                (receiver.stats(), receiver.take_transit())
-            };
+            let (stats, transit) = (session.stats(), session.take_transit());
             let timed = match (&ptp, current) {
-                (_, Some(model)) if stream_timed && settled.load(Ordering::Relaxed) => format!(
+                (_, Some(model)) if stream_timed && session.settled() => format!(
                     "stream-timed, {:+.1} ppm{}",
                     model.drift * 1e6,
                     if hold_delay { ", holding delay" } else { "" }
@@ -1008,7 +838,7 @@ fn receive(
         }
     }
 
-    let stats = receiver.lock().unwrap().stats();
+    let stats = session.stats();
     eprintln!(
         "Done: {} packets, {} lost, {} too late, {} reordered; {:.1} s of audio{}.",
         stats.packets,
@@ -1385,62 +1215,6 @@ fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_stream_clock_is_chosen_when_ptp_cannot_be_trusted() {
-        let why = |forced, names_ptp, locked, jitter_ns| match choose_timing(
-            forced, names_ptp, locked, jitter_ns,
-        ) {
-            Timing::Ptp => None,
-            Timing::Stream { why } => Some(why),
-        };
-        assert_eq!(why(false, true, true, 60_000.0), None);
-        assert_eq!(why(false, true, true, 1_000_000.0), None);
-        assert_eq!(
-            why(false, true, true, 1_000_001.0).as_deref(),
-            Some("the PTP lock is too noisy (jitter 1.0 ms)")
-        );
-        assert_eq!(
-            why(false, true, false, 0.0).as_deref(),
-            Some("no PTP lock in 15 s")
-        );
-        assert_eq!(
-            why(false, false, false, 0.0).as_deref(),
-            Some("the stream names no PTP clock")
-        );
-        // Asked for, it wins over a good lock.
-        assert_eq!(
-            why(true, true, true, 60_000.0).as_deref(),
-            Some("--stream-clock")
-        );
-    }
-
-    #[test]
-    fn recording_carries_on_after_the_stream_starts_again_elsewhere() {
-        let mut reading = ReadCursor::default();
-        // Nothing from before the stream's first packet.
-        assert_eq!(reading.advance(Some(1480), Some(1000), 48_000), None);
-        assert_eq!(reading.advance(Some(2000), Some(1480), 48_000), None);
-        assert_eq!(
-            reading.advance(Some(2480), Some(1960), 48_000),
-            Some((1480, 480))
-        );
-        // The sender starts again with timestamps half the range away.
-        let base = 1960u32.wrapping_sub(1 << 31).wrapping_add(7);
-        assert_eq!(reading.advance(Some(base + 480), Some(base), 48_000), None);
-        assert_eq!(
-            reading.advance(Some(base + 960), Some(base + 480), 48_000),
-            Some((base, 480))
-        );
-        // The same while still waiting for the first audio.
-        let mut reading = ReadCursor::default();
-        assert_eq!(reading.advance(Some(1480), Some(1000), 48_000), None);
-        assert_eq!(reading.advance(Some(base + 480), Some(base), 48_000), None);
-        assert_eq!(
-            reading.advance(Some(base + 960), Some(base + 480), 48_000),
-            Some((base, 480))
-        );
-    }
 
     #[test]
     fn receive_accepts_the_wifi_options() {

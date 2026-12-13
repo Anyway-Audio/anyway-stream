@@ -1,0 +1,397 @@
+//! Receives one stream: joins it, chooses what it is timed by, and keeps
+//! its audio and its clock ready for whoever plays or records it.
+
+use std::io;
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use crate::clock::{ClockSource, MediaClock};
+use crate::net;
+use crate::proto::sdp::{RefClock, StreamInfo};
+use crate::ptp_service::PtpService;
+use crate::receiver::{Receiver, ReceiverConfig, ReceiverStats};
+use crate::ring::RingReader;
+use crate::stream_clock::{SharedStreamClock, StreamClock};
+
+/// What a link offset leaves for the audio's trip across the network, on
+/// top of whatever the sound card itself needs.
+pub const NETWORK_ALLOWANCE_MS: f64 = 10.0;
+/// The same when the stream is timed from its own packets, which is what
+/// a receiver on Wi-Fi does: packets there come in bursts.
+pub const STREAM_ALLOWANCE_MS: f64 = 60.0;
+/// How far behind such a stream a recording reads it.
+pub const STREAM_RECORD_BEHIND_MS: f64 = 250.0;
+
+/// Where the loop that records a stream and reads its level has got to.
+#[derive(Default)]
+pub struct ReadCursor {
+    /// Where the stream stood when its first packet came: nothing before
+    /// that can be read, and its absence is not a gap.
+    began: Option<u32>,
+    /// The next frame to read.
+    cursor: Option<u32>,
+}
+
+impl ReadCursor {
+    /// The frames to read now, as (first, count). `head` is one past the
+    /// newest frame received and `target` where reading should have
+    /// reached by now.
+    pub fn advance(
+        &mut self,
+        head: Option<u32>,
+        target: Option<u32>,
+        rate: u32,
+    ) -> Option<(u32, usize)> {
+        self.began = self.began.or(head);
+        let (Some(began), Some(target)) = (self.began, target) else {
+            self.cursor = None;
+            return None;
+        };
+        // More than a second out is no wait and no backlog: the clock or
+        // the stream has jumped, and reading begins again from here.
+        let begin_again = |reading: &mut ReadCursor| {
+            reading.began = Some(target);
+            reading.cursor = Some(target);
+            None
+        };
+        match self.cursor {
+            Some(from) => match target.wrapping_sub(from) as i32 {
+                frames if frames < 0 || frames > rate as i32 => begin_again(self),
+                0 => None,
+                frames => {
+                    self.cursor = Some(target);
+                    Some((from, frames as usize))
+                }
+            },
+            None => match target.wrapping_sub(began) as i32 {
+                ahead if ahead < -(rate as i32) => begin_again(self),
+                ahead if ahead < 0 => None,
+                _ => {
+                    self.cursor = Some(target);
+                    None
+                }
+            },
+        }
+    }
+}
+
+/// What a received stream is timed by.
+#[derive(Debug, PartialEq)]
+pub enum Timing {
+    /// The PTP clock the stream names.
+    Ptp,
+    /// The stream's own packets (see [`crate::stream_clock`]).
+    Stream { why: String },
+}
+
+/// Decides, once, before anything is played. A lock with more jitter than
+/// a wire gives (16 to 100 µs measured) is a lock over Wi-Fi or worse, and
+/// would move the audio about more than it steadies it.
+pub fn choose_timing(forced: bool, names_ptp: bool, locked: bool, jitter_ns: f64) -> Timing {
+    let why = if forced {
+        "--stream-clock".to_string()
+    } else if !names_ptp {
+        "the stream names no PTP clock".to_string()
+    } else if !locked {
+        "no PTP lock in 15 s".to_string()
+    } else if jitter_ns > 1_000_000.0 {
+        format!(
+            "the PTP lock is too noisy (jitter {:.1} ms)",
+            jitter_ns / 1e6
+        )
+    } else {
+        return Timing::Ptp;
+    };
+    Timing::Stream { why }
+}
+
+/// How a stream is to be received.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReceiveOptions {
+    /// Time the stream from its own packets whatever clock it names.
+    pub stream_clock: bool,
+    /// Follow changes in the network's delay ten times more slowly, when
+    /// the stream is timed from its own packets.
+    pub hold_delay: bool,
+    /// How far behind the clock a recording reads the stream, in frames.
+    /// By default 10 ms, or 250 ms when timed from the stream's packets.
+    pub read_behind_frames: Option<u32>,
+}
+
+/// One stream being received. It stops when dropped; audio already
+/// received stays readable through any reader taken from it.
+pub struct ReceiveSession {
+    timing: Timing,
+    clock: Arc<dyn ClockSource>,
+    media: MediaClock,
+    read_behind_frames: u32,
+    reader: RingReader,
+    receiver: Arc<Mutex<Receiver>>,
+    running_late: Arc<AtomicU32>,
+    settled: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ReceiveSession {
+    /// Joins the stream on the interface and starts receiving it.
+    ///
+    /// The PTP service is one in the stream's PTP domain, if the caller
+    /// has one. What the stream is timed by is decided here, once, from
+    /// the state of that service at this moment: a caller that wants to
+    /// give it time to lock waits before calling.
+    pub fn start(
+        interface: Ipv4Addr,
+        stream: &StreamInfo,
+        ptp: Option<Arc<PtpService>>,
+        options: ReceiveOptions,
+    ) -> io::Result<ReceiveSession> {
+        let rate = stream.sample_rate;
+        let ms_to_frames = |ms: f64| (ms * rate as f64 / 1000.0).round() as u32;
+
+        // The stream's timestamps mean something only against the clock it
+        // names. Where that clock cannot be had, or cannot be trusted (over
+        // Wi-Fi, say), the stream is timed from its own packets instead.
+        let names_ptp = matches!(
+            stream.ref_clock,
+            RefClock::Ptp { .. } | RefClock::PtpTraceable
+        );
+        let ptp = ptp.filter(|_| names_ptp && !options.stream_clock);
+        let locked = ptp.as_ref().is_some_and(|ptp| ptp.clock().is_some());
+        let jitter_ns = ptp
+            .as_ref()
+            .map_or(0.0, |ptp| ptp.status().follower.jitter_ns);
+        let timing = choose_timing(options.stream_clock, names_ptp, locked, jitter_ns);
+        let stream_timed = matches!(timing, Timing::Stream { .. });
+
+        // The clock playback and a recording ask for the time. Recovered
+        // from the stream, it counts in the stream's own timestamps.
+        let recovered = Arc::new(SharedStreamClock::new());
+        let settled = Arc::new(AtomicBool::new(false));
+        // How late packets have been running, in frames, for playback to
+        // allow.
+        let running_late = Arc::new(AtomicU32::new(0));
+        let (clock, media): (Arc<dyn ClockSource>, MediaClock) = match ptp {
+            Some(ptp) if !stream_timed => (
+                ptp,
+                MediaClock {
+                    sample_rate: rate,
+                    offset: stream.media_clock_offset.unwrap_or(0),
+                },
+            ),
+            _ => (
+                recovered.clone(),
+                MediaClock {
+                    sample_rate: rate,
+                    offset: 0,
+                },
+            ),
+        };
+        // A recording has no need to be prompt, so over Wi-Fi it reads
+        // well behind.
+        let read_behind_frames =
+            options
+                .read_behind_frames
+                .unwrap_or(ms_to_frames(if stream_timed {
+                    STREAM_RECORD_BEHIND_MS
+                } else {
+                    NETWORK_ALLOWANCE_MS
+                }));
+
+        let receiver = Receiver::new(ReceiverConfig {
+            payload_type: stream.payload_type,
+            encoding: stream.encoding,
+            channels: stream.channels as usize,
+            sample_rate: rate,
+            // Twice the furthest the playout offset can be raised to, which
+            // is further when the stream is timed from its own packets.
+            capacity_frames: (rate as usize / if stream_timed { 1 } else { 2 })
+                .max(read_behind_frames as usize * 2),
+        });
+        // Audio is read without this lock; it guards only the counters.
+        let reader = receiver.reader();
+        let receiver = Arc::new(Mutex::new(receiver));
+
+        let socket = net::open_receiver(stream.destination, stream.port, interface, true)?;
+        net::enable_rx_timestamps(&socket);
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let receiver = receiver.clone();
+            let clock = clock.clone();
+            let settled = settled.clone();
+            let running_late = running_late.clone();
+            let stop = stop.clone();
+            let mut recovering = stream_timed.then(|| StreamClock::new(rate, options.hold_delay));
+            std::thread::Builder::new()
+                .name("rtp-receive".into())
+                .spawn(move || {
+                    // Woken promptly, so a packet is in the ring well
+                    // before the sound card needs it.
+                    crate::realtime::promote_current_thread(1_000_000, 100_000);
+                    let mut buf = [0u8; 2048];
+                    while !stop.load(Ordering::Relaxed) {
+                        let Ok(received) = net::recv_timestamped(&socket, &mut buf) else {
+                            continue;
+                        };
+                        let (length, arrival) = (received.length, received.arrival_ns);
+                        let arrival_timestamp = clock
+                            .clock()
+                            .map(|model| media.timestamp_at(model.ptp_ns(arrival)));
+                        let taken = receiver.lock().unwrap().push(
+                            &buf[..length],
+                            arrival,
+                            arrival_timestamp,
+                        );
+                        if let (Some(recovering), Ok(Some(timestamp))) = (&mut recovering, taken) {
+                            if recovering.packet(arrival, timestamp) {
+                                recovered.publish(recovering.model());
+                                settled.store(recovering.settled(), Ordering::Relaxed);
+                                let late = recovering.lateness_ns() * rate as i64 / 1_000_000_000;
+                                running_late.store(late as u32, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                })?
+        };
+
+        Ok(ReceiveSession {
+            timing,
+            clock,
+            media,
+            read_behind_frames,
+            reader,
+            receiver,
+            running_late,
+            settled,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    /// What the stream is timed by.
+    pub fn timing(&self) -> &Timing {
+        &self.timing
+    }
+
+    /// Whether it is timed from its own packets.
+    pub fn stream_timed(&self) -> bool {
+        matches!(self.timing, Timing::Stream { .. })
+    }
+
+    /// The clock to ask for the time when playing or recording.
+    pub fn clock(&self) -> Arc<dyn ClockSource> {
+        self.clock.clone()
+    }
+
+    /// Turns that clock's time into the stream's timestamps.
+    pub fn media(&self) -> MediaClock {
+        self.media
+    }
+
+    /// How far behind the clock a recording reads the stream, in frames.
+    pub fn read_behind_frames(&self) -> u32 {
+        self.read_behind_frames
+    }
+
+    /// Reads the audio received.
+    pub fn reader(&self) -> RingReader {
+        self.reader.clone()
+    }
+
+    /// How late packets have been running, in frames, kept up to date.
+    pub fn running_late(&self) -> Arc<AtomicU32> {
+        self.running_late.clone()
+    }
+
+    /// Whether a clock recovered from the stream has settled.
+    pub fn settled(&self) -> bool {
+        self.settled.load(Ordering::Relaxed)
+    }
+
+    /// What has arrived so far.
+    pub fn stats(&self) -> ReceiverStats {
+        self.receiver.lock().unwrap().stats()
+    }
+
+    /// The earliest and latest packets since last asked, in frames.
+    pub fn take_transit(&self) -> Option<(i32, i32)> {
+        self.receiver.lock().unwrap().take_transit()
+    }
+
+    /// Stops receiving. Done on drop as well.
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for ReceiveSession {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_stream_clock_is_chosen_when_ptp_cannot_be_trusted() {
+        let why = |forced, names_ptp, locked, jitter_ns| match choose_timing(
+            forced, names_ptp, locked, jitter_ns,
+        ) {
+            Timing::Ptp => None,
+            Timing::Stream { why } => Some(why),
+        };
+        assert_eq!(why(false, true, true, 60_000.0), None);
+        assert_eq!(why(false, true, true, 1_000_000.0), None);
+        assert_eq!(
+            why(false, true, true, 1_000_001.0).as_deref(),
+            Some("the PTP lock is too noisy (jitter 1.0 ms)")
+        );
+        assert_eq!(
+            why(false, true, false, 0.0).as_deref(),
+            Some("no PTP lock in 15 s")
+        );
+        assert_eq!(
+            why(false, false, false, 0.0).as_deref(),
+            Some("the stream names no PTP clock")
+        );
+        // Asked for, it wins over a good lock.
+        assert_eq!(
+            why(true, true, true, 60_000.0).as_deref(),
+            Some("--stream-clock")
+        );
+    }
+
+    #[test]
+    fn recording_carries_on_after_the_stream_starts_again_elsewhere() {
+        let mut reading = ReadCursor::default();
+        // Nothing from before the stream's first packet.
+        assert_eq!(reading.advance(Some(1480), Some(1000), 48_000), None);
+        assert_eq!(reading.advance(Some(2000), Some(1480), 48_000), None);
+        assert_eq!(
+            reading.advance(Some(2480), Some(1960), 48_000),
+            Some((1480, 480))
+        );
+        // The sender starts again with timestamps half the range away.
+        let base = 1960u32.wrapping_sub(1 << 31).wrapping_add(7);
+        assert_eq!(reading.advance(Some(base + 480), Some(base), 48_000), None);
+        assert_eq!(
+            reading.advance(Some(base + 960), Some(base + 480), 48_000),
+            Some((base, 480))
+        );
+        // The same while still waiting for the first audio.
+        let mut reading = ReadCursor::default();
+        assert_eq!(reading.advance(Some(1480), Some(1000), 48_000), None);
+        assert_eq!(reading.advance(Some(base + 480), Some(base), 48_000), None);
+        assert_eq!(
+            reading.advance(Some(base + 960), Some(base + 480), 48_000),
+            Some((base, 480))
+        );
+    }
+}
