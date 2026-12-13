@@ -41,6 +41,27 @@ What changed in 0.1.0-alpha.4, for a user of the library:
   down to the device on Linux.
 - `PtpService::domain`; `CaptureReader` is `Clone`.
 
+What changes in the next version, for a user of the `paradiso` command:
+
+- `paradiso discover` counts RAVENNA sessions by name and device address
+  (two devices that list one name count twice, and one withdrawing leaves
+  the other counted); it counted by name alone. The text of its lines is
+  unchanged.
+- `paradiso send` says when packets fail to send: its status line ends
+  with ` | N packets failed to send` (`1 packet` for one) once any have
+  (nothing is added before), the exit summary gains a line `N packets
+  failed to send.` (`1 packet failed to send.`; `All N packets failed to
+  send.` or `The 1 packet failed to send.` if none were sent), and the command exits with status 1
+  and an error when every packet failed. It said nothing, and exited 0.
+- `paradiso receive` says, once for each change, when reading from the
+  network starts failing (`Reading from the network is failing: ...`),
+  works again (`Reading from the network works again.`), or the receiving
+  thread has ended (`The receiving thread has stopped; no more packets
+  will arrive.`), on standard error. It read none of this before.
+- Documentation: `net::link_kind` on macOS has now been run with Wi-Fi
+  alone and with the wired adapter alone (see `docs/STATUS.md`); tethers,
+  tunnels, bridges and built-in Ethernet are still untried.
+
 | Crate | What it is |
 |---|---|
 | `crates/paradiso-proto` | Wire formats with no I/O: RTP, L16/L24 PCM, SDP (with the RFC 7273 clock attributes), SAP, PTPv2 messages, RTSP DESCRIBE, and multicast DNS (`dns`, re-exported from `paradiso-dns`) |

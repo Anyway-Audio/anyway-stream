@@ -244,13 +244,18 @@ pub enum LinkKind {
 /// On macOS, `Wireless` when the interface's media word (`SIOCGIFMEDIA`)
 /// has the IEEE 802.11 network type; an interface that reports no media
 /// is `Unknown`, loopback among them (on Linux loopback reads `Wired`).
-/// Run on a Mac once, on 2026-12-13 (macOS 27.2.1, Apple silicon, Wi-Fi
-/// and a USB Ethernet adapter both up): Wi-Fi read `Wireless`, the
-/// adapter `Wired`, loopback `Unknown`. Not yet run with Wi-Fi alone, the
-/// adapter alone, or Wi-Fi switched off; if Wi-Fi reported Ethernet media
-/// in one of those, it would read `Wired`, and a sender that refuses
-/// Wi-Fi would send over it. The ignored test `link_kind_of_every_interface`
-/// prints what each interface reads.
+/// Run on a Mac on 2026-12-13 (macOS 27.2.1, Apple silicon, at commit
+/// 8e5d5c0). With Wi-Fi and a USB Ethernet adapter both up: Wi-Fi read
+/// `Wireless`, the adapter `Wired`, loopback `Unknown`. With only Wi-Fi up:
+/// `Wireless` (the adapter's interface was gone from the system). With only
+/// the adapter up: `Wired`. With Wi-Fi switched off its interface stays
+/// present but holds no address, so `link_kind` of the address it had is
+/// `Absent` (reasoned from the code, not called directly). Not tried: a
+/// built-in or Thunderbolt Ethernet port, a phone tether or personal
+/// hotspot, a VPN tunnel interface, a bridge. A tether or a tunnel that
+/// reads `Wired` would let a send that should be refused go out, so callers
+/// should not rely on this for those. The ignored test
+/// `link_kind_of_every_interface` prints what each interface reads.
 ///
 /// Elsewhere `Unknown` for any interface that holds the address.
 pub fn link_kind(address: Ipv4Addr) -> LinkKind {

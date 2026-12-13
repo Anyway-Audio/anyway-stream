@@ -121,12 +121,17 @@ which the command's status line uses, beside the brief's `take_peak` and
 passing).
 
 **`link_kind` on macOS was run on the bench Mac on 2026-12-13** (macOS
-27.2.1, Apple silicon, Wi-Fi and a USB Ethernet adapter both up): the
-Wi-Fi interface read `Wireless`, the adapter `Wired`, loopback `Unknown`
-(on Linux loopback reads `Wired`). Still unrun: Wi-Fi alone, the adapter
-alone, and Wi-Fi switched off. If Wi-Fi reported Ethernet media in one of
-those, it would read `Wired`, and a send that should be refused on Wi-Fi
-would go out over it. To run it again:
+27.2.1, Apple silicon, at commit 8e5d5c0). With Wi-Fi and a USB Ethernet
+adapter both up, the Wi-Fi interface read `Wireless`, the adapter `Wired`,
+loopback `Unknown` (on Linux loopback reads `Wired`). With only Wi-Fi up it
+read `Wireless` (the adapter's interface was gone from the system); with
+only the adapter up it read `Wired`; with Wi-Fi switched off its interface
+stays present but holds no address, so `link_kind` of the address it had is
+`Absent` (reasoned from the code, not called directly). Still untried: a
+built-in or Thunderbolt Ethernet port, a phone tether or personal hotspot,
+a VPN tunnel interface, a bridge. A tether or tunnel that reads `Wired`
+would let a send that should be refused go out, so callers should not rely
+on `link_kind` for those. To run it again:
 
     cargo test -p paradiso --lib link_kind_of_every_interface -- --ignored --nocapture
 
