@@ -44,7 +44,7 @@ checks are those under "The checks, in order".
 | 2.1 Follow the AVIO's clock, 120 s | Pass, with permission (see "Setting up"). "Arrivals stamped by the kernel"; locked in 2 to 3 s; never unlocked. Jitter 100 to 235 µs while the adapter carries nothing else, 3 to 35 µs while a stream is being sent or received. Not explained. |
 | 2.2 Find its stream | Pass. |
 | 2.3 Receive a tone played into the AVIO, 60 s | Pass. 59,982 packets, none lost, late or reordered. The file holds 999.9999 Hz on both channels, no breaks, true 24-bit. |
-| 2.4 The same, played on the laptop's speakers | Pass after fixes (#14). At the default 40 ms the speakers' own buffering left a negative margin and part of every block was silence; the offset is now set from what the card reports (53 ms here, margin +9 ms, no resyncs). The maintainer listened: clean. |
+| 2.4 The same, played on the laptop's speakers | Pass after fixes (#14). At the then default of 40 ms the speakers' own buffering left a negative margin and part of every block was silence; the default is now the card's own delay, measured, plus 10 ms (53 ms here, margin +9 ms, no resyncs). The maintainer listened: clean. |
 | 2.5 Receive for one hour | Not passed on Linux yet. The first try stopped 71 s in and never resumed, for a reason outside Paradiso: the laptop's firewall dropped IGMP (see "Setting up"). With IGMP allowed, 200 s ran whole (199,960 packets, none lost); the full hour was not rerun here. |
 | 3.1 Send | Pass. Dante Controller lists a stream sent from Linux as an AES67 source, and the AVIO subscribes to it with no clock warning. Seen with the laptop on Wi-Fi (below); on the wire only the sender's side was measured: 49 s on the AVIO's clock, packets 0.006 ms late typically, 0.02 ms at worst, no resyncs (with #24; before it, some runs had a fifth of their packets 0.3 to 0.7 ms late). |
 | 3.2 The AVIO plays our stream | Pass on the wire. With the laptop sending from the wired adapter and real-time permission, the AVIO played the tone for 302 s, recorded from its USB side: 1000.0000 Hz, -20.00 dBFS, THD+N -129.5 dB on both channels, with no silences or steps. The sender followed the AVIO's clock with 6 to 9 µs of jitter; in those five minutes six packets left 0.26 to 0.46 ms late and the rest within 0.25 ms. Dante Controller was not watching (it needs the one wired adapter), so its latency figures and warnings were not read; the AVIO took the stream up by itself because it was sent to the address it had subscribed to over Wi-Fi (`--dest`). Not over Wi-Fi: with the laptop sending over Wi-Fi, the AVIO played the tone on both channels, recorded from its USB side, but in pieces: about a quarter to a half of the recording was silence, most of it holes of 1 to 5 ms and a few of over 100 ms. The AVIO allowed 2 ms; Dante Controller showed the packets taking 19.8 ms on average and 174 ms at most. So a stream sent over Wi-Fi does not suit a Dante receiver. |
@@ -65,10 +65,11 @@ checks are those under "The checks, in order".
 - **Dante Controller did not list Paradiso's stream** (on the Mac, at
   first). It listed it once, as an AES67 transmitter, on 2026-12-13, with
   Dante Controller on the wired interface and a send running (`paradiso
-  card --send`). The AVIO playing a stream sent from the Mac is still
-  unchecked. Found before that: with both Wi-Fi and the wired adapter up,
-  Dante Controller on the Mac had joined the announcement group
-  (239.255.255.255, port 9875) on Wi-Fi only, so it never heard
+  card --send`). A stream sent from Linux was listed earlier (check 3.1,
+  the laptop on Wi-Fi). The AVIO playing a stream sent from the Mac is
+  still unchecked. Found before that: with both Wi-Fi and the wired
+  adapter up, Dante Controller on the Mac had joined the announcement
+  group (239.255.255.255, port 9875) on Wi-Fi only, so it never heard
   announcements made on the wired network. Not yet confirmed as the whole
   cause. Compared with the AVIO's own
   announcement, ours differs only in lacking `a=keywds:Dante` and an `i=`
@@ -92,8 +93,11 @@ checks are those under "The checks, in order".
   twice a second; that was not confirmed. One 7-minute stretch had a
   single late second. A Dante receiver set to 2 ms
   drops those packets. Not yet tried: turning the panel's power saving
-  off (the driver's `dcdebugmask` option), which should stop the worker
-  doing this; a receiver set to 5 ms, which should ride through it.
+  off (the driver's `dcdebugmask` option) was tried afterwards, with the
+  sound card runs in [linux-sound-card.md](linux-sound-card.md): no packet
+  left more than 0.6 ms late in about 18 minutes of sending, which is
+  encouraging and not proof, and an hour has not been run. Not yet tried: a
+  receiver set to 5 ms, which should ride through it.
   Paradiso cannot prevent it from inside.
 - **The first status line of `paradiso receive` shows gaps of about 18 ms.**
   Start-up only: reading begins before the first packets are in. To fix.
@@ -168,7 +172,7 @@ its last ten lines for each step.
 | 2.1 | `paradiso ptp --interface A --seconds 120` | Says "arrivals stamped by the kernel" (first real run of that path on Linux). Locks within 15 s. Record delay, jitter, drift; compare with the Mac's 40-100 µs. |
 | 2.2 | `paradiso discover --interface A` | The AVIO's flow is listed within 35 s. |
 | 2.3 | Play a tone into the AVIO: `speaker-test -D <AVIO device> -c 2 -t sine -f 1000` (set a modest level with `alsamixer`). Then `paradiso receive "AVIO" --interface A --wav avio.wav --seconds 60` | 1000 pkt/s, lost 0, late 0, gaps 0 after the first line. Peak is not "silent". The WAV holds an unbroken 1 kHz tone. |
-| 2.4 | 2.3 with `--play --device "<built-in speakers>"` | Margin stays positive at the default 40 ms; resyncs 0; sounds clean. |
+| 2.4 | 2.3 with `--play --device "<built-in speakers>"` | Margin stays positive at the default (the card's own delay, measured, plus 10 ms); resyncs 0; sounds clean. |
 | 2.5 | 2.3 for one hour (`--seconds 3600`) | Same figures throughout; the "card" ppm figure settles and stays. |
 
 ### 3. Send to the AVIO (needs Dante Controller on the Mac)
@@ -233,15 +237,22 @@ Wi-Fi: give the description directly with `--rtsp` or `--sdp`. If no
 packets come, the access point may be holding multicast back; look for a
 setting that sends multicast to each client separately.
 
-## The Linux sound card driver (starting now)
+## The Linux sound card driver
 
 The aim: Paradiso appears on Linux as a sound card, so any program can
 play to and record from the network. The maintainer wants this part in
-the Linux kernel eventually, once it is tested and ready. Nothing about
-its shape is decided, so this starts with finding out and agreeing a
-design, and only then code.
+the Linux kernel eventually, once it is tested and ready.
 
-What is already settled:
+Where it stands: both cards exist in user space, as PipeWire cards behind
+the `pipewire` build feature, `paradiso send --card` (programs play to it)
+and `paradiso receive --card` (programs record from it). The questions
+this section once set (what a user-space-only card gives, what already
+exists, what the kernel would accept) are answered, with measurements, in
+[linux-sound-card.md](linux-sound-card.md), which also says where that
+leaves a kernel driver. No kernel code has been written; there is none in
+the repository.
+
+What is settled, and holds for any driver:
 
 - Everything that speaks the network stays in user space, in the existing
   crates: PTP, discovery, SDP, RTP. A kernel driver would hold only the
@@ -252,31 +263,9 @@ What is already settled:
 - The card's clock is the PTP media clock, not a local crystal. Programs
   must see a card that runs at the network's rate.
 
-What to find out first, in this order, writing the answers down:
-
-1. What a user-space-only card gives us today. Two candidates need no
-   kernel code: a PipeWire node (Fedora's sound server; can be clocked by
-   an outside source) and the in-kernel loopback card `snd-aloop`
-   (`sudo modprobe snd-aloop`; its rate can be nudged through a control).
-   Build the smallest thing that plays a tone from `aplay` out through
-   `paradiso send`, and measure latency and drift. This may be the product
-   for most users, and it defines what a kernel driver must do better.
-2. What already exists. Read, do not copy: the out-of-tree RAVENNA ALSA
-   module used by aes67-linux-daemon (its licence and why it was never
-   merged), `snd-aloop` and `snd-dummy` in `sound/drivers/`, and PipeWire's
-   own AES67 modules. Note what each gets wrong for us.
-3. What the kernel would accept. Sound drivers go through the alsa-devel
-   list and its maintainers, and are written in C; check the current state
-   of Rust for sound drivers before assuming either way. Check whether a
-   driver whose data comes from a user-space program is acceptable at all,
-   and what interface it would use to exchange audio and timing.
-4. Then write a short design (one page: what is in the kernel, what is
-   not, the interface between them, how the clock is carried, how it is
-   tested without hardware) and take it to the maintainer before code.
-
 Keep kernel work in its own directory with its own licence (the kernel
 needs GPL-2.0 compatible code; this repository is not GPL), and say so in
-the design.
+any design.
 
 ## What this bench cannot check
 
