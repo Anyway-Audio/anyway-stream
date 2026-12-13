@@ -16,13 +16,17 @@
 #   /Library/Audio/Plug-Ins/.Paradiso.driver.old
 #   /Library/Audio/Plug-Ins/.Paradiso.driver.previous.new
 # It leaves /Library/Audio/Plug-Ins/Paradiso.driver.previous, the copy of
-# the driver install.sh replaced, where it is, and says so. It refuses, and
+# the driver install.sh replaced, where it is, and says so; likewise
+# /Library/Audio/Plug-Ins/.Paradiso.driver.previous.old, a saved copy an
+# install stopped part-way can leave (it can be the only whole one), and
+# says what to do with it. It refuses, and
 # changes nothing, if /Library/Audio/Plug-Ins or its HAL folder is a
 # symbolic link.
 CDPATH=
 set -e
 HERE="$(cd "$(/usr/bin/dirname "$0")" && pwd)"
 SAVED=/Library/Audio/Plug-Ins/Paradiso.driver.previous
+SAVED_OLD=/Library/Audio/Plug-Ins/.Paradiso.driver.previous.old
 if [ "$(/usr/bin/id -u)" -ne 0 ]; then
     echo "uninstall.sh must run as root: sudo $HERE/uninstall.sh" >&2
     exit 1
@@ -42,4 +46,12 @@ if ! /usr/bin/killall coreaudiod; then
 fi
 if [ -e "$SAVED" ] || [ -L "$SAVED" ]; then
     echo "left $SAVED (the driver install.sh replaced) in place; remove it with: sudo /bin/rm -rf $SAVED"
+fi
+if [ -e "$SAVED_OLD" ] || [ -L "$SAVED_OLD" ]; then
+    echo "left $SAVED_OLD in place: a saved copy that an install stopped part-way left behind (install.sh refuses while it is there)"
+    if [ -e "$SAVED" ]; then
+        echo "  $SAVED is the newer saved copy; copy elsewhere whichever you want to keep, then remove the leftover: sudo /bin/rm -rf $SAVED_OLD"
+    else
+        echo "  no saved copy is in place, so this is it; put it back: sudo /bin/mv $SAVED_OLD $SAVED"
+    fi
 fi

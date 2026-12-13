@@ -4,42 +4,61 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 # Installs build/Paradiso.driver into the system plug-in folder. Run as root:
 #   sudo /full/path/to/macos-driver/install.sh
-# Build first with build.sh; this script builds nothing.
+# Build first with build.sh; this script builds nothing and runs no other
+# script. Its check of the binary is the same text as build.sh's (between
+# the "shared check" lines below), so it gives build.sh --check's verdict.
 #
-# What no script can close: this script and build.sh live in a folder the
-# user can write, and root runs whatever is there. Run it only from a
-# checkout you trust, on a Mac whose user accounts you trust.
+# What no script can close: this script lives in a folder the user can
+# write, and root runs whatever is there. Run it only from a checkout you
+# trust, on a Mac whose user accounts you trust.
 #
 # Before anything is touched, and before the root check (so each refusal
 # can be tried without root), the bundle must be a folder, not a symbolic
-# link, hold no symbolic link, have its binary Contents/MacOS/Paradiso as a
-# regular file, pass codesign --verify and pass build.sh --check (no test
-# hooks, exports only ParadisoCard_Create). The binary's SHA-256 is printed.
+# link, hold nothing but folders and regular files (so no symbolic link),
+# have its binary Contents/MacOS/Paradiso as a regular file, pass codesign
+# --verify and pass the check of the binary (no test hooks, exports only
+# ParadisoCard_Create). The binary's SHA-256 is printed, and the SHA-256 of
+# the whole bundle (every folder's path, every file's path and contents)
+# is kept.
 #
 # Then, as root:
 #  0. It says what it will do with the saved copy (below), reminds you to
 #     stop paradiso card and audio programs, and waits 10 s: Ctrl-C then
 #     stops it with nothing changed.
-#  1. The installed driver, if there is one and it is not this same build
-#     (same SHA-256), is copied to
+#  1. The new bundle is copied to /Library/Audio/Plug-Ins/.Paradiso.driver.new
+#     (outside HAL, on the same disk), owned by root and made unwritable by
+#     others, and only then checked again on those root-owned bytes: the
+#     SHA-256 of the whole copy is the one taken of the bundle checked (no
+#     file added, removed or changed, nothing but folders and regular
+#     files), codesign --verify and the check of the binary pass. A refusal
+#     here leaves the installed driver and the saved copy as they were.
+#  2. The installed driver, if there is one and it is not this same build
+#     (same binary SHA-256), is copied to
 #     /Library/Audio/Plug-Ins/Paradiso.driver.previous, replacing the copy
 #     an earlier install saved there. That folder is outside HAL, the only
 #     folder Core Audio loads drivers from, and its name does not end in
-#     .driver. It is first made whole under a temporary name.
-#  2. The new bundle is copied to /Library/Audio/Plug-Ins/.Paradiso.driver.new
-#     (outside HAL, on the same disk), owned by root and made unwritable by
-#     others, and only then checked again on those root-owned bytes: no
-#     symbolic link, the same SHA-256, codesign --verify and build.sh --check.
+#     .driver. The copy is first made whole under a temporary name; then
+#     the earlier saved copy is renamed aside, the new one renamed in, and
+#     the one set aside is removed only once the new driver is in place: no
+#     saved copy is removed where it stands.
 #  3. The old driver is renamed to /Library/Audio/Plug-Ins/.Paradiso.driver.old,
-#     the new one renamed into HAL in its place, and only then is the old one
-#     removed. Core Audio is restarted.
-# If the script fails or is interrupted (INT, TERM) from step 1 on and the
-# new driver is not in place, a trap renames the old one back, and
-# removes half-made copies. So a failure leaves the old driver or the new one
+#     the new one renamed into HAL in its place, and only then are the old
+#     one and the saved copy set aside removed. Core Audio is restarted.
+# If the script fails or is interrupted (INT, TERM, HUP) from step 1 on, a trap
+# says which stage it had reached and acts on it. Before the new driver is
+# in place, it removes the half-made copies, renames the old driver back if
+# it had been moved, and puts the saved copy back as it was: a failed
+# install leaves the installed driver and the saved copy as they were. Once
+# the new driver is in place, it removes what is left over and says that
+# the new driver is installed but Core Audio was not restarted, with the
+# command to run. So a failure leaves the old driver or the new one
 # installed, unless the script is killed with SIGKILL (which nothing can
 # catch) between the two renames of step 3, or the renaming back fails: the
 # old driver is then whole as .Paradiso.driver.old, and the next run
-# refuses and prints the command that puts it back.
+# refuses and prints the command that puts it back. Likewise SIGKILL
+# between the two renames of step 2 leaves the earlier saved copy whole as
+# .Paradiso.driver.previous.old, and the next run refuses and says what to
+# run.
 #
 # The only paths this script removes or writes:
 #   /Library/Audio/Plug-Ins/HAL                           (made if missing)
@@ -50,32 +69,236 @@
 #   /Library/Audio/Plug-Ins/.Paradiso.driver.old          (the old driver, for a moment)
 #   /Library/Audio/Plug-Ins/Paradiso.driver.previous      (the saved copy of the old driver)
 #   /Library/Audio/Plug-Ins/.Paradiso.driver.previous.new (that copy, in the making)
+#   /Library/Audio/Plug-Ins/.Paradiso.driver.previous.old (the copy it replaces, for a moment)
 # It refuses, and changes nothing, if any of them, or /Library/Audio/Plug-Ins,
-# is a symbolic link, or if a .Paradiso.driver.old exists (in Plug-Ins, or
-# in HAL from an earlier version of this script): an install stopped
-# part-way.
+# is a symbolic link, if /Library/Audio/Plug-Ins or its HAL folder is not
+# owned by root or is writable by group or other (another user could then
+# swap the checked copy before it is renamed in), or if a
+# .Paradiso.driver.old exists (in Plug-Ins, or in HAL from an earlier
+# version of this script) or a .Paradiso.driver.previous.old: an install
+# stopped part-way.
+#
+# Test seam, for macos-driver/tests/install_sandbox.sh only:
+#   install.sh --sandbox DIR
+# DIR must be an existing folder, not a symbolic link, not /, and not under
+# /Library, /System or /Applications, and the script must not run as root;
+# otherwise it refuses before doing anything. Then DIR/Plug-Ins stands in for
+# /Library/Audio/Plug-Ins and DIR/build/Paradiso.driver for the bundle, there
+# is no 10 s pause, the two folders' owner must be the user running it
+# instead of root (their mode is checked as for root), and the three steps
+# that need root are skipped: the root
+# check, chown root:wheel (of the saved copy and of the new copy) and the
+# restart of Core Audio (killall coreaudiod). Only with --sandbox are these
+# read: PARADISO_TEST_WAIT=NAME (at the point NAME the script makes
+# DIR/wait.NAME and waits until it is removed), PARADISO_TEST_STOP=NAME
+# (a list of names, split by spaces: at each point named the script
+# interrupts itself as Ctrl-C would, put-back being a point inside the
+# trap; with
+# PARADISO_TEST_CLOSE_OUTPUT=yes it first closes its stdout and stderr) and
+# PARADISO_TEST_ONLY=check-saved (run only the put-back command's test of the
+# saved copy and exit with its verdict). Without --sandbox none of this
+# changes anything.
 CDPATH=
 set -e
 HERE="$(cd "$(/usr/bin/dirname "$0")" && pwd)"
-SRC="$HERE/build/Paradiso.driver"
+SANDBOX=
+STOP_AT=
+WAIT_AT=
+TEST_ONLY=
+CLOSE_AT_STOP=
+if [ "${1:-}" = "--sandbox" ]; then
+    if [ $# -ne 2 ] || [ ! -d "$2" ] || [ -L "$2" ]; then
+        echo "usage: $0 --sandbox DIR (an existing folder; for tests only)" >&2
+        exit 2
+    fi
+    SANDBOX="$(cd "$2" && pwd -P)"
+    case "$SANDBOX" in
+        / | /Library | /Library/* | /System | /System/* | /Applications | /Applications/*)
+            echo "--sandbox $2 is a system folder: refusing; nothing changed" >&2
+            exit 2
+            ;;
+    esac
+    if [ "$(/usr/bin/id -u)" -eq 0 ]; then
+        echo "--sandbox is for tests and does not run as root: refusing; nothing changed" >&2
+        exit 2
+    fi
+    STOP_AT="${PARADISO_TEST_STOP:-}"
+    WAIT_AT="${PARADISO_TEST_WAIT:-}"
+    TEST_ONLY="${PARADISO_TEST_ONLY:-}"
+    CLOSE_AT_STOP="${PARADISO_TEST_CLOSE_OUTPUT:-}"
+    SRC="$SANDBOX/build/Paradiso.driver"
+    PLUGINS="$SANDBOX/Plug-Ins"
+    PAUSE=0
+    OWNER_UID="$(/usr/bin/id -u)"
+    OWNER_NAME="$(/usr/bin/id -un)"
+else
+    SRC="$HERE/build/Paradiso.driver"
+    PLUGINS=/Library/Audio/Plug-Ins
+    PAUSE=10
+    OWNER_UID=0
+    OWNER_NAME=root
+fi
 BIN="$SRC/Contents/MacOS/Paradiso"
-PLUGINS=/Library/Audio/Plug-Ins
-HAL=/Library/Audio/Plug-Ins/HAL
-DRIVER=/Library/Audio/Plug-Ins/HAL/Paradiso.driver
-SPIKE=/Library/Audio/Plug-Ins/HAL/ParadisoSpike.driver
-HAL_NEW=/Library/Audio/Plug-Ins/HAL/.Paradiso.driver.new
-HAL_OLD=/Library/Audio/Plug-Ins/HAL/.Paradiso.driver.old
-NEW=/Library/Audio/Plug-Ins/.Paradiso.driver.new
-OLD=/Library/Audio/Plug-Ins/.Paradiso.driver.old
-SAVED=/Library/Audio/Plug-Ins/Paradiso.driver.previous
-SAVING=/Library/Audio/Plug-Ins/.Paradiso.driver.previous.new
-PAUSE=10
-PUT_BACK="sudo /bin/sh -c '[ -d $SAVED ] && [ ! -L $SAVED ] && [ -f $SAVED/Contents/MacOS/Paradiso ] && /bin/rm -rf $DRIVER && /bin/cp -R $SAVED $DRIVER && /usr/sbin/chown -R root:wheel $DRIVER && /usr/bin/killall coreaudiod'"
+HAL="$PLUGINS/HAL"
+DRIVER="$HAL/Paradiso.driver"
+SPIKE="$HAL/ParadisoSpike.driver"
+HAL_NEW="$HAL/.Paradiso.driver.new"
+HAL_OLD="$HAL/.Paradiso.driver.old"
+NEW="$PLUGINS/.Paradiso.driver.new"
+OLD="$PLUGINS/.Paradiso.driver.old"
+SAVED="$PLUGINS/Paradiso.driver.previous"
+SAVING="$PLUGINS/.Paradiso.driver.previous.new"
+SAVED_OLD="$PLUGINS/.Paradiso.driver.previous.old"
+# The put-back command's test that the saved copy is a whole bundle.
+SAVED_OK="[ -d $SAVED ] && [ ! -L $SAVED ] && [ -f $SAVED/Contents/Info.plist ] && [ -f $SAVED/Contents/MacOS/Paradiso ] && [ -f $SAVED/Contents/_CodeSignature/CodeResources ] && /usr/bin/codesign --verify $SAVED"
+PUT_BACK="sudo /bin/sh -c '$SAVED_OK && /bin/rm -rf $DRIVER && /bin/cp -R $SAVED $DRIVER && /usr/sbin/chown -R root:wheel $DRIVER && /usr/bin/killall coreaudiod'"
+
+# A named point of the run, for the test seam only (see the top); without
+# --sandbox it does nothing.
+point() {
+    [ -n "$SANDBOX" ] || return 0
+    if [ "$WAIT_AT" = "$1" ]; then
+        : >"$SANDBOX/wait.$1"
+        while [ -e "$SANDBOX/wait.$1" ]; do
+            /bin/sleep 0.1
+        done
+    fi
+    case " $STOP_AT " in
+        *" $1 "*)
+            if [ "$CLOSE_AT_STOP" = yes ]; then
+                exec >&- 2>&-
+            fi
+            kill -INT $$
+            ;;
+    esac
+}
+
+# Refuses unless folder $1 is owned by $OWNER_UID (root; the test seam's
+# user in a sandbox) and not writable by group or other: in a folder other
+# users can change, one of them could swap the checked root-owned copy for
+# another between the check and the rename into place. stat -f is the form
+# macOS's /usr/bin/stat takes (this script runs only on macOS).
+safe_folder() {
+    if ! INFO="$(/usr/bin/stat -f '%u %Su %Lp' "$1")"; then
+        echo "could not read the owner and mode of $1: refusing to install" >&2
+        exit 1
+    fi
+    F_UID="${INFO%% *}"
+    F_MODE="${INFO##* }"
+    F_USER="${INFO#* }"
+    F_USER="${F_USER% *}"
+    # %Lp is octal with no leading zeros (mode 0002 reads as 2), so the
+    # group and other write bits are tested as a number, not as digits.
+    case "$F_MODE" in
+        '' | *[!0-7]*)
+            echo "could not read the mode of $1: refusing to install" >&2
+            exit 1
+            ;;
+    esac
+    F_MODE="$(printf '%04o' "$((0$F_MODE))")"
+    if [ "$F_UID" != "$OWNER_UID" ] || [ $((0$F_MODE & 022)) -ne 0 ]; then
+        echo "$1 is owned by $F_USER with mode $F_MODE: the installer will not install into a folder other users can change (it must be owned by $OWNER_NAME and not writable by group or other); refusing to install" >&2
+        exit 1
+    fi
+}
+
+# Owns $1 by root (skipped by the test seam).
+own_root() {
+    if [ -z "$SANDBOX" ]; then
+        /usr/sbin/chown -R root:wheel "$1"
+    fi
+}
+
+# Restarts Core Audio (skipped by the test seam).
+restart_core_audio() {
+    if [ -n "$SANDBOX" ]; then
+        echo "sandbox: Core Audio is not restarted"
+        return 0
+    fi
+    /usr/bin/killall coreaudiod
+}
+
+if [ "$TEST_ONLY" = check-saved ]; then
+    if /bin/sh -c "$SAVED_OK"; then
+        exit 0
+    fi
+    exit 1
+fi
 
 # The SHA-256 of binary $1, or nothing when it cannot be read.
 sha() {
     /usr/bin/shasum -a 256 "$1" 2>/dev/null | /usr/bin/awk '{ print $1 }'
 }
+
+# The SHA-256 of the whole tree at folder $1: every folder's path, and
+# every regular file's path and contents, in a stable order (paths relative
+# to $1), then a space and the SHA-256 of its Contents/MacOS/Paradiso (- if
+# there is none), both from the one reading of each file. Prints nothing, and fails, if the tree holds anything that is not
+# a folder or a regular file (a symbolic link, say) or a name with a line
+# break, or cannot be read whole.
+tree_sum() (
+    cd "$1" || exit 1
+    NL='
+'
+    ODD="$(/usr/bin/find . \( ! -type f ! -type d \) -o -name "*$NL*")" || exit 1
+    [ -z "$ODD" ] || exit 1
+    DIRS="$(/usr/bin/find . -type d | LC_ALL=C /usr/bin/sort)" || exit 1
+    FILES="$(/usr/bin/find . -type f | LC_ALL=C /usr/bin/sort)" || exit 1
+    LISTING=
+    set -f
+    IFS=$NL
+    for F in $DIRS; do
+        LISTING="$LISTING
+folder $F"
+    done
+    BIN_SUM=-
+    for F in $FILES; do
+        S="$(/usr/bin/shasum -a 256 <"$F" | /usr/bin/awk '{ print $1 }')" || exit 1
+        [ "${#S}" -eq 64 ] || exit 1
+        LISTING="$LISTING
+file $S $F"
+        if [ "$F" = ./Contents/MacOS/Paradiso ]; then
+            BIN_SUM=$S
+        fi
+    done
+    TREE="$(printf '%s\n' "$LISTING" | /usr/bin/shasum -a 256 | /usr/bin/awk '{ print $1 }')" || exit 1
+    [ "${#TREE}" -eq 64 ] || exit 1
+    printf '%s %s\n' "$TREE" "$BIN_SUM"
+)
+
+# ---- shared check: begin ----
+# This text, from the begin line to the end line, is the same in build.sh
+# and install.sh, so that build.sh --check and the installer give the same
+# verdict without root running build.sh; tests/install_sandbox.sh fails if
+# the two copies differ.
+# Text that is in the plug-in only with its test-hooks feature: the panic a
+# test can ask of the ticker and a test's refused spawn (plugin/src/ticker.rs).
+HOOK_TEXT_1="a ticker panic for a test"
+HOOK_TEXT_2="refused for a test"
+
+# Succeeds if binary $1 carries no test-hook text and exports only
+# ParadisoCard_Create; otherwise says why on stderr and fails.
+check() {
+    if ! TEXT="$(/usr/bin/strings -a "$1")"; then
+        echo "could not read the text in $1" >&2
+        return 1
+    fi
+    if printf '%s\n' "$TEXT" | /usr/bin/grep -F -e "$HOOK_TEXT_1" -e "$HOOK_TEXT_2" >/dev/null; then
+        echo "$1 carries the plug-in's test hooks (built with its test-hooks feature)" >&2
+        return 1
+    fi
+    if ! EXPORTS="$(/usr/bin/nm -gU "$1")"; then
+        echo "could not read the symbols of $1" >&2
+        return 1
+    fi
+    NAMES="$(printf '%s\n' "$EXPORTS" | /usr/bin/awk '{ print $NF }')"
+    if [ "$NAMES" != "_ParadisoCard_Create" ]; then
+        echo "$1 exports more or other than ParadisoCard_Create:" >&2
+        printf '%s\n' "$NAMES" >&2
+        return 1
+    fi
+}
+# ---- shared check: end ----
 
 if [ -L "$SRC" ]; then
     echo "$SRC is a symbolic link: refusing to install it; run $HERE/build.sh" >&2
@@ -102,7 +325,7 @@ fi
 # A bundle build.sh refused, or one assembled some other way, must not
 # replace a working driver. (These checks on the source are for a clear
 # answer without root; what counts is the same checks on the root-owned
-# copy in step 2.)
+# copy in step 1.)
 if [ ! -f "$BIN" ]; then
     echo "$BIN is missing or not a file: refusing to install $SRC; run $HERE/build.sh" >&2
     exit 1
@@ -111,25 +334,40 @@ if ! /usr/bin/codesign --verify "$SRC"; then
     echo "$SRC does not pass codesign --verify: refusing to install it; run $HERE/build.sh" >&2
     exit 1
 fi
-if ! /bin/sh "$HERE/build.sh" --check "$BIN"; then
-    echo "$BIN fails build.sh's check: refusing to install $SRC; run $HERE/build.sh" >&2
+if ! check "$BIN"; then
+    echo "$BIN fails the check of the binary (the same as build.sh --check): refusing to install $SRC; run $HERE/build.sh" >&2
     exit 1
 fi
-SUM="$(sha "$BIN")"
-if [ -z "$SUM" ]; then
+echo "$BIN: no test hooks, exports only ParadisoCard_Create"
+# The binary's SHA-256 (printed, and what decides "the same build") comes
+# from the same reading as the whole tree's, which step 1 compares with the
+# root-owned copy: both describe the bytes that get installed.
+TREE_SUM="$(tree_sum "$SRC")" || TREE_SUM=
+if [ -z "$TREE_SUM" ]; then
+    echo "$SRC holds something that is not a folder or a regular file, or a name with a line break, or could not be read whole: refusing to install it; run $HERE/build.sh" >&2
+    exit 1
+fi
+SUM="${TREE_SUM#* }"
+if [ "$SUM" = - ]; then
     echo "could not take the SHA-256 of $BIN: refusing to install it" >&2
     exit 1
 fi
+point source-hashed
 echo "binary SHA-256: $SUM"
 
-if [ "$(/usr/bin/id -u)" -ne 0 ]; then
+if [ -z "$SANDBOX" ] && [ "$(/usr/bin/id -u)" -ne 0 ]; then
     echo "install.sh must run as root: sudo $HERE/install.sh" >&2
     exit 1
 fi
-for P in "$PLUGINS" "$HAL" "$DRIVER" "$SPIKE" "$HAL_NEW" "$HAL_OLD" "$NEW" "$OLD" "$SAVED" "$SAVING"; do
+for P in "$PLUGINS" "$HAL" "$DRIVER" "$SPIKE" "$HAL_NEW" "$HAL_OLD" "$NEW" "$OLD" "$SAVED" "$SAVING" "$SAVED_OLD"; do
     if [ -L "$P" ]; then
         echo "$P is a symbolic link: refusing to install; nothing changed" >&2
         exit 1
+    fi
+done
+for P in "$PLUGINS" "$HAL"; do
+    if [ -e "$P" ]; then
+        safe_folder "$P"
     fi
 done
 for P in "$OLD" "$HAL_OLD"; do
@@ -143,11 +381,27 @@ for P in "$OLD" "$HAL_OLD"; do
         exit 1
     fi
 done
+if [ -e "$SAVED_OLD" ]; then
+    echo "$SAVED_OLD exists: an install was stopped part-way while it replaced the saved copy. Nothing changed." >&2
+    if [ -e "$SAVED" ]; then
+        echo "$SAVED is the newer saved copy and $SAVED_OLD the one it replaced; move elsewhere whichever you want to keep, then remove the leftover: sudo /bin/rm -rf $SAVED_OLD" >&2
+    else
+        echo "No saved copy is in place; to put it back: sudo /bin/mv $SAVED_OLD $SAVED" >&2
+    fi
+    exit 1
+fi
 
 # 0. Say what will happen, and give a moment to stop.
 SAVE=no
-SAVING_WHOLE=no
-SWAPPING=no
+# How far the run has gone, for the trap below.
+#   STAGE: staging (step 1), saving (step 2), swapping (step 3, until the
+#   new driver is renamed in), installed (the new driver is in place),
+#   restarting (Core Audio is being restarted).
+#   SAVE_STAGE: none, making (the copy being made), made (it is whole),
+#   setting-aside (the earlier saved copy is being renamed aside), placing
+#   (the new copy is being renamed in).
+STAGE=staging
+SAVE_STAGE=none
 if [ -d "$DRIVER" ]; then
     INSTALLED_SUM="$(sha "$DRIVER/Contents/MacOS/Paradiso")"
     if [ -n "$INSTALLED_SUM" ] && [ "$INSTALLED_SUM" = "$SUM" ]; then
@@ -170,55 +424,118 @@ echo "This restarts Core Audio: all sound on this Mac stops for a moment."
 echo "Going on in $PAUSE s; Ctrl-C now stops this with nothing changed."
 /bin/sleep "$PAUSE"
 
-# From here on a failure or an interruption puts the old driver back if the
-# new one is not in place, and removes the half-made copies.
+# From here on a failure or an interruption is handled by finish, which
+# acts on the stage reached.
+
+# The trap's messages are kept and printed once its work is done, and a
+# print that fails (the terminal gone) is ignored: no message can stop the
+# putting back.
+NOTES=
+note() {
+    NOTES="$NOTES$1
+"
+}
+say_notes() {
+    printf '%s' "$NOTES" >&2 || true
+    NOTES=
+}
+
+# Before the new driver is in place: the installed driver and the saved
+# copy go back to what they were, and the half-made copies are removed.
+stopped_before_install() {
+    /bin/rm -rf "$NEW" || true
+    if [ -e "$DRIVER" ]; then
+        note "stopped before the new driver was put in place: the installed driver is untouched"
+    elif [ -e "$OLD" ]; then
+        if /bin/mv "$OLD" "$DRIVER"; then
+            note "stopped part-way: the old driver is back in place as $DRIVER"
+        else
+            note "stopped part-way, and could not put the old driver back: it is $OLD; run: sudo /bin/mv $OLD $DRIVER && sudo /usr/bin/killall coreaudiod"
+        fi
+    else
+        note "stopped before the new driver was put in place: no driver was installed, and none is"
+    fi
+    point put-back
+    # A rename that a signal came during has been made when this runs (the
+    # trap waits for it), but the stage was not yet updated: whether it was
+    # made is read from what is on disk. .Paradiso.driver.previous.old
+    # cannot be left from before (that refuses above), and the new copy
+    # existed, whole, until it was renamed in.
+    case "$SAVE_STAGE" in
+        making | made)
+            /bin/rm -rf "$SAVING" || true
+            note "the saved copy is as it was"
+            ;;
+        setting-aside | placing)
+            if [ "$SAVE_STAGE" = placing ] && [ ! -e "$SAVING" ] &&
+                ! /bin/mv "$SAVED" "$SAVING"; then
+                note "could not put the saved copy back as it was: $SAVED is a copy of the installed driver, and the copy saved before it is $SAVED_OLD; to put that one back, run: sudo /bin/mv $SAVED $SAVING && sudo /bin/mv $SAVED_OLD $SAVED && sudo /bin/rm -rf $SAVING"
+            elif [ -e "$SAVED_OLD" ] && ! /bin/mv "$SAVED_OLD" "$SAVED"; then
+                note "could not put the saved copy back: it is $SAVED_OLD; run: sudo /bin/mv $SAVED_OLD $SAVED && sudo /bin/rm -rf $SAVING"
+            else
+                /bin/rm -rf "$SAVING" || true
+                note "the saved copy is as it was"
+            fi
+            ;;
+    esac
+}
+
+# Once the new driver is in place: what is left over is removed, and the
+# person is told to restart Core Audio and how to go back.
+stopped_after_install() {
+    if /bin/rm -rf "$OLD" "$SAVED_OLD" "$SPIKE"; then
+        LEFT=
+    else
+        LEFT="and remove what is left over: sudo /bin/rm -rf $OLD $SAVED_OLD $SPIKE"
+    fi
+    if [ "$STAGE" = restarting ]; then
+        WHAT="Core Audio may not have been restarted"
+    else
+        WHAT="Core Audio was not restarted"
+    fi
+    note "stopped after the new driver was put in place: the new driver is in place as $DRIVER, but $WHAT, so the driver it replaced may still be loaded. Run: sudo /usr/bin/killall coreaudiod (if that does nothing: sudo /usr/bin/killall -9 coreaudiod)"
+    if [ -n "$LEFT" ]; then
+        note "$LEFT"
+    fi
+    if [ -d "$SAVED" ]; then
+        note "the saved copy is $SAVED (binary SHA-256 $(sha "$SAVED/Contents/MacOS/Paradiso" || true)); to put it back:"
+        note "  $PUT_BACK"
+    fi
+}
+
 finish() {
     RC=$?
-    trap - EXIT INT TERM
+    trap - EXIT
+    # Neither a second Ctrl-C nor a lost terminal may stop the putting back.
+    trap '' INT TERM HUP PIPE
     if [ "$RC" -ne 0 ]; then
-        /bin/rm -rf "$NEW" || true
-        # A whole saved copy that had not yet taken the place of the one
-        # removed before it is kept; a half-made one is removed.
-        if [ "$SAVING_WHOLE" = yes ] && [ ! -e "$SAVED" ] && [ -d "$SAVING" ]; then
-            /bin/mv "$SAVING" "$SAVED" || echo "the saved copy is left as $SAVING" >&2
-        else
-            /bin/rm -rf "$SAVING" || true
+        # As above: a signal during the rename of the new copy into HAL
+        # runs this once the rename is made. In step 3 nothing removes the
+        # new copy, so it is gone only if it was renamed in.
+        if [ "$STAGE" = swapping ] && [ ! -e "$NEW" ] && [ -e "$DRIVER" ]; then
+            STAGE=installed
         fi
-        if [ "$SWAPPING" = no ] && [ -e "$DRIVER" ]; then
-            echo "stopped before the swap: the installed driver is untouched" >&2
-        elif [ ! -e "$DRIVER" ] && [ -e "$OLD" ]; then
-            if /bin/mv "$OLD" "$DRIVER"; then
-                echo "stopped part-way: the old driver is back in place as $DRIVER" >&2
-            else
-                echo "stopped part-way, and could not put the old driver back: it is $OLD; run: sudo /bin/mv $OLD $DRIVER && sudo /usr/bin/killall coreaudiod" >&2
-            fi
-        elif [ -e "$DRIVER" ]; then
-            echo "stopped part-way: a driver is in place as $DRIVER (the old one, as the new one was not moved in)" >&2
-        fi
+        case "$STAGE" in
+            installed | restarting) stopped_after_install ;;
+            *) stopped_before_install ;;
+        esac
+        say_notes
     fi
     exit "$RC"
 }
 trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 /bin/mkdir -p "$HAL"
+safe_folder "$PLUGINS"
+safe_folder "$HAL"
 /bin/rm -rf "$HAL_NEW"
 
-# 1. Save the installed driver.
-if [ "$SAVE" = yes ]; then
-    /bin/rm -rf "$SAVING"
-    /bin/cp -R "$DRIVER" "$SAVING"
-    /usr/sbin/chown -R root:wheel "$SAVING"
-    /bin/chmod -R go-w "$SAVING"
-    SAVING_WHOLE=yes
-    /bin/rm -rf "$SAVED"
-    /bin/mv "$SAVING" "$SAVED"
-    echo "saved the installed driver as $SAVED"
-fi
-
-# 2. Copy the new bundle in under a temporary name, out of any user's
-# reach, and check those bytes: they are the ones that get installed.
+# 1. Copy the new bundle in under a temporary name, out of any user's
+# reach, and check those bytes: the whole tree is the one checked, so they
+# are the ones that get installed.
 /bin/rm -rf "$NEW"
 /bin/cp -R "$SRC" "$NEW"
 if [ -L "$NEW" ] ||
@@ -226,41 +543,68 @@ if [ -L "$NEW" ] ||
     [ -n "$COPIED_LINKS" ]; then
     # Removes the links themselves, not what they point at.
     /bin/rm -rf "$NEW"
-    echo "the copy holds symbolic links, or could not be looked through: refusing to install; the old driver is untouched" >&2
+    echo "the copy holds symbolic links, or could not be looked through: refusing to install; the installed driver and the saved copy are untouched" >&2
     exit 1
 fi
-/usr/sbin/chown -R root:wheel "$NEW"
+own_root "$NEW"
 /bin/chmod -R go-w "$NEW"
-if [ ! -f "$NEW/Contents/MacOS/Paradiso" ] ||
-    [ "$(sha "$NEW/Contents/MacOS/Paradiso")" != "$SUM" ] ||
+point copied
+if [ "$(tree_sum "$NEW")" != "$TREE_SUM" ] ||
+    [ ! -f "$NEW/Contents/MacOS/Paradiso" ] ||
     ! /usr/bin/codesign --verify "$NEW" ||
-    ! /bin/sh "$HERE/build.sh" --check "$NEW/Contents/MacOS/Paradiso"; then
+    ! check "$NEW/Contents/MacOS/Paradiso"; then
     /bin/rm -rf "$NEW"
-    echo "the copy is not the bundle checked: refusing to install; the old driver is untouched" >&2
+    echo "the copy is not the bundle checked: refusing to install; the installed driver and the saved copy are untouched" >&2
     exit 1
 fi
 
+# 2. Save the installed driver: made whole under a temporary name, then
+# renamed in; the earlier saved copy is set aside, and removed in step 3.
+if [ "$SAVE" = yes ]; then
+    STAGE=saving
+    SAVE_STAGE=making
+    /bin/rm -rf "$SAVING"
+    /bin/cp -R "$DRIVER" "$SAVING"
+    own_root "$SAVING"
+    /bin/chmod -R go-w "$SAVING"
+    SAVE_STAGE=made
+    point save-made
+    if [ -e "$SAVED" ]; then
+        SAVE_STAGE=setting-aside
+        /bin/mv "$SAVED" "$SAVED_OLD"
+    fi
+    point save-aside
+    SAVE_STAGE=placing
+    /bin/mv "$SAVING" "$SAVED"
+    point save-placed
+    echo "saved the installed driver as $SAVED"
+fi
+
 # 3. Swap: the old driver steps aside, the new one takes its name.
-SWAPPING=yes
+STAGE=swapping
 if [ -e "$DRIVER" ]; then
     /bin/mv "$DRIVER" "$OLD"
 fi
+point swap-aside
 if ! /bin/mv "$NEW" "$DRIVER"; then
-    if [ -e "$OLD" ]; then
-        /bin/mv "$OLD" "$DRIVER"
-    fi
-    /bin/rm -rf "$NEW"
-    echo "could not move the new driver into place: the old one is back; nothing installed" >&2
+    echo "could not move the new driver into place" >&2
     exit 1
 fi
-trap - EXIT INT TERM
+STAGE=installed
 echo "installed $DRIVER"
+point swapped
 if ! /bin/rm -rf "$OLD" "$SPIKE"; then
     echo "WARNING: the new driver is installed, but $OLD or $SPIKE could not be removed; remove them: sudo /bin/rm -rf $OLD $SPIKE" >&2
 fi
-if ! /usr/bin/killall coreaudiod; then
+point save-removing
+if ! /bin/rm -rf "$SAVED_OLD"; then
+    echo "WARNING: the new driver is installed, but $SAVED_OLD (the copy saved before) could not be removed; remove it: sudo /bin/rm -rf $SAVED_OLD" >&2
+fi
+STAGE=restarting
+if ! restart_core_audio; then
     echo "WARNING: Core Audio was not restarted (killall coreaudiod failed): the new driver is installed but the old one may still be loaded. Run: sudo /usr/bin/killall coreaudiod (if that does nothing: sudo /usr/bin/killall -9 coreaudiod)" >&2
 fi
+trap - EXIT INT TERM HUP
 if [ -d "$SAVED" ]; then
     echo "the saved copy is $SAVED (binary SHA-256 $(sha "$SAVED/Contents/MacOS/Paradiso")); to put it back:"
     echo "  $PUT_BACK"
