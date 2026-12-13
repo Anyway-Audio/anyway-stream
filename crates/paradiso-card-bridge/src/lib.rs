@@ -132,6 +132,9 @@ pub use state::{
 
 /// The `paradiso` library this crate is built on, at the version it pins:
 /// for the types inside the re-exported ones below, and for its browser.
+/// What is reached through this name is `paradiso`'s own promise, not this
+/// crate's: it changes when the pinned `paradiso` does, and each such change
+/// is a new release of this crate.
 pub use paradiso;
 /// The PTP service's status (from `paradiso::ordinary_clock`), as
 /// `Bridge::ptp_status` gives it.

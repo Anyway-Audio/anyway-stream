@@ -6,6 +6,9 @@
 //! tests (feature `test-support`): outside this crate a variant with fields
 //! cannot be built by its name, so that fields can be added to it later.
 //! Each takes the variant's fields in order.
+//!
+//! This feature is outside the crate's stability promise: when a variant
+//! gains a field, its constructor here gains an argument.
 
 use paradiso::proto::sdp::StreamInfo;
 use paradiso::receive_session::Why;
