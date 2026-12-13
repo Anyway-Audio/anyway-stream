@@ -44,8 +44,9 @@ use crate::rt::{
 };
 use crate::rules::{settle_why, CardClock, SettleTimer, Stopped};
 use crate::state::{
-    clock_state, grow_for_feed, grow_for_send, holds_needs, BridgeConfig, BridgeError, BridgeState,
-    ClockPolicy, Event, FeedId, FeedSpec, FeedState, SendId, SendSpec, SendState,
+    clock_state, grow_for_feed, grow_for_send, holds_needs, send_outputs, BridgeConfig,
+    BridgeError, BridgeState, ClockPolicy, Event, FeedId, FeedSpec, FeedState, SendId, SendSpec,
+    SendState, MOST_CHANNELS,
 };
 
 /// How often the main thread makes a pass.
@@ -54,9 +55,10 @@ const PASS_NS: i64 = 50_000_000;
 /// How long the card may take to change its size.
 const RESIZE_NS: i64 = 5_000_000_000;
 
-/// Opens one send of the card's outputs (checked: consecutive, from
-/// `spec.outputs[0]`) on `model`, under `ptp` if given; gives it and its
-/// description.
+/// Opens one send of the card's outputs (checked: [`send_outputs`]), in
+/// the order `spec.outputs` names them, on `model`, under `ptp` if given;
+/// gives it and its description. The list of outputs it carries is
+/// allocated here, off the real-time thread, and dropped off it.
 pub fn open_send(
     interface: Ipv4Addr,
     domain: u8,
@@ -64,8 +66,9 @@ pub fn open_send(
     spec: &SendSpec,
     model: ClockModel,
 ) -> Result<(SendSlot, StreamInfo), String> {
-    let first = *spec.outputs.first().ok_or("a send needs outputs")? as usize;
-    let channels = spec.outputs.len();
+    let outputs = send_outputs(&spec.name, &spec.outputs, MOST_CHANNELS)
+        .map_err(|error| error.to_string())?;
+    let channels = outputs.len();
     let session = SendSession::open(
         interface,
         SendConfig {
@@ -80,7 +83,7 @@ pub fn open_send(
     )
     .map_err(|error| error.to_string())?;
     let description = session.stream().clone();
-    Ok((SendSlot::new(session, first, channels), description))
+    Ok((SendSlot::new(session, outputs), description))
 }
 
 /// The network as the bridge's main thread uses it: the PTP service if
@@ -494,8 +497,9 @@ impl Bridge {
     /// Adds a send, opened on the clock in force (or once there is one). A
     /// card too small for its outputs grows first, as for
     /// [`Bridge::add_feed`]. [`BridgeError::Full`] past the capacity,
-    /// [`BridgeError::SendOutputs`] for outputs that are not consecutive or
-    /// past the most the card can have (256), and
+    /// [`BridgeError::Map`] for outputs that are none, more than a stream
+    /// has channels, one named twice or past the most the card can have
+    /// (256), and
     /// [`BridgeError::Send`] for an open that failed. The call may take up
     /// to 5 s when the card has to grow.
     pub fn add_send(&self, spec: SendSpec) -> Result<SendId, BridgeError> {
@@ -753,7 +757,7 @@ impl MainThread {
     /// A host's send, the card grown for it first if it must.
     fn add_send(&mut self, spec: SendSpec) -> Result<SendId, BridgeError> {
         self.main.room_for_send()?;
-        let to = grow_for_send(self.shared.channels(), &spec.outputs)?;
+        let to = grow_for_send(self.shared.channels(), &spec.name, &spec.outputs)?;
         self.grow(to)?;
         let result = self.main.add_send(spec);
         self.shared.set_needs(self.main.needs());

@@ -84,15 +84,22 @@ use crate::main_thread::Session;
 #[cfg(target_os = "macos")]
 use crate::rules::{after_reattach, card_idle, AfterStale, Reattached};
 
-#[cfg(target_os = "macos")]
-/// A packet carries card output this many frames behind the card frame of
-/// its timestamp: the output lag and two packets, so the history was read
-/// that far a tick before.
-pub const SEND_BEHIND: i64 = DEFAULT_OUTPUT_LAG as i64 + 96;
-#[cfg(target_os = "macos")]
-/// The least delay a receive is read at: the card's input lead and two
-/// packets.
-pub const LEAST_DELAY: u32 = DEFAULT_INPUT_LEAD as u32 + 96;
+/// How far, in frames, a packet carries card output behind the card frame
+/// of its timestamp, on a card of `output_lag`
+/// ([`crate::line::CardIo::output_lag`]):
+/// the output lag and two packets, so the history was read that far a tick
+/// before. 144 on the Mac's card.
+pub const fn send_behind(output_lag: u32) -> i64 {
+    output_lag as i64 + 96
+}
+
+/// The least delay, in frames, a receive is read at on a card of
+/// `input_lead` ([`crate::line::CardIo::input_lead`]):
+/// the input lead and two packets.
+/// 240 on the Mac's card.
+pub const fn least_delay(input_lead: u32) -> u32 {
+    input_lead.saturating_add(96)
+}
 #[cfg(target_os = "macos")]
 /// How often the real-time thread runs when no send times it.
 const TICK_NS: i64 = 1_000_000;
@@ -289,6 +296,14 @@ fn frame_on(time: CardTime, local_ns: i64) -> f64 {
 impl CardIo for RtCard {
     fn channels(&self) -> (usize, usize) {
         Card::channels(&self.card)
+    }
+
+    fn input_lead(&self) -> u32 {
+        DEFAULT_INPUT_LEAD as u32
+    }
+
+    fn output_lag(&self) -> u32 {
+        DEFAULT_OUTPUT_LAG as u32
     }
 
     fn frame_at(&self, local_ns: i64) -> f64 {
@@ -611,6 +626,11 @@ pub struct Engine<C: CardIo, S = SendSlot> {
     next_in: Option<u64>,
     /// The next card output frame to read.
     next_out: Option<u64>,
+    /// The card's input lead and output lag ([`CardIo::input_lead`],
+    /// [`CardIo::output_lag`]), read when the engine is built and again
+    /// after the card is attached again: never on a tick.
+    input_lead: u32,
+    output_lag: u32,
     block: Vec<f32>,
     scratch: Vec<f32>,
     out: Vec<f32>,
@@ -620,6 +640,7 @@ pub struct Engine<C: CardIo, S = SendSlot> {
 #[cfg(target_os = "macos")]
 impl<C: CardIo, S> Engine<C, S> {
     pub fn new(card: C, clock: Clock, capacity: Capacity, shared: Arc<Shared>) -> Engine<C, S> {
+        let (input_lead, output_lag) = (card.input_lead(), card.output_lag());
         Engine {
             card,
             line: Line::new(),
@@ -632,6 +653,8 @@ impl<C: CardIo, S> Engine<C, S> {
             history: OutputHistory::new(MAX_CHANNELS),
             next_in: None,
             next_out: None,
+            input_lead,
+            output_lag,
             block: vec![0.0; MAX_BLOCK * MAX_CHANNELS],
             scratch: vec![0.0; MAX_BLOCK * MAX_CHANNELS],
             out: vec![0.0; MAX_BLOCK * MAX_CHANNELS],
@@ -792,9 +815,12 @@ impl<C: CardIo, S> Engine<C, S> {
         }
     }
 
-    /// One pass at local time `now` (read just before): publishes the card's
-    /// clock, writes its inputs (once locked) and reads its outputs.
+    /// One pass at local time `now` (read just before): calls the card's
+    /// own tick ([`CardIo::tick`]) first, whatever the clock, then publishes
+    /// the card's clock, writes its inputs (once locked) and reads its
+    /// outputs.
     pub fn tick(&mut self, now: i64) -> Result<(), Stale> {
+        self.card.tick(now.max(0) as u64);
         let state = match self.model() {
             None => {
                 // No clock: the card stays on this Mac's own clock, and the
@@ -830,7 +856,7 @@ impl<C: CardIo, S> Engine<C, S> {
         let Some(present) = self.present(now) else {
             return Ok(());
         };
-        let to = present + DEFAULT_INPUT_LEAD;
+        let to = present + self.input_lead as u64;
         let mut from = self.next_in.unwrap_or(to);
         if from <= present || to.saturating_sub(from) > SKIP_GAP {
             // Fell behind the card (a stall, or settling): what is past
@@ -855,6 +881,7 @@ impl<C: CardIo, S> Engine<C, S> {
                 n,
                 block,
                 &mut self.scratch,
+                least_delay(self.input_lead),
             );
             if too_wide > 0 {
                 self.shared
@@ -877,7 +904,7 @@ impl<C: CardIo, S> Engine<C, S> {
         let Some(present) = self.present(now) else {
             return Ok(());
         };
-        let to = present.saturating_sub(DEFAULT_OUTPUT_LAG);
+        let to = present.saturating_sub(self.output_lag as u64);
         let mut from = self.next_out.unwrap_or(to);
         if from > to || to - from > SKIP_GAP {
             from = to;
@@ -894,28 +921,59 @@ impl<C: CardIo, S> Engine<C, S> {
         Ok(())
     }
 
-    /// After the card was attached again: settle again, and write and read
-    /// from the card's present.
+    /// After the card was attached again (off the real-time thread): settle
+    /// again, write and read from the card's present, and take the card's
+    /// lead and lag afresh.
     pub fn reattached(&mut self) {
         self.line.unlock();
         self.next_in = None;
         self.next_out = None;
+        self.input_lead = self.card.input_lead();
+        self.output_lag = self.card.output_lag();
     }
 
-    /// The source of one send's packets: channels from `first_channel` of the
-    /// card's output history.
-    pub fn cut<'a>(
-        &'a self,
-        first_channel: usize,
-        channels: usize,
-        counters: &'a SendCounters,
-    ) -> Cut<'a> {
-        Cut {
+    /// What a send's packets are cut from: the card's output history.
+    fn cutter<'a>(&'a self, counters: &'a SendCounters) -> Cutter<'a> {
+        Cutter {
             line: &self.line,
             history: &self.history,
-            first_channel,
-            channels,
+            send_behind: send_behind(self.output_lag),
             counters,
+        }
+    }
+
+    /// The source of one send's packets: the card outputs `outputs` names
+    /// (from 0), in its order, from the card's output history.
+    pub fn cut<'a>(&'a self, outputs: &'a [u16], counters: &'a SendCounters) -> Cut<'a> {
+        self.cutter(counters).cut(outputs)
+    }
+}
+
+#[cfg(target_os = "macos")]
+/// The card's output history as one send's packets are cut from it, with
+/// that send's counters; [`Cutter::cut`] names the outputs.
+pub struct Cutter<'a> {
+    line: &'a Line,
+    history: &'a OutputHistory,
+    /// [`send_behind`] the card's output lag.
+    send_behind: i64,
+    counters: &'a SendCounters,
+}
+
+#[cfg(target_os = "macos")]
+impl<'a> Cutter<'a> {
+    /// The source of the packets of a send of the card outputs `outputs`
+    /// names (from 0), in its order: allocates nothing.
+    pub fn cut<'b>(&self, outputs: &'b [u16]) -> Cut<'b>
+    where
+        'a: 'b,
+    {
+        Cut {
+            line: self.line,
+            history: self.history,
+            send_behind: self.send_behind,
+            outputs,
+            counters: self.counters,
         }
     }
 }
@@ -925,28 +983,25 @@ impl<C: CardIo, S> Engine<C, S> {
 pub struct Cut<'a> {
     line: &'a Line,
     history: &'a OutputHistory,
-    first_channel: usize,
-    channels: usize,
+    send_behind: i64,
+    /// Stream channel k carries card output `outputs[k]`.
+    outputs: &'a [u16],
     counters: &'a SendCounters,
 }
 
 #[cfg(target_os = "macos")]
 impl PacketSource for Cut<'_> {
     /// The packet for media frame `frame` carries the card's output from
-    /// [`SEND_BEHIND`] frames before it, stamped with the frame it was taken
-    /// at; silence while the card is settling.
+    /// [`send_behind`] the card's output lag frames before it, stamped with
+    /// the frame it was taken at; silence while the card is settling.
     fn fill(&mut self, frame: i64, _: &ClockModel, _: &MediaClock, samples: &mut [f32]) -> i64 {
-        let taken_at = frame - SEND_BEHIND;
+        let taken_at = frame - self.send_behind;
         match self.line.card_frame(taken_at) {
-            Some(card_frame) if self.channels > 0 => {
-                let frames = samples.len() / self.channels;
-                let real = self.history.take(
-                    card_frame,
-                    frames,
-                    self.first_channel,
-                    self.channels,
-                    samples,
-                );
+            Some(card_frame) if !self.outputs.is_empty() => {
+                let frames = samples.len() / self.outputs.len();
+                let real = self
+                    .history
+                    .take_each(card_frame, frames, self.outputs, samples);
                 if real < frames {
                     self.counters.silent.fetch_add(1, Ordering::Relaxed);
                 }
@@ -965,11 +1020,10 @@ impl PacketSource for Cut<'_> {
 #[cfg(target_os = "macos")]
 /// A send as the real-time loop drives it.
 pub trait Sending {
-    /// The card outputs it sends: the first (from 0), and how many.
-    fn outputs(&self) -> (usize, usize);
-    /// Sends what is due, its packets cut by `cut` (the first send of a
-    /// pass waits for its packet's time); gives how many it has sent.
-    fn send_next(&mut self, cut: &mut Cut<'_>) -> u64;
+    /// Sends what is due, its packets cut by `cutter` from the card
+    /// outputs it names ([`Cutter::cut`]; the first send of a pass waits
+    /// for its packet's time); gives how many it has sent.
+    fn send_next(&mut self, cutter: &Cutter<'_>) -> u64;
 }
 
 #[cfg(target_os = "macos")]
@@ -985,15 +1039,13 @@ impl<C: CardIo, S: Sending> Engine<C, S> {
             let Some(send) = send else {
                 continue;
             };
-            let (first_channel, channels) = send.outputs();
-            let mut cut = Cut {
+            let cutter = Cutter {
                 line: &self.line,
                 history: &self.history,
-                first_channel,
-                channels,
+                send_behind: send_behind(self.output_lag),
                 counters,
             };
-            let sent = send.send_next(&mut cut);
+            let sent = send.send_next(&cutter);
             counters.sent.store(sent, Ordering::Relaxed);
         }
     }
@@ -1001,40 +1053,34 @@ impl<C: CardIo, S: Sending> Engine<C, S> {
 
 #[cfg(target_os = "macos")]
 impl Sending for SendSlot {
-    fn outputs(&self) -> (usize, usize) {
-        (self.first_channel, self.channels)
-    }
-
-    fn send_next(&mut self, cut: &mut Cut<'_>) -> u64 {
-        self.session.send_next(cut);
+    fn send_next(&mut self, cutter: &Cutter<'_>) -> u64 {
+        self.session.send_next(&mut cutter.cut(&self.outputs));
         self.session.sent()
     }
 }
 
 /// One send on the real-time thread.
-// Its channels are read by the real-time loop, which is macOS only.
+// Its outputs are read by the real-time loop, which is macOS only.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct SendSlot {
     session: SendSession,
-    first_channel: usize,
-    channels: usize,
+    /// Stream channel k carries card output `outputs[k]` (from 0).
+    /// Allocated on the main thread; the slot goes back there to be
+    /// dropped when the send is removed or superseded.
+    outputs: Box<[u16]>,
 }
 
 impl SendSlot {
-    /// `session`, sending `channels` of the card's outputs from
-    /// `first_channel` (counting from 0).
-    pub fn new(session: SendSession, first_channel: usize, channels: usize) -> SendSlot {
-        SendSlot {
-            session,
-            first_channel,
-            channels,
-        }
+    /// `session`, sending the card's outputs `outputs` names (from 0), in
+    /// its order; as many as the session has channels.
+    pub fn new(session: SendSession, outputs: Box<[u16]>) -> SendSlot {
+        SendSlot { session, outputs }
     }
 }
 
-#[cfg(target_os = "macos")]
 /// Puts the calling thread back on the ordinary policy, for work that may
 /// block or allocate. Mach's standard policy takes no settings.
+#[cfg(target_os = "macos")]
 fn leave_real_time() {
     const THREAD_STANDARD_POLICY: u32 = 1;
     extern "C" {
@@ -1053,7 +1099,33 @@ fn leave_real_time() {
     }
 }
 
-#[cfg(target_os = "macos")]
+/// Puts the calling thread back on the ordinary policy, for work that may
+/// block or allocate: Linux's `SCHED_OTHER`, which takes priority 0.
+// Its callers are macOS only for now.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+fn leave_real_time() {
+    let param = libc::sched_param { sched_priority: 0 };
+    // SAFETY: sets the scheduling class of the calling thread only.
+    unsafe {
+        libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_OTHER, &param);
+    }
+}
+
+/// Elsewhere the thread was never raised ([`enter_real_time`] is refused):
+/// nothing to do.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[allow(dead_code)]
+fn leave_real_time() {}
+
+/// Raises the calling thread to real-time scheduling for a period of 1 ms
+/// and 0.3 ms of work, through the library's
+/// [`promote_current_thread`](paradiso::realtime::promote_current_thread),
+/// which has a body per system: Mach's time-constraint policy on macOS,
+/// `SCHED_FIFO` on Linux (with `CAP_SYS_NICE` or an rtprio limit), and a
+/// refusal elsewhere. A refusal is noted in [`Shared::realtime_refused`],
+/// and the thread runs on, unraised.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn enter_real_time(shared: &Shared) {
     if !paradiso::realtime::promote_current_thread(1_000_000, 300_000) {
         shared.realtime_refused.store(true, Ordering::Relaxed);
@@ -1201,7 +1273,9 @@ impl Session for ReceiveSession {
             map: map.into(),
             reader: self.reader(),
             media: self.media(),
-            delay_frames: self.read_behind_frames().max(LEAST_DELAY),
+            // Never read nearer than the card's least delay: the engine
+            // sees to that ([`least_delay`]).
+            delay_frames: self.read_behind_frames(),
         }
     }
 }
@@ -1273,22 +1347,52 @@ mod tests {
         resized: Option<(usize, usize)>,
         /// Every input write: (first frame, samples).
         writes: Vec<(u64, Vec<f32>)>,
+        /// Every output read: (first frame, frames).
+        reads: Vec<(u64, usize)>,
+        /// (input lead, output lag).
+        delays: (u32, u32),
+        /// The (input lead, output lag) it is attached again with, if they
+        /// change then.
+        delays_after: Option<(u32, u32)>,
+        /// Calls of its tick.
+        ticks: u64,
     }
 
+    /// The Mac card's input lead and output lag, the fake card's by default.
+    const MAC_LEAD: u32 = DEFAULT_INPUT_LEAD as u32;
+    const MAC_LAG: u32 = DEFAULT_OUTPUT_LAG as u32;
+
     impl FakeCard {
+        /// With the Mac card's lead and lag.
         fn new(inputs: usize, outputs: usize) -> FakeCard {
+            FakeCard::with_delays(inputs, outputs, MAC_LEAD, MAC_LAG)
+        }
+
+        fn with_delays(inputs: usize, outputs: usize, lead: u32, lag: u32) -> FakeCard {
             FakeCard {
                 state: RefCell::new(Fake {
                     line: None,
                     channels: (inputs, outputs),
                     resized: None,
                     writes: Vec::new(),
+                    reads: Vec::new(),
+                    delays: (lead, lag),
+                    delays_after: None,
+                    ticks: 0,
                 }),
             }
         }
 
         fn take_writes(&self) -> Vec<(u64, Vec<f32>)> {
             std::mem::take(&mut self.state.borrow_mut().writes)
+        }
+
+        fn take_reads(&self) -> Vec<(u64, usize)> {
+            std::mem::take(&mut self.state.borrow_mut().reads)
+        }
+
+        fn ticks(&self) -> u64 {
+            self.state.borrow().ticks
         }
 
         /// The card takes new counts: it is stale until attached again.
@@ -1303,6 +1407,9 @@ mod tests {
             if let Some(channels) = state.resized.take() {
                 state.channels = channels;
             }
+            if let Some(delays) = state.delays_after.take() {
+                state.delays = delays;
+            }
             Reattached::Counts(state.channels.0, state.channels.1)
         }
     }
@@ -1310,6 +1417,15 @@ mod tests {
     impl CardIo for FakeCard {
         fn channels(&self) -> (usize, usize) {
             self.state.borrow().channels
+        }
+        fn input_lead(&self) -> u32 {
+            self.state.borrow().delays.0
+        }
+        fn output_lag(&self) -> u32 {
+            self.state.borrow().delays.1
+        }
+        fn tick(&self, _: u64) {
+            self.state.borrow_mut().ticks += 1;
         }
         fn frame_at(&self, local_ns: i64) -> f64 {
             match self.state.borrow().line {
@@ -1335,6 +1451,10 @@ mod tests {
                 return Err(Stale);
             }
             let outputs = self.state.borrow().channels.1;
+            self.state
+                .borrow_mut()
+                .reads
+                .push((frame, out.len() / outputs));
             for (i, row) in out.chunks_exact_mut(outputs).enumerate() {
                 for (c, sample) in row.iter_mut().enumerate() {
                     *sample = output(frame + i as u64, c);
@@ -1543,10 +1663,7 @@ mod tests {
         }
         assert!(take_peak(&bench.shared.receive_peaks[0]) > 0.0);
         let lead = bench.shared.lead_min.load(Ordering::Relaxed);
-        assert!(
-            (0..=DEFAULT_INPUT_LEAD as i64).contains(&lead),
-            "lead {lead}"
-        );
+        assert!((0..=MAC_LEAD as i64).contains(&lead), "lead {lead}");
 
         bench.command(ToEngine::Unfeed(0));
         assert!(matches!(bench.returned.try_recv(), Ok(Returned::Feed(_))));
@@ -1563,10 +1680,11 @@ mod tests {
         let mut bench = Bench::new(Clock::Fixed(model), 0, 1);
         let mut samples = vec![9.0f32; FRAMES_PER_PACKET as usize * 2];
         let frame = MEDIA.frame(model.ptp_ns(START)) - 48;
+        // The Mac card's output lag and two packets: 48 + 96.
         {
-            let mut cut = bench.engine.cut(1, 2, &bench.shared.sends[0]);
+            let mut cut = bench.engine.cut(&[1, 2], &bench.shared.sends[0]);
             let taken = cut.fill(frame, &model, &MEDIA, &mut samples);
-            assert_eq!(taken, frame - SEND_BEHIND);
+            assert_eq!(taken, frame - 144);
         }
         assert!(samples.iter().all(|&s| s == 0.0));
         assert_eq!(bench.shared.sends[0].silent.load(Ordering::Relaxed), 1);
@@ -1575,9 +1693,9 @@ mod tests {
         bench.run(20, None);
         // The packet whose last frame is now.
         let frame = MEDIA.frame(model.ptp_ns(bench.now)) - 48;
-        let mut cut = bench.engine.cut(1, 2, &bench.shared.sends[0]);
+        let mut cut = bench.engine.cut(&[1, 2], &bench.shared.sends[0]);
         let taken = cut.fill(frame, &model, &MEDIA, &mut samples);
-        assert_eq!(taken, frame - SEND_BEHIND);
+        assert_eq!(taken, frame - 144);
         let card_frame = bench.engine.line.card_frame(taken).unwrap() as u64;
         for (i, row) in samples.as_chunks::<2>().0.iter().enumerate() {
             let f = card_frame + i as u64;
@@ -1717,7 +1835,7 @@ mod tests {
         let frame = MEDIA.frame(model.ptp_ns(bench.now)) + 4_800;
         let mut samples = vec![9.0f32; FRAMES_PER_PACKET as usize * 2];
         let silent = bench.shared.sends[0].silent.load(Ordering::Relaxed);
-        let mut cut = bench.engine.cut(0, 2, &bench.shared.sends[0]);
+        let mut cut = bench.engine.cut(&[0, 1], &bench.shared.sends[0]);
         cut.fill(frame, &model, &MEDIA, &mut samples);
         assert!(samples.iter().all(|&s| s == 0.0));
         assert_eq!(
@@ -1908,6 +2026,12 @@ mod tests {
     impl CardIo for FlakyCard {
         fn channels(&self) -> (usize, usize) {
             self.card.channels()
+        }
+        fn input_lead(&self) -> u32 {
+            self.card.input_lead()
+        }
+        fn output_lag(&self) -> u32 {
+            self.card.output_lag()
         }
         fn frame_at(&self, local_ns: i64) -> f64 {
             let tries = self.tries.get() + 1;
@@ -2153,17 +2277,22 @@ mod tests {
     #[derive(Debug, PartialEq)]
     struct FakeSend {
         name: u8,
-        first_channel: usize,
+        outputs: Vec<u16>,
         next: i64,
         sent: u64,
         cuts: Vec<(i64, Vec<f32>)>,
     }
 
     impl FakeSend {
-        fn new(name: u8, first_channel: usize, next: i64) -> FakeSend {
+        /// Of two card outputs from `first_channel`.
+        fn new(name: u8, first_channel: u16, next: i64) -> FakeSend {
+            FakeSend::of(name, &[first_channel, first_channel + 1], next)
+        }
+
+        fn of(name: u8, outputs: &[u16], next: i64) -> FakeSend {
             FakeSend {
                 name,
-                first_channel,
+                outputs: outputs.to_vec(),
                 next,
                 sent: 0,
                 cuts: Vec::new(),
@@ -2172,12 +2301,9 @@ mod tests {
     }
 
     impl Sending for FakeSend {
-        fn outputs(&self) -> (usize, usize) {
-            (self.first_channel, 2)
-        }
-
-        fn send_next(&mut self, cut: &mut Cut<'_>) -> u64 {
-            let mut samples = vec![9.0f32; FRAMES_PER_PACKET as usize * 2];
+        fn send_next(&mut self, cutter: &Cutter<'_>) -> u64 {
+            let mut samples = vec![9.0f32; FRAMES_PER_PACKET as usize * self.outputs.len()];
+            let mut cut = cutter.cut(&self.outputs);
             let taken = cut.fill(self.next, &model(0.0), &MEDIA, &mut samples);
             self.cuts.push((taken, samples));
             self.next += FRAMES_PER_PACKET as i64;
@@ -2430,5 +2556,159 @@ mod tests {
         // do not change what it says.
         bench.shared.set_needs((1, 1));
         assert_eq!(bench.shared.stopped(), Some(resized));
+    }
+
+    #[test]
+    fn a_card_of_another_lead_and_lag_is_written_read_and_sent_by_them() {
+        // A card whose inputs are written 480 frames ahead of its present
+        // and whose outputs are read 240 behind it (a card one 240-frame
+        // cycle behind): the least receive delay is its lead and two
+        // packets, 480 + 96 = 576 frames, and a packet carries output its
+        // lag and two packets, 240 + 96 = 336 frames, before its timestamp.
+        // (On the Mac's card, 144 + 96 = 240 and 48 + 96 = 144.)
+        let model = model(10e-6);
+        let capacity = Capacity { feeds: 1, sends: 1 };
+        let mut bench: Bench = Bench::on(
+            FakeCard::with_delays(6, 4, 480, 240),
+            Clock::Fixed(model),
+            capacity,
+        );
+        let (writer, reader) = ring(2, 48_000);
+        let mut sender = Sender::new(writer, MEDIA);
+        // A feed that asks to be read nearer than the card allows.
+        bench.command(ToEngine::Feed {
+            slot: 0,
+            feed: InputFeed::span(0, 2, reader, MEDIA, 0),
+        });
+        bench.settle(Some((&mut sender, &model)));
+        bench.run(50, Some((&mut sender, &model)));
+        bench.engine.card.take_writes();
+        bench.engine.card.take_reads();
+        bench.run(1, Some((&mut sender, &model)));
+        let present = bench.engine.card.frame_at(bench.now).floor() as u64;
+        let writes = bench.engine.card.take_writes();
+        let (first, samples) = writes.last().unwrap();
+        assert_eq!(first + (samples.len() / 6) as u64, present + 480);
+        let (first, frames) = *bench.engine.card.take_reads().last().unwrap();
+        assert_eq!(first + frames as u64, present - 240);
+        // Heard 576 frames behind the stream's timestamps.
+        for (first, samples) in &writes {
+            for (i, row) in samples.as_chunks::<6>().0.iter().enumerate() {
+                let card_frame = *first + i as u64;
+                let media_frame = bench.engine.line.media_frame(card_frame as i64).unwrap();
+                let ts = MEDIA.timestamp(media_frame).wrapping_sub(576);
+                let want = [value(ts, 0), value(ts, 1), 0.0, 0.0, 0.0, 0.0];
+                assert_eq!(*row, want, "card frame {card_frame}");
+            }
+        }
+        // The packet whose last frame is now carries output from 336
+        // frames before its timestamp.
+        let frame = MEDIA.frame(model.ptp_ns(bench.now)) - 48;
+        let mut samples = vec![9.0f32; FRAMES_PER_PACKET as usize * 2];
+        let mut cut = bench.engine.cut(&[1, 2], &bench.shared.sends[0]);
+        let taken = cut.fill(frame, &model, &MEDIA, &mut samples);
+        assert_eq!(taken, frame - 336);
+        let card_frame = bench.engine.line.card_frame(taken).unwrap() as u64;
+        for (i, row) in samples.as_chunks::<2>().0.iter().enumerate() {
+            let f = card_frame + i as u64;
+            assert_eq!(*row, [output(f, 1), output(f, 2)], "card frame {f}");
+        }
+        assert_eq!(bench.shared.sends[0].silent.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn the_lead_and_lag_are_taken_afresh_when_the_card_is_attached_again() {
+        let model = model(0.0);
+        let capacity = Capacity { feeds: 0, sends: 1 };
+        let mut bench: Bench<FakeSend> =
+            Bench::on(FakeCard::new(6, 4), Clock::Fixed(model), capacity);
+        let edges = |bench: &mut Bench<FakeSend>| {
+            bench.engine.card.take_writes();
+            bench.engine.card.take_reads();
+            assert_eq!(run_reattaching(bench, 1, &mut [], &model), None);
+            let present = bench.engine.card.frame_at(bench.now).floor() as u64;
+            let (first, samples) = bench.engine.card.take_writes().pop().unwrap();
+            let (read, frames) = bench.engine.card.take_reads().pop().unwrap();
+            (
+                first + (samples.len() / 6) as u64 - present,
+                present - (read + frames as u64),
+            )
+        };
+        settle_reattaching(&mut bench, &mut [], &model);
+        assert_eq!(edges(&mut bench), (144, 48));
+        // Attached again with another lead and lag.
+        bench.engine.card.state.borrow_mut().delays_after = Some((480, 240));
+        bench.engine.card.resize(6, 4);
+        // The tick that finds it stale attaches it again; then it settles.
+        assert_eq!(run_reattaching(&mut bench, 1, &mut [], &model), None);
+        assert_eq!(bench.shared.reattaches.load(Ordering::Relaxed), 1);
+        assert_eq!(run_reattaching(&mut bench, 1, &mut [], &model), None);
+        assert_eq!(bench.shared.line_state.load(Ordering::Relaxed), 1);
+        settle_reattaching(&mut bench, &mut [], &model);
+        assert_eq!(edges(&mut bench), (480, 240));
+    }
+
+    #[test]
+    fn the_card_is_called_once_on_every_tick_whatever_the_clock() {
+        const N: u64 = 250;
+        // No clock.
+        let mut bench = Bench::new(Clock::None, 0, 0);
+        bench.run(N as i64, None);
+        assert_eq!(bench.shared.line_state.load(Ordering::Relaxed), 0);
+        assert_eq!(bench.engine.card.ticks(), N);
+        // A clock, still settling (that takes more than a second).
+        let mut bench = Bench::new(Clock::Fixed(model(0.0)), 0, 0);
+        bench.run(N as i64, None);
+        assert_eq!(bench.shared.line_state.load(Ordering::Relaxed), 1);
+        assert_eq!(bench.engine.card.ticks(), N);
+        // Locked.
+        bench.settle(None);
+        let before = bench.engine.card.ticks();
+        bench.run(N as i64, None);
+        assert_eq!(bench.shared.line_state.load(Ordering::Relaxed), 2);
+        assert_eq!(bench.engine.card.ticks() - before, N);
+        // Stale: every tick fails, and each still calls the card first.
+        bench.engine.card.resize(6, 4);
+        let before = bench.engine.card.ticks();
+        for _ in 0..N {
+            bench.now += MS;
+            assert_eq!(bench.engine.tick(bench.now), Err(Stale));
+        }
+        assert_eq!(bench.engine.card.ticks() - before, N);
+    }
+
+    #[test]
+    fn a_send_carries_any_card_outputs_in_the_order_it_names() {
+        let model = model(0.0);
+        let capacity = Capacity { feeds: 0, sends: 2 };
+        let mut bench: Bench<FakeSend> =
+            Bench::on(FakeCard::new(6, 16), Clock::Fixed(model), capacity);
+        bench.settle(None);
+        bench.run(20, None);
+        let now = MEDIA.frame(model.ptp_ns(bench.now)) - 48;
+        bench.command(ToEngine::Sends(vec![
+            FakeSend::of(0, &[0, 4, 8], now),
+            FakeSend::of(1, &[1, 0], now),
+        ]));
+        for _ in 0..10 {
+            bench.run(1, None);
+            bench.engine.send_all();
+        }
+        // Stream channel k carries card output outputs[k].
+        for (slot, outputs) in [(0, &[0u16, 4, 8][..]), (1, &[1, 0][..])] {
+            let send = bench.engine.sends[slot].as_ref().unwrap();
+            assert_eq!(send.cuts.len(), 10);
+            for (taken, samples) in &send.cuts {
+                let card_frame = bench.engine.line.card_frame(*taken).unwrap() as u64;
+                let rows = samples.chunks_exact(outputs.len());
+                assert_eq!(rows.len(), FRAMES_PER_PACKET as usize);
+                for (i, row) in rows.enumerate() {
+                    let f = card_frame + i as u64;
+                    let want: Vec<f32> = outputs.iter().map(|&o| output(f, o as usize)).collect();
+                    assert_eq!(row, want, "slot {slot}, card frame {f}");
+                }
+            }
+            assert_eq!(bench.shared.sends[slot].silent.load(Ordering::Relaxed), 0);
+        }
     }
 }

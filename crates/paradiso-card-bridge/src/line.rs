@@ -21,9 +21,28 @@ use paradiso::ring::RingReader;
 
 /// What the bridge needs of the card; `paradiso_card::Card` implements it in
 /// the card command, tests use a fake.
+///
+/// Every method is called on the real-time thread (but for
+/// [`CardIo::input_lead`] and [`CardIo::output_lag`], which are read when the
+/// engine is built and again after the card is attached again, off it): an
+/// implementation must not allocate, free, lock, print or make a system
+/// call that may block.
 pub trait CardIo {
     /// (inputs, outputs).
     fn channels(&self) -> (usize, usize);
+    /// How far ahead of the card's present frame its inputs must be
+    /// written, in frames.
+    fn input_lead(&self) -> u32;
+    /// How far behind the card's present frame its outputs are read, in
+    /// frames.
+    fn output_lag(&self) -> u32;
+    /// Called once on every tick of the engine, at local time
+    /// `now_local_ns` (the library's local clock), before anything else
+    /// the engine does with the card on that tick, whether or not it has a
+    /// clock, is locked or the card is stale. By default it does nothing.
+    fn tick(&self, now_local_ns: u64) {
+        let _ = now_local_ns;
+    }
     /// The card's frame count at local time `local_ns` (the library's
     /// local clock), on the card's latest line.
     fn frame_at(&self, local_ns: i64) -> f64;
@@ -299,7 +318,9 @@ impl InputFeed {
 
 /// Fills `block` (interleaved, `card_inputs` wide, zeroed first) for card
 /// frames [`first`, `first + frames`): for each feed, the stream's samples
-/// whose RTP timestamp is `media.timestamp(line.media_frame(f)) - delay`.
+/// whose RTP timestamp is `media.timestamp(line.media_frame(f)) - delay`,
+/// where `delay` is the feed's `delay_frames` but never less than
+/// `least_delay` (the card's least delay, from its input lead).
 ///
 /// Each stream channel lands on the input its feed's map names; a channel
 /// mapped to [`NO_INPUT`] is not heard. Silence while the line is settling.
@@ -309,6 +330,8 @@ impl InputFeed {
 ///
 /// Returns how many feeds were left silent because `scratch` cannot hold
 /// one of their frames.
+// The real-time thread's pieces, passed apart so that none is borrowed twice.
+#[allow(clippy::too_many_arguments)]
 pub fn assemble_inputs(
     line: &Line,
     feeds: &mut [InputFeed],
@@ -317,6 +340,7 @@ pub fn assemble_inputs(
     frames: usize,
     block: &mut [f32],
     scratch: &mut [f32],
+    least_delay: u32,
 ) -> usize {
     if card_inputs == 0 {
         return 0;
@@ -342,7 +366,7 @@ pub fn assemble_inputs(
         let start = feed
             .media
             .timestamp(media_first)
-            .wrapping_sub(feed.delay_frames);
+            .wrapping_sub(feed.delay_frames.max(least_delay));
         let mut done = 0;
         while done < frames {
             let n = piece.min(frames - done);
@@ -469,6 +493,42 @@ impl OutputHistory {
         }
         real
     }
+
+    /// Copies the channels `outputs` names (from 0), in its order, of card
+    /// frames [`frame`, `frame + frames`) into `out` (interleaved
+    /// `outputs.len()` wide): stream channel k is channel `outputs[k]`.
+    /// Frames not held are silence, and so is all of it when `outputs`
+    /// names a channel the output does not have; returns how many frames
+    /// were real. An `out` shorter than `frames` frames is filled as far
+    /// as it goes.
+    pub fn take_each(&self, frame: i64, frames: usize, outputs: &[u16], out: &mut [f32]) -> usize {
+        let n = outputs.len();
+        if n == 0 {
+            return 0;
+        }
+        let frames = frames.min(out.len() / n);
+        let out = &mut out[..frames * n];
+        out.fill(0.0);
+        if self.channels == 0 || outputs.iter().any(|&c| c as usize >= self.channels) {
+            return 0;
+        }
+        let mut real = 0;
+        for (index, dest) in out.chunks_exact_mut(n).enumerate() {
+            let Some(at) = frame.checked_add(index as i64) else {
+                continue;
+            };
+            if at < 0 || (at as u64) < self.start || at as u64 >= self.end {
+                continue;
+            }
+            let slot = (at as u64 % HISTORY_FRAMES as u64) as usize * self.channels;
+            let held = &self.samples[slot..slot + self.channels];
+            for (sample, &channel) in dest.iter_mut().zip(outputs) {
+                *sample = held[channel as usize];
+            }
+            real += 1;
+        }
+        real
+    }
 }
 
 #[cfg(test)]
@@ -563,6 +623,12 @@ mod tests {
     impl CardIo for FakeCard {
         fn channels(&self) -> (usize, usize) {
             (6, 6)
+        }
+        fn input_lead(&self) -> u32 {
+            144
+        }
+        fn output_lag(&self) -> u32 {
+            48
         }
         fn frame_at(&self, local_ns: i64) -> f64 {
             let s = self.state.borrow();
@@ -937,6 +1003,7 @@ mod tests {
             frames,
             &mut block,
             &mut scratch,
+            0,
         );
         assert_eq!(skipped, 0);
         for (i, frame) in block.as_chunks::<6>().0.iter().enumerate() {
@@ -967,6 +1034,7 @@ mod tests {
             64,
             &mut block,
             &mut scratch,
+            0,
         );
         assert!(block.iter().all(|&s| s == 0.0));
         // Locked, but the ring holds nothing for these frames.
@@ -979,6 +1047,7 @@ mod tests {
             64,
             &mut block,
             &mut scratch,
+            0,
         );
         assert!(block.iter().all(|&s| s == 0.0));
         // And it is heard once locked where the ring holds it.
@@ -990,6 +1059,7 @@ mod tests {
             64,
             &mut block,
             &mut scratch,
+            0,
         );
         assert_eq!(block[0], value(0, 1_000, 0));
     }
@@ -1011,6 +1081,7 @@ mod tests {
             64,
             &mut block,
             &mut scratch,
+            0,
         );
         assert_eq!(skipped, 2);
         assert!(block.iter().all(|&s| s == 0.0));

@@ -876,7 +876,7 @@ impl<N: Network> Main<N> {
     /// in force and handed to the real-time thread, or, with no clock yet
     /// (or during a takeover), kept and opened once there is one.
     pub fn add_send(&mut self, spec: SendSpec) -> Result<SendId, BridgeError> {
-        send_outputs(&spec.outputs, self.card_channels.1)?;
+        send_outputs(&spec.name, &spec.outputs, self.card_channels.1)?;
         let slot = match self.sends.iter().position(Option::is_none) {
             Some(slot) => slot,
             None if self.sends.len() < self.capacity.sends => {
@@ -1850,7 +1850,8 @@ mod tests {
         );
         assert_eq!(b.sent(), ["send 0"]);
         assert_eq!(b.main.net.send_opens.len(), 1);
-        // A map past the card, or outputs out of order: refused, nothing kept.
+        // A map past the card, or a card output named twice: refused,
+        // nothing kept.
         b.main.remove_feed(a).unwrap();
         assert_eq!(b.sent(), ["unfeed 0"]);
         let past = FeedSpec {
@@ -1860,15 +1861,16 @@ mod tests {
         };
         assert_eq!(
             b.main.add_feed(past),
-            Err(BridgeError::Map {
-                input: 16,
-                inputs: 16
-            })
+            Err(BridgeError::Map(
+                "the map names input 17 of a card with 16".into()
+            ))
         );
         assert_eq!(b.main.receives[0].id, None);
         assert_eq!(
-            b.main.add_send(send_of("Gaps", &[0, 2])),
-            Err(BridgeError::SendOutputs)
+            b.main.add_send(send_of("Twice", &[0, 2, 0])),
+            Err(BridgeError::Map(
+                "send \"Twice\" names card output 1 twice".into()
+            ))
         );
         assert!(b.sent().is_empty());
     }

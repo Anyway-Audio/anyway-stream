@@ -20,13 +20,13 @@ use paradiso::browse::Lookup;
 use paradiso::net::local_now_ns;
 use paradiso::proto::sdp::StreamInfo;
 use paradiso::ptp_service::PtpOptions;
-use paradiso_card::AttachError;
+use paradiso_card::{AttachError, DEFAULT_INPUT_LEAD};
 
 use crate::card_report::{clocking, noisy_sends_note, stopped_words, told_words, Named, Streams};
 use crate::mapping::{self, Mapping};
 use paradiso_card_bridge::bridge::Bridge;
 use paradiso_card_bridge::main_thread::Told;
-use paradiso_card_bridge::rt::{Capacity, LEAST_DELAY};
+use paradiso_card_bridge::rt::{least_delay, Capacity};
 use paradiso_card_bridge::rules::CardClock;
 use paradiso_card_bridge::state::{BridgeConfig, BridgeError, Event, FeedSpec, SendSpec};
 
@@ -59,15 +59,17 @@ fn ptp_unless_free_run(error: Option<&str>, free_run: bool) -> Result<Option<Str
     }
 }
 
-/// What to say when `--link-offset-ms` asks for less than the card's least
-/// delay ([`LEAST_DELAY`], 5 ms), which receives are then read at.
+/// What to say when `--link-offset-ms` asks for less than the Mac card's
+/// least delay ([`least_delay`] of its input lead: 240 frames, 5 ms), which
+/// receives are then read at.
 fn link_offset_raised(ms: f64) -> Option<String> {
+    let least = least_delay(DEFAULT_INPUT_LEAD as u32);
     let frames = (ms * 48.0).round() as u32;
-    (frames < LEAST_DELAY).then(|| {
+    (frames < least).then(|| {
         format!(
             "--link-offset-ms {ms} is below the card's least delay: receives are read {} ms \
-             ({LEAST_DELAY} frames) behind their timestamps.",
-            LEAST_DELAY as f64 / 48.0
+             ({least} frames) behind their timestamps.",
+            least as f64 / 48.0
         )
     })
 }
@@ -252,12 +254,11 @@ fn bridge_run(
 ) -> Started {
     let mut streams = Streams::default();
     for map in &mapping.sends {
-        let first = map.channels.first as u16 - 1;
         let spec = SendSpec {
             name: map.name.clone(),
             destination: map.destination,
             port: map.port.unwrap_or(5004),
-            outputs: (first..first + map.channels.size() as u16).collect(),
+            outputs: map.outputs(),
             session_id: None,
         };
         let id = match bridge.add_send(spec) {

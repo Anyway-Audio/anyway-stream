@@ -11,6 +11,7 @@ use std::fmt;
 use std::net::Ipv4Addr;
 
 use paradiso::proto::sdp::StreamInfo;
+use paradiso::send_session::check_channels;
 
 use crate::line::NO_INPUT;
 use crate::main_thread::Told;
@@ -102,7 +103,9 @@ pub struct SendSpec {
     /// The multicast address; by default one settled by the name.
     pub destination: Option<Ipv4Addr>,
     pub port: u16,
-    /// The card outputs it sends (from 0): consecutive, in order.
+    /// The card outputs it sends (from 0), in order: stream channel k
+    /// carries card output `outputs[k]`. At least one, each once, and no
+    /// more than a stream has channels.
     pub outputs: Vec<u16>,
     /// Unused in this build: the library's sends take their session id
     /// from their name.
@@ -236,14 +239,10 @@ pub enum BridgeError {
     },
     /// No feed or send has this id (any more).
     UnknownId,
-    /// The outputs are not consecutive card outputs, in order, on the card.
-    SendOutputs,
-    /// A feed's map names card input `input` (from 0); the card has
-    /// `inputs`.
-    Map {
-        input: u16,
-        inputs: usize,
-    },
+    /// A feed's map names an input past the card, or a send's outputs are
+    /// none, too many for a stream, one twice or one past the card: what is
+    /// wrong, in words (naming the send).
+    Map(String),
     /// A send could not be opened.
     Send(String),
     /// The card was asked for (inputs, outputs) `asked`, fewer than the
@@ -265,14 +264,7 @@ impl fmt::Display for BridgeError {
             BridgeError::GaveUp => write!(f, "the wait for a PTP lock was given up"),
             BridgeError::Full { capacity } => write!(f, "no room: all {capacity} are taken"),
             BridgeError::UnknownId => write!(f, "no such feed or send"),
-            BridgeError::SendOutputs => {
-                write!(f, "a send takes consecutive card outputs, in order")
-            }
-            BridgeError::Map { input, inputs } => write!(
-                f,
-                "the map names input {} of a card with {inputs}",
-                *input as u32 + 1
-            ),
+            BridgeError::Map(what) => write!(f, "{what}"),
             BridgeError::Send(error) => write!(f, "the send could not open: {error}"),
             BridgeError::TooSmall { asked, needs } => write!(
                 f,
@@ -292,23 +284,43 @@ pub fn feed_map(map: &[Option<u16>], inputs: usize) -> Result<Box<[u16]>, Bridge
         .map(|input| match *input {
             None => Ok(NO_INPUT),
             Some(input) if (input as usize) < inputs && input != NO_INPUT => Ok(input),
-            Some(input) => Err(BridgeError::Map { input, inputs }),
+            Some(input) => Err(BridgeError::Map(format!(
+                "the map names input {} of a card with {inputs}",
+                input as u32 + 1
+            ))),
         })
         .collect()
 }
 
-/// A send's outputs as (the first, how many), if they are consecutive card
-/// outputs, in order, on a card of `outputs`.
-pub fn send_outputs(chosen: &[u16], outputs: usize) -> Result<(usize, usize), BridgeError> {
-    let first = *chosen.first().ok_or(BridgeError::SendOutputs)? as usize;
-    let consecutive = chosen
-        .iter()
-        .enumerate()
-        .all(|(i, &output)| output as usize == first + i);
-    if !consecutive || first + chosen.len() > outputs {
-        return Err(BridgeError::SendOutputs);
+/// Send `name`'s outputs as the real-time thread takes them, if they are
+/// at least one, no more than a stream has channels (the library's
+/// `check_channels`), each named once, and all on a card of `outputs`;
+/// else [`BridgeError::Map`], naming the send. Off the real-time thread: it
+/// allocates the list, which goes back to be dropped off it.
+pub fn send_outputs(name: &str, chosen: &[u16], outputs: usize) -> Result<Box<[u16]>, BridgeError> {
+    let refused = |what: String| Err(BridgeError::Map(format!("send \"{name}\" {what}")));
+    if chosen.is_empty() {
+        return refused("names no card outputs".into());
     }
-    Ok((first, chosen.len()))
+    let channels = u16::try_from(chosen.len()).unwrap_or(u16::MAX);
+    if check_channels(channels).is_err() {
+        return refused(format!(
+            "names {} card outputs, more than a stream has channels",
+            chosen.len()
+        ));
+    }
+    for (at, &output) in chosen.iter().enumerate() {
+        if chosen[..at].contains(&output) {
+            return refused(format!("names card output {} twice", output as u32 + 1));
+        }
+    }
+    if let Some(&past) = chosen.iter().find(|&&output| output as usize >= outputs) {
+        return refused(format!(
+            "names card output {} of a card with {outputs}",
+            past as u32 + 1
+        ));
+    }
+    Ok(chosen.into())
 }
 
 /// The most channels the card has each way.
@@ -333,17 +345,19 @@ pub fn grow_for_feed(
     Ok(grown(card, (wants, 0)))
 }
 
-/// The card's (inputs, outputs) to ask for so that a send of `outputs`
-/// fits a card of `card` now: none when it fits already. The outputs grow
-/// to its last, the inputs are kept; nothing shrinks. Outputs that are not
-/// consecutive, or past the most the card can have, are
-/// [`BridgeError::SendOutputs`].
+/// The card's (inputs, outputs) to ask for so that send `name` of
+/// `outputs` fits a card of `card` now: none when it fits already. The
+/// outputs grow to the highest it names, plus one; the inputs are kept;
+/// nothing shrinks. Outputs [`send_outputs`] refuses on a card of the
+/// most channels ([`MOST_CHANNELS`]) are [`BridgeError::Map`].
 pub fn grow_for_send(
     card: (usize, usize),
+    name: &str,
     outputs: &[u16],
 ) -> Result<Option<(u32, u32)>, BridgeError> {
-    let (first, channels) = send_outputs(outputs, MOST_CHANNELS)?;
-    Ok(grown(card, (0, first + channels)))
+    let outputs = send_outputs(name, outputs, MOST_CHANNELS)?;
+    let wants = outputs.iter().map(|&output| output as usize + 1).max();
+    Ok(grown(card, (0, wants.unwrap_or(0))))
 }
 
 /// The counts a card of `card` takes to hold `wants`, if it does not.
@@ -421,17 +435,15 @@ mod tests {
         );
         assert_eq!(
             feed_map(&[Some(0), Some(4)], 4),
-            Err(BridgeError::Map {
-                input: 4,
-                inputs: 4
-            })
+            Err(BridgeError::Map(
+                "the map names input 5 of a card with 4".into()
+            ))
         );
         assert_eq!(
             feed_map(&[Some(NO_INPUT)], 1 << 17),
-            Err(BridgeError::Map {
-                input: NO_INPUT,
-                inputs: 1 << 17
-            })
+            Err(BridgeError::Map(
+                "the map names input 65536 of a card with 131072".into()
+            ))
         );
     }
 
@@ -445,24 +457,27 @@ mod tests {
         assert_eq!(grow_for_feed((16, 8), &[None, None]), Ok(None));
         assert_eq!(
             grow_for_feed((16, 8), &[Some(0), Some(256)]),
-            Err(BridgeError::Map {
-                input: 256,
-                inputs: MOST_CHANNELS
-            })
+            Err(BridgeError::Map(
+                "the map names input 257 of a card with 256".into()
+            ))
         );
-        // A send: the outputs up to its last, the inputs kept.
-        assert_eq!(grow_for_send((16, 8), &[6, 7]), Ok(None));
-        assert_eq!(grow_for_send((16, 8), &[8, 9]), Ok(Some((16, 10))));
-        assert_eq!(grow_for_send((4, 2), &[254, 255]), Ok(Some((4, 256))));
+        // A send: the outputs up to the highest it names, the inputs kept.
+        assert_eq!(grow_for_send((16, 8), "S", &[6, 7]), Ok(None));
+        assert_eq!(grow_for_send((16, 8), "S", &[8, 9]), Ok(Some((16, 10))));
+        assert_eq!(grow_for_send((4, 2), "S", &[254, 255]), Ok(Some((4, 256))));
+        // Any outputs, in any order: the highest counts.
+        assert_eq!(grow_for_send((16, 8), "S", &[0, 9]), Ok(Some((16, 10))));
+        assert_eq!(grow_for_send((16, 8), "S", &[9, 8]), Ok(Some((16, 10))));
         assert_eq!(
-            grow_for_send((16, 8), &[255, 256]),
-            Err(BridgeError::SendOutputs)
+            grow_for_send((16, 8), "S", &[255, 256]),
+            Err(BridgeError::Map(
+                "send \"S\" names card output 257 of a card with 256".into()
+            ))
         );
         assert_eq!(
-            grow_for_send((16, 8), &[9, 8]),
-            Err(BridgeError::SendOutputs)
+            grow_for_send((16, 8), "S", &[]),
+            Err(BridgeError::Map("send \"S\" names no card outputs".into()))
         );
-        assert_eq!(grow_for_send((16, 8), &[]), Err(BridgeError::SendOutputs));
     }
 
     #[test]
@@ -491,11 +506,34 @@ mod tests {
     }
 
     #[test]
-    fn a_send_takes_consecutive_outputs_on_the_card_only() {
-        assert_eq!(send_outputs(&[4, 5], 8), Ok((4, 2)));
-        assert_eq!(send_outputs(&[0], 2), Ok((0, 1)));
-        for refused in [&[][..], &[1, 3], &[3, 2], &[6, 7, 8]] {
-            assert_eq!(send_outputs(refused, 8), Err(BridgeError::SendOutputs));
+    fn a_send_takes_any_outputs_on_the_card_in_its_order_each_once() {
+        assert_eq!(*send_outputs("S", &[4, 5], 8).unwrap(), [4, 5]);
+        assert_eq!(*send_outputs("S", &[0], 2).unwrap(), [0]);
+        assert_eq!(*send_outputs("S", &[0, 4, 8], 16).unwrap(), [0, 4, 8]);
+        assert_eq!(*send_outputs("S", &[1, 0], 2).unwrap(), [1, 0]);
+        assert_eq!(*send_outputs("S", &[1, 3], 8).unwrap(), [1, 3]);
+        let eight: Vec<u16> = (0..8).rev().collect();
+        assert_eq!(*send_outputs("S", &eight, 8).unwrap(), *eight);
+        let refused = |chosen: &[u16]| send_outputs("Desk", chosen, 16).unwrap_err().to_string();
+        // None, more than a stream has, one twice, one past the card.
+        assert_eq!(refused(&[]), "send \"Desk\" names no card outputs");
+        assert_eq!(
+            refused(&[0, 1, 2, 3, 4, 5, 6, 7, 8]),
+            "send \"Desk\" names 9 card outputs, more than a stream has channels"
+        );
+        assert_eq!(
+            refused(&[2, 5, 2]),
+            "send \"Desk\" names card output 3 twice"
+        );
+        assert_eq!(
+            refused(&[6, 16]),
+            "send \"Desk\" names card output 17 of a card with 16"
+        );
+        for chosen in [&[][..], &[0; 9], &[3, 3]] {
+            assert!(matches!(
+                send_outputs("Desk", chosen, 16),
+                Err(BridgeError::Map(_))
+            ));
         }
     }
 
