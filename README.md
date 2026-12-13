@@ -41,7 +41,79 @@ What changed in 0.1.0-alpha.4, for a user of the library:
   down to the device on Linux.
 - `PtpService::domain`; `CaptureReader` is `Clone`.
 
-What changes in the next version, for a user of the `paradiso` command:
+Changes since 0.1.0-alpha.4, not yet published.
+
+For a user of the library, receiving (nothing is removed or changed in
+meaning):
+
+- `delivery`: a playout counts every device frame it hands to the card
+  once, as audio or as silence, whatever the block size and however far
+  ahead the resampler reads, and logs each run of silence with its start
+  (device frame, local time, stream timestamp), its length in device
+  frames, how many of its stream frames had come (late) and how many were
+  missing when it ended, and a cause: not started, packets missing,
+  packets late, playout jumped, sender restarted, stopped. The totals
+  count the runs of at least 20 ms (or a threshold the host sets), and
+  the stream frames that came after they were played as silence. The
+  audio thread writes it without a lock or an allocation; the last 64
+  runs are kept, and a reader that falls behind is told how many it
+  missed. `Playout::delivery`, `render_timed`, `deliver_silence`,
+  `end_silence` and `with_long_run_threshold`; for a feed,
+  `PlayerStats::delivery`, `silence_runs` and `delivery_log`. How to
+  count dropouts from it is in the `delivery` module's documentation.
+- `receiver::ReceiveCounts`: loss told from a sender's restart (new SSRC,
+  new sequence base, timestamps that jump; an outage of any length is
+  loss), stragglers of the stream before a restart, duplicates, resets,
+  and packets kept that came after their audio was played.
+  `ReceiveSession::counts` and `counts_reader` read them without the lock
+  the receiving thread takes for each packet; `stats` still works and
+  takes it.
+- `ReceiverStats::lost` and `reordered` are counted as before, which is
+  wrong across a sender restart (a jump of the sequence numbers counts up
+  to 32,767 lost, or, backwards, every packet as reordered and the loss as
+  0) and for duplicates; their documentation now says so.
+  `PlayerStats::underrun_frames` is, as before, frames read before they
+  arrived, not frames played as silence; `gaps` counts runs, not time.
+- `playout::FrameSource` has five new methods, each with a default, so a
+  source that has only `read_frames` builds and plays as before (its
+  frames all count as audio). The ring has `RingReader::read_marked`,
+  `arrivals`, `arrived_late_frames`, `mark_played` and `restarts`, and
+  `RingWriter::note_restart`, `note_late` and `played`.
+  `Receiver::reset` now counts as a restart.
+
+For a user of the library, PTP (the pure logic for serving when alone;
+not yet wired into `PtpService` or the command):
+
+- Breaking: `ordinary_clock::ClockConfig` and `ClockStatus` are
+  non-exhaustive. Make a `ClockConfig` with `ClockConfig::last_resort`
+  (priority 255/255, for serving only when nothing else does),
+  `ClockConfig::preferred(domain, identity, priority1, priority2)` or
+  `ClockConfig::follow_only`, then change fields. New fields:
+  `utc_offset_valid` (whether currentUtcOffsetValid is announced) and
+  `sequence_seed`. `ClockStatus` gains `generation` (up by one on each
+  step of the time given) and `not_serving`, with `serving()`.
+- `OrdinaryClock::events(&mut cursor)`: `PtpEvent`s (serving, following,
+  locked, master lost, slewing, time stepped, not serving), numbered and
+  timed. Yielding to a master within 1 ms (`SLEW_LIMIT_NS`) slews at
+  100 ppm (`SLEW_RATE`); beyond, the time steps once.
+- Breaking: `proto::ptp::PtpError` is non-exhaustive, with
+  `TimestampOutOfRange` for a used timestamp past `MAX_SECONDS`.
+- Behaviour: a clock listens 6 s before serving; a better master must
+  qualify (two Announces within four of its intervals, judged by the
+  longest of its stated, our own and its recent measured intervals)
+  before a serving clock yields (a follower switches on its first
+  Announce, as before); masters time out as before (four stated
+  intervals, at least 6 s), or later if the largest of their last four
+  measured gaps is longer (a dead master can then be held up to 64 s,
+  see the limits), and a qualified clock still announcing is followed
+  at once; a clock that could serve and has lost its master
+  waits before serving while a better clock heard lately may still be
+  there (`NotServing::HeardBetterClock`, up to 64 s); Announces 255 or more
+  steps removed are ignored; a clock that hears a twin using its
+  identity stops serving while it hears it. Limits are listed on
+  `ClockConfig::last_resort`.
+
+For a user of the `paradiso` command:
 
 - `paradiso discover` counts RAVENNA sessions by name and device address
   (two devices that list one name count twice, and one withdrawing leaves

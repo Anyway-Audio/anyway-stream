@@ -181,13 +181,18 @@ impl PtpService {
         let kernel_timestamps = net::enable_rx_timestamps(&event);
         net::enable_rx_timestamps(&general);
 
-        let config = ClockConfig {
-            domain: options.domain,
-            identity: identity(interface, &options),
-            master_capable: options.grandmaster,
-            priority1: options.priority1,
-            priority2: 128,
+        let identity = identity(interface, &options);
+        let mut config = if options.grandmaster {
+            ClockConfig::preferred(options.domain, identity, options.priority1, 128)
+        } else {
+            ClockConfig::follow_only(options.domain, identity)
         };
+        // As this has always announced it; whether the system clock is
+        // kept to UTC is not asked yet.
+        config.utc_offset_valid = true;
+        // Two processes on one card that start in the same instant still
+        // number their Announces apart.
+        config.sequence_seed = RandomState::new().build_hasher().finish();
         // If this becomes grandmaster with nothing to carry on from, it
         // serves the system clock's idea of the time.
         let own_time = ClockModel::fixed(local_now_ns(), net::system_tai_ns());
@@ -257,16 +262,13 @@ impl PtpService {
     /// locks: for tests of what refuses an unlocked clock.
     #[cfg(test)]
     pub(crate) fn unstarted(domain: u8) -> PtpService {
-        let config = ClockConfig {
+        let config = ClockConfig::follow_only(
             domain,
-            identity: PortIdentity {
+            PortIdentity {
                 clock: ClockIdentity([1; 8]),
                 port: 1,
             },
-            master_capable: false,
-            priority1: 255,
-            priority2: 128,
-        };
+        );
         PtpService {
             clock: Arc::new(Shared {
                 clock: Mutex::new(OrdinaryClock::new(config, ClockModel::fixed(0, 0))),
@@ -335,16 +337,13 @@ mod tests {
     #[test]
     fn status_survives_a_poisoned_lock() {
         let own_time = ClockModel::fixed(0, 0);
-        let config = ClockConfig {
-            domain: 0,
-            identity: PortIdentity {
+        let config = ClockConfig::follow_only(
+            0,
+            PortIdentity {
                 clock: ClockIdentity([1; 8]),
                 port: 1,
             },
-            master_capable: false,
-            priority1: 255,
-            priority2: 128,
-        };
+        );
         let shared = Arc::new(Shared {
             clock: Mutex::new(OrdinaryClock::new(config, own_time)),
             model: Snapshot::new([0; 4]),

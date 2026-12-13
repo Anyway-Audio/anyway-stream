@@ -15,11 +15,19 @@
 //! reads the socket. Audio comes out through readers ([`Receiver::reader`])
 //! that any other thread can hold, a sound card's callback included: they
 //! share the ring without a lock (see [`crate::ring`]).
+//!
+//! What arrived is counted twice. [`ReceiverStats`] is the count kept since
+//! the first release, read through the receiver itself. [`ReceiveCounts`]
+//! tells loss from a sender's restart, finds duplicates and packets that
+//! came after their audio was played, and is published after each packet
+//! for a [`CountsReader`] on any thread.
+
+use std::sync::Arc;
 
 use paradiso_proto::pcm::{self, Encoding};
 use paradiso_proto::rtp::{RtpError, RtpPacket};
 
-use crate::ring::{self, RingReader, RingWriter};
+use crate::ring::{self, RingReader, RingWriter, Snapshot};
 
 /// Consecutive packets too old to store before the stream is taken to have
 /// restarted with new timestamps.
@@ -36,12 +44,25 @@ pub struct ReceiverConfig {
     pub capacity_frames: usize,
 }
 
+/// What has arrived, as counted since 0.1.0-alpha.1. Kept as it was for
+/// callers that read it; [`ReceiveCounts`] counts loss, reordering and
+/// restarts exactly, and can be read without the receiver.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ReceiverStats {
     pub packets: u64,
     /// Sequence numbers that never arrived (reduced when one turns up late).
+    ///
+    /// Taken from the sequence numbers alone, as a signed 16-bit
+    /// difference, so it is wrong when the sender restarts with new
+    /// numbers: a jump forward counts up to 32,767 as lost, and a jump back
+    /// counts as one packet reordered (and one fewer lost) for every packet
+    /// until the new numbers pass the old, which brings this to 0. A
+    /// duplicate also counts one fewer lost. [`ReceiveCounts::lost`] has
+    /// none of these errors.
     pub lost: u64,
-    /// Packets that arrived after a later one.
+    /// Packets that arrived after a later one. Counts duplicates too, and
+    /// every packet after a sender restarted with lower sequence numbers
+    /// (see `lost`); [`ReceiveCounts::reordered`] does not.
     pub reordered: u64,
     /// Packets too old to store.
     pub too_late: u64,
@@ -58,6 +79,286 @@ pub struct ReceiverStats {
     pub transit_frames: Option<(i32, i32)>,
 }
 
+/// What has arrived, counted so that loss, lateness and a sender's restart
+/// are told apart. Counted by the receiver as each packet comes in, from
+/// its RTP header and where its audio lands; readable without the receiver
+/// through a [`CountsReader`].
+///
+/// A packet is compared with the newest one before it. Sequence numbers
+/// that move on by n with the timestamp moving on by n packets' worth are
+/// in order (n = 1) or n − 1 lost. Anything else is a discontinuity, not
+/// loss: a sequence in order with a timestamp that jumped is a
+/// [`timestamp jump`](ReceiveCounts::timestamp_jumps); both jumping, and
+/// not by the same number of packets, is a
+/// [`sequence restart`](ReceiveCounts::sequence_restarts). Counting starts
+/// again from that packet. A restart whose new sequence and timestamps
+/// happen to agree, packet for packet, with loss is counted as loss: the
+/// headers cannot tell them apart.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ReceiveCounts {
+    /// Packets taken from the sender being followed, duplicates included.
+    pub packets: u64,
+    /// Packets skipped where the timestamps moved on alike, less those that
+    /// turned up later. Duplicates and restarts change nothing here.
+    pub lost: u64,
+    /// Packets stored after some of their audio had been played (see
+    /// [`crate::ring::RingReader::mark_played`]): late, but kept. Their
+    /// frames played as silence; a packet too old to store at all is
+    /// counted in `too_late` instead. Timestamps are compared as they come:
+    /// after a sender restart whose new timestamps lie behind what was
+    /// played, its packets count here until playout catches up with them.
+    pub late: u64,
+    /// The frames of those packets that had been played before they came.
+    pub late_frames: u64,
+    /// Packets that arrived behind a later one, for the first time.
+    pub reordered: u64,
+    /// Packets whose sequence number had already arrived, among the last
+    /// 1,024. They are stored again, as before; nothing else counts them.
+    pub duplicates: u64,
+    /// As [`ReceiverStats::too_late`].
+    pub too_late: u64,
+    /// As [`ReceiverStats::rejected`].
+    pub rejected: u64,
+    /// As [`ReceiverStats::other_senders`].
+    pub other_senders: u64,
+    /// Times another sender (a new SSRC) was taken to be this stream's
+    /// sender restarted, after a run of its packets with none from the old.
+    pub ssrc_changes: u64,
+    /// Times the sequence numbers and the timestamps both jumped, by
+    /// different numbers of packets: a sender that restarted with a new
+    /// sequence base.
+    pub sequence_restarts: u64,
+    /// Times the timestamps jumped with the sequence numbers in order: a
+    /// sender that skipped audio, or whose clock stepped.
+    pub timestamp_jumps: u64,
+    /// As [`ReceiverStats::jitter_ns`].
+    pub jitter_ns: f64,
+    /// Packets that continue the stream as it was before the last
+    /// sequence restart or timestamp jump: stragglers and duplicates of
+    /// the old stream. Each counts once here and nowhere else (not as a
+    /// restart, nor in `lost`, `reordered`, `duplicates` or `late`); they
+    /// are stored as any packet is.
+    pub old_stream: u64,
+    /// Times the receiver forgot the stream other than for the restarts
+    /// above: [`Receiver::reset`] called by its host, or a run of packets
+    /// too old to store (counted in `too_late` too) that did not follow
+    /// one of those restarts: a jump back past the ring is one restart.
+    pub resets: u64,
+}
+
+impl ReceiveCounts {
+    /// Every restart of every kind: SSRC changes, sequence restarts,
+    /// timestamp jumps and resets. Each is told to the ring once, so this
+    /// is the count a playout reading it sees (see
+    /// [`crate::ring::RingReader::restarts`]).
+    pub fn restarts(&self) -> u64 {
+        self.ssrc_changes + self.sequence_restarts + self.timestamp_jumps + self.resets
+    }
+
+    fn words(&self) -> [u64; COUNT_WORDS] {
+        [
+            self.packets,
+            self.lost,
+            self.late,
+            self.late_frames,
+            self.reordered,
+            self.duplicates,
+            self.too_late,
+            self.rejected,
+            self.other_senders,
+            self.ssrc_changes,
+            self.sequence_restarts,
+            self.timestamp_jumps,
+            self.jitter_ns.to_bits(),
+            self.old_stream,
+            self.resets,
+        ]
+    }
+
+    fn from_words(w: [u64; COUNT_WORDS]) -> Self {
+        ReceiveCounts {
+            packets: w[0],
+            lost: w[1],
+            late: w[2],
+            late_frames: w[3],
+            reordered: w[4],
+            duplicates: w[5],
+            too_late: w[6],
+            rejected: w[7],
+            other_senders: w[8],
+            ssrc_changes: w[9],
+            sequence_restarts: w[10],
+            timestamp_jumps: w[11],
+            jitter_ns: f64::from_bits(w[12]),
+            old_stream: w[13],
+            resets: w[14],
+        }
+    }
+}
+
+const COUNT_WORDS: usize = 15;
+
+/// Reads a receiver's [`ReceiveCounts`] from any thread, without the
+/// receiver and without a lock: the receiver publishes them after each
+/// packet, and this reads them as one set.
+#[derive(Clone)]
+pub struct CountsReader(Arc<Snapshot<COUNT_WORDS>>);
+
+impl CountsReader {
+    /// The counts as of the last packet. Waits out a packet being counted
+    /// this instant: it loops, yielding, until the receiver is done, which
+    /// on a real-time thread of higher priority than the receiver's can
+    /// take as long as the receiver is kept from running. Use
+    /// [`CountsReader::try_read`] on such a thread.
+    pub fn read(&self) -> ReceiveCounts {
+        ReceiveCounts::from_words(self.0.read())
+    }
+
+    /// [`CountsReader::read`], or `None` if a packet is being counted
+    /// this instant. Never waits.
+    pub fn try_read(&self) -> Option<ReceiveCounts> {
+        self.0.try_read().map(ReceiveCounts::from_words)
+    }
+}
+
+impl std::fmt::Debug for CountsReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("CountsReader").field(&self.read()).finish()
+    }
+}
+
+/// Sequence numbers remembered, for telling a duplicate from a packet
+/// that arrives late.
+const SEEN: usize = 1024;
+const NOT_SEEN: u32 = u32::MAX;
+
+/// What a packet was, by its header against the newest before it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Arrival {
+    First,
+    InOrder,
+    Reordered,
+    Duplicate,
+    Restart,
+    /// From the stream as it was before the last restart.
+    OldStream,
+}
+
+/// How many packets on from `from` (sequence number, timestamp) a packet
+/// is, if its timestamp moved by the same number of packets of `frames`
+/// as its sequence number did, counting the sequence number modulo 2^16:
+/// `None` if they disagree. The timestamp carries the distance, so an
+/// outage of any length up to 2^31 frames is told from a restart.
+fn continues(from: (u16, u32), sequence: u16, timestamp: u32, frames: u32) -> Option<i64> {
+    let moved = timestamp.wrapping_sub(from.1) as i32 as i64;
+    let frames = frames as i64;
+    if frames == 0 || moved % frames != 0 {
+        return None;
+    }
+    let packets = moved / frames;
+    (packets.rem_euclid(1 << 16) == sequence.wrapping_sub(from.0) as i64).then_some(packets)
+}
+
+/// The counting behind [`ReceiveCounts`]: the newest packet's header and
+/// which sequence numbers came.
+struct Tracker {
+    /// The newest packet's sequence number, timestamp and frames.
+    newest: Option<(u16, u32, u32)>,
+    /// The newest packet before the last restart, to know its stragglers.
+    old: Option<(u16, u32, u32)>,
+    /// For each sequence number modulo [`SEEN`], the last one seen there.
+    seen: Box<[u32]>,
+}
+
+impl Tracker {
+    fn new() -> Self {
+        Tracker {
+            newest: None,
+            old: None,
+            seen: vec![NOT_SEEN; SEEN].into_boxed_slice(),
+        }
+    }
+
+    fn forget(&mut self) {
+        self.newest = None;
+        self.old = None;
+        self.seen.fill(NOT_SEEN);
+    }
+
+    fn mark(&mut self, sequence: u16) {
+        self.seen[sequence as usize % SEEN] = sequence as u32;
+    }
+
+    /// `held`: whether the ring already holds every frame of the packet,
+    /// for telling a duplicate further back than [`SEEN`] remembers.
+    fn take(
+        &mut self,
+        sequence: u16,
+        timestamp: u32,
+        frames: u32,
+        held: bool,
+        counts: &mut ReceiveCounts,
+    ) -> Arrival {
+        let Some((newest, newest_timestamp, newest_frames)) = self.newest else {
+            self.forget();
+            self.newest = Some((sequence, timestamp, frames));
+            self.mark(sequence);
+            return Arrival::First;
+        };
+        let from = (newest, newest_timestamp);
+        let packets = continues(from, sequence, timestamp, newest_frames)
+            .or_else(|| continues(from, sequence, timestamp, frames));
+        let Some(packets) = packets else {
+            let old = self.old.filter(|&(s, t, f)| {
+                continues((s, t), sequence, timestamp, f)
+                    .or_else(|| continues((s, t), sequence, timestamp, frames))
+                    .is_some()
+            });
+            if old.is_some() {
+                counts.old_stream += 1;
+                return Arrival::OldStream;
+            }
+            if sequence.wrapping_sub(newest) == 1 {
+                counts.timestamp_jumps += 1;
+            } else {
+                counts.sequence_restarts += 1;
+            }
+            let before = self.newest;
+            self.forget();
+            self.old = before;
+            self.newest = Some((sequence, timestamp, frames));
+            self.mark(sequence);
+            return Arrival::Restart;
+        };
+        if packets > 0 {
+            // Clear what was skipped, so that an old number wrapped round
+            // is not taken for one just seen.
+            for skipped in 1..packets.min(SEEN as i64) {
+                let at = newest.wrapping_add(skipped as u16);
+                self.seen[at as usize % SEEN] = NOT_SEEN;
+            }
+            counts.lost += (packets - 1) as u64;
+            self.newest = Some((sequence, timestamp, frames));
+            self.mark(sequence);
+            return Arrival::InOrder;
+        }
+        let remembered = -packets < SEEN as i64;
+        if (remembered && self.seen[sequence as usize % SEEN] == sequence as u32)
+            || (!remembered && held)
+        {
+            counts.duplicates += 1;
+            return Arrival::Duplicate;
+        }
+        if -packets < SEEN as i64 {
+            self.mark(sequence);
+        }
+        counts.lost = counts.lost.saturating_sub(1);
+        counts.reordered += 1;
+        Arrival::Reordered
+    }
+}
+
 pub struct Receiver {
     config: ReceiverConfig,
     ring: RingWriter,
@@ -67,9 +368,14 @@ pub struct Receiver {
     foreign_run: u32,
     next_sequence: Option<u16>,
     stale_run: u32,
+    /// A restart was counted and told since the last packet stored.
+    restart_unstored: bool,
     last_arrival: Option<(i64, u32)>,
     stats: ReceiverStats,
     scratch: Vec<f32>,
+    tracker: Tracker,
+    counts: ReceiveCounts,
+    published: Arc<Snapshot<COUNT_WORDS>>,
 }
 
 impl Receiver {
@@ -82,10 +388,25 @@ impl Receiver {
             foreign_run: 0,
             next_sequence: None,
             stale_run: 0,
+            restart_unstored: false,
             last_arrival: None,
             stats: ReceiverStats::default(),
             scratch: Vec::new(),
+            tracker: Tracker::new(),
+            counts: ReceiveCounts::default(),
+            published: Arc::new(Snapshot::new([0; COUNT_WORDS])),
         }
+    }
+
+    /// What has arrived, counted exactly (see [`ReceiveCounts`]).
+    pub fn counts(&self) -> ReceiveCounts {
+        self.counts
+    }
+
+    /// Reads [`Receiver::counts`] from another thread, without this
+    /// receiver or its lock.
+    pub fn counts_reader(&self) -> CountsReader {
+        CountsReader(self.published.clone())
     }
 
     pub fn capacity_frames(&self) -> usize {
@@ -105,6 +426,22 @@ impl Receiver {
     /// `arrival_timestamp`, the media clock's RTP timestamp at arrival when
     /// the caller has a locked clock, feeds the transit figure.
     pub fn push(
+        &mut self,
+        packet: &[u8],
+        arrival_local_ns: i64,
+        arrival_timestamp: Option<u32>,
+    ) -> Result<Option<u32>, RtpError> {
+        let taken = self.take(packet, arrival_local_ns, arrival_timestamp);
+        self.counts.packets = self.stats.packets;
+        self.counts.too_late = self.stats.too_late;
+        self.counts.rejected = self.stats.rejected;
+        self.counts.other_senders = self.stats.other_senders;
+        self.counts.jitter_ns = self.stats.jitter_ns;
+        self.published.write(self.counts.words());
+        taken
+    }
+
+    fn take(
         &mut self,
         packet: &[u8],
         arrival_local_ns: i64,
@@ -132,7 +469,9 @@ impl Receiver {
                 if self.foreign_run < RESTART_AFTER {
                     return Ok(None);
                 }
-                self.reset();
+                self.counts.ssrc_changes += 1;
+                self.ring.note_restart();
+                self.forget();
             }
             _ => {}
         }
@@ -154,6 +493,19 @@ impl Receiver {
                     self.stats.lost = self.stats.lost.saturating_sub(1);
                 }
             }
+        }
+
+        let held = self.ring.holds(timestamp, frames as u32);
+        let arrival = self.tracker.take(
+            packet.header.sequence,
+            timestamp,
+            frames as u32,
+            held,
+            &mut self.counts,
+        );
+        if arrival == Arrival::Restart {
+            self.ring.note_restart();
+            self.restart_unstored = true;
         }
 
         // Arrival statistics.
@@ -180,12 +532,32 @@ impl Receiver {
                 self.stats.too_late += 1;
                 self.stale_run += 1;
                 if self.stale_run >= RESTART_AFTER {
-                    self.reset();
+                    // A restart already counted and told, whose packets
+                    // all lay too far back: let go of the old stream
+                    // without counting it again.
+                    if self.restart_unstored {
+                        self.forget();
+                    } else {
+                        self.reset();
+                    }
                 }
                 return Ok(None);
             }
         }
         self.stale_run = 0;
+        self.restart_unstored = false;
+
+        // Late but kept: some of it has already been played, as silence.
+        let counted = !matches!(arrival, Arrival::Duplicate | Arrival::OldStream);
+        if let (Some(played), true) = (self.ring.played(), counted) {
+            let behind = played.wrapping_sub(timestamp) as i32;
+            if behind > 0 {
+                self.counts.late += 1;
+                let late = (behind as u64).min(frames as u64);
+                self.counts.late_frames += late;
+                self.ring.note_late(late);
+            }
+        }
 
         self.scratch.resize(frames * self.config.channels, 0.0);
         pcm::decode_f32(self.config.encoding, packet.payload, &mut self.scratch);
@@ -194,10 +566,23 @@ impl Receiver {
     }
 
     /// Forgets the stream position, for a sender that restarted.
+    ///
+    /// This counts in [`ReceiveCounts::resets`] and is told to the ring as
+    /// a restart, so a playout reading it calls the silence that follows
+    /// [`crate::delivery::SilenceCause::SenderRestart`].
     pub fn reset(&mut self) {
+        self.counts.resets += 1;
+        self.published.write(self.counts.words());
+        self.ring.note_restart();
+        self.forget();
+    }
+
+    fn forget(&mut self) {
         self.ring.reset();
+        self.tracker.forget();
         self.next_sequence = None;
         self.stale_run = 0;
+        self.restart_unstored = false;
         self.last_arrival = None;
     }
 
@@ -428,6 +813,303 @@ mod tests {
         assert_eq!(r.stats().rejected, 2);
         assert_eq!(r.stats().packets, 0);
         assert!(r.push(&[0u8; 4], 0, None).is_err());
+    }
+
+    /// One packet of `FRAMES` frames from `ssrc` with this sequence
+    /// number and timestamp.
+    fn packet(ssrc: u32, sequence: u16, timestamp: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        Packetizer::new(97, Encoding::L24, CHANNELS, ssrc, sequence).packet(
+            timestamp,
+            &[0.25; FRAMES * CHANNELS],
+            &mut out,
+        );
+        out
+    }
+
+    /// Pushes packets given as (sequence, timestamp) from one sender.
+    fn push_all(r: &mut Receiver, packets: &[(u16, u32)]) {
+        for &(sequence, timestamp) in packets {
+            r.push(&packet(0x1234, sequence, timestamp), 0, None)
+                .unwrap();
+        }
+    }
+
+    fn in_order(first_sequence: u16, first_timestamp: u32, count: u16) -> Vec<(u16, u32)> {
+        (0..count)
+            .map(|i| {
+                (
+                    first_sequence.wrapping_add(i),
+                    first_timestamp.wrapping_add(i as u32 * FRAMES as u32),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn loss_is_sequence_numbers_skipped_with_the_timestamps_moving_on_alike() {
+        let mut r = receiver();
+        let mut packets = in_order(65_000, 1000, 10);
+        // 1,284 packets lost across the sequence wrap, as Cielo saw.
+        packets.extend(in_order(
+            65_010u16.wrapping_add(1284),
+            1000 + (10 + 1284) * 48,
+            10,
+        ));
+        push_all(&mut r, &packets);
+        let counts = r.counts();
+        assert_eq!(counts.lost, 1284);
+        assert_eq!(counts.restarts(), 0);
+        assert_eq!(r.stats().lost, 1284, "the old count agrees on loss");
+        assert_eq!(counts_reader_now(&r), counts);
+    }
+
+    fn counts_reader_now(r: &Receiver) -> ReceiveCounts {
+        r.counts_reader().read()
+    }
+
+    #[test]
+    fn a_new_sequence_base_is_a_restart_not_loss() {
+        // The old count takes a jump of 20,000 as 20,000 lost.
+        let mut r = receiver();
+        let mut packets = in_order(100, 1000, 10);
+        packets.extend(in_order(20_110, 1000 + 20 * 48, 10));
+        push_all(&mut r, &packets);
+        let counts = r.counts();
+        assert_eq!((counts.lost, counts.sequence_restarts), (0, 1));
+        assert_eq!(counts.reordered, 0);
+        assert_eq!(r.stats().lost, 20_000, "the old count, unchanged");
+
+        // Behind: the old count takes every packet after it as reordered,
+        // and wipes out the loss counted before.
+        let mut r = receiver();
+        let mut packets = in_order(30_000, 1000, 10);
+        packets.extend(in_order(30_012, 1000 + 12 * 48, 10)); // 2 lost
+        packets.extend(in_order(5_000, 1000 + 40 * 48, 10));
+        push_all(&mut r, &packets);
+        let counts = r.counts();
+        assert_eq!(
+            (counts.lost, counts.reordered, counts.sequence_restarts),
+            (2, 0, 1)
+        );
+        let old = r.stats();
+        assert_eq!(
+            (old.lost, old.reordered),
+            (0, 10),
+            "the old counts, unchanged"
+        );
+    }
+
+    #[test]
+    fn timestamps_that_jump_with_the_sequence_in_order_are_a_restart() {
+        // Paradiso's own sender, after a stall, rejoins with the next
+        // sequence number and the timestamp of now.
+        let mut r = receiver();
+        let mut packets = in_order(7, 1000, 10);
+        packets.extend(in_order(17, 1000 + 260 * 48, 10));
+        push_all(&mut r, &packets);
+        let counts = r.counts();
+        assert_eq!((counts.lost, counts.timestamp_jumps), (0, 1));
+        assert_eq!(counts.restarts(), 1);
+    }
+
+    #[test]
+    fn a_new_sender_is_counted_as_a_change_of_ssrc() {
+        let mut r = receiver();
+        push_all(&mut r, &in_order(10, 1000, 5));
+        for (sequence, timestamp) in in_order(40_000, 9000, RESTART_AFTER as u16 + 5) {
+            r.push(&packet(0x9999, sequence, timestamp), 0, None)
+                .unwrap();
+        }
+        let counts = r.counts();
+        assert_eq!(
+            (counts.ssrc_changes, counts.lost, counts.restarts()),
+            (1, 0, 1)
+        );
+        assert_eq!(counts.other_senders, RESTART_AFTER as u64);
+    }
+
+    #[test]
+    fn every_way_of_forgetting_the_stream_is_one_restart_told_to_playout() {
+        let mut r = receiver();
+        let mut reader = r.reader();
+        push_all(&mut r, &in_order(10, 100_000, 5));
+        // A new sender: once.
+        for (sequence, timestamp) in in_order(40_000, 200_000, RESTART_AFTER as u16) {
+            r.push(&packet(0x9999, sequence, timestamp), 0, None)
+                .unwrap();
+        }
+        assert_eq!((r.counts().restarts(), reader.restarts().0), (1, 1));
+        // The host forgets it.
+        r.reset();
+        assert_eq!((r.counts().resets, r.counts().restarts()), (1, 2));
+        assert_eq!(reader.restarts().0, 2);
+        // A run of packets of this stream, too old to store.
+        r.push(&packet(0x9999, 500, 300_000), 0, None).unwrap();
+        let old: Vec<_> = (0..RESTART_AFTER)
+            .map(|k| {
+                (
+                    500u16.wrapping_sub(2_000 + k as u16),
+                    300_000 - 48 * (2_000 + k),
+                )
+            })
+            .collect();
+        for &(sequence, timestamp) in &old {
+            r.push(&packet(0x9999, sequence, timestamp), 0, None)
+                .unwrap();
+        }
+        let counts = r.counts();
+        assert_eq!(counts.too_late, RESTART_AFTER as u64, "{counts:?}");
+        assert_eq!((counts.resets, reader.restarts().0), (2, 3), "{counts:?}");
+        assert_eq!(counts.restarts(), 3);
+    }
+
+    #[test]
+    fn a_duplicate_of_a_late_packet_long_after_is_a_duplicate_not_late_again() {
+        // A ring of 65,536 frames: 1,365 packets, more than the 1,024
+        // sequence numbers remembered.
+        let mut r = Receiver::new(ReceiverConfig {
+            capacity_frames: 65_536,
+            ..receiver().config
+        });
+        let reader = r.reader();
+        let all = in_order(100, 1000, 1200);
+        push_all(&mut r, &all[..5]);
+        push_all(&mut r, &all[6..10]);
+        reader.mark_played(all[9].1);
+        // 5 comes after it was played.
+        push_all(&mut r, &all[5..6]);
+        push_all(&mut r, &all[10..]);
+        // And again, 1.1 s later: still in the ring.
+        push_all(&mut r, &all[5..6]);
+        let counts = r.counts();
+        assert_eq!((counts.late, counts.late_frames), (1, 48), "{counts:?}");
+        assert_eq!(
+            (counts.duplicates, counts.reordered, counts.lost),
+            (1, 1, 0)
+        );
+        assert_eq!(reader.arrived_late_frames(), 48);
+    }
+
+    #[test]
+    fn a_jump_back_past_the_ring_is_one_restart_told_once() {
+        let mut r = receiver();
+        let mut reader = r.reader();
+        push_all(&mut r, &in_order(10, 1_000_000, 10));
+        // The sequence goes on; the timestamps jump far back, and every
+        // packet is too old to store until the receiver lets go.
+        push_all(&mut r, &in_order(20, 100_000, RESTART_AFTER as u16 + 5));
+        let counts = r.counts();
+        assert_eq!(
+            (counts.timestamp_jumps, counts.resets),
+            (1, 0),
+            "{counts:?}"
+        );
+        assert_eq!(counts.restarts(), 1);
+        assert_eq!(reader.restarts().0, 1);
+        assert_eq!(counts.too_late, RESTART_AFTER as u64);
+    }
+
+    #[test]
+    fn duplicates_are_neither_reordered_nor_found_loss() {
+        let mut r = receiver();
+        let all = in_order(65_530, 1000, 12);
+        let mut packets = all[..4].to_vec();
+        packets.push(all[5]); // 4 is late
+        packets.push(all[5]); // a duplicate
+        packets.push(all[4]); // 4 arrives
+        packets.push(all[2]); // a duplicate, out of order
+        packets.extend(&all[6..]);
+        packets.push(all[11]);
+        push_all(&mut r, &packets);
+        let counts = r.counts();
+        assert_eq!(
+            (counts.lost, counts.reordered, counts.duplicates),
+            (0, 1, 3)
+        );
+        // The old counts take the late one and each duplicate as reordered.
+        assert_eq!(r.stats().reordered, 4);
+    }
+
+    /// Pushes `count` packets from `first` (sequence and frame index),
+    /// skipping the indices in `skip`.
+    fn push_run(r: &mut Receiver, sequence: u16, index: u64, count: u64, skip: &[u64]) {
+        for i in (index..index + count).filter(|i| !skip.contains(i)) {
+            let seq = sequence.wrapping_add((i - index) as u16);
+            let ts = 1000u32.wrapping_add((i * FRAMES as u64) as u32);
+            r.push(&packet(0x1234, seq, ts), 0, None).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_outage_of_any_length_is_loss_not_a_restart() {
+        // 40 s is past what a signed 16-bit difference holds; 70 s is past
+        // a whole turn of the sequence numbers.
+        for packets in [40_000u64, 70_000] {
+            let mut r = receiver();
+            push_run(&mut r, 10, 0, 5, &[]);
+            push_run(
+                &mut r,
+                15u16.wrapping_add(packets as u16),
+                5 + packets,
+                5,
+                &[],
+            );
+            let counts = r.counts();
+            assert_eq!((counts.lost, counts.restarts()), (packets, 0), "{packets}");
+        }
+    }
+
+    #[test]
+    fn the_sequence_wraps_with_and_without_loss() {
+        let mut r = receiver();
+        push_run(&mut r, 65_530, 0, 12, &[]);
+        assert_eq!((r.counts().lost, r.counts().restarts()), (0, 0));
+        let mut r = receiver();
+        push_run(&mut r, 65_530, 0, 12, &[5, 6, 7]);
+        assert_eq!((r.counts().lost, r.counts().restarts()), (3, 0));
+    }
+
+    #[test]
+    fn stragglers_and_duplicates_from_before_a_restart_are_the_old_stream() {
+        let mut r = receiver();
+        let mut reader = r.reader();
+        // The old stream, with three packets late.
+        push_run(&mut r, 100, 0, 10, &[5, 6, 7]);
+        assert_eq!(r.counts().lost, 3);
+        // It restarts with new numbers, 20 packets on.
+        push_run(&mut r, 30_000, 30, 5, &[]);
+        // Three stragglers and two duplicates from before it.
+        push_run(&mut r, 105, 5, 3, &[]);
+        push_run(&mut r, 100, 0, 2, &[]);
+        // And the new stream goes on.
+        push_run(&mut r, 30_005, 35, 5, &[]);
+        let counts = r.counts();
+        assert_eq!(counts.restarts(), 1, "{counts:?}");
+        assert_eq!(counts.old_stream, 5);
+        assert_eq!(
+            (counts.lost, counts.duplicates, counts.reordered),
+            (3, 0, 0)
+        );
+        assert_eq!(reader.restarts().0, 1, "told to the ring once");
+    }
+
+    #[test]
+    fn a_packet_stored_behind_what_has_been_played_is_late() {
+        let mut r = receiver();
+        let reader = r.reader();
+        let packets = in_order(1, 1000, 6);
+        push_all(&mut r, &packets[..2]);
+        // Played up to frame 1000 + 3 * 48 + 10: packet 2 is wholly late,
+        // packet 3 partly, the rest in time.
+        reader.mark_played(1000 + 3 * 48 + 10);
+        push_all(&mut r, &[packets[3], packets[2], packets[4], packets[5]]);
+        let counts = r.counts();
+        assert_eq!((counts.late, counts.late_frames), (2, 48 + 10));
+        assert_eq!((counts.lost, counts.reordered), (0, 1));
+        // A duplicate of audio already played is not late.
+        push_all(&mut r, &[packets[0]]);
+        assert_eq!(r.counts().late, 2);
     }
 
     #[test]
