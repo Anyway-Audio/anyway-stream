@@ -4,7 +4,8 @@ A Core Audio plug-in that shows every Mac program a sound card named
 "Paradiso", whose audio and clock come from another program (the owner)
 through shared memory. This page has what the throwaway trial showed, how to
 build, install and use the card, and what the bench measured on the installed
-card on 2026-12-12. Design: the local spec
+card on 2026-12-12, and how `paradiso card` did with it on 2026-12-13
+("With the paradiso command"). Design: the local spec
 `.superpowers/specs/2026-12-12-mac-sound-card-design.md`.
 
 ## The trial (2026-12-12)
@@ -64,6 +65,8 @@ frame bit for bit against what was played:
     cargo build --release -p paradiso-card --example bench
     target/release/examples/bench play   [--seconds n] [--buffer frames] [--every n]
     target/release/examples/bench loop   [--seconds n] [--buffer frames] [--every n]
+    target/release/examples/bench loop --steps24 --play 1-4 --expect 1-2:9-10 --expect 3-4:13-14
+                                                           # a network loop: whole 24-bit steps, routed channels
     target/release/examples/bench record [--seconds n]     # peak of each input channel
     target/release/examples/bench who                      # is the card a default device; who uses it
 
@@ -71,6 +74,35 @@ Each report line gives callbacks, the longest gap between them, the card's
 rate by Core Audio's timestamps, frames recorded exact, zero or wrong, the
 round trip, and what the shared memory says (owner, input frames missing, the
 owner's lead).
+
+## Channel names
+
+Each channel can be given a name, which Core Audio's own element-name
+property ('lchn', per channel in the input and output scopes) then answers,
+so programs and Audio MIDI Setup show it. A channel with no name answers
+"Paradiso N" as before.
+
+    target/release/paradiso-card names                 # print the names
+    target/release/paradiso-card names i1=L o2=Sub     # i = input, o = output, channels from 1
+    target/release/paradiso-card names i1=             # an empty name clears that channel
+    target/release/paradiso-card names clear           # clears every name
+
+In the plug-in this is one more custom device property, `pdNm` (CFString,
+settable): lines `i<N>=<name>` and `o<N>=<name>` separated by a line break,
+or the single word `clear`. Names are trimmed and at most 63 bytes of UTF-8
+with no control character inside; a line that does not parse (the channel
+number is digits only, 1 to 256), a longer name, more than 512 lines, a
+blank line (so a trailing line break), the empty value, or a CFString over
+65,536 UTF-16 units (refused before it is read) refuses the whole value and
+changes nothing. One parser and validator (`layout/src/names.rs`) serves the
+plug-in, the control module and the bench tool. They apply at once (no configuration change,
+no pause in the audio), are kept in Core Audio's storage under `names` for
+the next start, and Core Audio is told that 'lchn' and `pdNm` changed. Names
+for channels above the current count are kept and show when the count grows.
+Reading `pdNm` gives all of them, inputs then outputs. Names are only touched
+from property calls and Initialize, never from the audio callbacks. A card
+installed before this build has no `pdNm`: `names` then prints Core Audio's
+error and exits 1.
 
 ## Measured (2026-12-12)
 
@@ -84,6 +116,9 @@ sessions were running builds and tests on it throughout: the load average was
     target/release/examples/bench play --seconds 40 &
     sleep 5; target/release/paradiso-card clock 500 &     # stopped with SIGINT 20 s later
     target/release/paradiso-card status                   # every 0.3 s throughout (its rate line)
+
+These numbers were taken on the earlier build, before the slew limit (see
+"This build" below): the rate steps they show are that build's.
 
 Two rates were measured at once (run of 2026-12-12, after the fix wave):
 
@@ -234,10 +269,11 @@ five minutes with `--seconds 3600 --every 60`.
   Audio's passes 0 in 4 s but settles in about 11 s). The real gap: the design
   says the card follows a change of rate smoothly, but the plug-in applies a
   change of target of any size (up to 1000 ppm) in one step, and only the
-  release has an easing. The remedy, a slew limit on the target path in the
-  plug-in so that Core Audio sees a gentle ramp, is not done (see "Known
-  gaps"). How much it matters depends on how quickly a real network rate
-  moves; a network clock normally drifts by far less than 500 ppm at once.
+  release has an easing. The remedy, a slew limit in the plug-in so that
+  Core Audio sees a gentle ramp, is in the next build (see "This build"),
+  not yet measured live. How much it matters depends on how quickly a real
+  network rate moves; a network clock normally drifts by far less than
+  500 ppm at once.
 - **Other programs mix into the card's output.** For part of the bench the
   card was the Mac's default output device: Chase had chosen it in Sound
   settings for a moment (macOS did not choose it by itself, and the bench never
@@ -246,28 +282,368 @@ five minutes with `--seconds 3600 --every 60`.
   Not a card fault, but it means a check of exactness needs the card not to be
   the default. Those runs were repeated with the card not the default.
 
-## Known gaps, to do at the next reinstall
+## This build (after the 2026-12-12 measurements)
 
-The plug-in is installed, so each of these needs a rebuild and reinstall
-(sudo, a Core Audio restart) or a run that has not been done:
+Built on branch `mac-card-fixes` and installed late on 2026-12-12.
+Everything measured above this section was measured on the earlier build. What changed:
 
-- **The header is trusted on every IO call.** The plug-in re-validates the
-  shared header's mark and version on every IO call and takes its timestamp
-  seed from the header's generation, so a stray or hostile write to the
-  header can make the timeline jump for every program on the card. Remedy:
-  keep the mapping without re-validating it and hold the seed privately in
-  the plug-in.
-- **No slew limit on the clock target.** A change of the owner's rate is
-  applied in one step, which Core Audio's follower overshoots (see "Clock"
-  and "What failed"). Remedy: limit how fast the plug-in's rate may move
-  toward the target.
-- **A heartbeat stamped in the future counts as fresh forever.** Both
-  staleness checks (the plug-in's on the clock target, and the claim's on a
-  silent owner) subtract with saturation, so a heartbeat ahead of the host
-  clock (a bug, or a damaged header) keeps the target in force, and a living
-  but silent owner's claim, until the host clock reaches the stamp: for a
-  stamp far ahead, for good. Remedy: treat a heartbeat from the future as
-  stale.
+- **The plug-in no longer trusts the shared header after Initialize.** It
+  keeps the region it made for its whole life, without checking the mark
+  or version again, and hands Core Audio a zero-timestamp seed of its own,
+  changed only when Core Audio performs a channel change. Wiping the mark
+  and version or changing the generation in the shared memory no longer
+  moves the timeline (a test does exactly that between IO calls). The only
+  shared value that steers the timeline is the owner's clock target, still
+  clamped to ±1000 ppm. Ring calls still check the counts on every call.
+- **Slew limit.** The plug-in's rate moves at most 20 ppm per zero period
+  (about 59 ppm a second), toward a target and back home without one (this
+  replaces the 50 ppm ease). The correction toward the owner's line is at
+  most 100 ppm off the line's ratio, and brakes in time: it never runs
+  faster than the slew limit can take back before the error reaches zero.
+  In simulation: an owner re-drawing its line through the card's frame
+  (as `paradiso-card clock 500` does) gets a ramp to +500 ppm in 25 periods
+  (8.5 s) with no overshoot; an owner holding one fixed +500 ppm line gets
+  the same ramp, a run at up to +600 ppm to work off the 106 frames lost on
+  the way up, then under 1 frame and 1 ppm from about 40 s on, with no
+  ringing; with the owner gone, the rate falls 20 ppm a period to exactly
+  0 (25 periods from +500), never below. The plug-in runs only when Core
+  Audio asks for a zero timestamp; each ask steps every period since the
+  last one by itself, each at its own rate, so for gaps of up to 64 periods
+  the card's timeline is identical, period for period, to one asked every
+  period (a test checks this against random gaps), whatever the cadence:
+  steady, alternating 1 and 50 periods, or random. A longer gap runs its
+  oldest periods at the rate in force, and the loop settles again after it.
+  The cost of stepping after the fact: what Core Audio extrapolated between
+  asks can be off the new zero timestamp by up to 0.16 k(k - 1) frames after
+  a gap of k periods while the rate is moving (none for k = 1, the case
+  while IO runs, since Core Audio then asks many times a period).
+- **A heartbeat stamped in the future is stale.** Both checks (the
+  plug-in's on the clock target, and a claim's on a silent owner) now treat
+  a heartbeat more than 1 ms ahead of the reader's clock as stale, instead
+  of fresh until the clock reaches it.
+- **install.sh** copies the new bundle in as
+  `/Library/Audio/Plug-Ins/HAL/.Paradiso.driver.new`, sets its owner, and
+  only then removes the old driver and renames the new one into place, so a
+  failed copy leaves the old driver installed. It refuses a bundle that is
+  a symbolic link, and removes the temporary copy and stops if it came out
+  as one. Both scripts call their
+  tools by full path and print their own full path when not run as root.
+
+### Clock on this build
+
+Measured after the reinstall late on 2026-12-12 (the card at 16 in, 16 out):
+
+    target/release/examples/bench play --seconds 60 --every 1 &
+    sleep 5; target/release/paradiso-card clock 500 &      # stopped with SIGINT 35 s later
+    target/release/paradiso-card status                    # every 0.3 s throughout
+
+| | Plug-in's own rate (`status`) | Core Audio's rate (IOProc timestamps, 1 s windows) |
+|---|---|---|
+| Before the clock command | +0.0 ppm | +0.0 |
+| Seconds 1 to 8 after it started | +20 at once, then +20 more each 0.34 s (+100 at 1.4 s, +200 at 3.3 s, +300 at 5.1 s, +400 at 6.7 s) | +22.5, +57.8, +140.5, +207.4, +269.2, +331.4, +392.4, +452.9 |
+| 8.3 s after | +500.0, and every sample from there | +512.8, then a peak of +527.6 at 10 s |
+| 11 to 15 s after | +500.0 | +517.9, +512.5, +508.7, +506.6, +504.2 |
+| 20 to 35 s after | +500.0 | +501.4 falling to +500.0 (within 0.1 from 27 s) |
+| Seconds 1 to 8 after the stop | +480 falling 20 each 0.34 s to +20 | +492.1, +429.6, +363.7, +305.4, +245.2, +182.6, +118.5, +59.9 |
+| 8.4 s after | +0.0, and every sample from there | -1.0 |
+| 10 to 20 s after | +0.0 | +66.5 (one second), -30.2, -22.8, -19.0, -15.8, -14.5, -10.8, -9.0, -8.3, -6.1, -5.0 |
+
+The plug-in's rate now ramps at exactly 20 ppm per period in both
+directions, reaches +500.0 with no overshoot and comes back to exactly 0,
+never below. Core Audio's follower still overshoots what it is given, but
+less: a peak of +527.6 (it was +550 to +600 against the one-step change),
+within 5 ppm of +500 about 7 s after the plug-in arrived there; on the way
+home a low of -30 and within 5 ppm of 0 about 12 s after the plug-in
+arrived. The program never stalled: 5,627 callbacks in 60 s, the longest gap
+10.83 ms.
+
+Also checked on this build:
+
+- **Counts across a Core Audio restart:** set to 16 in, 16 out before the
+  reinstall (which restarts Core Audio); still 16 and 16 after it, in
+  `status` and `system_profiler`.
+- **Names:** `paradiso-card names i1=L i2=R o1=Left o16=Sub`, then
+  `paradiso-card names` reads the four back.
+- **Exact at 16 channels:** `paradiso-card loop` with
+  `bench loop --seconds 60`: 2,879,296 frames exact, 0 wrong, 1,216 zero
+  (the first round trip), round trip 192, input frames missing 0, the
+  owner's lead never below 90 frames.
+
+## With the paradiso command (2026-12-13)
+
+`paradiso card` (in the root workspace, `tools/paradiso-cli`) owns the card
+and puts AES67 streams on it: each receive onto a range of input channels,
+each send from a range of output channels, with the card's clock following
+the network's PTP clock. Flags or a TOML file say which stream goes where;
+[atmos-resolve.toml](atmos-resolve.toml) is an example (16 inputs from two
+8-channel streams with 9.1.6 names, 8 outputs sent as one stream).
+
+    cargo build --release -p paradiso-cli              # from the repository root
+    target/release/paradiso --interface <wired address> card --send "Paradiso Mac@1-2" --receive "<AVIO name> : 2@3-4"
+    target/release/paradiso --interface <wired address> card --file macos-driver/docs/atmos-resolve.toml
+    target/release/paradiso --interface <wired address> --grandmaster --domain 100 --priority1 1 card ...   # this Mac as the clock
+
+Global options (`--interface`, `--domain`, `--grandmaster`,
+`--priority1`) go before the word `card` or after it. Once a second it
+prints one status line: the clock, resyncs, the card's input frames missing
+and the owner's lead, and for each stream its packets a second, lost and
+late packets and peak, or why it is silent.
+
+**The command locks only once a program uses the card.** The plug-in's clock
+moves only while some program plays or records through the card (Core Audio
+asks it for timestamps only then), so the command cannot settle the card on
+the network's clock before that: it prints "settling on PTP", and after 10 s
+"waiting for a program to use the card". Start the program, then judge. In
+the runs below the line locked 1.8 to 8.2 s after the bench began IO. In two
+runs started about 4 s after the previous bench had stopped, the line had
+locked before the new bench began; why was not looked into. The likely
+cause, from reading the code and not from a run: the card's frame is
+extrapolated from its last zero timestamp without limit while the card is
+idle, and the plug-in's rate does not decay without IO, so a few seconds
+after a previous run the idle card still reads as running at the network's
+rate and the line measures as settled. A plug-in that
+moves its clock without IO would remove the wait; it is not built.
+
+What was run, on this Mac (the one in "Measured", macOS 27.2.1), on the
+wired USB 2.5 Gb adapter en3 (`--interface <wired address>`) on the same
+switch as a Dante AVIO USB-C. The card was at 16 in, 16 out. The bench was
+`target/release/examples/bench loop --steps24` (below) at Core Audio's
+512-frame buffer. Every sample played was at or below -80 dBFS, and the
+tones sent by `paradiso send` at -90 dBFS. Release builds of 755691c and,
+for the late-PTP rerun and everything after it, e6e9bcf.
+
+### The bench's network loop check
+
+A network loop goes through L24, so the bench's old signal (any float within
+-80 dBFS) comes back rounded, and the old check wanted every output back on
+the input of the same number. Two things were added to the bench (4f081e5):
+
+- `--steps24` plays whole 24-bit steps: k / 2^23 with 1 <= |k| <= 838, so
+  at most 9.99e-5 (-80.0 dBFS). The library's L24 encoder multiplies by 2^23
+  and rounds, its decoder divides by 2^23, both exact for these values, so
+  they come back bit for bit (a test in `mac_card.rs` runs every one of the
+  1,676 values through the library's encoder and decoder). The bench
+  compares bits, not rounded values.
+- `--play 1-2` plays only those outputs (the rest play 0.0), and
+  `--expect 3-4:5-6` says outputs 3-4 must come back on inputs 5-6
+  (repeatable; `--expect 1-2` means the same inputs; with `--play` alone,
+  the played ranges on the same inputs). Each route finds its own round
+  trip. A frame counts exact only when every route matches and every input
+  no route names is exactly 0.0; a non-zero sample on any other input
+  counts the frame wrong and stray. A new round trip must hold for 16
+  frames, since one frame of the 1,676-value signal can match by chance
+  somewhere in the 24,000 frames searched.
+
+### Loops on one Mac
+
+`card --send "NAME@R" --receive "NAME@R'"` and `bench loop --steps24
+--seconds 60`, the command started 4 s before the bench. Domain 100 runs
+had `--grandmaster --domain 100 --priority1 1` (this Mac the clock, the
+AVIO's domain 0 untouched); domain 0 runs followed the AVIO (PTP master
+xx-xx-xx-FF-FE-xx-xx-xx).
+
+| Run | Bench flags | Exact | Zero (before the lock) | Wrong | Stray | Round trip |
+|---|---|---|---|---|---|---|
+| 2 channels, domain 100: `"Paradiso Loop@1-2"` both ways | `--play 1-2` | 2,793,511 | 87,001 | 0 | 0 | 480 |
+| 8 channels, domain 100: `"Paradiso Loop8@1-8"` both ways | `--play 1-8` | 2,879,520 | 1,504 | 0 | 0 | 480 |
+| Two sends, two receives, domain 100: send A from outputs 1-2, B from 3-4; receive A on inputs 9-10, B on 13-14 | `--play 1-4 --expect 1-2:9-10 --expect 3-4:13-14` | 2,879,008 | 1,504 | 0 | 0 | 480 and 480 |
+| The same, 10 s, the bench told only of A (a check of the check) | `--play 1-4 --expect 1-2:9-10` | 0 | 1,504 | 478,752 | 478,752 | 480 |
+| 2 channels, domain 0, the AVIO's clock | `--play 1-2` | 2,558,336 | 322,176 | 0 | 0 | 480 |
+
+- Every frame after the lock was the frame played, bit for bit, on the
+  channels named and nowhere else: in the crossed run inputs 1-8, 11-12 and
+  15-16 were exactly 0.0 throughout, and the check of the check shows the
+  bench does see B's channels when it is not told of them.
+- The round trip is 480 card frames (10.0 ms) every time, which is the
+  default `--link-offset-ms` of 10; to it add the program's own buffer once
+  each way (512 frames each at the default buffer, as in "Sample-exact both
+  ways").
+- A status line once locked (2 channels, domain 100):
+  `PTP grandmaster (this machine) xx-xx-xx-FF-FE-xx-xx-xx | resyncs 0 | card: input frames missing 1464792, lead 85 frames | "Paradiso Loop" in 1-2: 1016 pkt/s  lost 0 late 0 in all  peak -80.0 dBFS | "Paradiso Loop" out 1-2: 1018 pkt/s  peak -80.0 dBFS  4942 sent without the card's audio`.
+  The last count is the packets sent before the line locked (silence); it
+  stays fixed once locked. Input frames missing grew only while settling
+  and stayed fixed from the lock to the end in every run. Resyncs 0, lost 0,
+  late 0 in every run. The owner's lead was 77 to 96 frames.
+- The rate in Core Audio's timestamps (the bench, 1 s windows): within
+  -3.3 to +0.1 ppm on domain 100; -34.3 to +20.9 ppm on domain 0, where the
+  AVIO's clock read 32 to 69 µs jitter and -4.5 to -9.7 ppm drift against
+  this Mac. The card follows the AVIO's line and Core Audio's follower
+  follows the card; the samples stay exact.
+- Callbacks: the longest gap 10.92 to 11.00 ms (the buffer is 10.67 ms).
+
+### Names
+
+With [atmos-resolve.toml](atmos-resolve.toml) (on domain 0; its receives
+were not on the network, so they stayed silent, which is what the status
+line said: "not on the network yet"):
+
+- The command printed "Sizing the card to 16 in, 8 out (from 16 in, 16
+  out)..." and `paradiso-card status` then read 16 in, 8 out.
+- `paradiso-card names` read `i1=L` ... `i16=Rtr` and `o1=L` ... `o8=Rrs`,
+  as in the file.
+- Core Audio's 'lchn', read for each element by a small Swift program that
+  opens no device: inputs 1 to 16 `L R C LFE Lss Rss Lrs Rrs Lw Rw Ltf Rtf Ltm
+  Rtm Ltr Rtr`, outputs 1 to 8 `L R C LFE Ls Rs Lrs Rrs`.
+- `system_profiler SPAudioDataType` shows the counts (Input Channels: 16,
+  Output Channels: 8) but no channel names at all, for any device.
+- The names stay on the card after the command stops. A mapping with no
+  names gives each channel the stream's name and its number ("Paradiso
+  Loop 1"); the command clears the card's names and sets its own at start.
+
+### Late PTP
+
+On domain 101, with nothing else on it. Two ways:
+
+1. A stream with no PTP behind it, then a master. `paradiso --domain 101
+   send --name "Paradiso Late" --free-run --level -90` (no master is needed
+   with `--free-run`: the stream is timed by this Mac's clock and its
+   description names a local clock, not PTP), then `card --domain 101
+   --receive "Paradiso Late@1-2"` with no `--grandmaster`, `bench record`
+   for IO, and 30 s into the bench `paradiso --grandmaster --domain 101
+   --priority1 1 ptp`. The command printed "No PTP lock: the card follows
+   the first stream's own clock until PTP locks.", found the stream 11 s
+   later (its first SAP announcement), followed its clock ("stream-timed by
+   "Paradiso Late"", -90.0 dBFS in, lost 0), and when the master came:
+   "The clock is now PTP (grandmaster xx-xx-xx-FF-FE-xx-xx-xx); the card
+   settles on it and the streams are joined again.", resyncs 0 to 1, locked
+   to PTP 9 s later and stayed locked, resyncs 1, to the end. The stream
+   itself then went silent, saying why: "it would be timed by its own
+   packets (the stream names no PTP clock) while the card follows PTP; that
+   needs resampling". That is the design (no resampling in this plan), so
+   this way shows the clock change and the one resync but cannot show audio
+   carrying on: a stream that names PTP needs a master to be stamped by.
+2. The card first, then a master that sends. `card --domain 101 --receive
+   "Paradiso Late2@1-2"` (no master: "no clock yet"), `bench record`, and
+   10 s in `paradiso --grandmaster --domain 101 --priority1 1 send --name
+   "Paradiso Late2" --level -90`. The command took PTP as soon as the master
+   appeared (no resync: it had no clock to leave), joined the stream, locked
+   9 s later, and received -90.0 dBFS with lost 0, late 0 for the remaining
+   45 s.
+
+After a master that had just started appeared, the line took 9 to 10 s to
+lock. For comparison, with the AVIO's long-running master it locked 6.7 and
+8.2 s after the bench began IO, and with this Mac's grandmaster started with
+the command 1.8 s after.
+
+**Failed, and fixed** (e6e9bcf): in the first run of way 1, the settle count
+was not started again when PTP took over from the stream's clock, and 8 s
+after the takeover the line read "settling on PTP for 10 s: the clock is too
+unsteady to follow (PTP jitter 0.0 ms; a wired network gives well under
+1 ms)". The count now starts again at a change of clock, and a long settle
+with PTP jitter under the 1 ms threshold says "the card has not settled on
+it yet, though PTP jitter is low" instead (two tests). Rerun: as described
+in way 1 above, no such line.
+
+### Faults
+
+- **An 8-channel stream on a 2-channel range** (`--send "Paradiso Loop8@1-8"
+  --receive "Paradiso Loop8@1-2"`, domain 100, `bench loop --play 1-8`,
+  15 s): reported once and on every status line: ""Paradiso Loop8" ... is
+  silent on inputs 1-2: the stream has 8 channels, its range 2; it is not
+  squeezed in or cut." The bench recorded 720,384 frames, every one exactly
+  0.0 on all 16 inputs (stray 0), while the send carried -80.0 dBFS.
+- **The sender stopped and started again** (card `--grandmaster --domain 100
+  --priority1 1 --receive "Paradiso Tone@1-2"`, a separate `paradiso --domain
+  100 send --name "Paradiso Tone" --level -90`, stopped with SIGINT after
+  25 s and started again 15 s later): 0 pkt/s for 4 s, then "is silent on
+  inputs 1-2: its packets stopped; it is joined again when it returns.",
+  then within about 2 s of the new sender starting "packets are arriving
+  again." and -90.0 dBFS, lost 0, late 0, resyncs 0 to the end.
+- **The card resized under the command** (a mapping with a receive on
+  inputs 15-16; `paradiso-card channels 2 2` 12 s into the bench): the
+  command stopped with status 1 and "error: The Paradiso sound card was
+  resized under this command to 2 in, 2 out; the mapping needs at least 16
+  in, 2 out. Stopped.", after "Stopped: sends withdrawn, streams left, card
+  released.". The bench saw the change (IO paused 0.50 s, sample time
+  jumped 23,556 frames, then 2-channel buffers of zeros). Then
+  `paradiso-card channels 16 16`.
+- **`kill -9` of the command** 10 s into a 2-channel loop on domain 100: the
+  recording turned to exact zeros at once (no wrong frame); `status` still
+  named the dead process as owner, as before; a new `paradiso card` started
+  1 s later took the card at once and the recording was exact again 5 s
+  after it started (the line settling), at the same 480-frame round trip;
+  1,618,821 frames exact, 0 wrong in 40 s. (The bench's "owner input lead
+  at least -47961" in that run is its reading of the dead owner's last
+  input head, taken just after the kill.)
+
+### Ten minutes
+
+`card --send "Paradiso Loop@1-2" --receive "Paradiso Loop@1-2" --receive
+"<AVIO name> : 2@3-4"` on domain 0, following the AVIO, and `bench loop
+--steps24 --play 1-2 --seconds 600`:
+
+- 600.1 s, 56,253 callbacks, the longest gap 11.06 ms; callbacks started
+  0.02 to 2.61 ms after their now stamp.
+- 28,407,990 frames exact, 0 wrong, 0 stray, 393,546 zero, all before the
+  lock 8.2 s after the bench began; round trip 480 throughout.
+- Input frames missing 693,355 at the lock and at the end; resyncs 0; both
+  receives lost 0, late 0.
+- The AVIO's stream was found 17 s after the start and received on inputs
+  3-4 at 1000 packets a second. It carries silence (nothing plays into the
+  AVIO), and inputs 3-4 were exactly 0.0 throughout, as were inputs 5-16.
+- PTP jitter 15 to 57 µs, drift up to -12.4 ppm; the owner's lead 73 to 96
+  frames; Core Audio's rate -25.3 to +22.2 ppm a second, -7.14 ppm over the
+  run.
+
+### On Wi-Fi
+
+Run by the controller before these (Mac on Wi-Fi en0 only, domain 0, the
+AVIO's master heard with 13 to 17 ms of jitter): the line never settled, the
+card's rate swung by about ±110 ppm, every send stayed silent for the whole
+run, and the receive was refused with its reason. With a lock that noisy the
+card cannot follow PTP. `--stream-clock` (receives timed by their own
+packets, PTP off) is the mode meant for Wi-Fi; the command was not tried with
+it on Wi-Fi. It is for receive-only use: with any send the card is on PTP
+or this Mac's clock, and every receive is then silent (timed by its own
+packets while the card is not, which would need resampling).
+
+A PTP lock heard after the start now takes the card's clock only once it
+has been steady enough to follow (jitter not above 1 ms, the threshold the
+library uses for receives) for 3 s; while it is noisy the card stays on the
+clock it has and the command says once that a master was heard but its lock
+is too unsteady to follow, with the jitter. (In the Wi-Fi run above, made
+before this rule, the noisy lock took the clock and the sends went silent.)
+
+### The real-time thread
+
+The engine's own work allocates nothing and takes no lock, but it drives the
+library's send sessions, which are less strict, on the same thread (module
+comment of `tools/paradiso-cli/src/mac_card.rs`): `SendSession::send_next`
+takes the PTP service's lock about once a second, to follow a change of
+grandmaster, and allocates each SAP announcement it sends. A review found
+two more allocations there: the first packet of a session, and the stream
+description rebuilt when the grandmaster changes. The final review found two
+more exceptions: the card's frame and status are read with the bounded
+65,536-try seqlock read rather than the layout's real-time variant, and an
+item handed back when the hand-back queue is full is dropped on that thread
+(a dropped send session then withdraws its announcement there). The module
+comment lists them all. None showed in these runs
+(the longest callback gap was 11.06 ms, and lost and late stayed 0), but on
+a loaded Mac they are where a stall would come from.
+
+### Not tried with the command
+
+- A program other than the bench (Resolve, a DAW, Smaart).
+- The AVIO playing a stream of ours, or carrying audio into its stream:
+  both need Dante Controller.
+- Wi-Fi with `--stream-clock`; any device other than the AVIO; a RAVENNA
+  device; more than 16 channels each way on the card; runs longer than ten
+  minutes; `--free-run` with sends; `--dns-domain`.
+
+### For Chase to try by hand (the command)
+
+- Resolve or a DAW: run `paradiso card --file macos-driver/docs/atmos-resolve.toml`
+  and check the Paradiso device's channels show the 9.1.6 names (inputs) and
+  the 7.1 names (outputs 1-8).
+- The AVIO both ways on the wired network: in Dante Controller route a
+  stream the command sends (for instance `--send "Paradiso Mac@1-2"`) to the
+  AVIO's outputs, and put audio into the AVIO's own stream, received with
+  `--receive "<AVIO name> : 2@1-2"`.
+- A Wi-Fi receive: `paradiso --interface <Wi-Fi address> card --stream-clock
+  --receive "NAME@1-2"` with a program recording from the card.
+
+## Known gaps
+
 - **The latency margins are constants.** The owner's input lead (144 frames)
   and output lag (48) are not settings, and `status` does not show them.
 - **uninstall.sh leaves the shared memory object** `/paradiso-card` until
@@ -276,19 +652,27 @@ The plug-in is installed, so each of these needs a rebuild and reinstall
   installed the header could gain fields freely; now an owner built against
   another layout must be refused, so every change to it raises
   `LAYOUT_VERSION`.
-- **Channel counts surviving a Core Audio restart:** not checked live (see
-  "Not tried").
 - **The one-hour run:** not done (see "Five minutes").
+- **The card's clock moves only during IO**, so `paradiso card` settles
+  only once a program uses the card (see "With the paradiso command").
+- **A stream timed by its own packets goes silent when PTP takes the card**
+  (it would need resampling, not built).
+- **The card's shared memory is open to every local user account on the
+  Mac** (mode 0666): any local account can read what programs play to the
+  card, write its inputs, take ownership of it and steer its rate within
+  1000 ppm either way. The card is for single-user machines until an
+  owner-only mode exists.
+- **Publishing order at the next release:** `paradiso-card-layout`, then
+  `paradiso-card`, then the library crates, then `paradiso-cli`:
+  `cargo publish` of `paradiso-cli` fails until `paradiso-card` of the same
+  version is on crates.io. Both card crates carry docs.rs metadata naming
+  the macOS targets, so docs.rs can build them.
 
 ## Not tried
 
-- **Counts surviving a Core Audio restart.** Needs a restart of Core Audio
-  (sudo); not done. To check: `paradiso-card channels 64 64`, then
-  `sudo killall coreaudiod`, then `paradiso-card status` and `system_profiler`; then
-  return to 2 2.
 - The one-hour run (above).
-- Any other sample rate; a clock from a real network; two owners; a Mach
-  service.
+- Any other sample rate; two owners; a Mach service. (A clock from a real
+  network: done with `paradiso card`, above.)
 - Programs other than the bench.
 
 ## For Chase to try by hand

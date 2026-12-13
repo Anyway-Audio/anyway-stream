@@ -35,6 +35,7 @@ target/release/paradiso devices                        # sound card inputs and o
 target/release/paradiso receive "name" --play          # play a stream on the default output
 target/release/paradiso send --input                   # send the default input
 target/release/paradiso send --grandmaster             # also serve the PTP clock if nothing better does
+target/release/paradiso card --send "Paradiso Mac@1-2" --receive "name@3-4"   # streams on the Mac sound card (macOS)
 ```
 
 On a network that keeps multicast down, streams can be found without it:
@@ -120,10 +121,25 @@ announces a new version of its stream that names the new one.
 Arrival times come from the kernel, on macOS and on Linux. Departure times are still read by the program, which is
 now the larger share of the clock's noise.
 
+On macOS, `paradiso card` puts streams on a sound card every program
+sees, "Paradiso" (a Core Audio plug-in in `macos-driver/`, installed
+separately): each receive on a range of the card's inputs, each send from
+a range of its outputs, named from the command line or a TOML file, with
+the card following the network's PTP clock so nothing is resampled. On a
+wired network, following the AVIO's clock, a stream sent from the card's
+outputs and received back onto its inputs came back bit for bit from the
+lock to the end of a ten-minute run, with the AVIO's own stream received
+beside it. The card's clock only moves while a program uses the card, so
+the command locks only then. On the Wi-Fi network tried, the PTP lock was
+too noisy for the card to follow and sends stayed silent. The card's shared
+memory is open to every local user account (mode 0666), so it is for
+single-user Macs for now. Not yet tried with a program other than a test client, or with
+the AVIO playing a stream from the card. See
+[macos-driver/docs/sound-card.md](macos-driver/docs/sound-card.md).
+
 Not built yet: listing its own streams the RAVENNA way, unicast stream
 setup and unicast PTP, following PTP over Wi-Fi, kernel or hardware
-transmit timestamps, redundant streams (ST 2022-7), a virtual sound
-card on macOS, control (AES70, NMOS).
+transmit timestamps, redundant streams (ST 2022-7), control (AES70, NMOS).
 
 ## Licence
 

@@ -1,0 +1,1064 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The bridge between the network's clock and the card's frame count.
+//!
+//! The card has one clock, its frame count. [`Line`] keeps the network's
+//! media clock (frames since the PTP epoch, at 48 kHz) a fixed whole number
+//! of frames from that count once the card has settled on the network's
+//! rate, and publishes the line the card should follow. [`assemble_inputs`]
+//! puts received streams on the card's input by card frame, and
+//! [`OutputHistory`] keeps what the card played so packets can be cut from
+//! it by card frame.
+//!
+//! Everything here but [`Line::new`] and [`OutputHistory::new`] runs on a
+//! real-time thread: no allocation, locks, formatting or printing.
+
+use paradiso::clock::{ClockModel, MediaClock};
+use paradiso::ring::RingReader;
+
+/// What the bridge needs of the card; `paradiso_card::Card` implements it in
+/// the card command, tests use a fake.
+pub trait CardIo {
+    /// (inputs, outputs).
+    fn channels(&self) -> (usize, usize);
+    /// The card's frame count at local time `local_ns` (the library's
+    /// local clock), on the card's latest line.
+    fn frame_at(&self, local_ns: i64) -> f64;
+    /// Card frame `frame` should fall at host time `local_ns` (the
+    /// library's local clock), running at `ratio`.
+    fn publish_line(&self, local_ns: i64, frame: f64, ratio: f64);
+    fn write_input(&self, frame: u64, samples: &[f32]) -> Result<(), Stale>;
+    fn read_output(&self, frame: u64, out: &mut [f32]) -> Result<usize, Stale>;
+}
+
+/// The card changed under its owner (its channels, a Core Audio restart,
+/// or another program took it): attach again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stale;
+
+/// The rate the line rises at: one card frame per media frame, at 48 kHz.
+pub const RATE: f64 = 48_000.0;
+/// The media clock the line counts in: frames since the PTP epoch.
+const MEDIA: MediaClock = MediaClock {
+    sample_rate: 48_000,
+    offset: 0,
+};
+
+/// How close, in ppm, the card's measured rate must stay to the model's.
+pub const SETTLED_PPM: f64 = 1.0;
+/// How long, in seconds, it must stay that close before the offset is fixed.
+pub const SETTLED_SECS: f64 = 1.0;
+/// How far, in frames, the card may stray from the locked line before the
+/// offset is chosen again.
+pub const RESYNC_FRAMES: f64 = 48.0;
+
+/// The card's rate is measured over at least this long a window of local
+/// time: 1 ppm over a second is 0.048 frames, well above what reading the
+/// card's frame and the local time a few microseconds apart blurs.
+const MEASURE_NS: i64 = 1_000_000_000;
+/// Readings of the card's frame are kept at least this far apart.
+const READING_NS: i64 = 125_000_000;
+/// Enough readings to always hold one at least [`MEASURE_NS`] old.
+const READINGS: usize = (MEASURE_NS / READING_NS) as usize + 2;
+
+/// Whether the card has settled on the clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineState {
+    /// The card's rate is still moving toward the network's: no offset yet,
+    /// and no audio.
+    Settling,
+    /// The offset is fixed: card frames and media frames are the same thing
+    /// but for it.
+    Locked,
+}
+
+/// media frame = card frame + offset, fixed once the card has settled on
+/// the clock.
+///
+/// While settling, each [`Line::tick`] publishes a line through the card's
+/// present frame at the model's ratio, so the card only has to change rate,
+/// never chase a phase error (which it closes at only 4.8 frames a second).
+/// Once locked it publishes the fixed line: card frame = media position at
+/// that local time less the offset, at ratio 1 + the model's drift.
+pub struct Line {
+    /// Some once locked.
+    offset: Option<i64>,
+    resyncs: u64,
+    /// (local ns, card frame) readings while settling, oldest overwritten.
+    readings: [(i64, f64); READINGS],
+    /// How many of `readings` are held, and where the newest is.
+    held: usize,
+    newest: usize,
+    /// Since when the card's measured rate has stayed within
+    /// [`SETTLED_PPM`] of the model's.
+    calm_since: Option<i64>,
+}
+
+impl Default for Line {
+    fn default() -> Line {
+        Line::new()
+    }
+}
+
+impl Line {
+    pub fn new() -> Line {
+        Line {
+            offset: None,
+            resyncs: 0,
+            readings: [(0, 0.0); READINGS],
+            held: 0,
+            newest: 0,
+            calm_since: None,
+        }
+    }
+
+    /// Call every tick. While settling it publishes a line through the
+    /// card's present frame at the model's ratio and watches the card's
+    /// rate; when the card has run within [`SETTLED_PPM`] of the model for
+    /// [`SETTLED_SECS`] it fixes the offset and returns `Locked`. Once
+    /// locked it publishes the fixed line; if the card is more than
+    /// [`RESYNC_FRAMES`] from the line it drops back to settling and counts
+    /// a resync.
+    ///
+    /// The card's frame is taken at `now_local_ns` itself, so the rate is
+    /// measured against exactly the times given. A card frame that is not a
+    /// number is no reading: the line settles (counting one resync if it was
+    /// locked), publishes nothing and measures nothing until the card reads
+    /// again.
+    pub fn tick(&mut self, card: &dyn CardIo, model: &ClockModel, now_local_ns: i64) -> LineState {
+        let ratio = 1.0 + model.drift;
+        let card_now = card.frame_at(now_local_ns);
+        if !card_now.is_finite() {
+            if self.offset.is_some() {
+                self.unlock();
+            } else {
+                self.held = 0;
+                self.newest = 0;
+                self.calm_since = None;
+            }
+            return LineState::Settling;
+        }
+        let (media, fraction) = MEDIA.position(model.ptp_ns(now_local_ns));
+
+        if let Some(offset) = self.offset {
+            let on_line = (media - offset) as f64 + fraction;
+            if (card_now - on_line).abs() <= RESYNC_FRAMES {
+                card.publish_line(now_local_ns, on_line, ratio);
+                return LineState::Locked;
+            }
+            // This machine stalled, the card jumped or the clock stepped:
+            // choose the offset again.
+            self.unlock();
+        }
+
+        card.publish_line(now_local_ns, card_now, ratio);
+        match self.measure(now_local_ns, card_now) {
+            Some(measured) if ((measured - ratio) * 1e6).abs() <= SETTLED_PPM => {
+                let since = *self.calm_since.get_or_insert(now_local_ns);
+                if (now_local_ns - since) as f64 >= SETTLED_SECS * 1e9 {
+                    let whole = card_now.floor();
+                    let offset =
+                        media - whole as i64 + (fraction - (card_now - whole)).round() as i64;
+                    self.offset = Some(offset);
+                    let on_line = (media - offset) as f64 + fraction;
+                    card.publish_line(now_local_ns, on_line, ratio);
+                    return LineState::Locked;
+                }
+            }
+            _ => self.calm_since = None,
+        }
+        LineState::Settling
+    }
+
+    /// Notes a reading of the card and gives the card's rate (as a ratio to
+    /// 48 kHz on the local clock) since the newest reading at least
+    /// [`MEASURE_NS`] old, if there is one.
+    fn measure(&mut self, now: i64, frame: f64) -> Option<f64> {
+        let mut since: Option<(i64, f64)> = None;
+        for &(at, at_frame) in &self.readings[..self.held] {
+            if now - at >= MEASURE_NS && since.is_none_or(|(t, _)| at > t) {
+                since = Some((at, at_frame));
+            }
+        }
+        if self.held == 0 || now - self.readings[self.newest].0 >= READING_NS {
+            self.newest = if self.held == 0 {
+                0
+            } else {
+                (self.newest + 1) % READINGS
+            };
+            self.readings[self.newest] = (now, frame);
+            self.held = (self.held + 1).min(READINGS);
+        }
+        since.map(|(at, at_frame)| (frame - at_frame) / ((now - at) as f64 * RATE / 1e9))
+    }
+
+    /// The clock source changed: settle again. Counts a resync.
+    pub fn unlock(&mut self) {
+        self.offset = None;
+        self.held = 0;
+        self.newest = 0;
+        self.calm_since = None;
+        self.resyncs += 1;
+    }
+
+    /// How many times the offset was given up.
+    pub fn resyncs(&self) -> u64 {
+        self.resyncs
+    }
+
+    /// The card frame of a media frame; None while settling.
+    pub fn card_frame(&self, media_frame: i64) -> Option<i64> {
+        self.offset.map(|offset| media_frame - offset)
+    }
+
+    /// The media frame of a card frame; None while settling.
+    pub fn media_frame(&self, card_frame: i64) -> Option<i64> {
+        self.offset.map(|offset| card_frame + offset)
+    }
+}
+
+/// One receive's place on the card.
+pub struct InputFeed {
+    /// The card input channel its first channel lands on, from 0.
+    pub first_channel: usize,
+    pub channels: usize,
+    /// The receive's ring, by RTP timestamp.
+    pub reader: RingReader,
+    /// The stream's media clock (its `mediaclk:direct=` offset).
+    pub media: MediaClock,
+    /// How far behind the media clock the stream is read, in frames.
+    pub delay_frames: u32,
+}
+
+/// Fills `block` (interleaved, `card_inputs` wide, zeroed first) for card
+/// frames [`first`, `first + frames`): for each feed, the stream's samples
+/// whose RTP timestamp is `media.timestamp(line.media_frame(f)) - delay`.
+///
+/// Silence while the line is settling. A feed whose columns would pass the
+/// card's width writes nothing. `scratch` holds one read from a feed's ring;
+/// one smaller than the block is used in pieces. A `block` shorter than
+/// `frames` frames is filled as far as it goes.
+///
+/// Returns how many feeds were left silent because `scratch` cannot hold
+/// one of their frames.
+pub fn assemble_inputs(
+    line: &Line,
+    feeds: &mut [InputFeed],
+    card_inputs: usize,
+    first: u64,
+    frames: usize,
+    block: &mut [f32],
+    scratch: &mut [f32],
+) -> usize {
+    if card_inputs == 0 {
+        return 0;
+    }
+    let frames = frames.min(block.len() / card_inputs);
+    let block = &mut block[..frames * card_inputs];
+    block.fill(0.0);
+    let Some(media_first) = line.media_frame(first as i64) else {
+        return 0;
+    };
+    let mut skipped = 0;
+    for feed in feeds {
+        let width = feed.channels;
+        let past_card = feed
+            .first_channel
+            .checked_add(width)
+            .is_none_or(|end| end > card_inputs);
+        if width == 0 || past_card {
+            continue;
+        }
+        let piece = scratch.len() / width;
+        if piece == 0 {
+            skipped += 1;
+            continue;
+        }
+        let start = feed
+            .media
+            .timestamp(media_first)
+            .wrapping_sub(feed.delay_frames);
+        let mut done = 0;
+        while done < frames {
+            let n = piece.min(frames - done);
+            let samples = &mut scratch[..n * width];
+            feed.reader.read(start.wrapping_add(done as u32), samples);
+            let rows =
+                block[done * card_inputs..(done + n) * card_inputs].chunks_exact_mut(card_inputs);
+            for (row, frame) in rows.zip(samples.chunks_exact(width)) {
+                row[feed.first_channel..feed.first_channel + width].copy_from_slice(frame);
+            }
+            done += n;
+        }
+    }
+    skipped
+}
+
+/// Frames of the card's output an [`OutputHistory`] holds: 200 ms.
+pub const HISTORY_FRAMES: usize = 9_600;
+
+/// The card's recent output, kept so that packets can be cut from it by
+/// card frame. Its memory is allocated once, in [`OutputHistory::new`].
+pub struct OutputHistory {
+    /// [`HISTORY_FRAMES`] frames at up to `max_channels`; frame `f` at slot
+    /// `f % HISTORY_FRAMES`, `channels` wide.
+    samples: Vec<f32>,
+    max_channels: usize,
+    /// The width of what is held; 0 when nothing is.
+    channels: usize,
+    /// The frames held: [`start`, `end`).
+    start: u64,
+    end: u64,
+}
+
+impl OutputHistory {
+    pub fn new(max_channels: usize) -> OutputHistory {
+        OutputHistory {
+            samples: vec![0.0; HISTORY_FRAMES * max_channels],
+            max_channels,
+            channels: 0,
+            start: 0,
+            end: 0,
+        }
+    }
+
+    /// Keeps `samples` (interleaved, `channels` wide) as card frames from
+    /// `first_frame` on. A push that does not follow the last one, or at
+    /// another width, restarts: what was held before is gone. A width the
+    /// history cannot hold leaves it holding nothing.
+    pub fn push(&mut self, first_frame: u64, channels: usize, samples: &[f32]) {
+        if channels == 0 || channels > self.max_channels {
+            self.channels = 0;
+            return;
+        }
+        if channels != self.channels || first_frame != self.end {
+            self.channels = channels;
+            self.start = first_frame;
+            self.end = first_frame;
+        }
+        let frames = samples.len() / channels;
+        // More than the history holds: only the end can be kept.
+        let skip = frames.saturating_sub(HISTORY_FRAMES);
+        let from = first_frame + skip as u64;
+        for (index, frame) in samples[skip * channels..frames * channels]
+            .chunks_exact(channels)
+            .enumerate()
+        {
+            let slot = ((from + index as u64) % HISTORY_FRAMES as u64) as usize * channels;
+            self.samples[slot..slot + channels].copy_from_slice(frame);
+        }
+        self.end = first_frame + frames as u64;
+        self.start = self
+            .start
+            .max(self.end.saturating_sub(HISTORY_FRAMES as u64));
+    }
+
+    /// Copies channels [`first_channel`, `first_channel + n`) of card frames
+    /// [`frame`, `frame + frames`) into `out` (interleaved `n` wide). Frames
+    /// not held (too old, not yet read, before a restart) are silence, as
+    /// are channels the output does not have; returns how many frames were
+    /// real. An `out` shorter than `frames` frames is filled as far as it
+    /// goes.
+    pub fn take(
+        &self,
+        frame: i64,
+        frames: usize,
+        first_channel: usize,
+        n: usize,
+        out: &mut [f32],
+    ) -> usize {
+        if n == 0 {
+            return 0;
+        }
+        let frames = frames.min(out.len() / n);
+        let out = &mut out[..frames * n];
+        out.fill(0.0);
+        if self.channels == 0
+            || first_channel
+                .checked_add(n)
+                .is_none_or(|end| end > self.channels)
+        {
+            return 0;
+        }
+        let mut real = 0;
+        for (index, dest) in out.chunks_exact_mut(n).enumerate() {
+            // Past the last frame number: not held.
+            let Some(at) = frame.checked_add(index as i64) else {
+                continue;
+            };
+            if at < 0 || (at as u64) < self.start || at as u64 >= self.end {
+                continue;
+            }
+            let slot = (at as u64 % HISTORY_FRAMES as u64) as usize * self.channels + first_channel;
+            dest.copy_from_slice(&self.samples[slot..slot + n]);
+            real += 1;
+        }
+        real
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use paradiso::ring::ring;
+    use std::cell::RefCell;
+
+    const PTP_NOW: i64 = 1_797_000_000_000_000_000;
+    /// The fake card's zero period, 16,384 frames at 48 kHz.
+    const PERIOD_NS: i64 = 341_333_333;
+    const TICK_NS: i64 = 10_000_000;
+
+    /// A card that runs as the plug-in does, simplified: its rate is
+    /// constant through each period and, at each period's end, moves at
+    /// most 20 ppm toward the published line's ratio plus a correction
+    /// toward the line (the error over a second, at most 100 ppm).
+    struct FakeCard {
+        state: RefCell<Fake>,
+    }
+
+    struct Fake {
+        period_start: i64,
+        frame_at_start: f64,
+        ratio: f64,
+        line: Option<(i64, f64, f64)>,
+        now: i64,
+        /// Gives a frame that is not a number, as a broken card might.
+        broken: bool,
+    }
+
+    impl Fake {
+        fn frame_on(&self, t: i64) -> f64 {
+            self.frame_at_start + (t - self.period_start) as f64 * 48e-6 * self.ratio
+        }
+    }
+
+    impl FakeCard {
+        fn new(local_ns: i64, frame: f64) -> FakeCard {
+            FakeCard {
+                state: RefCell::new(Fake {
+                    period_start: local_ns,
+                    frame_at_start: frame,
+                    ratio: 1.0,
+                    line: None,
+                    now: local_ns,
+                    broken: false,
+                }),
+            }
+        }
+
+        fn advance(&self, to: i64) {
+            let mut s = self.state.borrow_mut();
+            while s.period_start + PERIOD_NS <= to {
+                let end = s.period_start + PERIOD_NS;
+                s.frame_at_start = s.frame_on(end);
+                s.period_start = end;
+                if let Some((at, frame, ratio)) = s.line {
+                    let on_line = frame + (end - at) as f64 * 48e-6 * ratio;
+                    let correction =
+                        ((on_line - s.frame_at_start) / 48_000.0).clamp(-100e-6, 100e-6);
+                    let step = (ratio + correction - s.ratio).clamp(-20e-6, 20e-6);
+                    s.ratio += step;
+                }
+            }
+            s.now = to;
+        }
+
+        fn jump(&self, frames: f64) {
+            self.state.borrow_mut().frame_at_start += frames;
+        }
+
+        fn ratio(&self) -> f64 {
+            self.state.borrow().ratio
+        }
+
+        /// The card's frame at the time it was last advanced to.
+        fn frame_now(&self) -> f64 {
+            let s = self.state.borrow();
+            s.frame_on(s.now)
+        }
+
+        fn frame_on(&self, t: i64) -> f64 {
+            self.state.borrow().frame_on(t)
+        }
+
+        fn break_frames(&self, broken: bool) {
+            self.state.borrow_mut().broken = broken;
+        }
+    }
+
+    impl CardIo for FakeCard {
+        fn channels(&self) -> (usize, usize) {
+            (6, 6)
+        }
+        fn frame_at(&self, local_ns: i64) -> f64 {
+            let s = self.state.borrow();
+            if s.broken {
+                return f64::NAN;
+            }
+            s.frame_on(local_ns)
+        }
+        fn publish_line(&self, local_ns: i64, frame: f64, ratio: f64) {
+            self.state.borrow_mut().line = Some((local_ns, frame, ratio));
+        }
+        fn write_input(&self, _frame: u64, _samples: &[f32]) -> Result<(), Stale> {
+            Ok(())
+        }
+        fn read_output(&self, _frame: u64, _out: &mut [f32]) -> Result<usize, Stale> {
+            Ok(0)
+        }
+    }
+
+    fn model(drift: f64) -> ClockModel {
+        ClockModel {
+            local_ref: 5_000_000_000,
+            ptp_ref: PTP_NOW,
+            drift,
+        }
+    }
+
+    /// Ticks every 10 ms from `from` until `until` (local ns), or until the
+    /// line says `want`; returns the local time it stopped at and the state.
+    fn run(
+        line: &mut Line,
+        card: &FakeCard,
+        model: &ClockModel,
+        from: i64,
+        until: i64,
+        want: LineState,
+    ) -> (i64, LineState) {
+        let mut now = from;
+        let mut state = if line.offset.is_some() {
+            LineState::Locked
+        } else {
+            LineState::Settling
+        };
+        while now < until {
+            now += TICK_NS;
+            card.advance(now);
+            state = line.tick(card, model, now);
+            if state == want {
+                break;
+            }
+        }
+        (now, state)
+    }
+
+    /// The card's distance from the locked line now, in frames.
+    fn off_line(line: &Line, card: &FakeCard, model: &ClockModel, now: i64) -> f64 {
+        let (frame, fraction) = MEDIA.position(model.ptp_ns(now));
+        let on_line = line.card_frame(frame).unwrap() as f64 + fraction;
+        card.frame_now() - on_line
+    }
+
+    const START: i64 = 6_000_000_000;
+    const SECOND: i64 = 1_000_000_000;
+
+    fn settles_and_locks(drift: f64) {
+        let card = FakeCard::new(START, 3_000_000.25);
+        let model = model(drift);
+        let mut line = Line::new();
+        assert_eq!(line.card_frame(86_000_000_000_000), None);
+        assert_eq!(line.media_frame(3_000_000), None);
+        // Not before a second of measuring and a second of calm.
+        let (now, state) = run(
+            &mut line,
+            &card,
+            &model,
+            START,
+            START + 2 * SECOND,
+            LineState::Locked,
+        );
+        assert_eq!(state, LineState::Settling, "locked too soon, at {now}");
+        assert_eq!(line.card_frame(86_000_000_000_000), None);
+        let (now, state) = run(
+            &mut line,
+            &card,
+            &model,
+            now,
+            START + 20 * SECOND,
+            LineState::Locked,
+        );
+        assert_eq!(state, LineState::Locked, "never locked");
+        let ppm = (card.ratio() - 1.0 - drift) * 1e6;
+        assert!(ppm.abs() <= SETTLED_PPM, "card {ppm} ppm off the model");
+        assert!(off_line(&line, &card, &model, now).abs() <= 0.5);
+        for f in [0i64, 3_000_000, 86_000_000_000_000, -7] {
+            assert_eq!(line.card_frame(line.media_frame(f).unwrap()), Some(f));
+        }
+        // It stays locked, and the card stays on the line.
+        let (now, state) = run(
+            &mut line,
+            &card,
+            &model,
+            now,
+            now + 30 * SECOND,
+            LineState::Settling,
+        );
+        assert_eq!(state, LineState::Locked);
+        let off = off_line(&line, &card, &model, now);
+        assert!(off.abs() < 0.1, "{off} frames off the line");
+        assert_eq!(line.resyncs(), 0);
+    }
+
+    #[test]
+    fn settles_and_locks_at_plus_30_ppm() {
+        settles_and_locks(30e-6);
+    }
+
+    #[test]
+    fn settles_and_locks_at_minus_80_ppm() {
+        settles_and_locks(-80e-6);
+    }
+
+    #[test]
+    fn while_settling_the_line_runs_through_the_cards_present_frame() {
+        let card = FakeCard::new(START, 1_000.0);
+        let model = model(-80e-6);
+        let mut line = Line::new();
+        card.advance(START + TICK_NS);
+        assert_eq!(
+            line.tick(&card, &model, START + TICK_NS),
+            LineState::Settling
+        );
+        let (at, frame, ratio) = card.state.borrow().line.unwrap();
+        assert_eq!(at, START + TICK_NS);
+        assert_eq!(frame, card.frame_now());
+        assert_eq!(ratio, 1.0 - 80e-6);
+    }
+
+    #[test]
+    fn a_jump_of_the_card_counts_one_resync_and_settles_again() {
+        let card = FakeCard::new(START, 3_000_000.0);
+        let model = model(30e-6);
+        let mut line = Line::new();
+        let (now, state) = run(
+            &mut line,
+            &card,
+            &model,
+            START,
+            START + 20 * SECOND,
+            LineState::Locked,
+        );
+        assert_eq!(state, LineState::Locked);
+        let before = line.media_frame(0).unwrap();
+        card.jump(100.0);
+        let now = now + TICK_NS;
+        card.advance(now);
+        assert_eq!(line.tick(&card, &model, now), LineState::Settling);
+        assert_eq!(line.resyncs(), 1);
+        assert_eq!(line.card_frame(0), None);
+        let (now, state) = run(
+            &mut line,
+            &card,
+            &model,
+            now,
+            now + 20 * SECOND,
+            LineState::Locked,
+        );
+        assert_eq!(state, LineState::Locked);
+        assert_eq!(line.resyncs(), 1);
+        let after = line.media_frame(0).unwrap();
+        assert!(
+            (after - (before - 100)).abs() <= 1,
+            "offset {before} became {after}"
+        );
+        assert!(off_line(&line, &card, &model, now).abs() <= 0.5);
+    }
+
+    #[test]
+    fn the_card_is_read_at_the_time_the_tick_is_given() {
+        let card = FakeCard::new(START, 1_000.0);
+        // The card's own clock has moved on past the tick's time.
+        card.advance(START + 5 * TICK_NS);
+        let mut line = Line::new();
+        line.tick(&card, &model(0.0), START + TICK_NS);
+        let (at, frame, _) = card.state.borrow().line.unwrap();
+        assert_eq!(at, START + TICK_NS);
+        assert_eq!(frame, card.frame_on(START + TICK_NS));
+        assert_ne!(frame, card.frame_now());
+    }
+
+    #[test]
+    fn a_card_frame_that_is_not_a_number_counts_one_resync_and_publishes_nothing() {
+        let card = FakeCard::new(START, 3_000_000.0);
+        let model = model(30e-6);
+        let mut line = Line::new();
+        let (mut now, state) = run(
+            &mut line,
+            &card,
+            &model,
+            START,
+            START + 20 * SECOND,
+            LineState::Locked,
+        );
+        assert_eq!(state, LineState::Locked);
+        let published = card.state.borrow().line;
+        card.break_frames(true);
+        for _ in 0..500 {
+            now += TICK_NS;
+            card.advance(now);
+            assert_eq!(line.tick(&card, &model, now), LineState::Settling);
+            assert_eq!(card.state.borrow().line, published, "a line was published");
+        }
+        assert_eq!(line.resyncs(), 1);
+        assert_eq!(line.card_frame(0), None);
+        // A card that reads again settles again, with no more resyncs.
+        card.break_frames(false);
+        let (_, state) = run(
+            &mut line,
+            &card,
+            &model,
+            now,
+            now + 20 * SECOND,
+            LineState::Locked,
+        );
+        assert_eq!(state, LineState::Locked);
+        assert_eq!(line.resyncs(), 1);
+    }
+
+    #[test]
+    fn unlock_counts_a_resync_and_settles_again() {
+        let card = FakeCard::new(START, 3_000_000.0);
+        let model = model(30e-6);
+        let mut line = Line::new();
+        let (now, state) = run(
+            &mut line,
+            &card,
+            &model,
+            START,
+            START + 20 * SECOND,
+            LineState::Locked,
+        );
+        assert_eq!(state, LineState::Locked);
+        line.unlock();
+        assert_eq!(line.resyncs(), 1);
+        assert_eq!(line.media_frame(0), None);
+        let now = now + TICK_NS;
+        card.advance(now);
+        assert_eq!(line.tick(&card, &model, now), LineState::Settling);
+        let (_, state) = run(
+            &mut line,
+            &card,
+            &model,
+            now,
+            now + 20 * SECOND,
+            LineState::Locked,
+        );
+        assert_eq!(state, LineState::Locked);
+        assert_eq!(line.resyncs(), 1);
+    }
+
+    #[test]
+    fn a_refined_model_does_not_resync() {
+        let card = FakeCard::new(START, 3_000_000.0);
+        let mut current = model(30e-6);
+        let mut line = Line::new();
+        let (mut now, state) = run(
+            &mut line,
+            &card,
+            &current,
+            START,
+            START + 20 * SECOND,
+            LineState::Locked,
+        );
+        assert_eq!(state, LineState::Locked);
+        // PTP keeps refining the model: each second a new one, anchored at
+        // the present, its drift a little different.
+        for step in 0..20 {
+            current = ClockModel {
+                local_ref: now,
+                ptp_ref: current.ptp_ns(now),
+                drift: 30e-6 + if step % 2 == 0 { 0.4e-6 } else { -0.3e-6 },
+            };
+            let (later, state) = run(
+                &mut line,
+                &card,
+                &current,
+                now,
+                now + SECOND,
+                LineState::Settling,
+            );
+            assert_eq!(state, LineState::Locked, "resync after model {step}");
+            now = later;
+        }
+        assert_eq!(line.resyncs(), 0);
+        assert!(off_line(&line, &card, &current, now).abs() < 1.0);
+    }
+
+    /// A line locked with `offset`, as tick would leave it.
+    fn locked(offset: i64) -> Line {
+        let mut line = Line::new();
+        line.offset = Some(offset);
+        line
+    }
+
+    /// A sample that names its feed, timestamp and channel; never zero.
+    fn value(feed: u32, ts: u32, channel: usize) -> f32 {
+        let v = (ts % 100_000) as f32 + 1.0 + feed as f32 * 200_000.0;
+        if channel == 0 {
+            v
+        } else {
+            -v
+        }
+    }
+
+    /// A feed of two channels whose ring holds `frames` frames of
+    /// `value(feed, ..)` from timestamp `from`.
+    fn feed(
+        feed: u32,
+        first_channel: usize,
+        clock: (u32, u32),
+        from: u32,
+        frames: u32,
+    ) -> InputFeed {
+        let (media_offset, delay) = clock;
+        let (mut writer, reader) = ring(2, 4096);
+        let samples: Vec<f32> = (0..frames)
+            .flat_map(|i| {
+                let ts = from.wrapping_add(i);
+                [value(feed, ts, 0), value(feed, ts, 1)]
+            })
+            .collect();
+        writer.put(from, &samples);
+        InputFeed {
+            first_channel,
+            channels: 2,
+            reader,
+            media: MediaClock {
+                sample_rate: 48_000,
+                offset: media_offset,
+            },
+            delay_frames: delay,
+        }
+    }
+
+    #[test]
+    fn inputs_land_on_their_columns_with_the_delay_across_the_wrap() {
+        let offset = 86_000_000_000_000i64;
+        let (first, frames) = (1_000u64, 300usize);
+        let media_first = first as i64 + offset;
+        // Feed A's timestamps, less its delay, wrap 100 frames into the block.
+        let delay_a = 480u32;
+        let offset_a = 0u32
+            .wrapping_sub((media_first + 100) as u32)
+            .wrapping_add(delay_a);
+        let start_a = (media_first as u32)
+            .wrapping_add(offset_a)
+            .wrapping_sub(delay_a);
+        assert_eq!(start_a, u32::MAX - 99);
+        let (offset_b, delay_b) = (77_777u32, 12_000u32);
+        let start_b = (media_first as u32)
+            .wrapping_add(offset_b)
+            .wrapping_sub(delay_b);
+        let mut feeds = [
+            feed(0, 0, (offset_a, delay_a), start_a.wrapping_sub(50), 1_000),
+            feed(1, 4, (offset_b, delay_b), start_b.wrapping_sub(50), 1_000),
+            // Would pass the card's width: writes nothing.
+            feed(2, 5, (offset_b, delay_b), start_b.wrapping_sub(50), 1_000),
+        ];
+        let line = locked(offset);
+        let mut block = vec![7.0f32; frames * 6];
+        // Smaller than the block: the rings are read in pieces.
+        let mut scratch = vec![0.0f32; 2 * 64];
+        let skipped = assemble_inputs(
+            &line,
+            &mut feeds,
+            6,
+            first,
+            frames,
+            &mut block,
+            &mut scratch,
+        );
+        assert_eq!(skipped, 0);
+        for (i, frame) in block.as_chunks::<6>().0.iter().enumerate() {
+            let ts_a = start_a.wrapping_add(i as u32);
+            let ts_b = start_b.wrapping_add(i as u32);
+            let want = [
+                value(0, ts_a, 0),
+                value(0, ts_a, 1),
+                0.0,
+                0.0,
+                value(1, ts_b, 0),
+                value(1, ts_b, 1),
+            ];
+            assert_eq!(*frame, want, "card frame {}", first + i as u64);
+        }
+    }
+
+    #[test]
+    fn inputs_are_silent_while_settling_and_where_nothing_was_received() {
+        let mut feeds = [feed(0, 0, (0, 0), 1_000, 100)];
+        let mut block = vec![7.0f32; 64 * 6];
+        let mut scratch = vec![0.0f32; 2 * 64];
+        assemble_inputs(
+            &Line::new(),
+            &mut feeds,
+            6,
+            1_000,
+            64,
+            &mut block,
+            &mut scratch,
+        );
+        assert!(block.iter().all(|&s| s == 0.0));
+        // Locked, but the ring holds nothing for these frames.
+        block.fill(7.0);
+        assemble_inputs(
+            &locked(0),
+            &mut feeds,
+            6,
+            5_000,
+            64,
+            &mut block,
+            &mut scratch,
+        );
+        assert!(block.iter().all(|&s| s == 0.0));
+        // And it is heard once locked where the ring holds it.
+        assemble_inputs(
+            &locked(0),
+            &mut feeds,
+            6,
+            1_000,
+            64,
+            &mut block,
+            &mut scratch,
+        );
+        assert_eq!(block[0], value(0, 1_000, 0));
+    }
+
+    #[test]
+    fn a_feed_wider_than_the_scratch_is_silent_and_counted() {
+        let mut feeds = [
+            feed(0, 0, (0, 0), 1_000, 100),
+            feed(1, 2, (0, 0), 1_000, 100),
+        ];
+        let mut block = vec![7.0f32; 64 * 6];
+        // Less than one frame of a two-channel feed.
+        let mut scratch = vec![0.0f32; 1];
+        let skipped = assemble_inputs(
+            &locked(0),
+            &mut feeds,
+            6,
+            1_000,
+            64,
+            &mut block,
+            &mut scratch,
+        );
+        assert_eq!(skipped, 2);
+        assert!(block.iter().all(|&s| s == 0.0));
+    }
+
+    fn output(frame: u64, channel: usize) -> f32 {
+        (frame % 1_000_000) as f32 + 1.0 + channel as f32 * 0.25
+    }
+
+    fn outputs(first: u64, frames: usize, channels: usize) -> Vec<f32> {
+        (0..frames as u64)
+            .flat_map(|i| (0..channels).map(move |c| output(first + i, c)))
+            .collect()
+    }
+
+    #[test]
+    fn history_gives_back_what_was_pushed_by_frame_and_channel() {
+        let mut history = OutputHistory::new(256);
+        let capacity = history.samples.capacity();
+        let mut out = vec![9.0f32; 40 * 2];
+        assert_eq!(history.take(0, 40, 0, 2, &mut out), 0);
+        assert!(out.iter().all(|&s| s == 0.0));
+
+        history.push(1_000, 4, &outputs(1_000, 100, 4));
+        history.push(1_100, 4, &outputs(1_100, 100, 4));
+        out.fill(9.0);
+        // 10 frames from before the first held, 30 held.
+        assert_eq!(history.take(990, 40, 1, 2, &mut out), 30);
+        for (i, frame) in out.as_chunks::<2>().0.iter().enumerate() {
+            let at = 990 + i as u64;
+            let want = if at < 1_000 {
+                [0.0, 0.0]
+            } else {
+                [output(at, 1), output(at, 2)]
+            };
+            assert_eq!(*frame, want, "frame {at}");
+        }
+        // Not read from the card yet.
+        assert_eq!(history.take(1_190, 40, 0, 2, &mut out), 10);
+        assert_eq!(out[18..20], [output(1_199, 0), output(1_199, 1)]);
+        assert!(out[20..].iter().all(|&s| s == 0.0));
+        // Channels the card's output does not have.
+        out.fill(9.0);
+        assert_eq!(history.take(1_100, 40, 3, 2, &mut out), 0);
+        assert!(out.iter().all(|&s| s == 0.0));
+        // Negative frames are never held.
+        assert_eq!(history.take(-20, 40, 0, 2, &mut out), 0);
+        // Nor frames past the last a frame number can name.
+        out.fill(9.0);
+        assert_eq!(history.take(i64::MAX - 5, 40, 0, 2, &mut out), 0);
+        assert!(out.iter().all(|&s| s == 0.0));
+
+        // Pushed on until the first frames are too old.
+        let mut at = 1_200u64;
+        while at < 1_000 + HISTORY_FRAMES as u64 + 500 {
+            history.push(at, 4, &outputs(at, 480, 4));
+            at += 480;
+        }
+        let oldest = at - HISTORY_FRAMES as u64;
+        out.fill(9.0);
+        assert_eq!(history.take(oldest as i64 - 10, 40, 0, 2, &mut out), 30);
+        assert!(out[..20].iter().all(|&s| s == 0.0));
+        assert_eq!(out[20..22], [output(oldest, 0), output(oldest, 1)]);
+        assert_eq!(
+            out[78..80],
+            [output(oldest + 29, 0), output(oldest + 29, 1)]
+        );
+        // One push longer than the history keeps its end.
+        history.push(at, 4, &outputs(at, HISTORY_FRAMES + 100, 4));
+        let end = at + HISTORY_FRAMES as u64 + 100;
+        assert_eq!(
+            history.take(
+                (end - HISTORY_FRAMES as u64) as i64 - 1,
+                2,
+                0,
+                2,
+                &mut out[..4]
+            ),
+            1
+        );
+        assert_eq!(
+            out[..4],
+            [
+                0.0,
+                0.0,
+                output(end - HISTORY_FRAMES as u64, 0),
+                output(end - HISTORY_FRAMES as u64, 1)
+            ]
+        );
+        assert_eq!(history.samples.capacity(), capacity);
+    }
+
+    #[test]
+    fn history_restarts_on_a_gap_or_a_new_width() {
+        let mut history = OutputHistory::new(256);
+        let capacity = history.samples.capacity();
+        let mut out = vec![9.0f32; 20 * 2];
+        history.push(0, 256, &outputs(0, 100, 256));
+        assert_eq!(history.take(80, 20, 254, 2, &mut out), 20);
+        assert_eq!(out[..2], [output(80, 254), output(80, 255)]);
+        // A new width restarts at its first frame.
+        history.push(100, 2, &outputs(100, 100, 2));
+        assert_eq!(history.take(90, 20, 0, 2, &mut out), 10);
+        assert!(out[..20].iter().all(|&s| s == 0.0));
+        assert_eq!(out[20..22], [output(100, 0), output(100, 1)]);
+        assert_eq!(history.take(100, 20, 254, 2, &mut out), 0);
+        // A gap restarts too: what came before is gone.
+        history.push(500, 2, &outputs(500, 100, 2));
+        assert_eq!(history.take(190, 20, 0, 2, &mut out), 0);
+        assert_eq!(history.take(500, 20, 0, 2, &mut out), 20);
+        assert_eq!(out[38..40], [output(519, 0), output(519, 1)]);
+        assert_eq!(history.samples.capacity(), capacity);
+        // Too wide for the history: nothing is held.
+        let mut small = OutputHistory::new(2);
+        small.push(0, 4, &outputs(0, 10, 4));
+        assert_eq!(small.take(0, 10, 0, 2, &mut out[..20]), 0);
+    }
+}

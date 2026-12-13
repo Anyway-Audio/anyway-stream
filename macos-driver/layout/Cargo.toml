@@ -1,9 +1,14 @@
 [package]
 name = "paradiso-card-layout"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 edition = "2021"
 license = "MPL-2.0"
 description = "Shared-memory layout of the Paradiso virtual sound card"
-publish = false
+repository = "https://github.com/TheChaseFiore/paradiso"
+
+# docs.rs builds on Linux by default; this crate is for macOS.
+[package.metadata.docs.rs]
+default-target = "aarch64-apple-darwin"
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
 
 [dependencies]
