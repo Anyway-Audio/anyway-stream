@@ -284,19 +284,31 @@ impl ReceiveSession {
                     // before the sound card needs it.
                     crate::realtime::promote_current_thread(1_000_000, 100_000);
                     let mut buf = [0u8; 2048];
+                    // Whether the failure is set, so that its lock is
+                    // taken only when that changes, not for every packet.
+                    let mut failing = false;
                     while !stop.load(Ordering::Relaxed) {
-                        let received = match net::recv_timestamped(&socket, &mut buf) {
+                        let result = net::recv_timestamped(&socket, &mut buf);
+                        // A read that timed out did not fail: the socket
+                        // works, and the stream is only silent.
+                        let failed = match &result {
+                            Err(error) if !net::is_timeout(error) => Some(error.to_string()),
+                            _ => None,
+                        };
+                        if failed.is_some() || failing {
+                            failing = failed.is_some();
+                            *recover(&failure) = failed;
+                        }
+                        let received = match result {
                             Ok(received) => received,
                             Err(error) if net::is_timeout(&error) => continue,
-                            Err(error) => {
-                                *recover(&failure) = Some(error.to_string());
+                            Err(_) => {
                                 // Not a spin: a socket that stays broken is
                                 // asked again every 50 ms.
                                 std::thread::sleep(Duration::from_millis(50));
                                 continue;
                             }
                         };
-                        *recover(&failure) = None;
                         let (length, arrival) = (received.length, received.arrival_ns);
                         let arrival_timestamp = clock
                             .clock()
