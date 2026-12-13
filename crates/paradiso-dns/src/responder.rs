@@ -143,166 +143,7 @@ use crate::message::{
     TYPE_NSEC, TYPE_SRV, TYPE_TXT,
 };
 use crate::name::Name;
-
-// ---------------------------------------------------------------------
-// Shared with the browser. The project manager's ruling: the browser's
-// shape wins and moves to a module `paradiso_dns::sd`; these are made to
-// that description, so that switching to it is deleting this block.
-// ---------------------------------------------------------------------
-
-/// An interface, by the index the operating system gives it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct IfIndex(pub u32);
-
-/// The multicast DNS port (RFC 6762 §3).
-pub const MDNS_PORT: u16 = 5353;
-/// The IPv4 multicast DNS group (RFC 6762 §3).
-pub const MDNS_GROUP_V4: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
-
-/// Why a [`ServiceType`] could not be made.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ServiceTypeError {
-    /// Not `_name._tcp` or `_name._udp` (RFC 6763 §7).
-    BadService,
-    /// An empty domain, or one so long that an instance of 63 bytes
-    /// would not make a name of at most 255.
-    BadDomain,
-    /// A subtype of no bytes or more than 63, or too long for its name.
-    BadSubtype,
-}
-
-impl fmt::Display for ServiceTypeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            ServiceTypeError::BadService => "service type is not _name._tcp or _name._udp",
-            ServiceTypeError::BadDomain => "domain empty or too long",
-            ServiceTypeError::BadSubtype => "subtype empty or too long",
-        })
-    }
-}
-
-impl core::error::Error for ServiceTypeError {}
-
-/// A DNS-SD service type: `_oca._tcp` in `local`, perhaps narrowed to a
-/// subtype (RFC 6763 §4.1, §7.1). Always valid: made only by
-/// [`ServiceType::new`] and [`ServiceType::with_subtype`], which check.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServiceType {
-    service: Name,
-    subtype: Option<String>,
-    domain: Name,
-    /// `<service>.<domain>`.
-    name: Name,
-    /// `<subtype>._sub.<service>.<domain>`.
-    subtype_name: Option<Name>,
-}
-
-impl ServiceType {
-    /// `service`, such as `_oca._tcp`, in `domain`, such as `local`:
-    /// two labels, the first `_` and at least one more byte, the second
-    /// `_tcp` or `_udp` (RFC 6763 §7); a domain such that an instance
-    /// name of 63 bytes still makes a name of at most 255 bytes.
-    pub fn new(service: &str, domain: &str) -> Result<Self, ServiceTypeError> {
-        let service = Name::new(service).map_err(|_| ServiceTypeError::BadService)?;
-        let labels: Vec<&[u8]> = service.labels().collect();
-        let [first, second] = labels.as_slice() else {
-            return Err(ServiceTypeError::BadService);
-        };
-        if first.len() < 2
-            || first.first() != Some(&b'_')
-            || !(second.eq_ignore_ascii_case(b"_tcp") || second.eq_ignore_ascii_case(b"_udp"))
-        {
-            return Err(ServiceTypeError::BadService);
-        }
-        let domain = Name::new(domain).map_err(|_| ServiceTypeError::BadDomain)?;
-        if domain.is_root() {
-            return Err(ServiceTypeError::BadDomain);
-        }
-        let name = Name::from_labels(service.labels().chain(domain.labels()))
-            .map_err(|_| ServiceTypeError::BadDomain)?;
-        // The longest instance must fit in front of it.
-        let longest = [b'x'; MAX_LABEL];
-        Name::from_labels(core::iter::once(&longest[..]).chain(name.labels()))
-            .map_err(|_| ServiceTypeError::BadDomain)?;
-        Ok(ServiceType {
-            service,
-            subtype: None,
-            domain,
-            name,
-            subtype_name: None,
-        })
-    }
-
-    /// The same type narrowed to a subtype of 1 to 63 bytes (RFC 6763
-    /// §7.1): instances are also listed under
-    /// `<subtype>._sub.<service>.<domain>`.
-    pub fn with_subtype(mut self, subtype: &str) -> Result<Self, ServiceTypeError> {
-        if subtype.is_empty() || subtype.len() > MAX_LABEL {
-            return Err(ServiceTypeError::BadSubtype);
-        }
-        let head: [&[u8]; 2] = [subtype.as_bytes(), b"_sub"];
-        let name = Name::from_labels(head.into_iter().chain(self.name.labels()))
-            .map_err(|_| ServiceTypeError::BadSubtype)?;
-        self.subtype = Some(String::from(subtype));
-        self.subtype_name = Some(name);
-        Ok(self)
-    }
-
-    /// The two labels, `_oca._tcp`.
-    pub fn service(&self) -> &Name {
-        &self.service
-    }
-
-    /// The subtype label, if any.
-    pub fn subtype(&self) -> Option<&str> {
-        self.subtype.as_deref()
-    }
-
-    /// The domain, `local`.
-    pub fn domain(&self) -> &Name {
-        &self.domain
-    }
-
-    /// The name instances are listed under: `<service>.<domain>`.
-    pub fn name(&self) -> &Name {
-        &self.name
-    }
-
-    /// The subtype's name, `<subtype>._sub.<service>.<domain>`, if any.
-    pub fn subtype_name(&self) -> Option<&Name> {
-        self.subtype_name.as_ref()
-    }
-}
-
-/// A packet to send.
-///
-/// Non-exhaustive: made by [`Transmit::new`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Transmit {
-    /// The interface to send it on.
-    pub interface: IfIndex,
-    /// Where to: the group, `224.0.0.251:5353`, or one asker.
-    pub to: SocketAddr,
-    /// The message.
-    pub bytes: Vec<u8>,
-}
-
-impl Transmit {
-    /// A packet for `to` on `interface`.
-    pub fn new(interface: IfIndex, to: SocketAddr, bytes: Vec<u8>) -> Self {
-        Transmit {
-            interface,
-            to,
-            bytes,
-        }
-    }
-}
-
-// ---------------------------------------------------------------------
-// The responder's own.
-// ---------------------------------------------------------------------
+use crate::sd::{IfIndex, ServiceType, Transmit, MDNS_GROUP_V4, MDNS_PORT};
 
 /// The TTL, in seconds, of records named for the host or holding its
 /// name: A, SRV and the NSEC records here (RFC 6762 §10).
@@ -893,7 +734,7 @@ impl Service {
     }
 
     fn type_name(&self) -> &Name {
-        self.spec.service.name()
+        self.spec.service.instance_parent()
     }
 }
 
@@ -1257,7 +1098,12 @@ fn service_records(service: &Service, host: &Name, kind: Kind) -> Vec<Record> {
             SERVICE_TTL,
             RecordData::Ptr(instance.clone()),
         ),
-        Kind::SubtypePtr => match service.spec.service.subtype_name() {
+        Kind::SubtypePtr => match service
+            .spec
+            .service
+            .subtype()
+            .map(|_| service.spec.service.browse_name())
+        {
             Some(subtype) => Record::new(
                 subtype.clone(),
                 SERVICE_TTL,
@@ -1564,9 +1410,14 @@ impl Responder {
         if spec.instance.is_empty() || spec.instance.len() > MAX_LABEL {
             return Err(ResponderError::BadInstance);
         }
-        let type_name = spec.service.name().clone();
+        let type_name = spec.service.instance_parent().clone();
         let name =
             Name::instance(&spec.instance, &type_name).map_err(|_| ResponderError::BadInstance)?;
+        // Every name a rename can make must fit under the type, or a
+        // conflict would leave no name to move to.
+        let (base, _) = numbered(&spec.instance);
+        Name::instance(&instance_text(base, u32::MAX), &type_name)
+            .map_err(|_| ResponderError::BadInstance)?;
         if self.services.iter().flatten().any(|s| s.claim.name == name) {
             return Err(ResponderError::BadInstance);
         }

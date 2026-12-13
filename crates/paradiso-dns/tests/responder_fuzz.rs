@@ -9,9 +9,8 @@
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
-use paradiso_dns::responder::{
-    IfIndex, Responder, ResponderLimits, ServiceSpec, ServiceType, Transmit, HOST_TTL,
-};
+use paradiso_dns::responder::{Responder, ResponderLimits, ServiceSpec, HOST_TTL};
+use paradiso_dns::sd::{IfIndex, ServiceType, Transmit};
 use paradiso_dns::{
     Edns, Message, Name, Question, Record, RecordData, Txt, TYPE_A, TYPE_ANY, TYPE_NSEC, TYPE_PTR,
     TYPE_SRV, TYPE_TXT,

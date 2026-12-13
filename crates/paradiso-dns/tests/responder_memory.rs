@@ -9,9 +9,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
-use paradiso_dns::responder::{
-    IfIndex, Responder, ResponderError, ResponderLimits, ServiceSpec, ServiceType,
-};
+use paradiso_dns::responder::{Responder, ResponderError, ResponderLimits, ServiceSpec};
+use paradiso_dns::sd::{IfIndex, ServiceType};
 use paradiso_dns::{Message, Name, Question, Txt, TYPE_ANY, TYPE_PTR};
 
 struct Counting;

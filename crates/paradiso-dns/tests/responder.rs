@@ -10,9 +10,9 @@
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 use paradiso_dns::responder::{
-    IfIndex, Responder, ResponderError, ResponderEvent, ResponderLimits, ServiceSpec, ServiceType,
-    ServiceTypeError, Transmit, HOST_TTL, SERVICE_TTL,
+    Responder, ResponderError, ResponderEvent, ResponderLimits, ServiceSpec, HOST_TTL, SERVICE_TTL,
 };
+use paradiso_dns::sd::{IfIndex, ServiceType, Transmit};
 use paradiso_dns::{
     Message, Name, Question, Record, RecordData, Txt, TYPE_A, TYPE_AAAA, TYPE_ANY, TYPE_NSEC,
     TYPE_PTR, TYPE_SRV, TYPE_TXT,
@@ -976,26 +976,29 @@ fn registration_is_checked_and_bounded() {
     limits.max_services = 2;
     let mut r = Responder::new(name("amp-1.local"), 1, limits).unwrap();
     // The type is checked where it is made (RFC 6763 §7).
+    // The type's own rules are `sd`'s.
+    assert!(ServiceType::new("oca._tcp", "local").is_err());
+    assert!(ServiceType::new("_oca._tcp", "").is_err());
+    assert!(oca().with_subtype(&"s".repeat(64)).is_err());
+    // A type with no room under it for the longest name a rename makes.
+    // "Mix" fits under it (247 bytes); "Mix (4294967295)" would not.
+    let domain = [
+        &"d".repeat(63)[..],
+        &"d".repeat(63),
+        &"d".repeat(63),
+        &"e".repeat(40),
+    ]
+    .join(".");
+    let crowded = ServiceType::new("_oca._tcp", &domain).unwrap();
+    assert!(Name::instance("Mix", crowded.instance_parent()).is_ok());
     assert_eq!(
-        ServiceType::new("oca._tcp", "local"),
-        Err(ServiceTypeError::BadService)
-    );
-    assert_eq!(
-        ServiceType::new("_oca._sctp", "local"),
-        Err(ServiceTypeError::BadService)
-    );
-    assert_eq!(
-        ServiceType::new("_oca._tcp", ""),
-        Err(ServiceTypeError::BadDomain)
-    );
-    assert_eq!(
-        oca().with_subtype(&"s".repeat(64)),
-        Err(ServiceTypeError::BadSubtype)
+        r.register(ServiceSpec::new("Mix", crowded, 1), 0),
+        Err(ResponderError::BadInstance)
     );
     let sub = oca().with_subtype("_amp").unwrap();
     assert_eq!(sub.subtype(), Some("_amp"));
-    assert_eq!(sub.name(), &name("_oca._tcp.local"));
-    assert_eq!(sub.subtype_name(), Some(&name("_amp._sub._oca._tcp.local")));
+    assert_eq!(sub.instance_parent(), &name("_oca._tcp.local"));
+    assert_eq!(sub.browse_name(), &name("_amp._sub._oca._tcp.local"));
     assert_eq!(
         r.register(ServiceSpec::new("", oca(), 1), 0),
         Err(ResponderError::BadInstance)

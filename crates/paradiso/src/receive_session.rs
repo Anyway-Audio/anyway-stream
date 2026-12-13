@@ -17,7 +17,7 @@ use crate::clock::{ClockSource, MediaClock};
 use crate::net;
 use crate::proto::sdp::{RefClock, StreamInfo};
 use crate::ptp_service::PtpService;
-use crate::receiver::{Receiver, ReceiverConfig, ReceiverStats};
+use crate::receiver::{CountsReader, ReceiveCounts, Receiver, ReceiverConfig, ReceiverStats};
 use crate::ring::RingReader;
 use crate::stream_clock::{SharedStreamClock, StreamClock};
 
@@ -187,6 +187,7 @@ pub struct ReceiveSession {
     read_behind_frames: u32,
     reader: RingReader,
     receiver: Arc<Mutex<Receiver>>,
+    counts: CountsReader,
     running_late: Arc<AtomicU32>,
     settled: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -280,8 +281,10 @@ impl ReceiveSession {
             capacity_frames: (rate as usize / if stream_timed { 1 } else { 2 })
                 .max(read_behind_frames as usize * 2),
         });
-        // Audio is read without this lock; it guards only the counters.
+        // Audio is read without this lock, and the counts can be; it
+        // guards only the old counters.
         let reader = receiver.reader();
+        let counts = receiver.counts_reader();
         let receiver = Arc::new(Mutex::new(receiver));
 
         let socket = net::open_receiver(stream.destination, stream.port, interface, true)?;
@@ -358,6 +361,7 @@ impl ReceiveSession {
             read_behind_frames,
             reader,
             receiver,
+            counts,
             running_late,
             settled,
             stop,
@@ -407,9 +411,26 @@ impl ReceiveSession {
         self.settled.load(Ordering::Relaxed)
     }
 
-    /// What has arrived so far.
+    /// What has arrived so far. Takes the lock the receiving thread takes
+    /// for each packet; [`ReceiveSession::counts`] does not.
     pub fn stats(&self) -> ReceiverStats {
         recover(&self.receiver).stats()
+    }
+
+    /// What has arrived so far, with loss, lateness, duplicates and the
+    /// sender's restarts told apart (see [`ReceiveCounts`]). Read without
+    /// the lock the receiving thread takes for each packet: the thread
+    /// publishes the counts after each packet and this reads the last set
+    /// whole, never waiting for that thread.
+    pub fn counts(&self) -> ReceiveCounts {
+        self.counts.read()
+    }
+
+    /// A reader of [`ReceiveSession::counts`] to keep on another thread;
+    /// it goes on working after the session is dropped (the counts then
+    /// stay as they were).
+    pub fn counts_reader(&self) -> CountsReader {
+        self.counts.clone()
     }
 
     /// The earliest and latest packets since last asked, in frames.
@@ -517,6 +538,34 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
             assert!(error.to_string().contains("channels"), "{error}");
         }
+    }
+
+    #[test]
+    fn the_counts_are_read_without_the_receivers_lock() {
+        // Joins a group, on the loopback interface and not on a real one.
+        let interface = Ipv4Addr::LOCALHOST;
+        let mut stream = wide_stream(2);
+        stream.destination = Ipv4Addr::new(239, 69, 250, 11);
+        let session =
+            match ReceiveSession::start(interface, &stream, None, ReceiveOptions::default()) {
+                Ok(session) => session,
+                Err(error) => {
+                    eprintln!("no multicast here ({error}): skipped");
+                    return;
+                }
+            };
+        // Hold the lock the receiving thread takes for each packet, and
+        // read the counts from another thread meanwhile.
+        let held = recover(&session.receiver);
+        let reader = session.counts_reader();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(reader.read()).unwrap());
+        let counts = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the counts waited for the receiver's lock");
+        assert_eq!(counts.packets, 0);
+        drop(held);
+        assert_eq!(session.counts(), counts);
     }
 
     #[test]

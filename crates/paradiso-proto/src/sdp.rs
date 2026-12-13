@@ -367,13 +367,28 @@ impl StreamInfo {
         self.frames_per_packet as u64 * 1_000_000 / self.sample_rate as u64
     }
 
-    fn ptime(&self) -> String {
+    /// Writes the packet time in milliseconds as `a=ptime:` gives it: "1",
+    /// or "0.25", with no trailing zeros.
+    fn write_ptime(&self, out: &mut dyn fmt::Write) -> fmt::Result {
         let us = self.packet_time_us();
         if us.is_multiple_of(1000) {
-            return (us / 1000).to_string();
+            return write!(out, "{}", us / 1000);
         }
-        let text = format!("{:.3}", us as f64 / 1000.0);
-        text.trim_end_matches('0').to_string()
+        // Three decimals at most, the last zeros dropped: `us` is whole,
+        // so the digits are exact.
+        let (whole, mut micros, mut digits) = (us / 1000, us % 1000, 3);
+        while micros % 10 == 0 {
+            micros /= 10;
+            digits -= 1;
+        }
+        write!(out, "{whole}.{micros:0digits$}")
+    }
+
+    #[cfg(test)]
+    fn ptime(&self) -> String {
+        let mut text = String::new();
+        self.write_ptime(&mut text).unwrap();
+        text
     }
 
     /// Records that the stream's PTP clock now comes from `grandmaster`.
@@ -403,34 +418,56 @@ impl StreamInfo {
 
     /// Writes the description in the form AES67 devices expect.
     pub fn to_sdp(&self) -> String {
-        let mut sdp = String::from("v=0\r\n");
-        sdp += &self.origin_line();
-        sdp += &format!("s={}\r\n", self.name);
-        sdp += &format!("c=IN IP4 {}/{}\r\n", self.destination, self.ttl);
-        sdp += "t=0 0\r\n";
-        sdp += &format!("m=audio {} RTP/AVP {}\r\n", self.port, self.payload_type);
-        sdp += &format!(
+        let mut sdp = String::new();
+        // Writing to a `String` does not fail.
+        let _ = self.write_sdp(&mut sdp);
+        sdp
+    }
+
+    /// Writes the same description as [`StreamInfo::to_sdp`] to `out`,
+    /// piece by piece: into a fixed buffer, it needs no allocation. Stops
+    /// with an error, leaving a part written, if `out` does.
+    pub fn write_sdp(&self, out: &mut dyn fmt::Write) -> fmt::Result {
+        write!(out, "v=0\r\n")?;
+        write!(
+            out,
+            "o=- {} {} IN IP4 {}\r\n",
+            self.session_id, self.session_version, self.origin
+        )?;
+        write!(out, "s={}\r\n", self.name)?;
+        write!(out, "c=IN IP4 {}/{}\r\n", self.destination, self.ttl)?;
+        write!(out, "t=0 0\r\n")?;
+        write!(
+            out,
+            "m=audio {} RTP/AVP {}\r\n",
+            self.port, self.payload_type
+        )?;
+        write!(
+            out,
             "a=rtpmap:{} {}/{}/{}\r\n",
             self.payload_type,
             self.encoding.name(),
             self.sample_rate,
             self.channels
-        );
-        sdp += "a=recvonly\r\n";
-        sdp += &format!("a=ptime:{}\r\n", self.ptime());
+        )?;
+        write!(out, "a=recvonly\r\n")?;
+        write!(out, "a=ptime:")?;
+        self.write_ptime(out)?;
+        write!(out, "\r\n")?;
         if self.ref_clock != RefClock::Unknown {
-            sdp += &format!("a=ts-refclk:{}\r\n", self.ref_clock);
+            write!(out, "a=ts-refclk:{}\r\n", self.ref_clock)?;
         }
         if let Some(offset) = self.media_clock_offset {
-            sdp += &format!("a=mediaclk:direct={offset}\r\n");
+            write!(out, "a=mediaclk:direct={offset}\r\n")?;
         }
         if let Some(source) = self.source {
-            sdp += &format!(
+            write!(
+                out,
                 "a=source-filter: incl IN IP4 {} {}\r\n",
                 self.destination, source
-            );
+            )?;
         }
-        sdp
+        Ok(())
     }
 }
 

@@ -47,10 +47,20 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Lints, with the PipeWire card
         run: cargo clippy --workspace --all-targets --features paradiso-cli/pipewire -- -D warnings
+      # The tests that send multicast (crates/paradiso/tests/sessions.rs)
+      # are told to use the loopback interface: with the variable unset they
+      # probe it and, if multicast does not work there, skip themselves and
+      # pass, so that a broken loopback would go unnoticed. Set, they fail.
       - name: Tests, with the PipeWire card
         run: cargo test --workspace --features paradiso-cli/pipewire
+        env:
+          PARADISO_TEST_INTERFACE: 127.0.0.1
       - name: paradiso-dns builds without the standard library
         run: cargo build -p paradiso-dns --target thumbv7em-none-eabihf
+      - name: Docs
+        run: cargo doc -p paradiso --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
 
   macos:
     name: macOS (with the sound card)
@@ -68,14 +78,22 @@ jobs:
             macos-driver
       - name: Lints
         run: cargo clippy --workspace --all-targets -- -D warnings
-      # Five tests in crates/paradiso/tests/sessions.rs send a stream to a
+      # Six tests in crates/paradiso/tests/sessions.rs send a stream to a
       # multicast group and expect to hear it on the same interface. GitHub's
       # macOS runners do not deliver that, so they are left out here; the
       # Linux job runs them, and so does a Mac on a real network.
+      # The ones that are not left out (the rest of sessions.rs) are told to
+      # use the loopback interface, so that they neither skip themselves nor
+      # touch the runner's network. UNVERIFIED on this runner until CI
+      # has run: if multicast on loopback does not work on macOS, they
+      # fail here and the list above needs them too.
       - name: Tests
+        env:
+          PARADISO_TEST_INTERFACE: 127.0.0.1
         run: >
           cargo test --workspace --no-fail-fast --
           --skip a_tone_sent_is_received
+          --skip a_senders_rejoin_is_counted_as_a_restart_and_its_silence_said
           --skip a_stall_is_rejoined_without_a_burst
           --skip a_stream_is_withdrawn_once_however_it_ends
           --skip a_sent_stream_is_found_and_lost
