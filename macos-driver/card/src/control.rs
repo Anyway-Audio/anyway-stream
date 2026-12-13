@@ -170,9 +170,18 @@ fn device() -> Result<u32, ControlError> {
             &mut dev as *mut u32 as *mut c_void,
         );
         CFRelease(uid);
-        if st != 0 || dev == 0 {
-            return Err(ControlError::NotInstalled);
-        }
+        device_from(st, dev)
+    }
+}
+
+/// The answer of the UID lookup: a non-zero status is Core Audio's error;
+/// a successful call that found no device (id 0) means not installed.
+fn device_from(st: i32, dev: u32) -> Result<u32, ControlError> {
+    if st != 0 {
+        Err(ControlError::CoreAudio(st))
+    } else if dev == 0 {
+        Err(ControlError::NotInstalled)
+    } else {
         Ok(dev)
     }
 }
@@ -230,6 +239,14 @@ mod tests {
         assert_eq!(status_text(fcc(b"who?") as i32), "'who?' (2003332927)");
         assert_eq!(status_text(-50), "-50");
         assert_eq!(status_text(0), "0");
+    }
+
+    #[test]
+    fn lookup_answers() {
+        assert_eq!(device_from(0, 77), Ok(77));
+        assert_eq!(device_from(0, 0), Err(ControlError::NotInstalled));
+        assert_eq!(device_from(-50, 0), Err(ControlError::CoreAudio(-50)));
+        assert_eq!(device_from(-50, 9), Err(ControlError::CoreAudio(-50)));
     }
 
     #[test]

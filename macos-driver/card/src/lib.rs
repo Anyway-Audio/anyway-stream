@@ -16,6 +16,10 @@
 //! [`AttachError::Busy`] and the ring calls keep returning `Reconfigured`
 //! until a later `reattach` succeeds.
 //!
+//! [`Card::reattach`] can block for about a second (it waits for a channel
+//! change to settle) and makes system calls, so keep it off a real-time
+//! thread, unlike the ring calls.
+//!
 //! # Contracts for an owner
 //!
 //! - Write input from one thread only, each frame at most once per
