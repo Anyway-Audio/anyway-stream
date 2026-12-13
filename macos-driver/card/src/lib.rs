@@ -35,8 +35,9 @@
 //! target is not applied and the rate in [`Status::ppm`] stays where it was.
 //! So an owner that publishes its own fixed line (with
 //! [`Card::publish_target`]) while the card is idle will find the card that
-//! far off the line when IO starts, and the card then chases it at up to
-//! 1000 ppm until it catches up. [`Card::publish_clock`] does not have this
+//! far off the line when IO starts, and the card then chases it, at up to
+//! 100 ppm off the line's ratio (the plug-in's `MAX_CORRECTION_PPM`, reached
+//! and left by its 20 ppm a period slew limit), until it catches up. [`Card::publish_clock`] does not have this
 //! problem, since it draws the line through the card's current frame.
 //!
 //! [`control`] talks to the installed card through Core Audio.

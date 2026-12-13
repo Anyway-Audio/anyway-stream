@@ -4,12 +4,14 @@
 //! compare-and-swap on it, so two claimants cannot both win. A claim over
 //! someone else's id succeeds only when that process is gone or its
 //! heartbeat (stamped by `publish_target`, and by a fresh claim) is older
-//! than [`OWNER_SILENT_SECS`].
+//! than [`OWNER_SILENT_SECS`] or stamped in the future (more than
+//! [`HEARTBEAT_AHEAD_SECS`](crate::HEARTBEAT_AHEAD_SECS) ahead).
 //!
 //! Not for the real-time thread: `claim` calls the caller's `alive`.
 
 use std::sync::atomic::Ordering;
 
+use crate::clock::heartbeat_fresh;
 use crate::region::Region;
 
 /// An owner whose heartbeat is older than this many seconds may be replaced.
@@ -24,7 +26,8 @@ pub struct Busy {
 impl Region {
     /// Tries to make `pid` (not 0) the owner. Succeeds if there is no owner,
     /// the owner is `pid` already, `alive(owner)` is false, or the owner's
-    /// heartbeat is more than [`OWNER_SILENT_SECS`] older than `now_ticks`.
+    /// heartbeat is more than [`OWNER_SILENT_SECS`] older than `now_ticks`
+    /// or more than a millisecond ahead of it.
     /// A fresh claim stamps the heartbeat with `now_ticks`; one that replaces
     /// another owner also unsets that owner's clock target. It publishes none.
     pub fn claim(
@@ -39,8 +42,12 @@ impl Region {
         loop {
             let cur = owner.load(Ordering::Acquire);
             let silent = || {
-                now_ticks.saturating_sub(self.heartbeat()) as f64
-                    > OWNER_SILENT_SECS * ticks_per_second
+                !heartbeat_fresh(
+                    self.heartbeat(),
+                    now_ticks,
+                    ticks_per_second,
+                    OWNER_SILENT_SECS,
+                )
             };
             let free = cur == 0 || cur == u64::from(pid) || !alive(cur as u32) || silent();
             if !free {
@@ -170,6 +177,24 @@ mod tests {
         );
         assert_eq!(r.claim(200, T0 + secs(2.1), TPS, live), Ok(()));
         assert_eq!(r.owner(), Some(200));
+    }
+
+    #[test]
+    fn owner_with_a_heartbeat_from_the_future_is_replaced() {
+        let (_b, r) = region();
+        // The owner stamped its claim 100 s ahead of the claimant's clock.
+        r.claim(100, T0 + secs(100.0), TPS, live).unwrap();
+        assert_eq!(r.claim(200, T0, TPS, live), Ok(()));
+        assert_eq!(r.owner(), Some(200));
+    }
+
+    #[test]
+    fn owner_a_moment_ahead_is_not_replaced() {
+        let (_b, r) = region();
+        // Two clocks read in close order: up to a millisecond ahead is live.
+        r.claim(100, T0 + secs(0.000_9), TPS, live).unwrap();
+        assert_eq!(r.claim(200, T0, TPS, live), Err(Busy { pid: 100 }));
+        assert_eq!(r.owner(), Some(100));
     }
 
     #[test]
