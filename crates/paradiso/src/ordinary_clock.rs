@@ -98,6 +98,11 @@ pub const SLEW_LIMIT_NS: i64 = 1_000_000;
 /// fifth of the largest drift [`crate::follower`] accepts from a master
 /// (500 ppm). Slower would leave streams off the master's time for
 /// minutes; much faster would look like a rate no real clock has.
+///
+/// What it costs: while a slew lasts, this machine's sends leave, and
+/// carry RTP timestamps, by a time that moves at up to 100 ppm against the
+/// master's and stays up to [`SLEW_LIMIT_NS`] off it until the slew ends.
+/// How a Dante receiver takes that has not been measured (a bench item).
 pub const SLEW_RATE: f64 = 100e-6;
 
 /// Events kept for [`OrdinaryClock::events`]; older ones are dropped.
@@ -163,25 +168,39 @@ pub enum PtpEvent {
     /// (new minus old), at most [`SLEW_LIMIT_NS`]. The time given starts
     /// where it was and moves to the master's at [`SLEW_RATE`], arriving
     /// after `duration_ns`. Nothing jumps and the generation is unchanged:
-    /// running sends and receives carry on.
+    /// running sends and receives carry on. Until it ends, what they send
+    /// is up to `by_ns` off the master's time (see [`SLEW_RATE`]). Only a
+    /// followed time is slewed; a served one never is.
     Slewing { by_ns: i64, duration_ns: i64 },
     /// The time given jumped by `by_ns` (new minus old), more than
     /// [`SLEW_LIMIT_NS`], and [`ClockStatus::generation`] went up by one.
-    /// Running sends and receives must resynchronise to the new time.
+    ///
+    /// Whether to resynchronise is the host's to decide, by the size: in
+    /// Paradiso today a send resynchronises on a jump over 100 ms, a
+    /// receive restarts its cursor on one over 1 s, and the bridge
+    /// resynchronises its line on one over 48 frames (1 ms at 48 kHz).
+    /// Smaller steps they ride through. Do not resynchronise on every step
+    /// just because one was reported.
     TimeStepped { by_ns: i64 },
     /// This clock stopped serving, or will not start, for the reason given;
     /// [`ClockStatus::not_serving`] says the same from then on. Sent when it
     /// happens, not for how the clock was configured: a clock configured to
-    /// follow only says so in its status alone.
+    /// follow only says so in its status alone. No event marks a clash
+    /// clearing: the status stops saying it, and [`PtpEvent::Serving`]
+    /// follows if the clock wins the election again.
     NotServing(NotServing),
 }
 
-/// An event, when it happened (local time), and its number. Numbers start
-/// at 1 and go up by one per event, so a gap means events were missed.
+/// An event, when it happened, and its number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timed {
+    /// When it happened, on this machine's local clock (the time passed to
+    /// the call that noticed it), in nanoseconds.
     pub at_local_ns: i64,
+    /// Its number on the clock that produced it: 1 for the first, then one
+    /// more per event, so a gap means a reader missed events.
     pub sequence: u64,
+    /// What happened.
     pub event: PtpEvent,
 }
 
@@ -211,7 +230,11 @@ impl Slew {
 /// any clock that is configured at all outranks it.
 pub const LAST_RESORT_PRIORITY: u8 = 255;
 
+/// How a clock takes part. Build one with [`ClockConfig::last_resort`],
+/// [`ClockConfig::preferred`] or [`ClockConfig::follow_only`], then change
+/// fields if need be; more fields may come.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct ClockConfig {
     pub domain: u8,
     pub identity: PortIdentity,
@@ -244,6 +267,37 @@ impl ClockConfig {
             priority1: LAST_RESORT_PRIORITY,
             priority2: LAST_RESORT_PRIORITY,
             utc_offset_valid,
+        }
+    }
+
+    /// A clock that may serve, with the priorities given, for when it is
+    /// meant to be master or to stand behind a chosen one (1 to 127 to
+    /// win over devices at their default of 128; 254 to rank behind any
+    /// configured clock but ahead of a [`ClockConfig::last_resort`]). Its
+    /// description is otherwise a last resort's. The UTC offset is not
+    /// announced as valid; set [`ClockConfig::utc_offset_valid`] if it is.
+    /// Cannot fail.
+    pub fn preferred(domain: u8, identity: PortIdentity, priority1: u8, priority2: u8) -> Self {
+        ClockConfig {
+            domain,
+            identity,
+            master_capable: true,
+            priority1,
+            priority2,
+            utc_offset_valid: false,
+        }
+    }
+
+    /// A clock that follows and never serves
+    /// ([`NotServing::FollowOnly`]). Cannot fail.
+    pub fn follow_only(domain: u8, identity: PortIdentity) -> Self {
+        ClockConfig {
+            domain,
+            identity,
+            master_capable: false,
+            priority1: LAST_RESORT_PRIORITY,
+            priority2: LAST_RESORT_PRIORITY,
+            utc_offset_valid: false,
         }
     }
 
@@ -290,15 +344,22 @@ pub struct Transmit {
     pub report: Option<Sent>,
 }
 
+/// A snapshot of a clock for display and for hosts; more fields may come.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct ClockStatus {
     pub role: Role,
     pub identity: ClockIdentity,
     /// State of the following side; meaningful when `role` is `Follower`.
     pub follower: Status,
-    /// Goes up by one each time the time given steps
-    /// ([`PtpEvent::TimeStepped`]), and at no other time: not on a slew,
-    /// not on a change of grandmaster that carries the time on. Starts at 0.
+    /// Goes up by one each time the time given steps by more than
+    /// [`SLEW_LIMIT_NS`] ([`PtpEvent::TimeStepped`]), and at no other time:
+    /// not on a slew, not on a change of grandmaster that carries the time
+    /// on. Starts at 0. A change says the time jumped, not by how much, and
+    /// most jumps it counts are small enough for streams to ride through:
+    /// hosts decide by the size in the event (see
+    /// [`PtpEvent::TimeStepped`] for the thresholds Paradiso uses), not by
+    /// the change alone.
     pub generation: u64,
     /// Why this clock will not become master, if it will not.
     pub not_serving: Option<NotServing>,
@@ -646,7 +707,9 @@ impl OrdinaryClock {
     /// reader keeps its own cursor, so any number of readers see every
     /// event once. Only the last [`EVENTS_KEPT`] are kept: a reader that
     /// falls further behind misses the oldest, which shows as a gap in
-    /// [`Timed::sequence`]. Never fails.
+    /// [`Timed::sequence`]. A cursor belongs to one clock: numbers from
+    /// another `OrdinaryClock`, or from one made anew, do not line up with
+    /// it. Never fails.
     pub fn events(&self, cursor: &mut u64) -> Vec<Timed> {
         let out: Vec<Timed> = self
             .events
@@ -797,17 +860,18 @@ mod tests {
     const PATH_NS: i64 = 80_000;
 
     fn config(last: u8, master_capable: bool, priority1: u8) -> ClockConfig {
-        ClockConfig {
-            domain: 0,
-            identity: PortIdentity {
-                clock: ClockIdentity([0xaa, 0, 0, 0xff, 0xfe, 0, 0, last]),
-                port: 1,
-            },
-            master_capable,
-            priority1,
-            priority2: 128,
-            utc_offset_valid: true,
-        }
+        let identity = PortIdentity {
+            clock: ClockIdentity([0xaa, 0, 0, 0xff, 0xfe, 0, 0, last]),
+            port: 1,
+        };
+        let mut config = if master_capable {
+            ClockConfig::preferred(0, identity, priority1, 128)
+        } else {
+            ClockConfig::follow_only(0, identity)
+        };
+        // As these tests have always expected the Announce flags.
+        config.utc_offset_valid = true;
+        config
     }
 
     fn identity(last: u8) -> PortIdentity {
@@ -1370,6 +1434,43 @@ mod tests {
                 network.time(0) - network.time(1)
             );
         }
+    }
+
+    #[test]
+    fn a_served_time_is_never_slewed() {
+        // A last resort 0.9 ms behind a better master yields and slews; the
+        // better master leaves while the slew is under way.
+        let master_epoch = 5_000_000_000_000;
+        let last_resort = OrdinaryClock::new(
+            ClockConfig::last_resort(0, identity(1), false),
+            ClockModel::fixed(0, master_epoch - 900_000),
+        );
+        let mut network = Network::new(vec![last_resort, ns_clock(2, 100, master_epoch)]);
+        network.running[1] = false;
+        network.run(8.0);
+        network.running[1] = true;
+        while !all_events(&network.clocks[0])
+            .iter()
+            .any(|e| matches!(e, PtpEvent::Slewing { .. }))
+        {
+            network.run(TICK_NS as f64 / 1e9);
+            assert!(network.now < 40_000_000_000, "never slewed");
+        }
+        network.run(1.0);
+        network.running[1] = false;
+        while network.role(0) != Role::Master {
+            network.run(TICK_NS as f64 / 1e9);
+        }
+        // Serving now, part-way through what was a 9 s slew: the time served
+        // runs at the rate followed, and does not move on.
+        let served = network.clocks[0].clock().unwrap();
+        assert!(served.drift.abs() < 1e-6, "drift {}", served.drift);
+        let before = all_events(&network.clocks[0]).len();
+        for _ in 0..(15_000_000_000 / TICK_NS) {
+            network.run(TICK_NS as f64 / 1e9);
+            assert_eq!(network.clocks[0].clock(), Some(served));
+        }
+        assert_eq!(all_events(&network.clocks[0]).len(), before);
     }
 
     #[test]
