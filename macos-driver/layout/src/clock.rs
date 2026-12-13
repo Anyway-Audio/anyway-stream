@@ -8,7 +8,8 @@
 //! the card should be at for any host time. At each zero timestamp the clock
 //! picks the next period's rate: the target's ratio plus a correction that
 //! removes the frame error against the line over about one second, the sum
-//! held within 1 ± [`MAX_PPM`] ppm. Without a target (never published, or the
+//! held within 1 ± [`MAX_PPM`] ppm. A target whose ratio sits at that limit
+//! leaves any phase error uncorrected, by design of the clamp. Without a target (never published, or the
 //! owner's heartbeat older than [`STALE_TICKS_SECS`]) the rate eases back to
 //! the machine's own clock by at most 50 ppm per period. The frame count never
 //! jumps and never restarts.
@@ -79,6 +80,7 @@ pub struct CardClock {
 impl CardClock {
     /// A clock at frame 0 at `now_ticks`, running at 48 kHz.
     pub fn new(now_ticks: u64, ticks_per_second: f64) -> Self {
+        debug_assert!(ticks_per_second.is_finite() && ticks_per_second > 0.0);
         CardClock {
             ticks_per_second,
             host: now_ticks,
@@ -94,6 +96,8 @@ impl CardClock {
 
     /// Steps over every whole period that ended at or before `now_ticks`, at
     /// the rate in force, and picks the next period's rate from `target`.
+    /// The 50 ppm ease toward 48 kHz (no target) happens once per advance that
+    /// crosses a period boundary; an idle gap is stepped at the rate in force.
     /// Returns the latest zero timestamp at or before `now_ticks`. Constant
     /// time however long since the last call.
     pub fn advance(&mut self, now_ticks: u64, target: Option<ClockTarget>) -> CardTime {
