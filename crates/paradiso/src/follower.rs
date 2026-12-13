@@ -36,6 +36,19 @@ const STEP_STRIKES: u32 = 3;
 const DELAY_WINDOW: usize = 16;
 /// Sync measurements needed, with a path delay, to call the clock locked.
 const LOCK_SAMPLES: usize = 8;
+/// Announce intervals without an Announce before a master is dropped:
+/// IEEE 1588-2008 announceReceiptTimeout, whose AES67 media profile
+/// default is 3 (range 2 to 10). TO VERIFY against 1588-2008 9.2.6.11
+/// and AES67-2018 Annex A.
+const ANNOUNCE_RECEIPT_TIMEOUT: i64 = 3;
+/// A foreign master qualifies when this many of its Announces arrive
+/// within [`FOREIGN_MASTER_WINDOW`] of its announce intervals
+/// (FOREIGN_MASTER_THRESHOLD and FOREIGN_MASTER_TIME_WINDOW, 1588-2008
+/// 9.3.2.4.4 to 9.3.2.4.5, values 2 and 4; TO VERIFY).
+const FOREIGN_MASTER_THRESHOLD: usize = 2;
+const FOREIGN_MASTER_WINDOW: i64 = 4;
+/// Foreign masters remembered while they qualify; more is a strange network.
+const MAX_FOREIGN: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockState {
@@ -70,6 +83,14 @@ struct Master {
     timeout_ns: i64,
 }
 
+/// A clock that has announced itself but is not (yet) followed.
+struct Foreign {
+    port: PortIdentity,
+    /// Arrivals of its recent Announces, oldest first.
+    arrivals: VecDeque<i64>,
+    window_ns: i64,
+}
+
 /// A least-squares line through (arrival time, origin time − arrival time).
 #[derive(Clone, Copy)]
 struct Fit {
@@ -89,6 +110,11 @@ pub struct Follower {
     domain: u8,
     identity: PortIdentity,
     master: Option<Master>,
+    /// Better clocks heard but not yet qualified to be followed.
+    foreign: Vec<Foreign>,
+    /// Whether a master must qualify even when none is followed; see
+    /// [`Follower::set_qualify_first`].
+    qualify_first: bool,
     /// A two-step Sync waiting for its Follow_Up: sequence, arrival, correction.
     pending_sync: Option<(u16, i64, i64)>,
     /// (arrival, origin − arrival) for each Sync. Not corrected for path
@@ -112,6 +138,8 @@ impl Follower {
             domain,
             identity,
             master: None,
+            foreign: Vec::new(),
+            qualify_first: false,
             pending_sync: None,
             samples: VecDeque::new(),
             fit: None,
@@ -184,19 +212,72 @@ impl Follower {
         }
     }
 
-    fn handle_announce(&mut self, header: &Header, announce: Announce, now_ns: i64) {
-        let adopt = match &self.master {
-            None => true,
-            Some(m) => m.port == header.source || announce.rank() < m.announce.rank(),
+    /// Whether a clock must qualify (see [`FOREIGN_MASTER_THRESHOLD`])
+    /// before it is followed even when no master is followed yet. A clock
+    /// that is itself serving sets this, so that one stray Announce does
+    /// not unseat it. Without it the first master heard is followed on its
+    /// first Announce, as before; switching from one master to a better one
+    /// always needs the better one to qualify.
+    pub(crate) fn set_qualify_first(&mut self, qualify: bool) {
+        self.qualify_first = qualify;
+    }
+
+    /// Records an Announce from a clock not followed, and says whether that
+    /// clock has now qualified.
+    fn qualify(&mut self, source: PortIdentity, interval_ns: i64, now_ns: i64) -> bool {
+        let window_ns = FOREIGN_MASTER_WINDOW * interval_ns;
+        let index = match self.foreign.iter().position(|f| f.port == source) {
+            Some(index) => index,
+            None => {
+                if self.foreign.len() >= MAX_FOREIGN {
+                    self.foreign.remove(0);
+                }
+                self.foreign.push(Foreign {
+                    port: source,
+                    arrivals: VecDeque::new(),
+                    window_ns,
+                });
+                self.foreign.len() - 1
+            }
         };
-        if !adopt {
-            return;
+        let record = &mut self.foreign[index];
+        record.window_ns = window_ns;
+        record.arrivals.push_back(now_ns);
+        while record
+            .arrivals
+            .front()
+            .is_some_and(|&t| now_ns - t > record.window_ns)
+        {
+            record.arrivals.pop_front();
         }
-        if self.master.as_ref().map(|m| m.port) != Some(header.source) {
+        while record.arrivals.len() > FOREIGN_MASTER_THRESHOLD {
+            record.arrivals.pop_front();
+        }
+        record.arrivals.len() >= FOREIGN_MASTER_THRESHOLD
+    }
+
+    fn handle_announce(&mut self, header: &Header, announce: Announce, now_ns: i64) {
+        let interval_ns = (1e9 * 2f64.powi(header.log_interval.clamp(-4, 4) as i32)) as i64;
+        let current = self
+            .master
+            .as_ref()
+            .is_some_and(|m| m.port == header.source);
+        if !current {
+            let better = self
+                .master
+                .as_ref()
+                .is_none_or(|m| announce.rank() < m.announce.rank());
+            if !better {
+                return;
+            }
+            let qualified = self.qualify(header.source, interval_ns, now_ns);
+            if (self.master.is_some() || self.qualify_first) && !qualified {
+                return;
+            }
+            self.foreign.retain(|f| f.port != header.source);
             self.reset_measurements();
         }
-        let interval_s = 2f64.powi(header.log_interval.clamp(-4, 4) as i32);
-        let timeout_ns = ((4.0 * interval_s).max(6.0) * 1e9) as i64;
+        let timeout_ns = ANNOUNCE_RECEIPT_TIMEOUT * interval_ns;
         self.master = Some(Master {
             port: header.source,
             announce,
@@ -470,7 +551,10 @@ mod tests {
 
         fn send_announce(&self, follower: &mut Follower, now: i64) {
             let message = Message::Announce(announce(self.priority1, self.master));
-            let bytes = ptp::write(&self.header(ptp::ANNOUNCE, 0), &message).unwrap();
+            // Announced once a second; the Sync interval is in the others.
+            let mut header = self.header(ptp::ANNOUNCE, 0);
+            header.log_interval = 0;
+            let bytes = ptp::write(&header, &message).unwrap();
             follower.handle_message(&bytes, now);
         }
 
@@ -624,6 +708,36 @@ mod tests {
         assert!(follower.poll_delay_req(end + 7_000_000_000).is_none());
         assert_eq!(follower.status().state, LockState::NoMaster);
         assert!(follower.clock().is_none());
+    }
+
+    #[test]
+    fn receipt_timeout_is_three_announce_intervals() {
+        for (log_interval, interval_ns) in [(0i8, 1_000_000_000i64), (1, 2_000_000_000)] {
+            let network = Network::new(port(1));
+            let mut follower = Follower::new(0, port(9));
+            let mut header = network.header(ptp::ANNOUNCE, 0);
+            header.log_interval = log_interval;
+            let bytes = ptp::write(
+                &header,
+                &Message::Announce(announce(network.priority1, port(1))),
+            )
+            .unwrap();
+            let last = 10 * interval_ns;
+            follower.handle_message(&bytes, last);
+            assert_eq!(follower.status().state, LockState::Locking);
+            follower.poll_delay_req(last + 3 * interval_ns - 1_000_000);
+            assert_eq!(
+                follower.status().state,
+                LockState::Locking,
+                "dropped before three intervals (log {log_interval})"
+            );
+            follower.poll_delay_req(last + 3 * interval_ns + 1_000_000);
+            assert_eq!(
+                follower.status().state,
+                LockState::NoMaster,
+                "kept after three intervals (log {log_interval})"
+            );
+        }
     }
 
     #[test]

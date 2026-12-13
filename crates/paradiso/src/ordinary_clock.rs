@@ -8,8 +8,10 @@
 //! The rule that decides (the best master clock algorithm, reduced to one
 //! port) is: compare this clock's own description with the best one
 //! announced by anyone else, and be master only if this one wins. So a
-//! clock listens first, steps down the moment a better clock announces
-//! itself, and takes over when the master it was following goes quiet.
+//! clock listens first, steps down once a better clock has qualified (two
+//! Announces within four of its announce intervals, so that one stray
+//! message unseats nothing), and takes over when the master it was
+//! following goes quiet for three announce intervals.
 //! On taking over it carries on from the time it had been following, so
 //! streams in progress do not see the clock jump.
 //!
@@ -192,6 +194,9 @@ impl OrdinaryClock {
                 // A clock no better than this one is not worth following;
                 // it will hear this clock's announcements and yield.
                 let worse = announce.rank() >= self.own_announce().rank();
+                // While serving, a better clock must qualify before this
+                // one yields to it.
+                self.follower.set_qualify_first(self.role == Role::Master);
                 if !(self.config.master_capable && worse) {
                     self.follower.handle_message(buf, rx_local_ns);
                 }
@@ -436,6 +441,80 @@ mod tests {
         )
     }
 
+    /// An Announce from a clock that is not on the simulated network,
+    /// sent once a second (log interval 0).
+    fn foreign_announce(last: u8, priority1: u8, sequence: u16) -> Vec<u8> {
+        let source = PortIdentity {
+            clock: ClockIdentity([0x02, 0x11, 0x22, 0xff, 0xfe, 0, 0, last]),
+            port: 1,
+        };
+        let header = Header {
+            message_type: ptp::ANNOUNCE,
+            domain: 0,
+            flags: FLAGS_ANNOUNCE,
+            correction: 0,
+            source,
+            sequence_id: sequence,
+            log_interval: 0,
+        };
+        let announce = Announce {
+            origin_ns: 0,
+            utc_offset: UTC_OFFSET_S,
+            priority1,
+            clock_class: CLASS_DEFAULT,
+            clock_accuracy: ACCURACY_UNKNOWN,
+            variance: VARIANCE_UNKNOWN,
+            priority2: 128,
+            grandmaster: source.clock,
+            steps_removed: 0,
+            time_source: TIME_SOURCE_INTERNAL_OSCILLATOR,
+        };
+        ptp::write(&header, &Message::Announce(announce)).unwrap()
+    }
+
+    #[test]
+    fn a_single_stray_announce_does_not_unseat_a_master() {
+        let mut network = Network::new(vec![clock(1, true, 200, 1_000)]);
+        network.run(4.0);
+        assert_eq!(network.role(0), Role::Master);
+
+        // One Announce from a better clock, then nothing more from it.
+        let now = network.now;
+        network.clocks[0].handle_message(&foreign_announce(9, 100, 1), now);
+        assert_eq!(network.role(0), Role::Master);
+        network.run(4.5);
+        assert_eq!(network.role(0), Role::Master);
+        // A second one, but more than four announce intervals after the
+        // first, does not qualify it either.
+        let now = network.now;
+        network.clocks[0].handle_message(&foreign_announce(9, 100, 2), now);
+        assert_eq!(network.role(0), Role::Master);
+        network.run(2.0);
+        assert_eq!(network.role(0), Role::Master);
+    }
+
+    #[test]
+    fn a_better_master_qualifies_after_two_announces() {
+        let mut network = Network::new(vec![clock(1, true, 200, 1_000)]);
+        network.run(4.0);
+        assert_eq!(network.role(0), Role::Master);
+
+        let now = network.now;
+        network.clocks[0].handle_message(&foreign_announce(9, 100, 1), now);
+        assert_eq!(network.role(0), Role::Master);
+        network.run(1.0);
+        assert_eq!(network.role(0), Role::Master);
+        // The second, one interval later: it qualifies, and is followed.
+        let now = network.now;
+        network.clocks[0].handle_message(&foreign_announce(9, 100, 2), now);
+        assert_eq!(network.role(0), Role::Follower);
+        let grandmaster = network.clocks[0].status().follower.grandmaster;
+        assert_eq!(
+            grandmaster,
+            Some(ClockIdentity([0x02, 0x11, 0x22, 0xff, 0xfe, 0, 0, 9]))
+        );
+    }
+
     #[test]
     fn alone_it_listens_then_becomes_grandmaster() {
         let mut network = Network::new(vec![clock(1, true, 128, 1_000)]);
@@ -593,10 +672,12 @@ mod tests {
         let master_time = |now: i64| 1_000_000_000_000 + now;
 
         network.running[0] = false;
-        network.run(5.0);
+        // Its last Announce left at 9 s, so it is dropped three announce
+        // intervals later, at 12 s.
+        network.run(1.9);
         // Still holding the old master's time while waiting for it.
         assert_eq!(network.role(1), Role::Follower);
-        network.run(3.0);
+        network.run(0.2);
         assert_eq!(network.role(1), Role::Master);
         // It serves the time it had been following, not its own 5,000 s epoch.
         assert!((network.time(1) - master_time(network.now)).abs() < 200);
