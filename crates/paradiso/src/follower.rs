@@ -147,7 +147,8 @@ struct Fit {
 
 impl Fit {
     fn at(&self, local_ns: i64) -> i64 {
-        self.y0 + ((local_ns - self.x0) as f64 * self.drift).round() as i64
+        self.y0
+            .saturating_add((local_ns.saturating_sub(self.x0) as f64 * self.drift).round() as i64)
     }
 }
 
@@ -222,14 +223,19 @@ impl Follower {
                     self.pending_sync =
                         Some((header.sequence_id, rx_local_ns, header.correction_ns()));
                 } else {
-                    self.add_sample(origin_ns + header.correction_ns(), rx_local_ns);
+                    self.add_sample(
+                        origin_ns.saturating_add(header.correction_ns()),
+                        rx_local_ns,
+                    );
                 }
             }
             Message::FollowUp { precise_origin_ns } => {
                 if let Some((sequence, rx, correction)) = self.pending_sync {
                     if sequence == header.sequence_id {
                         self.pending_sync = None;
-                        let origin = precise_origin_ns + correction + header.correction_ns();
+                        let origin = precise_origin_ns
+                            .saturating_add(correction)
+                            .saturating_add(header.correction_ns());
                         self.add_sample(origin, rx);
                     }
                 }
@@ -251,7 +257,7 @@ impl Follower {
                 // The master states how often it will accept requests.
                 let log = header.log_interval.clamp(-3, 3);
                 self.delay_interval_ns = (1_000_000_000f64 * 2f64.powi(log as i32)) as i64;
-                self.add_delay(receive_ns - header.correction_ns(), tx);
+                self.add_delay(receive_ns.saturating_sub(header.correction_ns()), tx);
             }
             _ => {}
         }
@@ -373,9 +379,9 @@ impl Follower {
     /// Records a Sync that left the master at `origin_ns` (PTP time) and
     /// arrived at `rx_ns` (local time).
     fn add_sample(&mut self, origin_ns: i64, rx_ns: i64) {
-        let y = origin_ns - rx_ns;
+        let y = origin_ns.saturating_sub(rx_ns);
         if let Some(fit) = &self.fit {
-            if (y - fit.at(rx_ns)).abs() > STEP_NS {
+            if y.saturating_sub(fit.at(rx_ns)).saturating_abs() > STEP_NS {
                 self.step_strikes += 1;
                 if self.step_strikes < STEP_STRIKES {
                     return;
@@ -404,7 +410,7 @@ impl Follower {
         let points: Vec<(f64, f64)> = self
             .samples
             .iter()
-            .map(|&(x, y)| ((x - x0) as f64, (y - y_base) as f64))
+            .map(|&(x, y)| ((x - x0) as f64, y.saturating_sub(y_base) as f64))
             .collect();
         let span_ns = x0 - self.samples.front().map_or(x0, |&(x, _)| x);
         let with_drift = points.len() >= 4 && span_ns >= DRIFT_MIN_SPAN_NS;
@@ -448,7 +454,7 @@ impl Follower {
         }
         Fit {
             x0,
-            y0: y_base + fitted.1.round() as i64,
+            y0: y_base.saturating_add(fitted.1.round() as i64),
             drift: fitted.0,
             rms_ns: scatter,
         }
@@ -462,7 +468,10 @@ impl Follower {
         };
         // The fit reads (true offset − delay), and the request measures
         // (true offset + delay), so the difference is twice the delay.
-        let delay = ((receive_ns - tx_ns) - fit.at(tx_ns)) / 2;
+        let delay = receive_ns
+            .saturating_sub(tx_ns)
+            .saturating_sub(fit.at(tx_ns))
+            / 2;
         self.delays.push_back(delay.max(0));
         if self.delays.len() > DELAY_WINDOW {
             self.delays.pop_front();
@@ -532,7 +541,10 @@ impl Follower {
         let fit = self.fit.as_ref()?;
         Some(ClockModel {
             local_ref: fit.x0,
-            ptp_ref: fit.x0 + fit.y0 + self.delay_ns.unwrap_or(0),
+            ptp_ref: fit
+                .x0
+                .saturating_add(fit.y0)
+                .saturating_add(self.delay_ns.unwrap_or(0)),
             drift: fit.drift,
         })
     }
@@ -561,7 +573,7 @@ impl Follower {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const PTP_START: i64 = 1_797_000_000_000_000_000;
@@ -800,6 +812,83 @@ mod tests {
         assert!(follower.poll_delay_req(end + 7_000_000_000).is_none());
         assert_eq!(follower.status().state, LockState::NoMaster);
         assert!(follower.clock().is_none());
+    }
+
+    /// Messages from a master whose times and corrections are as large,
+    /// small and contradictory as the wire allows.
+    pub(crate) fn hostile_messages(master: PortIdentity) -> Vec<Vec<u8>> {
+        let most = 9_223_372_035_999_999_999i64;
+        let mut out = Vec::new();
+        for (k, (origin, correction)) in [
+            (most, i64::MAX),
+            (0, i64::MIN),
+            (most, i64::MIN),
+            (0, i64::MAX),
+            (most, 0),
+            (0, 0),
+        ]
+        .into_iter()
+        .cycle()
+        .take(60)
+        .enumerate()
+        {
+            let sequence = k as u16;
+            let header = |message_type, flags| Header {
+                message_type,
+                domain: 0,
+                flags,
+                correction,
+                source: master,
+                sequence_id: sequence,
+                log_interval: 0,
+            };
+            let mut push = |header: Header, message: Message| {
+                out.push(ptp::write(&header, &message).unwrap());
+            };
+            if k % 2 == 0 {
+                push(
+                    header(ptp::ANNOUNCE, 0),
+                    Message::Announce(announce(128, master)),
+                );
+            }
+            push(header(ptp::SYNC, 0), Message::Sync { origin_ns: origin });
+            push(
+                header(ptp::SYNC, ptp::FLAG_TWO_STEP),
+                Message::Sync { origin_ns: 0 },
+            );
+            push(
+                header(ptp::FOLLOW_UP, 0),
+                Message::FollowUp {
+                    precise_origin_ns: origin,
+                },
+            );
+            push(
+                header(ptp::DELAY_RESP, 0),
+                Message::DelayResp {
+                    receive_ns: origin,
+                    requesting: port(9),
+                },
+            );
+        }
+        out
+    }
+
+    #[test]
+    fn hostile_timestamps_do_not_panic() {
+        let mut follower = Follower::new(0, port(9));
+        let mut now = 0i64;
+        for bytes in hostile_messages(port(1)) {
+            follower.handle_message(&bytes, now);
+            if let Some((_, sequence)) = follower.poll_delay_req(now) {
+                follower.delay_req_sent(sequence, now);
+            }
+            if let Some(model) = follower.clock() {
+                model.ptp_ns(now);
+                model.local_ns(model.ptp_ref);
+            }
+            let _ = follower.status();
+            now += 125_000_000;
+        }
     }
 
     #[test]

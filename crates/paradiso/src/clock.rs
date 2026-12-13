@@ -33,13 +33,18 @@ impl ClockModel {
     }
 
     pub fn ptp_ns(&self, local_ns: i64) -> i64 {
-        let elapsed = local_ns - self.local_ref;
-        self.ptp_ref + elapsed + (elapsed as f64 * self.drift).round() as i64
+        // Saturating: a model built from a hostile master's times must not
+        // panic, and is wrong whatever it gives.
+        let elapsed = local_ns.saturating_sub(self.local_ref);
+        self.ptp_ref
+            .saturating_add(elapsed)
+            .saturating_add((elapsed as f64 * self.drift).round() as i64)
     }
 
     pub fn local_ns(&self, ptp_ns: i64) -> i64 {
-        let elapsed = ptp_ns - self.ptp_ref;
-        self.local_ref + (elapsed as f64 / (1.0 + self.drift)).round() as i64
+        let elapsed = ptp_ns.saturating_sub(self.ptp_ref);
+        self.local_ref
+            .saturating_add((elapsed as f64 / (1.0 + self.drift)).round() as i64)
     }
 }
 

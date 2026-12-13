@@ -197,13 +197,13 @@ impl Slew {
     fn apply(&self, followed: ClockModel) -> ClockModel {
         ClockModel {
             local_ref: self.start_ns,
-            ptp_ref: followed.ptp_ns(self.start_ns) - self.by_ns,
+            ptp_ref: followed.ptp_ns(self.start_ns).saturating_sub(self.by_ns),
             drift: followed.drift + self.by_ns.signum() as f64 * SLEW_RATE,
         }
     }
 
     fn done(&self, now_ns: i64) -> bool {
-        (now_ns - self.start_ns) as f64 * SLEW_RATE >= self.by_ns.abs() as f64
+        now_ns.saturating_sub(self.start_ns) as f64 * SLEW_RATE >= self.by_ns.unsigned_abs() as f64
     }
 }
 
@@ -613,9 +613,9 @@ impl OrdinaryClock {
         }
         let now_giving = self.clock();
         if let (false, Some(model), Some(given)) = (self.giving, now_giving, self.given) {
-            let by_ns = model.ptp_ns(now_ns) - given.ptp_ns(now_ns);
+            let by_ns = model.ptp_ns(now_ns).saturating_sub(given.ptp_ns(now_ns));
             let following = self.role == Role::Follower;
-            if by_ns.abs() > SLEW_LIMIT_NS {
+            if by_ns.unsigned_abs() > SLEW_LIMIT_NS as u64 {
                 self.generation += 1;
                 self.push(now_ns, PtpEvent::TimeStepped { by_ns });
             } else if following && by_ns != 0 {
@@ -625,7 +625,7 @@ impl OrdinaryClock {
                     start_ns: now_ns,
                     by_ns,
                 });
-                let duration_ns = (by_ns.abs() as f64 / SLEW_RATE).round() as i64;
+                let duration_ns = (by_ns.unsigned_abs() as f64 / SLEW_RATE).round() as i64;
                 self.push(now_ns, PtpEvent::Slewing { by_ns, duration_ns });
             }
         }
@@ -1086,6 +1086,40 @@ mod tests {
         assert_eq!(status.grandmaster(), Some(identity(2).clock));
         // It carried the old master's time across: no step.
         assert_eq!(status.generation, 0);
+    }
+
+    #[test]
+    fn hostile_timestamps_do_not_panic() {
+        // Following (it has a worse priority), and serving (it is better and
+        // has been master a while) when they arrive.
+        for priority1 in [200, 10] {
+            let mut clock = clock(1, true, priority1, 1_000);
+            let mut now = 0;
+            while now < 2 * LISTEN_NS {
+                clock.poll(now);
+                now += TICK_NS;
+            }
+            let master = PortIdentity {
+                clock: ClockIdentity([0, 0x1d, 0xc1, 0xff, 0xfe, 0, 0, 1]),
+                port: 1,
+            };
+            for bytes in crate::follower::tests::hostile_messages(master) {
+                for transmit in clock.handle_message(&bytes, now) {
+                    let _ = transmit;
+                }
+                for transmit in clock.poll(now) {
+                    if let Some(report) = transmit.report {
+                        clock.sent(report, now);
+                    }
+                }
+                if let Some(model) = clock.clock() {
+                    model.ptp_ns(now);
+                }
+                let mut cursor = 0;
+                clock.events(&mut cursor);
+                now += 125_000_000;
+            }
+        }
     }
 
     #[test]

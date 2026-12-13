@@ -30,18 +30,27 @@ pub const DELAY_RESP: u8 = 0x9;
 pub const ANNOUNCE: u8 = 0xb;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PtpError {
     Truncated,
     /// Not PTP version 2. Dante's native clock is PTPv1 on the same group, so
     /// this is routine on mixed networks.
     UnsupportedVersion(u8),
+    /// A timestamp past the year 2262, which an `i64` of nanoseconds cannot
+    /// hold, or with a nanoseconds field of a second or more.
+    TimestampOutOfRange,
 }
+
+/// The most seconds a timestamp may carry: more would not fit an `i64` of
+/// nanoseconds (about the year 2262).
+pub const MAX_SECONDS: u64 = (i64::MAX / 1_000_000_000) as u64 - 1;
 
 impl fmt::Display for PtpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PtpError::Truncated => write!(f, "PTP message truncated"),
             PtpError::UnsupportedVersion(v) => write!(f, "PTP version {v}, expected 2"),
+            PtpError::TimestampOutOfRange => write!(f, "PTP timestamp out of range"),
         }
     }
 }
@@ -114,12 +123,13 @@ impl PortIdentity {
     }
 }
 
-fn read_timestamp_ns(b: &[u8]) -> i64 {
+fn read_timestamp_ns(b: &[u8]) -> Result<i64, PtpError> {
     let seconds = u64::from_be_bytes([0, 0, b[0], b[1], b[2], b[3], b[4], b[5]]);
     let nanos = u32::from_be_bytes([b[6], b[7], b[8], b[9]]);
-    (seconds as i64)
-        .wrapping_mul(1_000_000_000)
-        .wrapping_add(nanos as i64)
+    if seconds > MAX_SECONDS || nanos >= 1_000_000_000 {
+        return Err(PtpError::TimestampOutOfRange);
+    }
+    Ok(seconds as i64 * 1_000_000_000 + nanos as i64)
 }
 
 fn write_timestamp_ns(ns: i64, out: &mut [u8]) {
@@ -202,7 +212,9 @@ pub enum Message {
     Other,
 }
 
-/// Parses one PTPv2 message.
+/// Parses one PTPv2 message. Fails when it is shorter than its header or
+/// its stated length needs, is not version 2, or carries a timestamp out
+/// of range ([`PtpError::TimestampOutOfRange`]).
 pub fn parse(buf: &[u8]) -> Result<(Header, Message), PtpError> {
     if buf.len() < HEADER_LEN {
         return Err(PtpError::Truncated);
@@ -239,25 +251,25 @@ pub fn parse(buf: &[u8]) -> Result<(Header, Message), PtpError> {
         SYNC => {
             need(10)?;
             Message::Sync {
-                origin_ns: read_timestamp_ns(body),
+                origin_ns: read_timestamp_ns(body)?,
             }
         }
         DELAY_REQ => {
             need(10)?;
             Message::DelayReq {
-                origin_ns: read_timestamp_ns(body),
+                origin_ns: read_timestamp_ns(body)?,
             }
         }
         FOLLOW_UP => {
             need(10)?;
             Message::FollowUp {
-                precise_origin_ns: read_timestamp_ns(body),
+                precise_origin_ns: read_timestamp_ns(body)?,
             }
         }
         DELAY_RESP => {
             need(20)?;
             Message::DelayResp {
-                receive_ns: read_timestamp_ns(body),
+                receive_ns: read_timestamp_ns(body)?,
                 requesting: PortIdentity::read(&body[10..20]),
             }
         }
@@ -266,7 +278,7 @@ pub fn parse(buf: &[u8]) -> Result<(Header, Message), PtpError> {
             let mut grandmaster = [0u8; 8];
             grandmaster.copy_from_slice(&body[19..27]);
             Message::Announce(Announce {
-                origin_ns: read_timestamp_ns(body),
+                origin_ns: read_timestamp_ns(body)?,
                 utc_offset: i16::from_be_bytes([body[10], body[11]]),
                 priority1: body[13],
                 clock_class: body[14],
@@ -358,6 +370,35 @@ mod tests {
     }
 
     const NOW_NS: i64 = 1_797_000_000_123_456_789;
+
+    #[test]
+    fn absurd_timestamps_are_rejected() {
+        let header = header(FOLLOW_UP);
+        let bytes = write(
+            &header,
+            &Message::FollowUp {
+                precise_origin_ns: 0,
+            },
+        )
+        .unwrap();
+        // The largest time that fits an i64 of nanoseconds is accepted.
+        let mut largest = bytes.clone();
+        largest[34..40].copy_from_slice(&MAX_SECONDS.to_be_bytes()[2..]);
+        largest[40..44].copy_from_slice(&999_999_999u32.to_be_bytes());
+        assert_eq!(
+            parse(&largest).unwrap().1,
+            Message::FollowUp {
+                precise_origin_ns: MAX_SECONDS as i64 * 1_000_000_000 + 999_999_999
+            }
+        );
+        // Past it, or nanoseconds of a second or more, is not.
+        let mut seconds = bytes.clone();
+        seconds[34..40].copy_from_slice(&[0xff; 6]);
+        assert_eq!(parse(&seconds), Err(PtpError::TimestampOutOfRange));
+        let mut nanos = bytes;
+        nanos[40..44].copy_from_slice(&1_000_000_000u32.to_be_bytes());
+        assert_eq!(parse(&nanos), Err(PtpError::TimestampOutOfRange));
+    }
 
     #[test]
     fn a_clock_identity_comes_from_a_hardware_address() {
