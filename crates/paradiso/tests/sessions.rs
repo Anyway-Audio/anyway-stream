@@ -1,12 +1,15 @@
 //! The sessions that receive and send a stream, on a real interface.
 
 use std::net::Ipv4Addr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use paradiso::clock::ClockModel;
 use paradiso::net;
 use paradiso::proto::pcm::Encoding;
+use paradiso::proto::sap::{self, SapPacket};
 use paradiso::proto::sdp::{RefClock, StreamInfo};
 use paradiso::receive_session::{ReceiveOptions, ReceiveSession, Timing};
+use paradiso::send_session::{SendConfig, SendError, SendSession, Tone};
 
 /// The first interface with an address, or none on a machine without one.
 fn interface() -> Option<Ipv4Addr> {
@@ -72,4 +75,151 @@ fn a_session_stops_when_dropped() {
     let mut audio = [1.0f32; 96];
     reader.read(0, &mut audio);
     assert!(audio.iter().all(|sample| *sample == 0.0));
+}
+
+fn config(destination: Option<Ipv4Addr>, channels: u16) -> SendConfig {
+    SendConfig {
+        name: "session test".to_string(),
+        destination,
+        port: 5004,
+        channels,
+        domain: 0,
+    }
+}
+
+fn free_running() -> ClockModel {
+    ClockModel::fixed(net::local_now_ns(), net::system_tai_ns())
+}
+
+#[test]
+fn a_tone_sent_is_received() {
+    let Some(interface) = interface() else { return };
+    let group = Ipv4Addr::new(239, 69, 250, 2);
+    let mut sender = SendSession::open(interface, config(Some(group), 2), None, free_running())
+        .expect("the sender opens");
+    let receiver = ReceiveSession::start(
+        interface,
+        sender.stream(),
+        None,
+        ReceiveOptions {
+            stream_clock: true,
+            ..ReceiveOptions::default()
+        },
+    )
+    .expect("the receiver starts");
+
+    let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
+    let began = Instant::now();
+    while began.elapsed().as_secs_f64() < 3.0 {
+        sender.send_next(&mut tone);
+    }
+    assert!(sender.sent() > 2900, "sent {}", sender.sent());
+
+    let stats = receiver.stats();
+    assert!(stats.packets > 2500, "received {}", stats.packets);
+    assert_eq!(stats.lost, 0);
+    let mut reader = receiver.reader();
+    let head = reader.head().expect("audio arrived");
+    let mut audio = [0f32; 960];
+    reader.read(head.wrapping_sub(4800), &mut audio);
+    let peak = audio
+        .iter()
+        .fold(0f32, |peak, sample| peak.max(sample.abs()));
+    let level = 20.0 * peak.log10();
+    assert!((level + 20.0).abs() < 0.5, "peak {level:.2} dBFS");
+}
+
+#[test]
+fn bad_send_requests_are_refused() {
+    let Some(interface) = interface() else { return };
+    let text = |result: Result<SendSession, SendError>| match result {
+        Ok(_) => panic!("accepted"),
+        Err(error) => error.to_string(),
+    };
+    for channels in [0, 9] {
+        assert_eq!(
+            text(SendSession::open(
+                interface,
+                config(None, channels),
+                None,
+                free_running()
+            )),
+            "channels must be 1 to 8 (the most a 1 ms L24 packet interoperates with)"
+        );
+    }
+    assert_eq!(
+        text(SendSession::open(
+            interface,
+            config(Some(Ipv4Addr::new(192, 0, 2, 9)), 2),
+            None,
+            free_running()
+        )),
+        "192.0.2.9 is not a multicast address"
+    );
+}
+
+#[test]
+fn a_stall_is_rejoined_without_a_burst() {
+    let Some(interface) = interface() else { return };
+    let mut sender = SendSession::open(
+        interface,
+        config(Some(Ipv4Addr::new(239, 69, 250, 3)), 2),
+        None,
+        free_running(),
+    )
+    .expect("the sender opens");
+    let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
+    for _ in 0..20 {
+        assert!(!sender.send_next(&mut tone).resynced);
+    }
+    std::thread::sleep(Duration::from_millis(250));
+    // The 250 packets missed are not sent late: the stream rejoins now.
+    assert!(sender.send_next(&mut tone).resynced);
+    assert_eq!(sender.sent(), 20);
+    let next = sender.send_next(&mut tone);
+    assert!(!next.resynced && next.late_ns < 50_000_000);
+    assert_eq!(sender.sent(), 21);
+}
+
+/// How many withdrawals of the stream named arrive within 300 ms.
+fn withdrawals(listener: &std::net::UdpSocket, name: &str) -> usize {
+    let until = Instant::now() + Duration::from_millis(300);
+    let mut buf = [0u8; 2048];
+    let mut count = 0;
+    while Instant::now() < until {
+        let Ok(length) = listener.recv(&mut buf) else {
+            continue;
+        };
+        if let Ok(packet) = SapPacket::parse(&buf[..length]) {
+            count += (packet.deletion && packet.payload.contains(name)) as usize;
+        }
+    }
+    count
+}
+
+#[test]
+fn a_stream_is_withdrawn_once_however_it_ends() {
+    let Some(interface) = interface() else { return };
+    let listener = net::open_receiver(sap::MULTICAST, sap::PORT, interface, true)
+        .expect("the announcements can be heard");
+    let open = |name: &str, last: u8| {
+        SendSession::open(
+            interface,
+            SendConfig {
+                name: name.to_string(),
+                ..config(Some(Ipv4Addr::new(239, 69, 250, last)), 2)
+            },
+            None,
+            free_running(),
+        )
+        .expect("the sender opens")
+    };
+    // Dropped without a word.
+    drop(open("session dropped", 4));
+    assert_eq!(withdrawals(&listener, "session dropped"), 3);
+    // Withdrawn, then dropped.
+    let mut sender = open("session withdrawn", 5);
+    sender.withdraw();
+    drop(sender);
+    assert_eq!(withdrawals(&listener, "session withdrawn"), 3);
 }
