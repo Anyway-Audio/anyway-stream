@@ -274,19 +274,43 @@ fn report(error: cpal::Error) {
     eprintln!("audio device: {error}");
 }
 
-/// The last error an output device reported, kept for its owner to read
-/// rather than printed. Written from the device's error callback, which
-/// is not the audio callback and may lock and allocate.
+/// Whether an error a device reports means it has stopped playing for
+/// good: it is gone, its host is, or its stream must be built again.
+/// Everything else (a buffer underrun, a route that changed and was
+/// followed, real-time scheduling refused, an error cpal cannot classify)
+/// passes, and the device carries on.
+fn is_fatal(kind: cpal::ErrorKind) -> bool {
+    matches!(
+        kind,
+        cpal::ErrorKind::DeviceNotAvailable
+            | cpal::ErrorKind::StreamInvalidated
+            | cpal::ErrorKind::HostUnavailable
+    )
+}
+
+/// The last fatal error an output device reported, kept for its owner to
+/// read rather than printed, and a count of the passing ones. Written from
+/// the device's error callback, which is not the audio callback and may
+/// lock and allocate.
 #[derive(Clone, Default)]
-struct DeviceFailure(Arc<Mutex<Option<String>>>);
+struct DeviceFailure(Arc<Mutex<Option<String>>>, Arc<AtomicU64>);
 
 impl DeviceFailure {
-    fn record(&self, error: impl Display) {
+    fn record(&self, error: cpal::Error) {
+        if !is_fatal(error.kind()) {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let text = error.to_string();
         *self
             .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(text);
+    }
+
+    /// How many passing errors were reported.
+    fn passed(&self) -> u64 {
+        self.1.load(Ordering::Relaxed)
     }
 
     /// The last error reported, or `None` while the device is healthy.
@@ -401,6 +425,30 @@ where
     }
 }
 
+/// Why an [`Output`] refused a feed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddError {
+    /// The feed's map has the wrong length for the device, or names a
+    /// channel the stream does not have; the text says which.
+    Map(String),
+    /// The output already holds [`MAX_FEEDS`] feeds.
+    Full,
+    /// The command channel is full; try again.
+    Busy,
+}
+
+impl Display for AddError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AddError::Map(why) => f.write_str(why),
+            AddError::Full => write!(f, "the output already holds {MAX_FEEDS} feeds"),
+            AddError::Busy => f.write_str("the output is busy; try again"),
+        }
+    }
+}
+
+impl Error for AddError {}
+
 /// The control side of a [`Mixer`]: what the thread that owns an
 /// [`Output`] uses to add and remove feeds. It uses the two channels as
 /// [`Mixer::new`] says: `try_send` for commands, `try_recv` for feeds
@@ -441,7 +489,7 @@ impl Control {
 
     /// Lets go of the feeds the mixer is done with, and sends the removals
     /// that had to wait.
-    fn settle(&mut self) {
+    fn collect(&mut self) {
         while let Ok(feed) = self.retired.try_recv() {
             if let Some(id) = feed.id() {
                 self.held.retain(|(held, _)| *held != id);
@@ -457,31 +505,31 @@ impl Control {
         }
     }
 
-    fn add(&mut self, config: FeedConfig) -> Result<(FeedId, Arc<PlayerStats>)> {
-        self.settle();
+    fn add(
+        &mut self,
+        config: FeedConfig,
+    ) -> std::result::Result<(FeedId, Arc<PlayerStats>), AddError> {
+        self.collect();
         if self.held.len() >= MAX_FEEDS {
-            return Err(format!("the output already holds {MAX_FEEDS} feeds").into());
+            return Err(AddError::Full);
         }
-        let state = feed_state(config, self.rate, self.channels)?;
+        let state = feed_state(config, self.rate, self.channels).map_err(AddError::Map)?;
         let stats = state.stats();
         let id = FeedId(self.next_id);
-        self.next_id = self
-            .next_id
-            .checked_add(1)
-            .ok_or("the output has run out of feed ids")?;
+        self.next_id = self.next_id.checked_add(1).ok_or(AddError::Full)?;
         if self
             .commands
             .try_send(MixerCommand::Add(id, state))
             .is_err()
         {
-            return Err("the output is busy; try again".into());
+            return Err(AddError::Busy);
         }
         self.held.push((id, false));
         Ok((id, stats))
     }
 
     fn remove(&mut self, id: FeedId) {
-        self.settle();
+        self.collect();
         let Some((_, removed)) = self.held.iter_mut().find(|(held, _)| *held == id) else {
             return;
         };
@@ -489,11 +537,10 @@ impl Control {
             return;
         }
         self.removals.push(id);
-        self.settle();
+        self.collect();
     }
 
     /// Feeds sent and not yet retired.
-    #[cfg(test)]
     fn held(&self) -> usize {
         self.held.len()
     }
@@ -570,10 +617,25 @@ impl Output {
         })
     }
 
-    /// The last error the device reported, such as its being unplugged;
-    /// `None` while it is healthy.
+    /// The last fatal error the device reported (it was unplugged, its
+    /// host went, its stream must be built again); `None` while it plays.
+    /// Passing conditions, such as an underrun, are not failures: see
+    /// [`Output::passing_errors`].
     pub fn failed(&self) -> Option<String> {
         self.failure.last()
+    }
+
+    /// How many feeds the output holds: added and not yet retired by the
+    /// mixer, those fading out after a removal included. Call
+    /// [`Output::collect`] first to count only those still held.
+    pub fn feeds(&self) -> usize {
+        self.control.held()
+    }
+
+    /// How many passing errors the device has reported (underruns, a
+    /// route followed, conditions cpal cannot classify): it played on.
+    pub fn passing_errors(&self) -> u64 {
+        self.failure.passed()
     }
 
     /// The device's output channels.
@@ -589,8 +651,18 @@ impl Output {
     /// Starts playing a feed. Refused when the output already holds
     /// [`MAX_FEEDS`], or is too busy to take it. Feeds the output has let
     /// go of are dropped here.
-    pub fn add(&mut self, config: FeedConfig) -> Result<(FeedId, Arc<PlayerStats>)> {
+    pub fn add(
+        &mut self,
+        config: FeedConfig,
+    ) -> std::result::Result<(FeedId, Arc<PlayerStats>), AddError> {
         self.control.add(config)
+    }
+
+    /// Drops every feed the mixer has retired, and sends the removals that
+    /// had to wait. Never blocks. `add` and `remove` do this too; call it
+    /// when neither is coming and retired feeds should not linger.
+    pub fn collect(&mut self) {
+        self.control.collect();
     }
 
     /// Fades a feed out and lets it go. If the output is too busy to take
@@ -734,23 +806,23 @@ mod tests {
                 "PipeWire Sound Server",
             ),
             (
-                "HD-Audio Generic, ALC285 Analog",
-                "alsa:sysdefault:CARD=Generic_1",
+                "Example Codec, EX100 Analog",
+                "alsa:sysdefault:CARD=Example_1",
                 "Default Audio Device",
             ),
             (
-                "HD-Audio Generic, ALC285 Analog",
-                "alsa:front:CARD=Generic_1,DEV=0",
+                "Example Codec, EX100 Analog",
+                "alsa:front:CARD=Example_1,DEV=0",
                 "Front output / input",
             ),
             (
-                "HD-Audio Generic, ALC285 Analog",
+                "Example Codec, EX100 Analog",
                 "alsa:hw:CARD=1,DEV=0",
                 "Direct hardware device without any conversions",
             ),
             (
-                "HD-Audio Generic, HDMI 0",
-                "alsa:hdmi:CARD=Generic,DEV=0",
+                "Example Codec, HDMI 0",
+                "alsa:hdmi:CARD=Example,DEV=0",
                 "HDMI Audio Output",
             ),
         ]
@@ -765,19 +837,42 @@ mod tests {
 
     #[test]
     fn a_device_error_is_kept_for_the_owner_to_read() {
+        use cpal::{Error, ErrorKind};
         let failure = DeviceFailure::default();
         assert_eq!(failure.last(), None);
-        failure.record("the device was unplugged");
+        failure.record(Error::with_message(
+            ErrorKind::DeviceNotAvailable,
+            "the device was unplugged",
+        ));
         assert_eq!(failure.last().as_deref(), Some("the device was unplugged"));
         // The last one is what is read.
-        failure.record("the device is gone");
-        assert_eq!(failure.last().as_deref(), Some("the device is gone"));
+        failure.record(Error::with_message(ErrorKind::StreamInvalidated, "rebuild"));
+        assert_eq!(failure.last().as_deref(), Some("rebuild"));
+        failure.record(Error::new(ErrorKind::HostUnavailable));
+        assert!(failure.last().is_some());
+    }
+
+    #[test]
+    fn a_passing_device_condition_is_counted_not_a_failure() {
+        use cpal::{Error, ErrorKind};
+        let failure = DeviceFailure::default();
+        for kind in [
+            ErrorKind::Xrun,
+            ErrorKind::DeviceChanged,
+            ErrorKind::RealtimeDenied,
+            ErrorKind::BackendError,
+            ErrorKind::Other,
+        ] {
+            failure.record(Error::new(kind));
+        }
+        assert_eq!(failure.last(), None, "the device still plays");
+        assert_eq!(failure.passed(), 5);
     }
 
     #[test]
     fn an_exact_id_picks_that_device() {
         assert_eq!(choose(&linux(), "alsa:hw:CARD=1,DEV=0"), Ok(3));
-        assert_eq!(choose(&linux(), "alsa:front:CARD=Generic_1,DEV=0"), Ok(2));
+        assert_eq!(choose(&linux(), "alsa:front:CARD=Example_1,DEV=0"), Ok(2));
     }
 
     #[test]
@@ -793,10 +888,10 @@ mod tests {
 
     #[test]
     fn a_name_matching_several_devices_is_refused_with_their_ids() {
-        let error = choose(&linux(), "ALC285").unwrap_err();
+        let error = choose(&linux(), "EX100").unwrap_err();
         for id in [
-            "alsa:sysdefault:CARD=Generic_1",
-            "alsa:front:CARD=Generic_1,DEV=0",
+            "alsa:sysdefault:CARD=Example_1",
+            "alsa:front:CARD=Example_1,DEV=0",
             "alsa:hw:CARD=1,DEV=0",
         ] {
             assert!(error.contains(id), "{error}");
@@ -815,17 +910,17 @@ mod tests {
     fn unique_names_elsewhere_still_match_by_part() {
         let mac = vec![
             Candidate {
-                name: "MacBook Pro Speakers".into(),
+                name: "Example Speakers".into(),
                 id: "coreaudio:BuiltInSpeakerDevice".into(),
                 hint: None,
             },
             Candidate {
-                name: "Dante USB I/O Module".into(),
-                id: "coreaudio:AppleUSBAudioEngine:Audinate".into(),
+                name: "Example USB Module".into(),
+                id: "coreaudio:AppleUSBAudioEngine:Example".into(),
                 hint: None,
             },
         ];
-        assert_eq!(choose(&mac, "dante"), Ok(1));
+        assert_eq!(choose(&mac, "usb module"), Ok(1));
     }
 
     #[test]
@@ -962,6 +1057,46 @@ mod tests {
     }
 
     #[test]
+    fn add_says_why_it_refused() {
+        let (mut control, mut mixer) = control();
+        let mut wrong = feed();
+        wrong.map = vec![Some(0)];
+        assert!(matches!(control.add(wrong), Err(AddError::Map(_))));
+        for _ in 0..MAX_FEEDS {
+            control.add(feed()).unwrap();
+        }
+        block(&mut mixer);
+        assert!(matches!(control.add(feed()), Err(AddError::Full)));
+    }
+
+    #[test]
+    fn a_full_command_channel_says_busy() {
+        let (mut control, _mixer) = control();
+        while control
+            .commands
+            .try_send(MixerCommand::Remove(FeedId(u32::MAX)))
+            .is_ok()
+        {}
+        assert!(matches!(control.add(feed()), Err(AddError::Busy)));
+    }
+
+    #[test]
+    fn collect_frees_retired_feeds() {
+        let (mut control, mut mixer) = control();
+        let (id, stats) = control.add(feed()).unwrap();
+        block(&mut mixer);
+        control.remove(id);
+        for _ in 0..3 {
+            block(&mut mixer);
+        }
+        // The retired feed still holds its stats until it is collected.
+        assert_eq!(Arc::strong_count(&stats), 2);
+        control.collect();
+        assert_eq!(Arc::strong_count(&stats), 1);
+        assert_eq!(control.held(), 0);
+    }
+
+    #[test]
     fn a_full_command_channel_refuses_an_add_and_keeps_a_removal() {
         let (mut control, mut mixer) = control();
         let (id, _) = control.add(feed()).unwrap();
@@ -978,12 +1113,12 @@ mod tests {
         assert_eq!(control.waiting_removals(), 1);
         // Once the mixer has run, the next call sends it.
         block(&mut mixer);
-        control.settle();
+        control.collect();
         assert_eq!(control.waiting_removals(), 0);
         for _ in 0..3 {
             block(&mut mixer);
         }
-        control.settle();
+        control.collect();
         assert_eq!(control.held(), 0);
     }
 }

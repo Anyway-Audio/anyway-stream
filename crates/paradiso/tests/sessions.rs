@@ -97,6 +97,18 @@ fn a_session_reports_its_health() {
     assert_eq!(session.health(), Health::Stopped);
 }
 
+#[test]
+fn a_session_of_256_channels_starts() {
+    // As wide as the Mac sound card receives.
+    let Some(interface) = interface() else { return };
+    let mut stream = stream(interface, Ipv4Addr::new(239, 69, 250, 9));
+    stream.channels = 256;
+    let mut session = ReceiveSession::start(interface, &stream, None, ReceiveOptions::default())
+        .expect("a 256-channel session starts");
+    assert_eq!(session.health(), Health::Running);
+    session.stop();
+}
+
 fn config(destination: Option<Ipv4Addr>, channels: u16) -> SendConfig {
     SendConfig {
         name: "session test".to_string(),

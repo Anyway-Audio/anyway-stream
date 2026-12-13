@@ -35,9 +35,16 @@ pub enum Event {
     Removed(Session),
 }
 
+/// The most sessions a directory holds. A new session beyond it is dropped
+/// (sessions already held still refresh), so a flood of announcements
+/// from ever-changing origins cannot grow it without end.
+pub const MAX_SESSIONS: usize = 1024;
+
 #[derive(Default)]
 pub struct Directory {
     sessions: Vec<Session>,
+    /// New sessions dropped because the directory was full.
+    dropped: u64,
 }
 
 impl Directory {
@@ -47,6 +54,11 @@ impl Directory {
 
     pub fn sessions(&self) -> &[Session] {
         &self.sessions
+    }
+
+    /// How many new sessions have been dropped because [`MAX_SESSIONS`] were held.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
     }
 
     /// Feeds one SAP packet. Repeats of a known announcement return `None`.
@@ -79,10 +91,16 @@ impl Directory {
         // A changed description arrives under a new hash; it replaces the
         // old version of the same session rather than sitting beside it.
         let session_id = streams[0].session_id;
+        let before = self.sessions.len();
         self.sessions.retain(|s| {
             !(s.origin == packet.origin
                 && s.streams.first().map(|x| x.session_id) == Some(session_id))
         });
+        let replaced = self.sessions.len() < before;
+        if !replaced && self.sessions.len() >= MAX_SESSIONS {
+            self.dropped += 1;
+            return None;
+        }
         let session = Session {
             origin: packet.origin,
             id_hash: packet.id_hash,
@@ -171,6 +189,36 @@ mod tests {
         ));
         assert!(directory.sessions().is_empty());
         assert!(directory.handle_packet(&deletion, 4).is_none());
+    }
+
+    #[test]
+    fn the_directory_holds_at_most_max_sessions_and_known_ones_still_refresh() {
+        let mut directory = Directory::new();
+        let from = |n: u32| Ipv4Addr::from(0x0A00_0000 | n);
+        let packet = |n: u32| {
+            let text = format!(
+                "v=0\r\no=- {n} 1 IN IP4 {}\r\ns=S{n}\r\nc=IN IP4 239.69.0.5/32\r\n\
+                 t=0 0\r\nm=audio 5004 RTP/AVP 97\r\na=rtpmap:97 L24/48000/2\r\n",
+                from(n)
+            );
+            sap::write(false, sap::id_hash(&text), from(n), &text)
+        };
+        for n in 0..MAX_SESSIONS as u32 {
+            assert!(directory.handle_packet(&packet(n), 0).is_some());
+        }
+        // One more is dropped: no event, nothing held.
+        assert!(directory.handle_packet(&packet(5_000), 0).is_none());
+        assert_eq!(directory.sessions().len(), MAX_SESSIONS);
+        assert_eq!(directory.dropped(), 1);
+        // A session already held still refreshes, so it does not expire.
+        assert!(directory.handle_packet(&packet(7), EXPIRY_NS).is_none());
+        let gone = directory.expire(EXPIRY_NS + 1);
+        assert_eq!(gone.len(), MAX_SESSIONS - 1);
+        assert_eq!(directory.sessions()[0].name(), "S7");
+        // With room again, a new one is taken.
+        assert!(directory
+            .handle_packet(&packet(5_000), EXPIRY_NS + 1)
+            .is_some());
     }
 
     #[test]

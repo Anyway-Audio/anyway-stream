@@ -512,11 +512,13 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
                     stream,
                     from,
                     via: Via::Sap,
+                    ..
                 } => println!("+ {stream}  from {from}"),
                 StreamEvent::Found {
                     stream,
                     from,
                     via: Via::Ravenna { session },
+                    ..
                 } => {
                     println!("+ {stream}  from {from} (RAVENNA session \"{session}\")");
                     if !ravenna_sessions.contains(&session) {

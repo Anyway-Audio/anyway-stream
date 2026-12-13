@@ -10,7 +10,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use paradiso_proto::ptp::{self, ClockIdentity, PortIdentity};
@@ -63,10 +63,16 @@ struct Shared {
     model: Snapshot<4>,
 }
 
+/// A lock whose holder panicked is taken as it stands: the clock's state
+/// is still readable.
+fn recover<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 impl Shared {
     /// Runs `f` on the clock, then publishes the time it now gives.
     fn with<R>(&self, f: impl FnOnce(&mut OrdinaryClock) -> R) -> R {
-        let mut clock = self.clock.lock().unwrap();
+        let mut clock = recover(&self.clock);
         let result = f(&mut clock);
         // Still under the lock, so writes to the snapshot take turns.
         self.model.write(ClockModel::to_words(clock.clock()));
@@ -237,7 +243,7 @@ impl PtpService {
     }
 
     pub fn status(&self) -> ClockStatus {
-        self.clock.clock.lock().unwrap().status()
+        recover(&self.clock.clock).status()
     }
 }
 
@@ -292,6 +298,40 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert!(message.contains("setcap cap_net_bind_service"), "{message}");
         }
+    }
+
+    #[test]
+    fn status_survives_a_poisoned_lock() {
+        let own_time = ClockModel::fixed(0, 0);
+        let config = ClockConfig {
+            domain: 0,
+            identity: PortIdentity {
+                clock: ClockIdentity([1; 8]),
+                port: 1,
+            },
+            master_capable: false,
+            priority1: 255,
+            priority2: 128,
+        };
+        let shared = Arc::new(Shared {
+            clock: Mutex::new(OrdinaryClock::new(config, own_time)),
+            model: Snapshot::new([0; 4]),
+        });
+        let poisoner = shared.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.clock.lock().unwrap();
+            panic!("a holder of the clock lock panics");
+        })
+        .join();
+        assert!(shared.clock.is_poisoned());
+        let service = PtpService {
+            clock: shared,
+            stop: Arc::new(AtomicBool::new(true)),
+            kernel_timestamps: false,
+        };
+        let _ = service.status();
+        // Updates through the lock carry on too.
+        let _ = service.clock.with(|clock| clock.status());
     }
 
     #[test]
