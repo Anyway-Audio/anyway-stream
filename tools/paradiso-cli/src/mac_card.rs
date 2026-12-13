@@ -11,32 +11,34 @@
 //! publishes the card's clock, writes the inputs, reads the outputs and
 //! sends the packets ([`Engine`], [`run_engine`]). The main thread looks for
 //! streams, starts and stops the receive sessions, watches the PTP lock and
-//! prints. They talk through two bounded queues, `std::sync::mpsc::sync_channel`
-//! used only with `try_send` and `try_recv`: its slots are allocated when it
-//! is made, and with no thread ever blocked on it neither call takes a lock.
-//! Both are sized from the mapping ([`queue_sizes`]); what the main thread
-//! cannot send yet waits in its [`Outbox`], in order, and is never dropped.
+//! prints ([`main_thread`]). They talk through two bounded queues,
+//! `std::sync::mpsc::sync_channel` used only with `try_send` and
+//! `try_recv`: its slots are allocated when it is made, and with no thread
+//! ever blocked on it neither call takes a lock. Both are sized from the
+//! mapping ([`queue_sizes`]). What the main thread cannot send yet waits in
+//! its [`Outbox`], in order, and is never dropped. What the real-time thread
+//! cannot hand back yet waits in its [`HandBack`], which has room for all
+//! that one command can hand back; the real-time thread takes no command
+//! while it holds anything, so it never has to drop (free) an item itself.
 //! A feed's ring reader is made on the main thread; feeds, clocks and sends
 //! the real-time thread lets go of are sent back to be dropped there.
 //! Counters go the other way through atomics ([`Shared`]).
 //!
-//! The engine's own work allocates nothing and takes no lock, with the
-//! exceptions below, all on this thread:
-//! - The send sessions it drives are the library's, used as `paradiso send`
-//!   uses them, and are not so strict: [`SendSession::send_next`] takes the
-//!   PTP service's lock about once a second (to follow a change of
-//!   grandmaster), and allocates for each SAP announcement it sends, for the
-//!   first packet of each session, and when a change of grandmaster rebuilds
-//!   the stream's description.
-//! - The card's frame and status are read with [`Card::time`] and
-//!   [`Card::status`], whose seqlock read tries up to 65,536 times rather
-//!   than giving up after a few as the layout's `card_time_rt` does (a read
-//!   that gave up would count as a lost reading and unlock the line).
-//! - [`Engine::give_back`] drops the item here when the hand-back queue is
-//!   full (it is sized so that it should not be); a send session dropped
-//!   that way withdraws its announcement, network work, on this thread.
+//! The engine's own work allocates nothing and takes no lock, and reads the
+//! card's time with the layout's real-time read, which gives up after a few
+//! tries rather than spin ([`RtCard`]). The exception, on this thread: the
+//! send sessions it drives are the library's, used as `paradiso send` uses
+//! them, and are not so strict: [`SendSession::send_next`] takes the PTP
+//! service's lock about once a second (to follow a change of grandmaster),
+//! and allocates for each SAP announcement it sends, for the first packet of
+//! each session, and when a change of grandmaster rebuilds the stream's
+//! description.
 
+mod main_thread;
+
+use std::cell::Cell;
 use std::collections::VecDeque;
+use std::fmt::Display;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -54,16 +56,16 @@ use paradiso::receiver::ReceiverStats;
 use paradiso::send_session::{PacketSource, SendConfig, SendSession};
 use paradiso_card::control;
 use paradiso_card::{
-    AttachError, Card, ClockTarget, Reconfigured, DEFAULT_INPUT_LEAD, DEFAULT_OUTPUT_LAG,
+    AttachError, Card, CardTime, ClockTarget, Reconfigured, DEFAULT_INPUT_LEAD, DEFAULT_OUTPUT_LAG,
 };
 
 use crate::bridge::{assemble_inputs, CardIo, InputFeed, Line, LineState, OutputHistory, Stale};
 use crate::card_report::{
-    after_reattach, card_idle, late_lock_too_noisy, may_hear, names_our_ptp, noisy, predict_timing,
-    settle_why, status_line, AfterStale, CardClock, CardLine, ClockLine, Hearing, LateLock,
-    LatePtp, Offer, Reattached, SettleTimer, Silence, Stopped, StreamLine, StreamState,
+    after_reattach, card_idle, settle_why, status_line, AfterStale, CardClock, CardLine, ClockLine,
+    Reattached, SettleTimer, Stopped, StreamLine, StreamState,
 };
 use crate::mapping::{self, Mapping, Range};
+use main_thread::{noisy_sends_note, Main, Network, Receive, Session, Superseded};
 
 /// A packet carries card output this many frames behind the card frame of
 /// its timestamp: the output lag and two packets, so the history was read
@@ -80,19 +82,17 @@ const MAX_BLOCK: usize = 960;
 const SKIP_GAP: u64 = 48_000;
 /// The most channels the card has, each way.
 const MAX_CHANNELS: usize = 256;
-/// After a stream was started and dropped (the lock changed between asking
-/// and starting), it is not asked again for this long.
-const HOLD_OFF_NS: i64 = 2_000_000_000;
 /// The card settling longer than this is worth saying why.
 const LONG_SETTLE_NS: i64 = 10_000_000_000;
 
 /// The room in the queue to the real-time thread, and in the one back. The
 /// first holds a takeover (a clock, the sends, a feed for every receive)
-/// with room to spare. The second holds everything the real-time thread can
-/// hand back between two of the main thread's drains: at most two queues'
-/// worth of commands (what was left in the queue and one pass's more), each
-/// handing back one item, and a new clock handing back every feed on the
-/// card. So the real-time thread never has to free anything itself.
+/// with room to spare. The second holds what the real-time thread usually
+/// hands back between two of the main thread's drains: two queues' worth of
+/// commands each handing back one item, and a new clock handing back every
+/// feed on the card. Should it fill all the same (the main thread stalled),
+/// the real-time thread keeps what it cannot hand back and takes no command
+/// until it has (see [`HandBack`]).
 pub fn queue_sizes(receives: usize) -> (usize, usize) {
     let commands = 2 * receives + 8;
     (commands, 2 * commands + receives + 8)
@@ -100,23 +100,23 @@ pub fn queue_sizes(receives: usize) -> (usize, usize) {
 
 /// Commands for the real-time thread the queue has no room for yet: sent
 /// on later passes, in order, and never dropped.
-pub struct Outbox {
-    pending: VecDeque<ToEngine>,
+pub struct Outbox<S = SendSlot> {
+    pending: VecDeque<ToEngine<S>>,
 }
 
-impl Outbox {
-    pub fn new() -> Outbox {
+impl<S> Outbox<S> {
+    pub fn new() -> Outbox<S> {
         Outbox {
             pending: VecDeque::new(),
         }
     }
 
-    pub fn push(&mut self, command: ToEngine) {
+    pub fn push(&mut self, command: ToEngine<S>) {
         self.pending.push_back(command);
     }
 
     /// Sends what the queue has room for, oldest first.
-    pub fn flush(&mut self, to: &SyncSender<ToEngine>) {
+    pub fn flush(&mut self, to: &SyncSender<ToEngine<S>>) {
         while let Some(command) = self.pending.pop_front() {
             match to.try_send(command) {
                 Ok(()) => {}
@@ -128,8 +128,6 @@ impl Outbox {
         }
     }
 }
-/// A receive with no packet for this long is dropped and joined again.
-const QUIET_NS: i64 = 5_000_000_000;
 /// How long the card may take to change its size at start.
 const RESIZE_NS: i64 = 5_000_000_000;
 
@@ -187,25 +185,65 @@ fn ns_to_ticks(ns: i64, (numer, denom): (u32, u32)) -> u64 {
     ticks as u64
 }
 
-/// The card, as the bridge sees it. Its frame at a local time comes from
-/// the card's latest zero timestamp's line at the host ticks of that time.
-impl CardIo for Card {
+/// The card on the real-time thread. Its time is read with the layout's
+/// real-time read, which gives up after a few tries while the plug-in is
+/// writing it rather than spin; a read that gave up is taken as the last
+/// good one, whose line the card runs on until the next. (A give-up read
+/// as all zeros would put the card at frame 0 and unlock the line.)
+pub struct RtCard {
+    card: Card,
+    last: Cell<CardTime>,
+}
+
+impl RtCard {
+    /// Off the real-time thread: reads the card's time the patient way.
+    pub fn new(card: Card) -> RtCard {
+        let last = Cell::new(card.time());
+        RtCard { card, last }
+    }
+
+    /// The card's latest zero timestamp, or the last good one.
+    fn time(&self) -> CardTime {
+        latest_time(self.card.time_rt(), &self.last)
+    }
+
+    /// After a reattach, off the real-time thread: the time afresh.
+    fn reread(&self) {
+        self.last.set(self.card.time());
+    }
+}
+
+/// The time read if it was, else the last good one; keeps the latest good.
+fn latest_time(read: Option<CardTime>, last: &Cell<CardTime>) -> CardTime {
+    if let Some(time) = read {
+        last.set(time);
+    }
+    last.get()
+}
+
+/// The card's frame at a local time on the line of zero timestamp `time`,
+/// at the host ticks of that time.
+fn frame_on(time: CardTime, local_ns: i64) -> f64 {
+    if time.ticks_per_frame.is_finite() && time.ticks_per_frame > 0.0 {
+        time.frame_at(ns_to_ticks(local_ns, timebase()))
+    } else {
+        // No zero timestamp yet: the card stands at its frame.
+        time.frame as f64
+    }
+}
+
+/// The card, as the bridge sees it.
+impl CardIo for RtCard {
     fn channels(&self) -> (usize, usize) {
-        Card::channels(self)
+        Card::channels(&self.card)
     }
 
     fn frame_at(&self, local_ns: i64) -> f64 {
-        let time = self.time();
-        if time.ticks_per_frame.is_finite() && time.ticks_per_frame > 0.0 {
-            time.frame_at(ns_to_ticks(local_ns, timebase()))
-        } else {
-            // No zero timestamp yet: the card stands at its frame.
-            time.frame as f64
-        }
+        frame_on(self.time(), local_ns)
     }
 
     fn publish_line(&self, local_ns: i64, frame: f64, ratio: f64) {
-        self.publish_target(ClockTarget {
+        self.card.publish_target(ClockTarget {
             host_ticks: ns_to_ticks(local_ns, timebase()),
             frame,
             ratio,
@@ -213,11 +251,11 @@ impl CardIo for Card {
     }
 
     fn write_input(&self, frame: u64, samples: &[f32]) -> Result<(), Stale> {
-        Card::write_input(self, frame, samples).map_err(|Reconfigured| Stale)
+        Card::write_input(&self.card, frame, samples).map_err(|Reconfigured| Stale)
     }
 
     fn read_output(&self, frame: u64, out: &mut [f32]) -> Result<usize, Stale> {
-        Card::read_output(self, frame, out).map_err(|Reconfigured| Stale)
+        Card::read_output(&self.card, frame, out).map_err(|Reconfigured| Stale)
     }
 }
 
@@ -236,8 +274,9 @@ pub enum Clock {
     Held,
 }
 
-/// From the main thread to the real-time one.
-pub enum ToEngine {
+/// From the main thread to the real-time one. `S` is a send (a type of
+/// the tests' own there).
+pub enum ToEngine<S = SendSlot> {
     /// Put this feed on the card for receive `slot` (replacing any it had).
     Feed { slot: usize, feed: InputFeed },
     /// Take receive `slot`'s feed off the card.
@@ -247,16 +286,66 @@ pub enum ToEngine {
     Clock(Clock),
     /// Send these from now on; the ones sent until now are handed back to
     /// be withdrawn. An empty list stops sending.
-    Sends(Vec<SendSlot>),
+    Sends(Vec<S>),
 }
 
-/// What the real-time thread hands back to be dropped off it. Nothing reads
-/// what it carries; it is carried only so the main thread frees it.
+/// What the real-time thread hands back to be dropped off it. Only the
+/// sends are looked at (see [`Main::take_back`]); the rest is carried only so
+/// the main thread frees it.
 #[allow(dead_code)]
-pub enum Returned {
+pub enum Returned<S = SendSlot> {
     Feed(InputFeed),
     Clock(Clock),
-    Sends(Vec<SendSlot>),
+    Sends(Vec<S>),
+}
+
+/// The real-time thread's end of the queue back: what the queue has no
+/// room for is kept, in order, and handed back on later passes, never
+/// dropped here. Its room is allocated when it is made: enough for all
+/// that one command hands back (the old clock and every feed on the card),
+/// and the engine takes a command only while it keeps nothing
+/// ([`HandBack::ready`]), so keeping never allocates.
+pub struct HandBack<S = SendSlot> {
+    back: SyncSender<Returned<S>>,
+    kept: VecDeque<Returned<S>>,
+}
+
+impl<S> HandBack<S> {
+    pub fn new(back: SyncSender<Returned<S>>, receives: usize) -> HandBack<S> {
+        HandBack {
+            back,
+            kept: VecDeque::with_capacity(receives + 2),
+        }
+    }
+
+    /// Hands `item` back, or keeps it when the queue is full (or gone).
+    pub fn give(&mut self, item: Returned<S>) {
+        // Behind what it keeps, so that the order holds.
+        if !self.kept.is_empty() {
+            self.kept.push_back(item);
+            return;
+        }
+        if let Err(TrySendError::Full(item) | TrySendError::Disconnected(item)) =
+            self.back.try_send(item)
+        {
+            self.kept.push_back(item);
+        }
+    }
+
+    /// Hands back what it kept, as far as the queue has room; then whether
+    /// it keeps nothing, so another command may be taken.
+    pub fn ready(&mut self) -> bool {
+        while let Some(item) = self.kept.pop_front() {
+            match self.back.try_send(item) {
+                Ok(()) => {}
+                Err(TrySendError::Full(item) | TrySendError::Disconnected(item)) => {
+                    self.kept.push_front(item);
+                    return false;
+                }
+            }
+        }
+        true
+    }
 }
 
 /// One send's counters.
@@ -404,38 +493,32 @@ impl<C: CardIo> Engine<C> {
         }
     }
 
-    /// Hands something back to the main thread to drop. The queue has room
-    /// for everything the main thread can have sent; were it full, the
-    /// item would be dropped here, on the real-time thread (see the module
-    /// comment), and the main thread would not hear of it.
-    fn give_back(back: &SyncSender<Returned>, item: Returned) {
-        let _ = back.try_send(item);
-    }
-
-    /// Carries out one command from the main thread.
-    pub fn command(&mut self, command: ToEngine, back: &SyncSender<Returned>) {
+    /// Carries out one command from the main thread. It hands back at most
+    /// the old clock and every feed on the card: no more than a
+    /// [`HandBack`] made for this many receives can keep.
+    pub fn command<S>(&mut self, command: ToEngine<S>, back: &mut HandBack<S>) {
         match command {
             ToEngine::Feed { slot, feed } => {
                 match self.feed_slots.iter().position(|&s| s == slot) {
                     Some(at) => {
                         let old = std::mem::replace(&mut self.feeds[at], feed);
-                        Self::give_back(back, Returned::Feed(old));
+                        back.give(Returned::Feed(old));
                     }
                     // Within the capacity reserved: one feed per slot.
                     None if self.feeds.len() < self.feeds.capacity() => {
                         self.feeds.push(feed);
                         self.feed_slots.push(slot);
                     }
-                    None => Self::give_back(back, Returned::Feed(feed)),
+                    None => back.give(Returned::Feed(feed)),
                 }
             }
             ToEngine::Unfeed(slot) => self.unfeed(slot, back),
             // The sends are the real-time loop's (see `run_engine`).
-            ToEngine::Sends(sends) => Self::give_back(back, Returned::Sends(sends)),
+            ToEngine::Sends(sends) => back.give(Returned::Sends(sends)),
             ToEngine::Clock(Clock::Held) => {
                 // Keep running on the last model; let go of its source.
                 let old = std::mem::replace(&mut self.clock, Clock::Held);
-                Self::give_back(back, Returned::Clock(old));
+                back.give(Returned::Clock(old));
             }
             ToEngine::Clock(clock) => {
                 if self.held.is_some() || matches!(self.clock, Clock::Fixed(_)) {
@@ -444,20 +527,20 @@ impl<C: CardIo> Engine<C> {
                 }
                 self.held = None;
                 let old = std::mem::replace(&mut self.clock, clock);
-                Self::give_back(back, Returned::Clock(old));
+                back.give(Returned::Clock(old));
                 while let Some(feed) = self.feeds.pop() {
                     self.feed_slots.pop();
-                    Self::give_back(back, Returned::Feed(feed));
+                    back.give(Returned::Feed(feed));
                 }
             }
         }
     }
 
-    fn unfeed(&mut self, slot: usize, back: &SyncSender<Returned>) {
+    fn unfeed<S>(&mut self, slot: usize, back: &mut HandBack<S>) {
         if let Some(at) = self.feed_slots.iter().position(|&s| s == slot) {
             self.feed_slots.swap_remove(at);
             let feed = self.feeds.swap_remove(at);
-            Self::give_back(back, Returned::Feed(feed));
+            back.give(Returned::Feed(feed));
         }
     }
 
@@ -689,27 +772,19 @@ fn enter_real_time(shared: &Shared) {
 /// holding the card and the feeds, is handed back to be dropped by the
 /// caller.
 pub fn run_engine(
-    mut engine: Engine<Card>,
+    mut engine: Engine<RtCard>,
     mut sends: Vec<SendSlot>,
     commands: Receiver<ToEngine>,
-    back: SyncSender<Returned>,
+    mut back: HandBack,
     needs: (u32, u32),
-) -> Engine<Card> {
+) -> Engine<RtCard> {
     let shared = engine.shared.clone();
     let (numer, denom) = timebase();
     let ticks_per_second = 1e9 * denom as f64 / numer as f64;
     enter_real_time(&shared);
     let mut next_tick = local_now_ns() + TICK_NS;
     while !shared.stop.load(Ordering::Relaxed) {
-        while let Ok(command) = commands.try_recv() {
-            match command {
-                ToEngine::Sends(new) => {
-                    let old = std::mem::replace(&mut sends, new);
-                    Engine::<Card>::give_back(&back, Returned::Sends(old));
-                }
-                command => engine.command(command, &back),
-            }
-        }
+        take_commands(&mut engine, &mut sends, &commands, &mut back);
         if sends.is_empty() {
             net::sleep_until(next_tick);
             next_tick += TICK_NS;
@@ -734,7 +809,7 @@ pub fn run_engine(
         }
         shared
             .input_missing
-            .store(engine.card.status().input_missing, Ordering::Relaxed);
+            .store(engine.card.card.input_missing(), Ordering::Relaxed);
         // SAFETY: reads the host clock.
         let now_ticks = unsafe { mach_absolute_time() };
         let idle = card_idle(engine.card.time().host_ticks, now_ticks, ticks_per_second);
@@ -742,18 +817,46 @@ pub fn run_engine(
     }
     leave_real_time();
     drop(sends);
+    drop(back);
     engine
+}
+
+/// Carries out the main thread's commands, as long as everything handed
+/// back has gone (see [`HandBack`]); new sends replace `sends`, and count
+/// their packets from 0.
+fn take_commands<C: CardIo, S>(
+    engine: &mut Engine<C>,
+    sends: &mut Vec<S>,
+    commands: &Receiver<ToEngine<S>>,
+    back: &mut HandBack<S>,
+) {
+    while back.ready() {
+        let Ok(command) = commands.try_recv() else {
+            return;
+        };
+        match command {
+            ToEngine::Sends(new) => {
+                let old = std::mem::replace(sends, new);
+                for counters in &engine.shared.sends {
+                    counters.sent.store(0, Ordering::Relaxed);
+                }
+                back.give(Returned::Sends(old));
+            }
+            command => engine.command(command, back),
+        }
+    }
 }
 
 /// The card changed under the command: attach again, off real-time
 /// scheduling. Gives why the command must stop, if it must.
-fn reattach(engine: &mut Engine<Card>, needs: (u32, u32), shared: &Shared) -> Option<Stopped> {
+fn reattach(engine: &mut Engine<RtCard>, needs: (u32, u32), shared: &Shared) -> Option<Stopped> {
     leave_real_time();
     shared.waiting_for_card.store(true, Ordering::Relaxed);
     let stopped = loop {
-        let reattached = match engine.card.reattach() {
+        let reattached = match engine.card.card.reattach() {
             Ok(()) => {
-                let (inputs, outputs) = Card::channels(&engine.card);
+                engine.card.reread();
+                let (inputs, outputs) = Card::channels(&engine.card.card);
                 Reattached::Counts(inputs, outputs)
             }
             Err(AttachError::Busy { pid }) => Reattached::Busy(pid),
@@ -778,344 +881,144 @@ fn reattach(engine: &mut Engine<Card>, needs: (u32, u32), shared: &Shared) -> Op
 
 // ------------------------------------------------------------ the main side
 
-/// A stream refused, and what it was refused under.
-struct Refusal {
-    stream: StreamInfo,
-    card: CardClock,
-    /// The PTP lock was too noisy to time a stream by.
-    noisy: bool,
-}
-
-/// Whether to ask again about a stream: not while held off, and not while
-/// the stream, the card's clock and the lock's quality are those it was
-/// refused under.
-fn ask_again(
-    refused: Option<&Refusal>,
-    stream: &StreamInfo,
-    card: CardClock,
-    noisy: bool,
-    hold_until: i64,
-    now: i64,
-) -> bool {
-    if now < hold_until {
-        return false;
-    }
-    refused.is_none_or(|r| r.stream != *stream || r.card != card || r.noisy != noisy)
-}
-
-/// How long the main thread waits for the old sends to come back from the
-/// real-time thread after a takeover before it opens the new ones anyway.
-const SENDS_BACK_NS: i64 = 2_000_000_000;
-
-/// Whether to stop waiting for the old sends, asked for back at `asked_ns`:
-/// they may have been dropped on the real-time thread (a full hand-back
-/// queue) and then never come. Opening the new ones without them is safe:
-/// the real-time thread takes the commands in order, so it has let go of the
-/// old sends (`ToEngine::Sends` of none) before it drives the new.
-fn stop_waiting_for_sends(asked_ns: i64, now_ns: i64) -> bool {
-    now_ns - asked_ns >= SENDS_BACK_NS
-}
-
-/// Where the sends are in being reopened under PTP.
-#[derive(Clone, Copy, PartialEq)]
-enum Reopen {
-    No,
-    /// Asked the real-time thread for them back at this local time.
-    Withdrawing {
-        asked_ns: i64,
-    },
-    /// Withdrawn: open them again once PTP gives a model.
-    Due,
-}
-
-/// One receive of the mapping, on the main thread.
-struct Receive {
-    name: String,
-    range: Range,
-    running: Option<Running>,
-    silence: Silence,
-    /// The stream last refused and what it was refused under: asked again
-    /// only when one of them changes.
-    refused: Option<Refusal>,
-    /// Not asked again before this local time.
-    hold_until: i64,
-    /// The reason last printed, so each is printed once.
-    told: Option<Silence>,
-    /// Its packets stopped: it is joined again quietly until they return.
-    rejoining: bool,
-    last: ReceiverStats,
-}
-
-struct Running {
-    session: ReceiveSession,
-    started_ns: i64,
-    /// On the card.
-    fed: bool,
-    /// Its own clock is to time the card once settled.
-    as_clock: bool,
-}
-
-impl Receive {
-    /// Leaves the receive silent, saying why once. `found` is the stream
-    /// found for it, if one was.
-    fn silent(&mut self, silence: Silence, found: Option<&StreamInfo>) {
-        if self.told.as_ref() != Some(&silence) {
-            match found {
-                Some(stream) => eprintln!(
-                    "\"{}\" (found {stream}) is silent on inputs {}: {silence}.",
-                    self.name, self.range
-                ),
-                None => eprintln!(
-                    "\"{}\" is silent on inputs {}: {silence}.",
-                    self.name, self.range
-                ),
-            }
-            self.told = Some(silence.clone());
-        }
-        self.silence = silence;
-    }
-}
-
-/// What the main thread keeps.
-struct Main {
+/// The command's network, as the main thread uses it: the PTP service if
+/// there is one, the browser if there are receives, and the mapping's sends.
+pub struct Live {
     interface: Ipv4Addr,
     domain: u8,
     ptp: Option<Arc<PtpService>>,
-    options: ReceiveOptions,
-    clock: CardClock,
-    /// The receive whose own clock times the card.
-    clock_owner: Option<usize>,
-    receives: Vec<Receive>,
-    to_engine: SyncSender<ToEngine>,
-    outbox: Outbox,
-    has_sends: bool,
-    reopen: Reopen,
+    browser: Option<Browser>,
+    mapping: Mapping,
 }
 
-impl Main {
-    /// Hands a command to the real-time thread: now if the queue has room,
-    /// else on a later pass, after those before it.
-    fn tell(&mut self, command: ToEngine) {
-        self.outbox.push(command);
-        self.outbox.flush(&self.to_engine);
+impl Network for Live {
+    type Session = ReceiveSession;
+    type Send = SendSlot;
+
+    fn has_ptp(&self) -> bool {
+        self.ptp.is_some()
     }
 
-    /// PTP locked during a run that started without it: the card moves to
-    /// PTP and every receive is started again under it.
-    fn take_ptp(&mut self, ptp: Arc<PtpService>) {
-        let grandmaster = ptp.status().grandmaster().unwrap_or_default();
-        self.tell(ToEngine::Clock(Clock::Source(ptp)));
-        if self.has_sends {
-            self.tell(ToEngine::Sends(Vec::new()));
-            self.reopen = Reopen::Withdrawing {
-                asked_ns: local_now_ns(),
-            };
-        }
-        self.clock = CardClock::Ptp;
-        self.clock_owner = None;
-        for receive in &mut self.receives {
-            receive.running = None;
-            receive.refused = None;
-            receive.hold_until = 0;
-            receive.rejoining = false;
-            receive.silence = Silence::NotFound;
-        }
-        eprintln!(
-            "The clock is now PTP (grandmaster {grandmaster}); the card settles on it and the \
-             streams are joined again{}.",
-            if self.has_sends {
-                "; the sends are withdrawn and announced again with the PTP clock"
-            } else {
-                ""
-            }
-        );
+    fn ptp_model(&self) -> Option<ClockModel> {
+        self.ptp.as_ref().and_then(|ptp| ptp.clock())
     }
 
-    /// Looks after receive `slot`: drops it when its packets stopped, gives
-    /// the card its clock once settled, starts it when it is found.
-    fn look_after(&mut self, slot: usize, browser: &Browser, now: i64) {
-        if self.receives[slot].running.is_some() {
-            self.check_running(slot, now);
-            return;
-        }
-        let receive = &self.receives[slot];
-        let Some(stream) = browser.find(&receive.name) else {
-            if receive.silence != Silence::Stopped {
-                self.receives[slot].silence = Silence::NotFound;
-            }
-            return;
-        };
-        // Another stream's clock is about to time the card.
-        let pending = self.receives.iter().any(|r| {
-            r.running
-                .as_ref()
-                .is_some_and(|running| running.as_clock && !running.fed)
-        });
-        let card = match self.clock {
-            CardClock::Waiting if pending => CardClock::Stream,
-            clock => clock,
-        };
-        let locked = self.ptp.as_ref().is_some_and(|ptp| ptp.clock().is_some());
-        let jitter = self
-            .ptp
+    fn ptp_jitter_ns(&self) -> f64 {
+        self.ptp
             .as_ref()
-            .map_or(0.0, |ptp| ptp.status().follower.jitter_ns);
-        let noisy = locked && noisy(jitter);
-        let receive = &self.receives[slot];
-        if !ask_again(
-            receive.refused.as_ref(),
-            &stream,
-            card,
-            noisy,
-            receive.hold_until,
-            now,
-        ) {
-            return;
-        }
-        let timing = predict_timing(
-            self.options.stream_clock,
-            &stream.ref_clock,
-            self.domain,
-            locked,
-            jitter,
-        );
-        let offer = Offer::new(stream.channels, stream.sample_rate, &stream.ref_clock);
-        let range = self.receives[slot].range;
-        let as_clock = match may_hear(range.size(), offer, self.domain, card, &timing) {
-            Hearing::Yes => false,
-            Hearing::AsClock => true,
-            Hearing::Later => return,
-            Hearing::No(silence) => {
-                let receive = &mut self.receives[slot];
-                receive.refused = Some(Refusal {
-                    stream: stream.clone(),
-                    card,
-                    noisy,
-                });
-                receive.silent(silence, Some(&stream));
-                return;
-            }
-        };
-        let ptp = self
-            .ptp
-            .clone()
-            .filter(|_| names_our_ptp(&stream.ref_clock, self.domain));
-        let session = match ReceiveSession::start(self.interface, &stream, ptp, self.options) {
-            Ok(session) => session,
-            Err(error) => {
-                let receive = &mut self.receives[slot];
-                receive.refused = Some(Refusal {
-                    stream: stream.clone(),
-                    card,
-                    noisy,
-                });
-                receive.silent(Silence::Failed(error.to_string()), Some(&stream));
-                return;
-            }
-        };
-        // The lock moved between asking and starting: drop it and ask again
-        // after a while, so a lock flickering about the threshold does not
-        // join and leave the stream every pass.
-        if matches!(session.timing(), Timing::Ptp) != matches!(timing, Timing::Ptp) {
-            self.receives[slot].hold_until = now + HOLD_OFF_NS;
-            return;
-        }
-        let receive = &mut self.receives[slot];
-        receive.last = session.stats();
-        receive.refused = None;
-        if !receive.rejoining {
-            receive.told = None;
-            eprintln!(
-                "Receiving {stream} onto inputs {range}{}",
-                if as_clock {
-                    "; the card will follow its own clock once it settles"
-                } else {
-                    ""
-                }
-            );
-        }
-        let feed = (!as_clock).then(|| feed_for(&session, range));
-        receive.running = Some(Running {
-            session,
-            started_ns: now,
-            fed: feed.is_some(),
-            as_clock,
-        });
-        receive.silence = if as_clock {
-            Silence::ClockSettling
-        } else {
-            Silence::NotFound
-        };
-        if let Some(feed) = feed {
-            self.tell(ToEngine::Feed { slot, feed });
-        }
+            .map_or(0.0, |ptp| ptp.status().follower.jitter_ns)
     }
 
-    fn check_running(&mut self, slot: usize, now: i64) {
-        let Some(running) = &self.receives[slot].running else {
-            return;
-        };
-        let since = running
-            .session
-            .last_packet_ns()
-            .unwrap_or(running.started_ns)
-            .max(running.started_ns);
-        if running.session.health() == Health::Stopped || now - since > QUIET_NS {
-            if running.fed {
-                self.tell(ToEngine::Unfeed(slot));
-            }
-            if self.clock_owner == Some(slot) {
-                self.tell(ToEngine::Clock(Clock::Held));
-                self.clock = CardClock::Waiting;
-                self.clock_owner = None;
-            }
-            let receive = &mut self.receives[slot];
-            receive.running = None;
-            receive.rejoining = true;
-            receive.silent(Silence::Stopped, None);
-            return;
-        }
-        if self.receives[slot].rejoining && running.session.last_packet_ns().is_some() {
-            let receive = &mut self.receives[slot];
-            receive.rejoining = false;
-            receive.told = None;
-            eprintln!("\"{}\": packets are arriving again.", receive.name);
-        }
-        let Some(running) = &self.receives[slot].running else {
-            return;
-        };
-        if running.as_clock && !running.fed {
-            let clock = running.session.clock();
-            if running.session.settled()
-                && clock.clock().is_some()
-                && self.clock == CardClock::Waiting
-            {
-                let feed = feed_for(&running.session, self.receives[slot].range);
-                self.tell(ToEngine::Clock(Clock::Source(clock)));
-                self.tell(ToEngine::Feed { slot, feed });
-                self.clock = CardClock::Stream;
-                self.clock_owner = Some(slot);
-                if let Some(running) = &mut self.receives[slot].running {
-                    running.fed = true;
-                }
-                eprintln!(
-                    "The card follows the clock of \"{}\".",
-                    self.receives[slot].name
-                );
-            }
+    fn ptp_grandmaster(&self) -> String {
+        self.ptp
+            .as_ref()
+            .map(|ptp| ptp.status().grandmaster().unwrap_or_default().to_string())
+            .unwrap_or_default()
+    }
+
+    fn ptp_clock(&self) -> Option<Arc<dyn ClockSource>> {
+        self.ptp.clone().map(|ptp| ptp as Arc<dyn ClockSource>)
+    }
+
+    fn find(&self, name: &str) -> Option<StreamInfo> {
+        self.browser.as_ref().and_then(|browser| browser.find(name))
+    }
+
+    fn start(
+        &mut self,
+        stream: &StreamInfo,
+        with_ptp: bool,
+        options: ReceiveOptions,
+    ) -> Result<ReceiveSession, String> {
+        let ptp = self.ptp.clone().filter(|_| with_ptp);
+        ReceiveSession::start(self.interface, stream, ptp, options).map_err(|e| e.to_string())
+    }
+
+    fn open_sends(&mut self, model: ClockModel) -> Result<Vec<SendSlot>, String> {
+        open_sends(
+            self.interface,
+            &self.mapping,
+            self.domain,
+            self.ptp.clone(),
+            model,
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
+impl Session for ReceiveSession {
+    fn timing_is_ptp(&self) -> bool {
+        matches!(ReceiveSession::timing(self), Timing::Ptp)
+    }
+
+    fn stats(&self) -> ReceiverStats {
+        ReceiveSession::stats(self)
+    }
+
+    fn last_packet_ns(&self) -> Option<i64> {
+        ReceiveSession::last_packet_ns(self)
+    }
+
+    fn stopped(&self) -> bool {
+        ReceiveSession::health(self) == Health::Stopped
+    }
+
+    fn settled(&self) -> bool {
+        ReceiveSession::settled(self)
+    }
+
+    fn clock(&self) -> Arc<dyn ClockSource> {
+        ReceiveSession::clock(self)
+    }
+
+    /// Its width is the stream's, which equals the range's (checked before
+    /// it started).
+    fn feed(&self, range: Range) -> InputFeed {
+        InputFeed {
+            first_channel: (range.first - 1) as usize,
+            channels: range.size() as usize,
+            reader: self.reader(),
+            media: self.media(),
+            delay_frames: self.read_behind_frames().max(LEAST_DELAY),
         }
     }
 }
 
-/// A receive's place on the card. Its width is the stream's, which equals
-/// the range's (checked before it started).
-fn feed_for(session: &ReceiveSession, range: Range) -> InputFeed {
-    InputFeed {
-        first_channel: (range.first - 1) as usize,
-        channels: range.size() as usize,
-        reader: session.reader(),
-        media: session.media(),
-        delay_frames: session.read_behind_frames().max(LEAST_DELAY),
+impl Superseded for SendSlot {
+    fn leave_announced(&mut self) {
+        self.session.leave_announced();
+    }
+}
+
+/// Starts the PTP service; under --free-run, a service that cannot start
+/// (its ports taken, say) is done without, with a note to print, since free
+/// running is the way out then.
+fn ptp_unless_free_run<T, E: Display>(
+    started: Result<T, E>,
+    free_run: bool,
+) -> Result<(Option<T>, Option<String>), E> {
+    match started {
+        Ok(ptp) => Ok((Some(ptp), None)),
+        Err(error) if free_run => Ok((
+            None,
+            Some(format!(
+                "PTP could not start ({error}); free-running without it: the card and the \
+                 sends stay on this Mac's clock."
+            )),
+        )),
+        Err(error) => Err(error),
+    }
+}
+
+/// Packets sent in the last second, from a send's count now and a second
+/// ago. A send reopened under PTP counts from 0 again (the real-time thread
+/// sets its count to 0 as it takes the new sends): its count then is all
+/// it sent since.
+fn packets_since(sent: u64, before: u64) -> u64 {
+    if sent >= before {
+        sent - before
+    } else {
+        sent
     }
 }
 
@@ -1222,7 +1125,14 @@ pub fn run(
     // the clock if it locks later.
     let use_ptp = !args.stream_clock || (!mapping.sends.is_empty() && !args.free_run);
     let ptp = match use_ptp {
-        true => Some(Arc::new(PtpService::start(interface, options)?)),
+        true => {
+            let (ptp, note) =
+                ptp_unless_free_run(PtpService::start(interface, options), args.free_run)?;
+            if let Some(note) = note {
+                eprintln!("{note}");
+            }
+            ptp.map(Arc::new)
+        }
         false => None,
     };
     let locked = match &ptp {
@@ -1271,8 +1181,11 @@ pub fn run(
         None => Vec::new(),
     };
     if clock == CardClock::Ptp && !sends.is_empty() {
-        if let Some(ptp) = &ptp {
-            note_noisy_sends(ptp);
+        if let Some(note) = ptp
+            .as_ref()
+            .and_then(|ptp| noisy_sends_note(ptp.status().follower.jitter_ns))
+        {
+            eprintln!("{note}");
         }
     }
     card.publish_clock(1.0);
@@ -1284,50 +1197,42 @@ pub fn run(
 
     // The real-time thread.
     timebase();
-    let shared = Arc::new(Shared::new(mapping.receives.len(), sends.len()));
-    let engine = Engine::new(card, engine_clock, mapping.receives.len(), shared.clone());
-    let (commands_room, back_room) = queue_sizes(mapping.receives.len());
+    let receives = mapping.receives.len();
+    let shared = Arc::new(Shared::new(receives, sends.len()));
+    let engine = Engine::new(RtCard::new(card), engine_clock, receives, shared.clone());
+    let (commands_room, back_room) = queue_sizes(receives);
     let (to_engine, commands) = sync_channel(commands_room);
     let (back, returned) = sync_channel(back_room);
+    let back = HandBack::new(back, receives);
     let needs = needs(&mapping);
     let thread = std::thread::Builder::new()
         .name("paradiso-card".into())
         .spawn(move || run_engine(engine, sends, commands, back, needs))?;
 
-    let mut main = Main {
-        interface,
-        domain: options.domain,
-        ptp,
-        options: ReceiveOptions {
+    let mut main = Main::new(
+        Live {
+            interface,
+            domain: options.domain,
+            ptp,
+            browser,
+            mapping: mapping.clone(),
+        },
+        options.domain,
+        ReceiveOptions {
             stream_clock: args.stream_clock,
             hold_delay: args.hold_delay,
             read_behind_frames: args.link_offset_ms.map(|ms| (ms * 48.0).round() as u32),
         },
         clock,
-        clock_owner: None,
-        receives: mapping
+        mapping
             .receives
             .iter()
-            .map(|r| Receive {
-                name: r.stream.clone(),
-                range: r.channels,
-                running: None,
-                silence: Silence::NotFound,
-                refused: None,
-                hold_until: 0,
-                told: None,
-                rejoining: false,
-                last: ReceiverStats::default(),
-            })
+            .map(|r| Receive::new(r.stream.clone(), r.channels))
             .collect(),
         to_engine,
-        outbox: Outbox::new(),
-        has_sends: !mapping.sends.is_empty(),
-        reopen: Reopen::No,
-    };
-    let result = main_loop(
-        &mut main, browser, &shared, &mapping, &returned, &args, &thread,
+        !mapping.sends.is_empty(),
     );
+    let result = main_loop(&mut main, &shared, &mapping, &returned, &args, &thread);
 
     // Stop the real-time thread (it drops the sends, withdrawing their
     // announcements), then leave the streams, then release the card.
@@ -1365,19 +1270,6 @@ fn wait_for_lock(card: &Card, ptp: &PtpService, seconds: u64) -> Option<ClockMod
     None
 }
 
-/// Says so when the sends are timed by a PTP lock noisier than receives
-/// accept.
-fn note_noisy_sends(ptp: &PtpService) {
-    let jitter = ptp.status().follower.jitter_ns;
-    if noisy(jitter) {
-        eprintln!(
-            "The PTP lock is noisy (jitter {:.1} ms, over the 1 ms receivers accept): the sends \
-             are timed by it all the same, and receivers may time them by their packets instead.",
-            jitter / 1e6
-        );
-    }
-}
-
 /// Opens the mapping's sends on `model`, under `ptp` if given.
 fn open_sends(
     interface: Ipv4Addr,
@@ -1411,13 +1303,12 @@ fn open_sends(
 }
 
 fn main_loop(
-    main: &mut Main,
-    mut browser: Option<Browser>,
+    main: &mut Main<Live>,
     shared: &Shared,
     mapping: &Mapping,
     returned: &Receiver<Returned>,
     args: &CardArgs,
-    thread: &std::thread::JoinHandle<Engine<Card>>,
+    thread: &std::thread::JoinHandle<Engine<RtCard>>,
 ) -> crate::Result<()> {
     let until = crate::deadline(args.seconds);
     let mut settle = SettleTimer::default();
@@ -1426,7 +1317,6 @@ fn main_loop(
     let mut next_report = local_now_ns() + 1_000_000_000;
     let mut last_sent = vec![0u64; mapping.sends.len()];
     let mut told_refused = false;
-    let mut late_ptp = LatePtp::default();
     while !crate::stopped() && local_now_ns() < until {
         if let Some(stopped) = shared.stopped(needs) {
             return Err(stopped.to_string().into());
@@ -1439,68 +1329,16 @@ fn main_loop(
             });
         }
         // What the real-time thread let go of is dropped here (sends
-        // dropped are withdrawn).
-        while let Ok(item) = returned.try_recv() {
-            if let Returned::Sends(old) = item {
-                if !old.is_empty() && matches!(main.reopen, Reopen::Withdrawing { .. }) {
-                    main.reopen = Reopen::Due;
-                }
-            }
-        }
-        if let Reopen::Withdrawing { asked_ns } = main.reopen {
-            if stop_waiting_for_sends(asked_ns, local_now_ns()) {
-                eprintln!(
-                    "The old sends did not come back from the card's thread within 2 s; \
-                     the new ones are opened anyway (the card's thread lets go of the old ones \
-                     before it starts the new)."
-                );
-                main.reopen = Reopen::Due;
-            }
-        }
-        // A PTP lock heard after the start takes the card's clock only once
-        // steady enough to follow; a noisy one is told of once.
-        if main.clock != CardClock::Ptp {
-            if let Some(ptp) = main.ptp.clone() {
-                let locked = ptp.clock().is_some();
-                let jitter = ptp.status().follower.jitter_ns;
-                match late_ptp.judge(locked, jitter, local_now_ns()) {
-                    LateLock::Take => main.take_ptp(ptp),
-                    LateLock::TooNoisy { jitter_ns } => {
-                        eprintln!("{}", late_lock_too_noisy(jitter_ns, main.clock))
-                    }
-                    LateLock::Wait => {}
-                }
-            }
-        }
-        if main.reopen == Reopen::Due {
-            if let Some((ptp, model)) = main
-                .ptp
-                .clone()
-                .and_then(|ptp| ptp.clock().map(|model| (ptp, model)))
-            {
-                let sends = open_sends(
-                    main.interface,
-                    mapping,
-                    main.domain,
-                    Some(ptp.clone()),
-                    model,
-                )?;
-                eprintln!(
-                    "The sends are announced again, with the PTP clock in their descriptions."
-                );
-                note_noisy_sends(&ptp);
-                main.tell(ToEngine::Sends(sends));
-                main.reopen = Reopen::No;
-            }
-        }
-        main.outbox.flush(&main.to_engine);
-        match &mut browser {
+        // dropped are withdrawn), a late PTP lock is judged, and the sends
+        // are opened again when due.
+        main.housekeeping(returned, local_now_ns());
+        match &mut main.net.browser {
             Some(browser) => {
                 browser.poll(&mut events)?;
                 events.clear();
                 let now = local_now_ns();
                 for slot in 0..main.receives.len() {
-                    main.look_after(slot, browser, now);
+                    main.look_after(slot, now);
                 }
             }
             None => std::thread::sleep(Duration::from_millis(50)),
@@ -1529,12 +1367,15 @@ fn main_loop(
                     why: settle_why(
                         shared.card_idle.load(Ordering::Relaxed),
                         clock,
-                        main.ptp.as_ref().map(|ptp| ptp.status().follower.jitter_ns),
+                        main.net
+                            .ptp
+                            .as_ref()
+                            .map(|ptp| ptp.status().follower.jitter_ns),
                     ),
                 }
             }
             (1, clock) => ClockLine::Settling(clock),
-            (_, CardClock::Ptp) => match &main.ptp {
+            (_, CardClock::Ptp) => match &main.net.ptp {
                 Some(ptp) => ClockLine::Ptp(crate::ptp_line(&ptp.status())),
                 None => ClockLine::Settling(CardClock::Ptp),
             },
@@ -1585,8 +1426,7 @@ fn main_loop(
                 name: map.name.clone(),
                 range: map.channels,
                 state: StreamState::Sending {
-                    // A send reopened under PTP counts from 0 again.
-                    packets: sent.saturating_sub(last_sent[index]),
+                    packets: packets_since(sent, last_sent[index]),
                     peak: take_peak(&counters.peak),
                     silent: counters.silent.load(Ordering::Relaxed),
                 },
@@ -1600,20 +1440,6 @@ fn main_loop(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn the_sends_are_reopened_after_a_deadline_without_the_old_ones() {
-        let asked = 7_000_000_000;
-        assert!(!super::stop_waiting_for_sends(asked, asked));
-        assert!(!super::stop_waiting_for_sends(
-            asked,
-            asked + super::SENDS_BACK_NS - 1
-        ));
-        assert!(super::stop_waiting_for_sends(
-            asked,
-            asked + super::SENDS_BACK_NS
-        ));
-    }
-
     #[test]
     fn a_link_offset_below_the_least_delay_is_said_to_be_raised() {
         let note = super::link_offset_raised(1.0).expect("1 ms is raised");
@@ -1804,7 +1630,7 @@ mod tests {
     struct Bench {
         engine: Engine<FakeCard>,
         shared: Arc<Shared>,
-        back: SyncSender<Returned>,
+        back: HandBack,
         returned: Receiver<Returned>,
         now: i64,
     }
@@ -1814,6 +1640,7 @@ mod tests {
             let shared = Arc::new(Shared::new(receives, sends));
             let engine = Engine::new(FakeCard::new(6, 4), clock, receives, shared.clone());
             let (back, returned) = sync_channel(16);
+            let back = HandBack::new(back, receives);
             Bench {
                 engine,
                 shared,
@@ -1846,7 +1673,7 @@ mod tests {
         }
 
         fn command(&mut self, command: ToEngine) {
-            self.engine.command(command, &self.back);
+            self.engine.command(command, &mut self.back);
         }
     }
 
@@ -2024,7 +1851,7 @@ mod tests {
     #[test]
     fn no_command_is_dropped_or_reordered_when_the_queue_is_full() {
         let (to, from) = sync_channel(2);
-        let mut outbox = Outbox::new();
+        let mut outbox: Outbox = Outbox::new();
         for slot in 0..5 {
             outbox.push(ToEngine::Unfeed(slot));
         }
@@ -2079,44 +1906,237 @@ mod tests {
         );
     }
 
-    fn stream(version: u64) -> StreamInfo {
-        StreamInfo {
-            name: "A".into(),
-            origin: Ipv4Addr::new(192, 0, 2, 1),
-            session_id: 1,
-            session_version: version,
-            destination: Ipv4Addr::new(239, 69, 0, 1),
-            port: 5004,
-            ttl: 32,
-            payload_type: 97,
-            encoding: paradiso::proto::pcm::Encoding::L24,
-            sample_rate: 48_000,
-            channels: 2,
-            frames_per_packet: 48,
-            ref_clock: paradiso::proto::sdp::RefClock::Local,
-            media_clock_offset: Some(0),
-            source: None,
+    #[test]
+    fn a_feed_for_a_slot_that_has_one_replaces_it() {
+        let model = model(0.0);
+        let mut bench = Bench::new(Clock::Fixed(model), 1, 0);
+        let (w1, r1) = ring(2, 48_000);
+        let (w2, r2) = ring(2, 48_000);
+        let mut first = Sender::new(w1, MEDIA);
+        let mut second = Sender::new(w2, MEDIA);
+        bench.command(ToEngine::Feed {
+            slot: 0,
+            feed: feed(0, r1, MEDIA),
+        });
+        bench.settle(Some((&mut first, &model)));
+        bench.command(ToEngine::Feed {
+            slot: 0,
+            feed: feed(2, r2, MEDIA),
+        });
+        // The old feed is handed back; the slot holds the new one alone.
+        match bench.returned.try_recv() {
+            Ok(Returned::Feed(old)) => assert_eq!(old.first_channel, 0),
+            _ => panic!("the old feed is handed back"),
+        }
+        assert!(bench.returned.try_recv().is_err());
+        assert_eq!(bench.engine.feeds.len(), 1);
+        assert_eq!(bench.engine.feed_slots, [0]);
+        bench.engine.card.take_writes();
+        bench.run(100, Some((&mut second, &model)));
+        let writes = bench.engine.card.take_writes();
+        let rows: Vec<[f32; 6]> = writes
+            .iter()
+            .flat_map(|(_, s)| s.as_chunks::<6>().0.to_vec())
+            .collect();
+        assert!(rows
+            .iter()
+            .all(|r| r[0] == 0.0 && r[1] == 0.0 && r[4] == 0.0));
+        assert!(rows.iter().any(|r| r[2] != 0.0 && r[3] != 0.0));
+    }
+
+    #[test]
+    fn what_cannot_be_handed_back_is_kept_and_no_command_taken_until_it_is() {
+        let shared = Arc::new(Shared::new(3, 0));
+        let mut engine = Engine::new(FakeCard::new(6, 4), Clock::None, 3, shared);
+        // A main thread that stalled: the queue back has room for one.
+        let (back, returned) = sync_channel(1);
+        let mut back: HandBack<()> = HandBack::new(back, 3);
+        let room = back.kept.capacity();
+        assert!(room > 3, "room for the old clock and every feed");
+        let (to, commands) = sync_channel(16);
+        for slot in 0..3 {
+            to.try_send(ToEngine::Feed {
+                slot,
+                feed: feed(0, ring(2, 4_800).1, MEDIA),
+            })
+            .ok()
+            .unwrap();
+        }
+        // A new clock hands back the old one and the three feeds.
+        to.try_send(ToEngine::Clock(Clock::Fixed(model(0.0))))
+            .ok()
+            .unwrap();
+        to.try_send(ToEngine::Unfeed(0)).ok().unwrap();
+        let mut sends: Vec<()> = Vec::new();
+        take_commands(&mut engine, &mut sends, &commands, &mut back);
+        assert_eq!(engine.feeds.len(), 0);
+        assert_eq!(back.kept.len(), 3);
+        // Kept without allocating, and the next command waits.
+        assert_eq!(back.kept.capacity(), room);
+        take_commands(&mut engine, &mut sends, &commands, &mut back);
+        assert_eq!(back.kept.len(), 3);
+        let mut got = Vec::new();
+        for _ in 0..10 {
+            if let Ok(item) = returned.try_recv() {
+                got.push(matches!(item, Returned::Clock(_)));
+            }
+            take_commands(&mut engine, &mut sends, &commands, &mut back);
+        }
+        // Nothing dropped, in order: the clock, then the three feeds.
+        assert_eq!(got, [true, false, false, false]);
+        assert!(back.kept.is_empty());
+        // Then the Unfeed was taken (with no feed on the card, nothing back).
+        assert!(commands.try_recv().is_err());
+        assert!(returned.try_recv().is_err());
+    }
+
+    #[test]
+    fn new_sends_count_from_zero() {
+        let shared = Arc::new(Shared::new(0, 1));
+        shared.sends[0].sent.store(5_000, Ordering::Relaxed);
+        let mut engine = Engine::new(FakeCard::new(6, 4), Clock::None, 0, shared.clone());
+        let (back, returned) = sync_channel(4);
+        let mut back: HandBack<u8> = HandBack::new(back, 0);
+        let (to, commands) = sync_channel(4);
+        let mut sends = vec![1u8];
+        to.try_send(ToEngine::Sends(vec![2u8])).ok().unwrap();
+        take_commands(&mut engine, &mut sends, &commands, &mut back);
+        assert_eq!(sends, [2]);
+        assert_eq!(shared.sends[0].sent.load(Ordering::Relaxed), 0);
+        assert!(matches!(returned.try_recv(), Ok(Returned::Sends(old)) if old == [1]));
+        // The status line's count for the second after.
+        assert_eq!(packets_since(1_000, 5_000), 1_000);
+        assert_eq!(packets_since(6_000, 5_000), 1_000);
+        assert_eq!(packets_since(0, 5_000), 0);
+    }
+
+    #[test]
+    fn under_free_run_ptp_that_cannot_start_is_done_without() {
+        let refused: Result<u8, &str> = Err("address in use");
+        let (ptp, note) = ptp_unless_free_run(refused, true).unwrap();
+        assert_eq!(ptp, None);
+        assert!(note.unwrap().contains("address in use"));
+        assert_eq!(ptp_unless_free_run(refused, false), Err("address in use"));
+        assert_eq!(
+            ptp_unless_free_run(Ok::<u8, &str>(7), true),
+            Ok((Some(7), None))
+        );
+        assert_eq!(
+            ptp_unless_free_run(Ok::<u8, &str>(7), false),
+            Ok((Some(7), None))
+        );
+    }
+
+    #[test]
+    fn a_card_time_read_that_gave_up_is_the_last_good_one() {
+        let good = CardTime {
+            host_ticks: 24_000_000,
+            frame: 48_000,
+            ticks_per_frame: 500.0,
+        };
+        let last = Cell::new(CardTime {
+            host_ticks: 0,
+            frame: 0,
+            ticks_per_frame: 0.0,
+        });
+        assert_eq!(latest_time(Some(good), &last), good);
+        assert_eq!(latest_time(None, &last), good);
+        let at = 2_000_000_000;
+        let frame = frame_on(latest_time(None, &last), at);
+        assert!(frame.is_finite());
+        assert_eq!(frame, good.frame_at(ns_to_ticks(at, timebase())));
+    }
+
+    /// A card running on this Mac's clock at exactly 48 kHz, as a card with
+    /// no owner does (it takes no published line), whose time reads give up
+    /// on every third try.
+    struct FlakyCard {
+        card: FakeCard,
+        tries: Cell<u64>,
+        last: Cell<CardTime>,
+        /// A give-up read as all zeros, as Card::time gives after its tries.
+        as_zeros: bool,
+    }
+
+    impl FlakyCard {
+        /// Its zero timestamp: frame 2,000,000 at START.
+        fn card_time(&self) -> CardTime {
+            let (numer, denom) = timebase();
+            CardTime {
+                host_ticks: ns_to_ticks(START, (numer, denom)),
+                frame: 2_000_000,
+                ticks_per_frame: 1e9 * denom as f64 / numer as f64 / 48_000.0,
+            }
+        }
+    }
+
+    impl CardIo for FlakyCard {
+        fn channels(&self) -> (usize, usize) {
+            self.card.channels()
+        }
+        fn frame_at(&self, local_ns: i64) -> f64 {
+            let tries = self.tries.get() + 1;
+            self.tries.set(tries);
+            let read = (!tries.is_multiple_of(3)).then(|| self.card_time());
+            let time = match (read, self.as_zeros) {
+                (None, true) => CardTime {
+                    host_ticks: 0,
+                    frame: 0,
+                    ticks_per_frame: 0.0,
+                },
+                (read, _) => latest_time(read, &self.last),
+            };
+            frame_on(time, local_ns)
+        }
+        fn publish_line(&self, _: i64, _: f64, _: f64) {}
+        fn write_input(&self, frame: u64, samples: &[f32]) -> Result<(), Stale> {
+            self.card.write_input(frame, samples)
+        }
+        fn read_output(&self, frame: u64, out: &mut [f32]) -> Result<usize, Stale> {
+            self.card.read_output(frame, out)
         }
     }
 
     #[test]
-    fn a_refused_stream_is_asked_again_when_what_refused_it_changes() {
-        let refused = Refusal {
-            stream: stream(1),
-            card: CardClock::Ptp,
-            noisy: true,
+    fn card_time_reads_that_give_up_neither_resync_nor_unlock_the_line() {
+        let resyncs = |as_zeros: bool| {
+            let shared = Arc::new(Shared::new(0, 0));
+            let card = FlakyCard {
+                card: FakeCard::new(6, 4),
+                tries: Cell::new(0),
+                last: Cell::new(CardTime {
+                    host_ticks: 0,
+                    frame: 0,
+                    ticks_per_frame: 0.0,
+                }),
+                as_zeros,
+            };
+            card.last.set(card.card_time());
+            let mut engine = Engine::new(card, Clock::Fixed(model(0.0)), 0, shared.clone());
+            let mut now = START;
+            let mut locked_at = None;
+            for ms in 0..20_000 {
+                now += MS;
+                engine.tick(now).unwrap();
+                if locked_at.is_none() && shared.line_state.load(Ordering::Relaxed) == 2 {
+                    locked_at = Some(ms);
+                }
+            }
+            (
+                locked_at,
+                shared.resyncs.load(Ordering::Relaxed),
+                shared.line_state.load(Ordering::Relaxed),
+            )
         };
-        let ask =
-            |s: &StreamInfo, card, noisy, now| ask_again(Some(&refused), s, card, noisy, 0, now);
-        assert!(!ask(&stream(1), CardClock::Ptp, true, 10));
-        // A new description, another clock, or the lock's quality changing side.
-        assert!(ask(&stream(2), CardClock::Ptp, true, 10));
-        assert!(ask(&stream(1), CardClock::Waiting, true, 10));
-        assert!(ask(&stream(1), CardClock::Ptp, false, 10));
-        // Never refused: asked, unless held off.
-        assert!(ask_again(None, &stream(1), CardClock::Ptp, false, 0, 10));
-        assert!(!ask_again(None, &stream(1), CardClock::Ptp, false, 20, 10));
-        assert!(ask_again(None, &stream(1), CardClock::Ptp, false, 20, 20));
+        let (locked_at, resyncs_kept, state) = resyncs(false);
+        assert!(locked_at.is_some());
+        assert_eq!((resyncs_kept, state), (0, 2));
+        // Read as zeros instead, the give-ups keep it from locking at all.
+        let (locked_at, resyncs, _) = resyncs(true);
+        assert!(
+            locked_at.is_none() || resyncs > 0,
+            "{locked_at:?} {resyncs}"
+        );
     }
 
     #[test]

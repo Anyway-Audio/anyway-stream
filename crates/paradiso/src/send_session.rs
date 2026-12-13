@@ -392,6 +392,17 @@ impl SendSession {
     }
 }
 
+impl SendSession {
+    /// Lets the stream go without withdrawing its announcement, for a
+    /// session a newer one of the same stream (the same session id) has
+    /// replaced: the old one's withdrawal, arriving after the new
+    /// announcement, could make a receiver drop that. Receivers take the
+    /// newer version's announcement in place of the old.
+    pub fn leave_announced(&mut self) {
+        self.withdrawn = true;
+    }
+}
+
 impl Drop for SendSession {
     fn drop(&mut self) {
         self.withdraw();

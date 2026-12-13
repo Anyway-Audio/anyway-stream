@@ -252,6 +252,12 @@ fn a_stream_is_withdrawn_once_however_it_ends() {
     sender.withdraw();
     drop(sender);
     assert_eq!(withdrawals(&listener, "session withdrawn"), 3);
+    // Replaced by a newer session: let go without a withdrawal.
+    let mut sender = open("session replaced", 8);
+    sender.send_next(&mut tone);
+    sender.leave_announced();
+    drop(sender);
+    assert_eq!(withdrawals(&listener, "session replaced"), 0);
 }
 
 #[test]
