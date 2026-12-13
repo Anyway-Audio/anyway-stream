@@ -780,7 +780,10 @@ fn receive(
         encoding: stream.encoding,
         channels,
         sample_rate: rate,
-        capacity_frames: (rate as usize / 2).max(link_offset as usize * 2),
+        // Twice the furthest the playout offset can be raised to, which
+        // is further when the stream is timed from its own packets.
+        capacity_frames: (rate as usize / if stream_timed { 1 } else { 2 })
+            .max(link_offset as usize * 2),
     });
     // Audio is read without this lock; it guards only the counters, which
     // are looked at once a second.

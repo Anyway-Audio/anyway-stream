@@ -267,6 +267,10 @@ const HEADROOM_MS: u32 = 2;
 const LATE_MS: u32 = 20;
 /// No offset is raised beyond this; the receiver's buffer holds twice it.
 pub const MAX_OFFSET_MS: u32 = 250;
+/// The same for an offset that is told how late packets run, which is
+/// what a receiver on Wi-Fi uses: stalls of 300 to 640 ms were measured
+/// there. The receiver's buffer must hold twice it.
+pub const MAX_TOLD_OFFSET_MS: u32 = 500;
 /// What is allowed beyond the latest packets seen.
 const SPARE_MS: u32 = 5;
 
@@ -333,6 +337,7 @@ impl LinkOffset {
     pub fn told(sample_rate: u32, network_frames: u32) -> Self {
         LinkOffset {
             told: true,
+            ceiling: MAX_TOLD_OFFSET_MS * (sample_rate / 1000),
             ..Self::automatic(sample_rate, network_frames)
         }
     }
@@ -504,6 +509,10 @@ mod tests {
         assert!(!late_run(&mut told));
         assert_eq!(told.frames(), 752 + 2880);
         assert!(told.cover_network(5000));
+        // Wi-Fi stalls for longer than a wire ever does (300 to 640 ms
+        // measured), so its ceiling is twice as high.
+        assert!(told.cover_network(48_000));
+        assert_eq!(told.frames(), 24_000);
     }
 
     #[test]
