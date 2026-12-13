@@ -90,15 +90,17 @@ meaning):
   `open` (sized for the largest description the stream can have; one that
   would not fit is not announced and is counted, `announcement_overflows`),
   the clock is read with `PtpService::try_clock`, and the grandmaster is
-  read from a value a thread of the session's own keeps up to date (a
-  grandmaster change is seen up to 250 ms later than before, on top of
-  the check once a second). Its documentation lists the system calls it
+  read from a value a thread of the session's own keeps up to date (one
+  look at the service a second, 64 KiB of stack, interim; a grandmaster
+  change is seen up to two seconds after it happens, and `open` can fail
+  if the thread cannot be started). Its documentation lists the system calls it
   makes. `SendSession::announced` counts announcements. New:
   `StreamInfo::write_sdp`, `sap::write_header`, `sap::set_deletion`,
   `sap::id_hash_of_bytes`, `sap::HEADER_LEN`.
 - The session version in a stream's `o=` line rises with every open of the
   same session (same id from the same address) in a process and with each
-  change of grandmaster, and the SAP message id hash, made from the
+  change of grandmaster (above every version another open stream of the
+  session announced, too), and the SAP message id hash, made from the
   description, changes with it. Two opens in the same second announced
   the same version before (a receiver that caches by version could take
   the second for the first); now they are one apart. The first version of

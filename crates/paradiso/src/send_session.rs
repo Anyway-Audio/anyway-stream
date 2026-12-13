@@ -136,9 +136,9 @@ pub struct SendConfig {
     /// by its origin and id.
     ///
     /// The version is the TAI time in whole seconds when the stream was
-    /// opened, or, if this process has announced this session (this id
-    /// from this address) at that second or later, one higher than the
-    /// last it announced: so each open, and each change of grandmaster
+    /// opened, or, if this process has taken a version of this session
+    /// (this id from this address, at an open, announced or not) at that
+    /// second or later, one higher than the last it took: so each open, and each change of grandmaster
     /// while it is open, is a higher version than the one before, and
     /// two opens within a second are told apart. A new process (or one
     /// that opens it for the first time) has no such memory: it starts
@@ -302,27 +302,78 @@ impl fmt::Write for Length {
     }
 }
 
-/// The version for the next stream opened with this origin and session id
-/// (its `o=` line): higher than any this process has announced for it, and
-/// at least the time in whole seconds (TAI), so that a restart of the
-/// program announces a higher one than the run before, when the clock is
-/// right. Within a process, two opens in the same second get the time and
-/// the time plus one, and not the same version: a receiver that caches by
-/// origin and version would take the second description for the first.
-/// Also the cell where the stream records the versions it goes on to
-/// announce.
+/// The newest version announced of each session (origin and id of its
+/// `o=` line) in this process, taken at open whether the stream was
+/// announced or not, and raised by the sessions still open.
+#[derive(Default)]
+struct Versions {
+    newest: Mutex<HashMap<(Ipv4Addr, u64), Arc<AtomicU64>>>,
+}
+
+impl Versions {
+    /// The version for the next stream opened with this origin and
+    /// session id: higher than any this process has taken for it, and at
+    /// least the time in whole seconds (TAI), so that a restart of the
+    /// program announces a higher one than the run before, when the clock
+    /// is right. Two opens in the same second get the time and the time
+    /// plus one: a receiver that caches by origin and version would take
+    /// the second description for the first. Also the cell where the
+    /// stream records the versions it goes on to announce (see
+    /// [raise]).
+    ///
+    /// Sessions that no stream holds and whose newest version is below the
+    /// current second are forgotten here: the time alone is above it, so
+    /// nothing is lost, and the map does not grow with the ids a process
+    /// has used.
+    fn next(&self, origin: Ipv4Addr, session_id: u64, now_s: u64) -> (u64, Arc<AtomicU64>) {
+        let mut newest = self
+            .newest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Only this lock lets a stream take a cell, so a count of one
+        // is the map's own.
+        newest
+            .retain(|_, last| Arc::strong_count(last) > 1 || last.load(Ordering::Relaxed) >= now_s);
+        let last = newest.entry((origin, session_id)).or_default();
+        let version = now_s.max(last.load(Ordering::Relaxed) + 1);
+        last.fetch_max(version, Ordering::Relaxed);
+        (version, last.clone())
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.newest.lock().unwrap().len()
+    }
+}
+
 fn next_version(origin: Ipv4Addr, session_id: u64, now_s: u64) -> (u64, Arc<AtomicU64>) {
-    type Versions = Mutex<HashMap<(Ipv4Addr, u64), Arc<AtomicU64>>>;
     static VERSIONS: OnceLock<Versions> = OnceLock::new();
-    let mut versions = VERSIONS
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let last = versions.entry((origin, session_id)).or_default();
-    // A session still open may raise it, for a new grandmaster, at any time.
-    let version = now_s.max(last.load(Ordering::Relaxed) + 1);
-    last.fetch_max(version, Ordering::Relaxed);
-    (version, last.clone())
+    VERSIONS
+        .get_or_init(Versions::default)
+        .next(origin, session_id, now_s)
+}
+
+/// A version above `own` and above every version recorded in `record` (the
+/// session's cell, shared by the streams of one session that are open),
+/// which it raises to it; lock-free. Compare-and-swap, so that two streams
+/// raising it at once do not take the same version; after 16 lost races, a
+/// plain add (a version above the record as it was when taken, and
+/// above `own`).
+fn raise(record: &AtomicU64, own: u64) -> u64 {
+    for _ in 0..16 {
+        let seen = record.load(Ordering::Relaxed);
+        let version = own.max(seen).saturating_add(1);
+        if record
+            .compare_exchange_weak(seen, version, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return version;
+        }
+    }
+    let seen = record.fetch_add(1, Ordering::Relaxed);
+    let version = own.max(seen).saturating_add(1);
+    record.fetch_max(version, Ordering::Relaxed);
+    version
 }
 
 /// The stream's description and the SAP packet that carries it, both in
@@ -403,23 +454,26 @@ impl Announcement {
     /// Records that the stream's clock now comes from `grandmaster`, as a
     /// new version of the description. False if that changed nothing, or
     /// the new description did not fit (the old one is kept, and counted).
-    fn follow_grandmaster(&mut self, grandmaster: ClockIdentity) -> bool {
+    fn follow_grandmaster(&mut self, grandmaster: ClockIdentity, record: &AtomicU64) -> bool {
         let RefClock::Ptp {
             grandmaster: named, ..
-        } = self.stream.ref_clock
+        } = &mut self.stream.ref_clock
         else {
             return false;
         };
-        if named == grandmaster {
+        if *named == grandmaster {
             return false;
         }
-        let version = self.stream.session_version;
-        self.stream.follow_grandmaster(grandmaster);
+        let (before, version) = (*named, self.stream.session_version);
+        *named = grandmaster;
+        self.stream.session_version = raise(record, version);
         if self.render() {
             return true;
         }
-        // Back to what is announced.
-        self.stream.follow_grandmaster(named);
+        // Back to what is announced (the version taken is left unused).
+        if let RefClock::Ptp { grandmaster, .. } = &mut self.stream.ref_clock {
+            *grandmaster = before;
+        }
         self.stream.session_version = version;
         self.overflows += 1;
         false
@@ -449,7 +503,10 @@ struct GrandmasterWatch {
 }
 
 impl GrandmasterWatch {
-    const EVERY: Duration = Duration::from_millis(250);
+    /// How often the thread asks the service. Once a second: the rate at
+    /// which `send_next` asked itself before, so that a session costs the
+    /// service's lock one take a second, as then (for 16 sessions, 16).
+    const EVERY: Duration = Duration::from_secs(1);
 
     fn start(ptp: &Arc<PtpService>) -> io::Result<GrandmasterWatch> {
         let words = |grandmaster: Option<ClockIdentity>| match grandmaster {
@@ -461,6 +518,8 @@ impl GrandmasterWatch {
         let (service, shared, halt) = (Arc::downgrade(ptp), latest.clone(), stop.clone());
         let handle = std::thread::Builder::new()
             .name("paradiso-grandmaster".into())
+            // It copies a few words out of the service: no deep stack.
+            .stack_size(64 * 1024)
             .spawn(move || Self::run(service, &shared, &halt, words))?;
         Ok(GrandmasterWatch {
             latest,
@@ -540,6 +599,10 @@ impl SendSession {
     /// model given, and names its grandmaster. The service must be locked
     /// and follow the domain the stream asks for (see [check_clock]).
     /// Without one it free-runs on the model given.
+    ///
+    /// With a PTP service, a thread of the session's own is started to
+    /// read its grandmaster (see [SendSession::send_next]); if it cannot be
+    /// started, this fails with [`SendError::Io`].
     pub fn open(
         interface: Ipv4Addr,
         config: SendConfig,
@@ -658,10 +721,12 @@ impl SendSession {
     /// For tests: makes the announcement schedule (1, 2, 4, 8, 16 s, then
     /// every 30 s) and the once-a-second look at the clock service run
     /// `scale` times as fast, so that minutes of announcements pass in
-    /// seconds. Not for use outside tests; it may change or go.
+    /// seconds. Not for use outside tests; it may change or go. The scale
+    /// is held to 1 to 1,000 (30 s between announcements become 30 ms at
+    /// most), so that no value makes a session announce on every packet.
     #[doc(hidden)]
     pub fn set_time_scale_for_tests(&mut self, scale: u32) {
-        self.time_scale = scale.max(1) as i64;
+        self.time_scale = scale.clamp(1, 1_000) as i64;
     }
 
     fn next_packet(&self, now: i64) -> i64 {
@@ -687,9 +752,12 @@ impl SendSession {
     ///   thread of the session's own keeps up to date, read without
     ///   waiting. That thread, started by [`SendSession::open`] when there
     ///   is a clock service, is the one that takes the service's lock
-    ///   (for the length of copying out its status), every 250 ms. A
-    ///   grandmaster change is therefore seen up to 250 ms and one check
-    ///   (a second) later than it happens;
+    ///   (for the length of copying out its status), every second. A
+    ///   grandmaster change is therefore seen up to two seconds after it
+    ///   happens (the thread's look, then `send_next`'s check, each once a
+    ///   second). The thread costs the service's lock one take a second
+    ///   for each open session with a service, and 64 KiB of stack; it is
+    ///   interim, until the service publishes its status without a lock;
     /// * calls these system calls, and no others: `sendto` for the packet
     ///   (one per call, on a UDP socket that is not set non-blocking, so
     ///   it can block as the kernel's send queue does), `sendto` again on
@@ -752,7 +820,10 @@ impl SendSession {
             // The description names the grandmaster, so a new one means a
             // new version of the session, announced straight away.
             let grandmaster = self.watch.as_ref().and_then(|watch| watch.grandmaster());
-            if grandmaster.is_some_and(|g| self.announcement.follow_grandmaster(g)) {
+            if grandmaster.is_some_and(|g| {
+                self.announcement
+                    .follow_grandmaster(g, &self.announced_version)
+            }) {
                 self.announced_version
                     .fetch_max(self.announcement.stream.session_version, Ordering::Relaxed);
                 (self.next_sap, self.announcements) = (0, 0);
@@ -893,11 +964,11 @@ mod tests {
         let (before, hash) = (announcement.packet().to_vec(), announcement.hash);
 
         // The one named already: nothing changes.
-        assert!(!announcement.follow_grandmaster(ClockIdentity([1; 8])));
+        assert!(!announcement.follow_grandmaster(ClockIdentity([1; 8]), &AtomicU64::new(0)));
         assert_eq!(announcement.packet(), before);
         assert_eq!(announcement.stream.session_version, 41);
 
-        assert!(announcement.follow_grandmaster(ClockIdentity([2; 8])));
+        assert!(announcement.follow_grandmaster(ClockIdentity([2; 8]), &AtomicU64::new(0)));
         assert_eq!(announcement.stream.session_version, 42);
         assert_ne!(announcement.hash, hash);
         let sdp = announcement.stream.to_sdp();
@@ -912,7 +983,7 @@ mod tests {
         let mut stream = ptp_stream(1, 3);
         stream.ref_clock = RefClock::Local;
         let mut announcement = Announcement::new(stream.origin, stream);
-        assert!(!announcement.follow_grandmaster(ClockIdentity([2; 8])));
+        assert!(!announcement.follow_grandmaster(ClockIdentity([2; 8]), &AtomicU64::new(0)));
         assert_eq!(announcement.stream.session_version, 3);
     }
 
@@ -923,10 +994,10 @@ mod tests {
         let stream = ptp_stream(0, 9);
         let mut announcement = Announcement::new(stream.origin, stream);
         for n in 1..=200u8 {
-            assert!(announcement.follow_grandmaster(ClockIdentity([n; 8])));
+            assert!(announcement.follow_grandmaster(ClockIdentity([n; 8]), &AtomicU64::new(0)));
         }
         announcement.stream.session_version = u64::MAX - 1;
-        assert!(announcement.follow_grandmaster(ClockIdentity([0xff; 8])));
+        assert!(announcement.follow_grandmaster(ClockIdentity([0xff; 8]), &AtomicU64::new(0)));
         assert_eq!(announcement.overflows, 0);
         assert_eq!(announcement.stream.session_version, u64::MAX);
     }
@@ -939,7 +1010,7 @@ mod tests {
             Announcement::with_capacity(stream.origin, stream.clone(), exact).unwrap();
         let before = announcement.packet().to_vec();
         // Version 10 has a digit more.
-        assert!(!announcement.follow_grandmaster(ClockIdentity([2; 8])));
+        assert!(!announcement.follow_grandmaster(ClockIdentity([2; 8]), &AtomicU64::new(0)));
         assert_eq!(announcement.overflows, 1);
         assert_eq!(announcement.packet(), before);
         assert_eq!(announcement.stream, stream, "the stream is as announced");
@@ -966,6 +1037,149 @@ mod tests {
             next_version(Ipv4Addr::new(192, 0, 2, 141), 1, 1_800_000_000).0,
             1_800_000_000
         );
+    }
+
+    #[test]
+    fn a_grandmaster_change_is_above_every_version_another_open_session_announced() {
+        // The replace flow: the old session is open when the new one opens.
+        let origin = Ipv4Addr::new(192, 0, 2, 150);
+        let (a_version, record) = next_version(origin, 9, 1_800_000_000);
+        let (b_version, _) = next_version(origin, 9, 1_800_000_000);
+        assert_eq!(b_version, a_version + 1);
+        let mut a = Announcement::new(origin, ptp_stream(1, a_version));
+        assert!(a.follow_grandmaster(ClockIdentity([2; 8]), &record));
+        assert!(
+            a.stream.session_version > b_version,
+            "{} after {b_version}",
+            a.stream.session_version
+        );
+    }
+
+    /// What a receiver is told apart from the version: the description
+    /// without its `o=` line.
+    fn content(stream: &StreamInfo) -> String {
+        stream
+            .to_sdp()
+            .lines()
+            .filter(|line| !line.starts_with("o="))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn sessions_of_one_id_never_announce_two_descriptions_under_one_version() {
+        // A model: up to four streams of one session open at once, opened
+        // and closed at random, each following grandmasters at random,
+        // with the time moving on now and then. 4,000 steps, three
+        // grandmasters and two names (so contents repeat, and the same
+        // content may carry the same version in two streams).
+        let versions = Versions::default();
+        let origin = Ipv4Addr::new(192, 0, 2, 160);
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut random = move |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        let mut slots: Vec<Option<(Announcement, Arc<AtomicU64>)>> = (0..4).map(|_| None).collect();
+        let mut announced: HashMap<u64, String> = HashMap::new();
+        let mut note = |stream: &StreamInfo| {
+            let content = content(stream);
+            let seen = announced
+                .entry(stream.session_version)
+                .or_insert(content.clone());
+            assert_eq!(*seen, content, "version {}", stream.session_version);
+        };
+        let mut now = 1_800_000_000u64;
+        let (mut opens, mut changes) = (0, 0);
+        for _ in 0..4_000 {
+            if random(40) == 0 {
+                now += 1 + random(3);
+            }
+            let slot = random(4) as usize;
+            match (&mut slots[slot], random(10)) {
+                (None, _) => {
+                    let (version, record) = versions.next(origin, 5, now);
+                    let mut stream = ptp_stream(random(3) as u8, version);
+                    stream.name = format!("name {}", random(2));
+                    note(&stream);
+                    slots[slot] = Some((Announcement::new(origin, stream), record));
+                    opens += 1;
+                }
+                (Some(_), 0) => slots[slot] = None,
+                (Some((announcement, record)), _) => {
+                    let before = announcement.stream.session_version;
+                    let grandmaster = ClockIdentity([random(3) as u8; 8]);
+                    if announcement.follow_grandmaster(grandmaster, record) {
+                        assert!(announcement.stream.session_version > before);
+                        note(&announcement.stream);
+                        changes += 1;
+                    } else {
+                        assert_eq!(announcement.stream.session_version, before);
+                    }
+                }
+            }
+        }
+        assert!(
+            opens > 300 && changes > 1_000,
+            "{opens} opens, {changes} changes"
+        );
+    }
+
+    #[test]
+    fn versions_of_sessions_nothing_holds_are_forgotten_and_never_reused() {
+        let versions = Versions::default();
+        let origin = Ipv4Addr::new(192, 0, 2, 170);
+        let (kept, held) = next_in(&versions, origin, 1, 1_800_000_000);
+        let (_, dropped) = next_in(&versions, origin, 2, 1_800_000_000);
+        drop(dropped);
+        assert_eq!(versions.len(), 2);
+        // The same second: what is below the time is not forgotten yet...
+        let (_, _) = next_in(&versions, origin, 3, 1_800_000_000);
+        assert_eq!(versions.len(), 3);
+        // ...and a second later the unheld ones go, and the held one stays.
+        let (again, _) = next_in(&versions, origin, 3, 1_800_000_001);
+        assert_eq!(versions.len(), 2, "ids 1 (held) and 3");
+        assert_eq!(again, 1_800_000_001);
+        // A forgotten id is numbered from the time, above what it had.
+        let (back, _) = next_in(&versions, origin, 2, 1_800_000_002);
+        assert!(back > 1_800_000_000);
+        // A held session's raised version is not forgotten.
+        held.fetch_max(1_900_000_000, Ordering::Relaxed);
+        assert_eq!(
+            next_in(&versions, origin, 1, 1_800_000_003).0,
+            1_900_000_001
+        );
+        assert!(kept < 1_900_000_000);
+    }
+
+    fn next_in(versions: &Versions, origin: Ipv4Addr, id: u64, now: u64) -> (u64, Arc<AtomicU64>) {
+        versions.next(origin, id, now)
+    }
+
+    #[test]
+    fn the_test_time_scale_cannot_make_a_session_flood() {
+        let session = SendSession::open(
+            Ipv4Addr::LOCALHOST,
+            SendConfig {
+                destination: Some(Ipv4Addr::new(239, 69, 250, 14)),
+                ..SendConfig::new("scale test", 2)
+            },
+            None,
+            ClockModel::fixed(0, 0),
+        );
+        let Ok(mut session) = session else { return };
+        for (asked, held) in [
+            (0, 1),
+            (1, 1),
+            (1_000, 1_000),
+            (1_001, 1_000),
+            (u32::MAX, 1_000),
+        ] {
+            session.set_time_scale_for_tests(asked);
+            assert_eq!(session.time_scale, held);
+        }
     }
 
     #[test]
@@ -1002,7 +1216,13 @@ mod tests {
         drop(watch);
         let weak = Arc::downgrade(&service);
         drop(service);
-        assert!(weak.upgrade().is_none());
+        // The thread holds the service only for the length of a look, and
+        // drop does not wait for it to end: wait, up to 5 s.
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while weak.upgrade().is_some() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(weak.upgrade().is_none(), "the service is still held");
     }
 
     // The counting allocator of this crate's tests: the work of a call that
@@ -1052,7 +1272,7 @@ mod tests {
         let before = EVENTS.with(Cell::get);
         COUNTING.with(|c| c.set(true));
         for n in 1..=100u8 {
-            assert!(announcement.follow_grandmaster(ClockIdentity([n; 8])));
+            assert!(announcement.follow_grandmaster(ClockIdentity([n; 8]), &AtomicU64::new(0)));
         }
         COUNTING.with(|c| c.set(false));
         assert_eq!(EVENTS.with(Cell::get) - before, 0);

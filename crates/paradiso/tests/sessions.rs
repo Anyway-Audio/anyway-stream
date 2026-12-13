@@ -490,9 +490,13 @@ fn withdrawals(listener: &std::net::UdpSocket, name: &str, expected: usize) -> u
 /// (`resynced`), sending and announcing nothing, and a stream that was
 /// never announced is not withdrawn.
 fn announce(sender: &mut SendSession, tone: &mut Tone) {
-    while sender.announced() == 0 {
+    for _ in 0..2_000 {
+        if sender.announced() > 0 {
+            return;
+        }
         sender.send_next(tone);
     }
+    panic!("the stream was not announced in 2,000 calls");
 }
 
 #[test]
