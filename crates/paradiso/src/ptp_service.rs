@@ -25,9 +25,15 @@
 //! Follow_Up then reports. The packet leaves somewhere inside that call,
 //! and later still on the wire, so the stamp is early by up to half the
 //! call's length plus the time from the call to the wire. A follower's
-//! offset carries that error. On a wire, expect tens to a few hundred
+//! offset carries that error. Measured on one Linux machine between two
+//! processes over loopback (`tests/ptp_master.rs`, 2026-12-13): `send_to`
+//! of a Sync takes 2.4 to 3.0 µs (median), 4 to 6 µs (99th percentile),
+//! up to 69 µs, so a stamp is off by about 1 to 3 µs and rarely by 35 µs;
+//! the follower's offset stayed within 11 µs. Loopback hides the wire and
+//! the network card (a packet is delivered inside the `send_to` call, so
+//! the measured path delay is 0): on a wire, expect tens to a few hundred
 //! microseconds, inside the 1 to 2 ms link offsets AES67 receivers use;
-//! not yet measured on a wire.
+//! not yet measured.
 //!
 //! **Threads and memory.** Nothing here runs on an audio thread; hosts
 //! read the time with [`PtpService::try_clock`], which never waits. The
@@ -256,6 +262,20 @@ const PTP_NETWORK: Network = Network {
     ttl: 1,
 };
 
+/// For tests only, not a stable interface: where
+/// [`PtpService::start_for_test`] runs a clock instead of the PTP group
+/// and ports.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct TestNetwork {
+    pub group: Ipv4Addr,
+    pub event_port: u16,
+    pub general_port: u16,
+    /// Taken as the link's kind instead of asking the system (macOS
+    /// loopback reads as `Unknown`).
+    pub link: Option<LinkKind>,
+}
+
 /// The clock, and a copy of its time that can be read without the lock.
 struct Shared {
     clock: Mutex<OrdinaryClock>,
@@ -416,6 +436,40 @@ impl PtpService {
     /// [`PtpService::start`] does, when the PTP ports cannot be opened.
     pub fn start_with(interface: Ipv4Addr, config: PtpConfig) -> io::Result<Self> {
         Self::start_on(interface, config, PTP_NETWORK, net::link_kind(interface))
+    }
+
+    /// For tests only, not a stable interface: starts a clock as
+    /// [`PtpService::start_with`] does, but on the group and ports in
+    /// `network`, so that two test processes can serve and follow without
+    /// the privilege PTP's own ports need. Refuses any interface but
+    /// loopback unless the environment sets
+    /// `PARADISO_PTP_TEST_ALLOW_NETWORK=1`, since a clock serving on a real
+    /// network disturbs every PTP device on it. On loopback its multicast
+    /// has a time to live of 0, so it never leaves this machine.
+    #[doc(hidden)]
+    pub fn start_for_test(
+        interface: Ipv4Addr,
+        config: PtpConfig,
+        network: TestNetwork,
+    ) -> io::Result<Self> {
+        let allowed = std::env::var("PARADISO_PTP_TEST_ALLOW_NETWORK").is_ok_and(|v| v == "1");
+        if !interface.is_loopback() && !allowed {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "a test PTP clock runs on loopback only, not {interface}; \
+                     set PARADISO_PTP_TEST_ALLOW_NETWORK=1 to allow it"
+                ),
+            ));
+        }
+        let link = network.link.unwrap_or_else(|| net::link_kind(interface));
+        let network = Network {
+            group: network.group,
+            event_port: network.event_port,
+            general_port: network.general_port,
+            ttl: if interface.is_loopback() { 0 } else { 1 },
+        };
+        Self::start_on(interface, config, network, link)
     }
 
     fn start_on(
@@ -867,6 +921,28 @@ mod tests {
         sync[0] = (sync[0] & 0xf0) | ptp::SYNC;
         assert_eq!(reply_to(&sync, to(Some(here))), None);
         assert_eq!(reply_to(&[], to(Some(here))), None);
+    }
+
+    #[test]
+    fn a_test_clock_refuses_an_interface_other_than_loopback() {
+        if std::env::var("PARADISO_PTP_TEST_ALLOW_NETWORK").is_ok() {
+            return;
+        }
+        let network = TestNetwork {
+            group: Ipv4Addr::new(239, 255, 80, 1),
+            event_port: 41990,
+            general_port: 41991,
+            link: Some(LinkKind::Wired),
+        };
+        // A documentation address: refused before any socket is opened.
+        let refused = PtpService::start_for_test(
+            Ipv4Addr::new(192, 0, 2, 1),
+            PtpConfig::serve_if_alone(0),
+            network,
+        );
+        let error = refused.err().expect("refused");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("loopback only"), "{error}");
     }
 
     #[test]

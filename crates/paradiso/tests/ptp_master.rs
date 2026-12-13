@@ -1,0 +1,459 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Two processes on one machine, one serving PTP time and one following
+//! it, through `PtpService` on real sockets: this test binary runs itself
+//! again as the serving child (`serving_child`).
+//!
+//! Ignored by default, and each test does nothing unless
+//! `PARADISO_PTP_TESTS=1`:
+//!
+//! `PARADISO_PTP_TESTS=1 cargo test -p paradiso --test ptp_master -- --ignored --nocapture`
+//!
+//! By default they run on loopback (127.0.0.1), on high ports and a
+//! multicast group of their own with a time to live of 0, so nothing
+//! leaves this machine and no privilege is needed. Never on a real network
+//! by default: a clock serving there disturbs every PTP device on it.
+//! - `PARADISO_PTP_TEST_INTERFACE=<address>` runs them on another
+//!   interface, refused unless `PARADISO_PTP_TEST_ALLOW_NETWORK=1` too.
+//! - `PARADISO_PTP_TEST_PTP_PORTS=1` uses PTP's own group and ports (319
+//!   and 320), which need privilege (on Linux, `cap_net_bind_service` on
+//!   this test binary).
+//!
+//! Each process reports its clock against the system's monotonic clock
+//! (on Linux the local clock's origin is per process), so the two can be
+//! compared at one instant.
+
+use std::io::{BufRead, BufReader};
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use paradiso::clock::ClockModel;
+use paradiso::net::{local_now_ns, LinkKind};
+use paradiso::ordinary_clock::{PtpEvent, Role};
+use paradiso::proto::ptp::ClockIdentity;
+use paradiso::ptp_service::{PtpConfig, PtpService, TestNetwork};
+
+const CHILD: &str = "PARADISO_PTP_CHILD";
+/// Better (lower) than any identity the parent takes.
+const SERVER: u8 = 0x10;
+const FOLLOWER: u8 = 0xe0;
+const SECOND: i64 = 1_000_000_000;
+
+fn enabled() -> bool {
+    let on = std::env::var("PARADISO_PTP_TESTS").is_ok_and(|v| v == "1");
+    if !on {
+        eprintln!("skipped: set PARADISO_PTP_TESTS=1 to run");
+    }
+    on
+}
+
+/// The interface and network the tests run on, with ports from `base`.
+fn setup(base: u16) -> (Ipv4Addr, TestNetwork) {
+    let interface: Ipv4Addr = std::env::var("PARADISO_PTP_TEST_INTERFACE")
+        .map(|text| {
+            text.parse()
+                .expect("PARADISO_PTP_TEST_INTERFACE is an address")
+        })
+        .unwrap_or(Ipv4Addr::LOCALHOST);
+    let allowed = std::env::var("PARADISO_PTP_TEST_ALLOW_NETWORK").is_ok_and(|v| v == "1");
+    assert!(
+        interface.is_loopback() || allowed,
+        "refusing to serve PTP on {interface}, which is not loopback; \
+         set PARADISO_PTP_TEST_ALLOW_NETWORK=1 to allow it"
+    );
+    let ptp_ports = std::env::var("PARADISO_PTP_TEST_PTP_PORTS").is_ok_and(|v| v == "1");
+    let (group, event_port, general_port) = if ptp_ports {
+        (Ipv4Addr::new(224, 0, 1, 129), 319, 320)
+    } else {
+        (Ipv4Addr::new(239, 255, 80, 1), base, base + 1)
+    };
+    // macOS loopback reports no media and reads as `Unknown`, which a
+    // clock of last resort refuses; Linux loopback reads `Wired`.
+    let link = (interface.is_loopback() && !cfg!(target_os = "linux")).then_some(LinkKind::Wired);
+    (
+        interface,
+        TestNetwork {
+            group,
+            event_port,
+            general_port,
+            link,
+        },
+    )
+}
+
+/// The system's monotonic clock, the same in every process.
+fn mono_ns() -> i64 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: writes one timespec; this clock always exists on Linux.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) };
+        time.tv_sec * SECOND + time.tv_nsec
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // The uptime clock, already system-wide.
+        local_now_ns()
+    }
+}
+
+/// How far this process's local clock is behind the monotonic clock.
+fn local_to_mono() -> i64 {
+    let before = mono_ns();
+    let local = local_now_ns();
+    let after = mono_ns();
+    (before + after) / 2 - local
+}
+
+/// `model`, which maps this process's local clock, mapping the monotonic
+/// clock instead.
+fn on_mono(model: ClockModel, delta: i64) -> ClockModel {
+    ClockModel {
+        local_ref: model.local_ref + delta,
+        ..model
+    }
+}
+
+fn start(base: u16, mut config: PtpConfig, identity: u8) -> PtpService {
+    let (interface, network) = setup(base);
+    config.identity = Some(ClockIdentity([identity; 8]));
+    PtpService::start_for_test(interface, config, network).expect("the test clock starts")
+}
+
+/// Not a test of its own: the serving process the others start. Does
+/// nothing unless started by them.
+#[test]
+#[ignore = "run by the other tests in this file as their serving process"]
+fn serving_child() {
+    let Ok(spec) = std::env::var(CHILD) else {
+        return;
+    };
+    let words: Vec<u64> = spec.split(',').map(|w| w.parse().unwrap()).collect();
+    let (identity, base, seconds) = (words[0] as u8, words[1] as u16, words[2] as i64);
+    let delta = local_to_mono();
+    let service = start(base, PtpConfig::serve_if_alone(0), identity);
+    let until = local_now_ns() + seconds * SECOND;
+    let mut cursor = 0;
+    while local_now_ns() < until {
+        for timed in service.events(&mut cursor) {
+            println!("ptp-child-event {:?}", timed.event);
+        }
+        let status = service.status();
+        match service.clock() {
+            Some(model) if status.serving() => {
+                let model = on_mono(model, delta);
+                println!(
+                    "ptp-child-model {} {} {}",
+                    model.local_ref, model.ptp_ref, model.drift
+                );
+            }
+            _ => println!("ptp-child-role {:?}", status.role),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// What a serving child has said.
+#[derive(Default)]
+struct Heard {
+    /// Its served time, on the monotonic clock, and when (monotonic) it
+    /// was first heard.
+    model: Option<ClockModel>,
+    serving_since: Option<i64>,
+    events: Vec<String>,
+}
+
+struct Server {
+    child: Child,
+    heard: Arc<Mutex<Heard>>,
+}
+
+impl Server {
+    fn spawn(identity: u8, base: u16, seconds: u64) -> Server {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "serving_child",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, format!("{identity},{base},{seconds}"))
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("the serving child starts");
+        let heard = Arc::new(Mutex::new(Heard::default()));
+        let stdout = child.stdout.take().unwrap();
+        let writer = heard.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                let mut heard = writer.lock().unwrap();
+                if let Some(rest) = line.strip_prefix("ptp-child-model ") {
+                    let parts: Vec<&str> = rest.split(' ').collect();
+                    heard.model = Some(ClockModel {
+                        local_ref: parts[0].parse().unwrap(),
+                        ptp_ref: parts[1].parse().unwrap(),
+                        drift: parts[2].parse().unwrap(),
+                    });
+                    heard.serving_since.get_or_insert_with(mono_ns);
+                } else if let Some(event) = line.strip_prefix("ptp-child-event ") {
+                    heard.events.push(event.to_string());
+                }
+            }
+        });
+        Server { child, heard }
+    }
+
+    fn model(&self) -> Option<ClockModel> {
+        self.heard.lock().unwrap().model
+    }
+
+    /// Waits for it to serve; gives how long that took from now.
+    fn wait_serving(&self, limit_s: i64) -> f64 {
+        let started = mono_ns();
+        while self.model().is_none() {
+            assert!(
+                mono_ns() - started < limit_s * SECOND,
+                "the child did not serve within {limit_s} s"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        (mono_ns() - started) as f64 / 1e9
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Waits for `service` to give a time; gives how long that took, in s.
+fn wait_locked(service: &PtpService, limit_s: i64) -> Option<f64> {
+    let started = mono_ns();
+    while mono_ns() - started < limit_s * SECOND {
+        if service.clock().is_some() {
+            return Some((mono_ns() - started) as f64 / 1e9);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    None
+}
+
+/// The follower's time less the server's, now, in nanoseconds.
+fn offset_now(service: &PtpService, server: &Server, delta: i64) -> Option<i64> {
+    let ours = on_mono(service.clock()?, delta);
+    let theirs = server.model()?;
+    let now = mono_ns();
+    Some(ours.ptp_ns(now) - theirs.ptp_ns(now))
+}
+
+/// Offsets sampled every 100 ms for `seconds`: (mean, largest magnitude),
+/// in microseconds.
+fn offsets(service: &PtpService, server: &Server, delta: i64, seconds: u64) -> (f64, f64) {
+    let mut all = Vec::new();
+    for _ in 0..seconds * 10 {
+        if let Some(offset) = offset_now(service, server, delta) {
+            all.push(offset as f64 / 1e3);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!all.is_empty(), "no offsets measured");
+    let mean = all.iter().sum::<f64>() / all.len() as f64;
+    let largest = all.iter().fold(0.0f64, |m, o| m.max(o.abs()));
+    (mean, largest)
+}
+
+#[test]
+#[ignore = "two processes serving PTP on loopback; set PARADISO_PTP_TESTS=1 and pass --ignored"]
+fn a_follower_locks_to_a_served_clock_within_10_s() {
+    if !enabled() {
+        return;
+    }
+    let base = 41910;
+    let server = Server::spawn(SERVER, base, 60);
+    let to_serve = server.wait_serving(15);
+    let follower = start(base, PtpConfig::follow(0), FOLLOWER);
+    let to_lock = wait_locked(&follower, 10).expect("locked within 10 s");
+    let status = follower.status();
+    println!(
+        "measured: server served {to_serve:.2} s after starting; follower locked \
+         {to_lock:.2} s after starting (kernel stamps: {}), to {:?}",
+        follower.kernel_timestamps(),
+        status.grandmaster()
+    );
+    assert_eq!(status.role, Role::Follower);
+    assert_eq!(status.grandmaster(), Some(ClockIdentity([SERVER; 8])));
+}
+
+#[test]
+#[ignore = "two processes serving PTP on loopback; set PARADISO_PTP_TESTS=1 and pass --ignored"]
+fn follower_offset_is_under_500_us() {
+    if !enabled() {
+        return;
+    }
+    let base = 41920;
+    let delta = local_to_mono();
+    let server = Server::spawn(SERVER, base, 60);
+    server.wait_serving(15);
+    let follower = start(base, PtpConfig::follow(0), FOLLOWER);
+    wait_locked(&follower, 10).expect("locked within 10 s");
+    // Let the fit settle past its first few Syncs.
+    std::thread::sleep(Duration::from_secs(2));
+    let (mean, largest) = offsets(&follower, &server, delta, 10);
+    let status = follower.status();
+    println!(
+        "measured: over 10 s after lock, offset mean {mean:+.1} µs, largest {largest:.1} µs; \
+         path delay {:.1} µs, jitter {:.1} µs, drift {:+.2} ppm",
+        status.follower.path_delay_ns.unwrap_or(0) as f64 / 1e3,
+        status.follower.jitter_ns / 1e3,
+        status.follower.drift_ppm
+    );
+    // What a software departure stamp can be off by: half of how long a
+    // send of a Sync-sized message takes, as the service stamps it.
+    let (interface, network) = setup(base + 5);
+    let socket = paradiso::net::open_sender(interface, 0, paradiso::net::DSCP_CLOCK).unwrap();
+    let mut lengths: Vec<i64> = (0..1000)
+        .map(|_| {
+            let before = local_now_ns();
+            let _ = socket.send_to(
+                &[0u8; 44],
+                SocketAddrV4::new(network.group, network.event_port),
+            );
+            local_now_ns() - before
+        })
+        .collect();
+    lengths.sort();
+    println!(
+        "measured: send_to of 44 bytes takes median {:.1} µs, 99th percentile {:.1} µs, \
+         largest {:.1} µs (a departure stamp is off by up to half of it)",
+        lengths[500] as f64 / 1e3,
+        lengths[990] as f64 / 1e3,
+        lengths[999] as f64 / 1e3
+    );
+    assert!(largest < 500.0, "largest offset {largest:.1} µs");
+}
+
+#[test]
+#[ignore = "two processes serving PTP on loopback; set PARADISO_PTP_TESTS=1 and pass --ignored"]
+fn killing_the_server_makes_the_follower_serve_without_a_step() {
+    if !enabled() {
+        return;
+    }
+    let base = 41930;
+    let delta = local_to_mono();
+    let mut server = Server::spawn(SERVER, base, 120);
+    server.wait_serving(15);
+    // A clock of last resort too, but with a worse identity: it follows.
+    let follower = start(base, PtpConfig::serve_if_alone(0), FOLLOWER);
+    wait_locked(&follower, 10).expect("locked within 10 s");
+    std::thread::sleep(Duration::from_secs(3));
+    let mut cursor = 0;
+    let before: Vec<PtpEvent> = follower
+        .events(&mut cursor)
+        .iter()
+        .map(|timed| timed.event)
+        .collect();
+    assert!(
+        before
+            .iter()
+            .all(|event| !matches!(event, PtpEvent::Serving { .. })),
+        "{before:?}"
+    );
+    let offset_before = offset_now(&follower, &server, delta).unwrap();
+    let last_served = server.model().unwrap();
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+    let killed = mono_ns();
+    let mut after = Vec::new();
+    let took = loop {
+        after.extend(follower.events(&mut cursor).iter().map(|timed| timed.event));
+        if follower.status().serving() {
+            break (mono_ns() - killed) as f64 / 1e9;
+        }
+        assert!(mono_ns() - killed < 20 * SECOND, "no takeover: {after:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    after.extend(follower.events(&mut cursor).iter().map(|timed| timed.event));
+    // Its time now, against the server's carried on as it was.
+    let ours = on_mono(follower.clock().unwrap(), delta);
+    let now = mono_ns();
+    let gap = ours.ptp_ns(now) - last_served.ptp_ns(now);
+    println!(
+        "measured: took over {took:.2} s after the server was killed; offset {:+.1} µs \
+         before, {:+.1} µs after against the server's time carried on; events {after:?}",
+        offset_before as f64 / 1e3,
+        gap as f64 / 1e3
+    );
+    assert!(
+        after.contains(&PtpEvent::Serving { carried_on: true }),
+        "{after:?}"
+    );
+    assert!(
+        !after
+            .iter()
+            .any(|event| matches!(event, PtpEvent::TimeStepped { .. })),
+        "{after:?}"
+    );
+    assert!(gap.abs() < 500_000, "jumped by {gap} ns");
+    assert!(took < 10.0, "took over after {took:.2} s");
+}
+
+#[test]
+#[ignore = "two processes serving PTP on loopback; set PARADISO_PTP_TESTS=1 and pass --ignored"]
+fn a_second_server_at_higher_identity_yields_once() {
+    if !enabled() {
+        return;
+    }
+    let base = 41940;
+    let delta = local_to_mono();
+    // This one, with the worse identity, serves first, alone.
+    let first = start(base, PtpConfig::serve_if_alone(0), FOLLOWER);
+    let to_serve = wait_locked(&first, 10).expect("served within 10 s");
+    assert!(first.status().serving());
+    let mut cursor = 0;
+    let _ = first.events(&mut cursor);
+    // A better clock of last resort joins.
+    let second = Server::spawn(SERVER, base, 60);
+    let second_to_serve = second.wait_serving(15);
+    let joined = mono_ns();
+    let mut events = Vec::new();
+    while mono_ns() - joined < 20 * SECOND {
+        events.extend(first.events(&mut cursor).iter().map(|timed| timed.event));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let yielded = events
+        .iter()
+        .filter(|event| matches!(event, PtpEvent::Following { .. }))
+        .count();
+    let served_again = events
+        .iter()
+        .filter(|event| matches!(event, PtpEvent::Serving { .. }))
+        .count();
+    let (mean, largest) = offsets(&first, &second, delta, 3);
+    println!(
+        "measured: first served {to_serve:.2} s after starting; the second served \
+         {second_to_serve:.2} s after starting beside it; then in 20 s the first \
+         followed {yielded} time(s) and served again {served_again} time(s); offset \
+         after, mean {mean:+.1} µs, largest {largest:.1} µs; events {events:?}; \
+         the second's events {:?}",
+        second.heard.lock().unwrap().events
+    );
+    assert_eq!(yielded, 1, "{events:?}");
+    assert_eq!(served_again, 0, "{events:?}");
+    assert!(!first.status().serving());
+    assert_eq!(
+        first.status().grandmaster(),
+        Some(ClockIdentity([SERVER; 8]))
+    );
+}
