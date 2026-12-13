@@ -155,12 +155,15 @@ impl FeedSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SendSpec {
-    /// The stream's name (the `s=` line).
+    /// The stream's name (the `s=` line): not empty, at most
+    /// [`SendSpec::MOST_NAME_BYTES`] bytes, no control characters, and not
+    /// the name of another send of the bridge.
     pub name: String,
     /// The multicast address; by default one settled by the sender's
-    /// address and the name.
+    /// address and the name. With the port, not the group and port of
+    /// another send of the bridge (as asked, or by default).
     pub destination: Option<Ipv4Addr>,
-    /// The UDP port.
+    /// The UDP port: not 0.
     pub port: u16,
     /// The card outputs it sends (from 0), in order: stream channel k
     /// carries card output `outputs[k]`. At least one, each once, and no
@@ -169,7 +172,8 @@ pub struct SendSpec {
     /// The number that identifies the stream's session (the `o=` line),
     /// 1 to `u32::MAX`, kept by the host so that a send opened again is the
     /// same session to receivers. `None`: one settled by the sender's
-    /// address and the stream's name.
+    /// address and the stream's name. Not the session id of another send of
+    /// the bridge (as asked, or by default).
     pub session_id: Option<u64>,
 }
 
@@ -186,6 +190,10 @@ impl SendSpec {
             session_id: None,
         }
     }
+
+    /// The longest name a send may have, in bytes: its announcement stays
+    /// well within one packet.
+    pub const MOST_NAME_BYTES: usize = 255;
 }
 
 /// What the card's clock is doing.
@@ -351,7 +359,8 @@ pub enum BridgeError {
     /// by itself or after a thread of it failed returns it, and
     /// `Bridge::stop` too after a failure. `why` is what stopped it,
     /// where known ([`BridgeState::stopped`]); `failed` is the thread
-    /// that failed, given by the call that found it (`Bridge::stop`).
+    /// that failed, once one has (a call waiting for its answer when the
+    /// main thread failed is told so too).
     Stopped {
         /// What stopped it, where known.
         why: Option<Stopped>,
@@ -378,6 +387,10 @@ pub enum BridgeError {
     Map(String),
     /// A send could not be opened.
     Send(String),
+    /// A send was refused as given, before anything was done for it: a part
+    /// of its [`SendSpec`] out of range, or the same stream as a send the
+    /// bridge has. What is wrong, in words, naming the send (and the other).
+    Spec(String),
     /// The card was asked for (inputs, outputs) `asked`, fewer than the
     /// feeds and sends need on one side or both.
     TooSmall {
@@ -433,7 +446,7 @@ impl fmt::Display for BridgeError {
             BridgeError::GaveUp => write!(f, "the wait for a PTP lock was given up"),
             BridgeError::Full { capacity } => write!(f, "no room: all {capacity} are taken"),
             BridgeError::UnknownId => write!(f, "no such feed or send"),
-            BridgeError::Map(what) => write!(f, "{what}"),
+            BridgeError::Map(what) | BridgeError::Spec(what) => write!(f, "{what}"),
             BridgeError::Send(error) => write!(f, "the send could not open: {error}"),
             BridgeError::TooSmall { asked, needs } => write!(
                 f,
@@ -448,17 +461,79 @@ impl std::error::Error for BridgeError {}
 
 /// A feed's map as the real-time thread takes it (a channel not heard is
 /// [`NO_INPUT`]), if every input it names is on a card of `inputs`.
+/// A feed's map naming one input for two stream channels is refused,
+/// naming the input and both channels (all from 1).
 pub(crate) fn feed_map(map: &[Option<u16>], inputs: usize) -> Result<Box<[u16]>, BridgeError> {
     map.iter()
-        .map(|input| match *input {
+        .enumerate()
+        .map(|(channel, input)| match *input {
             None => Ok(NO_INPUT),
-            Some(input) if (input as usize) < inputs && input != NO_INPUT => Ok(input),
+            Some(input) if (input as usize) < inputs && input != NO_INPUT => {
+                match map[..channel]
+                    .iter()
+                    .position(|&other| other == Some(input))
+                {
+                    Some(first) => Err(BridgeError::Map(format!(
+                        "the map puts stream channels {} and {} both on input {}",
+                        first + 1,
+                        channel + 1,
+                        input as u32 + 1
+                    ))),
+                    None => Ok(input),
+                }
+            }
             Some(input) => Err(BridgeError::Map(format!(
                 "the map names input {} of a card with {inputs}",
                 input as u32 + 1
             ))),
         })
         .collect()
+}
+
+/// What can be known wrong with a send before it is opened, without a
+/// clock: [`BridgeError::Spec`] for a name that is empty, longer than
+/// [`SendSpec::MOST_NAME_BYTES`] or holds a control character (it is a
+/// line of the stream's description), a port of 0, a session id of 0 or
+/// past 32 bits, or a destination that is not an IPv4 multicast address.
+/// Its outputs are [`send_outputs`]'s.
+pub(crate) fn check_send(spec: &SendSpec) -> Result<(), BridgeError> {
+    let refused = |what: String| Err(BridgeError::Spec(what));
+    let name = &spec.name;
+    if name.is_empty() {
+        return refused("a send's name is empty".into());
+    }
+    if name.len() > SendSpec::MOST_NAME_BYTES {
+        return refused(format!(
+            "a send's name is {} bytes, more than {}",
+            name.len(),
+            SendSpec::MOST_NAME_BYTES
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return refused(format!(
+            "send \"{}\" has a control character in its name",
+            name.escape_debug()
+        ));
+    }
+    if spec.port == 0 {
+        return refused(format!("send \"{name}\" has port 0"));
+    }
+    if let Some(id) = spec.session_id {
+        if id == 0 || id > u32::MAX as u64 {
+            return refused(format!(
+                "send \"{name}\" has session id {id}: it must be 1 to {}",
+                u32::MAX
+            ));
+        }
+    }
+    if let Some(destination) = spec.destination {
+        if !destination.is_multicast() {
+            return refused(format!(
+                "send \"{name}\" has destination {destination}, not an IPv4 multicast address"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Send `name`'s outputs as the real-time thread takes them, if they are
@@ -612,6 +687,17 @@ mod tests {
                 "the map names input 5 of a card with 4".into()
             ))
         );
+        // One input twice: the input and both stream channels, from 1.
+        assert_eq!(
+            feed_map(&[Some(2), Some(7), None, Some(7)], 16),
+            Err(BridgeError::Map(
+                "the map puts stream channels 2 and 4 both on input 8".into()
+            ))
+        );
+        assert!(matches!(
+            grow_for_feed((2, 2), &[Some(30), Some(30)]),
+            Err(BridgeError::Map(_))
+        ));
         assert_eq!(
             feed_map(&[Some(NO_INPUT)], 1 << 17),
             Err(BridgeError::Map(

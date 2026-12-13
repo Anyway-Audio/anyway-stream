@@ -16,6 +16,7 @@
 //! its decisions run against fakes in the tests below; the program's own
 //! are its to write.
 
+use std::net::Ipv4Addr;
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::Arc;
 
@@ -23,6 +24,7 @@ use paradiso::clock::{ClockModel, ClockSource};
 use paradiso::proto::sdp::StreamInfo;
 use paradiso::receive_session::{ReceiveOptions, Timing};
 use paradiso::receiver::ReceiverStats;
+use paradiso::send_session::{default_group, session_id};
 
 use crate::line::{InputFeed, NO_INPUT};
 use crate::rt::{Capacity, Clock, LetGo, Outbox, Returned, ToEngine};
@@ -31,8 +33,8 @@ use crate::rules::{
     Silence,
 };
 use crate::state::{
-    feed_map, send_outputs, BridgeError, ClockPolicy, FeedId, FeedSpec, SendId, SendSpec,
-    NO_CLOCK_FOR_SENDS,
+    check_send, feed_map, send_outputs, BridgeError, ClockPolicy, FeedId, FeedSpec, SendId,
+    SendSpec, NO_CLOCK_FOR_SENDS,
 };
 use crate::Span;
 
@@ -55,6 +57,9 @@ pub(crate) trait Network {
     type Session: Session;
     /// One send, as the real-time thread drives it.
     type Send: Superseded + Prime;
+    /// The interface the sends are sent from: what a send's default group
+    /// and session id are settled by.
+    fn interface(&self) -> Ipv4Addr;
     /// Whether there is a PTP service at all.
     fn has_ptp(&self) -> bool;
     /// The PTP service's model, while it is locked.
@@ -957,10 +962,50 @@ impl<N: Network> Main<N> {
         Ok(())
     }
 
+    /// Whether send `spec` may be added, as far as can be known before it
+    /// is opened: [`check_send`], and [`BridgeError::Spec`], naming both,
+    /// when it is the same stream as a send the bridge has (open or waiting
+    /// to open): the same name, the same group and port, or the same session
+    /// id, each as asked or as it would be by default. Receivers would take
+    /// two such sends for one session.
+    pub(crate) fn send_acceptable(&self, spec: &SendSpec) -> Result<(), BridgeError> {
+        check_send(spec)?;
+        let interface = self.net.interface();
+        let group = |spec: &SendSpec| {
+            let group = spec
+                .destination
+                .unwrap_or_else(|| default_group(interface, &spec.name));
+            (group, spec.port)
+        };
+        let id = |spec: &SendSpec| {
+            spec.session_id
+                .unwrap_or_else(|| session_id(interface, &spec.name))
+        };
+        for other in self.sends.iter().flatten().map(|host| &host.spec) {
+            let same = if other.name == spec.name {
+                "the same name".to_string()
+            } else if group(other) == group(spec) {
+                let (group, port) = group(spec);
+                format!("the same group and port, {group}:{port}")
+            } else if id(other) == id(spec) {
+                format!("the same session id, {}", id(spec))
+            } else {
+                continue;
+            };
+            return Err(BridgeError::Spec(format!(
+                "send \"{}\" is the same stream as send \"{}\": {same}",
+                spec.name, other.name
+            )));
+        }
+        Ok(())
+    }
+
     /// Adds a host's send in a free send slot: opened at once on the clock
     /// in force and handed to the real-time thread, or, with no clock yet
-    /// (or during a takeover), kept and opened once there is one.
+    /// (or during a takeover), kept and opened once there is one. Refused
+    /// first as [`Main::send_acceptable`] says.
     pub(crate) fn add_send(&mut self, spec: SendSpec) -> Result<SendId, BridgeError> {
+        self.send_acceptable(&spec)?;
         send_outputs(&spec.name, &spec.outputs, self.card_channels.1)?;
         let slot = match self.sends.iter().position(Option::is_none) {
             Some(slot) => slot,
@@ -1366,6 +1411,9 @@ mod tests {
     impl Network for FakeNet {
         type Session = FakeSession;
         type Send = FakeSend;
+        fn interface(&self) -> Ipv4Addr {
+            Ipv4Addr::new(192, 0, 2, 1)
+        }
         fn has_ptp(&self) -> bool {
             self.ptp.is_some()
         }
@@ -2818,5 +2866,162 @@ mod tests {
         };
         b.main.add_feed(silent).unwrap();
         assert_eq!(b.main.needs(), (0, 2));
+    }
+
+    /// A bench whose sends wait for a clock: PTP not yet locked.
+    fn waiting_bench() -> Bench {
+        let net = FakeNet {
+            ptp: ptp(false, 0.0),
+            ..FakeNet::default()
+        };
+        let capacity = Capacity { feeds: 2, sends: 4 };
+        host_bench(net, CardClock::Waiting, capacity)
+    }
+
+    fn refused(b: &mut Bench, spec: SendSpec) -> String {
+        match b.main.add_send(spec) {
+            Err(BridgeError::Spec(what)) => what,
+            other => panic!("not refused as given: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_send_the_same_stream_as_one_the_bridge_has_is_refused_naming_both() {
+        use paradiso::send_session::{default_group, session_id};
+        let here = Ipv4Addr::new(192, 0, 2, 1);
+        let mut b = waiting_bench();
+        // "A" waits for a clock: it counts as much as an open one.
+        let a = b.main.add_send(send_of("A", &[0, 1])).unwrap();
+        // The same name, whatever else.
+        let mut again = send_of("A", &[2, 3]);
+        again.port = 5006;
+        assert_eq!(
+            refused(&mut b, again),
+            "send \"A\" is the same stream as send \"A\": the same name"
+        );
+        // The group and port "A" lands on by default, asked for explicitly.
+        let mut on_a = send_of("B", &[2, 3]);
+        on_a.destination = Some(default_group(here, "A"));
+        assert_eq!(
+            refused(&mut b, on_a.clone()),
+            format!(
+                "send \"B\" is the same stream as send \"A\": the same group and port, {}:5004",
+                default_group(here, "A")
+            )
+        );
+        // The session id "A" was given by default, asked for explicitly.
+        let mut as_a = send_of("C", &[2, 3]);
+        as_a.session_id = Some(session_id(here, "A"));
+        assert_eq!(
+            refused(&mut b, as_a),
+            format!(
+                "send \"C\" is the same stream as send \"A\": the same session id, {}",
+                session_id(here, "A")
+            )
+        );
+        // The same group on another port is another stream.
+        on_a.port = 5006;
+        let b_id = b.main.add_send(on_a).unwrap();
+        // And an explicit one clashes with a later default as well.
+        let mut d = send_of("D", &[4, 5]);
+        d.destination = Some(Ipv4Addr::new(239, 69, 0, 9));
+        d.port = 5008;
+        b.main.add_send(d).unwrap();
+        let mut e = send_of("E", &[6, 7]);
+        e.destination = Some(Ipv4Addr::new(239, 69, 0, 9));
+        e.port = 5008;
+        assert_eq!(
+            refused(&mut b, e),
+            "send \"E\" is the same stream as send \"D\": the same group and port, \
+             239.69.0.9:5008"
+        );
+        // Nothing refused took a slot; a removed send's name is free again.
+        assert_eq!(b.main.sends.iter().flatten().count(), 3);
+        b.main.remove_send(a).unwrap();
+        b.main.add_send(send_of("A", &[0, 1])).unwrap();
+        // Open sends count too.
+        b.main.remove_send(b_id).unwrap();
+        let mut open = host_bench(
+            FakeNet {
+                ptp: ptp(true, 0.0),
+                ..FakeNet::default()
+            },
+            CardClock::Ptp,
+            Capacity { feeds: 0, sends: 2 },
+        );
+        open.main.add_send(send_of("A", &[0, 1])).unwrap();
+        assert!(open.main.sends[0].as_ref().unwrap().description.is_some());
+        assert_eq!(
+            refused(&mut open, send_of("A", &[2, 3])),
+            "send \"A\" is the same stream as send \"A\": the same name"
+        );
+    }
+
+    #[test]
+    fn a_send_is_checked_as_it_is_added_even_with_no_clock_yet() {
+        let mut b = waiting_bench();
+        let with = |change: &dyn Fn(&mut SendSpec)| {
+            let mut spec = send_of("Desk", &[0, 1]);
+            change(&mut spec);
+            spec
+        };
+        let cases: [(SendSpec, &str); 8] = [
+            (
+                with(&|s| s.session_id = Some(0)),
+                "send \"Desk\" has session id 0: it must be 1 to 4294967295",
+            ),
+            (
+                with(&|s| s.session_id = Some(u32::MAX as u64 + 1)),
+                "send \"Desk\" has session id 4294967296: it must be 1 to 4294967295",
+            ),
+            (
+                with(&|s| s.destination = Some(Ipv4Addr::new(192, 0, 2, 7))),
+                "send \"Desk\" has destination 192.0.2.7, not an IPv4 multicast address",
+            ),
+            (with(&|s| s.port = 0), "send \"Desk\" has port 0"),
+            (with(&|s| s.name.clear()), "a send's name is empty"),
+            (
+                with(&|s| s.name = "x".repeat(256)),
+                "a send's name is 256 bytes, more than 255",
+            ),
+            (
+                with(&|s| s.name = "Desk\r\nB".into()),
+                "send \"Desk\\r\\nB\" has a control character in its name",
+            ),
+            (
+                with(&|s| s.name = "Desk\u{7f}".into()),
+                "send \"Desk\\u{7f}\" has a control character in its name",
+            ),
+        ];
+        for (spec, want) in cases {
+            assert_eq!(refused(&mut b, spec), want);
+        }
+        // Nothing was kept to be tried again.
+        assert!(b.main.sends.iter().all(Option::is_none));
+        // The edges that are allowed.
+        b.main
+            .add_send(with(&|s| s.session_id = Some(u32::MAX as u64)))
+            .unwrap();
+        let mut long = with(&|s| s.name = "é".repeat(127));
+        long.destination = Some(Ipv4Addr::new(239, 69, 0, 2));
+        b.main.add_send(long).unwrap();
+    }
+
+    #[test]
+    fn a_feed_naming_one_input_twice_is_refused_with_the_input_and_both_channels() {
+        let mut b = host_bench(
+            FakeNet::default(),
+            CardClock::Waiting,
+            Capacity { feeds: 2, sends: 0 },
+        );
+        let mut twice = feed_of("A", 1);
+        twice.map = vec![Some(4), None, Some(4)];
+        assert_eq!(
+            b.main.add_feed(twice),
+            Err(BridgeError::Map(
+                "the map puts stream channels 1 and 3 both on input 5".into()
+            ))
+        );
+        assert!(b.main.receives.iter().all(|r| r.id.is_none()));
     }
 }
