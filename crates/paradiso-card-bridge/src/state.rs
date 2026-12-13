@@ -17,6 +17,11 @@ use crate::main_thread::Told;
 use crate::rt::Capacity;
 use crate::rules::{CardClock, SettleWhy, Silence, Stopped};
 
+/// A host's send's [`SendState::error`] when the bridge has no clock it
+/// could ever open on: no PTP service and not on this Mac's clock
+/// ([`ClockPolicy::StreamClock`]).
+pub const NO_CLOCK_FOR_SENDS: &str = "no clock for sends: the bridge is on the stream clock";
+
 /// The card settling longer than this is worth saying why
 /// ([`ClockState::Settling`]).
 pub const LONG_SETTLE_NS: i64 = 10_000_000_000;
@@ -154,6 +159,9 @@ pub struct BridgeState {
     pub realtime_refused: bool,
     /// Why the bridge stopped by itself, if it did.
     pub stopped: Option<Stopped>,
+    /// Why the PTP service could not start, when the bridge went on without
+    /// it ([`ClockPolicy::PtpOrMac`]); kept for the run.
+    pub ptp_error: Option<String>,
 }
 
 impl Default for BridgeState {
@@ -168,6 +176,7 @@ impl Default for BridgeState {
             waiting_for_card: false,
             realtime_refused: false,
             stopped: None,
+            ptp_error: None,
         }
     }
 }

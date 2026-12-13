@@ -501,6 +501,7 @@ impl Shared {
                     needs,
                 })
             }
+            3 => Some(Stopped::Failed),
             _ => None,
         }
     }
@@ -517,6 +518,7 @@ impl Shared {
                 self.stopped_counts.store(counts, Ordering::Relaxed);
                 self.stopped.store(2, Ordering::Release);
             }
+            Stopped::Failed => self.stopped.store(3, Ordering::Release),
         }
     }
 }

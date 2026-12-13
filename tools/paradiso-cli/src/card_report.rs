@@ -139,6 +139,7 @@ pub fn stopped_words(stopped: &Stopped) -> String {
              the mapping needs at least {} in, {} out. Stopped.",
             now.0, now.1, needs.0, needs.1
         ),
+        Stopped::Failed => "A thread of the card's bridge failed; the card is released.".into(),
     }
 }
 

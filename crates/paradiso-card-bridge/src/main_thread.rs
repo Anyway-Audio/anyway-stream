@@ -30,7 +30,9 @@ use crate::rules::{
     may_hear, names_our_ptp, noisy, predict_timing, CardClock, Hearing, LateLock, LatePtp, Offer,
     Silence,
 };
-use crate::state::{feed_map, send_outputs, BridgeError, FeedId, FeedSpec, SendId, SendSpec};
+use crate::state::{
+    feed_map, send_outputs, BridgeError, FeedId, FeedSpec, SendId, SendSpec, NO_CLOCK_FOR_SENDS,
+};
 use crate::Span;
 
 /// After a stream was started and dropped (the lock changed between asking
@@ -573,7 +575,7 @@ impl<N: Network> Main<N> {
         let Some(model) = self.net.ptp_model() else {
             return;
         };
-        match self.open_every_send(model) {
+        match self.open_every_send(model, now) {
             Ok(false) => self.reopen = Reopen::No,
             Ok(true) => {
                 self.to_tell.push(Told::SendsReopened);
@@ -594,27 +596,39 @@ impl<N: Network> Main<N> {
     }
 
     /// Opens every send under PTP on `model` and hands them to the
-    /// real-time thread: the mapping's as one list, the host's each in its
-    /// slot. Whether there was any; none is kept when one fails.
-    fn open_every_send(&mut self, model: ClockModel) -> Result<bool, String> {
+    /// real-time thread; whether any was opened. The mapping's go as one
+    /// list, and none is kept when one fails (the error). The host's go
+    /// each in its slot, independently: one that fails keeps its error and
+    /// is tried again by [`Main::open_waiting_sends`] after
+    /// [`REOPEN_FIRST_WAIT_NS`].
+    fn open_every_send(&mut self, model: ClockModel, now: i64) -> Result<bool, String> {
         if self.has_sends {
             let sends = self.net.open_sends(model)?;
             self.tell(ToEngine::Sends(sends));
             return Ok(true);
         }
-        let mut opened = Vec::new();
-        for (slot, send) in self.sends.iter().enumerate() {
-            if let Some(send) = send {
-                opened.push((slot, self.net.open_send(&send.spec, true, model)?));
+        let mut any = false;
+        for slot in 0..self.sends.len() {
+            let Some(host) = &self.sends[slot] else {
+                continue;
+            };
+            let opened = self.net.open_send(&host.spec, true, model);
+            let Some(host) = &mut self.sends[slot] else {
+                continue;
+            };
+            match opened {
+                Ok((send, description)) => {
+                    host.description = Some(description);
+                    host.error = None;
+                    any = true;
+                    self.tell(ToEngine::Send { slot, send });
+                }
+                Err(error) => {
+                    host.description = None;
+                    host.error = Some(error);
+                    host.retry_ns = now + REOPEN_FIRST_WAIT_NS;
+                }
             }
-        }
-        let any = !opened.is_empty();
-        for (slot, (send, description)) in opened {
-            if let Some(host) = &mut self.sends[slot] {
-                host.description = Some(description);
-                host.error = None;
-            }
-            self.tell(ToEngine::Send { slot, send });
         }
         Ok(any)
     }
@@ -773,7 +787,10 @@ impl<N: Network> Main<N> {
             error: None,
             retry_ns: i64::MIN,
         };
-        if self.reopen == Reopen::No {
+        if !self.net.has_ptp() && self.mac_model.is_none() {
+            // No clock will come: kept, and said why.
+            host.error = Some(NO_CLOCK_FOR_SENDS.into());
+        } else if self.reopen == Reopen::No {
             if let Some((with_ptp, model)) = self.send_clock() {
                 let (send, description) = self
                     .net
@@ -1669,6 +1686,64 @@ mod tests {
         assert_eq!(
             b.main.net.send_opens.last().unwrap(),
             &("D".to_string(), true, model())
+        );
+    }
+
+    #[test]
+    fn one_host_send_failing_to_reopen_keeps_the_others_up_and_is_tried_again_alone() {
+        let net = FakeNet {
+            ptp: ptp(true, 1_000.0),
+            ..FakeNet::default()
+        };
+        let capacity = Capacity { feeds: 0, sends: 2 };
+        let mut b = host_bench(net, CardClock::Mac, capacity);
+        b.main.mac_model = Some(ClockModel::fixed(5, 7));
+        b.main.add_send(send_of("A", &[0, 1])).unwrap();
+        b.main.add_send(send_of("B", &[2, 3])).unwrap();
+        assert_eq!(b.sent(), ["send 0", "send 1"]);
+        b.main.take_ptp(T0);
+        assert_eq!(b.sent(), ["clock", "sends 0"]);
+        // The first reopen (A's) fails; B opens all the same.
+        b.main.net.failing_opens = 1;
+        b.pass(T0 + SENDS_BACK_NS);
+        assert_eq!(b.sent(), ["send 1"]);
+        assert_eq!(b.main.reopen, Reopen::No);
+        let a = b.main.sends[0].as_ref().unwrap();
+        assert!(a.description.is_none());
+        assert_eq!(a.error.as_deref(), Some("no route to the group"));
+        let b_send = b.main.sends[1].as_ref().unwrap();
+        assert!(b_send.description.is_some() && b_send.error.is_none());
+        // A alone is tried again, after the first wait, under PTP.
+        let opens = b.main.net.send_opens.len();
+        b.pass(T0 + SENDS_BACK_NS + REOPEN_FIRST_WAIT_NS - 1);
+        assert_eq!(b.main.net.send_opens.len(), opens);
+        b.pass(T0 + SENDS_BACK_NS + REOPEN_FIRST_WAIT_NS);
+        assert_eq!(b.sent(), ["send 0"]);
+        assert_eq!(
+            b.main.net.send_opens[opens..],
+            [("A".to_string(), true, model())]
+        );
+        let a = b.main.sends[0].as_ref().unwrap();
+        assert!(a.description.is_some() && a.error.is_none());
+    }
+
+    #[test]
+    fn a_send_with_no_clock_to_come_is_kept_and_says_why() {
+        // The stream clock: no PTP service, not on this Mac's clock.
+        let capacity = Capacity { feeds: 0, sends: 1 };
+        let mut b = host_bench(FakeNet::default(), CardClock::Waiting, capacity);
+        let id = b.main.add_send(send_of("A", &[0, 1])).unwrap();
+        let send = b.main.sends[0].as_ref().unwrap();
+        assert_eq!(send.id, id);
+        assert_eq!(send.error.as_deref(), Some(NO_CLOCK_FOR_SENDS));
+        for s in 0..3 {
+            b.pass(T0 + s * S);
+        }
+        assert!(b.sent().is_empty());
+        assert!(b.main.net.send_opens.is_empty());
+        assert_eq!(
+            b.main.sends[0].as_ref().unwrap().error.as_deref(),
+            Some(NO_CLOCK_FOR_SENDS)
         );
     }
 

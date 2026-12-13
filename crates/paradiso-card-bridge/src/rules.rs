@@ -299,6 +299,9 @@ pub enum Stopped {
         now: (usize, usize),
         needs: (u32, u32),
     },
+    /// A thread of the program failed (the bridge's: its main thread or
+    /// its real-time thread panicked); the card is released.
+    Failed,
 }
 
 /// The decision after a reattach, given the highest (input, output)

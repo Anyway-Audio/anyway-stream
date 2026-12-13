@@ -38,7 +38,7 @@ use crate::rt::{
     queue_sizes, run_engine, take_peak, timebase, Clock, Engine, HandBack, Returned, RtCard,
     SendSlot, Shared,
 };
-use crate::rules::{settle_why, CardClock, SettleTimer};
+use crate::rules::{settle_why, CardClock, SettleTimer, Stopped};
 use crate::state::{
     clock_state, BridgeConfig, BridgeError, BridgeState, ClockPolicy, Event, FeedId, FeedSpec,
     FeedState, SendId, SendSpec, SendState,
@@ -181,6 +181,10 @@ fn lock(published: &Mutex<Published>) -> MutexGuard<'_, Published> {
     published.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn lock_engine(engine: &EngineThread) -> MutexGuard<'_, Option<JoinHandle<Engine<RtCard>>>> {
+    engine.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// The answer to a request the main thread can no longer take.
 fn gone() -> BridgeError {
     BridgeError::Card("the bridge has stopped".into())
@@ -192,7 +196,30 @@ pub struct Bridge {
     requests: Sender<Request>,
     published: Arc<Mutex<Published>>,
     shared: Arc<Shared>,
+    /// The real-time thread, until the main thread (or, if that failed,
+    /// [`Bridge::stop`]) has joined it.
+    engine: EngineThread,
     main: Option<JoinHandle<Result<(), BridgeError>>>,
+}
+
+/// The real-time thread's handle, where both the main thread and the
+/// host's [`Bridge`] can reach it.
+type EngineThread = Arc<Mutex<Option<JoinHandle<Engine<RtCard>>>>>;
+
+/// Stops the real-time thread if it is still there and joins it: it drops
+/// the sends (withdrawing them) and hands back the engine, which releases
+/// the card as it drops. Whether there was a thread and it had failed.
+fn stop_engine(shared: &Shared, engine: &EngineThread) -> bool {
+    shared.stop.store(true, Ordering::Relaxed);
+    let thread = lock_engine(engine).take();
+    match thread.map(JoinHandle::join) {
+        Some(Ok(engine)) => {
+            drop(engine);
+            false
+        }
+        Some(Err(_)) => true,
+        None => false,
+    }
 }
 
 impl Bridge {
@@ -208,7 +235,7 @@ impl Bridge {
         // Until the real-time thread runs, the heartbeat is kept up by
         // hand: another program may take a card whose owner is silent for 2 s.
         card.publish_clock(1.0);
-        let ptp = start_ptp(&config)?;
+        let (ptp, ptp_error) = start_ptp(&config)?;
         card.publish_clock(1.0);
         let (clock, engine_clock, mac_model) = match (config.policy, &ptp) {
             (ClockPolicy::Ptp { .. }, Some(ptp)) => {
@@ -240,6 +267,7 @@ impl Bridge {
             .name("paradiso-card".into())
             .spawn(move || run_engine(engine, Vec::new(), commands, back, NEEDS))
             .map_err(|error| BridgeError::Card(error.to_string()))?;
+        let engine = Arc::new(Mutex::new(Some(engine)));
 
         let mut main = Main::new(
             HostNet {
@@ -262,7 +290,9 @@ impl Bridge {
         main.capacity = capacity;
         main.card_channels = channels;
         main.mac_model = mac_model;
-        let published = Arc::new(Mutex::new(Published::default()));
+        let mut first = Published::default();
+        first.state.ptp_error = ptp_error;
+        let published = Arc::new(Mutex::new(first));
         let (requests, from_host) = mpsc::channel();
         let thread = MainThread {
             main,
@@ -273,15 +303,15 @@ impl Bridge {
             settle: SettleTimer::default(),
             stale_told: false,
             reattaches: 0,
+            engine: engine.clone(),
         };
         let main = std::thread::Builder::new()
             .name("paradiso-card-main".into())
-            .spawn(move || thread.run(engine));
+            .spawn(move || thread.run());
         let main = match main {
             Ok(main) => main,
             Err(error) => {
-                // The real-time thread lets go of the card as it ends.
-                shared.stop.store(true, Ordering::Relaxed);
+                stop_engine(&shared, &engine);
                 return Err(BridgeError::Card(error.to_string()));
             }
         };
@@ -289,6 +319,7 @@ impl Bridge {
             requests,
             published,
             shared,
+            engine,
             main: Some(main),
         })
     }
@@ -412,8 +443,22 @@ impl Bridge {
         };
         // It may have stopped by itself already.
         let _ = self.requests.send(Request::Stop);
-        main.join()
-            .unwrap_or_else(|_| Err(BridgeError::Card("the bridge's thread failed".into())))
+        let joined = main.join();
+        // A main thread that failed did not stop the real-time thread: it
+        // would keep the card (and its sends announced) until the process
+        // ends.
+        let engine_failed = stop_engine(&self.shared, &self.engine);
+        match joined {
+            Ok(result) if !engine_failed => result,
+            _ => {
+                let mut published = lock(&self.published);
+                if published.state.stopped.is_none() {
+                    published.state.stopped = Some(Stopped::Failed);
+                    published.events.push(Event::Stopped(Stopped::Failed));
+                }
+                Err(BridgeError::Card("a thread of the bridge failed".into()))
+            }
+        }
     }
 }
 
@@ -433,7 +478,10 @@ fn attach_error(error: AttachError) -> BridgeError {
 
 /// The PTP service the policy asks for. Under [`ClockPolicy::PtpOrMac`] a
 /// service that cannot start is done without.
-fn start_ptp(config: &BridgeConfig) -> Result<Option<Arc<PtpService>>, BridgeError> {
+/// Gives the service, and why it could not start when done without.
+fn start_ptp(
+    config: &BridgeConfig,
+) -> Result<(Option<Arc<PtpService>>, Option<String>), BridgeError> {
     let priority = match config.policy {
         ClockPolicy::Ptp {
             grandmaster_priority1,
@@ -441,7 +489,7 @@ fn start_ptp(config: &BridgeConfig) -> Result<Option<Arc<PtpService>>, BridgeErr
         | ClockPolicy::PtpOrMac {
             grandmaster_priority1,
         } => grandmaster_priority1,
-        ClockPolicy::StreamClock => return Ok(None),
+        ClockPolicy::StreamClock => return Ok((None, None)),
     };
     let options = PtpOptions {
         domain: config.domain,
@@ -450,8 +498,8 @@ fn start_ptp(config: &BridgeConfig) -> Result<Option<Arc<PtpService>>, BridgeErr
         identity: config.clock_id.map(ClockIdentity),
     };
     match (PtpService::start(config.interface, options), config.policy) {
-        (Ok(ptp), _) => Ok(Some(Arc::new(ptp))),
-        (Err(_), ClockPolicy::PtpOrMac { .. }) => Ok(None),
+        (Ok(ptp), _) => Ok((Some(Arc::new(ptp)), None)),
+        (Err(error), ClockPolicy::PtpOrMac { .. }) => Ok((None, Some(error.to_string()))),
         (Err(error), _) => Err(BridgeError::Ptp(error.to_string())),
     }
 }
@@ -483,6 +531,7 @@ struct MainThread {
     stale_told: bool,
     /// The reattaches told.
     reattaches: u64,
+    engine: EngineThread,
 }
 
 impl MainThread {
@@ -490,7 +539,7 @@ impl MainThread {
     /// to stop (or the host is gone, or the real-time thread ended); then
     /// stops the real-time thread, lets go of the old sends, leaves the
     /// streams and releases the card.
-    fn run(mut self, engine: JoinHandle<Engine<RtCard>>) -> Result<(), BridgeError> {
+    fn run(mut self) -> Result<(), BridgeError> {
         let mut next_pass = local_now_ns();
         'run: loop {
             loop {
@@ -524,11 +573,14 @@ impl MainThread {
                 published.events.push(Event::Stopped(stopped));
                 break;
             }
-            if engine.is_finished() {
+            let ended = lock_engine(&self.engine)
+                .as_ref()
+                .is_none_or(JoinHandle::is_finished);
+            if ended {
                 break;
             }
         }
-        self.finish(engine)
+        self.finish()
     }
 
     /// Carries out a host's request, publishes what it changed, then
@@ -684,15 +736,16 @@ impl MainThread {
             waiting_for_card,
             realtime_refused: shared.realtime_refused.load(Ordering::Relaxed),
             stopped: published.state.stopped,
+            ptp_error: published.state.ptp_error.clone(),
         };
         published.sends = descriptions;
     }
 
-    fn finish(mut self, engine: JoinHandle<Engine<RtCard>>) -> Result<(), BridgeError> {
+    fn finish(mut self) -> Result<(), BridgeError> {
         // Stop the real-time thread (it drops the sends, withdrawing their
-        // announcements), then leave the streams, then release the card.
-        self.shared.stop.store(true, Ordering::Relaxed);
-        let joined = engine.join();
+        // announcements, and the card is released as its engine drops),
+        // then leave the streams.
+        let failed = stop_engine(&self.shared, &self.engine);
         // A send that has sent a packet has announced itself; its count is
         // set to 0 when it takes over.
         let shared = &self.shared;
@@ -704,14 +757,14 @@ impl MainThread {
         });
         self.main.receives.clear();
         while self.returned.try_recv().is_ok() {}
-        match joined {
-            Ok(engine) => {
-                drop(engine);
-                Ok(())
-            }
-            Err(_) => Err(BridgeError::Card(
+        if failed {
+            let mut published = lock(&self.published);
+            published.state.stopped = Some(Stopped::Failed);
+            published.events.push(Event::Stopped(Stopped::Failed));
+            return Err(BridgeError::Card(
                 "the card's thread failed; the card is released".into(),
-            )),
+            ));
         }
+        Ok(())
     }
 }
