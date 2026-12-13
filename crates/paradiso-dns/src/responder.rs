@@ -300,9 +300,9 @@ pub struct ResponderLimits {
     /// after the first eight given are not published.
     pub max_addresses: usize,
     /// Answers waiting for their delay. Answers for the same interface
-    /// and destination are merged into one entry (§6.4), defenses of a
-    /// name apart from the rest, so this bounds the unicast askers
-    /// waiting at once. Default 64. Past it, a new answer is not queued:
+    /// and destination are merged into one entry (§6.4), at most three
+    /// (delayed, at once, defending a name), so this bounds the unicast
+    /// askers waiting at once. Default 64. Past it, a new answer is not queued:
     /// the asker will ask again (RFC 6762 §5.2).
     pub max_pending: usize,
     /// Packets waiting for [`Responder::poll_transmit`]. Default 64.
@@ -440,12 +440,24 @@ struct Pending {
     /// `None` for the group.
     to: Option<SocketAddr>,
     answers: Vec<Record>,
-    /// Defending a name against a probe: multicast at most every 250 ms
-    /// rather than every second.
-    defense: bool,
+    kind: Kind,
     /// Who asked, while only one asker's answers are held: their further
     /// known answers (RFC 6762 §7.2) remove answers here.
     asker: Option<SocketAddr>,
+}
+
+/// How an answer waits. Answers of one kind for the same interface and
+/// destination are merged; of different kinds, never, so that an answer
+/// due at once does not pull a delayed one forward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A random delay (§6).
+    Delayed,
+    /// Unique answers to a single question: at once (§6).
+    AtOnce,
+    /// Defending a name against a probe: at once, multicast at most
+    /// every 250 ms rather than every second (§6).
+    Defense,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1244,7 +1256,7 @@ impl Responder {
         }
         if !refresh.is_empty() {
             let delay = self.random(SHARED_DELAY.0, SHARED_DELAY.1);
-            self.schedule(interface, None, refresh, now + delay, false, None);
+            self.schedule(interface, None, refresh, now + delay, Kind::Delayed, None);
         }
         for owner in renames {
             self.conflict(now);
@@ -1445,13 +1457,18 @@ impl Responder {
         } else {
             self.random(SHARED_DELAY.0, SHARED_DELAY.1)
         };
+        let kind = if delay == 0 {
+            Kind::AtOnce
+        } else {
+            Kind::Delayed
+        };
         if !group_answers.is_empty() {
             self.schedule(
                 interface,
                 None,
                 group_answers,
                 now + delay,
-                false,
+                kind,
                 Some(from),
             );
         }
@@ -1461,7 +1478,7 @@ impl Responder {
                 Some(from),
                 direct_answers,
                 now + delay,
-                false,
+                kind,
                 Some(from),
             );
         }
@@ -1519,10 +1536,17 @@ impl Responder {
                     .iter()
                     .all(|r| self.multicast_within(interface, r, now, quarter));
                 if question.unicast_response {
-                    self.schedule(interface, Some(from), defense.clone(), now, true, None);
+                    self.schedule(
+                        interface,
+                        Some(from),
+                        defense.clone(),
+                        now,
+                        Kind::Defense,
+                        None,
+                    );
                 }
                 if !question.unicast_response || !recently {
-                    self.schedule(interface, None, defense, now, true, None);
+                    self.schedule(interface, None, defense, now, Kind::Defense, None);
                 }
             }
         }
@@ -1580,13 +1604,13 @@ impl Responder {
         to: Option<SocketAddr>,
         answers: Vec<Record>,
         due: u64,
-        defense: bool,
+        kind: Kind,
         asker: Option<SocketAddr>,
     ) {
         if let Some(pending) = self
             .pending
             .iter_mut()
-            .find(|p| p.interface == interface && p.to == to && p.defense == defense)
+            .find(|p| p.interface == interface && p.to == to && p.kind == kind)
         {
             for record in answers {
                 push_new(&mut pending.answers, record);
@@ -1605,7 +1629,7 @@ impl Responder {
             due,
             to,
             answers,
-            defense,
+            kind,
             asker,
         });
     }
@@ -1686,7 +1710,7 @@ impl Responder {
                 }
                 match pending.to {
                     Some(to) => direct.push((to, current)),
-                    None if pending.defense => {
+                    None if pending.kind == Kind::Defense => {
                         // §6: defending, at most every 250 ms.
                         let last = current
                             .iter()

@@ -344,6 +344,34 @@ fn shared_delay_20_120ms() {
     delays.dedup();
     assert!(delays.len() > 1, "{delays:?}");
 
+    // A unique answer due at once does not pull a waiting shared one
+    // forward: the SRV goes now, the PTR after its own delay.
+    let (mut r, now) = live(32);
+    r.handle(
+        IF,
+        asker(5353),
+        &query(vec![Question::new(name("_oca._tcp.local"), TYPE_PTR)]),
+        now,
+    );
+    let shared_due = r.next_deadline().unwrap();
+    r.handle(
+        IF,
+        asker(5353),
+        &query(vec![Question::new(instance(), TYPE_SRV)]),
+        now + 5,
+    );
+    let sent = drain(&mut r, now + 5);
+    assert_eq!(sent.len(), 1);
+    let m = parse(&sent[0]);
+    assert!(has_answer(&m, &instance(), TYPE_SRV));
+    assert!(!has_answer(&m, &name("_oca._tcp.local"), TYPE_PTR));
+    assert_eq!(r.next_deadline(), Some(shared_due));
+    assert!(has_answer(
+        &parse(&drain(&mut r, shared_due)[0]),
+        &name("_oca._tcp.local"),
+        TYPE_PTR
+    ));
+
     // Two queries 10 ms apart, both for shared records: one message.
     let (mut r, now) = live(31);
     r.handle(
