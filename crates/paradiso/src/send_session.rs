@@ -8,15 +8,19 @@
 use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use crate::clock::{ClockModel, MediaClock};
 use crate::net::{self, local_now_ns};
 use crate::proto::pcm::Encoding;
+use crate::proto::ptp::ClockIdentity;
+use crate::proto::rtp::HEADER_LEN as RTP_HEADER_LEN;
 use crate::proto::sap;
 use crate::proto::sdp::{RefClock, StreamInfo};
 use crate::ptp_service::PtpService;
+use crate::ring::Snapshot;
 use crate::sender::Packetizer;
 
 /// The rate streams are sent at.
@@ -261,13 +265,217 @@ pub struct Sent {
     pub failed: bool,
 }
 
+/// A writer into a buffer of fixed size: it fails, and writes none of what
+/// does not fit, when the buffer is full. It never allocates.
+struct Bounded<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl fmt::Write for Bounded<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let end = self.len + text.len();
+        if end > self.buf.len() {
+            return Err(fmt::Error);
+        }
+        self.buf[self.len..end].copy_from_slice(text.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+/// A writer that only adds up the length of what is written to it.
+struct Length(usize);
+
+impl fmt::Write for Length {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.0 += text.len();
+        Ok(())
+    }
+}
+
+/// The stream's description and the SAP packet that carries it, both in
+/// buffers made when the stream was opened and never grown.
+///
+/// A new description is written into the spare buffer and takes the live
+/// one's place only once all of it has been written, so a description
+/// that does not fit leaves the old announcement as it was.
+struct Announcement {
+    interface: Ipv4Addr,
+    stream: StreamInfo,
+    /// The SAP packet: its header, then the SDP.
+    live: Box<[u8]>,
+    spare: Box<[u8]>,
+    /// How much of `live` is the packet.
+    len: usize,
+    hash: u16,
+    /// How many new descriptions did not fit, and were not announced.
+    overflows: u64,
+}
+
+impl Announcement {
+    /// An announcement with room for the largest description the stream
+    /// can come to have: the longest version number, and a PTP
+    /// grandmaster in place of any other named clock's text.
+    fn new(interface: Ipv4Addr, stream: StreamInfo) -> Announcement {
+        let mut largest = stream.clone();
+        largest.session_version = u64::MAX;
+        if let RefClock::Ptp { .. } = largest.ref_clock {
+            largest.ref_clock = RefClock::Ptp {
+                grandmaster: ClockIdentity([0xff; 8]),
+                domain: u8::MAX,
+            };
+        }
+        let mut length = Length(0);
+        let _ = largest.write_sdp(&mut length);
+        Announcement::with_capacity(interface, stream, length.0)
+            .expect("the description fits the largest it can come to be")
+    }
+
+    /// `None` if the description does not fit `capacity` bytes.
+    fn with_capacity(
+        interface: Ipv4Addr,
+        stream: StreamInfo,
+        capacity: usize,
+    ) -> Option<Announcement> {
+        let size = sap::HEADER_LEN + capacity;
+        let mut announcement = Announcement {
+            interface,
+            stream,
+            live: vec![0; size].into_boxed_slice(),
+            spare: vec![0; size].into_boxed_slice(),
+            len: 0,
+            hash: 0,
+            overflows: 0,
+        };
+        announcement.render().then_some(announcement)
+    }
+
+    /// Writes the stream's description into the spare buffer, and makes it
+    /// the announcement if it fitted. No allocation.
+    fn render(&mut self) -> bool {
+        let mut writer = Bounded {
+            buf: &mut self.spare[sap::HEADER_LEN..],
+            len: 0,
+        };
+        if self.stream.write_sdp(&mut writer).is_err() {
+            return false;
+        }
+        let length = writer.len;
+        let hash = sap::id_hash_of_bytes(&self.spare[sap::HEADER_LEN..][..length]);
+        sap::write_header(&mut self.spare, false, hash, self.interface);
+        std::mem::swap(&mut self.live, &mut self.spare);
+        (self.len, self.hash) = (sap::HEADER_LEN + length, hash);
+        true
+    }
+
+    /// Records that the stream's clock now comes from `grandmaster`, as a
+    /// new version of the description. False if that changed nothing, or
+    /// the new description did not fit (the old one is kept, and counted).
+    fn follow_grandmaster(&mut self, grandmaster: ClockIdentity) -> bool {
+        let RefClock::Ptp {
+            grandmaster: named, ..
+        } = self.stream.ref_clock
+        else {
+            return false;
+        };
+        if named == grandmaster {
+            return false;
+        }
+        let version = self.stream.session_version;
+        self.stream.follow_grandmaster(grandmaster);
+        if self.render() {
+            return true;
+        }
+        // Back to what is announced.
+        self.stream.follow_grandmaster(named);
+        self.stream.session_version = version;
+        self.overflows += 1;
+        false
+    }
+
+    fn packet(&self) -> &[u8] {
+        &self.live[..self.len]
+    }
+
+    /// The packet as a withdrawal, for the caller to send; it is an
+    /// announcement again once the closure returns.
+    fn withdrawal(&mut self, send: impl FnOnce(&[u8])) {
+        sap::set_deletion(&mut self.live[..self.len], true);
+        send(&self.live[..self.len]);
+        sap::set_deletion(&mut self.live[..self.len], false);
+    }
+}
+
+/// The grandmaster of a clock service, read once in a while by a thread of
+/// its own, so that a sending thread need not take the service's lock for
+/// it: it reads what the thread last found.
+struct GrandmasterWatch {
+    /// Whether there is a grandmaster, then its identity.
+    latest: Arc<Snapshot<2>>,
+    stop: Arc<AtomicBool>,
+    thread: std::thread::Thread,
+}
+
+impl GrandmasterWatch {
+    const EVERY: Duration = Duration::from_millis(250);
+
+    fn start(ptp: &Arc<PtpService>) -> io::Result<GrandmasterWatch> {
+        let words = |grandmaster: Option<ClockIdentity>| match grandmaster {
+            Some(identity) => [1, u64::from_be_bytes(identity.0)],
+            None => [0, 0],
+        };
+        let latest = Arc::new(Snapshot::new(words(ptp.status().grandmaster())));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (service, shared, halt) = (Arc::downgrade(ptp), latest.clone(), stop.clone());
+        let handle = std::thread::Builder::new()
+            .name("paradiso-grandmaster".into())
+            .spawn(move || Self::run(service, &shared, &halt, words))?;
+        Ok(GrandmasterWatch {
+            latest,
+            stop,
+            thread: handle.thread().clone(),
+        })
+    }
+
+    fn run(
+        service: Weak<PtpService>,
+        latest: &Snapshot<2>,
+        stop: &AtomicBool,
+        words: impl Fn(Option<ClockIdentity>) -> [u64; 2],
+    ) {
+        while !stop.load(Ordering::Relaxed) {
+            // The service may be gone while the session is still open.
+            let Some(ptp) = service.upgrade() else { break };
+            let grandmaster = ptp.status().grandmaster();
+            drop(ptp);
+            latest.write(words(grandmaster));
+            std::thread::park_timeout(Self::EVERY);
+        }
+    }
+
+    /// The grandmaster as last found, if there is one; `None` too if it
+    /// was being written at that instant. Never waits.
+    fn grandmaster(&self) -> Option<ClockIdentity> {
+        match self.latest.try_read()? {
+            [1, identity] => Some(ClockIdentity(identity.to_be_bytes())),
+            _ => None,
+        }
+    }
+}
+
+impl Drop for GrandmasterWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.thread.unpark();
+    }
+}
+
 /// One stream being sent. Its announcement is withdrawn when it is
 /// dropped.
 pub struct SendSession {
-    interface: Ipv4Addr,
-    stream: StreamInfo,
-    sdp: String,
-    sap_hash: u16,
+    announcement: Announcement,
+    watch: Option<GrandmasterWatch>,
     sap_socket: UdpSocket,
     sap_to: SocketAddrV4,
     socket: UdpSocket,
@@ -285,6 +493,10 @@ pub struct SendSession {
     samples: Vec<f32>,
     packet: Vec<u8>,
     withdrawn: bool,
+    /// The announcement and status-check intervals are divided by this:
+    /// 1 but in tests (see [SendSession::set_time_scale_for_tests]).
+    time_scale: i64,
+    announced: u64,
 }
 
 impl SendSession {
@@ -340,8 +552,7 @@ impl SendSession {
             media_clock_offset: Some(0),
             source: None,
         };
-        let sdp = stream.to_sdp();
-        let sap_hash = sap::id_hash(&sdp);
+        let watch = ptp.as_ref().map(GrandmasterWatch::start).transpose()?;
         let sap_socket = net::open_sender(interface, stream.ttl as u32, 0)?;
         let socket = net::open_sender(interface, stream.ttl as u32, net::DSCP_MEDIA)?;
         let seed = local_now_ns() as u64 ^ stream.session_version;
@@ -352,10 +563,11 @@ impl SendSession {
             seed as u32,
             (seed >> 32) as u16,
         );
+        let packet_bytes = RTP_HEADER_LEN
+            + FRAMES as usize * config.channels as usize * stream.encoding.bytes_per_sample();
         Ok(SendSession {
-            interface,
-            sdp,
-            sap_hash,
+            announcement: Announcement::new(interface, stream),
+            watch,
             sap_socket,
             sap_to: SocketAddrV4::new(sap::MULTICAST, sap::PORT),
             socket,
@@ -373,20 +585,44 @@ impl SendSession {
             next_check: local_now_ns() + 1_000_000_000,
             sent: 0,
             samples: vec![0f32; FRAMES as usize * config.channels as usize],
-            packet: Vec::new(),
+            packet: Vec::with_capacity(packet_bytes),
             withdrawn: false,
-            stream,
+            time_scale: 1,
+            announced: 0,
         })
     }
 
     /// The stream as it is announced now.
     pub fn stream(&self) -> &StreamInfo {
-        &self.stream
+        &self.announcement.stream
+    }
+
+    /// How many times a changed description did not fit the room made for
+    /// it when the stream was opened, so that the old one stayed announced.
+    /// The room is sized for the largest description the stream can come
+    /// to have, so this is 0 unless something is wrong.
+    pub fn announcement_overflows(&self) -> u64 {
+        self.announcement.overflows
     }
 
     /// How many packets have been sent.
     pub fn sent(&self) -> u64 {
         self.sent
+    }
+
+    /// How many announcements of the stream have been sent, grandmaster
+    /// changes and repeats included; a withdrawal is not one.
+    pub fn announced(&self) -> u64 {
+        self.announced
+    }
+
+    /// For tests: makes the announcement schedule (1, 2, 4, 8, 16 s, then
+    /// every 30 s) and the once-a-second look at the clock service run
+    /// `scale` times as fast, so that minutes of announcements pass in
+    /// seconds. Not for use outside tests; it may change or go.
+    #[doc(hidden)]
+    pub fn set_time_scale_for_tests(&mut self, scale: u32) {
+        self.time_scale = scale.max(1) as i64;
     }
 
     fn next_packet(&self, now: i64) -> i64 {
@@ -396,8 +632,46 @@ impl SendSession {
 
     /// Waits until the next packet is due, sends it, and announces the
     /// stream when an announcement is due.
+    ///
+    /// For a host's sending thread, which calls it once per packet. Once
+    /// the first packet has gone (the first call sets up the sleeps, once
+    /// per process), a call:
+    ///
+    /// * allocates and frees nothing, whether it sends a packet, announces
+    ///   the stream again, or finds that the grandmaster has changed (the
+    ///   new description is written into buffers made by
+    ///   [`SendSession::open`]; one that did not fit would be kept off the
+    ///   network and counted, see [`SendSession::announcement_overflows`]);
+    /// * takes no lock that another thread can hold: the clock is read
+    ///   with [`PtpService::try_clock`] (the last model is kept when a
+    ///   write is under way), and the grandmaster from a value that a
+    ///   thread of the session's own keeps up to date, read without
+    ///   waiting. That thread, started by [`SendSession::open`] when there
+    ///   is a clock service, is the one that takes the service's lock
+    ///   (for the length of copying out its status), every 250 ms. A
+    ///   grandmaster change is therefore seen up to 250 ms and one check
+    ///   (a second) later than it happens;
+    /// * calls these system calls, and no others: `sendto` for the packet
+    ///   (one per call, on a UDP socket that is not set non-blocking, so
+    ///   it can block as the kernel's send queue does), `sendto` again on
+    ///   the SAP socket when an announcement is due (5 in the first 31 s
+    ///   of a stream, then one every 30 s), and the sleep that waits for
+    ///   the packet's time: `clock_nanosleep` or `nanosleep`, in naps that
+    ///   keep the processor out of its slow sleep states (see
+    ///   [`net::sleep_until`]), so several a packet on a machine that has
+    ///   such states. Reading the time (`clock_gettime`) goes through the
+    ///   vDSO on Linux, without entering the kernel.
+    ///
+    /// What is not guaranteed: how long `sendto` and the sleep take, and
+    /// the system's scheduling of the thread (see [`crate::realtime`] for
+    /// asking for a real-time priority); a [`PacketSource`] that allocates
+    /// or locks (the source's `fill` is called here, and is the caller's);
+    /// and the call that resynchronises after a stall, which only reads
+    /// the clock. The first call that sleeps allocates, once per process,
+    /// to read the processor's sleep states from `/sys` (Linux); the
+    /// calls after it do not.
     pub fn send_next(&mut self, source: &mut dyn PacketSource) -> Sent {
-        if let Some(locked) = self.ptp.as_ref().and_then(|ptp| ptp.clock()) {
+        if let Some(locked) = self.ptp.as_ref().and_then(|ptp| ptp.try_clock()).flatten() {
             self.model = locked; // otherwise hold the last model
         }
         let frame = match self.frame {
@@ -435,13 +709,11 @@ impl SendSession {
         let now = local_now_ns();
         let mut grandmaster_changed = false;
         if now >= self.next_check {
-            self.next_check += 1_000_000_000;
+            self.next_check += 1_000_000_000 / self.time_scale;
             // The description names the grandmaster, so a new one means a
             // new version of the session, announced straight away.
-            let grandmaster = self.ptp.as_ref().and_then(|ptp| ptp.status().grandmaster());
-            if grandmaster.is_some_and(|g| self.stream.follow_grandmaster(g)) {
-                self.sdp = self.stream.to_sdp();
-                self.sap_hash = sap::id_hash(&self.sdp);
+            let grandmaster = self.watch.as_ref().and_then(|watch| watch.grandmaster());
+            if grandmaster.is_some_and(|g| self.announcement.follow_grandmaster(g)) {
                 (self.next_sap, self.announcements) = (0, 0);
                 grandmaster_changed = true;
             }
@@ -449,11 +721,13 @@ impl SendSession {
         if now >= self.next_sap {
             let wait = SAP_BURST_S
                 .get(self.announcements)
-                .map(|s| s * 1_000_000_000);
-            self.next_sap = now + wait.unwrap_or(SAP_INTERVAL_NS);
+                .map(|s| s * 1_000_000_000 / self.time_scale);
+            self.next_sap = now + wait.unwrap_or(SAP_INTERVAL_NS / self.time_scale);
             self.announcements += 1;
-            let announcement = sap::write(false, self.sap_hash, self.interface, &self.sdp);
-            let _ = self.sap_socket.send_to(&announcement, self.sap_to);
+            self.announced += 1;
+            let _ = self
+                .sap_socket
+                .send_to(self.announcement.packet(), self.sap_to);
         }
         Sent {
             late_ns,
@@ -478,13 +752,15 @@ impl SendSession {
         if self.announcements == 0 {
             return;
         }
-        let withdrawal = sap::write(true, self.sap_hash, self.interface, &self.sdp);
-        for n in 0..3 {
-            if n > 0 {
-                std::thread::sleep(Duration::from_millis(20));
+        let (socket, to) = (&self.sap_socket, self.sap_to);
+        self.announcement.withdrawal(|withdrawal| {
+            for n in 0..3 {
+                if n > 0 {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let _ = socket.send_to(withdrawal, to);
             }
-            let _ = self.sap_socket.send_to(&withdrawal, self.sap_to);
-        }
+        });
     }
 }
 
@@ -513,6 +789,213 @@ impl Drop for SendSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    // What an announcement gives, to compare with the allocating way.
+    fn ptp_stream(grandmaster: u8, version: u64) -> StreamInfo {
+        StreamInfo {
+            name: "Announcement test".to_string(),
+            origin: Ipv4Addr::new(192, 0, 2, 130),
+            session_id: 77,
+            session_version: version,
+            destination: Ipv4Addr::new(239, 69, 250, 12),
+            port: 5004,
+            ttl: 32,
+            payload_type: 97,
+            encoding: Encoding::L24,
+            sample_rate: SAMPLE_RATE,
+            channels: 2,
+            frames_per_packet: FRAMES_PER_PACKET,
+            ref_clock: RefClock::Ptp {
+                grandmaster: ClockIdentity([grandmaster; 8]),
+                domain: 0,
+            },
+            media_clock_offset: Some(0),
+            source: None,
+        }
+    }
+
+    #[test]
+    fn an_announcement_is_the_packet_the_allocating_way_writes() {
+        let stream = ptp_stream(1, 1_800_000_000);
+        let announcement = Announcement::new(stream.origin, stream.clone());
+        let sdp = stream.to_sdp();
+        assert_eq!(
+            announcement.packet(),
+            sap::write(false, sap::id_hash(&sdp), stream.origin, &sdp)
+        );
+        assert_eq!(announcement.hash, sap::id_hash(&sdp));
+    }
+
+    #[test]
+    fn a_withdrawal_is_the_same_packet_marked_a_deletion() {
+        let stream = ptp_stream(1, 5);
+        let mut announcement = Announcement::new(stream.origin, stream.clone());
+        let sdp = stream.to_sdp();
+        let mut sent = Vec::new();
+        announcement.withdrawal(|packet| sent = packet.to_vec());
+        assert_eq!(
+            sent,
+            sap::write(true, sap::id_hash(&sdp), stream.origin, &sdp)
+        );
+        // And it is an announcement again.
+        assert_eq!(
+            announcement.packet(),
+            sap::write(false, sap::id_hash(&sdp), stream.origin, &sdp)
+        );
+    }
+
+    #[test]
+    fn a_new_grandmaster_is_a_new_version_with_a_new_hash() {
+        let stream = ptp_stream(1, 41);
+        let mut announcement = Announcement::new(stream.origin, stream);
+        let (before, hash) = (announcement.packet().to_vec(), announcement.hash);
+
+        // The one named already: nothing changes.
+        assert!(!announcement.follow_grandmaster(ClockIdentity([1; 8])));
+        assert_eq!(announcement.packet(), before);
+        assert_eq!(announcement.stream.session_version, 41);
+
+        assert!(announcement.follow_grandmaster(ClockIdentity([2; 8])));
+        assert_eq!(announcement.stream.session_version, 42);
+        assert_ne!(announcement.hash, hash);
+        let sdp = announcement.stream.to_sdp();
+        assert!(sdp.contains("o=- 77 42 IN IP4 192.0.2.130\r\n"), "{sdp}");
+        assert!(sdp.contains("02-02-02-02-02-02-02-02"), "{sdp}");
+        assert_eq!(announcement.packet()[sap::HEADER_LEN..], *sdp.as_bytes());
+        assert_eq!(announcement.hash, sap::id_hash(&sdp));
+    }
+
+    #[test]
+    fn a_stream_that_names_no_grandmaster_is_left_alone() {
+        let mut stream = ptp_stream(1, 3);
+        stream.ref_clock = RefClock::Local;
+        let mut announcement = Announcement::new(stream.origin, stream);
+        assert!(!announcement.follow_grandmaster(ClockIdentity([2; 8])));
+        assert_eq!(announcement.stream.session_version, 3);
+    }
+
+    #[test]
+    fn room_is_made_for_the_largest_description_a_stream_comes_to_have() {
+        // From a 1-digit version to the longest, and through grandmasters
+        // whose text is as long as any.
+        let stream = ptp_stream(0, 9);
+        let mut announcement = Announcement::new(stream.origin, stream);
+        for n in 1..=200u8 {
+            assert!(announcement.follow_grandmaster(ClockIdentity([n; 8])));
+        }
+        announcement.stream.session_version = u64::MAX - 1;
+        assert!(announcement.follow_grandmaster(ClockIdentity([0xff; 8])));
+        assert_eq!(announcement.overflows, 0);
+        assert_eq!(announcement.stream.session_version, u64::MAX);
+    }
+
+    #[test]
+    fn a_description_that_does_not_fit_leaves_the_old_announcement() {
+        let stream = ptp_stream(1, 9);
+        let exact = stream.to_sdp().len();
+        let mut announcement =
+            Announcement::with_capacity(stream.origin, stream.clone(), exact).unwrap();
+        let before = announcement.packet().to_vec();
+        // Version 10 has a digit more.
+        assert!(!announcement.follow_grandmaster(ClockIdentity([2; 8])));
+        assert_eq!(announcement.overflows, 1);
+        assert_eq!(announcement.packet(), before);
+        assert_eq!(announcement.stream, stream, "the stream is as announced");
+        // A description that does not fit even the first time is refused.
+        assert!(Announcement::with_capacity(stream.origin, stream, exact - 1).is_none());
+    }
+
+    #[test]
+    fn the_packet_buffer_is_made_whole_at_open() {
+        let session = SendSession::open(
+            Ipv4Addr::LOCALHOST,
+            SendConfig {
+                destination: Some(Ipv4Addr::new(239, 69, 250, 13)),
+                ..SendConfig::new("buffer test", 8)
+            },
+            None,
+            ClockModel::fixed(0, 0),
+        );
+        // Without multicast on the loopback interface, nothing to look at.
+        let Ok(session) = session else { return };
+        // 12 bytes of RTP header, 48 frames of 8 channels of 3 bytes.
+        assert_eq!(session.packet.capacity(), 12 + 48 * 8 * 3);
+        assert_eq!(session.samples.len(), 48 * 8);
+    }
+
+    #[test]
+    fn the_grandmaster_is_found_by_a_thread_and_read_without_waiting() {
+        let service = Arc::new(PtpService::unstarted(0));
+        let watch = GrandmasterWatch::start(&service).unwrap();
+        // An unlocked, follow-only service has none.
+        assert_eq!(watch.grandmaster(), None);
+        // What the thread wrote is what is read back.
+        watch.latest.write([1, u64::from_be_bytes([9; 8])]);
+        assert_eq!(watch.grandmaster(), Some(ClockIdentity([9; 8])));
+        // A write under way is not waited for.
+        watch.latest.write([0, 0]);
+        assert_eq!(watch.grandmaster(), None);
+        // The thread stops with the watch, and with the service.
+        drop(watch);
+        let weak = Arc::downgrade(&service);
+        drop(service);
+        assert!(weak.upgrade().is_none());
+    }
+
+    // The counting allocator of this crate's tests: the work of a call that
+    // finds a new grandmaster must not allocate either.
+    mod counting {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        thread_local! {
+            pub static COUNTING: Cell<bool> = const { Cell::new(false) };
+            pub static EVENTS: Cell<usize> = const { Cell::new(0) };
+        }
+
+        pub struct Counting;
+
+        fn count() {
+            if COUNTING.try_with(Cell::get).unwrap_or(false) {
+                let _ = EVENTS.try_with(|c| c.set(c.get() + 1));
+            }
+        }
+
+        // SAFETY: every call is passed on to the system allocator unchanged.
+        unsafe impl GlobalAlloc for Counting {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                count();
+                unsafe { System.alloc(layout) }
+            }
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                count();
+                unsafe { System.dealloc(ptr, layout) }
+            }
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                count();
+                unsafe { System.realloc(ptr, layout, new_size) }
+            }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: counting::Counting = counting::Counting;
+
+    #[test]
+    fn finding_a_new_grandmaster_allocates_nothing() {
+        use counting::{COUNTING, EVENTS};
+        let stream = ptp_stream(0, 1);
+        let mut announcement = Announcement::new(stream.origin, stream);
+        let before = EVENTS.with(Cell::get);
+        COUNTING.with(|c| c.set(true));
+        for n in 1..=100u8 {
+            assert!(announcement.follow_grandmaster(ClockIdentity([n; 8])));
+        }
+        COUNTING.with(|c| c.set(false));
+        assert_eq!(EVENTS.with(Cell::get) - before, 0);
+        assert_eq!(announcement.stream.session_version, 101);
+    }
 
     #[test]
     fn streams_from_one_machine_get_different_addresses() {

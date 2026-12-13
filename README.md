@@ -81,6 +81,22 @@ meaning):
   `RingWriter::note_restart`, `note_late` and `played`.
   `Receiver::reset` now counts as a restart.
 
+For a user of the library, sending (nothing is removed or changed in
+meaning):
+
+- `SendSession::send_next` allocates and frees nothing and takes no lock
+  that another thread can hold, once the first packet has gone: the SAP
+  announcement and the description are written into buffers made by
+  `open` (sized for the largest description the stream can have; one that
+  would not fit is not announced and is counted, `announcement_overflows`),
+  the clock is read with `PtpService::try_clock`, and the grandmaster is
+  read from a value a thread of the session's own keeps up to date (a
+  grandmaster change is seen up to 250 ms later than before, on top of
+  the check once a second). Its documentation lists the system calls it
+  makes. `SendSession::announced` counts announcements. New:
+  `StreamInfo::write_sdp`, `sap::write_header`, `sap::set_deletion`,
+  `sap::id_hash_of_bytes`, `sap::HEADER_LEN`.
+
 For a user of the library, PTP (the pure logic for serving when alone;
 not yet wired into `PtpService` or the command):
 
