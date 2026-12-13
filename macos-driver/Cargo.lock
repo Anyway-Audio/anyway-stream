@@ -27,3 +27,11 @@ dependencies = [
  "libc",
  "paradiso-card-layout",
 ]
+
+[[package]]
+name = "paradiso-card-tool"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "paradiso-card",
+]
