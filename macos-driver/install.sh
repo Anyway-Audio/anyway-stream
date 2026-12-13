@@ -13,6 +13,10 @@ if [ "$(/usr/bin/id -u)" -ne 0 ]; then
     exit 1
 fi
 SRC="$HERE/build/Paradiso.driver"
+if [ -L "$SRC" ]; then
+    echo "$SRC is a symbolic link: refusing to install it; run $HERE/build.sh" >&2
+    exit 1
+fi
 if [ ! -d "$SRC" ]; then
     echo "$SRC does not exist: run $HERE/build.sh first" >&2
     exit 1
