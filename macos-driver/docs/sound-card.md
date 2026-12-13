@@ -409,7 +409,9 @@ idle, and that plug-in's rate does not decay without IO, so a few seconds
 after a previous run the idle card still reads as running at the network's
 rate and the line measures as settled. A plug-in that
 moves its clock without IO would remove the wait: it is now built ("The
-clock with no program" below) but not installed or measured.
+clock with no program" below) and, installed on 2026-12-13, it locked 5 s
+after the command started with no program open ("Measured after the
+install").
 
 What was run, on this Mac (the one in "Measured", macOS 27.2.1), on the
 wired USB 2.5 Gb adapter en3 (`--interface <wired address>`) on the same
@@ -701,13 +703,12 @@ a loaded Mac they are where a stall would come from.
 - A Wi-Fi receive: `paradiso --interface <Wi-Fi address> card --stream-clock
   --receive "NAME@1-2"` with a program recording from the card.
 
-## The clock with no program (built 2026-12-13, NOT installed)
+## The clock with no program (built and installed 2026-12-13)
 
-Built on branch `card-overnight` on 2026-12-13. **Built and tested in
-process only: it is not installed, and nothing in this section was measured
-live.** The installed plug-in is still the 2026-12-12 build ("This build"
-above), and everything measured in this document was measured on that one
-or an earlier one.
+Built on branch `card-overnight` on 2026-12-13 and installed that morning.
+What was measured on it live is under "Measured after the install" below;
+everything else measured in this document was measured on the 2026-12-12
+build ("This build" above) or an earlier one.
 
 What changed:
 
@@ -972,6 +973,73 @@ and `cargo build --release -p paradiso-cli` at the repository root for
     in step 1) `frame now` should advance 48,000 a second by the `date`
     stamps, with no stall.
 
+### Measured after the install (2026-12-13)
+
+The build above (binary SHA-256 ending `a94e`, as `install.sh` printed)
+was installed on 2026-12-13 at 09:50, the Mac on mains power, the wired
+network unplugged (Wi-Fi only). Steps 3 to 9, 11 and 12 of the list above
+were run, about three to ten minutes after the install; the bench was the
+only program on the card.
+
+- **Smoke check:** one "Core Audio Driver (Paradiso.driver)" process,
+  started at the install; `status` said "plug-in says: ready" with no "the
+  clock moves only during IO"; no new crash report; the counts (16 and 16)
+  survived. The step-0 baseline and the status watch through the install
+  (steps 0 and 1) were not taken, so the hand-over between the old and the
+  new helper was not observed.
+- **The clock moves with no program:** `frame now` advanced in every
+  status sample with no owner and no program, at +0.0 ppm.
+- **Lock with no program open (step 4, domain 100, this Mac the clock, over
+  Wi-Fi):** `card --grandmaster --domain 100 --priority1 1 --send
+  "Paradiso Loop@1-2" --receive "Paradiso Loop@1-2"` printed "PTP
+  grandmaster (this machine)" 3.1 s after its start, one "settling on PTP"
+  line at 4.1 s and the locked line at 5.1 s, with no program using the
+  card and never "waiting for a program to use the card". Input frames
+  missing stayed 0 for the whole run (it grew to 1,464,792 while settling
+  on the 2026-12-12 plug-in), and 2,003 packets were sent before the lock.
+  Domain 0 on the AVIO's clock is not yet measured on this build.
+- **A loop exact from the first callback (step 6):** `bench loop --steps24
+  --play 1-2 --expect 1-2 --seconds 60`, started 15 s after the command:
+  2,879,008 frames exact, 1,504 zero, 0 wrong, 0 stray, round trip 480,
+  longest gap 11.01 ms, 85 status lines all "resyncs 0", lost 0, late 0.
+  The 1,504 zero frames are the first round trip alone (480 + 512 + 512);
+  the same run on the old plug-in had 87,001.
+- **The +500 ppm ramp with no program (step 5):** `clock 500` with
+  `status` every 0.4 s and no bench: +20.0 ppm 0.4 s after the owner
+  appeared, then 20 ppm a period (40 where a sample spanned two) to +499.2
+  and +500.0 at 8.5 s, +500.0 in every sample after; after SIGINT down 20
+  ppm a period to +0.0 in 8.5 s and +0.0 in every one of the 37 samples
+  after, never below. `frame now` advanced throughout.
+- **Idle cost (steps 7 and 8):** over 45 s with no owner and no program the
+  helper used 0.02 s of CPU (`ps -o time=`: 0:00.26 to 0:00.28; 0.0 % in
+  `top`). `top`'s idle-wake column for the helper rose by 42 in those
+  45 s, about one a second and not the twelve a second the ticker's 85 ms
+  period would give; why that column counts fewer is not known, and no
+  figure from the old build was taken to compare.
+- **A channel change with no program (step 11):** `channels 2 2` then
+  `channels 16 16`, `status` every 0.6 s: the new counts showed in the
+  next sample each time (generation 2 to 4 to 6) and `frame now` carried
+  on at 48,000 a second across both, with no jump back.
+- **Bit-exact at 2, 64 and 256 channels (step 12):** `paradiso-card loop`
+  with `bench loop --seconds 20`:
+
+  | Channels | Frames exact | Wrong | Zero (at the start) | Round trip | Longest gap |
+  |---|---|---|---|---|---|
+  | 2 | 959,808 | 0 | 1,216 | 192 | 12.32 ms |
+  | 64 | 958,784 | 0 | 1,216 | 192 | 10.94 ms |
+  | 256 | 958,784 | 0 | 1,216 | 192 | 11.04 ms |
+
+- **Twenty starts under load (step 9):** with four busy loops running
+  (load average 6.8) and `paradiso-card loop` owning the card, `bench loop
+  --seconds 3` twenty times: every run 0 wrong, 1,216 zero (the first round
+  trip), round trip 192, longest gap 10.70 to 10.78 ms, rate within
+  +0.04 ppm. Core Audio's log for those 65 s had no overload or
+  skipped-cycle message, and each stop read "stopping with error 0".
+
+Not yet measured on this build: domain 0 on the AVIO's clock over the wire
+(steps 4 and 6 there), sleep and wake (step 10), battery and Low Power Mode
+(step 13), and a long run.
+
 **From now on, at every install and every uninstall:** check that exactly
 one "Core Audio Driver (Paradiso.driver)" process runs afterwards (none
 after an uninstall), with a new pid. With the idle ticker, a helper that
@@ -991,10 +1059,10 @@ survived would be a second writer of the card time.
   on battery, with the bench as the only program and the AVIO's stream
   silent: mains power, audio on the AVIO's stream and other programs are not
   covered by it, and it was on the 2026-12-12 plug-in.
-- **On the installed plug-in (2026-12-12) the card's clock moves only
-  during IO**, so `paradiso card` settles only once a program uses the card
-  (see "With the paradiso command"). The build that moves it always ("The
-  clock with no program") is built and tested in process, not installed.
+- **The clock that runs with no program is measured only so far:** on
+  mains power, on a private PTP domain over Wi-Fi, for minutes ("Measured
+  after the install"). The AVIO's clock over the wire, sleep and wake,
+  battery and a long run are still to do on it.
 - **A stream timed by its own packets goes silent when PTP takes the card**
   (it would need resampling, not built).
 - **The card's shared memory is open to every local user account on the
