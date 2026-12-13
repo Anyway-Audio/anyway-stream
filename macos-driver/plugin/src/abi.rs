@@ -1,6 +1,7 @@
 //! The C layouts from CoreAudio/AudioServerPlugIn.h that the plug-in and its
 //! tests share, and the few CoreFoundation and Mach calls they need.
 use libc::{c_char, c_int};
+use paradiso_card_layout::names::MAX_TEXT_UNITS;
 use std::ffi::{c_void, CStr, CString};
 
 pub type OSStatus = i32;
@@ -159,7 +160,11 @@ pub unsafe fn from_cfstr(p: V) -> String {
     if p.is_null() {
         return String::new();
     }
-    // Room for any text: the channel names run to tens of kilobytes.
+    // Refused before anything is allocated: a value from outside may be any size.
+    if CFStringGetLength(p) > MAX_TEXT_UNITS as isize {
+        return String::new();
+    }
+    // Room for any text up to that: the channel names run to tens of kilobytes.
     let most = CFStringGetMaximumSizeForEncoding(CFStringGetLength(p), UTF8);
     if most < 0 {
         return String::new();

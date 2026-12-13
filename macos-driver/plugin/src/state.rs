@@ -4,6 +4,7 @@
 use crate::abi::{cfstr, fcc, host_ticks_per_second, text_of, Addr, CFRelease, Host, HostInterface};
 use crate::props::{Names, Snapshot, DEVICE, SEL_NAMES};
 use crate::{io, shm};
+use paradiso_card_layout::names::{parse_edit, NamesEdit};
 use paradiso_card_layout::{valid_channels, Region, REGION_BYTES, SHM_NAME};
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering::*};
@@ -17,10 +18,6 @@ pub const CHANGE_CHANNELS: u64 = 1;
 const STORAGE_KEY: &str = "channels";
 /// The host storage key for the channel names, as the pdNm text.
 const NAMES_KEY: &str = "names";
-/// Longest channel number a name may be given for.
-const MAX_NAMED_CHANNEL: u32 = 256;
-/// Longest name, in bytes of UTF-8.
-const MAX_NAME_BYTES: usize = 63;
 
 static INPUTS: AtomicU32 = AtomicU32::new(DEFAULT_CHANNELS);
 static OUTPUTS: AtomicU32 = AtomicU32::new(DEFAULT_CHANNELS);
@@ -32,6 +29,8 @@ static REGION: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
 /// The channel names. Only property calls and Initialize take this lock,
 /// never the audio path.
 static NAMES: Mutex<Names> = Mutex::new(Names::new());
+/// Held from before the names change until they are in host storage.
+static NAMES_STORE: Mutex<()> = Mutex::new(());
 /// What holds the region's memory, for letting it go.
 static BACKING: Mutex<Option<Backing>> = Mutex::new(None);
 /// The shared memory name; empty means `SHM_NAME`.
@@ -257,43 +256,6 @@ pub fn abort_channel_change() {
     }
 }
 
-/// What a pdNm value asks for.
-#[derive(Debug, PartialEq, Eq)]
-pub enum NamesEdit {
-    /// Every name goes.
-    Clear,
-    /// (is an input, channel from 1, name) in order; an empty name clears the channel.
-    Set(Vec<(bool, u32, String)>),
-}
-
-/// The pdNm text: "clear", or lines "i<N>=<name>" / "o<N>=<name>" with N from
-/// 1 to 256 and names trimmed, at most 63 bytes. Anything else is None, whole.
-pub fn parse_names(text: &str) -> Option<NamesEdit> {
-    if text == "clear" {
-        return Some(NamesEdit::Clear);
-    }
-    let mut edits = Vec::new();
-    for line in text.split('\n') {
-        let (key, name) = line.split_once('=')?;
-        let (side, number) = key.split_at_checked(1)?;
-        let input = match side {
-            "i" => true,
-            "o" => false,
-            _ => return None,
-        };
-        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let channel = number.parse::<u32>().ok().filter(|n| (1..=MAX_NAMED_CHANNEL).contains(n))?;
-        let name = name.trim();
-        if name.len() > MAX_NAME_BYTES {
-            return None;
-        }
-        edits.push((input, channel, name.to_string()));
-    }
-    Some(NamesEdit::Set(edits))
-}
-
 impl Names {
     fn apply(&mut self, edit: NamesEdit) {
         match edit {
@@ -327,20 +289,24 @@ fn changed_names(before: &Names, after: &Names) -> Vec<(bool, u32)> {
 /// host's storage, and announced. A value that does not parse changes
 /// nothing. The host is called after the lock is let go.
 pub fn request_names(text: &str) -> Result<(), Refused> {
-    let edit = parse_names(text).ok_or(Refused::BadValue)?;
+    let edit = parse_edit(text).ok_or(Refused::BadValue)?;
+    // Taken first and held through the storage write, so two sets cannot
+    // leave the older text in storage. Storage writes do not call back into
+    // the plug-in.
+    let store = NAMES_STORE.lock().unwrap_or_else(|e| e.into_inner());
     let (changed, stored) = {
         let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
         let before = names.clone();
         names.apply(edit);
         (changed_names(&before, &names), names.text())
     };
-    if !changed.is_empty() {
-        // SAFETY: the host is null or the interface Core Audio gave at Initialize.
-        unsafe {
-            store_names(host(), &stored);
-            announce_names(host(), &changed);
-        }
+    if changed.is_empty() {
+        return Ok(());
     }
+    // SAFETY: the host is null or the interface Core Audio gave at Initialize.
+    unsafe { store_names(host(), &stored) };
+    drop(store);
+    unsafe { announce_names(host(), &changed) };
     Ok(())
 }
 
@@ -378,7 +344,7 @@ unsafe fn stored_channels(host: Host) -> Option<(u32, u32)> {
 /// The names in the host's storage, if it holds a valid list. Same trust as the counts.
 unsafe fn stored_names(host: Host) -> Option<Names> {
     let mut names = Names::new();
-    match parse_names(&stored_text(host, NAMES_KEY)?)? {
+    match parse_edit(&stored_text(host, NAMES_KEY)?)? {
         // "clear" is a command, not something that is stored.
         NamesEdit::Clear => return None,
         set => names.apply(set),
@@ -436,13 +402,16 @@ unsafe fn write_text(host: Host, key: &str, text: &str) {
 }
 
 /// The state as property answers see it. Takes the status lock: not for the audio thread.
-pub fn snapshot() -> Snapshot {
+/// The names are copied only for the questions that need them: pdNm and the
+/// element name.
+pub fn snapshot(addr: &Addr) -> Snapshot {
+    let needs_names = addr.sel == SEL_NAMES || addr.sel == fcc(b"lchn");
     Snapshot {
         inputs: INPUTS.load(Relaxed),
         outputs: OUTPUTS.load(Relaxed),
         running: IO_CLIENTS.load(Relaxed) > 0,
         status: STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-        names: NAMES.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        names: if needs_names { NAMES.lock().unwrap_or_else(|e| e.into_inner()).clone() } else { Names::new() },
     }
 }
 

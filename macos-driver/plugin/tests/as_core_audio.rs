@@ -429,6 +429,51 @@ fn bad_names_change_nothing() {
 }
 
 #[test]
+fn the_shared_table_of_names_values_is_refused_and_accepted_alike() {
+    use paradiso_card_layout::names::{BAD, GOOD};
+    let _turn = serial();
+    let card = Card::start();
+    assert_eq!(card.set_names("i1=Keep"), 0);
+    let changes = card.host.changes();
+    // (A NUL cannot reach the plug-in in a C string: cfstr turns it into a space.)
+    for text in BAD.iter().filter(|t| !t.contains('\0')) {
+        assert_eq!(card.set_names(text), ILLEGAL_OPERATION, "{text:?}");
+    }
+    assert_eq!(card.names_text(), "i1=Keep");
+    assert_eq!(card.host.changes(), changes);
+    for (text, _) in GOOD {
+        assert_eq!(card.set_names(text), 0, "{text:?}");
+    }
+    // More than 512 lines, and control characters inside a name.
+    let lines: Vec<String> = (0..513).map(|i| format!("i{}=x", i % 256 + 1)).collect();
+    assert_eq!(card.set_names(&lines.join("\n")), ILLEGAL_OPERATION);
+    assert_eq!(card.set_names("i1=a\rb"), ILLEGAL_OPERATION);
+    assert_eq!(card.set_names("i+1=L"), ILLEGAL_OPERATION);
+}
+
+#[test]
+fn a_cfstring_above_the_limit_is_refused_and_changes_nothing() {
+    let _turn = serial();
+    let card = Card::start();
+    assert_eq!(card.set_names("i1=Keep"), 0);
+    let changes = card.host.changes();
+    // 65,537 units, though every line is valid on its own; and a far longer one.
+    let line = "i1=x\n".repeat(13_108); // 65,540 units
+    let huge = format!("i1={}", "x".repeat(50_000_000));
+    for text in [line.trim_end().to_string(), huge.clone()] {
+        assert_eq!(card.set_names(&text), ILLEGAL_OPERATION);
+        assert_eq!(card.set_text(2, &addr("pdCh", "glob", 0), &format!("8,{}", " ".repeat(text.len()))), ILLEGAL_OPERATION);
+    }
+    assert_eq!(card.set_text(2, &addr("pdCh", "glob", 0), &format!("{}8,4", " ".repeat(70_000))), ILLEGAL_OPERATION);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(card.host.requests(), []);
+    assert_eq!(card.names_text(), "i1=Keep");
+    assert_eq!(card.channels_text(), "2,2");
+    assert_eq!(card.host.changes(), changes);
+    assert_eq!(card.host.stored("names").as_deref(), Some("i1=Keep"));
+}
+
+#[test]
 fn names_value_that_is_not_text_or_too_small_is_refused() {
     let _turn = serial();
     let card = Card::start();

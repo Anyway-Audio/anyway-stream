@@ -86,9 +86,13 @@ so programs and Audio MIDI Setup show it. A channel with no name answers
 
 In the plug-in this is one more custom device property, `pdNm` (CFString,
 settable): lines `i<N>=<name>` and `o<N>=<name>` separated by a line break,
-or the single word `clear`. Names are trimmed and at most 63 bytes of UTF-8;
-a line that does not parse, a channel above 256, or a longer name refuses the
-whole value and changes nothing. They apply at once (no configuration change,
+or the single word `clear`. Names are trimmed and at most 63 bytes of UTF-8
+with no control character inside; a line that does not parse (the channel
+number is digits only, 1 to 256), a longer name, more than 512 lines, a
+blank line (so a trailing line break), the empty value, or a CFString over
+65,536 UTF-16 units (refused before it is read) refuses the whole value and
+changes nothing. One parser and validator (`layout/src/names.rs`) serves the
+plug-in, the control module and the bench tool. They apply at once (no configuration change,
 no pause in the audio), are kept in Core Audio's storage under `names` for
 the next start, and Core Audio is told that 'lchn' and `pdNm` changed. Names
 for channels above the current count are kept and show when the count grows.

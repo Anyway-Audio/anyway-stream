@@ -2,6 +2,7 @@
 //! an ordinary program. Plain numbers only; no dependency on the paradiso crates.
 
 mod clock;
+pub mod names;
 mod owner;
 mod region;
 mod ring;

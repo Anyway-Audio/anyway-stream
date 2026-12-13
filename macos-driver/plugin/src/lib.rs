@@ -161,13 +161,13 @@ unsafe extern "C" fn has_property(_d: Drv, obj: u32, _pid: i32, a: *const Addr) 
     if a.is_null() {
         return 0;
     }
-    props::value(obj, &*a, None, &state::snapshot()).is_some() as Bool
+    props::value(obj, &*a, None, &state::snapshot(&*a)).is_some() as Bool
 }
 unsafe extern "C" fn is_settable(_d: Drv, obj: u32, _pid: i32, a: *const Addr, out: *mut Bool) -> OSStatus {
     if !known(obj) {
         return BAD_OBJECT;
     }
-    if a.is_null() || out.is_null() || props::value(obj, &*a, None, &state::snapshot()).is_none() {
+    if a.is_null() || out.is_null() || props::value(obj, &*a, None, &state::snapshot(&*a)).is_none() {
         return UNKNOWN_PROPERTY;
     }
     *out = props::settable(obj, &*a) as Bool;
@@ -189,7 +189,7 @@ unsafe extern "C" fn get_size(
         return UNKNOWN_PROPERTY;
     }
     let q = uid_qualifier(&*a, qsize, qual);
-    match props::value(obj, &*a, q.as_deref(), &state::snapshot()) {
+    match props::value(obj, &*a, q.as_deref(), &state::snapshot(&*a)) {
         Some(Val::Bytes(b)) => *out = b.len() as u32,
         Some(Val::Text(_)) => *out = size_of::<*const c_void>() as u32,
         None => return UNKNOWN_PROPERTY,
@@ -214,7 +214,7 @@ unsafe extern "C" fn get_data(
         return UNKNOWN_PROPERTY;
     }
     let q = uid_qualifier(&*a, qsize, qual);
-    match props::value(obj, &*a, q.as_deref(), &state::snapshot()) {
+    match props::value(obj, &*a, q.as_deref(), &state::snapshot(&*a)) {
         Some(Val::Bytes(b)) => {
             // A shorter buffer gets the first part of a list, as Core Audio
             // expects; any other value must fit whole.
@@ -257,7 +257,7 @@ unsafe extern "C" fn set_data(
     if !known(obj) {
         return BAD_OBJECT;
     }
-    if a.is_null() || props::value(obj, &*a, None, &state::snapshot()).is_none() {
+    if a.is_null() || props::value(obj, &*a, None, &state::snapshot(&*a)).is_none() {
         return UNKNOWN_PROPERTY;
     }
     if props::settable(obj, &*a) {

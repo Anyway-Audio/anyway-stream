@@ -1,8 +1,9 @@
 //! `paradiso-card`: bench tool for the installed Paradiso sound card.
 
 use paradiso_card::control::{
-    clear_names, names, names_text, plugin_status, set_channels, set_names, ControlError, NameLists,
+    clear_names, names_raw, plugin_status, set_channels, set_names, ControlError, NameLists,
 };
+use paradiso_card::names::parse_line;
 use paradiso_card::{AttachError, Card, Reconfigured, DEFAULT_INPUT_LEAD, DEFAULT_OUTPUT_LAG};
 use paradiso_card_tool::{
     db, make_thread_real_time, make_thread_standard, peak, tone_block, Peaks, MAX_CHANNELS,
@@ -157,19 +158,19 @@ fn run(args: &[String]) -> Result<i32, Fail> {
     }
 }
 
-/// Channel names from the command line: `i<N>=<name>` or `o<N>=<name>`, N from 1.
+/// Channel names from the command line: `i<N>=<name>` or `o<N>=<name>`,
+/// each through the same rules the card applies.
 fn names_from_args(args: &[&str]) -> Result<NameLists, String> {
     let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
     for arg in args {
-        let parsed = arg.split_once('=').and_then(|(key, name)| {
-            let n = key.get(1..)?;
-            let n = if n.bytes().all(|b| b.is_ascii_digit()) { n.parse::<u32>().ok()? } else { return None };
-            Some((key.as_bytes()[0], n, name.to_string()))
-        });
-        match parsed {
-            Some((b'i', n, name)) => inputs.push((n, name)),
-            Some((b'o', n, name)) => outputs.push((n, name)),
-            _ => return Err(format!("\"{arg}\" is not i<channel>=<name> or o<channel>=<name>")),
+        match parse_line(arg) {
+            Some((true, n, name)) => inputs.push((n, name)),
+            Some((false, n, name)) => outputs.push((n, name)),
+            None => {
+                return Err(format!(
+                    "\"{arg}\" is not i<channel>=<name> or o<channel>=<name> (channels 1 to 256, names up to 63 bytes, no control characters)"
+                ))
+            }
         }
     }
     Ok((inputs, outputs))
@@ -181,8 +182,8 @@ fn names_command(rest: &[&str]) -> Result<i32, Fail> {
     let fail = |e: ControlError| Fail::Other(e.to_string());
     match rest {
         [] => {
-            let (i, o) = names().map_err(fail)?;
-            let text = names_text(&i, &o).map_err(fail)?;
+            // What the card says, as it says it.
+            let text = names_raw().map_err(fail)?;
             println!("{}", if text.is_empty() { "no channel names set" } else { &text });
         }
         ["clear"] => {
@@ -443,7 +444,7 @@ mod tests {
         // A name may hold spaces and an equals sign.
         let (i, _) = args(&["i4=Front Left=1"]).unwrap_or_else(|_| panic!("parses"));
         assert_eq!(i, vec![(4, "Front Left=1".to_string())]);
-        for bad in [&["L"][..], &["x1=L"], &["i=L"], &["i0x=L"], &["i-1=L"], &["i99999999999=L"], &["i1=L", "o"]] {
+        for bad in [&["L"][..], &["x1=L"], &["i=L"], &["i0x=L"], &["i+1=L"], &["i-1=L"], &["i99999999999=L"], &["i1=L", "o"], &["i1=a\rb"]] {
             assert!(args(bad).is_err(), "{bad:?}");
         }
     }

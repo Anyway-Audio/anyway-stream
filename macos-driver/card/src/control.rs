@@ -6,6 +6,7 @@
 //! apply the counts and start it again; an owner then sees `Reconfigured`.
 //! Not for a real-time thread.
 
+use paradiso_card_layout::names::{self, parse_line, MAX_LINES, MAX_NAMED_CHANNEL, MAX_NAME_BYTES};
 use paradiso_card_layout::{valid_channels, MAX_CHANNELS, MIN_CHANNELS};
 use std::ffi::{c_char, c_void, CStr, CString};
 
@@ -65,31 +66,27 @@ pub(crate) fn channels_text(inputs: u32, outputs: u32) -> Result<String, Control
 /// Channel names as (channel from 1, name): the inputs, then the outputs.
 pub type NameLists = (Vec<(u32, String)>, Vec<(u32, String)>);
 
-/// The most bytes of UTF-8 a channel name may have.
-const MAX_NAME_BYTES: usize = 63;
-
 /// The text the card's names property takes: one line "i<N>=<name>" or
 /// "o<N>=<name>" per entry, inputs first, channels from 1; names are trimmed
-/// and an empty name clears the channel. Refused here what the card refuses.
+/// and an empty name clears the channel. Each line goes through the rules
+/// the plug-in uses (paradiso_card_layout::names), so nothing is built that
+/// the card would refuse.
 pub fn names_text(inputs: &[(u32, String)], outputs: &[(u32, String)]) -> Result<String, ControlError> {
     let mut lines = Vec::new();
     for (side, list) in [('i', inputs), ('o', outputs)] {
         for (n, name) in list {
-            let name = name.trim();
-            if !(1..=MAX_CHANNELS).contains(n) {
-                return Err(ControlError::BadNames(format!("channel {n}: channels run from 1 to {MAX_CHANNELS}.")));
-            }
-            if name.contains('\n') || name.contains('\r') {
-                return Err(ControlError::BadNames(format!("channel {n}: a name is one line.")));
-            }
-            if name.len() > MAX_NAME_BYTES {
+            let line = format!("{side}{n}={name}");
+            let Some((_, _, name)) = parse_line(&line) else {
                 return Err(ControlError::BadNames(format!(
-                    "channel {n}: a name is at most {MAX_NAME_BYTES} bytes ({} given).",
-                    name.len()
+                    "channel {n}: channels run from 1 to {MAX_NAMED_CHANNEL}, and a name is at most \
+                     {MAX_NAME_BYTES} bytes on one line with no control characters."
                 )));
-            }
+            };
             lines.push(format!("{side}{n}={name}"));
         }
+    }
+    if lines.len() > MAX_LINES {
+        return Err(ControlError::BadNames(format!("at most {MAX_LINES} names at once.")));
     }
     Ok(lines.join("\n"))
 }
@@ -97,22 +94,8 @@ pub fn names_text(inputs: &[(u32, String)], outputs: &[(u32, String)]) -> Result
 /// The names list as (input channel, name) and (output channel, name), from
 /// the card's text.
 pub fn parse_names(text: &str) -> Result<NameLists, ControlError> {
-    let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
-    if text.is_empty() {
-        return Ok((inputs, outputs));
-    }
-    for line in text.split('\n') {
-        let parsed = line.split_once('=').and_then(|(key, name)| {
-            let n = key.get(1..)?.parse::<u32>().ok().filter(|n| (1..=MAX_CHANNELS).contains(n))?;
-            Some((key.as_bytes()[0], n, name.to_string()))
-        });
-        match parsed {
-            Some((b'i', n, name)) => inputs.push((n, name)),
-            Some((b'o', n, name)) => outputs.push((n, name)),
-            _ => return Err(ControlError::BadNames(format!("the card sent a name line that does not read: {line:?}"))),
-        }
-    }
-    Ok((inputs, outputs))
+    names::parse_list(text)
+        .ok_or_else(|| ControlError::BadNames(format!("the card sent names that do not read: {text:?}")))
 }
 
 /// True when Core Audio lists the card.
@@ -154,8 +137,14 @@ pub fn clear_names() -> Result<(), ControlError> {
 /// name), in channel order. Names for channels above the current count are
 /// listed too.
 pub fn names() -> Result<NameLists, ControlError> {
+    parse_names(&names_raw()?)
+}
+
+/// The card's names text exactly as the plug-in gives it: lines
+/// "i<N>=<name>" then "o<N>=<name>", empty when there are none.
+pub fn names_raw() -> Result<String, ControlError> {
     let dev = device()?;
-    parse_names(&unsafe { get_text(dev, SEL_NAMES) }?)
+    unsafe { get_text(dev, SEL_NAMES) }
 }
 
 /// What the plug-in says it is doing ("ready", or why it is not sharing).
@@ -374,9 +363,34 @@ mod tests {
         // A name may hold an equals sign.
         let (i, _) = parse_names("i4=a=b").unwrap();
         assert_eq!(i, pairs(&[(4, "a=b")]));
-        for bad in ["x1=L", "i0=L", "i1", "i1=A\n", "i=L"] {
+        for bad in names::BAD.iter().filter(|t| !t.is_empty()) {
             assert!(matches!(parse_names(bad), Err(ControlError::BadNames(_))), "{bad:?}");
         }
+        for (good, _) in names::GOOD {
+            assert!(parse_names(good).is_ok(), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn the_shared_table_goes_through_names_text_alike() {
+        // A single line "i<N>=<name>" or "o<N>=<name>" is accepted here exactly when the plug-in accepts it.
+        for text in names::BAD.iter().chain(names::GOOD.iter().map(|(t, _)| t)) {
+            let one_line = !text.contains('\n') && *text != "clear";
+            let parsed = parse_line(text);
+            let as_args = parsed.as_ref().map(|(i, n, name)| {
+                let pairs = vec![(*n, name.clone())];
+                if *i { names_text(&pairs, &[]) } else { names_text(&[], &pairs) }
+            });
+            if one_line {
+                assert_eq!(parsed.is_some(), as_args.is_some_and(|r| r.is_ok()), "{text:?}");
+            }
+        }
+        for bad in ["a\rb", "a\tb", "a\u{0}b", "a\u{7f}b", "a\nb"] {
+            assert!(names_text(&pairs(&[(1, bad)]), &[]).is_err(), "{bad:?}");
+        }
+        let many: Vec<(u32, String)> = (0..513).map(|i| (i % 256 + 1, "x".to_string())).collect();
+        assert!(names_text(&many[..257], &many[257..]).is_err());
+        assert!(names_text(&many[..256], &many[257..]).is_ok());
     }
 
     #[test]

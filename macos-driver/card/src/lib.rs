@@ -53,6 +53,7 @@ use paradiso_card_layout::{
 use std::ffi::CString;
 use std::sync::Mutex;
 
+pub use paradiso_card_layout::names;
 pub use paradiso_card_layout::{CardTime, ClockTarget, Reconfigured};
 
 /// Frames ahead of [`Card::frame_now`] to write input at.
