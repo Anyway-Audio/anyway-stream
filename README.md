@@ -9,15 +9,23 @@ Licensed under the [Mozilla Public License 2.0](LICENSE) (releases up to
 `0.1.0-alpha.2` were MIT or Apache-2.0); see "Licence" at the end.
 
 On crates.io as alpha releases while it is tested against hardware; expect
-the interfaces to change. The command: `cargo install paradiso-cli@0.1.0-alpha.2`.
-The library: `paradiso = "0.1.0-alpha.3"`.
+the interfaces to change. The library: `paradiso = "0.1.0-alpha.3"`.
+
+The command: `cargo install paradiso-cli@0.1.0-alpha.3`, or build it from
+this repository with `cargo build --release -p paradiso-cli` (the program
+is `target/release/paradiso`). The alpha.2 command on crates.io no longer
+installs: it picks up the alpha.3 library and does not compile. The
+project's own crates are now held to exact versions, so from the next
+release on a later library cannot break an earlier command this way.
 
 | Crate | What it is |
 |---|---|
 | `crates/paradiso-proto` | Wire formats with no I/O and no dependencies: RTP, L16/L24 PCM, SDP (with the RFC 7273 clock attributes), SAP, PTPv2 messages, multicast DNS, RTSP DESCRIBE |
 | `crates/paradiso` | The engine: PTP ordinary clock (follower and grandmaster), clock model, receiver, packetizer, SAP directory, RAVENNA session browser, discovery of both as one library type (`browse`), clock-locked sound card playout and capture, plus sockets and real-time threads, and a session each for receiving and for sending a whole stream whose health can be read (`receive_session`, `send_session`) |
 | `crates/paradiso-audio` | Sound devices through the system's audio API (cpal): lists them, plays a received stream on one, captures one for sending. `Output` runs a `Mixer` on a device (several feeds, each on chosen channels; `start_playback` is one feed on one) |
-| `tools/paradiso-cli` | The `paradiso` command: `interfaces`, `devices`, `discover`, `ptp`, `receive`, `send` |
+| `macos-driver/layout` (`paradiso-card-layout`) | The layout of the Mac sound card's shared memory, shared by the plug-in and the program that owns it |
+| `macos-driver/card` (`paradiso-card`) | The library of the program that owns the Mac sound card: puts streams on the card's inputs and outputs and follows the network's clock (see [macos-driver/docs/sound-card.md](macos-driver/docs/sound-card.md)) |
+| `tools/paradiso-cli` | The `paradiso` command: `interfaces`, `devices`, `discover`, `ptp`, `receive`, `send`, `card` |
 
 ## Trying it against hardware
 
@@ -47,6 +55,23 @@ target/release/paradiso receive --rtsp rtsp://10.0.0.20/by-name/Mix     # no sea
 target/release/paradiso receive --sdp stream.sdp                        # no network at all: a description on file
 ```
 
+## On a fresh Linux machine
+
+- Building needs the ALSA development files (`alsa-lib-devel` on Fedora).
+- PTP uses ports 319 and 320, which Linux reserves for root, and
+  `send` wants real-time scheduling. Give the binary both:
+  `sudo setcap cap_net_bind_service,cap_sys_nice+ep target/release/paradiso`.
+  A rebuild removes it, so run it again after each build.
+- The firewall must allow UDP 319-320 and IGMP
+  (`sudo firewall-cmd --add-protocol=igmp`). Without IGMP the network's
+  question about who still wants a multicast stream goes unanswered and the
+  stream stops after about a minute.
+- The PipeWire sound card needs `--features pipewire` at build time, with
+  `pipewire-devel` and `clang-devel` installed.
+
+The rest (other ports, the checks to run, what to expect) is in
+[docs/hardware-testing.md](docs/hardware-testing.md).
+
 ## State
 
 Working and tested without hardware: every wire format, the PTP follower
@@ -61,13 +86,13 @@ with the network threads through atomics, so it never waits on them.
 Sound cards with 16-, 24- or 32-bit integer samples work as well as float
 ones (tried on one 32-bit card on Linux; 16- and 24-bit by test only).
 
-Tested by simulation only: sound card capture into a stream.
-
 On Linux, `paradiso send --card` makes a sound card in PipeWire that
 programs can play to and that runs at the network's rate, so nothing is
 resampled, and `paradiso receive --card` makes one that programs can
 record a stream from. Both are a first version behind the `pipewire`
-build feature, tried on one machine: see
+build feature, tried on one machine. Capture into a stream
+has been measured through the `send --card` card; a hardware input
+(`send --input`) is not covered by that record: see
 [docs/linux-sound-card.md](docs/linux-sound-card.md).
 
 A stream can be received without PTP, which is what a laptop on Wi-Fi
