@@ -456,6 +456,9 @@ pub struct SendCounters {
     /// Packets sent without (all of) the card's audio, in all: while the
     /// card settles, or cut before the card's output was read.
     pub silent: AtomicU64,
+    /// The media frame of the latest packet cut (on the real-time thread):
+    /// how far a send that catches up may go ([`Engine::send_all`]).
+    pub last_cut: AtomicI64,
 }
 
 /// What the real-time thread tells the main thread.
@@ -1003,6 +1006,7 @@ impl PacketSource for Cut<'_> {
     /// [`send_behind`] the card's output lag frames before it, stamped with
     /// the frame it was taken at; silence while the card is settling.
     fn fill(&mut self, frame: i64, _: &ClockModel, _: &MediaClock, samples: &mut [f32]) -> i64 {
+        self.counters.last_cut.store(frame, Ordering::Relaxed);
         let taken_at = frame - self.send_behind;
         match self.line.card_frame(taken_at) {
             Some(card_frame) if !self.outputs.is_empty() => {
@@ -1026,12 +1030,30 @@ impl PacketSource for Cut<'_> {
 }
 
 #[cfg(target_os = "macos")]
-/// A packet's time: 48 frames at 48 kHz.
-const PACKET_NS: i64 = 1_000_000;
+/// A packet's frames.
+const PACKET: i64 = paradiso::send_session::FRAMES_PER_PACKET as i64;
+#[cfg(target_os = "macos")]
+/// A packet's time (1 ms).
+const PACKET_NS: i64 = PACKET * 1_000_000_000 / paradiso::send_session::SAMPLE_RATE as i64;
 #[cfg(target_os = "macos")]
 /// The most packets a send a whole packet or more behind sends in one pass
-/// beyond its own: it catches up a few at a time, each one already due.
+/// beyond its own: it catches up a few at a time, each one already due and
+/// within the output the last tick read. Four: a send handed over up to
+/// four passes late is back on time in the first pass, the burst is at most
+/// five packets (5 ms of audio, every one already due), and the pass's own
+/// cost stays a few sends' worth.
 pub const MOST_CATCH_UP: usize = 4;
+
+#[cfg(target_os = "macos")]
+/// Whether the card's output history (read up to card frame `next_out`,
+/// exclusive, by the last tick) holds the whole packet from media frame
+/// `frame`, whose output was taken `send_behind` frames before it.
+fn history_holds(line: &Line, next_out: Option<u64>, frame: i64, send_behind: i64) -> bool {
+    match (line.card_frame(frame - send_behind), next_out) {
+        (Some(card), Some(end)) => card + PACKET <= end as i64,
+        _ => false,
+    }
+}
 
 #[cfg(target_os = "macos")]
 /// What one call of [`Sending::send_next`] did.
@@ -1064,9 +1086,12 @@ impl<C: CardIo, S: Sending> Engine<C, S> {
     /// left a whole packet late or more (one handed over a pass or more
     /// after its prime, behind a running send that paced the pass) sends
     /// its next ones in the same pass, as they are already due and so
-    /// wait for nothing, up to [`MOST_CATCH_UP`] more: it is back on the
-    /// running sends' packet times within a pass or two, and never sends
-    /// a packet before its time.
+    /// wait for nothing, up to [`MOST_CATCH_UP`] more, and only as far as
+    /// the card's output history holds (what the last tick read): it is
+    /// back on the running sends' packet times within a pass or two, never
+    /// sends a packet before its time, and a loop that ran late as a whole
+    /// (a stall, when even the history is behind) sends one packet a send
+    /// a pass as before, never silence it would not have sent.
     pub fn send_all(&mut self) {
         for (send, counters) in self.sends.iter_mut().zip(&self.shared.sends) {
             let Some(send) = send else {
@@ -1080,7 +1105,12 @@ impl<C: CardIo, S: Sending> Engine<C, S> {
             };
             let mut progress = send.send_next(&cutter);
             let mut more = 0;
-            while progress.late_ns >= PACKET_NS && more < MOST_CATCH_UP {
+            let behind = send_behind(self.output_lag);
+            let next = || counters.last_cut.load(Ordering::Relaxed) + PACKET;
+            while progress.late_ns >= PACKET_NS
+                && more < MOST_CATCH_UP
+                && history_holds(&self.line, self.next_out, next(), behind)
+            {
                 progress = send.send_next(&cutter);
                 more += 1;
             }
@@ -2855,6 +2885,8 @@ mod tests {
         sent: u64,
         /// Each packet sent: (when it left, its first frame, its stamp).
         packets: Vec<(i64, i64, i64)>,
+        /// Each packet cut on the real-time thread: its stamp and samples.
+        cuts: Vec<(i64, Vec<f32>)>,
     }
 
     impl TimedSend {
@@ -2866,6 +2898,7 @@ mod tests {
                 frame: None,
                 sent: 0,
                 packets: Vec::new(),
+                cuts: Vec::new(),
             }
         }
 
@@ -2912,6 +2945,7 @@ mod tests {
             self.frame = Some(frame + FRAMES_PER_PACKET as i64);
             self.sent += 1;
             self.packets.push((left, frame, stamp));
+            self.cuts.push((stamp, samples));
             SendProgress {
                 sent: self.sent,
                 late_ns: left - due,
@@ -3292,5 +3326,69 @@ mod tests {
         let second = read(&receiver).expect("the next packet");
         assert_eq!(second.0, first.0.wrapping_add(1));
         assert_eq!(second.1, first.1.wrapping_add(FRAMES_PER_PACKET));
+    }
+    #[test]
+    fn a_loop_stalled_five_milliseconds_sends_only_the_cards_audio_after_it() {
+        // The whole loop runs late (a stall): the first send of the pass is
+        // late too, but the card's output was last read before the stall.
+        // A send catches up only as far as that history holds, so every
+        // packet carries what the card played and none is sent silent.
+        for sends in [1, 2] {
+            let mut p = Paced::new();
+            for slot in 0..sends {
+                let first = 2 * slot as u16;
+                let send = p.send(&[first, first + 1]);
+                p.add_primed(slot, send, 0);
+            }
+            p.passes(50);
+            let silent = |p: &Paced, slot: usize| {
+                p.bench.engine.shared.sends[slot]
+                    .silent
+                    .load(Ordering::Relaxed)
+            };
+            let before: Vec<u64> = (0..sends).map(|slot| silent(&p, slot)).collect();
+            let counts: Vec<usize> = (0..sends).map(|slot| p.packets(slot).len()).collect();
+            p.clock.set(p.clock.get() + 5 * MS);
+            // Each send's packets in each pass after the stall.
+            let mut per_pass = vec![Vec::new(); sends];
+            for _ in 0..20 {
+                let had: Vec<usize> = (0..sends).map(|slot| p.packets(slot).len()).collect();
+                p.pass();
+                for slot in 0..sends {
+                    per_pass[slot].push(p.packets(slot).len() - had[slot]);
+                }
+            }
+            for slot in 0..sends {
+                assert_eq!(silent(&p, slot), before[slot], "{sends} sends, slot {slot}");
+                let send = p.bench.engine.sends[slot].as_ref().unwrap();
+                let cuts = &send.cuts[counts[slot] - 1..];
+                for (stamp, samples) in cuts {
+                    let card = p.bench.engine.line.card_frame(*stamp).unwrap() as u64;
+                    for (i, row) in samples.chunks_exact(send.outputs.len()).enumerate() {
+                        for (k, sample) in row.iter().enumerate() {
+                            let channel = send.outputs[k] as usize;
+                            assert_eq!(*sample, output(card + i as u64, channel), "{sends} {slot}");
+                        }
+                    }
+                }
+                // One packet a pass after the stall, as before the catching
+                // up existed: a stalled loop's history holds no packet more.
+                // After a 5 ms stall, packets due 1 to 5 ms ago are owed.
+                // Before the catching up existed a send sent one a pass
+                // ([1, 1, 1, 1, 1, ...], the passes not waiting until it
+                // was back on time). Now it sends what the history holds as
+                // well: in the first pass the late packet and the one after
+                // it (cut 144 frames back, inside what the tick before the
+                // stall read); after that pass's tick, the other three; then
+                // one a pass, on time.
+                let (first, rest) = per_pass[slot].split_at(2);
+                assert_eq!(first, [2, 3], "{sends} {slot}: {:?}", per_pass[slot]);
+                assert!(rest.iter().all(|&n| n == 1), "{sends} {slot}: {rest:?}");
+                let (left, frame, _) = *p.packets(slot).last().unwrap();
+                assert_eq!(left, send.due(frame), "{sends} {slot}: back on time");
+            }
+            let gaps = p.tick_gaps();
+            assert!(!gaps.is_empty());
+        }
     }
 }

@@ -572,14 +572,17 @@ impl Bridge {
     /// if Core Audio refused it). [`BridgeError::TooSmall`] below what the
     /// feeds and sends need, and the card is left as it is. (A card resized
     /// below them by another program stops the bridge:
-    /// [`Stopped::Resized`].)
+    /// [`Stopped::Resized`].) [`BridgeError::Stopped`] once the bridge has
+    /// stopped, before anything is asked of the card.
     pub fn set_channels(&self, inputs: u32, outputs: u32) -> Result<(), BridgeError> {
+        self.running()?;
         let want = (inputs as usize, outputs as usize);
         if self.channels() == want {
             return Ok(());
         }
         holds_needs((inputs, outputs), self.shared.needs())?;
-        control::set_channels(inputs, outputs).map_err(|e| BridgeError::Card(e.to_string()))?;
+        self.on_card(|| control::set_channels(inputs, outputs))?
+            .map_err(|e| BridgeError::Card(e.to_string()))?;
         let give_up = local_now_ns() + RESIZE_NS;
         while local_now_ns() < give_up {
             std::thread::sleep(Duration::from_millis(50));
@@ -594,12 +597,37 @@ impl Bridge {
     }
 
     /// Names the card's channels (from 1; an empty name clears one).
+    /// [`BridgeError::Stopped`] once the bridge has stopped, before anything
+    /// is asked of the card.
     pub fn set_names(
         &self,
         inputs: &[(u32, String)],
         outputs: &[(u32, String)],
     ) -> Result<(), BridgeError> {
-        control::set_names(inputs, outputs).map_err(|e| BridgeError::Card(e.to_string()))
+        self.running()?;
+        self.on_card(|| control::set_names(inputs, outputs))?
+            .map_err(|e| BridgeError::Card(e.to_string()))
+    }
+
+    /// [`BridgeError::Stopped`], with what stopped it where known, once
+    /// the bridge has stopped by itself or a thread of it failed: another
+    /// program may own the card by then, so nothing is asked of it.
+    fn running(&self) -> Result<(), BridgeError> {
+        let why = lock(&self.published).state.stopped;
+        let ended = self.main.as_ref().is_none_or(JoinHandle::is_finished);
+        match why.is_some() || ended {
+            true => Err(BridgeError::Stopped { why, failed: None }),
+            false => Ok(()),
+        }
+    }
+
+    /// Asks Core Audio's controls of the card for `call`. (In this crate's
+    /// tests no call reaches the card: one would panic.)
+    fn on_card<T>(&self, call: impl FnOnce() -> T) -> Result<T, BridgeError> {
+        if cfg!(test) {
+            panic!("a test asked the card");
+        }
+        Ok(call())
     }
 
     /// Stops the bridge: the sends withdrawn, the streams left, the card
@@ -1245,5 +1273,39 @@ mod tests {
             })
         );
         assert_eq!(bridge.stop(), Ok(()));
+    }
+    #[test]
+    fn a_stopped_bridge_neither_resizes_nor_renames_the_card() {
+        // After a self-stop another program may own the card: the host's
+        // calls that would ask the card are refused before any is asked
+        // (one asked here would panic).
+        let net = PanicNet {
+            panic: Arc::new(AtomicBool::new(false)),
+        };
+        let bridge = bridge_on(net);
+        lock(&bridge.published).state.stopped = Some(Stopped::Busy(4242));
+        let stopped = Err(BridgeError::Stopped {
+            why: Some(Stopped::Busy(4242)),
+            failed: None,
+        });
+        assert_eq!(bridge.set_channels(8, 8), stopped);
+        assert_eq!(bridge.set_channels(16, 16), stopped);
+        let names = [(1, "L".to_string())];
+        assert_eq!(bridge.set_names(&names, &names), stopped);
+        // The same once a thread has failed.
+        let net = PanicNet {
+            panic: Arc::new(AtomicBool::new(true)),
+        };
+        let bridge = bridge_on(net);
+        let give_up = local_now_ns() + 2_000_000_000;
+        while bridge.state().stopped.is_none() && local_now_ns() < give_up {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let failed = Err(BridgeError::Stopped {
+            why: Some(Stopped::Failed),
+            failed: None,
+        });
+        assert_eq!(bridge.set_channels(8, 8), failed);
+        assert_eq!(bridge.set_names(&names, &names), failed);
     }
 }
