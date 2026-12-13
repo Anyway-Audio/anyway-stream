@@ -1,6 +1,9 @@
 //! `paradiso`: discover streams, check the PTP clock, receive to a WAV file,
 //! and send a test tone.
 
+// The card command, a later task, uses the bridge; until then only its tests do.
+#[allow(dead_code)]
+mod bridge;
 mod card;
 // The card command, a later task, uses the mapping; until then nothing does.
 #[allow(dead_code)]
