@@ -32,13 +32,29 @@
 //!
 //! * A service's probe may run alongside the host name's, but nothing
 //!   naming the host (an SRV record, [`ResponderEvent::Live`]) goes out
-//!   until the host name is won on that interface. When the host name is
-//!   lost, every service's SRV waits for the new one, then goes out with
-//!   it (cache-flush, §10.2) before anything else of the service's.
-//! * After fifteen conflicts within ten seconds, each probe attempt waits
-//!   five seconds, and goes on waiting until ten seconds pass with no
-//!   conflict (§8.1). A lost simultaneous probe (§8.2) counts as a
-//!   conflict.
+//!   until the host name is won on that interface. When the host name
+//!   changes, every service's SRV waits for the new one to be won, then
+//!   goes out with it (cache-flush, §10.2) in a fresh announcement; its
+//!   PTR and TXT records are answered throughout.
+//! * A probe or announcement that finds the queue of packets full waits
+//!   for room rather than counting as sent: no name is answered as ours
+//!   on an interface before three probes for it have left there.
+//! * After fifteen conflicts within ten seconds, for any of the names,
+//!   each probe attempt of the host's waits five seconds, and goes on
+//!   waiting until ten seconds pass with no conflict (§8.1). This rule is
+//!   the host's as a whole, as §8.1 has it: while it holds, a service
+//!   registered meanwhile, with no conflict of its own, also waits, and
+//!   goes live after about 5.8 s instead of 0.8 s. A lost simultaneous
+//!   probe (§8.2) counts as a conflict.
+//! * Against a slow, steady attacker, each name (the host's, or a
+//!   service's, kept across its renames) has a rule of its own beyond
+//!   §8.1: more than thirty conflicts within five minutes make its probe
+//!   attempts wait fifteen seconds, until a minute passes with no
+//!   conflict for it. Three probes an attempt: at most 12 probes a
+//!   minute for the name, however the conflicts are spaced.
+//! * A conflict for a name we hold sends it back to probing (§9). For
+//!   the host name, its services go on answering meanwhile: the name,
+//!   and so their SRV target, is unchanged unless the probes lose.
 //! * Unicast replies are rate limited (see [`ResponderLimits`]), so that
 //!   a forged source address cannot turn this host into a reflector.
 //!
@@ -282,6 +298,15 @@ const DEFER: u64 = 1000;
 const CONFLICTS: usize = 15;
 const CONFLICT_WINDOW: u64 = 10_000;
 const SLOW_PROBE: u64 = 5000;
+/// Beyond §8.1, against a slow, steady attacker: more than thirty
+/// conflicts for one name (the host's, or a service's, kept across its
+/// renames) within five minutes make each of its probe attempts wait
+/// fifteen seconds, until a minute passes with no conflict for it. Three
+/// probes an attempt, so at most 12 probes a minute.
+const LONG_CONFLICTS: usize = 31;
+const LONG_WINDOW: u64 = 300_000;
+const LONG_QUIET: u64 = 60_000;
+const LONG_SLOW_PROBE: u64 = 15_000;
 /// A record is multicast at most once a second on an interface (§6)...
 const MULTICAST_INTERVAL: u64 = 1000;
 /// ...or every 250 ms when defending a name against a probe (§6).
@@ -448,13 +473,20 @@ impl core::error::Error for ResponderError {}
 /// + max_pending        x (88 + (1 + max_services) / 8 + 8)
 /// + (max_events + 1)   x 600
 /// + max_destinations   x 48
+/// + (1 + max_services) x 256
 /// + 3000
 /// ```
 ///
 /// (A service is counted twice: once registered, once leaving with its
-/// goodbyes still to send.) At the defaults that is 419 984 bytes; the
-/// most measured is in `tests/responder_memory.rs`. At
-/// [`ResponderLimits::small`], 29 488 bytes. Reading one packet sets
+/// goodbyes still to send; the last line is each name's history of
+/// conflicts, at most 31 times. A packet waiting holds exactly its
+/// length.) At the defaults that is 428 432 bytes; at
+/// [`ResponderLimits::small`], 30 768 bytes. `tests/responder_memory.rs`
+/// measures the worst it can drive (every queue full, names and TXT at
+/// their longest, but no conflicts) on four configurations and 200
+/// random ones: at the defaults 286 627 bytes, at `small` 14 900, with
+/// 128 packets of 8972 bytes 396 673 (bound 1 365 056); the closest to
+/// its bound was 88 %. Reading one packet sets
 /// aside more for a moment (at most 1.65 MB for 64 KiB, see
 /// [`Message::parse`]), freed before [`Responder::handle`] returns.
 ///
@@ -467,9 +499,23 @@ impl core::error::Error for ResponderError {}
 /// asker's address's own bucket of
 /// [`ResponderLimits::unicast_per_destination`] (refilled at that a
 /// second), so that forged sources cannot make this host a reflector.
-/// At the defaults the worst is 20 packets a second after a burst of
-/// 20: 20 x 1472 = 29 440 bytes a second (legacy replies, at most 512
-/// bytes, 10 240), and to any one address 2 packets a second.
+/// The tokens are spent per packet sent, so a reply that takes several
+/// packets spends several, and stops (the rest dropped and counted in
+/// [`Dropped::unicast`]) when either bucket is empty. At the defaults the
+/// worst is 20 packets a second after a burst of 20: 20 x 1472 = 29 440
+/// bytes a second (legacy replies, at most 512 bytes, 10 240), and to
+/// any one address 2 packets a second.
+///
+/// The price: under a flood of queries from many forged sources the
+/// budget is spent on them, and a real legacy resolver (one not on port
+/// 5353, which can only be answered by unicast, RFC 6762 §6.7) mostly
+/// gets nothing: none of 10 answered among 1000 forged addresses in a
+/// second. No fallback exists, because the source of a UDP query cannot
+/// be told from a forged one, and a legacy resolver cannot hear a
+/// multicast answer. Multicast DNS queriers (port 5353) are not
+/// starved: a QU answer refused by the budget is multicast instead,
+/// within the multicast limits, and plain queries are answered by
+/// multicast anyway.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ResponderLimits {
@@ -545,7 +591,7 @@ impl ResponderLimits {
     /// A configuration for a microcontroller: 4 services, 2 interfaces of
     /// 2 addresses, 4 answers waiting, 4 packets and 8 events queued, TXT
     /// of 200 bytes, messages of 512, 5 unicast packets a second (1 to
-    /// any address) over 8 addresses. At most 29 488 bytes held
+    /// any address) over 8 addresses. At most 30 768 bytes held
     /// ([`ResponderLimits::worst_case_bytes`]).
     pub fn small() -> Self {
         ResponderLimits {
@@ -590,6 +636,7 @@ impl ResponderLimits {
             product(&[self.max_pending, sum(&[88, owners / 8, 8])]),
             product(&[self.max_events.saturating_add(1), 600]),
             product(&[self.max_destinations, 48]),
+            product(&[owners, 256]),
             3000,
         ])
     }
@@ -631,6 +678,29 @@ pub struct Dropped {
     pub goodbyes: u64,
 }
 
+/// How much a responder holds now, by bound: see [`Responder::held`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Held {
+    /// Services registered (at most [`ResponderLimits::max_services`]).
+    pub services: usize,
+    /// Interfaces up (at most [`ResponderLimits::max_interfaces`]).
+    pub interfaces: usize,
+    /// Answers waiting (at most [`ResponderLimits::max_pending`]).
+    pub pending: usize,
+    /// Packets waiting (at most [`ResponderLimits::max_transmits`]).
+    pub transmits: usize,
+    /// Events waiting (at most [`ResponderLimits::max_events`], and one
+    /// [`ResponderEvent::EventsDropped`]).
+    pub events: usize,
+    /// Services, and the host, with goodbyes still to send (at most
+    /// [`ResponderLimits::max_services`] and one).
+    pub leaving: usize,
+    /// Addresses whose unicast rate is kept (at most
+    /// [`ResponderLimits::max_destinations`]).
+    pub destinations: usize,
+}
+
 /// Where a name stands on one interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -643,18 +713,22 @@ enum Phase {
     Announcing { sent: u8, at: u64 },
     /// Announced; answered and defended.
     Live,
+    /// A service announced, whose host name is changing: still answered
+    /// and defended, but for its SRV, which waits for the new host name
+    /// to be won, then goes out with it (cache-flush, §10.2).
+    Held,
 }
 
 impl Phase {
-    /// Whether the name's records are published.
+    /// Whether the name is ours: its records answered and defended.
     fn published(self) -> bool {
-        matches!(self, Phase::Announcing { .. } | Phase::Live)
+        matches!(self, Phase::Announcing { .. } | Phase::Live | Phase::Held)
     }
 
     fn due(self) -> Option<u64> {
         match self {
             Phase::Probing { at, .. } | Phase::Announcing { at, .. } => Some(at),
-            Phase::Probed | Phase::Live => None,
+            Phase::Probed | Phase::Live | Phase::Held => None,
         }
     }
 }
@@ -668,6 +742,13 @@ struct Claim {
     phases: Vec<(IfIndex, Phase)>,
     /// Whether the current name has been reported won.
     reported: bool,
+    /// The times of this claim's last conflicts, at most
+    /// [`LONG_CONFLICTS`] (kept across its renames).
+    conflicts: VecDeque<u64>,
+    /// Probe attempts wait [`LONG_SLOW_PROBE`] while set...
+    slow: bool,
+    /// ...until [`LONG_QUIET`] passes after this, its last conflict.
+    last_conflict: u64,
 }
 
 impl Claim {
@@ -677,7 +758,35 @@ impl Claim {
             attempt,
             phases: Vec::new(),
             reported: false,
+            conflicts: VecDeque::new(),
+            slow: false,
+            last_conflict: 0,
         }
+    }
+
+    /// Counts a conflict for this claim.
+    fn conflict(&mut self, now: u64) {
+        self.conflicts.push_back(now);
+        while self.conflicts.len() > LONG_CONFLICTS {
+            self.conflicts.pop_front();
+        }
+        if self.conflicts.len() == LONG_CONFLICTS
+            && self
+                .conflicts
+                .front()
+                .is_some_and(|first| now.saturating_sub(*first) <= LONG_WINDOW)
+        {
+            self.slow = true;
+        }
+        self.last_conflict = now;
+    }
+
+    /// Whether this claim is slowed by the long-window rule.
+    fn is_slow(&mut self, now: u64) -> bool {
+        if self.slow && now.saturating_sub(self.last_conflict) >= LONG_QUIET {
+            self.slow = false;
+        }
+        self.slow
     }
 
     fn phase(&self, interface: IfIndex) -> Option<Phase> {
@@ -1216,6 +1325,20 @@ impl Responder {
         self.dropped.clone()
     }
 
+    /// How much is held now, against each bound: for a driver's
+    /// diagnostics, and for tests of the bounds.
+    pub fn held(&self) -> Held {
+        Held {
+            services: self.services.iter().flatten().count(),
+            interfaces: self.interfaces.len(),
+            pending: self.pending.len(),
+            transmits: self.transmits.len(),
+            events: self.events.len(),
+            leaving: self.leaving.len(),
+            destinations: self.destinations.len(),
+        }
+    }
+
     fn service(&self, id: ServiceId) -> Option<&Service> {
         self.services.iter().flatten().find(|s| s.id == id)
     }
@@ -1275,7 +1398,7 @@ impl Responder {
             addresses: kept,
             multicast: vec![NEVER; self.owners().saturating_mul(KINDS)],
         });
-        let start = self.probe_start(now);
+        let start = self.probe_start(now, Some(0));
         self.host
             .set(interface, Phase::Probing { sent: 0, at: start });
         for slot in 0..self.services.len() {
@@ -1283,7 +1406,7 @@ impl Responder {
                 .as_ref()
                 .is_some_and(|s| s.serves(interface))
             {
-                let start = self.probe_start(now);
+                let start = self.probe_start(now, Some(slot + 1));
                 if let Some(service) = self.services[slot].as_mut() {
                     service
                         .claim
@@ -1311,17 +1434,21 @@ impl Responder {
     }
 
     /// Whether a service's records, at their longest (the instance and
-    /// host labels at 63 bytes), fit one message: its probe, and its
-    /// announcement with the additional records.
+    /// host names with the longest number a rename adds), fit one
+    /// message: its probe, and its announcement with the additional
+    /// records.
     fn service_fits(&self, service: &Service) -> bool {
         let mut longest = service.clone();
-        let label = "x".repeat(MAX_LABEL);
+        // The longest names renames can make: the most digits a rename
+        // adds, to the instance and to the host name.
+        let label = instance_text(&service.base, u32::MAX);
         let Ok(name) = Name::instance(&label, service.type_name()) else {
             return false;
         };
         longest.claim.name = name.clone();
+        let host_label = host_label(&self.host_base, u32::MAX);
         let host = Name::from_labels(
-            core::iter::once(label.as_bytes()).chain(self.host.name.labels().skip(1)),
+            core::iter::once(&host_label[..]).chain(self.host.name.labels().skip(1)),
         )
         .unwrap_or_else(|_| self.host.name.clone());
         let records: Vec<Record> = SERVICE_KINDS
@@ -1401,7 +1528,7 @@ impl Responder {
         let indexes: Vec<IfIndex> = self.interfaces.iter().map(|i| i.index).collect();
         for interface in indexes {
             if service.serves(interface) {
-                let start = self.probe_start(now);
+                let start = self.probe_start(now, None);
                 service
                     .claim
                     .set(interface, Phase::Probing { sent: 0, at: start });
@@ -1468,7 +1595,8 @@ impl Responder {
             return Err(ResponderError::TxtTooLong);
         }
         for (_, phase) in &mut changed.claim.phases {
-            if phase.published() {
+            // Held services announce afresh once the host name is won.
+            if matches!(phase, Phase::Announcing { .. } | Phase::Live) {
                 *phase = Phase::Announcing { sent: 0, at: now };
             }
         }
@@ -1635,17 +1763,40 @@ impl Responder {
         self.slow
     }
 
-    /// When a fresh probe attempt starts: after a random 0 to 250 ms, or,
-    /// while slowed, five seconds and that (RFC 6762 §8.1).
-    fn probe_start(&mut self, now: u64) -> u64 {
-        let wait = if self.is_slow(now) { SLOW_PROBE } else { 0 };
+    /// Whether probing for an owner is slowed: by the host's rule of
+    /// §8.1, or by the owner's long-window rule.
+    fn slowed(&mut self, now: u64, owner: Option<usize>) -> bool {
+        let long = owner
+            .and_then(|owner| self.claim_mut(owner))
+            .is_some_and(|claim| claim.is_slow(now));
+        self.is_slow(now) || long
+    }
+
+    /// When a fresh probe attempt for an owner (`None` for one not yet
+    /// registered) starts: after a random 0 to 250 ms; while the host is
+    /// slowed (RFC 6762 §8.1), five seconds and that; while the owner is
+    /// slowed by the long-window rule, fifteen seconds and that.
+    fn probe_start(&mut self, now: u64, owner: Option<usize>) -> u64 {
+        let long = owner
+            .and_then(|owner| self.claim_mut(owner))
+            .is_some_and(|claim| claim.is_slow(now));
+        let wait = if long {
+            LONG_SLOW_PROBE
+        } else if self.is_slow(now) {
+            SLOW_PROBE
+        } else {
+            0
+        };
         let delay = self.random(0, PROBE_DELAY);
         later(now, wait.saturating_add(delay))
     }
 
     /// Counts a conflict (a conflicting response, or a lost simultaneous
-    /// probe).
-    fn conflict(&mut self, now: u64) {
+    /// probe) for an owner, and for the host as a whole.
+    fn conflict(&mut self, now: u64, owner: usize) {
+        if let Some(claim) = self.claim_mut(owner) {
+            claim.conflict(now);
+        }
         self.conflicts.push_back(now);
         while self.conflicts.len() > CONFLICTS {
             self.conflicts.pop_front();
@@ -1720,7 +1871,10 @@ impl Responder {
         if self.transmits.len() >= self.limits.max_transmits {
             return false;
         }
-        if let Ok(bytes) = message.write() {
+        if let Ok(mut bytes) = message.write() {
+            // Exactly the message: a writer's spare capacity would
+            // otherwise be held for as long as the packet waits.
+            bytes.shrink_to_fit();
             self.transmits
                 .push_back((now, Transmit::new(interface, to, bytes)));
         }
@@ -1845,10 +1999,17 @@ impl Responder {
     fn published(&self, interface: IfIndex) -> Vec<(Ref, Vec<Record>)> {
         let mut out = Vec::new();
         for owner in self.present() {
-            if !self.claim(owner).is_some_and(|c| c.published(interface)) {
+            let Some(phase) = self.claim(owner).and_then(|c| c.phase(interface)) else {
+                continue;
+            };
+            if !phase.published() {
                 continue;
             }
             for kind in Self::kinds(owner) {
+                // Held: its SRV waits for the new host name.
+                if phase == Phase::Held && *kind == Kind::Srv {
+                    continue;
+                }
                 let r = Ref { owner, kind: *kind };
                 let records = self.records(r, interface);
                 if !records.is_empty() {
@@ -2077,34 +2238,38 @@ impl Responder {
             );
         }
         for owner in renames {
-            self.conflict(now);
+            self.conflict(now, owner);
             self.rename(owner, now);
         }
+        // RFC 6762 §9: a conflicting record for a name we hold resets it
+        // to probing at once (§9 asks no more of a held name, and nothing
+        // less). The probes are the check that §9 relies on: a stale echo
+        // of an old record goes unanswered and we keep the name; a host
+        // that holds it answers (§8.1), and only then is it given up. The
+        // name is unchanged meanwhile, so services naming the host go on
+        // answering, their SRV target still right.
         for owner in reprobes {
-            self.conflict(now);
-            let start = self.probe_start(now);
+            self.conflict(now, owner);
+            let start = self.probe_start(now, Some(owner));
             if let Some(claim) = self.claim_mut(owner) {
                 claim.set(interface, Phase::Probing { sent: 0, at: start });
-            }
-            if owner == 0 {
-                self.hold_services(Some(interface));
             }
         }
     }
 
-    /// The host name is no longer won (on one interface, or on all):
-    /// services announced there stop until it is again, and then
-    /// announce their SRV records with its name (cache-flush) before
-    /// anything else of theirs goes.
-    fn hold_services(&mut self, interface: Option<IfIndex>) {
+    /// The host name changed: on every interface, each service announced
+    /// keeps answering all but its SRV, which waits until the new name is
+    /// won and then goes out with it (cache-flush), in a fresh
+    /// announcement.
+    fn hold_services(&mut self) {
         let mut held = Vec::new();
         for (slot, service) in self.services.iter_mut().enumerate() {
             let Some(service) = service.as_mut() else {
                 continue;
             };
-            for (index, phase) in &mut service.claim.phases {
-                if interface.is_none_or(|only| only == *index) && phase.published() {
-                    *phase = Phase::Probed;
+            for (_, phase) in &mut service.claim.phases {
+                if matches!(phase, Phase::Announcing { .. } | Phase::Live) {
+                    *phase = Phase::Held;
                     held.push(slot + 1);
                 }
             }
@@ -2117,7 +2282,7 @@ impl Responder {
     /// Gives up a name to another host (RFC 6762 §9) and probes the next.
     fn rename(&mut self, owner: usize, now: u64) {
         let indexes: Vec<IfIndex> = self.interfaces.iter().map(|i| i.index).collect();
-        let quiet = self.is_slow(now);
+        let quiet = self.slowed(now, Some(owner));
         if owner == 0 {
             let from = self.host.name.clone();
             let mut attempt = self.host.attempt;
@@ -2137,13 +2302,13 @@ impl Responder {
             self.host.attempt = attempt;
             self.host.reported = false;
             for interface in &indexes {
-                let start = self.probe_start(now);
+                let start = self.probe_start(now, Some(0));
                 self.host
                     .set(*interface, Phase::Probing { sent: 0, at: start });
             }
             self.forget_kinds(0, &HOST_KINDS);
             // Nothing names the new host name until it is won.
-            self.hold_services(None);
+            self.hold_services();
             if quiet {
                 self.host_unreported.get_or_insert(from);
             } else {
@@ -2175,7 +2340,7 @@ impl Responder {
         };
         let mut starts = Vec::new();
         for _ in &indexes {
-            starts.push(self.probe_start(now));
+            starts.push(self.probe_start(now, Some(owner)));
         }
         let Some(service) = self.services.get_mut(slot).and_then(Option::as_mut) else {
             return;
@@ -2388,9 +2553,9 @@ impl Responder {
             // probe afresh. Counted as a conflict, so that a stranger
             // cannot keep us probing faster than §8.1 allows.
             if order == Ordering::Less {
-                self.conflict(now);
-                let at = if self.is_slow(now) {
-                    self.probe_start(now)
+                self.conflict(now, owner);
+                let at = if self.slowed(now, Some(owner)) {
+                    self.probe_start(now, Some(owner))
                 } else {
                     later(now, DEFER)
                 };
@@ -2516,127 +2681,189 @@ impl Responder {
         self.send_goodbyes(now);
         let indexes: Vec<IfIndex> = self.interfaces.iter().map(|i| i.index).collect();
         for interface in indexes {
-            let mut probes: Vec<(Question, Vec<Record>)> = Vec::new();
-            // Each set with the interval it may be multicast at.
-            let mut out: Vec<(Ref, u64)> = Vec::new();
-            // The host first, so that services waiting for it see it won.
-            for owner in self.present() {
-                let Some(mut phase) = self.claim(owner).and_then(|c| c.phase(interface)) else {
-                    continue;
-                };
-                let host_won = self.host.published(interface);
-                if let Phase::Probing { sent, at } = phase {
-                    if at <= now {
-                        if sent < PROBES {
-                            // §8.1: ANY, for every type of the name. Sent QM,
-                            // not QU as §8.1 suggests: a unicast reply to
-                            // port 5353 may reach another responder's socket
-                            // on this machine instead of ours.
-                            if let Some(name) = self.claim(owner).map(|c| c.name.clone()) {
-                                probes.push((
-                                    Question::new(name, TYPE_ANY),
-                                    self.proposals(owner, interface),
-                                ));
-                            }
-                            phase = Phase::Probing {
-                                sent: sent.saturating_add(1),
-                                at: later(now, PROBE_INTERVAL),
-                            };
-                        } else {
-                            phase = Phase::Probed;
-                        }
-                    }
-                }
-                if phase == Phase::Probed && (owner == 0 || host_won) {
-                    phase = Phase::Announcing { sent: 0, at: now };
-                }
-                if let Phase::Announcing { sent, at } = phase {
-                    if at <= now {
-                        // §8.3: every record, in the answers.
-                        for kind in Self::kinds(owner) {
-                            out.push((Ref { owner, kind: *kind }, MULTICAST_INTERVAL));
-                        }
-                        phase = if sent.saturating_add(1) >= ANNOUNCEMENTS {
-                            Phase::Live
-                        } else {
-                            Phase::Announcing {
-                                sent: sent.saturating_add(1),
-                                at: later(now, ANNOUNCE_INTERVAL),
-                            }
-                        };
-                        if sent == 0 {
-                            self.report_won(owner);
-                        }
-                    }
-                }
+            self.tick_interface(interface, now);
+        }
+    }
+
+    /// Everything due by `now` on one interface. A probe or announcement
+    /// that finds the queue of packets full does not count: its phase
+    /// stays due and it goes at the next call, once there is room; so no
+    /// name is answered as ours before three probes for it have gone.
+    fn tick_interface(&mut self, interface: IfIndex, now: u64) {
+        let owners = self.present();
+        // Probes due, by owner.
+        let mut probing: Vec<(usize, u8)> = Vec::new();
+        let mut probes: Vec<(Question, Vec<Record>)> = Vec::new();
+        for &owner in &owners {
+            let Some(Phase::Probing { sent, at }) =
+                self.claim(owner).and_then(|c| c.phase(interface))
+            else {
+                continue;
+            };
+            if at > now {
+                continue;
+            }
+            if sent >= PROBES {
                 if let Some(claim) = self.claim_mut(owner) {
-                    claim.set(interface, phase);
+                    claim.set(interface, Phase::Probed);
                 }
+                continue;
             }
-            let mut direct: Vec<(SocketAddr, Vec<Ref>, Wait)> = Vec::new();
-            let published = self.published(interface);
-            let mut waiting = Vec::new();
-            for mut pending in core::mem::take(&mut self.pending) {
-                if pending.interface != interface || pending.due > now {
-                    waiting.push(pending);
-                    continue;
-                }
-                // What is still ours.
-                let current: Vec<Ref> = pending
-                    .refs
-                    .iter()
-                    .filter(|r| published.iter().any(|(p, _)| p == r))
-                    .collect();
-                if current.is_empty() {
-                    continue;
-                }
-                match pending.to {
-                    Some(to) => direct.push((to, current, pending.wait)),
-                    None if pending.wait == Wait::Defense => {
-                        // §6: defending, at most every 250 ms.
-                        let last = current
-                            .iter()
-                            .filter_map(|r| self.last_multicast(interface, *r))
-                            .max();
-                        match last {
-                            Some(last) if now < later(last, DEFENSE_INTERVAL) => {
-                                pending.due = later(last, DEFENSE_INTERVAL);
-                                waiting.push(pending);
-                            }
-                            _ => out.extend(current.into_iter().map(|r| (r, DEFENSE_INTERVAL))),
-                        }
-                    }
-                    None => out.extend(current.into_iter().map(|r| (r, MULTICAST_INTERVAL))),
-                }
+            // §8.1: ANY, for every type of the name. Sent QM, not QU as
+            // §8.1 suggests: a unicast reply to port 5353 may reach
+            // another responder's socket on this machine instead of ours.
+            if let Some(name) = self.claim(owner).map(|c| c.name.clone()) {
+                probes.push((
+                    Question::new(name, TYPE_ANY),
+                    self.proposals(owner, interface),
+                ));
+                probing.push((owner, sent));
             }
-            self.pending = waiting;
-            for (to, answers, wait) in direct {
-                if self.unicast_allowed(to, now) {
-                    let additionals = Self::additionals(&answers, &published);
-                    let records = |refs: &[Ref]| -> Vec<Record> {
-                        refs.iter()
-                            .filter_map(|r| published.iter().find(|(p, _)| p == r))
-                            .flat_map(|(_, rs)| rs.iter().cloned())
-                            .collect()
-                    };
-                    let (messages, oversized) = Self::pack(
-                        &Message::response(),
-                        records(&answers),
-                        records(&additionals),
-                        self.limits.max_message_len,
+        }
+        let queued = self.send_probes(interface, probes, now);
+        for ((owner, sent), queued) in probing.into_iter().zip(queued) {
+            if queued {
+                if let Some(claim) = self.claim_mut(owner) {
+                    claim.set(
+                        interface,
+                        Phase::Probing {
+                            sent: sent.saturating_add(1),
+                            at: later(now, PROBE_INTERVAL),
+                        },
                     );
-                    self.dropped.oversized = self.dropped.oversized.saturating_add(oversized);
-                    for message in messages {
-                        self.queue_or_count(interface, to, &message, now);
-                    }
-                } else {
-                    // Refused by the budget: multicast instead, only as
-                    // the multicast limits allow.
-                    out.extend(answers.into_iter().map(|r| (r, wait.interval())));
                 }
             }
-            self.send_probes(interface, probes, now);
-            self.send_multicast(interface, out, now);
+        }
+        // Probed names, and held services, announce once the host name is
+        // won here; the host first, so services see it in the same call.
+        for &owner in &owners {
+            let Some(phase) = self.claim(owner).and_then(|c| c.phase(interface)) else {
+                continue;
+            };
+            let ready = match phase {
+                Phase::Probed => owner == 0 || self.host.published(interface),
+                Phase::Held => self.host.published(interface),
+                _ => false,
+            };
+            if ready {
+                if let Some(claim) = self.claim_mut(owner) {
+                    claim.set(interface, Phase::Announcing { sent: 0, at: now });
+                }
+            }
+        }
+        // Announcements due: §8.3, every record, in the answers.
+        let mut announcing: Vec<(usize, u8)> = Vec::new();
+        let mut out: Vec<(Ref, u64)> = Vec::new();
+        for &owner in &owners {
+            let Some(Phase::Announcing { sent, at }) =
+                self.claim(owner).and_then(|c| c.phase(interface))
+            else {
+                continue;
+            };
+            if at > now {
+                continue;
+            }
+            for kind in Self::kinds(owner) {
+                out.push((Ref { owner, kind: *kind }, MULTICAST_INTERVAL));
+            }
+            announcing.push((owner, sent));
+        }
+        // Answers due.
+        let mut direct: Vec<(SocketAddr, Vec<Ref>, Wait)> = Vec::new();
+        let published = self.published(interface);
+        let mut waiting = Vec::new();
+        for mut pending in core::mem::take(&mut self.pending) {
+            if pending.interface != interface || pending.due > now {
+                waiting.push(pending);
+                continue;
+            }
+            // What is still ours.
+            let current: Vec<Ref> = pending
+                .refs
+                .iter()
+                .filter(|r| published.iter().any(|(p, _)| p == r))
+                .collect();
+            if current.is_empty() {
+                continue;
+            }
+            match pending.to {
+                Some(to) => direct.push((to, current, pending.wait)),
+                None if pending.wait == Wait::Defense => {
+                    // §6: defending, at most every 250 ms.
+                    let last = current
+                        .iter()
+                        .filter_map(|r| self.last_multicast(interface, *r))
+                        .max();
+                    match last {
+                        Some(last) if now < later(last, DEFENSE_INTERVAL) => {
+                            pending.due = later(last, DEFENSE_INTERVAL);
+                            waiting.push(pending);
+                        }
+                        _ => out.extend(current.into_iter().map(|r| (r, DEFENSE_INTERVAL))),
+                    }
+                }
+                None => out.extend(current.into_iter().map(|r| (r, MULTICAST_INTERVAL))),
+            }
+        }
+        self.pending = waiting;
+        // Announcements and multicast answers first, then unicast.
+        let failed = self.send_multicast(interface, out, now);
+        for (owner, sent) in announcing {
+            if failed.iter().any(|r| r.owner == owner) {
+                continue;
+            }
+            let next = if sent.saturating_add(1) >= ANNOUNCEMENTS {
+                Phase::Live
+            } else {
+                Phase::Announcing {
+                    sent: sent.saturating_add(1),
+                    at: later(now, ANNOUNCE_INTERVAL),
+                }
+            };
+            if let Some(claim) = self.claim_mut(owner) {
+                claim.set(interface, next);
+            }
+            if sent == 0 {
+                self.report_won(owner);
+            }
+        }
+        let mut refused: Vec<(Ref, u64)> = Vec::new();
+        for (to, answers, wait) in direct {
+            let additionals = Self::additionals(&answers, &published);
+            let records = |refs: &[Ref]| -> Vec<Record> {
+                refs.iter()
+                    .filter_map(|r| published.iter().find(|(p, _)| p == r))
+                    .flat_map(|(_, rs)| rs.iter().cloned())
+                    .collect()
+            };
+            let (messages, oversized) = Self::pack(
+                &Message::response(),
+                records(&answers),
+                records(&additionals),
+                self.limits.max_message_len,
+            );
+            self.dropped.oversized = self.dropped.oversized.saturating_add(oversized);
+            // One token a packet, from both budgets.
+            let count = messages.len();
+            for (index, message) in messages.into_iter().enumerate() {
+                if !self.unicast_allowed(to, now) {
+                    if index == 0 {
+                        // Refused whole: multicast instead, only as the
+                        // multicast limits allow.
+                        refused.extend(answers.iter().map(|r| (*r, wait.interval())));
+                    } else {
+                        // Part sent: the rest is dropped (one counted
+                        // already).
+                        let rest = (count - index - 1) as u64;
+                        self.dropped.unicast = self.dropped.unicast.saturating_add(rest);
+                    }
+                    break;
+                }
+                self.queue_or_count(interface, to, &message, now);
+            }
+        }
+        if !refused.is_empty() {
+            self.send_multicast(interface, refused, now);
         }
     }
 
@@ -2750,29 +2977,62 @@ impl Responder {
         }
     }
 
-    fn send_probes(&mut self, interface: IfIndex, probes: Vec<(Question, Vec<Record>)>, now: u64) {
+    /// Sends probes, as few messages as hold them; returns, for each,
+    /// whether it was queued.
+    fn send_probes(
+        &mut self,
+        interface: IfIndex,
+        probes: Vec<(Question, Vec<Record>)>,
+        now: u64,
+    ) -> Vec<bool> {
         let size = self.limits.max_message_len;
+        let mut queued = vec![false; probes.len()];
         let mut message = Message::query(Vec::new());
-        for (question, proposed) in probes {
+        let mut members: Vec<usize> = Vec::new();
+        for (index, (question, proposed)) in probes.into_iter().enumerate() {
             let mut next = message.clone();
             next.questions.push(question.clone());
             next.authorities.extend(proposed.iter().cloned());
             if fits(&next, size) || message.questions.is_empty() {
                 message = next;
-            } else {
-                self.queue_or_count(interface, group(), &message, now);
-                message = Message::query(vec![question]);
-                message.authorities = proposed;
+                members.push(index);
+                continue;
             }
+            self.queue_probe(interface, &message, &members, &mut queued, now);
+            message = Message::query(vec![question]);
+            message.authorities = proposed;
+            members = vec![index];
         }
         if !message.questions.is_empty() {
-            self.queue_or_count(interface, group(), &message, now);
+            self.queue_probe(interface, &message, &members, &mut queued, now);
+        }
+        queued
+    }
+
+    fn queue_probe(
+        &mut self,
+        interface: IfIndex,
+        message: &Message,
+        members: &[usize],
+        queued: &mut [bool],
+        now: u64,
+    ) {
+        if self.queue(interface, group(), message, now) {
+            for member in members {
+                if let Some(entry) = queued.get_mut(*member) {
+                    *entry = true;
+                }
+            }
+        } else {
+            self.dropped.transmits = self.dropped.transmits.saturating_add(1);
         }
     }
 
     /// Multicasts record sets, each at most once per its interval (RFC
     /// 6762 §6), with their additional records.
-    fn send_multicast(&mut self, interface: IfIndex, out: Vec<(Ref, u64)>, now: u64) {
+    /// Returns the sets that found the queue full (not sent, and not
+    /// noted as multicast).
+    fn send_multicast(&mut self, interface: IfIndex, out: Vec<(Ref, u64)>, now: u64) -> Vec<Ref> {
         let mut answers: Vec<Ref> = Vec::new();
         for (r, interval) in out {
             if !self.multicast_within(interface, r, now, interval) && !answers.contains(&r) {
@@ -2782,9 +3042,8 @@ impl Responder {
         let published = self.published(interface);
         answers.retain(|r| published.iter().any(|(p, _)| p == r));
         if answers.is_empty() {
-            return;
+            return Vec::new();
         }
-        self.mark_multicast(interface, &answers, now);
         let additionals = Self::additionals(&answers, &published);
         let records = |refs: &[Ref]| -> Vec<Record> {
             let mut out = Vec::new();
@@ -2805,9 +3064,29 @@ impl Responder {
             self.limits.max_message_len,
         );
         self.dropped.oversized = self.dropped.oversized.saturating_add(oversized);
+        let mut failed: Vec<Ref> = Vec::new();
         for message in messages {
-            self.queue_or_count(interface, group(), &message, now);
+            if self.queue(interface, group(), &message, now) {
+                continue;
+            }
+            self.dropped.transmits = self.dropped.transmits.saturating_add(1);
+            for record in &message.answers {
+                for (r, rs) in &published {
+                    if answers.contains(r)
+                        && !failed.contains(r)
+                        && rs.iter().any(|x| same(x, record))
+                    {
+                        failed.push(*r);
+                    }
+                }
+            }
         }
+        let sent: Vec<Ref> = answers
+            .into_iter()
+            .filter(|r| !failed.contains(r))
+            .collect();
+        self.mark_multicast(interface, &sent, now);
+        failed
     }
 
     /// Answers spread over as few messages as hold them within `size`,

@@ -85,12 +85,13 @@ fn worst(limits: ResponderLimits) -> usize {
             spec.txt = txt(length);
             match r.register(spec, 0) {
                 Ok(_) => break,
-                Err(ResponderError::TxtTooLong) if length > 10 => length -= 10,
+                Err(ResponderError::TxtTooLong) if length > 10 => length -= length.div_ceil(20),
+                // Nothing fits: no more services.
+                Err(ResponderError::TxtTooLong) => break,
                 Err(e) => panic!("{e:?}"),
             }
         }
     }
-    eprintln!("TXT of {length} bytes registered");
     note(&mut most);
     let mut now = 0;
     for _ in 0..100_000 {
@@ -138,21 +139,82 @@ fn worst(limits: ResponderLimits) -> usize {
     most
 }
 
+fn check(label: &str, limits: ResponderLimits) -> (usize, usize) {
+    let measured = worst(limits.clone());
+    let bound = limits.worst_case_bytes();
+    assert!(
+        measured <= bound,
+        "{label}: {measured} > {bound}: {limits:?}"
+    );
+    (measured, bound)
+}
+
 #[test]
 fn worst_case_memory_at_the_defaults_and_small() {
-    let defaults = ResponderLimits::default();
-    let measured = worst(defaults.clone());
-    let bound = defaults.worst_case_bytes();
+    let (measured, bound) = check("defaults", ResponderLimits::default());
     eprintln!("defaults: {measured} bytes held at most; bound {bound}");
-    assert!(measured <= bound, "{measured} > {bound}");
     // The documented figure, pinned: a change that holds more must say
     // so in the documentation.
-    assert_eq!(bound, 419_984);
-
-    let small = ResponderLimits::small();
-    let measured = worst(small.clone());
-    let bound = small.worst_case_bytes();
+    assert_eq!(bound, DEFAULT_BOUND);
+    let (measured, bound) = check("small", ResponderLimits::small());
     eprintln!("small: {measured} bytes held at most; bound {bound}");
-    assert!(measured <= bound, "{measured} > {bound}");
-    assert_eq!(bound, 29_488);
+    assert_eq!(bound, SMALL_BOUND);
+}
+
+const DEFAULT_BOUND: usize = 428_432;
+const SMALL_BOUND: usize = 30_768;
+
+/// Large messages and TXT: the reviewer's configuration, and one with
+/// every count large.
+#[test]
+fn worst_case_memory_at_large_configurations() {
+    let mut big_messages = ResponderLimits::default();
+    big_messages.max_services = 8;
+    big_messages.max_interfaces = 4;
+    big_messages.max_pending = 16;
+    big_messages.max_transmits = 128;
+    big_messages.max_message_len = 8972;
+    big_messages.max_txt_len = 8000;
+    let (measured, bound) = check("large messages", big_messages);
+    eprintln!("8 services, 4 interfaces, 128 x 8972 B: {measured} bytes held; bound {bound}");
+    let mut many = ResponderLimits::default();
+    many.max_services = 64;
+    many.max_interfaces = 32;
+    many.max_addresses = 16;
+    many.max_pending = 128;
+    many.max_events = 256;
+    many.max_destinations = 128;
+    let (measured, bound) = check("many", many);
+    eprintln!("64 services, 32 interfaces: {measured} bytes held; bound {bound}");
+}
+
+/// 200 random valid limit sets: measured within the bound for each.
+#[test]
+fn worst_case_memory_random_limits() {
+    let mut state = 0x5eed_1234_u64;
+    let mut below = |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % n as u64) as usize
+    };
+    let mut tightest = 0.0f64;
+    for _ in 0..200 {
+        let mut limits = ResponderLimits::default();
+        limits.max_services = below(12);
+        limits.max_interfaces = 1 + below(6);
+        limits.max_addresses = 1 + below(6);
+        limits.max_pending = 1 + below(24);
+        limits.max_transmits = 1 + below(48);
+        limits.max_events = 1 + below(24);
+        limits.max_destinations = below(24);
+        limits.max_message_len = 512 + below(8972 - 512 + 1);
+        limits.max_txt_len = 50 + below(limits.max_message_len - 86 - 50 + 1);
+        let (measured, bound) = check("random", limits);
+        tightest = tightest.max(measured as f64 / bound as f64);
+    }
+    eprintln!(
+        "200 random limit sets: the most measured was {:.0} % of its bound",
+        tightest * 100.0
+    );
 }

@@ -1800,3 +1800,274 @@ fn shutdown_says_goodbye_for_everything() {
     );
     assert!(run(&mut r, 20_000, 30_000).is_empty());
 }
+
+// Fix round 2.
+
+/// The unicast budget counts packets, not replies: 1000 spoofed sources
+/// each ask, by QU, for ANY of 32 instances with TXT of 1300 bytes, all
+/// within a second. At most the burst and one second of refill go, in
+/// packets, and in bytes at most that many full messages.
+#[test]
+fn unicast_budget_counts_packets() {
+    let limits = ResponderLimits::default();
+    let mut r = responder(700);
+    r.interface_up(IF, &[OUR_IP], 0);
+    let long = Txt::new((0..5).map(|_| vec![b'a'; 255]).chain([vec![b'b'; 19]])).unwrap();
+    let mut instances = Vec::new();
+    for n in 0..32 {
+        let mut spec = spec(&format!("Mix {n}"));
+        spec.txt = long.clone();
+        r.register(spec, 0).unwrap();
+        instances.push(name(&format!("Mix {n}._oca._tcp.local")));
+    }
+    run(&mut r, 0, 5000);
+    let now = 5000;
+    let ask = query(
+        instances
+            .iter()
+            .map(|i| {
+                let mut q = Question::new(i.clone(), TYPE_ANY);
+                q.unicast_response = true;
+                q
+            })
+            .collect(),
+    );
+    let (mut packets, mut bytes) = (0usize, 0usize);
+    for index in 0..1000u32 {
+        let from = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(0xc633_6400 + index), 5353));
+        let at = now + index as u64;
+        r.handle(IF, from, &ask, at);
+        for t in drain(&mut r, at) {
+            if t.to != group() {
+                packets += 1;
+                bytes += t.bytes.len();
+            }
+        }
+    }
+    for (_, t) in run(&mut r, now + 1000, now + 1000) {
+        if t.to != group() {
+            packets += 1;
+            bytes += t.bytes.len();
+        }
+    }
+    let most = (limits.unicast_burst + limits.unicast_rate) as usize;
+    eprintln!("1000 spoofed QU ANY x 32: {packets} unicast packets, {bytes} bytes");
+    assert!(packets <= most, "{packets} packets");
+    assert!(bytes <= most * limits.max_message_len, "{bytes} bytes");
+    assert!(r.dropped().unicast > 0);
+}
+
+/// One attack on the host name: a conflicting A record every `period`
+/// ms for `length` ms, with legacy queries every 250 ms for the PTR, TXT
+/// and SRV. Returns the fractions of queries whose reply held each (the
+/// SRV counted only while the host name is unchanged), and the times of
+/// our probes for the host name.
+fn host_attack(seed: u64, period: u64, length: u64) -> ([f64; 3], Vec<u64>, bool) {
+    let (mut r, start) = live(seed);
+    let host = name("amp-1.local");
+    let conflict = response_from_other(vec![Record::new(
+        host.clone(),
+        HOST_TTL,
+        RecordData::A(Ipv4Addr::new(192, 0, 2, 99)),
+    )]);
+    let ask = query(vec![
+        Question::new(name("_oca._tcp.local"), TYPE_PTR),
+        Question::new(instance(), TYPE_TXT),
+        Question::new(instance(), TYPE_SRV),
+    ]);
+    let (mut ptr, mut txt, mut srv, mut asked, mut asked_same) = (0, 0, 0, 0, 0);
+    let mut probes = Vec::new();
+    let note = |sent: &[(u64, Transmit)], probes: &mut Vec<u64>| {
+        for (at, t) in sent {
+            let m = parse(t);
+            if is_probe_for(&m, &host) {
+                probes.push(*at);
+            }
+        }
+    };
+    let mut now = start;
+    let mut step = 0u64;
+    while now < start + length {
+        let next = now + 250;
+        let sent = run(&mut r, now, next - 1);
+        note(&sent, &mut probes);
+        now = next;
+        step += 1;
+        if (now - start) % period == 0 {
+            r.handle(IF, asker(5353), &conflict, now);
+        }
+        let from = SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::new(198, 51, 100, (step % 200) as u8),
+            40000,
+        ));
+        r.handle(IF, from, &ask, now);
+        let same = *r.host() == host;
+        let mut reply = None;
+        let sent: Vec<(u64, Transmit)> = drain(&mut r, now).into_iter().map(|t| (now, t)).collect();
+        note(&sent, &mut probes);
+        for (_, t) in &sent {
+            if t.to == from {
+                reply = Some(parse(t));
+            }
+        }
+        asked += 1;
+        if same {
+            asked_same += 1;
+        }
+        if let Some(m) = reply {
+            ptr += u32::from(has_answer(&m, &name("_oca._tcp.local"), TYPE_PTR));
+            txt += u32::from(has_answer(&m, &instance(), TYPE_TXT));
+            if same {
+                srv += u32::from(has_answer(&m, &instance(), TYPE_SRV));
+            }
+        }
+    }
+    let fraction = |n: u32, of: u32| if of == 0 { 1.0 } else { n as f64 / of as f64 };
+    (
+        [
+            fraction(ptr, asked),
+            fraction(txt, asked),
+            fraction(srv, asked_same),
+        ],
+        probes,
+        *r.host() != host,
+    )
+}
+
+/// RFC 6762 §9: a conflict for the host name sends it back to probing,
+/// but its services keep answering: PTR and TXT always, the SRV too
+/// while the host name stays the same (its target is unchanged).
+#[test]
+fn host_conflicts_keep_services_answered() {
+    for period in [1000, 2000, 5000, 10_000] {
+        let ([ptr, txt, srv], probes, renamed) = host_attack(710, period, 60_000);
+        eprintln!(
+            "conflict every {period} ms: PTR {:.0} %, TXT {:.0} %, SRV {:.0} % (same name), {} probes, renamed {renamed}",
+            ptr * 100.0,
+            txt * 100.0,
+            srv * 100.0,
+            probes.len()
+        );
+        assert_eq!(ptr, 1.0, "{period}");
+        assert_eq!(txt, 1.0, "{period}");
+        assert!(srv >= 0.95, "{period}: SRV {srv}");
+    }
+}
+
+/// A slow, steady attacker (a conflict every second for ten minutes)
+/// trips the long-window rule: after the first minute, at most 12
+/// probes a minute for the host name.
+#[test]
+fn steady_host_attack_is_slowed() {
+    for seed in [720, 721, 722] {
+        let (_, probes, renamed) = host_attack(seed, 1000, 600_000);
+        let start = probes.first().copied().unwrap_or(0);
+        let mut per_minute = std::collections::BTreeMap::new();
+        for at in &probes {
+            *per_minute.entry((at - start) / 60_000).or_insert(0) += 1;
+        }
+        eprintln!(
+            "seed {seed}: {} probes, renamed {renamed}, per minute {per_minute:?}",
+            probes.len()
+        );
+        for (minute, count) in &per_minute {
+            if *minute >= 1 {
+                assert!(*count <= 12, "seed {seed}: minute {minute}: {count} probes");
+            }
+        }
+    }
+}
+
+/// A probe or announcement that finds the queue of packets full waits
+/// for room: no name is answered as ours on an interface before three
+/// probes for it actually left there.
+#[test]
+fn full_queue_does_not_skip_probes() {
+    let mut limits = ResponderLimits::default();
+    limits.max_transmits = 1;
+    let mut r = Responder::new(name("amp-1.local"), 730, limits).unwrap();
+    for index in 1..=16u32 {
+        r.interface_up(IfIndex(index), &[Ipv4Addr::new(192, 0, 2, index as u8)], 0);
+    }
+    for n in 0..4 {
+        r.register(spec(&format!("Mix {n}")), 0).unwrap();
+    }
+    let sent = run(&mut r, 0, 20_000);
+    let mut probes: Vec<(IfIndex, Name, u32)> = Vec::new();
+    let mut answered = 0;
+    for (_, t) in &sent {
+        let m = parse(t);
+        if !m.response {
+            for q in &m.questions {
+                match probes
+                    .iter_mut()
+                    .find(|(i, n, _)| *i == t.interface && *n == q.name)
+                {
+                    Some(entry) => entry.2 += 1,
+                    None => probes.push((t.interface, q.name.clone(), 1)),
+                }
+            }
+            continue;
+        }
+        for a in m.answers.iter().chain(&m.additionals) {
+            if [TYPE_A, TYPE_SRV, TYPE_TXT, TYPE_NSEC].contains(&a.record_type()) {
+                let count = probes
+                    .iter()
+                    .find(|(i, n, _)| *i == t.interface && *n == a.name)
+                    .map_or(0, |e| e.2);
+                assert!(
+                    count >= 3,
+                    "{} answered on {:?} after {count} probes",
+                    a.name,
+                    t.interface
+                );
+                answered += 1;
+            }
+        }
+    }
+    // And everything does get there in the end.
+    assert!(answered > 0);
+    for index in 1..=16u32 {
+        for owner in [
+            "amp-1.local",
+            "Mix 0._oca._tcp.local",
+            "Mix 3._oca._tcp.local",
+        ] {
+            let count = probes
+                .iter()
+                .find(|(i, n, _)| *i == IfIndex(index) && *n == name(owner))
+                .map_or(0, |e| e.2);
+            assert_eq!(count, 3, "{owner} on {index}");
+        }
+    }
+    eprintln!(
+        "queue of one: {} packets, {} dropped",
+        sent.len(),
+        r.dropped().transmits
+    );
+}
+
+/// The cost of the unicast budget, as documented: under a flood of
+/// legacy queries from 1000 forged sources in a second, a real legacy
+/// resolver asking ten times in that second is mostly not answered.
+#[test]
+fn legacy_client_under_a_forged_flood() {
+    let (mut r, now) = live(740);
+    let ask = query(vec![Question::new(name("_oca._tcp.local"), TYPE_PTR)]);
+    let real = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 77), 40000));
+    let mut answered = 0;
+    for index in 0..1000u32 {
+        let at = now + index as u64;
+        let forged = SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::from(0xc633_6400 + index),
+            40000,
+        ));
+        r.handle(IF, forged, &ask, at);
+        if index % 100 == 50 {
+            r.handle(IF, real, &ask, at);
+        }
+        answered += drain(&mut r, at).iter().filter(|t| t.to == real).count();
+    }
+    eprintln!("a real legacy resolver among 1000 forged: {answered} of 10 answered");
+    assert!(answered <= 2, "{answered}");
+}
