@@ -207,13 +207,12 @@ five minutes with `--seconds 3600 --every 60`.
   quickly a real network rate moves; the plug-in's easing is the place to
   change it.
 - **Other programs mix into the card's output.** For part of the bench the
-  card was the Mac's default output device (`system_profiler` said so; the bench
-  never sets a default device, and later in the session it was no longer the
-  default). Then whatever another program played was mixed with the bench's
+  card was the Mac's default output device: Chase had chosen it in Sound
+  settings for a moment (macOS did not choose it by itself, and the bench never
+  sets a default device). Then whatever another program played was mixed with the bench's
   signal and looped back: 189,137 and 815,789 frames were wrong in two runs.
   Not a card fault, but it means a check of exactness needs the card not to be
-  the default, and Chase should check whether macOS made it the default by
-  itself at install, which the design forbids.
+  the default. Those runs were repeated with the card not the default.
 
 ## Not tried
 
@@ -229,8 +228,7 @@ five minutes with `--seconds 3600 --every 60`.
 ## For Chase to try by hand
 
 - Sound settings: Paradiso listed for input and output; choosing it and
-  choosing something else again; whether it was made the default without
-  anyone choosing it.
+  choosing something else again.
 - QuickTime Player: a new audio recording from Paradiso with
   `paradiso-card tone --level -20` running (expect a clean 1 kHz at -20 dBFS).
 - A DAW (Logic or Reaper): Paradiso as input and output at 64 channels with
