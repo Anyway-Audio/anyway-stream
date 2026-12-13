@@ -81,6 +81,19 @@ meaning):
   `RingWriter::note_restart`, `note_late` and `played`.
   `Receiver::reset` now counts as a restart.
 
+Behaviour change, `net::link_kind`: it now says `Wired` only on evidence,
+and `Unknown` where it said `Wired` before for every interface on Linux
+that is not, or is not built on, a real network card: loopback, tunnels
+and VPNs (tun, WireGuard, PPP), tap, veth and dummy devices, bridges with
+no ports or with any virtual port (container and VM bridges), bonds with
+no members, VLANs on any of these, and phone tethers on `rndis_host` or
+`ipheth` (a heuristic: a tether on `cdc_ether` still reads `Wired`). On
+macOS it says `Wired` only for an `en` interface of the Ethernet media
+type; a bridge (the Thunderbolt Bridge too), `utun`, `awdl`, `llw`, `ap`,
+`anpi` and any interface reporting no media read `Unknown` (by reasoning,
+not yet run on a Mac). A host that refuses to send on a link that is not
+wired now refuses these.
+
 For a user of the library, PTP (serving when alone):
 
 - Breaking: `ordinary_clock::ClockConfig` and `ClockStatus` are

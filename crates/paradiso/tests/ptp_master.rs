@@ -71,9 +71,9 @@ fn setup(base: u16) -> (Ipv4Addr, TestNetwork) {
     } else {
         (Ipv4Addr::new(239, 255, 80, 1), base, base + 1)
     };
-    // macOS loopback reports no media and reads as `Unknown`, which a
-    // clock of last resort refuses; Linux loopback reads `Wired`.
-    let link = (interface.is_loopback() && !cfg!(target_os = "linux")).then_some(LinkKind::Wired);
+    // Loopback is not a wired link (`net::link_kind` reads it `Unknown`),
+    // so a clock of last resort would refuse it: these tests say it is.
+    let link = interface.is_loopback().then_some(LinkKind::Wired);
     (
         interface,
         TestNetwork {

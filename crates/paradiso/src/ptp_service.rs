@@ -271,8 +271,8 @@ pub struct TestNetwork {
     pub group: Ipv4Addr,
     pub event_port: u16,
     pub general_port: u16,
-    /// Taken as the link's kind instead of asking the system (macOS
-    /// loopback reads as `Unknown`).
+    /// Taken as the link's kind instead of asking the system (loopback
+    /// reads as `Unknown`, which serving refuses).
     pub link: Option<LinkKind>,
 }
 
