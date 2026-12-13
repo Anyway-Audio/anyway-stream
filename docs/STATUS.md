@@ -343,6 +343,25 @@ new crate, `crates/paradiso-dns`, with its own version line
   ignored `link_kind_of_every_interface` with a bridge (Thunderbolt
   Bridge), `awdl`, `llw`, `ap`, `utun`, an iPhone tether and a
   Thunderbolt Ethernet port up.
+- PTP serving under load: a Sync whose send takes over 200 µs gets no
+  Follow_Up (`ClockStatus::follow_ups_withheld` counts them). Through a
+  long run of them followers keep the master (its loss is judged by
+  Announce only) and hold their last fit, silently, drifting by their
+  rate error (0.1 ppm is 360 µs an hour); only the server's counter shows
+  it, so a host should watch it. A slow Delay_Req send is still reported,
+  so up to half of its stall enters the delay measurement.
+- `net::link_kind` limits on Linux: a bridge holding a real card and a
+  VM's tap reads `Unknown`, so a host that refuses links that are not
+  wired (Cielo's sends) refuses there; a virtual card inside a VM
+  (virtio-net and the like) reads `Wired` by design; a phone tethering
+  over CDC Ethernet, and a modem on `cdc_ncm`/`cdc_mbim` that does not set
+  DEVTYPE `wwan`, read `Wired`. Thunderbolt host-to-host links
+  (`thunderbolt-net`), Qualcomm modems (`qmi_wwan`), and interfaces whose
+  DEVTYPE is `wwan`, `gadget` or `bluetooth` read `Unknown`; DEVTYPE
+  `wlan` reads `Wireless` even without sysfs's Wi-Fi markers. For the Mac
+  session to check besides the list above: an `en` Thunderbolt port
+  outside the bridge, an iPhone USB tether, Internet Sharing's bridge,
+  a third-party USB Wi-Fi driver.
 - PTP serving by default in the command: two `paradiso` commands on one
   machine with no master both serve when alone, each under an identity
   unique to the run; the lower one wins and the other follows it. The

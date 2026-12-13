@@ -384,8 +384,17 @@ const LATE_SEND_NS: i64 = 200_000;
 
 /// Whether to report the departure of a message that took `took_ns` to
 /// send. A Sync sent too slowly ([`LATE_SEND_NS`]) gets no Follow_Up, and a
-/// two-step follower then discards the Sync. A Delay_Req's departure is
-/// always reported: without it the follower's exchange is left open.
+/// two-step follower then discards the Sync.
+///
+/// Through a long run of withheld Follow_Ups (a loaded machine), followers
+/// still keep this master, as they judge its loss by Announce alone, and
+/// hold their last fit, saying nothing and drifting by their rate error
+/// (0.1 ppm is 360 µs an hour). Only this clock's
+/// [`ClockStatus::follow_ups_withheld`] shows it: a host should watch it.
+///
+/// A Delay_Req's departure is always reported, however slow its send:
+/// without it the follower's exchange is left open. So up to half of a
+/// stall in that send enters the follower's delay measurement.
 fn follow_up_due(report: Sent, took_ns: i64) -> bool {
     match report {
         Sent::Sync(_) => took_ns <= LATE_SEND_NS,

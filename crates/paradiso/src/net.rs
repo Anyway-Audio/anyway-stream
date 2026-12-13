@@ -244,9 +244,19 @@ pub enum LinkKind {
 /// against a fake sysfs, and on a laptop's Wi-Fi.
 ///
 /// On Linux, `Wired` only on evidence: an Ethernet-type device on a bus
-/// that is not a phone tether, or a bridge, bond or VLAN built only on
-/// such; tunnels, WireGuard, PPP, tap, veth, container bridges and
-/// loopback are `Unknown` (see `sysfs_link_kind` in the source).
+/// that is not known to be another kind of link (a phone tether, a
+/// Thunderbolt host-to-host link, a WWAN modem, a USB gadget or Bluetooth
+/// link, by driver or by the DEVTYPE in its `uevent`), or a bridge, bond
+/// or VLAN built only on such; tunnels, WireGuard, PPP, tap, veth,
+/// container and VM bridges and loopback are `Unknown` (see
+/// `sysfs_link_kind` in the source). Limits of that heuristic: a phone
+/// tethering over CDC Ethernet, and a modem on `cdc_ncm` or `cdc_mbim`
+/// that does not set DEVTYPE `wwan`, read `Wired`, as their drivers also
+/// drive real USB Ethernet adapters and docks; a virtual network card
+/// inside a virtual machine (virtio-net and the like) reads `Wired` by
+/// design, as it is that machine's LAN port; and a bridge holding a real
+/// card and a VM's tap reads `Unknown`, so a host that refuses links that
+/// are not wired refuses it.
 ///
 /// On macOS, `Wireless` when the interface's media word (`SIOCGIFMEDIA`)
 /// has the IEEE 802.11 network type, `Wired` when it has the Ethernet type
@@ -321,12 +331,31 @@ const MAX_LOWER_DEPTH: usize = 8;
 /// loopback (772) are other types.
 const ARPHRD_ETHER: &str = "1";
 
-/// Drivers of USB network devices that are phone tethers rather than
-/// Ethernet adapters: RNDIS (Android's USB tethering) and Apple's iPhone
-/// tether. A heuristic: a phone that tethers as CDC Ethernet cannot be told
-/// from a USB Ethernet adapter by its driver, and reads `Wired`, as do
-/// adapters on `cdc_ether`, `r8152`, `ax88179_178a` and the like.
-const TETHER_DRIVERS: [&str; 2] = ["rndis_host", "ipheth"];
+/// Drivers of network devices on a bus that are not LAN ports: RNDIS
+/// (Android's USB tethering), Apple's iPhone tether, a Thunderbolt
+/// host-to-host link, and a Qualcomm WWAN modem. A heuristic: a phone that
+/// tethers as CDC Ethernet, or a modem on `cdc_ncm` or `cdc_mbim` that does
+/// not say it is WWAN, cannot be told from a USB Ethernet adapter or dock
+/// by its driver, and reads `Wired`, as do adapters on `cdc_ether`,
+/// `cdc_ncm`, `r8152`, `ax88179_178a` and the like.
+const NOT_LAN_DRIVERS: [&str; 4] = ["rndis_host", "ipheth", "thunderbolt-net", "qmi_wwan"];
+
+/// What the DEVTYPE in interface `dir`'s `uevent` says of its link: Linux
+/// sets `wlan` on Wi-Fi interfaces (even where a driver leaves out the
+/// `wireless` and `phy80211` markers), and `wwan`, `gadget` (this machine
+/// as a USB device) and `bluetooth` on links that are not LAN ports.
+/// `None` when it says nothing of those.
+fn sysfs_devtype_kind(dir: &std::path::Path) -> Option<LinkKind> {
+    let uevent = std::fs::read_to_string(dir.join("uevent")).ok()?;
+    let devtype = uevent
+        .lines()
+        .find_map(|line| line.strip_prefix("DEVTYPE="))?;
+    match devtype.trim() {
+        "wlan" => Some(LinkKind::Wireless),
+        "wwan" | "gadget" | "bluetooth" => Some(LinkKind::Unknown),
+        _ => None,
+    }
+}
 
 /// The kind of link interface `name` is on, as Linux's sysfs (mounted at
 /// `class_net`, normally `/sys/class/net`) tells it. `Wired` only on
@@ -339,9 +368,12 @@ const TETHER_DRIVERS: [&str; 2] = ["rndis_host", "ipheth"];
 ///   members, and a bridge's `brif/` ports).
 /// - A device with nothing under it is `Wired` when it is of Ethernet type
 ///   (`type` 1) and sits on a bus (it has a `device/` directory, which
-///   virtual devices do not), unless its driver is a phone tether's
-///   ([`TETHER_DRIVERS`]). So tunnels, WireGuard, PPP, loopback, tap,
-///   veth and dummy devices are `Unknown`.
+///   virtual devices do not), unless its driver is one of a link that is
+///   not a LAN port ([`NOT_LAN_DRIVERS`]), and its `uevent` names no DEVTYPE of a link
+///   that is not a LAN port (`wwan`, `gadget`, `bluetooth`; `wlan` is
+///   `Wireless`). So tunnels, WireGuard, PPP, loopback, tap, veth and
+///   dummy devices, Thunderbolt host-to-host links, WWAN modems that say
+///   so, USB gadget and Bluetooth links are `Unknown`.
 /// - A bridge, bond or VLAN is `Wired` when it is of Ethernet type and
 ///   every device under it is `Wired`; a bridge with no ports or any
 ///   virtual port (a container's or VM's), or a bond with no members, is
@@ -364,7 +396,11 @@ fn sysfs_kind_at(class_net: &std::path::Path, name: &str, depth: usize) -> LinkK
     if !dir.is_dir() {
         return LinkKind::Unknown;
     }
-    if dir.join("wireless").exists() || dir.join("phy80211").exists() {
+    let devtype = sysfs_devtype_kind(&dir);
+    if dir.join("wireless").exists()
+        || dir.join("phy80211").exists()
+        || devtype == Some(LinkKind::Wireless)
+    {
         return LinkKind::Wireless;
     }
     let names = |dir: &std::path::Path| -> io::Result<Vec<String>> {
@@ -409,7 +445,7 @@ fn sysfs_kind_at(class_net: &std::path::Path, name: &str, depth: usize) -> LinkK
     let ethernet = std::fs::read_to_string(dir.join("type"))
         .is_ok_and(|arp_type| arp_type.trim() == ARPHRD_ETHER);
     // Gone while it was read: what was read may be partial.
-    if !ethernet || !dir.is_dir() {
+    if !ethernet || devtype.is_some() || !dir.is_dir() {
         return LinkKind::Unknown;
     }
     kind
@@ -427,7 +463,7 @@ fn sysfs_leaf_kind(dir: &std::path::Path) -> LinkKind {
     let tether = driver
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| TETHER_DRIVERS.contains(&name));
+        .is_some_and(|name| NOT_LAN_DRIVERS.contains(&name));
     if tether {
         LinkKind::Unknown
     } else {
@@ -1094,6 +1130,14 @@ mod tests {
             self
         }
 
+        /// Gives interface `name` a `uevent` naming its DEVTYPE, as Linux
+        /// gives Wi-Fi, WWAN, USB gadget and Bluetooth interfaces.
+        fn devtype(&self, name: &str, devtype: &str) -> &FakeSysfs {
+            let text = format!("DEVTYPE={devtype}\nINTERFACE={name}\nIFINDEX=9\n");
+            std::fs::write(self.0.join(name).join("uevent"), text).unwrap();
+            self
+        }
+
         fn kind(&self, name: &str) -> LinkKind {
             sysfs_link_kind(&self.0, name)
         }
@@ -1149,7 +1193,23 @@ mod tests {
             .interface("bond0.20", &["lower_bond0"])
             .interface("bond1.30", &["lower_bond1"])
             .interface("br1.40", &["lower_br1"])
-            .interface("tun0.50", &["lower_tun0"]);
+            .interface("tun0.50", &["lower_tun0"])
+            // Not LAN ports, though on a bus and of Ethernet type.
+            .nic("thunderbolt0", "thunderbolt-net", &[])
+            .nic("wwan0", "cdc_ncm", &[])
+            .devtype("wwan0", "wwan")
+            .nic("wwan1", "qmi_wwan", &[])
+            .devtype("wwan1", "wwan")
+            .nic("usb1", "g_ether", &[])
+            .devtype("usb1", "gadget")
+            .nic("bnep0", "btusb", &[])
+            .devtype("bnep0", "bluetooth")
+            // A USB Ethernet dock on cdc_ncm, saying no DEVTYPE.
+            .nic("dock0", "cdc_ncm", &[])
+            // A Wi-Fi driver that sets neither marker, only DEVTYPE.
+            .nic("wlan2", "vendorwifi", &[])
+            .devtype("wlan2", "wlan")
+            .interface("br5", &["bridge/", "brif/eth0", "brif/wlan2"]);
         for (name, kind) in [
             ("eth0", Wired),
             ("usbeth0", Wired),
@@ -1181,6 +1241,14 @@ mod tests {
             ("bond1.30", Wireless),
             ("br1.40", Unknown),
             ("tun0.50", Unknown),
+            ("thunderbolt0", Unknown),
+            ("wwan0", Unknown),
+            ("wwan1", Unknown),
+            ("usb1", Unknown),
+            ("bnep0", Unknown),
+            ("dock0", Wired),
+            ("wlan2", Wireless),
+            ("br5", Wireless),
         ] {
             assert_eq!(sysfs.kind(name), kind, "{name}");
         }

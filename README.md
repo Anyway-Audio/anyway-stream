@@ -87,7 +87,10 @@ that is not, or is not built on, a real network card: loopback, tunnels
 and VPNs (tun, WireGuard, PPP), tap, veth and dummy devices, bridges with
 no ports or with any virtual port (container and VM bridges), bonds with
 no members, VLANs on any of these, and phone tethers on `rndis_host` or
-`ipheth` (a heuristic: a tether on `cdc_ether` still reads `Wired`). On
+`ipheth`, Thunderbolt host-to-host links (`thunderbolt-net`), WWAN
+modems (`qmi_wwan`, or any interface whose DEVTYPE is `wwan`), USB gadget
+and Bluetooth links (a heuristic: a tether on `cdc_ether` still reads
+`Wired`); DEVTYPE `wlan` reads `Wireless`. On
 macOS it says `Wired` only for an `en` interface of the Ethernet media
 type; a bridge (the Thunderbolt Bridge too), `utun`, `awdl`, `llw`, `ap`,
 `anpi` and any interface reporting no media read `Unknown` (by reasoning,

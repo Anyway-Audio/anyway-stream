@@ -47,6 +47,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Lints, with the PipeWire card
         run: cargo clippy --workspace --all-targets --features paradiso-cli/pipewire -- -D warnings
+      - name: Lints, with the test hooks
+        run: cargo clippy -p paradiso --all-targets --features test-hooks -- -D warnings
       - name: Tests, with the PipeWire card
         run: cargo test --workspace --features paradiso-cli/pipewire
       # Two processes serving and following PTP on loopback only (high

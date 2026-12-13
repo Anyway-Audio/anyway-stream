@@ -521,7 +521,10 @@ pub struct ClockStatus {
     pub not_serving: Option<NotServing>,
     /// Syncs sent with no Follow_Up, because the send took too long for
     /// its departure to be known (see `PtpService`). Counted by
-    /// `PtpService`; 0 from an [`OrdinaryClock`] itself.
+    /// `PtpService`; 0 from an [`OrdinaryClock`] itself. A serving host
+    /// should watch it: while it climbs, followers get no new time from
+    /// this clock but keep it as their master, holding their last fit and
+    /// drifting by their rate error, and say nothing of it.
     pub follow_ups_withheld: u64,
 }
 
