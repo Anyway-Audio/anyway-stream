@@ -116,11 +116,19 @@ const MAX_CHANNELS: usize = 256;
 /// The slots the real-time thread has room for, fixed at start: `feeds`
 /// receive slots (a feed each) and `sends` send slots.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Capacity {
     /// Feeds at once.
     pub feeds: usize,
     /// Sends at once.
     pub sends: usize,
+}
+
+impl Capacity {
+    /// Room for `feeds` feeds and `sends` sends at once.
+    pub fn new(feeds: usize, sends: usize) -> Capacity {
+        Capacity { feeds, sends }
+    }
 }
 
 /// The room in the queue to the real-time thread, and in the one back. The
@@ -580,7 +588,7 @@ impl Shared {
     }
 
     #[cfg(target_os = "macos")]
-    fn note_stopped(&self, stopped: Stopped) {
+    pub(crate) fn note_stopped(&self, stopped: Stopped) {
         match stopped {
             Stopped::Busy(pid) => {
                 self.stopped_pid.store(pid, Ordering::Relaxed);

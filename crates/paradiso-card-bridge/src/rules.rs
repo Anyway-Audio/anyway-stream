@@ -93,6 +93,7 @@ pub enum SettleWhy {
     NoProgram,
     /// The clock it follows moves about too much to settle on; the PTP
     /// jitter when that clock is PTP.
+    #[non_exhaustive]
     Unsteady {
         /// The PTP jitter, in nanoseconds, when the clock is PTP.
         jitter_ns: Option<f64>,
@@ -266,6 +267,7 @@ pub enum Silence {
     /// Not on the network (yet).
     NotFound,
     /// The stream has another channel count than its range.
+    #[non_exhaustive]
     Channels {
         /// The stream's channels.
         stream: u16,
@@ -275,6 +277,7 @@ pub enum Silence {
     /// Not at the card's rate.
     Rate(u32),
     /// It names PTP in another domain than the one followed.
+    #[non_exhaustive]
     OtherDomain {
         /// The domain the stream names.
         stream: u8,
@@ -282,6 +285,7 @@ pub enum Silence {
         ours: u8,
     },
     /// The library would time it by its own packets while the card follows PTP.
+    #[non_exhaustive]
     OffClock {
         /// Why the library would time it so.
         why: Why,
@@ -326,6 +330,7 @@ pub enum Stopped {
     /// Another program (this pid) took the card.
     Busy(u32),
     /// The card was resized below what the feeds and sends need.
+    #[non_exhaustive]
     Resized {
         /// The card's (inputs, outputs) now.
         now: (usize, usize),

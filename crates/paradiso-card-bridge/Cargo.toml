@@ -13,6 +13,10 @@ keywords.workspace = true
 default-target = "aarch64-apple-darwin"
 targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
 
+[features]
+# Constructors of the values the bridge gives a host, for a host's tests.
+test-support = []
+
 [dependencies]
 paradiso = { path = "../paradiso", version = "=0.1.0-alpha.4" }
 

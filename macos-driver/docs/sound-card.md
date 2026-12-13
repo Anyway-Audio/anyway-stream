@@ -1109,9 +1109,15 @@ names, the browser that finds the streams, the words and the status line.
   control characters), port (not 0), session id (1 to 2^32 - 1) and
   destination (multicast), and that it is not the same stream as a send the
   bridge has (the same name, group and port, or session id, as asked or by
-  default). The card never shrinks by itself: a send whose open fails after
+  default); `SendSpec::check` and `FeedSpec::check` make the checks that
+  need no bridge, so a host can refuse a bad mapping before it owns the
+  card. The card never shrinks by itself: a send whose open fails after
   the card grew for it leaves the card grown, and with those checks made
-  first only the network can refuse such an open.
+  first only the network or a PTP lock lost meanwhile can refuse such an
+  open. A removed send's stream is free again at once, but a send of the
+  same stream is not opened until the removed one's withdrawal has gone
+  out (its state's error says it waits), so receivers do not take that
+  withdrawal for the new stream's.
 - `set_channels` on a running bridge is carried out by its main thread, one
   request after another with the adds, so it cannot slip between an add's
   check and its grow.

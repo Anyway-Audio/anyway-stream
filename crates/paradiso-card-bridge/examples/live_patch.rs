@@ -584,7 +584,9 @@ mod mac {
     fn clock_text(clock: &ClockState) -> String {
         match clock {
             ClockState::None => "none".into(),
-            ClockState::Settling { clock, for_ns, why } => {
+            ClockState::Settling {
+                clock, for_ns, why, ..
+            } => {
                 let mut text = format!("settling on {clock:?} for {:.1} s", *for_ns as f64 / 1e9);
                 if let Some(why) = why {
                     text += &format!(" ({why:?})");
@@ -594,8 +596,9 @@ mod mac {
             ClockState::Ptp {
                 grandmaster,
                 jitter_ns,
+                ..
             } => format!("PTP from {grandmaster}, jitter {:.1} us", jitter_ns / 1e3),
-            ClockState::Stream { feed } => format!("the stream of feed {}", feed.0),
+            ClockState::Stream { feed, .. } => format!("the stream of feed {}", feed.get()),
             ClockState::Mac => "this Mac".into(),
             ClockState::Held => "held".into(),
             other => format!("{other:?}"),
@@ -619,6 +622,7 @@ mod mac {
                 stream,
                 range,
                 as_clock,
+                ..
             } => format!(
                 "receiving {:?} onto inputs {}-{}{}",
                 stream.name,
@@ -649,10 +653,8 @@ mod mac {
             "{} owning the card: {inputs} in, {outputs} out",
             stamp(start)
         );
-        let policy = ClockPolicy::PtpOrMac {
-            grandmaster_priority1: Some(1),
-        };
-        let mut config = BridgeConfig::new(args.interface, policy, Capacity { feeds: 8, sends: 8 });
+        let policy = ClockPolicy::ptp_or_mac(Some(1));
+        let mut config = BridgeConfig::new(args.interface, policy, Capacity::new(8, 8));
         config.domain = args.domain;
         let bridge = owned.start(config).map_err(|e| e.to_string())?;
         let mut run = Run {

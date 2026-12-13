@@ -23,6 +23,10 @@ serde = { version = "1", features = ["derive"] }
 paradiso-card-bridge = { path = "../../crates/paradiso-card-bridge", version = "=0.1.0-alpha.4" }
 paradiso-audio = { path = "../../crates/paradiso-audio", version = "=0.1.0-alpha.4" }
 
+[dev-dependencies]
+# Constructors of the bridge's values, for the tests of `paradiso card`.
+paradiso-card-bridge = { path = "../../crates/paradiso-card-bridge", version = "=0.1.0-alpha.4", features = ["test-support"] }
+
 [features]
 # Sound cards in PipeWire that run at the network's rate: one programs
 # play to (`paradiso send --card`) and one they record a stream from

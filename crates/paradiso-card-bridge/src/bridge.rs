@@ -23,7 +23,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, sync_channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use paradiso::clock::{ClockModel, ClockSource};
 use paradiso::net::{self, local_now_ns};
@@ -54,6 +54,14 @@ const PASS_NS: i64 = 50_000_000;
 
 /// How long the card may take to change its size.
 const RESIZE_NS: i64 = 5_000_000_000;
+
+/// How long a host's request whose answer never came waits for the main
+/// thread to end or to publish what stopped it (a short wait in tests).
+const ASK_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(5)
+};
 
 /// Opens one send of the card's outputs (checked: [`send_outputs`]), in
 /// the order `spec.outputs` names them, on `model`, under `ptp` if given;
@@ -484,12 +492,19 @@ impl Bridge {
             }
         }
         // The main thread has ended, or is ending: one that panicked drops
-        // the request before its failsafe records the failure. What stopped
-        // it is published by the time it has ended.
-        if let Some(main) = &self.main {
-            while !main.is_finished() {
-                std::thread::sleep(Duration::from_millis(1));
+        // the request before its failsafe records the failure. Waited for,
+        // up to ASK_WAIT, until it has ended or what stopped it is published.
+        let give_up = Instant::now() + ASK_WAIT;
+        while Instant::now() < give_up {
+            let ended = self.main.as_ref().is_none_or(JoinHandle::is_finished);
+            let told = {
+                let published = lock(&self.published);
+                published.failed.is_some() || published.state.stopped.is_some()
+            };
+            if ended || told {
+                break;
             }
+            std::thread::sleep(Duration::from_millis(1));
         }
         Err(gone(&self.published))
     }
@@ -550,15 +565,23 @@ impl Bridge {
     /// that is empty, too long or holds a control character, a port of 0, a
     /// session id of 0 or past 32 bits, a destination that is not multicast,
     /// or the same stream as a send the bridge has: the same name, group and
-    /// port, or session id, as asked or by default; a removed send's are
-    /// free again), and [`BridgeError::Send`] for an open that failed. The
-    /// call may take up to 5 s when the card has to grow.
+    /// port, or session id, as asked or by default), and
+    /// [`BridgeError::Send`] for an open that failed. The call may take up
+    /// to 5 s when the card has to grow. [`SendSpec::check`] makes the
+    /// checks that need no bridge beforehand.
+    ///
+    /// A removed send's stream is free again at once, but a send of the
+    /// same stream added before the removed one's withdrawal has gone out
+    /// is kept, not opened, until it has (its [`SendState::error`] says
+    /// so): receivers would take that withdrawal for the new one's.
     ///
     /// All of that but [`BridgeError::Send`] is refused before the card is
     /// grown. The card never shrinks by itself, so an open that fails after
     /// the card grew for it leaves the card grown; such an open is one only
-    /// the network can refuse (no socket, say). With no clock yet the send
-    /// is kept and opened once there is one.
+    /// the network or the clock can refuse: no socket, say, or a PTP lock
+    /// lost while the card grew (`SendError::NoLock` in the library's
+    /// words). With no clock yet the send is kept and opened once there is
+    /// one.
     pub fn add_send(&self, spec: SendSpec) -> Result<SendId, BridgeError> {
         self.ask(|answer| Request::AddSend(spec, answer))
     }
@@ -852,6 +875,14 @@ impl<N: Network> MainThread<N> {
     /// 5 s, passes going on) until the real-time thread has attached it
     /// again with exactly those.
     fn set_channels(&mut self, asked: (u32, u32)) -> Result<(), BridgeError> {
+        // Stopped by the real-time thread (the card taken or resized), not
+        // yet seen by a pass: the card is not asked.
+        if let Some(why) = self.shared.stopped() {
+            return Err(BridgeError::Stopped {
+                why: Some(why),
+                failed: lock(&self.published).failed,
+            });
+        }
         let want = (asked.0 as usize, asked.1 as usize);
         if self.shared.channels() == want {
             return Ok(());
@@ -1248,6 +1279,36 @@ mod tests {
     }
 
     fn bridge_with(net: PanicNet, live: bool) -> Bridge {
+        let (thread, requests) = main_thread_on(net);
+        let shared = thread.shared.clone();
+        let published = thread.published.clone();
+        let stand_in = live.then(|| {
+            let shared = shared.clone();
+            std::thread::spawn(move || -> Engine<RtCard> {
+                while !shared.stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                std::panic::resume_unwind(Box::new(()))
+            })
+        });
+        let engine = thread.engine.clone();
+        *lock_engine(&engine) = stand_in;
+        let main = std::thread::spawn(move || thread.run());
+        Bridge {
+            requests,
+            published,
+            shared,
+            engine,
+            main: Some(main),
+            ptp: None,
+            started_on: CardClock::Mac,
+        }
+    }
+
+    /// A main thread on `net`, not started, with no real-time thread, a
+    /// card of 16 in and 16 out and room for 2 feeds and 2 sends; and the
+    /// way to ask it.
+    fn main_thread_on(net: PanicNet) -> (MainThread<PanicNet>, Sender<Request>) {
         let capacity = Capacity { feeds: 2, sends: 2 };
         let shared = Arc::new(Shared::new(capacity));
         shared.set_channels((16, 16));
@@ -1262,39 +1323,74 @@ mod tests {
             to_engine,
         );
         main.capacity = capacity;
-        let published = Arc::new(Mutex::new(Published::default()));
         let (requests, from_host) = mpsc::channel();
-        let stand_in = live.then(|| {
-            let shared = shared.clone();
-            std::thread::spawn(move || -> Engine<RtCard> {
-                while !shared.stop.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                std::panic::resume_unwind(Box::new(()))
-            })
-        });
-        let engine: EngineThread = Arc::new(Mutex::new(stand_in));
         let thread = MainThread {
             main,
-            shared: shared.clone(),
+            shared,
             returned,
             requests: from_host,
-            published: published.clone(),
+            published: Arc::new(Mutex::new(Published::default())),
             settle: SettleTimer::default(),
             stale_told: false,
             reattaches: 0,
-            engine: engine.clone(),
+            engine: Arc::new(Mutex::new(None)),
         };
-        let main = std::thread::spawn(move || thread.run());
-        Bridge {
+        (thread, requests)
+    }
+
+    #[test]
+    fn a_resize_asked_once_the_card_stopped_the_bridge_is_refused_without_the_card() {
+        let (mut thread, _requests) = main_thread_on(quiet_net());
+        thread.shared.note_stopped(Stopped::Busy(4242));
+        assert_eq!(
+            thread.set_channels((8, 8)),
+            Err(BridgeError::Stopped {
+                why: Some(Stopped::Busy(4242)),
+                failed: None,
+            })
+        );
+    }
+
+    #[test]
+    fn a_host_whose_request_goes_unanswered_is_told_the_bridge_stopped_within_the_limit() {
+        // A main thread that neither answers nor ends nor reports a failure.
+        let stuck = Arc::new(AtomicBool::new(true));
+        let main = {
+            let stuck = stuck.clone();
+            std::thread::spawn(move || {
+                while stuck.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(())
+            })
+        };
+        let (requests, from_host) = mpsc::channel::<Request>();
+        drop(from_host);
+        let bridge = Bridge {
             requests,
-            published,
-            shared,
-            engine,
+            published: Arc::new(Mutex::new(Published::default())),
+            shared: Arc::new(Shared::new(Capacity::default())),
+            engine: Arc::new(Mutex::new(None)),
             main: Some(main),
             ptp: None,
             started_on: CardClock::Mac,
-        }
+        };
+        let (done, answered) = mpsc::channel();
+        std::thread::spawn(move || {
+            let answer = bridge.remove_send(SendId(0));
+            let _ = done.send((answer, bridge));
+        });
+        let answer = answered.recv_timeout(Duration::from_secs(10));
+        stuck.store(false, Ordering::Relaxed);
+        let (answer, bridge) = answer.expect("the host still waits past the limit");
+        assert_eq!(
+            answer,
+            Err(BridgeError::Stopped {
+                why: None,
+                failed: None,
+            })
+        );
+        drop(bridge);
     }
 
     #[test]

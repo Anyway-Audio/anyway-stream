@@ -31,21 +31,31 @@
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! use std::net::Ipv4Addr;
 //!
+//! use paradiso_card_bridge::paradiso::browse::{Browser, Lookup};
 //! use paradiso_card_bridge::{
 //!     Bridge, BridgeConfig, Capacity, ClockPolicy, Event, FeedSpec, SendSpec,
 //! };
 //!
+//! let interface = Ipv4Addr::new(192, 0, 2, 10);
 //! let mut owned = Bridge::own()?;
 //! owned.set_channels(8, 8)?;
-//! let policy = ClockPolicy::PtpOrMac { grandmaster_priority1: None };
-//! let room = Capacity { feeds: 4, sends: 4 };
-//! let bridge = owned.start(BridgeConfig::new(Ipv4Addr::new(192, 0, 2, 10), policy, room))?;
+//! let policy = ClockPolicy::ptp_or_mac(None);
+//! let bridge = owned.start(BridgeConfig::new(interface, policy, Capacity::new(4, 4)))?;
 //!
-//! // Card outputs 1-2 as the stream "Desk"; the stream "Stage" onto inputs 1-2.
+//! // Card outputs 1-2 as the stream "Desk"; the stream "Stage" onto inputs 1-2,
+//! // described as the browser finds it.
 //! let desk = bridge.add_send(SendSpec::new("Desk", vec![0, 1]))?;
 //! let stage = bridge.add_feed(FeedSpec::new("Stage", vec![Some(0), Some(1)]))?;
-//! let found = None; // "Stage"'s description, as a browser found it
-//! bridge.describe_feed(stage, found)?;
+//! let mut browser = Browser::start(interface, &Lookup::Multicast)?;
+//! let mut heard = Vec::new();
+//! let found = loop {
+//!     browser.poll(&mut heard)?;
+//!     heard.clear();
+//!     if let Some(found) = browser.find("Stage") {
+//!         break found;
+//!     }
+//! };
+//! bridge.describe_feed(stage, Some(found))?;
 //!
 //! for _ in 0..60 {
 //!     for event in bridge.events() {
@@ -67,6 +77,25 @@
 //! The card is macOS only, and so are [`Bridge`] and [`Owned`]; the rest
 //! is built on every system. The trait a card is driven through,
 //! [`line::CardIo`], is public for the cards of other systems.
+//!
+//! The types of the `paradiso` library this crate's own types carry are
+//! re-exported here ([`StreamInfo`], [`ClockStatus`], [`Why`]), and so is
+//! the library itself ([`paradiso`]), at the version this crate is built
+//! on, for the types inside those and for its browser: a host need not
+//! depend on `paradiso` itself.
+//!
+//! ```
+//! use paradiso_card_bridge::{paradiso, ClockStatus, StreamInfo, Why};
+//!
+//! fn _described(_: Option<StreamInfo>, _: Option<ClockStatus>, _: Why) {}
+//! let _: Option<paradiso::browse::Lookup> = None;
+//! let _: Option<paradiso::proto::sdp::RefClock> = None;
+//! ```
+//!
+//! Feature `test-support`: constructors of the values the bridge gives a
+//! host (`FeedId::for_tests`, `Told::silent` and the like, one for each
+//! variant with fields), for a host's own tests; a host's code never needs
+//! them.
 
 #![warn(missing_docs)]
 
@@ -74,7 +103,11 @@
 mod bridge;
 // Everything below is built on every system, for the cards of other systems
 // to come; until then only the macOS bridge uses most of it, so elsewhere
-// what it alone uses is not warned of as unused.
+// what it alone uses is not warned of as unused. These allows must go when a
+// card of another system uses these modules: from then on, dead code there
+// is dead.
+#[cfg(any(test, feature = "test-support"))]
+mod for_tests;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub mod line;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -96,6 +129,19 @@ pub use state::{
     FeedSpec, FeedState, SendId, SendSpec, SendState, LONG_SETTLE_NS, MOST_CHANNELS,
     NO_CLOCK_FOR_SENDS,
 };
+
+/// The `paradiso` library this crate is built on, at the version it pins:
+/// for the types inside the re-exported ones below, and for its browser.
+pub use paradiso;
+/// The PTP service's status (from `paradiso::ordinary_clock`), as
+/// `Bridge::ptp_status` gives it.
+pub use paradiso::ordinary_clock::ClockStatus;
+/// A stream's description (from `paradiso::proto::sdp`): what a feed is
+/// described by and a send is described as.
+pub use paradiso::proto::sdp::StreamInfo;
+/// Why the library would time a stream by its own packets (from
+/// `paradiso::receive_session`), as [`Silence::OffClock`] carries it.
+pub use paradiso::receive_session::Why;
 
 /// Channels on the card: `size` of them from channel `first`, counting
 /// from 1.
