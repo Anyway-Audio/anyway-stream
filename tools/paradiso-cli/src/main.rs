@@ -738,6 +738,8 @@ fn receive(
     let mut last_faded = 0u64;
     let mut last_raises = 0u64;
     let mut quiet = Quiet::default();
+    // A sound card's failure is said once, when it first appears.
+    let mut told_failure = false;
     // A clock that goes away is carried on from the last it gave.
     let mut held: Option<ClockModel> = None;
     let mut next_report = local_now_ns() + 1_000_000_000;
@@ -819,6 +821,10 @@ fn receive(
                 reading.advance(reader.head(), target, rate)
             }
         };
+        if let (false, Some(error)) = (told_failure, player.as_ref().and_then(|p| p.failed())) {
+            eprintln!("audio device: {error}");
+            told_failure = true;
+        }
         let now = local_now_ns();
         if let Some((from, frames)) = block {
             audio.resize(frames * channels, 0.0);

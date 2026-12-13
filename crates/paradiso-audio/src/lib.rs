@@ -1,9 +1,10 @@
 //! Sound card input and output through the system's audio API.
 
 use std::error::Error;
+use std::fmt::Display;
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, InputCallbackInfo, OutputCallbackInfo, SampleFormat, SizedSample, I24};
@@ -205,9 +206,17 @@ impl PlayerStats {
 /// A running output stream playing one feed. Playback stops when this is
 /// dropped.
 pub struct Player {
-    _output: Output,
+    output: Output,
     pub stats: Arc<PlayerStats>,
     pub description: String,
+}
+
+impl Player {
+    /// The last error the device reported, such as its being unplugged;
+    /// `None` while it is healthy.
+    pub fn failed(&self) -> Option<String> {
+        self.output.failed()
+    }
 }
 
 /// The largest block, in device frames, that space is set aside for. A
@@ -261,13 +270,39 @@ fn report(error: cpal::Error) {
     eprintln!("audio device: {error}");
 }
 
+/// The last error an output device reported, kept for its owner to read
+/// rather than printed. Written from the device's error callback, which
+/// is not the audio callback and may lock and allocate.
+#[derive(Clone, Default)]
+struct DeviceFailure(Arc<Mutex<Option<String>>>);
+
+impl DeviceFailure {
+    fn record(&self, error: impl Display) {
+        let text = error.to_string();
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(text);
+    }
+
+    /// The last error reported, or `None` while the device is healthy.
+    fn last(&self) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
 /// An output stream on a card of any supported sample type. `fill` always
 /// writes floats; for an integer card they are converted on the way out,
-/// through space set aside here so the callback asks for no memory.
+/// through space set aside here so the callback asks for no memory. The
+/// device's errors go to `failure`.
 fn output_stream<F>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     format: SampleFormat,
+    failure: DeviceFailure,
     mut fill: F,
 ) -> Result<cpal::Stream>
 where
@@ -276,6 +311,7 @@ where
     fn converting<T, F>(
         device: &cpal::Device,
         config: cpal::StreamConfig,
+        failure: DeviceFailure,
         mut fill: F,
     ) -> Result<cpal::Stream>
     where
@@ -290,7 +326,7 @@ where
                 fill(&mut floats, info);
                 to_device(&floats, data);
             },
-            report,
+            move |error| failure.record(error),
             None,
         )?)
     }
@@ -298,12 +334,12 @@ where
         SampleFormat::F32 => Ok(device.build_output_stream(
             config,
             move |data: &mut [f32], info: &OutputCallbackInfo| fill(data, info),
-            report,
+            move |error| failure.record(error),
             None,
         )?),
-        SampleFormat::I32 => converting::<i32, F>(device, config, fill),
-        SampleFormat::I24 => converting::<I24, F>(device, config, fill),
-        SampleFormat::I16 => converting::<i16, F>(device, config, fill),
+        SampleFormat::I32 => converting::<i32, F>(device, config, failure, fill),
+        SampleFormat::I24 => converting::<I24, F>(device, config, failure, fill),
+        SampleFormat::I16 => converting::<i16, F>(device, config, failure, fill),
         other => Err(format!(
             "output device uses {other} samples; float and 16-, 24- and 32-bit integer are supported"
         )
@@ -471,6 +507,7 @@ pub struct Output {
     // channels' other ends are let go.
     _stream: cpal::Stream,
     control: Control,
+    failure: DeviceFailure,
     pub description: String,
     channels: usize,
     rate: u32,
@@ -501,10 +538,12 @@ impl Output {
             device_name(&device)
         );
         let (control, mut mixer) = Control::with_mixer(channels, rate);
+        let failure = DeviceFailure::default();
         let stream = output_stream(
             &device,
             config,
             format,
+            failure.clone(),
             move |data: &mut [f32], info: &OutputCallbackInfo| {
                 // When this block's first frame reaches the converter.
                 let timestamp = info.timestamp();
@@ -520,10 +559,17 @@ impl Output {
         Ok(Output {
             _stream: stream,
             control,
+            failure,
             description,
             channels,
             rate,
         })
+    }
+
+    /// The last error the device reported, such as its being unplugged;
+    /// `None` while it is healthy.
+    pub fn failed(&self) -> Option<String> {
+        self.failure.last()
     }
 
     /// The device's output channels.
@@ -603,7 +649,7 @@ pub fn start_playback(
     Ok(Player {
         stats,
         description: output.description.clone(),
-        _output: output,
+        output,
     })
 }
 
@@ -711,6 +757,17 @@ mod tests {
             hint: Some(hint.into()),
         })
         .collect()
+    }
+
+    #[test]
+    fn a_device_error_is_kept_for_the_owner_to_read() {
+        let failure = DeviceFailure::default();
+        assert_eq!(failure.last(), None);
+        failure.record("the device was unplugged");
+        assert_eq!(failure.last().as_deref(), Some("the device was unplugged"));
+        // The last one is what is read.
+        failure.record("the device is gone");
+        assert_eq!(failure.last().as_deref(), Some("the device is gone"));
     }
 
     #[test]
