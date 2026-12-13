@@ -169,6 +169,9 @@ pub struct Follower {
     master: Option<Master>,
     /// Better clocks heard but not yet qualified to be followed.
     foreign: Vec<Foreign>,
+    /// The grandmaster of a master dropped at its receipt time-out, until
+    /// [`Follower::take_lost`] reads it.
+    lost: Option<ClockIdentity>,
     /// Whether a master must qualify even when none is followed; see
     /// [`Follower::set_qualify_first`].
     qualify_first: bool,
@@ -196,6 +199,7 @@ impl Follower {
             identity,
             master: None,
             foreign: Vec::new(),
+            lost: None,
             qualify_first: false,
             pending_sync: None,
             samples: VecDeque::new(),
@@ -282,6 +286,12 @@ impl Follower {
     /// always needs the better one to qualify.
     pub(crate) fn set_qualify_first(&mut self, qualify: bool) {
         self.qualify_first = qualify;
+    }
+
+    /// The grandmaster of the master last dropped at its receipt time-out,
+    /// once: whether or not another was followed straight after.
+    pub(crate) fn take_lost(&mut self) -> Option<ClockIdentity> {
+        self.lost.take()
     }
 
     /// Whether a clock not followed has announced itself within its receipt
@@ -518,7 +528,7 @@ impl Follower {
             .as_ref()
             .is_some_and(|m| now_local_ns - m.last_seen_ns > m.timeout_ns)
         {
-            self.master = None;
+            self.lost = self.master.take().map(|m| m.announce.grandmaster);
             self.reset_measurements();
             // The best other clock still heard, if it has qualified, is
             // followed at once.

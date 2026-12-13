@@ -691,10 +691,10 @@ impl OrdinaryClock {
     fn observe(&mut self, now_ns: i64, before: Role, carried_on: bool) {
         let status = self.follower.status();
         let master = status.master.zip(status.grandmaster);
+        if let Some(grandmaster) = self.follower.take_lost() {
+            self.push(now_ns, PtpEvent::MasterLost { grandmaster });
+        }
         if master != self.seen_master {
-            if let (Some((_, grandmaster)), None) = (self.seen_master, master) {
-                self.push(now_ns, PtpEvent::MasterLost { grandmaster });
-            }
             if let Some((_, grandmaster)) = master {
                 self.push(now_ns, PtpEvent::Following { grandmaster });
             }
@@ -1247,6 +1247,44 @@ mod tests {
             assert_eq!(network.role(0), Role::Follower, "log {stated}");
             assert!(network.clocks[0].status().locked(), "log {stated}");
         }
+    }
+
+    #[test]
+    fn switching_to_another_clock_when_the_master_goes_says_it_was_lost() {
+        // 0 serves; 1 follows it, and also hears clock 9 (worse than 0,
+        // better than 1) announce once a second.
+        let mut network =
+            Network::new(vec![clock(1, true, 100, 1_000), clock(2, true, 200, 2_000)]);
+        let mut sequence = 0u16;
+        let tick = |network: &mut Network, sequence: &mut u16| {
+            network.run(TICK_NS as f64 / 1e9);
+            if network.now % 1_000_000_000 == 0 {
+                *sequence += 1;
+                let now = network.now;
+                network.clocks[1].handle_message(&foreign_announce(9, 150, *sequence), now);
+            }
+        };
+        while network.now < 12_000_000_000 {
+            tick(&mut network, &mut sequence);
+        }
+        assert_eq!(network.role(1), Role::Follower);
+        network.running[0] = false;
+        while network.now < 20_000_000_000 {
+            tick(&mut network, &mut sequence);
+            assert_ne!(network.role(1), Role::Master);
+        }
+        let other = ClockIdentity([0x02, 0x11, 0x22, 0xff, 0xfe, 0, 0, 9]);
+        assert_eq!(network.clocks[1].status().follower.grandmaster, Some(other));
+        let events = all_events(&network.clocks[1]);
+        let lost = events
+            .iter()
+            .position(|e| {
+                *e == PtpEvent::MasterLost {
+                    grandmaster: identity(1).clock,
+                }
+            })
+            .unwrap_or_else(|| panic!("no MasterLost: {events:?}"));
+        assert_eq!(events[lost + 1], PtpEvent::Following { grandmaster: other });
     }
 
     #[test]
