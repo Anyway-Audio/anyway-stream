@@ -129,7 +129,8 @@ the card following the network's PTP clock so nothing is resampled. On a
 wired network, following the AVIO's clock, a stream sent from the card's
 outputs and received back onto its inputs came back bit for bit from the
 lock to the end of a ten-minute run, with the AVIO's own stream received
-beside it. On the card installed so far its clock only moves while a program
+beside it, and again for an hour on battery (no resync, no packet lost or
+late), on the plug-in installed on 2026-12-12. On the card installed so far its clock only moves while a program
 uses the card, so the command locks only then; a build whose clock always
 runs is made and tested in process but not yet installed. On the Wi-Fi network tried, the PTP lock was
 too noisy for the card to follow and sends stayed silent. The card's shared

@@ -25,7 +25,7 @@ status) cannot be done while the adapter is on the Linux machine.
 | Follow the AVIO's PTP clock | Pass. Locks in a few seconds; jitter 40-100 µs with the USB adapter and kernel arrival timestamps. The AVIO announces priority 249/120, class 248. |
 | Find its stream over SAP | Pass. Listed as L24/48000/2, 1 ms, port 5004, group 239.69.x.x. |
 | Receive it with a tone playing into the AVIO, 45 s | Pass. 44,980 packets, none lost, late or reordered, no gaps; PTP jitter 25-33 µs. The received tone is 1000.0000 Hz at -20.0 dBFS with no breaks. The AVIO's USB side is 16-bit, so a 24-bit file is rounded on the way in. |
-| Send to the AVIO | Open. Paradiso's announcement is on the wire and well formed, but Dante Controller did not list it. See "Known problems". |
+| Send to the AVIO | Open. Dante Controller lists Paradiso's stream as an AES67 transmitter when it uses the wired interface and a send is running (seen 2026-12-13 with `paradiso card --send`). The AVIO playing a stream sent from the Mac is still unchecked. See "Known problems". |
 
 Not yet checked on macOS: the AVIO accepting our stream, clock roles, long
 runs.
@@ -62,11 +62,14 @@ checks are those under "The checks, in order".
   PoE off on the AVIO's switch port, so the computer powers it. It then
   appears as "Dante USB I/O Module". Expect the same on Linux; check with
   `lsusb` and `aplay -l`.
-- **Dante Controller did not list Paradiso's stream.** Found so far: with
-  both Wi-Fi and the wired adapter up, Dante Controller on the Mac had
-  joined the announcement group (239.255.255.255, port 9875) on Wi-Fi
-  only, so it never heard announcements made on the wired network. Not
-  yet confirmed as the whole cause. Compared with the AVIO's own
+- **Dante Controller did not list Paradiso's stream** (on the Mac, at
+  first). It does list it, as an AES67 transmitter, when Dante Controller
+  uses the wired interface and a send is running (seen 2026-12-13 with
+  `paradiso card --send`). The AVIO playing a stream sent from the Mac is
+  still unchecked. Found before that: with both Wi-Fi and the wired adapter
+  up, Dante Controller on the Mac had joined the announcement group
+  (239.255.255.255, port 9875) on Wi-Fi only, so it never heard
+  announcements made on the wired network. Compared with the AVIO's own
   announcement, ours differs only in lacking `a=keywds:Dante` and an `i=`
   line, in attribute order, and in ending lines with LF or CRLF.
 - **Send timing is uneven on the Mac.** Most seconds the worst packet
