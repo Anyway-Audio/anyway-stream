@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! Paradiso sound card: the Core Audio plug-in (an AudioServerPlugIn driver).
 //! One device (object 2) with one input stream (3) and one output stream (4),
 //! owned by the plug-in object (1).

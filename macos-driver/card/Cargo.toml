@@ -2,7 +2,7 @@
 name = "paradiso-card"
 version = "0.1.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
+license = "MPL-2.0"
 description = "Library for the program that owns the Paradiso virtual sound card"
 publish = false
 
