@@ -167,6 +167,11 @@ enum Command {
         /// builds with the `pipewire` feature)
         #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "Paradiso")]
         card: Option<String>,
+        /// With --card, how long each of the card's cycles is: the time
+        /// a program playing to it has to produce its audio, and delay
+        /// added to it. 1 leaves a program no room to wake late
+        #[arg(long, value_name = "MS", default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..=20))]
+        card_cycle_ms: u32,
         /// Stop after this long (default: until Ctrl-C)
         #[arg(long)]
         seconds: Option<u64>,
@@ -292,10 +297,14 @@ fn run(cli: Cli) -> Result<()> {
             input_device,
             capture_delay_ms,
             card,
+            card_cycle_ms,
             seconds,
         } => {
             let source = if let Some(name) = card {
-                Source::Card { name }
+                Source::Card {
+                    name,
+                    cycle_ms: card_cycle_ms,
+                }
             } else if input || input_device.is_some() {
                 Source::Input {
                     device: input_device,
@@ -876,6 +885,8 @@ enum Source {
     /// What programs play to a card this sender clocks (see [`card`]).
     Card {
         name: String,
+        /// The length of the card's cycle, in packets of one millisecond.
+        cycle_ms: u32,
     },
 }
 
@@ -916,18 +927,25 @@ impl PacketSource for InputSource {
 }
 
 /// A card in the sound server that runs when the sender says so: one
-/// cycle, and so one packet of audio, each time a packet is due.
+/// cycle, and so a few packets of audio, every few packets.
 struct CardSource {
     card: card::Card,
+    /// The length of a cycle, in packets.
+    cycle_packets: u32,
+    /// Packets still to go before the next cycle starts.
+    cycle_due: u32,
     peak: f32,
 }
 
 impl PacketSource for CardSource {
     fn fill(&mut self, frame: i64, _: &ClockModel, _: &MediaClock, samples: &mut [f32]) -> i64 {
-        // The block the last cycle produced was played "now" by the
-        // network's clock; then the next cycle starts.
+        // A packet of what an earlier cycle produced was played "now" by
+        // the network's clock; and every few packets the next cycle starts.
         self.card.feed.take(samples);
-        self.card.start_cycle();
+        if self.cycle_due == 0 && self.card.start_cycle() {
+            self.cycle_due = self.cycle_packets;
+        }
+        self.cycle_due = self.cycle_due.saturating_sub(1);
         self.peak = samples.iter().fold(self.peak, |p, s| p.max(s.abs()));
         frame
     }
@@ -1004,10 +1022,16 @@ fn send(
                 margin_frames: i32::MAX,
             }))
         }
-        Source::Card { name } => {
-            let card = card::start(&name, channels as usize, SAMPLE_RATE, FRAMES_PER_PACKET)?;
+        Source::Card { name, cycle_ms } => {
+            let (packet, cycle) = (FRAMES_PER_PACKET, FRAMES_PER_PACKET * cycle_ms);
+            let card = card::start(&name, channels as usize, SAMPLE_RATE, packet, cycle)?;
             eprintln!("Programs can play to {}", card.description);
-            Feeding::Card(CardSource { card, peak: 0.0 })
+            Feeding::Card(CardSource {
+                card,
+                cycle_packets: cycle_ms,
+                cycle_due: 0,
+                peak: 0.0,
+            })
         }
     };
 
@@ -1077,7 +1101,7 @@ fn send(
                     let level = level(source.peak);
                     source.peak = 0.0;
                     format!(
-                        " | card: {} packets without audio in time, {} blocks passed over, peak {level}",
+                        " | card: {} packets without audio in time, {} passed over, peak {level}",
                         source.card.feed.missed(),
                         source.card.feed.skipped()
                     )

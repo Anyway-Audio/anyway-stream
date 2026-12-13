@@ -238,13 +238,32 @@ elsewhere; the package itself was not installed or tried.)
 
 "Paradiso" then appears as an output in every program. It is a PipeWire
 stream that drives its graph (`PW_STREAM_FLAG_DRIVER`, `node.driver`,
-`priority.driver = 30000`, a forced quantum of 48 frames). The sender's
-loop, which already wakes when each packet is due by the network's
-clock, starts one cycle each time; the cycle hands back one packet's
-worth of audio, which goes out in the next packet with nothing
-resampled. If a cycle is late its packet is silence and the late block
-is passed over, so the audio never falls behind; both are counted in the
-status line.
+`priority.driver = 30000`, a forced quantum). The sender's loop, which
+already wakes when each packet is due by the network's clock, starts a
+cycle every few packets; the cycle hands back that many packets' worth
+of audio, which goes out a packet at a time, one cycle later, with
+nothing resampled. If a cycle is later than that its packets are silence
+and the late audio is passed over, so the audio never falls behind; both
+are counted in the status line.
+
+The cycle is 5 ms unless `--card-cycle-ms` says otherwise (1 to 20). The
+first version ran a cycle for every packet, 1 ms, and the measurements
+below were made that way. That leaves a program playing to the card
+under a millisecond to produce its audio, and one late wake-up is a
+millisecond of silence: with the laptop doing other things (a browser
+playing audio, another stream being received), `pw-play` missed a cycle
+once or twice a minute, shown by PipeWire's own error count for it and
+by the recording. Two minutes at a time, a free-running sender (one
+1 ms run followed PTP), the tone received into a file:
+
+| Cycle | Silences in the recording | Errors PipeWire counted for the player | THD+N |
+|---|---|---|---|
+| 1 ms (five runs, one of them 1 minute) | 1 to 3 in each | 4 in each of the three runs where it was logged | -41 and -55 dB over the whole file, in the two runs where it was measured |
+| 5 ms (two runs) | none | none | -129.4 dB |
+
+The card's own count of packets without audio does not see these: the
+cycle ran, and the player's part of it was silence. A longer cycle adds
+its length, less a millisecond, to the delay.
 
 Measured over loopback with a free-running sender, `pw-play` as the
 program, the same laptop as above:
@@ -267,18 +286,53 @@ waits for the stream to report that it is running; 30 starts in a row
 were then clean. Not reported to PipeWire yet, and a change of format
 while running has not been tried.
 
+**Timed by a real PTP grandmaster (2026-12-12).** The sender followed a
+Dante AVIO adapter as grandmaster over wired Ethernet (software
+timestamps; this network card has no hardware clock), and so the card
+ran at the AVIO's rate, not the laptop's. `pw-play` played a 1 kHz tone
+at -20 dBFS into the card, and `paradiso receive` on the same machine
+wrote the stream to a file. Two runs:
+
+| | 90 s | 60 s |
+|---|---|---|
+| Packets received | 90,003, none lost, late or reordered | 60,007, none lost, late or reordered |
+| Packets the card had no audio for in time | 0 | 0 |
+| Blocks passed over | 0 | 0 |
+| Clock offset from the laptop, once settled | -13.3 to -1.4 ppm | about -7 to -13 ppm |
+| Tone received | -20.00 dBFS, THD+N -129.4 dB | 1000.00000 Hz, -20.00 dBFS, THD+N -129.5 dB |
+| Send lateness once settled | 0.002 to 0.03 ms typical, 0.18 ms worst | 0.002 to 0.03 ms typical, 0.45 ms worst |
+
+So a program's audio reaches the wire sample for sample while the card
+is paced by a clock that is not the computer's: the tone's frequency,
+counted in the stream's own samples, is unchanged, and nothing was
+dropped or repeated to make up the rate difference. The 90 s run's
+frequency reading was limited by the measurement to within 0.006 Hz;
+the 60 s run used a finer one.
+
+What this does not show:
+
+- The rate difference here was small, about 10 ppm. The larger offsets
+  (150 to 200 ppm) were only tried in the trial above.
+- The receiver was Paradiso on the same machine. A Dante device playing
+  the card's stream has not been tried.
+- In these runs, for stretches of some seconds, packets left up to
+  0.7 ms late (up to about 200 of each second's 1000 over 0.25 ms). The
+  sender does the same with its test tone and no card, so it is not the
+  card: a processor core asleep between packets is slow to wake. Fixed
+  in #24; with that fix a third run of 60 s had no late packets
+  (worst 0.22 ms) and the same tone figures. Nothing was lost by the
+  receiver in any run.
+
 Not done or not known:
 
-- Timed by a real PTP grandmaster. Only the free-running clock was
-  tried, which is this machine's own; the trial above is the evidence
-  that an outside rate is followed.
 - The recording direction (a card programs can record a network stream
   from), and more than one card.
 - Real sound cards in the same graph: whether their audio is clean while
   following the card, and the graph's `rate_diff`, which is still not
   filled in.
-- A quantum of 48 frames makes every program playing to the card run a
-  1 ms cycle. No load was measured.
+- The 5 ms cycle was tried for four minutes with one player. Heavier
+  programs, a loaded machine and other cycle lengths are untried, and
+  the delay it adds was not measured again.
 - More than two channels are placed as AUX0 upward; untried.
 - macOS has no equivalent here.
 

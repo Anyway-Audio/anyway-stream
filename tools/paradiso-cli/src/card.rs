@@ -5,67 +5,102 @@
 //! due by the network's clock, so programs run at the network's rate and
 //! their samples go into packets untouched, with nothing resampled.
 //!
-//! Each cycle hands over one packet's worth of audio. [`Feed`] is the
-//! sender's side of that hand-over.
+//! A cycle hands over a few packets' worth of audio: one packet's worth
+//! would leave a program no time to be late in. [`Feed`] is the sender's
+//! side of that hand-over.
 
 use paradiso::ring::RingReader;
 
-/// Takes the card's audio one block per packet.
+/// Takes the card's audio one packet at a time.
 ///
-/// The card writes a block for every cycle the sender starts, so there is
-/// normally exactly one new block each time. If a cycle ran late there is
-/// none: that packet is silence, and the late block is passed over when
-/// the next arrives, so the audio never falls further behind.
+/// The card writes one cycle of audio for every cycle the sender starts,
+/// and a cycle is a whole number of packets long. The feed stays one
+/// cycle behind the card, so a cycle has until the next one starts to
+/// finish: a program that wakes late within that time costs nothing.
+///
+/// If a cycle is later still, its packets go out as silence. Afterwards
+/// the audio that came too late is passed over, so the feed never falls
+/// further behind the card than it began.
 pub struct Feed {
     reader: RingReader,
-    block: u32,
+    packet: u32,
+    cycle: u32,
     next: Option<u32>,
+    /// Packets of silence still to send before reading again.
+    wait: u32,
+    started: bool,
     missed: u64,
     skipped: u64,
 }
 
 impl Feed {
+    /// A feed of packets of `packet_frames` from a card whose cycle is
+    /// `cycle_frames`, a multiple of that.
     // Only a card makes one, and not every build has a card.
     #[cfg_attr(not(all(target_os = "linux", feature = "pipewire")), allow(dead_code))]
-    pub fn new(reader: RingReader, block_frames: u32) -> Self {
+    pub fn new(reader: RingReader, packet_frames: u32, cycle_frames: u32) -> Self {
         Feed {
             reader,
-            block: block_frames,
+            packet: packet_frames,
+            cycle: cycle_frames.max(packet_frames),
             next: None,
+            wait: 0,
+            started: false,
             missed: 0,
             skipped: 0,
         }
     }
 
-    /// Fills `out` (one block, interleaved) with the newest block the card
-    /// has finished, or silence when there is no new one.
+    /// Fills `out` (one packet, interleaved) with the card's next audio,
+    /// or silence when it is not there in time.
     pub fn take(&mut self, out: &mut [f32]) -> bool {
         let Some(head) = self.reader.head() else {
             out.fill(0.0);
             return false;
         };
-        // The first block taken is the newest there is.
-        let next = *self.next.get_or_insert(head.wrapping_sub(self.block));
-        let waiting = head.wrapping_sub(next) as i32 / self.block as i32;
-        if waiting < 1 {
+        // A cycle's first packet goes out one cycle after the cycle was
+        // started: the rest of the cycle that is under way is waited out.
+        let spare = self.cycle / self.packet - 1;
+        let next = match self.next {
+            Some(next) => next,
+            None => {
+                // Start with the newest cycle there is.
+                self.wait = spare;
+                *self.next.insert(head.wrapping_sub(self.cycle))
+            }
+        };
+        if self.wait > 0 {
+            self.wait -= 1;
+            self.missed += self.started as u64;
             out.fill(0.0);
-            self.missed += 1;
             return false;
         }
-        let passed_over = waiting as u32 - 1;
+        self.started = true;
+        let waiting = head.wrapping_sub(next) as i32;
+        if waiting < self.packet as i32 {
+            // The cycle is late. Wait it out again, to be a whole cycle
+            // behind once more.
+            self.missed += 1;
+            self.wait = spare;
+            out.fill(0.0);
+            return false;
+        }
+        // More than this is waiting only if the feed has fallen behind.
+        let most = (2 * self.cycle - self.packet) as i32;
+        let passed_over = (waiting - most).max(0).unsigned_abs().div_ceil(self.packet);
         self.skipped += passed_over as u64;
-        let at = next.wrapping_add(passed_over * self.block);
+        let at = next.wrapping_add(passed_over * self.packet);
         self.reader.read(at, out);
-        self.next = Some(at.wrapping_add(self.block));
+        self.next = Some(at.wrapping_add(self.packet));
         true
     }
 
-    /// Packets sent as silence because the card's block was not ready.
+    /// Packets sent as silence because the card's audio was not ready.
     pub fn missed(&self) -> u64 {
         self.missed
     }
 
-    /// Blocks passed over because they arrived too late to send.
+    /// Packets of audio passed over because they came too late to send.
     pub fn skipped(&self) -> u64 {
         self.skipped
     }
@@ -89,7 +124,13 @@ impl Card {
 }
 
 #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
-pub fn start(_name: &str, _channels: usize, _rate: u32, _block: u32) -> Result<Card, String> {
+pub fn start(
+    _name: &str,
+    _channels: usize,
+    _rate: u32,
+    _packet: u32,
+    _cycle: u32,
+) -> Result<Card, String> {
     Err(
         "this build has no PipeWire sound card. On Linux, build with \
          `--features pipewire`"
@@ -157,9 +198,16 @@ mod pw {
     }
 
     /// Makes a card called `name` that programs can play to, with
-    /// `channels` channels at `rate`, handing over `block` frames a cycle.
-    pub fn start(name: &str, channels: usize, rate: u32, block: u32) -> Result<Card, String> {
-        // A second of audio: far more than the one block ever waiting.
+    /// `channels` channels at `rate`. It hands over `cycle` frames each
+    /// cycle, to go out in packets of `packet` frames.
+    pub fn start(
+        name: &str,
+        channels: usize,
+        rate: u32,
+        packet: u32,
+        cycle: u32,
+    ) -> Result<Card, String> {
+        // A second of audio: far more than the two cycles ever waiting.
         let (writer, reader) = ring(channels, rate as usize);
         let (ready, started) = mpsc::channel();
         let (stop, stopped) = pw::channel::channel::<()>();
@@ -173,7 +221,7 @@ mod pw {
                     &node_name,
                     channels,
                     rate,
-                    block,
+                    cycle,
                     writer,
                     is_streaming,
                     &ready,
@@ -187,10 +235,11 @@ mod pw {
             .recv()
             .map_err(|_| "the card's thread stopped".to_owned())??;
         Ok(Card {
-            feed: Feed::new(reader, block),
+            feed: Feed::new(reader, packet, cycle),
             description: format!(
                 "\"{name}\", a PipeWire output at {rate} Hz, {channels} channels, \
-                 {block} frames a cycle"
+                 {} ms a cycle",
+                cycle as f64 * 1e3 / rate as f64
             ),
             stream: stream as *mut pw::sys::pw_stream,
             streaming,
@@ -331,7 +380,7 @@ mod tests {
     #[test]
     fn each_block_comes_out_once_in_order_and_unchanged() {
         let (mut writer, reader) = ring(1, 64);
-        let mut feed = Feed::new(reader, BLOCK);
+        let mut feed = Feed::new(reader, BLOCK, BLOCK);
         for index in 0..5 {
             write(&mut writer, index);
             let first = (index * BLOCK) as f32;
@@ -346,7 +395,7 @@ mod tests {
     #[test]
     fn before_the_card_has_written_anything_there_is_silence() {
         let (_writer, reader) = ring(1, 64);
-        let mut feed = Feed::new(reader, BLOCK);
+        let mut feed = Feed::new(reader, BLOCK, BLOCK);
         assert_eq!(take(&mut feed), (false, vec![0.0; 4]));
         // Waiting for the card to start is not a fault.
         assert_eq!(feed.missed(), 0);
@@ -355,7 +404,7 @@ mod tests {
     #[test]
     fn a_late_block_costs_one_silent_packet_and_is_then_passed_over() {
         let (mut writer, reader) = ring(1, 64);
-        let mut feed = Feed::new(reader, BLOCK);
+        let mut feed = Feed::new(reader, BLOCK, BLOCK);
         write(&mut writer, 0);
         assert!(take(&mut feed).0);
 
@@ -381,8 +430,72 @@ mod tests {
         for index in 0..3 {
             write(&mut writer, index);
         }
-        let mut feed = Feed::new(reader, BLOCK);
+        let mut feed = Feed::new(reader, BLOCK, BLOCK);
         assert_eq!(take(&mut feed), (true, vec![8.0, 9.0, 10.0, 11.0]));
         assert_eq!((feed.missed(), feed.skipped()), (0, 0));
+    }
+
+    /// A card whose cycle is three packets long, with a sender that takes
+    /// a packet every tick and starts a cycle every third. `done` says how
+    /// many ticks after its start each cycle's audio is there.
+    fn run_cycles(ticks: u32, done: impl Fn(u32) -> u32) -> (Vec<f32>, Feed) {
+        const CYCLE: u32 = 3 * BLOCK;
+        let (mut writer, reader) = ring(1, 256);
+        let mut feed = Feed::new(reader, BLOCK, CYCLE);
+        let mut sent = Vec::new();
+        for tick in 0..ticks {
+            // Cycles finish between packets, before the next is taken.
+            for cycle in 0..=tick / 3 {
+                if cycle * 3 + done(cycle) == tick {
+                    let first = cycle * CYCLE;
+                    let samples: Vec<f32> =
+                        (first..first + CYCLE).map(|f| 1.0 + f as f32).collect();
+                    writer.put(first, &samples);
+                }
+            }
+            sent.extend(take(&mut feed).1);
+        }
+        (sent, feed)
+    }
+
+    /// What was sent once the first sound came out.
+    fn heard(sent: &[f32]) -> &[f32] {
+        let start = sent.iter().position(|&s| s != 0.0).unwrap_or(sent.len());
+        &sent[start..]
+    }
+
+    #[test]
+    fn a_long_cycle_goes_out_a_packet_at_a_time_in_order() {
+        let (sent, feed) = run_cycles(60, |_| 1);
+        let heard = heard(&sent);
+        assert!(heard.len() >= 50 * BLOCK as usize);
+        assert_eq!(heard[0], 1.0);
+        assert!(heard.windows(2).all(|pair| pair[1] == pair[0] + 1.0));
+        assert_eq!((feed.missed(), feed.skipped()), (0, 0));
+    }
+
+    #[test]
+    fn a_cycle_that_takes_most_of_its_time_costs_nothing() {
+        // Every cycle is ready only as the next one starts, and one in
+        // four only just before its audio is due.
+        let (sent, feed) = run_cycles(90, |cycle| if cycle % 4 == 2 { 3 } else { 2 });
+        let heard = heard(&sent);
+        assert!(heard.len() >= 75 * BLOCK as usize);
+        assert!(heard.windows(2).all(|pair| pair[1] == pair[0] + 1.0));
+        assert_eq!((feed.missed(), feed.skipped()), (0, 0));
+    }
+
+    #[test]
+    fn a_cycle_later_than_its_time_costs_silence_and_the_feed_gets_back_in_step() {
+        // Cycle 5 takes three cycles' time; the rest are prompt.
+        let (sent, feed) = run_cycles(120, |cycle| if cycle == 5 { 9 } else { 1 });
+        assert!(feed.missed() > 0);
+        assert!(feed.skipped() > 0);
+        // By the end it is in order again, and no further behind the card
+        // than a run with nothing late.
+        let (clean, _) = run_cycles(120, |_| 1);
+        let tail = sent.len() - 30 * BLOCK as usize;
+        assert!(sent[tail..].windows(2).all(|pair| pair[1] == pair[0] + 1.0));
+        assert_eq!(sent[tail..], clean[tail..]);
     }
 }
