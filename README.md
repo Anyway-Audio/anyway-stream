@@ -74,9 +74,12 @@ play in step with other devices, and does not try to. The same clock is
 used on its own account when a stream names no PTP clock, when no lock
 comes, or when the lock is too noisy to trust. Lost audio is faded at
 its edges rather than cut, and counted. Tested by simulation (jitter,
-bursts, bunched delivery, loss, a sender that pauses or steps) and, for
-recording only, between two processes on one machine. Playing it on a
-sound card, and real Wi-Fi, are untried.
+bursts, bunched delivery, loss, a sender that pauses or steps) and across
+real Wi-Fi from one device to one laptop's speakers: five minutes on
+6 GHz with no packet lost, at a delay of 120 to 230 ms. It needs the 5 or
+6 GHz band and an access point that sends multicast to each client
+separately; see [docs/hardware-testing.md](docs/hardware-testing.md).
+Runs of an hour, and measurement through it, are untried.
 
 RAVENNA sessions are found over multicast DNS and their descriptions
 fetched over RTSP, so `discover` and `receive` see devices that do not
