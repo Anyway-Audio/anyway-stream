@@ -1324,7 +1324,6 @@ fn io_starting_and_stopping_under_the_ticker_loses_and_doubles_no_period() {
     let r = m.region();
     let tpf = host_ticks_per_second() / 48_000.0;
     let p = period_ticks();
-    let began = Instant::now();
     let done = AtomicBool::new(false);
     // The host time the card reads, stored before the card's is moved: read
     // after a zero timestamp, it is never earlier than the host time that
@@ -1334,7 +1333,12 @@ fn io_starting_and_stopping_under_the_ticker_loses_and_doubles_no_period() {
     let steps_before = ticker_counts_for_tests().1;
     // True from just after IO starts to just before it stops.
     let io_on = AtomicBool::new(false);
-    let steps = 50_000u64;
+    // Six threads here never sleep (three askers, the toggler, the ticker
+    // and this one): with fewer cores each move waits its turn, so fewer
+    // moves are made. No bound on the whole test's time: each move has its
+    // own deadline below, and the rest would measure the machine.
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let steps = if cores >= 6 { 50_000u64 } else { 10_000u64 };
     // Most moves cross a period boundary, so most claims step the clock.
     let at = |i: u64| start + (i as f64 * 0.9 * p) as u64;
     let (seen, toggles) = std::thread::scope(|s| {
@@ -1434,7 +1438,6 @@ fn io_starting_and_stopping_under_the_ticker_loses_and_doubles_no_period() {
     // The ticker did its share of the stepping (about a fifth of the
     // moves in practice).
     assert!(ticker_steps > steps / 20, "the ticker stepped the clock only {ticker_steps} times");
-    assert!(began.elapsed() < Duration::from_secs(30), "took {:?}", began.elapsed());
 }
 
 #[test]
