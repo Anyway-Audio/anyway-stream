@@ -14,11 +14,22 @@
 //!
 //! The same loop runs the other way for capture (see [`crate::capture`]):
 //! the source is then the sound card's audio and the output is the stream.
+//!
+//! Every output frame is counted as it is made, as audio or as silence,
+//! and each run of silence is logged (see [`crate::delivery`] and
+//! [`Playout::delivery`]). That counting changes nothing that is played.
 
+use std::sync::Arc;
+
+use crate::delivery::{Accountant, DeliveryLog, FrameState};
 use crate::resample::{SincKernel, TAPS};
 
 /// Audio that can be read by frame number: a received stream by RTP
 /// timestamp, or captured audio by the sound card's frame count.
+///
+/// Only `read_frames` is required. The rest let a playout count what it
+/// played (see [`crate::delivery`]); a source that leaves them as they
+/// are is taken to be audio throughout, with nothing late and no restart.
 pub trait FrameSource {
     /// Copies the frames starting at `position` into `out` (interleaved),
     /// with silence for any that are not held.
@@ -29,6 +40,36 @@ pub trait FrameSource {
     /// tell marks none.
     fn lost_frames(&mut self, _position: u32, lost: &mut [bool]) {
         lost.fill(false);
+    }
+
+    /// [`FrameSource::read_frames`], also saying in `marks` (one entry
+    /// for each frame of `out`) what each frame was. It must give the same
+    /// audio as `read_frames`. By default every frame is audio.
+    fn read_frames_marked(&mut self, position: u32, out: &mut [f32], marks: &mut [FrameState]) {
+        self.read_frames(position, out);
+        marks.fill(FrameState::Audio);
+    }
+
+    /// Every frame before `end` has been played. By default, nothing.
+    fn played_to(&mut self, _end: u32) {}
+
+    /// Of the `frames` frames from `position`, how many the source holds
+    /// now as (received, never received), of those it still keeps track
+    /// of; `None` if it cannot tell.
+    fn arrivals(&mut self, _position: u32, _frames: u32) -> Option<(u32, u32)> {
+        None
+    }
+
+    /// How many times the stream has restarted, and one past its newest
+    /// frame when it last did. By default never.
+    fn restarts(&mut self) -> (u64, Option<u32>) {
+        (0, None)
+    }
+
+    /// Frames stored after they had been played, since the source was
+    /// made. By default none.
+    fn arrived_late_frames(&mut self) -> u64 {
+        0
     }
 }
 
@@ -124,6 +165,9 @@ pub struct Playout {
     /// lost.
     counted: Option<(u32, bool)>,
     stats: PlayoutStats,
+    /// What each frame read for the block was.
+    marks: Vec<FrameState>,
+    accountant: Accountant,
 }
 
 impl Playout {
@@ -147,11 +191,48 @@ impl Playout {
             fade_frames: stream_rate as usize / 1000,
             counted: None,
             stats: PlayoutStats::default(),
+            marks: Vec::with_capacity(RESERVED_FRAMES),
+            accountant: Accountant::new(device_rate as u64 / 50),
         }
+    }
+
+    /// Counts runs of silence of `frames` device frames or more in
+    /// [`crate::delivery::DeliveryCounts::long_runs`], instead of the
+    /// default, 20 ms at the device's rate. It makes the playout a new
+    /// [`DeliveryLog`]: call it before [`Playout::delivery`] and before
+    /// rendering.
+    pub fn with_long_run_threshold(mut self, frames: u64) -> Self {
+        self.accountant = Accountant::new(frames);
+        self
     }
 
     pub fn stats(&self) -> PlayoutStats {
         self.stats
+    }
+
+    /// Where this playout publishes what it hands to the card: every
+    /// output frame counted once as audio or silence, and each run of
+    /// silence (see [`crate::delivery`]). Readable from any thread.
+    pub fn delivery(&self) -> Arc<DeliveryLog> {
+        self.accountant.log()
+    }
+
+    /// Counts `frames` device frames that the caller plays as silence
+    /// without rendering (while the card is being learned, or before there
+    /// is a clock), the first due at the converter at `play_local_ns`.
+    /// They belong to the run of silence under way, or begin one. Changes
+    /// nothing about what is rendered next.
+    pub fn deliver_silence(&mut self, frames: usize, play_local_ns: Option<i64>) {
+        self.accountant.silent(frames as u64, None, play_local_ns);
+        self.accountant.publish();
+    }
+
+    /// Ends the run of silence under way, if one is, as
+    /// [`crate::delivery::SilenceCause::Stopped`]: for a playout that is
+    /// about to stop for good.
+    pub fn end_silence(&mut self) {
+        self.accountant.stop();
+        self.accountant.publish();
     }
 
     /// Jumps to the next block's target instead of steering toward it,
@@ -170,12 +251,39 @@ impl Playout {
     /// that belongs at `target`: the source position, as a whole frame and
     /// a fraction, that should be playing when this block's first frame is.
     pub fn render<S: FrameSource>(&mut self, source: &mut S, target: (u32, f64), out: &mut [f32]) {
+        self.render_inner(source, target, out, None);
+    }
+
+    /// [`Playout::render`], told the local time ([`crate::net::local_now_ns`]'s
+    /// clock) at which the block's first frame reaches the converter, so
+    /// that each run of silence says when it began. Renders exactly the
+    /// same audio.
+    pub fn render_timed<S: FrameSource>(
+        &mut self,
+        source: &mut S,
+        target: (u32, f64),
+        out: &mut [f32],
+        play_local_ns: i64,
+    ) {
+        self.render_inner(source, target, out, Some(play_local_ns));
+    }
+
+    fn render_inner<S: FrameSource>(
+        &mut self,
+        source: &mut S,
+        target: (u32, f64),
+        out: &mut [f32],
+        play_local_ns: Option<i64>,
+    ) {
         let channels = self.channels;
         let frames = out.len() / channels;
         if frames == 0 {
             return;
         }
         let block_s = frames as f64 / self.device_rate;
+        self.accountant.set_restarts(source.restarts());
+        self.accountant
+            .set_arrived_late(source.arrived_late_frames());
 
         // How far the read position is from where it should be.
         let error_s = self.position.map(|(whole, fraction)| {
@@ -204,6 +312,7 @@ impl Playout {
                 if self.position.is_some() {
                     self.stats.resyncs += 1;
                 }
+                self.accountant.jumped();
                 self.smoothed_error_s = 0.0;
                 self.counted = None;
                 target
@@ -222,7 +331,8 @@ impl Playout {
         let source_frames = end.ceil() as usize + TAPS;
         self.block.resize(source_frames * channels, 0.0);
         let first = whole.wrapping_sub((TAPS / 2 - 1) as u32);
-        source.read_frames(first, &mut self.block);
+        self.marks.resize(source_frames, FrameState::Audio);
+        source.read_frames_marked(first, &mut self.block, &mut self.marks);
 
         // Lost audio, looked for a fade's length either side of what was
         // read so that a gap just before or after this block still ramps.
@@ -254,7 +364,35 @@ impl Playout {
             self.kernel.interpolate(source, channels, at - base, frame);
         }
 
+        // What was played, frame by frame: each output frame is what the
+        // stream frame at (or just before) its read position was.
+        for index in 0..frames {
+            let at = fraction + index as f64 * step;
+            let base = at.floor() as usize;
+            let media = whole.wrapping_add(base as u32);
+            match self.marks[base + TAPS / 2 - 1] {
+                FrameState::Audio => {
+                    let arrivals = match self.accountant.open_range() {
+                        Some((from, end)) => source.arrivals(from, end.wrapping_sub(from)),
+                        None => None,
+                    };
+                    self.accountant.audio(media, arrivals);
+                }
+                _ => {
+                    // The time is wanted only by a run's first frame.
+                    let local_ns = match self.accountant.in_silence() {
+                        true => None,
+                        false => play_local_ns
+                            .map(|ns| ns + (index as f64 * 1e9 / self.device_rate).round() as i64),
+                    };
+                    self.accountant.silent(1, Some(media), local_ns);
+                }
+            }
+        }
+
         self.position = Some((whole.wrapping_add(end.floor() as u32), end - end.floor()));
+        source.played_to(whole.wrapping_add(end.floor() as u32));
+        self.accountant.publish();
         self.stats.error_frames = self.smoothed_error_s * self.stream_rate;
         self.stats.correction_ppm = correction * 1e6;
     }
@@ -419,7 +557,7 @@ impl LinkOffset {
     /// keeps arriving: a stream that has stopped, or a burst of lost
     /// packets, is late however large the offset, and raising for it would
     /// leave playout needlessly far behind for good. So the offset is
-    /// raised after [`LATE_MS`] of blocks that were all late and through
+    /// raised after 20 ms (`LATE_MS`) of blocks that were all late and through
     /// which audio arrived at close to its usual rate, by the worst of them.
     pub fn after_block(
         &mut self,
@@ -601,6 +739,89 @@ mod tests {
         assert!(step < 0.05, "step {step}");
         assert!(out[500].abs() < 0.01, "the gap is silent: {}", out[500]);
         assert!((out[300] - 1.0).abs() < 0.01 && (out[700] - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn what_is_played_is_counted_and_a_jump_in_silence_is_a_resync() {
+        use crate::delivery::SilenceCause;
+        let mut source = steady_ring(20_000, &[]);
+        let mut playout = Playout::new(1, 48_000, 48_000);
+        let log = playout.delivery();
+        let mut out = vec![0.0; 480];
+        // The card being learned: silence, not rendered.
+        playout.deliver_silence(960, Some(0));
+        playout.render_timed(&mut source, (12_000, 0.0), &mut out, 20_000_000);
+        // Past the newest frame received, then a jump back to audio.
+        playout.render(&mut source, (19_800, 0.0), &mut out);
+        playout.render(&mut source, (20_280, 0.0), &mut out);
+        playout.render(&mut source, (15_000, 0.0), &mut out);
+        assert_eq!(playout.stats().resyncs, 2);
+        let counts = log.counts();
+        assert_eq!(counts.delivered_frames, 960 + 4 * 480);
+        assert_eq!(counts.silent_frames, 960 + 280 + 480);
+        assert_eq!(counts.open, None);
+        let mut runs = log.cursor();
+        let first = runs.next_run().unwrap();
+        assert_eq!(
+            (
+                first.cause,
+                first.start_frame,
+                first.frames,
+                first.media_start
+            ),
+            (SilenceCause::NotStarted, 0, 960, None)
+        );
+        assert_eq!(first.start_local_ns, Some(0));
+        let second = runs.next_run().unwrap();
+        assert_eq!(second.cause, SilenceCause::Resync);
+        assert_eq!(
+            (second.start_frame, second.frames, second.media_start),
+            (960 + 480 + 200, 280 + 480, Some(20_000))
+        );
+        assert_eq!(second.media_frames, 0, "not one range");
+        assert_eq!(runs.next_run(), None);
+        // Each output frame is counted once, however the audio is read.
+        assert_eq!(counts.audio_frames, 480 + 200 + 480);
+    }
+
+    #[test]
+    fn a_long_run_is_20_ms_at_the_devices_rate_unless_the_host_says() {
+        assert_eq!(
+            Playout::new(2, 48_000, 44_100)
+                .delivery()
+                .long_run_threshold(),
+            882
+        );
+        assert_eq!(
+            Playout::new(2, 48_000, 96_000)
+                .delivery()
+                .long_run_threshold(),
+            1920
+        );
+        let playout = Playout::new(2, 48_000, 48_000).with_long_run_threshold(240);
+        assert_eq!(playout.delivery().long_run_threshold(), 240);
+        assert_eq!(playout.delivery().counts().long_run_threshold, 240);
+    }
+
+    #[test]
+    fn a_source_that_cannot_tell_is_all_audio() {
+        // Capture's source says nothing of its frames.
+        struct Plain;
+        impl FrameSource for Plain {
+            fn read_frames(&mut self, _position: u32, out: &mut [f32]) {
+                out.fill(0.0);
+            }
+        }
+        let mut playout = Playout::new(2, 44_100, 48_000);
+        let mut out = vec![0.0; 2 * 512];
+        for block in 0..10 {
+            playout.render(&mut Plain, (block * 470, 0.0), &mut out);
+        }
+        let counts = playout.delivery().counts();
+        assert_eq!(
+            (counts.audio_frames, counts.silent_frames, counts.runs),
+            (5120, 0, 0)
+        );
     }
 
     #[test]

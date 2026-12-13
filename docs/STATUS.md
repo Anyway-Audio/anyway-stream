@@ -37,6 +37,7 @@ through a pull request, what it has in flight. Last updated 2026-12-13.
 | Paradiso | #42 `docs-and-pins` | exact pins; README and hardware notes brought up to date | CI running |
 | Paradiso | #44 `card-overnight` | Mac card: its clock runs with no program open (installed and measured on the bench Mac), command hardening, safer `install.sh` | open, ready for review |
 | Paradiso | #45 `card-bridge` (draft, on top of #44) | new crate `paradiso-card-bridge`: the card command's bridge as a library a host drives, feeds and sends added and removed while running; the plug-in's version property | 6 of 8 tasks done; the command moves onto it next |
+| Paradiso | `receive-silence` (local) | exact receive reporting for Cielo: what each feed played, runs of silence with start and cause, loss told from restarts, read without the receiver's lock; additive, for the release after 0.1.0-alpha.4 | written, reviewed, fixed and tested; not pushed |
 | Paradiso | `linux-card` (local) | `paradiso card` on Linux, tasks 1 and 4 of the plan below | being written |
 | Cielo | #8 `ci-and-pins` | CI, sign-off check, exact pins; first build on Linux passed | CI running |
 | Primo Mobile | #9 `ci` | CI running `scripts/check.sh`, sign-off check | CI running |
@@ -134,6 +135,37 @@ would let a send that should be refused go out, so callers should not rely
 on `link_kind` for those. To run it again:
 
     cargo test -p paradiso --lib link_kind_of_every_interface -- --ignored --nocapture
+
+## Added, not breaking: what was played (`receive-silence`)
+
+For Cielo's dropout history, which estimates today. On the branch, for
+the release after 0.1.0-alpha.4; nothing published or pinned changes:
+
+- `PlayerStats::delivery()` counts every device frame a feed handed to
+  the card once, as audio or silence, at the point it was made; the
+  numbers do not depend on the block size. `PlayerStats::silence_runs()`
+  gives each run of silence once it ends: `start_frame` and `frames` in
+  device frames, `start_local_ns`, `media_start` (RTP timestamp),
+  `late_frames` and `missing_frames` as known when it ended, a `cause`
+  and an `index` with none skipped (a reader that falls more than 64
+  behind is told how many it missed). `delivery().open` is the run still
+  under way.
+- `ReceiveSession::counts()`: `lost` without restarts or duplicates in it
+  (an outage of any length is loss), `late` (kept, but after its audio
+  played), `duplicates`, `old_stream` (stragglers from before a restart),
+  and `ssrc_changes`, `sequence_restarts`, `timestamp_jumps`, `resets`.
+  No lock.
+- The recipe: count dropouts from the totals (`delivery().long_runs`,
+  runs of 20 ms or more at the card's rate, start-up left out); read the
+  log for when and why, polling at least every 250 ms to see every run
+  under heavy loss (50% loss is about 254 runs a second); a run's
+  `missing_frames` may still come, and `delivery().arrived_late_frames`
+  counts those that did, so silence = never came + arrived late;
+  `SenderRestart` runs are restarts, told apart on the receive side by
+  `ReceiveSession::counts()`.
+- Unchanged and still read by the engine: `ReceiverStats::lost` (wrong
+  across a restart, as documented), `underrun_frames` (frames read early,
+  not played as silence), `gaps` (runs, not time).
 
 ## `paradiso-dns` (plan 5b: discovery)
 

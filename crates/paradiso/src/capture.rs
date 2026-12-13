@@ -83,6 +83,12 @@ impl CaptureWriter {
 
 /// The sender's side of a capture buffer. A clone reads the same audio
 /// from its own position, and counts its own underruns from zero.
+///
+/// As a [`FrameSource`] it gives only `read_frames` and keeps the trait's
+/// other defaults: a [`crate::playout::Playout`] over it counts every
+/// frame as audio, so its delivery log (see [`crate::delivery`]) says
+/// nothing about frames read before they were captured, which come out
+/// as silence.
 #[derive(Clone)]
 pub struct CaptureReader {
     ring: RingReader,
