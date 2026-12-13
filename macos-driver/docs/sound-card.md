@@ -32,6 +32,8 @@ From `macos-driver/` (its own Cargo workspace):
     sudo "$PWD/install.sh"              # copies it to /Library/Audio/Plug-Ins/HAL, restarts Core Audio
     sudo "$PWD/uninstall.sh"            # removes it, restarts Core Audio
 
+`build.sh` builds the plug-in into `target/bundle`, a target directory nothing else uses (so a test build, which has the plug-in's test hooks, cannot replace the library before it is copied), and refuses the bundle, removing its binary, if that binary carries test-hook text ("a ticker panic for a test", "refused for a test") or exports anything but `ParadisoCard_Create`; `./build.sh --check FILE` runs that check alone.
+
 Installing and removing restart Core Audio, which stops all sound on the Mac
 for a moment. The card then shows as "Paradiso", 2 in and 2 out at 48 kHz, in
 every program and in `system_profiler SPAudioDataType`. It is there whether
