@@ -15,6 +15,12 @@
 //! reads the socket. Audio comes out through readers ([`Receiver::reader`])
 //! that any other thread can hold, a sound card's callback included: they
 //! share the ring without a lock (see [`crate::ring`]).
+//!
+//! What arrived is counted twice. [`ReceiverStats`] is the count kept since
+//! the first release, read through the receiver itself. [`ReceiveCounts`]
+//! tells loss from a sender's restart, finds duplicates and packets that
+//! came after their audio was played, and is published after each packet
+//! for a [`CountsReader`] on any thread.
 
 use std::sync::Arc;
 

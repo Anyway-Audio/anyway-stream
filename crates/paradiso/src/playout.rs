@@ -14,6 +14,10 @@
 //!
 //! The same loop runs the other way for capture (see [`crate::capture`]):
 //! the source is then the sound card's audio and the output is the stream.
+//!
+//! Every output frame is counted as it is made, as audio or as silence,
+//! and each run of silence is logged (see [`crate::delivery`] and
+//! [`Playout::delivery`]). That counting changes nothing that is played.
 
 use std::sync::Arc;
 

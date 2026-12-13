@@ -41,6 +41,37 @@ What changed in 0.1.0-alpha.4, for a user of the library:
   down to the device on Linux.
 - `PtpService::domain`; `CaptureReader` is `Clone`.
 
+What changes in the next release (0.1.0-alpha.5, not yet published), for
+a user of the library. Nothing is removed or changed in meaning:
+
+- `delivery`: a playout counts every device frame it hands to the card
+  once, as audio or as silence, whatever the block size and however far
+  ahead the resampler reads, and logs each run of silence with its start
+  (device frame, local time, stream timestamp), its length in device
+  frames, how many of its stream frames came late and how many never
+  came, and a cause: not started, packets lost, packets late, playout
+  jumped, sender restarted, stopped. The audio thread writes it without a
+  lock or an allocation; the last 64 runs are kept, and a reader that
+  falls behind is told how many it missed. `Playout::delivery`,
+  `render_timed`, `deliver_silence` and `end_silence`; for a feed,
+  `PlayerStats::delivery`, `silence_runs` and `delivery_log`.
+- `receiver::ReceiveCounts`: loss told from a sender's restart (new SSRC,
+  new sequence base, timestamps that jump), duplicates, and packets kept
+  that came after their audio was played. `ReceiveSession::counts` and
+  `counts_reader` read them without the lock the receiving thread takes
+  for each packet; `stats` still works and takes it.
+- `ReceiverStats::lost` and `reordered` are counted as before, which is
+  wrong across a sender restart (a jump of the sequence numbers counts up
+  to 32,767 lost, or, backwards, every packet as reordered and the loss as
+  0) and for duplicates; their documentation now says so.
+  `PlayerStats::underrun_frames` is, as before, frames read before they
+  arrived, not frames played as silence; `gaps` counts runs, not time.
+- `playout::FrameSource` has four new methods, each with a default, so a
+  source that has only `read_frames` builds and plays as before (its
+  frames all count as audio). The ring has `RingReader::read_marked`,
+  `arrivals`, `mark_played` and `restarts`, and `RingWriter::note_restart`
+  and `played`.
+
 | Crate | What it is |
 |---|---|
 | `crates/paradiso-proto` | Wire formats with no I/O and no dependencies: RTP, L16/L24 PCM, SDP (with the RFC 7273 clock attributes), SAP, PTPv2 messages, multicast DNS, RTSP DESCRIBE |

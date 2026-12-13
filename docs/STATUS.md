@@ -37,6 +37,7 @@ through a pull request, what it has in flight. Last updated 2026-12-13.
 | Paradiso | #42 `docs-and-pins` | exact pins; README and hardware notes brought up to date | CI running |
 | Paradiso | #44 `card-overnight` | Mac card: its clock runs with no program open (installed and measured on the bench Mac), command hardening, safer `install.sh` | open, ready for review |
 | Paradiso | #45 `card-bridge` (draft, on top of #44) | new crate `paradiso-card-bridge`: the card command's bridge as a library a host drives, feeds and sends added and removed while running; the plug-in's version property | 6 of 8 tasks done; the command moves onto it next |
+| Paradiso | `receive-silence` (local) | exact receive reporting for Cielo: what each feed played, runs of silence with start and cause, loss told from restarts, read without the receiver's lock; additive, for 0.1.0-alpha.5 | written and tested, not pushed |
 | Paradiso | `linux-card` (local) | `paradiso card` on Linux, tasks 1 and 4 of the plan below | being written |
 | Cielo | #8 `ci-and-pins` | CI, sign-off check, exact pins; first build on Linux passed | CI running |
 | Primo Mobile | #9 `ci` | CI running `scripts/check.sh`, sign-off check | CI running |
@@ -128,6 +129,29 @@ those, it would read `Wired`, and a send that should be refused on Wi-Fi
 would go out over it. To run it again:
 
     cargo test -p paradiso --lib link_kind_of_every_interface -- --ignored --nocapture
+
+## Added, not breaking: what was played (`receive-silence`)
+
+For Cielo's dropout history, which estimates today. On the branch, for
+0.1.0-alpha.5; nothing published or pinned changes:
+
+- `PlayerStats::delivery()` counts every device frame a feed handed to
+  the card once, as audio or silence, at the point it was made; the
+  numbers do not depend on the block size. `PlayerStats::silence_runs()`
+  gives each run of silence once it ends: `start_frame` and `frames` in
+  device frames, `start_local_ns`, `media_start` (RTP timestamp),
+  `late_frames` and `lost_frames`, a `cause` and an `index` with none
+  skipped (a reader that falls more than 64 behind is told how many it
+  missed). `delivery().open` is the run still under way.
+- `ReceiveSession::counts()`: `lost` without restarts or duplicates in it,
+  `late` (kept, but after its audio played), `duplicates`, and
+  `ssrc_changes`, `sequence_restarts`, `timestamp_jumps`. No lock.
+- A dropout of at least 20 ms is a run with `frames * 1000 >= 20 *
+  device_rate` whose cause is not `NotStarted`; it began at
+  `start_local_ns`. `Stopped` is a run cut short by removal.
+- Unchanged and still read by the engine: `ReceiverStats::lost` (wrong
+  across a restart, as documented), `underrun_frames` (frames read early,
+  not played as silence), `gaps` (runs, not time).
 
 ## Next, in order
 
