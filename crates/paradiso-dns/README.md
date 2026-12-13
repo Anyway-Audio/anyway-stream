@@ -29,14 +29,21 @@ What it holds now:
   The tests change every byte of a sample response to
   every other value without a panic, and count what hostile messages
   make it set aside.
+- `responder`: a multicast DNS responder for DNS-SD services with no
+  I/O of its own (time and packets are passed in): it probes the host
+  name and each instance name, settles simultaneous probes, renames on
+  a conflict ("Name (2)", `host-2.local`), announces, answers with the
+  additional records, delays, rate limit, known-answer suppression,
+  legacy unicast and NSEC that RFC 6762 and RFC 6763 ask for, and says
+  goodbye. IPv4 only. Every queue it keeps is bounded
+  (`ResponderLimits`).
 - `wire`, legacy: questions and the pointer, service, text and address records,
   as `paradiso-proto` has offered them since its first release
   (`paradiso_proto::dns` is this module, re-exported), now read and
   written through `Message`.
 
-Planned in the same crate: a browser and a responder with no I/O of
-their own, then a thread that drives them over sockets behind a `std`
-feature.
+Planned in the same crate: a browser with no I/O of its own, then a
+thread that drives both over sockets behind a `std` feature.
 
 Alpha: expect the interface to change.
 

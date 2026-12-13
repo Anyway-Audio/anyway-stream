@@ -29,6 +29,7 @@ extern crate alloc;
 
 mod message;
 mod name;
+pub mod responder;
 pub mod wire;
 
 pub use message::{
