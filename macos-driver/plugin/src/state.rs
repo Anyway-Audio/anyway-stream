@@ -1,7 +1,7 @@
 //! The card's state. Counts, the host and the region live in atomics, so
 //! the audio thread can read them; the status text, the region's name and
 //! its backing memory sit behind mutexes that only non-audio calls take.
-use crate::abi::{cfstr, host_ticks_per_second, text_of, CFRelease, Host, HostInterface};
+use crate::abi::{cfstr, fcc, host_ticks_per_second, text_of, Addr, CFRelease, Host, HostInterface};
 use crate::props::{Snapshot, DEVICE};
 use crate::{io, shm};
 use paradiso_card_layout::{valid_channels, Region, REGION_BYTES, SHM_NAME};
@@ -27,10 +27,19 @@ static REGION: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
 static BACKING: Mutex<Option<Backing>> = Mutex::new(None);
 /// The shared memory name; empty means `SHM_NAME`.
 static REGION_NAME: Mutex<String> = Mutex::new(String::new());
-/// Counts a program asked for, waiting for Core Audio's go-ahead. INPUTS and
-/// OUTPUTS change only when Core Audio performs the change, with IO stopped;
-/// the audio path never reads this.
-static PENDING: Mutex<Option<(u32, u32)>> = Mutex::new(None);
+/// Channel requests waiting for Core Audio's go-ahead. INPUTS and OUTPUTS
+/// change only when Core Audio performs the change, with IO stopped; the
+/// audio path never reads this.
+static PENDING: Mutex<Pending> = Mutex::new(Pending { counts: None, outstanding: 0 });
+
+struct Pending {
+    /// The newest counts a program asked for.
+    counts: Option<(u32, u32)>,
+    /// Changes asked of Core Audio that it has neither performed nor aborted.
+    /// Core Audio may abort an older one and still perform a newer one, so
+    /// the counts are dropped only when the last of them is aborted.
+    outstanding: u32,
+}
 
 enum Backing {
     Shared(*mut u8),
@@ -175,7 +184,7 @@ pub fn request_channels(text: &str) -> Result<(), Refused> {
     let counts = parse_channels(text).ok_or(Refused::BadValue)?;
     let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     if counts == (inputs(), outputs()) {
-        *pending = None;
+        pending.counts = None;
         return Ok(());
     }
     let host = HOST.load(Relaxed) as usize;
@@ -192,7 +201,8 @@ pub fn request_channels(text: &str) -> Result<(), Refused> {
     if asked.is_err() {
         return Err(Refused::CannotAsk);
     }
-    *pending = Some(counts);
+    pending.counts = Some(counts);
+    pending.outstanding += 1;
     Ok(())
 }
 
@@ -201,8 +211,12 @@ pub fn request_channels(text: &str) -> Result<(), Refused> {
 /// them (its frame count and owner carry on), and the host stores them for
 /// the next start. Nothing pending, nothing done.
 pub fn perform_channel_change() {
-    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((inputs, outputs)) = pending.take() else {
+    let taken = {
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        pending.outstanding = pending.outstanding.saturating_sub(1);
+        pending.counts.take()
+    };
+    let Some((inputs, outputs)) = taken else {
         return;
     };
     INPUTS.store(inputs, Relaxed);
@@ -211,12 +225,30 @@ pub fn perform_channel_change() {
         // Valid: they came through parse_channels.
         region.reconfigure(inputs, outputs);
     }
-    unsafe { store_channels(host(), inputs, outputs) };
+    unsafe {
+        store_channels(host(), inputs, outputs);
+        announce_channels(host());
+    }
 }
 
-/// AbortDeviceConfigurationChange: the pending counts are dropped.
+/// AbortDeviceConfigurationChange: one asked-for change is off. The pending
+/// counts are dropped once none is left, so an abort of an older request
+/// does not lose a newer one.
 pub fn abort_channel_change() {
-    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    pending.outstanding = pending.outstanding.saturating_sub(1);
+    if pending.outstanding == 0 {
+        pending.counts = None;
+    }
+}
+
+/// Tells programs listening on the device's channel counts that they changed.
+unsafe fn announce_channels(host: Host) {
+    if host.is_null() {
+        return;
+    }
+    let address = Addr { sel: fcc(b"pdCh"), scope: fcc(b"glob"), elem: 0 };
+    ((*host).properties_changed)(host, DEVICE, 1, &address);
 }
 
 /// The counts in the host's storage, if it holds valid ones. Storage is
@@ -283,7 +315,7 @@ pub fn reset() {
     set_region_name("");
     INPUTS.store(DEFAULT_CHANNELS, Relaxed);
     OUTPUTS.store(DEFAULT_CHANNELS, Relaxed);
-    abort_channel_change();
+    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Pending { counts: None, outstanding: 0 };
     IO_CLIENTS.store(0, Relaxed);
     HOST.store(std::ptr::null_mut(), Relaxed);
     set_status("");

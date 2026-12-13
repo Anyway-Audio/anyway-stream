@@ -25,6 +25,8 @@ struct FakeHost {
     iface: HostInterface,
     storage: Mutex<HashMap<String, String>>,
     requests: Mutex<Vec<(u32, u64)>>,
+    /// Every PropertiesChanged address: (object, selector, scope, element).
+    changes: Mutex<Vec<(u32, u32, u32, u32)>>,
 }
 
 impl FakeHost {
@@ -39,6 +41,7 @@ impl FakeHost {
             },
             storage: Mutex::new(HashMap::new()),
             requests: Mutex::new(Vec::new()),
+            changes: Mutex::new(Vec::new()),
         })
     }
     fn as_host(&self) -> Host {
@@ -46,6 +49,9 @@ impl FakeHost {
     }
     fn requests(&self) -> Vec<(u32, u64)> {
         self.requests.lock().unwrap().clone()
+    }
+    fn changes(&self) -> Vec<(u32, u32, u32, u32)> {
+        self.changes.lock().unwrap().clone()
     }
     fn stored(&self, key: &str) -> Option<String> {
         self.storage.lock().unwrap().get(key).cloned()
@@ -66,7 +72,11 @@ impl FakeHost {
 unsafe fn fake(host: Host) -> &'static FakeHost {
     &*(host as *const FakeHost)
 }
-unsafe extern "C" fn fake_properties_changed(_h: Host, _obj: u32, _n: u32, _a: *const Addr) -> OSStatus {
+unsafe extern "C" fn fake_properties_changed(h: Host, obj: u32, n: u32, a: *const Addr) -> OSStatus {
+    for i in 0..n as usize {
+        let a = &*a.add(i);
+        fake(h).changes.lock().unwrap().push((obj, a.sel, a.scope, a.elem));
+    }
     0
 }
 unsafe extern "C" fn fake_copy_from_storage(h: Host, key: *const c_void, out: *mut *const c_void) -> OSStatus {
@@ -272,6 +282,10 @@ impl Card {
             st
         }
     }
+    /// SetPropertyData with a caller-chosen size and data pointer.
+    fn set_raw(&self, obj: u32, a: &Addr, size: u32, data: *const c_void) -> OSStatus {
+        unsafe { (self.iface().set_data)(self.drv, obj, 0, a, 0, std::ptr::null(), size, data) }
+    }
     /// PerformDeviceConfigurationChange on the device, as Core Audio would call it.
     fn perform(&self, action: u64) -> OSStatus {
         unsafe { (self.iface().perform_change)(self.drv, 2, action, std::ptr::null_mut()) }
@@ -398,6 +412,12 @@ fn every_property_answers() {
 }
 
 const BAD_SIZE: OSStatus = fcc(b"!siz") as i32;
+const ILLEGAL_OPERATION: OSStatus = fcc(b"nope") as i32;
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFNumberCreate(alloc: *const c_void, kind: isize, value: *const c_void) -> *const c_void;
+}
 
 /// get_data with a caller-chosen buffer: (status, bytes written).
 unsafe fn get_raw(card: &Card, obj: u32, a: &Addr, size: u32, out: *mut c_void) -> (OSStatus, u32) {
@@ -645,6 +665,8 @@ fn channel_change_end_to_end() {
     assert_eq!(r.channels(), Some((8, 4)));
     assert_eq!(card.host.stored("channels").as_deref(), Some("8,4"));
     assert_eq!(card.host.requests().len(), 1);
+    // A program listening on pdCh hears of the change, once.
+    assert_eq!(card.host.changes(), [(2, fcc(b"pdCh"), fcc(b"glob"), 0)]);
 }
 
 #[test]
@@ -705,4 +727,87 @@ fn channel_change_works_on_private_memory() {
     assert_eq!(card.perform(1), 0);
     assert_eq!(card.channels_text(), "8,4");
     assert_eq!(card.host.stored("channels").as_deref(), Some("8,4"));
+}
+
+#[test]
+fn abort_of_an_older_request_keeps_the_newest() {
+    let _turn = serial();
+    let card = Card::start();
+    let pdch = addr("pdCh", "glob", 0);
+    assert_eq!(card.set_text(2, &pdch, "8,4"), 0);
+    assert_eq!(card.set_text(2, &pdch, "16,16"), 0);
+    assert_eq!(card.host.wait_for_requests(2), [(2, 1), (2, 1)]);
+    // Core Audio gives up on the first request and performs the second.
+    assert_eq!(card.abort(1), 0);
+    assert_eq!(card.channels_text(), "2,2");
+    assert_eq!(card.perform(1), 0);
+    assert_eq!(card.channels_text(), "16,16");
+    assert_eq!((card.stream_channels(3), card.stream_channels(4)), (16, 16));
+    assert_eq!(card.host.stored("channels").as_deref(), Some("16,16"));
+    // Nothing is left pending: another perform changes nothing.
+    assert_eq!(card.perform(1), 0);
+    assert_eq!(card.channels_text(), "16,16");
+    assert_eq!(card.host.changes().len(), 1);
+}
+
+#[test]
+fn abort_of_the_only_request_still_drops_it() {
+    let _turn = serial();
+    let card = Card::start();
+    let pdch = addr("pdCh", "glob", 0);
+    assert_eq!(card.set_text(2, &pdch, "8,4"), 0);
+    assert_eq!(card.abort(1), 0);
+    // A request made after the abort is not mistaken for the aborted one.
+    assert_eq!(card.set_text(2, &pdch, "4,4"), 0);
+    assert_eq!(card.perform(1), 0);
+    assert_eq!(card.channels_text(), "4,4");
+}
+
+#[test]
+fn channel_value_that_is_not_text_is_refused() {
+    let _turn = serial();
+    let card = Card::start();
+    let pdch = addr("pdCh", "glob", 0);
+    let value = 8i32;
+    let number = unsafe { CFNumberCreate(std::ptr::null(), 3, &value as *const i32 as _) };
+    assert!(!number.is_null());
+    let st = card.set_raw(2, &pdch, size_of::<*const c_void>() as u32, &number as *const _ as _);
+    unsafe { CFRelease(number) };
+    assert_eq!(st, ILLEGAL_OPERATION);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(card.host.requests(), []);
+    assert_eq!(card.perform(1), 0);
+    assert_eq!(card.channels_text(), "2,2");
+    assert_eq!(card.host.changes(), []);
+}
+
+#[test]
+fn channel_data_too_small_or_missing_is_bad_size() {
+    let _turn = serial();
+    let card = Card::start();
+    let pdch = addr("pdCh", "glob", 0);
+    let s = unsafe { cfstr("8,4") };
+    let small = card.set_raw(2, &pdch, 4, &s as *const _ as _);
+    let none = card.set_raw(2, &pdch, size_of::<*const c_void>() as u32, std::ptr::null());
+    let zero = card.set_raw(2, &pdch, 0, &s as *const _ as _);
+    unsafe { CFRelease(s) };
+    assert_eq!((small, none, zero), (BAD_SIZE, BAD_SIZE, BAD_SIZE));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(card.host.requests(), []);
+    assert_eq!(card.perform(1), 0);
+    assert_eq!(card.channels_text(), "2,2");
+}
+
+#[test]
+fn asking_for_the_current_counts_cancels_a_pending_change() {
+    let _turn = serial();
+    let card = Card::start();
+    let pdch = addr("pdCh", "glob", 0);
+    assert_eq!(card.set_text(2, &pdch, "8,4"), 0);
+    assert_eq!(card.set_text(2, &pdch, "2,2"), 0);
+    assert_eq!(card.perform(1), 0);
+    assert_eq!(card.channels_text(), "2,2");
+    assert_eq!((card.stream_channels(3), card.stream_channels(4)), (2, 2));
+    assert_eq!(card.host.stored("channels"), None);
+    assert_eq!(card.host.changes(), []);
 }
