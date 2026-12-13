@@ -17,6 +17,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
+use crate::delivery::FrameState;
 use crate::playout::FrameSource;
 
 // Every access is sequentially consistent. That costs little at audio
@@ -38,6 +39,13 @@ struct Shared {
     head: AtomicU64,
     /// The oldest frame held. Raised before a slot is reused.
     floor: AtomicU32,
+    /// One past the furthest frame any playout has played (see
+    /// [`RingReader::mark_played`]), or `NO_HEAD`.
+    played: AtomicU64,
+    /// Times the writer said the stream restarted, and one past the newest
+    /// frame held when it last did (`NO_HEAD` for none): see
+    /// [`RingWriter::note_restart`].
+    restarts: Snapshot<2>,
 }
 
 impl Shared {
@@ -59,17 +67,17 @@ pub fn ring(channels: usize, capacity_frames: usize) -> (RingWriter, RingReader)
         channels,
         head: AtomicU64::new(NO_HEAD),
         floor: AtomicU32::new(0),
+        played: AtomicU64::new(NO_HEAD),
+        restarts: Snapshot::new([0, NO_HEAD]),
     });
     (
         RingWriter {
             shared: shared.clone(),
             head: None,
             floor: 0,
+            restarts: 0,
         },
-        RingReader {
-            shared,
-            underrun_frames: 0,
-        },
+        RingReader::new(shared),
     )
 }
 
@@ -78,6 +86,7 @@ pub struct RingWriter {
     shared: Arc<Shared>,
     head: Option<u32>,
     floor: u32,
+    restarts: u64,
 }
 
 impl RingWriter {
@@ -92,10 +101,26 @@ impl RingWriter {
 
     /// A new reader of this ring.
     pub fn reader(&self) -> RingReader {
-        RingReader {
-            shared: self.shared.clone(),
-            underrun_frames: 0,
-        }
+        RingReader::new(self.shared.clone())
+    }
+
+    /// Says that the stream restarted (its sender came back with a new
+    /// identity, new sequence numbers or new timestamps), so that a
+    /// playout can tell silence a restart caused from silence a loss
+    /// caused. Records the newest frame held at this moment as where the
+    /// old stream ended. Changes nothing that is read.
+    pub fn note_restart(&mut self) {
+        self.restarts += 1;
+        let ended = self.head.map_or(NO_HEAD, u64::from);
+        self.shared.restarts.write([self.restarts, ended]);
+    }
+
+    /// One past the furthest frame any playout reading this ring has
+    /// played, as [`RingReader::mark_played`] was told; `None` before the
+    /// first. A frame stored behind it arrived after its time to play.
+    pub fn played(&self) -> Option<u32> {
+        let played = self.shared.played.load(ORDER);
+        (played != NO_HEAD).then_some(played as u32)
     }
 
     /// Forgets everything held. The next [`RingWriter::put`] starts afresh
@@ -205,19 +230,26 @@ impl RingWriter {
 pub struct RingReader {
     shared: Arc<Shared>,
     underrun_frames: u64,
+    /// The writer's restarts as last read.
+    restarts: (u64, Option<u32>),
 }
 
 impl Clone for RingReader {
     /// The new reader counts its own underruns, from zero.
     fn clone(&self) -> Self {
-        RingReader {
-            shared: self.shared.clone(),
-            underrun_frames: 0,
-        }
+        RingReader::new(self.shared.clone())
     }
 }
 
 impl RingReader {
+    fn new(shared: Arc<Shared>) -> Self {
+        RingReader {
+            shared,
+            underrun_frames: 0,
+            restarts: (0, None),
+        }
+    }
+
     /// The channels of each frame held.
     pub(crate) fn channels(&self) -> usize {
         self.shared.channels
@@ -238,26 +270,62 @@ impl RingReader {
     /// `out.len()` a multiple of the channel count). Frames that have not
     /// been written, or that the ring no longer holds, come out as silence.
     pub fn read(&mut self, position: u32, out: &mut [f32]) {
+        self.read_into(position, out, None);
+    }
+
+    /// [`RingReader::read`], also saying in `marks` what each frame was
+    /// (one entry for each frame of `out`): audio, not received yet, lost
+    /// (behind the newest frame and never written), or not held (older
+    /// than the ring holds, or from before the first frame written). The
+    /// audio and the underrun count are exactly as `read` gives them. A
+    /// frame being written at the very moment it is read may be marked as
+    /// it was just before or just after.
+    pub fn read_marked(&mut self, position: u32, out: &mut [f32], marks: &mut [FrameState]) {
+        self.read_into(position, out, Some(marks));
+    }
+
+    fn read_into(&mut self, position: u32, out: &mut [f32], mut marks: Option<&mut [FrameState]>) {
         let shared = &*self.shared;
         let channels = shared.channels;
         let frames = out.len() / channels;
+        let mut mark = |index: usize, state: FrameState| {
+            if let Some(slot) = marks.as_deref_mut().and_then(|m| m.get_mut(index)) {
+                *slot = state;
+            }
+        };
         let Some(head) = self.head() else {
             out.fill(0.0);
             self.underrun_frames += frames as u64;
+            for index in 0..frames {
+                mark(index, FrameState::NotYet);
+            }
             return;
         };
         for (index, frame) in out.chunks_exact_mut(channels).enumerate() {
             let at = position.wrapping_add(index as u32);
             let age = head.wrapping_sub(at) as i32;
             if age > 0 && age as usize <= shared.capacity() {
-                let slot = (at as usize & shared.mask) * channels;
+                let frame_slot = at as usize & shared.mask;
+                let slot = frame_slot * channels;
                 for (sample, cell) in frame.iter_mut().zip(&shared.samples[slot..slot + channels]) {
                     *sample = f32::from_bits(cell.load(ORDER));
                 }
+                let written = shared.written[frame_slot].load(ORDER);
+                mark(
+                    index,
+                    if written {
+                        FrameState::Audio
+                    } else {
+                        FrameState::Lost
+                    },
+                );
             } else {
                 frame.fill(0.0);
                 if age <= 0 {
                     self.underrun_frames += 1;
+                    mark(index, FrameState::NotYet);
+                } else {
+                    mark(index, FrameState::NotHeld);
                 }
             }
         }
@@ -269,7 +337,73 @@ impl RingReader {
         if stale > 0 {
             let stale = (stale as usize).min(frames);
             out[..stale * channels].fill(0.0);
+            for index in 0..stale {
+                mark(index, FrameState::NotHeld);
+            }
         }
+    }
+
+    /// Of the `frames` frames from `position`, how many the ring holds
+    /// now as (received, never received): for telling, once a run of
+    /// silence has been played, the audio that came after its time from
+    /// the audio that never came. Frames ahead of the newest, or older than
+    /// the ring holds, are in neither count.
+    pub fn arrivals(&self, position: u32, frames: u32) -> (u32, u32) {
+        let shared = &*self.shared;
+        let Some(head) = self.head() else {
+            return (0, 0);
+        };
+        let mut start = position;
+        let mut end = position.wrapping_add(frames);
+        if end.wrapping_sub(head) as i32 > 0 {
+            end = head;
+        }
+        let oldest = head.wrapping_sub(shared.capacity() as u32);
+        let floor = shared.floor.load(ORDER);
+        for limit in [oldest, floor] {
+            if limit.wrapping_sub(start) as i32 > 0 {
+                start = limit;
+            }
+        }
+        let span = end.wrapping_sub(start).min(i32::MAX as u32) as i32;
+        let span = span.max(0) as u32;
+        let mut written = 0;
+        for index in 0..span {
+            let at = start.wrapping_add(index);
+            if shared.written[at as usize & shared.mask].load(ORDER) {
+                written += 1;
+            }
+        }
+        (written, span - written)
+    }
+
+    /// Tells the writer that every frame before `end` has been played, so
+    /// that a packet stored behind it is known to have come late. Several
+    /// playouts may read one ring: the furthest any has played is kept.
+    /// Never waits; it may retry while another playout is saying the same.
+    pub fn mark_played(&self, end: u32) {
+        let played = &self.shared.played;
+        let mut current = played.load(ORDER);
+        loop {
+            if current != NO_HEAD && end.wrapping_sub(current as u32) as i32 <= 0 {
+                return;
+            }
+            match played.compare_exchange_weak(current, end as u64, ORDER, ORDER) {
+                Ok(_) => return,
+                Err(now) => current = now,
+            }
+        }
+    }
+
+    /// How many times the writer has said the stream restarted (see
+    /// [`RingWriter::note_restart`]), and where the old stream ended when it
+    /// last did. Never waits: while the writer is saying it, the last
+    /// answer is given again.
+    pub fn restarts(&mut self) -> (u64, Option<u32>) {
+        if let Some([count, ended]) = self.shared.restarts.try_read() {
+            self.restarts = (count, (ended != NO_HEAD).then_some(ended as u32));
+        }
+        self.restarts
     }
 }
 
@@ -308,6 +442,22 @@ impl FrameSource for RingReader {
 
     fn lost_frames(&mut self, position: u32, lost: &mut [bool]) {
         RingReader::lost_frames(self, position, lost);
+    }
+
+    fn read_frames_marked(&mut self, position: u32, out: &mut [f32], marks: &mut [FrameState]) {
+        self.read_marked(position, out, marks);
+    }
+
+    fn played_to(&mut self, end: u32) {
+        self.mark_played(end);
+    }
+
+    fn arrivals(&mut self, position: u32, frames: u32) -> Option<(u32, u32)> {
+        Some(RingReader::arrivals(self, position, frames))
+    }
+
+    fn restarts(&mut self) -> (u64, Option<u32>) {
+        RingReader::restarts(self)
     }
 }
 
@@ -469,6 +619,78 @@ mod tests {
         writer.put(100, &[0.5; 8]);
         reader.lost_frames(90, &mut lost);
         assert_eq!(lost, [false; 32]);
+    }
+
+    #[test]
+    fn a_marked_read_says_what_each_frame_was_and_reads_the_same() {
+        use FrameState::*;
+        let (mut writer, mut reader) = ring(2, 64);
+        let mut marks = [Audio; 4];
+        let mut out = [9.0f32; 8];
+        reader.read_marked(0, &mut out, &mut marks);
+        assert_eq!(marks, [NotYet; 4], "nothing written yet");
+        writer.put(100, &block(100, 8));
+        writer.put(116, &block(116, 8));
+        let mut marks = [Audio; 32];
+        let mut marked = vec![9.0f32; 64];
+        reader.read_marked(96, &mut marked, &mut marks);
+        for (index, mark) in marks.iter().enumerate() {
+            let at = 96 + index as u32;
+            let want = match at {
+                ..100 => NotHeld,
+                108..116 => Lost,
+                124.. => NotYet,
+                _ => Audio,
+            };
+            assert_eq!(*mark, want, "frame {at}");
+        }
+        // 4 frames before anything was written, 4 not come yet.
+        assert_eq!(reader.underrun_frames(), 8);
+        let mut plain = vec![9.0f32; 64];
+        reader.read(96, &mut plain);
+        assert_eq!(marked, plain);
+        assert_eq!(reader.underrun_frames(), 12);
+        // Beyond what the ring holds.
+        writer.put(300, &block(300, 8));
+        let mut marks = [Audio; 8];
+        reader.read_marked(200, &mut [0.0; 16], &mut marks);
+        assert_eq!(marks, [NotHeld; 8]);
+    }
+
+    #[test]
+    fn arrivals_count_what_came_and_what_never_did_of_what_is_held() {
+        let (mut writer, reader) = ring(1, 64);
+        assert_eq!(reader.arrivals(0, 10), (0, 0));
+        writer.put(100, &[0.5; 8]);
+        writer.put(116, &[0.5; 8]);
+        // 100..108 written, 108..116 never, 116..124 written; nothing
+        // before 100 or from 124 on is counted.
+        assert_eq!(reader.arrivals(90, 50), (16, 8));
+        assert_eq!(reader.arrivals(108, 8), (0, 8));
+        writer.put(108, &[0.5; 8]);
+        assert_eq!(reader.arrivals(108, 8), (8, 0));
+        // Only what the ring still holds: 64 frames behind the newest.
+        writer.put(1000, &[0.5; 8]);
+        assert_eq!(reader.arrivals(900, 108), (8, 56));
+    }
+
+    #[test]
+    fn the_writer_sees_how_far_playout_has_got_and_readers_its_restarts() {
+        let (mut writer, mut reader) = ring(1, 64);
+        let other = reader.clone();
+        assert_eq!(writer.played(), None);
+        reader.mark_played(u32::MAX - 2);
+        assert_eq!(writer.played(), Some(u32::MAX - 2));
+        // Across the wrap; the furthest of several readers is kept.
+        other.mark_played(10);
+        reader.mark_played(5);
+        assert_eq!(writer.played(), Some(10));
+        assert_eq!(reader.restarts(), (0, None));
+        writer.note_restart();
+        assert_eq!(other.clone().restarts(), (1, None));
+        writer.put(40, &[0.5; 8]);
+        writer.note_restart();
+        assert_eq!(reader.restarts(), (2, Some(48)));
     }
 
     #[test]
