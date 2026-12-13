@@ -169,20 +169,19 @@ impl Browser {
                     .retain(|held| !(held.name == session.name && held.address == session.address));
                 self.sessions.push(session);
             }
-            RavennaEvent::Removed(name) => {
-                // The browser names no device, so every session of this
-                // name is gone.
-                let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.sessions)
-                    .into_iter()
-                    .partition(|held| held.name == name);
-                self.sessions = kept;
-                for held in gone {
+            RavennaEvent::Removed { name, address } => {
+                // Only the session this device listed; another device may
+                // list the same name.
+                if let Some(index) = self
+                    .sessions
+                    .iter()
+                    .position(|held| held.name == name && held.address == address)
+                {
+                    self.sessions.remove(index);
                     events.push(StreamEvent::Lost {
                         name: name.clone(),
-                        from: IpAddr::V4(held.address),
-                        via: Via::Ravenna {
-                            session: name.clone(),
-                        },
+                        from: IpAddr::V4(address),
+                        via: Via::Ravenna { session: name },
                     });
                 }
             }
@@ -365,6 +364,32 @@ mod tests {
     }
 
     #[test]
+    fn one_of_two_devices_withdrawing_a_name_leaves_the_other_held() {
+        let mut browser = browser();
+        let mut events = Vec::new();
+        let (first, second) = (Ipv4Addr::new(192, 0, 2, 9), Ipv4Addr::new(192, 0, 2, 10));
+        let mut other = session("Mix", "Mix");
+        other.address = second;
+        browser.take_ravenna(RavennaEvent::Added(session("Mix", "Mix")), &mut events);
+        browser.take_ravenna(RavennaEvent::Added(other), &mut events);
+        events.clear();
+        browser.take_ravenna(
+            RavennaEvent::Removed {
+                name: "Mix".to_string(),
+                address: second,
+            },
+            &mut events,
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [StreamEvent::Lost { name, from, via: Via::Ravenna { .. } }]
+                if name == "Mix" && *from == IpAddr::V4(second)
+        ));
+        assert_eq!(browser.heard(), ["Mix"]);
+        assert_eq!(browser.sessions[0].address, first);
+    }
+
+    #[test]
     fn a_ravenna_session_is_forgotten_when_removed() {
         let mut browser = browser();
         let mut events = Vec::new();
@@ -372,7 +397,13 @@ mod tests {
         browser.take_ravenna(RavennaEvent::Added(session("Mix", "Mix")), &mut events);
         assert_eq!(browser.heard(), ["Mix"]);
         events.clear();
-        browser.take_ravenna(RavennaEvent::Removed("Mix".to_string()), &mut events);
+        browser.take_ravenna(
+            RavennaEvent::Removed {
+                name: "Mix".to_string(),
+                address: Ipv4Addr::new(192, 0, 2, 9),
+            },
+            &mut events,
+        );
         assert!(matches!(
             events.as_slice(),
             [StreamEvent::Lost { name, from, via: Via::Ravenna { session } }]

@@ -59,12 +59,17 @@ pub struct FoundSession {
 pub enum BrowseEvent {
     /// A session, once it is known where to reach it; again if that changes.
     Found(FoundSession),
-    /// A session that was found has been withdrawn or has expired.
-    Lost(String),
+    /// A session that was found has been withdrawn or has expired: the
+    /// one of this name that was reported at this address (two devices
+    /// may list one name).
+    Lost { name: String, address: Ipv4Addr },
 }
 
 struct Entry {
     instance: Name,
+    /// Who announced it. Two devices may list one name, and each is held
+    /// apart; behind a DNS server every entry has the server's address.
+    source: Ipv4Addr,
     expires_ns: i64,
     /// The host and port from the service record.
     target: Option<(Name, u16)>,
@@ -238,14 +243,19 @@ impl Browser {
                 continue;
             }
             if record.ttl == 0 {
-                self.remove(instance, &mut events);
+                self.remove(instance, Some(source), &mut events);
                 continue;
             }
             let expires_ns = now_ns + record.ttl as i64 * SECOND_NS;
-            match self.entries.iter_mut().find(|e| e.instance == *instance) {
+            match self
+                .entries
+                .iter_mut()
+                .find(|e| e.instance == *instance && e.source == source)
+            {
                 Some(entry) => entry.expires_ns = expires_ns,
                 None => self.entries.push(Entry {
                     instance: instance.clone(),
+                    source,
                     expires_ns,
                     target: None,
                     reported: None,
@@ -273,7 +283,7 @@ impl Browser {
                 .map(|entry| entry.instance.clone())
                 .collect();
             for instance in gone {
-                self.remove(&instance, &mut events);
+                self.remove(&instance, None, &mut events);
             }
         }
         for record in &message.records {
@@ -281,10 +291,15 @@ impl Browser {
                 continue;
             };
             if record.ttl == 0 {
-                self.remove(&record.name, &mut events);
-            } else if let Some(entry) = self.entries.iter_mut().find(|e| e.instance == record.name)
-            {
-                entry.target = Some((target.clone(), *port));
+                self.remove(&record.name, Some(source), &mut events);
+            } else {
+                let by = |e: &Entry| e.instance == record.name;
+                let index = (self.entries.iter())
+                    .position(|e| by(e) && e.source == source)
+                    .or_else(|| self.entries.iter().position(by));
+                if let Some(index) = index {
+                    self.entries[index].target = Some((target.clone(), *port));
+                }
             }
         }
         for record in &message.records {
@@ -314,6 +329,13 @@ impl Browser {
                 continue;
             };
             if entry.reported != Some((*address, *port)) {
+                // Moved to another address: the old one is gone.
+                if let Some((old, _)) = entry.reported.filter(|(old, _)| old != address) {
+                    events.push(BrowseEvent::Lost {
+                        name: entry.name(),
+                        address: old,
+                    });
+                }
                 entry.reported = Some((*address, *port));
                 events.push(BrowseEvent::Found(FoundSession {
                     name: entry.name(),
@@ -334,23 +356,34 @@ impl Browser {
         if self.server {
             return events;
         }
-        let gone: Vec<Name> = self
+        let gone: Vec<(Name, Ipv4Addr)> = self
             .entries
             .iter()
             .filter(|entry| entry.expires_ns <= now_ns)
-            .map(|entry| entry.instance.clone())
+            .map(|entry| (entry.instance.clone(), entry.source))
             .collect();
-        for instance in gone {
-            self.remove(&instance, &mut events);
+        for (instance, source) in gone {
+            self.remove(&instance, Some(source), &mut events);
         }
         events
     }
 
-    fn remove(&mut self, instance: &Name, events: &mut Vec<BrowseEvent>) {
-        if let Some(index) = self.entries.iter().position(|e| e.instance == *instance) {
+    /// Forgets the entries of this instance announced by `source`, or by
+    /// anyone if that is `None`.
+    fn remove(&mut self, instance: &Name, source: Option<Ipv4Addr>, events: &mut Vec<BrowseEvent>) {
+        let mut index = 0;
+        while index < self.entries.len() {
+            let entry = &self.entries[index];
+            if entry.instance != *instance || source.is_some_and(|s| s != entry.source) {
+                index += 1;
+                continue;
+            }
             let entry = self.entries.remove(index);
-            if entry.reported.is_some() {
-                events.push(BrowseEvent::Lost(entry.name()));
+            if let Some((address, _)) = entry.reported {
+                events.push(BrowseEvent::Lost {
+                    name: entry.name(),
+                    address,
+                });
             }
         }
     }
@@ -463,8 +496,12 @@ pub struct RavennaSession {
 #[derive(Debug, Clone)]
 pub enum RavennaEvent {
     Added(RavennaSession),
-    /// The session of this name is no longer offered.
-    Removed(String),
+    /// The session of this name, listed by the device at this address, is
+    /// no longer offered.
+    Removed {
+        name: String,
+        address: Ipv4Addr,
+    },
 }
 
 /// How long one attempt to fetch a description may take.
@@ -517,7 +554,7 @@ impl RavennaBrowser {
                 // Sessions whose description is still to be fetched: the
                 // session, when to try, and tries so far.
                 let mut pending: Vec<(FoundSession, i64, u32)> = Vec::new();
-                let mut announced: Vec<String> = Vec::new();
+                let mut announced: Vec<(String, Ipv4Addr)> = Vec::new();
                 let mut sent: Vec<Vec<u8>> = Vec::new();
                 let mut buf = [0u8; 9000];
 
@@ -565,14 +602,20 @@ impl RavennaBrowser {
                     for event in events {
                         match event {
                             BrowseEvent::Found(session) => {
-                                pending.retain(|(held, ..)| held.name != session.name);
+                                pending.retain(|(held, ..)| {
+                                    !(held.name == session.name && held.address == session.address)
+                                });
                                 pending.push((session, now, 0));
                             }
-                            BrowseEvent::Lost(name) => {
-                                pending.retain(|(held, ..)| held.name != name);
-                                if let Some(index) = announced.iter().position(|n| *n == name) {
+                            BrowseEvent::Lost { name, address } => {
+                                pending.retain(|(held, ..)| {
+                                    !(held.name == name && held.address == address)
+                                });
+                                let key = (name, address);
+                                if let Some(index) = announced.iter().position(|n| *n == key) {
                                     announced.remove(index);
-                                    let _ = sender.send(RavennaEvent::Removed(name));
+                                    let (name, address) = key;
+                                    let _ = sender.send(RavennaEvent::Removed { name, address });
                                 }
                             }
                         }
@@ -595,8 +638,9 @@ impl RavennaBrowser {
                     });
                     match fetched {
                         Some((sdp, streams)) => {
-                            if !announced.contains(&session.name) {
-                                announced.push(session.name.clone());
+                            let key = (session.name.clone(), session.address);
+                            if !announced.contains(&key) {
+                                announced.push(key);
                             }
                             let _ = sender.send(RavennaEvent::Added(RavennaSession {
                                 name: session.name,
@@ -699,6 +743,13 @@ mod tests {
             .collect()
     }
 
+    fn lost(name: &str) -> BrowseEvent {
+        BrowseEvent::Lost {
+            name: name.into(),
+            address: DEVICE,
+        }
+    }
+
     fn found(name: &str, port: u16) -> BrowseEvent {
         BrowseEvent::Found(FoundSession {
             name: name.into(),
@@ -781,6 +832,43 @@ mod tests {
     }
 
     #[test]
+    fn two_devices_announcing_one_name_are_both_reported() {
+        let first = Device::new("Mix");
+        let mut second = Device::new("Mix");
+        second.host = Name::new("rack.local");
+        let other = Ipv4Addr::new(192, 168, 1, 21);
+        let mut browser = Browser::new();
+        let all = |device: &Device, address| {
+            response(vec![
+                device.pointer(120),
+                device.service(8554),
+                device.address(address),
+            ])
+        };
+        assert_eq!(
+            browser.handle_packet(&all(&first, DEVICE), DEVICE, 0),
+            [found("Mix", 8554)]
+        );
+        assert_eq!(
+            browser.handle_packet(&all(&second, other), other, 0),
+            [BrowseEvent::Found(FoundSession {
+                name: "Mix".into(),
+                address: other,
+                port: 8554,
+            })]
+        );
+        // One says goodbye; the event names it, and the other stays.
+        assert_eq!(
+            browser.handle_packet(&response(vec![second.pointer(0)]), other, SECOND_NS),
+            [BrowseEvent::Lost {
+                name: "Mix".into(),
+                address: other
+            }]
+        );
+        assert_eq!(browser.expire(SECOND_NS), []);
+    }
+
+    #[test]
     fn a_session_goes_when_withdrawn_or_when_it_expires() {
         let (one, two) = (Device::new("One"), Device::new("Two"));
         let mut browser = Browser::new();
@@ -796,16 +884,13 @@ mod tests {
         let goodbye = response(vec![one.pointer(0)]);
         assert_eq!(
             browser.handle_packet(&goodbye, DEVICE, SECOND_NS),
-            [BrowseEvent::Lost("One".into())]
+            [lost("One")]
         );
         // "Two" is renewed once, then falls silent.
         let renewal = response(vec![two.pointer(120)]);
         assert_eq!(browser.handle_packet(&renewal, DEVICE, 60 * SECOND_NS), []);
         assert_eq!(browser.expire(179 * SECOND_NS), []);
-        assert_eq!(
-            browser.expire(180 * SECOND_NS),
-            [BrowseEvent::Lost("Two".into())]
-        );
+        assert_eq!(browser.expire(180 * SECOND_NS), [lost("Two")]);
         assert_eq!(browser.expire(181 * SECOND_NS), []);
     }
 
@@ -920,7 +1005,7 @@ mod tests {
         let empty = answer(&again, &sessions, vec![]);
         assert_eq!(
             browser.handle_packet(&empty, DEVICE, 3 * SECOND_NS),
-            [BrowseEvent::Lost("Mix".into())]
+            [lost("Mix")]
         );
     }
 
