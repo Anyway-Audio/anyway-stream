@@ -1122,6 +1122,96 @@ mod tests {
         }
     }
 
+    /// Runs `seconds`, and returns how long clocks 0 and 1 were both
+    /// master, how many times clock 0's role changed, and how many times it
+    /// became master.
+    fn run_counting(network: &mut Network, seconds: i64) -> (i64, usize, usize) {
+        let (mut both_ns, mut changes, mut serves) = (0, 0, 0);
+        let mut role = network.role(0);
+        for _ in 0..(seconds * 1_000_000_000 / TICK_NS) {
+            network.run(TICK_NS as f64 / 1e9);
+            if network.role(0) == Role::Master && network.role(1) == Role::Master {
+                both_ns += TICK_NS;
+            }
+            if network.role(0) != role {
+                changes += 1;
+                if network.role(0) == Role::Master {
+                    serves += 1;
+                }
+                role = network.role(0);
+            }
+        }
+        (both_ns, changes, serves)
+    }
+
+    #[test]
+    fn a_slow_master_that_understates_its_interval_is_yielded_to_once() {
+        for stated in [-3i8, 0] {
+            for gap_s in [4i64, 8, 16] {
+                // Two masters at once only until its third Announce to reach
+                // us (the first two show its real interval, the third is
+                // judged by it), and before its first: no clock can know of
+                // a master it has not heard. So at most three of its
+                // intervals, plus a margin for delivery and ticks.
+                let bound_ns = 3 * gap_s * 1_000_000_000 + 1_000_000_000;
+                for it_joins in [true, false] {
+                    let case = format!(
+                        "stated log {stated}, every {gap_s} s, {}",
+                        if it_joins { "it joins" } else { "we join" }
+                    );
+                    let mut network =
+                        Network::new(vec![clock(1, true, 200, 1_000), clock(2, true, 100, 5_000)]);
+                    network.misstate = Some((1, stated, gap_s as u32));
+                    let first = if it_joins { 1 } else { 0 };
+                    network.running[first] = false;
+                    network.run(if it_joins { 8.0 } else { 40.0 });
+                    let before = network.role(0);
+                    network.running[first] = true;
+                    let (both_ns, changes, serves) = run_counting(&mut network, 200);
+                    assert!(
+                        both_ns <= bound_ns,
+                        "{case}: two masters for {} s",
+                        both_ns as f64 / 1e9
+                    );
+                    if it_joins {
+                        assert_eq!(before, Role::Master, "{case}");
+                        assert_eq!((changes, serves), (1, 0), "{case}: flapped");
+                    } else {
+                        assert!(
+                            changes <= 2 && serves <= 1,
+                            "{case}: flapped ({changes}, {serves})"
+                        );
+                    }
+                    assert_eq!(
+                        (network.role(0), network.role(1)),
+                        (Role::Follower, Role::Master),
+                        "{case}"
+                    );
+                    assert!(network.clocks[0].status().locked(), "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_honest_slow_master_heard_while_listening_is_never_served_beside() {
+        // Log 3 (every 8 s) and log 4 (every 16 s). The master starts at 0,
+        // serves from 6 s, and its Announces reach us at 6 + n - 1 s, then
+        // every n s; we start a few seconds before one of them.
+        for (stated, every, we_start) in [(3i8, 8u32, 10.0), (4, 16, 18.0)] {
+            let mut network =
+                Network::new(vec![clock(1, true, 200, 1_000), clock(2, true, 100, 5_000)]);
+            network.misstate = Some((1, stated, every));
+            network.running[0] = false;
+            network.run(we_start);
+            network.running[0] = true;
+            let (_, _, serves) = run_counting(&mut network, 200);
+            assert_eq!(serves, 0, "log {stated}: served");
+            assert_eq!(network.role(0), Role::Follower, "log {stated}");
+            assert!(network.clocks[0].status().locked(), "log {stated}");
+        }
+    }
+
     #[test]
     fn losing_the_master_does_not_serve_if_a_better_clock_was_heard() {
         // 0 serves; 1 (better than 2) and 2 follow it. When 0 goes, 1 and 2
