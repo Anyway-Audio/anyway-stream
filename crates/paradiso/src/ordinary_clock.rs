@@ -30,9 +30,20 @@ use paradiso_proto::ptp::{self, Announce, ClockIdentity, Header, Message, PortId
 use crate::clock::ClockModel;
 use crate::follower::{Follower, LockState, Status};
 
-/// How long to listen for a better clock before becoming master.
-const LISTEN_NS: i64 = 3_000_000_000;
 const ANNOUNCE_INTERVAL_NS: i64 = 1_000_000_000;
+/// The AES67 media profile's default announce interval, 2 s (log 1;
+/// AES67-2018 Annex A, TO VERIFY). A real master may announce this slowly.
+const PROFILE_ANNOUNCE_INTERVAL_NS: i64 = 2_000_000_000;
+/// How long to listen for a better clock before becoming master: three
+/// announce intervals, of this clock's or the profile default's, whichever
+/// is longer (6 s). Three, so that one or two lost Announces from a real
+/// master announcing at the default rate do not make this clock serve
+/// beside it, and then step when it yields.
+const LISTEN_NS: i64 = 3 * if ANNOUNCE_INTERVAL_NS > PROFILE_ANNOUNCE_INTERVAL_NS {
+    ANNOUNCE_INTERVAL_NS
+} else {
+    PROFILE_ANNOUNCE_INTERVAL_NS
+};
 const ANNOUNCE_LOG_INTERVAL: i8 = 0;
 /// Eight Syncs a second, the AES67 media profile's default.
 const SYNC_INTERVAL_NS: i64 = 125_000_000;
@@ -858,7 +869,7 @@ mod tests {
     #[test]
     fn a_single_stray_announce_does_not_unseat_a_master() {
         let mut network = Network::new(vec![clock(1, true, 200, 1_000)]);
-        network.run(4.0);
+        network.run(7.0);
         assert_eq!(network.role(0), Role::Master);
 
         // One Announce from a better clock, then nothing more from it.
@@ -879,7 +890,7 @@ mod tests {
     #[test]
     fn a_better_master_qualifies_after_two_announces() {
         let mut network = Network::new(vec![clock(1, true, 200, 1_000)]);
-        network.run(4.0);
+        network.run(7.0);
         assert_eq!(network.role(0), Role::Master);
 
         let now = network.now;
@@ -937,7 +948,7 @@ mod tests {
         // The last resort is serving before the AVIO appears.
         let mut network = Network::new(vec![last_resort, avio]);
         network.running[1] = false;
-        network.run(5.0);
+        network.run(8.0);
         assert_eq!(network.role(0), Role::Master);
         network.running[1] = true;
         network.run(12.0);
@@ -1033,7 +1044,7 @@ mod tests {
             ClockConfig::last_resort(0, identity(1), false),
             seed,
         )]);
-        network.run(5.0);
+        network.run(8.0);
         assert_eq!(network.role(0), Role::Master);
         // The seed itself, not a copy rebased somewhere.
         assert_eq!(network.clocks[0].clock(), Some(seed));
@@ -1054,7 +1065,7 @@ mod tests {
         );
         let mut network = Network::new(vec![last_resort, clock(2, true, 100, 5_000)]);
         network.running[1] = false;
-        network.run(5.0);
+        network.run(8.0);
         network.running[1] = true;
         let jump = run_watching(&mut network, 0, 15.0);
         assert_eq!(network.role(0), Role::Follower);
@@ -1101,7 +1112,7 @@ mod tests {
             );
             let mut network = Network::new(vec![last_resort, ns_clock(2, 100, master_epoch)]);
             network.running[1] = false;
-            network.run(5.0);
+            network.run(8.0);
             network.running[1] = true;
             let jump = run_watching(&mut network, 0, 20.0);
             assert_eq!(network.role(0), Role::Follower);
@@ -1156,7 +1167,7 @@ mod tests {
         );
         let mut network = Network::new(vec![last_resort, clock(2, true, 100, 5_000)]);
         network.running[1] = false;
-        network.run(5.0);
+        network.run(8.0);
         network.running[1] = true;
         network.run(10.0);
         assert_eq!(network.role(0), Role::Follower);
@@ -1187,7 +1198,7 @@ mod tests {
     #[test]
     fn events_are_numbered_and_read_once_per_cursor() {
         let mut network = Network::new(vec![clock(1, true, 200, 1_000)]);
-        network.run(5.0);
+        network.run(8.0);
         let mut cursor = 0;
         let first = network.clocks[0].events(&mut cursor);
         assert_eq!(first.len(), 1);
@@ -1234,7 +1245,7 @@ mod tests {
         let mut master = clock(1, true, 128, 1_000);
         let mut announced = Vec::new();
         let mut now = 0;
-        while now < 10_000_000_000 {
+        while now < 13_000_000_000 {
             let mut queue = master.poll(now);
             while let Some(transmit) = queue.pop() {
                 if let Some(report) = transmit.report {
@@ -1367,8 +1378,11 @@ mod tests {
 
     #[test]
     fn alone_it_listens_then_becomes_grandmaster() {
+        // Six seconds: three of the AES67 default announce interval (2 s),
+        // so one lost Announce from a real master is not enough to serve
+        // beside it.
         let mut network = Network::new(vec![clock(1, true, 128, 1_000)]);
-        network.run(2.9);
+        network.run(5.9);
         assert_eq!(network.role(0), Role::Listening);
         assert!(network.clocks[0].clock().is_none());
         network.run(0.2);
@@ -1487,7 +1501,7 @@ mod tests {
         let mut network =
             Network::new(vec![clock(1, true, 100, 1_000), clock(2, true, 200, 5_000)]);
         network.running[0] = false;
-        network.run(5.0);
+        network.run(8.0);
         assert_eq!(network.role(1), Role::Master);
 
         network.running[0] = true;
