@@ -137,6 +137,13 @@ fn recover<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The most channels a stream may have to be received. AES67 streams carry
+/// 1 to 8; 64 covers a MADI-sized stream and 256 the widest the Mac sound
+/// card receives. A description naming more is
+/// refused by [`ReceiveSession::start`] before anything is set aside for it,
+/// since the ring and each feed that plays it are sized by the channel count.
+pub const MAX_CHANNELS: u16 = 256;
+
 /// Nothing received yet, in [`ReceiveSession::last_packet_ns`]'s store.
 const NO_PACKET: i64 = i64::MIN;
 
@@ -189,7 +196,8 @@ pub struct ReceiveSession {
 }
 
 impl ReceiveSession {
-    /// Joins the stream on the interface and starts receiving it.
+    /// Joins the stream on the interface and starts receiving it. A stream
+    /// of more than [`MAX_CHANNELS`] channels is refused (InvalidInput).
     ///
     /// The PTP service is one in the stream's PTP domain, if the caller
     /// has one. What the stream is timed by is decided here, once, from
@@ -201,6 +209,15 @@ impl ReceiveSession {
         ptp: Option<Arc<PtpService>>,
         options: ReceiveOptions,
     ) -> io::Result<ReceiveSession> {
+        if stream.channels > MAX_CHANNELS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "the stream has {} channels; at most {MAX_CHANNELS} are received",
+                    stream.channels
+                ),
+            ));
+        }
         let rate = stream.sample_rate;
         let ms_to_frames = |ms: f64| (ms * rate as f64 / 1000.0).round() as u32;
 
@@ -462,6 +479,44 @@ mod tests {
         assert_eq!(why(false, false, false, 0.0), Some(Why::NoPtpNamed));
         // Asked for, it wins over a good lock.
         assert_eq!(why(true, true, true, 60_000.0), Some(Why::Asked));
+    }
+
+    /// A stream that names more channels than any receiver here is built for.
+    fn wide_stream(channels: u16) -> StreamInfo {
+        StreamInfo {
+            name: "wide".to_string(),
+            origin: Ipv4Addr::new(192, 0, 2, 10),
+            session_id: 1,
+            session_version: 1,
+            destination: Ipv4Addr::new(239, 69, 250, 1),
+            port: 5004,
+            ttl: 32,
+            payload_type: 97,
+            encoding: crate::proto::pcm::Encoding::L24,
+            sample_rate: 48_000,
+            channels,
+            frames_per_packet: 48,
+            ref_clock: RefClock::Local,
+            media_clock_offset: Some(0),
+            source: None,
+        }
+    }
+
+    #[test]
+    fn a_stream_with_too_many_channels_is_refused_before_anything_is_set_aside() {
+        // 65535 channels would set aside gigabytes for the ring: refused before that.
+        assert_eq!(MAX_CHANNELS, 256);
+        for channels in [257, 65_535] {
+            let refused = ReceiveSession::start(
+                Ipv4Addr::LOCALHOST,
+                &wide_stream(channels),
+                None,
+                ReceiveOptions::default(),
+            );
+            let error = refused.err().expect("refused");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+            assert!(error.to_string().contains("channels"), "{error}");
+        }
     }
 
     #[test]
