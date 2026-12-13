@@ -29,12 +29,12 @@ use paradiso::capture::{CaptureSource, DEFAULT_CAPTURE_DELAY_MS};
 use paradiso::clock::{ClockModel, MediaClock};
 use paradiso::follower::LockState;
 use paradiso::net::{self, local_now_ns};
-use paradiso::ordinary_clock::{ClockStatus, Role};
+use paradiso::ordinary_clock::{ClockStatus, NotServing, Role};
 use paradiso::playout::LinkOffset;
 use paradiso::proto::dns;
 use paradiso::proto::ptp::ClockIdentity;
 use paradiso::proto::sdp::{RefClock, Sdp, StreamInfo};
-use paradiso::ptp_service::{PtpOptions, PtpService};
+use paradiso::ptp_service::{PtpConfig, PtpOptions, PtpService};
 use paradiso::receive_session::{
     Health, ReadCursor, ReceiveOptions, ReceiveSession, Timing, Why, NETWORK_ALLOWANCE_MS,
     STREAM_ALLOWANCE_MS,
@@ -51,6 +51,8 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const CARD_RESYNC_NS: i64 = 100_000_000;
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// Set from `--no-serve` once, before any PTP service starts.
+static NO_SERVE: AtomicBool = AtomicBool::new(false);
 
 fn stopped() -> bool {
     STOP.load(Ordering::Relaxed)
@@ -65,9 +67,16 @@ struct Cli {
     /// PTP domain
     #[arg(long, global = true, default_value_t = 0)]
     domain: u8,
-    /// Serve as PTP grandmaster when no better clock is on the network
+    /// Serve as PTP grandmaster at --priority1 when no better clock is on
+    /// the network (refused on Wi-Fi). Without it this machine still
+    /// serves when it hears no master at all, as a clock of last resort
+    /// (priority 255), on a wired link only; see --no-serve
     #[arg(long, global = true)]
     grandmaster: bool,
+    /// Only follow PTP: never serve time, even when no master is heard
+    /// (for `ptp`, `receive` and `send`)
+    #[arg(long, global = true, conflicts_with = "grandmaster")]
+    no_serve: bool,
     /// Election priority when --grandmaster is given; lower wins, and
     /// devices default to 128, so the default here yields to any of them
     #[arg(long, global = true, default_value_t = 254)]
@@ -287,6 +296,10 @@ fn run(cli: Cli) -> Result<()> {
         priority1: cli.priority1,
         identity,
     };
+    if cli.no_serve && matches!(cli.command, Command::Card { .. }) {
+        return Err("--no-serve is for `ptp`, `receive` and `send`, not `card`".into());
+    }
+    NO_SERVE.store(cli.no_serve, Ordering::Relaxed);
     let lookup = match (cli.dns_domain, cli.dns_server) {
         (Some(domain), server) => {
             let server = match server {
@@ -451,6 +464,60 @@ fn ptp_line(status: &ClockStatus) -> String {
     }
 }
 
+/// How the flags ask this machine to take part in PTP: preferred with
+/// --grandmaster, never serving with --no-serve, and otherwise serving
+/// when it hears no master, on a wired link.
+fn ptp_config(options: PtpOptions, no_serve: bool) -> PtpConfig {
+    let mut config = if options.grandmaster {
+        PtpConfig::prefer(options.domain, options.priority1)
+    } else if no_serve {
+        PtpConfig::follow(options.domain)
+    } else {
+        PtpConfig::serve_if_alone(options.domain)
+    };
+    config.identity = options.identity;
+    config
+}
+
+/// Starts the PTP service the flags ask for (see [`ptp_config`]).
+fn start_ptp(interface: Ipv4Addr, options: PtpOptions) -> std::io::Result<PtpService> {
+    PtpService::start_with(
+        interface,
+        ptp_config(options, NO_SERVE.load(Ordering::Relaxed)),
+    )
+}
+
+/// The tool's words for why this machine does not serve PTP time.
+fn why_not_serving(why: NotServing) -> &'static str {
+    match why {
+        NotServing::FollowOnly => "--no-serve given",
+        NotServing::Wireless => "the interface is on Wi-Fi",
+        NotServing::UnknownLink => {
+            "the interface's kind of link is not known, and serving needs a wired one"
+        }
+        NotServing::IdentityClash => {
+            "another clock uses this one's identity (give one with --clock-id)"
+        }
+        NotServing::HeardBetterClock => "waiting, as a better clock was heard lately",
+        _ => "for a reason this version does not name",
+    }
+}
+
+/// [`ptp_line`], then whether this machine follows, serves, or does not
+/// serve, and why.
+fn ptp_serve_line(status: &ClockStatus) -> String {
+    let serving = match (status.serving(), status.role, status.not_serving) {
+        (true, ..) => "serving".to_string(),
+        (_, Role::Follower, None) => "following; serves if the master goes".to_string(),
+        (_, Role::Follower, Some(why)) => {
+            format!("following; not serving: {}", why_not_serving(why))
+        }
+        (_, _, None) => "serves if no master is heard".to_string(),
+        (_, _, Some(why)) => format!("not serving: {}", why_not_serving(why)),
+    };
+    format!("{}  ({serving})", ptp_line(status))
+}
+
 /// The tool's words for why a stream is timed from its own packets.
 fn why_words(why: &Why) -> String {
     match why {
@@ -466,7 +533,7 @@ fn wait_for_lock(ptp: &PtpService, seconds: u64) -> Option<ClockModel> {
     let mut last = String::new();
     while !stopped() && local_now_ns() < give_up {
         if let Some(model) = ptp.clock() {
-            eprintln!("{}", ptp_line(&ptp.status()));
+            eprintln!("{}", ptp_serve_line(&ptp.status()));
             return Some(model);
         }
         let status = ptp.status();
@@ -475,7 +542,13 @@ fn wait_for_lock(ptp: &PtpService, seconds: u64) -> Option<ClockModel> {
                 "PTP: locking to {}...",
                 status.grandmaster().unwrap_or_default()
             ),
-            _ => "PTP: listening for a master...".to_string(),
+            _ => match status.not_serving {
+                Some(why) => format!(
+                    "PTP: listening for a master (not serving: {})...",
+                    why_not_serving(why)
+                ),
+                None => "PTP: listening for a master...".to_string(),
+            },
         };
         if line != last {
             eprintln!("{line}");
@@ -683,7 +756,7 @@ fn raised_delay(delay: u32, late: u32, spare: u32, ceiling: u32) -> Option<u32> 
 // --------------------------------------------------------------------- ptp
 
 fn ptp(interface: Ipv4Addr, options: PtpOptions, seconds: Option<u64>) -> Result<()> {
-    let service = PtpService::start(interface, options)?;
+    let service = start_ptp(interface, options)?;
     eprintln!(
         "PTP domain {}, arrivals stamped by {}",
         options.domain,
@@ -697,7 +770,7 @@ fn ptp(interface: Ipv4Addr, options: PtpOptions, seconds: Option<u64>) -> Result
     while !stopped() && local_now_ns() < until {
         std::thread::sleep(Duration::from_secs(1));
         let status = service.status();
-        println!("{}", ptp_line(&status));
+        println!("{}", ptp_serve_line(&status));
         if let (LockState::Locking, Some(a)) = (status.follower.state, status.follower.announce) {
             println!(
                 "  grandmaster priority {}/{} class {} accuracy 0x{:02x} steps {}",
@@ -775,7 +848,7 @@ fn receive(
             },
             _ => options,
         };
-        Some(Arc::new(PtpService::start(interface, options)?))
+        Some(Arc::new(start_ptp(interface, options)?))
     } else {
         None
     };
@@ -1210,12 +1283,13 @@ fn send(
     let ptp = if free_run {
         None
     } else {
-        Some(Arc::new(PtpService::start(interface, options)?))
+        Some(Arc::new(start_ptp(interface, options)?))
     };
     let model = match &ptp {
         Some(ptp) => wait_for_lock(ptp, 15).ok_or(
             "no PTP master on this network; AES67 receivers need one. \
-             Add --grandmaster to serve the clock from this machine, or \
+             Add --grandmaster to serve the clock from this machine (not \
+             on Wi-Fi), or \
              --free-run to send without one",
         )?,
         None => ClockModel::fixed(local_now_ns(), net::system_tai_ns()),
@@ -1405,12 +1479,39 @@ fn send_failed_entirely(sent: u64, failed: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use paradiso::ptp_service::Serve;
 
     fn listed(name: &str, last: u8) -> SessionKey {
         SessionKey::Ravenna {
             session: name.to_string(),
             address: Ipv4Addr::new(192, 0, 2, last),
         }
+    }
+
+    #[test]
+    fn the_flags_choose_how_this_machine_serves() {
+        let mut options = PtpOptions::follow(3);
+        options.identity = Some(ClockIdentity([7; 8]));
+        let by_default = ptp_config(options, false);
+        assert_eq!(by_default.serve, Serve::IfAlone);
+        assert_eq!(by_default.domain, 3);
+        assert_eq!(by_default.identity, Some(ClockIdentity([7; 8])));
+        assert_eq!(ptp_config(options, true).serve, Serve::Never);
+        options.grandmaster = true;
+        options.priority1 = 100;
+        assert_eq!(
+            ptp_config(options, false).serve,
+            Serve::Prefer { priority1: 100 }
+        );
+    }
+
+    #[test]
+    fn each_reason_not_to_serve_is_said() {
+        assert_eq!(why_not_serving(NotServing::FollowOnly), "--no-serve given");
+        assert!(why_not_serving(NotServing::Wireless).contains("Wi-Fi"));
+        assert!(why_not_serving(NotServing::UnknownLink).contains("wired"));
+        assert!(why_not_serving(NotServing::IdentityClash).contains("--clock-id"));
+        assert!(why_not_serving(NotServing::HeardBetterClock).contains("better clock"));
     }
 
     #[test]

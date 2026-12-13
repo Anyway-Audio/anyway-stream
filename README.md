@@ -138,6 +138,26 @@ For a user of the library, PTP (serving when alone):
 
 For a user of the `paradiso` command:
 
+- `paradiso ptp`, `receive` and `send` now serve PTP time when they hear
+  no master, as a clock of last resort (priority 255/255, which any
+  configured clock outranks), on a wired link only: they listen 6 s,
+  then serve the system's TAI, and yield to any real master that
+  appears. `--no-serve` makes them only follow, as before. On Wi-Fi, or
+  a link whose kind is not known, they only follow and say why.
+  `--grandmaster` is now refused on Wi-Fi (it follows instead), and its
+  clock announces the UTC offset as valid only when the system clock is
+  synchronised. `card` is unchanged and refuses `--no-serve`.
+- The PTP line that `paradiso ptp` prints each second, and that `receive`
+  and `send` print on locking, ends with what this machine does, in
+  brackets: `(serving)`, `(following; serves if the master goes)`,
+  `(serves if no master is heard)`, or `(not serving: <why>)` /
+  `(following; not serving: <why>)`, the reasons being `--no-serve
+  given`, `the interface is on Wi-Fi`, `the interface's kind of link is
+  not known, and serving needs a wired one`, an identity clash, or a
+  better clock heard lately. While waiting for a lock, `PTP: listening
+  for a master...` says `(not serving: <why>)` when it will not serve.
+  The line `send` repeats each second, and `card`'s, are unchanged.
+
 - `paradiso discover` counts RAVENNA sessions by name and device address
   (two devices that list one name count twice, and one withdrawing leaves
   the other counted); it counted by name alone. The text of its lines is
