@@ -15,7 +15,7 @@ The library: `paradiso = "0.1.0-alpha.2"`.
 |---|---|
 | `crates/paradiso-proto` | Wire formats with no I/O and no dependencies: RTP, L16/L24 PCM, SDP (with the RFC 7273 clock attributes), SAP, PTPv2 messages, multicast DNS, RTSP DESCRIBE |
 | `crates/paradiso` | The engine: PTP ordinary clock (follower and grandmaster), clock model, receiver, packetizer, SAP directory, RAVENNA session browser, discovery of both as one library type (`browse`), clock-locked sound card playout and capture, plus sockets and real-time threads, and a session each for receiving and for sending a whole stream whose health can be read (`receive_session`, `send_session`) |
-| `crates/paradiso-audio` | Sound devices through the system's audio API (cpal): lists them, plays a received stream on one, captures one for sending. `Output` runs a `Mixer` on a device (several feeds, each on chosen channels; `start_playback` is one feed on one). Not yet on crates.io |
+| `crates/paradiso-audio` | Sound devices through the system's audio API (cpal): lists them, plays a received stream on one, captures one for sending. `Output` runs a `Mixer` on a device (several feeds, each on chosen channels; `start_playback` is one feed on one) |
 | `tools/paradiso-cli` | The `paradiso` command: `interfaces`, `devices`, `discover`, `ptp`, `receive`, `send` |
 
 ## Trying it against hardware

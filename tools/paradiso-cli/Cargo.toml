@@ -4,6 +4,7 @@ description = "Command-line tools for AES67: discover, check the clock, receive 
 edition.workspace = true
 license.workspace = true
 version.workspace = true
+rust-version.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories = ["multimedia::audio", "command-line-utilities"]

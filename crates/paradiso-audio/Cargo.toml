@@ -4,6 +4,7 @@ description = "Sound devices for Paradiso: plays and captures AES67 audio with c
 edition.workspace = true
 license.workspace = true
 version.workspace = true
+rust-version.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true

@@ -4,6 +4,7 @@ description = "AES67 audio over IP: PTP-locked sending and receiving, with strea
 edition.workspace = true
 license.workspace = true
 version.workspace = true
+rust-version.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
