@@ -532,6 +532,55 @@ fn find_stream(interface: Ipv4Addr, text: &str, lookup: &Lookup) -> Result<Strea
     Err(format!("no stream named like \"{text}\" was found; heard: {heard:?}").into())
 }
 
+/// Notices a stream whose packets have stopped arriving, which the
+/// counts of lost and late packets never show.
+#[derive(Default)]
+struct Quiet {
+    heard_s: u32,
+    quiet_s: u32,
+    told: bool,
+}
+
+impl Quiet {
+    /// Takes the number of packets that arrived in the last second, and
+    /// gives something to say when the stream stops or comes back.
+    fn second(&mut self, packets: u64) -> Option<String> {
+        /// Quiet for this long is worth a line.
+        const QUIET_S: u32 = 5;
+        if packets > 0 {
+            self.quiet_s = 0;
+            if self.told {
+                self.told = false;
+                self.heard_s = 0;
+                return Some("Packets are arriving again.".to_string());
+            }
+            self.heard_s += 1;
+            return None;
+        }
+        self.quiet_s += 1;
+        if self.quiet_s != QUIET_S || self.told {
+            return None;
+        }
+        self.told = true;
+        Some(if self.heard_s == 0 {
+            format!(
+                "No packets have arrived in {QUIET_S} s. Check that the sender is running, that \
+                 this machine's firewall lets the stream's port in, and that the network \
+                 sends multicast this way."
+            )
+        } else {
+            format!(
+                "No packets for {QUIET_S} s: the stream stopped after {} s. Either the sender \
+                 stopped, or the network stopped sending it here. A stream that stops a minute \
+                 or so after it starts, every time, usually means this machine's firewall \
+                 drops IGMP, so the network never hears that the stream is still wanted \
+                 (with firewalld: sudo firewall-cmd --add-protocol=igmp).",
+                self.heard_s
+            )
+        })
+    }
+}
+
 // --------------------------------------------------------------------- ptp
 
 fn ptp(interface: Ipv4Addr, options: PtpOptions, seconds: Option<u64>) -> Result<()> {
@@ -714,6 +763,7 @@ fn receive(
     let mut last_gaps = 0u64;
     let mut last_faded = 0u64;
     let mut last_raises = 0u64;
+    let mut quiet = Quiet::default();
     // A clock that goes away is carried on from the last it gave.
     let mut held: Option<ClockModel> = None;
     let mut next_report = local_now_ns() + 1_000_000_000;
@@ -842,6 +892,9 @@ fn receive(
                 stats.jitter_ns / 1e6,
                 frames_to_ms((gaps - last_gaps) as f64),
             );
+            if let Some(line) = quiet.second(stats.packets - last.packets) {
+                eprintln!("{line}");
+            }
             last = stats;
             last_gaps = gaps;
             peak = 0.0;
@@ -1130,6 +1183,59 @@ fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Feeds a second-by-second packet count and collects what is said.
+    fn said(quiet: &mut Quiet, seconds: &[u64]) -> Vec<String> {
+        seconds.iter().filter_map(|&n| quiet.second(n)).collect()
+    }
+
+    #[test]
+    fn a_stream_that_stops_is_reported_once_with_how_long_it_ran() {
+        let mut quiet = Quiet::default();
+        let mut seconds = vec![1000; 70];
+        seconds.extend([0; 4]);
+        assert!(said(&mut quiet, &seconds).is_empty());
+        // The fifth quiet second in a row.
+        let lines = said(&mut quiet, &[0]);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("No packets for 5 s"), "{}", lines[0]);
+        assert!(lines[0].contains("after 70 s"), "{}", lines[0]);
+        // A stream that dies about a minute in is the mark of a firewall
+        // that drops IGMP: say so, and what to do.
+        assert!(lines[0].contains("IGMP"), "{}", lines[0]);
+        assert!(lines[0].contains("--add-protocol=igmp"), "{}", lines[0]);
+        // And not again while it stays quiet.
+        assert!(said(&mut quiet, &[0; 600]).is_empty());
+    }
+
+    #[test]
+    fn a_stream_that_comes_back_is_reported_and_can_stop_again() {
+        let mut quiet = Quiet::default();
+        let mut seconds = vec![1000; 10];
+        seconds.extend([0; 8]);
+        assert_eq!(said(&mut quiet, &seconds).len(), 1);
+        let lines = said(&mut quiet, &[998]);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("arriving again"), "{}", lines[0]);
+        assert!(said(&mut quiet, &[1000; 30]).is_empty());
+        assert_eq!(said(&mut quiet, &[0; 5]).len(), 1);
+    }
+
+    #[test]
+    fn a_short_pause_or_a_thin_second_is_not_reported() {
+        let mut quiet = Quiet::default();
+        let seconds = [1000, 0, 0, 0, 0, 1000, 3, 0, 0, 1000];
+        assert!(said(&mut quiet, &seconds).is_empty());
+    }
+
+    #[test]
+    fn a_stream_that_never_arrives_is_reported_differently() {
+        let mut quiet = Quiet::default();
+        let lines = said(&mut quiet, &[0; 5]);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("No packets have arrived"), "{}", lines[0]);
+        assert!(!lines[0].contains("after"), "{}", lines[0]);
+    }
 
     #[test]
     fn receive_accepts_the_wifi_options() {
