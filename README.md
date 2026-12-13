@@ -81,8 +81,7 @@ meaning):
   `RingWriter::note_restart`, `note_late` and `played`.
   `Receiver::reset` now counts as a restart.
 
-For a user of the library, PTP (the pure logic for serving when alone;
-not yet wired into `PtpService` or the command):
+For a user of the library, PTP (serving when alone):
 
 - Breaking: `ordinary_clock::ClockConfig` and `ClockStatus` are
   non-exhaustive. Make a `ClockConfig` with `ClockConfig::last_resort`
@@ -116,6 +115,26 @@ not yet wired into `PtpService` or the command):
   `ptp_service::Serve` (`Never`, `IfAlone`, `Prefer { priority1 }`) says
   whether a clock may serve: serving when alone only on a link
   `net::link_kind` reads as wired, a preferred clock anywhere but Wi-Fi.
+- `ptp_service::PtpConfig` (made with `PtpConfig::serve_if_alone`,
+  `follow` or `prefer(domain, priority1)`; fields `domain`, `serve`,
+  `identity`, `own_time`; non-exhaustive) and
+  `PtpService::start_with(interface, config)`. The link's kind is read
+  once, at start; a link that refuses serving leaves a clock that
+  follows, and `PtpService::status` says why in `not_serving`
+  (`Wireless`, `UnknownLink`; `FollowOnly` for `Serve::Never`). A clock
+  of last resort takes an identity unique to the run unless given one (a
+  preferred clock still takes the card's), so two programs on one card do
+  not clash. It serves the system's TAI by default (`own_time` to give
+  another), and announces the UTC offset as valid only when the kernel
+  says the system clock is synchronised (Linux with glibc, macOS).
+- `PtpService::events(&mut cursor)`: the clock's `PtpEvent`s, as
+  `OrdinaryClock::events` gives them.
+- `PtpService::start` and `PtpOptions` are unchanged in meaning: a
+  `grandmaster` clock still serves at its `priority1` on any link,
+  announces the UTC offset as valid, and takes the card's identity.
+- Behaviour, for any clock that serves: a Delay_Req sent to this machine's
+  own address (a hybrid follower's) is answered by unicast to its sender;
+  one sent to the group is answered to the group, as before.
 
 For a user of the `paradiso` command:
 

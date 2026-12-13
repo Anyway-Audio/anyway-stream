@@ -4,6 +4,37 @@
 
 //! Runs an [`OrdinaryClock`] on real sockets, in three background threads:
 //! one per PTP port to receive, and one to send what is due.
+//!
+//! [`PtpService::start_with`] takes a [`PtpConfig`], which says whether this
+//! clock may serve ([`Serve`]): by default a host follows the best master
+//! it hears and, on a wired link, serves time itself when it hears none
+//! ([`PtpConfig::serve_if_alone`]). [`PtpService::start`] takes the older
+//! [`PtpOptions`] and behaves exactly as it always has.
+//!
+//! When serving, it sends Announce (once a second) and two-step Sync and
+//! Follow_Up (eight a second) to the PTP group, and answers each Delay_Req
+//! with a Delay_Resp: to the group, or to the follower alone when the
+//! request came to this machine's own address (a hybrid follower). The
+//! same two sockets receive and send, so messages carry the PTP ports as
+//! their source.
+//!
+//! **Timestamps.** Arrivals are stamped by the kernel where it agrees
+//! ([`PtpService::kernel_timestamps`]). Departures are software stamps
+//! taken by this program: a Sync's departure is the midpoint of two
+//! readings of the local clock around the `send_to` call, which the
+//! Follow_Up then reports. The packet leaves somewhere inside that call,
+//! and later still on the wire, so the stamp is early by up to half the
+//! call's length plus the time from the call to the wire. A follower's
+//! offset carries that error. On a wire, expect tens to a few hundred
+//! microseconds, inside the 1 to 2 ms link offsets AES67 receivers use;
+//! not yet measured on a wire.
+//!
+//! **Threads and memory.** Nothing here runs on an audio thread; hosts
+//! read the time with [`PtpService::try_clock`], which never waits. The
+//! three PTP threads allocate: each message received that needs a reply,
+//! and each message sent, makes a small vector (the message's bytes and
+//! the list of what to send). That is a handful of allocations per message
+//! at about 10 messages a second, on threads that do nothing else.
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
@@ -18,13 +49,17 @@ use socket2::SockRef;
 
 use crate::clock::{ClockModel, ClockSource};
 use crate::net::{self, local_now_ns, LinkKind};
-use crate::ordinary_clock::{ClockConfig, ClockStatus, NotServing, OrdinaryClock, Port, Transmit};
+use crate::ordinary_clock::{
+    ClockConfig, ClockStatus, NotServing, OrdinaryClock, Port, Timed, Transmit,
+};
 use crate::ring::Snapshot;
 
 /// How often the sending thread looks for work.
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
 
-/// How this machine takes part in PTP.
+/// How this machine takes part in PTP, for [`PtpService::start`]. Newer
+/// hosts use [`PtpConfig`] and [`PtpService::start_with`], which can serve
+/// as a clock of last resort and refuse to serve on Wi-Fi.
 #[derive(Debug, Clone, Copy)]
 pub struct PtpOptions {
     pub domain: u8,
@@ -76,8 +111,6 @@ pub enum Serve {
 
 /// Why a clock asked to `serve` on a link of kind `link` will only follow,
 /// or `None` when it may serve.
-// Used by the service from the next change on.
-#[cfg_attr(not(test), allow(dead_code))]
 fn refusal(serve: Serve, link: LinkKind) -> Option<NotServing> {
     match (serve, link) {
         (Serve::Never, _) => Some(NotServing::FollowOnly),
@@ -87,6 +120,141 @@ fn refusal(serve: Serve, link: LinkKind) -> Option<NotServing> {
         (Serve::Prefer { .. }, _) => None,
     }
 }
+
+/// How this machine takes part in PTP, for [`PtpService::start_with`].
+/// Make one with [`PtpConfig::serve_if_alone`] (what a host normally
+/// wants), [`PtpConfig::follow`] or [`PtpConfig::prefer`], then change
+/// fields if need be; more fields may come.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct PtpConfig {
+    pub domain: u8,
+    pub serve: Serve,
+    /// This clock's identity, when the default will not do. By default a
+    /// clock that serves by preference ([`Serve::Prefer`]) takes it from
+    /// the network card, as [`PtpOptions::identity`] describes, so that it
+    /// is the same clock each run. Any other clock, a clock of last resort
+    /// included, takes an identity unique to this run, so that two programs
+    /// on one network card never share one ([`NotServing::IdentityClash`]).
+    pub identity: Option<ClockIdentity>,
+    /// The time to serve on becoming master with no followed time to carry
+    /// on from. By default the system clock on the PTP timescale (TAI, the
+    /// system's UTC plus 37 s), read once at start and then run on the
+    /// local clock. A clock that took over from a master it followed
+    /// serves that master's time instead, so nothing jumps.
+    ///
+    /// The UTC offset (currentUtcOffsetValid) is announced as valid only
+    /// when serving the system's time and the system says its clock is
+    /// kept by a time service (on Linux with glibc and on macOS, the
+    /// kernel's NTP state); never for a time given here.
+    pub own_time: Option<ClockModel>,
+}
+
+impl PtpConfig {
+    /// Follow the best master heard; never serve ([`Serve::Never`]).
+    pub fn follow(domain: u8) -> Self {
+        PtpConfig {
+            domain,
+            serve: Serve::Never,
+            identity: None,
+            own_time: None,
+        }
+    }
+
+    /// Follow the best master heard, and serve as a clock of last resort
+    /// when none is, on a wired link only ([`Serve::IfAlone`]).
+    pub fn serve_if_alone(domain: u8) -> Self {
+        PtpConfig {
+            serve: Serve::IfAlone,
+            ..PtpConfig::follow(domain)
+        }
+    }
+
+    /// Serve at `priority1` when no better clock is heard, on any link but
+    /// Wi-Fi ([`Serve::Prefer`]).
+    pub fn prefer(domain: u8, priority1: u8) -> Self {
+        PtpConfig {
+            serve: Serve::Prefer { priority1 },
+            ..PtpConfig::follow(domain)
+        }
+    }
+}
+
+/// The clock a service is to run, decided before any socket is opened.
+struct Plan {
+    clock: ClockConfig,
+    /// Why the link keeps this clock from serving, when it does; shown in
+    /// [`PtpService::status`] in place of the clock's own
+    /// [`NotServing::FollowOnly`].
+    refused: Option<NotServing>,
+    own_time: ClockModel,
+}
+
+/// The system clock's time now, on the PTP timescale, as a model.
+fn system_time() -> ClockModel {
+    ClockModel::fixed(local_now_ns(), net::system_tai_ns())
+}
+
+impl Plan {
+    /// As [`PtpService::start`] has always run a clock.
+    fn legacy(options: &PtpOptions, identity: PortIdentity) -> Plan {
+        let mut clock = if options.grandmaster {
+            ClockConfig::preferred(options.domain, identity, options.priority1, 128)
+        } else {
+            ClockConfig::follow_only(options.domain, identity)
+        };
+        // As this has always announced it; whether the system clock is
+        // kept to UTC is not asked.
+        clock.utc_offset_valid = true;
+        Plan {
+            clock,
+            refused: None,
+            // If this becomes grandmaster with nothing to carry on from, it
+            // serves the system clock's idea of the time.
+            own_time: system_time(),
+        }
+    }
+
+    /// The clock `config` asks for on a link of kind `link`;
+    /// `synchronised` is whether the system clock is kept to UTC.
+    fn new(config: &PtpConfig, link: LinkKind, identity: PortIdentity, synchronised: bool) -> Plan {
+        let refused = refusal(config.serve, link);
+        let utc_offset_valid = config.own_time.is_none() && synchronised;
+        let clock = match (config.serve, refused) {
+            (Serve::IfAlone, None) => {
+                ClockConfig::last_resort(config.domain, identity, utc_offset_valid)
+            }
+            (Serve::Prefer { priority1 }, None) => {
+                let mut clock = ClockConfig::preferred(config.domain, identity, priority1, 128);
+                clock.utc_offset_valid = utc_offset_valid;
+                clock
+            }
+            _ => ClockConfig::follow_only(config.domain, identity),
+        };
+        Plan {
+            clock,
+            refused: refused.filter(|why| *why != NotServing::FollowOnly),
+            own_time: config.own_time.unwrap_or_else(system_time),
+        }
+    }
+}
+
+/// Where a service's messages go: the PTP group and ports, except in tests.
+#[derive(Debug, Clone, Copy)]
+struct Network {
+    group: Ipv4Addr,
+    event_port: u16,
+    general_port: u16,
+    /// Multicast time to live: 1, so PTP stays on its own link.
+    ttl: u32,
+}
+
+const PTP_NETWORK: Network = Network {
+    group: ptp::MULTICAST,
+    event_port: ptp::EVENT_PORT,
+    general_port: ptp::GENERAL_PORT,
+    ttl: 1,
+};
 
 /// The clock, and a copy of its time that can be read without the lock.
 struct Shared {
@@ -129,16 +297,20 @@ pub struct PtpService {
     stop: Arc<AtomicBool>,
     kernel_timestamps: bool,
     domain: u8,
+    /// See [`Plan::refused`].
+    refused: Option<NotServing>,
 }
 
-/// This clock's identity on the network; see [`PtpOptions::identity`].
-fn identity(interface: Ipv4Addr, options: &PtpOptions) -> PortIdentity {
-    let from_card = || {
-        net::hardware_address(interface)
-            .filter(|_| options.grandmaster)
-            .map(ClockIdentity::from_mac)
-    };
-    let clock = options.identity.or_else(from_card).unwrap_or_else(|| {
+/// This clock's identity on the network: the one `given`, else, when
+/// `from_card`, the network card's (from `card`, its hardware address),
+/// else one unique to this run.
+fn identity_for(
+    given: Option<ClockIdentity>,
+    from_card: bool,
+    card: impl FnOnce() -> Option<[u8; 6]>,
+) -> PortIdentity {
+    let card_identity = || from_card.then(card).flatten().map(ClockIdentity::from_mac);
+    let clock = given.or_else(card_identity).unwrap_or_else(|| {
         let mut id = RandomState::new().build_hasher().finish().to_be_bytes();
         id[3] = 0xff;
         id[4] = 0xfe;
@@ -147,27 +319,55 @@ fn identity(interface: Ipv4Addr, options: &PtpOptions) -> PortIdentity {
     PortIdentity { clock, port: 1 }
 }
 
+/// Where the reply to `message` must go when not to the group: the sender
+/// of a Delay_Req that was sent to this machine's own address (a hybrid
+/// follower, which asks by unicast and expects its answer so). A request
+/// sent to the group, or one whose destination the system did not say, is
+/// answered to the group, as before.
+fn reply_to(message: &[u8], addressing: net::Addressing) -> Option<Ipv4Addr> {
+    let delay_req = message
+        .first()
+        .is_some_and(|byte| byte & 0x0f == ptp::DELAY_REQ);
+    match (delay_req, addressing.destination, addressing.source) {
+        (true, Some(to), Some(from)) if !to.is_multicast() => Some(*from.ip()),
+        _ => None,
+    }
+}
+
 struct Sockets {
     event: UdpSocket,
     general: UdpSocket,
+    network: Network,
 }
 
 impl Sockets {
-    /// Sends messages, reporting departure times, until nothing more follows.
-    fn send(&self, clock: &Shared, mut queue: Vec<Transmit>) {
-        while !queue.is_empty() {
-            let transmit = queue.remove(0);
-            let (socket, port) = match transmit.port {
-                Port::Event => (&self.event, ptp::EVENT_PORT),
-                Port::General => (&self.general, ptp::GENERAL_PORT),
-            };
-            let before = local_now_ns();
-            let sent = socket.send_to(&transmit.bytes, SocketAddrV4::new(ptp::MULTICAST, port));
-            if let (Ok(_), Some(report)) = (sent, transmit.report) {
-                // The packet left somewhere inside the call.
-                let departure = (before + local_now_ns()) / 2;
-                queue.extend(clock.with(|clock| clock.sent(report, departure)));
+    /// Sends messages, reporting departure times, until nothing more
+    /// follows. With `reply_to`, the general messages among `transmits`
+    /// (the replies to one received message) go to that address alone;
+    /// everything else, and what follows, to the group.
+    fn send(&self, clock: &Shared, transmits: Vec<Transmit>, mut reply_to: Option<Ipv4Addr>) {
+        let mut pending = transmits;
+        while !pending.is_empty() {
+            let mut next = Vec::new();
+            for transmit in pending {
+                let (socket, port) = match transmit.port {
+                    Port::Event => (&self.event, self.network.event_port),
+                    Port::General => (&self.general, self.network.general_port),
+                };
+                let to = match (transmit.port, reply_to) {
+                    (Port::General, Some(address)) => address,
+                    _ => self.network.group,
+                };
+                let before = local_now_ns();
+                let sent = socket.send_to(&transmit.bytes, SocketAddrV4::new(to, port));
+                if let (Ok(_), Some(report)) = (sent, transmit.report) {
+                    // The packet left somewhere inside the call.
+                    let departure = (before + local_now_ns()) / 2;
+                    next.extend(clock.with(|clock| clock.sent(report, departure)));
+                }
             }
+            pending = next;
+            reply_to = None;
         }
     }
 }
@@ -197,46 +397,80 @@ fn port_error(error: io::Error, port: u16) -> io::Error {
 }
 
 impl PtpService {
+    /// Starts a clock as [`PtpOptions`] say, exactly as it always has: with
+    /// `grandmaster`, it may serve at `priority1` on any link, Wi-Fi
+    /// included. For serving when alone, and refusing Wi-Fi, use
+    /// [`PtpService::start_with`].
     pub fn start(interface: Ipv4Addr, options: PtpOptions) -> io::Result<Self> {
+        let identity = identity_for(options.identity, options.grandmaster, || {
+            net::hardware_address(interface)
+        });
+        Self::launch(interface, Plan::legacy(&options, identity), PTP_NETWORK)
+    }
+
+    /// Starts a clock as `config` says. Whether it may serve is decided
+    /// here, once, from [`net::link_kind`] of `interface`: a link that
+    /// changes kind later (the address moved to Wi-Fi) is not noticed.
+    /// When the link refuses it, it follows, and [`PtpService::status`]
+    /// says why in [`ClockStatus::not_serving`]. Fails as
+    /// [`PtpService::start`] does, when the PTP ports cannot be opened.
+    pub fn start_with(interface: Ipv4Addr, config: PtpConfig) -> io::Result<Self> {
+        Self::start_on(interface, config, PTP_NETWORK, net::link_kind(interface))
+    }
+
+    fn start_on(
+        interface: Ipv4Addr,
+        config: PtpConfig,
+        network: Network,
+        link: LinkKind,
+    ) -> io::Result<Self> {
+        let may_serve = refusal(config.serve, link).is_none();
+        let from_card = may_serve && matches!(config.serve, Serve::Prefer { .. });
+        let identity = identity_for(config.identity, from_card, || {
+            net::hardware_address(interface)
+        });
+        let plan = Plan::new(&config, link, identity, net::system_clock_synchronised());
+        Self::launch(interface, plan, network)
+    }
+
+    fn launch(interface: Ipv4Addr, plan: Plan, network: Network) -> io::Result<Self> {
         let open = |port| {
-            net::open_receiver(ptp::MULTICAST, port, interface, false)
+            net::open_receiver(network.group, port, interface, false)
                 .map_err(|error| port_error(error, port))
         };
-        let event = open(ptp::EVENT_PORT)?;
-        let general = open(ptp::GENERAL_PORT)?;
+        let event = open(network.event_port)?;
+        let general = open(network.general_port)?;
         // Messages leave from the sockets bound to the PTP ports, so they
         // carry those ports as their source. Loopback stays on so that
         // other programs on this machine hear them.
         for socket in [&event, &general] {
-            net::configure_sending(&SockRef::from(socket), interface, 1, net::DSCP_CLOCK)?;
+            net::configure_sending(
+                &SockRef::from(socket),
+                interface,
+                network.ttl,
+                net::DSCP_CLOCK,
+            )?;
+            // To tell a request sent to this machine alone from one sent
+            // to the group; without it, every reply goes to the group.
+            net::enable_destination_address(socket);
         }
         // Only event messages are timed, but stamping both costs nothing.
         let kernel_timestamps = net::enable_rx_timestamps(&event);
         net::enable_rx_timestamps(&general);
 
-        let identity = identity(interface, &options);
-        let mut config = if options.grandmaster {
-            ClockConfig::preferred(options.domain, identity, options.priority1, 128)
-        } else {
-            ClockConfig::follow_only(options.domain, identity)
-        };
-        // As this has always announced it; whether the system clock is
-        // kept to UTC is not asked yet.
-        config.utc_offset_valid = true;
+        let mut config = plan.clock;
         // Two processes on one card that start in the same instant still
         // number their Announces apart.
         config.sequence_seed = RandomState::new().build_hasher().finish();
-        // If this becomes grandmaster with nothing to carry on from, it
-        // serves the system clock's idea of the time.
-        let own_time = ClockModel::fixed(local_now_ns(), net::system_tai_ns());
         let clock = Arc::new(Shared {
-            clock: Mutex::new(OrdinaryClock::new(config, own_time)),
+            clock: Mutex::new(OrdinaryClock::new(config, plan.own_time)),
             model: Snapshot::new([0; 4]),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let sockets = Arc::new(Sockets {
             event: event.try_clone()?,
             general: general.try_clone()?,
+            network,
         });
 
         spawn_receiver("ptp-event", event, &clock, &sockets, &stop)?;
@@ -250,7 +484,7 @@ impl PtpService {
                     crate::realtime::promote_current_thread(125_000_000, 100_000);
                     while !stop.load(Ordering::Relaxed) {
                         let due = clock.with(|clock| clock.poll(local_now_ns()));
-                        sockets.send(&clock, due);
+                        sockets.send(&clock, due, None);
                         std::thread::sleep(POLL_INTERVAL);
                     }
                 })?;
@@ -259,7 +493,8 @@ impl PtpService {
             clock,
             stop,
             kernel_timestamps,
-            domain: options.domain,
+            domain: config.domain,
+            refused: plan.refused,
         })
     }
 
@@ -282,8 +517,29 @@ impl PtpService {
         self.kernel_timestamps
     }
 
+    /// The clock's state: following, serving ([`ClockStatus::serving`]),
+    /// or neither, and why it does not serve ([`ClockStatus::not_serving`]),
+    /// which for a clock the link keeps from serving is
+    /// [`NotServing::Wireless`] or [`NotServing::UnknownLink`]. Takes the
+    /// clock's lock for a moment: not for a real-time thread.
     pub fn status(&self) -> ClockStatus {
-        recover(&self.clock.clock).status()
+        let mut status = recover(&self.clock.clock).status();
+        if self.refused.is_some() {
+            status.not_serving = self.refused;
+        }
+        status
+    }
+
+    /// What happened to the clock since `*cursor` (serving, following,
+    /// locked, master lost, slewing, time stepped, not serving), oldest
+    /// first, moving `*cursor` past them; start a cursor at 0. Each reader
+    /// keeps its own cursor and sees each event once; only the last
+    /// [`crate::ordinary_clock::EVENTS_KEPT`] are kept. See
+    /// [`OrdinaryClock::events`]. A refusal by the link is not an event:
+    /// it holds from the start, and [`PtpService::status`] says it. Takes
+    /// the clock's lock for a moment: not for a real-time thread.
+    pub fn events(&self, cursor: &mut u64) -> Vec<Timed> {
+        recover(&self.clock.clock).events(cursor)
     }
 
     /// The PTP domain this clock follows (or serves), as it was started.
@@ -310,6 +566,7 @@ impl PtpService {
             stop: Arc::new(AtomicBool::new(true)),
             kernel_timestamps: false,
             domain,
+            refused: None,
         }
     }
 }
@@ -335,12 +592,12 @@ fn spawn_receiver(
             crate::realtime::promote_current_thread(125_000_000, 100_000);
             let mut buf = [0u8; 1500];
             while !stop.load(Ordering::Relaxed) {
-                match net::recv_timestamped(&socket, &mut buf) {
-                    Ok(received) => {
-                        let replies = clock.with(|clock| {
-                            clock.handle_message(&buf[..received.length], received.arrival_ns)
-                        });
-                        sockets.send(&clock, replies);
+                match net::recv_addressed(&socket, &mut buf) {
+                    Ok((received, addressing)) => {
+                        let message = &buf[..received.length];
+                        let replies =
+                            clock.with(|clock| clock.handle_message(message, received.arrival_ns));
+                        sockets.send(&clock, replies, reply_to(message, addressing));
                     }
                     Err(error) if net::is_timeout(&error) => {}
                     Err(_) => std::thread::sleep(Duration::from_millis(50)),
@@ -353,6 +610,7 @@ fn spawn_receiver(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ordinary_clock::PtpEvent;
 
     #[test]
     fn a_refused_ptp_port_says_which_port_and_what_to_do() {
@@ -393,6 +651,7 @@ mod tests {
             stop: Arc::new(AtomicBool::new(true)),
             kernel_timestamps: false,
             domain: 0,
+            refused: None,
         };
         let _ = service.status();
         // Updates through the lock carry on too.
@@ -423,6 +682,191 @@ mod tests {
         ] {
             assert_eq!(refusal(Serve::Never, link), Some(NotServing::FollowOnly));
         }
+    }
+
+    fn port_identity(byte: u8) -> PortIdentity {
+        PortIdentity {
+            clock: ClockIdentity([byte; 8]),
+            port: 1,
+        }
+    }
+
+    #[test]
+    fn serve_if_alone_options_are_last_resort() {
+        let config = PtpConfig::serve_if_alone(7);
+        assert_eq!(config.serve, Serve::IfAlone);
+        let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true);
+        let last_resort = ClockConfig::last_resort(7, port_identity(3), true);
+        assert!(plan.clock.master_capable);
+        assert_eq!(plan.clock.domain, 7);
+        assert_eq!(plan.clock.priority1, last_resort.priority1);
+        assert_eq!(plan.clock.priority2, last_resort.priority2);
+        assert_eq!((plan.clock.priority1, plan.clock.priority2), (255, 255));
+        assert!(plan.clock.utc_offset_valid);
+        assert_eq!(plan.refused, None);
+        // Not kept to UTC, or serving a time the host gave: not valid.
+        let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), false);
+        assert!(!plan.clock.utc_offset_valid);
+        let mut given = config;
+        given.own_time = Some(ClockModel::fixed(5, 1_000_000_000));
+        let plan = Plan::new(&given, LinkKind::Wired, port_identity(3), true);
+        assert!(!plan.clock.utc_offset_valid);
+        assert_eq!(plan.own_time.ptp_ns(5), 1_000_000_000);
+        // Refused: follows only, and says why.
+        for (link, why) in [
+            (LinkKind::Wireless, NotServing::Wireless),
+            (LinkKind::Unknown, NotServing::UnknownLink),
+        ] {
+            let plan = Plan::new(&config, link, port_identity(3), true);
+            assert!(!plan.clock.master_capable, "{link:?}");
+            assert_eq!(plan.refused, Some(why));
+        }
+        let prefer = Plan::new(
+            &PtpConfig::prefer(0, 100),
+            LinkKind::Unknown,
+            port_identity(3),
+            false,
+        );
+        assert!(prefer.clock.master_capable);
+        assert_eq!((prefer.clock.priority1, prefer.clock.priority2), (100, 128));
+        let never = Plan::new(
+            &PtpConfig::follow(0),
+            LinkKind::Wired,
+            port_identity(3),
+            true,
+        );
+        assert!(!never.clock.master_capable);
+        // Configured so: the clock's own status says it.
+        assert_eq!(never.refused, None);
+    }
+
+    #[test]
+    fn old_options_keep_their_meaning() {
+        let mut options = PtpOptions::follow(4);
+        let plan = Plan::legacy(&options, port_identity(2));
+        assert!(!plan.clock.master_capable);
+        options.grandmaster = true;
+        options.priority1 = 254;
+        let plan = Plan::legacy(&options, port_identity(2));
+        assert!(plan.clock.master_capable);
+        assert_eq!((plan.clock.priority1, plan.clock.priority2), (254, 128));
+        assert!(plan.clock.utc_offset_valid);
+        // Never refused by the link: the old way never asked.
+        assert_eq!(plan.refused, None);
+    }
+
+    #[test]
+    fn only_a_preferred_clock_takes_the_cards_identity() {
+        let card = || Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        let from_card = ClockIdentity::from_mac([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        assert_eq!(identity_for(None, true, card).clock, from_card);
+        assert_ne!(identity_for(None, false, card).clock, from_card);
+        let given = ClockIdentity([9; 8]);
+        assert_eq!(identity_for(Some(given), true, card).clock, given);
+        assert_eq!(identity_for(Some(given), false, card).clock, given);
+    }
+
+    /// A service with no sockets and no threads, run by hand.
+    fn by_hand(plan: Plan) -> PtpService {
+        PtpService {
+            clock: Arc::new(Shared {
+                clock: Mutex::new(OrdinaryClock::new(plan.clock, plan.own_time)),
+                model: Snapshot::new([0; 4]),
+            }),
+            stop: Arc::new(AtomicBool::new(true)),
+            kernel_timestamps: false,
+            domain: plan.clock.domain,
+            refused: plan.refused,
+        }
+    }
+
+    /// Polls the service's clock every 100 ms for `seconds`, from `*now`.
+    fn run(service: &PtpService, now: &mut i64, seconds: i64) {
+        for _ in 0..seconds * 10 {
+            *now += 100_000_000;
+            let at = *now;
+            let _ = service.clock.with(|clock| clock.poll(at));
+        }
+    }
+
+    #[test]
+    fn events_cursor_sees_each_event_once() {
+        let plan = Plan::new(
+            &PtpConfig::serve_if_alone(0),
+            LinkKind::Wired,
+            port_identity(5),
+            false,
+        );
+        let service = by_hand(plan);
+        let (mut now, mut first, mut second) = (0, 0, 0);
+        assert!(service.events(&mut first).is_empty());
+        run(&service, &mut now, 10);
+        let seen = service.events(&mut first);
+        assert_eq!(
+            seen.iter().map(|timed| timed.event).collect::<Vec<_>>(),
+            vec![PtpEvent::Serving { carried_on: false }]
+        );
+        assert!(service.events(&mut first).is_empty());
+        // Another reader with its own cursor sees them too.
+        assert_eq!(service.events(&mut second), seen);
+        assert!(service.status().serving());
+        assert!(service.clock().is_some());
+    }
+
+    #[test]
+    fn a_refused_link_says_why_in_status() {
+        for (link, why) in [
+            (LinkKind::Wireless, NotServing::Wireless),
+            (LinkKind::Absent, NotServing::UnknownLink),
+        ] {
+            let plan = Plan::new(&PtpConfig::serve_if_alone(0), link, port_identity(5), false);
+            let service = by_hand(plan);
+            let mut now = 0;
+            run(&service, &mut now, 10);
+            let status = service.status();
+            assert!(!status.serving());
+            assert_eq!(status.not_serving, Some(why));
+            assert!(service.clock().is_none());
+            assert!(service.events(&mut 0).is_empty());
+        }
+        let never = by_hand(Plan::new(
+            &PtpConfig::follow(0),
+            LinkKind::Wired,
+            port_identity(5),
+            false,
+        ));
+        assert_eq!(never.status().not_serving, Some(NotServing::FollowOnly));
+    }
+
+    #[test]
+    fn a_unicast_delay_req_is_answered_unicast() {
+        let delay_req = ptp::write(
+            &ptp::Header {
+                message_type: ptp::DELAY_REQ,
+                domain: 0,
+                flags: 0,
+                correction: 0,
+                source: port_identity(8),
+                sequence_id: 1,
+                log_interval: 0x7f,
+            },
+            &ptp::Message::DelayReq { origin_ns: 0 },
+        )
+        .unwrap();
+        let follower = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 20), ptp::EVENT_PORT);
+        let to = |destination| net::Addressing {
+            source: Some(follower),
+            destination,
+        };
+        let here = Ipv4Addr::new(192, 0, 2, 10);
+        assert_eq!(reply_to(&delay_req, to(Some(here))), Some(*follower.ip()));
+        assert_eq!(reply_to(&delay_req, to(Some(ptp::MULTICAST))), None);
+        // Not told where it was sent: to the group, as always.
+        assert_eq!(reply_to(&delay_req, to(None)), None);
+        let mut sync = delay_req.clone();
+        sync[0] = (sync[0] & 0xf0) | ptp::SYNC;
+        assert_eq!(reply_to(&sync, to(Some(here))), None);
+        assert_eq!(reply_to(&[], to(Some(here))), None);
     }
 
     #[test]

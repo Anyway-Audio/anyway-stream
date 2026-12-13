@@ -38,6 +38,7 @@ through a pull request, what it has in flight. Last updated 2026-12-13.
 | Paradiso | #44 `card-overnight` | Mac card: its clock runs with no program open (installed and measured on the bench Mac), command hardening, safer `install.sh` | open, ready for review |
 | Paradiso | #45 `card-bridge` (draft, on top of #44) | new crate `paradiso-card-bridge`: the card command's bridge as a library a host drives, feeds and sends added and removed while running; the plug-in's version property | 6 of 8 tasks done; the command moves onto it next |
 | Paradiso | `receive-silence` (local) | exact receive reporting for Cielo: what each feed played, runs of silence with start and cause, loss told from restarts, read without the receiver's lock; additive, for the release after 0.1.0-alpha.4 | written, reviewed, fixed and tested; not pushed |
+| Paradiso | `ptp-service` (local) | PTP serve-when-alone, tasks 5-7: the link's kind decides whether to serve, `PtpService::start_with` and events, unicast Delay_Resp, `--no-serve`, a two-process test | being written |
 | Paradiso | `linux-card` (local) | `paradiso card` on Linux, tasks 1 and 4 of the plan below | being written |
 | Cielo | #8 `ci-and-pins` | CI, sign-off check, exact pins; first build on Linux passed | CI running |
 | Primo Mobile | #9 `ci` | CI running `scripts/check.sh`, sign-off check | CI running |

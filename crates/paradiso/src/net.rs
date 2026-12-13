@@ -536,11 +536,56 @@ pub fn recv_timestamped(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<Receiv
     stamps::recv(socket, buf)
 }
 
+/// Who sent a datagram, and the address it was sent to (a multicast
+/// group, or this machine's own address for one sent to it alone), when
+/// the system says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Addressing {
+    pub source: Option<SocketAddrV4>,
+    /// Given only once [`enable_destination_address`] has been agreed to.
+    pub destination: Option<Ipv4Addr>,
+}
+
+/// Asks the system to say, with each datagram, the address it was sent to
+/// (`IP_PKTINFO`). Returns whether it agreed.
+pub(crate) fn enable_destination_address(socket: &UdpSocket) -> bool {
+    stamps::enable_destination(socket)
+}
+
+/// Receives one datagram with its arrival time, its sender and the address
+/// it was sent to.
+pub(crate) fn recv_addressed(
+    socket: &UdpSocket,
+    buf: &mut [u8],
+) -> io::Result<(Received, Addressing)> {
+    stamps::recv_addressed(socket, buf)
+}
+
+/// Whether the system clock says it is kept to UTC by a time service (the
+/// kernel's NTP state is neither unsynchronised nor in error), so that the
+/// TAI − UTC offset can be announced as valid. False when the system does
+/// not say (Linux other than with glibc, and systems other than Linux and
+/// macOS). Read-only: asks for no change to the clock.
+pub(crate) fn system_clock_synchronised() -> bool {
+    #[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
+    {
+        // SAFETY: an all-zero timex asks for no change (modes 0); the
+        // call only fills it in.
+        let mut timex: libc::timex = unsafe { std::mem::zeroed() };
+        let state = unsafe { libc::ntp_adjtime(&mut timex) };
+        state >= 0 && state != libc::TIME_ERROR && timex.status & libc::STA_UNSYNC == 0
+    }
+    #[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
+    {
+        false
+    }
+}
+
 #[cfg(unix)]
 mod stamps {
-    use super::{local_now_ns, Received};
+    use super::{local_now_ns, Addressing, Received};
     use std::io;
-    use std::net::UdpSocket;
+    use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
     use std::os::fd::AsRawFd;
 
     /// A stamp older than this, or from the future, is not believed.
@@ -641,6 +686,21 @@ mod stamps {
         result == 0
     }
 
+    pub fn enable_destination(socket: &UdpSocket) -> bool {
+        let value: libc::c_int = 1;
+        // SAFETY: sets one integer option on a socket this process owns.
+        let result = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_PKTINFO,
+                &value as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&value) as libc::socklen_t,
+            )
+        };
+        result == 0
+    }
+
     pub fn enable(socket: &UdpSocket) -> bool {
         if !set(socket, true) {
             return false;
@@ -704,8 +764,19 @@ mod stamps {
     }
 
     pub fn recv(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<Received> {
-        // Room for the stamp's control message, aligned for its header.
+        recv_addressed(socket, buf).map(|(received, _)| received)
+    }
+
+    pub fn recv_addressed(
+        socket: &UdpSocket,
+        buf: &mut [u8],
+    ) -> io::Result<(Received, Addressing)> {
+        // Room for the stamp's and the destination's control messages,
+        // aligned for their headers.
         let mut control = [0u64; 16];
+        // SAFETY: an all-zero sockaddr_in is valid; the kernel writes the
+        // sender's address into it, within the length given.
+        let mut name: libc::sockaddr_in = unsafe { std::mem::zeroed() };
         let mut iov = libc::iovec {
             iov_base: buf.as_mut_ptr() as *mut libc::c_void,
             iov_len: buf.len(),
@@ -713,6 +784,8 @@ mod stamps {
         // SAFETY: an all-zero msghdr is valid; the pointers set below
         // outlive the call, and the kernel writes within the given lengths.
         let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+        message.msg_name = &mut name as *mut libc::sockaddr_in as *mut libc::c_void;
+        message.msg_namelen = std::mem::size_of_val(&name) as libc::socklen_t;
         message.msg_iov = &mut iov;
         message.msg_iovlen = 1;
         message.msg_control = control.as_mut_ptr() as *mut libc::c_void;
@@ -726,47 +799,84 @@ mod stamps {
         let now = local_now_ns();
 
         let mut stamp = None;
+        let mut destination = None;
         // SAFETY: walks the control messages the kernel just wrote into
-        // `control`, using the libc macros made for that.
+        // `control`, using the libc macros made for that, and reads each
+        // payload as the type its level and type say.
         unsafe {
             let mut header = libc::CMSG_FIRSTHDR(&message);
             while !header.is_null() {
-                let found = platform::decode(
-                    (*header).cmsg_level,
-                    (*header).cmsg_type,
-                    libc::CMSG_DATA(header),
-                    now,
-                );
-                stamp = stamp.or(found);
+                let (level, kind) = ((*header).cmsg_level, (*header).cmsg_type);
+                let data = libc::CMSG_DATA(header);
+                if level == libc::IPPROTO_IP && kind == libc::IP_PKTINFO {
+                    let info = std::ptr::read_unaligned(data as *const libc::in_pktinfo);
+                    destination = Some(Ipv4Addr::from(u32::from_be(info.ipi_addr.s_addr)));
+                }
+                stamp = stamp.or(platform::decode(level, kind, data, now));
                 header = libc::CMSG_NXTHDR(&message, header);
             }
         }
         let stamp = stamp.filter(|&at| at <= now && now - at < MAX_AGE_NS);
-        Ok(Received {
-            length: length as usize,
-            arrival_ns: stamp.unwrap_or(now),
-            kernel_stamped: stamp.is_some(),
-        })
+        let source = (message.msg_namelen as usize >= std::mem::size_of_val(&name)
+            && name.sin_family as libc::c_int == libc::AF_INET)
+            .then(|| {
+                SocketAddrV4::new(
+                    Ipv4Addr::from(u32::from_be(name.sin_addr.s_addr)),
+                    u16::from_be(name.sin_port),
+                )
+            });
+        Ok((
+            Received {
+                length: length as usize,
+                arrival_ns: stamp.unwrap_or(now),
+                kernel_stamped: stamp.is_some(),
+            },
+            Addressing {
+                source,
+                destination,
+            },
+        ))
     }
 }
 
 #[cfg(not(unix))]
 mod stamps {
-    use super::{local_now_ns, Received};
+    use super::{local_now_ns, Addressing, Received};
     use std::io;
-    use std::net::UdpSocket;
+    use std::net::{SocketAddr, UdpSocket};
 
     pub fn enable(_socket: &UdpSocket) -> bool {
         false
     }
 
+    pub fn enable_destination(_socket: &UdpSocket) -> bool {
+        false
+    }
+
     pub fn recv(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<Received> {
-        let (length, _) = socket.recv_from(buf)?;
-        Ok(Received {
-            length,
-            arrival_ns: local_now_ns(),
-            kernel_stamped: false,
-        })
+        recv_addressed(socket, buf).map(|(received, _)| received)
+    }
+
+    pub fn recv_addressed(
+        socket: &UdpSocket,
+        buf: &mut [u8],
+    ) -> io::Result<(Received, Addressing)> {
+        let (length, from) = socket.recv_from(buf)?;
+        let source = match from {
+            SocketAddr::V4(address) => Some(address),
+            SocketAddr::V6(_) => None,
+        };
+        Ok((
+            Received {
+                length,
+                arrival_ns: local_now_ns(),
+                kernel_stamped: false,
+            },
+            Addressing {
+                source,
+                destination: None,
+            },
+        ))
     }
 }
 
@@ -923,6 +1033,33 @@ mod tests {
         // v7 has eth0 eight layers below it, the most followed; v8 nine.
         assert_eq!(sysfs.kind("v7"), LinkKind::Wired);
         assert_eq!(sysfs.kind("v8"), LinkKind::Unknown);
+    }
+
+    /// A unicast and a multicast datagram, both on loopback only (multicast
+    /// with a time to live of 0, so it cannot leave this machine), each say
+    /// who sent them and to what address.
+    #[test]
+    fn a_datagram_says_where_it_came_from_and_was_sent_to() {
+        let group = Ipv4Addr::new(239, 255, 77, 78);
+        let receiver = open_receiver(group, 0, Ipv4Addr::LOCALHOST, false).unwrap();
+        let port = receiver.local_addr().unwrap().port();
+        assert!(enable_destination_address(&receiver));
+        enable_rx_timestamps(&receiver);
+        let sender = open_sender(Ipv4Addr::LOCALHOST, 0, DSCP_CLOCK).unwrap();
+        let from = match sender.local_addr().unwrap() {
+            std::net::SocketAddr::V4(address) => address,
+            other => panic!("{other}"),
+        };
+        let mut buf = [0u8; 16];
+        for to in [Ipv4Addr::LOCALHOST, group] {
+            sender.send_to(b"ptp", SocketAddrV4::new(to, port)).unwrap();
+            let (received, addressing) = recv_addressed(&receiver, &mut buf).unwrap();
+            assert_eq!(&buf[..received.length], b"ptp");
+            assert_eq!(addressing.source, Some(from), "sent to {to}");
+            if cfg!(unix) {
+                assert_eq!(addressing.destination, Some(to));
+            }
+        }
     }
 
     #[test]
