@@ -365,7 +365,6 @@ fn ptp_line(status: &ClockStatus) -> String {
     }
 }
 
-/// Waits for the PTP clock to have a time, reporting progress.
 /// The tool's words for why a stream is timed from its own packets.
 fn why_words(why: &Why) -> String {
     match why {
@@ -375,6 +374,7 @@ fn why_words(why: &Why) -> String {
     }
 }
 
+/// Waits for the PTP clock to have a time, reporting progress.
 fn wait_for_lock(ptp: &PtpService, seconds: u64) -> Option<ClockModel> {
     let give_up = local_now_ns() + seconds as i64 * 1_000_000_000;
     let mut last = String::new();
