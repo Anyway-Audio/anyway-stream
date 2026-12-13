@@ -194,13 +194,19 @@ fn probes_3x_250ms() {
         assert!(record(&probe.authorities, &instance(), TYPE_TXT).is_some());
         assert!(probe.answers.is_empty());
 
-        // Nothing announced before the last probe's 250 ms are up.
+        // Nothing announced before the last probe's 250 ms are up, nor
+        // before the host name it names is won.
+        let host_first = sent
+            .iter()
+            .find(|(_, t)| is_probe_for(&parse(t), &name("amp-1.local")))
+            .map(|(at, _)| *at)
+            .unwrap();
         let announced: Vec<u64> = sent
             .iter()
             .filter(|(_, t)| has_answer(&parse(t), &instance(), TYPE_SRV))
             .map(|(at, _)| *at)
             .collect();
-        assert_eq!(announced.first(), Some(&(first + 750)));
+        assert_eq!(announced.first(), Some(&(first.max(host_first) + 750)));
 
         // The host name is probed too, with its address proposed.
         let host_probe = sent
@@ -857,6 +863,10 @@ fn withdraw_goodbye() {
     // The type is still served by "Other", so its enumeration stays.
     assert!(record(&m.answers, &name("_services._dns-sd._udp.local"), TYPE_PTR).is_none());
     assert!(!r.withdraw(mix, now));
+    // And once more, 250 ms later (see goodbye_twice_and_never_lost).
+    let again = run(&mut r, now, now + 1000);
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].0, now + 250);
 
     r.handle(
         IF,
@@ -1074,85 +1084,117 @@ fn query_flood_bounded() {
     run(&mut r, now, now + 60_000);
 }
 
-/// Two hosts on one simulated link, given the same host name and the
-/// same instance name: they settle on two different names of each
-/// (RFC 6762 §8.2, §9), and a third party then sees both services.
-#[test]
-fn two_responders_sim_link_converge() {
-    for seed in (200..220).step_by(2) {
-        converge(seed);
-    }
+/// What one run of the simulated link left.
+struct Outcome {
+    hosts: Vec<Responder>,
+    /// When the last packet went or arrived.
+    quiet_at: u64,
+    /// Every SRV target each host sent in a response, answers or
+    /// additionals (probes propose SRV records too, and may: §8.1).
+    srv_sent: Vec<(usize, Name)>,
 }
 
-fn converge(seed: u64) {
+/// Two hosts on one link, both given host name `amp-1.local` and
+/// instance "Mix", from time 0. Each packet to another host arrives
+/// after 0 to `latency` ms and is lost with `loss_percent` chance;
+/// multicast loops back to its sender at once (the socket default).
+fn simulate(seed: u64, latency: u64, loss_percent: u64) -> Outcome {
     let ips = [Ipv4Addr::new(192, 0, 2, 21), Ipv4Addr::new(192, 0, 2, 22)];
-    let mut hosts: Vec<Responder> = (0..2).map(|index| responder(seed + index)).collect();
+    let mut hosts: Vec<Responder> = (0..2).map(|index| responder(seed * 2 + index)).collect();
     for (r, ip) in hosts.iter_mut().zip(ips) {
         r.interface_up(IF, &[ip], 0);
         r.register(spec("Mix"), 0).unwrap();
     }
+    let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut random = move |below: u64| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng % below
+    };
+    // (arrives at, to host, from host, bytes)
+    let mut in_flight: Vec<(u64, usize, usize, Vec<u8>)> = Vec::new();
+    let mut srv_sent = Vec::new();
     let mut now = 0;
-    let mut steps = 0;
-    while now < 20_000 {
-        steps += 1;
-        assert!(steps < 100_000, "the link never quietened");
-        let Some(next) = hosts.iter().filter_map(Responder::next_deadline).min() else {
+    let mut quiet_at = 0;
+    for _ in 0..1_000_000 {
+        let next = hosts
+            .iter()
+            .filter_map(Responder::next_deadline)
+            .chain(in_flight.iter().map(|f| f.0))
+            .min();
+        let Some(next) = next else {
             break;
         };
+        assert!(next < 600_000, "seed {seed}: the link is busy at {next} ms");
         now = now.max(next);
-        // Deliver until nothing more is sent at this instant.
-        loop {
-            let mut sent = Vec::new();
-            for (index, r) in hosts.iter_mut().enumerate() {
-                for t in drain(r, now) {
-                    sent.push((index, t));
+        let (due, later): (Vec<_>, Vec<_>) = in_flight.into_iter().partition(|f| f.0 <= now);
+        in_flight = later;
+        for (_, to, from, bytes) in due {
+            let source = SocketAddr::V4(SocketAddrV4::new(ips[from], 5353));
+            hosts[to].handle(IF, source, &bytes, now);
+            quiet_at = now;
+        }
+        for (from, r) in hosts.iter_mut().enumerate() {
+            for t in drain(r, now) {
+                quiet_at = now;
+                let m = parse(&t);
+                if m.response {
+                    for record in m.answers.iter().chain(&m.additionals) {
+                        if let RecordData::Srv { target, .. } = &record.data {
+                            srv_sent.push((from, target.clone()));
+                        }
+                    }
                 }
-            }
-            if sent.is_empty() {
-                break;
-            }
-            for (from, t) in sent {
-                let source = SocketAddr::V4(SocketAddrV4::new(ips[from], 5353));
-                for (index, r) in hosts.iter_mut().enumerate() {
-                    // Multicast reaches every host, the sender included
-                    // (the loop-back a socket has on by default).
-                    let to_it = t.to == group()
-                        || t.to == SocketAddr::V4(SocketAddrV4::new(ips[index], 5353));
-                    if to_it {
-                        r.handle(IF, source, &t.bytes, now);
+                for (to, ip) in ips.iter().enumerate() {
+                    let addressed =
+                        t.to == group() || t.to == SocketAddr::V4(SocketAddrV4::new(*ip, 5353));
+                    if !addressed {
+                        continue;
+                    }
+                    if to == from {
+                        in_flight.push((now, to, from, t.bytes.clone()));
+                    } else if random(100) >= loss_percent {
+                        in_flight.push((now + random(latency + 1), to, from, t.bytes.clone()));
                     }
                 }
             }
         }
     }
-    // Quiet: every name settled, nothing more to send.
+    Outcome {
+        hosts,
+        quiet_at,
+        srv_sent,
+    }
+}
+
+/// Checks the hosts settled on two host names and the instance names
+/// "Mix" and "Mix (2)", and that a third party asking sees both.
+fn settled(seed: u64, outcome: &mut Outcome) {
+    let hosts = &mut outcome.hosts;
     assert!(
         hosts.iter().all(|r| r.next_deadline().is_none()),
-        "seed {seed}: still busy at {now} ms"
+        "seed {seed}: not quiet"
     );
-    // Measured: 3.6 to 3.9 s for these seeds.
-    assert!(now < 10_000, "seed {seed}: quiet only after {now} ms");
     let host_names: Vec<Name> = hosts.iter().map(|r| r.host().clone()).collect();
-    assert_ne!(host_names[0], host_names[1]);
-    let instances: Vec<String> = hosts
+    assert_ne!(host_names[0], host_names[1], "seed {seed}");
+    let mut instances: Vec<String> = hosts
         .iter()
         .map(|r| r.instance(r.services().next().unwrap()).unwrap())
         .collect();
-    assert_ne!(instances[0], instances[1], "seed {seed}: {instances:?}");
-    assert!(instances.contains(&"Mix".to_string()));
-    assert!(instances.contains(&"Mix (2)".to_string()));
-
-    // A third party asks: each host answers with its own instance.
+    instances.sort();
+    assert_eq!(instances, ["Mix", "Mix (2)"], "seed {seed}");
     let mut found = Vec::new();
+    let at = outcome.quiet_at + 10_000;
     for r in hosts.iter_mut() {
         events(r);
         r.handle(
             IF,
             asker(5353),
             &query(vec![Question::new(name("_oca._tcp.local"), TYPE_PTR)]),
-            now + 10_000,
+            at,
         );
-        for (_, t) in run(r, now + 10_000, now + 11_000) {
+        for (_, t) in run(r, at, at + 1000) {
             for a in parse(&t).answers {
                 if let RecordData::Ptr(target) = a.data {
                     found.push(target.to_string());
@@ -1164,8 +1206,63 @@ fn converge(seed: u64) {
     assert_eq!(
         found,
         ["Mix (2)._oca._tcp.local", "Mix._oca._tcp.local"],
-        "seed {seed}: {host_names:?}"
+        "seed {seed}"
     );
+}
+
+/// Two hosts on one simulated link, given the same host name and the
+/// same instance name, with 0 to 50 ms of latency and 10 % loss: they
+/// settle on two different names of each (RFC 6762 §8.2, §9), within a
+/// bound, over 200 seed pairs.
+#[test]
+fn two_responders_sim_link_converge() {
+    let mut slowest = 0;
+    for seed in 0..200 {
+        let mut outcome = simulate(seed, 50, 10);
+        settled(seed, &mut outcome);
+        slowest = slowest.max(outcome.quiet_at);
+    }
+    eprintln!("200 seed pairs settled; the slowest after {slowest} ms");
+    // Measured: see the bound's comment.
+    assert!(slowest < SETTLE_BOUND, "slowest settled after {slowest} ms");
+}
+
+/// The bound on settling: the slowest of the 200 measured settled after
+/// 6142 ms; about twice that, for margin.
+const SETTLE_BOUND: u64 = 12_000;
+
+/// No host ever answers with an SRV naming a host name that the other
+/// host ends up owning: a service waits for its host name to be won
+/// before anything names it (200 seed pairs, 0 to 50 ms latency).
+#[test]
+fn no_srv_names_a_host_name_won_by_another() {
+    for seed in 0..200 {
+        let mut outcome = simulate(seed + 1000, 50, 0);
+        settled(seed, &mut outcome);
+        let owners: Vec<Name> = outcome.hosts.iter().map(|r| r.host().clone()).collect();
+        for (from, target) in &outcome.srv_sent {
+            let other = &owners[1 - from];
+            assert_ne!(
+                target, other,
+                "seed {seed}: host {from} sent an SRV naming {target}, which the other host owns"
+            );
+        }
+    }
+    // With 10 % loss a lost probe can leave both hosts thinking they won,
+    // and no rule can stop that; measured, not asserted.
+    let mut broken = 0;
+    for seed in 0..200 {
+        let outcome = simulate(seed + 2000, 50, 10);
+        let owners: Vec<Name> = outcome.hosts.iter().map(|r| r.host().clone()).collect();
+        if outcome
+            .srv_sent
+            .iter()
+            .any(|(from, target)| *target == owners[1 - from])
+        {
+            broken += 1;
+        }
+    }
+    eprintln!("with 10 % loss, {broken} of 200 seed pairs sent an SRV naming the other's name");
 }
 
 /// An interface that goes down is no longer served, and what waited to
@@ -1240,4 +1337,466 @@ fn bridged_interfaces_hear_themselves_without_conflict() {
             instance: "Mix".into()
         }]
     );
+}
+
+// Fix round 1.
+
+/// Limits that cannot work are refused; a legacy reply never needs more
+/// room than the smallest message allowed (512 bytes).
+#[test]
+fn limits_that_cannot_work_are_refused() {
+    let host = || name("amp-1.local");
+    for change in [
+        |l: &mut ResponderLimits| l.max_message_len = 400,
+        |l: &mut ResponderLimits| l.max_message_len = 511,
+        |l: &mut ResponderLimits| l.max_message_len = 9001,
+        |l: &mut ResponderLimits| l.max_interfaces = 0,
+        |l: &mut ResponderLimits| l.max_addresses = 0,
+        |l: &mut ResponderLimits| l.max_transmits = 0,
+        |l: &mut ResponderLimits| l.max_events = 0,
+        |l: &mut ResponderLimits| l.max_txt_len = 1200,
+    ] {
+        let mut limits = ResponderLimits::default();
+        change(&mut limits);
+        if limits.max_txt_len == 1200 {
+            // A TXT of 1200 bytes is allowed only with room for it: at
+            // 512 bytes a message it is not.
+            limits.max_message_len = 512;
+        }
+        assert_eq!(
+            Responder::new(host(), 1, limits.clone()).err(),
+            Some(ResponderError::BadLimits),
+            "{limits:?}"
+        );
+    }
+    // At the smallest allowed, a legacy query is answered (it panicked
+    // with a message limit under 512).
+    let mut limits = ResponderLimits::default();
+    limits.max_message_len = 512;
+    limits.max_txt_len = 200;
+    let mut r = Responder::new(host(), 1, limits).unwrap();
+    r.interface_up(IF, &[OUR_IP], 0);
+    r.register(spec("Mix"), 0).unwrap();
+    run(&mut r, 0, 3000);
+    let legacy = query(vec![Question::new(name("_oca._tcp.local"), TYPE_PTR)]);
+    r.handle(IF, asker(40000), &legacy, 3000);
+    let sent = drain(&mut r, 3000);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].bytes.len() <= 512);
+    // The documented small configuration is accepted.
+    assert!(Responder::new(host(), 1, ResponderLimits::small()).is_ok());
+}
+
+/// Time near the end of `u64` saturates rather than overflowing; time
+/// that goes backwards does no harm.
+#[test]
+fn time_at_the_end_saturates() {
+    for start in [u64::MAX - 1, u64::MAX - 300, u64::MAX] {
+        let mut r = responder(1);
+        r.interface_up(IF, &[OUR_IP], start);
+        let id = r.register(spec("Mix"), start).unwrap();
+        let mut now = start;
+        for _ in 0..50 {
+            let Some(next) = r.next_deadline() else {
+                break;
+            };
+            now = now.max(next);
+            drain(&mut r, now);
+        }
+        r.handle(
+            IF,
+            asker(5353),
+            &query(vec![Question::new(name("_oca._tcp.local"), TYPE_PTR)]),
+            now,
+        );
+        r.handle(
+            IF,
+            asker(5353),
+            &response_from_other(vec![srv(&instance(), 1, "amp-9.local")]),
+            now,
+        );
+        r.handle(
+            IF,
+            asker(5353),
+            &probe_from_other(&name("amp-1.local"), vec![srv(&instance(), 1, "x.local")]),
+            now,
+        );
+        r.handle(
+            IF,
+            asker(40000),
+            &query(vec![Question::new(instance(), TYPE_SRV)]),
+            now,
+        );
+        drain(&mut r, u64::MAX);
+        r.update(id, None, Some(2), u64::MAX).unwrap();
+        drain(&mut r, u64::MAX);
+        // Backwards.
+        r.handle(
+            IF,
+            asker(5353),
+            &response_from_other(vec![srv(&instance(), 1, "amp-9.local")]),
+            0,
+        );
+        drain(&mut r, 0);
+        r.withdraw(id, 5);
+        drain(&mut r, 5);
+        r.shutdown(u64::MAX);
+        drain(&mut r, u64::MAX);
+    }
+}
+
+/// RFC 6762 §8.1 under a sustained attack: another host answers every
+/// probe for ten minutes. After the first fifteen conflicts each probe
+/// attempt waits at least five seconds, so at most 12 probes a minute,
+/// and while it stays that slow, a rename is not reported for each
+/// name never made live.
+#[test]
+fn sustained_conflicts_stay_slow() {
+    let mut r = responder(300);
+    r.interface_up(IF, &[OUR_IP], 0);
+    let id = r.register(spec("Mix"), 0).unwrap();
+    let mut probes: Vec<u64> = Vec::new();
+    let mut now = 0;
+    while now < 600_000 {
+        let Some(next) = r.next_deadline() else {
+            break;
+        };
+        now = next;
+        for t in drain(&mut r, now) {
+            let m = parse(&t);
+            let probed: Vec<Name> = m
+                .questions
+                .iter()
+                .filter(|q| !m.response && q.name.is_instance_of(&name("_oca._tcp.local")))
+                .map(|q| q.name.clone())
+                .collect();
+            for owner in probed {
+                probes.push(now);
+                r.handle(
+                    IF,
+                    asker(5353),
+                    &response_from_other(vec![srv(&owner, 1, "amp-9.local")]),
+                    now,
+                );
+            }
+        }
+    }
+    assert!(probes.len() > 15, "{probes:?}");
+    let after = probes[15];
+    let mut per_minute = std::collections::BTreeMap::new();
+    for at in probes.iter().filter(|&&at| at >= after) {
+        *per_minute.entry((at - after) / 60_000).or_insert(0) += 1;
+    }
+    let most = per_minute.values().copied().max().unwrap();
+    assert!(most <= 12, "{per_minute:?}");
+    let renamed = events(&mut r)
+        .iter()
+        .filter(|e| matches!(e, ResponderEvent::Renamed { .. }))
+        .count();
+    assert!(renamed <= 15, "{renamed} renames reported");
+    // The name keeps moving on, and is what `instance` says.
+    assert_ne!(r.instance(id).as_deref(), Some("Mix"));
+    eprintln!(
+        "attack: {} probes in 10 min, {most} at most a minute after the first 15, {renamed} renames reported",
+        probes.len()
+    );
+}
+
+/// The unicast budget: 1000 spoofed queries in one second make at most
+/// the budget, in packets and bytes, on each of the three unicast paths
+/// (legacy replies, QU answers, QU probe defences), whether from one
+/// victim or from a thousand addresses.
+#[test]
+fn unicast_budget_holds_on_each_path() {
+    let limits = ResponderLimits::default();
+    let victim = |index: u16, many: bool, port: u16| {
+        let address = if many {
+            Ipv4Addr::new(198, 51, (index >> 8) as u8, index as u8)
+        } else {
+            Ipv4Addr::new(198, 51, 100, 99)
+        };
+        SocketAddr::V4(SocketAddrV4::new(address, port))
+    };
+    let mut legacy = Message::query(vec![Question::new(name("_oca._tcp.local"), TYPE_PTR)]);
+    legacy.edns = Some(paradiso_dns::Edns::new(9000));
+    let legacy = legacy.write().unwrap();
+    let mut qu = Question::new(instance(), TYPE_SRV);
+    qu.unicast_response = true;
+    let qu = query(vec![qu]);
+    let mut probe = Message::query(vec![{
+        let mut q = Question::new(name("amp-1.local"), TYPE_ANY);
+        q.unicast_response = true;
+        q
+    }]);
+    probe.authorities = vec![Record::new(
+        name("amp-1.local"),
+        HOST_TTL,
+        RecordData::A(Ipv4Addr::new(192, 0, 2, 99)),
+    )];
+    let probe = probe.write().unwrap();
+    for (path, bytes, port) in [
+        ("legacy", &legacy, 40000),
+        ("QU", &qu, 5353),
+        ("probe", &probe, 5353),
+    ] {
+        for many in [false, true] {
+            let (mut r, now) = live(400);
+            let mut unicast = Vec::new();
+            let mut multicast = 0;
+            for index in 0..1000u16 {
+                let at = now + index as u64;
+                r.handle(IF, victim(index, many, port), bytes, at);
+                for t in drain(&mut r, at) {
+                    if t.to == group() {
+                        multicast += 1;
+                    } else {
+                        unicast.push(t.bytes.len());
+                    }
+                }
+            }
+            for (_, t) in run(&mut r, now + 1000, now + 1000) {
+                if t.to != group() {
+                    unicast.push(t.bytes.len());
+                }
+            }
+            // In one second: the burst and one second of refill.
+            let most = if many {
+                (limits.unicast_burst + limits.unicast_rate) as usize
+            } else {
+                2 * limits.unicast_per_destination as usize
+            };
+            let total: usize = unicast.iter().sum();
+            assert!(
+                unicast.len() <= most,
+                "{path}, many {many}: {} packets",
+                unicast.len()
+            );
+            let size = if path == "legacy" {
+                512
+            } else {
+                limits.max_message_len
+            };
+            assert!(unicast.iter().all(|&b| b <= size), "{path}: {unicast:?}");
+            // A refused QU answer is not multicast instead beyond the
+            // multicast limits: once a second, or every 250 ms defending.
+            assert!(
+                multicast <= 5,
+                "{path}, many {many}: {multicast} multicasts"
+            );
+            assert!(r.dropped().unicast > 0, "{path}, many {many}");
+            eprintln!(
+                "{path}, many {many}: {} unicast packets, {total} bytes, {multicast} multicast",
+                unicast.len()
+            );
+        }
+    }
+}
+
+/// Events are not lost silently: with the queue full, a later rename of
+/// the same name replaces the earlier one undelivered, and anything that
+/// still cannot be kept is counted and reported once, so the application
+/// can read the state again.
+#[test]
+fn full_event_queue_coalesces_and_says_so() {
+    let mut limits = ResponderLimits::default();
+    limits.max_events = 1;
+    let mut r = Responder::new(name("amp-1.local"), 500, limits).unwrap();
+    r.interface_up(IF, &[OUR_IP], 0);
+    r.register(spec("Mix"), 0).unwrap();
+    let host_probe = |r: &mut Responder, now: &mut u64, owner: &Name| loop {
+        *now = r.next_deadline().unwrap();
+        if drain(r, *now)
+            .iter()
+            .any(|t| is_probe_for(&parse(t), owner))
+        {
+            break;
+        }
+    };
+    let mut now = 0;
+    for _ in 0..2 {
+        let host = r.host().clone();
+        host_probe(&mut r, &mut now, &host);
+        r.handle(
+            IF,
+            asker(5353),
+            &response_from_other(vec![Record::new(
+                host.clone(),
+                HOST_TTL,
+                RecordData::A(Ipv4Addr::new(192, 0, 2, 99)),
+            )]),
+            now,
+        );
+    }
+    host_probe(&mut r, &mut now, &instance());
+    r.handle(
+        IF,
+        asker(5353),
+        &response_from_other(vec![srv(&instance(), 1, "amp-9.local")]),
+        now,
+    );
+    let got = events(&mut r);
+    assert_eq!(
+        got,
+        [
+            ResponderEvent::HostRenamed {
+                from: name("amp-1.local"),
+                to: name("amp-1-3.local")
+            },
+            ResponderEvent::EventsDropped
+        ]
+    );
+    assert_eq!(r.host(), &name("amp-1-3.local"));
+    assert_eq!(r.dropped().events, 1);
+}
+
+/// RFC 6762 §6: a name is defended at once, but multicast at most every
+/// 250 ms however fast the probes come.
+#[test]
+fn defence_waits_250ms_between_multicasts() {
+    let (mut r, now) = live(600);
+    let host = name("amp-1.local");
+    let theirs = || {
+        probe_from_other(
+            &host,
+            vec![Record::new(
+                host.clone(),
+                HOST_TTL,
+                RecordData::A(Ipv4Addr::new(192, 0, 2, 99)),
+            )],
+        )
+    };
+    r.handle(IF, asker(5353), &theirs(), now + 1000);
+    assert_eq!(drain(&mut r, now + 1000).len(), 1);
+    r.handle(IF, asker(5353), &theirs(), now + 1100);
+    assert!(drain(&mut r, now + 1100).is_empty());
+    assert_eq!(r.next_deadline(), Some(now + 1250));
+    let sent = drain(&mut r, now + 1250);
+    assert_eq!(sent.len(), 1);
+    assert!(has_answer(&parse(&sent[0]), &host, TYPE_A));
+}
+
+/// RFC 6762 §5.4: a QU question is answered by unicast if the record
+/// was multicast within a quarter of its TTL, and by multicast if not.
+#[test]
+fn qu_answered_by_unicast_within_a_quarter_ttl() {
+    let (mut r, now) = live(610);
+    let mut qu = Question::new(instance(), TYPE_SRV);
+    qu.unicast_response = true;
+    let ask = query(vec![qu]);
+    // The SRV was announced at most 3 s ago: well within 30 s.
+    r.handle(IF, asker(5353), &ask, now);
+    let sent = drain(&mut r, now);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].to, asker(5353));
+    // 30 s after the last multicast: multicast again.
+    let later = now + HOST_TTL as u64 * 1000 / 4;
+    r.handle(IF, asker(5353), &ask, later);
+    let sent = drain(&mut r, later);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].to, group());
+    // And then within the quarter again: unicast.
+    r.handle(IF, asker(5353), &ask, later + 1);
+    assert_eq!(drain(&mut r, later + 1)[0].to, asker(5353));
+}
+
+/// RFC 6762 §10.1: a goodbye goes twice, 250 ms apart, and one that
+/// cannot be queued is sent later rather than lost.
+#[test]
+fn goodbye_twice_and_never_lost() {
+    let (mut r, now) = live(620);
+    let id = r.services().next().unwrap();
+    r.withdraw(id, now);
+    let sent = run(&mut r, now, now + 5000);
+    let goodbyes: Vec<u64> = sent
+        .iter()
+        .filter(|(_, t)| {
+            let m = parse(t);
+            record(&m.answers, &instance(), TYPE_SRV).is_some_and(|r| r.ttl == 0)
+        })
+        .map(|(at, _)| *at)
+        .collect();
+    assert_eq!(goodbyes, [now, now + 250]);
+
+    // A queue of one, already full: the goodbye waits its turn.
+    let mut limits = ResponderLimits::default();
+    limits.max_transmits = 1;
+    let mut r = Responder::new(name("amp-1.local"), 621, limits).unwrap();
+    r.interface_up(IF, &[OUR_IP], 0);
+    let id = r.register(spec("Mix"), 0).unwrap();
+    run(&mut r, 0, 3000);
+    r.handle(
+        IF,
+        asker(40000),
+        &query(vec![Question::new(name("_oca._tcp.local"), TYPE_PTR)]),
+        3000,
+    );
+    r.withdraw(id, 3000);
+    let sent = run(&mut r, 3000, 8000);
+    let goodbyes = sent
+        .iter()
+        .filter(|(_, t)| {
+            let m = parse(t);
+            record(&m.answers, &instance(), TYPE_SRV).is_some_and(|r| r.ttl == 0)
+        })
+        .count();
+    assert_eq!(goodbyes, 2);
+    assert_eq!(r.dropped().goodbyes, 0);
+
+    // A queue of one and two interfaces: each call makes progress, and
+    // a drain ends.
+    let mut limits = ResponderLimits::default();
+    limits.max_transmits = 1;
+    let mut r = Responder::new(name("amp-1.local"), 622, limits).unwrap();
+    r.interface_up(IfIndex(1), &[OUR_IP], 0);
+    r.interface_up(IfIndex(2), &[Ipv4Addr::new(198, 51, 100, 10)], 0);
+    let id = r.register(spec("Mix"), 0).unwrap();
+    run(&mut r, 0, 3000);
+    r.withdraw(id, 3000);
+    let mut sent = 0;
+    for _ in 0..100 {
+        if r.poll_transmit(3000).is_none() {
+            break;
+        }
+        sent += 1;
+    }
+    assert_eq!(sent, 2, "one goodbye per interface, then nothing");
+    assert_eq!(run(&mut r, 3000, 8000).len(), 2);
+}
+
+/// `shutdown` says goodbye for every service and for the host's
+/// addresses, on every interface, twice; then nothing more is sent or
+/// answered.
+#[test]
+fn shutdown_says_goodbye_for_everything() {
+    let mut r = responder(630);
+    r.interface_up(IfIndex(1), &[OUR_IP], 0);
+    r.interface_up(IfIndex(2), &[Ipv4Addr::new(198, 51, 100, 10)], 0);
+    r.register(spec("Mix"), 0).unwrap();
+    r.register(spec("Other"), 0).unwrap();
+    run(&mut r, 0, 3000);
+    r.shutdown(3000);
+    let sent = run(&mut r, 3000, 10_000);
+    for interface in [IfIndex(1), IfIndex(2)] {
+        let goodbye = |owner: &Name, record_type: u16| {
+            sent.iter()
+                .filter(|(_, t)| t.interface == interface)
+                .filter(|(_, t)| {
+                    record(&parse(t).answers, owner, record_type).is_some_and(|r| r.ttl == 0)
+                })
+                .count()
+        };
+        assert_eq!(goodbye(&instance(), TYPE_SRV), 2, "{interface:?}");
+        assert_eq!(goodbye(&name("Other._oca._tcp.local"), TYPE_SRV), 2);
+        assert_eq!(goodbye(&name("amp-1.local"), TYPE_A), 2);
+        // Each service withdrawn was the last of its type: both carry it.
+        assert!(goodbye(&name("_services._dns-sd._udp.local"), TYPE_PTR) >= 2);
+    }
+    assert_eq!(r.next_deadline(), None);
+    r.handle(
+        IF,
+        asker(5353),
+        &query(vec![Question::new(name("_oca._tcp.local"), TYPE_PTR)]),
+        20_000,
+    );
+    assert!(run(&mut r, 20_000, 30_000).is_empty());
 }
