@@ -12,7 +12,9 @@
 //! tested: the command reads the counts each second and calls these.
 //! Nothing here runs on an audio thread.
 
-use paradiso::delivery::{DeliveryCounts, SilenceCause, SilenceRun};
+use std::sync::Arc;
+
+use paradiso::delivery::{DeliveryCounts, DeliveryLog, RunCursor, SilenceCause, SilenceRun};
 use paradiso::receiver::ReceiveCounts;
 
 /// What the sound card was given, as the totals of
@@ -26,8 +28,10 @@ pub struct Played {
     /// Ended runs of at least `threshold_frames`, start-up left out.
     pub long_runs: u64,
     pub long_run_frames: u64,
-    /// The silence under way now, if any.
+    /// The silence under way now, if any, and whether it is start-up
+    /// silence (nothing has been played yet).
     pub open_frames: u64,
+    pub open_startup: bool,
     /// From this many device frames a run is a dropout.
     pub threshold_frames: u64,
 }
@@ -40,8 +44,35 @@ impl Played {
             long_runs: counts.long_runs,
             long_run_frames: counts.long_run_frames,
             open_frames: counts.open.map_or(0, |open| open.frames),
+            open_startup: counts.open.is_some() && counts.audio_frames == 0,
             threshold_frames: counts.long_run_threshold,
         }
+    }
+
+    /// These totals as they stand if the playout stopped now: the run
+    /// under way ended, as [`SilenceCause::Stopped`] (or start-up silence
+    /// if nothing was played yet), counted as a dropout when it is one.
+    /// Gives the totals and how many dropouts of them are that run (0 or 1).
+    fn ended_now(&self) -> (Played, u64) {
+        let mut ended = *self;
+        if self.open_frames == 0 {
+            return (ended, 0);
+        }
+        let cause = match self.open_startup {
+            true => SilenceCause::NotStarted,
+            false => SilenceCause::Stopped,
+        };
+        let index = SilenceCause::ALL.iter().position(|c| *c == cause);
+        if let Some(index) = index {
+            ended.silence_frames[index] += self.open_frames;
+        }
+        ended.open_frames = 0;
+        let dropout = !self.open_startup && self.open_frames >= self.threshold_frames;
+        if dropout {
+            ended.long_runs += 1;
+            ended.long_run_frames += self.open_frames;
+        }
+        (ended, dropout as u64)
     }
 
     fn silence_total(&self) -> u64 {
@@ -141,9 +172,11 @@ pub fn interval_text(before: &Totals, after: &Totals, rate: u32) -> String {
         );
     }
     let (b, a) = (before.packets, after.packets);
+    // `lost` can go down (a packet counted lost turns up late), so its
+    // change is signed, and the lines add up to the total.
     text += &format!(
         " | packets lost {} late {} duplicate {} | sender restarts {}",
-        a.lost.saturating_sub(b.lost),
+        a.lost as i64 - b.lost as i64,
         a.late.saturating_sub(b.late),
         a.duplicates.saturating_sub(b.duplicates),
         a.restarts.saturating_sub(b.restarts)
@@ -207,8 +240,58 @@ pub fn missed_line(missed: u64) -> Option<String> {
     })
 }
 
+/// Reads the log of runs of silence and says each dropout as it is read.
+/// Call [`DropoutWatch::drain`] on every pass of the loop: the log holds
+/// 64 runs, so it is to be read at least every 250 ms (see
+/// [`paradiso::delivery`]).
+pub struct DropoutWatch {
+    cursor: RunCursor,
+    told_missed: u64,
+    origin_ns: i64,
+    rate: u32,
+    threshold_frames: u64,
+}
+
+impl DropoutWatch {
+    /// Watches `log`, from its first run; dropout times are seconds since
+    /// `origin_ns` (on the local clock), lengths are at `rate`.
+    pub fn new(log: &Arc<DeliveryLog>, origin_ns: i64, rate: u32) -> DropoutWatch {
+        DropoutWatch {
+            cursor: log.cursor(),
+            told_missed: 0,
+            origin_ns,
+            rate,
+            threshold_frames: log.long_run_threshold(),
+        }
+    }
+
+    /// Reads the runs that have ended since the last call and gives each
+    /// line to `say`, then a line for runs missed, if any. Never waits.
+    pub fn drain(&mut self, mut say: impl FnMut(String)) {
+        while let Some(run) = self.cursor.next_run() {
+            let line = dropout_line_for(&run, self.origin_ns, self.rate, self.threshold_frames);
+            if let Some(line) = line {
+                say(line);
+            }
+        }
+        if let Some(line) = missed_line(self.cursor.missed() - self.told_missed) {
+            say(line);
+        }
+        self.told_missed = self.cursor.missed();
+    }
+}
+
+/// A last line for the part of a second since the last status line, so
+/// that the lines add up to [`summary_text`]'s totals: the same text as an
+/// interval's, after how long it was.
+pub fn last_interval_text(before: &Totals, after: &Totals, rate: u32, seconds: f64) -> String {
+    format!("Last {seconds:.1} s{}", interval_text(before, after, rate))
+}
+
 /// The line printed at exit: the totals since the start, from `Totals`
-/// read when it ended.
+/// read when it ended. A run of silence still under way is counted as if
+/// it ended then (as `stopped`, or `not started` if nothing was played),
+/// and as a dropout if it is one, said so.
 pub fn summary_text(totals: &Totals, rate: u32) -> String {
     let p = totals.packets;
     let packets = format!(
@@ -221,6 +304,7 @@ pub fn summary_text(totals: &Totals, rate: u32) -> String {
     match totals.played {
         None => format!("Counted: {packets}."),
         Some(played) => {
+            let (played, under_way) = played.ended_now();
             let seconds = |frames| ms(frames, rate) / 1000.0;
             let silence = played.silence_total();
             let mut text = format!(
@@ -232,12 +316,15 @@ pub fn summary_text(totals: &Totals, rate: u32) -> String {
                 text += &format!(" ({})", causes(played.silence_frames, rate).join(", "));
             }
             text += &format!(
-                "; {} of {:.0} ms or more, {:.1} ms in all; {packets}.",
+                "; {} of {:.0} ms or more, {:.1} ms in all",
                 count_of(played.long_runs, "dropout", "dropouts"),
                 ms(played.threshold_frames, rate),
                 ms(played.long_run_frames, rate)
             );
-            text
+            if under_way > 0 {
+                text += &format!(" ({under_way} still under way at exit)");
+            }
+            text + &format!("; {packets}.")
         }
     }
 }
@@ -354,7 +441,124 @@ mod tests {
         };
         let text = interval_text(&before, &after, RATE);
         assert!(text.contains("played audio 0.0 ms"), "{text}");
-        assert!(text.contains("packets lost 0"), "{text}");
+        assert!(text.contains("packets lost -9"), "{text}");
+    }
+
+    #[test]
+    fn lost_going_down_is_signed_and_the_lines_add_up() {
+        let at = |lost| Totals {
+            played: None,
+            packets: Packets {
+                lost,
+                ..Packets::default()
+            },
+        };
+        // 0 -> 5 -> 3 (two turned up late) -> 4: +5, -2, +1 = 4.
+        let lines = [
+            interval_text(&at(0), &at(5), RATE),
+            interval_text(&at(5), &at(3), RATE),
+            interval_text(&at(3), &at(4), RATE),
+        ];
+        assert!(lines[0].contains("packets lost 5 "));
+        assert!(lines[1].contains("packets lost -2 "));
+        assert!(lines[2].contains("packets lost 1 "));
+        assert!(summary_text(&at(4), RATE).contains("packets 4 lost"));
+    }
+
+    #[test]
+    fn the_last_partial_interval_has_its_own_line() {
+        let before = Totals {
+            played: Some(played(5_000, &[], (0, 0))),
+            packets: Packets::default(),
+        };
+        let after = Totals {
+            played: Some(played(5_400, &[], (0, 0))),
+            packets: Packets::default(),
+        };
+        assert_eq!(
+            last_interval_text(&before, &after, RATE, 0.4),
+            "Last 0.4 s | played audio 400.0 ms, silence 0.0 ms | dropouts of 20 ms or more 0 \
+             (0.0 ms) | packets lost 0 late 0 duplicate 0 | sender restarts 0"
+        );
+    }
+
+    #[test]
+    fn a_run_under_way_at_exit_is_in_the_summary() {
+        // The sender stopped; 10 s later the command ends.
+        let mut stopped = played(50_000, &[(SilenceCause::NotStarted, 100)], (0, 0));
+        stopped.open_frames = 10_000;
+        let totals = Totals {
+            played: Some(stopped),
+            packets: Packets::default(),
+        };
+        assert_eq!(
+            summary_text(&totals, RATE),
+            "Played: 50.0 s of audio and 10.1 s of silence (not started 100.0 ms, \
+             stopped 10000.0 ms); 1 dropout of 20 ms or more, 10000.0 ms in all \
+             (1 still under way at exit); packets 0 lost, 0 late, 0 duplicate; \
+             sender 0 restarts."
+        );
+        // Short, it is silence but not a dropout.
+        let mut short = played(50_000, &[], (0, 0));
+        short.open_frames = 5;
+        let text = summary_text(
+            &Totals {
+                played: Some(short),
+                packets: Packets::default(),
+            },
+            RATE,
+        );
+        assert!(
+            text.contains("0 dropouts") && !text.contains("under way"),
+            "{text}"
+        );
+        assert!(text.contains("stopped 5.0 ms"), "{text}");
+        // Nothing was ever played: start-up silence, never a dropout.
+        let mut startup = played(0, &[], (0, 0));
+        startup.open_frames = 3_000;
+        startup.open_startup = true;
+        let text = summary_text(
+            &Totals {
+                played: Some(startup),
+                packets: Packets::default(),
+            },
+            RATE,
+        );
+        assert!(
+            text.contains("0 dropouts") && text.contains("not started 3000.0 ms"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn counts_from_the_library_are_read_as_they_are() {
+        // Built through the library's public Default and its public fields.
+        let mut received = ReceiveCounts::default();
+        received.lost = 7;
+        received.late = 2;
+        received.duplicates = 3;
+        received.ssrc_changes = 1;
+        received.timestamp_jumps = 1;
+        assert_eq!(
+            Packets::of(&received),
+            Packets {
+                lost: 7,
+                late: 2,
+                duplicates: 3,
+                restarts: 2
+            }
+        );
+        let mut delivered = DeliveryCounts::default();
+        delivered.audio_frames = 480;
+        delivered.long_runs = 2;
+        delivered.long_run_frames = 90;
+        delivered.long_run_threshold = 960;
+        let played = Played::of(&delivered);
+        assert_eq!((played.audio_frames, played.long_runs), (480, 2));
+        assert_eq!(played.long_run_frames, 90);
+        assert_eq!(played.threshold_frames, 960);
+        assert_eq!(played.open_frames, 0);
     }
 
     #[test]

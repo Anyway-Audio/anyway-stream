@@ -956,9 +956,10 @@ fn receive(
     // What the sound card was given, exactly (see `paradiso::delivery`):
     // the totals each interval, and the runs of silence as they end.
     let played_rate = player.as_ref().map_or(0, |p| p.device_rate());
-    let mut silence_runs = player.as_ref().map(|p| p.stats.silence_runs());
-    let mut told_missed = 0u64;
-    let origin_ns = local_now_ns();
+    let mut dropouts = player.as_ref().map(|p| {
+        delivery_report::DropoutWatch::new(&p.stats.delivery_log(), local_now_ns(), played_rate)
+    });
+    let mut last_report_ns = local_now_ns();
     let totals = |player: &Option<audio::Player>| delivery_report::Totals {
         played: player
             .as_ref()
@@ -1007,6 +1008,11 @@ fn receive(
     let card_delay_grows = stream_timed && link_offset_ms.is_none();
 
     while !stopped() && local_now_ns() < until {
+        // Every pass (at most a few ms apart), not once a second: the log
+        // of runs holds 64.
+        if let Some(watch) = &mut dropouts {
+            watch.drain(|line| eprintln!("{line}"));
+        }
         let current = clock.clock();
         held = current.or(held);
         let block = match (&card, held) {
@@ -1183,25 +1189,8 @@ fn receive(
                 stats.jitter_ns / 1e6,
                 frames_to_ms((gaps - last_gaps) as f64),
             );
-            // Each dropout, as its run of silence ends.
-            if let (Some(cursor), Some(played)) = (&mut silence_runs, now_totals.played) {
-                while let Some(run) = cursor.next_run() {
-                    let line = delivery_report::dropout_line_for(
-                        &run,
-                        origin_ns,
-                        played_rate,
-                        played.threshold_frames,
-                    );
-                    if let Some(line) = line {
-                        eprintln!("{line}");
-                    }
-                }
-                if let Some(line) = delivery_report::missed_line(cursor.missed() - told_missed) {
-                    eprintln!("{line}");
-                }
-                told_missed = cursor.missed();
-            }
             last_totals = now_totals;
+            last_report_ns = now;
             if let Some(line) = quiet.second(stats.packets - last.packets) {
                 eprintln!("{line}");
             }
@@ -1230,24 +1219,21 @@ fn receive(
     if last_faded > 0 {
         eprintln!("{last_faded} gaps in the audio played were faded at their edges.");
     }
-    // The dropouts since the last report, then the totals.
+    // The dropouts not yet said, the part of a second since the last
+    // status line, then the totals.
     let final_totals = totals(&player);
-    if let (Some(cursor), Some(played)) = (&mut silence_runs, final_totals.played) {
-        while let Some(run) = cursor.next_run() {
-            let line = delivery_report::dropout_line_for(
-                &run,
-                origin_ns,
-                played_rate,
-                played.threshold_frames,
-            );
-            if let Some(line) = line {
-                eprintln!("{line}");
-            }
-        }
-        if let Some(line) = delivery_report::missed_line(cursor.missed() - told_missed) {
-            eprintln!("{line}");
-        }
+    if let Some(watch) = &mut dropouts {
+        watch.drain(|line| eprintln!("{line}"));
     }
+    println!(
+        "{}",
+        delivery_report::last_interval_text(
+            &last_totals,
+            &final_totals,
+            played_rate,
+            (local_now_ns() - last_report_ns) as f64 / 1e9
+        )
+    );
     eprintln!(
         "{}",
         delivery_report::summary_text(&final_totals, played_rate)

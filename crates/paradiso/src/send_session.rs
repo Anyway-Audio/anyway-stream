@@ -403,6 +403,9 @@ struct Announcement {
     hash: u16,
     /// How many new descriptions did not fit, and were not announced.
     overflows: u64,
+    /// The grandmaster whose description did not fit, so that it is not
+    /// tried (and counted, and a version taken) again on every packet.
+    refused: Option<ClockIdentity>,
 }
 
 impl Announcement {
@@ -439,6 +442,7 @@ impl Announcement {
             len: 0,
             hash: 0,
             overflows: 0,
+            refused: None,
         };
         announcement.render().then_some(announcement)
     }
@@ -471,15 +475,17 @@ impl Announcement {
         else {
             return false;
         };
-        if *named == grandmaster {
+        if *named == grandmaster || self.refused == Some(grandmaster) {
             return false;
         }
         let (before, version) = (*named, self.stream.session_version);
         *named = grandmaster;
         self.stream.session_version = raise(record, version);
         if self.render() {
+            self.refused = None;
             return true;
         }
+        self.refused = Some(grandmaster);
         // Back to what is announced (the version taken is left unused).
         if let RefClock::Ptp { grandmaster, .. } = &mut self.stream.ref_clock {
             *grandmaster = before;
@@ -524,7 +530,7 @@ pub struct SendSession {
     samples: Vec<f32>,
     packet: Vec<u8>,
     withdrawn: bool,
-    /// The announcement and status-check intervals are divided by this:
+    /// The announcement intervals are divided by this:
     /// 1 but in tests (see [SendSession::set_time_scale_for_tests]).
     time_scale: i64,
     announced: u64,
@@ -939,6 +945,24 @@ mod tests {
         assert!(announcement.follow_grandmaster(ClockIdentity([0xff; 8]), &AtomicU64::new(0)));
         assert_eq!(announcement.overflows, 0);
         assert_eq!(announcement.stream.session_version, u64::MAX);
+    }
+
+    #[test]
+    fn an_unfitting_grandmaster_is_counted_once_however_often_it_is_seen() {
+        let stream = ptp_stream(1, 9);
+        let exact = stream.to_sdp().len();
+        let mut announcement = Announcement::with_capacity(stream.origin, stream, exact).unwrap();
+        let record = AtomicU64::new(0);
+        // One packet a millisecond: a second's worth of the same change.
+        for _ in 0..1_000 {
+            assert!(!announcement.follow_grandmaster(ClockIdentity([2; 8]), &record));
+        }
+        assert_eq!(announcement.overflows, 1);
+        assert_eq!(
+            record.load(Ordering::Relaxed),
+            10,
+            "one version taken, not 1,000"
+        );
     }
 
     #[test]

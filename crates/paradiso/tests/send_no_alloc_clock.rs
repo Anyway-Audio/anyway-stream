@@ -17,7 +17,12 @@
 //! on high ports and a multicast group of its own with a time to live of
 //! 0, so nothing leaves this machine. It serves alone (it hears nothing
 //! better, and says it is on a wired link, as loopback cannot say), which
-//! takes a few seconds; the session then follows it on loopback too.
+//! takes a few seconds. The send session is not on TTL 0: it uses the
+//! loopback interface with its multicast interface pinned to 127.0.0.1 and
+//! the session's TTL of 32, so what it sends stays on this machine because
+//! of the interface, not the TTL. The thread-name check reads
+//! `/proc/self/task` and runs on Linux only; elsewhere the test says it
+//! was skipped.
 
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
@@ -96,12 +101,15 @@ fn sending_a_stream_with_a_clock_service_allocates_nothing_and_starts_no_thread(
     // No thread of the session's own: none by the name the old one had
     // (the system keeps 15 characters of a name), and no more threads than
     // before.
-    if let (Some(before), Some(after)) = (before, thread_names()) {
-        assert!(
-            !after.iter().any(|name| name.starts_with("paradiso-grand")),
-            "{after:?}"
-        );
-        assert_eq!(after.len(), before.len(), "{before:?} then {after:?}");
+    match (before, thread_names()) {
+        (Some(before), Some(after)) => {
+            assert!(
+                !after.iter().any(|name| name.starts_with("paradiso-grand")),
+                "{after:?}"
+            );
+            assert_eq!(after.len(), before.len(), "{before:?} then {after:?}");
+        }
+        _ => eprintln!("skipped: the thread-name check needs /proc (Linux); not run here"),
     }
 
     session.set_time_scale_for_tests(1000);
