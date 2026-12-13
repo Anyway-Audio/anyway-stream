@@ -396,7 +396,12 @@ the network's clock before that: it prints "settling on PTP", and after 10 s
 "waiting for a program to use the card". Start the program, then judge. In
 the runs below the line locked 1.8 to 8.2 s after the bench began IO. In two
 runs started about 4 s after the previous bench had stopped, the line had
-locked before the new bench began; why was not looked into. A plug-in that
+locked before the new bench began; why was not looked into. The likely
+cause, from reading the code and not from a run: the card's frame is
+extrapolated from its last zero timestamp without limit while the card is
+idle, and the plug-in's rate does not decay without IO, so a few seconds
+after a previous run the idle card still reads as running at the network's
+rate and the line measures as settled. A plug-in that
 moves its clock without IO would remove the wait; it is not built.
 
 What was run, on this Mac (the one in "Measured", macOS 27.2.1), on the
@@ -588,7 +593,16 @@ card's rate swung by about ±110 ppm, every send stayed silent for the whole
 run, and the receive was refused with its reason. With a lock that noisy the
 card cannot follow PTP. `--stream-clock` (receives timed by their own
 packets, PTP off) is the mode meant for Wi-Fi; the command was not tried with
-it on Wi-Fi.
+it on Wi-Fi. It is for receive-only use: with any send the card is on PTP
+or this Mac's clock, and every receive is then silent (timed by its own
+packets while the card is not, which would need resampling).
+
+A PTP lock heard after the start now takes the card's clock only once it
+has been steady enough to follow (jitter not above 1 ms, the threshold the
+library uses for receives) for 3 s; while it is noisy the card stays on the
+clock it has and the command says once that a master was heard but its lock
+is too unsteady to follow, with the jitter. (In the Wi-Fi run above, made
+before this rule, the noisy lock took the clock and the sends went silent.)
 
 ### The real-time thread
 
@@ -598,7 +612,12 @@ comment of `tools/paradiso-cli/src/mac_card.rs`): `SendSession::send_next`
 takes the PTP service's lock about once a second, to follow a change of
 grandmaster, and allocates each SAP announcement it sends. A review found
 two more allocations there: the first packet of a session, and the stream
-description rebuilt when the grandmaster changes. None showed in these runs
+description rebuilt when the grandmaster changes. The final review found two
+more exceptions: the card's frame and status are read with the bounded
+65,536-try seqlock read rather than the layout's real-time variant, and an
+item handed back when the hand-back queue is full is dropped on that thread
+(a dropped send session then withdraws its announcement there). The module
+comment lists them all. None showed in these runs
 (the longest callback gap was 11.06 ms, and lost and late stayed 0), but on
 a loaded Mac they are where a stall would come from.
 
@@ -638,6 +657,16 @@ a loaded Mac they are where a stall would come from.
   only once a program uses the card (see "With the paradiso command").
 - **A stream timed by its own packets goes silent when PTP takes the card**
   (it would need resampling, not built).
+- **The card's shared memory is open to every local user account on the
+  Mac** (mode 0666): any local account can read what programs play to the
+  card, write its inputs, take ownership of it and steer its rate within
+  1000 ppm either way. The card is for single-user machines until an
+  owner-only mode exists.
+- **Publishing order at the next release:** `paradiso-card-layout`, then
+  `paradiso-card`, then the library crates, then `paradiso-cli`:
+  `cargo publish` of `paradiso-cli` fails until `paradiso-card` of the same
+  version is on crates.io. Both card crates carry docs.rs metadata naming
+  the macOS targets, so docs.rs can build them.
 
 ## Not tried
 

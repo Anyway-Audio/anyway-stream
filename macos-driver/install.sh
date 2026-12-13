@@ -8,10 +8,6 @@
 # take its name. A failed copy leaves the old driver in place.
 set -e
 HERE="$(cd "$(/usr/bin/dirname "$0")" && pwd)"
-if [ "$(/usr/bin/id -u)" -ne 0 ]; then
-    echo "install.sh must run as root: sudo $HERE/install.sh" >&2
-    exit 1
-fi
 SRC="$HERE/build/Paradiso.driver"
 if [ -L "$SRC" ]; then
     echo "$SRC is a symbolic link: refusing to install it; run $HERE/build.sh" >&2
@@ -21,14 +17,31 @@ if [ ! -d "$SRC" ]; then
     echo "$SRC does not exist: run $HERE/build.sh first" >&2
     exit 1
 fi
+# cp -R copies a symbolic link inside the bundle as a link: one pointing
+# into a folder a user can write would load that user's code into Core
+# Audio's driver helper. Checked before the root check, so it can be tried
+# without root.
+LINKS="$(/usr/bin/find "$SRC" -type l)"
+if [ -n "$LINKS" ]; then
+    echo "$SRC holds symbolic links: refusing to install it; run $HERE/build.sh" >&2
+    echo "$LINKS" >&2
+    exit 1
+fi
+if [ "$(/usr/bin/id -u)" -ne 0 ]; then
+    echo "install.sh must run as root: sudo $HERE/install.sh" >&2
+    exit 1
+fi
 echo "This restarts Core Audio: all sound on this Mac stops for a moment."
 /bin/mkdir -p /Library/Audio/Plug-Ins/HAL
 /bin/rm -rf /Library/Audio/Plug-Ins/HAL/.Paradiso.driver.new
 /bin/cp -R "$SRC" /Library/Audio/Plug-Ins/HAL/.Paradiso.driver.new
-if [ -L /Library/Audio/Plug-Ins/HAL/.Paradiso.driver.new ]; then
-    # Removes the link itself, not what it points at.
-    /bin/rm -f /Library/Audio/Plug-Ins/HAL/.Paradiso.driver.new
-    echo "the copy came out as a symbolic link: refusing to install; nothing else changed" >&2
+# The bundle could have changed between the check and the copy: the copy
+# itself (and the top of it) must hold no symbolic link either.
+if [ -L /Library/Audio/Plug-Ins/HAL/.Paradiso.driver.new ] ||
+    [ -n "$(/usr/bin/find /Library/Audio/Plug-Ins/HAL/.Paradiso.driver.new -type l)" ]; then
+    # Removes the links themselves, not what they point at.
+    /bin/rm -rf /Library/Audio/Plug-Ins/HAL/.Paradiso.driver.new
+    echo "the copy holds symbolic links: refusing to install; nothing else changed" >&2
     exit 1
 fi
 /usr/sbin/chown -R root:wheel /Library/Audio/Plug-Ins/HAL/.Paradiso.driver.new

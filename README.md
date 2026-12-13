@@ -126,11 +126,13 @@ separately): each receive on a range of the card's inputs, each send from
 a range of its outputs, named from the command line or a TOML file, with
 the card following the network's PTP clock so nothing is resampled. On a
 wired network, following the AVIO's clock, a stream sent from the card's
-outputs and received back onto its inputs came back bit for bit for ten
-minutes, with the AVIO's own stream received beside it. The card's clock
-only moves while a program uses the card, so the command locks only then.
-On Wi-Fi the PTP lock is too noisy for the card to follow and sends stay
-silent. Not yet tried with a program other than a test client, or with
+outputs and received back onto its inputs came back bit for bit from the
+lock to the end of a ten-minute run, with the AVIO's own stream received
+beside it. The card's clock only moves while a program uses the card, so
+the command locks only then. On the Wi-Fi network tried, the PTP lock was
+too noisy for the card to follow and sends stayed silent. The card's shared
+memory is open to every local user account (mode 0666), so it is for
+single-user Macs for now. Not yet tried with a program other than a test client, or with
 the AVIO playing a stream from the card. See
 [macos-driver/docs/sound-card.md](macos-driver/docs/sound-card.md).
 

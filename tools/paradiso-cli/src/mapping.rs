@@ -12,6 +12,10 @@ use serde::Deserialize;
 /// The most channels a card has.
 const MAX_CHANNEL: u32 = 256;
 
+/// The longest channel name the card takes, in bytes of UTF-8 after
+/// trimming (the plug-in's limit, `paradiso_card_layout::names`).
+const MAX_NAME_BYTES: usize = 63;
+
 /// The fewest channels a card has, in each direction.
 const MIN_CARD: u32 = 2;
 
@@ -138,6 +142,10 @@ pub enum MappingError {
         second: String,
         shared: Range,
     },
+    /// A channel name longer than the card takes.
+    LongChannelName { stream: String, name: String },
+    /// A channel name holding a control character (a tab, a line break...).
+    ControlInChannelName { stream: String, name: String },
     /// A list of names that does not fit its range.
     NamesCount {
         stream: String,
@@ -172,6 +180,15 @@ impl fmt::Display for MappingError {
             MappingError::EmptyChannelName { stream } => {
                 write!(f, "\"{stream}\" has a channel name that is empty")
             }
+            MappingError::LongChannelName { stream, name } => write!(
+                f,
+                "\"{stream}\" has a channel name of {} bytes, \"{name}\"; the card takes at most {MAX_NAME_BYTES} bytes",
+                name.len()
+            ),
+            MappingError::ControlInChannelName { stream, name } => write!(
+                f,
+                "\"{stream}\" has a channel name with a control character in it, {name:?}"
+            ),
             MappingError::BadFlag(text) => write!(
                 f,
                 "\"{text}\" is not NAME@CHANNELS (for example \"Atmos 1-8@1-8\")"
@@ -381,7 +398,7 @@ impl Mapping {
     }
 
     /// (channel from 1, name) for every mapped input channel: the given
-    /// names, else "<stream> <n>".
+    /// names, else "<stream> <n>" (the stream's name shortened to fit).
     pub fn input_names(&self) -> Vec<(u32, String)> {
         self.receives
             .iter()
@@ -432,6 +449,21 @@ fn check_one(
                 stream: name.to_string(),
             });
         }
+        for given in names {
+            let given = given.trim();
+            if given.chars().any(char::is_control) {
+                return Err(MappingError::ControlInChannelName {
+                    stream: name.to_string(),
+                    name: given.to_string(),
+                });
+            }
+            if given.len() > MAX_NAME_BYTES {
+                return Err(MappingError::LongChannelName {
+                    stream: name.to_string(),
+                    name: given.to_string(),
+                });
+            }
+        }
         if names.len() != channels.size() as usize {
             return Err(MappingError::NamesCount {
                 stream: name.to_string(),
@@ -443,14 +475,31 @@ fn check_one(
     Ok(())
 }
 
+/// The given names (checked to fit the card), else names made from the
+/// stream's: its control characters become spaces and it is cut, between
+/// characters, so that with the channel's number it fits the card's
+/// [`MAX_NAME_BYTES`]. The number is never cut, so the names stay distinct.
 fn channel_names(stream: &str, channels: Range, names: Option<&[String]>) -> Vec<(u32, String)> {
+    let stream: String = stream
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let fit = |suffix: &str| {
+        let mut end = MAX_NAME_BYTES
+            .saturating_sub(suffix.len())
+            .min(stream.len());
+        while !stream.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}{suffix}", stream[..end].trim())
+    };
     (channels.first..=channels.last)
         .enumerate()
         .map(|(i, channel)| {
             let name = match names.and_then(|n| n.get(i)) {
                 Some(given) => given.trim().to_string(),
-                None if channels.size() == 1 => stream.to_string(),
-                None => format!("{stream} {}", i + 1),
+                None if channels.size() == 1 => fit(""),
+                None => fit(&format!(" {}", i + 1)),
             };
             (channel, name)
         })
@@ -884,5 +933,82 @@ port = 5004
             mapping.output_names(),
             vec![(5, "Out 1".to_string()), (6, "Out 2".to_string())]
         );
+    }
+
+    #[test]
+    fn a_given_channel_name_over_63_bytes_is_refused_before_the_card() {
+        let mut map = receive("Mix", 1, 2);
+        map.names = Some(vec!["L".into(), "x".repeat(63)]);
+        assert_eq!(receiving(vec![map.clone()]).check(), Ok(()));
+        map.names = Some(vec!["L".into(), "x".repeat(64)]);
+        let error = receiving(vec![map.clone()]).check().unwrap_err();
+        assert!(error.to_string().contains("63 bytes"), "{error}");
+        // Bytes, not characters: 32 two-byte letters are 64 bytes.
+        map.names = Some(vec!["L".into(), "\u{e9}".repeat(32)]);
+        assert!(receiving(vec![map.clone()]).check().is_err());
+        // Trimmed first, as the plug-in trims.
+        map.names = Some(vec!["L".into(), format!("  {}  ", "x".repeat(63))]);
+        assert_eq!(receiving(vec![map]).check(), Ok(()));
+
+        let mut map = send("Out", 1, 1);
+        map.names = Some(vec!["y".repeat(64)]);
+        assert!(sending(vec![map]).check().is_err());
+    }
+
+    #[test]
+    fn a_given_channel_name_with_a_control_character_is_refused() {
+        for bad in ["a\tb", "a\nb", "a\rb", "a\u{7f}b", "a\u{85}b"] {
+            let mut map = receive("Mix", 1, 2);
+            map.names = Some(vec!["L".into(), bad.into()]);
+            let error = receiving(vec![map]).check().unwrap_err();
+            assert!(
+                error.to_string().contains("control character"),
+                "{bad:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_names_from_a_long_stream_name_are_shortened_to_fit() {
+        let long = "A very long stream name from a console that names everything at length";
+        assert!(long.len() > 63);
+        let mapping = receiving(vec![receive(long, 1, 12), receive(long, 13, 13)]);
+        assert_eq!(mapping.check(), Ok(()));
+        let names = mapping.input_names();
+        assert_eq!(names.len(), 13);
+        for (channel, name) in &names {
+            assert!(
+                name.len() <= 63,
+                "{channel}: {name:?} is {} bytes",
+                name.len()
+            );
+            assert!(!name.chars().any(char::is_control));
+            assert_eq!(name.trim(), name);
+        }
+        // The number is kept, so the names stay distinct.
+        assert!(names[0].1.ends_with(" 1"), "{}", names[0].1);
+        assert!(names[11].1.ends_with(" 12"), "{}", names[11].1);
+        assert!(names[0].1.starts_with("A very long stream"));
+        let distinct: std::collections::HashSet<_> = names[..12].iter().map(|(_, n)| n).collect();
+        assert_eq!(distinct.len(), 12);
+        // One channel: the stream's name alone, shortened.
+        assert_eq!(names[12].1, long[..63].trim_end());
+    }
+
+    #[test]
+    fn default_names_cut_long_stream_names_between_characters() {
+        let long = "\u{e9}".repeat(40); // 80 bytes
+        let mapping = sending(vec![send(&long, 1, 2)]);
+        assert_eq!(mapping.check(), Ok(()));
+        let names = mapping.output_names();
+        assert_eq!(names[0].1, format!("{} 1", "\u{e9}".repeat(30)));
+        assert_eq!(names[1].1, format!("{} 2", "\u{e9}".repeat(30)));
+    }
+
+    #[test]
+    fn default_names_leave_out_control_characters_of_the_stream_name() {
+        let mapping = receiving(vec![receive("Mix\tA", 1, 2)]);
+        assert_eq!(mapping.check(), Ok(()));
+        assert_eq!(mapping.input_names()[0].1, "Mix A 1");
     }
 }

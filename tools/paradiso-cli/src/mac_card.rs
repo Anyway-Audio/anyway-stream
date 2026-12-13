@@ -16,11 +16,21 @@
 //! the real-time thread lets go of are sent back to be dropped there.
 //! Counters go the other way through atomics ([`Shared`]).
 //!
-//! The engine's own work allocates nothing and takes no lock. The send
-//! sessions it drives are the library's, used as `paradiso send` uses them,
-//! and are not so strict: [`SendSession::send_next`] takes the PTP service's
-//! lock about once a second (to follow a change of grandmaster) and
-//! allocates each SAP announcement it sends, both on this thread.
+//! The engine's own work allocates nothing and takes no lock, with the
+//! exceptions below, all on this thread:
+//! - The send sessions it drives are the library's, used as `paradiso send`
+//!   uses them, and are not so strict: [`SendSession::send_next`] takes the
+//!   PTP service's lock about once a second (to follow a change of
+//!   grandmaster), and allocates for each SAP announcement it sends, for the
+//!   first packet of each session, and when a change of grandmaster rebuilds
+//!   the stream's description.
+//! - The card's frame and status are read with [`Card::time`] and
+//!   [`Card::status`], whose seqlock read tries up to 65,536 times rather
+//!   than giving up after a few as the layout's `card_time_rt` does (a read
+//!   that gave up would count as a lost reading and unlock the line).
+//! - [`Engine::give_back`] drops the item here when the hand-back queue is
+//!   full (it is sized so that it should not be); a send session dropped
+//!   that way withdraws its announcement, network work, on this thread.
 
 use std::collections::VecDeque;
 use std::net::Ipv4Addr;
@@ -45,9 +55,9 @@ use paradiso_card::{
 
 use crate::bridge::{assemble_inputs, CardIo, InputFeed, Line, LineState, OutputHistory, Stale};
 use crate::card_report::{
-    after_reattach, card_idle, may_hear, names_our_ptp, noisy, predict_timing, settle_why,
-    status_line, AfterStale, CardClock, CardLine, ClockLine, Hearing, Offer, Reattached,
-    SettleTimer, Silence, Stopped, StreamLine, StreamState,
+    after_reattach, card_idle, late_lock_too_noisy, may_hear, names_our_ptp, noisy, predict_timing,
+    settle_why, status_line, AfterStale, CardClock, CardLine, ClockLine, Hearing, LateLock,
+    LatePtp, Offer, Reattached, SettleTimer, Silence, Stopped, StreamLine, StreamState,
 };
 use crate::mapping::{self, Mapping, Range};
 
@@ -392,7 +402,8 @@ impl<C: CardIo> Engine<C> {
 
     /// Hands something back to the main thread to drop. The queue has room
     /// for everything the main thread can have sent; were it full, the
-    /// item would be dropped here.
+    /// item would be dropped here, on the real-time thread (see the module
+    /// comment), and the main thread would not hear of it.
     fn give_back(back: &SyncSender<Returned>, item: Returned) {
         let _ = back.try_send(item);
     }
@@ -788,12 +799,27 @@ fn ask_again(
     refused.is_none_or(|r| r.stream != *stream || r.card != card || r.noisy != noisy)
 }
 
+/// How long the main thread waits for the old sends to come back from the
+/// real-time thread after a takeover before it opens the new ones anyway.
+const SENDS_BACK_NS: i64 = 2_000_000_000;
+
+/// Whether to stop waiting for the old sends, asked for back at `asked_ns`:
+/// they may have been dropped on the real-time thread (a full hand-back
+/// queue) and then never come. Opening the new ones without them is safe:
+/// the real-time thread takes the commands in order, so it has let go of the
+/// old sends (`ToEngine::Sends` of none) before it drives the new.
+fn stop_waiting_for_sends(asked_ns: i64, now_ns: i64) -> bool {
+    now_ns - asked_ns >= SENDS_BACK_NS
+}
+
 /// Where the sends are in being reopened under PTP.
 #[derive(Clone, Copy, PartialEq)]
 enum Reopen {
     No,
-    /// Asked the real-time thread for them back.
-    Withdrawing,
+    /// Asked the real-time thread for them back at this local time.
+    Withdrawing {
+        asked_ns: i64,
+    },
     /// Withdrawn: open them again once PTP gives a model.
     Due,
 }
@@ -877,7 +903,9 @@ impl Main {
         self.tell(ToEngine::Clock(Clock::Source(ptp)));
         if self.has_sends {
             self.tell(ToEngine::Sends(Vec::new()));
-            self.reopen = Reopen::Withdrawing;
+            self.reopen = Reopen::Withdrawing {
+                asked_ns: local_now_ns(),
+            };
         }
         self.clock = CardClock::Ptp;
         self.clock_owner = None;
@@ -1087,6 +1115,19 @@ fn feed_for(session: &ReceiveSession, range: Range) -> InputFeed {
     }
 }
 
+/// What to say when `--link-offset-ms` asks for less than the card's least
+/// delay ([`LEAST_DELAY`], 5 ms), which receives are then read at.
+fn link_offset_raised(ms: f64) -> Option<String> {
+    let frames = (ms * 48.0).round() as u32;
+    (frames < LEAST_DELAY).then(|| {
+        format!(
+            "--link-offset-ms {ms} is below the card's least delay: receives are read {} ms \
+             ({LEAST_DELAY} frames) behind their timestamps.",
+            LEAST_DELAY as f64 / 48.0
+        )
+    })
+}
+
 /// The highest (input, output) channel the mapping names.
 fn needs(mapping: &Mapping) -> (u32, u32) {
     let inputs = mapping.receives.iter().map(|r| r.channels.last).max();
@@ -1140,6 +1181,9 @@ fn read_mapping(args: &CardArgs) -> crate::Result<Mapping> {
     if let Some(ms) = args.link_offset_ms {
         if !(ms.is_finite() && (0.0..=1000.0).contains(&ms)) {
             return Err("--link-offset-ms takes 0 to 1000".into());
+        }
+        if let Some(note) = link_offset_raised(ms) {
+            eprintln!("{note}");
         }
     }
     Ok(mapping)
@@ -1378,6 +1422,7 @@ fn main_loop(
     let mut next_report = local_now_ns() + 1_000_000_000;
     let mut last_sent = vec![0u64; mapping.sends.len()];
     let mut told_refused = false;
+    let mut late_ptp = LatePtp::default();
     while !crate::stopped() && local_now_ns() < until {
         if let Some(stopped) = shared.stopped(needs) {
             return Err(stopped.to_string().into());
@@ -1393,14 +1438,34 @@ fn main_loop(
         // dropped are withdrawn).
         while let Ok(item) = returned.try_recv() {
             if let Returned::Sends(old) = item {
-                if !old.is_empty() && main.reopen == Reopen::Withdrawing {
+                if !old.is_empty() && matches!(main.reopen, Reopen::Withdrawing { .. }) {
                     main.reopen = Reopen::Due;
                 }
             }
         }
+        if let Reopen::Withdrawing { asked_ns } = main.reopen {
+            if stop_waiting_for_sends(asked_ns, local_now_ns()) {
+                eprintln!(
+                    "The old sends did not come back from the card's thread within 2 s; \
+                     the new ones are opened anyway (the card's thread lets go of the old ones \
+                     before it starts the new)."
+                );
+                main.reopen = Reopen::Due;
+            }
+        }
+        // A PTP lock heard after the start takes the card's clock only once
+        // steady enough to follow; a noisy one is told of once.
         if main.clock != CardClock::Ptp {
-            if let Some(ptp) = main.ptp.clone().filter(|ptp| ptp.clock().is_some()) {
-                main.take_ptp(ptp);
+            if let Some(ptp) = main.ptp.clone() {
+                let locked = ptp.clock().is_some();
+                let jitter = ptp.status().follower.jitter_ns;
+                match late_ptp.judge(locked, jitter, local_now_ns()) {
+                    LateLock::Take => main.take_ptp(ptp),
+                    LateLock::TooNoisy { jitter_ns } => {
+                        eprintln!("{}", late_lock_too_noisy(jitter_ns, main.clock))
+                    }
+                    LateLock::Wait => {}
+                }
             }
         }
         if main.reopen == Reopen::Due {
@@ -1531,6 +1596,29 @@ fn main_loop(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_sends_are_reopened_after_a_deadline_without_the_old_ones() {
+        let asked = 7_000_000_000;
+        assert!(!super::stop_waiting_for_sends(asked, asked));
+        assert!(!super::stop_waiting_for_sends(
+            asked,
+            asked + super::SENDS_BACK_NS - 1
+        ));
+        assert!(super::stop_waiting_for_sends(
+            asked,
+            asked + super::SENDS_BACK_NS
+        ));
+    }
+
+    #[test]
+    fn a_link_offset_below_the_least_delay_is_said_to_be_raised() {
+        let note = super::link_offset_raised(1.0).expect("1 ms is raised");
+        assert!(note.contains("5 ms (240 frames)"), "{note}");
+        assert!(super::link_offset_raised(0.0).is_some());
+        assert!(super::link_offset_raised(4.9).is_some());
+        assert_eq!(super::link_offset_raised(5.0), None);
+        assert_eq!(super::link_offset_raised(10.0), None);
+    }
     use super::*;
     use paradiso::ring::{ring, RingWriter};
     use paradiso::send_session::FRAMES_PER_PACKET;

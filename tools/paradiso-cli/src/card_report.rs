@@ -23,6 +23,60 @@ pub fn noisy(jitter_ns: f64) -> bool {
     jitter_ns > NOISY_JITTER_NS
 }
 
+/// How long a PTP lock heard after the start must stay locked and steady
+/// (not [`noisy`]) before it takes the card's clock, so a lock flickering
+/// round the threshold does not take it and lose it again.
+pub const STEADY_HOLD_NS: i64 = 3_000_000_000;
+
+/// What to do about a PTP lock heard after the start, while the card is on
+/// another clock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LateLock {
+    /// Keep the clock the card has (no lock, or not steady for long enough).
+    Wait,
+    /// Keep the clock the card has, and say once that a master was heard
+    /// whose lock is too unsteady to follow.
+    TooNoisy { jitter_ns: f64 },
+    /// The lock has been steady for the hold: PTP takes the card's clock.
+    Take,
+}
+
+/// Judges a late PTP lock, reading by reading (the main loop's 50 ms).
+#[derive(Debug, Default)]
+pub struct LatePtp {
+    steady_since: Option<i64>,
+    told_noisy: bool,
+}
+
+impl LatePtp {
+    /// `locked`: the service gives a model; `jitter_ns`: its jitter now.
+    pub fn judge(&mut self, locked: bool, jitter_ns: f64, now_ns: i64) -> LateLock {
+        if !locked || noisy(jitter_ns) {
+            self.steady_since = None;
+            if locked && !self.told_noisy {
+                self.told_noisy = true;
+                return LateLock::TooNoisy { jitter_ns };
+            }
+            return LateLock::Wait;
+        }
+        let since = *self.steady_since.get_or_insert(now_ns);
+        match now_ns - since >= STEADY_HOLD_NS {
+            true => LateLock::Take,
+            false => LateLock::Wait,
+        }
+    }
+}
+
+/// What is printed, once, for [`LateLock::TooNoisy`].
+pub fn late_lock_too_noisy(jitter_ns: f64, kept: CardClock) -> String {
+    format!(
+        "A PTP master was heard, but its lock is too unsteady to follow (PTP jitter {:.1} ms; \
+         a wired network gives well under 1 ms): the card stays on {}.",
+        jitter_ns / 1e6,
+        kept.words()
+    )
+}
+
 /// No program is using the card: its latest zero timestamp (host ticks;
 /// 0 before the first) is more than a second old at `now_ticks`. The
 /// plug-in stamps one every 16,384 frames (0.34 s) while a program plays or
@@ -373,6 +427,12 @@ impl fmt::Display for ClockLine {
                         "the clock is too unsteady to follow (PTP jitter {:.1} ms; a wired \
                          network gives well under 1 ms)",
                         jitter / 1e6
+                    ),
+                    // 0.0 is the service's "not measured yet".
+                    SettleWhy::Unsteady {
+                        jitter_ns: Some(jitter),
+                    } if *jitter == 0.0 => f.write_str(
+                        "the card has not settled on it yet (no PTP jitter reading yet)",
                     ),
                     SettleWhy::Unsteady {
                         jitter_ns: Some(jitter),
@@ -917,7 +977,90 @@ mod tests {
         }
         .to_string();
         assert!(!low.contains("too unsteady"), "{low}");
-        assert!(low.contains("PTP jitter is low (0.00 ms)"), "{low}");
+        assert!(low.contains("no PTP jitter reading yet"), "{low}");
+        assert!(!low.contains("0.00 ms"), "{low}");
+        let measured = ClockLine::SettlingLong {
+            clock: CardClock::Ptp,
+            seconds: 10,
+            why: SettleWhy::Unsteady {
+                jitter_ns: Some(50_000.0),
+            },
+        }
+        .to_string();
+        assert!(
+            measured.contains("PTP jitter is low (0.05 ms)"),
+            "{measured}"
+        );
+    }
+
+    #[test]
+    fn a_late_ptp_lock_takes_the_clock_only_once_steady_for_the_hold() {
+        let ms = 1_000_000;
+        let mut late = LatePtp::default();
+        // No lock: nothing to say.
+        assert_eq!(late.judge(false, 0.0, 0), LateLock::Wait);
+        // Locked and steady, but not yet for the hold.
+        assert_eq!(late.judge(true, 50_000.0, 100 * ms), LateLock::Wait);
+        assert_eq!(
+            late.judge(true, 50_000.0, 100 * ms + STEADY_HOLD_NS - 1),
+            LateLock::Wait
+        );
+        assert_eq!(
+            late.judge(true, 50_000.0, 100 * ms + STEADY_HOLD_NS),
+            LateLock::Take
+        );
+    }
+
+    #[test]
+    fn a_noisy_late_ptp_lock_is_told_once_and_does_not_take_the_clock() {
+        let s = 1_000_000_000;
+        let mut late = LatePtp::default();
+        assert_eq!(
+            late.judge(true, 15e6, 0),
+            LateLock::TooNoisy { jitter_ns: 15e6 }
+        );
+        for t in 1..30 {
+            assert_eq!(late.judge(true, 15e6, t * s), LateLock::Wait);
+        }
+        // Exactly at the threshold is not noisy (as the library judges).
+        assert_eq!(late.judge(true, NOISY_JITTER_NS, 30 * s), LateLock::Wait);
+        assert_eq!(
+            late.judge(true, NOISY_JITTER_NS, 30 * s + STEADY_HOLD_NS),
+            LateLock::Take
+        );
+    }
+
+    #[test]
+    fn a_late_ptp_lock_flickering_round_the_threshold_does_not_take_the_clock() {
+        let ms = 1_000_000;
+        let mut late = LatePtp::default();
+        let mut t = 0;
+        let mut told = 0;
+        // Steady for just under the hold, then one noisy reading, again and again.
+        for _ in 0..20 {
+            for _ in 0..(STEADY_HOLD_NS / (50 * ms) - 1) {
+                assert_eq!(late.judge(true, 0.9e6, t), LateLock::Wait);
+                t += 50 * ms;
+            }
+            if let LateLock::TooNoisy { .. } = late.judge(true, 1.1e6, t) {
+                told += 1;
+            }
+            t += 50 * ms;
+        }
+        assert_eq!(told, 1, "told once, not on every flicker");
+        // A lost lock starts the hold again too.
+        let mut late = LatePtp::default();
+        assert_eq!(late.judge(true, 0.1e6, 0), LateLock::Wait);
+        assert_eq!(late.judge(false, 0.0, STEADY_HOLD_NS / 2), LateLock::Wait);
+        assert_eq!(late.judge(true, 0.1e6, STEADY_HOLD_NS), LateLock::Wait);
+        assert_eq!(late.judge(true, 0.1e6, 2 * STEADY_HOLD_NS), LateLock::Take);
+    }
+
+    #[test]
+    fn the_unsteady_late_lock_says_its_jitter_and_the_clock_kept() {
+        let text = late_lock_too_noisy(15.3e6, CardClock::Mac);
+        assert!(text.contains("PTP jitter 15.3 ms"), "{text}");
+        assert!(text.contains("this Mac's clock"), "{text}");
     }
 
     #[test]

@@ -221,8 +221,10 @@ enum Command {
         #[arg(long)]
         free_run: bool,
         /// Time received streams from their own packets and ignore PTP: for
-        /// Wi-Fi. PTP stays off (unless sends need it), so a master that
-        /// appears later does not take the card's clock
+        /// Wi-Fi, and for receive-only use: with any --send the card is on
+        /// PTP or this Mac's clock and every receive stays silent. PTP stays
+        /// off (unless sends need it), so a master that appears later does
+        /// not take the card's clock
         #[arg(long)]
         stream_clock: bool,
         /// With the stream clock, follow changes in the network's delay ten
@@ -230,7 +232,8 @@ enum Command {
         #[arg(long)]
         hold_delay: bool,
         /// Delay from a received sample's timestamp to the card's input
-        /// (default: 10, or 250 when timed from the stream's packets)
+        /// (default: 10, or 250 when timed from the stream's packets; at
+        /// least 5: less is raised to 5, and said so at start)
         #[arg(long)]
         link_offset_ms: Option<f64>,
         /// Stop after this long (default: until Ctrl-C)
