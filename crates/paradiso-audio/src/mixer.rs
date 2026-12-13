@@ -361,12 +361,20 @@ impl Mixer {
     /// - whoever sends commands uses `try_send`, never `send`;
     /// - whoever drains `retired` polls it with `try_recv`, never `recv`
     ///   or `recv_timeout`.
+    ///
+    /// # Panics
+    ///
+    /// If `device_channels` is 0: a device needs at least one channel.
     pub fn new(
         device_channels: usize,
         device_rate: u32,
         commands: Receiver<MixerCommand>,
         retired: SyncSender<Box<FeedState>>,
     ) -> Mixer {
+        assert!(
+            device_channels > 0,
+            "a mixer's device has to have at least one channel"
+        );
         Mixer {
             device_channels,
             device_rate,
@@ -876,6 +884,14 @@ mod tests {
             .try_recv()
             .expect("the later feed was not retired");
         assert_eq!(retired.id(), Some(FeedId(2)));
+    }
+
+    #[test]
+    #[should_panic(expected = "at least one channel")]
+    fn a_mixer_for_a_device_of_no_channels_is_refused() {
+        let (_commands, command_rx) = sync_channel(1);
+        let (retired_tx, _retired) = sync_channel(1);
+        Mixer::new(0, RATE, command_rx, retired_tx);
     }
 
     #[test]
