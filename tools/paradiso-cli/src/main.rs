@@ -28,7 +28,7 @@ use paradiso::browse::{Browser, Lookup, SessionKey, StreamEvent, Via};
 use paradiso::capture::{CaptureSource, DEFAULT_CAPTURE_DELAY_MS};
 use paradiso::clock::{ClockModel, MediaClock};
 use paradiso::follower::LockState;
-use paradiso::net::{self, local_now_ns};
+use paradiso::net::{self, local_now_ns, LinkKind};
 use paradiso::ordinary_clock::{ClockStatus, NotServing, Role};
 use paradiso::playout::LinkOffset;
 use paradiso::proto::dns;
@@ -68,7 +68,7 @@ struct Cli {
     #[arg(long, global = true, default_value_t = 0)]
     domain: u8,
     /// Serve as PTP grandmaster at --priority1 when no better clock is on
-    /// the network (refused on Wi-Fi). Without it this machine still
+    /// the network (only on a wired link). Without it this machine still
     /// serves when it hears no master at all, as a clock of last resort
     /// (priority 255), on a wired link only; see --no-serve
     #[arg(long, global = true)]
@@ -297,7 +297,13 @@ fn run(cli: Cli) -> Result<()> {
         identity,
     };
     if cli.no_serve && matches!(cli.command, Command::Card { .. }) {
-        return Err("--no-serve is for `ptp`, `receive` and `send`, not `card`".into());
+        return Err(
+            "--no-serve is for `ptp`, `receive` and `send`. `card` does not \
+                    take it: its PTP is started by its own session, which follows only, \
+                    or serves with --grandmaster; serving when alone is not offered \
+                    there yet"
+                .into(),
+        );
     }
     NO_SERVE.store(cli.no_serve, Ordering::Relaxed);
     let lookup = match (cli.dns_domain, cli.dns_server) {
@@ -487,13 +493,19 @@ fn start_ptp(interface: Ipv4Addr, options: PtpOptions) -> std::io::Result<PtpSer
     )
 }
 
-/// The tool's words for why this machine does not serve PTP time.
-fn why_not_serving(why: NotServing) -> &'static str {
+/// The tool's words for why this machine does not serve PTP time, on a
+/// link that [`net::link_kind`] read as `link`.
+fn why_not_serving(why: NotServing, link: LinkKind) -> &'static str {
     match why {
         NotServing::FollowOnly => "--no-serve given",
         NotServing::Wireless => "the interface is on Wi-Fi",
+        NotServing::UnknownLink if link == LinkKind::Absent => {
+            "no interface holds this address, so its link is not known to be wired"
+        }
         NotServing::UnknownLink => {
-            "the interface's kind of link is not known, and serving needs a wired one"
+            "the interface is not known to be wired (it is loopback, a tunnel or \
+             VPN, a virtual or container device, a phone tether, or a port the \
+             system does not describe), and serving needs a wired link"
         }
         NotServing::IdentityClash => {
             "another clock uses this one's identity (give one with --clock-id)"
@@ -505,15 +517,15 @@ fn why_not_serving(why: NotServing) -> &'static str {
 
 /// [`ptp_line`], then whether this machine follows, serves, or does not
 /// serve, and why.
-fn ptp_serve_line(status: &ClockStatus) -> String {
+fn ptp_serve_line(status: &ClockStatus, link: LinkKind) -> String {
     let serving = match (status.serving(), status.role, status.not_serving) {
         (true, ..) => "serving".to_string(),
         (_, Role::Follower, None) => "following; serves if the master goes".to_string(),
         (_, Role::Follower, Some(why)) => {
-            format!("following; not serving: {}", why_not_serving(why))
+            format!("following; not serving: {}", why_not_serving(why, link))
         }
         (_, _, None) => "serves if no master is heard".to_string(),
-        (_, _, Some(why)) => format!("not serving: {}", why_not_serving(why)),
+        (_, _, Some(why)) => format!("not serving: {}", why_not_serving(why, link)),
     };
     format!("{}  ({serving})", ptp_line(status))
 }
@@ -533,7 +545,7 @@ fn wait_for_lock(ptp: &PtpService, seconds: u64) -> Option<ClockModel> {
     let mut last = String::new();
     while !stopped() && local_now_ns() < give_up {
         if let Some(model) = ptp.clock() {
-            eprintln!("{}", ptp_serve_line(&ptp.status()));
+            eprintln!("{}", ptp_serve_line(&ptp.status(), ptp.link()));
             return Some(model);
         }
         let status = ptp.status();
@@ -545,7 +557,7 @@ fn wait_for_lock(ptp: &PtpService, seconds: u64) -> Option<ClockModel> {
             _ => match status.not_serving {
                 Some(why) => format!(
                     "PTP: listening for a master (not serving: {})...",
-                    why_not_serving(why)
+                    why_not_serving(why, ptp.link())
                 ),
                 None => "PTP: listening for a master...".to_string(),
             },
@@ -770,7 +782,7 @@ fn ptp(interface: Ipv4Addr, options: PtpOptions, seconds: Option<u64>) -> Result
     while !stopped() && local_now_ns() < until {
         std::thread::sleep(Duration::from_secs(1));
         let status = service.status();
-        println!("{}", ptp_serve_line(&status));
+        println!("{}", ptp_serve_line(&status, service.link()));
         if let (LockState::Locking, Some(a)) = (status.follower.state, status.follower.announce) {
             println!(
                 "  grandmaster priority {}/{} class {} accuracy 0x{:02x} steps {}",
@@ -1288,8 +1300,8 @@ fn send(
     let model = match &ptp {
         Some(ptp) => wait_for_lock(ptp, 15).ok_or(
             "no PTP master on this network; AES67 receivers need one. \
-             Add --grandmaster to serve the clock from this machine (not \
-             on Wi-Fi), or \
+             Add --grandmaster to serve the clock from this machine (on a \
+             wired link), or \
              --free-run to send without one",
         )?,
         None => ClockModel::fixed(local_now_ns(), net::system_tai_ns()),
@@ -1507,11 +1519,17 @@ mod tests {
 
     #[test]
     fn each_reason_not_to_serve_is_said() {
-        assert_eq!(why_not_serving(NotServing::FollowOnly), "--no-serve given");
-        assert!(why_not_serving(NotServing::Wireless).contains("Wi-Fi"));
-        assert!(why_not_serving(NotServing::UnknownLink).contains("wired"));
-        assert!(why_not_serving(NotServing::IdentityClash).contains("--clock-id"));
-        assert!(why_not_serving(NotServing::HeardBetterClock).contains("better clock"));
+        let said = |why| why_not_serving(why, LinkKind::Wired);
+        assert_eq!(said(NotServing::FollowOnly), "--no-serve given");
+        assert!(said(NotServing::Wireless).contains("Wi-Fi"));
+        assert!(said(NotServing::IdentityClash).contains("--clock-id"));
+        assert!(said(NotServing::HeardBetterClock).contains("better clock"));
+        // Which kind was found, and why it does not count as wired.
+        let unknown = why_not_serving(NotServing::UnknownLink, LinkKind::Unknown);
+        assert!(unknown.contains("not known to be wired"), "{unknown}");
+        assert!(unknown.contains("tunnel"), "{unknown}");
+        let absent = why_not_serving(NotServing::UnknownLink, LinkKind::Absent);
+        assert!(absent.contains("no interface holds"), "{absent}");
     }
 
     #[test]

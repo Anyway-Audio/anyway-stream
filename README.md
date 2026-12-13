@@ -127,7 +127,7 @@ For a user of the library, PTP (serving when alone):
 - `ordinary_clock::NotServing` gains `Wireless` and `UnknownLink`, and
   `ptp_service::Serve` (`Never`, `IfAlone`, `Prefer { priority1 }`) says
   whether a clock may serve: serving when alone only on a link
-  `net::link_kind` reads as wired, a preferred clock anywhere but Wi-Fi.
+  `net::link_kind` reads as wired, by preference or when alone.
 - `ptp_service::PtpConfig` (made with `PtpConfig::serve_if_alone`,
   `follow` or `prefer(domain, priority1)`; fields `domain`, `serve`,
   `identity`, `own_time`; non-exhaustive) and
@@ -142,6 +142,7 @@ For a user of the library, PTP (serving when alone):
   says the system clock is synchronised (Linux with glibc, macOS).
 - `PtpService::events(&mut cursor)`: the clock's `PtpEvent`s, as
   `OrdinaryClock::events` gives them.
+- `PtpService::link()`: the link's kind as read at start.
 - `PtpService::start` and `PtpOptions` are unchanged in meaning: a
   `grandmaster` clock still serves at its `priority1` on any link,
   announces the UTC offset as valid, and takes the card's identity.
@@ -161,17 +162,18 @@ For a user of the `paradiso` command:
   then serve the system's TAI, and yield to any real master that
   appears. `--no-serve` makes them only follow, as before. On Wi-Fi, or
   a link whose kind is not known, they only follow and say why.
-  `--grandmaster` is now refused on Wi-Fi (it follows instead), and its
-  clock announces the UTC offset as valid only when the system clock is
-  synchronised. `card` is unchanged and refuses `--no-serve`.
+  `--grandmaster` is now refused on Wi-Fi and on a link not known to be
+  wired (it follows instead), and its clock announces the UTC offset as
+  valid only when the system clock is synchronised. `card` is unchanged
+  (its own session starts its PTP) and refuses `--no-serve`.
 - The PTP line that `paradiso ptp` prints each second, and that `receive`
   and `send` print on locking, ends with what this machine does, in
   brackets: `(serving)`, `(following; serves if the master goes)`,
   `(serves if no master is heard)`, or `(not serving: <why>)` /
   `(following; not serving: <why>)`, the reasons being `--no-serve
-  given`, `the interface is on Wi-Fi`, `the interface's kind of link is
-  not known, and serving needs a wired one`, an identity clash, or a
-  better clock heard lately. While waiting for a lock, `PTP: listening
+  given`, `the interface is on Wi-Fi`, `the interface is not known to be
+  wired (it is loopback, a tunnel or VPN, ...)`, `no interface holds this
+  address...`, an identity clash, or a better clock heard lately. While waiting for a lock, `PTP: listening
   for a master...` says `(not serving: <why>)` when it will not serve.
   The line `send` repeats each second, and `card`'s, are unchanged.
 

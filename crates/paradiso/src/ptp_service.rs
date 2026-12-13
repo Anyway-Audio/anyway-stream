@@ -110,20 +110,22 @@ pub enum Serve {
     IfAlone,
     /// Serve with this priority1 (priority2 128) when no better clock is
     /// heard: for a clock meant to be master, or to stand behind a chosen
-    /// one. Deliberate, so a link whose kind cannot be told does not stop
-    /// it; Wi-Fi does ([`NotServing::Wireless`]).
+    /// one. Only on a link known to be wired, as for
+    /// [`Serve::IfAlone`].
     Prefer { priority1: u8 },
 }
 
 /// Why a clock asked to `serve` on a link of kind `link` will only follow,
 /// or `None` when it may serve.
+///
+/// The owner's ruling: never serve on Wi-Fi, and never on a link whose
+/// kind is not known, whether serving when alone or by preference.
 fn refusal(serve: Serve, link: LinkKind) -> Option<NotServing> {
     match (serve, link) {
         (Serve::Never, _) => Some(NotServing::FollowOnly),
         (_, LinkKind::Wireless) => Some(NotServing::Wireless),
-        (Serve::IfAlone, LinkKind::Wired) => None,
-        (Serve::IfAlone, _) => Some(NotServing::UnknownLink),
-        (Serve::Prefer { .. }, _) => None,
+        (_, LinkKind::Wired) => None,
+        _ => Some(NotServing::UnknownLink),
     }
 }
 
@@ -176,8 +178,8 @@ impl PtpConfig {
         }
     }
 
-    /// Serve at `priority1` when no better clock is heard, on any link but
-    /// Wi-Fi ([`Serve::Prefer`]).
+    /// Serve at `priority1` when no better clock is heard, on a wired link
+    /// only ([`Serve::Prefer`]).
     pub fn prefer(domain: u8, priority1: u8) -> Self {
         PtpConfig {
             serve: Serve::Prefer { priority1 },
@@ -194,6 +196,8 @@ struct Plan {
     /// [`NotServing::FollowOnly`].
     refused: Option<NotServing>,
     own_time: ClockModel,
+    /// The link's kind as read at start.
+    link: LinkKind,
 }
 
 /// The system clock's time now, on the PTP timescale, as a model.
@@ -215,6 +219,8 @@ impl Plan {
         Plan {
             clock,
             refused: None,
+            // Not asked here; `PtpService::start` reads it, only to say it.
+            link: LinkKind::Unknown,
             // If this becomes grandmaster with nothing to carry on from, it
             // serves the system clock's idea of the time.
             own_time: system_time(),
@@ -240,6 +246,7 @@ impl Plan {
         Plan {
             clock,
             refused: refused.filter(|why| *why != NotServing::FollowOnly),
+            link,
             own_time: config.own_time.unwrap_or_else(system_time),
         }
     }
@@ -319,6 +326,7 @@ pub struct PtpService {
     domain: u8,
     /// See [`Plan::refused`].
     refused: Option<NotServing>,
+    link: LinkKind,
 }
 
 /// This clock's identity on the network: the one `given`, else, when
@@ -418,14 +426,18 @@ fn port_error(error: io::Error, port: u16) -> io::Error {
 
 impl PtpService {
     /// Starts a clock as [`PtpOptions`] say, exactly as it always has: with
-    /// `grandmaster`, it may serve at `priority1` on any link, Wi-Fi
-    /// included. For serving when alone, and refusing Wi-Fi, use
+    /// `grandmaster`, it may serve at `priority1` on any link, Wi-Fi and
+    /// links of unknown kind included. This path is deliberately not gated
+    /// by the link, so its existing callers behave as before. For serving
+    /// when alone, and refusing Wi-Fi and unknown links, use
     /// [`PtpService::start_with`].
     pub fn start(interface: Ipv4Addr, options: PtpOptions) -> io::Result<Self> {
         let identity = identity_for(options.identity, options.grandmaster, || {
             net::hardware_address(interface)
         });
-        Self::launch(interface, Plan::legacy(&options, identity), PTP_NETWORK)
+        let mut plan = Plan::legacy(&options, identity);
+        plan.link = net::link_kind(interface);
+        Self::launch(interface, plan, PTP_NETWORK)
     }
 
     /// Starts a clock as `config` says. Whether it may serve is decided
@@ -549,6 +561,7 @@ impl PtpService {
             kernel_timestamps,
             domain: config.domain,
             refused: plan.refused,
+            link: plan.link,
         })
     }
 
@@ -596,6 +609,14 @@ impl PtpService {
         recover(&self.clock.clock).events(cursor)
     }
 
+    /// The kind of link [`net::link_kind`] read for the interface when the
+    /// service started, which decided whether it may serve
+    /// ([`PtpService::start_with`]); for [`PtpService::start`], only
+    /// informative.
+    pub fn link(&self) -> LinkKind {
+        self.link
+    }
+
     /// The PTP domain this clock follows (or serves), as it was started.
     pub fn domain(&self) -> u8 {
         self.domain
@@ -621,6 +642,7 @@ impl PtpService {
             kernel_timestamps: false,
             domain,
             refused: None,
+            link: LinkKind::Unknown,
         }
     }
 }
@@ -706,6 +728,7 @@ mod tests {
             kernel_timestamps: false,
             domain: 0,
             refused: None,
+            link: LinkKind::Unknown,
         };
         let _ = service.status();
         // Updates through the lock carry on too.
@@ -722,11 +745,10 @@ mod tests {
             );
             assert_eq!(refusal(serve, LinkKind::Wired), None);
         }
-        // Serving when alone needs a link known to be wired; a deliberate
-        // preference is refused on Wi-Fi only.
+        // Serving needs a link known to be wired, by preference too.
         for link in [LinkKind::Unknown, LinkKind::Absent] {
             assert_eq!(refusal(Serve::IfAlone, link), Some(NotServing::UnknownLink));
-            assert_eq!(refusal(prefer, link), None);
+            assert_eq!(refusal(prefer, link), Some(NotServing::UnknownLink));
         }
         for link in [
             LinkKind::Wired,
@@ -781,6 +803,14 @@ mod tests {
             port_identity(3),
             false,
         );
+        assert!(!prefer.clock.master_capable);
+        assert_eq!(prefer.refused, Some(NotServing::UnknownLink));
+        let prefer = Plan::new(
+            &PtpConfig::prefer(0, 100),
+            LinkKind::Wired,
+            port_identity(3),
+            false,
+        );
         assert!(prefer.clock.master_capable);
         assert_eq!((prefer.clock.priority1, prefer.clock.priority2), (100, 128));
         let never = Plan::new(
@@ -831,6 +861,7 @@ mod tests {
             kernel_timestamps: false,
             domain: plan.clock.domain,
             refused: plan.refused,
+            link: plan.link,
         }
     }
 
@@ -875,6 +906,7 @@ mod tests {
         ] {
             let plan = Plan::new(&PtpConfig::serve_if_alone(0), link, port_identity(5), false);
             let service = by_hand(plan);
+            assert_eq!(service.link(), link);
             let mut now = 0;
             run(&service, &mut now, 10);
             let status = service.status();
