@@ -49,8 +49,14 @@ jobs:
         run: cargo clippy --workspace --all-targets --features paradiso-cli/pipewire -- -D warnings
       - name: Lints, with the test hooks
         run: cargo clippy -p paradiso --all-targets --features test-hooks -- -D warnings
+      # The tests that send multicast (crates/paradiso/tests/sessions.rs)
+      # are told to use the loopback interface: with the variable unset they
+      # probe it and, if multicast does not work there, skip themselves and
+      # pass, so that a broken loopback would go unnoticed. Set, they fail.
       - name: Tests, with the PipeWire card
         run: cargo test --workspace --features paradiso-cli/pipewire
+        env:
+          PARADISO_TEST_INTERFACE: 127.0.0.1
       # Two processes serving and following PTP on loopback only (high
       # ports, a group of their own, multicast time to live 0), about 35 s.
       # With PARADISO_PTP_TESTS=1 they fail, not skip, if loopback
@@ -88,7 +94,14 @@ jobs:
       # multicast group and expect to hear it on the same interface. GitHub's
       # macOS runners do not deliver that, so they are left out here; the
       # Linux job runs them, and so does a Mac on a real network.
+      # The ones that are not left out (the rest of sessions.rs) are told to
+      # use the loopback interface, so that they neither skip themselves nor
+      # touch the runner's network. UNVERIFIED on this runner until CI
+      # has run: if multicast on loopback does not work on macOS, they
+      # fail here and the list above needs them too.
       - name: Tests
+        env:
+          PARADISO_TEST_INTERFACE: 127.0.0.1
         run: >
           cargo test --workspace --no-fail-fast --
           --skip a_tone_sent_is_received

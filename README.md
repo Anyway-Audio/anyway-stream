@@ -97,6 +97,45 @@ type; a bridge (the Thunderbolt Bridge too), `utun`, `awdl`, `llw`, `ap`,
 not yet run on a Mac). A host that refuses to send on a link that is not
 wired now refuses these.
 
+For a user of the library, sending (nothing is removed or changed in
+meaning):
+
+- `SendSession::send_next` allocates and frees nothing and takes no lock
+  that another thread can hold, once the first packet has gone: the SAP
+  announcement and the description are written into buffers made by
+  `open` (sized for the largest description the stream can have; one that
+  would not fit is not announced and is counted, `announcement_overflows`),
+  the clock is read with `PtpService::try_clock`, and the grandmaster is
+  read from a value a thread of the session's own keeps up to date (one
+  look at the service a second, 64 KiB of stack, interim; a grandmaster
+  change is seen up to two seconds after it happens, and `open` can fail
+  if the thread cannot be started). Its documentation lists the system calls it
+  makes. `SendSession::announced` counts announcements. New:
+  `StreamInfo::write_sdp`, `sap::write_header`, `sap::set_deletion`,
+  `sap::id_hash_of_bytes`, `sap::HEADER_LEN`.
+- The session version in a stream's `o=` line rises with every open of the
+  same session (same id from the same address) in a process and with each
+  change of grandmaster (above every version another open stream of the
+  session announced, too), and the SAP message id hash, made from the
+  description, changes with it. Two opens in the same second announced
+  the same version before (a receiver that caches by version could take
+  the second for the first); now they are one apart. The first version of
+  a session in a process is, as before, the TAI time in whole seconds;
+  after it, versions are unique for a session in a process and strictly
+  rising (each taken by one atomic add, so an open and a grandmaster
+  change cannot share one), and none is below a version this process has
+  announced and forgotten, even if the system clock is set back.
+
+For a contributor, testing: the tests that send real multicast
+(`crates/paradiso/tests/sessions.rs`, and one in `receive_session.rs`) used
+the first network interface with an address, and so sent announcements and
+audio to 239.69.250.x on a real network. They now use the loopback
+interface, after checking that multicast works there (else they print
+`skipped: set PARADISO_TEST_INTERFACE` and return), or the interface whose
+IPv4 address is in `PARADISO_TEST_INTERFACE`; see
+`docs/hardware-testing.md`. `a_stream_is_withdrawn_once_however_it_ends`
+no longer depends on its first packet being sent on time (see the commit).
+
 For a user of the library, PTP (serving when alone):
 
 - Breaking: `ordinary_clock::ClockConfig` and `ClockStatus` are
@@ -165,6 +204,22 @@ For a user of the library, PTP (serving when alone):
   paradiso --features test-hooks --test ptp_master -- --ignored`): lock,
   offset, takeover without a step, and one yield to a better clock. CI's
   Linux job runs them.
+
+For a user of `paradiso-dns` (additive; not yet used by anything here,
+and not yet run against a real network):
+
+- `browser::Browser`: a sans-IO DNS-SD browser (RFC 6762/6763) over
+  IPv4. It browses service types (and subtypes) on interfaces, resolves
+  each instance's SRV, TXT and A records, refreshes them by their TTL,
+  and reports `Found`, `Updated` and `Lost`. Time is passed in and
+  packets are handed out, so the host owns sockets and timers. Every
+  table and queue is bounded by `BrowseLimits` (3.46 MB at the
+  defaults, 54 KB with `small()`), and senders cannot hold the
+  resolution places. Not done: the RFC 6762 SHOULDs §7.3 (duplicate
+  question suppression) and §10.5 (passive observation of failures),
+  §10.4 (reconfirmation), IPv6/AAAA.
+  The new `sd` module has `ServiceType`, `IfIndex`, `Transmit` and the
+  mDNS port and group.
 
 For a user of the `paradiso` command:
 
