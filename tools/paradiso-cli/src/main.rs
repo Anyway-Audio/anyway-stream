@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use paradiso::browse::{BrowseEvent, Browser, Lookup, Via};
+use paradiso::browse::{Browser, Lookup, StreamEvent, Via};
 use paradiso::clock::{ClockModel, MediaClock};
 use paradiso::follower::LockState;
 use paradiso::net::{self, local_now_ns};
@@ -420,12 +420,12 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
         browser.poll(&mut events)?;
         for event in events.drain(..) {
             match event {
-                BrowseEvent::Found {
+                StreamEvent::Found {
                     stream,
                     from,
                     via: Via::Sap,
                 } => println!("+ {stream}  from {from}"),
-                BrowseEvent::Found {
+                StreamEvent::Found {
                     stream,
                     from,
                     via: Via::Ravenna { session },
@@ -435,13 +435,15 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
                         ravenna_sessions.push(session);
                     }
                 }
-                BrowseEvent::Lost {
+                StreamEvent::Lost {
                     name,
                     via: Via::Sap,
+                    ..
                 } => println!("- \"{name}\" withdrawn"),
-                BrowseEvent::Lost {
+                StreamEvent::Lost {
                     name,
                     via: Via::Ravenna { .. },
+                    ..
                 } => {
                     println!("- \"{name}\" withdrawn (RAVENNA session)");
                     ravenna_sessions.retain(|held| *held != name);

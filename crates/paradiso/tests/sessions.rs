@@ -3,7 +3,7 @@
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
-use paradiso::browse::{BrowseEvent, Browser, Lookup, Via};
+use paradiso::browse::{Browser, Lookup, StreamEvent, Via};
 use paradiso::clock::ClockModel;
 use paradiso::net;
 use paradiso::proto::pcm::Encoding;
@@ -274,7 +274,7 @@ fn a_sent_stream_is_found_and_lost() {
         sender.send_next(&mut tone);
         browser.poll(&mut events).expect("the poll works");
         found = events.iter().any(|event| {
-            matches!(event, BrowseEvent::Found { stream, via: Via::Sap, .. }
+            matches!(event, StreamEvent::Found { stream, via: Via::Sap, .. }
                 if stream.name == "browse test")
         });
     }
@@ -289,7 +289,7 @@ fn a_sent_stream_is_found_and_lost() {
     while !lost && began.elapsed().as_secs_f64() < 1.0 {
         browser.poll(&mut events).expect("the poll works");
         lost = events.iter().any(|event| {
-            matches!(event, BrowseEvent::Lost { name, via: Via::Sap } if name == "browse test")
+            matches!(event, StreamEvent::Lost { name, via: Via::Sap, .. } if name == "browse test")
         });
     }
     assert!(lost, "never lost: {events:?}");

@@ -34,9 +34,10 @@ pub enum Via {
     Ravenna { session: String },
 }
 
-/// A change in what is on offer.
+/// A change in what is on offer. (Not [`crate::ravenna::BrowseEvent`],
+/// which is one RAVENNA browser's view.)
 #[derive(Debug, Clone)]
-pub enum BrowseEvent {
+pub enum StreamEvent {
     /// A stream, from a session not seen before or a new version of one.
     Found {
         stream: StreamInfo,
@@ -44,8 +45,14 @@ pub enum BrowseEvent {
         via: Via,
     },
     /// A session is no longer offered. For SAP the name is the session's
-    /// name; for RAVENNA, the session name the device lists.
-    Lost { name: String, via: Via },
+    /// name; for RAVENNA, the session name the device lists. `from` is the
+    /// address its streams were found from, which tells apart sessions of
+    /// one name from different senders.
+    Lost {
+        name: String,
+        from: IpAddr,
+        via: Via,
+    },
 }
 
 /// The ways streams are being looked for.
@@ -93,7 +100,7 @@ impl Browser {
     /// Waits at most 50 ms for a SAP announcement, then appends everything
     /// new from both sources, including SAP sessions not heard for
     /// [`EXPIRY_NS`](crate::discovery::EXPIRY_NS).
-    pub fn poll(&mut self, events: &mut Vec<BrowseEvent>) -> io::Result<()> {
+    pub fn poll(&mut self, events: &mut Vec<StreamEvent>) -> io::Result<()> {
         match &self.sap {
             None => std::thread::sleep(Duration::from_millis(50)),
             Some(socket) => {
@@ -114,36 +121,38 @@ impl Browser {
 
     /// Takes what SAP brought by `now_ns`, local time: a packet, if one
     /// arrived, and the sessions that have stopped announcing.
-    fn take_sap(&mut self, packet: Option<&[u8]>, now_ns: i64, events: &mut Vec<BrowseEvent>) {
+    fn take_sap(&mut self, packet: Option<&[u8]>, now_ns: i64, events: &mut Vec<StreamEvent>) {
         match packet.and_then(|packet| self.directory.handle_packet(packet, now_ns)) {
             Some(Event::Added(session)) => {
                 for stream in session.streams {
-                    events.push(BrowseEvent::Found {
+                    events.push(StreamEvent::Found {
                         stream,
                         from: session.origin,
                         via: Via::Sap,
                     });
                 }
             }
-            Some(Event::Removed(session)) => events.push(BrowseEvent::Lost {
+            Some(Event::Removed(session)) => events.push(StreamEvent::Lost {
                 name: session.name().to_string(),
+                from: session.origin,
                 via: Via::Sap,
             }),
             None => {}
         }
         for session in self.directory.expire(now_ns) {
-            events.push(BrowseEvent::Lost {
+            events.push(StreamEvent::Lost {
                 name: session.name().to_string(),
+                from: session.origin,
                 via: Via::Sap,
             });
         }
     }
 
-    fn take_ravenna(&mut self, event: RavennaEvent, events: &mut Vec<BrowseEvent>) {
+    fn take_ravenna(&mut self, event: RavennaEvent, events: &mut Vec<StreamEvent>) {
         match event {
             RavennaEvent::Added(session) => {
                 for stream in &session.streams {
-                    events.push(BrowseEvent::Found {
+                    events.push(StreamEvent::Found {
                         stream: stream.clone(),
                         from: IpAddr::V4(session.address),
                         via: Via::Ravenna {
@@ -155,11 +164,16 @@ impl Browser {
                 self.sessions.push(session);
             }
             RavennaEvent::Removed(name) => {
-                self.sessions.retain(|held| held.name != name);
-                events.push(BrowseEvent::Lost {
-                    name: name.clone(),
-                    via: Via::Ravenna { session: name },
-                });
+                // The device lists each name once, and names only a
+                // session it listed before.
+                if let Some(index) = self.sessions.iter().position(|held| held.name == name) {
+                    let held = self.sessions.remove(index);
+                    events.push(StreamEvent::Lost {
+                        name: name.clone(),
+                        from: IpAddr::V4(held.address),
+                        via: Via::Ravenna { session: name },
+                    });
+                }
             }
         }
     }
@@ -262,7 +276,7 @@ mod tests {
         let mut browser = browser();
         let mut events = Vec::new();
         browser.take_sap(Some(&announce("Stage", origin)), 0, &mut events);
-        assert!(matches!(events.as_slice(), [BrowseEvent::Found { .. }]));
+        assert!(matches!(events.as_slice(), [StreamEvent::Found { .. }]));
         events.clear();
         // Heard again a little later, then silent.
         browser.take_sap(Some(&announce("Stage", origin)), 1_000, &mut events);
@@ -272,11 +286,37 @@ mod tests {
         browser.take_sap(None, EXPIRY_NS + 1_001, &mut events);
         assert!(matches!(
             events.as_slice(),
-            [BrowseEvent::Lost { name, via: Via::Sap }] if name == "Stage"
+            [StreamEvent::Lost { name, from, via: Via::Sap }]
+                if name == "Stage" && *from == IpAddr::V4(origin)
         ));
         assert_eq!(browser.sap_sessions(), 0);
         assert!(browser.find("stage").is_none());
         assert!(browser.heard().is_empty());
+    }
+
+    #[test]
+    fn losing_one_of_two_sessions_with_one_name_says_which() {
+        let (first, second) = (Ipv4Addr::new(192, 0, 2, 5), Ipv4Addr::new(192, 0, 2, 6));
+        let mut browser = browser();
+        let mut events = Vec::new();
+        browser.take_sap(Some(&announce("Stage", first)), 0, &mut events);
+        browser.take_sap(Some(&announce("Stage", second)), 0, &mut events);
+        assert_eq!(browser.sap_sessions(), 2);
+        events.clear();
+        let text = sdp("Stage", second);
+        let withdrawal = sap::write(
+            true,
+            sap::id_hash(&text),
+            second,
+            &format!("o=- 77 1 IN IP4 {second}\r\n"),
+        );
+        browser.take_sap(Some(&withdrawal), 1, &mut events);
+        assert!(matches!(
+            events.as_slice(),
+            [StreamEvent::Lost { name, from, via: Via::Sap }]
+                if name == "Stage" && *from == IpAddr::V4(second)
+        ));
+        assert_eq!(browser.find("stage").unwrap().origin, first);
     }
 
     #[test]
@@ -289,7 +329,7 @@ mod tests {
         );
         assert!(matches!(
             events.as_slice(),
-            [BrowseEvent::Found { from, via: Via::Ravenna { session }, .. }]
+            [StreamEvent::Found { from, via: Via::Ravenna { session }, .. }]
                 if *from == IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9)) && session == "Studio Mix"
         ));
         assert_eq!(browser.find("studio").unwrap().name, "Channel One");
@@ -310,8 +350,8 @@ mod tests {
         browser.take_ravenna(RavennaEvent::Removed("Mix".to_string()), &mut events);
         assert!(matches!(
             events.as_slice(),
-            [BrowseEvent::Lost { name, via: Via::Ravenna { session } }]
-                if name == "Mix" && session == "Mix"
+            [StreamEvent::Lost { name, from, via: Via::Ravenna { session } }]
+                if name == "Mix" && session == "Mix" && *from == IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9))
         ));
         assert!(browser.heard().is_empty());
         assert!(browser.find("mix").is_none());
