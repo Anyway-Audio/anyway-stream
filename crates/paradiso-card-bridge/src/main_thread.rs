@@ -2,15 +2,18 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The main thread of `paradiso card`: finds the mapping's streams,
+//! The main thread of a program that owns the card (`paradiso card` is one):
+//! finds the mapping's streams,
 //! starts and stops their receive sessions, gives the card a stream's own
 //! clock or the PTP service's, takes over PTP when it locks late and opens
 //! the sends again under it. It tells the real-time thread what to do
 //! through [`ToEngine`] commands and drops what that thread hands back.
+//! It prints nothing: what it has to say is kept, in order, as [`Told`]s for
+//! the program to word ([`Main::take_told`]).
 //!
 //! What it uses of the network is behind [`Network`] and [`Session`], so that
-//! its decisions run against fakes in the tests below; the command's own
-//! are in the module above.
+//! its decisions run against fakes in the tests below; the program's own
+//! are its to write.
 
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::Arc;
@@ -20,14 +23,13 @@ use paradiso::proto::sdp::StreamInfo;
 use paradiso::receive_session::{ReceiveOptions, Timing};
 use paradiso::receiver::ReceiverStats;
 
-use super::{Clock, Outbox, Returned, ToEngine};
-use crate::card_report::{late_lock_too_noisy, silence_words};
-use crate::mapping::Range;
-use paradiso_card_bridge::line::InputFeed;
-use paradiso_card_bridge::rules::{
+use crate::line::InputFeed;
+use crate::rt::{Clock, Outbox, Returned, ToEngine};
+use crate::rules::{
     may_hear, names_our_ptp, noisy, predict_timing, CardClock, Hearing, LateLock, LatePtp, Offer,
     Silence,
 };
+use crate::Span;
 
 /// After a stream was started and dropped (the lock changed between asking
 /// and starting), it is not asked again for this long.
@@ -85,7 +87,7 @@ pub trait Session {
     /// Its own clock.
     fn clock(&self) -> Arc<dyn ClockSource>;
     /// Its place on the card, on channels `range`.
-    fn feed(&self, range: Range) -> InputFeed;
+    fn feed(&self, range: Span) -> InputFeed;
 }
 
 /// A send that newer sends with the same session ids have replaced.
@@ -130,16 +132,50 @@ pub fn stop_waiting_for_sends(asked_ns: i64, now_ns: i64) -> bool {
     now_ns - asked_ns >= SENDS_BACK_NS
 }
 
-/// What to say when the sends are timed by a PTP lock noisier than
-/// receives accept.
-pub fn noisy_sends_note(jitter_ns: f64) -> Option<String> {
-    noisy(jitter_ns).then(|| {
-        format!(
-            "The PTP lock is noisy (jitter {:.1} ms, over the 1 ms receivers accept): the sends \
-             are timed by it all the same, and receivers may time them by their packets instead.",
-            jitter_ns / 1e6
-        )
-    })
+/// What the main thread has to tell, in the order it happened: the data
+/// behind each line the program prints, not the words.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Told {
+    /// Receive `name` is silent on its channels `range`, and why; `found`
+    /// is the stream found for it, if one was. Told once for each reason.
+    Silent {
+        name: String,
+        found: Option<StreamInfo>,
+        range: Span,
+        silence: Silence,
+    },
+    /// A PTP lock heard after the start is too unsteady to follow; the
+    /// card stays on `kept`. Told once.
+    LateLockTooNoisy { jitter_ns: f64, kept: CardClock },
+    /// PTP took the card's clock during the run (from `grandmaster`); the
+    /// streams are joined again, and the sends, if there are, withdrawn to be
+    /// announced again.
+    TookPtp {
+        grandmaster: String,
+        has_sends: bool,
+    },
+    /// The old sends did not come back from the real-time thread within
+    /// [`SENDS_BACK_NS`]: the new ones are opened anyway.
+    SendsNotBack,
+    /// The sends were opened again under PTP.
+    SendsReopened,
+    /// The sends just reopened are timed by a PTP lock noisier than
+    /// receives accept.
+    SendsOnNoisyLock { jitter_ns: f64 },
+    /// The sends could not be opened again under PTP: tried again in
+    /// `wait_ns`.
+    ReopenFailed { error: String, wait_ns: i64 },
+    /// `stream` is received onto `range`; `as_clock`: the card will follow
+    /// its own clock once it settles.
+    Receiving {
+        stream: StreamInfo,
+        range: Span,
+        as_clock: bool,
+    },
+    /// Receive `name`'s packets arrive again.
+    PacketsAgain { name: String },
+    /// The card follows the own clock of receive `name`.
+    FollowsStream { name: String },
 }
 
 /// Where the sends are in being reopened under PTP.
@@ -169,24 +205,24 @@ impl Reopen {
 
 /// One receive of the mapping.
 pub struct Receive<S> {
-    pub(super) name: String,
-    pub(super) range: Range,
-    pub(super) running: Option<Running<S>>,
-    pub(super) silence: Silence,
+    pub name: String,
+    pub range: Span,
+    pub running: Option<Running<S>>,
+    pub silence: Silence,
     /// The stream last refused and what it was refused under: asked again
     /// only when one of them changes.
-    pub(super) refused: Option<Refusal>,
+    pub refused: Option<Refusal>,
     /// Not asked again before this local time.
-    pub(super) hold_until: i64,
-    /// The reason last printed, so each is printed once.
-    pub(super) told: Option<Silence>,
+    pub hold_until: i64,
+    /// The reason last told, so each is told once.
+    pub told: Option<Silence>,
     /// Its packets stopped: it is joined again quietly until they return.
-    pub(super) rejoining: bool,
-    pub(super) last: ReceiverStats,
+    pub rejoining: bool,
+    pub last: ReceiverStats,
 }
 
 impl<S> Receive<S> {
-    pub fn new(name: String, range: Range) -> Receive<S> {
+    pub fn new(name: String, range: Span) -> Receive<S> {
         Receive {
             name,
             range,
@@ -200,56 +236,52 @@ impl<S> Receive<S> {
         }
     }
 
-    /// Leaves the receive silent, saying why once. `found` is the stream
-    /// found for it, if one was.
-    fn silent(&mut self, silence: Silence, found: Option<&StreamInfo>) {
-        if self.told.as_ref() != Some(&silence) {
-            match found {
-                Some(stream) => eprintln!(
-                    "\"{}\" (found {stream}) is silent on inputs {}: {}.",
-                    self.name,
-                    self.range,
-                    silence_words(&silence)
-                ),
-                None => eprintln!(
-                    "\"{}\" is silent on inputs {}: {}.",
-                    self.name,
-                    self.range,
-                    silence_words(&silence)
-                ),
-            }
+    /// Leaves the receive silent; gives why to tell, once for each reason.
+    /// `found` is the stream found for it, if one was.
+    #[must_use]
+    fn silent(&mut self, silence: Silence, found: Option<&StreamInfo>) -> Option<Told> {
+        let told = (self.told.as_ref() != Some(&silence)).then(|| {
             self.told = Some(silence.clone());
-        }
+            Told::Silent {
+                name: self.name.clone(),
+                found: found.cloned(),
+                range: self.range,
+                silence: silence.clone(),
+            }
+        });
         self.silence = silence;
+        told
     }
 }
 
 pub struct Running<S> {
-    pub(super) session: S,
-    pub(super) started_ns: i64,
+    pub session: S,
+    pub started_ns: i64,
     /// On the card.
-    pub(super) fed: bool,
+    pub fed: bool,
     /// Its own clock is to time the card once settled.
-    pub(super) as_clock: bool,
+    pub as_clock: bool,
 }
 
 /// What the main thread keeps.
 pub struct Main<N: Network> {
-    pub(super) net: N,
-    pub(super) domain: u8,
-    pub(super) options: ReceiveOptions,
-    pub(super) clock: CardClock,
+    pub net: N,
+    pub domain: u8,
+    pub options: ReceiveOptions,
+    pub clock: CardClock,
     /// The receive whose own clock times the card.
-    pub(super) clock_owner: Option<usize>,
-    pub(super) receives: Vec<Receive<N::Session>>,
-    pub(super) to_engine: SyncSender<ToEngine<N::Send>>,
-    pub(super) outbox: Outbox<N::Send>,
-    pub(super) has_sends: bool,
-    pub(super) reopen: Reopen,
-    pub(super) late_ptp: LatePtp,
+    pub clock_owner: Option<usize>,
+    pub receives: Vec<Receive<N::Session>>,
+    pub to_engine: SyncSender<ToEngine<N::Send>>,
+    pub outbox: Outbox<N::Send>,
+    pub has_sends: bool,
+    pub reopen: Reopen,
+    pub late_ptp: LatePtp,
     /// Old sends that came back after the new ones were opened: kept, not
     /// dropped, until the end of the run (see [`Main::let_go_superseded`]).
-    pub(super) superseded: Vec<N::Send>,
+    pub superseded: Vec<N::Send>,
+    /// What there is to tell, in order, until taken ([`Main::take_told`]).
+    pub to_tell: Vec<Told>,
 }
 
 impl<N: Network> Main<N> {
@@ -275,7 +307,15 @@ impl<N: Network> Main<N> {
             reopen: Reopen::No,
             late_ptp: LatePtp::default(),
             superseded: Vec::new(),
+            to_tell: Vec::new(),
         }
+    }
+
+    /// What there was to tell since last taken, in order; the program words
+    /// and prints it after each call that may tell something
+    /// ([`Main::housekeeping`], [`Main::look_after`] and the calls they make).
+    pub fn take_told(&mut self) -> Vec<Told> {
+        std::mem::take(&mut self.to_tell)
     }
 
     /// Hands a command to the real-time thread: now if the queue has room,
@@ -341,9 +381,10 @@ impl<N: Network> Main<N> {
         let locked = self.net.ptp_model().is_some();
         match self.late_ptp.judge(locked, self.net.ptp_jitter_ns(), now) {
             LateLock::Take => self.take_ptp(now),
-            LateLock::TooNoisy { jitter_ns } => {
-                eprintln!("{}", late_lock_too_noisy(jitter_ns, self.clock))
-            }
+            LateLock::TooNoisy { jitter_ns } => self.to_tell.push(Told::LateLockTooNoisy {
+                jitter_ns,
+                kept: self.clock,
+            }),
             LateLock::Wait => {}
         }
     }
@@ -369,15 +410,10 @@ impl<N: Network> Main<N> {
             receive.rejoining = false;
             receive.silence = Silence::NotFound;
         }
-        eprintln!(
-            "The clock is now PTP (grandmaster {grandmaster}); the card settles on it and the \
-             streams are joined again{}.",
-            if self.has_sends {
-                "; the sends are withdrawn and announced again with the PTP clock"
-            } else {
-                ""
-            }
-        );
+        self.to_tell.push(Told::TookPtp {
+            grandmaster,
+            has_sends: self.has_sends,
+        });
     }
 
     /// Opens the sends again under PTP once the old ones are back (or were
@@ -387,11 +423,7 @@ impl<N: Network> Main<N> {
     pub fn reopen_sends(&mut self, now: i64) {
         if let Reopen::Withdrawing { asked_ns } = self.reopen {
             if stop_waiting_for_sends(asked_ns, now) {
-                eprintln!(
-                    "The old sends did not come back from the card's thread within 2 s; \
-                     the new ones are opened anyway (the card's thread lets go of the old ones \
-                     before it starts the new)."
-                );
+                self.to_tell.push(Told::SendsNotBack);
                 self.reopen = Reopen::due_now(now);
             }
         }
@@ -410,21 +442,16 @@ impl<N: Network> Main<N> {
         };
         match self.net.open_sends(model) {
             Ok(sends) => {
-                eprintln!(
-                    "The sends are announced again, with the PTP clock in their descriptions."
-                );
-                if let Some(note) = noisy_sends_note(self.net.ptp_jitter_ns()) {
-                    eprintln!("{note}");
+                self.to_tell.push(Told::SendsReopened);
+                let jitter_ns = self.net.ptp_jitter_ns();
+                if noisy(jitter_ns) {
+                    self.to_tell.push(Told::SendsOnNoisyLock { jitter_ns });
                 }
                 self.tell(ToEngine::Sends(sends));
                 self.reopen = Reopen::No;
             }
             Err(error) => {
-                eprintln!(
-                    "The sends could not be opened again under PTP: {error}. Trying again in \
-                     {} s; the receives carry on.",
-                    wait_ns / 1_000_000_000
-                );
+                self.to_tell.push(Told::ReopenFailed { error, wait_ns });
                 self.reopen = Reopen::Due {
                     next_try_ns: now + wait_ns,
                     wait_ns: (wait_ns * 2).min(REOPEN_MOST_WAIT_NS),
@@ -480,7 +507,7 @@ impl<N: Network> Main<N> {
         );
         let offer = Offer::new(stream.channels, stream.sample_rate, &stream.ref_clock);
         let range = self.receives[slot].range;
-        let as_clock = match may_hear(range.size(), offer, self.domain, card, &timing) {
+        let as_clock = match may_hear(range.size, offer, self.domain, card, &timing) {
             Hearing::Yes => false,
             Hearing::AsClock => true,
             Hearing::Later => return,
@@ -491,7 +518,8 @@ impl<N: Network> Main<N> {
                     card,
                     noisy,
                 });
-                receive.silent(silence, Some(&stream));
+                let told = receive.silent(silence, Some(&stream));
+                self.to_tell.extend(told);
                 return;
             }
         };
@@ -505,7 +533,8 @@ impl<N: Network> Main<N> {
                     card,
                     noisy,
                 });
-                receive.silent(Silence::Failed(error), Some(&stream));
+                let told = receive.silent(Silence::Failed(error), Some(&stream));
+                self.to_tell.extend(told);
                 return;
             }
         };
@@ -521,14 +550,11 @@ impl<N: Network> Main<N> {
         receive.refused = None;
         if !receive.rejoining {
             receive.told = None;
-            eprintln!(
-                "Receiving {stream} onto inputs {range}{}",
-                if as_clock {
-                    "; the card will follow its own clock once it settles"
-                } else {
-                    ""
-                }
-            );
+            self.to_tell.push(Told::Receiving {
+                stream: stream.clone(),
+                range,
+                as_clock,
+            });
         }
         let feed = (!as_clock).then(|| session.feed(range));
         receive.running = Some(Running {
@@ -568,14 +594,17 @@ impl<N: Network> Main<N> {
             let receive = &mut self.receives[slot];
             receive.running = None;
             receive.rejoining = true;
-            receive.silent(Silence::Stopped, None);
+            let told = receive.silent(Silence::Stopped, None);
+            self.to_tell.extend(told);
             return;
         }
         if self.receives[slot].rejoining && running.session.last_packet_ns().is_some() {
             let receive = &mut self.receives[slot];
             receive.rejoining = false;
             receive.told = None;
-            eprintln!("\"{}\": packets are arriving again.", receive.name);
+            self.to_tell.push(Told::PacketsAgain {
+                name: receive.name.clone(),
+            });
         }
         let Some(running) = &self.receives[slot].running else {
             return;
@@ -594,10 +623,9 @@ impl<N: Network> Main<N> {
                 if let Some(running) = &mut self.receives[slot].running {
                     running.fed = true;
                 }
-                eprintln!(
-                    "The card follows the clock of \"{}\".",
-                    self.receives[slot].name
-                );
+                self.to_tell.push(Told::FollowsStream {
+                    name: self.receives[slot].name.clone(),
+                });
             }
         }
     }
@@ -668,11 +696,11 @@ mod tests {
         fn clock(&self) -> Arc<dyn ClockSource> {
             self.clock.clone()
         }
-        fn feed(&self, range: Range) -> InputFeed {
+        fn feed(&self, range: Span) -> InputFeed {
             InputFeed {
                 first_channel: (range.first - 1) as usize,
-                channels: range.size() as usize,
-                reader: ring(range.size() as usize, 4_800).1,
+                channels: range.size as usize,
+                reader: ring(range.size as usize, 4_800).1,
                 media: MediaClock {
                     sample_rate: 48_000,
                     offset: 0,
@@ -827,13 +855,7 @@ mod tests {
             .enumerate()
             .map(|(i, name)| {
                 let first = 2 * i as u32 + 1;
-                Receive::new(
-                    name.to_string(),
-                    Range {
-                        first,
-                        last: first + 1,
-                    },
-                )
+                Receive::new(name.to_string(), Span { first, size: 2 })
             })
             .collect();
         let main = Main::new(
@@ -900,12 +922,22 @@ mod tests {
         assert_eq!(receive.silence, want);
         assert_eq!(receive.told, Some(want.clone()));
         assert!(receive.refused.is_some());
+        assert_eq!(
+            b.main.take_told(),
+            [Told::Silent {
+                name: "A".into(),
+                found: Some(stream("A", 4, 1, RefClock::PtpTraceable)),
+                range: Span { first: 1, size: 2 },
+                silence: want.clone(),
+            }]
+        );
         // Asked about again and again, it is neither started nor told again.
         for s in 1..10 {
             b.pass(T0 + s * S);
         }
         assert_eq!(b.starts(), 0);
         assert_eq!(b.main.receives[0].told, Some(want));
+        assert!(b.main.take_told().is_empty());
         assert!(b.sent().is_empty());
     }
 

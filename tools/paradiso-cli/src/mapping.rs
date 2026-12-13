@@ -11,6 +11,7 @@ use std::fmt;
 use std::net::Ipv4Addr;
 
 use paradiso::send_session::check_channels;
+use paradiso_card_bridge::Span;
 use serde::Deserialize;
 
 /// The most channels a card has.
@@ -55,6 +56,26 @@ impl fmt::Display for Range {
             write!(f, "{}", self.first)
         } else {
             write!(f, "{}-{}", self.first, self.last)
+        }
+    }
+}
+
+/// The card bridge's channels, from a range.
+impl From<Range> for Span {
+    fn from(range: Range) -> Span {
+        Span {
+            first: range.first,
+            size: range.size(),
+        }
+    }
+}
+
+/// A range, from the card bridge's channels.
+impl From<Span> for Range {
+    fn from(span: Span) -> Range {
+        Range {
+            first: span.first,
+            last: span.first + span.size.saturating_sub(1),
         }
     }
 }

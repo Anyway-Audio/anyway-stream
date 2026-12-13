@@ -8,9 +8,91 @@
 //! card, no network, so it is built and tested on every system.
 use std::fmt;
 
+use paradiso_card_bridge::main_thread::Told;
 use paradiso_card_bridge::rules::*;
 
 use crate::mapping::Range;
+
+/// What is printed for each thing the main thread tells, as it tells it.
+pub fn told_words(told: &Told) -> String {
+    match told {
+        Told::Silent {
+            name,
+            found: Some(stream),
+            range,
+            silence,
+        } => format!(
+            "\"{name}\" (found {stream}) is silent on inputs {}: {}.",
+            Range::from(*range),
+            silence_words(silence)
+        ),
+        Told::Silent {
+            name,
+            found: None,
+            range,
+            silence,
+        } => format!(
+            "\"{name}\" is silent on inputs {}: {}.",
+            Range::from(*range),
+            silence_words(silence)
+        ),
+        Told::LateLockTooNoisy { jitter_ns, kept } => late_lock_too_noisy(*jitter_ns, *kept),
+        Told::TookPtp {
+            grandmaster,
+            has_sends,
+        } => format!(
+            "The clock is now PTP (grandmaster {grandmaster}); the card settles on it and the \
+             streams are joined again{}.",
+            if *has_sends {
+                "; the sends are withdrawn and announced again with the PTP clock"
+            } else {
+                ""
+            }
+        ),
+        Told::SendsNotBack => "The old sends did not come back from the card's thread within 2 s; \
+             the new ones are opened anyway (the card's thread lets go of the old ones \
+             before it starts the new)."
+            .to_string(),
+        Told::SendsReopened => {
+            "The sends are announced again, with the PTP clock in their descriptions.".to_string()
+        }
+        Told::SendsOnNoisyLock { jitter_ns } => noisy_sends_words(*jitter_ns),
+        Told::ReopenFailed { error, wait_ns } => format!(
+            "The sends could not be opened again under PTP: {error}. Trying again in \
+             {} s; the receives carry on.",
+            wait_ns / 1_000_000_000
+        ),
+        Told::Receiving {
+            stream,
+            range,
+            as_clock,
+        } => format!(
+            "Receiving {stream} onto inputs {}{}",
+            Range::from(*range),
+            if *as_clock {
+                "; the card will follow its own clock once it settles"
+            } else {
+                ""
+            }
+        ),
+        Told::PacketsAgain { name } => format!("\"{name}\": packets are arriving again."),
+        Told::FollowsStream { name } => format!("The card follows the clock of \"{name}\"."),
+    }
+}
+
+/// What to say when the sends are timed by a PTP lock noisier than
+/// receives accept.
+pub fn noisy_sends_note(jitter_ns: f64) -> Option<String> {
+    noisy(jitter_ns).then(|| noisy_sends_words(jitter_ns))
+}
+
+fn noisy_sends_words(jitter_ns: f64) -> String {
+    format!(
+        "The PTP lock is noisy (jitter {:.1} ms, over the 1 ms receivers accept): the sends \
+         are timed by it all the same, and receivers may time them by their packets instead.",
+        jitter_ns / 1e6
+    )
+}
 
 /// What is printed, once, for [`LateLock::TooNoisy`].
 pub fn late_lock_too_noisy(jitter_ns: f64, kept: CardClock) -> String {
@@ -270,6 +352,149 @@ mod tests {
 
     fn range(first: u32, last: u32) -> Range {
         Range { first, last }
+    }
+
+    #[test]
+    fn everything_told_has_the_words_the_command_printed() {
+        use paradiso::proto::pcm::Encoding;
+        use paradiso::proto::sdp::{RefClock, StreamInfo};
+        use paradiso_card_bridge::Span;
+        let stream = StreamInfo {
+            name: "A".into(),
+            origin: std::net::Ipv4Addr::new(192, 0, 2, 1),
+            session_id: 1,
+            session_version: 1,
+            destination: std::net::Ipv4Addr::new(239, 69, 0, 1),
+            port: 5004,
+            ttl: 32,
+            payload_type: 97,
+            encoding: Encoding::L24,
+            sample_rate: 48_000,
+            channels: 2,
+            frames_per_packet: 48,
+            ref_clock: RefClock::PtpTraceable,
+            media_clock_offset: Some(0),
+            source: None,
+        };
+        let span = Span { first: 3, size: 2 };
+        let cases = [
+            (
+                Told::Silent {
+                    name: "A".into(),
+                    found: Some(stream.clone()),
+                    range: span,
+                    silence: Silence::NotFound,
+                },
+                format!("\"A\" (found {stream}) is silent on inputs 3-4: not on the network yet."),
+            ),
+            (
+                Told::Silent {
+                    name: "A".into(),
+                    found: None,
+                    range: Span { first: 5, size: 1 },
+                    silence: Silence::Stopped,
+                },
+                "\"A\" is silent on inputs 5: its packets stopped; it is joined again when it \
+                 returns."
+                    .to_string(),
+            ),
+            (
+                Told::LateLockTooNoisy {
+                    jitter_ns: 2_500_000.0,
+                    kept: CardClock::Stream,
+                },
+                "A PTP master was heard, but its lock is too unsteady to follow (PTP jitter 2.5 ms; \
+                 a wired network gives well under 1 ms): the card stays on a stream's own clock."
+                    .to_string(),
+            ),
+            (
+                Told::TookPtp {
+                    grandmaster: "xx-xx-xx-FF-FE-xx-xx-xx".into(),
+                    has_sends: true,
+                },
+                "The clock is now PTP (grandmaster xx-xx-xx-FF-FE-xx-xx-xx); the card settles on \
+                 it and the streams are joined again; the sends are withdrawn and announced again \
+                 with the PTP clock."
+                    .to_string(),
+            ),
+            (
+                Told::TookPtp {
+                    grandmaster: "xx-xx-xx-FF-FE-xx-xx-xx".into(),
+                    has_sends: false,
+                },
+                "The clock is now PTP (grandmaster xx-xx-xx-FF-FE-xx-xx-xx); the card settles on \
+                 it and the streams are joined again."
+                    .to_string(),
+            ),
+            (
+                Told::SendsNotBack,
+                "The old sends did not come back from the card's thread within 2 s; the new ones \
+                 are opened anyway (the card's thread lets go of the old ones before it starts \
+                 the new)."
+                    .to_string(),
+            ),
+            (
+                Told::SendsReopened,
+                "The sends are announced again, with the PTP clock in their descriptions."
+                    .to_string(),
+            ),
+            (
+                Told::SendsOnNoisyLock {
+                    jitter_ns: 1_500_000.0,
+                },
+                "The PTP lock is noisy (jitter 1.5 ms, over the 1 ms receivers accept): the sends \
+                 are timed by it all the same, and receivers may time them by their packets \
+                 instead."
+                    .to_string(),
+            ),
+            (
+                Told::ReopenFailed {
+                    error: "no route to the group".into(),
+                    wait_ns: 4_000_000_000,
+                },
+                "The sends could not be opened again under PTP: no route to the group. Trying \
+                 again in 4 s; the receives carry on."
+                    .to_string(),
+            ),
+            (
+                Told::Receiving {
+                    stream: stream.clone(),
+                    range: span,
+                    as_clock: false,
+                },
+                format!("Receiving {stream} onto inputs 3-4"),
+            ),
+            (
+                Told::Receiving {
+                    stream: stream.clone(),
+                    range: span,
+                    as_clock: true,
+                },
+                format!(
+                    "Receiving {stream} onto inputs 3-4; the card will follow its own clock once \
+                     it settles"
+                ),
+            ),
+            (
+                Told::PacketsAgain { name: "A".into() },
+                "\"A\": packets are arriving again.".to_string(),
+            ),
+            (
+                Told::FollowsStream { name: "A".into() },
+                "The card follows the clock of \"A\".".to_string(),
+            ),
+        ];
+        for (told, want) in cases {
+            assert_eq!(told_words(&told), want, "{told:?}");
+        }
+        // The note at the start is the same words, for a noisy lock only.
+        assert_eq!(
+            noisy_sends_note(1_500_000.0),
+            Some(told_words(&Told::SendsOnNoisyLock {
+                jitter_ns: 1_500_000.0
+            }))
+        );
+        assert_eq!(noisy_sends_note(1_000_000.0), None);
     }
 
     const PTP_HERE: Offer = Offer {

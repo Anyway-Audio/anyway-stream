@@ -4,8 +4,20 @@
 
 //! The bridge between the Paradiso sound card for macOS and AES67 streams:
 //! the line that keeps the network's media clock a fixed whole number of
-//! frames from the card's frame count ([`line`]), and the decisions about
-//! clocks and streams ([`rules`]).
+//! frames from the card's frame count ([`line`](mod@line)), the decisions about
+//! clocks and streams ([`rules`]), the real-time thread that drives the card
+//! and the sends ([`rt`]), and the main thread that looks after the receives
+//! and the clock ([`main_thread`]).
 
 pub mod line;
+pub mod main_thread;
+pub mod rt;
 pub mod rules;
+
+/// Channels on the card: `size` of them from channel `first`, counting
+/// from 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub first: u32,
+    pub size: u32,
+}
