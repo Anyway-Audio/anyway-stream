@@ -221,7 +221,8 @@ pub fn hardware_address(_address: Ipv4Addr) -> Option<[u8; 6]> {
 #[non_exhaustive]
 pub enum LinkKind {
     /// Not a wireless interface, nor built on one. On Linux that includes
-    /// loopback and tunnels, which have no device under them to follow.
+    /// loopback and tunnels, which have no device under them to follow
+    /// (on macOS loopback reports no media and is `Unknown`).
     Wired,
     /// Wi-Fi.
     Wireless,
@@ -242,12 +243,14 @@ pub enum LinkKind {
 ///
 /// On macOS, `Wireless` when the interface's media word (`SIOCGIFMEDIA`)
 /// has the IEEE 802.11 network type; an interface that reports no media
-/// is `Unknown`. **This is unverified**: it has been type-checked, never
-/// run, and the media constants are not checked against the SDK. If a
-/// Mac's Wi-Fi interface reports Ethernet media (such as "autoselect"),
-/// as it may, its Wi-Fi reads `Wired` and a sender that refuses Wi-Fi
-/// sends over it anyway. Run the ignored test `link_kind_of_every_interface`
-/// on a Mac before relying on it.
+/// is `Unknown`, loopback among them (on Linux loopback reads `Wired`).
+/// Run on a Mac once, on 2026-12-13 (macOS 27.2.1, Apple silicon, Wi-Fi
+/// and a USB Ethernet adapter both up): Wi-Fi read `Wireless`, the
+/// adapter `Wired`, loopback `Unknown`. Not yet run with Wi-Fi alone, the
+/// adapter alone, or Wi-Fi switched off; if Wi-Fi reported Ethernet media
+/// in one of those, it would read `Wired`, and a sender that refuses
+/// Wi-Fi would send over it. The ignored test `link_kind_of_every_interface`
+/// prints what each interface reads.
 ///
 /// Elsewhere `Unknown` for any interface that holds the address.
 pub fn link_kind(address: Ipv4Addr) -> LinkKind {
@@ -291,8 +294,9 @@ fn interface_link_kind(_name: &str) -> LinkKind {
     LinkKind::Unknown
 }
 
-/// How many layers of lower devices are followed (a VLAN on a bond in a
-/// bridge is three); deeper, or a loop, is `Unknown`.
+/// How far below the interface asked about its lower devices are
+/// followed: at most 8 layers (a VLAN on a bond in a bridge is three
+/// below the VLAN). A device further down, or a loop, is `Unknown`.
 const MAX_LOWER_DEPTH: usize = 8;
 
 /// The kind of link interface `name` is on, as Linux's sysfs (mounted at
@@ -911,6 +915,9 @@ mod tests {
         }
         assert_eq!(sysfs.kind(&name), LinkKind::Unknown);
         assert_eq!(sysfs.kind("v2"), LinkKind::Wired);
+        // v7 has eth0 eight layers below it, the most followed; v8 nine.
+        assert_eq!(sysfs.kind("v7"), LinkKind::Wired);
+        assert_eq!(sysfs.kind("v8"), LinkKind::Unknown);
     }
 
     /// Not a check: prints what [`link_kind`] says of every interface, to

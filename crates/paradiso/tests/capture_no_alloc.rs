@@ -7,47 +7,46 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use paradiso::capture::{self, CaptureSource, DEFAULT_CAPTURE_DELAY_MS};
 use paradiso::clock::{ClockModel, MediaClock};
 use paradiso::send_session::PacketSource;
 
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
-static FREES: AtomicUsize = AtomicUsize::new(0);
-
 thread_local! {
-    /// Only the thread under test is counted, not the test harness's.
+    /// Whether this thread is being counted, and its own counts of
+    /// allocations and frees: the tests run on threads of their own at
+    /// once, and one test's allocations must not land in another's count.
     static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    static FREES: Cell<usize> = const { Cell::new(0) };
 }
 
 struct Counting;
 
-fn counting() -> bool {
-    COUNTING.try_with(Cell::get).unwrap_or(false)
+/// Adds one to `count` if this thread is being counted. Never allocates:
+/// the cells need no initialising, and a thread being torn down is not
+/// counted.
+fn count(count: &'static std::thread::LocalKey<Cell<usize>>) {
+    if COUNTING.try_with(Cell::get).unwrap_or(false) {
+        let _ = count.try_with(|c| c.set(c.get() + 1));
+    }
 }
 
 // SAFETY: every call is passed on to the system allocator unchanged.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if counting() {
-            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-        }
+        count(&ALLOCATIONS);
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        if counting() {
-            FREES.fetch_add(1, Ordering::Relaxed);
-        }
+        count(&FREES);
         unsafe { System.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if counting() {
-            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-            FREES.fetch_add(1, Ordering::Relaxed);
-        }
+        count(&ALLOCATIONS);
+        count(&FREES);
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -57,16 +56,13 @@ static ALLOCATOR: Counting = Counting;
 
 /// Allocations and frees made by `work` on this thread.
 fn counted(work: impl FnOnce()) -> (usize, usize) {
-    let (allocations, frees) = (
-        ALLOCATIONS.load(Ordering::Relaxed),
-        FREES.load(Ordering::Relaxed),
-    );
+    let (allocations, frees) = (ALLOCATIONS.with(Cell::get), FREES.with(Cell::get));
     COUNTING.with(|c| c.set(true));
     work();
     COUNTING.with(|c| c.set(false));
     (
-        ALLOCATIONS.load(Ordering::Relaxed) - allocations,
-        FREES.load(Ordering::Relaxed) - frees,
+        ALLOCATIONS.with(Cell::get) - allocations,
+        FREES.with(Cell::get) - frees,
     )
 }
 

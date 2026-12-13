@@ -92,9 +92,8 @@ For Cielo's send side. The next release of `paradiso` (with
   (destination `None`, port 5004, domain 0, session id `None`: what
   callers got before), then set fields. It has no `Default`: a name and a
   channel count have no honest default. Callers that must follow:
-  - `tools/paradiso-cli/src/mac_card.rs` (`open_sends`, macOS only), on
-    this branch: it was given `session_id: None` (32819d9), and must now
-    move to `SendConfig::new`; until it does, the macOS build fails.
+  - `tools/paradiso-cli/src/mac_card.rs` (`open_sends`, macOS only):
+    done on this branch (b9f64d7, `SendConfig::new`).
   - `crates/paradiso-card-bridge` on #45: its `open_send` must use
     `SendConfig::new` and pass `spec.session_id`.
   - Cielo: `crates/cielo/src/runner.rs` and
@@ -116,18 +115,18 @@ Added, not breaking: `PtpService::domain`, `Clone for CaptureReader`,
 which the command's status line uses, beside the brief's `take_peak` and
 `correction_ppm`) and `DEFAULT_CAPTURE_DELAY_MS`, `net::LinkKind`
 (`#[non_exhaustive]`) and `net::link_kind`, `paradiso_audio::Input` (with
-`open_reporting` and `passing_errors`).
+`open_reporting`, whose callback gets a `DeviceError` saying fatal or
+passing).
 
-**`link_kind` on macOS is unverified** until it is run on the bench Mac.
-It has been type-checked, never run, and its media constants
-(`IFM_NMASK`, `IFM_IEEE80211`) are not checked against the SDK. If a
-Mac's Wi-Fi interface reports Ethernet media (such as "autoselect"), as
-it may, its Wi-Fi reads `Wired`, and a send that should be refused on
-Wi-Fi goes out over it. To check, on the bench Mac:
+**`link_kind` on macOS was run on the bench Mac on 2026-12-13** (macOS
+27.2.1, Apple silicon, Wi-Fi and a USB Ethernet adapter both up): the
+Wi-Fi interface read `Wireless`, the adapter `Wired`, loopback `Unknown`
+(on Linux loopback reads `Wired`). Still unrun: Wi-Fi alone, the adapter
+alone, and Wi-Fi switched off. If Wi-Fi reported Ethernet media in one of
+those, it would read `Wired`, and a send that should be refused on Wi-Fi
+would go out over it. To run it again:
 
     cargo test -p paradiso --lib link_kind_of_every_interface -- --ignored --nocapture
-
-The Wi-Fi interface must read `Wireless` and the wired adapter `Wired`.
 
 ## Next, in order
 

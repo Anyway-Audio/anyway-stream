@@ -322,14 +322,38 @@ impl DeviceFailure {
     }
 }
 
-/// A device error callback that records each error in `failure` and also
-/// tells it, as it displays, to `report` the moment the device reports it.
+/// An error a sound device reported, as [`Input::open_reporting`] tells
+/// it: fatal (the device has stopped for good) or passing (it carries on),
+/// and displayed as the system's audio layer words it.
+#[non_exhaustive]
+pub struct DeviceError<'a> {
+    error: &'a cpal::Error,
+}
+
+impl DeviceError<'_> {
+    /// Whether the device has stopped for good: it is gone, its host is,
+    /// or its stream must be built again. An overrun, a route followed,
+    /// or a condition the audio layer cannot classify passes.
+    pub fn is_fatal(&self) -> bool {
+        is_fatal(self.error.kind())
+    }
+}
+
+impl Display for DeviceError<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+/// A device error callback that tells `report` of each error the moment
+/// the device reports it, then records it in `failure`. Telling asks for
+/// no memory.
 fn reporting<R>(failure: DeviceFailure, mut report: R) -> impl FnMut(cpal::Error) + Send + 'static
 where
-    R: FnMut(&str) + Send + 'static,
+    R: FnMut(&DeviceError) + Send + 'static,
 {
     move |error| {
-        report(&error.to_string());
+        report(&DeviceError { error: &error });
         failure.record(error);
     }
 }
@@ -834,8 +858,8 @@ impl Input {
     /// Opens an input device (the default one, or the one `part` names:
     /// an id, or part of exactly one device's name) and starts capturing
     /// all its channels into two seconds of buffer. The device's callback
-    /// takes no lock. The errors the device reports later are kept, for
-    /// [`Input::failed`] and [`Input::passing_errors`].
+    /// takes no lock. A fatal error the device reports later is kept for
+    /// [`Input::failed`].
     ///
     /// Fails when there is no default input device, when `part` fits no
     /// input device or several (the message lists their ids), when the
@@ -846,13 +870,17 @@ impl Input {
         Input::open_reporting(part, |_| {})
     }
 
-    /// [`Input::open`], also telling `report` the text of each error the
-    /// device reports (fatal or passing), from the device's error
-    /// callback as it happens. That callback is not the audio callback;
-    /// `report` may lock and allocate.
+    /// [`Input::open`], also telling `report` of each error the device
+    /// reports, fatal or passing (see [`DeviceError`]), the moment it does.
+    ///
+    /// `report` may run on the audio thread: with cpal 0.18, ALSA calls it
+    /// from the thread that delivers the audio, and Core Audio's overload
+    /// notices come on the real-time thread. Keep it short and do not
+    /// block; printing a line, as the command does, is about the most it
+    /// should do.
     pub fn open_reporting<R>(part: Option<&str>, report: R) -> Result<Input>
     where
-        R: FnMut(&str) + Send + 'static,
+        R: FnMut(&DeviceError) + Send + 'static,
     {
         let host = cpal::default_host();
         let device = match part {
@@ -913,16 +941,10 @@ impl Input {
 
     /// The last fatal error the device reported (it was unplugged, its
     /// host went, its stream must be built again); `None` while it
-    /// captures. Passing conditions, such as an overrun, are not failures:
-    /// see [`Input::passing_errors`].
+    /// captures. Passing conditions, such as an overrun, are not failures;
+    /// [`Input::open_reporting`] tells of those.
     pub fn failed(&self) -> Option<String> {
         self.failure.last()
-    }
-
-    /// How many passing errors the device has reported (overruns, a route
-    /// followed, conditions cpal cannot classify): it captured on.
-    pub fn passing_errors(&self) -> u64 {
-        self.failure.passed()
     }
 }
 
@@ -987,31 +1009,33 @@ mod tests {
     #[test]
     fn an_input_tells_each_device_error_as_it_comes_and_keeps_the_fatal_one() {
         use cpal::{Error, ErrorKind};
-        let told = Arc::new(Mutex::new(Vec::<String>::new()));
+        let told = Arc::new(Mutex::new(Vec::<(bool, String)>::new()));
         let failure = DeviceFailure::default();
         let mut handle = {
             let told = told.clone();
-            reporting(failure.clone(), move |text: &str| {
-                told.lock().unwrap().push(text.to_string())
+            reporting(failure.clone(), move |error: &DeviceError| {
+                told.lock()
+                    .unwrap()
+                    .push((error.is_fatal(), error.to_string()))
             })
         };
         handle(Error::with_message(ErrorKind::Xrun, "an overrun"));
-        assert_eq!(*told.lock().unwrap(), ["an overrun"]);
+        assert_eq!(*told.lock().unwrap(), [(false, "an overrun".to_string())]);
         assert_eq!((failure.last(), failure.passed()), (None, 1));
         handle(Error::with_message(
             ErrorKind::DeviceNotAvailable,
             "the device was unplugged",
         ));
         assert_eq!(
-            *told.lock().unwrap(),
-            ["an overrun", "the device was unplugged"]
+            told.lock().unwrap().last(),
+            Some(&(true, "the device was unplugged".to_string()))
         );
         assert_eq!(failure.last().as_deref(), Some("the device was unplugged"));
-        // The text told is the error as it displays, as `report` printed it.
+        // The error displays as cpal's does, as `report` printed it.
         let error = Error::new(ErrorKind::HostUnavailable);
         let shown = error.to_string();
         handle(error);
-        assert_eq!(told.lock().unwrap().last(), Some(&shown));
+        assert_eq!(told.lock().unwrap().last(), Some(&(true, shown)));
     }
 
     #[test]

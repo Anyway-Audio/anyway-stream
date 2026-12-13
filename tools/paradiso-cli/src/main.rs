@@ -1095,9 +1095,11 @@ struct InputSource {
     source: CaptureSource,
 }
 
-/// How an error the input device reports is printed.
-fn input_error_line(error: &str) -> String {
-    format!("audio device: {error}")
+/// Prints an error the input device reported, as the command always has.
+/// It may run on the audio thread: it formats straight into `out`, asking
+/// for no memory, and takes only `out`'s lock, as `eprintln!` did.
+fn print_input_error(out: &mut impl std::io::Write, error: &dyn std::fmt::Display) {
+    let _ = writeln!(out, "audio device: {error}");
 }
 
 /// The device channels a stream of `channels` sends: in order, and the
@@ -1191,7 +1193,7 @@ fn send(
         Source::Input { device, delay_ms } => {
             // Printed as the device reports them, fatal or passing.
             let input = audio::Input::open_reporting(device.as_deref(), |error| {
-                eprintln!("{}", input_error_line(error))
+                print_input_error(&mut std::io::stderr().lock(), error)
             })?;
             eprintln!("Capturing from {}", input.description);
             let source = CaptureSource::new(
@@ -1319,10 +1321,9 @@ mod tests {
 
     #[test]
     fn an_input_device_error_is_printed_as_it_always_was() {
-        assert_eq!(
-            input_error_line("the device was unplugged"),
-            "audio device: the device was unplugged"
-        );
+        let mut out = Vec::new();
+        print_input_error(&mut out, &"the device was unplugged");
+        assert_eq!(out, b"audio device: the device was unplugged\n");
     }
 
     #[test]
