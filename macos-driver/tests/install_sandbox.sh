@@ -385,6 +385,10 @@ inject_acl() { /bin/chmod +a "everyone allow write" "$P/.Paradiso.driver.new/Con
 inject_xattr() { /usr/bin/xattr -w com.example.test 1 "$P/.Paradiso.driver.new/Contents/MacOS/Paradiso"; }
 inject_setuid() { /bin/chmod u+s "$P/.Paradiso.driver.new/Contents/MacOS/Paradiso"; }
 inject_groupwrite() { /bin/chmod g+w "$P/.Paradiso.driver.new/Contents/MacOS/Paradiso"; }
+inject_provenance() { /usr/bin/xattr -w com.apple.provenance x "$P/.Paradiso.driver.new/Contents/MacOS/Paradiso"; }
+new_sandbox h1-provenance A B C
+run_install_waiting copied inject_provenance
+check "h1 com.apple.provenance on the copy (put there by macOS itself): accepted" ok
 for ACTION in inject_acl inject_xattr inject_setuid inject_groupwrite; do
     new_sandbox "h1-$ACTION" A B C
     run_install_waiting copied "$ACTION"
@@ -417,7 +421,7 @@ early_how 0 "as root"
 early_how 501 "as uid 501"
 early_how abc refuse
 # h2: the early checks alone (what root runs as the invoking user).
-if /usr/bin/grep -F -e '--early-checks)' "$INSTALL" >/dev/null; then
+if /usr/bin/grep -F -e '= "--early-checks" ]' "$INSTALL" >/dev/null; then
     RC=0
     OUT="$(/bin/sh "$INSTALL" --early-checks "$FIX/C.driver" 2>/dev/null)" || RC=$?
     check "h2 --early-checks on a good bundle: passes" ok

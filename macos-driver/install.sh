@@ -19,21 +19,33 @@
 # --verify and pass the check of the binary (no test hooks, exports only
 # ParadisoCard_Create). The binary's SHA-256 is printed, and the SHA-256 of
 # the whole bundle (every folder's path, every file's path and contents)
-# is kept.
+# is kept. When the script runs as root through sudo, these reads are made
+# as the user who ran sudo (SUDO_UID, through /usr/bin/sudo -u, running
+# this script with --early-checks), so root reads nothing in the user's
+# folder before step 1 but this script itself. When it runs as root with
+# no SUDO_UID (a root shell), they are made as root. Either way root reads the bundle once in
+# step 1, to copy it (cp -RX copies a symbolic link or a special file as
+# such, without following or reading it), and what counts is the checks of
+# that copy.
 #
 # Then, as root:
 #  0. It says what it will do with the saved copy (below), reminds you to
 #     stop paradiso card and audio programs, and waits 10 s: Ctrl-C then
 #     stops it with nothing changed.
 #  1. The new bundle is copied to /Library/Audio/Plug-Ins/.Paradiso.driver.new
-#     (outside HAL, on the same disk), owned by root and made unwritable by
-#     others, and only then checked again on those root-owned bytes: the
-#     SHA-256 of the whole copy is the one taken of the bundle checked (no
-#     file added, removed or changed, nothing but folders and regular
-#     files), codesign --verify and the check of the binary pass. A refusal
-#     here leaves the installed driver and the saved copy as they were.
+#     (outside HAL, on the same disk) with cp -RX (no extended attribute),
+#     owned by root, cleared of ACLs (chmod -N), of setuid, setgid and
+#     sticky bits and of group and other write, and only then checked again
+#     on those root-owned bytes: the SHA-256 of the whole copy is the one
+#     taken of the bundle checked (no file added, removed or changed,
+#     nothing but folders and regular files), nothing in it has an ACL, an
+#     extended attribute (but com.apple.provenance, which macOS may add), a
+#     special mode bit or group or other write, and codesign --verify and
+#     the check of the binary pass. A refusal here leaves the installed
+#     driver and the saved copy as they were.
 #  2. The installed driver, if there is one and it is not this same build
-#     (same binary SHA-256), is copied to
+#     (the same SHA-256 of the whole bundle), is copied, cleared and
+#     checked the same way, to
 #     /Library/Audio/Plug-Ins/Paradiso.driver.previous, replacing the copy
 #     an earlier install saved there. That folder is outside HAL, the only
 #     folder Core Audio loads drivers from, and its name does not end in
@@ -44,7 +56,9 @@
 #  3. The old driver is renamed to /Library/Audio/Plug-Ins/.Paradiso.driver.old,
 #     the new one renamed into HAL in its place, and only then are the old
 #     one and the saved copy set aside removed. Core Audio is restarted.
-# If the script fails or is interrupted (INT, TERM, HUP) from step 1 on, a trap
+# If the script fails or is interrupted (INT, TERM, HUP, or PIPE when its
+# output goes to a reader that has gone) from step 1 on, a trap, which
+# first ignores those signals so that a second one cannot stop it,
 # says which stage it had reached and acts on it. Before the new driver is
 # in place, it removes the half-made copies, renames the old driver back if
 # it had been moved, and puts the saved copy back as it was: a failed
@@ -70,6 +84,11 @@
 #   /Library/Audio/Plug-Ins/Paradiso.driver.previous      (the saved copy of the old driver)
 #   /Library/Audio/Plug-Ins/.Paradiso.driver.previous.new (that copy, in the making)
 #   /Library/Audio/Plug-Ins/.Paradiso.driver.previous.old (the copy it replaces, for a moment)
+# and the put-back command it prints writes
+#   /Library/Audio/Plug-Ins/.Paradiso.driver.putback      (the saved copy, copied and cleaned there,
+#                                                          then renamed into HAL; the driver it
+#                                                          replaces is renamed to .Paradiso.driver.old
+#                                                          first and removed last)
 # It refuses, and changes nothing, if any of them, or /Library/Audio/Plug-Ins,
 # is a symbolic link, if /Library/Audio/Plug-Ins or its HAL folder is not
 # owned by root or is writable by group or other (another user could then
@@ -95,10 +114,15 @@
 # interrupts itself as Ctrl-C would, put-back being a point inside the
 # trap; with
 # PARADISO_TEST_CLOSE_OUTPUT=yes it first closes its stdout and stderr) and
-# PARADISO_TEST_ONLY=check-saved (run only the put-back command's test of the
-# saved copy and exit with its verdict) or PARADISO_TEST_ONLY=put-back (run
-# the put-back command, its chown and killall replaced by ':'). Without --sandbox none of this
-# changes anything.
+# PARADISO_TEST_ONLY=early-how (print how the early checks would be run as
+# root, given SUDO_UID), PARADISO_TEST_ONLY=check-saved (run only the
+# put-back command's test of the saved copy and exit with its verdict) or
+# PARADISO_TEST_ONLY=put-back (run the put-back command, its chown and
+# killall replaced by ':'). Without --sandbox none of this changes anything.
+#
+# install.sh --early-checks BUNDLE runs only the early checks of BUNDLE and
+# prints its SHA-256s; it refuses to run as root. It is how a run as root
+# through sudo makes those reads as the user who ran sudo.
 CDPATH=
 set -e
 HERE="$(cd "$(/usr/bin/dirname "$0")" && pwd)"
@@ -107,6 +131,21 @@ STOP_AT=
 WAIT_AT=
 TEST_ONLY=
 CLOSE_AT_STOP=
+EARLY_ONLY=
+SELF="$HERE/$(/usr/bin/basename "$0")"
+if [ "${1:-}" = "--early-checks" ]; then
+    # Run by this script, as root, through sudo as the invoking user: the
+    # early checks of the bundle $2 alone (see early_checks).
+    if [ $# -ne 2 ]; then
+        echo "usage: $0 --early-checks BUNDLE" >&2
+        exit 2
+    fi
+    if [ "$(/usr/bin/id -u)" -eq 0 ]; then
+        echo "--early-checks is run as the user who ran sudo, not as root: refusing" >&2
+        exit 2
+    fi
+    EARLY_ONLY=$2
+fi
 if [ "${1:-}" = "--sandbox" ]; then
     if [ $# -ne 2 ] || [ ! -d "$2" ] || [ -L "$2" ]; then
         echo "usage: $0 --sandbox DIR (an existing folder; for tests only)" >&2
@@ -150,6 +189,7 @@ OLD="$PLUGINS/.Paradiso.driver.old"
 SAVED="$PLUGINS/Paradiso.driver.previous"
 SAVING="$PLUGINS/.Paradiso.driver.previous.new"
 SAVED_OLD="$PLUGINS/.Paradiso.driver.previous.old"
+PUTBACK="$PLUGINS/.Paradiso.driver.putback"
 # The put-back command's test that the saved copy is a whole bundle.
 SAVED_OK="[ -d $SAVED ] && [ ! -L $SAVED ] && [ -f $SAVED/Contents/Info.plist ] && [ -f $SAVED/Contents/MacOS/Paradiso ] && [ -f $SAVED/Contents/_CodeSignature/CodeResources ] && /usr/bin/codesign --verify $SAVED"
 # Its owning and restarting steps; the test seam stubs both with ':' to run
@@ -161,7 +201,10 @@ else
     PB_OWN="/usr/sbin/chown -R root:wheel"
     PB_RESTART="/usr/bin/killall coreaudiod"
 fi
-PUT_BACK_BODY="$SAVED_OK && /bin/rm -rf $DRIVER && /bin/cp -R $SAVED $DRIVER && $PB_OWN $DRIVER && $PB_RESTART"
+# The saved copy is copied beside HAL under a temporary name and cleaned
+# first; only then is the installed driver renamed aside and the copy
+# renamed in, so a failure never leaves neither.
+PUT_BACK_BODY="$SAVED_OK && [ ! -e $OLD ] && [ ! -L $OLD ] && /bin/rm -rf $PUTBACK && /bin/cp -RX $SAVED $PUTBACK && $PB_OWN $PUTBACK && /bin/chmod -R -N $PUTBACK && /bin/chmod -R go-w,a-st $PUTBACK && { [ ! -e $DRIVER ] || /bin/mv $DRIVER $OLD; } && /bin/mv $PUTBACK $DRIVER && /bin/rm -rf $OLD && $PB_RESTART"
 PUT_BACK="sudo /bin/sh -c '$PUT_BACK_BODY'"
 
 # A named point of the run, for the test seam only (see the top); without
@@ -211,6 +254,51 @@ safe_folder() {
         echo "$1 is owned by $F_USER with mode $F_MODE: the installer will not install into a folder other users can change (it must be owned by $OWNER_NAME and not writable by group or other); refusing to install" >&2
         exit 1
     fi
+}
+
+# Clears what a copy can carry beyond its bytes, on the tree at $1: ACLs
+# (chmod -N), setuid, setgid and sticky bits, and group and other write.
+# (The copies are made with cp -RX, which carries no extended attribute.)
+scrub() {
+    /bin/chmod -R -N "$1"
+    /bin/chmod -R go-w,a-st "$1"
+}
+
+# Fails, and says what on stderr, if anything in the tree at $1 has an ACL,
+# a setuid, setgid or sticky bit, group or other write, or an extended
+# attribute other than com.apple.provenance (which macOS itself may put on
+# a file a program writes). macOS's find has -acl and -xattr, which test
+# these directly, so nothing is read from ls's output.
+tree_clean() {
+    if ! BAD="$(/usr/bin/find "$1" \( -acl -o -perm -4000 -o -perm -2000 -o -perm -1000 -o -perm -0020 -o -perm -0002 \) -print)"; then
+        echo "could not look through $1" >&2
+        return 1
+    fi
+    if [ -n "$BAD" ]; then
+        echo "these still have an ACL, a special mode bit or group or other write:" >&2
+        printf '%s\n' "$BAD" >&2
+        return 1
+    fi
+    if ! WITH="$(/usr/bin/find "$1" -xattr -print)"; then
+        echo "could not look through $1" >&2
+        return 1
+    fi
+    [ -n "$WITH" ] || return 0
+    (
+        NL='
+'
+        set -f
+        IFS=$NL
+        for F in $WITH; do
+            NAMES="$(/usr/bin/xattr "$F")" || exit 1
+            for A in $NAMES; do
+                if [ "$A" != com.apple.provenance ]; then
+                    echo "$F has the extended attribute $A" >&2
+                    exit 1
+                fi
+            done
+        done
+    )
 }
 
 # Owns $1 by root (skipped by the test seam).
@@ -317,58 +405,126 @@ check() {
 }
 # ---- shared check: end ----
 
-if [ -L "$SRC" ]; then
-    echo "$SRC is a symbolic link: refusing to install it; run $HERE/build.sh" >&2
-    exit 1
+# The checks of the bundle at $1 that need no root, for a clear answer
+# before anything is touched (what counts is the same checks on the
+# root-owned copy in step 1). Says why on stderr and exits 1 on a refusal;
+# otherwise prints the whole tree's SHA-256 and the binary's (tree_sum).
+# When this script runs as root through sudo, these reads are made as the
+# user who ran sudo (see early_how); with no such user, as root.
+early_checks() {
+    SRC=$1
+    BIN="$SRC/Contents/MacOS/Paradiso"
+    if [ -L "$SRC" ]; then
+        echo "$SRC is a symbolic link: refusing to install it; run $HERE/build.sh" >&2
+        exit 1
+    fi
+    if [ ! -d "$SRC" ]; then
+        echo "$SRC does not exist: run $HERE/build.sh first" >&2
+        exit 1
+    fi
+    # cp -R copies a symbolic link inside the bundle as a link: one pointing
+    # into a folder a user can write would load that user's code into Core
+    # Audio's driver helper. A find that fails (a folder it cannot read) has
+    # not looked everywhere: that refuses too, rather than pass on what it
+    # printed.
+    if ! LINKS="$(/usr/bin/find "$SRC" -type l)"; then
+        echo "could not look through all of $SRC for symbolic links: refusing to install it" >&2
+        exit 1
+    fi
+    if [ -n "$LINKS" ]; then
+        echo "$SRC holds symbolic links: refusing to install it; run $HERE/build.sh" >&2
+        echo "$LINKS" >&2
+        exit 1
+    fi
+    # A bundle build.sh refused, or one assembled some other way, must not
+    # replace a working driver. (These checks on the source are for a clear
+    # answer without root; what counts is the same checks on the root-owned
+    # copy in step 1.)
+    if [ ! -f "$BIN" ]; then
+        echo "$BIN is missing or not a file: refusing to install $SRC; run $HERE/build.sh" >&2
+        exit 1
+    fi
+    if ! /usr/bin/codesign --verify "$SRC"; then
+        echo "$SRC does not pass codesign --verify: refusing to install it; run $HERE/build.sh" >&2
+        exit 1
+    fi
+    if ! check "$BIN"; then
+        echo "$BIN fails the check of the binary (the same as build.sh --check): refusing to install $SRC; run $HERE/build.sh" >&2
+        exit 1
+    fi
+    echo "$BIN: no test hooks, exports only ParadisoCard_Create" >&2
+    # The binary's SHA-256 (printed, and what decides "the same build") comes
+    # from the same reading as the whole tree's, which step 1 compares with the
+    # root-owned copy: both describe the bytes that get installed.
+    TREE_SUM="$(tree_sum "$SRC")" || TREE_SUM=
+    if [ -z "$TREE_SUM" ]; then
+        echo "$SRC holds something that is not a folder or a regular file, or a name with a line break, or could not be read whole: refusing to install it; run $HERE/build.sh" >&2
+        exit 1
+    fi
+    if [ "${TREE_SUM#* }" = - ]; then
+        echo "could not take the SHA-256 of $BIN: refusing to install it" >&2
+        exit 1
+    fi
+    printf '%s\n' "$TREE_SUM"
+}
+
+# How the early checks are run, for a run whose uid is $1 and whose
+# SUDO_UID is $2: "as this user" when not root; "as uid N" when root
+# through sudo by user N, so that root reads nothing in the user's folder
+# before its own copy; "as root" when root with no such user (a root shell,
+# or sudo from root). Fails on a SUDO_UID that is not a number.
+early_how() {
+    if [ "$1" -ne 0 ]; then
+        echo "as this user"
+        return 0
+    fi
+    case "$2" in
+        '')
+            echo "as root"
+            return 0
+            ;;
+        *[!0-9]*)
+            echo "SUDO_UID is set but is not a number ($2): refusing to install; nothing changed" >&2
+            return 1
+            ;;
+    esac
+    N="$(printf '%s\n' "$2" | /usr/bin/sed 's/^0*//')"
+    if [ -z "$N" ]; then
+        echo "as root"
+    else
+        echo "as uid $N"
+    fi
+}
+
+if [ "$TEST_ONLY" = early-how ]; then
+    early_how 0 "${SUDO_UID:-}"
+    exit $?
 fi
-if [ ! -d "$SRC" ]; then
-    echo "$SRC does not exist: run $HERE/build.sh first" >&2
-    exit 1
+if [ -n "$EARLY_ONLY" ]; then
+    early_checks "$EARLY_ONLY"
+    exit 0
 fi
-# cp -R copies a symbolic link inside the bundle as a link: one pointing
-# into a folder a user can write would load that user's code into Core
-# Audio's driver helper. A find that fails (a folder it cannot read) has
-# not looked everywhere: that refuses too, rather than pass on what it
-# printed.
-if ! LINKS="$(/usr/bin/find "$SRC" -type l)"; then
-    echo "could not look through all of $SRC for symbolic links: refusing to install it" >&2
-    exit 1
-fi
-if [ -n "$LINKS" ]; then
-    echo "$SRC holds symbolic links: refusing to install it; run $HERE/build.sh" >&2
-    echo "$LINKS" >&2
-    exit 1
-fi
-# A bundle build.sh refused, or one assembled some other way, must not
-# replace a working driver. (These checks on the source are for a clear
-# answer without root; what counts is the same checks on the root-owned
-# copy in step 1.)
-if [ ! -f "$BIN" ]; then
-    echo "$BIN is missing or not a file: refusing to install $SRC; run $HERE/build.sh" >&2
-    exit 1
-fi
-if ! /usr/bin/codesign --verify "$SRC"; then
-    echo "$SRC does not pass codesign --verify: refusing to install it; run $HERE/build.sh" >&2
-    exit 1
-fi
-if ! check "$BIN"; then
-    echo "$BIN fails the check of the binary (the same as build.sh --check): refusing to install $SRC; run $HERE/build.sh" >&2
-    exit 1
-fi
-echo "$BIN: no test hooks, exports only ParadisoCard_Create"
-# The binary's SHA-256 (printed, and what decides "the same build") comes
-# from the same reading as the whole tree's, which step 1 compares with the
-# root-owned copy: both describe the bytes that get installed.
-TREE_SUM="$(tree_sum "$SRC")" || TREE_SUM=
-if [ -z "$TREE_SUM" ]; then
-    echo "$SRC holds something that is not a folder or a regular file, or a name with a line break, or could not be read whole: refusing to install it; run $HERE/build.sh" >&2
+
+HOW="$(early_how "$(/usr/bin/id -u)" "${SUDO_UID:-}")" || exit 1
+case "$HOW" in
+    "as uid "*)
+        DROP_UID="${HOW#as uid }"
+        echo "checking $SRC as the user who ran sudo (uid $DROP_UID)"
+        # sudo resets the environment; every path here is absolute.
+        if ! TREE_SUM="$(/usr/bin/sudo -n -u "#$DROP_UID" -- /bin/sh "$SELF" --early-checks "$SRC")"; then
+            echo "the checks of $SRC, run as uid $DROP_UID, refused it or could not be run: refusing to install; nothing changed" >&2
+            exit 1
+        fi
+        ;;
+    *)
+        TREE_SUM="$(early_checks "$SRC")" || exit 1
+        ;;
+esac
+if ! printf '%s\n' "$TREE_SUM" | /usr/bin/grep -E '^[0-9a-f]{64} [0-9a-f]{64}$' >/dev/null; then
+    echo "the checks of $SRC gave no SHA-256: refusing to install; nothing changed" >&2
     exit 1
 fi
 SUM="${TREE_SUM#* }"
-if [ "$SUM" = - ]; then
-    echo "could not take the SHA-256 of $BIN: refusing to install it" >&2
-    exit 1
-fi
 point source-hashed
 echo "binary SHA-256: $SUM"
 
@@ -376,7 +532,7 @@ if [ -z "$SANDBOX" ] && [ "$(/usr/bin/id -u)" -ne 0 ]; then
     echo "install.sh must run as root: sudo $HERE/install.sh" >&2
     exit 1
 fi
-for P in "$PLUGINS" "$HAL" "$DRIVER" "$SPIKE" "$HAL_NEW" "$HAL_OLD" "$NEW" "$OLD" "$SAVED" "$SAVING" "$SAVED_OLD"; do
+for P in "$PLUGINS" "$HAL" "$DRIVER" "$SPIKE" "$HAL_NEW" "$HAL_OLD" "$NEW" "$OLD" "$SAVED" "$SAVING" "$SAVED_OLD" "$PUTBACK"; do
     if [ -L "$P" ]; then
         echo "$P is a symbolic link: refusing to install; nothing changed" >&2
         exit 1
@@ -421,8 +577,11 @@ STAGE=staging
 SAVE_STAGE=none
 if [ -d "$DRIVER" ]; then
     INSTALLED_SUM="$(sha "$DRIVER/Contents/MacOS/Paradiso")"
-    if [ -n "$INSTALLED_SUM" ] && [ "$INSTALLED_SUM" = "$SUM" ]; then
-        echo "The installed driver is this same build (same SHA-256): it is not saved; $SAVED is left as it is."
+    # The same build only if the whole bundle is the same, not the binary
+    # alone: a driver that differs in Info.plist is saved.
+    INSTALLED_TREE="$(tree_sum "$DRIVER")" || INSTALLED_TREE=
+    if [ -n "$INSTALLED_TREE" ] && [ "$INSTALLED_TREE" = "$TREE_SUM" ]; then
+        echo "The installed driver is this same build (the same SHA-256 of the whole bundle): it is not saved; $SAVED is left as it is."
     else
         SAVE=yes
         echo "The installed driver (binary SHA-256 ${INSTALLED_SUM:-unreadable}) will be saved as $SAVED."
@@ -520,11 +679,14 @@ stopped_after_install() {
     fi
 }
 
+# The exit status comes in as $1 (the EXIT trap passes $?), so that
+# ignoring the signals can be the first thing done: neither a second Ctrl-C
+# nor a lost terminal or reader may stop the putting back.
 finish() {
-    RC=$?
-    trap - EXIT
-    # Neither a second Ctrl-C nor a lost terminal may stop the putting back.
     trap '' INT TERM HUP PIPE
+    RC=$1
+    trap - EXIT
+    point finish-start
     if [ "$RC" -ne 0 ]; then
         # As above: a signal during the rename of the new copy into HAL
         # runs this once the rename is made. In step 3 nothing removes the
@@ -540,10 +702,14 @@ finish() {
     fi
     exit "$RC"
 }
-trap finish EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
+# Each signal's own trap ignores the signals before it exits, so the EXIT
+# trap starts with them ignored. PIPE (output to a reader that has gone)
+# goes the same way, rather than end the script between two renames.
+trap 'finish "$?"' EXIT
+trap 'trap "" INT TERM HUP PIPE; exit 130' INT
+trap 'trap "" INT TERM HUP PIPE; exit 143' TERM
+trap 'trap "" INT TERM HUP PIPE; exit 129' HUP
+trap 'trap "" INT TERM HUP PIPE; exit 141' PIPE
 
 /bin/mkdir -p "$HAL"
 safe_folder "$PLUGINS"
@@ -554,7 +720,7 @@ safe_folder "$HAL"
 # reach, and check those bytes: the whole tree is the one checked, so they
 # are the ones that get installed.
 /bin/rm -rf "$NEW"
-/bin/cp -R "$SRC" "$NEW"
+/bin/cp -RX "$SRC" "$NEW"
 if [ -L "$NEW" ] ||
     ! COPIED_LINKS="$(/usr/bin/find "$NEW" -type l)" ||
     [ -n "$COPIED_LINKS" ]; then
@@ -564,10 +730,11 @@ if [ -L "$NEW" ] ||
     exit 1
 fi
 own_root "$NEW"
-/bin/chmod -R go-w "$NEW"
+scrub "$NEW"
 point copied
 if [ "$(tree_sum "$NEW")" != "$TREE_SUM" ] ||
     [ ! -f "$NEW/Contents/MacOS/Paradiso" ] ||
+    ! tree_clean "$NEW" ||
     ! /usr/bin/codesign --verify "$NEW" ||
     ! check "$NEW/Contents/MacOS/Paradiso"; then
     /bin/rm -rf "$NEW"
@@ -581,9 +748,13 @@ if [ "$SAVE" = yes ]; then
     STAGE=saving
     SAVE_STAGE=making
     /bin/rm -rf "$SAVING"
-    /bin/cp -R "$DRIVER" "$SAVING"
+    /bin/cp -RX "$DRIVER" "$SAVING"
     own_root "$SAVING"
-    /bin/chmod -R go-w "$SAVING"
+    scrub "$SAVING"
+    if ! tree_clean "$SAVING"; then
+        echo "the saved copy could not be cleaned of ACLs, extended attributes or special mode bits: refusing to install; the installed driver and the saved copy are untouched" >&2
+        exit 1
+    fi
     SAVE_STAGE=made
     point save-made
     if [ -e "$SAVED" ]; then
@@ -621,7 +792,7 @@ STAGE=restarting
 if ! restart_core_audio; then
     echo "WARNING: Core Audio was not restarted (killall coreaudiod failed): the new driver is installed but the old one may still be loaded. Run: sudo /usr/bin/killall coreaudiod (if that does nothing: sudo /usr/bin/killall -9 coreaudiod)" >&2
 fi
-trap - EXIT INT TERM HUP
+trap - EXIT INT TERM HUP PIPE
 if [ -d "$SAVED" ]; then
     echo "the saved copy is $SAVED (binary SHA-256 $(sha "$SAVED/Contents/MacOS/Paradiso")); to put it back:"
     echo "  $PUT_BACK"

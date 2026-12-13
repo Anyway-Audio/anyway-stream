@@ -793,25 +793,34 @@ Installing it restarts Core Audio.
 says what it will do and waits 10 s (Ctrl-C then stops it with nothing
 changed): it reminds you to stop `paradiso card` and the bench and to quit
 programs using the card, and says whether the installed driver will be
-saved. If the installed driver's binary has the same SHA-256 as the new one
-(a repeat install of the same build), it is not saved and the saved copy is
+saved. If the installed driver is the same as the new one, file for file
+(the same SHA-256 of the whole bundle: a repeat install of the same build),
+it is not saved; a driver that differs even only in `Info.plist` is saved, and the saved copy is
 left as it is. Otherwise, once the new bundle's root-owned copy has passed
 its checks (so a bundle refused there leaves the saved copy as it was), it
 is copied to
 `/Library/Audio/Plug-Ins/Paradiso.driver.previous`, replacing the copy an earlier install
-saved there: the copy is made whole under a temporary name, the earlier one
+saved there: the copy is made whole under a temporary name (with
+`cp -RX`, then cleared and checked like the new copy, below), the earlier one
 renamed aside to `.Paradiso.driver.previous.old`, the new one renamed in, and
 the one set aside removed only once the new driver is in place; when there is one, the script first prints that copy's binary
 SHA-256 and date, so you can stop and move it elsewhere. At the end it
 prints the saved copy's path and SHA-256 and the one command that puts it
 back:
 
-    sudo /bin/sh -c '[ -d /Library/Audio/Plug-Ins/Paradiso.driver.previous ] && [ ! -L /Library/Audio/Plug-Ins/Paradiso.driver.previous ] && [ -f /Library/Audio/Plug-Ins/Paradiso.driver.previous/Contents/Info.plist ] && [ -f /Library/Audio/Plug-Ins/Paradiso.driver.previous/Contents/MacOS/Paradiso ] && [ -f /Library/Audio/Plug-Ins/Paradiso.driver.previous/Contents/_CodeSignature/CodeResources ] && /usr/bin/codesign --verify /Library/Audio/Plug-Ins/Paradiso.driver.previous && /bin/rm -rf /Library/Audio/Plug-Ins/HAL/Paradiso.driver && /bin/cp -R /Library/Audio/Plug-Ins/Paradiso.driver.previous /Library/Audio/Plug-Ins/HAL/Paradiso.driver && /usr/sbin/chown -R root:wheel /Library/Audio/Plug-Ins/HAL/Paradiso.driver && /usr/bin/killall coreaudiod'
+    sudo /bin/sh -c '[ -d /Library/Audio/Plug-Ins/Paradiso.driver.previous ] && [ ! -L /Library/Audio/Plug-Ins/Paradiso.driver.previous ] && [ -f /Library/Audio/Plug-Ins/Paradiso.driver.previous/Contents/Info.plist ] && [ -f /Library/Audio/Plug-Ins/Paradiso.driver.previous/Contents/MacOS/Paradiso ] && [ -f /Library/Audio/Plug-Ins/Paradiso.driver.previous/Contents/_CodeSignature/CodeResources ] && /usr/bin/codesign --verify /Library/Audio/Plug-Ins/Paradiso.driver.previous && [ ! -e /Library/Audio/Plug-Ins/.Paradiso.driver.old ] && [ ! -L /Library/Audio/Plug-Ins/.Paradiso.driver.old ] && /bin/rm -rf /Library/Audio/Plug-Ins/.Paradiso.driver.putback && /bin/cp -RX /Library/Audio/Plug-Ins/Paradiso.driver.previous /Library/Audio/Plug-Ins/.Paradiso.driver.putback && /usr/sbin/chown -R root:wheel /Library/Audio/Plug-Ins/.Paradiso.driver.putback && /bin/chmod -R -N /Library/Audio/Plug-Ins/.Paradiso.driver.putback && /bin/chmod -R go-w,a-st /Library/Audio/Plug-Ins/.Paradiso.driver.putback && { [ ! -e /Library/Audio/Plug-Ins/HAL/Paradiso.driver ] || /bin/mv /Library/Audio/Plug-Ins/HAL/Paradiso.driver /Library/Audio/Plug-Ins/.Paradiso.driver.old; } && /bin/mv /Library/Audio/Plug-Ins/.Paradiso.driver.putback /Library/Audio/Plug-Ins/HAL/Paradiso.driver && /bin/rm -rf /Library/Audio/Plug-Ins/.Paradiso.driver.old && /usr/bin/killall coreaudiod'
 
-It removes the installed driver only once it has checked that the saved
-copy is a whole bundle: a folder, not a symbolic link, holding
-`Contents/Info.plist`, the binary and `Contents/_CodeSignature/CodeResources`,
-and passing `codesign --verify`.
+It checks first that the saved copy is a whole bundle: a folder, not a
+symbolic link, holding `Contents/Info.plist`, the binary and
+`Contents/_CodeSignature/CodeResources`, and passing `codesign --verify`;
+and that no `.Paradiso.driver.old` is there. It then copies the saved copy
+to `/Library/Audio/Plug-Ins/.Paradiso.driver.putback` (with `cp -RX`,
+owned by root, cleared of ACLs and of special and group or other write
+bits), and only then renames the installed driver aside to
+`.Paradiso.driver.old`, the copy into place, and removes the one set aside:
+a copy that fails leaves the installed driver where it is, and a stop
+between the two renames leaves it whole as `.Paradiso.driver.old` (the next
+`install.sh` refuses and prints the command that puts it back).
 
 Why there: Core Audio loads drivers from the bundles in
 `/Library/Audio/Plug-Ins/HAL`; the folder above it is root-owned like HAL, on the
@@ -864,7 +873,11 @@ binary (`install.sh` holds the same text as `build.sh` for it, between the
 `tests/install_sandbox.sh` fails if the two copies differ), and the bundle
 holds nothing but folders and regular files; then it prints the binary's
 SHA-256 and keeps the SHA-256 of the whole bundle (every folder's path,
-every file's path and contents). As root it refuses if any path below, or
+every file's path and contents). When it runs as root through `sudo`,
+these reads are made as the user who ran `sudo` (`SUDO_UID`, through
+`/usr/bin/sudo -u`, which runs `install.sh --early-checks`), so that root
+reads nothing in your folder before its own copy; in a root shell with no
+`SUDO_UID` they are made as root. As root it refuses if any path below, or
 `/Library/Audio/Plug-Ins` itself, is a symbolic link; if `/Library/Audio/Plug-Ins`
 or its `HAL` folder is not owned by root or is writable by group or other
 (it prints the owner and mode found: another user could otherwise swap the
@@ -872,11 +885,16 @@ checked copy before it is renamed in); or if a `.Paradiso.driver.old` or a
 `/Library/Audio/Plug-Ins/.Paradiso.driver.previous.old` exists (an install
 stopped part-way: it says whether the driver, or the saved copy, is in
 place and gives the one command for each case). The bundle is then copied into
-the root-owned staging name, owned by root and made unwritable by others,
-and every check that matters is made again on those bytes, which are the
-ones installed: the same SHA-256 of the whole tree (so no file added,
-removed or changed, and no symbolic link), `codesign --verify` and the
-check of the binary. What no script can close: `install.sh` is in a folder
+the root-owned staging name with `cp -RX` (which carries no extended
+attribute), owned by root, cleared of ACLs (`chmod -R -N`), of setuid,
+setgid and sticky bits and of group and other write, and every check that
+matters is made again on those bytes, which are the ones installed: the
+same SHA-256 of the whole tree (so no file added, removed or changed, and
+no symbolic link); nothing with an ACL, an extended attribute (other than
+`com.apple.provenance`, which macOS may add to a file a program writes), a
+special mode bit or group or other write (found with `find -acl`,
+`find -xattr` and `find -perm`); `codesign --verify`; and the check of the
+binary. The saved copy is made and checked the same way. What no script can close: `install.sh` is in a folder
 you can write, and root runs whatever is there; run it only from a
 checkout you trust.
 
@@ -894,6 +912,7 @@ checkout you trust.
 | `/Library/Audio/Plug-Ins/Paradiso.driver.previous` | the saved copy, replaced (not when the build is the same) | left alone |
 | `/Library/Audio/Plug-Ins/.Paradiso.driver.previous.new` | the saved copy while it is made | removed |
 | `/Library/Audio/Plug-Ins/.Paradiso.driver.previous.old` | the copy it replaces, between the two renames and until the new driver is in place; refuses if it exists | left alone, and says what to do with it |
+| `/Library/Audio/Plug-Ins/.Paradiso.driver.putback` | written only by the put-back command it prints (the saved copy, before it is renamed into HAL) | removed |
 
 `build.sh`, run as the user, removes and remakes `macos-driver/build` and
 writes `macos-driver/target/bundle`; on a refusal it removes
@@ -901,8 +920,10 @@ writes `macos-driver/target/bundle`; on a refusal it removes
 call finds their own folder.
 
 **A failure part-way** leaves the old driver or the new one installed.
-From the first change on, a trap on a failed command, INT, TERM or HUP acts on
-the stage the script had reached. Before the new driver is in place it
+From the first change on, a trap on a failed command, INT, TERM, HUP or
+PIPE (its output going to a program that has gone) acts on the stage the
+script had reached; it ignores those signals from its first line, so a
+second Ctrl-C cannot stop it part-way. Before the new driver is in place it
 removes the half-made new copy, renames the old driver back if it had been
 renamed aside, and puts the saved copy back as it was (renaming the
 earlier one back in and removing the one being made), so a failed or
