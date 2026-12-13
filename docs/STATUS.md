@@ -1,0 +1,85 @@
+# Status across Paradiso, Primo Mobile and Cielo
+
+Kept by the project manager session (the Linux laptop). Every session
+working on any of the three repositories reads this first and says here,
+through a pull request, what it has in flight. Last updated 2026-12-13.
+
+## Who owns what
+
+| Area | Owner |
+|---|---|
+| `macos-driver/` in Paradiso (the Core Audio plug-in, its layout, card library and bench tool) | the Mac driver session |
+| Everything else in Paradiso | the project manager session |
+| Primo Mobile | the project manager session (handed over 2026-12-13) |
+| Cielo | the project manager session |
+| The bench (one Dante AVIO, one switch, one wired adapter until a second arrives) | one test at a time; say here before a long run |
+
+## Rules every session follows
+
+- Each commit is signed off (`git commit -s`), and each new source file
+  starts with the MPL-2.0 notice. CI now fails a pull request with an
+  unsigned commit.
+- A pull request runs fmt, clippy and the tests on Linux and on macOS.
+  A change to the library is checked on both, whichever machine wrote it.
+- The project's own crates require each other at exact versions
+  (`=0.1.0-alpha.N`). A breaking change to a library's API is written
+  here before it is merged, with the crates that must follow.
+- No private network details (addresses, host names, clock identities) in
+  anything tracked.
+- Plans and task lists that another session needs are tracked files, not
+  notes on one machine.
+
+## In flight
+
+| Repository | Branch or pull request | What | State |
+|---|---|---|---|
+| Paradiso | #42 `docs-and-pins` | exact pins; README and hardware notes brought up to date | CI running |
+| Paradiso | `linux-card` (local) | `paradiso card` on Linux, tasks 1 and 4 of the plan below | being written |
+| Cielo | #8 `ci-and-pins` | CI, sign-off check, exact pins; first build on Linux passed | CI running |
+| Primo Mobile | #9 `ci` | CI running `scripts/check.sh`, sign-off check | CI running |
+| Primo Mobile | `plan-5a-net` | new crate `aes70-net` (device server and controller client over any byte stream); 8 commits, none signed off | handed over; its plan has not reached this session |
+
+## `paradiso card` on Linux
+
+Decided 2026-12-13: Linux gets the whole command, with the same flags,
+TOML file, channel names, status wording and silence reasons as macOS.
+
+Shape: two PipeWire nodes in one process (a sink for the card's outputs,
+a source for its inputs), driven by one real-time thread; at most 64
+channels each way; `send --card` and `receive --card` stay until the new
+command has passed the bench runs they passed, then go.
+
+**Two tasks touch files the macOS command uses, and wait for the Mac
+driver session to say its work in them is merged:**
+
+- `tools/paradiso-cli/src/card_report.rs`: the status line gains a part
+  that differs by system; the macOS text stays byte for byte.
+- `tools/paradiso-cli/src/mac_card.rs`: its platform-neutral half (the
+  main loop, the queues, the mapping and send set-up) moves to a new
+  `card_main.rs` so both systems run the same code. It needs one loop run
+  on a Mac before release.
+
+## Next, in order
+
+1. Merge the pull requests above as their CI passes.
+2. `paradiso card` on Linux: the pure parts, then the PipeWire nodes, then
+   the laptop checks, then the bench.
+3. Bench, when the network is free: the one-hour run of the Linux card
+   into the AVIO; Cielo's engine on Linux against the AVIO.
+4. Cielo: the engine's send side; the three parked decisions in
+   `docs/engine-receive-open-items.md` of that repository.
+5. Primo Mobile: finish `aes70-net`; network announcement (mDNS/DNS-SD),
+   which Cielo's controller app needs.
+6. The controller app's design.
+
+## Known and open
+
+- The one-hour run of the Linux card into the AVIO was attempted on
+  2026-12-13 and did not start: the AVIO was no longer playing the stream
+  it had been subscribed to the night before, and re-making a Dante
+  subscription needs Dante Controller on the wired adapter.
+- The files under `macos-driver/` are not rustfmt-clean in a fresh
+  checkout, so CI's format check leaves that workspace out.
+- GitHub's macOS runners do not deliver a multicast packet back to the
+  interface that sent it; tests that send and listen are left out of the
+  macOS job and run on Linux.
