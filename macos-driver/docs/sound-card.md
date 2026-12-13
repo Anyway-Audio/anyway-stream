@@ -115,7 +115,7 @@ The device has a read-only text property `pdVr` (global scope, element 0), liste
 This Mac: MacBook Neo (Apple silicon, 6 cores, 8 GB), macOS 27.2.1. Other
 sessions were running builds and tests on it throughout: the load average was
 2 to 14. Unless said otherwise the bench used Core Audio's default buffer of
-512 frames, and the tool ran as a real-time thread (commit bf525fd).
+512 frames, and the tool ran as a real-time thread (built on 2026-12-12 at 22:17).
 
 ### Clock
 
@@ -253,7 +253,7 @@ command".
 
 ## What failed
 
-- **The tool's loop fell behind on a busy Mac** (fixed in bf525fd). As an
+- **The tool's loop fell behind on a busy Mac** (fixed on 2026-12-12: the loop now runs as a real-time thread). As an
   ordinary-priority thread, `paradiso-card loop` fell up to 1,804 frames (38 ms)
   behind the card while other sessions loaded the Mac (load average 3 to 14).
   Its input lead is 144 frames, so the frames it wrote after a stall landed
@@ -422,14 +422,15 @@ wired USB 2.5 Gb adapter en3 (`--interface <wired address>`) on the same
 switch as a Dante AVIO USB-C. The card was at 16 in, 16 out. The bench was
 `target/release/examples/bench loop --steps24` (below) at Core Audio's
 512-frame buffer. Every sample played was at or below -80 dBFS, and the
-tones sent by `paradiso send` at -90 dBFS. Release builds of 755691c and,
-for the late-PTP rerun and everything after it, e6e9bcf.
+tones sent by `paradiso send` at -90 dBFS. Release builds of 2026-12-13 00:28 (with the
+bench's network loop check) and, for the late-PTP rerun and everything
+after it, of 00:39 (with the settle count fix in "Late PTP").
 
 ### The bench's network loop check
 
 A network loop goes through L24, so the bench's old signal (any float within
 -80 dBFS) comes back rounded, and the old check wanted every output back on
-the input of the same number. Two things were added to the bench (4f081e5):
+the input of the same number. Two things were added to the bench (2026-12-13):
 
 - `--steps24` plays whole 24-bit steps: k / 2^23 with 1 <= |k| <= 838, so
   at most 9.99e-5 (-80.0 dBFS). The library's L24 encoder multiplies by 2^23
@@ -538,7 +539,7 @@ lock. For comparison, with the AVIO's long-running master it locked 6.7 and
 8.2 s after the bench began IO, and with this Mac's grandmaster started with
 the command 1.8 s after.
 
-**Failed, and fixed** (e6e9bcf): in the first run of way 1, the settle count
+**Failed, and fixed** (in the build of 2026-12-13 00:39): in the first run of way 1, the settle count
 was not started again when PTP took over from the stream's clock, and 8 s
 after the takeover the line read "settling on PTP for 10 s: the clock is too
 unsteady to follow (PTP jitter 0.0 ms; a wired network gives well under
@@ -604,7 +605,8 @@ Run on 2026-12-13 from 02:43:05 to 03:43:49, on battery (49 % at the start,
 35 % at the end), with nothing else building or running on the Mac. The
 plug-in was the one installed on 2026-12-12 ("This build", before the
 change in "The clock with no program"); `paradiso` and the bench were built
-from commit 6c3b3aa. Wired network, following the AVIO's PTP clock on
+on 2026-12-13 at 02:39, with the review follow-ups (superseded sends,
+the bench's verification). Wired network, following the AVIO's PTP clock on
 domain 0 (jitter 25 to 60 µs):
 
     target/release/paradiso --interface <wired address> card --send "Paradiso Loop@1-2" --receive "Paradiso Loop@1-2" --receive "<AVIO name> : 2@3-4" --seconds 3640
@@ -769,16 +771,17 @@ What changed:
   while it runs, since its card time is never more than about 0.77 s old
   (0.43 s with no IO started).
   The one live run made for this item was against the installed old
-  plug-in, not this build, and with a `paradiso` binary built before commit
-  9052703 (the same logic, the older wording): 14 s of `paradiso card
+  plug-in, not this build, and with a `paradiso` binary built before the change
+  of 2026-12-13 01:48 that says which card's clock stands still (the same
+  logic, the older wording): 14 s of `paradiso card
   --free-run --receive` on a stream that does not exist (nothing played or
   sent) owned the card and released it as before.
 
-Built with `macos-driver/build.sh` at 2026-12-13 03:51 EST from commit
-519e439 (the plug-in's behaviour as of c78f0be: later commits changed only
+Built with `macos-driver/build.sh` at 2026-12-13 03:51 EST from the source of
+that time (the plug-in's behaviour as of 02:34: later changes touched only
 doc comments in its source, and the scripts; the bundles of 01:49 and 02:34
 are replaced, and the binary is the same, byte for byte, as the one built
-at 02:42 from 12a0c7f): `macos-driver/build/Paradiso.driver`, ready for
+at 02:42, the first build made apart that refuses a bundle with test hooks): `macos-driver/build/Paradiso.driver`, ready for
 `install.sh`. The binary's SHA-256 is
 e232cedb7e33514f886a4fe97bdde8b63fb089a3c8636a96a143ab3e8eaea94e; build.sh
 checked it carries no test hooks and exports only `ParadisoCard_Create`.
@@ -1074,6 +1077,140 @@ run.
 one "Core Audio Driver (Paradiso.driver)" process runs afterwards (none
 after an uninstall), with a new pid. With the idle ticker, a helper that
 survived would be a second writer of the card time.
+
+## The bridge library (2026-12-13)
+
+**What moved.** The bridge between the card and the network left the
+`paradiso card` command and became a library, `crates/paradiso-card-bridge`
+(`paradiso_card_bridge::bridge::Bridge`). It holds the real-time thread (one
+pass a millisecond: the line that keeps the network's media clock a whole
+number of frames from the card's frame count, the card's inputs written, its
+outputs read, the sends cut), the main thread (each receive looked after, the
+clock decisions, the late PTP takeover, the card attached again after a
+change) and the rules behind them. The real-time path was moved, not
+rewritten. The command keeps what is its own: the mapping, the card's size and
+names, the browser that finds the streams, the words and the status line.
+
+**The interface a host uses.**
+
+- `Bridge::own()` owns the card; the `Owned` it gives can be sized
+  (`set_channels`) and named before the bridge starts, and `beat()` keeps
+  its claim up through a pause.
+- `Owned::start(config)` (or `start_watching(config, watch)`, which can give
+  up the wait for a PTP lock) starts the bridge. The config names the
+  interface, the PTP domain, the clock policy (`Ptp`, `PtpOrStream`,
+  `PtpOrMac`, `Mac`, `StreamClock`) and the room for feeds and sends.
+- `add_feed(FeedSpec)` puts a stream on chosen inputs, given its
+  description at once or later (`describe_feed`, `remember_description`);
+  `remove_feed` takes it off. `add_send(SendSpec)` sends chosen card
+  outputs, in any order, as a stream; `remove_send` withdraws it. A card too
+  small for what is added grows first.
+- `state()` is the bridge now (`BridgeState`: the clock, resyncs, each
+  feed's packets, lost, late or why it is silent, each send's packets);
+  `events()` is what happened since last asked, in order.
+- `stop()` withdraws the sends, leaves the streams and releases the card.
+
+**The command's loops, unchanged.** `paradiso card` now runs on the
+library. Its two loops on one Mac over Wi-Fi, on domain 100 with this Mac as
+the grandmaster (each 85 s, the bench 60 s from 15 s in), read the same as
+before the move, frame for frame:
+
+| Run | Exact | Zero | Wrong | Stray | Round trip |
+|---|---|---|---|---|---|
+| 2 channels, `"Paradiso Loop@1-2"` both ways | 2,879,520 | 1,504 | 0 | 0 | 480 |
+| Send A from outputs 1-2, B from 3-4; receive A on 9-10, B on 13-14 | 2,878,496 | 1,504 | 0 | 0 | 480 and 480 |
+
+Resyncs 0, lost 0 and late 0 on every status line; each run ended
+"Stopped: sends withdrawn, streams left, card released." with exit 0.
+
+**How the command differs from before the move** (each small):
+
+- "Sizing the card to ..." is printed just before the resize is asked, not
+  just after.
+- A send waiting to reopen after a takeover reads 0 packets and no "sent
+  without the card's audio" count for those few seconds.
+- Sends that fail to reopen are told one by one, and those that opened stay
+  up; before, all or none.
+- The status line's counts and the PTP line at the start can be up to 50 ms
+  old; the settle timer is read every 50 ms, the refused real-time note once
+  a second.
+- A stream the browser finds can be joined up to 50 ms later.
+- A card owned by the Cielo engine adds "It is the Cielo engine: stop the
+  Paradiso service first."
+- Without `--grandmaster` the PTP service gets priority1 255 (no effect: it
+  cannot be master).
+- Under the default policy with no sends, a PTP service that cannot start is
+  reported after the bridge has briefly started.
+
+**Adding and removing while audio runs.** The example
+`crates/paradiso-card-bridge/examples/live_patch.rs`:
+
+    cargo build --release -p paradiso-card-bridge --example live_patch
+    target/release/examples/live_patch --interface <Wi-Fi address> --domain 100 --seconds 85 --grow-at 72
+
+It owns the card, starts a `Bridge` (`PtpOrMac`, this Mac as grandmaster
+with priority1 1), adds send A from outputs 1-2 and feed A, A's own stream,
+onto inputs 1-2. At 15, 30 and 45 s it adds send B (outputs 3-4) and feed B
+(B's stream onto inputs 3-4), removes feed B 5 s later and send B 5 s after
+that; at 60 s it adds send D of outputs 2 and 1 (a swapped pair, fed nowhere)
+and removes it at 65 s; at `--grow-at` it adds send C from outputs 9-10.
+Each action is printed with the time, and a plain status line once a second.
+
+Run once on Wi-Fi, domain 100, the card at 4 in, 4 out, with
+`bench loop --steps24 --play 1-4 --expect 1-2:1-2 --seconds 60` started
+10 s in:
+
+- PTP took the card from this Mac's clock 6 s in (one resync, before the
+  bench); feed A was given A's new description and received from 6.2 s.
+  From then to the grow, resyncs stayed 1 and feed A read lost 0, late 0.
+- The bench: `frames exact 2167254 zero 2125 wrong 712669 (stray 712669),
+  round trip 480`. Every wrong frame was a stray one, and all of them fall
+  between an "added feed B" line and the next "removed feed B" (B's own
+  audio arriving on inputs 3-4, which the bench was not told of); outside
+  those three 5 s spans there were 0 wrong. Removing feed B, removing send B
+  and removing send D did not disturb inputs 1-2.
+- **Each send added made a 3 ms gap.** At each of the four sends added
+  while the bench ran (B three times, D once) the card's input fell about
+  155 frames short ("input frames missing" 0, 156, 310, 465, 621) and the
+  bench saw about 155 frames of zero on inputs 1-2 (1,504 zero before the
+  first lock, 621 after it); once the owner's input lead read -26 frames.
+  Removing anything made no gap. The likely cause, from reading the code and
+  not from a run: a new send's first `send_next` on the real-time thread
+  waits for its own first packet's time, after the first send of the pass
+  has already waited for its own, which can hold the pass for a few
+  milliseconds. Not fixed here.
+- Send D sent 4,938 packets in its 5 s (from outputs 2 and 1, in that
+  order); feed A read lost 0, late 0 throughout, and the bench's frames on
+  inputs 1-2 stayed exact apart from the one gap at D's add.
+
+**The card's grow.** At 72 s, after the bench had ended (so that a size
+change, for which Core Audio rebuilds the device, could not disturb its
+count), with send A and feed A running, the example added send C on outputs
+9-10 to the card of 4 outputs. The card was attached again with 10 outputs
+227 ms after the request, and `add_send` returned at 235 ms. The card's
+memory, read afresh every 10 ms (148 reads, the longest gap between them
+15 ms), named this process as the owner at every read: the claim was kept
+well inside the 2 s after which an owner's claim goes stale, so no
+keep-alive during the grow is needed. The bridge told "card changed" then
+"attached again: 4 in, 10 out"; the line settled again (resyncs 2) and was
+locked about 3 s after the request; feed A read lost 0, late 0 through it,
+and send C sent 4,748 packets before it was removed. The card was then set
+back to 16 in, 16 out, with no owner.
+
+**Giving up the lock wait.** `paradiso --interface <Wi-Fi address> --domain
+100 card --receive "Nobody Here@1-2"` (the default policy: no
+`--grandmaster`, no `--free-run`) on a domain with no master printed
+
+    Owning the Paradiso sound card: 16 in, 16 out.
+    PTP: waiting up to 15 s for a lock...
+
+and, sent SIGINT 5 s after it started, exited 0.16 s later with status 0
+and nothing more printed. `paradiso-card status` then read owner none.
+
+**Not yet measured with the bridge:** the hardware clock over the wire (the
+AVIO's PTP clock on domain 0, 2 and 8 channels, ten minutes); sleep while it
+runs; the newer plug-in build with the version property (built, not
+installed: the installed plug-in reports no version).
 
 ## Known gaps
 
