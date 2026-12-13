@@ -138,10 +138,11 @@ fn recover<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// The most channels a stream may have to be received. AES67 streams carry
-/// 1 to 8; 64 covers a MADI-sized stream. A description naming more is
+/// 1 to 8; 64 covers a MADI-sized stream and 256 the widest the Mac sound
+/// card receives. A description naming more is
 /// refused by [`ReceiveSession::start`] before anything is set aside for it,
 /// since the ring and each feed that plays it are sized by the channel count.
-pub const MAX_CHANNELS: u16 = 64;
+pub const MAX_CHANNELS: u16 = 256;
 
 /// Nothing received yet, in [`ReceiveSession::last_packet_ns`]'s store.
 const NO_PACKET: i64 = i64::MIN;
@@ -504,7 +505,8 @@ mod tests {
     #[test]
     fn a_stream_with_too_many_channels_is_refused_before_anything_is_set_aside() {
         // 65535 channels would set aside gigabytes for the ring: refused before that.
-        for channels in [65, 65_535] {
+        assert_eq!(MAX_CHANNELS, 256);
+        for channels in [257, 65_535] {
             let refused = ReceiveSession::start(
                 Ipv4Addr::LOCALHOST,
                 &wide_stream(channels),
