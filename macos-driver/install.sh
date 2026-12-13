@@ -96,7 +96,8 @@
 # trap; with
 # PARADISO_TEST_CLOSE_OUTPUT=yes it first closes its stdout and stderr) and
 # PARADISO_TEST_ONLY=check-saved (run only the put-back command's test of the
-# saved copy and exit with its verdict). Without --sandbox none of this
+# saved copy and exit with its verdict) or PARADISO_TEST_ONLY=put-back (run
+# the put-back command, its chown and killall replaced by ':'). Without --sandbox none of this
 # changes anything.
 CDPATH=
 set -e
@@ -151,7 +152,17 @@ SAVING="$PLUGINS/.Paradiso.driver.previous.new"
 SAVED_OLD="$PLUGINS/.Paradiso.driver.previous.old"
 # The put-back command's test that the saved copy is a whole bundle.
 SAVED_OK="[ -d $SAVED ] && [ ! -L $SAVED ] && [ -f $SAVED/Contents/Info.plist ] && [ -f $SAVED/Contents/MacOS/Paradiso ] && [ -f $SAVED/Contents/_CodeSignature/CodeResources ] && /usr/bin/codesign --verify $SAVED"
-PUT_BACK="sudo /bin/sh -c '$SAVED_OK && /bin/rm -rf $DRIVER && /bin/cp -R $SAVED $DRIVER && /usr/sbin/chown -R root:wheel $DRIVER && /usr/bin/killall coreaudiod'"
+# Its owning and restarting steps; the test seam stubs both with ':' to run
+# the command in a sandbox (PARADISO_TEST_ONLY=put-back).
+if [ -n "$SANDBOX" ]; then
+    PB_OWN=:
+    PB_RESTART=:
+else
+    PB_OWN="/usr/sbin/chown -R root:wheel"
+    PB_RESTART="/usr/bin/killall coreaudiod"
+fi
+PUT_BACK_BODY="$SAVED_OK && /bin/rm -rf $DRIVER && /bin/cp -R $SAVED $DRIVER && $PB_OWN $DRIVER && $PB_RESTART"
+PUT_BACK="sudo /bin/sh -c '$PUT_BACK_BODY'"
 
 # A named point of the run, for the test seam only (see the top); without
 # --sandbox it does nothing.
@@ -220,6 +231,12 @@ restart_core_audio() {
 
 if [ "$TEST_ONLY" = check-saved ]; then
     if /bin/sh -c "$SAVED_OK"; then
+        exit 0
+    fi
+    exit 1
+fi
+if [ "$TEST_ONLY" = put-back ]; then
+    if /bin/sh -c "$PUT_BACK_BODY"; then
         exit 0
     fi
     exit 1
