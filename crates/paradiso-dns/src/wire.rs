@@ -7,8 +7,11 @@
 //! (RFC 6763): questions, and the pointer, service, text and address
 //! records.
 
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
 use core::fmt;
-use std::net::Ipv4Addr;
+use core::net::Ipv4Addr;
 
 /// The UDP port multicast DNS uses.
 pub const PORT: u16 = 5353;
@@ -51,7 +54,7 @@ impl fmt::Display for DnsError {
     }
 }
 
-impl std::error::Error for DnsError {}
+impl core::error::Error for DnsError {}
 
 /// A domain name as its labels, such as ["_rtsp", "_tcp", "local"]. A
 /// service instance's first label is free text and may hold spaces and

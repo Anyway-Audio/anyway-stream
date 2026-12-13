@@ -35,17 +35,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          # A target with no standard library, to build paradiso-dns on.
+          targets: thumbv7em-none-eabihf
       - uses: Swatinem/rust-cache@v2
       # By package: `--all` would also take in macos-driver/, which is
       # another workspace (see the macOS job).
       - name: Format
-        run: cargo fmt --check -p paradiso-proto -p paradiso -p paradiso-audio -p paradiso-cli
+        run: cargo fmt --check -p paradiso-dns -p paradiso-proto -p paradiso -p paradiso-audio -p paradiso-cli
       - name: Lints
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Lints, with the PipeWire card
         run: cargo clippy --workspace --all-targets --features paradiso-cli/pipewire -- -D warnings
       - name: Tests, with the PipeWire card
         run: cargo test --workspace --features paradiso-cli/pipewire
+      - name: paradiso-dns builds without the standard library
+        run: cargo build -p paradiso-dns --target thumbv7em-none-eabihf
 
   macos:
     name: macOS (with the sound card)

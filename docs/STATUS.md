@@ -40,6 +40,7 @@ through a pull request, what it has in flight. Last updated 2026-12-13.
 | Paradiso | `linux-card` (local) | `paradiso card` on Linux, tasks 1 and 4 of the plan below | being written |
 | Cielo | #8 `ci-and-pins` | CI, sign-off check, exact pins; first build on Linux passed | CI running |
 | Primo Mobile | #9 `ci` | CI running `scripts/check.sh`, sign-off check | CI running |
+| Paradiso | `dns-crate` (local, on top of `send-identity`) | new crate `paradiso-dns` (plan 5b, tasks 1-2): the DNS code moved out of `paradiso-proto`, which re-exports it unchanged; then the codec's gaps | being written |
 | Primo Mobile | `plan-5a-net` | new crate `aes70-net` (device server and controller client over any byte stream); 8 commits, none signed off | handed over; its plan has not reached this session |
 
 ## `paradiso card` on Linux
@@ -128,6 +129,20 @@ those, it would read `Wired`, and a send that should be refused on Wi-Fi
 would go out over it. To run it again:
 
     cargo test -p paradiso --lib link_kind_of_every_interface -- --ignored --nocapture
+
+## `paradiso-dns` (plan 5b: discovery)
+
+The DNS code shared by RAVENNA discovery and AES70 discovery lives in a
+new crate, `crates/paradiso-dns`, with its own version line
+(0.1.0-alpha.1), MSRV 1.85, `no_std` with `alloc`, no dependencies.
+
+- `paradiso_proto::dns` is now `paradiso_dns::wire`, re-exported: the
+  same items under the same path, so nothing that uses it changes.
+  `paradiso-proto` pins `paradiso-dns` at `=0.1.0-alpha.1`.
+- `paradiso-proto`'s sources now differ from its published 0.1.0-alpha.3
+  (one module became a re-export and it gained a dependency). Its next
+  publication needs a new version, and `paradiso`'s pin on it must
+  follow; `paradiso-dns` must be published first.
 
 ## Next, in order
 
