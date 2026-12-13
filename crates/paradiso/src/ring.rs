@@ -369,6 +369,14 @@ impl RingReader {
     /// silence has been played, the audio that came after its time from
     /// the audio that never came. Frames ahead of the newest, or older than
     /// the ring holds, are in neither count.
+    ///
+    /// One atomic load for each frame of the range, after it is clipped
+    /// to what the ring holds: at most the ring's capacity, which in a
+    /// [`crate::receive_session::ReceiveSession`] is 65,536 frames at 48
+    /// kHz (131,072 at 96 kHz). A playout calls it once for each run of
+    /// silence, as the run ends, over that run's own stream frames.
+    /// Measured over 65,536 frames in a release build on an AMD Ryzen AI 5
+    /// 340: 18 µs at best, 42 µs at worst of 200; 2.4 µs over 8,192.
     pub fn arrivals(&self, position: u32, frames: u32) -> (u32, u32) {
         let shared = &*self.shared;
         let Some(head) = self.head() else {
@@ -529,7 +537,10 @@ impl<const N: usize> Snapshot<N> {
         (self.sequence.load(ORDER) == before).then_some(words)
     }
 
-    /// The words as last written, waiting out any write under way.
+    /// The words as last written, waiting out any write under way: it
+    /// loops, yielding, until the writer is done. On a real-time thread
+    /// of higher priority than the writer's that can take as long as the
+    /// writer is kept from running; use [`Snapshot::try_read`] there.
     pub fn read(&self) -> [u64; N] {
         loop {
             if let Some(words) = self.try_read() {

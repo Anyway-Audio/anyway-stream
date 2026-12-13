@@ -206,8 +206,10 @@ pub struct CountsReader(Arc<Snapshot<COUNT_WORDS>>);
 
 impl CountsReader {
     /// The counts as of the last packet. Waits out a packet being counted
-    /// this instant (it yields; see [`CountsReader::try_read`] for a
-    /// real-time thread).
+    /// this instant: it loops, yielding, until the receiver is done, which
+    /// on a real-time thread of higher priority than the receiver's can
+    /// take as long as the receiver is kept from running. Use
+    /// [`CountsReader::try_read`] on such a thread.
     pub fn read(&self) -> ReceiveCounts {
         ReceiveCounts::from_words(self.0.read())
     }

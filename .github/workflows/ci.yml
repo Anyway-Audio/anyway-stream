@@ -47,6 +47,10 @@ jobs:
         run: cargo clippy --workspace --all-targets --features paradiso-cli/pipewire -- -D warnings
       - name: Tests, with the PipeWire card
         run: cargo test --workspace --features paradiso-cli/pipewire
+      - name: Docs
+        run: cargo doc -p paradiso --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
 
   macos:
     name: macOS (with the sound card)

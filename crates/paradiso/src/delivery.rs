@@ -54,6 +54,10 @@ pub enum SilenceCause {
     /// Nothing had been played yet: the card was being learned, there was
     /// no clock yet, or the stream had not begun. Every playout starts with
     /// one of these unless its first frame is audio.
+    ///
+    /// Its length can read short of the silence heard by up to one block
+    /// plus 31 frames (half the resampler's reach, less one): 85 ms at
+    /// 4096-frame blocks at 48 kHz.
     NotStarted,
     /// Audio that was not there when it was played: when the run ended,
     /// at least one of its stream frames had not been received. It may
@@ -342,8 +346,11 @@ impl DeliveryLog {
     }
 
     /// The counts as of the end of the last block, read as one set. Waits
-    /// out a block being published (it yields; never call it on a
-    /// real-time thread, use [`DeliveryLog::try_counts`] there).
+    /// out a block being published: it loops, yielding, until the audio
+    /// thread is done, which on a thread of higher priority than the audio
+    /// thread's can take as long as the audio thread is kept from running.
+    /// Never call it on a real-time thread; use
+    /// [`DeliveryLog::try_counts`] there.
     pub fn counts(&self) -> DeliveryCounts {
         self.decode(self.counts.read())
     }

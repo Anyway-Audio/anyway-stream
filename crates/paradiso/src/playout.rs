@@ -557,7 +557,7 @@ impl LinkOffset {
     /// keeps arriving: a stream that has stopped, or a burst of lost
     /// packets, is late however large the offset, and raising for it would
     /// leave playout needlessly far behind for good. So the offset is
-    /// raised after [`LATE_MS`] of blocks that were all late and through
+    /// raised after 20 ms (`LATE_MS`) of blocks that were all late and through
     /// which audio arrived at close to its usual rate, by the worst of them.
     pub fn after_block(
         &mut self,
