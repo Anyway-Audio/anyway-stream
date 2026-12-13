@@ -40,8 +40,8 @@ use crate::rt::{
 };
 use crate::rules::{settle_why, CardClock, SettleTimer, Stopped};
 use crate::state::{
-    clock_state, BridgeConfig, BridgeError, BridgeState, ClockPolicy, Event, FeedId, FeedSpec,
-    FeedState, SendId, SendSpec, SendState,
+    clock_state, grow_for_feed, grow_for_send, BridgeConfig, BridgeError, BridgeState, ClockPolicy,
+    Event, FeedId, FeedSpec, FeedState, SendId, SendSpec, SendState,
 };
 
 /// How often the main thread makes a pass.
@@ -49,10 +49,6 @@ const PASS_NS: i64 = 50_000_000;
 
 /// How long the card may take to change its size.
 const RESIZE_NS: i64 = 5_000_000_000;
-
-/// The real-time thread stops for no resize: a feed past a smaller card
-/// writes nothing, a send past it sends silence.
-const NEEDS: (u32, u32) = (0, 0);
 
 /// Opens one send of the card's outputs (checked: consecutive, from
 /// `spec.outputs[0]`) on `model`, under `ptp` if given; gives it and its
@@ -265,7 +261,7 @@ impl Bridge {
         let back = HandBack::new(back, capacity);
         let engine = std::thread::Builder::new()
             .name("paradiso-card".into())
-            .spawn(move || run_engine(engine, Vec::new(), commands, back, NEEDS))
+            .spawn(move || run_engine(engine, Vec::new(), commands, back))
             .map_err(|error| BridgeError::Card(error.to_string()))?;
         let engine = Arc::new(Mutex::new(Some(engine)));
 
@@ -335,8 +331,11 @@ impl Bridge {
     }
 
     /// Adds a feed: its stream onto the card inputs its map names, joined
-    /// once described. [`BridgeError::Full`] past the capacity, and
-    /// [`BridgeError::Map`] for an input past the card.
+    /// once described. A card too small for the map grows first (its
+    /// outputs kept), and the feeds and sends carry on once it is attached
+    /// again. [`BridgeError::Full`] past the capacity, and
+    /// [`BridgeError::Map`] for an input past the most the card can have
+    /// (256).
     pub fn add_feed(&self, spec: FeedSpec) -> Result<FeedId, BridgeError> {
         self.ask(|answer| Request::AddFeed(spec, answer))
     }
@@ -356,9 +355,11 @@ impl Bridge {
         self.ask(|answer| Request::RemoveFeed(id, answer))
     }
 
-    /// Adds a send, opened on the clock in force (or once there is one).
-    /// [`BridgeError::Full`] past the capacity, [`BridgeError::SendOutputs`]
-    /// for outputs that are not consecutive on the card, and
+    /// Adds a send, opened on the clock in force (or once there is one). A
+    /// card too small for its outputs grows first, as for
+    /// [`Bridge::add_feed`]. [`BridgeError::Full`] past the capacity,
+    /// [`BridgeError::SendOutputs`] for outputs that are not consecutive or
+    /// past the most the card can have (256), and
     /// [`BridgeError::Send`] for an open that failed.
     pub fn add_send(&self, spec: SendSpec) -> Result<SendId, BridgeError> {
         self.ask(|answer| Request::AddSend(spec, answer))
@@ -403,7 +404,9 @@ impl Bridge {
         self.shared.channels()
     }
 
-    /// Sizes the card, waiting (up to 5 s) for the change to land.
+    /// Sizes the card, waiting (up to 5 s) for the change to land. A card
+    /// sized below what the feeds and sends need stops the bridge
+    /// ([`Stopped::Resized`]).
     pub fn set_channels(&self, inputs: u32, outputs: u32) -> Result<(), BridgeError> {
         let want = (inputs as usize, outputs as usize);
         if self.channels() == want {
@@ -561,26 +564,82 @@ impl MainThread {
             if next_pass < now {
                 next_pass = now + PASS_NS;
             }
-            self.main.card_channels = self.shared.channels();
-            self.main.housekeeping(&self.returned, now);
-            for slot in 0..self.main.receives.len() {
-                self.main.look_after(slot, now);
-            }
-            self.publish(now);
-            if let Some(stopped) = self.shared.stopped(NEEDS) {
-                let mut published = lock(&self.published);
-                published.state.stopped = Some(stopped);
-                published.events.push(Event::Stopped(stopped));
-                break;
-            }
-            let ended = lock_engine(&self.engine)
-                .as_ref()
-                .is_none_or(JoinHandle::is_finished);
-            if ended {
+            if self.pass(now) {
                 break;
             }
         }
         self.finish()
+    }
+
+    /// One pass: housekeeping, each slot looked after, the state
+    /// published. Whether the real-time thread has ended (stopped by
+    /// itself, told once).
+    fn pass(&mut self, now: i64) -> bool {
+        self.main.card_channels = self.shared.channels();
+        self.main.housekeeping(&self.returned, now);
+        for slot in 0..self.main.receives.len() {
+            self.main.look_after(slot, now);
+        }
+        self.publish(now);
+        if let Some(stopped) = self.shared.stopped() {
+            let mut published = lock(&self.published);
+            if published.state.stopped.is_none() {
+                published.state.stopped = Some(stopped);
+                published.events.push(Event::Stopped(stopped));
+            }
+            return true;
+        }
+        lock_engine(&self.engine)
+            .as_ref()
+            .is_none_or(JoinHandle::is_finished)
+    }
+
+    /// Asks the card for `to` (inputs, outputs), if given, and waits (up
+    /// to 5 s, passes going on) until the real-time thread has attached it
+    /// again with at least those.
+    fn grow(&mut self, to: Option<(u32, u32)>) -> Result<(), BridgeError> {
+        let Some((inputs, outputs)) = to else {
+            return Ok(());
+        };
+        control::set_channels(inputs, outputs).map_err(|e| BridgeError::Card(e.to_string()))?;
+        let give_up = local_now_ns() + RESIZE_NS;
+        loop {
+            let (now_in, now_out) = self.shared.channels();
+            if now_in >= inputs as usize && now_out >= outputs as usize {
+                self.main.card_channels = (now_in, now_out);
+                return Ok(());
+            }
+            let now = local_now_ns();
+            if now >= give_up {
+                return Err(BridgeError::Card(format!(
+                    "the card did not grow to {inputs} in, {outputs} out within 5 s"
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            if self.pass(local_now_ns()) {
+                return Err(gone());
+            }
+        }
+    }
+
+    /// A host's feed, the card grown for it first if it must.
+    fn add_feed(&mut self, spec: FeedSpec) -> Result<FeedId, BridgeError> {
+        self.main.room_for_feed()?;
+        let to = grow_for_feed(self.shared.channels(), &spec.map)?;
+        self.grow(to)?;
+        let result = self.main.add_feed(spec);
+        self.shared.set_needs(self.main.needs());
+        result
+    }
+
+    /// A host's send, the card grown for it first if it must.
+    fn add_send(&mut self, spec: SendSpec) -> Result<SendId, BridgeError> {
+        self.main.room_for_send()?;
+        let to = grow_for_send(self.shared.channels(), &spec.outputs)?;
+        self.grow(to)?;
+        let result = self.main.add_send(spec);
+        self.shared.set_needs(self.main.needs());
+        result
     }
 
     /// Carries out a host's request, publishes what it changed, then
@@ -589,7 +648,7 @@ impl MainThread {
         self.main.card_channels = self.shared.channels();
         match request {
             Request::AddFeed(spec, answer) => {
-                let result = self.main.add_feed(spec);
+                let result = self.add_feed(spec);
                 self.reply(answer, result);
             }
             Request::DescribeFeed(id, description, answer) => {
@@ -598,14 +657,16 @@ impl MainThread {
             }
             Request::RemoveFeed(id, answer) => {
                 let result = self.main.remove_feed(id);
+                self.shared.set_needs(self.main.needs());
                 self.reply(answer, result);
             }
             Request::AddSend(spec, answer) => {
-                let result = self.main.add_send(spec);
+                let result = self.add_send(spec);
                 self.reply(answer, result);
             }
             Request::RemoveSend(id, answer) => {
                 let result = self.main.remove_send(id);
+                self.shared.set_needs(self.main.needs());
                 self.reply(answer, result);
             }
             Request::Stop => {}

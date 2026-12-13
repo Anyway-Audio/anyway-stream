@@ -242,6 +242,28 @@ impl RtCard {
 }
 
 #[cfg(target_os = "macos")]
+/// A card that can be attached again after it changed.
+pub trait Reattach {
+    /// Attaches again; gives the counts, or why not.
+    fn reattach(&mut self) -> Reattached;
+}
+
+#[cfg(target_os = "macos")]
+impl Reattach for RtCard {
+    fn reattach(&mut self) -> Reattached {
+        match self.card.reattach() {
+            Ok(()) => {
+                self.reread();
+                let (inputs, outputs) = Card::channels(&self.card);
+                Reattached::Counts(inputs, outputs)
+            }
+            Err(AttachError::Busy { pid }) => Reattached::Busy(pid),
+            Err(_) => Reattached::Unavailable,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 /// The time read if it was, else the last good one; keeps the latest good.
 fn latest_time(read: Option<CardTime>, last: &Cell<CardTime>) -> CardTime {
     if let Some(time) = read {
@@ -448,6 +470,14 @@ pub struct Shared {
     pub stopped_pid: AtomicU32,
     /// (inputs << 32 | outputs) of a card resized under the command.
     pub stopped_counts: AtomicU64,
+    /// (inputs << 32 | outputs): what the feeds and sends needed when the
+    /// card was resized below it.
+    pub stopped_needs: AtomicU64,
+    /// Set by the main thread: the card inputs the feeds need (the highest
+    /// a feed's map names, plus one). Read when the card is attached again.
+    pub needs_inputs: AtomicU32,
+    /// Set by the main thread: the card outputs the sends need.
+    pub needs_outputs: AtomicU32,
     /// (inputs << 32 | outputs): the card's channels now.
     pub channels: AtomicU64,
     /// Times the card was attached again after it changed.
@@ -473,6 +503,9 @@ impl Shared {
             stopped: AtomicU8::new(0),
             stopped_pid: AtomicU32::new(0),
             stopped_counts: AtomicU64::new(0),
+            stopped_needs: AtomicU64::new(0),
+            needs_inputs: AtomicU32::new(0),
+            needs_outputs: AtomicU32::new(0),
             channels: AtomicU64::new(0),
             reattaches: AtomicU64::new(0),
         }
@@ -490,15 +523,31 @@ impl Shared {
         ((packed >> 32) as usize, (packed & 0xffff_ffff) as usize)
     }
 
+    /// Notes the card's (inputs, outputs) the feeds and sends need; the
+    /// real-time thread stops if the card is attached again with fewer.
+    pub fn set_needs(&self, (inputs, outputs): (u32, u32)) {
+        self.needs_inputs.store(inputs, Ordering::Relaxed);
+        self.needs_outputs.store(outputs, Ordering::Relaxed);
+    }
+
+    /// The card's (inputs, outputs) the feeds and sends need, as last noted.
+    pub fn needs(&self) -> (u32, u32) {
+        (
+            self.needs_inputs.load(Ordering::Relaxed),
+            self.needs_outputs.load(Ordering::Relaxed),
+        )
+    }
+
     /// Why the real-time thread stopped by itself, if it did.
-    pub fn stopped(&self, needs: (u32, u32)) -> Option<Stopped> {
+    pub fn stopped(&self) -> Option<Stopped> {
         match self.stopped.load(Ordering::Acquire) {
             1 => Some(Stopped::Busy(self.stopped_pid.load(Ordering::Relaxed))),
             2 => {
                 let counts = self.stopped_counts.load(Ordering::Relaxed);
+                let needs = self.stopped_needs.load(Ordering::Relaxed);
                 Some(Stopped::Resized {
                     now: ((counts >> 32) as usize, (counts & 0xffff_ffff) as usize),
-                    needs,
+                    needs: ((needs >> 32) as u32, needs as u32),
                 })
             }
             3 => Some(Stopped::Failed),
@@ -513,9 +562,11 @@ impl Shared {
                 self.stopped_pid.store(pid, Ordering::Relaxed);
                 self.stopped.store(1, Ordering::Release);
             }
-            Stopped::Resized { now, .. } => {
+            Stopped::Resized { now, needs } => {
                 let counts = ((now.0 as u64) << 32) | now.1 as u64;
                 self.stopped_counts.store(counts, Ordering::Relaxed);
+                let needs = ((needs.0 as u64) << 32) | needs.1 as u64;
+                self.stopped_needs.store(needs, Ordering::Relaxed);
                 self.stopped.store(2, Ordering::Release);
             }
             Stopped::Failed => self.stopped.store(3, Ordering::Release),
@@ -1020,7 +1071,6 @@ pub fn run_engine(
     sends: Vec<SendSlot>,
     commands: Receiver<ToEngine>,
     mut back: HandBack,
-    needs: (u32, u32),
 ) -> Engine<RtCard> {
     let shared = engine.shared.clone();
     let (numer, denom) = timebase();
@@ -1043,7 +1093,7 @@ pub fn run_engine(
             engine.send_all();
         }
         if engine.tick(local_now_ns()).is_err() {
-            if let Some(stopped) = reattach(&mut engine, needs, &shared) {
+            if let Some(stopped) = reattach(&mut engine, &shared) {
                 shared.note_stopped(stopped);
                 break;
             }
@@ -1084,20 +1134,26 @@ fn take_commands<C: CardIo, S>(
 #[cfg(target_os = "macos")]
 /// The card changed under the command: attach again, off real-time
 /// scheduling. Gives why the command must stop, if it must.
-fn reattach(engine: &mut Engine<RtCard>, needs: (u32, u32), shared: &Shared) -> Option<Stopped> {
+fn reattach(engine: &mut Engine<RtCard>, shared: &Shared) -> Option<Stopped> {
     leave_real_time();
+    let stopped = reattach_card(engine, shared);
+    if stopped.is_none() {
+        enter_real_time(shared);
+    }
+    stopped
+}
+
+#[cfg(target_os = "macos")]
+/// Attaches the card again until it is (and carries on if it holds what
+/// the feeds and sends need now, [`Shared::needs`]), or must stop.
+fn reattach_card<C: CardIo + Reattach, S>(
+    engine: &mut Engine<C, S>,
+    shared: &Shared,
+) -> Option<Stopped> {
     shared.waiting_for_card.store(true, Ordering::Relaxed);
     let stopped = loop {
-        let reattached = match engine.card.card.reattach() {
-            Ok(()) => {
-                engine.card.reread();
-                let (inputs, outputs) = Card::channels(&engine.card.card);
-                Reattached::Counts(inputs, outputs)
-            }
-            Err(AttachError::Busy { pid }) => Reattached::Busy(pid),
-            Err(_) => Reattached::Unavailable,
-        };
-        match after_reattach(reattached, needs) {
+        let reattached = engine.card.reattach();
+        match after_reattach(reattached, shared.needs()) {
             AfterStale::CarryOn => {
                 engine.reattached();
                 shared.reattaches.fetch_add(1, Ordering::Relaxed);
@@ -1109,9 +1165,6 @@ fn reattach(engine: &mut Engine<RtCard>, needs: (u32, u32), shared: &Shared) -> 
         }
     };
     shared.waiting_for_card.store(false, Ordering::Relaxed);
-    if stopped.is_none() {
-        enter_real_time(shared);
-    }
     stopped
 }
 
@@ -1215,6 +1268,9 @@ mod tests {
     struct Fake {
         line: Option<(i64, f64, f64)>,
         channels: (usize, usize),
+        /// Resized: the counts it is attached again with; until then
+        /// every write and read is stale.
+        resized: Option<(usize, usize)>,
         /// Every input write: (first frame, samples).
         writes: Vec<(u64, Vec<f32>)>,
     }
@@ -1225,6 +1281,7 @@ mod tests {
                 state: RefCell::new(Fake {
                     line: None,
                     channels: (inputs, outputs),
+                    resized: None,
                     writes: Vec::new(),
                 }),
             }
@@ -1232,6 +1289,21 @@ mod tests {
 
         fn take_writes(&self) -> Vec<(u64, Vec<f32>)> {
             std::mem::take(&mut self.state.borrow_mut().writes)
+        }
+
+        /// The card takes new counts: it is stale until attached again.
+        fn resize(&self, inputs: usize, outputs: usize) {
+            self.state.borrow_mut().resized = Some((inputs, outputs));
+        }
+    }
+
+    impl Reattach for FakeCard {
+        fn reattach(&mut self) -> Reattached {
+            let mut state = self.state.borrow_mut();
+            if let Some(channels) = state.resized.take() {
+                state.channels = channels;
+            }
+            Reattached::Counts(state.channels.0, state.channels.1)
         }
     }
 
@@ -1249,6 +1321,9 @@ mod tests {
             self.state.borrow_mut().line = Some((local_ns, frame, ratio));
         }
         fn write_input(&self, frame: u64, samples: &[f32]) -> Result<(), Stale> {
+            if self.state.borrow().resized.is_some() {
+                return Err(Stale);
+            }
             self.state
                 .borrow_mut()
                 .writes
@@ -1256,6 +1331,9 @@ mod tests {
             Ok(())
         }
         fn read_output(&self, frame: u64, out: &mut [f32]) -> Result<usize, Stale> {
+            if self.state.borrow().resized.is_some() {
+                return Err(Stale);
+            }
             let outputs = self.state.borrow().channels.1;
             for (i, row) in out.chunks_exact_mut(outputs).enumerate() {
                 for (c, sample) in row.iter_mut().enumerate() {
@@ -2206,5 +2284,151 @@ mod tests {
         assert_eq!(bench.engine.sends.capacity(), 1);
         assert!(matches!(bench.returned.try_recv(), Ok(Returned::Sends(v)) if v == [2, 3]));
         assert!(bench.returned.try_recv().is_err());
+    }
+
+    /// Ticks once a millisecond for `ms` ms, each sender keeping up and
+    /// the sends sending; a card gone stale is attached again, as the
+    /// real-time thread does. Gives why it stopped, if it did.
+    fn run_reattaching<S: Sending>(
+        bench: &mut Bench<S>,
+        ms: i64,
+        senders: &mut [&mut Sender],
+        model: &ClockModel,
+    ) -> Option<Stopped> {
+        for _ in 0..ms {
+            bench.now += MS;
+            for sender in senders.iter_mut() {
+                sender.run_to(model, bench.now);
+            }
+            if bench.engine.tick(bench.now).is_err() {
+                if let Some(stopped) = reattach_card(&mut bench.engine, &bench.shared) {
+                    return Some(stopped);
+                }
+            }
+            bench.engine.send_all();
+        }
+        None
+    }
+
+    /// [`run_reattaching`] until the line locks, at most 10 s.
+    fn settle_reattaching<S: Sending>(
+        bench: &mut Bench<S>,
+        senders: &mut [&mut Sender],
+        model: &ClockModel,
+    ) {
+        for _ in 0..10_000 {
+            assert_eq!(run_reattaching(bench, 1, senders, model), None);
+            if bench.shared.line_state.load(Ordering::Relaxed) == 2 {
+                return;
+            }
+        }
+        panic!("never locked");
+    }
+
+    #[test]
+    fn a_card_grown_for_a_new_feed_is_reattached_and_every_feed_and_send_carries_on() {
+        let model = model(0.0);
+        let capacity = Capacity { feeds: 2, sends: 1 };
+        let mut bench: Bench<FakeSend> =
+            Bench::on(FakeCard::new(6, 4), Clock::Fixed(model), capacity);
+        let media_b = MediaClock {
+            sample_rate: 48_000,
+            offset: 50_000,
+        };
+        let (wa, ra) = ring(2, 48_000);
+        let (wb, rb) = ring(2, 48_000);
+        let mut a = Sender::new(wa, MEDIA);
+        let mut b = Sender::new(wb, media_b);
+        bench.shared.set_needs((5, 4));
+        bench.command(ToEngine::Feed {
+            slot: 0,
+            feed: feed(3, ra, MEDIA),
+        });
+        let now = MEDIA.frame(model.ptp_ns(bench.now)) - 48;
+        bench.command(ToEngine::Send {
+            slot: 0,
+            send: FakeSend::new(0, 2, now),
+        });
+        settle_reattaching(&mut bench, &mut [&mut a], &model);
+
+        // A feed onto inputs 7 and 8 needs a card of 8 inputs: the card
+        // grows (its outputs kept), and goes stale under the thread.
+        let map = [Some(6), Some(7)];
+        let grown = crate::state::grow_for_feed((6, 4), &map);
+        assert_eq!(grown, Ok(Some((8, 4))));
+        bench.engine.card.resize(8, 4);
+        assert_eq!(run_reattaching(&mut bench, 1, &mut [&mut a], &model), None);
+        assert_eq!(bench.shared.reattaches.load(Ordering::Relaxed), 1);
+        assert!(!bench.shared.waiting_for_card.load(Ordering::Relaxed));
+        assert_eq!(bench.engine.card.channels(), (8, 4));
+        bench.shared.set_needs((8, 4));
+        bench.command(ToEngine::Feed {
+            slot: 1,
+            feed: feed(6, rb, media_b),
+        });
+        assert!(bench.returned.try_recv().is_err());
+
+        // Settled again: both feeds are heard where their maps say, and
+        // the send cuts the card's outputs again.
+        let before = bench.engine.sends[0].as_ref().unwrap().cuts.len();
+        settle_reattaching(&mut bench, &mut [&mut a, &mut b], &model);
+        bench.rows();
+        assert_eq!(
+            run_reattaching(&mut bench, 100, &mut [&mut a, &mut b], &model),
+            None
+        );
+        let rows = bench.rows();
+        assert!(!rows.is_empty());
+        for (frame, row) in rows {
+            let (ts_a, ts_b) = (bench.heard(frame, MEDIA), bench.heard(frame, media_b));
+            let want = [
+                0.0,
+                0.0,
+                0.0,
+                value(ts_a, 0),
+                value(ts_a, 1),
+                0.0,
+                value(ts_b, 0),
+                value(ts_b, 1),
+            ];
+            assert_eq!(row, want, "card frame {frame}");
+        }
+        let send = bench.engine.sends[0].as_ref().unwrap();
+        assert!(send.cuts.len() >= before + 100);
+        assert!(send.cuts[send.cuts.len() - 50..]
+            .iter()
+            .all(|(_, samples)| samples.iter().all(|&s| s != 0.0)));
+        assert_eq!(bench.shared.reattaches.load(Ordering::Relaxed), 1);
+        assert_eq!(bench.shared.stopped(), None);
+    }
+
+    #[test]
+    fn a_card_shrunk_below_the_needs_stops_the_bridge_with_the_counts() {
+        let model = model(0.0);
+        let capacity = Capacity { feeds: 1, sends: 1 };
+        let mut bench: Bench<FakeSend> =
+            Bench::on(FakeCard::new(8, 8), Clock::Fixed(model), capacity);
+        // The needs are read when the card is attached again, not fixed
+        // at start: a card that still holds them carries on.
+        bench.shared.set_needs((6, 4));
+        bench.engine.card.resize(6, 6);
+        assert_eq!(run_reattaching(&mut bench, 10, &mut [], &model), None);
+        assert_eq!(bench.shared.reattaches.load(Ordering::Relaxed), 1);
+        // Below them, on either side: stopped, with the counts.
+        bench.engine.card.resize(6, 2);
+        let stopped = run_reattaching(&mut bench, 10, &mut [], &model);
+        let resized = Stopped::Resized {
+            now: (6, 2),
+            needs: (6, 4),
+        };
+        assert_eq!(stopped, Some(resized));
+        assert_eq!(bench.shared.reattaches.load(Ordering::Relaxed), 1);
+        assert!(!bench.shared.waiting_for_card.load(Ordering::Relaxed));
+        assert_eq!(bench.shared.stopped(), None);
+        bench.shared.note_stopped(resized);
+        // What the bridge reads, and the needs changing after it stopped
+        // do not change what it says.
+        bench.shared.set_needs((1, 1));
+        assert_eq!(bench.shared.stopped(), Some(resized));
     }
 }

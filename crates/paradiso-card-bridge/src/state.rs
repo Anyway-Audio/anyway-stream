@@ -277,6 +277,51 @@ pub fn send_outputs(chosen: &[u16], outputs: usize) -> Result<(usize, usize), Br
     Ok((first, chosen.len()))
 }
 
+/// The most channels the card has each way.
+pub const MOST_CHANNELS: usize = 256;
+
+/// The card's (inputs, outputs) to ask for so that a feed's `map` fits a
+/// card of `card` now: none when it fits already. The inputs grow to the
+/// highest the map names, the outputs are kept; nothing shrinks. An input
+/// past the most the card can have is [`BridgeError::Map`], with
+/// [`MOST_CHANNELS`].
+pub fn grow_for_feed(
+    card: (usize, usize),
+    map: &[Option<u16>],
+) -> Result<Option<(u32, u32)>, BridgeError> {
+    let map = feed_map(map, MOST_CHANNELS)?;
+    let wants = map
+        .iter()
+        .filter(|&&input| input != NO_INPUT)
+        .map(|&input| input as usize + 1)
+        .max()
+        .unwrap_or(0);
+    Ok(grown(card, (wants, 0)))
+}
+
+/// The card's (inputs, outputs) to ask for so that a send of `outputs`
+/// fits a card of `card` now: none when it fits already. The outputs grow
+/// to its last, the inputs are kept; nothing shrinks. Outputs that are not
+/// consecutive, or past the most the card can have, are
+/// [`BridgeError::SendOutputs`].
+pub fn grow_for_send(
+    card: (usize, usize),
+    outputs: &[u16],
+) -> Result<Option<(u32, u32)>, BridgeError> {
+    let (first, channels) = send_outputs(outputs, MOST_CHANNELS)?;
+    Ok(grown(card, (0, first + channels)))
+}
+
+/// The counts a card of `card` takes to hold `wants`, if it does not.
+fn grown(card: (usize, usize), wants: (usize, usize)) -> Option<(u32, u32)> {
+    if wants.0 <= card.0 && wants.1 <= card.1 {
+        return None;
+    }
+    // The card has at least 2 each way.
+    let side = |now: usize, wants: usize| now.max(wants).clamp(2, MOST_CHANNELS) as u32;
+    Some((side(card.0, wants.0), side(card.1, wants.1)))
+}
+
 /// What the card's clock is doing, from the real-time thread's line state
 /// (0 no clock, 1 settling, 2 locked), the clock the card follows, how long
 /// it has been settling, why it might be, the PTP service's grandmaster and
@@ -344,6 +389,36 @@ mod tests {
                 inputs: 1 << 17
             })
         );
+    }
+
+    #[test]
+    fn the_card_grows_for_what_is_added_never_shrinks_and_not_past_256() {
+        // A feed: the inputs up to the highest it names, the outputs kept.
+        assert_eq!(grow_for_feed((16, 8), &[Some(3), None]), Ok(None));
+        assert_eq!(grow_for_feed((16, 8), &[Some(15)]), Ok(None));
+        assert_eq!(grow_for_feed((16, 8), &[None, Some(16)]), Ok(Some((17, 8))));
+        assert_eq!(grow_for_feed((2, 2), &[Some(255)]), Ok(Some((256, 2))));
+        assert_eq!(grow_for_feed((16, 8), &[None, None]), Ok(None));
+        assert_eq!(
+            grow_for_feed((16, 8), &[Some(0), Some(256)]),
+            Err(BridgeError::Map {
+                input: 256,
+                inputs: MOST_CHANNELS
+            })
+        );
+        // A send: the outputs up to its last, the inputs kept.
+        assert_eq!(grow_for_send((16, 8), &[6, 7]), Ok(None));
+        assert_eq!(grow_for_send((16, 8), &[8, 9]), Ok(Some((16, 10))));
+        assert_eq!(grow_for_send((4, 2), &[254, 255]), Ok(Some((4, 256))));
+        assert_eq!(
+            grow_for_send((16, 8), &[255, 256]),
+            Err(BridgeError::SendOutputs)
+        );
+        assert_eq!(
+            grow_for_send((16, 8), &[9, 8]),
+            Err(BridgeError::SendOutputs)
+        );
+        assert_eq!(grow_for_send((16, 8), &[]), Err(BridgeError::SendOutputs));
     }
 
     #[test]

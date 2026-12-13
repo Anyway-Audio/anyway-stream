@@ -374,10 +374,10 @@ pub fn run(
     let (to_engine, commands) = sync_channel(commands_room);
     let (back, returned) = sync_channel(back_room);
     let back = HandBack::new(back, capacity);
-    let needs = needs(&mapping);
+    shared.set_needs(needs(&mapping));
     let thread = std::thread::Builder::new()
         .name("paradiso-card".into())
-        .spawn(move || run_engine(engine, sends, commands, back, needs))?;
+        .spawn(move || run_engine(engine, sends, commands, back))?;
 
     let mut main = Main::new(
         Live {
@@ -513,18 +513,17 @@ fn main_loop(
 ) -> crate::Result<()> {
     let until = crate::deadline(args.seconds);
     let mut settle = SettleTimer::default();
-    let needs = needs(mapping);
     let mut events = Vec::new();
     let mut next_report = local_now_ns() + 1_000_000_000;
     let mut last_sent = vec![0u64; mapping.sends.len()];
     let mut told_refused = false;
     while !crate::stopped() && local_now_ns() < until {
-        if let Some(stopped) = shared.stopped(needs) {
+        if let Some(stopped) = shared.stopped() {
             return Err(stopped_words(&stopped).into());
         }
         if thread.is_finished() {
             // It ends on its own only for a reason it gives, or by failing.
-            return Err(match shared.stopped(needs) {
+            return Err(match shared.stopped() {
                 Some(stopped) => stopped_words(&stopped).into(),
                 None => "the card's thread ended unexpectedly".into(),
             });

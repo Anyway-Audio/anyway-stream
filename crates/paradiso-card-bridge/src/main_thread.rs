@@ -695,6 +695,29 @@ impl<N: Network> Main<N> {
             .ok_or(BridgeError::UnknownId)
     }
 
+    /// Whether there is room for one more host's feed:
+    /// [`BridgeError::Full`] when the capacity is taken.
+    pub fn room_for_feed(&self) -> Result<(), BridgeError> {
+        let free = self.receives.iter().any(|receive| receive.id.is_none());
+        if free || self.receives.len() < self.capacity.feeds {
+            return Ok(());
+        }
+        Err(BridgeError::Full {
+            capacity: self.capacity.feeds,
+        })
+    }
+
+    /// Whether there is room for one more host's send, as
+    /// [`Main::room_for_feed`].
+    pub fn room_for_send(&self) -> Result<(), BridgeError> {
+        if self.sends.iter().any(Option::is_none) || self.sends.len() < self.capacity.sends {
+            return Ok(());
+        }
+        Err(BridgeError::Full {
+            capacity: self.capacity.sends,
+        })
+    }
+
     /// Adds a host's feed in a free receive slot. It is joined on the
     /// passes that follow, once described ([`Main::look_after`]); until
     /// then it is silent, not found.
@@ -804,6 +827,29 @@ impl<N: Network> Main<N> {
         let id = host.id;
         self.sends[slot] = Some(host);
         Ok(id)
+    }
+
+    /// The card's (inputs, outputs) the feeds and sends need: the highest
+    /// input any feed's map names plus one, the highest output any send
+    /// takes plus one (0 for a side none uses).
+    pub fn needs(&self) -> (u32, u32) {
+        let inputs = self
+            .receives
+            .iter()
+            .flat_map(|receive| receive.map.iter())
+            .filter(|&&input| input != NO_INPUT)
+            .map(|&input| input as u32 + 1)
+            .max()
+            .unwrap_or(0);
+        let outputs = self
+            .sends
+            .iter()
+            .flatten()
+            .flat_map(|send| send.spec.outputs.iter())
+            .map(|&output| output as u32 + 1)
+            .max()
+            .unwrap_or(0);
+        (inputs, outputs)
     }
 
     /// Stops a host's send: the real-time thread hands it back, and it is
@@ -2209,5 +2255,44 @@ mod tests {
         assert!(!stop_waiting_for_sends(asked, asked));
         assert!(!stop_waiting_for_sends(asked, asked + SENDS_BACK_NS - 1));
         assert!(stop_waiting_for_sends(asked, asked + SENDS_BACK_NS));
+    }
+
+    #[test]
+    fn needs_follow_the_feeds_and_sends_added_and_removed() {
+        let net = FakeNet {
+            ptp: ptp(true, 1_000.0),
+            ..FakeNet::default()
+        };
+        let capacity = Capacity { feeds: 2, sends: 2 };
+        let mut b = host_bench(net, CardClock::Ptp, capacity);
+        assert_eq!(b.main.needs(), (0, 0));
+        let wide = FeedSpec {
+            description: None,
+            map: vec![Some(9), None, Some(4)],
+        };
+        let a = b.main.add_feed(wide).unwrap();
+        assert_eq!(b.main.needs(), (10, 0));
+        let c = b.main.add_feed(feed_of("C", 1)).unwrap();
+        assert_eq!(b.main.needs(), (10, 0));
+        let out = b.main.add_send(send_of("Out", &[6, 7])).unwrap();
+        assert_eq!(b.main.needs(), (10, 8));
+        b.main.add_send(send_of("Low", &[0, 1])).unwrap();
+        assert_eq!(b.main.needs(), (10, 8));
+        // What is refused needs nothing.
+        assert!(b.main.add_send(send_of("More", &[12, 13])).is_err());
+        assert_eq!(b.main.needs(), (10, 8));
+        b.main.remove_feed(a).unwrap();
+        assert_eq!(b.main.needs(), (2, 8));
+        b.main.remove_send(out).unwrap();
+        assert_eq!(b.main.needs(), (2, 2));
+        b.main.remove_feed(c).unwrap();
+        assert_eq!(b.main.needs(), (0, 2));
+        // A feed hearing nothing needs no input.
+        let silent = FeedSpec {
+            description: None,
+            map: vec![None, None],
+        };
+        b.main.add_feed(silent).unwrap();
+        assert_eq!(b.main.needs(), (0, 2));
     }
 }
