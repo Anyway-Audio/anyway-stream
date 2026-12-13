@@ -91,40 +91,52 @@ impl Browser {
     }
 
     /// Waits at most 50 ms for a SAP announcement, then appends everything
-    /// new from both sources.
+    /// new from both sources, including SAP sessions not heard for
+    /// [`EXPIRY_NS`](crate::discovery::EXPIRY_NS).
     pub fn poll(&mut self, events: &mut Vec<BrowseEvent>) -> io::Result<()> {
         match &self.sap {
             None => std::thread::sleep(Duration::from_millis(50)),
             Some(socket) => {
                 let mut buf = [0u8; 4096];
-                match socket.recv_from(&mut buf) {
-                    Ok((length, _)) => {
-                        match self.directory.handle_packet(&buf[..length], local_now_ns()) {
-                            Some(Event::Added(session)) => {
-                                for stream in session.streams {
-                                    events.push(BrowseEvent::Found {
-                                        stream,
-                                        from: session.origin,
-                                        via: Via::Sap,
-                                    });
-                                }
-                            }
-                            Some(Event::Removed(session)) => events.push(BrowseEvent::Lost {
-                                name: session.name().to_string(),
-                                via: Via::Sap,
-                            }),
-                            None => {}
-                        }
-                    }
-                    Err(error) if net::is_timeout(&error) => {}
+                let packet = match socket.recv_from(&mut buf) {
+                    Ok((length, _)) => Some(length),
+                    Err(error) if net::is_timeout(&error) => None,
                     Err(error) => return Err(error),
-                }
+                };
+                self.take_sap(packet.map(|length| &buf[..length]), local_now_ns(), events);
             }
         }
         while let Some(event) = self.ravenna.as_ref().and_then(|r| r.next_event()) {
             self.take_ravenna(event, events);
         }
         Ok(())
+    }
+
+    /// Takes what SAP brought by `now_ns`, local time: a packet, if one
+    /// arrived, and the sessions that have stopped announcing.
+    fn take_sap(&mut self, packet: Option<&[u8]>, now_ns: i64, events: &mut Vec<BrowseEvent>) {
+        match packet.and_then(|packet| self.directory.handle_packet(packet, now_ns)) {
+            Some(Event::Added(session)) => {
+                for stream in session.streams {
+                    events.push(BrowseEvent::Found {
+                        stream,
+                        from: session.origin,
+                        via: Via::Sap,
+                    });
+                }
+            }
+            Some(Event::Removed(session)) => events.push(BrowseEvent::Lost {
+                name: session.name().to_string(),
+                via: Via::Sap,
+            }),
+            None => {}
+        }
+        for session in self.directory.expire(now_ns) {
+            events.push(BrowseEvent::Lost {
+                name: session.name().to_string(),
+                via: Via::Sap,
+            });
+        }
     }
 
     fn take_ravenna(&mut self, event: RavennaEvent, events: &mut Vec<BrowseEvent>) {
@@ -190,6 +202,8 @@ mod tests {
     use paradiso_proto::pcm::Encoding;
     use paradiso_proto::sdp::RefClock;
 
+    use crate::discovery::EXPIRY_NS;
+
     fn browser() -> Browser {
         Browser {
             sap: None,
@@ -228,6 +242,41 @@ mod tests {
             sdp: String::new(),
             streams: vec![stream(stream_name)],
         }
+    }
+
+    fn sdp(name: &str, origin: Ipv4Addr) -> String {
+        format!(
+            "v=0\r\no=- 77 1 IN IP4 {origin}\r\ns={name}\r\nc=IN IP4 239.69.0.5/32\r\n\
+             t=0 0\r\nm=audio 5004 RTP/AVP 97\r\na=rtpmap:97 L24/48000/2\r\na=ptime:1\r\n"
+        )
+    }
+
+    fn announce(name: &str, origin: Ipv4Addr) -> Vec<u8> {
+        let text = sdp(name, origin);
+        sap::write(false, sap::id_hash(&text), origin, &text)
+    }
+
+    #[test]
+    fn a_sap_session_that_stops_announcing_is_lost() {
+        let origin = Ipv4Addr::new(192, 0, 2, 5);
+        let mut browser = browser();
+        let mut events = Vec::new();
+        browser.take_sap(Some(&announce("Stage", origin)), 0, &mut events);
+        assert!(matches!(events.as_slice(), [BrowseEvent::Found { .. }]));
+        events.clear();
+        // Heard again a little later, then silent.
+        browser.take_sap(Some(&announce("Stage", origin)), 1_000, &mut events);
+        browser.take_sap(None, EXPIRY_NS + 1_000, &mut events);
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(browser.sap_sessions(), 1);
+        browser.take_sap(None, EXPIRY_NS + 1_001, &mut events);
+        assert!(matches!(
+            events.as_slice(),
+            [BrowseEvent::Lost { name, via: Via::Sap }] if name == "Stage"
+        ));
+        assert_eq!(browser.sap_sessions(), 0);
+        assert!(browser.find("stage").is_none());
+        assert!(browser.heard().is_empty());
     }
 
     #[test]
