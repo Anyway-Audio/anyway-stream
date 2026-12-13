@@ -1095,6 +1095,11 @@ struct InputSource {
     source: CaptureSource,
 }
 
+/// How an error the input device reports is printed.
+fn input_error_line(error: &str) -> String {
+    format!("audio device: {error}")
+}
+
 /// The device channels a stream of `channels` sends: in order, and the
 /// first where the device has too few, so that a mono device feeds every
 /// channel.
@@ -1192,7 +1197,10 @@ fn send(
             channels as usize,
         )),
         Source::Input { device, delay_ms } => {
-            let input = audio::Input::open(device.as_deref())?;
+            // Printed as the device reports them, fatal or passing.
+            let input = audio::Input::open_reporting(device.as_deref(), |error| {
+                eprintln!("{}", input_error_line(error))
+            })?;
             eprintln!("Capturing from {}", input.description);
             let source = CaptureSource::new(
                 input.reader(),
@@ -1309,6 +1317,14 @@ fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_input_device_error_is_printed_as_it_always_was() {
+        assert_eq!(
+            input_error_line("the device was unplugged"),
+            "audio device: the device was unplugged"
+        );
+    }
 
     #[test]
     fn an_input_sends_its_channels_in_order_and_a_mono_one_on_every_channel() {
