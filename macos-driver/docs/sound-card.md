@@ -1200,6 +1200,30 @@ and sends timed as the library times them show the 3 ms pass and the
 apart, every frame written once) for a primed send added, a send removed,
 and the first send taking the pace from the loop's own millisecond.
 
+**A send taken a pass late, and the primed packet's stamp.** A primed send
+that the real-time thread takes a pass or more after its prime, in a slot
+after a running send, would have stayed that many packets behind it (one
+packet a pass each) until the library's 100 ms resync. Now a send whose
+packet left a whole packet late or more sends its next ones in the same
+pass, as they are already due, up to four more a pass: it is back on the
+running sends' packet times within a pass or two, and no packet leaves
+before its time (tests with the hand-over one, two and five passes after
+the prime, in a slot above and below the running send). The primed packet
+was stamped with its own frame while the packets after it carry the card's
+output from 144 frames back, so the RTP timestamp stepped back 96 frames at
+every send's start and reopen; it is stamped as they are now (a test on
+loopback with a real session: one packet, then the next a sequence number
+and 48 frames on). `live_patch` now also prints, for each send but A, how
+much later than A's packet of the same RTP timestamp its packets were
+heard, on sockets of its own. A third run as above: the bench exact
+2,166,183, zero 1,504 (all in its first 21 ms), wrong = stray 713,337, all
+within feed B's three spans, input frames missing 0, the owner's lead at
+least 91 frames; B (three times), D and C read a median of +7 to +35 µs
+after A in every second (a send a packet behind would read about
++1,000 µs), and no packet failed to match one of A's. The largest single
+readings, up to 60 ms either way, come from the listening threads' own
+scheduling.
+
 **The card's grow.** At 72 s, after the bench had ended, with send A and
 feed A running, the example added send C on outputs 9-10 to the card of 4
 outputs. The card was attached again with 10 outputs 225 ms after the

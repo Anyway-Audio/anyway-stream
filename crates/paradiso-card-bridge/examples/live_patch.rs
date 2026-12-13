@@ -24,8 +24,13 @@
 //! Every action is printed with the time since the start and the Unix time.
 //! Once a second it prints a plain status line from [`BridgeState`]: the
 //! clock, whether it is locked, resyncs, each feed's packets, lost and late
-//! (or why it is silent) and each send's packets. It stops after
-//! `--seconds` (70 by default).
+//! (or why it is silent) and each send's packets, and, for each send but A,
+//! how much later than A's packet of the same RTP timestamp its packets
+//! were heard (read here on ordinary threads, from sockets of this
+//! program's own joined to each send's group): a send that ran a packet
+//! behind A would read about +1000 us, and one whose timestamps stepped
+//! would have packets no packet of A matches. It stops after `--seconds`
+//! (70 by default).
 
 #[cfg(not(target_os = "macos"))]
 fn main() {
@@ -43,10 +48,14 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 mod mac {
+    use std::collections::HashMap;
     use std::net::Ipv4Addr;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::Arc;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+    use paradiso::net::{self, local_now_ns};
     use paradiso::proto::sdp::StreamInfo;
     use paradiso_card::Card;
     use paradiso_card_bridge::bridge::Bridge;
@@ -134,6 +143,129 @@ mod mac {
         start: Instant,
         sends: Vec<(&'static str, SendId)>,
         loops: Vec<Looped>,
+        heard: Heard,
+    }
+
+    /// One packet heard: the send's name, its RTP timestamp, when it came
+    /// (local nanoseconds).
+    type Packet = (&'static str, u32, i64);
+
+    /// Each send's packets as heard on the network, set against send A's.
+    struct Heard {
+        interface: Ipv4Addr,
+        packets: Sender<Packet>,
+        from: Receiver<Packet>,
+        /// Each listening send's stop flag, by name.
+        listening: Vec<(&'static str, Arc<AtomicBool>)>,
+        /// When each of A's recent packets came, by timestamp.
+        a: HashMap<u32, i64>,
+        /// Other sends' packets not yet matched with A's.
+        waiting: Vec<Packet>,
+        /// This second's, by send: how much later than A's each came (ns),
+        /// and how many no packet of A matched.
+        after_a: Vec<(&'static str, Vec<i64>, u64)>,
+    }
+
+    impl Heard {
+        fn new(interface: Ipv4Addr) -> Heard {
+            let (packets, from) = mpsc::channel();
+            Heard {
+                interface,
+                packets,
+                from,
+                listening: Vec::new(),
+                a: HashMap::new(),
+                waiting: Vec::new(),
+                after_a: Vec::new(),
+            }
+        }
+
+        /// Listens to send `name`'s stream, on a thread of its own.
+        fn listen(&mut self, name: &'static str, stream: &StreamInfo) {
+            let stop = Arc::new(AtomicBool::new(false));
+            self.listening.push((name, stop.clone()));
+            let (group, port, interface) = (stream.destination, stream.port, self.interface);
+            let packets = self.packets.clone();
+            std::thread::spawn(move || {
+                let Ok(socket) = net::open_receiver(group, port, interface, true) else {
+                    return;
+                };
+                let mut buf = [0u8; 1500];
+                while !stop.load(Ordering::Relaxed) {
+                    if let Ok(n) = socket.recv(&mut buf) {
+                        let at = local_now_ns();
+                        if n >= 12 {
+                            let stamp = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                            let _ = packets.send((name, stamp, at));
+                        }
+                    }
+                }
+            });
+        }
+
+        fn stop(&mut self, name: &str) {
+            for (_, stop) in self.listening.iter().filter(|(n, _)| *n == name) {
+                stop.store(true, Ordering::Relaxed);
+            }
+            self.listening.retain(|(n, _)| *n != name);
+        }
+
+        /// Takes what was heard, and matches what it can with A's.
+        fn take(&mut self) {
+            let now = local_now_ns();
+            while let Ok(packet) = self.from.try_recv() {
+                match packet.0 {
+                    "A" => {
+                        self.a.insert(packet.1, packet.2);
+                    }
+                    _ => self.waiting.push(packet),
+                }
+            }
+            self.a.retain(|_, at| now - *at < 2_000_000_000);
+            let (a, after_a) = (&self.a, &mut self.after_a);
+            self.waiting.retain(|&(name, stamp, at)| {
+                let matched = a.get(&stamp);
+                // Given up 200 ms after it came.
+                if matched.is_none() && now - at < 200_000_000 {
+                    return true;
+                }
+                let row = match after_a.iter().position(|(n, ..)| *n == name) {
+                    Some(row) => row,
+                    None => {
+                        after_a.push((name, Vec::new(), 0));
+                        after_a.len() - 1
+                    }
+                };
+                match matched {
+                    Some(a_at) => after_a[row].1.push(at - a_at),
+                    None => after_a[row].2 += 1,
+                }
+                false
+            });
+        }
+
+        /// This second's, in words; then forgotten.
+        fn line(&mut self) -> String {
+            let mut line = String::new();
+            for (name, after, unmatched) in &mut self.after_a {
+                after.sort_unstable();
+                if let (Some(most), false) =
+                    (after.iter().max_by_key(|d| d.abs()), after.is_empty())
+                {
+                    line += &format!(
+                        " | {name} after A: median {:+.0} us, most {:+.0} us, {} packets",
+                        after[after.len() / 2] as f64 / 1e3,
+                        *most as f64 / 1e3,
+                        after.len()
+                    );
+                }
+                if *unmatched > 0 {
+                    line += &format!(" | {name}: {unmatched} packets no packet of A matches");
+                }
+            }
+            self.after_a.clear();
+            line
+        }
     }
 
     fn stamp(start: Instant) -> String {
@@ -165,6 +297,9 @@ mod mac {
                 })
                 .map_err(|e| format!("send {name}: {e}"))?;
             self.sends.push((name, id));
+            if let Some(stream) = self.bridge.send_description(id) {
+                self.heard.listen(name, &stream);
+            }
             self.say(format!(
                 "added send {name} from outputs {}",
                 shown.join(",")
@@ -182,6 +317,7 @@ mod mac {
                 .remove_send(id)
                 .map_err(|e| format!("send {name}: {e}"))?;
             self.loops.retain(|looped| looped.send != id);
+            self.heard.stop(name);
             self.say(format!("removed send {name} ({packets} packets sent)"));
             Ok(())
         }
@@ -379,6 +515,9 @@ mod mac {
             ));
             let id = added.map_err(|e| format!("send C: {e}"))?;
             self.sends.push(("C", id));
+            if let Some(stream) = self.bridge.send_description(id) {
+                self.heard.listen("C", &stream);
+            }
             let (i, o) = self.bridge.channels();
             self.say(format!(
                 "added send C from outputs 9,10; the card is {i} in, {o} out"
@@ -539,6 +678,7 @@ mod mac {
             start,
             sends: Vec::new(),
             loops: Vec::new(),
+            heard: Heard::new(args.interface),
         };
         run.say(format!(
             "bridge started on {:?}, domain {}",
@@ -555,6 +695,7 @@ mod mac {
         let mut result = Ok(());
         while run.start.elapsed() < end {
             run.say_events();
+            run.heard.take();
             if let Err(error) = run.follow_sends() {
                 result = Err(error);
                 break;
@@ -572,7 +713,8 @@ mod mac {
             if now >= Duration::from_secs(next_status) {
                 next_status = now.as_secs() + 1;
                 let state = run.bridge.state();
-                run.say(run.status_line(&state));
+                let heard = run.heard.line();
+                run.say(run.status_line(&state) + &heard);
                 if state.stopped.is_some() {
                     break;
                 }
