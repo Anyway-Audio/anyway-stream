@@ -86,27 +86,48 @@ mixer. Piece 1 is #45.
 For Cielo's send side. The next release of `paradiso` (with
 `paradiso-proto` and `paradiso-audio`) carries these:
 
-- `SendConfig` gains `session_id: Option<u64>`. A struct literal must add
-  `session_id: None` to keep today's derived id. Two callers outside this
-  branch must follow: `tools/paradiso-cli/src/mac_card.rs` on `main`
-  (`open_sends`, macOS only: it does not build on macOS until it does),
-  and `crates/paradiso-card-bridge` on #45, whose `open_send` must pass
-  `spec.session_id`.
-- `SendError` gains `NoLock`, `Domain { asked, service }` and
-  `SessionId(u64)`; a `match` over it without a catch-all must add them.
+- `SendConfig` gains `session_id: Option<u64>` and is now
+  `#[non_exhaustive]`, so it can no longer be built by a struct literal
+  outside `paradiso`. Build it with `SendConfig::new(name, channels)`
+  (destination `None`, port 5004, domain 0, session id `None`: what
+  callers got before), then set fields. It has no `Default`: a name and a
+  channel count have no honest default. Callers that must follow:
+  - `tools/paradiso-cli/src/mac_card.rs` (`open_sends`, macOS only), on
+    this branch: it was given `session_id: None` (32819d9), and must now
+    move to `SendConfig::new`; until it does, the macOS build fails.
+  - `crates/paradiso-card-bridge` on #45: its `open_send` must use
+    `SendConfig::new` and pass `spec.session_id`.
+  - Cielo: `crates/cielo/src/runner.rs` and
+    `crates/cielo/tests/whole_engine.rs` build `SendConfig` by literal.
+- `SendError` is `#[non_exhaustive]` and gains `NoLock`,
+  `Domain { asked, service }`, `SessionId(u64)` and `Capture(String)`; a
+  `match` over it needs a catch-all arm.
 - `SendSession::open` now refuses a PTP service that is not locked
   (`NoLock`) or follows another domain than `SendConfig::domain`
   (`Domain`); see `send_session::check_clock`. Callers that wait for a
   lock first, as the command and the Mac card do, are unaffected.
+- A kept session id keeps a stream's session only from the same origin
+  address (the sender's interface): from another address it is a
+  different session to receivers. Whether the caller should also give
+  the origin address is a question for the owner.
 
 Added, not breaking: `PtpService::domain`, `Clone for CaptureReader`,
-`capture::CaptureSource` (with `take_margin_ms`, which the command's
-status line needs, beside the brief's `take_peak` and `correction_ppm`)
-and `DEFAULT_CAPTURE_DELAY_MS`, `net::LinkKind` and `net::link_kind`,
-`paradiso_audio::Input`.
+`capture::CaptureSource` (with `take_margin_ms` and `mismatched_packets`,
+which the command's status line uses, beside the brief's `take_peak` and
+`correction_ppm`) and `DEFAULT_CAPTURE_DELAY_MS`, `net::LinkKind`
+(`#[non_exhaustive]`) and `net::link_kind`, `paradiso_audio::Input` (with
+`open_reporting` and `passing_errors`).
 
-Still to do on the bench Mac: `link_kind` there is type-checked only.
-Its Wi-Fi address must read `Wireless` and the wired adapter's `Wired`.
+**`link_kind` on macOS is unverified** until it is run on the bench Mac.
+It has been type-checked, never run, and its media constants
+(`IFM_NMASK`, `IFM_IEEE80211`) are not checked against the SDK. If a
+Mac's Wi-Fi interface reports Ethernet media (such as "autoselect"), as
+it may, its Wi-Fi reads `Wired`, and a send that should be refused on
+Wi-Fi goes out over it. To check, on the bench Mac:
+
+    cargo test -p paradiso --lib link_kind_of_every_interface -- --ignored --nocapture
+
+The Wi-Fi interface must read `Wireless` and the wired adapter `Wired`.
 
 ## Next, in order
 
