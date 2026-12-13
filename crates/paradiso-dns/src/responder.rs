@@ -18,7 +18,8 @@
 //!   "Name (3)"; the host name `amp-1.local` becomes `amp-1-2.local`,
 //!   then `amp-1-3.local` (§9). Each rename is reported as an event
 //!   ([`ResponderEvent::Renamed`], [`ResponderEvent::HostRenamed`]). A
-//!   conflict after announcing sends the name back to probing (§9).
+//!   conflict after announcing has the name checked again, still answered
+//!   (see "Departures from the RFCs" below).
 //! * It answers questions for its records: PTR answers carry SRV, TXT
 //!   and the host's addresses as additional records (RFC 6763 §12);
 //!   shared answers wait 20 to 120 ms and are aggregated, unique ones go
@@ -51,12 +52,56 @@
 //!   §8.1: more than thirty conflicts within five minutes make its probe
 //!   attempts wait fifteen seconds, until a minute passes with no
 //!   conflict for it. Three probes an attempt: at most 12 probes a
-//!   minute for the name, however the conflicts are spaced.
-//! * A conflict for a name we hold sends it back to probing (§9). For
-//!   the host name, its services go on answering meanwhile: the name,
-//!   and so their SRV target, is unchanged unless the probes lose.
+//!   minute for the name's rename attempts.
+//! * Both rules pace rename attempts, and the checks of a held name
+//!   (below); neither ever leaves a held name unanswered.
 //! * Unicast replies are rate limited (see [`ResponderLimits`]), so that
 //!   a forged source address cannot turn this host into a reflector.
+//!   The price: under a flood from many forged sources, a real legacy
+//!   resolver gets nothing (none of 10 answered among 1000 forged
+//!   addresses in a second); see [`ResponderLimits`].
+//!
+//! # Departures from the RFCs
+//!
+//! **A name we hold is defended while it is checked again.** RFC 6762
+//! §9 has a responder that receives a conflicting record for a name it
+//! holds "immediately reset its conflicted unique record to probing
+//! state", so that the name goes unanswered until the probes are done.
+//! Then a single forged packet a second keeps a host's address
+//! unanswered nearly all the time (measured before this change: answered
+//! 1.5 % of the time), and no new browser can reach its services. So:
+//!
+//! * A conflicting record for a name we hold (the host's or a service's)
+//!   starts a check: three probes, as §8.1, while the name's records go
+//!   on being answered and defended and its announcements stand.
+//! * The check is contested, and the name given up (renamed, and for the
+//!   host name the services' SRV held for the new one), only if a
+//!   conflicting record comes while its probes are out (from the first
+//!   probe until 250 ms after the third: a real owner answers our probes,
+//!   §8.1), or we lose a simultaneous probe (§8.2). Uncontested, the name
+//!   is announced once more (cache-flush), to put right the caches the
+//!   conflicting record reached.
+//! * While a check runs, or within 5 s of the last one beginning, a
+//!   conflicting record is counted for the rate rules and starts nothing:
+//!   at most 3 probes each 5 s for a held name (36 a minute), and one
+//!   announcement each 5 s.
+//! * The rate rules above may delay a check (up to 15 s), but the name is
+//!   answered meanwhile.
+//! * A new name (first registered, or after a rename) is still not
+//!   answered until its probes are done (§8.1).
+//!
+//! The cost: if another host really owns the name, it answers our first
+//! check, so we go on using its name for at most about 750 ms after its
+//! first conflicting record (one probe window and its reply), or, if a
+//! check began within the last 5 s, that and up to 5 s more; while the
+//! rate rules slow us, up to 15 s more again.
+//!
+//! Measured: a forged conflict every 1 s, 10 s or 10.5 s for ten
+//! minutes leaves the address and every service record answered 100 %
+//! of the time; we send at most 21, 19 and 18 probes a minute, and at
+//! most 7 announcements a minute. An attacker kept under both rate rules
+//! (a conflict every 10.5 s, 29 in five minutes) makes us send about 18
+//! probes a minute for as long as it goes on.
 //!
 //! The driver's duties, because only it can see the sockets:
 //!
@@ -307,6 +352,12 @@ const LONG_CONFLICTS: usize = 31;
 const LONG_WINDOW: u64 = 300_000;
 const LONG_QUIET: u64 = 60_000;
 const LONG_SLOW_PROBE: u64 = 15_000;
+/// A held name is checked again at most once each five seconds, however
+/// often conflicting records come: so that spoofed records cannot make
+/// us probe faster than 3 probes each 5 s (36 a minute) for a name we
+/// hold; and a real owner, which answers the first check, is put up with
+/// for no longer than this and the check itself.
+const VERIFY_SPACING: u64 = 5000;
 /// A record is multicast at most once a second on an interface (§6)...
 const MULTICAST_INTERVAL: u64 = 1000;
 /// ...or every 250 ms when defending a name against a probe (§6).
@@ -679,6 +730,7 @@ pub struct Dropped {
 }
 
 /// How much a responder holds now, by bound: see [`Responder::held`].
+/// Diagnostic: fields may be added, none removed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Held {
@@ -713,6 +765,11 @@ enum Phase {
     Announcing { sent: u8, at: u64 },
     /// Announced; answered and defended.
     Live,
+    /// A name we hold, checked again after a conflicting record: still
+    /// answered and defended, while `sent` probes have gone and the next
+    /// step is at `at`. See "Departures from the RFCs" in the module
+    /// documentation.
+    Verifying { sent: u8, at: u64 },
     /// A service announced, whose host name is changing: still answered
     /// and defended, but for its SRV, which waits for the new host name
     /// to be won, then goes out with it (cache-flush, §10.2).
@@ -722,12 +779,17 @@ enum Phase {
 impl Phase {
     /// Whether the name is ours: its records answered and defended.
     fn published(self) -> bool {
-        matches!(self, Phase::Announcing { .. } | Phase::Live | Phase::Held)
+        matches!(
+            self,
+            Phase::Announcing { .. } | Phase::Live | Phase::Held | Phase::Verifying { .. }
+        )
     }
 
     fn due(self) -> Option<u64> {
         match self {
-            Phase::Probing { at, .. } | Phase::Announcing { at, .. } => Some(at),
+            Phase::Probing { at, .. }
+            | Phase::Announcing { at, .. }
+            | Phase::Verifying { at, .. } => Some(at),
             Phase::Probed | Phase::Live | Phase::Held => None,
         }
     }
@@ -749,6 +811,8 @@ struct Claim {
     slow: bool,
     /// ...until [`LONG_QUIET`] passes after this, its last conflict.
     last_conflict: u64,
+    /// When the last check of the name, held, began.
+    verified_at: Option<u64>,
 }
 
 impl Claim {
@@ -761,6 +825,7 @@ impl Claim {
             conflicts: VecDeque::new(),
             slow: false,
             last_conflict: 0,
+            verified_at: None,
         }
     }
 
@@ -1326,7 +1391,8 @@ impl Responder {
     }
 
     /// How much is held now, against each bound: for a driver's
-    /// diagnostics, and for tests of the bounds.
+    /// diagnostics, and for tests of the bounds. Diagnostic only: [`Held`]
+    /// is non-exhaustive, and its fields may grow but will not go away.
     pub fn held(&self) -> Held {
         Held {
             services: self.services.iter().flatten().count(),
@@ -2208,8 +2274,8 @@ impl Responder {
                             renames.push(owner);
                         }
                     }
-                    // §9: announced, a unique record of the same name, type
-                    // and class with other data is.
+                    // §9: held (being checked again too), a unique record
+                    // of the same name, type and class with other data is.
                     Some(_) => {
                         let types: &[u16] = if owner == 0 {
                             &[TYPE_A, TYPE_NSEC]
@@ -2241,18 +2307,37 @@ impl Responder {
             self.conflict(now, owner);
             self.rename(owner, now);
         }
-        // RFC 6762 §9: a conflicting record for a name we hold resets it
-        // to probing at once (§9 asks no more of a held name, and nothing
-        // less). The probes are the check that §9 relies on: a stale echo
-        // of an old record goes unanswered and we keep the name; a host
-        // that holds it answers (§8.1), and only then is it given up. The
-        // name is unchanged meanwhile, so services naming the host go on
-        // answering, their SRV target still right.
+        // RFC 6762 §9 resets a name we hold to probing on a conflicting
+        // record. Departing from it (see the module documentation), the
+        // name is checked again while still answered and defended: three
+        // probes, as §8.1. The check is contested, and the name given
+        // up, only if a conflicting record comes while its probes are out
+        // (a real owner answers them, §8.1) or we lose a simultaneous
+        // probe (§8.2). Uncontested, the name is announced once more.
+        // While a check runs, or within VERIFY_SPACING of the last one
+        // beginning, a conflict is counted and starts nothing.
         for owner in reprobes {
             self.conflict(now, owner);
-            let start = self.probe_start(now, Some(owner));
-            if let Some(claim) = self.claim_mut(owner) {
-                claim.set(interface, Phase::Probing { sent: 0, at: start });
+            let Some(claim) = self.claim(owner) else {
+                continue;
+            };
+            match claim.phase(interface) {
+                Some(Phase::Verifying { sent: 0, .. }) => {}
+                Some(Phase::Verifying { .. }) => self.rename(owner, now),
+                _ => {
+                    let spaced = claim
+                        .verified_at
+                        .is_none_or(|at| now.saturating_sub(at) >= VERIFY_SPACING);
+                    if !spaced {
+                        continue;
+                    }
+                    // Paced by the rate rules, but answered meanwhile.
+                    let start = self.probe_start(now, Some(owner));
+                    if let Some(claim) = self.claim_mut(owner) {
+                        claim.verified_at = Some(now);
+                        claim.set(interface, Phase::Verifying { sent: 0, at: start });
+                    }
+                }
             }
         }
     }
@@ -2268,7 +2353,10 @@ impl Responder {
                 continue;
             };
             for (_, phase) in &mut service.claim.phases {
-                if matches!(phase, Phase::Announcing { .. } | Phase::Live) {
+                if matches!(
+                    phase,
+                    Phase::Announcing { .. } | Phase::Live | Phase::Verifying { .. }
+                ) {
                     *phase = Phase::Held;
                     held.push(slot + 1);
                 }
@@ -2570,6 +2658,13 @@ impl Responder {
         if order == Ordering::Equal {
             return true;
         }
+        // Checking a held name again, with our probes out, and losing a
+        // simultaneous probe (§8.2): the check is contested; given up.
+        if matches!(phase, Phase::Verifying { sent: 1.., .. }) && order == Ordering::Less {
+            self.conflict(now, owner);
+            self.rename(owner, now);
+            return true;
+        }
         let defense: Vec<Ref> = Self::kinds(owner)
             .iter()
             .filter(|k| k.unique())
@@ -2692,20 +2787,31 @@ impl Responder {
     fn tick_interface(&mut self, interface: IfIndex, now: u64) {
         let owners = self.present();
         // Probes due, by owner.
-        let mut probing: Vec<(usize, u8)> = Vec::new();
+        let mut probing: Vec<(usize, u8, bool)> = Vec::new();
         let mut probes: Vec<(Question, Vec<Record>)> = Vec::new();
         for &owner in &owners {
-            let Some(Phase::Probing { sent, at }) =
-                self.claim(owner).and_then(|c| c.phase(interface))
-            else {
-                continue;
+            let (sent, at, verifying) = match self.claim(owner).and_then(|c| c.phase(interface)) {
+                Some(Phase::Probing { sent, at }) => (sent, at, false),
+                Some(Phase::Verifying { sent, at }) => (sent, at, true),
+                _ => continue,
             };
             if at > now {
                 continue;
             }
             if sent >= PROBES {
+                // Probed; or checked, uncontested: announced once more
+                // (cache-flush), to put right caches the conflicting
+                // record reached.
+                let next = if verifying {
+                    Phase::Announcing {
+                        sent: ANNOUNCEMENTS - 1,
+                        at: now,
+                    }
+                } else {
+                    Phase::Probed
+                };
                 if let Some(claim) = self.claim_mut(owner) {
-                    claim.set(interface, Phase::Probed);
+                    claim.set(interface, next);
                 }
                 continue;
             }
@@ -2717,20 +2823,21 @@ impl Responder {
                     Question::new(name, TYPE_ANY),
                     self.proposals(owner, interface),
                 ));
-                probing.push((owner, sent));
+                probing.push((owner, sent, verifying));
             }
         }
         let queued = self.send_probes(interface, probes, now);
-        for ((owner, sent), queued) in probing.into_iter().zip(queued) {
+        for ((owner, sent, verifying), queued) in probing.into_iter().zip(queued) {
             if queued {
+                let sent = sent.saturating_add(1);
+                let at = later(now, PROBE_INTERVAL);
+                let next = if verifying {
+                    Phase::Verifying { sent, at }
+                } else {
+                    Phase::Probing { sent, at }
+                };
                 if let Some(claim) = self.claim_mut(owner) {
-                    claim.set(
-                        interface,
-                        Phase::Probing {
-                            sent: sent.saturating_add(1),
-                            at: later(now, PROBE_INTERVAL),
-                        },
-                    );
+                    claim.set(interface, next);
                 }
             }
         }

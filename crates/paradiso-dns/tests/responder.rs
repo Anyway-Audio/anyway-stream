@@ -1857,12 +1857,23 @@ fn unicast_budget_counts_packets() {
     assert!(r.dropped().unicast > 0);
 }
 
+/// What one attack on the host name left.
+struct Attack {
+    /// Fractions of the queries whose reply held the host's A (for the
+    /// current host name), the PTR, the TXT and the SRV (the SRV counted
+    /// only while the host name is unchanged).
+    answered: [f64; 4],
+    /// When we probed the host name.
+    probes: Vec<u64>,
+    /// When we multicast a response.
+    multicast: Vec<u64>,
+    renamed: bool,
+}
+
 /// One attack on the host name: a conflicting A record every `period`
-/// ms for `length` ms, with legacy queries every 250 ms for the PTR, TXT
-/// and SRV. Returns the fractions of queries whose reply held each (the
-/// SRV counted only while the host name is unchanged), and the times of
-/// our probes for the host name.
-fn host_attack(seed: u64, period: u64, length: u64) -> ([f64; 3], Vec<u64>, bool) {
+/// ms for `length` ms, with a legacy query every 100 ms for the host's
+/// A, the PTR, the TXT and the SRV.
+fn host_attack(seed: u64, period: u64, length: u64) -> Attack {
     let (mut r, start) = live(seed);
     let host = name("amp-1.local");
     let conflict = response_from_other(vec![Record::new(
@@ -1870,68 +1881,90 @@ fn host_attack(seed: u64, period: u64, length: u64) -> ([f64; 3], Vec<u64>, bool
         HOST_TTL,
         RecordData::A(Ipv4Addr::new(192, 0, 2, 99)),
     )]);
-    let ask = query(vec![
-        Question::new(name("_oca._tcp.local"), TYPE_PTR),
-        Question::new(instance(), TYPE_TXT),
-        Question::new(instance(), TYPE_SRV),
-    ]);
-    let (mut ptr, mut txt, mut srv, mut asked, mut asked_same) = (0, 0, 0, 0, 0);
+    let mut counts = [0u32; 4];
+    let (mut asked, mut asked_same) = (0u32, 0u32);
     let mut probes = Vec::new();
-    let note = |sent: &[(u64, Transmit)], probes: &mut Vec<u64>| {
+    let mut multicast = Vec::new();
+    let note = |sent: &[(u64, Transmit)], probes: &mut Vec<u64>, multicast: &mut Vec<u64>| {
         for (at, t) in sent {
             let m = parse(t);
             if is_probe_for(&m, &host) {
                 probes.push(*at);
+            }
+            if m.response && t.to == group() {
+                multicast.push(*at);
             }
         }
     };
     let mut now = start;
     let mut step = 0u64;
     while now < start + length {
-        let next = now + 250;
+        let next = now + 100;
         let sent = run(&mut r, now, next - 1);
-        note(&sent, &mut probes);
+        note(&sent, &mut probes, &mut multicast);
         now = next;
         step += 1;
         if (now - start) % period == 0 {
             r.handle(IF, asker(5353), &conflict, now);
         }
         let from = SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::new(198, 51, 100, (step % 200) as u8),
+            Ipv4Addr::new(198, 51, (step % 2) as u8 + 100, (step / 2 % 250) as u8),
             40000,
         ));
+        let current = r.host().clone();
+        let ask = query(vec![
+            Question::new(current.clone(), TYPE_A),
+            Question::new(name("_oca._tcp.local"), TYPE_PTR),
+            Question::new(instance(), TYPE_TXT),
+            Question::new(instance(), TYPE_SRV),
+        ]);
         r.handle(IF, from, &ask, now);
-        let same = *r.host() == host;
-        let mut reply = None;
+        let same = current == host;
         let sent: Vec<(u64, Transmit)> = drain(&mut r, now).into_iter().map(|t| (now, t)).collect();
-        note(&sent, &mut probes);
-        for (_, t) in &sent {
-            if t.to == from {
-                reply = Some(parse(t));
-            }
-        }
+        note(&sent, &mut probes, &mut multicast);
+        let reply = sent
+            .iter()
+            .find(|(_, t)| t.to == from)
+            .map(|(_, t)| parse(t));
         asked += 1;
-        if same {
-            asked_same += 1;
-        }
+        asked_same += u32::from(same);
         if let Some(m) = reply {
-            ptr += u32::from(has_answer(&m, &name("_oca._tcp.local"), TYPE_PTR));
-            txt += u32::from(has_answer(&m, &instance(), TYPE_TXT));
+            counts[0] += u32::from(has_answer(&m, &current, TYPE_A));
+            counts[1] += u32::from(has_answer(&m, &name("_oca._tcp.local"), TYPE_PTR));
+            counts[2] += u32::from(has_answer(&m, &instance(), TYPE_TXT));
             if same {
-                srv += u32::from(has_answer(&m, &instance(), TYPE_SRV));
+                counts[3] += u32::from(has_answer(&m, &instance(), TYPE_SRV));
             }
         }
     }
     let fraction = |n: u32, of: u32| if of == 0 { 1.0 } else { n as f64 / of as f64 };
-    (
-        [
-            fraction(ptr, asked),
-            fraction(txt, asked),
-            fraction(srv, asked_same),
+    Attack {
+        answered: [
+            fraction(counts[0], asked),
+            fraction(counts[1], asked),
+            fraction(counts[2], asked),
+            fraction(counts[3], asked_same),
         ],
         probes,
-        *r.host() != host,
-    )
+        multicast,
+        renamed: *r.host() != host,
+    }
+}
+
+/// The most in any minute counted from `start`, from minute `from` on.
+fn most_a_minute(times: &[u64], start: u64, from: u64) -> usize {
+    let mut per_minute = std::collections::BTreeMap::new();
+    for at in times {
+        *per_minute
+            .entry(at.saturating_sub(start) / 60_000)
+            .or_insert(0) += 1;
+    }
+    per_minute
+        .iter()
+        .filter(|(minute, _)| **minute >= from)
+        .map(|(_, count)| *count)
+        .max()
+        .unwrap_or(0)
 }
 
 /// RFC 6762 §9: a conflict for the host name sends it back to probing,
@@ -1940,17 +1973,43 @@ fn host_attack(seed: u64, period: u64, length: u64) -> ([f64; 3], Vec<u64>, bool
 #[test]
 fn host_conflicts_keep_services_answered() {
     for period in [1000, 2000, 5000, 10_000] {
-        let ([ptr, txt, srv], probes, renamed) = host_attack(710, period, 60_000);
-        eprintln!(
-            "conflict every {period} ms: PTR {:.0} %, TXT {:.0} %, SRV {:.0} % (same name), {} probes, renamed {renamed}",
-            ptr * 100.0,
-            txt * 100.0,
-            srv * 100.0,
-            probes.len()
-        );
+        let attack = host_attack(710, period, 60_000);
+        let [_, ptr, txt, srv] = attack.answered;
         assert_eq!(ptr, 1.0, "{period}");
         assert_eq!(txt, 1.0, "{period}");
         assert!(srv >= 0.95, "{period}: SRV {srv}");
+    }
+}
+
+/// A name we hold is defended while it is checked again (a stated
+/// departure from RFC 6762 §9): a spoofed conflict for the host name
+/// every second, every 10 s or every 10.5 s, for ten minutes, leaves the
+/// host's address answered at least 99 % of the time and its services
+/// always; the checks are paced to one each 5 s at most (3 probes), and
+/// their re-announcements likewise.
+#[test]
+fn live_host_defended_under_blind_attack() {
+    for period in [1000, 10_000, 10_500] {
+        let attack = host_attack(750, period, 600_000);
+        let [a, ptr, txt, srv] = attack.answered;
+        let start = attack.probes.first().copied().unwrap_or(0);
+        let probes = most_a_minute(&attack.probes, start, 0);
+        let multicast = most_a_minute(&attack.multicast, start, 0);
+        eprintln!(
+            "conflict every {period} ms for 10 min: A {:.1} %, PTR {:.0} %, TXT {:.0} %, SRV {:.0} %, \
+             {} probes (at most {probes} a minute), {} multicast (at most {multicast} a minute), renamed {}",
+            a * 100.0,
+            ptr * 100.0,
+            txt * 100.0,
+            srv * 100.0,
+            attack.probes.len(),
+            attack.multicast.len(),
+            attack.renamed
+        );
+        assert!(a >= 0.99, "{period}: A {a}");
+        assert_eq!([ptr, txt, srv], [1.0; 3], "{period}");
+        assert!(probes <= 36, "{period}: {probes} probes a minute");
+        assert!(multicast <= 13, "{period}: {multicast} multicast a minute");
     }
 }
 
@@ -1960,21 +2019,62 @@ fn host_conflicts_keep_services_answered() {
 #[test]
 fn steady_host_attack_is_slowed() {
     for seed in [720, 721, 722] {
-        let (_, probes, renamed) = host_attack(seed, 1000, 600_000);
-        let start = probes.first().copied().unwrap_or(0);
-        let mut per_minute = std::collections::BTreeMap::new();
-        for at in &probes {
-            *per_minute.entry((at - start) / 60_000).or_insert(0) += 1;
-        }
+        let attack = host_attack(seed, 1000, 600_000);
+        let start = attack.probes.first().copied().unwrap_or(0);
+        let most = most_a_minute(&attack.probes, start, 1);
         eprintln!(
-            "seed {seed}: {} probes, renamed {renamed}, per minute {per_minute:?}",
-            probes.len()
+            "seed {seed}: {} probes, at most {most} a minute after the first",
+            attack.probes.len()
         );
-        for (minute, count) in &per_minute {
-            if *minute >= 1 {
-                assert!(*count <= 12, "seed {seed}: minute {minute}: {count} probes");
+        assert!(most <= 12, "seed {seed}: {most} probes a minute");
+    }
+}
+
+/// An attacker kept just under both rate rules: a conflict every 10.5 s
+/// (29 in five minutes). Measured, and bounded by the 5 s spacing.
+#[test]
+fn attacker_under_both_rules() {
+    let attack = host_attack(760, 10_500, 600_000);
+    let start = attack.probes.first().copied().unwrap_or(0);
+    let most = most_a_minute(&attack.probes, start, 0);
+    eprintln!("a conflict every 10.5 s: at most {most} probes a minute");
+    assert!(most <= 36);
+}
+
+/// A real owner of the host name (it announces, then defends the name
+/// against our probes) still wins it: we rename within 2 s of its first
+/// conflicting record.
+#[test]
+fn real_owner_still_takes_a_live_name() {
+    for seed in 770..790 {
+        let (mut r, now) = live(seed);
+        let host = name("amp-1.local");
+        let theirs = response_from_other(vec![Record::new(
+            host.clone(),
+            HOST_TTL,
+            RecordData::A(Ipv4Addr::new(192, 0, 2, 99)),
+        )]);
+        r.handle(IF, asker(5353), &theirs, now);
+        let mut at = now;
+        while *r.host() == host && at < now + 10_000 {
+            let Some(next) = r.next_deadline() else {
+                break;
+            };
+            at = next;
+            for t in drain(&mut r, at) {
+                if is_probe_for(&parse(&t), &host) {
+                    // It defends at once (§8.1: probes are answered
+                    // within 250 ms, with no delay for unique records).
+                    r.handle(IF, asker(5353), &theirs, at);
+                }
             }
         }
+        assert_ne!(*r.host(), host, "seed {seed}");
+        assert!(
+            at <= now + 2000,
+            "seed {seed}: renamed after {} ms",
+            at - now
+        );
     }
 }
 
