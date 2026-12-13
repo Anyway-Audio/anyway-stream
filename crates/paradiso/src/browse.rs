@@ -108,7 +108,11 @@ impl Browser {
                 let packet = match socket.recv_from(&mut buf) {
                     Ok((length, _)) => Some(length),
                     Err(error) if net::is_timeout(&error) => None,
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        // Do not let a caller that loops spin on a socket that keeps failing.
+                        std::thread::sleep(Duration::from_millis(50));
+                        return Err(error);
+                    }
                 };
                 self.take_sap(packet.map(|length| &buf[..length]), local_now_ns(), events);
             }
@@ -160,18 +164,25 @@ impl Browser {
                         },
                     });
                 }
-                self.sessions.retain(|held| held.name != session.name);
+                // One device lists a name once; two devices may list one name.
+                self.sessions
+                    .retain(|held| !(held.name == session.name && held.address == session.address));
                 self.sessions.push(session);
             }
             RavennaEvent::Removed(name) => {
-                // The device lists each name once, and names only a
-                // session it listed before.
-                if let Some(index) = self.sessions.iter().position(|held| held.name == name) {
-                    let held = self.sessions.remove(index);
+                // The browser names no device, so every session of this
+                // name is gone.
+                let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.sessions)
+                    .into_iter()
+                    .partition(|held| held.name == name);
+                self.sessions = kept;
+                for held in gone {
                     events.push(StreamEvent::Lost {
                         name: name.clone(),
                         from: IpAddr::V4(held.address),
-                        via: Via::Ravenna { session: name },
+                        via: Via::Ravenna {
+                            session: name.clone(),
+                        },
                     });
                 }
             }
@@ -337,6 +348,20 @@ mod tests {
         assert!(browser.find("absent").is_none());
         assert_eq!(browser.heard(), ["Studio Mix"]);
         assert_eq!(browser.ravenna_unavailable(), Some("no multicast"));
+    }
+
+    #[test]
+    fn two_devices_listing_one_name_are_both_held() {
+        let mut browser = browser();
+        let mut events = Vec::new();
+        let mut other = session("Mix", "Mix");
+        other.address = Ipv4Addr::new(192, 0, 2, 10);
+        browser.take_ravenna(RavennaEvent::Added(session("Mix", "Mix")), &mut events);
+        browser.take_ravenna(RavennaEvent::Added(other), &mut events);
+        assert_eq!(browser.heard(), ["Mix", "Mix"]);
+        // The same device listing the name again replaces its own.
+        browser.take_ravenna(RavennaEvent::Added(session("Mix", "Mix")), &mut events);
+        assert_eq!(browser.heard(), ["Mix", "Mix"]);
     }
 
     #[test]

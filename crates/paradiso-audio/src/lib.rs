@@ -397,6 +397,30 @@ where
     }
 }
 
+/// Why an [`Output`] refused a feed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddError {
+    /// The feed's map has the wrong length for the device, or names a
+    /// channel the stream does not have; the text says which.
+    Map(String),
+    /// The output already holds [`MAX_FEEDS`] feeds.
+    Full,
+    /// The command channel is full; try again.
+    Busy,
+}
+
+impl Display for AddError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AddError::Map(why) => f.write_str(why),
+            AddError::Full => write!(f, "the output already holds {MAX_FEEDS} feeds"),
+            AddError::Busy => f.write_str("the output is busy; try again"),
+        }
+    }
+}
+
+impl Error for AddError {}
+
 /// The control side of a [`Mixer`]: what the thread that owns an
 /// [`Output`] uses to add and remove feeds. It uses the two channels as
 /// [`Mixer::new`] says: `try_send` for commands, `try_recv` for feeds
@@ -437,7 +461,7 @@ impl Control {
 
     /// Lets go of the feeds the mixer is done with, and sends the removals
     /// that had to wait.
-    fn settle(&mut self) {
+    fn collect(&mut self) {
         while let Ok(feed) = self.retired.try_recv() {
             if let Some(id) = feed.id() {
                 self.held.retain(|(held, _)| *held != id);
@@ -453,31 +477,31 @@ impl Control {
         }
     }
 
-    fn add(&mut self, config: FeedConfig) -> Result<(FeedId, Arc<PlayerStats>)> {
-        self.settle();
+    fn add(
+        &mut self,
+        config: FeedConfig,
+    ) -> std::result::Result<(FeedId, Arc<PlayerStats>), AddError> {
+        self.collect();
         if self.held.len() >= MAX_FEEDS {
-            return Err(format!("the output already holds {MAX_FEEDS} feeds").into());
+            return Err(AddError::Full);
         }
-        let state = feed_state(config, self.rate, self.channels)?;
+        let state = feed_state(config, self.rate, self.channels).map_err(AddError::Map)?;
         let stats = state.stats();
         let id = FeedId(self.next_id);
-        self.next_id = self
-            .next_id
-            .checked_add(1)
-            .ok_or("the output has run out of feed ids")?;
+        self.next_id = self.next_id.checked_add(1).ok_or(AddError::Full)?;
         if self
             .commands
             .try_send(MixerCommand::Add(id, state))
             .is_err()
         {
-            return Err("the output is busy; try again".into());
+            return Err(AddError::Busy);
         }
         self.held.push((id, false));
         Ok((id, stats))
     }
 
     fn remove(&mut self, id: FeedId) {
-        self.settle();
+        self.collect();
         let Some((_, removed)) = self.held.iter_mut().find(|(held, _)| *held == id) else {
             return;
         };
@@ -485,7 +509,7 @@ impl Control {
             return;
         }
         self.removals.push(id);
-        self.settle();
+        self.collect();
     }
 
     /// Feeds sent and not yet retired.
@@ -585,8 +609,18 @@ impl Output {
     /// Starts playing a feed. Refused when the output already holds
     /// [`MAX_FEEDS`], or is too busy to take it. Feeds the output has let
     /// go of are dropped here.
-    pub fn add(&mut self, config: FeedConfig) -> Result<(FeedId, Arc<PlayerStats>)> {
+    pub fn add(
+        &mut self,
+        config: FeedConfig,
+    ) -> std::result::Result<(FeedId, Arc<PlayerStats>), AddError> {
         self.control.add(config)
+    }
+
+    /// Drops every feed the mixer has retired, and sends the removals that
+    /// had to wait. Never blocks. `add` and `remove` do this too; call it
+    /// when neither is coming and retired feeds should not linger.
+    pub fn collect(&mut self) {
+        self.control.collect();
     }
 
     /// Fades a feed out and lets it go. If the output is too busy to take
@@ -958,6 +992,46 @@ mod tests {
     }
 
     #[test]
+    fn add_says_why_it_refused() {
+        let (mut control, mut mixer) = control();
+        let mut wrong = feed();
+        wrong.map = vec![Some(0)];
+        assert!(matches!(control.add(wrong), Err(AddError::Map(_))));
+        for _ in 0..MAX_FEEDS {
+            control.add(feed()).unwrap();
+        }
+        block(&mut mixer);
+        assert!(matches!(control.add(feed()), Err(AddError::Full)));
+    }
+
+    #[test]
+    fn a_full_command_channel_says_busy() {
+        let (mut control, _mixer) = control();
+        while control
+            .commands
+            .try_send(MixerCommand::Remove(FeedId(u32::MAX)))
+            .is_ok()
+        {}
+        assert!(matches!(control.add(feed()), Err(AddError::Busy)));
+    }
+
+    #[test]
+    fn collect_frees_retired_feeds() {
+        let (mut control, mut mixer) = control();
+        let (id, stats) = control.add(feed()).unwrap();
+        block(&mut mixer);
+        control.remove(id);
+        for _ in 0..3 {
+            block(&mut mixer);
+        }
+        // The retired feed still holds its stats until it is collected.
+        assert_eq!(Arc::strong_count(&stats), 2);
+        control.collect();
+        assert_eq!(Arc::strong_count(&stats), 1);
+        assert_eq!(control.held(), 0);
+    }
+
+    #[test]
     fn a_full_command_channel_refuses_an_add_and_keeps_a_removal() {
         let (mut control, mut mixer) = control();
         let (id, _) = control.add(feed()).unwrap();
@@ -974,12 +1048,12 @@ mod tests {
         assert_eq!(control.waiting_removals(), 1);
         // Once the mixer has run, the next call sends it.
         block(&mut mixer);
-        control.settle();
+        control.collect();
         assert_eq!(control.waiting_removals(), 0);
         for _ in 0..3 {
             block(&mut mixer);
         }
-        control.settle();
+        control.collect();
         assert_eq!(control.held(), 0);
     }
 }
