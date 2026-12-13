@@ -85,6 +85,9 @@ sessions were running builds and tests on it throughout: the load average was
     sleep 5; target/release/paradiso-card clock 500 &     # stopped with SIGINT 20 s later
     target/release/paradiso-card status                   # every 0.3 s throughout (its rate line)
 
+These numbers were taken on the earlier build, before the slew limit (see
+"This build" below): the rate steps they show are that build's.
+
 Two rates were measured at once (run of 2026-12-12, after the fix wave):
 
 - **The plug-in's own rate**, from `paradiso-card status`: the rate of the
@@ -234,10 +237,11 @@ five minutes with `--seconds 3600 --every 60`.
   Audio's passes 0 in 4 s but settles in about 11 s). The real gap: the design
   says the card follows a change of rate smoothly, but the plug-in applies a
   change of target of any size (up to 1000 ppm) in one step, and only the
-  release has an easing. The remedy, a slew limit on the target path in the
-  plug-in so that Core Audio sees a gentle ramp, is not done (see "Known
-  gaps"). How much it matters depends on how quickly a real network rate
-  moves; a network clock normally drifts by far less than 500 ppm at once.
+  release has an easing. The remedy, a slew limit in the plug-in so that
+  Core Audio sees a gentle ramp, is in the next build (see "This build"),
+  not yet measured live. How much it matters depends on how quickly a real
+  network rate moves; a network clock normally drifts by far less than
+  500 ppm at once.
 - **Other programs mix into the card's output.** For part of the bench the
   card was the Mac's default output device: Chase had chosen it in Sound
   settings for a moment (macOS did not choose it by itself, and the bench never
@@ -246,28 +250,58 @@ five minutes with `--seconds 3600 --every 60`.
   Not a card fault, but it means a check of exactness needs the card not to be
   the default. Those runs were repeated with the card not the default.
 
+## This build (after the 2026-12-12 measurements)
+
+Built on branch `mac-card-fixes`; not installed when this was written.
+Everything measured above was measured on the earlier build. What changed:
+
+- **The plug-in no longer trusts the shared header after Initialize.** It
+  keeps the region it made for its whole life, without checking the mark
+  or version again, and hands Core Audio a zero-timestamp seed of its own,
+  changed only when Core Audio performs a channel change. Wiping the mark
+  and version or changing the generation in the shared memory no longer
+  moves the timeline (a test does exactly that between IO calls). The only
+  shared value that steers the timeline is the owner's clock target, still
+  clamped to ±1000 ppm. Ring calls still check the counts on every call.
+- **Slew limit.** The plug-in's rate moves at most 20 ppm per zero period
+  (about 59 ppm a second), toward a target and back home without one (this
+  replaces the 50 ppm ease). The correction toward the owner's line is at
+  most 100 ppm off the line's ratio, and brakes in time: it never runs
+  faster than the slew limit can take back before the error reaches zero.
+  In simulation: an owner re-drawing its line through the card's frame
+  (as `paradiso-card clock 500` does) gets a ramp to +500 ppm in 25 periods
+  (8.5 s) with no overshoot; an owner holding one fixed +500 ppm line gets
+  the same ramp, a run at up to +600 ppm to work off the 106 frames lost on
+  the way up, then under 1 frame and 1 ppm from about 40 s on, with no
+  ringing; with the owner gone, the rate falls 20 ppm a period to exactly
+  0 (25 periods from +500), never below.
+- **A heartbeat stamped in the future is stale.** Both checks (the
+  plug-in's on the clock target, and a claim's on a silent owner) now treat
+  a heartbeat more than 1 ms ahead of the reader's clock as stale, instead
+  of fresh until the clock reaches it.
+- **install.sh** copies the new bundle in as
+  `/Library/Audio/Plug-Ins/HAL/.Paradiso.driver.new`, sets its owner, and
+  only then removes the old driver and renames the new one into place, so a
+  failed copy leaves the old driver installed. Both scripts call their
+  tools by full path and print their own full path when not run as root.
+
+### Clock on this build
+
+**TO BE MEASURED after the reinstall** (same commands as "Clock" above).
+Fill in: the plug-in's own rate and Core Audio's rate, second by second,
+for `clock 500` starting and stopping; peak and low of Core Audio's rate;
+time to come within 5 ppm of +500 and of 0.
+
+| Seconds from the bench's start | Plug-in's own rate (ppm) | Core Audio's rate (ppm, the second ending then) |
+|---|---|---|
+| (to be measured) | | |
+
 ## Known gaps, to do at the next reinstall
 
 The plug-in is installed, so each of these needs a rebuild and reinstall
 (sudo, a Core Audio restart) or a run that has not been done:
 
-- **The header is trusted on every IO call.** The plug-in re-validates the
-  shared header's mark and version on every IO call and takes its timestamp
-  seed from the header's generation, so a stray or hostile write to the
-  header can make the timeline jump for every program on the card. Remedy:
-  keep the mapping without re-validating it and hold the seed privately in
-  the plug-in.
-- **No slew limit on the clock target.** A change of the owner's rate is
-  applied in one step, which Core Audio's follower overshoots (see "Clock"
-  and "What failed"). Remedy: limit how fast the plug-in's rate may move
-  toward the target.
-- **A heartbeat stamped in the future counts as fresh forever.** Both
-  staleness checks (the plug-in's on the clock target, and the claim's on a
-  silent owner) subtract with saturation, so a heartbeat ahead of the host
-  clock (a bug, or a damaged header) keeps the target in force, and a living
-  but silent owner's claim, until the host clock reaches the stamp: for a
-  stamp far ahead, for good. Remedy: treat a heartbeat from the future as
-  stale.
+- **This build is not installed or measured live** (see "This build").
 - **The latency margins are constants.** The owner's input lead (144 frames)
   and output lag (48) are not settings, and `status` does not show them.
 - **uninstall.sh leaves the shared memory object** `/paradiso-card` until
