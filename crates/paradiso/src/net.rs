@@ -46,11 +46,75 @@ pub fn system_tai_ns() -> i64 {
     utc.as_nanos() as i64 + TAI_OFFSET_S * 1_000_000_000
 }
 
+/// A processor sleep state that takes longer than this to leave makes a
+/// timed wake late enough to matter, in microseconds.
+const SLOW_WAKE_US: u64 = 100;
+/// A wait is never cut into pieces shorter than this, in nanoseconds.
+const SHORTEST_NAP_NS: i64 = 100_000;
+
 /// Sleeps until the local clock reads `deadline_ns`.
+///
+/// A long enough sleep lets an idle processor drop into a state that is
+/// slow to leave, and the wake is late by that much: a third of a
+/// millisecond and more on a laptop, at each packet. So the wait is taken
+/// in naps, each too short for such a state to be worth entering.
 pub fn sleep_until(deadline_ns: i64) {
-    let now = local_now_ns();
-    if deadline_ns > now {
-        std::thread::sleep(Duration::from_nanos((deadline_ns - now) as u64));
+    use std::sync::OnceLock;
+    static LONGEST_NAP: OnceLock<Option<i64>> = OnceLock::new();
+    let longest = *LONGEST_NAP.get_or_init(|| longest_nap_ns(sleep_states()));
+    sleep_in_naps(deadline_ns, longest, local_now_ns, |ns| {
+        std::thread::sleep(Duration::from_nanos(ns as u64))
+    });
+}
+
+/// The longest sleep that keeps a processor out of its slow sleep states,
+/// in nanoseconds; `None` when it has none. Each state is given as the
+/// microseconds it takes to leave, and the microseconds of idleness the
+/// system wants ahead of it before entering.
+fn longest_nap_ns(states: impl IntoIterator<Item = (u64, u64)>) -> Option<i64> {
+    states
+        .into_iter()
+        .filter(|&(leave_us, _)| leave_us > SLOW_WAKE_US)
+        .map(|(_, worth_us)| worth_us)
+        .min()
+        // Well inside it: a nap overruns a little, and the system rounds.
+        .map(|worth_us| (worth_us as i64 * 700).max(SHORTEST_NAP_NS))
+}
+
+/// The processor's sleep states, as [`longest_nap_ns`] takes them. Read
+/// from the first processor; the others are taken to be the same.
+#[cfg(target_os = "linux")]
+fn sleep_states() -> Vec<(u64, u64)> {
+    let read = |state: usize, file: &str| -> Option<u64> {
+        let path = format!("/sys/devices/system/cpu/cpu0/cpuidle/state{state}/{file}");
+        std::fs::read_to_string(path).ok()?.trim().parse().ok()
+    };
+    (0..)
+        .map_while(|state| Some((read(state, "latency")?, read(state, "residency")?)))
+        .collect()
+}
+
+/// Elsewhere the system is not asked; real-time threads are woken on time
+/// on macOS.
+#[cfg(not(target_os = "linux"))]
+fn sleep_states() -> Vec<(u64, u64)> {
+    Vec::new()
+}
+
+/// Sleeps until `now` reads `deadline_ns`, no more than `longest_ns` at
+/// a time.
+fn sleep_in_naps(
+    deadline_ns: i64,
+    longest_ns: Option<i64>,
+    now: impl Fn() -> i64,
+    mut sleep: impl FnMut(i64),
+) {
+    loop {
+        let left = deadline_ns - now();
+        if left <= 0 {
+            return;
+        }
+        sleep(longest_ns.map_or(left, |longest| left.min(longest)));
     }
 }
 
@@ -484,6 +548,56 @@ mod stamps {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, SocketAddrV4};
+
+    /// Runs a wait against a clock that only moves when the wait sleeps.
+    fn naps(wait_ns: i64, longest_ns: Option<i64>) -> Vec<i64> {
+        let clock = std::cell::Cell::new(5_000_000i64);
+        let mut naps = Vec::new();
+        sleep_in_naps(
+            clock.get() + wait_ns,
+            longest_ns,
+            || clock.get(),
+            |ns| {
+                naps.push(ns);
+                clock.set(clock.get() + ns);
+            },
+        );
+        naps
+    }
+
+    #[test]
+    fn a_wait_is_cut_into_naps_too_short_for_a_slow_sleep_state() {
+        // One packet's wait, where a processor needs 700 µs of idleness
+        // to justify the state that takes 350 µs to leave.
+        assert_eq!(naps(970_000, Some(490_000)), [490_000, 480_000]);
+        assert_eq!(
+            naps(2_000_000, Some(490_000)).iter().sum::<i64>(),
+            2_000_000
+        );
+        assert!(naps(2_000_000, Some(490_000))
+            .iter()
+            .all(|&nap| nap <= 490_000));
+    }
+
+    #[test]
+    fn a_wait_is_one_sleep_when_no_sleep_state_is_slow() {
+        assert_eq!(naps(970_000, None), [970_000]);
+        assert_eq!(naps(300_000, Some(490_000)), [300_000]);
+        assert!(naps(-1_000, Some(490_000)).is_empty());
+    }
+
+    #[test]
+    fn the_longest_nap_is_set_by_the_slow_state_that_pays_off_soonest() {
+        // (microseconds to leave, microseconds of idleness that justify it)
+        let laptop = [(0, 0), (1, 2), (18, 36), (350, 700)];
+        assert_eq!(longest_nap_ns(laptop), Some(490_000));
+        assert_eq!(longest_nap_ns([(133, 400), (890, 5_000)]), Some(280_000));
+        // Nothing slow: sleep as long as you like.
+        assert_eq!(longest_nap_ns([(0, 0), (1, 2), (18, 36)]), None);
+        assert_eq!(longest_nap_ns([]), None);
+        // Never cut a wait finer than this, whatever the processor says.
+        assert_eq!(longest_nap_ns([(200, 50)]), Some(100_000));
+    }
 
     #[test]
     fn self_assigned_addresses_are_listed_after_given_ones() {
