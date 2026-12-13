@@ -213,6 +213,17 @@ new crate, `crates/paradiso-dns`, with its own version line
   (one module became a re-export and it gained a dependency). Its next
   publication needs a new version, and `paradiso`'s pin on it must
   follow; `paradiso-dns` must be published first.
+- Browser (plan 5b, task 3, branch `dns-browser`): `paradiso_dns::browser`,
+  a sans-IO DNS-SD browser over IPv4 only. It browses types and
+  subtypes per interface, resolves SRV, TXT and A, refreshes at 80-95 %
+  of TTL, and reports Found, Updated and Lost. All state is bounded by
+  `BrowseLimits` (3.46 MB at the defaults). A place among
+  `max_resolving` lasts at most 32.48 s, and an instance that gives up
+  retries after 20 s, doubling to an hour. RFC SHOULDs not done:
+  RFC 6762 §7.3 (duplicate question suppression) and §10.5 (passive
+  observation of failures); also not done: §10.4 (reconfirmation),
+  AAAA/IPv6. Nothing uses it yet, and
+  it has not met a real network: only simulated responders in tests.
 
 ## Next, in order
 
