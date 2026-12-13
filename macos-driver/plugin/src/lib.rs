@@ -4,7 +4,9 @@
 #![allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 pub mod abi;
+pub mod io;
 pub mod props;
+pub mod shm;
 pub mod state;
 
 use abi::*;
@@ -61,6 +63,12 @@ pub unsafe extern "C" fn ParadisoCard_Create(_alloc: *const c_void, type_uuid: *
         return std::ptr::null_mut();
     }
     driver_ref()
+}
+
+/// The shared memory name the next Initialize uses (default `SHM_NAME`).
+#[doc(hidden)]
+pub fn set_region_name_for_tests(name: &str) {
+    state::set_region_name(name);
 }
 
 /// Forget everything, so the next Initialize starts fresh.
@@ -252,7 +260,7 @@ unsafe extern "C" fn stop_io(_d: Drv, dev: u32, _client: u32) -> OSStatus {
 }
 
 // The four audio-thread entries: no locks, no allocation, no system calls
-// other than reading the host clock. Audio and the clock arrive later.
+// other than reading the host clock (see io.rs).
 unsafe extern "C" fn get_zero(
     _d: Drv,
     _dev: u32,
@@ -261,14 +269,18 @@ unsafe extern "C" fn get_zero(
     host: *mut u64,
     seed: *mut u64,
 ) -> OSStatus {
+    let (s, h, g) = match io::zero_timestamp() {
+        Some((t, g)) => (t.frame as f64, t.host_ticks, g),
+        None => (0.0, 0, 1),
+    };
     if !sample.is_null() {
-        *sample = 0.0;
+        *sample = s;
     }
     if !host.is_null() {
-        *host = 0;
+        *host = h;
     }
     if !seed.is_null() {
-        *seed = 1;
+        *seed = g;
     }
     NO_ERROR
 }
@@ -276,12 +288,12 @@ unsafe extern "C" fn will_do(
     _d: Drv,
     _dev: u32,
     _client: u32,
-    _op: u32,
+    op: u32,
     will: *mut Bool,
     in_place: *mut Bool,
 ) -> OSStatus {
     if !will.is_null() {
-        *will = 0;
+        *will = (op == OP_READ_INPUT || op == OP_WRITE_MIX) as Bool;
     }
     if !in_place.is_null() {
         *in_place = 1;
@@ -294,14 +306,15 @@ unsafe extern "C" fn begin_io(_d: Drv, _dev: u32, _c: u32, _op: u32, _n: u32, _i
 unsafe extern "C" fn do_io(
     _d: Drv,
     _dev: u32,
-    _stream: u32,
+    stream: u32,
     _client: u32,
-    _op: u32,
-    _frames: u32,
-    _cycle: *const CycleInfo,
-    _main: *mut c_void,
+    op: u32,
+    frames: u32,
+    cycle: *const CycleInfo,
+    main: *mut c_void,
     _secondary: *mut c_void,
 ) -> OSStatus {
+    io::do_io(stream, op, frames, cycle, main);
     NO_ERROR
 }
 unsafe extern "C" fn end_io(_d: Drv, _dev: u32, _c: u32, _op: u32, _n: u32, _i: *const CycleInfo) -> OSStatus {

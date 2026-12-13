@@ -1,6 +1,8 @@
 //! Calls the plug-in the way Core Audio does, in this process.
 use paradiso_card_plugin::abi::*;
-use paradiso_card_plugin::{reset_for_tests, ParadisoCard_Create};
+use paradiso_card_layout::{ClockTarget, Region, REGION_BYTES, ZERO_PERIOD};
+use paradiso_card_plugin::{reset_for_tests, set_region_name_for_tests, ParadisoCard_Create};
+use std::ffi::CString;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Mutex, MutexGuard};
@@ -75,16 +77,79 @@ unsafe extern "C" fn fake_request_change(h: Host, dev: u32, action: u64, _info: 
     0
 }
 
+/// This process's shared memory name for the card.
+fn test_name() -> String {
+    format!("/paradiso-card-t{}", std::process::id())
+}
+
+/// Unlinks a shared memory name when dropped, test failure included.
+struct Unlink(String);
+impl Drop for Unlink {
+    fn drop(&mut self) {
+        let c = CString::new(self.0.as_str()).unwrap();
+        unsafe { libc::shm_unlink(c.as_ptr()) };
+    }
+}
+
+/// A mapping of named shared memory, as an owning program makes one.
+struct Mapping {
+    ptr: *mut u8,
+    len: usize,
+}
+impl Mapping {
+    /// Opens `name`, creating it at `len` bytes when `len` is given.
+    fn open(name: &str, create: Option<usize>) -> Mapping {
+        let c = CString::new(name).unwrap();
+        unsafe {
+            let flags = if create.is_some() { libc::O_RDWR | libc::O_CREAT | libc::O_EXCL } else { libc::O_RDWR };
+            let fd = libc::shm_open(c.as_ptr(), flags, 0o600 as libc::c_uint);
+            assert!(fd >= 0, "shm_open {name}: {}", std::io::Error::last_os_error());
+            if let Some(len) = create {
+                assert_eq!(libc::ftruncate(fd, len as libc::off_t), 0);
+            }
+            let mut st: libc::stat = std::mem::zeroed();
+            assert_eq!(libc::fstat(fd, &mut st), 0);
+            let len = st.st_size as usize;
+            let p = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0);
+            libc::close(fd);
+            assert!(p != libc::MAP_FAILED, "mmap: {}", std::io::Error::last_os_error());
+            Mapping { ptr: p as *mut u8, len }
+        }
+    }
+    fn region(&self) -> Region {
+        assert_eq!(self.len, REGION_BYTES);
+        unsafe { Region::open(self.ptr) }.expect("a card region")
+    }
+}
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.ptr as *mut c_void, self.len) };
+    }
+}
+
 /// The plug-in as Core Audio holds it.
 struct Card {
     drv: Drv,
     host: Box<FakeHost>,
+    _name: Unlink,
+}
+
+impl Drop for Card {
+    fn drop(&mut self) {
+        // Let go of the region before its name is unlinked.
+        reset_for_tests();
+    }
 }
 
 impl Card {
-    /// A freshly initialised card with an empty fake host.
+    /// A freshly initialised card with an empty fake host, on this test
+    /// process's own shared memory.
     fn start() -> Card {
+        Card::start_on(&test_name())
+    }
+    fn start_on(name: &str) -> Card {
         reset_for_tests();
+        set_region_name_for_tests(name);
         let host = FakeHost::new();
         let drv = unsafe {
             let uuid = CFUUIDCreateFromUUIDBytes(std::ptr::null(), TYPE_UUID);
@@ -93,7 +158,7 @@ impl Card {
             drv
         };
         assert!(!drv.is_null(), "factory returned nothing");
-        let card = Card { drv, host };
+        let card = Card { drv, host, _name: Unlink(name.to_string()) };
         assert_eq!(unsafe { (card.iface().initialize)(drv, card.host.as_host()) }, 0);
         card
     }
@@ -140,6 +205,43 @@ impl Card {
             let s = from_cfstr(p);
             CFRelease(p);
             s
+        }
+    }
+    /// The shared region, mapped as the owning program would.
+    fn shared(&self) -> Mapping {
+        Mapping::open(&self._name.0, None)
+    }
+    fn start_io(&self) {
+        assert_eq!(unsafe { (self.iface().start_io)(self.drv, 2, 0) }, 0);
+    }
+    fn stop_io(&self) {
+        assert_eq!(unsafe { (self.iface().stop_io)(self.drv, 2, 0) }, 0);
+    }
+    /// GetZeroTimeStamp: (sample time, host time, seed).
+    fn zero(&self) -> (f64, u64, u64) {
+        let (mut s, mut h, mut seed) = (0.0, 0u64, 0u64);
+        assert_eq!(unsafe { (self.iface().get_zero)(self.drv, 2, 0, &mut s, &mut h, &mut seed) }, 0);
+        (s, h, seed)
+    }
+    /// One IO operation on `buf` (interleaved, 2 channels), in place, at
+    /// sample time `at`, framed by Begin and End as Core Audio does.
+    fn io(&self, op: u32, at: f64, buf: &mut [f32]) {
+        let frames = (buf.len() / 2) as u32;
+        let stream = if op == OP_WRITE_MIX { 4 } else { 3 };
+        unsafe {
+            let mut will = 0u8;
+            let mut in_place = 0u8;
+            assert_eq!((self.iface().will_do)(self.drv, 2, 0, op, &mut will, &mut in_place), 0);
+            assert_eq!((will, in_place), (1, 1), "{}", four(op));
+            let mut info: CycleInfo = std::mem::zeroed();
+            info.nominal = frames;
+            info.input.sample = at;
+            info.output.sample = at;
+            let i = &info as *const CycleInfo;
+            assert_eq!((self.iface().begin_io)(self.drv, 2, 0, op, frames, i), 0);
+            let st = (self.iface().do_io)(self.drv, 2, stream, 0, op, frames, i, buf.as_mut_ptr() as _, std::ptr::null_mut());
+            assert_eq!(st, 0);
+            assert_eq!((self.iface().end_io)(self.drv, 2, 0, op, frames, i), 0);
         }
     }
     fn get_u32s(&self, obj: u32, a: &Addr) -> Vec<u32> {
@@ -287,4 +389,142 @@ fn short_buffer_is_bad_size_for_a_scalar_not_a_list() {
     let r = unsafe { get_raw(&card, 2, &addr("stm#", "glob", 0), 4, buf.as_mut_ptr() as _) };
     assert_eq!(r, (0, 4));
     assert_eq!(u32::from_ne_bytes(buf[..4].try_into().unwrap()), 3);
+}
+
+fn ramp(frames: usize) -> Vec<f32> {
+    (0..frames * 2).map(|i| i as f32 / 1024.0 - 0.5).collect()
+}
+
+#[test]
+fn played_audio_reaches_the_owner() {
+    let _turn = serial();
+    let card = Card::start();
+    card.start_io();
+    let mut played = ramp(512);
+    let sent = played.clone();
+    card.io(OP_WRITE_MIX, 96_000.0, &mut played);
+    let m = card.shared();
+    let r = m.region();
+    let mut got = vec![0.0f32; 1024];
+    assert_eq!(r.take_output(r.generation(), 96_000, &mut got), Ok(512));
+    assert_eq!(got, sent);
+}
+
+#[test]
+fn owner_audio_reaches_programs() {
+    let _turn = serial();
+    let card = Card::start();
+    card.start_io();
+    let m = card.shared();
+    let r = m.region();
+    let sent = ramp(512);
+    r.put_input(r.generation(), 96_000, &sent).unwrap();
+    let mut got = vec![0.0f32; 1024];
+    card.io(OP_READ_INPUT, 96_000.0, &mut got);
+    assert_eq!(got, sent);
+}
+
+#[test]
+fn no_owner_is_silence() {
+    let _turn = serial();
+    let card = Card::start();
+    card.start_io();
+    let mut got = vec![1.0f32; 1024];
+    card.io(OP_READ_INPUT, 96_000.0, &mut got);
+    assert!(got.iter().all(|&x| x == 0.0));
+}
+
+#[test]
+fn clock_follows_published_target() {
+    // The brief asks for 3 s. The card starts on the line at 48 kHz and
+    // removes its frame error over about a second, so after 3 s (8 zero
+    // timestamps) the rate is still about 9 ppm off; 6 s brings it under 1 ppm.
+    let _turn = serial();
+    let card = Card::start();
+    card.start_io();
+    let m = card.shared();
+    let r = m.region();
+    let start = r.card_time();
+    assert!(start.host_ticks > 0, "no card time published at Initialize");
+    let target = ClockTarget { host_ticks: start.host_ticks, frame: start.frame as f64, ratio: 1.0005 };
+    let mut last = 0.0;
+    for _ in 0..120 {
+        r.publish_target(target, now_ticks());
+        let (sample, host, _) = card.zero();
+        assert_eq!(sample % ZERO_PERIOD as f64, 0.0, "{sample}");
+        assert!(sample >= last, "{sample} after {last}");
+        assert!(host > 0 && host <= now_ticks());
+        last = sample;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(last >= 16.0 * ZERO_PERIOD as f64, "only reached {last}");
+    let nominal = host_ticks_per_second() / 48_000.0 / 1.0005;
+    let tpf = r.card_time().ticks_per_frame;
+    assert!((tpf / nominal - 1.0).abs() < 1e-6, "{} ppm off", (tpf / nominal - 1.0) * 1e6);
+}
+
+#[test]
+fn clock_does_not_restart_with_io() {
+    let _turn = serial();
+    let card = Card::start();
+    card.start_io();
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let (before, _, _) = card.zero();
+    assert!(before >= ZERO_PERIOD as f64, "{before}");
+    card.stop_io();
+    card.start_io();
+    let (after, _, _) = card.zero();
+    assert!(after >= before, "{after} < {before}");
+}
+
+#[test]
+fn existing_region_is_reused() {
+    let _turn = serial();
+    let name = test_name();
+    let _unlink = Unlink(name.clone());
+    Unlink(name.clone()); // anything left over from an earlier run
+    let old = Mapping::open(&name, Some(REGION_BYTES));
+    unsafe { std::ptr::write_bytes(old.ptr, 0xFF, old.len) };
+    let _card = Card::start_on(&name);
+    // The plug-in wrote into the very object this mapping holds.
+    assert_eq!(old.region().channels(), Some((2, 2)));
+}
+
+#[test]
+fn wrong_sized_region_is_replaced() {
+    let _turn = serial();
+    let name = test_name();
+    let _unlink = Unlink(name.clone());
+    Unlink(name.clone());
+    drop(Mapping::open(&name, Some(4_096)));
+    let card = Card::start_on(&name);
+    let m = card.shared();
+    assert_eq!(m.len, REGION_BYTES);
+    assert_eq!(m.region().channels(), Some((2, 2)));
+}
+
+#[test]
+fn huge_buffer_is_safe() {
+    let _turn = serial();
+    let card = Card::start();
+    card.start_io();
+    let mut buf = ramp(16_384);
+    card.io(OP_WRITE_MIX, 1_000.0, &mut buf);
+    card.io(OP_READ_INPUT, 1_000.0, &mut buf);
+    assert!(buf.iter().all(|&x| x == 0.0));
+}
+
+#[test]
+fn unmappable_region_falls_back_to_private_memory() {
+    let _turn = serial();
+    // Longer than the 31 characters macOS allows.
+    let card = Card::start_on("/paradiso-card-name-far-too-long-to-map");
+    let status = card.get_text(2, &addr("pdSt", "glob", 0));
+    assert!(status.contains("private memory"), "{status}");
+    card.start_io();
+    let mut buf = ramp(512);
+    card.io(OP_WRITE_MIX, 0.0, &mut buf);
+    card.io(OP_READ_INPUT, 0.0, &mut buf);
+    assert!(buf.iter().all(|&x| x == 0.0));
+    card.zero();
 }
