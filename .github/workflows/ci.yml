@@ -47,6 +47,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Lints, with the PipeWire card
         run: cargo clippy --workspace --all-targets --features paradiso-cli/pipewire -- -D warnings
+      - name: Lints, with the test hooks
+        run: cargo clippy -p paradiso --all-targets --features test-hooks -- -D warnings
       # The tests that send multicast (crates/paradiso/tests/sessions.rs)
       # are told to use the loopback interface: with the variable unset they
       # probe it and, if multicast does not work there, skip themselves and
@@ -55,6 +57,16 @@ jobs:
         run: cargo test --workspace --features paradiso-cli/pipewire
         env:
           PARADISO_TEST_INTERFACE: 127.0.0.1
+      # Two processes serving and following PTP on loopback only (high
+      # ports, a group of their own, multicast time to live 0), about 35 s.
+      # With PARADISO_PTP_TESTS=1 they fail, not skip, if loopback
+      # multicast does not work here.
+      - name: PTP between two processes, on loopback
+        env:
+          PARADISO_PTP_TESTS: "1"
+        run: |
+          cargo test -p paradiso --features test-hooks --lib a_test_clock_refuses_an_interface_other_than_loopback
+          cargo test -p paradiso --features test-hooks --test ptp_master -- --ignored --nocapture
       - name: paradiso-dns builds without the standard library
         run: cargo build -p paradiso-dns --target thumbv7em-none-eabihf
       - name: Docs
@@ -104,6 +116,11 @@ jobs:
       - name: Tests, the sound card's workspace
         working-directory: macos-driver
         run: cargo test --workspace --no-fail-fast
+      # install.sh's logic against fake bundles in a temporary folder (never
+      # the system): needs only sh, clang, codesign, nm, strings and perl,
+      # all on the runner, and keeps build.sh's and install.sh's check the same.
+      - name: Installer sandbox tests
+        run: sh macos-driver/tests/install_sandbox.sh
 
   sign-off:
     name: Commits are signed off

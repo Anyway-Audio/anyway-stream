@@ -38,6 +38,7 @@ through a pull request, what it has in flight. Last updated 2026-12-13.
 | Paradiso | #44 `card-overnight` | Mac card: its clock runs with no program open (installed and measured on the bench Mac), command hardening, safer `install.sh` | open, ready for review |
 | Paradiso | #45 `card-bridge` (draft, on top of #44) | new crate `paradiso-card-bridge`: the card command's bridge as a library a host drives, feeds and sends added and removed while running; the plug-in's version property | 6 of 8 tasks done; the command moves onto it next |
 | Paradiso | `receive-silence` (local) | exact receive reporting for Cielo: what each feed played, runs of silence with start and cause, loss told from restarts, read without the receiver's lock; additive, for the release after 0.1.0-alpha.4 | written, reviewed, fixed and tested; not pushed |
+| Paradiso | `ptp-service` (local) | PTP serve-when-alone, tasks 5-7: the link's kind decides whether to serve, `PtpService::start_with` and events, unicast Delay_Resp, `--no-serve`, a two-process test | reviewed and approved; pushed, no pull request yet |
 | Paradiso | `linux-card` (local) | `paradiso card` on Linux, tasks 1 and 4 of the plan below | being written |
 | Cielo | #8 `ci-and-pins` | CI, sign-off check, exact pins; first build on Linux passed | CI running |
 | Primo Mobile | #9 `ci` | CI running `scripts/check.sh`, sign-off check | CI running |
@@ -352,6 +353,65 @@ new crate, `crates/paradiso-dns`, with its own version line
   `sequence_seed` are never told apart (114 s of two masters in 120);
   with the random seed `PtpService` gives each, equal first Announce
   numbers are about 1 in 65,536.
+- PTP serve-when-alone, wired into `PtpService::start_with` and the
+  command (branch `ptp-service`). Measured between two processes on one
+  Linux machine, over loopback on high ports and a group of their own
+  (time to live 0, unprivileged; `crates/paradiso/tests/ptp_master.rs`,
+  `--features test-hooks`, `PARADISO_PTP_TESTS=1`, three runs; CI's Linux
+  job runs it too): a clock of last resort serves
+  6.0 s after it starts; a follower started beside it locks in 1.9 to
+  2.0 s; offset within 2.9 to 10.7 µs (largest, over 10 s); with the
+  server killed, the follower serves 5.1 to 5.4 s later, carrying the
+  time on (offset to the server's time 0.8 to 12.7 µs, no step); a
+  better clock of last resort joining one already serving makes it yield
+  once (by a 408 ns slew, in the run whose events were printed), and
+  never serves again in 20 s. Not yet run: on PTP's own ports (needs privilege), between two
+  machines on a wire, against the AVIO, on macOS. Loopback says little of
+  a wire: the departure stamp is still the program's own (`send_to` takes
+  2 to 3 µs, at worst 69 µs), and the path delay reads 0.
+- PTP serving: the link's kind is read once, when the service starts; an
+  address that moves to Wi-Fi later is not noticed (the service has no
+  hook for interface changes). The service's threads allocate a few small
+  vectors per message sent or answered (about 10 a second); nothing on an
+  audio thread changed.
+- PTP serving, two processes on one machine: `send` and `receive` both
+  bind the PTP ports with SO_REUSEPORT, so a Delay_Req sent by unicast to
+  this machine (a hybrid follower) reaches one of the two sockets by hash,
+  perhaps the process that is not serving, which ignores it; that
+  follower then gets no Delay_Resp for it. Multicast requests reach both.
+  Known; no fix planned yet (a single PTP service per host would).
+- PTP serving and `net::link_kind`: serving needs a link read as `Wired`,
+  which now takes evidence (see the README's behaviour change). On Linux
+  that is a heuristic for USB tethers (`rndis_host` and `ipheth` are
+  `Unknown`; a tether on `cdc_ether` reads `Wired`). The macOS rule (only
+  an `en` port of the Ethernet media type is `Wired`) is written by
+  reasoning and UNVERIFIED on a Mac: the Mac session should run the
+  ignored `link_kind_of_every_interface` with a bridge (Thunderbolt
+  Bridge), `awdl`, `llw`, `ap`, `utun`, an iPhone tether and a
+  Thunderbolt Ethernet port up.
+- PTP serving under load: a Sync whose send takes over 200 µs gets no
+  Follow_Up (`ClockStatus::follow_ups_withheld` counts them). Through a
+  long run of them followers keep the master (its loss is judged by
+  Announce only) and hold their last fit, silently, drifting by their
+  rate error (0.1 ppm is 360 µs an hour); only the server's counter shows
+  it, so a host should watch it. A slow Delay_Req send is still reported,
+  so up to half of its stall enters the delay measurement.
+- `net::link_kind` limits on Linux: a bridge holding a real card and a
+  VM's tap reads `Unknown`, so a host that refuses links that are not
+  wired (Cielo's sends) refuses there; a virtual card inside a VM
+  (virtio-net and the like) reads `Wired` by design; a phone tethering
+  over CDC Ethernet, and a modem on `cdc_ncm`/`cdc_mbim` that does not set
+  DEVTYPE `wwan`, read `Wired`. Thunderbolt host-to-host links
+  (`thunderbolt-net`), Qualcomm modems (`qmi_wwan`), and interfaces whose
+  DEVTYPE is `wwan`, `gadget` or `bluetooth` read `Unknown`; DEVTYPE
+  `wlan` reads `Wireless` even without sysfs's Wi-Fi markers. For the Mac
+  session to check besides the list above: an `en` Thunderbolt port
+  outside the bridge, an iPhone USB tether, Internet Sharing's bridge,
+  a third-party USB Wi-Fi driver.
+- PTP serving by default in the command: two `paradiso` commands on one
+  machine with no master both serve when alone, each under an identity
+  unique to the run; the lower one wins and the other follows it. The
+  card bridge and Cielo still start PTP as before (task 8).
 - PTP serve-when-alone: anyone on the network can send Announces with an
   endpoint's own clock identity and keep it from serving (it takes them
   for a twin). This is the same class as any forged PTP message, which

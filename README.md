@@ -81,6 +81,22 @@ meaning):
   `RingWriter::note_restart`, `note_late` and `played`.
   `Receiver::reset` now counts as a restart.
 
+Behaviour change, `net::link_kind`: it now says `Wired` only on evidence,
+and `Unknown` where it said `Wired` before for every interface on Linux
+that is not, or is not built on, a real network card: loopback, tunnels
+and VPNs (tun, WireGuard, PPP), tap, veth and dummy devices, bridges with
+no ports or with any virtual port (container and VM bridges), bonds with
+no members, VLANs on any of these, and phone tethers on `rndis_host` or
+`ipheth`, Thunderbolt host-to-host links (`thunderbolt-net`), WWAN
+modems (`qmi_wwan`, or any interface whose DEVTYPE is `wwan`), USB gadget
+and Bluetooth links (a heuristic: a tether on `cdc_ether` still reads
+`Wired`); DEVTYPE `wlan` reads `Wireless`. On
+macOS it says `Wired` only for an `en` interface of the Ethernet media
+type; a bridge (the Thunderbolt Bridge too), `utun`, `awdl`, `llw`, `ap`,
+`anpi` and any interface reporting no media read `Unknown` (by reasoning,
+not yet run on a Mac). A host that refuses to send on a link that is not
+wired now refuses these.
+
 For a user of the library, sending (nothing is removed or changed in
 meaning):
 
@@ -120,8 +136,7 @@ IPv4 address is in `PARADISO_TEST_INTERFACE`; see
 `docs/hardware-testing.md`. `a_stream_is_withdrawn_once_however_it_ends`
 no longer depends on its first packet being sent on time (see the commit).
 
-For a user of the library, PTP (the pure logic for serving when alone;
-not yet wired into `PtpService` or the command):
+For a user of the library, PTP (serving when alone):
 
 - Breaking: `ordinary_clock::ClockConfig` and `ClockStatus` are
   non-exhaustive. Make a `ClockConfig` with `ClockConfig::last_resort`
@@ -151,6 +166,44 @@ not yet wired into `PtpService` or the command):
   steps removed are ignored; a clock that hears a twin using its
   identity stops serving while it hears it. Limits are listed on
   `ClockConfig::last_resort`.
+- `ordinary_clock::NotServing` gains `Wireless` and `UnknownLink`, and
+  `ptp_service::Serve` (`Never`, `IfAlone`, `Prefer { priority1 }`) says
+  whether a clock may serve: serving when alone only on a link
+  `net::link_kind` reads as wired, by preference or when alone.
+- `ptp_service::PtpConfig` (made with `PtpConfig::serve_if_alone`,
+  `follow` or `prefer(domain, priority1)`; fields `domain`, `serve`,
+  `identity`, `own_time`; non-exhaustive) and
+  `PtpService::start_with(interface, config)`. The link's kind is read
+  once, at start; a link that refuses serving leaves a clock that
+  follows, and `PtpService::status` says why in `not_serving`
+  (`Wireless`, `UnknownLink`; `FollowOnly` for `Serve::Never`). A clock
+  of last resort takes an identity unique to the run unless given one (a
+  preferred clock still takes the card's), so two programs on one card do
+  not clash. It serves the system's TAI by default (`own_time` to give
+  another), and announces the UTC offset as valid only when the kernel
+  says the system clock is synchronised (Linux with glibc, macOS).
+- `PtpService::events(&mut cursor)`: the clock's `PtpEvent`s, as
+  `OrdinaryClock::events` gives them.
+- `PtpService::link()`: the link's kind as read at start.
+- `ClockStatus::follow_ups_withheld`: Syncs a service sent with no
+  Follow_Up because the send call took over 200 µs, which would have put
+  up to half of it into a follower's time (a two-step follower discards
+  such a Sync).
+- Behaviour, for any service: unicast replies leave with a time to live
+  of 1, as multicast does, and an identity made up for a run is marked
+  locally administered (and never a group address).
+- `PtpService::start` and `PtpOptions` are unchanged in meaning: a
+  `grandmaster` clock still serves at its `priority1` on any link,
+  announces the UTC offset as valid, and takes the card's identity.
+- Behaviour, for any clock that serves: a Delay_Req sent to this machine's
+  own address (a hybrid follower's) is answered by unicast to its sender;
+  one sent to the group is answered to the group, as before.
+- Tests: `tests/ptp_master.rs` runs a serving and a following process on
+  loopback (built with the `test-hooks` feature, which is for this
+  crate's tests only; ignored; `PARADISO_PTP_TESTS=1 cargo test -p
+  paradiso --features test-hooks --test ptp_master -- --ignored`): lock,
+  offset, takeover without a step, and one yield to a better clock. CI's
+  Linux job runs them.
 
 For a user of `paradiso-dns` (additive; not yet used by anything here,
 and not yet run against a real network):
@@ -185,6 +238,27 @@ and not yet run against a real network):
   service, IPv6/AAAA.
 
 For a user of the `paradiso` command:
+
+- `paradiso ptp`, `receive` and `send` now serve PTP time when they hear
+  no master, as a clock of last resort (priority 255/255, which any
+  configured clock outranks), on a wired link only: they listen 6 s,
+  then serve the system's TAI, and yield to any real master that
+  appears. `--no-serve` makes them only follow, as before. On Wi-Fi, or
+  a link whose kind is not known, they only follow and say why.
+  `--grandmaster` is now refused on Wi-Fi and on a link not known to be
+  wired (it follows instead), and its clock announces the UTC offset as
+  valid only when the system clock is synchronised. `card` is unchanged
+  (its own session starts its PTP) and refuses `--no-serve`.
+- The PTP line that `paradiso ptp` prints each second, and that `receive`
+  and `send` print on locking, ends with what this machine does, in
+  brackets: `(serving)`, `(following; serves if the master goes)`,
+  `(serves if no master is heard)`, or `(not serving: <why>)` /
+  `(following; not serving: <why>)`, the reasons being `--no-serve
+  given`, `the interface is on Wi-Fi`, `the interface is not known to be
+  wired (it is loopback, a tunnel or VPN, ...)`, `no interface holds this
+  address...`, an identity clash, or a better clock heard lately. While waiting for a lock, `PTP: listening
+  for a master...` says `(not serving: <why>)` when it will not serve.
+  The line `send` repeats each second, and `card`'s, are unchanged.
 
 - `paradiso discover` counts RAVENNA sessions by name and device address
   (two devices that list one name count twice, and one withdrawing leaves

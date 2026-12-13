@@ -163,6 +163,17 @@ pub enum NotServing {
     /// [`PtpEvent::Following`] or [`PtpEvent::Serving`] ends it. Only a
     /// clock that could serve waits so; following is not held back.
     HeardBetterClock,
+    /// The interface is on Wi-Fi, or built on it: a master there would give
+    /// wired followers milliseconds of offset (Wi-Fi delays packets by tens
+    /// to hundreds of milliseconds), so this clock only follows. Never set
+    /// by an [`OrdinaryClock`] itself: `PtpService` says it, from
+    /// [`crate::net::link_kind`] read when it starts.
+    Wireless,
+    /// What kind of link the interface is on could not be told (a tether,
+    /// a tunnel, macOS loopback, an address no interface holds), so this
+    /// clock does not serve when alone and only follows. Never set by an
+    /// [`OrdinaryClock`] itself; see [`NotServing::Wireless`].
+    UnknownLink,
 }
 
 /// What happened to this clock, for hosts that must react: see
@@ -508,6 +519,13 @@ pub struct ClockStatus {
     pub generation: u64,
     /// Why this clock will not become master, or not yet, if so.
     pub not_serving: Option<NotServing>,
+    /// Syncs sent with no Follow_Up, because the send took too long for
+    /// its departure to be known (see `PtpService`). Counted by
+    /// `PtpService`; 0 from an [`OrdinaryClock`] itself. A serving host
+    /// should watch it: while it climbs, followers get no new time from
+    /// this clock but keep it as their master, holding their last fit and
+    /// drifting by their rate error, and say nothing of it.
+    pub follow_ups_withheld: u64,
 }
 
 impl ClockStatus {
@@ -1041,6 +1059,7 @@ impl OrdinaryClock {
             identity: self.config.identity.clock,
             follower: self.follower.status(),
             generation: self.generation,
+            follow_ups_withheld: 0,
             not_serving: if self.clash {
                 Some(NotServing::IdentityClash)
             } else if !self.config.master_capable {
