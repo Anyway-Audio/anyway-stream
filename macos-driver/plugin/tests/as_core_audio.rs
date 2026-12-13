@@ -1,10 +1,13 @@
 //! Calls the plug-in the way Core Audio does, in this process.
+use paradiso_card_layout::{CardTime, ClockTarget, Region, REGION_BYTES, ZERO_PERIOD};
 use paradiso_card_plugin::abi::*;
-use paradiso_card_layout::{ClockTarget, Region, REGION_BYTES, ZERO_PERIOD};
-use paradiso_card_plugin::{reset_for_tests, set_region_name_for_tests, ParadisoCard_Create};
-use std::ffi::CString;
+use paradiso_card_plugin::{
+    hold_clock_for_tests, release_clock_for_tests, reset_for_tests, set_region_name_for_tests,
+    ParadisoCard_Create,
+};
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::ffi::CString;
 use std::sync::{Mutex, MutexGuard};
 
 /// The plug-in has one global state: tests take turns.
@@ -527,4 +530,40 @@ fn unmappable_region_falls_back_to_private_memory() {
     card.io(OP_READ_INPUT, 0.0, &mut buf);
     assert!(buf.iter().all(|&x| x == 0.0));
     card.zero();
+}
+
+/// Holds the plug-in's clock until dropped, as a GetZeroTimeStamp in progress.
+struct ClockHeld;
+impl ClockHeld {
+    fn take() -> ClockHeld {
+        hold_clock_for_tests();
+        ClockHeld
+    }
+}
+impl Drop for ClockHeld {
+    fn drop(&mut self) {
+        release_clock_for_tests();
+    }
+}
+
+#[test]
+fn losing_caller_gets_the_last_zero_timestamp() {
+    let _turn = serial();
+    let card = Card::start();
+    card.start_io();
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let first = card.zero();
+    assert!(first.0 >= ZERO_PERIOD as f64, "{first:?}");
+    let m = card.shared();
+    let r = m.region();
+    {
+        // Dropped before the card, whose reset waits for the clock.
+        let _held = ClockHeld::take();
+        // What a reader of the region could see from a winner caught mid-write.
+        r.publish_card_time(CardTime { host_ticks: 1, frame: 7, ticks_per_frame: 1.0 });
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert_eq!(card.zero(), first, "a loser must return the last zero timestamp");
+    }
+    let next = card.zero();
+    assert!(next.0 > first.0 && next.1 > first.1, "{next:?} after {first:?}");
 }

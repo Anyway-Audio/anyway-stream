@@ -71,6 +71,18 @@ pub fn set_region_name_for_tests(name: &str) {
     state::set_region_name(name);
 }
 
+/// Takes the clock as a GetZeroTimeStamp in progress would, so the next
+/// call loses the race. Release it with `release_clock_for_tests`.
+#[doc(hidden)]
+pub fn hold_clock_for_tests() {
+    io::hold_clock();
+}
+
+#[doc(hidden)]
+pub fn release_clock_for_tests() {
+    io::release_clock();
+}
+
 /// Forget everything, so the next Initialize starts fresh.
 #[doc(hidden)]
 pub fn reset_for_tests() {
@@ -270,7 +282,7 @@ unsafe extern "C" fn get_zero(
     seed: *mut u64,
 ) -> OSStatus {
     let (s, h, g) = match io::zero_timestamp() {
-        Some((t, g)) => (t.frame as f64, t.host_ticks, g),
+        Some((frame, host, g)) => (frame as f64, host, g),
         None => (0.0, 0, 1),
     };
     if !sample.is_null() {

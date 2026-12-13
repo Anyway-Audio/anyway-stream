@@ -7,10 +7,10 @@
 use crate::abi::{now_ticks, CycleInfo, OP_READ_INPUT, OP_WRITE_MIX};
 use crate::props::{STREAM_IN, STREAM_OUT};
 use crate::state;
-use paradiso_card_layout::{CardClock, CardTime, Region};
+use paradiso_card_layout::{CardClock, Region};
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 
 /// The card's one clock, made at Initialize. Plain data: whoever holds
 /// `CLOCK_BUSY` may touch it.
@@ -23,8 +23,70 @@ static CLOCK_BUSY: AtomicBool = AtomicBool::new(false);
 /// Host ticks per second as f64 bits, read once at Initialize.
 static TICKS_PER_SECOND: AtomicU64 = AtomicU64::new(0);
 
+/// The last zero timestamp the plug-in returned, for a caller that loses the
+/// clock: whatever the region holds may be half written by the winner, and
+/// Core Audio must never get a timestamp that jumps back.
+///
+/// Only the clock's holder writes, round the slots: slot `seq % SLOTS`, then
+/// `LAST_SEQ = seq`. A slot's stamp is the sequence number of the write it
+/// holds, 0 while being written. A read is whole when the stamp is the newest
+/// sequence number before and after it; it fails only if the holder wrote all
+/// the slots again meanwhile.
+struct LastZero {
+    stamp: AtomicU64,
+    frame: AtomicU64,
+    host: AtomicU64,
+}
+impl LastZero {
+    const fn new() -> LastZero {
+        LastZero {
+            stamp: AtomicU64::new(0),
+            frame: AtomicU64::new(0),
+            host: AtomicU64::new(0),
+        }
+    }
+}
+const SLOTS: usize = 4;
+/// Read attempts before a loser settles for the newest slot as it stands.
+const LAST_TRIES: u32 = 4;
+static LAST: [LastZero; SLOTS] = [const { LastZero::new() }; SLOTS];
+/// Sequence number of the newest write; 0 before the first.
+static LAST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Records a zero timestamp. Only the clock's holder calls this.
+fn remember(frame: u64, host: u64) {
+    let seq = LAST_SEQ.load(Ordering::Relaxed) + 1;
+    let slot = &LAST[seq as usize % SLOTS];
+    slot.stamp.store(0, Ordering::Relaxed);
+    fence(Ordering::Release);
+    slot.frame.store(frame, Ordering::Relaxed);
+    slot.host.store(host, Ordering::Relaxed);
+    slot.stamp.store(seq, Ordering::Release);
+    LAST_SEQ.store(seq, Ordering::Release);
+}
+
+/// The newest recorded zero timestamp as (frame, host). If every try met a
+/// slot being rewritten (the holder went round all the slots LAST_TRIES
+/// times during this call), the newest slot as it stands.
+fn last_zero() -> (u64, u64) {
+    for _ in 0..LAST_TRIES {
+        let seq = LAST_SEQ.load(Ordering::Acquire);
+        let slot = &LAST[seq as usize % SLOTS];
+        if slot.stamp.load(Ordering::Acquire) == seq {
+            let read = (slot.frame.load(Ordering::Relaxed), slot.host.load(Ordering::Relaxed));
+            fence(Ordering::Acquire);
+            if slot.stamp.load(Ordering::Relaxed) == seq {
+                return read;
+            }
+        }
+        std::hint::spin_loop();
+    }
+    let slot = &LAST[LAST_SEQ.load(Ordering::Acquire) as usize % SLOTS];
+    (slot.frame.load(Ordering::Relaxed), slot.host.load(Ordering::Relaxed))
+}
+
 /// Waits for the clock. Not for the audio thread, which only ever tries.
-fn hold_clock() {
+pub(crate) fn hold_clock() {
     while CLOCK_BUSY
         .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
@@ -44,6 +106,11 @@ pub fn start_clock(region: Region, ticks_per_second: f64) {
     // SAFETY: CLOCK_BUSY is held.
     unsafe { *CLOCK.0.get() = Some(clock) };
     region.publish_card_time(t);
+    remember(t.frame, t.host_ticks);
+    CLOCK_BUSY.store(false, Ordering::Release);
+}
+
+pub(crate) fn release_clock() {
     CLOCK_BUSY.store(false, Ordering::Release);
 }
 
@@ -52,35 +119,43 @@ pub fn stop_clock() {
     hold_clock();
     // SAFETY: CLOCK_BUSY is held.
     unsafe { *CLOCK.0.get() = None };
+    LAST_SEQ.store(0, Ordering::Relaxed);
+    for slot in &LAST {
+        slot.stamp.store(0, Ordering::Relaxed);
+        slot.frame.store(0, Ordering::Relaxed);
+        slot.host.store(0, Ordering::Relaxed);
+    }
     CLOCK_BUSY.store(false, Ordering::Release);
 }
 
-/// GetZeroTimeStamp: the latest zero timestamp and the seed (the region's
-/// generation), or None before Initialize. Whoever wins the clock advances it
-/// toward the owner's target and publishes the result; a caller that loses
-/// the race gets the last published one.
-pub fn zero_timestamp() -> Option<(CardTime, u64)> {
+/// GetZeroTimeStamp: the latest zero timestamp as (frame, host), and the
+/// seed (the region's generation); None before Initialize. Whoever wins the
+/// clock advances it toward the owner's target, publishes the result and
+/// records it; a caller that loses the race gets the last one recorded.
+pub fn zero_timestamp() -> Option<(u64, u64, u64)> {
     let region = state::region()?;
     let seed = u64::from(region.generation());
     if CLOCK_BUSY
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
     {
-        return Some((region.card_time(), seed));
+        let (frame, host) = last_zero();
+        return Some((frame, host, seed));
     }
     // SAFETY: CLOCK_BUSY is held.
-    let t = match unsafe { &mut *CLOCK.0.get() } {
+    let (frame, host) = match unsafe { &mut *CLOCK.0.get() } {
         Some(clock) => {
             let now = now_ticks();
             let tps = f64::from_bits(TICKS_PER_SECOND.load(Ordering::Relaxed));
             let t = clock.advance(now, region.target(now, tps));
             region.publish_card_time(t);
-            t
+            remember(t.frame, t.host_ticks);
+            (t.frame, t.host_ticks)
         }
-        None => region.card_time(),
+        None => last_zero(),
     };
     CLOCK_BUSY.store(false, Ordering::Release);
-    Some((t, seed))
+    Some((frame, host, seed))
 }
 
 /// The frame a cycle's sample time names (negative and NaN read as 0).

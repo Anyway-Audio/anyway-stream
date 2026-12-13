@@ -49,11 +49,12 @@ pub fn open_or_create(name: &str) -> Result<*mut u8, String> {
             fd,
             0,
         );
-        let e = os_error("mmap");
-        libc::close(fd);
         if p == libc::MAP_FAILED {
+            let e = os_error("mmap");
+            libc::close(fd);
             return Err(e);
         }
+        libc::close(fd);
         Ok(p as *mut u8)
     }
 }

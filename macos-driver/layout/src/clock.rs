@@ -19,9 +19,9 @@
 //! sequence counter: odd while its one writer changes it. A reader that sees
 //! the same even value before and after reading has a whole update.
 //!
-//! `CardClock::advance`, `Region::target` and `Region::publish_card_time` run
-//! on the plug-in's real-time thread: nothing here locks, allocates or makes a
-//! system call.
+//! `CardClock::advance`, `Region::target`, `Region::publish_card_time` and
+//! `Region::card_time_rt` run on the plug-in's real-time thread: nothing here
+//! locks, allocates or makes a system call.
 
 use std::sync::atomic::{fence, Ordering};
 
@@ -248,12 +248,26 @@ impl Region {
         h.card_seq.store((s | 1).wrapping_add(1), Ordering::Release);
     }
 
+    /// For a real-time thread: the plug-in's latest zero timestamp, or None
+    /// if the plug-in was in the middle of writing it on each of a few tries.
+    pub fn card_time_rt(&self) -> Option<CardTime> {
+        self.read_card_time(RT_TRIES)
+    }
+
     /// The plug-in's latest zero timestamp. All zeros if none was published
     /// since init (or, after very many tries, if the plug-in stopped in the
-    /// middle of writing one).
+    /// middle of writing one). Not for a real-time thread: see `card_time_rt`.
     pub fn card_time(&self) -> CardTime {
+        self.read_card_time(TRIES).unwrap_or(CardTime {
+            host_ticks: 0,
+            frame: 0,
+            ticks_per_frame: 0.0,
+        })
+    }
+
+    fn read_card_time(&self, tries: u32) -> Option<CardTime> {
         let h = self.header();
-        for _ in 0..TRIES {
+        for _ in 0..tries {
             let before = h.card_seq.load(Ordering::Acquire);
             if before & 1 == 0 {
                 let t = CardTime {
@@ -263,16 +277,12 @@ impl Region {
                 };
                 fence(Ordering::Acquire);
                 if h.card_seq.load(Ordering::Relaxed) == before {
-                    return t;
+                    return Some(t);
                 }
             }
             std::hint::spin_loop();
         }
-        CardTime {
-            host_ticks: 0,
-            frame: 0,
-            ticks_per_frame: 0.0,
-        }
+        None
     }
 
     /// Unsets the target and zeroes the card time. For init only.
@@ -511,6 +521,25 @@ mod tests {
         // A fresh init over an old region unsets it too.
         let r = unsafe { Region::init(b.0, 2, 2, 2) };
         assert_eq!(r.target(10, TPS), None);
+    }
+
+    #[test]
+    fn real_time_card_time_gives_up_while_written() {
+        let (_b, r) = region();
+        let t = CardTime {
+            host_ticks: 77,
+            frame: 16_384,
+            ticks_per_frame: 499.75,
+        };
+        r.publish_card_time(t);
+        assert_eq!(r.card_time_rt(), Some(t));
+        // The plug-in stopped between its two stores.
+        let h = r.header();
+        let s = h.card_seq.load(Ordering::Relaxed);
+        h.card_seq.store(s | 1, Ordering::Relaxed);
+        assert_eq!(r.card_time_rt(), None);
+        h.card_seq.store((s | 1) + 1, Ordering::Relaxed);
+        assert_eq!(r.card_time_rt(), Some(t));
     }
 
     #[test]
