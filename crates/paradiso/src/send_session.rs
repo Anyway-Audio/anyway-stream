@@ -101,8 +101,12 @@ impl PacketSource for Tone {
     }
 }
 
-/// The stream to send.
+/// The stream to send. Made with [`SendConfig::new`], then changed field
+/// by field: it is `non_exhaustive`, so that a field added later does not
+/// break its callers. It has no `Default`, as a stream's name and channel
+/// count have no honest default.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct SendConfig {
     pub name: String,
     /// The multicast address to send to; by default one settled by the
@@ -132,8 +136,26 @@ pub struct SendConfig {
     pub session_id: Option<u64>,
 }
 
+impl SendConfig {
+    /// A stream of `channels` channels named `name`, sent as existing
+    /// callers sent theirs: to the group and with the session id settled
+    /// by the sender's address and the name, on port 5004 (AES67's), timed
+    /// on PTP domain 0.
+    pub fn new(name: impl Into<String>, channels: u16) -> SendConfig {
+        SendConfig {
+            name: name.into(),
+            destination: None,
+            port: 5004,
+            channels,
+            domain: 0,
+            session_id: None,
+        }
+    }
+}
+
 /// Why a stream could not be sent.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum SendError {
     Channels,
     NotMulticast(Ipv4Addr),
@@ -525,6 +547,19 @@ mod tests {
     }
 
     #[test]
+    fn a_config_starts_from_what_existing_callers_got() {
+        let config = SendConfig::new("Paradiso test", 2);
+        assert_eq!(config.name, "Paradiso test");
+        assert_eq!(config.channels, 2);
+        // The group and the session id settled by the address and name,
+        // the AES67 port, PTP domain 0.
+        assert_eq!(config.destination, None);
+        assert_eq!(config.port, 5004);
+        assert_eq!(config.domain, 0);
+        assert_eq!(config.session_id, None);
+    }
+
+    #[test]
     fn an_unlocked_clock_or_another_domain_is_refused() {
         assert!(check_clock(true, 0, 0).is_ok());
         assert!(check_clock(true, 127, 127).is_ok());
@@ -563,12 +598,9 @@ mod tests {
             SendSession::open(
                 Ipv4Addr::new(192, 0, 2, 130),
                 SendConfig {
-                    name: "clock test".to_string(),
                     destination: Some(Ipv4Addr::new(239, 69, 250, 12)),
-                    port: 5004,
-                    channels: 2,
                     domain,
-                    session_id: None,
+                    ..SendConfig::new("clock test", 2)
                 },
                 Some(Arc::new(PtpService::unstarted(service))),
                 ClockModel::fixed(0, 0),

@@ -110,14 +110,16 @@ fn a_session_of_256_channels_starts() {
 }
 
 fn config(destination: Option<Ipv4Addr>, channels: u16) -> SendConfig {
-    SendConfig {
-        name: "session test".to_string(),
-        destination,
-        port: 5004,
-        channels,
-        domain: 0,
-        session_id: None,
-    }
+    let mut config = SendConfig::new("session test", channels);
+    config.destination = destination;
+    config
+}
+
+/// `config` with the changes made by `change`: the way a caller outside
+/// the crate sets the fields it wants, as `SendConfig` is non-exhaustive.
+fn with(mut config: SendConfig, change: impl FnOnce(&mut SendConfig)) -> SendConfig {
+    change(&mut config);
+    config
 }
 
 fn free_running() -> ClockModel {
@@ -199,10 +201,9 @@ fn a_session_id_of_zero_or_past_32_bits_is_refused() {
     for id in [0, u32::MAX as u64 + 1, u64::MAX] {
         let refused = SendSession::open(
             interface,
-            SendConfig {
-                session_id: Some(id),
-                ..config(Some(Ipv4Addr::new(239, 69, 250, 10)), 2)
-            },
+            with(config(Some(Ipv4Addr::new(239, 69, 250, 10)), 2), |c| {
+                c.session_id = Some(id)
+            }),
             None,
             free_running(),
         );
@@ -222,10 +223,9 @@ fn a_session_id_of_zero_or_past_32_bits_is_refused() {
     for id in [1, u32::MAX as u64] {
         let session = SendSession::open(
             interface,
-            SendConfig {
-                session_id: Some(id),
-                ..config(Some(Ipv4Addr::new(239, 69, 250, 10)), 2)
-            },
+            with(config(Some(Ipv4Addr::new(239, 69, 250, 10)), 2), |c| {
+                c.session_id = Some(id)
+            }),
             None,
             free_running(),
         )
@@ -242,11 +242,10 @@ fn a_given_session_id_is_announced() {
     let id = 0x5eed_0001;
     let mut sender = SendSession::open(
         interface,
-        SendConfig {
-            name: "session given id".to_string(),
-            session_id: Some(id),
-            ..config(Some(Ipv4Addr::new(239, 69, 250, 11)), 2)
-        },
+        with(config(Some(Ipv4Addr::new(239, 69, 250, 11)), 2), |c| {
+            c.name = "session given id".to_string();
+            c.session_id = Some(id);
+        }),
         None,
         free_running(),
     )
@@ -290,11 +289,10 @@ fn a_restart_with_the_same_id_announces_a_higher_version() {
     let open = || {
         SendSession::open(
             interface,
-            SendConfig {
-                name: "session restarted".to_string(),
-                session_id: Some(id),
-                ..config(Some(Ipv4Addr::new(239, 69, 250, 13)), 2)
-            },
+            with(config(Some(Ipv4Addr::new(239, 69, 250, 13)), 2), |c| {
+                c.name = "session restarted".to_string();
+                c.session_id = Some(id);
+            }),
             None,
             free_running(),
         )
@@ -366,10 +364,9 @@ fn a_stream_is_withdrawn_once_however_it_ends() {
     let open = |name: &str, last: u8| {
         SendSession::open(
             interface,
-            SendConfig {
-                name: name.to_string(),
-                ..config(Some(Ipv4Addr::new(239, 69, 250, last)), 2)
-            },
+            with(config(Some(Ipv4Addr::new(239, 69, 250, last)), 2), |c| {
+                c.name = name.to_string()
+            }),
             None,
             free_running(),
         )
@@ -404,10 +401,9 @@ fn a_sent_stream_is_found_and_lost() {
     let Some(interface) = interface() else { return };
     let mut sender = SendSession::open(
         interface,
-        SendConfig {
-            name: "browse test".to_string(),
-            ..config(Some(Ipv4Addr::new(239, 69, 250, 7)), 2)
-        },
+        with(config(Some(Ipv4Addr::new(239, 69, 250, 7)), 2), |c| {
+            c.name = "browse test".to_string()
+        }),
         None,
         free_running(),
     )

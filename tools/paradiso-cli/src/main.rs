@@ -1171,19 +1171,11 @@ fn send(
         )?,
         None => ClockModel::fixed(local_now_ns(), net::system_tai_ns()),
     };
-    let mut session = SendSession::open(
-        interface,
-        SendConfig {
-            name,
-            destination: dest,
-            port,
-            channels,
-            domain: options.domain,
-            session_id: None,
-        },
-        ptp.clone(),
-        model,
-    )?;
+    let mut config = SendConfig::new(name, channels);
+    config.destination = dest;
+    config.port = port;
+    config.domain = options.domain;
+    let mut session = SendSession::open(interface, config, ptp.clone(), model)?;
     eprintln!("Sending {}", session.stream());
 
     let mut feeding = match source {
