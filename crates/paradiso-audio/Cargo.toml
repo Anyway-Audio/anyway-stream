@@ -1,0 +1,15 @@
+[package]
+name = "paradiso-audio"
+description = "Sound devices for Paradiso: plays and captures AES67 audio with cpal."
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+publish = false
+
+[dependencies]
+paradiso = { path = "../paradiso", version = "0.1.0-alpha.1" }
+cpal = "0.18.2"

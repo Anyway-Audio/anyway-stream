@@ -788,13 +788,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "paradiso-audio"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "cpal",
+ "paradiso",
+]
+
+[[package]]
 name = "paradiso-cli"
 version = "0.1.0-alpha.1"
 dependencies = [
  "clap",
- "cpal",
  "ctrlc",
  "paradiso",
+ "paradiso-audio",
  "pipewire",
 ]
 

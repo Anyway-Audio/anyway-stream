@@ -16,7 +16,8 @@
 //! * [`stream_clock`]: recovers a stream's clock from its own packets, for a
 //!   receiver that cannot follow PTP
 //!
-//! [`net`] and [`ptp_service`] connect those to real sockets and threads;
+//! [`net`] and [`ptp_service`] connect those to real sockets and threads, and
+//! [`receive_session`] and [`send_session`] run a whole stream on them;
 //! [`realtime`] gets those threads scheduled on time.
 
 pub mod capture;
@@ -29,9 +30,11 @@ pub mod playout;
 pub mod ptp_service;
 pub mod ravenna;
 pub mod realtime;
+pub mod receive_session;
 pub mod receiver;
 pub mod resample;
 pub mod ring;
+pub mod send_session;
 pub mod sender;
 pub mod stream_clock;
 
