@@ -114,9 +114,26 @@ struct Master {
 /// A clock that has announced itself but is not (yet) followed.
 struct Foreign {
     port: PortIdentity,
+    announce: Announce,
     /// Arrivals of its recent Announces, oldest first.
     arrivals: VecDeque<i64>,
     window_ns: i64,
+    /// How long after its last Announce it is still taken to be there.
+    timeout_ns: i64,
+}
+
+impl Foreign {
+    fn last_ns(&self) -> i64 {
+        self.arrivals.back().copied().unwrap_or(i64::MIN)
+    }
+
+    fn present(&self, now_ns: i64) -> bool {
+        now_ns.saturating_sub(self.last_ns()) <= self.timeout_ns
+    }
+
+    fn qualified(&self) -> bool {
+        self.arrivals.len() >= FOREIGN_MASTER_THRESHOLD
+    }
 }
 
 /// A least-squares line through (arrival time, origin time − arrival time).
@@ -250,9 +267,21 @@ impl Follower {
         self.qualify_first = qualify;
     }
 
+    /// Whether a clock not followed has announced itself within its receipt
+    /// time-out. A clock that has lost its master and could serve waits
+    /// while one has, so that it does not serve for a moment beside a
+    /// better clock that has just taken over.
+    pub(crate) fn heard_another(&self, now_ns: i64) -> bool {
+        self.foreign.iter().any(|f| f.present(now_ns))
+    }
+
     /// Records an Announce from a clock not followed, and says whether that
     /// clock has now qualified.
-    fn qualify(&mut self, source: PortIdentity, interval_ns: i64, now_ns: i64) -> bool {
+    fn qualify(&mut self, header: &Header, announce: Announce, now_ns: i64) -> bool {
+        let source = header.source;
+        // The gap being judged cannot size its own window, so only the
+        // stated and own intervals count for it.
+        let interval_ns = announce_interval_ns(header.log_interval, None);
         let window_ns = (FOREIGN_MASTER_WINDOW * interval_ns).max(MIN_FOREIGN_WINDOW_NS);
         let index = match self.foreign.iter().position(|f| f.port == source) {
             Some(index) => index,
@@ -262,13 +291,23 @@ impl Follower {
                 }
                 self.foreign.push(Foreign {
                     port: source,
+                    announce,
                     arrivals: VecDeque::new(),
                     window_ns,
+                    timeout_ns: MIN_RECEIPT_TIMEOUT_NS,
                 });
                 self.foreign.len() - 1
             }
         };
         let record = &mut self.foreign[index];
+        let gap_ns = record
+            .arrivals
+            .back()
+            .map(|&last| now_ns.saturating_sub(last));
+        record.timeout_ns = (ANNOUNCE_RECEIPT_TIMEOUT
+            * announce_interval_ns(header.log_interval, gap_ns))
+        .max(MIN_RECEIPT_TIMEOUT_NS);
+        record.announce = announce;
         record.window_ns = window_ns;
         record.arrivals.push_back(now_ns);
         while record
@@ -290,6 +329,9 @@ impl Follower {
             .as_ref()
             .is_some_and(|m| m.port == header.source);
         if !current {
+            // Counted even when no better than the master followed, so that
+            // if that master goes, this one is ready to take its place.
+            let qualified = self.qualify(header, announce, now_ns);
             let better = self
                 .master
                 .as_ref()
@@ -297,10 +339,6 @@ impl Follower {
             if !better {
                 return;
             }
-            // The gap being judged cannot size its own window, so only the
-            // stated and own intervals count here.
-            let interval_ns = announce_interval_ns(header.log_interval, None);
-            let qualified = self.qualify(header.source, interval_ns, now_ns);
             if (self.master.is_some() || self.qualify_first) && !qualified {
                 return;
             }
@@ -444,6 +482,24 @@ impl Follower {
         {
             self.master = None;
             self.reset_measurements();
+            // The best other clock still heard, if it has qualified, is
+            // followed at once.
+            self.foreign.retain(|f| f.present(now_local_ns));
+            let best = self
+                .foreign
+                .iter()
+                .filter(|f| f.qualified())
+                .min_by_key(|f| f.announce.rank())
+                .map(|f| (f.port, f.announce, f.last_ns(), f.timeout_ns));
+            if let Some((port, announce, last_seen_ns, timeout_ns)) = best {
+                self.foreign.retain(|f| f.port != port);
+                self.master = Some(Master {
+                    port,
+                    announce,
+                    last_seen_ns,
+                    timeout_ns,
+                });
+            }
         }
         self.master.as_ref()?;
         if self.fit.is_none() || now_local_ns < self.next_delay_req_ns {

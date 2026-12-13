@@ -487,7 +487,13 @@ impl OrdinaryClock {
         let following = self.follower.status().state != LockState::NoMaster;
         let role = if following {
             Role::Follower
-        } else if !self.config.master_capable || self.clash {
+        } else if !self.config.master_capable
+            || self.clash
+            || (self.role != Role::Master && self.follower.heard_another(now_ns))
+        {
+            // A better clock heard lately (only those reach the follower)
+            // has probably just taken over from a master that went: wait
+            // for its next Announce rather than serve beside it.
             Role::Listening
         } else {
             let until = *self.listen_until.get_or_insert(now_ns + LISTEN_NS);
@@ -976,6 +982,36 @@ mod tests {
                 assert!(network.clocks[0].status().locked(), "{case}");
             }
         }
+    }
+
+    #[test]
+    fn losing_the_master_does_not_serve_if_a_better_clock_was_heard() {
+        // 0 serves; 1 (better than 2) and 2 follow it. When 0 goes, 1 and 2
+        // both time out at once; 1 is heard first, so 2 waits for it.
+        let mut network = Network::new(vec![
+            clock(1, true, 100, 1_000),
+            clock(2, true, 150, 2_000),
+            clock(3, true, 200, 3_000),
+        ]);
+        network.run(12.0);
+        assert_eq!(
+            (network.role(0), network.role(1), network.role(2)),
+            (Role::Master, Role::Follower, Role::Follower)
+        );
+        network.running[0] = false;
+        for _ in 0..(15_000_000_000 / TICK_NS) {
+            network.run(TICK_NS as f64 / 1e9);
+            assert_ne!(network.role(2), Role::Master, "served at {}", network.now);
+        }
+        assert_eq!(
+            (network.role(1), network.role(2)),
+            (Role::Master, Role::Follower)
+        );
+        let status = network.clocks[2].status();
+        assert!(status.locked());
+        assert_eq!(status.grandmaster(), Some(identity(2).clock));
+        // It carried the old master's time across: no step.
+        assert_eq!(status.generation, 0);
     }
 
     #[test]
