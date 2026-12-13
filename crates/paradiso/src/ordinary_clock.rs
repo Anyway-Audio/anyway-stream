@@ -267,6 +267,20 @@ impl ClockConfig {
     /// internal oscillator). Ties between two such clocks go to the lower
     /// identity. `utc_offset_valid` is as for
     /// [`ClockConfig::utc_offset_valid`]. Cannot fail.
+    ///
+    /// Known limits, by design or not yet fixed:
+    /// - With heavy loss of a real master's Announces, this clock may take
+    ///   it for gone and serve beside it for a while, then yield to it
+    ///   again, slewing or stepping by the rules of [`SLEW_LIMIT_NS`]. In
+    ///   review's simulation: 15 s of 600 at 30% loss, 53 s at 50%.
+    /// - A better clock that announces but never sends Sync is followed and
+    ///   gives no time, and this clock never serves while it announces
+    ///   (see docs/STATUS.md).
+    /// - Joining a network whose master announces less often than this
+    ///   clock listens (6 s), this clock may serve before it hears that
+    ///   master, then yield on its second Announce (its third, if it states
+    ///   a shorter interval than it keeps), stepping if their times are
+    ///   more than [`SLEW_LIMIT_NS`] apart.
     pub fn last_resort(domain: u8, identity: PortIdentity, utc_offset_valid: bool) -> Self {
         ClockConfig {
             domain,

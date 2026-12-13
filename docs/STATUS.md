@@ -107,6 +107,17 @@ mixer. Piece 1 is #45.
   one (with the version property) that is not installed.
 - The files under `macos-driver/` are not rustfmt-clean in a fresh
   checkout, so CI's format check leaves that workspace out.
+- PTP serve-when-alone (branch `ptp-serve`): a better clock that sends
+  Announce but never Sync is followed with no time, and an endpoint never
+  serves while it keeps announcing; streams that need a clock wait. The
+  rule that would fix it: require a Sync within a few Sync intervals of
+  adopting a master (say 8, 1 s at the AES67 default), or drop it and bar
+  it from being followed for a while (say a minute).
+- PTP serve-when-alone: anyone on the network can send Announces with an
+  endpoint's own clock identity and keep it from serving (it takes them
+  for a twin). This is the same class as any forged PTP message, which
+  PTP without its security extensions cannot tell from a real one; known,
+  not planned.
 - GitHub's macOS runners do not deliver a multicast packet back to the
   interface that sent it; tests that send and listen are left out of the
   macOS job and run on Linux.
