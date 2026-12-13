@@ -113,6 +113,22 @@ not yet wired into `PtpService` or the command):
   identity stops serving while it hears it. Limits are listed on
   `ClockConfig::last_resort`.
 
+For a user of `paradiso-dns` (additive; not yet used by anything here,
+and not yet run against a real network):
+
+- `browser::Browser`: a sans-IO DNS-SD browser (RFC 6762/6763) over
+  IPv4. It browses service types (and subtypes) on interfaces, resolves
+  each instance's SRV, TXT and A records, refreshes them by their TTL,
+  and reports `Found`, `Updated` and `Lost`. Time is passed in and
+  packets are handed out, so the host owns sockets and timers. Every
+  table and queue is bounded by `BrowseLimits` (3.46 MB at the
+  defaults, 54 KB with `small()`), and senders cannot hold the
+  resolution places. Not done: the RFC 6762 SHOULDs §7.3 (duplicate
+  question suppression) and §10.5 (passive observation of failures),
+  §10.4 (reconfirmation), IPv6/AAAA.
+  The new `sd` module has `ServiceType`, `IfIndex`, `Transmit` and the
+  mDNS port and group.
+
 For a user of the `paradiso` command:
 
 - `paradiso discover` counts RAVENNA sessions by name and device address
