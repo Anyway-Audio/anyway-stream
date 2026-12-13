@@ -49,6 +49,25 @@ pub(crate) struct Header {
     pub(crate) output_head: AtomicU64,
     /// Frames the plug-in asked for that the input ring did not hold.
     pub(crate) input_missing: AtomicU64,
+
+    // The clock block (see `clock.rs`). Two seqlocks, each with one writer.
+    /// Odd while the owner writes the target fields below.
+    pub(crate) target_seq: AtomicU32,
+    /// Generation the target was published under; any other means unset.
+    pub(crate) target_gen: AtomicU32,
+    pub(crate) target_host: AtomicU64,
+    /// f64 bits.
+    pub(crate) target_frame: AtomicU64,
+    /// f64 bits.
+    pub(crate) target_ratio: AtomicU64,
+    /// Host time of the owner's latest publish.
+    pub(crate) heartbeat: AtomicU64,
+    /// Odd while the plug-in writes the card time fields below.
+    pub(crate) card_seq: AtomicU32,
+    pub(crate) card_host: AtomicU64,
+    pub(crate) card_frame: AtomicU64,
+    /// f64 bits.
+    pub(crate) card_ticks_per_frame: AtomicU64,
 }
 
 const _: () = assert!(std::mem::size_of::<Header>() <= HEADER_BYTES);
@@ -83,7 +102,8 @@ impl Region {
         unsafe { &*(self.ptr as *const Header) }
     }
 
-    /// Writes a fresh header: version, counts, generation 2, no owner, zero heads.
+    /// Writes a fresh header: version, counts, generation 2, no owner, zero
+    /// heads, no clock target and a zeroed card time.
     ///
     /// # Safety
     /// `ptr` must point to `REGION_BYTES` of writable memory, aligned to at
@@ -104,6 +124,7 @@ impl Region {
         h.input_head.store(0, Ordering::Relaxed);
         h.output_head.store(0, Ordering::Relaxed);
         h.input_missing.store(0, Ordering::Relaxed);
+        r.clear_clock();
         r.clear_rings();
         h.mark.store(MARK, Ordering::Release);
         r
@@ -167,7 +188,9 @@ impl Region {
     }
 
     /// Changes the channel counts, zeroes both heads and the missing counter,
-    /// and empties both rings.
+    /// and empties both rings. The clock target becomes unset (it was
+    /// published under the old generation); the card time is left alone, so
+    /// the card's frame count carries on.
     /// Only one writer (the plug-in) may call this at a time.
     pub fn reconfigure(&self, inputs: u32, outputs: u32) {
         assert!(valid_channels(inputs) && valid_channels(outputs));
