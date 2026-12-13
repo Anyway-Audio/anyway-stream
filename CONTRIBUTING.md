@@ -48,5 +48,9 @@ On macOS, also the sound card's own workspace:
     cargo clippy --workspace --all-targets -- -D warnings
     cargo test --workspace
 
+The tests that send multicast run on the loopback interface; to run them on
+a real one, set `PARADISO_TEST_INTERFACE` to its IPv4 address (see
+[docs/hardware-testing.md](docs/hardware-testing.md)).
+
 A pull request runs all of these on both systems (`.github/workflows/ci.yml`),
 and checks that each of its commits is signed off.

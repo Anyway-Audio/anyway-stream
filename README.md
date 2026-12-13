@@ -81,6 +81,45 @@ meaning):
   `RingWriter::note_restart`, `note_late` and `played`.
   `Receiver::reset` now counts as a restart.
 
+For a user of the library, sending (nothing is removed or changed in
+meaning):
+
+- `SendSession::send_next` allocates and frees nothing and takes no lock
+  that another thread can hold, once the first packet has gone: the SAP
+  announcement and the description are written into buffers made by
+  `open` (sized for the largest description the stream can have; one that
+  would not fit is not announced and is counted, `announcement_overflows`),
+  the clock is read with `PtpService::try_clock`, and the grandmaster is
+  read from a value a thread of the session's own keeps up to date (one
+  look at the service a second, 64 KiB of stack, interim; a grandmaster
+  change is seen up to two seconds after it happens, and `open` can fail
+  if the thread cannot be started). Its documentation lists the system calls it
+  makes. `SendSession::announced` counts announcements. New:
+  `StreamInfo::write_sdp`, `sap::write_header`, `sap::set_deletion`,
+  `sap::id_hash_of_bytes`, `sap::HEADER_LEN`.
+- The session version in a stream's `o=` line rises with every open of the
+  same session (same id from the same address) in a process and with each
+  change of grandmaster (above every version another open stream of the
+  session announced, too), and the SAP message id hash, made from the
+  description, changes with it. Two opens in the same second announced
+  the same version before (a receiver that caches by version could take
+  the second for the first); now they are one apart. The first version of
+  a session in a process is, as before, the TAI time in whole seconds;
+  after it, versions are unique for a session in a process and strictly
+  rising (each taken by one atomic add, so an open and a grandmaster
+  change cannot share one), and none is below a version this process has
+  announced and forgotten, even if the system clock is set back.
+
+For a contributor, testing: the tests that send real multicast
+(`crates/paradiso/tests/sessions.rs`, and one in `receive_session.rs`) used
+the first network interface with an address, and so sent announcements and
+audio to 239.69.250.x on a real network. They now use the loopback
+interface, after checking that multicast works there (else they print
+`skipped: set PARADISO_TEST_INTERFACE` and return), or the interface whose
+IPv4 address is in `PARADISO_TEST_INTERFACE`; see
+`docs/hardware-testing.md`. `a_stream_is_withdrawn_once_however_it_ends`
+no longer depends on its first packet being sent on time (see the commit).
+
 For a user of the library, PTP (the pure logic for serving when alone;
 not yet wired into `PtpService` or the command):
 
