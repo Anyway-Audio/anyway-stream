@@ -36,17 +36,17 @@ use paradiso::send_session::{SendConfig, SendSession};
 use paradiso_card::{control, AttachError, Card};
 
 use crate::main_thread::{
-    lock_wait, ptp_to_start, start_clock, wait_for_lock, Main, Network, Waited,
+    lock_wait, ptp_to_start, start_clock, wait_for_lock, Main, Network, Session, Waited,
 };
 use crate::rt::{
-    queue_sizes, run_engine, take_peak, timebase, Clock, Engine, HandBack, Returned, RtCard,
-    SendSlot, Shared,
+    queue_sizes, run_engine, send_behind, take_peak, timebase, Clock, Engine, HandBack, Returned,
+    RtCard, SendSlot, Shared,
 };
 use crate::rules::{settle_why, CardClock, SettleTimer, Stopped};
 use crate::state::{
     clock_state, grow_for_feed, grow_for_send, holds_needs, send_outputs, BridgeConfig,
-    BridgeError, BridgeState, ClockPolicy, Event, FeedId, FeedSpec, FeedState, SendId, SendSpec,
-    SendState, MOST_CHANNELS,
+    BridgeError, BridgeState, BridgeThread, ClockPolicy, Event, FeedId, FeedSpec, FeedState,
+    SendId, SendSpec, SendState, MOST_CHANNELS,
 };
 
 /// How often the main thread makes a pass.
@@ -120,6 +120,12 @@ impl Network for HostNet {
             .unwrap_or_default()
     }
 
+    fn ptp_follow(&self) -> Option<(String, f64)> {
+        let status = self.ptp.as_ref()?.status();
+        let grandmaster = status.grandmaster().unwrap_or_default().to_string();
+        Some((grandmaster, status.follower.jitter_ns))
+    }
+
     fn ptp_clock(&self) -> Option<Arc<dyn ClockSource>> {
         self.ptp.clone().map(|ptp| ptp as Arc<dyn ClockSource>)
     }
@@ -184,13 +190,19 @@ fn lock_engine(engine: &EngineThread) -> MutexGuard<'_, Option<JoinHandle<Engine
     engine.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The answer to a request the main thread can no longer take.
-fn gone() -> BridgeError {
-    BridgeError::Card("the bridge has stopped".into())
+/// The answer to a request the main thread can no longer take: stopped,
+/// with what stopped it, as published.
+fn gone(published: &Mutex<Published>) -> BridgeError {
+    BridgeError::Stopped {
+        why: lock(published).state.stopped,
+        failed: None,
+    }
 }
 
 /// The bridge between the Paradiso sound card and the network, driven by a
-/// host. Dropping it stops it, as [`Bridge::stop`] does.
+/// host. Dropping it stops it, as [`Bridge::stop`] does. Once it has
+/// stopped by itself, or a thread of it failed, every request
+/// returns [`BridgeError::Stopped`] with what stopped it.
 pub struct Bridge {
     requests: Sender<Request>,
     published: Arc<Mutex<Published>>,
@@ -246,7 +258,8 @@ impl Owned {
     }
 
     /// Sizes the card, waiting (up to 5 s, the heartbeat kept up) for the
-    /// change to land.
+    /// change to land: [`BridgeError::ResizeTimedOut`] if it did not,
+    /// [`BridgeError::Card`] if Core Audio refused it.
     pub fn set_channels(&mut self, inputs: u32, outputs: u32) -> Result<(), BridgeError> {
         let want = (inputs as usize, outputs as usize);
         if self.channels() == want {
@@ -265,9 +278,10 @@ impl Owned {
                 Err(_) => {}
             }
         }
-        Err(BridgeError::Card(format!(
-            "the card did not take {inputs} in, {outputs} out within 5 s"
-        )))
+        Err(BridgeError::ResizeTimedOut {
+            asked: (inputs, outputs),
+            grow: false,
+        })
     }
 
     /// Names the card's channels (from 1; an empty name clears one).
@@ -356,7 +370,7 @@ impl Owned {
         let engine = std::thread::Builder::new()
             .name("paradiso-card".into())
             .spawn(move || run_engine(engine, Vec::new(), commands, back))
-            .map_err(|error| BridgeError::Card(error.to_string()))?;
+            .map_err(|error| BridgeError::Spawn(error.to_string()))?;
         let engine = Arc::new(Mutex::new(Some(engine)));
 
         let mut main = Main::new(
@@ -397,7 +411,7 @@ impl Owned {
             Ok(main) => main,
             Err(error) => {
                 stop_engine(&shared, &engine);
-                return Err(BridgeError::Card(error.to_string()));
+                return Err(BridgeError::Spawn(error.to_string()));
             }
         };
         Ok(Bridge {
@@ -449,8 +463,12 @@ impl Bridge {
         request: impl FnOnce(Sender<Result<T, BridgeError>>) -> Request,
     ) -> Result<T, BridgeError> {
         let (answer, answered) = mpsc::channel();
-        self.requests.send(request(answer)).map_err(|_| gone())?;
-        answered.recv().unwrap_or_else(|_| Err(gone()))
+        if self.requests.send(request(answer)).is_err() {
+            return Err(gone(&self.published));
+        }
+        answered
+            .recv()
+            .unwrap_or_else(|_| Err(gone(&self.published)))
     }
 
     /// Adds a feed: its stream onto the card inputs its map names, joined
@@ -458,7 +476,11 @@ impl Bridge {
     /// outputs kept), and the feeds and sends carry on once it is attached
     /// again. [`BridgeError::Full`] past the capacity, and
     /// [`BridgeError::Map`] for an input past the most the card can have
-    /// (256). The call may take up to 5 s when the card has to grow.
+    /// (256). One feed an input: a map naming a card input another feed
+    /// (running or waiting for its stream) already names is refused with
+    /// [`BridgeError::Map`], naming both feeds and the first input they
+    /// share; remove that feed first. A channel not heard (`None`) clashes
+    /// with nothing. The call may take up to 5 s when the card has to grow.
     pub fn add_feed(&self, spec: FeedSpec) -> Result<FeedId, BridgeError> {
         self.ask(|answer| Request::AddFeed(spec, answer))
     }
@@ -545,10 +567,12 @@ impl Bridge {
         self.shared.channels()
     }
 
-    /// Sizes the card, waiting (up to 5 s) for the change to land.
-    /// [`BridgeError::TooSmall`] below what the feeds and sends need, and
-    /// the card is left as it is. (A card resized below them by another
-    /// program stops the bridge: [`Stopped::Resized`].)
+    /// Sizes the card, waiting (up to 5 s) for the change to land
+    /// ([`BridgeError::ResizeTimedOut`] if it did not, [`BridgeError::Card`]
+    /// if Core Audio refused it). [`BridgeError::TooSmall`] below what the
+    /// feeds and sends need, and the card is left as it is. (A card resized
+    /// below them by another program stops the bridge:
+    /// [`Stopped::Resized`].)
     pub fn set_channels(&self, inputs: u32, outputs: u32) -> Result<(), BridgeError> {
         let want = (inputs as usize, outputs as usize);
         if self.channels() == want {
@@ -563,9 +587,10 @@ impl Bridge {
                 return Ok(());
             }
         }
-        Err(BridgeError::Card(format!(
-            "the card did not take {inputs} in, {outputs} out within 5 s"
-        )))
+        Err(BridgeError::ResizeTimedOut {
+            asked: (inputs, outputs),
+            grow: false,
+        })
     }
 
     /// Names the card's channels (from 1; an empty name clears one).
@@ -578,7 +603,8 @@ impl Bridge {
     }
 
     /// Stops the bridge: the sends withdrawn, the streams left, the card
-    /// released.
+    /// released. [`BridgeError::Stopped`], naming the thread, if a thread
+    /// of the bridge had failed.
     pub fn stop(mut self) -> Result<(), BridgeError> {
         self.end()
     }
@@ -602,7 +628,10 @@ impl Bridge {
                     published.state.stopped = Some(Stopped::Failed);
                     published.events.push(Event::Stopped(Stopped::Failed));
                 }
-                Err(BridgeError::Card("a thread of the bridge failed".into()))
+                Err(BridgeError::Stopped {
+                    why: published.state.stopped,
+                    failed: Some(BridgeThread::Main),
+                })
             }
         }
     }
@@ -644,11 +673,36 @@ fn start_ptp(
     }
 }
 
-/// The bridge's main thread.
-struct MainThread {
-    main: Main<HostNet>,
+/// Should the main thread unwind (a panic), stops the real-time thread
+/// (which drops the sends, withdrawing them, and releases the card as its
+/// engine drops), and records [`Stopped::Failed`] with its event, so that
+/// a host polling the state or the events learns of it. The receives are
+/// left as the main thread's own state drops after it.
+struct Failsafe {
     shared: Arc<Shared>,
-    returned: Receiver<Returned>,
+    engine: EngineThread,
+    published: Arc<Mutex<Published>>,
+}
+
+impl Drop for Failsafe {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        stop_engine(&self.shared, &self.engine);
+        let mut published = lock(&self.published);
+        if published.state.stopped.is_none() {
+            published.state.stopped = Some(Stopped::Failed);
+            published.events.push(Event::Stopped(Stopped::Failed));
+        }
+    }
+}
+
+/// The bridge's main thread (on a network of the tests' own there).
+struct MainThread<N: Network = HostNet> {
+    main: Main<N>,
+    shared: Arc<Shared>,
+    returned: Receiver<Returned<N::Send>>,
     requests: Receiver<Request>,
     published: Arc<Mutex<Published>>,
     settle: SettleTimer,
@@ -659,12 +713,17 @@ struct MainThread {
     engine: EngineThread,
 }
 
-impl MainThread {
+impl<N: Network> MainThread<N> {
     /// Passes every 50 ms, the host's requests between them, until told
     /// to stop (or the host is gone, or the real-time thread ended); then
     /// stops the real-time thread, lets go of the old sends, leaves the
-    /// streams and releases the card.
+    /// streams and releases the card. A panic does the same ([`Failsafe`]).
     fn run(mut self) -> Result<(), BridgeError> {
+        let _failsafe = Failsafe {
+            shared: self.shared.clone(),
+            engine: self.engine.clone(),
+            published: self.published.clone(),
+        };
         let mut next_pass = local_now_ns();
         'run: loop {
             loop {
@@ -697,7 +756,7 @@ impl MainThread {
     /// published. Whether the real-time thread has ended (stopped by
     /// itself, told once).
     fn pass(&mut self, now: i64) -> bool {
-        self.main.card_channels = self.shared.channels();
+        self.read_card();
         self.main.housekeeping(&self.returned, now);
         for slot in 0..self.main.receives.len() {
             self.main.look_after(slot, now);
@@ -733,13 +792,14 @@ impl MainThread {
             }
             let now = local_now_ns();
             if now >= give_up {
-                return Err(BridgeError::Card(format!(
-                    "the card did not grow to {inputs} in, {outputs} out within 5 s"
-                )));
+                return Err(BridgeError::ResizeTimedOut {
+                    asked: (inputs, outputs),
+                    grow: true,
+                });
             }
             std::thread::sleep(Duration::from_millis(10));
             if self.pass(local_now_ns()) {
-                return Err(gone());
+                return Err(gone(&self.published));
             }
         }
     }
@@ -747,6 +807,7 @@ impl MainThread {
     /// A host's feed, the card grown for it first if it must.
     fn add_feed(&mut self, spec: FeedSpec) -> Result<FeedId, BridgeError> {
         self.main.room_for_feed()?;
+        self.main.inputs_free(&spec.name, &spec.map)?;
         let to = grow_for_feed(self.shared.channels(), &spec.map)?;
         self.grow(to)?;
         let result = self.main.add_feed(spec);
@@ -767,7 +828,7 @@ impl MainThread {
     /// Carries out a host's request, publishes what it changed, then
     /// answers: the state the host reads next holds the change.
     fn answer(&mut self, request: Request) {
-        self.main.card_channels = self.shared.channels();
+        self.read_card();
         match request {
             Request::AddFeed(spec, answer) => {
                 let result = self.add_feed(spec);
@@ -799,6 +860,14 @@ impl MainThread {
         }
     }
 
+    /// What the main thread takes from the card as the real-time thread
+    /// last saw it: its channels, and what a send's primed packet is
+    /// stamped by.
+    fn read_card(&mut self) {
+        self.main.card_channels = self.shared.channels();
+        self.main.send_behind = send_behind(self.shared.output_lag.load(Ordering::Relaxed));
+    }
+
     fn reply<T>(&mut self, answer: Sender<Result<T, BridgeError>>, result: Result<T, BridgeError>) {
         self.publish(local_now_ns());
         // A host that stopped waiting for the answer is not told it.
@@ -813,12 +882,8 @@ impl MainThread {
         let told = main.take_told();
         let line_state = shared.line_state.load(Ordering::Relaxed);
         let settling_for = self.settle.settling_for(line_state == 1, main.clock, now);
-        let status = main.net.ptp.as_ref().map(|ptp| ptp.status());
-        let jitter_ns = status.as_ref().map(|status| status.follower.jitter_ns);
-        let ptp = status.as_ref().map(|status| {
-            let grandmaster = status.grandmaster().unwrap_or_default().to_string();
-            (grandmaster, status.follower.jitter_ns)
-        });
+        let ptp = main.net.ptp_follow();
+        let jitter_ns = ptp.as_ref().map(|(_, jitter_ns)| *jitter_ns);
         let why = settle_why(
             shared.card_idle.load(Ordering::Relaxed),
             main.clock,
@@ -949,10 +1014,236 @@ impl MainThread {
             let mut published = lock(&self.published);
             published.state.stopped = Some(Stopped::Failed);
             published.events.push(Event::Stopped(Stopped::Failed));
-            return Err(BridgeError::Card(
-                "the card's thread failed; the card is released".into(),
-            ));
+            return Err(BridgeError::Stopped {
+                why: Some(Stopped::Failed),
+                failed: Some(BridgeThread::RealTime),
+            });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    use paradiso::proto::pcm::Encoding;
+    use paradiso::proto::sdp::RefClock;
+    use paradiso::receiver::ReceiverStats;
+
+    use crate::line::InputFeed;
+    use crate::main_thread::{Prime, Session, Superseded};
+    use crate::rt::{Capacity, ToEngine};
+
+    /// A send that is never opened.
+    struct NoSend;
+
+    impl Superseded for NoSend {
+        fn leave_announced(&mut self) {}
+    }
+
+    impl Prime for NoSend {
+        fn prime(&mut self, _: i64) {}
+    }
+
+    /// A session that is never started.
+    struct NoSession;
+
+    impl Session for NoSession {
+        fn timing_is_ptp(&self) -> bool {
+            unreachable!()
+        }
+        fn stats(&self) -> ReceiverStats {
+            unreachable!()
+        }
+        fn last_packet_ns(&self) -> Option<i64> {
+            unreachable!()
+        }
+        fn stopped(&self) -> bool {
+            unreachable!()
+        }
+        fn settled(&self) -> bool {
+            unreachable!()
+        }
+        fn clock(&self) -> Arc<dyn ClockSource> {
+            unreachable!()
+        }
+        fn feed(&self, _: &[u16]) -> InputFeed {
+            unreachable!()
+        }
+    }
+
+    /// A network with no PTP and no streams, which panics inside a pass
+    /// (as the state is published) once told to.
+    struct PanicNet {
+        panic: Arc<AtomicBool>,
+    }
+
+    impl Network for PanicNet {
+        type Session = NoSession;
+        type Send = NoSend;
+        fn has_ptp(&self) -> bool {
+            false
+        }
+        fn ptp_model(&self) -> Option<ClockModel> {
+            None
+        }
+        fn ptp_jitter_ns(&self) -> f64 {
+            0.0
+        }
+        fn ptp_grandmaster(&self) -> String {
+            String::new()
+        }
+        fn ptp_follow(&self) -> Option<(String, f64)> {
+            if self.panic.load(Ordering::Relaxed) {
+                panic!("the fake network fails inside a pass");
+            }
+            None
+        }
+        fn ptp_clock(&self) -> Option<Arc<dyn ClockSource>> {
+            None
+        }
+        fn find(&self, _: usize) -> Option<StreamInfo> {
+            None
+        }
+        fn describe(&mut self, _: usize, _: Option<StreamInfo>) {}
+        fn start(
+            &mut self,
+            _: &StreamInfo,
+            _: bool,
+            _: ReceiveOptions,
+        ) -> Result<NoSession, String> {
+            Err("no streams here".into())
+        }
+        fn open_send(
+            &mut self,
+            _: &SendSpec,
+            _: bool,
+            _: ClockModel,
+        ) -> Result<(NoSend, StreamInfo), String> {
+            Err("no sends here".into())
+        }
+    }
+
+    fn stream(name: &str) -> StreamInfo {
+        StreamInfo {
+            name: name.into(),
+            origin: Ipv4Addr::new(192, 0, 2, 1),
+            session_id: 1,
+            session_version: 1,
+            destination: Ipv4Addr::new(239, 69, 0, 1),
+            port: 5004,
+            ttl: 32,
+            payload_type: 97,
+            encoding: Encoding::L24,
+            sample_rate: 48_000,
+            channels: 2,
+            frames_per_packet: 48,
+            ref_clock: RefClock::Local,
+            media_clock_offset: Some(0),
+            source: None,
+        }
+    }
+
+    /// A bridge whose main thread runs on `net`, with no real-time thread
+    /// (none is started: `shared.stop` shows it was told to stop).
+    fn bridge_on(net: PanicNet) -> Bridge {
+        let capacity = Capacity { feeds: 2, sends: 2 };
+        let shared = Arc::new(Shared::new(capacity));
+        shared.set_channels((16, 16));
+        let (to_engine, _commands) = sync_channel::<ToEngine<NoSend>>(8);
+        let (_back, returned) = sync_channel(8);
+        let mut main = Main::new(
+            net,
+            100,
+            ReceiveOptions::default(),
+            CardClock::Mac,
+            Vec::new(),
+            to_engine,
+        );
+        main.capacity = capacity;
+        let published = Arc::new(Mutex::new(Published::default()));
+        let (requests, from_host) = mpsc::channel();
+        let engine: EngineThread = Arc::new(Mutex::new(None));
+        let thread = MainThread {
+            main,
+            shared: shared.clone(),
+            returned,
+            requests: from_host,
+            published: published.clone(),
+            settle: SettleTimer::default(),
+            stale_told: false,
+            reattaches: 0,
+            engine: engine.clone(),
+        };
+        let main = std::thread::spawn(move || thread.run());
+        Bridge {
+            requests,
+            published,
+            shared,
+            engine,
+            main: Some(main),
+            ptp: None,
+            started_on: CardClock::Mac,
+        }
+    }
+
+    #[test]
+    fn a_main_thread_that_panics_stops_the_bridge_tells_the_host_and_refuses_what_follows() {
+        let net = PanicNet {
+            panic: Arc::new(AtomicBool::new(true)),
+        };
+        let bridge = bridge_on(net);
+        let give_up = local_now_ns() + 2_000_000_000;
+        while bridge.state().stopped.is_none() && local_now_ns() < give_up {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(bridge.state().stopped, Some(Stopped::Failed));
+        assert_eq!(bridge.events(), [Event::Stopped(Stopped::Failed)]);
+        // The real-time thread was told to stop.
+        assert!(bridge.shared.stop.load(Ordering::Relaxed));
+        let stopped = BridgeError::Stopped {
+            why: Some(Stopped::Failed),
+            failed: None,
+        };
+        let feed = FeedSpec {
+            name: "A".into(),
+            description: Some(stream("A")),
+            map: vec![Some(0), Some(1)],
+        };
+        assert_eq!(bridge.add_feed(feed), Err(stopped.clone()));
+        assert_eq!(bridge.remove_send(SendId(0)), Err(stopped));
+        assert_eq!(
+            bridge.stop(),
+            Err(BridgeError::Stopped {
+                why: Some(Stopped::Failed),
+                failed: Some(BridgeThread::Main),
+            })
+        );
+    }
+
+    #[test]
+    fn calls_on_a_bridge_whose_main_thread_has_ended_say_it_stopped_and_why() {
+        // A self-stop: the state says why, and later calls carry it.
+        let net = PanicNet {
+            panic: Arc::new(AtomicBool::new(false)),
+        };
+        let bridge = bridge_on(net);
+        lock(&bridge.published).state.stopped = Some(Stopped::Busy(4242));
+        // With no real-time thread the main thread ends after its first
+        // pass, as it does once the real-time thread has stopped by itself.
+        let give_up = local_now_ns() + 2_000_000_000;
+        while bridge.requests.send(Request::Stop).is_ok() && local_now_ns() < give_up {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            bridge.remove_feed(FeedId(0)),
+            Err(BridgeError::Stopped {
+                why: Some(Stopped::Busy(4242)),
+                failed: None,
+            })
+        );
+        assert_eq!(bridge.stop(), Ok(()));
     }
 }

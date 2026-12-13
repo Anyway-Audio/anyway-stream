@@ -222,10 +222,25 @@ pub enum BridgeError {
     /// The Paradiso sound card is not installed.
     NotInstalled,
     /// Another program owns the card.
-    Owned {
-        pid: u32,
-    },
+    Owned { pid: u32 },
+    /// Core Audio or the card refused (a size, a name, an attach): in its
+    /// words.
     Card(String),
+    /// The card did not take the size asked for, (inputs, outputs)
+    /// `asked`, within 5 s: asked by the host, or (`grow`) by the bridge
+    /// itself, to fit a feed or a send.
+    ResizeTimedOut { asked: (u32, u32), grow: bool },
+    /// A thread of the bridge could not be started: in the system's words.
+    Spawn(String),
+    /// The bridge has stopped. Every call on a `Bridge` after it stopped
+    /// by itself or after a thread of it failed returns it, and
+    /// `Bridge::stop` too after a failure. `why` is what stopped it,
+    /// where known ([`BridgeState::stopped`]); `failed` is the thread
+    /// that failed, given by the call that found it (`Bridge::stop`).
+    Stopped {
+        why: Option<Stopped>,
+        failed: Option<BridgeThread>,
+    },
     /// The PTP service could not start.
     Ptp(String),
     /// No PTP lock within the wait ([`ClockPolicy::Ptp`]).
@@ -234,14 +249,12 @@ pub enum BridgeError {
     /// the card was released and the PTP service stopped.
     GaveUp,
     /// No room: the capacity fixed at start is taken.
-    Full {
-        capacity: usize,
-    },
+    Full { capacity: usize },
     /// No feed or send has this id (any more).
     UnknownId,
-    /// A feed's map names an input past the card, or a send's outputs are
-    /// none, too many for a stream, one twice or one past the card: what is
-    /// wrong, in words (naming the send).
+    /// A feed's map names an input past the card or one another feed takes,
+    /// or a send's outputs are none, too many for a stream, one twice or one
+    /// past the card: what is wrong, in words (naming the feed or the send).
     Map(String),
     /// A send could not be opened.
     Send(String),
@@ -253,12 +266,45 @@ pub enum BridgeError {
     },
 }
 
+/// One of the bridge's two threads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BridgeThread {
+    /// The main thread: the receives, the clock, the host's requests.
+    Main,
+    /// The real-time thread: the card and the sends.
+    RealTime,
+}
+
 impl fmt::Display for BridgeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             BridgeError::NotInstalled => write!(f, "the Paradiso sound card is not installed"),
             BridgeError::Owned { pid } => write!(f, "another program (pid {pid}) owns the card"),
             BridgeError::Card(error) => write!(f, "the card: {error}"),
+            BridgeError::ResizeTimedOut {
+                asked: (inputs, outputs),
+                grow: false,
+            } => write!(
+                f,
+                "the card did not take {inputs} in, {outputs} out within 5 s"
+            ),
+            BridgeError::ResizeTimedOut {
+                asked: (inputs, outputs),
+                grow: true,
+            } => write!(
+                f,
+                "the card did not grow to {inputs} in, {outputs} out within 5 s"
+            ),
+            BridgeError::Spawn(error) => {
+                write!(f, "a thread of the bridge could not start: {error}")
+            }
+            BridgeError::Stopped { failed, .. } => match failed {
+                None => write!(f, "the bridge has stopped"),
+                Some(BridgeThread::Main) => write!(f, "a thread of the bridge failed"),
+                Some(BridgeThread::RealTime) => {
+                    write!(f, "the card's thread failed; the card is released")
+                }
+            },
             BridgeError::Ptp(error) => write!(f, "PTP could not start: {error}"),
             BridgeError::NoMaster => write!(f, "no PTP master on this network"),
             BridgeError::GaveUp => write!(f, "the wait for a PTP lock was given up"),

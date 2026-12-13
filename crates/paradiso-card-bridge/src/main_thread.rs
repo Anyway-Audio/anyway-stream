@@ -63,6 +63,9 @@ pub trait Network {
     fn ptp_jitter_ns(&self) -> f64;
     /// The grandmaster the PTP service follows, as printed.
     fn ptp_grandmaster(&self) -> String;
+    /// The grandmaster the PTP service follows (as printed) and its jitter
+    /// now, from one look at it; none with no service.
+    fn ptp_follow(&self) -> Option<(String, f64)>;
     /// The PTP service as a clock for the card; none with no service.
     fn ptp_clock(&self) -> Option<Arc<dyn ClockSource>>;
     /// The stream found for receive `slot`, if one is.
@@ -123,8 +126,11 @@ pub trait Prime {
     /// packets on. Asked for there, the real-time thread would wait that
     /// long in one pass, past the card's input lead (see
     /// [`pace_and_tick`](crate::rt::pace_and_tick)). Takes up to two
-    /// packets' time.
-    fn prime(&mut self);
+    /// packets' time. The packet is stamped `send_behind` frames before
+    /// its frame, as the real-time thread stamps the packets after it
+    /// ([`send_behind`](crate::rt::send_behind)), so that the stream's
+    /// timestamps run on without a step.
+    fn prime(&mut self, send_behind: i64);
 }
 
 /// A stream refused, and what it was refused under.
@@ -460,6 +466,10 @@ pub struct Main<N: Network> {
     /// The model of this Mac's clock, while the card follows it
     /// ([`CardClock::Mac`]): the host's sends are opened on it.
     pub mac_model: Option<ClockModel>,
+    /// How far, in frames, a send's packets carry the card's output behind
+    /// their frames on the card now ([`send_behind`](crate::rt::send_behind)
+    /// of its output lag): what a send's primed packet is stamped by.
+    pub send_behind: i64,
     /// The host's sends, by send slot; none for a free slot.
     pub sends: Vec<Option<HostSend>>,
     next_feed: u32,
@@ -500,6 +510,7 @@ impl<N: Network> Main<N> {
             capacity,
             card_channels: (0, 0),
             mac_model: None,
+            send_behind: crate::rt::send_behind(0),
             sends: Vec::new(),
             next_feed,
             next_send: 0,
@@ -517,7 +528,7 @@ impl<N: Network> Main<N> {
     /// (see [`Prime`]) so that it never holds a pass waiting for its first
     /// packet.
     fn hand_send(&mut self, slot: usize, mut send: N::Send) {
-        send.prime();
+        send.prime(self.send_behind);
         self.tell(ToEngine::Send { slot, send });
     }
 
@@ -814,21 +825,46 @@ impl<N: Network> Main<N> {
         })
     }
 
+    /// One feed an input: [`BridgeError::Map`], naming both feeds and the
+    /// first input they share, when feed `name`'s `map` names an input
+    /// another feed (running or waiting) takes; the host removes that one
+    /// first. A channel not heard clashes with nothing.
+    pub fn inputs_free(&self, name: &str, map: &[Option<u16>]) -> Result<(), BridgeError> {
+        let taken = map
+            .iter()
+            .flatten()
+            .filter(|&&input| input != NO_INPUT)
+            .find_map(|input| {
+                let other = self.receives.iter().find(|r| r.map.contains(input))?;
+                Some((other, input))
+            });
+        match taken {
+            Some((other, input)) => Err(BridgeError::Map(format!(
+                "feed \"{name}\" names input {}, which feed \"{}\" already takes",
+                *input as u32 + 1,
+                other.name
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// Adds a host's feed in a free receive slot. It is joined on the
     /// passes that follow, once described ([`Main::look_after`]); until
     /// then it is silent, not found.
     pub fn add_feed(&mut self, spec: FeedSpec) -> Result<FeedId, BridgeError> {
         let map = feed_map(&spec.map, self.card_channels.0)?;
-        let slot = match self.receives.iter().position(|r| r.id.is_none()) {
+        let free = self.receives.iter().position(|r| r.id.is_none());
+        if free.is_none() && self.receives.len() >= self.capacity.feeds {
+            return Err(BridgeError::Full {
+                capacity: self.capacity.feeds,
+            });
+        }
+        self.inputs_free(&spec.name, &spec.map)?;
+        let slot = match free {
             Some(slot) => slot,
-            None if self.receives.len() < self.capacity.feeds => {
+            None => {
                 self.receives.push(Receive::free());
                 self.receives.len() - 1
-            }
-            None => {
-                return Err(BridgeError::Full {
-                    capacity: self.capacity.feeds,
-                })
             }
         };
         let id = FeedId(self.next_feed);
@@ -1253,7 +1289,7 @@ mod tests {
     }
 
     impl Prime for FakeSend {
-        fn prime(&mut self) {
+        fn prime(&mut self, _: i64) {
             self.primed = true;
         }
     }
@@ -1318,6 +1354,10 @@ mod tests {
         }
         fn ptp_grandmaster(&self) -> String {
             "00-00-00-ff-fe-00-00-01".into()
+        }
+        fn ptp_follow(&self) -> Option<(String, f64)> {
+            let ptp = self.ptp.as_ref()?;
+            Some((self.ptp_grandmaster(), ptp.jitter_ns))
         }
         fn ptp_clock(&self) -> Option<Arc<dyn ClockSource>> {
             self.ptp.as_ref().map(|p| p.clock.clone())
@@ -1850,6 +1890,49 @@ mod tests {
         b.pass(T0 + 6 * S);
         assert_eq!(b.main.net.starts.last().unwrap().0, "C");
         assert_eq!(b.sent(), ["feed 0"]);
+    }
+
+    #[test]
+    fn a_feed_naming_an_input_another_feed_takes_is_refused_until_that_feed_is_removed() {
+        let net = FakeNet {
+            ptp: ptp(true, 1_000.0),
+            ..FakeNet::default()
+        };
+        let capacity = Capacity { feeds: 3, sends: 0 };
+        let mut b = host_bench(net, CardClock::Ptp, capacity);
+        let a = b.main.add_feed(feed_of("A", 1)).unwrap();
+        b.pass(T0);
+        // Running or waiting, A takes inputs 1-2: B on 2-3 is refused,
+        // naming both feeds and the first input they share.
+        let spec = |name: &str, map: Vec<Option<u16>>| FeedSpec {
+            name: name.into(),
+            description: None,
+            map,
+        };
+        let refused = b.main.add_feed(spec("B", vec![None, Some(2), Some(1)]));
+        assert_eq!(
+            refused,
+            Err(BridgeError::Map(
+                "feed \"B\" names input 2, which feed \"A\" already takes".into()
+            ))
+        );
+        // A channel not heard clashes with nothing; disjoint inputs are taken.
+        let c = b
+            .main
+            .add_feed(spec("C", vec![None, Some(2), Some(3)]))
+            .unwrap();
+        let waiting = b.main.add_feed(spec("D", vec![Some(3)]));
+        assert_eq!(
+            waiting,
+            Err(BridgeError::Map(
+                "feed \"D\" names input 4, which feed \"C\" already takes".into()
+            ))
+        );
+        // Once A is removed, its inputs are free.
+        b.main.remove_feed(a).unwrap();
+        b.main.add_feed(spec("B", vec![Some(1), Some(0)])).unwrap();
+        b.main.remove_feed(c).unwrap();
+        b.main.add_feed(spec("D", vec![Some(3)])).unwrap();
     }
 
     #[test]

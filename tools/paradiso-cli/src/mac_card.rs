@@ -100,7 +100,10 @@ fn bridge_words(error: BridgeError) -> String {
     match error {
         BridgeError::NotInstalled => AttachError::NotInstalled.to_string(),
         BridgeError::Owned { pid } => owned_words(pid, process_name(pid).as_deref()),
-        BridgeError::Card(text) | BridgeError::Ptp(text) | BridgeError::Send(text) => text,
+        BridgeError::Card(text)
+        | BridgeError::Ptp(text)
+        | BridgeError::Send(text)
+        | BridgeError::Spawn(text) => text,
         BridgeError::NoMaster => "no PTP master on this network; AES67 receivers need one. \
                                   Add --grandmaster to serve the clock from this machine, or \
                                   --free-run to send without one"
@@ -440,6 +443,47 @@ mod tests {
         );
         assert_eq!(ptp_unless_free_run(None, true), Ok(None));
         assert_eq!(ptp_unless_free_run(None, false), Ok(None));
+    }
+
+    #[test]
+    fn the_bridges_refusals_read_as_they_did_before_they_had_their_own_kinds() {
+        use paradiso_card_bridge::rules::Stopped;
+        use paradiso_card_bridge::state::BridgeThread;
+        // In the system's or the card's own words.
+        for text in ["no route to host", "kAudioHardwareIllegalOperationError"] {
+            assert_eq!(bridge_words(BridgeError::Card(text.into())), text);
+            assert_eq!(bridge_words(BridgeError::Ptp(text.into())), text);
+            assert_eq!(bridge_words(BridgeError::Send(text.into())), text);
+            assert_eq!(bridge_words(BridgeError::Spawn(text.into())), text);
+        }
+        let stopped = |why, failed| bridge_words(BridgeError::Stopped { why, failed });
+        assert_eq!(stopped(None, None), "the bridge has stopped");
+        assert_eq!(
+            stopped(Some(Stopped::Busy(4242)), None),
+            "the bridge has stopped"
+        );
+        assert_eq!(
+            stopped(Some(Stopped::Failed), Some(BridgeThread::Main)),
+            "a thread of the bridge failed"
+        );
+        assert_eq!(
+            stopped(Some(Stopped::Failed), Some(BridgeThread::RealTime)),
+            "the card's thread failed; the card is released"
+        );
+        let resize = |asked, grow| bridge_words(BridgeError::ResizeTimedOut { asked, grow });
+        assert_eq!(
+            resize((16, 18), false),
+            "the card did not take 16 in, 18 out within 5 s"
+        );
+        assert_eq!(
+            resize((16, 18), true),
+            "the card did not grow to 16 in, 18 out within 5 s"
+        );
+        assert!(bridge_words(BridgeError::NoMaster).starts_with("no PTP master on this network;"));
+        assert_eq!(
+            bridge_words(BridgeError::NotInstalled),
+            AttachError::NotInstalled.to_string()
+        );
     }
 
     #[test]
