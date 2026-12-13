@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! Prints what the installed card is doing: its shared memory, as a
 //! watcher sees it, and the plug-in's own status text through Core Audio.
 //!     cargo run --example status

@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! Channel names as the card's pdNm property carries them, and the one
 //! parser and validator for them, shared by the plug-in, the control module
 //! and the bench tool. Pure: no allocation beyond the result.

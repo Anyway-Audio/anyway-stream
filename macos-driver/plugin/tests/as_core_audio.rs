@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! Calls the plug-in the way Core Audio does, in this process.
 use paradiso_card_layout::{CardTime, ClockTarget, Region, REGION_BYTES, ZERO_PERIOD};
 use paradiso_card_plugin::abi::*;

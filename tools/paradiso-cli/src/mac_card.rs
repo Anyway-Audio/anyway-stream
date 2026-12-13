@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! `paradiso card`: owns the Paradiso sound card on macOS and runs AES67
 //! receives onto its inputs and sends from its outputs at once, with the
 //! card following the network's clock.

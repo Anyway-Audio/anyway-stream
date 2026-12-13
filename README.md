@@ -5,7 +5,8 @@ standard, built to be a library first. Early days; see State below.
 
 The name: Dante wrote the *Inferno* first. This is the other end of the poem.
 
-Dual-licensed under MIT or Apache-2.0.
+Licensed under the [Mozilla Public License 2.0](LICENSE) (releases up to
+`0.1.0-alpha.2` were MIT or Apache-2.0); see "Licence" at the end.
 
 On crates.io as alpha releases while it is tested against hardware; expect
 the interfaces to change. The command: `cargo install paradiso-cli@0.1.0-alpha.2`.
@@ -139,3 +140,21 @@ the AVIO playing a stream from the card. See
 Not built yet: listing its own streams the RAVENNA way, unicast stream
 setup and unicast PTP, following PTP over Wi-Fi, kernel or hardware
 transmit timestamps, redundant streams (ST 2022-7), control (AES70, NMOS).
+
+## Licence
+
+Copyright (c) 2026 Chase Fiore and the Paradiso contributors.
+
+This project is licensed under the Mozilla Public License, version 2.0; the
+text is in [LICENSE](LICENSE). In short, and not as a replacement for the
+licence: you may use it in any product, open or closed; if you change the
+files of this project, you publish those changes under the same licence; and
+a product that ships it tells its users so and where to get the source.
+
+Why this licence: the aim is audio networking that any manufacturer can build
+into a product and that stays open and independent of any one company's
+platform. The MPL lets a product keep its own code closed while keeping this
+library, and every improvement made to it, available to everyone.
+
+Contributions are accepted under the same licence; see
+[CONTRIBUTING.md](CONTRIBUTING.md).

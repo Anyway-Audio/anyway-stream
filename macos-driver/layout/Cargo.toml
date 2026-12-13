@@ -2,7 +2,7 @@
 name = "paradiso-card-layout"
 version = "0.1.0-alpha.2"
 edition = "2021"
-license = "MIT OR Apache-2.0"
+license = "MPL-2.0"
 description = "Shared-memory layout of the Paradiso virtual sound card"
 repository = "https://github.com/TheChaseFiore/paradiso"
 
