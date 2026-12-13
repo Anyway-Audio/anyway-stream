@@ -1049,9 +1049,22 @@ only program on the card.
   program to use the card", 30 s of `bench loop --steps24`: 1,439,776
   exact, 1,504 zero, 0 wrong, 0 stray, round trip 480, resyncs 0.
 
-Not yet measured on this build: domain 0 on the AVIO's clock over the wire
-(steps 4 and 6 there), battery power, sleep with the command running, and a
-long run.
+- **Domain 0, the AVIO's clock over the wire, on battery (steps 4, 6 and
+  13), measured later that day:** `card --send "Paradiso Loop@1-2" --receive
+  "Paradiso Loop@1-2"` with no program open printed "PTP locked" 2.1 s after
+  its start, nine "settling on PTP" lines, and the locked line at 12.1 s
+  (the lock's drift estimate moved from 0 to -15 ppm in those seconds;
+  jitter 27 to 54 µs), never "waiting for a program to use the card".
+  `bench loop --steps24 --play 1-2 --expect 1-2 --seconds 60`, started 20 s
+  after the command: 2,879,520 frames exact, 1,504 zero (the first round
+  trip alone; 322,176 on the old plug-in), 0 wrong, 0 stray, round trip 480,
+  longest gap 11.02 ms, 95 status lines all "resyncs 0", lost 0, late 0,
+  input frames missing 0. The Mac was on battery (90 %). The command was
+  the build of branch `card-bridge` after its second commit (the same
+  real-time code, moved into a library).
+
+Not yet measured on this build: sleep with the command running, and a long
+run.
 
 **From now on, at every install and every uninstall:** check that exactly
 one "Core Audio Driver (Paradiso.driver)" process runs afterwards (none
@@ -1072,10 +1085,11 @@ survived would be a second writer of the card time.
   on battery, with the bench as the only program and the AVIO's stream
   silent: mains power, audio on the AVIO's stream and other programs are not
   covered by it, and it was on the 2026-12-12 plug-in.
-- **The clock that runs with no program is measured only so far:** on
-  mains power, on a private PTP domain over Wi-Fi, for minutes ("Measured
-  after the install"). The AVIO's clock over the wire, battery power,
-  sleep with the command running and a long run are still to do on it.
+- **The clock that runs with no program is measured only so far** for
+  minutes ("Measured
+  after the install"), on a private PTP domain over Wi-Fi and on the AVIO's
+  clock over the wire. Sleep with the command running and a long run are
+  still to do on it.
 - **A stream timed by its own packets goes silent when PTP takes the card**
   (it would need resampling, not built).
 - **The card's shared memory is open to every local user account on the
