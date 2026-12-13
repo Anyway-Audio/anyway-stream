@@ -296,12 +296,13 @@ What this does not show:
   (150 to 200 ppm) were only tried in the trial above.
 - The receiver was Paradiso on the same machine. A Dante device playing
   the card's stream has not been tried.
-- In the first 14 seconds or so after the sender starts, while its PTP
-  estimate settles, packets leave up to 0.7 ms late (up to about 200 of
-  each second's 1000 over 0.25 ms). The sender does the same with its
-  test tone and no card (up to 1.2 ms in a 22 s run), so this is the
-  sender's start, not the card. Nothing was lost by the receiver in
-  either case. Not yet looked into.
+- In these runs, for stretches of some seconds, packets left up to
+  0.7 ms late (up to about 200 of each second's 1000 over 0.25 ms). The
+  sender does the same with its test tone and no card, so it is not the
+  card: a processor core asleep between packets is slow to wake. Fixed
+  in #24; with that fix a third run of 60 s had no late packets
+  (worst 0.22 ms) and the same tone figures. Nothing was lost by the
+  receiver in any run.
 
 Not done or not known:
 
