@@ -104,6 +104,16 @@ meaning):
   the second for the first); now they are one apart. The first version of
   a session in a process is, as before, the TAI time in whole seconds.
 
+For a contributor, testing: the tests that send real multicast
+(`crates/paradiso/tests/sessions.rs`, and one in `receive_session.rs`) used
+the first network interface with an address, and so sent announcements and
+audio to 239.69.250.x on a real network. They now use the loopback
+interface, after checking that multicast works there (else they print
+`skipped: set PARADISO_TEST_INTERFACE` and return), or the interface whose
+IPv4 address is in `PARADISO_TEST_INTERFACE`; see
+`docs/hardware-testing.md`. `a_stream_is_withdrawn_once_however_it_ends`
+no longer depends on its first packet being sent on time (see the commit).
+
 For a user of the library, PTP (the pure logic for serving when alone;
 not yet wired into `PtpService` or the command):
 

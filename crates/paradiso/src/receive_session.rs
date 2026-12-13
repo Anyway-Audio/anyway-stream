@@ -542,10 +542,8 @@ mod tests {
 
     #[test]
     fn the_counts_are_read_without_the_receivers_lock() {
-        let Some((_, interface)) = net::interfaces().into_iter().next() else {
-            eprintln!("no network interface: skipped");
-            return;
-        };
+        // Joins a group, on the loopback interface and not on a real one.
+        let interface = Ipv4Addr::LOCALHOST;
         let mut stream = wide_stream(2);
         stream.destination = Ipv4Addr::new(239, 69, 250, 11);
         let session =

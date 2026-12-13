@@ -110,6 +110,21 @@ checks are those under "The checks, in order".
     cargo test --release          # first run of the tests on Linux: record every failure
     cargo build --release
 
+The tests that send and receive real multicast (`crates/paradiso/tests/sessions.rs`
+and one in `receive_session.rs`) run on the loopback interface by default,
+so that no device on a real audio network hears their announcements and
+audio (groups 239.69.250.x, and SAP's 239.255.255.255). The first of them
+checks that multicast works on loopback by sending one packet to a private
+group and hearing it; if it does not, they print `skipped: set
+PARADISO_TEST_INTERFACE` and pass without running. To run them on a real
+interface, say which by its IPv4 address, on a network where that does no
+harm:
+
+    PARADISO_TEST_INTERFACE=192.0.2.10 cargo test -p paradiso --test sessions
+
+The variable is never guessed from the machine's interfaces. A value that is
+not an IPv4 address fails the tests.
+
 The firewall will silently drop what Paradiso listens for. Fedora
 Workstation's default zone already opens UDP ports 1025 and up, so there
 only the PTP line is needed; the rest are for stricter zones. For the test
