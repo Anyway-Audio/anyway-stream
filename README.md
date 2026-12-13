@@ -66,8 +66,9 @@ serving when alone; not yet wired into `PtpService` or the command):
   before a serving clock yields (a follower switches on its first
   Announce, as before); masters time out as before (four stated
   intervals, at least 6 s), or later if the largest of their last four
-  measured gaps is longer, and a qualified clock still announcing is
-  followed at once; a clock that could serve and has lost its master
+  measured gaps is longer (a dead master can then be held up to 64 s,
+  see the limits), and a qualified clock still announcing is followed
+  at once; a clock that could serve and has lost its master
   waits before serving while a better clock heard lately may still be
   there (`NotServing::HeardBetterClock`, up to 64 s); Announces 255 or more
   steps removed are ignored; a clock that hears a twin using its

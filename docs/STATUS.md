@@ -175,12 +175,25 @@ on `link_kind` for those. To run it again:
   0.1.0-alpha.4, pinned by tests against alpha.4's measured figures (a
   master dropped 6 s after its last Announce at 1 s, 8 s at 2 s, 16 s at
   4 s; lock kept through 5 lost Announces at 1 s; a better master
-  followed on its first Announce), except that it can only keep a master
-  longer or find one sooner: the largest of a master's last four
-  measured gaps (at most 16 s) lengthens its time-out, so a master that
-  says 1 s and sends every 8 s or 16 s is dropped once rather than in
-  every gap; and when the master times out, another qualified clock still
-  announcing is followed at once.
+  followed on its first Announce), with three differences. When the
+  master times out, another qualified clock still announcing is followed
+  at once. Gaps known to be short are not lengthened by an outage. And
+  the largest of a master's last four measured gaps (at most 16 s)
+  lengthens its time-out, also for a master dropped before its gaps were
+  known, judged by the gap that brings it back: a master that says 1 s
+  and sends every 8, 16 or 30 s is dropped once in 600 s (alpha.4: 19
+  times). That last is the one way a follower can do worse than alpha.4:
+  a dead master whose gaps are not yet known, or that understated its
+  interval, is held longer than 6 s, extrapolating time and not failing
+  over. Heard once, back after a gap of G s and then dead: 4 x G (12, 28,
+  40 s for 3, 7, 10 s), 64 s for G from 16 to 64 s, 6 s from 65 s on;
+  stating 1 s and sending every 8, 16, 30 s, then dead: 32, 64, 64 s; a
+  new device reusing a slow master's port identity within 64 s inherits
+  its record. Bound 64 s.
+- PTP serve-when-alone, unchanged from alpha.4: a stray better Announce
+  every 7 s (no Sync) keeps a follower unlocked almost all the time
+  (570 s of 600; alpha.4 560 s). The Sync rule above should bound it
+  (not tested).
 - PTP serve-when-alone, waiting to serve: a clock that would serve,
   having no master, waits after a better clock's last Announce as long as
   a follower would hold it (4 x the largest of its stated interval and
@@ -198,14 +211,16 @@ on `link_kind` for those. To run it again:
   Sync item above, and cheaper than identity forgery; the same Sync rule
   would bound it.
 - PTP serve-when-alone: irregular announcers (1 s and 7, 15 or 31 s in
-  turn, 2 and 14 s, 1, 1, 1, 13 s) are served beside at most once, for at
-  most 9 s in 600 (25 s when joining in a 31 s gap before hearing the
-  master); with random gaps of 0.5 to 12 s, 0 to 22.7 s over 80 runs
+  turn, 2 and 14 s, 1, 1, 1, 13 s), once heard, are served beside at
+  most once, for at most 9 s in 600; joining mid-gap adds the serve
+  before the master is heard (2 serves and 14.2 s at 1, 1, 1, 13; 25 s
+  in a 31 s gap); with random gaps of 0.5 to 12 s, 0 to 22.7 s over 80 runs
   before the master qualifies (the review saw 31.1 s; not a bound).
   Followers lose such a master once, in its first long gap, except at 1,
   1, 1, 13 s (37 times in 600 s, as alpha.4's rule gives). A master
   announcing every 50 s (outside the AES67 profile) is served beside for
-  79 to 149 s of 600 before it first qualifies. With Announces lost at
+  about 50 to 150 s of 600, depending on phase, before it first
+  qualifies. With Announces lost at
   random, 0 s of two masters in 600 at 30% loss, 0 and 2 s at 50%. Twins
   with one identity started in the same instant with the same
   `sequence_seed` are never told apart (114 s of two masters in 120);

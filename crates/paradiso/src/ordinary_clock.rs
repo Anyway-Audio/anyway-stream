@@ -293,25 +293,38 @@ impl ClockConfig {
     ///
     /// Known limits, by design or not yet fixed (figures from the
     /// simulation in this module's tests, deterministic, unless said):
-    /// - **Following is as in 0.1.0-alpha.4, but for three things that can
-    ///   only keep a master longer or find one sooner** (the tests in
-    ///   `against_alpha4` pin alpha.4's figures). A master is dropped four
-    ///   of its stated intervals, and at least 6 s, after its last Announce
-    ///   (6.0 s at 0.25 s and 1 s, 8.0 s at 2 s, 16.0 s at 4 s); the lock
-    ///   is kept through 5 lost Announces at 1 s and 3 at 2 s; a better
-    ///   master is followed on its first Announce. What differs: (1) the
-    ///   largest of its last four measured gaps (at most 16 s) counts as
-    ///   its interval if longer, so a master that says 1 s and sends every
-    ///   4 s is never dropped, and one sending every 8 s or 16 s is dropped
-    ///   once, in its first gap, then held (alpha.4, by its rule, drops it
-    ///   in every gap; not measured); a master dropped before two gaps of it were known
-    ///   is judged by the gap that brings it back, so one heard once and
-    ///   back 10 s later is held 40 s; (2) when the master times out, a
-    ///   better clock that has qualified and still announces is followed
-    ///   at once, not on its next Announce; (3) gaps known to be short are
-    ///   not lengthened by an outage: a 1 s master back after 10 to 200 s
-    ///   is still dropped 6.0 s after its last Announce. The costs below
-    ///   fall only on a clock that would serve.
+    /// - **Following is as in 0.1.0-alpha.4, but for three differences**
+    ///   (the tests in `against_alpha4` pin alpha.4's figures). A master is
+    ///   dropped four of its stated intervals, and at least 6 s, after its
+    ///   last Announce (6.0 s at 0.25 s and 1 s, 8.0 s at 2 s, 16.0 s at
+    ///   4 s); the lock is kept through 5 lost Announces at 1 s and 3 at
+    ///   2 s; a better master is followed on its first Announce. What
+    ///   differs: (1) the largest of its last four measured gaps (at most
+    ///   16 s) counts as its interval if longer, and a master dropped
+    ///   before two gaps of it were known is judged by the gap that brings
+    ///   it back. That buys: a master that says 1 s and sends every 4 s is
+    ///   never dropped, and one sending every 8, 16 or 30 s is dropped once
+    ///   in 600 s, where alpha.4 drops it 19 times (measured). It costs,
+    ///   and this is the one way a follower can do worse than alpha.4: a
+    ///   dead master whose gaps are not yet known, or that understated its
+    ///   interval, is held longer than 6 s. One heard once that returns
+    ///   after a gap of G s and then dies is held 4 x G (12, 28, 40 s for
+    ///   3, 7, 10 s), 64 s for any G from 16 to 64 s, and 6 s from 65 s on;
+    ///   one stating 1 s and sending every 8, 16 or 30 s that dies is held
+    ///   32, 64, 64 s; a new device that reuses a slow master's port
+    ///   identity within 64 s inherits its record (held up to 64 s). The
+    ///   bound is 64 s (4 x 16 s). While it lasts a follow-only clock gives
+    ///   extrapolated time and does not fail over. (2) When the master
+    ///   times out, a better clock that has qualified and still announces
+    ///   is followed at once, not on its next Announce. (3) Gaps known to
+    ///   be short are not lengthened by an outage: a 1 s master back after
+    ///   10 to 200 s is still dropped 6.0 s after its last Announce. The
+    ///   costs below fall only on a clock that would serve.
+    /// - **A stray better Announce every 7 s** (from a device that never
+    ///   follows up with Sync) keeps a follower unlocked almost all the
+    ///   time: 570 s of 600, against 560 s in alpha.4. Unchanged from
+    ///   alpha.4; the Sync rule in docs/STATUS.md should bound it (not
+    ///   tested).
     /// - **Waiting to serve** ([`NotServing::HeardBetterClock`]). With no
     ///   master, this clock does not start serving while any better clock
     ///   heard lately may still be there: as long as a follower would hold
@@ -341,10 +354,11 @@ impl ClockConfig {
     ///   waits 59.5 s to serve (5.5 s from the fifth on; tested).
     /// - **Irregular announcers.** Gaps of 1 s and 7, 15 or 31 s in turn,
     ///   2 s and 14 s, or three of 1 s and one of 13 s, over 600 s: this
-    ///   clock starts or stops serving at most 3 times and serves at most
-    ///   once, beside the master for at most 9 s (1, 1, 1, 13, once in its
-    ///   first long gap), or 25 s when it joins in a 31 s gap before
-    ///   hearing it at all. With random gaps from 0.5 to 12 s it never
+    ///   clock, once it has heard the master, starts or stops serving at
+    ///   most 3 times and serves at most once (1, 1, 1, 13: once in its
+    ///   first long gap, 9 s). Joining mid-gap adds the serve before it
+    ///   hears the master at all: 2 serves and 14.2 s at 1, 1, 1, 13, and
+    ///   25 s in a 31 s gap. With random gaps from 0.5 to 12 s it never
     ///   served, but was beside the master for 0 to 22.7 s over 80 runs
     ///   before the master qualified (review saw 31.1 s on other runs; not
     ///   a bound). Following, it (and a follow-only clock) loses such a
@@ -353,8 +367,9 @@ impl ClockConfig {
     ///   outage: 37 losses in 600 s, as alpha.4's rule gives.
     /// - **A master announcing less often than the profile allows** (it
     ///   stops at 16 s). At 50 s between Announces, which the longest
-    ///   time-out (64 s) still covers, 79 to 149 s of two masters in 600
-    ///   (1 or 2 role changes), all before it first qualifies. Less often
+    ///   time-out (64 s) still covers, about 50 to 150 s of two masters in
+    ///   600, depending on phase (52 to 149 s measured), all before it
+    ///   first qualifies. Less often
     ///   than every 64 s, it is dropped in every gap and served beside most
     ///   of the time (not measured).
     /// - **Heavy Announce loss.** A real master whose Announces are lost
