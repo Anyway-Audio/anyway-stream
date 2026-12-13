@@ -217,7 +217,10 @@ impl PlayerStats {
     /// played while the card was being learned, or before there was a
     /// clock, are silence too. Counted before the mixer's gains: a feed
     /// fading in or out, or whose outputs a later feed took, still counts
-    /// its audio as audio. Read without a lock.
+    /// its audio as audio. Its long runs are those of 20 ms or more at the
+    /// card's rate. Read without a lock, though it waits out a block being
+    /// published (see [`DeliveryLog::try_counts`]); for how to count
+    /// dropouts from it, see [`paradiso::delivery`].
     pub fn delivery(&self) -> DeliveryCounts {
         self.delivery.counts()
     }

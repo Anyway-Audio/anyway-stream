@@ -22,6 +22,30 @@
 //! a [`RunCursor`] for the runs as they end. The log keeps the last
 //! [`RUN_LOG_CAPACITY`] runs; a reader that falls further behind is told
 //! how many it missed, and the writer never waits for it.
+//!
+//! # Counting dropouts
+//!
+//! - Count from the totals, [`DeliveryLog::counts`]: they miss nothing.
+//!   [`DeliveryCounts::long_runs`] and `long_run_frames` are the runs of
+//!   silence of at least [`DeliveryCounts::long_run_threshold`] device
+//!   frames (20 ms at the device's rate unless the host chose otherwise
+//!   with [`crate::playout::Playout::with_long_run_threshold`]), start-up
+//!   silence left out; [`DeliveryCounts::silent_frames_for`] splits the
+//!   silence by cause.
+//! - Read the log, through a [`RunCursor`], for when and why: each run's
+//!   start (device frame, local time, RTP timestamp), length and
+//!   [`SilenceCause`]. It keeps 64 runs, so poll it at least every 250 ms
+//!   to see every run under heavy loss (50% packet loss is about 254 runs a
+//!   second); [`RunCursor::missed`] says how many were overwritten unread,
+//!   and the totals still count them.
+//! - A run's `missing_frames` were not there when it ended; some may come
+//!   later. [`DeliveryCounts::arrived_late_frames`] counts, in stream
+//!   frames, those that came after they were played, whenever they came:
+//!   silence played = never came + `arrived_late_frames`.
+//! - [`SilenceCause::SenderRestart`] is silence around a sender's restart;
+//!   the receiver's side of the story, lock-free, is
+//!   [`crate::receiver::ReceiveCounts`] (loss, lateness, restarts, the
+//!   old stream's stragglers).
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -209,9 +233,9 @@ pub struct DeliveryCounts {
     /// [`crate::ring::RingReader::mark_played`]).
     pub arrived_late_frames: u64,
     /// Ended runs at least [`DeliveryCounts::long_run_threshold`] device
-    /// frames long: the dropouts a listener would call one. Counted as
-    /// each run ends, so none is missed however many runs the log has
-    /// overwritten.
+    /// frames long, of any cause but [`SilenceCause::NotStarted`]: the
+    /// dropouts a listener would call one. Counted as each run ends, so
+    /// none is missed however many runs the log has overwritten.
     pub long_runs: u64,
     /// Device frames in those runs.
     pub long_run_frames: u64,
@@ -669,7 +693,7 @@ impl Accountant {
         self.log.push(&run);
         self.runs += 1;
         self.by_cause[cause.index()] += open.frames;
-        if open.frames >= self.log.long_threshold {
+        if open.frames >= self.log.long_threshold && cause != SilenceCause::NotStarted {
             self.long_runs += 1;
             self.long_run_frames += open.frames;
         }
@@ -796,6 +820,8 @@ mod tests {
         let mut a = Accountant::new(10);
         let log = a.log();
         assert_eq!(log.long_run_threshold(), 10);
+        // Not a dropout: nothing had played.
+        a.silent(100, None, None);
         for frames in [9, 10, 15, 3] {
             a.audio(0, None);
             a.silent(frames, None, None);
@@ -805,7 +831,7 @@ mod tests {
         a.silent(40, None, None);
         a.publish();
         let counts = log.counts();
-        assert_eq!(counts.runs, 4);
+        assert_eq!(counts.runs, 5);
         assert_eq!((counts.long_runs, counts.long_run_frames), (2, 25));
         assert_eq!(counts.long_run_threshold, 10);
         a.stop();

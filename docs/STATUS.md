@@ -140,15 +140,23 @@ For Cielo's dropout history, which estimates today. On the branch, for
   numbers do not depend on the block size. `PlayerStats::silence_runs()`
   gives each run of silence once it ends: `start_frame` and `frames` in
   device frames, `start_local_ns`, `media_start` (RTP timestamp),
-  `late_frames` and `lost_frames`, a `cause` and an `index` with none
-  skipped (a reader that falls more than 64 behind is told how many it
-  missed). `delivery().open` is the run still under way.
-- `ReceiveSession::counts()`: `lost` without restarts or duplicates in it,
-  `late` (kept, but after its audio played), `duplicates`, and
-  `ssrc_changes`, `sequence_restarts`, `timestamp_jumps`. No lock.
-- A dropout of at least 20 ms is a run with `frames * 1000 >= 20 *
-  device_rate` whose cause is not `NotStarted`; it began at
-  `start_local_ns`. `Stopped` is a run cut short by removal.
+  `late_frames` and `missing_frames` as known when it ended, a `cause`
+  and an `index` with none skipped (a reader that falls more than 64
+  behind is told how many it missed). `delivery().open` is the run still
+  under way.
+- `ReceiveSession::counts()`: `lost` without restarts or duplicates in it
+  (an outage of any length is loss), `late` (kept, but after its audio
+  played), `duplicates`, `old_stream` (stragglers from before a restart),
+  and `ssrc_changes`, `sequence_restarts`, `timestamp_jumps`, `resets`.
+  No lock.
+- The recipe: count dropouts from the totals (`delivery().long_runs`,
+  runs of 20 ms or more at the card's rate, start-up left out); read the
+  log for when and why, polling at least every 250 ms to see every run
+  under heavy loss (50% loss is about 254 runs a second); a run's
+  `missing_frames` may still come, and `delivery().arrived_late_frames`
+  counts those that did, so silence = never came + arrived late;
+  `SenderRestart` runs are restarts, told apart on the receive side by
+  `ReceiveSession::counts()`.
 - Unchanged and still read by the engine: `ReceiverStats::lost` (wrong
   across a restart, as documented), `underrun_frames` (frames read early,
   not played as silence), `gaps` (runs, not time).
