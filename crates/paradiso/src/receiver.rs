@@ -95,7 +95,9 @@ impl Receiver {
         self.ring.reader()
     }
 
-    /// Stores one packet. `arrival_local_ns` feeds the jitter figure;
+    /// Stores one packet, and returns its timestamp if it was taken: from
+    /// the sender being followed, and recent enough to hold.
+    /// `arrival_local_ns` feeds the jitter figure;
     /// `arrival_timestamp`, the media clock's RTP timestamp at arrival when
     /// the caller has a locked clock, feeds the transit figure.
     pub fn push(
@@ -103,7 +105,7 @@ impl Receiver {
         packet: &[u8],
         arrival_local_ns: i64,
         arrival_timestamp: Option<u32>,
-    ) -> Result<(), RtpError> {
+    ) -> Result<Option<u32>, RtpError> {
         let packet = RtpPacket::parse(packet)?;
         let frame_bytes = self.config.encoding.bytes_per_sample() * self.config.channels;
         let frames = packet.payload.len() / frame_bytes;
@@ -113,7 +115,7 @@ impl Receiver {
             || frames > self.capacity_frames()
         {
             self.stats.rejected += 1;
-            return Ok(());
+            return Ok(None);
         }
         // One sender at a time. Two streams sent to the same address would
         // otherwise be woven together. A sender that restarts comes back
@@ -124,7 +126,7 @@ impl Receiver {
                 self.stats.other_senders += 1;
                 self.foreign_run += 1;
                 if self.foreign_run < RESTART_AFTER {
-                    return Ok(());
+                    return Ok(None);
                 }
                 self.reset();
             }
@@ -176,7 +178,7 @@ impl Receiver {
                 if self.stale_run >= RESTART_AFTER {
                     self.reset();
                 }
-                return Ok(());
+                return Ok(None);
             }
         }
         self.stale_run = 0;
@@ -184,7 +186,7 @@ impl Receiver {
         self.scratch.resize(frames * self.config.channels, 0.0);
         pcm::decode_f32(self.config.encoding, packet.payload, &mut self.scratch);
         self.ring.put(timestamp, &self.scratch);
-        Ok(())
+        Ok(Some(timestamp))
     }
 
     /// Forgets the stream position, for a sender that restarted.
@@ -277,6 +279,22 @@ mod tests {
         assert_eq!((stats.packets, stats.lost, stats.reordered), (10, 0, 0));
         assert!(stats.jitter_ns < 1.0);
         assert_eq!(r.head(), Some(start.wrapping_add(480)));
+    }
+
+    #[test]
+    fn push_says_which_packets_it_took() {
+        let mut r = receiver();
+        let ours = packets(1000, 3);
+        assert_eq!(r.push(&ours[0], 0, None), Ok(Some(1000)));
+        assert_eq!(r.push(&ours[2], 0, None), Ok(Some(1096)));
+        // A late one fills its place and is still this sender's.
+        assert_eq!(r.push(&ours[1], 0, None), Ok(Some(1048)));
+        // Another sender's is not taken.
+        let theirs = packets_from(0x9999, 500_000, 1, 0.5);
+        assert_eq!(r.push(&theirs[0], 0, None), Ok(None));
+        // Nor is one too old for the ring to hold.
+        let stale = packets(1000u32.wrapping_sub(48_000), 1);
+        assert_eq!(r.push(&stale[0], 0, None), Ok(None));
     }
 
     fn packets_from(ssrc: u32, start: u32, count: usize, scale: f32) -> Vec<Vec<u8>> {

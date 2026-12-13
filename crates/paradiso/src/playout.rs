@@ -19,6 +19,51 @@ pub trait FrameSource {
     /// Copies the frames starting at `position` into `out` (interleaved),
     /// with silence for any that are not held.
     fn read_frames(&mut self, position: u32, out: &mut [f32]);
+
+    /// Marks, for the frames starting at `position`, audio that was lost
+    /// for good, as opposed to not yet received. A source that cannot
+    /// tell marks none.
+    fn lost_frames(&mut self, _position: u32, lost: &mut [bool]) {
+        lost.fill(false);
+    }
+}
+
+/// Scales `samples` (interleaved) so the audio ramps down to nothing over
+/// `fade_frames` before each run of lost frames and back up after it: a
+/// gap then sounds like a gap rather than a click at each end.
+pub fn fade_gaps(samples: &mut [f32], channels: usize, lost: &[bool], fade_frames: usize) {
+    fade_within(samples, channels, lost, 0, fade_frames);
+}
+
+/// [`fade_gaps`] where `lost` starts `lead` frames before `samples` and
+/// may run on past its end, so gaps just outside the block still shape it.
+fn fade_within(samples: &mut [f32], channels: usize, lost: &[bool], lead: usize, fade: usize) {
+    if fade == 0 {
+        return;
+    }
+    let frames = samples.len() / channels;
+    let mut scale = |index: usize, distance: usize| {
+        if distance < fade && index >= lead && index - lead < frames {
+            let gain = distance as f32 / fade as f32;
+            let at = (index - lead) * channels;
+            for sample in &mut samples[at..at + channels] {
+                *sample *= gain;
+            }
+        }
+    };
+    // Frames since the last lost one, then frames until the next.
+    let mut distance = fade;
+    for (index, lost) in lost.iter().enumerate() {
+        distance = if *lost { 0 } else { (distance + 1).min(fade) };
+        scale(index, distance);
+    }
+    let mut distance = fade;
+    for (index, lost) in lost.iter().enumerate().rev() {
+        distance = if *lost { 0 } else { (distance + 1).min(fade) };
+        if !*lost {
+            scale(index, distance);
+        }
+    }
 }
 
 /// Loop natural frequency, rad/s. Slow enough that timing noise in the
@@ -51,6 +96,8 @@ pub struct PlayoutStats {
     /// Read-rate correction in parts per million: how much faster the
     /// network's clock runs than the sound card's.
     pub correction_ppm: f64,
+    /// Runs of lost audio played, each faded at its edges.
+    pub gaps: u64,
 }
 
 pub struct Playout {
@@ -65,6 +112,13 @@ pub struct Playout {
     /// Blocks in a row whose error was beyond [`STEP_S`].
     off_blocks: u32,
     block: Vec<f32>,
+    /// Which of the frames around the block were lost.
+    lost: Vec<bool>,
+    /// The length of the ramp either side of lost audio: 1 ms.
+    fade_frames: usize,
+    /// The last frame looked at for the gap count, and whether it was
+    /// lost.
+    counted: Option<(u32, bool)>,
     stats: PlayoutStats,
 }
 
@@ -85,6 +139,9 @@ impl Playout {
             // Room for any block a sound card is likely to ask for, so
             // that rendering does not have to ask for memory.
             block: Vec::with_capacity(RESERVED_FRAMES * channels),
+            lost: Vec::with_capacity(RESERVED_FRAMES),
+            fade_frames: stream_rate as usize / 1000,
+            counted: None,
             stats: PlayoutStats::default(),
         }
     }
@@ -144,6 +201,7 @@ impl Playout {
                     self.stats.resyncs += 1;
                 }
                 self.smoothed_error_s = 0.0;
+                self.counted = None;
                 target
             }
         };
@@ -161,6 +219,29 @@ impl Playout {
         self.block.resize(source_frames * channels, 0.0);
         let first = whole.wrapping_sub((TAPS / 2 - 1) as u32);
         source.read_frames(first, &mut self.block);
+
+        // Lost audio, looked for a fade's length either side of what was
+        // read so that a gap just before or after this block still ramps.
+        let fade = self.fade_frames;
+        self.lost.resize(source_frames + 2 * fade, false);
+        source.lost_frames(first.wrapping_sub(fade as u32), &mut self.lost);
+        if self.lost.contains(&true) {
+            fade_within(&mut self.block, channels, &self.lost, fade, fade);
+        }
+        // Count each run once, over the frames this block moves past.
+        let passed = end.floor() as usize + TAPS / 2 - 1;
+        for (index, lost) in self.lost[fade..fade + passed].iter().enumerate() {
+            let at = first.wrapping_add(index as u32);
+            match self.counted {
+                Some((last, _)) if at.wrapping_sub(last) as i32 <= 0 => {}
+                counted => {
+                    if *lost && !counted.is_some_and(|(_, was_lost)| was_lost) {
+                        self.stats.gaps += 1;
+                    }
+                    self.counted = Some((at, *lost));
+                }
+            }
+        }
 
         for (index, frame) in out.chunks_exact_mut(channels).enumerate() {
             let at = fraction + index as f64 * step;
@@ -186,6 +267,12 @@ const HEADROOM_MS: u32 = 2;
 const LATE_MS: u32 = 20;
 /// No offset is raised beyond this; the receiver's buffer holds twice it.
 pub const MAX_OFFSET_MS: u32 = 250;
+/// The same for an offset that is told how late packets run, which is
+/// what a receiver on Wi-Fi uses: stalls of 300 to 640 ms were measured
+/// there. The receiver's buffer must hold twice it.
+pub const MAX_TOLD_OFFSET_MS: u32 = 500;
+/// What is allowed beyond the latest packets seen.
+const SPARE_MS: u32 = 5;
 
 /// The link offset: how far behind the network clock audio leaves the
 /// sound card, in stream frames.
@@ -210,6 +297,11 @@ pub struct LinkOffset {
     raises: u32,
     late: Late,
     late_window: u32,
+    /// Allowed beyond the latest packets seen (see
+    /// [`LinkOffset::cover_network`]).
+    spare: u32,
+    /// Whether lateness is told rather than judged from late audio.
+    told: bool,
 }
 
 /// The run of late blocks being weighed by [`LinkOffset::after_block`].
@@ -239,6 +331,17 @@ impl LinkOffset {
         Self::new(sample_rate, 0, Some(network_frames))
     }
 
+    /// As [`LinkOffset::automatic`], for a caller that will say how late
+    /// packets run (see [`LinkOffset::cover_network`]): late audio then
+    /// raises nothing by itself.
+    pub fn told(sample_rate: u32, network_frames: u32) -> Self {
+        LinkOffset {
+            told: true,
+            ceiling: MAX_TOLD_OFFSET_MS * (sample_rate / 1000),
+            ..Self::automatic(sample_rate, network_frames)
+        }
+    }
+
     /// The offset given, raised only if the card cannot meet it.
     pub fn fixed(sample_rate: u32, frames: u32) -> Self {
         Self::new(sample_rate, frames, None)
@@ -256,6 +359,8 @@ impl LinkOffset {
             raises: 0,
             late: Late::default(),
             late_window: LATE_MS * per_ms,
+            spare: SPARE_MS * per_ms,
+            told: false,
         }
     }
 
@@ -318,7 +423,7 @@ impl LinkOffset {
         arrived_frames: u32,
         block_frames: u32,
     ) -> bool {
-        if margin_frames >= 0 || self.settle_left > 0 {
+        if margin_frames >= 0 || self.settle_left > 0 || self.told {
             self.late = Late::default();
             return false;
         }
@@ -337,6 +442,29 @@ impl LinkOffset {
         self.raise_to(self.frames + late.worst + self.headroom)
     }
 
+    /// Told how late packets have been running, in frames (see
+    /// [`crate::stream_clock::StreamClock::lateness_ns`]): an automatic
+    /// offset that allows the network less grows to allow that much and
+    /// 5 ms more. Late
+    /// audio alone cannot show this when packets come in bunches, since
+    /// nothing arrives while a block waits. Returns whether the offset was
+    /// raised.
+    pub fn cover_network(&mut self, late_frames: u32) -> bool {
+        let Some(network) = self.network else {
+            return false;
+        };
+        // Only once what is allowed has been outrun, and then with room,
+        // so that a figure creeping up does not mean a raise each time.
+        if late_frames <= network {
+            return false;
+        }
+        let needed = late_frames + self.spare;
+        self.network = Some(needed);
+        // While the card is still being learned, the offset is yet to be
+        // set and will take this into account.
+        self.settle_left == 0 && self.raise_to(self.settle_need + needed)
+    }
+
     fn raise_to(&mut self, frames: u32) -> bool {
         let frames = frames.min(self.ceiling);
         if frames <= self.frames {
@@ -351,6 +479,136 @@ impl LinkOffset {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A ring of one channel at 1.0 from frame 0 to `end`, with the
+    /// frames in `holes` (from, to) never written.
+    fn steady_ring(end: u32, holes: &[(u32, u32)]) -> crate::ring::RingReader {
+        let (mut writer, reader) = crate::ring::ring(1, 8192);
+        let mut at = 0;
+        for hole in holes {
+            writer.put(at, &vec![1.0; (hole.0 - at) as usize]);
+            at = hole.1;
+        }
+        writer.put(at, &vec![1.0; (end - at) as usize]);
+        reader
+    }
+
+    #[test]
+    fn an_offset_told_how_late_packets_run_does_not_guess_from_late_audio() {
+        // Late audio while the stream arrives raises an ordinary offset...
+        let late_run = |offset: &mut LinkOffset| {
+            for _ in 0..25 {
+                offset.before_block(752, 480);
+            }
+            (0..10).any(|_| offset.after_block(-4800, 480, 480))
+        };
+        assert!(late_run(&mut LinkOffset::automatic(48_000, 2880)));
+        // ...but not one that is told: a stream whose timestamps stepped
+        // looks just the same, and no offset would cover that.
+        let mut told = LinkOffset::told(48_000, 2880);
+        assert!(!late_run(&mut told));
+        assert_eq!(told.frames(), 752 + 2880);
+        assert!(told.cover_network(5000));
+        // Wi-Fi stalls for longer than a wire ever does (300 to 640 ms
+        // measured), so its ceiling is twice as high.
+        assert!(told.cover_network(48_000));
+        assert_eq!(told.frames(), 24_000);
+    }
+
+    #[test]
+    fn the_offset_grows_to_cover_how_late_packets_run() {
+        let mut offset = LinkOffset::automatic(48_000, 2880);
+        for _ in 0..25 {
+            offset.before_block(752, 480);
+        }
+        assert_eq!(offset.frames(), 752 + 2880);
+        // Within what is already allowed, with 5 ms to spare: no change.
+        assert!(!offset.cover_network(2000));
+        assert_eq!(offset.frames(), 752 + 2880);
+        assert!(offset.cover_network(5000));
+        assert_eq!(offset.frames(), 752 + 5000 + 240);
+        assert_eq!(offset.raises(), 1);
+        assert!(!offset.cover_network(5000));
+        assert!(!offset.cover_network(100));
+        // Never beyond the ceiling.
+        assert!(offset.cover_network(48_000));
+        assert_eq!(offset.frames(), 12_000);
+
+        // Known before the card is: allowed for from the first block played.
+        let mut early = LinkOffset::automatic(48_000, 2880);
+        assert!(!early.cover_network(5000));
+        for _ in 0..25 {
+            early.before_block(752, 480);
+        }
+        assert_eq!(early.frames(), 752 + 5000 + 240);
+        assert_eq!(early.raises(), 0);
+
+        // An offset set by hand is left alone.
+        let mut fixed = LinkOffset::fixed(48_000, 1920);
+        for _ in 0..25 {
+            fixed.before_block(752, 480);
+        }
+        assert!(!fixed.cover_network(5000));
+        assert_eq!(fixed.frames(), 1920);
+    }
+
+    #[test]
+    fn a_gap_is_ramped_on_both_sides() {
+        let mut samples = vec![1.0f32; 300];
+        let mut lost = vec![false; 300];
+        lost[100..148].fill(true);
+        fade_gaps(&mut samples, 1, &lost, 48);
+        assert!(samples[..52].iter().all(|s| *s == 1.0));
+        assert!(samples[52..100].windows(2).all(|w| w[1] < w[0]));
+        assert!(samples[100..148].iter().all(|s| *s == 0.0));
+        assert!(samples[148..196].windows(2).all(|w| w[1] > w[0]));
+        assert!(samples[196..].iter().all(|s| *s == 1.0));
+        let step = samples
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f32::max);
+        assert!(step <= 1.0 / 48.0 + 1e-6, "step {step}");
+    }
+
+    #[test]
+    fn audio_not_yet_received_is_not_faded() {
+        // The ring ends with the last frame this block's resampler reads:
+        // what lies beyond has not come yet, which is not a gap.
+        let mut source = steady_ring(1000 + 480 + TAPS as u32 / 2 + 1, &[]);
+        let mut playout = Playout::new(1, 48_000, 48_000);
+        let mut out = vec![0.0; 480];
+        playout.render(&mut source, (1000, 0.0), &mut out);
+        assert!(out.iter().all(|s| (s - 1.0).abs() < 0.01), "{out:?}");
+        assert_eq!(playout.stats().gaps, 0);
+    }
+
+    #[test]
+    fn a_gap_at_a_block_edge_is_still_ramped() {
+        let mut source = steady_ring(4000, &[(1480, 1528)]);
+        let mut playout = Playout::new(1, 48_000, 48_000);
+        let mut out = vec![0.0; 960];
+        let (first, second) = out.split_at_mut(480);
+        playout.render(&mut source, (1000, 0.0), first);
+        playout.render(&mut source, (1480, 0.0), second);
+        let step = out
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f32::max);
+        assert!(step < 0.05, "step {step}");
+        assert!(out[500].abs() < 0.01, "the gap is silent: {}", out[500]);
+        assert!((out[300] - 1.0).abs() < 0.01 && (out[700] - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn gaps_are_counted_once_each() {
+        let mut source = steady_ring(4000, &[(1200, 1210), (1900, 2000)]);
+        let mut playout = Playout::new(1, 48_000, 48_000);
+        let mut out = vec![0.0; 480];
+        for block in 0..3 {
+            playout.render(&mut source, (1000 + block * 480, 0.0), &mut out);
+        }
+        assert_eq!(playout.stats().gaps, 2);
+    }
     use crate::receiver::{Receiver, ReceiverConfig};
     use crate::ring::RingReader;
     use crate::sender::Packetizer;

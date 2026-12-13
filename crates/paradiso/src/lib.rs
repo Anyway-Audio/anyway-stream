@@ -13,6 +13,8 @@
 //! * [`discovery`]: tracks the streams announced over SAP
 //! * [`ravenna`]: finds the streams RAVENNA devices list over DNS-SD and RTSP
 //! * [`ring`]: shares audio with a sound card's callback without locks
+//! * [`stream_clock`]: recovers a stream's clock from its own packets, for a
+//!   receiver that cannot follow PTP
 //!
 //! [`net`] and [`ptp_service`] connect those to real sockets and threads;
 //! [`realtime`] gets those threads scheduled on time.
@@ -31,5 +33,6 @@ pub mod receiver;
 pub mod resample;
 pub mod ring;
 pub mod sender;
+pub mod stream_clock;
 
 pub use paradiso_proto as proto;

@@ -1,16 +1,15 @@
 //! Sound card input and output through the system's audio API.
 
 use std::error::Error;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, InputCallbackInfo, OutputCallbackInfo, SampleFormat, SizedSample, I24};
 use paradiso::capture::{self, CaptureReader};
-use paradiso::clock::MediaClock;
+use paradiso::clock::{ClockSource, MediaClock};
 use paradiso::net::local_now_ns;
 use paradiso::playout::{LinkOffset, OffsetStep, Playout};
-use paradiso::ptp_service::PtpService;
 use paradiso::resample::TAPS;
 use paradiso::ring::RingReader;
 
@@ -161,6 +160,8 @@ pub struct PlayerStats {
     offset_us: AtomicI64,
     /// Times the offset had to be raised.
     offset_raises: AtomicU64,
+    /// Runs of lost audio played, faded at their edges.
+    gaps: AtomicU64,
 }
 
 impl PlayerStats {
@@ -177,6 +178,11 @@ impl PlayerStats {
     pub fn offset(&self) -> Option<(f64, u64)> {
         let us = self.offset_us.load(Ordering::Relaxed);
         (us > 0).then(|| (us as f64 / 1e3, self.offset_raises.load(Ordering::Relaxed)))
+    }
+
+    /// Runs of lost audio played so far.
+    pub fn gaps(&self) -> u64 {
+        self.gaps.load(Ordering::Relaxed)
     }
 
     /// Frames played as silence so far because they had not arrived.
@@ -354,18 +360,20 @@ where
 /// `receiver`. The device's callback takes no lock and, once running, asks
 /// for no memory.
 ///
-/// With a locked PTP clock, the frame with timestamp T leaves the converter
-/// `link_offset` frames after T on the network clock; the offset has to
-/// cover the network, the card's own buffering and one block. The card's
-/// part is measured on every block from the time it says the block will
-/// play, and the offset is raised, never lowered, when that or late audio
-/// shows it is short (see [`LinkOffset`]). Without a PTP clock there is no
-/// absolute time to hit, so each block ends `link_offset` behind the newest
-/// packet.
+/// The frame with timestamp T leaves the converter `link_offset` frames
+/// after T on `clock`: the network's clock, or one recovered from the
+/// stream. The offset has to cover the network, the card's own buffering
+/// and one block. The card's part is measured on every block from the time
+/// it says the block will play, and the offset is raised, never lowered,
+/// when that or late audio shows it is short (see [`LinkOffset`]), or
+/// when `running_late` (frames; zero when the clock is the network's) says
+/// packets are running later than it allows. Until
+/// the clock has given a time, silence is played.
 pub fn start_playback(
     device_name_part: Option<&str>,
     mut receiver: RingReader,
-    ptp: Option<Arc<PtpService>>,
+    clock: Arc<dyn ClockSource>,
+    running_late: Arc<AtomicU32>,
     media: MediaClock,
     mut link_offset: LinkOffset,
     stream_channels: usize,
@@ -393,7 +401,7 @@ pub fn start_playback(
     let shared = stats.clone();
     let mut playout = Playout::new(stream_channels, media.sample_rate, device_rate);
     let mut scratch: Vec<f32> = Vec::with_capacity(RESERVED_FRAMES * stream_channels);
-    let mut model = ptp.as_ref().and_then(|p| p.clock());
+    let mut model = clock.clock();
     // The newest frame received as of the block before, to tell a stream
     // that is late from one that has stopped.
     let mut last_newest: Option<u32> = None;
@@ -414,21 +422,21 @@ pub fn start_playback(
             let frames = data.len() / device_channels;
             // If the clock is being updated this instant, the last answer
             // is as good.
-            if let Some(latest) = ptp.as_ref().and_then(|p| p.try_clock()) {
-                model = latest;
+            // A clock that has gone away is carried on from the
+            // last it gave; before the first, there is nothing to play to.
+            if let Some(Some(latest)) = clock.try_clock() {
+                model = Some(latest);
             }
-            // What the card needs before audio can be late: with a clock,
-            // its delay to playing this block, the block, and the
-            // resampler's reach ahead; without one, everything this block
-            // reads must already be here.
-            let block = (frames as f64 * rate_ratio).ceil() as u32;
-            let card = match model {
-                Some(_) => {
-                    let delay = (ahead as f64 * media.sample_rate as f64 / 1e9).ceil() as u32;
-                    delay + block + (TAPS / 2) as u32
-                }
-                None => block + TAPS as u32,
+            let Some(model) = model else {
+                data.fill(0.0);
+                return;
             };
+            // What the card needs before audio can be late: its delay to
+            // playing this block, the block, and the resampler's reach
+            // ahead.
+            let block = (frames as f64 * rate_ratio).ceil() as u32;
+            let delay = (ahead as f64 * media.sample_rate as f64 / 1e9).ceil() as u32;
+            let card = delay + block + (TAPS / 2) as u32;
             match link_offset.before_block(card, block) {
                 OffsetStep::Settling => {
                     data.fill(0.0);
@@ -440,20 +448,13 @@ pub fn start_playback(
                     }
                 }
             }
+            // Packets that come in bunches need more than the card does.
+            if link_offset.cover_network(running_late.load(Ordering::Relaxed)) {
+                playout.restart();
+            }
             let offset = link_offset.frames();
-            let target = match model {
-                Some(model) => {
-                    let (frame, fraction) = media.position(model.ptp_ns(play_local));
-                    (media.timestamp(frame).wrapping_sub(offset), fraction)
-                }
-                None => match receiver.head() {
-                    Some(head) => (head.wrapping_sub(offset), 0.0),
-                    None => {
-                        data.fill(0.0);
-                        return;
-                    }
-                },
-            };
+            let (frame, fraction) = media.position(model.ptp_ns(play_local));
+            let target = (media.timestamp(frame).wrapping_sub(offset), fraction);
 
             scratch.resize(frames * stream_channels, 0.0);
             playout.render(&mut receiver, target, &mut scratch);
@@ -502,6 +503,7 @@ pub fn start_playback(
             let error_us = s.error_frames * 1e6 / media.sample_rate as f64;
             shared.error_us.store(error_us as i64, Ordering::Relaxed);
             shared.resyncs.store(s.resyncs, Ordering::Relaxed);
+            shared.gaps.store(s.gaps, Ordering::Relaxed);
         },
     )?;
     stream.play()?;

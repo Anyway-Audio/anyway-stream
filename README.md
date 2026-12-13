@@ -66,6 +66,21 @@ resampled. It is a first version behind the `pipewire` build feature,
 tried only on one machine over loopback: see
 [docs/linux-sound-card.md](docs/linux-sound-card.md).
 
+A stream can be received without PTP, which is what a laptop on Wi-Fi
+needs: `paradiso receive "name" --stream-clock` times the stream from its
+own packets, following the earliest arrivals, and plays or records it at
+a delay that is steady but not tied to the network's clock. It will not
+play in step with other devices, and does not try to. The same clock is
+used on its own account when a stream names no PTP clock, when no lock
+comes, or when the lock is too noisy to trust. Lost audio is faded at
+its edges rather than cut, and counted. Tested by simulation (jitter,
+bursts, bunched delivery, loss, a sender that pauses or steps) and across
+real Wi-Fi from one device to one laptop's speakers: five minutes on
+6 GHz with no packet lost, at a delay of 120 to 230 ms. It needs the 5 or
+6 GHz band and an access point that sends multicast to each client
+separately; see [docs/hardware-testing.md](docs/hardware-testing.md).
+Runs of an hour, and measurement through it, are untried.
+
 RAVENNA sessions are found over multicast DNS and their descriptions
 fetched over RTSP, so `discover` and `receive` see devices that do not
 announce over SAP. This has been tried against macOS's own DNS responder
@@ -96,6 +111,6 @@ has not been run). Departure times are still read by the program, which is
 now the larger share of the clock's noise.
 
 Not built yet: listing its own streams the RAVENNA way, unicast stream
-setup and unicast PTP, kernel or hardware
+setup and unicast PTP, following PTP over Wi-Fi, kernel or hardware
 transmit timestamps, redundant streams (ST 2022-7), a virtual sound
 card on macOS or one programs can record from, control (AES70, NMOS).

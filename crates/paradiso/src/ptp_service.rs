@@ -12,7 +12,7 @@ use std::time::Duration;
 use paradiso_proto::ptp::{self, ClockIdentity, PortIdentity};
 use socket2::SockRef;
 
-use crate::clock::ClockModel;
+use crate::clock::{ClockModel, ClockSource};
 use crate::net::{self, local_now_ns};
 use crate::ordinary_clock::{ClockConfig, ClockStatus, OrdinaryClock, Port, Transmit};
 use crate::ring::Snapshot;
@@ -65,25 +65,19 @@ impl Shared {
         let mut clock = self.clock.lock().unwrap();
         let result = f(&mut clock);
         // Still under the lock, so writes to the snapshot take turns.
-        self.model.write(match clock.clock() {
-            Some(model) => [
-                1,
-                model.local_ref as u64,
-                model.ptp_ref as u64,
-                model.drift.to_bits(),
-            ],
-            None => [0; 4],
-        });
+        self.model.write(ClockModel::to_words(clock.clock()));
         result
     }
 }
 
-fn model_from([present, local_ref, ptp_ref, drift]: [u64; 4]) -> Option<ClockModel> {
-    (present != 0).then_some(ClockModel {
-        local_ref: local_ref as i64,
-        ptp_ref: ptp_ref as i64,
-        drift: f64::from_bits(drift),
-    })
+impl ClockSource for PtpService {
+    fn clock(&self) -> Option<ClockModel> {
+        PtpService::clock(self)
+    }
+
+    fn try_clock(&self) -> Option<Option<ClockModel>> {
+        PtpService::try_clock(self)
+    }
 }
 
 /// A PTP clock on one interface. Stops when dropped.
@@ -222,14 +216,14 @@ impl PtpService {
     /// The current map from local time to PTP time: once locked to a
     /// master, or immediately when this machine is the grandmaster.
     pub fn clock(&self) -> Option<ClockModel> {
-        model_from(self.clock.model.read())
+        ClockModel::from_words(self.clock.model.read())
     }
 
     /// The same as [`PtpService::clock`], for a real-time thread: it never
     /// waits. The outer `None` means the clock was being updated at that
     /// instant; carry on with the last answer.
     pub fn try_clock(&self) -> Option<Option<ClockModel>> {
-        self.clock.model.try_read().map(model_from)
+        self.clock.model.try_read().map(ClockModel::from_words)
     }
 
     /// Whether arrivals are stamped by the kernel rather than read by this
