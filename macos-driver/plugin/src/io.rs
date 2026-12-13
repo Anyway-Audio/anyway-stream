@@ -31,7 +31,9 @@
 //!   while a program has IO started, unless the latest zero timestamp is
 //!   more than [`IO_SILENT_PERIODS`] old (Core Audio stopped asking).
 //! - Initialize, the reset and PerformDeviceConfigurationChange wait for
-//!   the claim (`hold_clock`): none of them is on an IO thread.
+//!   the claim (`Claim::wait`): none of them is on an IO thread.
+//! - The claim is a `Claim` value in every case: made only once the flag
+//!   is taken, letting it go only in its `Drop`.
 //!
 //! No period is stepped twice or skipped whatever the interleaving: there
 //! is one `CardClock`, changed only under the claim, and
@@ -45,7 +47,7 @@
 use crate::abi::{now_ticks, CycleInfo, OP_READ_INPUT, OP_WRITE_MIX};
 use crate::props::{STREAM_IN, STREAM_OUT};
 use crate::state;
-use paradiso_card_layout::{CardClock, Region, SAMPLE_RATE, ZERO_PERIOD};
+use paradiso_card_layout::{CardClock, CardTime, Region, SAMPLE_RATE, ZERO_PERIOD};
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
@@ -61,10 +63,13 @@ static CLOCK_BUSY: AtomicBool = AtomicBool::new(false);
 /// Host ticks per second as f64 bits, read once at Initialize.
 static TICKS_PER_SECOND: AtomicU64 = AtomicU64::new(0);
 /// A host time a test set in place of the host clock; 0 for the real one.
+/// Only with the `test-hooks` feature, which the bundle is built without.
+#[cfg(feature = "test-hooks")]
 static TEST_NOW: AtomicU64 = AtomicU64::new(0);
 
 /// The host clock the card's clock runs on: the real one, unless a test
-/// set its own. One atomic load more than `now_ticks`.
+/// set its own (test-hooks builds only).
+#[cfg(feature = "test-hooks")]
 fn host_now() -> u64 {
     match TEST_NOW.load(Ordering::Relaxed) {
         0 => now_ticks(),
@@ -72,9 +77,34 @@ fn host_now() -> u64 {
     }
 }
 
+/// The host clock the card's clock runs on.
+#[cfg(not(feature = "test-hooks"))]
+fn host_now() -> u64 {
+    now_ticks()
+}
+
 /// Sets the host time the clock reads (None: the real host clock again).
+#[cfg(feature = "test-hooks")]
 pub(crate) fn set_test_now(t: Option<u64>) {
     TEST_NOW.store(t.unwrap_or(0), Ordering::Relaxed);
+}
+
+/// Times the ticker reached its step, and times it took the claim and
+/// moved the clock, for tests (test-hooks builds only).
+#[cfg(feature = "test-hooks")]
+pub(crate) static TICKER_WAKES: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "test-hooks")]
+pub(crate) static TICKER_STEPS: AtomicU64 = AtomicU64::new(0);
+/// Callers waiting in `Claim::wait` now, for tests (test-hooks builds only).
+#[cfg(feature = "test-hooks")]
+pub(crate) static CLAIM_WAITERS: AtomicU64 = AtomicU64::new(0);
+
+/// Counts one more of a test counter (nothing without test-hooks).
+macro_rules! count {
+    ($counter:ident, $op:ident) => {
+        #[cfg(feature = "test-hooks")]
+        $counter.$op(1, Ordering::Relaxed);
+    };
 }
 /// The seed GetZeroTimeStamp hands Core Audio: private to the plug-in, so
 /// nothing written to the shared memory can change it. It changes only in
@@ -150,39 +180,70 @@ fn last_zero() -> (u64, u64) {
     (slot.frame.load(Ordering::Relaxed), slot.host.load(Ordering::Relaxed))
 }
 
-/// Waits for the clock. Not for the audio thread, which only ever tries.
-/// The holder is done in microseconds; past a few spins this yields, so a
-/// holder that was preempted gets the core back.
-pub(crate) fn hold_clock() {
-    let mut spins = 0u32;
-    while CLOCK_BUSY
-        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        spins = spins.saturating_add(1);
-        if spins < 64 {
-            std::hint::spin_loop();
-        } else {
-            std::thread::yield_now();
+/// The claim on the clock (`CLOCK_BUSY`). Whoever holds a `Claim` may
+/// touch `CLOCK`, publish the card time and record into `LAST`; dropping
+/// it lets the claim go (on a panic too). This is the only place the flag
+/// is set false, and a `Claim` exists only once the flag was taken.
+#[must_use = "the claim is let go when this is dropped"]
+pub struct Claim(());
+
+impl Claim {
+    /// The claim if nobody holds it; never waits. GetZeroTimeStamp and the
+    /// ticker take it only this way.
+    fn try_take() -> Option<Claim> {
+        match CLOCK_BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed) {
+            Ok(_) => Some(Claim(())),
+            Err(_) => None,
         }
+    }
+
+    /// Waits for the claim. Not for the audio thread, which only ever
+    /// tries. A holder is done in microseconds; past a few spins this
+    /// yields, so a holder that was preempted gets the core back.
+    pub(crate) fn wait() -> Claim {
+        if let Some(claim) = Claim::try_take() {
+            return claim;
+        }
+        count!(CLAIM_WAITERS, fetch_add);
+        let mut spins = 0u32;
+        let claim = loop {
+            if let Some(claim) = Claim::try_take() {
+                break claim;
+            }
+            spins = spins.saturating_add(1);
+            if spins < 64 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        };
+        count!(CLAIM_WAITERS, fetch_sub);
+        claim
     }
 }
 
-/// The claim on the clock, let go when dropped (on a panic too).
-struct Claim;
 impl Drop for Claim {
     fn drop(&mut self) {
         CLOCK_BUSY.store(false, Ordering::Release);
     }
 }
 
-/// The claim if nobody holds it; never waits. (A `Claim` is made only
-/// once taken: dropping one lets the claim go, whoever holds it.)
-fn try_claim() -> Option<Claim> {
-    match CLOCK_BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed) {
-        Ok(_) => Some(Claim),
-        Err(_) => None,
+/// Under the claim: steps the clock up to now toward the owner's target
+/// and gives the latest zero timestamp, published to the region and
+/// recorded always (`republish_unchanged`) or only when it moved. None
+/// before Initialize.
+fn step_and_record(_claim: &Claim, region: Region, republish_unchanged: bool) -> Option<CardTime> {
+    // SAFETY: the claim is held.
+    let clock = unsafe { &mut *CLOCK.0.get() }.as_mut()?;
+    let now = host_now();
+    let tps = f64::from_bits(TICKS_PER_SECOND.load(Ordering::Relaxed));
+    let t = clock.advance(now, region.target(now, tps));
+    // Under the claim this reads the holder's own latest record, whole.
+    if republish_unchanged || last_zero() != (t.frame, t.host_ticks) {
+        region.publish_card_time(t);
+        remember(t.frame, t.host_ticks);
     }
+    Some(t)
 }
 
 /// While a program has IO started, the ticker steps the clock only once
@@ -195,30 +256,26 @@ pub(crate) const IO_SILENT_PERIODS: f64 = 2.0;
 /// GetZeroTimeStamp does. Gives way while IO runs (see the module notes)
 /// and when the clock is held. No locks, no allocation.
 pub(crate) fn tick() {
+    count!(TICKER_WAKES, fetch_add);
     let Some(region) = state::region() else {
         return;
     };
-    let tps = f64::from_bits(TICKS_PER_SECOND.load(Ordering::Relaxed));
     if state::io_running() {
+        let tps = f64::from_bits(TICKS_PER_SECOND.load(Ordering::Relaxed));
         let (_, latest) = last_zero();
         let silent = IO_SILENT_PERIODS * ZERO_PERIOD as f64 * tps / SAMPLE_RATE as f64;
         if (host_now().saturating_sub(latest) as f64) < silent {
             return;
         }
     }
-    let Some(_claim) = try_claim() else {
+    let Some(claim) = Claim::try_take() else {
         return;
     };
-    // SAFETY: the claim is held.
-    let Some(clock) = (unsafe { &mut *CLOCK.0.get() }) else {
-        return;
-    };
-    let now = host_now();
-    let t = clock.advance(now, region.target(now, tps));
-    // Under the claim this reads the holder's own latest record, whole.
-    if last_zero() != (t.frame, t.host_ticks) {
-        region.publish_card_time(t);
-        remember(t.frame, t.host_ticks);
+    let before = last_zero();
+    if let Some(t) = step_and_record(&claim, region, false) {
+        if (t.frame, t.host_ticks) != before {
+            count!(TICKER_STEPS, fetch_add);
+        }
     }
 }
 
@@ -229,22 +286,17 @@ pub fn start_clock(region: Region, ticks_per_second: f64) {
     let now = host_now();
     let mut clock = CardClock::new(now, ticks_per_second);
     let t = clock.advance(now, None);
-    hold_clock();
-    // SAFETY: CLOCK_BUSY is held.
+    let _claim = Claim::wait();
+    // SAFETY: the claim is held.
     unsafe { *CLOCK.0.get() = Some(clock) };
     region.publish_card_time(t);
     remember(t.frame, t.host_ticks);
-    CLOCK_BUSY.store(false, Ordering::Release);
-}
-
-pub(crate) fn release_clock() {
-    CLOCK_BUSY.store(false, Ordering::Release);
 }
 
 /// Forgets the clock (for tests that start afresh).
 pub fn stop_clock() {
-    hold_clock();
-    // SAFETY: CLOCK_BUSY is held.
+    let _claim = Claim::wait();
+    // SAFETY: the claim is held.
     unsafe { *CLOCK.0.get() = None };
     LAST_SEQ.store(0, Ordering::Relaxed);
     for slot in &LAST {
@@ -253,7 +305,6 @@ pub fn stop_clock() {
         slot.host.store(0, Ordering::Relaxed);
     }
     SEED.store(FIRST_SEED, Ordering::Relaxed);
-    CLOCK_BUSY.store(false, Ordering::Release);
 }
 
 /// GetZeroTimeStamp: the latest zero timestamp as (frame, host), and the
@@ -265,26 +316,15 @@ pub fn stop_clock() {
 pub fn zero_timestamp() -> Option<(u64, u64, u64)> {
     let region = state::region()?;
     let seed = SEED.load(Ordering::Relaxed);
-    if CLOCK_BUSY
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
+    let Some(claim) = Claim::try_take() else {
         let (frame, host) = last_zero();
         return Some((frame, host, seed));
-    }
-    // SAFETY: CLOCK_BUSY is held.
-    let (frame, host) = match unsafe { &mut *CLOCK.0.get() } {
-        Some(clock) => {
-            let now = host_now();
-            let tps = f64::from_bits(TICKS_PER_SECOND.load(Ordering::Relaxed));
-            let t = clock.advance(now, region.target(now, tps));
-            region.publish_card_time(t);
-            remember(t.frame, t.host_ticks);
-            (t.frame, t.host_ticks)
-        }
+    };
+    let (frame, host) = match step_and_record(&claim, region, true) {
+        Some(t) => (t.frame, t.host_ticks),
         None => last_zero(),
     };
-    CLOCK_BUSY.store(false, Ordering::Release);
+    drop(claim);
     Some((frame, host, seed))
 }
 

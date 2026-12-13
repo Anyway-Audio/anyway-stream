@@ -37,7 +37,7 @@
 //! applies a published target, all the time: when Core Audio asks it for a
 //! zero timestamp (while some program runs IO on the card) and, with no IO,
 //! from a thread of its own every quarter of a zero period. The card time
-//! ([`Card::time`]) is then never more than about a period (0.34 s) old,
+//! ([`Card::time`]) is then never more than about 1.25 periods (0.43 s) old,
 //! and an owner can settle the card on its clock before any program starts.
 //!
 //! An older plug-in advances the clock only when Core Audio asks for a zero

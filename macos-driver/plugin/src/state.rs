@@ -114,7 +114,7 @@ pub unsafe fn initialize(host: Host) {
     // while a program runs IO, as earlier builds did.
     match ticker::start() {
         Ok(()) => set_status(&status),
-        Err(e) => set_status(&format!("{status}; the clock moves only during IO: no ticker thread: {e}")),
+        Err(e) => set_status(&format!("{status}; {}: no ticker thread: {e}", ticker::IO_ONLY)),
     }
 }
 
@@ -158,6 +158,15 @@ pub fn inputs() -> u32 {
 
 pub fn outputs() -> u32 {
     OUTPUTS.load(Relaxed)
+}
+
+/// Adds `text` to the status, after "; ".
+pub fn add_status(text: &str) {
+    let mut s = STATUS.lock().unwrap_or_else(|e| e.into_inner());
+    if !s.is_empty() {
+        s.push_str("; ");
+    }
+    s.push_str(text);
 }
 
 pub fn set_status(text: &str) {
@@ -250,13 +259,13 @@ pub fn perform_channel_change() {
     };
     INPUTS.store(inputs, Relaxed);
     OUTPUTS.store(outputs, Relaxed);
-    io::hold_clock();
+    let claim = io::Claim::wait();
     if let Some(region) = region() {
         // Valid: they came through parse_channels.
         region.reconfigure(inputs, outputs);
     }
     io::new_timeline();
-    io::release_clock();
+    drop(claim);
     unsafe {
         store_channels(host(), inputs, outputs);
         announce_channels(host());

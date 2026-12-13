@@ -77,20 +77,20 @@ pub fn set_region_name_for_tests(name: &str) {
     state::set_region_name(name);
 }
 
-/// Takes the clock as a GetZeroTimeStamp in progress would, so the next
-/// call loses the race. Release it with `release_clock_for_tests`.
+/// Takes the clock as a GetZeroTimeStamp in progress would, so calls
+/// that only try for it lose the race, until the claim is dropped.
 #[doc(hidden)]
-pub fn hold_clock_for_tests() {
-    io::hold_clock();
+pub fn hold_clock_for_tests() -> io::Claim {
+    io::Claim::wait()
 }
 
-#[doc(hidden)]
-pub fn release_clock_for_tests() {
-    io::release_clock();
-}
+// The hooks below exist only with the `test-hooks` feature, which the
+// plug-in's own tests turn on (a dev-dependency on this package) and
+// build.sh does not: the bundle carries none of them.
 
 /// Makes the card's clock read `ticks` as the host time, in place of the
 /// host clock (None: the host clock again). Not changed by a reset.
+#[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub fn set_host_clock_for_tests(ticks: Option<u64>) {
     io::set_test_now(ticks);
@@ -98,15 +98,47 @@ pub fn set_host_clock_for_tests(ticks: Option<u64>) {
 
 /// How often the clock's ticker wakes (None: its usual quarter period).
 /// Not changed by a reset.
+#[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub fn set_ticker_wake_for_tests(wake: Option<std::time::Duration>) {
     ticker::set_test_wake(wake);
 }
 
 /// How many ticker threads are running.
+#[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub fn ticker_threads_for_tests() -> u32 {
     ticker::running()
+}
+
+/// (wakes, steps): how many times the ticker reached its step, and how
+/// many times it took the claim and moved the clock, since the process began.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn ticker_counts_for_tests() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (io::TICKER_WAKES.load(Relaxed), io::TICKER_STEPS.load(Relaxed))
+}
+
+/// How many callers are waiting for the clock's claim now.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn clock_waiters_for_tests() -> u64 {
+    io::CLAIM_WAITERS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The next Initialize cannot start its ticker thread, as if refused.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn refuse_ticker_spawn_for_tests() {
+    ticker::refuse_next_spawn();
+}
+
+/// The running ticker panics at its next wake.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn panic_ticker_for_tests() {
+    ticker::panic_at_next_wake();
 }
 
 /// Forget everything, so the next Initialize starts fresh.

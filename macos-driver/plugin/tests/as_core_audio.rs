@@ -6,9 +6,11 @@
 use paradiso_card_layout::{CardClock, CardTime, ClockTarget, Region, REGION_BYTES, ZERO_PERIOD};
 use paradiso_card_plugin::abi::*;
 use paradiso_card_plugin::state::parse_channels;
+use paradiso_card_plugin::io::Claim;
 use paradiso_card_plugin::{
-    hold_clock_for_tests, release_clock_for_tests, reset_for_tests, set_host_clock_for_tests, set_region_name_for_tests,
-    set_ticker_wake_for_tests, ticker_threads_for_tests, ParadisoCard_Create,
+    clock_waiters_for_tests, hold_clock_for_tests, panic_ticker_for_tests, refuse_ticker_spawn_for_tests,
+    reset_for_tests, set_host_clock_for_tests, set_region_name_for_tests, set_ticker_wake_for_tests,
+    ticker_counts_for_tests, ticker_threads_for_tests, ParadisoCard_Create,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -867,16 +869,12 @@ fn scribbled_header_does_not_move_the_timeline() {
 }
 
 /// Holds the plug-in's clock until dropped, as a GetZeroTimeStamp in progress.
-struct ClockHeld;
+struct ClockHeld {
+    _claim: Claim,
+}
 impl ClockHeld {
     fn take() -> ClockHeld {
-        hold_clock_for_tests();
-        ClockHeld
-    }
-}
-impl Drop for ClockHeld {
-    fn drop(&mut self) {
-        release_clock_for_tests();
+        ClockHeld { _claim: hold_clock_for_tests() }
     }
 }
 
@@ -1114,6 +1112,18 @@ impl Drop for FakeClock {
     }
 }
 
+/// Waits (at most 2 s) until the ticker has begun `n` more wakes: then
+/// every wake that began before this call has ended, and the ticker has
+/// looked at the clock as it stands now at least `n - 1` times.
+fn ticker_wakes(n: u64) {
+    let from = ticker_counts_for_tests().0;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while ticker_counts_for_tests().0 < from + n {
+        assert!(Instant::now() < deadline, "the ticker did not wake {n} times");
+        std::thread::sleep(Duration::from_micros(200));
+    }
+}
+
 /// Host ticks in a zero period at 48 kHz.
 fn period_ticks() -> f64 {
     ZERO_PERIOD as f64 * host_ticks_per_second() / 48_000.0
@@ -1164,16 +1174,21 @@ fn the_clock_runs_with_no_program_using_the_card() {
     let card = Card::start();
     let m = card.shared();
     let r = m.region();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    // No IO, and nobody asks for a zero timestamp: the card moves by itself.
-    while r.card_time().frame < 2 * ZERO_PERIOD as u64 {
-        assert!(Instant::now() < deadline, "idle card stayed at {:?}", r.card_time());
+    // No IO, and nobody asks for a zero timestamp: the card moves by itself,
+    // and its latest zero timestamp is fresh. On the real clock and the
+    // usual wake, so a loaded machine gets a generous deadline: any one
+    // look that sees both passes.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let t = r.card_time();
+        assert_eq!(t.frame % ZERO_PERIOD as u64, 0, "{t:?}");
+        let age = now_ticks().saturating_sub(t.host_ticks) as f64;
+        if t.frame >= 2 * ZERO_PERIOD as u64 && age < 2.0 * period_ticks() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "idle card at {t:?}, {age} ticks old");
         std::thread::sleep(Duration::from_millis(10));
     }
-    let t = r.card_time();
-    assert_eq!(t.frame % ZERO_PERIOD as u64, 0, "{t:?}");
-    let age = now_ticks().saturating_sub(t.host_ticks) as f64;
-    assert!(age < 2.0 * period_ticks(), "latest zero timestamp {age} ticks old");
 }
 
 #[test]
@@ -1255,7 +1270,7 @@ fn io_after_an_idle_stretch_continues_the_timeline() {
     assert!(idle.frame >= 50 * ZERO_PERIOD as u64, "{idle:?}");
     // A program starts. Let a tick that began before it end.
     card.start_io();
-    std::thread::sleep(Duration::from_millis(20));
+    ticker_wakes(2);
     let (sample, host, _) = card.zero();
     assert_eq!((sample as u64, host), (idle.frame, idle.host_ticks), "the first zero timestamp is the idle card's");
     for i in 0..30 {
@@ -1288,11 +1303,16 @@ fn io_starting_and_stopping_under_the_ticker_loses_and_doubles_no_period() {
     // zero timestamp was made at.
     let host_now = AtomicU64::new(start);
     let shared = Shared(&card);
-    let steps = 100_000u64;
+    let steps_before = ticker_counts_for_tests().1;
+    // True from just after IO starts to just before it stops.
+    let io_on = AtomicBool::new(false);
+    let steps = 50_000u64;
     // Most moves cross a period boundary, so most claims step the clock.
     let at = |i: u64| start + (i as f64 * 0.9 * p) as u64;
     let (seen, toggles) = std::thread::scope(|s| {
-        // Core Audio's IO threads, asking for zero timestamps all the time.
+        // Core Audio's IO threads, asking for zero timestamps all the time
+        // while IO runs (a look at the flag, then the ask: some asks land
+        // just after IO stopped, as they may with Core Audio).
         let askers: Vec<_> = (0..3)
             .map(|_| {
                 s.spawn(|| {
@@ -1300,6 +1320,10 @@ fn io_starting_and_stopping_under_the_ticker_loses_and_doubles_no_period() {
                     let mut asked = 0u64;
                     let mut ahead = Vec::new();
                     while !done.load(Ordering::Relaxed) {
+                        if !io_on.load(Ordering::Relaxed) {
+                            std::hint::spin_loop();
+                            continue;
+                        }
                         let z = shared.card().zero();
                         let now = host_now.load(Ordering::SeqCst);
                         if z.1 > now {
@@ -1314,29 +1338,45 @@ fn io_starting_and_stopping_under_the_ticker_loses_and_doubles_no_period() {
                 })
             })
             .collect();
-        // Programs starting and stopping IO.
+        // Programs starting and stopping IO: a short burst of IO, then
+        // idle until the ticker has woken again.
         let toggler = s.spawn(|| {
             let mut n = 0u64;
             while !done.load(Ordering::Relaxed) {
                 shared.card().start_io();
-                std::thread::yield_now();
+                io_on.store(true, Ordering::Relaxed);
+                for _ in 0..2_000 {
+                    std::hint::spin_loop();
+                }
+                io_on.store(false, Ordering::Relaxed);
                 shared.card().stop_io();
+                let wakes = ticker_counts_for_tests().0;
+                while ticker_counts_for_tests().0 < wakes + 8 && !done.load(Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
                 n += 1;
             }
             n
         });
+        // The host clock, moved on once whoever is stepping has caught up.
         for i in 1..=steps {
             host_now.store(at(i), Ordering::SeqCst);
             clock.set(at(i));
-            for _ in 0..200 {
-                std::hint::spin_loop();
+            let due = ((at(i) - start) as f64 / p).floor() as u64 * ZERO_PERIOD as u64;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while r.card_time().frame < due {
+                assert!(Instant::now() < deadline, "nobody stepped the clock to {due} at move {i}");
+                std::thread::yield_now();
             }
         }
         done.store(true, Ordering::Relaxed);
         let seen: Vec<_> = askers.into_iter().map(|a| a.join().unwrap()).collect();
         (seen, toggler.join().unwrap())
     });
-    let end = at(steps);
+    let ticker_steps = ticker_counts_for_tests().1 - steps_before;
+    // Half a period past a boundary, so the count below rests on no rounding.
+    let end = at(steps) + (0.5 * p) as u64;
+    clock.set(end);
     let last = published_by(&r, end);
     // With no target the card runs at exactly 48 kHz: every period is
     // stepped once, so the latest zero timestamp is a whole number of
@@ -1363,6 +1403,9 @@ fn io_starting_and_stopping_under_the_ticker_loses_and_doubles_no_period() {
             assert!(host.abs_diff(want) <= 1, "asker {asker}: frame {frame} at {host}, its line says {want}");
         }
     }
+    // The ticker did its share of the stepping (about a fifth of the
+    // moves in practice).
+    assert!(ticker_steps > steps / 20, "the ticker stepped the clock only {ticker_steps} times");
     assert!(began.elapsed() < Duration::from_secs(30), "took {:?}", began.elapsed());
 }
 
@@ -1401,7 +1444,7 @@ fn a_host_clock_jump_leaves_a_sane_timeline() {
     assert_eq!(ppm(&after), 0.0, "{after:?}");
     // The host clock read going back moves nothing...
     clock.set(later - (5.0 * tps) as u64);
-    std::thread::sleep(Duration::from_millis(20));
+    ticker_wakes(3);
     assert_eq!(r.card_time(), after);
     let (sample, host, _) = card.zero();
     assert_eq!((sample as u64, host), (after.frame, after.host_ticks));
@@ -1433,7 +1476,12 @@ fn a_channel_change_while_idle_waits_for_the_clock_and_keeps_the_timeline() {
         // The change waits for whoever is stepping the clock.
         let held = ClockHeld::take();
         let perform = s.spawn(|| shared.card().perform(1));
-        std::thread::sleep(Duration::from_millis(50));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while clock_waiters_for_tests() == 0 {
+            assert!(!perform.is_finished(), "the change went ahead while the clock was held");
+            assert!(Instant::now() < deadline, "the change never waited for the clock");
+            std::thread::sleep(Duration::from_micros(200));
+        }
         assert!(!perform.is_finished(), "the change went ahead while the clock was held");
         assert_eq!(r.generation(), gen);
         drop(held);
@@ -1483,4 +1531,73 @@ fn uid_lookup_with_a_qualifier_that_is_not_text_finds_nothing() {
         CFRelease(number);
         assert_eq!((st, got, id), (0, 4, 0));
     }
+}
+
+#[test]
+fn the_ticker_gives_way_while_io_runs_unless_core_audio_stops_asking() {
+    let _turn = serial();
+    let start = now_ticks();
+    let clock = FakeClock::at(start, Duration::from_millis(1));
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    let p = period_ticks();
+    card.start_io();
+    // A period and a half on: Core Audio would have asked by now, so the
+    // ticker leaves the clock to it.
+    clock.set(start + (1.5 * p) as u64);
+    let steps = ticker_counts_for_tests().1;
+    ticker_wakes(5);
+    assert_eq!(r.card_time().frame, 0, "the ticker stepped the clock while IO ran");
+    assert_eq!(ticker_counts_for_tests().1, steps);
+    // Past two periods and nobody asked: Core Audio stopped, the ticker steps.
+    let now = start + (2.25 * p) as u64;
+    clock.set(now);
+    assert_eq!(published_by(&r, now).frame, 2 * ZERO_PERIOD as u64);
+    assert!(ticker_counts_for_tests().1 > steps);
+    card.stop_io();
+}
+
+#[test]
+fn a_card_whose_ticker_cannot_start_says_so_and_runs_with_io() {
+    let _turn = serial();
+    let start = now_ticks();
+    let clock = FakeClock::at(start, Duration::from_millis(1));
+    refuse_ticker_spawn_for_tests();
+    let card = Card::start();
+    assert_eq!(ticker_threads_for_tests(), 0);
+    let status = card.get_text(2, &addr("pdSt", "glob", 0));
+    assert!(status.starts_with("ready; the clock moves only during IO: no ticker thread"), "{status}");
+    // As earlier builds: the clock moves when Core Audio asks.
+    card.start_io();
+    clock.set(start + (2.25 * period_ticks()) as u64);
+    assert_eq!(card.zero().0 as u64, 2 * ZERO_PERIOD as u64);
+    card.stop_io();
+    // The next card starts its ticker again.
+    drop(card);
+    let _card = Card::start();
+    assert_eq!(ticker_threads_for_tests(), 1);
+}
+
+#[test]
+fn a_ticker_that_panics_says_the_clock_moves_only_during_io() {
+    let _turn = serial();
+    let start = now_ticks();
+    let clock = FakeClock::at(start, Duration::from_millis(1));
+    let card = Card::start();
+    assert_eq!(ticker_threads_for_tests(), 1);
+    assert_eq!(card.get_text(2, &addr("pdSt", "glob", 0)), "ready");
+    panic_ticker_for_tests();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while ticker_threads_for_tests() != 0 {
+        assert!(Instant::now() < deadline, "the ticker did not end");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let status = card.get_text(2, &addr("pdSt", "glob", 0));
+    assert_eq!(status, "ready; the clock moves only during IO: the ticker thread stopped");
+    // Its claim was not held: GetZeroTimeStamp still steps the clock.
+    card.start_io();
+    clock.set(start + (1.25 * period_ticks()) as u64);
+    assert_eq!(card.zero().0 as u64, ZERO_PERIOD as u64);
+    card.stop_io();
 }

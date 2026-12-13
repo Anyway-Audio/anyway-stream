@@ -12,3 +12,12 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 paradiso-card-layout = { path = "../layout", version = "0.1.0-alpha.2" }
 libc = "0.2"
+
+[features]
+# Hooks for the plug-in's own tests (an injected host clock, the ticker's
+# wake and counters, a refused spawn). build.sh builds without them.
+test-hooks = []
+
+[dev-dependencies]
+# The in-process tests build this package with its test hooks.
+paradiso-card-plugin = { path = ".", features = ["test-hooks"] }

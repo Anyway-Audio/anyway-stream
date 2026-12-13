@@ -427,8 +427,8 @@ impl fmt::Display for ClockLine {
                 match why {
                     SettleWhy::NoProgram => f.write_str(
                         "waiting for a program to use the card (this card's clock only moves \
-                         while a program plays or records through it; a card built from \
-                         2026-12-13 on moves it always)",
+                         while a program plays or records through it; a newer plug-in keeps \
+                         the clock moving)",
                     ),
                     SettleWhy::Unsteady {
                         jitter_ns: Some(jitter),
@@ -929,6 +929,10 @@ mod tests {
         assert!(idle.starts_with("settling on PTP for 12 s"), "{idle}");
         assert!(
             idle.contains("waiting for a program to use the card"),
+            "{idle}"
+        );
+        assert!(
+            idle.ends_with("a newer plug-in keeps the clock moving)"),
             "{idle}"
         );
         let noisy = ClockLine::SettlingLong {

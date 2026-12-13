@@ -688,18 +688,26 @@ What changed:
 - **Idle cost:** one wake every 85 ms, a few atomic loads, and once a period
   one step of the clock: microseconds. Nothing in the shared memory can make
   it loop or spin: its waits are its own and the clock's step is bounded.
-- **If the thread cannot be made** the card works as earlier builds did (the
-  clock moves only during IO), and its status says "the clock moves only
-  during IO: no ticker thread".
+- **If the thread cannot be made**, or later stops on a panic, the card
+  works as earlier builds did (the clock moves only during IO), and its
+  status says so: "the clock moves only during IO: no ticker thread" or
+  "...: the ticker thread stopped" (both tested).
+- **Test hooks are not in the bundle.** The injected host clock, the
+  thread's wake and counters, and the refused spawn exist only with the
+  plug-in's `test-hooks` cargo feature. Its in-process tests turn it on
+  (a dev-dependency of the package on itself); `build.sh` does not.
+  GetZeroTimeStamp in the bundle reads the host clock directly.
 - **A UID lookup** ('uidd') whose qualifier is not a CFString now finds
   nothing; before, it aborted the plug-in's process.
 - **`paradiso card`** has no change of logic. Its "waiting for a program to
   use the card" reason (shown when the card time is more than 1 s old) stays
   right against the 2026-12-12 plug-in, and cannot show against this one
-  while it runs, since its card time is never more than about 0.43 s old. A
-  14 s run of `paradiso card --free-run --receive` (a stream that does not
-  exist: nothing played or sent) against the installed old plug-in owned
-  the card and released it as before.
+  while it runs, since its card time is never more than about 0.43 s old.
+  The one live run made for this item was against the installed old
+  plug-in, not this build, and with a `paradiso` binary built before commit
+  9052703 (the same logic, the older wording): 14 s of `paradiso card
+  --free-run --receive` on a stream that does not exist (nothing played or
+  sent) owned the card and released it as before.
 
 Built with `macos-driver/build.sh` at 2026-12-13 01:49 EST from commit
 8ab8b68: `macos-driver/build/Paradiso.driver`, ready for `install.sh` (the
@@ -729,6 +737,21 @@ said:
    the channel-count table above). Expected: indistinguishable from 0 %.
    Also check `paradiso-card status` shows `frame now` moving and the rate
    at +0.0.
+5. **The idle wake cost:** the helper's wakeups with no program, from
+   `top -stats pid,command,cpu,idlew -l 3` (or Activity Monitor's "Idle
+   Wake Ups"): expected about 12 a second more than the old build (one
+   every 85 ms), and no other change.
+6. **Repeated starts of a program under CPU load:** with the Mac loaded (a
+   build running), start and stop the bench on the card twenty times, and
+   watch `log stream --predicate 'subsystem == "com.apple.audio"'` (and the
+   bench's own output) for overload or "skipping cycle" messages and for a
+   jump in the zero timestamps at each start.
+7. **`paradiso-card status` right after the install:** the install
+   restarts Core Audio, and for a moment the old and the new helper can both
+   be up on the one shared memory. Run `status` every 0.3 s through the
+   install and for 10 s after it: the memory must be set up afresh once
+   (heads back to 0, generation 2) and `frame now` then move on steadily
+   from the new plug-in's start, never jumping back and forth (two writers).
 
 ## Known gaps
 
