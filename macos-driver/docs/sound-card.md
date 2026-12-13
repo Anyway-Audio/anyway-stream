@@ -106,6 +106,10 @@ from property calls and Initialize, never from the audio callbacks. A card
 installed before this build has no `pdNm`: `names` then prints Core Audio's
 error and exits 1.
 
+## The plug-in's version
+
+The device has a read-only text property `pdVr` (global scope, element 0), listed with the other custom properties. Its text is the plug-in's crate version and the lowest and highest layout of the shared memory it serves, for example `0.1.0 layout 1-1`. Both layout numbers come from the layout crate's version constant, so today they are equal. `paradiso_card::control::plugin_version()` reads it (`Ok(None)` for a card whose plug-in does not have the property) and `paradiso-card status` prints it as `plug-in version: <version>, layouts <lowest> to <highest>`. The builds of 2026-12-12 and 2026-12-13 do not have the property; against them `status` prints `plug-in version: not given (a build before the version property)`.
+
 ## Measured (2026-12-12)
 
 This Mac: MacBook Neo (Apple silicon, 6 cores, 8 GB), macOS 27.2.1. Other
