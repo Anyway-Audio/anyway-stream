@@ -22,6 +22,17 @@ static CLOCK: ClockCell = ClockCell(UnsafeCell::new(None));
 static CLOCK_BUSY: AtomicBool = AtomicBool::new(false);
 /// Host ticks per second as f64 bits, read once at Initialize.
 static TICKS_PER_SECOND: AtomicU64 = AtomicU64::new(0);
+/// The seed GetZeroTimeStamp hands Core Audio: private to the plug-in, so
+/// nothing written to the shared memory can change it. It changes only in
+/// PerformDeviceConfigurationChange (`new_timeline`).
+static SEED: AtomicU64 = AtomicU64::new(FIRST_SEED);
+const FIRST_SEED: u64 = 1;
+
+/// A new seed for the zero timestamps. Only PerformDeviceConfigurationChange
+/// calls this, with IO stopped.
+pub(crate) fn new_timeline() {
+    SEED.fetch_add(1, Ordering::Relaxed);
+}
 
 /// The last zero timestamp the plug-in returned, for a caller that loses the
 /// clock: whatever the region holds may be half written by the winner, and
@@ -125,16 +136,19 @@ pub fn stop_clock() {
         slot.frame.store(0, Ordering::Relaxed);
         slot.host.store(0, Ordering::Relaxed);
     }
+    SEED.store(FIRST_SEED, Ordering::Relaxed);
     CLOCK_BUSY.store(false, Ordering::Release);
 }
 
 /// GetZeroTimeStamp: the latest zero timestamp as (frame, host), and the
-/// seed (the region's generation); None before Initialize. Whoever wins the
-/// clock advances it toward the owner's target, publishes the result and
-/// records it; a caller that loses the race gets the last one recorded.
+/// plug-in's private seed; None before Initialize. Whoever wins the clock
+/// advances it toward the owner's target, publishes the result and records
+/// it; a caller that loses the race gets the last one recorded. Of the
+/// shared memory only the owner's target is read here, and the clock clamps
+/// and slew-limits what it does with it.
 pub fn zero_timestamp() -> Option<(u64, u64, u64)> {
     let region = state::region()?;
-    let seed = u64::from(region.generation());
+    let seed = SEED.load(Ordering::Relaxed);
     if CLOCK_BUSY
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()

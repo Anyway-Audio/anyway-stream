@@ -594,6 +594,42 @@ fn unmappable_region_falls_back_to_private_memory() {
     card.zero();
 }
 
+#[test]
+fn scribbled_header_does_not_move_the_timeline() {
+    let _turn = serial();
+    let card = Card::start();
+    card.start_io();
+    let m = card.shared();
+    let tps = host_ticks_per_second();
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let first = card.zero();
+    assert!(first.0 >= ZERO_PERIOD as f64, "{first:?}");
+    let seed = first.2;
+    let mut last = first;
+    // Mark (8 bytes), version (4) and generation (4) open the header.
+    let generation = unsafe { (m.ptr.add(12) as *const u32).read_volatile() };
+    for scribble in [generation ^ 1, generation.wrapping_add(1_000), 0, u32::MAX] {
+        unsafe {
+            (m.ptr as *mut u64).write_volatile(0);
+            (m.ptr.add(8) as *mut u32).write_volatile(0xDEAD);
+            (m.ptr.add(12) as *mut u32).write_volatile(scribble);
+        }
+        let mut out = ramp(512);
+        card.io(OP_WRITE_MIX, last.0, &mut out);
+        let mut inp = vec![1.0f32; 1024];
+        card.io(OP_READ_INPUT, last.0, &mut inp);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let now = card.zero();
+        assert_eq!(now.2, seed, "seed moved with generation {scribble}");
+        assert_eq!(now.0 % ZERO_PERIOD as f64, 0.0, "{now:?}");
+        assert!(now.0 > last.0 && now.1 > last.1, "{now:?} after {last:?}");
+        // Still 48 kHz: the frames carry on with host time.
+        let rate = (now.0 - first.0) / ((now.1 - first.1) as f64 / tps);
+        assert!((rate / 48_000.0 - 1.0).abs() < 1e-4, "{rate} frames a second");
+        last = now;
+    }
+}
+
 /// Holds the plug-in's clock until dropped, as a GetZeroTimeStamp in progress.
 struct ClockHeld;
 impl ClockHeld {
@@ -660,10 +696,13 @@ fn channel_change_end_to_end() {
     assert_eq!(r.channels(), Some((2, 2)));
     assert_eq!(card.host.stored("channels"), None);
 
+    let seed = card.zero().2;
     assert_eq!(card.perform(1), 0);
     assert_eq!(card.channels_text(), "8,4");
     assert_eq!((card.stream_channels(3), card.stream_channels(4)), (8, 4));
     assert_eq!(r.generation(), gen + 2);
+    // Core Audio is told the timeline changed.
+    assert_ne!(card.zero().2, seed);
     assert_eq!(r.channels(), Some((8, 4)));
     assert_eq!(card.host.stored("channels").as_deref(), Some("8,4"));
     assert_eq!(card.host.requests().len(), 1);

@@ -115,15 +115,18 @@ pub fn set_region_name(name: &str) {
     n.push_str(name);
 }
 
-/// The card's region, or None before Initialize. Atomic loads only: safe on
-/// the audio thread.
+/// The card's region, or None before Initialize. The one the plug-in made
+/// at Initialize, kept without checking the header again: a write to the
+/// shared memory cannot take it away. Atomic loads only: safe on the audio
+/// thread.
 pub fn region() -> Option<Region> {
     let p = REGION.load(Acquire);
     if p.is_null() {
         return None;
     }
-    // SAFETY: REGION points at REGION_BYTES that stay mapped until reset.
-    unsafe { Region::open(p) }.ok()
+    // SAFETY: REGION is the pointer Region::init filled in at Initialize,
+    // REGION_BYTES that stay mapped until reset.
+    Some(unsafe { Region::from_init(p) })
 }
 
 /// Core Audio's host interface, or null before Initialize.
@@ -208,8 +211,9 @@ pub fn request_channels(text: &str) -> Result<(), Refused> {
 
 /// PerformDeviceConfigurationChange for the channels, called by Core Audio
 /// with IO stopped: the pending counts become the card's, the region takes
-/// them (its frame count and owner carry on), and the host stores them for
-/// the next start. Nothing pending, nothing done.
+/// them (its frame count and owner carry on), the zero timestamp's seed
+/// changes, and the host stores the counts for the next start. Nothing
+/// pending, nothing done.
 pub fn perform_channel_change() {
     let taken = {
         let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
@@ -225,6 +229,7 @@ pub fn perform_channel_change() {
         // Valid: they came through parse_channels.
         region.reconfigure(inputs, outputs);
     }
+    io::new_timeline();
     unsafe {
         store_channels(host(), inputs, outputs);
         announce_channels(host());
