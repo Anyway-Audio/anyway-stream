@@ -32,6 +32,21 @@ say where you learned it.
 
 ## Before you open a pull request
 
-    cargo fmt --all --check
+    cargo fmt --check -p paradiso-proto -p paradiso -p paradiso-audio -p paradiso-cli
     cargo clippy --workspace --all-targets -- -D warnings
     cargo test --workspace
+
+On Linux, also with the PipeWire sound card (it needs `pipewire-devel` and
+`clang-devel`, or your distribution's names for them):
+
+    cargo clippy --workspace --all-targets --features paradiso-cli/pipewire -- -D warnings
+    cargo test --workspace --features paradiso-cli/pipewire
+
+On macOS, also the sound card's own workspace:
+
+    cd macos-driver
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo test --workspace
+
+A pull request runs all of these on both systems (`.github/workflows/ci.yml`),
+and checks that each of its commits is signed off.
