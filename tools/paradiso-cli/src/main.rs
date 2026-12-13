@@ -23,7 +23,8 @@ use paradiso::proto::ptp::ClockIdentity;
 use paradiso::proto::sdp::{RefClock, Sdp, StreamInfo};
 use paradiso::ptp_service::{PtpOptions, PtpService};
 use paradiso::receive_session::{
-    ReadCursor, ReceiveOptions, ReceiveSession, Timing, NETWORK_ALLOWANCE_MS, STREAM_ALLOWANCE_MS,
+    ReadCursor, ReceiveOptions, ReceiveSession, Timing, Why, NETWORK_ALLOWANCE_MS,
+    STREAM_ALLOWANCE_MS,
 };
 use paradiso::resample::TAPS;
 use paradiso::send_session::{
@@ -350,6 +351,15 @@ fn ptp_line(status: &ClockStatus) -> String {
 }
 
 /// Waits for the PTP clock to have a time, reporting progress.
+/// The tool's words for why a stream is timed from its own packets.
+fn why_words(why: &Why) -> String {
+    match why {
+        Why::Asked => "--stream-clock".to_string(),
+        Why::NoLock => "no PTP lock in 15 s".to_string(),
+        other => other.to_string(),
+    }
+}
+
 fn wait_for_lock(ptp: &PtpService, seconds: u64) -> Option<ClockModel> {
     let give_up = local_now_ns() + seconds as i64 * 1_000_000_000;
     let mut last = String::new();
@@ -586,7 +596,9 @@ fn receive(
                 }
             }
         }
-        Timing::Stream { why } => eprintln!("Timing from the stream's own packets: {why}."),
+        Timing::Stream { why } => {
+            eprintln!("Timing from the stream's own packets: {}.", why_words(why))
+        }
     }
     if hold_delay && !stream_timed {
         eprintln!(
@@ -1060,6 +1072,19 @@ fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tool_keeps_its_words_for_why_the_stream_clock_is_used() {
+        assert_eq!(why_words(&Why::Asked), "--stream-clock");
+        assert_eq!(why_words(&Why::NoPtpNamed), "the stream names no PTP clock");
+        assert_eq!(why_words(&Why::NoLock), "no PTP lock in 15 s");
+        assert_eq!(
+            why_words(&Why::NoisyLock {
+                jitter_ns: 1_500_000.0
+            }),
+            "the PTP lock is too noisy (jitter 1.5 ms)"
+        );
+    }
 
     #[test]
     fn receive_accepts_the_wifi_options() {

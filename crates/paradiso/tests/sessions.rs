@@ -9,7 +9,7 @@ use paradiso::net;
 use paradiso::proto::pcm::Encoding;
 use paradiso::proto::sap::{self, SapPacket};
 use paradiso::proto::sdp::{RefClock, StreamInfo};
-use paradiso::receive_session::{ReceiveOptions, ReceiveSession, Timing};
+use paradiso::receive_session::{Health, ReceiveOptions, ReceiveSession, Timing, Why};
 use paradiso::send_session::{SendConfig, SendError, SendSession, Tone};
 
 /// The first interface with an address, or none on a machine without one.
@@ -59,9 +59,12 @@ fn a_session_stops_when_dropped() {
         },
     )
     .expect("the session starts");
-    assert!(
-        matches!(session.timing(), Timing::Stream { why } if why == "the stream names no PTP clock")
-    );
+    assert!(matches!(
+        session.timing(),
+        Timing::Stream {
+            why: Why::NoPtpNamed
+        }
+    ));
     assert!(session.stream_timed());
     assert!(!session.settled());
     assert_eq!(session.stats().packets, 0);
@@ -76,6 +79,18 @@ fn a_session_stops_when_dropped() {
     let mut audio = [1.0f32; 96];
     reader.read(0, &mut audio);
     assert!(audio.iter().all(|sample| *sample == 0.0));
+}
+
+#[test]
+fn a_session_reports_its_health() {
+    let Some(interface) = interface() else { return };
+    let stream = stream(interface, Ipv4Addr::new(239, 69, 250, 8));
+    let mut session = ReceiveSession::start(interface, &stream, None, ReceiveOptions::default())
+        .expect("the session starts");
+    assert_eq!(session.health(), Health::Running);
+    assert_eq!(session.last_packet_ns(), None);
+    session.stop();
+    assert_eq!(session.health(), Health::Stopped);
 }
 
 fn config(destination: Option<Ipv4Addr>, channels: u16) -> SendConfig {
@@ -118,6 +133,8 @@ fn a_tone_sent_is_received() {
 
     let stats = receiver.stats();
     assert!(stats.packets > 2500, "received {}", stats.packets);
+    let newest = receiver.last_packet_ns().expect("a packet arrived");
+    assert!(newest <= net::local_now_ns() && net::local_now_ns() - newest < 1_000_000_000);
     assert_eq!(stats.lost, 0);
     let mut reader = receiver.reader();
     let head = reader.head().expect("audio arrived");

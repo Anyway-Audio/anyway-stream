@@ -1,11 +1,13 @@
 //! Receives one stream: joins it, chooses what it is timed by, and keeps
 //! its audio and its clock ready for whoever plays or records it.
 
+use std::fmt;
 use std::io;
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use crate::clock::{ClockSource, MediaClock};
 use crate::net;
@@ -77,30 +79,75 @@ impl ReadCursor {
     }
 }
 
+/// Why a stream is timed from its own packets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Why {
+    /// It was asked for, whatever clock the stream names.
+    Asked,
+    /// The stream names no PTP clock.
+    NoPtpNamed,
+    /// The PTP service had no lock when the stream was started.
+    NoLock,
+    /// The lock had more jitter than a wire gives.
+    NoisyLock { jitter_ns: f64 },
+}
+
+impl fmt::Display for Why {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Why::Asked => f.write_str("asked for"),
+            Why::NoPtpNamed => f.write_str("the stream names no PTP clock"),
+            Why::NoLock => f.write_str("no PTP lock"),
+            Why::NoisyLock { jitter_ns } => write!(
+                f,
+                "the PTP lock is too noisy (jitter {:.1} ms)",
+                jitter_ns / 1e6
+            ),
+        }
+    }
+}
+
 /// What a received stream is timed by.
 #[derive(Debug, PartialEq)]
 pub enum Timing {
     /// The PTP clock the stream names.
     Ptp,
     /// The stream's own packets (see [`crate::stream_clock`]).
-    Stream { why: String },
+    Stream { why: Why },
 }
+
+/// How a receiving session is doing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Health {
+    /// Receiving, or waiting for packets.
+    Running,
+    /// The last read from the network failed, other than by timing out.
+    Failing { error: String },
+    /// The receiving thread has ended, for whatever reason.
+    Stopped,
+}
+
+/// A lock whose holder panicked is taken as it stands: the counters it
+/// guards are still readable.
+fn recover<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Nothing received yet, in [`ReceiveSession::last_packet_ns`]'s store.
+const NO_PACKET: i64 = i64::MIN;
 
 /// Decides, once, before anything is played. A lock with more jitter than
 /// a wire gives (16 to 100 µs measured) is a lock over Wi-Fi or worse, and
 /// would move the audio about more than it steadies it.
 pub fn choose_timing(forced: bool, names_ptp: bool, locked: bool, jitter_ns: f64) -> Timing {
     let why = if forced {
-        "--stream-clock".to_string()
+        Why::Asked
     } else if !names_ptp {
-        "the stream names no PTP clock".to_string()
+        Why::NoPtpNamed
     } else if !locked {
-        "no PTP lock in 15 s".to_string()
+        Why::NoLock
     } else if jitter_ns > 1_000_000.0 {
-        format!(
-            "the PTP lock is too noisy (jitter {:.1} ms)",
-            jitter_ns / 1e6
-        )
+        Why::NoisyLock { jitter_ns }
     } else {
         return Timing::Ptp;
     };
@@ -132,6 +179,8 @@ pub struct ReceiveSession {
     running_late: Arc<AtomicU32>,
     settled: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    failure: Arc<Mutex<Option<String>>>,
+    last_packet: Arc<AtomicI64>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -217,7 +266,11 @@ impl ReceiveSession {
         let socket = net::open_receiver(stream.destination, stream.port, interface, true)?;
         net::enable_rx_timestamps(&socket);
         let stop = Arc::new(AtomicBool::new(false));
+        let failure = Arc::new(Mutex::new(None));
+        let last_packet = Arc::new(AtomicI64::new(NO_PACKET));
         let thread = {
+            let failure = failure.clone();
+            let last_packet = last_packet.clone();
             let receiver = receiver.clone();
             let clock = clock.clone();
             let settled = settled.clone();
@@ -232,18 +285,27 @@ impl ReceiveSession {
                     crate::realtime::promote_current_thread(1_000_000, 100_000);
                     let mut buf = [0u8; 2048];
                     while !stop.load(Ordering::Relaxed) {
-                        let Ok(received) = net::recv_timestamped(&socket, &mut buf) else {
-                            continue;
+                        let received = match net::recv_timestamped(&socket, &mut buf) {
+                            Ok(received) => received,
+                            Err(error) if net::is_timeout(&error) => continue,
+                            Err(error) => {
+                                *recover(&failure) = Some(error.to_string());
+                                // Not a spin: a socket that stays broken is
+                                // asked again every 50 ms.
+                                std::thread::sleep(Duration::from_millis(50));
+                                continue;
+                            }
                         };
+                        *recover(&failure) = None;
                         let (length, arrival) = (received.length, received.arrival_ns);
                         let arrival_timestamp = clock
                             .clock()
                             .map(|model| media.timestamp_at(model.ptp_ns(arrival)));
-                        let taken = receiver.lock().unwrap().push(
-                            &buf[..length],
-                            arrival,
-                            arrival_timestamp,
-                        );
+                        let taken =
+                            recover(&receiver).push(&buf[..length], arrival, arrival_timestamp);
+                        if matches!(taken, Ok(Some(_))) {
+                            last_packet.store(arrival, Ordering::Relaxed);
+                        }
                         if let (Some(recovering), Ok(Some(timestamp))) = (&mut recovering, taken) {
                             if recovering.packet(arrival, timestamp) {
                                 recovered.publish(recovering.model());
@@ -266,6 +328,8 @@ impl ReceiveSession {
             running_late,
             settled,
             stop,
+            failure,
+            last_packet,
             thread: Some(thread),
         })
     }
@@ -312,12 +376,35 @@ impl ReceiveSession {
 
     /// What has arrived so far.
     pub fn stats(&self) -> ReceiverStats {
-        self.receiver.lock().unwrap().stats()
+        recover(&self.receiver).stats()
     }
 
     /// The earliest and latest packets since last asked, in frames.
     pub fn take_transit(&self) -> Option<(i32, i32)> {
-        self.receiver.lock().unwrap().take_transit()
+        recover(&self.receiver).take_transit()
+    }
+
+    /// How the session is doing: stopped once its thread has ended, for
+    /// any reason (a panic in it included), failing while the last read
+    /// from the network failed other than by timing out.
+    pub fn health(&self) -> Health {
+        if self
+            .thread
+            .as_ref()
+            .is_none_or(|thread| thread.is_finished())
+        {
+            return Health::Stopped;
+        }
+        match recover(&self.failure).clone() {
+            Some(error) => Health::Failing { error },
+            None => Health::Running,
+        }
+    }
+
+    /// When the newest packet taken arrived, by [`net::local_now_ns`]'s
+    /// clock; none before the first.
+    pub fn last_packet_ns(&self) -> Option<i64> {
+        Some(self.last_packet.load(Ordering::Relaxed)).filter(|ns| *ns != NO_PACKET)
     }
 
     /// Stops receiving. Done on drop as well.
@@ -350,21 +437,28 @@ mod tests {
         assert_eq!(why(false, true, true, 60_000.0), None);
         assert_eq!(why(false, true, true, 1_000_000.0), None);
         assert_eq!(
-            why(false, true, true, 1_000_001.0).as_deref(),
-            Some("the PTP lock is too noisy (jitter 1.0 ms)")
+            why(false, true, true, 1_000_001.0),
+            Some(Why::NoisyLock {
+                jitter_ns: 1_000_001.0
+            })
         );
-        assert_eq!(
-            why(false, true, false, 0.0).as_deref(),
-            Some("no PTP lock in 15 s")
-        );
-        assert_eq!(
-            why(false, false, false, 0.0).as_deref(),
-            Some("the stream names no PTP clock")
-        );
+        assert_eq!(why(false, true, false, 0.0), Some(Why::NoLock));
+        assert_eq!(why(false, false, false, 0.0), Some(Why::NoPtpNamed));
         // Asked for, it wins over a good lock.
+        assert_eq!(why(true, true, true, 60_000.0), Some(Why::Asked));
+    }
+
+    #[test]
+    fn why_reads_without_the_tools_words() {
+        assert_eq!(Why::Asked.to_string(), "asked for");
+        assert_eq!(Why::NoPtpNamed.to_string(), "the stream names no PTP clock");
+        assert_eq!(Why::NoLock.to_string(), "no PTP lock");
         assert_eq!(
-            why(true, true, true, 60_000.0).as_deref(),
-            Some("--stream-clock")
+            Why::NoisyLock {
+                jitter_ns: 1_000_001.0
+            }
+            .to_string(),
+            "the PTP lock is too noisy (jitter 1.0 ms)"
         );
     }
 

@@ -160,6 +160,9 @@ pub struct Sent {
     /// The clock service follows another grandmaster now; the stream's
     /// description names it and has been announced again.
     pub grandmaster_changed: bool,
+    /// The packet could not be handed to the network, and was not counted
+    /// in [SendSession::sent].
+    pub failed: bool,
 }
 
 /// One stream being sent. Its announcement is withdrawn when it is
@@ -311,6 +314,7 @@ impl SendSession {
                 late_ns: 0,
                 resynced: true,
                 grandmaster_changed: false,
+                failed: false,
             };
         }
         net::sleep_until(due);
@@ -322,7 +326,8 @@ impl SendSession {
             &self.samples,
             &mut self.packet,
         );
-        if self.socket.send_to(&self.packet, self.to).is_ok() {
+        let failed = self.socket.send_to(&self.packet, self.to).is_err();
+        if !failed {
             self.sent += 1;
         }
         self.frame = Some(frame + FRAMES);
@@ -354,6 +359,7 @@ impl SendSession {
             late_ns,
             resynced: false,
             grandmaster_changed,
+            failed,
         }
     }
 
