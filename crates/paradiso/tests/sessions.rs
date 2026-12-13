@@ -166,6 +166,74 @@ fn a_tone_sent_is_received() {
     assert!((level + 20.0).abs() < 0.5, "peak {level:.2} dBFS");
 }
 
+/// Through real sockets: the counts are read without the receiver's lock,
+/// a sender that stalls and rejoins the present (its sequence in order,
+/// its timestamps jumping) is a restart and not loss, and a playout reading
+/// the ring says so of the silence.
+#[test]
+fn a_senders_rejoin_is_counted_as_a_restart_and_its_silence_said() {
+    use paradiso::delivery::SilenceCause;
+    use paradiso::playout::Playout;
+
+    let Some(interface) = interface() else { return };
+    let group = Ipv4Addr::new(239, 69, 250, 12);
+    let mut sender = SendSession::open(interface, config(Some(group), 2), None, free_running())
+        .expect("the sender opens");
+    let receiver = ReceiveSession::start(
+        interface,
+        sender.stream(),
+        None,
+        ReceiveOptions {
+            stream_clock: true,
+            ..ReceiveOptions::default()
+        },
+    )
+    .expect("the receiver starts");
+    let counts = receiver.counts_reader();
+
+    let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
+    let send_for = |sender: &mut SendSession, tone: &mut Tone, seconds: f64| {
+        let began = Instant::now();
+        while began.elapsed().as_secs_f64() < seconds {
+            sender.send_next(tone);
+        }
+    };
+    send_for(&mut sender, &mut tone, 0.6);
+    std::thread::sleep(Duration::from_millis(250));
+    send_for(&mut sender, &mut tone, 0.6);
+    std::thread::sleep(Duration::from_millis(50));
+
+    let got = counts.read();
+    assert!(got.packets > 1000, "received {}", got.packets);
+    assert_eq!((got.lost, got.duplicates, got.late), (0, 0, 0), "{got:?}");
+    assert_eq!(
+        (got.timestamp_jumps, got.sequence_restarts, got.ssrc_changes),
+        (1, 0, 0),
+        "{got:?}"
+    );
+    assert_eq!(receiver.counts(), got);
+    assert_eq!(receiver.stats().lost, 0);
+
+    // Play the last second of the ring, after the fact.
+    let mut reader = receiver.reader();
+    let head = reader.head().expect("audio arrived");
+    let mut playout = Playout::new(2, 48_000, 48_000);
+    let log = playout.delivery();
+    let mut block = [0f32; 2 * 480];
+    let mut at = head.wrapping_sub(57_600);
+    while head.wrapping_sub(at) as i32 > 960 {
+        playout.render(&mut reader, (at, 0.0), &mut block);
+        at = at.wrapping_add(480);
+    }
+    let mut runs = log.cursor();
+    let run = runs.next_run().expect("the rejoin played as silence");
+    assert_eq!(runs.next_run(), None);
+    assert_eq!(run.cause, SilenceCause::SenderRestart, "{run:?}");
+    assert_eq!(run.frames, run.media_frames as u64);
+    let ms = run.frames as f64 / 48.0;
+    assert!((200.0..400.0).contains(&ms), "{ms} ms of silence");
+}
+
 #[test]
 fn bad_send_requests_are_refused() {
     let Some(interface) = interface() else { return };
