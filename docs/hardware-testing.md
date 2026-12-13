@@ -27,8 +27,31 @@ status) cannot be done while the adapter is on the Linux machine.
 | Receive it with a tone playing into the AVIO, 45 s | Pass. 44,980 packets, none lost, late or reordered, no gaps; PTP jitter 25-33 µs. The received tone is 1000.0000 Hz at -20.0 dBFS with no breaks. The AVIO's USB side is 16-bit, so a 24-bit file is rounded on the way in. |
 | Send to the AVIO | Open. Paradiso's announcement is on the wire and well formed, but Dante Controller did not list it. See "Known problems". |
 
-Not yet checked: the AVIO accepting our stream, clock roles, long runs,
-anything on Linux.
+Not yet checked on macOS: the AVIO accepting our stream, clock roles, long
+runs.
+
+## What has been checked on Linux (2026-12-12, Fedora 44, through the same network)
+
+A Framework laptop, kernel 7.3, PipeWire 1.6, the same USB network adapter
+(software timestamps only: `ethtool -T` shows no hardware clock, so
+hardware timestamps cannot be tried on this bench). The numbers of the
+checks are those under "The checks, in order".
+
+| Check | Result |
+|---|---|
+| 1.1 Tests | Pass, after fixes. The first run found that Linux stamps a packet with the time it was read, not the time it arrived, for a short while after a socket asks for stamps (#12). |
+| 1.3, 1.4 The AVIO as a sound card | Pass. Listed by `lsusb`, ALSA and PipeWire, 2 in and 2 out, 48000 Hz, 24-bit and 16-bit (so 24-bit audio is carried whole, unlike on the Mac). The raw ALSA device gives integer samples (#16); through PipeWire it is `--device pipewire`. |
+| 2.1 Follow the AVIO's clock, 120 s | Pass, with permission (see "Setting up"). "Arrivals stamped by the kernel"; locked in 2 to 3 s; never unlocked. Jitter 100 to 235 µs while the adapter carries nothing else, 3 to 35 µs while a stream is being sent or received. Not explained. |
+| 2.2 Find its stream | Pass. |
+| 2.3 Receive a tone played into the AVIO, 60 s | Pass. 59,982 packets, none lost, late or reordered. The file holds 999.9999 Hz on both channels, no breaks, true 24-bit. |
+| 2.4 The same, played on the laptop's speakers | Pass after fixes (#14). At the default 40 ms the speakers' own buffering left a negative margin and part of every block was silence; the offset is now set from what the card reports (53 ms here, margin +9 ms, no resyncs). The maintainer listened: clean. |
+| 2.5 Receive for one hour | Not passed on Linux yet. The first try stopped 71 s in and never resumed, for a reason outside Paradiso: the laptop's firewall dropped IGMP (see "Setting up"). With IGMP allowed, 200 s ran whole (199,960 packets, none lost); the full hour was not rerun here. |
+| 3.1 Send | Sender's side only: 49 s on the AVIO's clock, packets 0.006 ms late typically, 0.02 ms at worst, no resyncs (with #24; before it, some runs had a fifth of their packets 0.3 to 0.7 ms late). Whether Dante Controller lists the stream is seen on the Mac. |
+| 3.2, 3.3 The AVIO plays our stream | Not done on Linux: it needs the stream routed in Dante Controller on the Mac. |
+| 4.1 Grandmaster-capable at the default priority | Pass. Stays a follower of the AVIO. |
+| 4.2 Grandmaster at priority 100 | The AVIO follows an outside PTPv2 master: once Paradiso took over, the AVIO's own announcement named Paradiso's clock, and its stream, received for 30 s on that clock, lost nothing (29,977 packets). Paradiso's identity was the same in three runs. When Paradiso stopped, the AVIO was grandmaster again within about 20 s. |
+| 4.3 Pull the AVIO's cable | Not done. |
+| The PipeWire sound card (`send --card`) on the AVIO's clock | Pass; see `linux-sound-card.md`. |
 
 ## Known problems
 
@@ -46,8 +69,10 @@ anything on Linux.
   announcement, ours differs only in lacking `a=keywds:Dante` and an `i=`
   line, in attribute order, and in ending lines with LF or CRLF.
 - **Send timing is uneven on the Mac.** Most seconds the worst packet
-  leaves 0.05 ms late; some seconds reach 9-12 ms (on battery). Compare on
-  Linux with real-time permission granted.
+  leaves 0.05 ms late; some seconds reach 9-12 ms (on battery). On Linux
+  with real-time permission the worst is about 0.2 ms, once the sender
+  stopped letting the processor fall into a deep sleep between packets
+  (#24).
 - **The first status line of `paradiso receive` shows gaps of about 18 ms.**
   Start-up only: reading begins before the first packets are in. To fix.
 
@@ -68,9 +93,18 @@ session, on the wired interface's zone:
     sudo firewall-cmd --add-port=9875/udp        # SAP
     sudo firewall-cmd --add-port=5004/udp        # the audio
     sudo firewall-cmd --add-port=5353/udp        # multicast DNS (RAVENNA browsing)
+    sudo firewall-cmd --add-protocol=igmp        # or a stream stops after about a minute
 
 (Without `--permanent` these last until the firewall reloads.) If a step
 below hears nothing, check this first, then IGMP snooping on the switch.
+
+The IGMP line is needed even where the ports are open, Fedora
+Workstation included. The network asks every so often who still wants
+each multicast stream; the firewall drops the question, the computer
+never answers, and the network stops sending. Seen here three times out
+of three: the AVIO's stream stopped 64 to 71 seconds after `receive`
+joined it and never came back, while PTP stayed locked and nothing was
+counted as lost. With the line added it ran on.
 
 Two things need permission on Linux, and one command gives both:
 
