@@ -1,0 +1,97 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# What CONTRIBUTING.md asks for, run on both systems, so the half a
+# contributor's own machine cannot build is still checked: the PipeWire
+# sound card on Linux, and the Mac sound card and `paradiso card` on macOS.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux (with the PipeWire card)
+    runs-on: ubuntu-latest
+    # Fedora, as on the bench: its PipeWire is new enough for the bindings.
+    container: fedora:latest
+    steps:
+      - name: Packages
+        run: dnf install -y --setopt=install_weak_deps=False git curl gcc pkgconf-pkg-config alsa-lib-devel pipewire-devel clang-devel
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      # By package: `--all` would also take in macos-driver/, which is
+      # another workspace (see the macOS job).
+      - name: Format
+        run: cargo fmt --check -p paradiso-proto -p paradiso -p paradiso-audio -p paradiso-cli
+      - name: Lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Lints, with the PipeWire card
+        run: cargo clippy --workspace --all-targets --features paradiso-cli/pipewire -- -D warnings
+      - name: Tests, with the PipeWire card
+        run: cargo test --workspace --features paradiso-cli/pipewire
+
+  macos:
+    name: macOS (with the sound card)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            macos-driver
+      - name: Lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --workspace
+      - name: Lints, the sound card's workspace
+        working-directory: macos-driver
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tests, the sound card's workspace
+        working-directory: macos-driver
+        run: cargo test --workspace
+
+  sign-off:
+    name: Commits are signed off
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Every commit of the pull request carries Signed-off-by
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          missing=0
+          for commit in $(git rev-list --no-merges "$BASE..$HEAD"); do
+            if ! git show -s --format=%B "$commit" | grep -q '^Signed-off-by: .\+ <.\+>$'; then
+              echo "::error::no Signed-off-by line: $(git show -s --format='%h %s' "$commit")"
+              missing=1
+            fi
+          done
+          if [ "$missing" = 1 ]; then
+            echo "Sign commits off with 'git commit -s' (see CONTRIBUTING.md)."
+            exit 1
+          fi
