@@ -46,7 +46,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -56,7 +56,7 @@ use socket2::SockRef;
 use crate::clock::{ClockModel, ClockSource};
 use crate::net::{self, local_now_ns, LinkKind};
 use crate::ordinary_clock::{
-    ClockConfig, ClockStatus, NotServing, OrdinaryClock, Port, Timed, Transmit,
+    ClockConfig, ClockStatus, NotServing, OrdinaryClock, Port, Sent, Timed, Transmit,
 };
 use crate::ring::Snapshot;
 
@@ -327,6 +327,7 @@ pub struct PtpService {
     /// See [`Plan::refused`].
     refused: Option<NotServing>,
     link: LinkKind,
+    follow_ups_withheld: Arc<AtomicU64>,
 }
 
 /// This clock's identity on the network: the one `given`, else, when
@@ -340,6 +341,9 @@ fn identity_for(
     let card_identity = || from_card.then(card).flatten().map(ClockIdentity::from_mac);
     let clock = given.or_else(card_identity).unwrap_or_else(|| {
         let mut id = RandomState::new().build_hasher().finish().to_be_bytes();
+        // Locally administered and not a group address, as an EUI-48
+        // made up here must be, so it cannot pass for a vendor's.
+        id[0] = (id[0] | 0x02) & !0x01;
         id[3] = 0xff;
         id[4] = 0xfe;
         ClockIdentity(id)
@@ -362,10 +366,47 @@ fn reply_to(message: &[u8], addressing: net::Addressing) -> Option<Ipv4Addr> {
     }
 }
 
+/// A send call that takes longer than this leaves a Sync's departure too
+/// uncertain to report: 200 µs.
+///
+/// Why 200 µs: the departure is taken as the midpoint of the call, so a
+/// call of T can be off by up to T/2. On one Linux machine the call took
+/// 2 to 3 µs (median), at worst 69 µs over 3000 calls; a stall past
+/// 200 µs is the thread being preempted or the system under load, and it
+/// could put up to half of itself into a follower's time. Withholding past
+/// 200 µs keeps what a stamp can add under 100 µs, well inside the 1 to
+/// 2 ms link offsets AES67 receivers use, while a healthy call is far
+/// below it. A follower would take a larger error out of its fit only past
+/// its step limit (50 ms), so it is withheld here instead.
+const LATE_SEND_NS: i64 = 200_000;
+
+/// Whether to report the departure of a message that took `took_ns` to
+/// send. A Sync sent too slowly ([`LATE_SEND_NS`]) gets no Follow_Up, and a
+/// two-step follower then discards the Sync. A Delay_Req's departure is
+/// always reported: without it the follower's exchange is left open.
+fn follow_up_due(report: Sent, took_ns: i64) -> bool {
+    match report {
+        Sent::Sync(_) => took_ns <= LATE_SEND_NS,
+        Sent::DelayReq(_) => true,
+    }
+}
+
+/// Sets up a PTP socket to send on `interface`: multicast with the
+/// network's time to live, and unicast (replies to hybrid followers) with
+/// a time to live of 1, so that PTP stays on its link and a forged
+/// Delay_Req cannot make this machine send beyond it.
+fn configure_socket(socket: &UdpSocket, interface: Ipv4Addr, network: Network) -> io::Result<()> {
+    let socket = SockRef::from(socket);
+    net::configure_sending(&socket, interface, network.ttl, net::DSCP_CLOCK)?;
+    socket.set_ttl(1)
+}
+
 struct Sockets {
     event: UdpSocket,
     general: UdpSocket,
     network: Network,
+    /// See [`ClockStatus::follow_ups_withheld`].
+    follow_ups_withheld: Arc<AtomicU64>,
 }
 
 impl Sockets {
@@ -388,10 +429,15 @@ impl Sockets {
                 };
                 let before = local_now_ns();
                 let sent = socket.send_to(&transmit.bytes, SocketAddrV4::new(to, port));
+                let after = local_now_ns();
                 if let (Ok(_), Some(report)) = (sent, transmit.report) {
-                    // The packet left somewhere inside the call.
-                    let departure = (before + local_now_ns()) / 2;
-                    next.extend(clock.with(|clock| clock.sent(report, departure)));
+                    if follow_up_due(report, after - before) {
+                        // The packet left somewhere inside the call.
+                        let departure = (before + after) / 2;
+                        next.extend(clock.with(|clock| clock.sent(report, departure)));
+                    } else {
+                        self.follow_ups_withheld.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
             pending = next;
@@ -510,12 +556,7 @@ impl PtpService {
         // carry those ports as their source. Loopback stays on so that
         // other programs on this machine hear them.
         for socket in [&event, &general] {
-            net::configure_sending(
-                &SockRef::from(socket),
-                interface,
-                network.ttl,
-                net::DSCP_CLOCK,
-            )?;
+            configure_socket(socket, interface, network)?;
             // To tell a request sent to this machine alone from one sent
             // to the group; without it, every reply goes to the group.
             net::enable_destination_address(socket);
@@ -533,10 +574,12 @@ impl PtpService {
             model: Snapshot::new([0; 4]),
         });
         let stop = Arc::new(AtomicBool::new(false));
+        let follow_ups_withheld = Arc::new(AtomicU64::new(0));
         let sockets = Arc::new(Sockets {
             event: event.try_clone()?,
             general: general.try_clone()?,
             network,
+            follow_ups_withheld: follow_ups_withheld.clone(),
         });
 
         spawn_receiver("ptp-event", event, &clock, &sockets, &stop)?;
@@ -562,6 +605,7 @@ impl PtpService {
             domain: config.domain,
             refused: plan.refused,
             link: plan.link,
+            follow_ups_withheld,
         })
     }
 
@@ -594,6 +638,7 @@ impl PtpService {
         if self.refused.is_some() {
             status.not_serving = self.refused;
         }
+        status.follow_ups_withheld = self.follow_ups_withheld.load(Ordering::Relaxed);
         status
     }
 
@@ -643,6 +688,7 @@ impl PtpService {
             domain,
             refused: None,
             link: LinkKind::Unknown,
+            follow_ups_withheld: Arc::default(),
         }
     }
 }
@@ -686,7 +732,7 @@ fn spawn_receiver(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ordinary_clock::PtpEvent;
+    use crate::ordinary_clock::{PtpEvent, Sent};
 
     #[test]
     fn a_refused_ptp_port_says_which_port_and_what_to_do() {
@@ -729,6 +775,7 @@ mod tests {
             domain: 0,
             refused: None,
             link: LinkKind::Unknown,
+            follow_ups_withheld: Arc::default(),
         };
         let _ = service.status();
         // Updates through the lock carry on too.
@@ -862,6 +909,7 @@ mod tests {
             domain: plan.clock.domain,
             refused: plan.refused,
             link: plan.link,
+            follow_ups_withheld: Arc::default(),
         }
     }
 
@@ -975,6 +1023,46 @@ mod tests {
         let error = refused.err().expect("refused");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(error.to_string().contains("loopback only"), "{error}");
+    }
+
+    #[test]
+    fn a_run_unique_identity_is_locally_administered_and_not_a_group() {
+        for _ in 0..64 {
+            let id = identity_for(None, false, || None).clock.0;
+            assert_eq!(id[0] & 0x03, 0x02, "{id:02x?}");
+            assert_eq!((id[3], id[4]), (0xff, 0xfe));
+        }
+    }
+
+    #[test]
+    fn a_sync_whose_send_was_slow_gets_no_follow_up() {
+        assert!(follow_up_due(Sent::Sync(1), 0));
+        assert!(follow_up_due(Sent::Sync(1), LATE_SEND_NS));
+        assert!(!follow_up_due(Sent::Sync(1), LATE_SEND_NS + 1));
+        assert!(!follow_up_due(Sent::Sync(1), 10_000_000));
+        // A Delay_Req's departure is always reported.
+        assert!(follow_up_due(Sent::DelayReq(1), 10_000_000));
+    }
+
+    #[test]
+    fn withheld_follow_ups_are_counted_in_status() {
+        let service = PtpService::unstarted(0);
+        assert_eq!(service.status().follow_ups_withheld, 0);
+        service.follow_ups_withheld.fetch_add(2, Ordering::Relaxed);
+        assert_eq!(service.status().follow_ups_withheld, 2);
+    }
+
+    #[test]
+    fn unicast_replies_stay_on_the_link() {
+        let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let network = Network {
+            ttl: 0,
+            ..PTP_NETWORK
+        };
+        configure_socket(&socket, Ipv4Addr::LOCALHOST, network).unwrap();
+        let socket = SockRef::from(&socket);
+        assert_eq!(socket.ttl().unwrap(), 1);
+        assert_eq!(socket.multicast_ttl_v4().unwrap(), 0);
     }
 
     #[test]

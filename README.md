@@ -143,6 +143,13 @@ For a user of the library, PTP (serving when alone):
 - `PtpService::events(&mut cursor)`: the clock's `PtpEvent`s, as
   `OrdinaryClock::events` gives them.
 - `PtpService::link()`: the link's kind as read at start.
+- `ClockStatus::follow_ups_withheld`: Syncs a service sent with no
+  Follow_Up because the send call took over 200 µs, which would have put
+  up to half of it into a follower's time (a two-step follower discards
+  such a Sync).
+- Behaviour, for any service: unicast replies leave with a time to live
+  of 1, as multicast does, and an identity made up for a run is marked
+  locally administered (and never a group address).
 - `PtpService::start` and `PtpOptions` are unchanged in meaning: a
   `grandmaster` clock still serves at its `priority1` on any link,
   announces the UTC offset as valid, and takes the card's identity.

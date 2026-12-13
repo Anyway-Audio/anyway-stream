@@ -519,6 +519,10 @@ pub struct ClockStatus {
     pub generation: u64,
     /// Why this clock will not become master, or not yet, if so.
     pub not_serving: Option<NotServing>,
+    /// Syncs sent with no Follow_Up, because the send took too long for
+    /// its departure to be known (see `PtpService`). Counted by
+    /// `PtpService`; 0 from an [`OrdinaryClock`] itself.
+    pub follow_ups_withheld: u64,
 }
 
 impl ClockStatus {
@@ -1052,6 +1056,7 @@ impl OrdinaryClock {
             identity: self.config.identity.clock,
             follower: self.follower.status(),
             generation: self.generation,
+            follow_ups_withheld: 0,
             not_serving: if self.clash {
                 Some(NotServing::IdentityClash)
             } else if !self.config.master_capable {
