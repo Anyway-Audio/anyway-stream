@@ -22,9 +22,11 @@
 //!   the claim and lets go of it before returning.
 //! - GetZeroTimeStamp and the ticker only ever try for it, once, with a
 //!   compare-exchange. A GetZeroTimeStamp that loses returns the last
-//!   recorded zero timestamp; a ticker that loses does nothing until its
-//!   next wake. Neither waits, so neither can hold up the other for longer
-//!   than the other's own step (a few hundred float operations).
+//!   recorded zero timestamp (never older than one it returned before); a
+//!   ticker that loses does nothing until its next wake. Neither ever
+//!   waits for the other. A holder keeps the claim for one step of the
+//!   clock, a few hundred float operations, unless the scheduler preempts
+//!   it there; a loser meanwhile still gets a valid zero timestamp.
 //! - The ticker gives way while IO runs: it does not try for the claim
 //!   while a program has IO started, unless the latest zero timestamp is
 //!   more than [`IO_SILENT_PERIODS`] old (Core Audio stopped asking).

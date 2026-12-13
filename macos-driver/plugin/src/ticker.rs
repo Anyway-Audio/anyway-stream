@@ -15,8 +15,9 @@
 //! is its own.
 //!
 //! The thread lives until `stop` (the reset), which joins it before the
-//! region is let go. Core Audio never unloads a plug-in while its helper
-//! runs, so outside tests it lives as long as the process.
+//! region is let go. Only the tests reset: the plug-in has no teardown
+//! entry (its Release does nothing and the region is never let go), so in
+//! Core Audio's helper the thread lives as long as the process.
 use crate::io;
 use paradiso_card_layout::{SAMPLE_RATE, ZERO_PERIOD};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
