@@ -104,7 +104,11 @@ meaning):
   description, changes with it. Two opens in the same second announced
   the same version before (a receiver that caches by version could take
   the second for the first); now they are one apart. The first version of
-  a session in a process is, as before, the TAI time in whole seconds.
+  a session in a process is, as before, the TAI time in whole seconds;
+  after it, versions are unique for a session in a process and strictly
+  rising (each taken by one atomic add, so an open and a grandmaster
+  change cannot share one), and none is below a version this process has
+  announced and forgotten, even if the system clock is set back.
 
 For a contributor, testing: the tests that send real multicast
 (`crates/paradiso/tests/sessions.rs`, and one in `receive_session.rs`) used

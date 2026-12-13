@@ -144,7 +144,9 @@ pub struct SendConfig {
     /// that opens it for the first time) has no such memory: it starts
     /// from the time, and so announces a higher version than the run
     /// before if the system clock is right, and the run before had not
-    /// raised the version more than once a second.
+    /// raised the version more than once a second. In a process the
+    /// versions of a session are unique and strictly rising, and none is
+    /// below one the process has taken (and forgotten) for any session.
     pub session_id: Option<u64>,
 }
 
@@ -302,29 +304,39 @@ impl fmt::Write for Length {
     }
 }
 
-/// The newest version announced of each session (origin and id of its
-/// `o=` line) in this process, taken at open whether the stream was
-/// announced or not, and raised by the sessions still open.
+/// The newest version taken of each session (origin and id of its `o=`
+/// line) in this process, taken at open whether the stream was announced
+/// or not, and raised by the sessions still open.
+///
+/// Versions are unique for a session in a process, and rise strictly: a
+/// first open in a process gets the time in whole seconds, as before, and
+/// every version after it, at an open or a grandmaster change, is above
+/// all the others. Each is taken by one `fetch_add` on the session's
+/// record, so no two calls can return the same, whichever thread they run
+/// on and however they interleave.
 #[derive(Default)]
 struct Versions {
     newest: Mutex<HashMap<(Ipv4Addr, u64), Arc<AtomicU64>>>,
+    /// The highest version of any session that has been forgotten (see
+    /// [Versions::next]): what a later open of it must stay above, even if
+    /// the clock has been set back.
+    forgotten: AtomicU64,
 }
 
 impl Versions {
     /// The version for the next stream opened with this origin and
-    /// session id: higher than any this process has taken for it, and at
-    /// least the time in whole seconds (TAI), so that a restart of the
-    /// program announces a higher one than the run before, when the clock
-    /// is right. Two opens in the same second get the time and the time
+    /// session id: above any this process has taken for it, and at least
+    /// the time in whole seconds (TAI), so that a restart of the program
+    /// announces a higher one than the run before, when the clock is
+    /// right. Two opens in the same second get the time and the time
     /// plus one: a receiver that caches by origin and version would take
     /// the second description for the first. Also the cell where the
-    /// stream records the versions it goes on to announce (see
-    /// [raise]).
+    /// stream records the versions it goes on to announce (see [raise]).
     ///
     /// Sessions that no stream holds and whose newest version is below the
-    /// current second are forgotten here: the time alone is above it, so
-    /// nothing is lost, and the map does not grow with the ids a process
-    /// has used.
+    /// current second are forgotten here, so that the map does not grow
+    /// with the ids a process has used; the highest version forgotten is
+    /// kept, and no open is numbered below it, whatever the clock says.
     fn next(&self, origin: Ipv4Addr, session_id: u64, now_s: u64) -> (u64, Arc<AtomicU64>) {
         let mut newest = self
             .newest
@@ -332,12 +344,19 @@ impl Versions {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Only this lock lets a stream take a cell, so a count of one
         // is the map's own.
-        newest
-            .retain(|_, last| Arc::strong_count(last) > 1 || last.load(Ordering::Relaxed) >= now_s);
-        let last = newest.entry((origin, session_id)).or_default();
-        let version = now_s.max(last.load(Ordering::Relaxed) + 1);
-        last.fetch_max(version, Ordering::Relaxed);
-        (version, last.clone())
+        newest.retain(|_, record| {
+            let last = record.load(Ordering::Relaxed);
+            let keep = Arc::strong_count(record) > 1 || last >= now_s;
+            if !keep {
+                self.forgotten.fetch_max(last, Ordering::Relaxed);
+            }
+            keep
+        });
+        let record = newest.entry((origin, session_id)).or_default();
+        let floor = now_s
+            .saturating_sub(1)
+            .max(self.forgotten.load(Ordering::Relaxed));
+        (take(record, floor), record.clone())
     }
 
     #[cfg(test)]
@@ -353,27 +372,19 @@ fn next_version(origin: Ipv4Addr, session_id: u64, now_s: u64) -> (u64, Arc<Atom
         .next(origin, session_id, now_s)
 }
 
-/// A version above `own` and above every version recorded in `record` (the
-/// session's cell, shared by the streams of one session that are open),
-/// which it raises to it; lock-free. Compare-and-swap, so that two streams
-/// raising it at once do not take the same version; after 16 lost races, a
-/// plain add (a version above the record as it was when taken, and
-/// above `own`).
+/// A version above `floor` and above every version taken from `record`
+/// (the session's cell, shared by the streams of one session that are
+/// open), which it raises to it. Wait-free: the record only rises, and
+/// each `fetch_add` returns a value no other call gets, so no two calls
+/// (an open and a grandmaster change, say) return the same version.
+fn take(record: &AtomicU64, floor: u64) -> u64 {
+    record.fetch_max(floor, Ordering::Relaxed);
+    record.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+}
+
+/// A new version for a stream whose version is `own`: see [take].
 fn raise(record: &AtomicU64, own: u64) -> u64 {
-    for _ in 0..16 {
-        let seen = record.load(Ordering::Relaxed);
-        let version = own.max(seen).saturating_add(1);
-        if record
-            .compare_exchange_weak(seen, version, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-        {
-            return version;
-        }
-    }
-    let seen = record.fetch_add(1, Ordering::Relaxed);
-    let version = own.max(seen).saturating_add(1);
-    record.fetch_max(version, Ordering::Relaxed);
-    version
+    take(record, own)
 }
 
 /// The stream's description and the SAP packet that carries it, both in
@@ -1020,21 +1031,24 @@ mod tests {
 
     #[test]
     fn a_version_is_higher_than_any_announced_before_it() {
+        let versions = Versions::default();
         let origin = Ipv4Addr::new(192, 0, 2, 140);
-        let (first, cell) = next_version(origin, 1, 1_800_000_000);
+        let (first, cell) = versions.next(origin, 1, 1_800_000_000);
         assert_eq!(first, 1_800_000_000);
         // The same second, and a clock set back: one higher each time.
-        assert_eq!(next_version(origin, 1, 1_800_000_000).0, 1_800_000_001);
-        assert_eq!(next_version(origin, 1, 1_700_000_000).0, 1_800_000_002);
+        assert_eq!(versions.next(origin, 1, 1_800_000_000).0, 1_800_000_001);
+        assert_eq!(versions.next(origin, 1, 1_700_000_000).0, 1_800_000_002);
         // A grandmaster change in an open session raises the next open's.
         cell.fetch_max(1_800_000_010, Ordering::Relaxed);
-        assert_eq!(next_version(origin, 1, 1_800_000_000).0, 1_800_000_011);
+        assert_eq!(versions.next(origin, 1, 1_800_000_000).0, 1_800_000_011);
         // Later, the time again.
-        assert_eq!(next_version(origin, 1, 1_800_001_000).0, 1_800_001_000);
+        assert_eq!(versions.next(origin, 1, 1_800_001_000).0, 1_800_001_000);
         // Another session, or the same id from another address, is its own.
-        assert_eq!(next_version(origin, 2, 1_800_000_000).0, 1_800_000_000);
+        assert_eq!(versions.next(origin, 2, 1_800_000_000).0, 1_800_000_000);
         assert_eq!(
-            next_version(Ipv4Addr::new(192, 0, 2, 141), 1, 1_800_000_000).0,
+            versions
+                .next(Ipv4Addr::new(192, 0, 2, 141), 1, 1_800_000_000)
+                .0,
             1_800_000_000
         );
     }
@@ -1180,6 +1194,54 @@ mod tests {
             session.set_time_scale_for_tests(asked);
             assert_eq!(session.time_scale, held);
         }
+    }
+
+    #[test]
+    fn a_pruned_session_is_not_numbered_below_what_it_announced_when_the_clock_steps_back() {
+        let versions = Versions::default();
+        let origin = Ipv4Addr::new(192, 0, 2, 180);
+        let (first, held) = versions.next(origin, 1, 1_000);
+        assert_eq!(first, 1_000);
+        drop(held);
+        // Another session's open, a second later, forgets it...
+        versions.next(origin, 2, 1_001);
+        assert_eq!(versions.len(), 1);
+        // ...and the clock is set back: still above the 1,000 announced.
+        let (again, _) = versions.next(origin, 1, 990);
+        assert!(again > 1_000, "{again}");
+    }
+
+    #[test]
+    fn opens_and_grandmaster_changes_of_one_session_never_share_a_version() {
+        // A thread raises the version of an open stream, as a grandmaster
+        // change does, while 200,000 opens of the same session are made.
+        let versions = Arc::new(Versions::default());
+        let origin = Ipv4Addr::new(192, 0, 2, 190);
+        let (first, held) = versions.next(origin, 1, 1_000);
+        let stop = Arc::new(AtomicBool::new(false));
+        let raiser = {
+            let (held, stop) = (held.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut taken = vec![first];
+                let mut own = first;
+                while !stop.load(Ordering::Relaxed) && taken.len() < 400_000 {
+                    own = raise(&held, own);
+                    taken.push(own);
+                }
+                taken
+            })
+        };
+        let mut taken: Vec<u64> = (0..200_000)
+            .map(|_| versions.next(origin, 1, 1_000).0)
+            .collect();
+        stop.store(true, Ordering::Relaxed);
+        let raised = raiser.join().unwrap();
+        assert!(raised.len() > 1_000, "{} raises", raised.len());
+        taken.extend(raised);
+        let total = taken.len();
+        taken.sort_unstable();
+        taken.dedup();
+        assert_eq!(taken.len(), total, "{} shared", total - taken.len());
     }
 
     #[test]
