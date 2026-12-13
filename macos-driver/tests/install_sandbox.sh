@@ -209,7 +209,30 @@ new_sandbox f2-putback-sig A - -
 run_install PARADISO_TEST_ONLY=check-saved
 check "f2 put-back: refuses a saved copy missing _CodeSignature" failed
 
+new_sandbox f2-first-save - B C
+run_install PARADISO_TEST_STOP=save-placed
+check "f2 first save, stopped once placed: no saved copy, as before" absent "$P/Paradiso.driver.previous"
+check "f2 first save, stopped once placed: installed is still B" is "$P/HAL/Paradiso.driver" B
+check "f2 first save, stopped once placed: no leftovers" no_leftovers
+new_sandbox f2-left-aside A B C
+/bin/mv "$P/Paradiso.driver.previous" "$P/.Paradiso.driver.previous.old"
+run_install
+check "f2 a leftover set-aside copy and no saved copy: refused" failed
+check "f2 and it says how to put it back" said "sudo /bin/mv $P/.Paradiso.driver.previous.old $P/Paradiso.driver.previous"
+check "f2 and nothing changed" is "$P/.Paradiso.driver.previous.old" A
+new_sandbox f2-left-both A B C
+/bin/cp -R "$P/Paradiso.driver.previous" "$P/.Paradiso.driver.previous.old"
+run_install
+check "f2 a leftover set-aside copy beside a saved copy: refused" failed
+check "f2 and it says how to remove the leftover" said "sudo /bin/rm -rf $P/.Paradiso.driver.previous.old"
+
 echo "== finding 3: an interrupt after the swap says the new driver is in place"
+new_sandbox f3-between A B C
+run_install PARADISO_TEST_STOP=swap-aside
+check "f3 stopped between the two renames: B is back in place" is "$P/HAL/Paradiso.driver" B
+check "f3 stopped between the two renames: saved is still A" is "$P/Paradiso.driver.previous" A
+check "f3 stopped between the two renames: says the old driver is back" said "the old driver is back in place"
+check "f3 stopped between the two renames: no leftovers" no_leftovers
 new_sandbox f3 A B C
 run_install PARADISO_TEST_STOP=swapped
 check "f3: stopped" failed
