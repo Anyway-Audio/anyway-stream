@@ -168,20 +168,20 @@ impl Reopen {
 
 /// One receive of the mapping.
 pub struct Receive<S> {
-    pub name: String,
-    pub range: Range,
-    pub running: Option<Running<S>>,
-    pub silence: Silence,
+    pub(super) name: String,
+    pub(super) range: Range,
+    pub(super) running: Option<Running<S>>,
+    pub(super) silence: Silence,
     /// The stream last refused and what it was refused under: asked again
     /// only when one of them changes.
-    pub refused: Option<Refusal>,
+    pub(super) refused: Option<Refusal>,
     /// Not asked again before this local time.
-    pub hold_until: i64,
+    pub(super) hold_until: i64,
     /// The reason last printed, so each is printed once.
-    pub told: Option<Silence>,
+    pub(super) told: Option<Silence>,
     /// Its packets stopped: it is joined again quietly until they return.
-    pub rejoining: bool,
-    pub last: ReceiverStats,
+    pub(super) rejoining: bool,
+    pub(super) last: ReceiverStats,
 }
 
 impl<S> Receive<S> {
@@ -220,28 +220,31 @@ impl<S> Receive<S> {
 }
 
 pub struct Running<S> {
-    pub session: S,
-    pub started_ns: i64,
+    pub(super) session: S,
+    pub(super) started_ns: i64,
     /// On the card.
-    pub fed: bool,
+    pub(super) fed: bool,
     /// Its own clock is to time the card once settled.
-    pub as_clock: bool,
+    pub(super) as_clock: bool,
 }
 
 /// What the main thread keeps.
 pub struct Main<N: Network> {
-    pub net: N,
-    pub domain: u8,
-    pub options: ReceiveOptions,
-    pub clock: CardClock,
+    pub(super) net: N,
+    pub(super) domain: u8,
+    pub(super) options: ReceiveOptions,
+    pub(super) clock: CardClock,
     /// The receive whose own clock times the card.
-    pub clock_owner: Option<usize>,
-    pub receives: Vec<Receive<N::Session>>,
-    pub to_engine: SyncSender<ToEngine<N::Send>>,
-    pub outbox: Outbox<N::Send>,
-    pub has_sends: bool,
-    pub reopen: Reopen,
-    pub late_ptp: LatePtp,
+    pub(super) clock_owner: Option<usize>,
+    pub(super) receives: Vec<Receive<N::Session>>,
+    pub(super) to_engine: SyncSender<ToEngine<N::Send>>,
+    pub(super) outbox: Outbox<N::Send>,
+    pub(super) has_sends: bool,
+    pub(super) reopen: Reopen,
+    pub(super) late_ptp: LatePtp,
+    /// Old sends that came back after the new ones were opened: kept, not
+    /// dropped, until the end of the run (see [`Main::let_go_superseded`]).
+    pub(super) superseded: Vec<N::Send>,
 }
 
 impl<N: Network> Main<N> {
@@ -266,6 +269,7 @@ impl<N: Network> Main<N> {
             has_sends,
             reopen: Reopen::No,
             late_ptp: LatePtp::default(),
+            superseded: Vec::new(),
         }
     }
 
@@ -290,10 +294,11 @@ impl<N: Network> Main<N> {
 
     /// Drops something the real-time thread let go of. Old sends that come
     /// back while the new ones are awaited are withdrawn as they drop; old
-    /// sends that come back after the new ones were opened are let go
-    /// without a withdrawal (see [`Superseded`]).
+    /// sends that come back after the new ones were opened are kept, not
+    /// withdrawn (their withdrawal could take the new announcement down),
+    /// until the end of the run.
     pub fn take_back(&mut self, item: Returned<N::Send>) {
-        let Returned::Sends(mut old) = item else {
+        let Returned::Sends(old) = item else {
             return;
         };
         if old.is_empty() {
@@ -302,10 +307,22 @@ impl<N: Network> Main<N> {
         match self.reopen {
             Reopen::Withdrawing { .. } => self.reopen = Reopen::due_now(i64::MIN),
             Reopen::Due { .. } => {}
-            Reopen::No => {
-                for send in &mut old {
-                    send.leave_announced();
-                }
+            Reopen::No => self.superseded.extend(old),
+        }
+    }
+
+    /// At the end of the run, once the real-time thread has dropped (and so
+    /// withdrawn) the new sends: lets go of the old sends kept by
+    /// [`Main::take_back`]. `announced(i)` says whether send `i`'s new
+    /// session was announced. If it was, the old one is left announced: the
+    /// new one's withdrawal, with the same session id, has taken the stream
+    /// down. If it never was (the run ended before its first packet), the
+    /// old one is withdrawn, or it would stay listed until each receiver's
+    /// announcement timeout.
+    pub fn let_go_superseded(&mut self, announced: impl Fn(usize) -> bool) {
+        for (index, mut send) in self.superseded.drain(..).enumerate() {
+            if announced(index) {
+                send.leave_announced();
             }
         }
     }
@@ -660,14 +677,24 @@ mod tests {
         }
     }
 
-    /// A send; says whether it was let go without a withdrawal.
+    /// A send; says whether it was let go without a withdrawal, and whether
+    /// it was withdrawn (dropped without being let go).
     struct FakeSend {
         left_announced: Rc<Cell<bool>>,
+        withdrawn: Rc<Cell<bool>>,
     }
 
     impl Superseded for FakeSend {
         fn leave_announced(&mut self) {
             self.left_announced.set(true);
+        }
+    }
+
+    impl Drop for FakeSend {
+        fn drop(&mut self) {
+            if !self.left_announced.get() {
+                self.withdrawn.set(true);
+            }
         }
     }
 
@@ -746,6 +773,7 @@ mod tests {
             }
             Ok(vec![FakeSend {
                 left_announced: Rc::default(),
+                withdrawn: Rc::default(),
             }])
         }
     }
@@ -1127,6 +1155,7 @@ mod tests {
         let left = Rc::new(Cell::new(false));
         let old = FakeSend {
             left_announced: left.clone(),
+            withdrawn: Rc::default(),
         };
         b.back.try_send(Returned::Sends(vec![old])).ok().unwrap();
         b.pass(T0 + S + 1);
@@ -1162,14 +1191,50 @@ mod tests {
         let left = Rc::new(Cell::new(false));
         let old = FakeSend {
             left_announced: left.clone(),
+            withdrawn: Rc::default(),
         };
         b.back.try_send(Returned::Sends(vec![old])).ok().unwrap();
         b.pass(T0 + SENDS_BACK_NS + 1);
+        // Kept: neither withdrawn (that could take the new announcement
+        // down) nor yet let go.
+        assert!(!left.get());
+        assert_eq!(b.main.superseded.len(), 1);
+        assert_eq!(b.main.net.opens, 1);
+        // The new one was announced: at the end the old one is left
+        // announced, the new one's withdrawal taking the stream down.
+        b.main.let_go_superseded(|_| true);
         assert!(
             left.get(),
             "a late withdrawal would take the new announcement down"
         );
-        assert_eq!(b.main.net.opens, 1);
+        assert!(b.main.superseded.is_empty());
+    }
+
+    #[test]
+    fn old_sends_whose_new_ones_never_announced_are_withdrawn_at_the_end() {
+        let net = FakeNet {
+            ptp: ptp(true, 1_000.0),
+            ..FakeNet::default()
+        };
+        let mut b = bench(net, CardClock::Mac, &[], true);
+        b.main.take_ptp(T0);
+        b.pass(T0 + SENDS_BACK_NS);
+        assert_eq!(b.sent(), ["clock", "sends 0", "sends 1"]);
+        let (left, withdrawn) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
+        let old = FakeSend {
+            left_announced: left.clone(),
+            withdrawn: withdrawn.clone(),
+        };
+        b.back.try_send(Returned::Sends(vec![old])).ok().unwrap();
+        b.pass(T0 + SENDS_BACK_NS + 1);
+        assert!(!withdrawn.get());
+        // The run ends before the new send's first packet.
+        b.main.let_go_superseded(|_| false);
+        assert!(!left.get());
+        assert!(
+            withdrawn.get(),
+            "it would stay listed until receivers time it out"
+        );
     }
 
     #[test]
@@ -1187,6 +1252,7 @@ mod tests {
         b.back
             .try_send(Returned::Sends(vec![FakeSend {
                 left_announced: Rc::default(),
+                withdrawn: Rc::default(),
             }]))
             .ok()
             .unwrap();

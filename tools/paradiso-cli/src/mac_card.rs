@@ -1238,6 +1238,14 @@ pub fn run(
     // announcements), then leave the streams, then release the card.
     shared.stop.store(true, Ordering::Relaxed);
     let joined = thread.join();
+    // A send that has sent a packet has announced itself (its first
+    // send_next announces); its count is set to 0 when it takes over.
+    main.let_go_superseded(|index| {
+        shared
+            .sends
+            .get(index)
+            .is_some_and(|counters| counters.sent.load(Ordering::Relaxed) > 0)
+    });
     main.receives.clear();
     while returned.try_recv().is_ok() {}
     match joined {

@@ -398,6 +398,11 @@ impl SendSession {
     /// replaced: the old one's withdrawal, arriving after the new
     /// announcement, could make a receiver drop that. Receivers take the
     /// newer version's announcement in place of the old.
+    ///
+    /// The caller's duty: call it only once the newer session has been
+    /// announced (or will be, and is then withdrawn in its turn). Otherwise
+    /// nothing ever withdraws the stream, and receivers list it until their
+    /// announcement timeout.
     pub fn leave_announced(&mut self) {
         self.withdrawn = true;
     }

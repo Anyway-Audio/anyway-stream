@@ -197,7 +197,10 @@ struct Pending {
     /// The frame it was found at.
     from: u64,
     /// The first frame not yet checked against it.
-    checked_to: u64,
+    next: u64,
+    /// Frames checked against it: frames seen, not the span since `from`,
+    /// which a gap between buffers would make longer.
+    checked: u64,
 }
 
 /// How one frame fits one route.
@@ -305,10 +308,11 @@ impl Checker {
                 }
                 fits[g] = Fit::Bad;
                 if let Some(mut p) = self.pending[g] {
-                    if t < p.checked_to {
+                    if t < p.next {
                         fits[g] = Fit::Pending;
                     } else if t >= p.delay && route_is(sig, f, r, t - p.delay) {
-                        p.checked_to = t + 1;
+                        p.next = t + 1;
+                        p.checked += 1;
                         self.pending[g] = Some(p);
                         fits[g] = Fit::Pending;
                     } else {
@@ -323,13 +327,13 @@ impl Checker {
                         self.pending[g] = Some(Pending {
                             delay: d,
                             from: t,
-                            checked_to: t + frames,
+                            next: t + frames,
+                            checked: frames,
                         });
                         fits[g] = Fit::Pending;
                     }
                 }
-                if let Some(p) = self.pending[g].filter(|p| p.checked_to - p.from >= VERIFY as u64)
-                {
+                if let Some(p) = self.pending[g].filter(|p| p.checked >= VERIFY as u64) {
                     self.pending[g] = None;
                     if self.delays[g] != Some(p.delay) {
                         self.delays[g] = Some(p.delay);
@@ -402,6 +406,12 @@ impl Checker {
     fn break_pending(&mut self, n: &mut Counts, ev: &mut dyn FnMut(u64, Ev)) {
         self.pending = [None; MAX_ROUTES];
         self.release(Class::Wrong, n, ev);
+    }
+
+    /// At the end of a run: frames still held for a round trip being
+    /// checked never got their VERIFY frames, so they count as wrong.
+    fn finish(&mut self, n: &mut Counts, ev: &mut dyn FnMut(u64, Ev)) {
+        self.break_pending(n, ev);
     }
 }
 
@@ -1366,6 +1376,17 @@ unsafe fn run(args: Args) {
     }
     AudioDeviceStop(dev, id);
     AudioDeviceDestroyIOProcID(dev, id);
+    // The IO proc is gone, so the checker is this thread's: frames it still
+    // holds for a round trip being checked go into the tally.
+    {
+        let io = &mut *sh.io.get();
+        let mut n = Counts::default();
+        io.checker.finish(&mut n, &mut |_, _| {});
+        sh.exact.fetch_add(n.exact, Relaxed);
+        sh.zero.fetch_add(n.zero, Relaxed);
+        sh.wrong.fetch_add(n.wrong, Relaxed);
+        sh.stray.fetch_add(n.stray, Relaxed);
+    }
     for (sel, scope) in WATCHED {
         let a = Addr {
             sel: fcc(sel),
@@ -1687,6 +1708,48 @@ mod tests {
         }
         assert_eq!(n.exact, 80);
         assert_eq!(evs[0], (t, Ev::Delay(0, 4_321)));
+    }
+
+    #[test]
+    fn a_gap_between_buffers_does_not_count_as_frames_checked() {
+        let route = [Route {
+            out: 0,
+            inp: 0,
+            len: 1,
+        }];
+        let t = 30_000;
+        let mut ch = Checker::routes(S, &route);
+        let mut n = Counts::default();
+        let mut evs = Vec::new();
+        let mut take = |ch: &mut Checker, at: u64, frames: usize, n: &mut Counts| {
+            let rec = routed(S, at, frames, 1, &[(0, 0, 1, 4_321)]);
+            ch.check(at, &rec, 1, 1, n, &mut |t, e| evs.push((t, e)));
+        };
+        // 4 frames, then 100 frames later 11 more: 15 checked, not taken.
+        take(&mut ch, t, 4, &mut n);
+        take(&mut ch, t + 104, 11, &mut n);
+        assert_eq!(n, Counts::default());
+        // The 16th frame checked takes it.
+        take(&mut ch, t + 115, 1, &mut n);
+        assert_eq!(n.exact, 16);
+        assert_eq!(evs[0], (t, Ev::Delay(0, 4_321)));
+    }
+
+    #[test]
+    fn frames_held_at_the_end_of_a_run_are_counted() {
+        let route = [Route {
+            out: 0,
+            inp: 0,
+            len: 1,
+        }];
+        let t = 30_000;
+        let mut ch = Checker::routes(S, &route);
+        let mut n = Counts::default();
+        let rec = routed(S, t, 4, 1, &[(0, 0, 1, 4_321)]);
+        ch.check(t, &rec, 1, 1, &mut n, &mut |_, _| {});
+        assert_eq!(n, Counts::default());
+        ch.finish(&mut n, &mut |_, _| {});
+        assert_eq!((n.exact, n.wrong), (0, 4));
     }
 
     #[test]
