@@ -215,6 +215,141 @@ pub fn hardware_address(_address: Ipv4Addr) -> Option<[u8; 6]> {
     None
 }
 
+/// What kind of link an interface is on. AES67 over Wi-Fi stalls for
+/// hundreds of milliseconds at a time, so a sender may want to refuse it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkKind {
+    /// Not a wireless interface. On Linux that includes virtual ones
+    /// (loopback, bridges, tunnels), which sysfs does not mark.
+    Wired,
+    /// Wi-Fi.
+    Wireless,
+    /// No interface holds the address.
+    Absent,
+    /// The interface is there, but this system does not say, or this is
+    /// a system it is not asked on.
+    Unknown,
+}
+
+/// The kind of link the interface holding `address` is on.
+///
+/// On Linux, an interface sysfs marks as wireless (with `wireless` or
+/// `phy80211` under `/sys/class/net/<name>`). On macOS, one whose media
+/// (`SIOCGIFMEDIA`) is IEEE 802.11; an interface that reports no media
+/// is [`LinkKind::Unknown`] there. Elsewhere always `Unknown`, unless no
+/// interface holds the address.
+pub fn link_kind(address: Ipv4Addr) -> LinkKind {
+    let all = if_addrs::get_if_addrs().unwrap_or_default();
+    let Some(held) = all.iter().find(|i| i.ip() == std::net::IpAddr::V4(address)) else {
+        return LinkKind::Absent;
+    };
+    interface_link_kind(&held.name)
+}
+
+#[cfg(target_os = "linux")]
+fn interface_link_kind(name: &str) -> LinkKind {
+    sysfs_link_kind(std::path::Path::new("/sys/class/net"), name)
+}
+
+#[cfg(target_os = "macos")]
+fn interface_link_kind(name: &str) -> LinkKind {
+    media_link_kind(name)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn interface_link_kind(_name: &str) -> LinkKind {
+    LinkKind::Unknown
+}
+
+/// The kind of link interface `name` is on, as Linux's sysfs (mounted at
+/// `class_net`, normally `/sys/class/net`) tells it: a wireless one has
+/// `wireless` or `phy80211` in its directory. `Unknown` when sysfs does
+/// not list the interface.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn sysfs_link_kind(class_net: &std::path::Path, name: &str) -> LinkKind {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        return LinkKind::Unknown;
+    }
+    let dir = class_net.join(name);
+    if !dir.is_dir() {
+        return LinkKind::Unknown;
+    }
+    if dir.join("wireless").exists() || dir.join("phy80211").exists() {
+        LinkKind::Wireless
+    } else {
+        LinkKind::Wired
+    }
+}
+
+/// The kind of link interface `name` is on, from its media word.
+#[cfg(target_os = "macos")]
+fn media_link_kind(name: &str) -> LinkKind {
+    use libc::{c_char, c_int, c_ulong};
+
+    // `struct ifmediareq` from <net/if.h>, which the SDK packs to 4
+    // bytes; libc 0.2 does not declare it for Apple systems.
+    #[repr(C, packed(4))]
+    struct IfMediaReq {
+        ifm_name: [c_char; libc::IFNAMSIZ],
+        ifm_current: c_int,
+        ifm_mask: c_int,
+        ifm_status: c_int,
+        ifm_active: c_int,
+        ifm_count: c_int,
+        ifm_ulist: *mut c_int,
+    }
+    const _: () = assert!(std::mem::size_of::<IfMediaReq>() == 44);
+    // _IOWR('i', 56, struct ifmediareq) from <sys/sockio.h>: 0xc02c6938,
+    // the value libc 0.2.191 gives in its own sockio module.
+    const SIOCGIFMEDIA: c_ulong = 0xc000_0000
+        | ((std::mem::size_of::<IfMediaReq>() as c_ulong & 0x1fff) << 16)
+        | ((b'i' as c_ulong) << 8)
+        | 56;
+    const _: () = assert!(SIOCGIFMEDIA == 0xc02c_6938);
+    // From <net/if_media.h>: the network type in a media word.
+    const IFM_NMASK: c_int = 0x0000_00e0;
+    const IFM_IEEE80211: c_int = 0x0000_0080;
+
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() >= libc::IFNAMSIZ {
+        return LinkKind::Unknown;
+    }
+    let mut request = IfMediaReq {
+        ifm_name: [0; libc::IFNAMSIZ],
+        ifm_current: 0,
+        ifm_mask: 0,
+        ifm_status: 0,
+        ifm_active: 0,
+        ifm_count: 0,
+        ifm_ulist: std::ptr::null_mut(),
+    };
+    for (to, from) in request.ifm_name.iter_mut().zip(bytes) {
+        *to = *from as c_char;
+    }
+    // SAFETY: a socket only for the request, closed below; the request
+    // is a whole `ifmediareq` that the call fills in, and with a count of
+    // 0 and no list it writes nothing else.
+    let answered = unsafe {
+        let socket = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+        if socket < 0 {
+            return LinkKind::Unknown;
+        }
+        let result = libc::ioctl(socket, SIOCGIFMEDIA, &mut request as *mut IfMediaReq);
+        libc::close(socket);
+        result == 0
+    };
+    if !answered {
+        return LinkKind::Unknown;
+    }
+    // Copied out: the fields of a packed struct are read by value.
+    let (active, current) = (request.ifm_active, request.ifm_current);
+    let media = if active != 0 { active } else { current };
+    match media & IFM_NMASK {
+        IFM_IEEE80211 => LinkKind::Wireless,
+        _ => LinkKind::Wired,
+    }
+}
+
 /// The first IPv4 DNS server this machine is set up to use, where the
 /// system lists them in `/etc/resolv.conf`.
 pub fn system_dns_server() -> Option<Ipv4Addr> {
@@ -567,6 +702,47 @@ mod tests {
             },
         );
         naps
+    }
+
+    #[test]
+    fn link_kind_of_an_unheld_address_is_absent() {
+        // A documentation address no machine running the tests holds.
+        assert_eq!(link_kind(Ipv4Addr::new(192, 0, 2, 254)), LinkKind::Absent);
+        // An address this machine holds is some kind of link.
+        for (_, address) in interfaces() {
+            assert_ne!(link_kind(address), LinkKind::Absent, "{address}");
+        }
+    }
+
+    #[test]
+    fn sysfs_wireless_marks_wireless() {
+        let class_net = std::env::temp_dir().join(format!(
+            "paradiso-sysfs-{}-{}",
+            std::process::id(),
+            local_now_ns()
+        ));
+        for (name, marker) in [
+            ("wlan0", Some("wireless")),
+            ("wlp2s0", Some("phy80211")),
+            ("enp3s0", None),
+        ] {
+            let dir = class_net.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("mtu"), "1500\n").unwrap();
+            if let Some(marker) = marker {
+                std::fs::create_dir(dir.join(marker)).unwrap();
+            }
+        }
+        let kind = |name| sysfs_link_kind(&class_net, name);
+        assert_eq!(kind("wlan0"), LinkKind::Wireless);
+        assert_eq!(kind("wlp2s0"), LinkKind::Wireless);
+        assert_eq!(kind("enp3s0"), LinkKind::Wired);
+        // An interface sysfs does not list, or a name that is not one.
+        assert_eq!(kind("eth9"), LinkKind::Unknown);
+        assert_eq!(kind(".."), LinkKind::Unknown);
+        assert_eq!(kind("wlan0/wireless"), LinkKind::Unknown);
+        assert_eq!(kind(""), LinkKind::Unknown);
+        std::fs::remove_dir_all(&class_net).unwrap();
     }
 
     #[test]
