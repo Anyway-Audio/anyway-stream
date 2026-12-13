@@ -54,23 +54,106 @@
 # is a symbolic link, or if a .Paradiso.driver.old exists (in Plug-Ins, or
 # in HAL from an earlier version of this script): an install stopped
 # part-way.
+#
+# Test seam, for macos-driver/tests/install_sandbox.sh only:
+#   install.sh --sandbox DIR
+# DIR must be an existing folder, not a symbolic link, not /, and not under
+# /Library, /System or /Applications, and the script must not run as root;
+# otherwise it refuses before doing anything. Then DIR/Plug-Ins stands in for
+# /Library/Audio/Plug-Ins and DIR/build/Paradiso.driver for the bundle, there
+# is no 10 s pause, and the three steps that need root are skipped: the root
+# check, chown root:wheel (of the saved copy and of the new copy) and the
+# restart of Core Audio (killall coreaudiod). Only with --sandbox are these
+# read: PARADISO_TEST_WAIT=NAME (at the point NAME the script makes
+# DIR/wait.NAME and waits until it is removed), PARADISO_TEST_STOP=NAME (at
+# the point NAME the script interrupts itself as Ctrl-C would) and
+# PARADISO_TEST_ONLY=check-saved (run only the put-back command's test of the
+# saved copy and exit with its verdict). Without --sandbox none of this
+# changes anything.
 CDPATH=
 set -e
 HERE="$(cd "$(/usr/bin/dirname "$0")" && pwd)"
-SRC="$HERE/build/Paradiso.driver"
+SANDBOX=
+STOP_AT=
+WAIT_AT=
+TEST_ONLY=
+if [ "${1:-}" = "--sandbox" ]; then
+    if [ $# -ne 2 ] || [ ! -d "$2" ] || [ -L "$2" ]; then
+        echo "usage: $0 --sandbox DIR (an existing folder; for tests only)" >&2
+        exit 2
+    fi
+    SANDBOX="$(cd "$2" && pwd -P)"
+    case "$SANDBOX" in
+        / | /Library | /Library/* | /System | /System/* | /Applications | /Applications/*)
+            echo "--sandbox $2 is a system folder: refusing; nothing changed" >&2
+            exit 2
+            ;;
+    esac
+    if [ "$(/usr/bin/id -u)" -eq 0 ]; then
+        echo "--sandbox is for tests and does not run as root: refusing; nothing changed" >&2
+        exit 2
+    fi
+    STOP_AT="${PARADISO_TEST_STOP:-}"
+    WAIT_AT="${PARADISO_TEST_WAIT:-}"
+    TEST_ONLY="${PARADISO_TEST_ONLY:-}"
+    SRC="$SANDBOX/build/Paradiso.driver"
+    PLUGINS="$SANDBOX/Plug-Ins"
+    PAUSE=0
+else
+    SRC="$HERE/build/Paradiso.driver"
+    PLUGINS=/Library/Audio/Plug-Ins
+    PAUSE=10
+fi
 BIN="$SRC/Contents/MacOS/Paradiso"
-PLUGINS=/Library/Audio/Plug-Ins
-HAL=/Library/Audio/Plug-Ins/HAL
-DRIVER=/Library/Audio/Plug-Ins/HAL/Paradiso.driver
-SPIKE=/Library/Audio/Plug-Ins/HAL/ParadisoSpike.driver
-HAL_NEW=/Library/Audio/Plug-Ins/HAL/.Paradiso.driver.new
-HAL_OLD=/Library/Audio/Plug-Ins/HAL/.Paradiso.driver.old
-NEW=/Library/Audio/Plug-Ins/.Paradiso.driver.new
-OLD=/Library/Audio/Plug-Ins/.Paradiso.driver.old
-SAVED=/Library/Audio/Plug-Ins/Paradiso.driver.previous
-SAVING=/Library/Audio/Plug-Ins/.Paradiso.driver.previous.new
-PAUSE=10
-PUT_BACK="sudo /bin/sh -c '[ -d $SAVED ] && [ ! -L $SAVED ] && [ -f $SAVED/Contents/MacOS/Paradiso ] && /bin/rm -rf $DRIVER && /bin/cp -R $SAVED $DRIVER && /usr/sbin/chown -R root:wheel $DRIVER && /usr/bin/killall coreaudiod'"
+HAL="$PLUGINS/HAL"
+DRIVER="$HAL/Paradiso.driver"
+SPIKE="$HAL/ParadisoSpike.driver"
+HAL_NEW="$HAL/.Paradiso.driver.new"
+HAL_OLD="$HAL/.Paradiso.driver.old"
+NEW="$PLUGINS/.Paradiso.driver.new"
+OLD="$PLUGINS/.Paradiso.driver.old"
+SAVED="$PLUGINS/Paradiso.driver.previous"
+SAVING="$PLUGINS/.Paradiso.driver.previous.new"
+SAVED_OK="[ -d $SAVED ] && [ ! -L $SAVED ] && [ -f $SAVED/Contents/MacOS/Paradiso ]"
+PUT_BACK="sudo /bin/sh -c '$SAVED_OK && /bin/rm -rf $DRIVER && /bin/cp -R $SAVED $DRIVER && /usr/sbin/chown -R root:wheel $DRIVER && /usr/bin/killall coreaudiod'"
+
+# A named point of the run, for the test seam only (see the top); without
+# --sandbox it does nothing.
+point() {
+    [ -n "$SANDBOX" ] || return 0
+    if [ "$WAIT_AT" = "$1" ]; then
+        : >"$SANDBOX/wait.$1"
+        while [ -e "$SANDBOX/wait.$1" ]; do
+            /bin/sleep 0.1
+        done
+    fi
+    if [ "$STOP_AT" = "$1" ]; then
+        kill -INT $$
+    fi
+}
+
+# Owns $1 by root (skipped by the test seam).
+own_root() {
+    if [ -z "$SANDBOX" ]; then
+        /usr/sbin/chown -R root:wheel "$1"
+    fi
+}
+
+# Restarts Core Audio (skipped by the test seam).
+restart_core_audio() {
+    if [ -n "$SANDBOX" ]; then
+        echo "sandbox: Core Audio is not restarted"
+        return 0
+    fi
+    /usr/bin/killall coreaudiod
+}
+
+if [ "$TEST_ONLY" = check-saved ]; then
+    if /bin/sh -c "$SAVED_OK"; then
+        exit 0
+    fi
+    exit 1
+fi
 
 # The SHA-256 of binary $1, or nothing when it cannot be read.
 sha() {
@@ -122,7 +205,7 @@ if [ -z "$SUM" ]; then
 fi
 echo "binary SHA-256: $SUM"
 
-if [ "$(/usr/bin/id -u)" -ne 0 ]; then
+if [ -z "$SANDBOX" ] && [ "$(/usr/bin/id -u)" -ne 0 ]; then
     echo "install.sh must run as root: sudo $HERE/install.sh" >&2
     exit 1
 fi
@@ -209,9 +292,11 @@ trap 'exit 143' TERM
 if [ "$SAVE" = yes ]; then
     /bin/rm -rf "$SAVING"
     /bin/cp -R "$DRIVER" "$SAVING"
-    /usr/sbin/chown -R root:wheel "$SAVING"
+    own_root "$SAVING"
     /bin/chmod -R go-w "$SAVING"
     SAVING_WHOLE=yes
+    point save-made
+    point save-removing
     /bin/rm -rf "$SAVED"
     /bin/mv "$SAVING" "$SAVED"
     echo "saved the installed driver as $SAVED"
@@ -229,8 +314,9 @@ if [ -L "$NEW" ] ||
     echo "the copy holds symbolic links, or could not be looked through: refusing to install; the old driver is untouched" >&2
     exit 1
 fi
-/usr/sbin/chown -R root:wheel "$NEW"
+own_root "$NEW"
 /bin/chmod -R go-w "$NEW"
+point copied
 if [ ! -f "$NEW/Contents/MacOS/Paradiso" ] ||
     [ "$(sha "$NEW/Contents/MacOS/Paradiso")" != "$SUM" ] ||
     ! /usr/bin/codesign --verify "$NEW" ||
@@ -253,12 +339,13 @@ if ! /bin/mv "$NEW" "$DRIVER"; then
     echo "could not move the new driver into place: the old one is back; nothing installed" >&2
     exit 1
 fi
+point swapped
 trap - EXIT INT TERM
 echo "installed $DRIVER"
 if ! /bin/rm -rf "$OLD" "$SPIKE"; then
     echo "WARNING: the new driver is installed, but $OLD or $SPIKE could not be removed; remove them: sudo /bin/rm -rf $OLD $SPIKE" >&2
 fi
-if ! /usr/bin/killall coreaudiod; then
+if ! restart_core_audio; then
     echo "WARNING: Core Audio was not restarted (killall coreaudiod failed): the new driver is installed but the old one may still be loaded. Run: sudo /usr/bin/killall coreaudiod (if that does nothing: sudo /usr/bin/killall -9 coreaudiod)" >&2
 fi
 if [ -d "$SAVED" ]; then
