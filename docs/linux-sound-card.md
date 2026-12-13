@@ -2,7 +2,8 @@
 
 Answers to the questions in "The Linux sound card driver" in
 [hardware-testing.md](hardware-testing.md), written down as they are found.
-So far: the first half of question 1.
+Questions 1 to 3 are answered below, with the PipeWire cards built and
+measured; no kernel driver has been started.
 
 ## 1. What a user-space-only card gives us today
 
@@ -360,7 +361,8 @@ Not done or not known:
   programs, a loaded machine and other cycle lengths are untried, and
   the delay it adds was not measured again.
 - More than two channels are placed as AUX0 upward; untried.
-- macOS has no equivalent here.
+- macOS has its own card, a Core Audio plug-in; see
+  [../macos-driver/docs/sound-card.md](../macos-driver/docs/sound-card.md).
 
 ### The recording direction: `paradiso receive --card` (2026-12-12)
 
