@@ -10,6 +10,7 @@
 //! apply the counts and start it again; an owner then sees `Reconfigured`.
 //! Not for a real-time thread.
 
+use paradiso_card_layout::names::{self, parse_line, MAX_LINES, MAX_NAMED_CHANNEL, MAX_NAME_BYTES};
 use paradiso_card_layout::{valid_channels, MAX_CHANNELS, MIN_CHANNELS};
 use std::ffi::{c_char, c_void, CStr, CString};
 
@@ -17,12 +18,15 @@ use std::ffi::{c_char, c_void, CStr, CString};
 pub const DEVICE_UID: &str = "ParadisoCard_UID";
 
 /// Why a control call failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlError {
     /// Core Audio lists no device with the card's UID.
     NotInstalled,
     /// A channel count outside 2 to 256; Core Audio was not asked.
     BadChannels { inputs: u32, outputs: u32 },
+    /// A channel name or number the card would refuse, or names it sent
+    /// that do not read; Core Audio was not asked, or the text is shown.
+    BadNames(String),
     /// Core Audio answered with this OSStatus.
     CoreAudio(i32),
 }
@@ -37,6 +41,7 @@ impl std::fmt::Display for ControlError {
                 f,
                 "{inputs} in and {outputs} out: each count must be {MIN_CHANNELS} to {MAX_CHANNELS}."
             ),
+            ControlError::BadNames(why) => f.write_str(why),
             ControlError::CoreAudio(st) => write!(f, "Core Audio refused: {}", status_text(*st)),
         }
     }
@@ -62,6 +67,41 @@ pub(crate) fn channels_text(inputs: u32, outputs: u32) -> Result<String, Control
     Ok(format!("{inputs},{outputs}"))
 }
 
+/// Channel names as (channel from 1, name): the inputs, then the outputs.
+pub type NameLists = (Vec<(u32, String)>, Vec<(u32, String)>);
+
+/// The text the card's names property takes: one line "i<N>=<name>" or
+/// "o<N>=<name>" per entry, inputs first, channels from 1; names are trimmed
+/// and an empty name clears the channel. Each line goes through the rules
+/// the plug-in uses (paradiso_card_layout::names), so nothing is built that
+/// the card would refuse.
+pub fn names_text(inputs: &[(u32, String)], outputs: &[(u32, String)]) -> Result<String, ControlError> {
+    let mut lines = Vec::new();
+    for (side, list) in [('i', inputs), ('o', outputs)] {
+        for (n, name) in list {
+            let line = format!("{side}{n}={name}");
+            let Some((_, _, name)) = parse_line(&line) else {
+                return Err(ControlError::BadNames(format!(
+                    "channel {n}: channels run from 1 to {MAX_NAMED_CHANNEL}, and a name is at most \
+                     {MAX_NAME_BYTES} bytes on one line with no control characters."
+                )));
+            };
+            lines.push(format!("{side}{n}={name}"));
+        }
+    }
+    if lines.len() > MAX_LINES {
+        return Err(ControlError::BadNames(format!("at most {MAX_LINES} names at once.")));
+    }
+    Ok(lines.join("\n"))
+}
+
+/// The names list as (input channel, name) and (output channel, name), from
+/// the card's text.
+pub fn parse_names(text: &str) -> Result<NameLists, ControlError> {
+    names::parse_list(text)
+        .ok_or_else(|| ControlError::BadNames(format!("the card sent names that do not read: {text:?}")))
+}
+
 /// True when Core Audio lists the card.
 pub fn installed() -> bool {
     device().is_ok()
@@ -74,6 +114,41 @@ pub fn set_channels(inputs: u32, outputs: u32) -> Result<(), ControlError> {
     let text = channels_text(inputs, outputs)?;
     let dev = device()?;
     unsafe { set_text(dev, SEL_CHANNELS, &text) }
+}
+
+/// Gives channels names (channels from 1; an empty name clears one). The
+/// names apply at once and are kept across Core Audio restarts; Core Audio's
+/// element names for the card change with them. Refused before Core Audio
+/// is asked: a name over 63 bytes or with a line break, a channel outside
+/// 1 to 256. Nothing to set asks nothing. A card without the names
+/// property gives `CoreAudio(status)`.
+pub fn set_names(inputs: &[(u32, String)], outputs: &[(u32, String)]) -> Result<(), ControlError> {
+    let text = names_text(inputs, outputs)?;
+    if text.is_empty() {
+        return Ok(());
+    }
+    let dev = device()?;
+    unsafe { set_text(dev, SEL_NAMES, &text) }
+}
+
+/// Takes every channel name away.
+pub fn clear_names() -> Result<(), ControlError> {
+    let dev = device()?;
+    unsafe { set_text(dev, SEL_NAMES, "clear") }
+}
+
+/// The names the card holds, as (input channel, name) and (output channel,
+/// name), in channel order. Names for channels above the current count are
+/// listed too.
+pub fn names() -> Result<NameLists, ControlError> {
+    parse_names(&names_raw()?)
+}
+
+/// The card's names text exactly as the plug-in gives it: lines
+/// "i<N>=<name>" then "o<N>=<name>", empty when there are none.
+pub fn names_raw() -> Result<String, ControlError> {
+    let dev = device()?;
+    unsafe { get_text(dev, SEL_NAMES) }
 }
 
 /// What the plug-in says it is doing ("ready", or why it is not sharing).
@@ -94,6 +169,7 @@ const GLOBAL: u32 = fcc(b"glob");
 const SEL_DEVICE_FOR_UID: u32 = fcc(b"uidd");
 const SEL_CHANNELS: u32 = fcc(b"pdCh");
 const SEL_STATUS: u32 = fcc(b"pdSt");
+const SEL_NAMES: u32 = fcc(b"pdNm");
 const UTF8: u32 = 0x0800_0100;
 
 /// AudioObjectPropertyAddress.
@@ -133,6 +209,8 @@ extern "C" {
     fn CFRelease(p: Cf);
     fn CFGetTypeID(p: Cf) -> usize;
     fn CFStringGetTypeID() -> usize;
+    fn CFStringGetLength(s: Cf) -> isize;
+    fn CFStringGetMaximumSizeForEncoding(length: isize, enc: u32) -> isize;
 }
 
 /// A new CFString the caller releases, or null.
@@ -148,7 +226,12 @@ unsafe fn text_of(p: Cf) -> Option<String> {
     if p.is_null() || CFGetTypeID(p) != CFStringGetTypeID() {
         return None;
     }
-    let mut buf = vec![0 as c_char; 16_384];
+    // Room for any text: the names run to tens of kilobytes.
+    let most = CFStringGetMaximumSizeForEncoding(CFStringGetLength(p), UTF8);
+    if most < 0 {
+        return None;
+    }
+    let mut buf = vec![0 as c_char; most as usize + 1];
     if CFStringGetCString(p, buf.as_mut_ptr(), buf.len() as isize, UTF8) == 0 {
         return None;
     }
@@ -251,6 +334,67 @@ mod tests {
         assert_eq!(device_from(0, 0), Err(ControlError::NotInstalled));
         assert_eq!(device_from(-50, 0), Err(ControlError::CoreAudio(-50)));
         assert_eq!(device_from(-50, 9), Err(ControlError::CoreAudio(-50)));
+    }
+
+    fn pairs(v: &[(u32, &str)]) -> Vec<(u32, String)> {
+        v.iter().map(|(n, t)| (*n, t.to_string())).collect()
+    }
+
+    #[test]
+    fn names_text_lists_inputs_then_outputs() {
+        let t = names_text(&pairs(&[(1, "L"), (2, " R ")]), &pairs(&[(1, "Main"), (3, "")])).unwrap();
+        assert_eq!(t, "i1=L\ni2=R\no1=Main\no3=");
+        assert_eq!(names_text(&[], &[]).unwrap(), "");
+    }
+
+    #[test]
+    fn names_text_refuses_what_the_card_would() {
+        let bad = |i: &[(u32, &str)], o: &[(u32, &str)]| {
+            matches!(names_text(&pairs(i), &pairs(o)), Err(ControlError::BadNames(_)))
+        };
+        assert!(bad(&[(0, "x")], &[]));
+        assert!(bad(&[], &[(257, "x")]));
+        assert!(bad(&[(1, "two\nlines")], &[]));
+        assert!(bad(&[(1, &"é".repeat(32))], &[]));
+        assert!(!bad(&[(256, &format!("{}a", "é".repeat(31)))], &[]));
+    }
+
+    #[test]
+    fn names_read_back_in_channel_order() {
+        let (i, o) = parse_names("i1=L\ni2=R\no1=Main").unwrap();
+        assert_eq!((i, o), (pairs(&[(1, "L"), (2, "R")]), pairs(&[(1, "Main")])));
+        assert_eq!(parse_names("").unwrap(), (vec![], vec![]));
+        // A name may hold an equals sign.
+        let (i, _) = parse_names("i4=a=b").unwrap();
+        assert_eq!(i, pairs(&[(4, "a=b")]));
+        for bad in names::BAD.iter().filter(|t| !t.is_empty()) {
+            assert!(matches!(parse_names(bad), Err(ControlError::BadNames(_))), "{bad:?}");
+        }
+        for (good, _) in names::GOOD {
+            assert!(parse_names(good).is_ok(), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn the_shared_table_goes_through_names_text_alike() {
+        // A single line "i<N>=<name>" or "o<N>=<name>" is accepted here exactly when the plug-in accepts it.
+        for text in names::BAD.iter().chain(names::GOOD.iter().map(|(t, _)| t)) {
+            let one_line = !text.contains('\n') && *text != "clear";
+            let parsed = parse_line(text);
+            let as_args = parsed.as_ref().map(|(i, n, name)| {
+                let pairs = vec![(*n, name.clone())];
+                if *i { names_text(&pairs, &[]) } else { names_text(&[], &pairs) }
+            });
+            if one_line {
+                assert_eq!(parsed.is_some(), as_args.is_some_and(|r| r.is_ok()), "{text:?}");
+            }
+        }
+        for bad in ["a\rb", "a\tb", "a\u{0}b", "a\u{7f}b", "a\nb"] {
+            assert!(names_text(&pairs(&[(1, bad)]), &[]).is_err(), "{bad:?}");
+        }
+        let many: Vec<(u32, String)> = (0..513).map(|i| (i % 256 + 1, "x".to_string())).collect();
+        assert!(names_text(&many[..257], &many[257..]).is_err());
+        assert!(names_text(&many[..256], &many[257..]).is_ok());
     }
 
     #[test]

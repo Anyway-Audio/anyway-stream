@@ -154,6 +154,18 @@ impl Region {
         Ok(r)
     }
 
+    /// A view of memory this process filled in with `init`, without reading
+    /// the mark or version again. For the plug-in, which made the region and
+    /// keeps it for its whole life: nothing written to the header later can
+    /// take the view away. Every ring call still checks the counts.
+    ///
+    /// # Safety
+    /// `ptr` was returned through `init` in this process and stays mapped
+    /// for as long as the returned value or any copy of it is used.
+    pub unsafe fn from_init(ptr: *mut u8) -> Region {
+        Region { ptr }
+    }
+
     pub fn generation(&self) -> u32 {
         self.header().generation.load(Ordering::Acquire)
     }

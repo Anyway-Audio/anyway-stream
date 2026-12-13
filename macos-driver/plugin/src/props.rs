@@ -7,6 +7,7 @@
 //! and listed.
 use crate::abi::{fcc, Addr};
 use paradiso_card_layout::SAMPLE_RATE;
+use std::collections::BTreeMap;
 
 pub const PLUGIN: u32 = 1;
 pub const DEVICE: u32 = 2;
@@ -22,6 +23,8 @@ pub const MODEL_UID: &str = "ParadisoCard_Model";
 pub const SEL_CHANNELS: u32 = fcc(b"pdCh");
 /// What the card is doing, as text; read-only.
 pub const SEL_STATUS: u32 = fcc(b"pdSt");
+/// Channel names as lines "i<N>=<name>" and "o<N>=<name>", N from 1; settable.
+pub const SEL_NAMES: u32 = fcc(b"pdNm");
 
 /// Frames in Core Audio's ring for this device, and the clock's period.
 pub const PERIOD: u32 = 16_384;
@@ -37,12 +40,41 @@ pub enum Val {
     Text(String),
 }
 
+/// The names a program gave channels, by channel number from 1. Kept for
+/// channels above the current count too, for when the count grows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Names {
+    pub inputs: BTreeMap<u32, String>,
+    pub outputs: BTreeMap<u32, String>,
+}
+
+impl Names {
+    pub const fn new() -> Names {
+        Names { inputs: BTreeMap::new(), outputs: BTreeMap::new() }
+    }
+
+    /// The stored name of a channel, if it has one.
+    pub fn get(&self, input: bool, channel: u32) -> Option<&str> {
+        let side = if input { &self.inputs } else { &self.outputs };
+        side.get(&channel).map(String::as_str)
+    }
+
+    /// Lines "i<N>=<name>" then "o<N>=<name>", each side in channel order;
+    /// empty when there are none.
+    pub fn text(&self) -> String {
+        let lines = self.inputs.iter().map(|(n, t)| format!("i{n}={t}"));
+        let lines = lines.chain(self.outputs.iter().map(|(n, t)| format!("o{n}={t}")));
+        lines.collect::<Vec<_>>().join("\n")
+    }
+}
+
 /// The state a property answer may depend on.
 pub struct Snapshot {
     pub inputs: u32,
     pub outputs: u32,
     pub running: bool,
     pub status: String,
+    pub names: Names,
 }
 
 fn u32s(v: &[u32]) -> Option<Val> {
@@ -131,16 +163,20 @@ pub fn value(obj: u32, addr: &Addr, qualifier: Option<&str>, s: &Snapshot) -> Op
             b"srnd" => layout(s.outputs),
             b"ring" => u32s(&[PERIOD]),
             b"cstb" => u32s(&[1]),
-            b"cust" => u32s(&[SEL_CHANNELS, CFSTRING, 0, SEL_STATUS, CFSTRING, 0]),
+            b"cust" => u32s(&[SEL_CHANNELS, CFSTRING, 0, SEL_STATUS, CFSTRING, 0, SEL_NAMES, CFSTRING, 0]),
             b"pdCh" => Some(Val::Text(format!("{},{}", s.inputs, s.outputs))),
             b"pdSt" => text(&s.status),
+            b"pdNm" => text(&s.names.text()),
             b"lchn" => {
                 let count = match &scope {
                     b"inpt" => s.inputs,
                     b"outp" => s.outputs,
                     _ => 0,
                 };
-                (1..=count).contains(&addr.elem).then(|| Val::Text(format!("Paradiso {}", addr.elem)))
+                (1..=count).contains(&addr.elem).then(|| {
+                    let stored = s.names.get(scope == *b"inpt", addr.elem);
+                    Val::Text(stored.map_or_else(|| format!("Paradiso {}", addr.elem), str::to_string))
+                })
             }
             _ => None,
         },
@@ -175,7 +211,7 @@ pub fn is_list(addr: &Addr) -> bool {
 
 /// Whether a property the object has may be set.
 pub fn settable(obj: u32, addr: &Addr) -> bool {
-    obj == DEVICE && addr.sel == SEL_CHANNELS
+    obj == DEVICE && (addr.sel == SEL_CHANNELS || addr.sel == SEL_NAMES)
 }
 
 #[cfg(test)]
@@ -183,7 +219,7 @@ mod tests {
     use super::*;
 
     fn snap(inputs: u32, outputs: u32) -> Snapshot {
-        Snapshot { inputs, outputs, running: false, status: String::new() }
+        Snapshot { inputs, outputs, running: false, status: String::new(), names: Names::default() }
     }
     fn addr(sel: &[u8; 4], scope: &[u8; 4], elem: u32) -> Addr {
         Addr { sel: fcc(sel), scope: fcc(scope), elem }
@@ -226,6 +262,28 @@ mod tests {
         assert_eq!(name(b"outp", 17), None);
         assert_eq!(name(b"inpt", 0), None);
         assert_eq!(name(b"glob", 1), None);
+    }
+
+    #[test]
+    fn stored_names_answer_for_their_channels_only() {
+        let mut s = snap(4, 2);
+        s.names.inputs.insert(2, "Left".into());
+        s.names.inputs.insert(9, "Later".into());
+        s.names.outputs.insert(1, "Main".into());
+        let name = |scope: &[u8; 4], elem| match value(DEVICE, &addr(b"lchn", scope, elem), None, &s) {
+            Some(Val::Text(t)) => Some(t),
+            _ => None,
+        };
+        assert_eq!(name(b"inpt", 2).as_deref(), Some("Left"));
+        assert_eq!(name(b"inpt", 3).as_deref(), Some("Paradiso 3"));
+        assert_eq!(name(b"inpt", 9), None);
+        assert_eq!(name(b"outp", 1).as_deref(), Some("Main"));
+        assert_eq!(name(b"outp", 2).as_deref(), Some("Paradiso 2"));
+        let text = match value(DEVICE, &addr(b"pdNm", b"glob", 0), None, &s) {
+            Some(Val::Text(t)) => t,
+            _ => panic!("pdNm is text"),
+        };
+        assert_eq!(text, "i2=Left\ni9=Later\no1=Main");
     }
 
     #[test]

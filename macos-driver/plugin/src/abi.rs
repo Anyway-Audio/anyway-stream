@@ -5,6 +5,7 @@
 //! The C layouts from CoreAudio/AudioServerPlugIn.h that the plug-in and its
 //! tests share, and the few CoreFoundation and Mach calls they need.
 use libc::{c_char, c_int};
+use paradiso_card_layout::names::MAX_TEXT_UNITS;
 use std::ffi::{c_void, CStr, CString};
 
 pub type OSStatus = i32;
@@ -139,6 +140,8 @@ extern "C" {
     pub fn CFRelease(p: V);
     pub fn CFGetTypeID(p: V) -> usize;
     pub fn CFStringGetTypeID() -> usize;
+    pub fn CFStringGetLength(s: V) -> isize;
+    pub fn CFStringGetMaximumSizeForEncoding(length: isize, enc: u32) -> isize;
     pub fn CFUUIDGetUUIDBytes(u: V) -> UuidBytes;
     pub fn CFUUIDCreateFromUUIDBytes(alloc: V, b: UuidBytes) -> V;
 }
@@ -161,7 +164,16 @@ pub unsafe fn from_cfstr(p: V) -> String {
     if p.is_null() {
         return String::new();
     }
-    let mut buf = vec![0 as c_char; 16384];
+    // Refused before anything is allocated: a value from outside may be any size.
+    if CFStringGetLength(p) > MAX_TEXT_UNITS as isize {
+        return String::new();
+    }
+    // Room for any text up to that: the channel names run to tens of kilobytes.
+    let most = CFStringGetMaximumSizeForEncoding(CFStringGetLength(p), UTF8);
+    if most < 0 {
+        return String::new();
+    }
+    let mut buf = vec![0 as c_char; most as usize + 1];
     if CFStringGetCString(p, buf.as_mut_ptr(), buf.len() as isize, UTF8) == 0 {
         return String::new();
     }
