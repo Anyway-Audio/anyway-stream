@@ -1296,6 +1296,7 @@ fn open_sends(
                 port: map.port.unwrap_or(5004),
                 channels: map.channels.size() as u16,
                 domain,
+                session_id: None,
             },
             ptp.clone(),
             model,
