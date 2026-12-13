@@ -52,7 +52,7 @@ checks are those under "The checks, in order".
 | 4.1 Grandmaster-capable at the default priority | Pass. Stays a follower of the AVIO. |
 | 4.2 Grandmaster at priority 100 | The AVIO follows an outside PTPv2 master: once Paradiso took over, the AVIO's own announcement named Paradiso's clock, and its stream, received for 30 s on that clock, lost nothing (29,977 packets). Paradiso's identity was the same in three runs. When Paradiso stopped, the AVIO was grandmaster again within about 20 s. |
 | 4.3 Pull the AVIO's cable | Pass. With the cable out for 10 s the sender said "PTP no master" for 19 s, was locking for 2 s, then locked again (jitter 4 to 5 µs); it kept sending throughout, with no resync and no restart. The AVIO's output was silent for 21.1 s and then played the tone again by itself, clean for the 66 s recorded after. |
-| The PipeWire sound card (`send --card`) on the AVIO's clock | Pass; see `linux-sound-card.md`. |
+| The PipeWire sound card (`send --card`) on the AVIO's clock | Pass; see `linux-sound-card.md`. The AVIO plays what a program plays into the card: clean for 2 minutes, and for 5 minutes but for one 5 ms silence, cause not known. |
 
 ## Known problems
 
@@ -113,7 +113,8 @@ session, on the wired interface's zone:
     sudo firewall-cmd --add-port=5353/udp        # multicast DNS (RAVENNA browsing)
     sudo firewall-cmd --add-protocol=igmp        # or a stream stops after about a minute
 
-(Without `--permanent` these last until the firewall reloads.) If a step
+(Without `--permanent` these last until the firewall reloads or the
+computer restarts; after a restart `send` says there is no PTP master.) If a step
 below hears nothing, check this first, then IGMP snooping on the switch.
 
 The IGMP line is needed even where the ports are open, Fedora
