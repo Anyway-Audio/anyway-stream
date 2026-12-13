@@ -36,8 +36,9 @@ pub enum PtpError {
     /// Not PTP version 2. Dante's native clock is PTPv1 on the same group, so
     /// this is routine on mixed networks.
     UnsupportedVersion(u8),
-    /// A timestamp past the year 2262, which an `i64` of nanoseconds cannot
-    /// hold, or with a nanoseconds field of a second or more.
+    /// A timestamp that is used, past the year 2262, which an `i64` of
+    /// nanoseconds cannot hold, or with a nanoseconds field of a second or
+    /// more.
     TimestampOutOfRange,
 }
 
@@ -132,6 +133,13 @@ fn read_timestamp_ns(b: &[u8]) -> Result<i64, PtpError> {
     Ok(seconds as i64 * 1_000_000_000 + nanos as i64)
 }
 
+/// A timestamp no receiver acts on (an Announce's or Delay_Req's origin, a
+/// two-step Sync's own): out of range, it reads as 0 rather than hide the
+/// rest of the message.
+fn unused_timestamp_ns(b: &[u8]) -> i64 {
+    read_timestamp_ns(b).unwrap_or(0)
+}
+
 fn write_timestamp_ns(ns: i64, out: &mut [u8]) {
     let ns = ns.max(0);
     let seconds = (ns / 1_000_000_000) as u64;
@@ -222,7 +230,10 @@ pub enum Message {
 
 /// Parses one PTPv2 message. Fails when it is shorter than its header or
 /// its stated length needs, is not version 2, or carries a timestamp out
-/// of range ([`PtpError::TimestampOutOfRange`]).
+/// of range ([`PtpError::TimestampOutOfRange`]) that a receiver uses: a
+/// one-step Sync's, a Follow_Up's or a Delay_Resp's. An unused one out of
+/// range (an Announce's or Delay_Req's origin, a two-step Sync's) reads
+/// as 0.
 pub fn parse(buf: &[u8]) -> Result<(Header, Message), PtpError> {
     if buf.len() < HEADER_LEN {
         return Err(PtpError::Truncated);
@@ -259,13 +270,17 @@ pub fn parse(buf: &[u8]) -> Result<(Header, Message), PtpError> {
         SYNC => {
             need(10)?;
             Message::Sync {
-                origin_ns: read_timestamp_ns(body)?,
+                origin_ns: if header.two_step() {
+                    unused_timestamp_ns(body)
+                } else {
+                    read_timestamp_ns(body)?
+                },
             }
         }
         DELAY_REQ => {
             need(10)?;
             Message::DelayReq {
-                origin_ns: read_timestamp_ns(body)?,
+                origin_ns: unused_timestamp_ns(body),
             }
         }
         FOLLOW_UP => {
@@ -286,7 +301,7 @@ pub fn parse(buf: &[u8]) -> Result<(Header, Message), PtpError> {
             let mut grandmaster = [0u8; 8];
             grandmaster.copy_from_slice(&body[19..27]);
             Message::Announce(Announce {
-                origin_ns: read_timestamp_ns(body)?,
+                origin_ns: unused_timestamp_ns(body),
                 utc_offset: i16::from_be_bytes([body[10], body[11]]),
                 priority1: body[13],
                 clock_class: body[14],
@@ -406,6 +421,39 @@ mod tests {
         let mut nanos = bytes;
         nanos[40..44].copy_from_slice(&1_000_000_000u32.to_be_bytes());
         assert_eq!(parse(&nanos), Err(PtpError::TimestampOutOfRange));
+    }
+
+    #[test]
+    fn an_unused_timestamp_out_of_range_does_not_hide_the_message() {
+        let announce = Announce {
+            origin_ns: 0,
+            utc_offset: 37,
+            priority1: 100,
+            clock_class: 248,
+            clock_accuracy: 0xfe,
+            variance: 0xffff,
+            priority2: 128,
+            grandmaster: ClockIdentity([1; 8]),
+            steps_removed: 0,
+            time_source: 0xa0,
+        };
+        let cases = [
+            (header(ANNOUNCE), Message::Announce(announce)),
+            (header(DELAY_REQ), Message::DelayReq { origin_ns: 0 }),
+            // A two-step Sync's own timestamp is not used either.
+            (header(SYNC), Message::Sync { origin_ns: 0 }),
+        ];
+        for (header, message) in cases {
+            let mut bytes = write(&header, &message).unwrap();
+            bytes[34..40].copy_from_slice(&[0xff; 6]);
+            assert_eq!(parse(&bytes), Ok((header, message)), "{message:?}");
+        }
+        // A one-step Sync's timestamp is its time: out of range, rejected.
+        let mut one_step = header(SYNC);
+        one_step.flags = 0;
+        let mut bytes = write(&one_step, &Message::Sync { origin_ns: 0 }).unwrap();
+        bytes[34..40].copy_from_slice(&[0xff; 6]);
+        assert_eq!(parse(&bytes), Err(PtpError::TimestampOutOfRange));
     }
 
     #[test]
