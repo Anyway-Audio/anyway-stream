@@ -27,12 +27,24 @@
 //! - Publish the clock more often than every 0.5 s (see
 //!   [`Card::publish_clock`]).
 //!
+//! # The clock only moves while the card runs
+//!
+//! The plug-in advances the card's clock, and applies a published target,
+//! only when Core Audio asks it for a zero timestamp, which it does while
+//! some program runs IO on the card. With no IO on the card a published
+//! target is not applied and the rate in [`Status::ppm`] stays where it was.
+//! So an owner that publishes its own fixed line (with
+//! [`Card::publish_target`]) while the card is idle will find the card that
+//! far off the line when IO starts, and the card then chases it at up to
+//! 1000 ppm until it catches up. [`Card::publish_clock`] does not have this
+//! problem, since it draws the line through the card's current frame.
+//!
 //! [`control`] talks to the installed card through Core Audio.
 
 pub mod control;
 
 use paradiso_card_layout::{
-    OpenError, Region, LAYOUT_VERSION, REGION_BYTES, SAMPLE_RATE, SHM_NAME,
+    valid_channels, OpenError, Region, LAYOUT_VERSION, REGION_BYTES, SAMPLE_RATE, SHM_NAME,
 };
 use std::ffi::CString;
 use std::sync::Mutex;
@@ -358,6 +370,8 @@ fn frame_on(t: &CardTime, now: u64) -> f64 {
 
 /// A stable generation (not mid-reconfigure), with the instance and counts
 /// that go with it. Waits up to about a second for a reconfigure to finish.
+/// Counts the card cannot have (outside 2 to 256) mean a damaged header and
+/// are an error, so [`Card::channels`] is always in range.
 fn settled(r: &Region) -> Result<(u32, u64, (usize, usize)), AttachError> {
     for _ in 0..1_000 {
         let gen = r.generation();
@@ -365,6 +379,12 @@ fn settled(r: &Region) -> Result<(u32, u64, (usize, usize)), AttachError> {
         if gen.is_multiple_of(2) {
             if let Some((i, o)) = r.channels() {
                 if r.generation() == gen && r.instance() == instance {
+                    if !(valid_channels(i) && valid_channels(o)) {
+                        return Err(AttachError::Os(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("the card's header gives channel counts {i} in, {o} out, which it cannot have"),
+                        )));
+                    }
                     return Ok((gen, instance, (i as usize, o as usize)));
                 }
             }

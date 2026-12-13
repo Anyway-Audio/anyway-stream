@@ -139,6 +139,22 @@ fn wrong_size_is_refused() {
 }
 
 #[test]
+fn damaged_channel_counts_are_an_attach_error() {
+    for (inputs, outputs) in [(0u32, 2u32), (2, 257), (1, 2), (u32::MAX, 2)] {
+        let p = Plugin::new("dmg");
+        // The header's counts: u32s after the mark (8 bytes), version and generation.
+        unsafe {
+            (p.ptr.add(16) as *mut u32).write_volatile(inputs);
+            (p.ptr.add(20) as *mut u32).write_volatile(outputs);
+        }
+        let e = Card::watch_named(p.name()).err().expect("attached to a damaged header");
+        assert!(matches!(e, AttachError::Os(ref o) if o.kind() == std::io::ErrorKind::InvalidData), "{e:?}");
+        assert!(e.to_string().contains("channel counts"), "{e}");
+        assert!(Card::own_named_as(p.name(), me()).is_err());
+    }
+}
+
+#[test]
 fn second_owner_is_busy_and_watchers_are_welcome() {
     let p = Plugin::new("busy");
     let first = Card::own_named_as(p.name(), me()).unwrap();

@@ -13,7 +13,7 @@ const USAGE: &str = "usage:
   paradiso-card status
   paradiso-card channels <in> <out>
   paradiso-card tone [--level <dBFS, default -20>] [--hz <default 1000>] [--channel <n from 1, default all>]
-  paradiso-card meter
+  paradiso-card meter                (read-only: works beside another program that owns the card)
   paradiso-card loop
   paradiso-card clock <ppm, -1000 to 1000>";
 
@@ -42,6 +42,15 @@ enum Mode {
     Meter,
     Loop,
     Clock,
+}
+
+impl Mode {
+    /// Whether this mode owns the card (claims it, publishes its clock,
+    /// writes its input). The meter only watches: it reads what programs
+    /// play beside whichever program owns the card, or with none.
+    fn owns(&self) -> bool {
+        !matches!(self, Mode::Meter)
+    }
 }
 
 fn main() {
@@ -119,12 +128,15 @@ fn run(args: &[String]) -> Result<i32, Fail> {
                 Some(n) => format!("input channel {}", n + 1),
                 None => "every input channel".to_string(),
             });
-            Ok(own_loop(Mode::Tone { hz, level_db, only }, 1.0))
+            Ok(card_loop(Mode::Tone { hz, level_db, only }, 1.0))
         }
-        Some("meter") if rest.is_empty() => Ok(own_loop(Mode::Meter, 1.0)),
+        Some("meter") if rest.is_empty() => {
+            println!("metering the card's outputs (read-only); Ctrl-C to stop");
+            Ok(card_loop(Mode::Meter, 1.0))
+        }
         Some("loop") if rest.is_empty() => {
             println!("looping output n to input n; Ctrl-C to stop");
-            Ok(own_loop(Mode::Loop, 1.0))
+            Ok(card_loop(Mode::Loop, 1.0))
         }
         Some("clock") => {
             let [t] = rest[..] else { return usage("clock needs <ppm>") };
@@ -133,7 +145,7 @@ fn run(args: &[String]) -> Result<i32, Fail> {
                 return usage("ppm must be within 1000 either way");
             }
             println!("running the card {ppm:+} ppm; Ctrl-C to stop");
-            Ok(own_loop(Mode::Clock, 1.0 + ppm / 1e6))
+            Ok(card_loop(Mode::Clock, 1.0 + ppm / 1e6))
         }
         _ => usage("unknown command"),
     }
@@ -265,8 +277,8 @@ fn step(card: &Card, mode: &Mode, st: &mut State, sh: &Shared) -> Result<(), Rec
     Ok(())
 }
 
-/// Each pass runs every millisecond and must not fall behind the card's
-/// input lead (3 ms) when the Mac is busy.
+/// Each pass of an owner runs every millisecond and must not fall behind the
+/// card's input lead (3 ms) when the Mac is busy.
 fn real_time(sh: &Shared) {
     if let Err(e) = make_thread_real_time(1_000_000, 250_000) {
         sh.note(format!(
@@ -276,21 +288,37 @@ fn real_time(sh: &Shared) {
 }
 
 /// The loop thread: runs until Ctrl-C; the exit code.
+///
+/// An owner's loop runs as a real-time thread. A watcher's (the meter) does
+/// not: it only reads, so a late pass can only delay or drop peaks from its
+/// own reading (frames the output ring has already overwritten read as
+/// silence, never as wrong samples) and cannot harm what any program hears;
+/// on the ordinary policy it does not compete with the owner's real-time
+/// thread either. A watcher never publishes the clock.
 fn run_loop(mut card: Card, mode: Mode, ratio: f64, sh: &Shared) -> i32 {
     let mut st = State::new();
-    real_time(sh);
+    let owns = mode.owns();
+    if owns {
+        real_time(sh);
+    }
     let mut complained = false;
     while !STOP.load(Ordering::Relaxed) {
-        card.publish_clock(ratio);
+        if owns {
+            card.publish_clock(ratio);
+        }
         if step(&card, &mode, &mut st, sh).is_err() {
             // Re-attaching blocks, allocates and makes system calls: do it
             // on the ordinary policy, then go back to real time.
-            let _ = make_thread_standard();
+            if owns {
+                let _ = make_thread_standard();
+            }
             match card.reattach() {
                 Ok(()) => {
                     st.restart();
                     complained = false;
-                    card.publish_clock(ratio);
+                    if owns {
+                        card.publish_clock(ratio);
+                    }
                 }
                 Err(e @ AttachError::Busy { .. }) => {
                     sh.note(e.to_string());
@@ -304,18 +332,21 @@ fn run_loop(mut card: Card, mode: Mode, ratio: f64, sh: &Shared) -> i32 {
                     }
                 }
             }
-            real_time(sh);
+            if owns {
+                real_time(sh);
+            }
         }
         std::thread::sleep(Duration::from_millis(1));
     }
     0
 }
 
-/// Owns the card, runs the loop on its own real-time thread until Ctrl-C,
-/// and prints from this one; the exit code.
-fn own_loop(mode: Mode, ratio: f64) -> i32 {
+/// Owns the card (or, for the meter, watches it), runs the loop on its own
+/// thread until Ctrl-C, and prints from this one; the exit code.
+fn card_loop(mode: Mode, ratio: f64) -> i32 {
     install_signal_handlers();
-    let card = match Card::own() {
+    let attached = if mode.owns() { Card::own() } else { Card::watch() };
+    let card = match attached {
         Ok(card) => card,
         Err(e) => {
             eprintln!("{e}");
@@ -351,4 +382,17 @@ fn own_loop(mode: Mode, ratio: f64) -> i32 {
         eprintln!("{text}");
     }
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_meter_watches() {
+        assert!(!Mode::Meter.owns());
+        assert!(Mode::Loop.owns());
+        assert!(Mode::Clock.owns());
+        assert!(Mode::Tone { hz: 1000.0, level_db: -80.0, only: None }.owns());
+    }
 }
