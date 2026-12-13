@@ -560,7 +560,35 @@ fn all_512_names_fit_and_read_back() {
     assert_eq!(card.host.stored("names").as_deref(), Some(text.as_str()));
 }
 
-const TEXT: [&str; 9] = ["lnam", "lmak", "rsrc", "uid ", "muid", "lchn", "pdCh", "pdSt", "pdNm"];
+const TEXT: [&str; 10] = ["lnam", "lmak", "rsrc", "uid ", "muid", "lchn", "pdCh", "pdSt", "pdNm", "pdVr"];
+
+#[test]
+fn the_version_property_gives_the_crate_version_and_the_layout_range() {
+    let _turn = serial();
+    let card = Card::start();
+    let a = addr("pdVr", "glob", 0);
+    assert!(card.has(2, &a));
+    let layout = paradiso_card_layout::LAYOUT_VERSION;
+    assert_eq!(
+        card.get_text(2, &a),
+        format!("{} layout {layout}-{layout}", env!("CARGO_PKG_VERSION"))
+    );
+    // The custom property list names it with the others.
+    let list = card.get_u32s(2, &addr("cust", "glob", 0));
+    assert!(list.chunks(3).any(|p| p[0] == fcc(b"pdVr") && p[1] == fcc(b"cfst")), "pdVr not listed: {list:?}");
+    // The plug-in object does not have it.
+    assert!(!card.has(1, &a));
+}
+
+#[test]
+fn the_version_property_cannot_be_set() {
+    let _turn = serial();
+    let card = Card::start();
+    let mut out = 9u8;
+    let a = addr("pdVr", "glob", 0);
+    assert_eq!(unsafe { (card.iface().is_settable)(card.drv, 2, 0, &a, &mut out) }, 0);
+    assert_eq!(out, 0);
+}
 
 #[test]
 fn every_property_answers() {
@@ -579,7 +607,7 @@ fn every_property_answers() {
         "bcls", "clas", "stdv", "lnam", "lmak", "ownd", "dev#", "box#", "clk#", "rsrc", "uid ", "muid", "tran",
         "akin", "clkd", "livn", "goin", "dflt", "sflt", "ltnc", "saft", "stm#", "ctrl", "nsrt", "nsr#", "hidn",
         "dch2", "srnd", "ring", "cust", "cstb", "sact", "sdir", "term", "schn", "sfmt", "pft ", "sfma", "pfta",
-        "uidd", "lchn", "pdCh", "pdSt", "pdNm", "zzzz",
+        "uidd", "lchn", "pdCh", "pdSt", "pdNm", "pdVr", "zzzz",
     ];
     let mut answered = 0;
     for obj in 1..=4u32 {
@@ -1546,6 +1574,11 @@ fn the_ticker_gives_way_while_io_runs_unless_core_audio_stops_asking() {
     let r = m.region();
     let p = period_ticks();
     card.start_io();
+    // Let a tick that began before IO started end: it looked for IO before
+    // this thread started it, and would step the clock when it then reads
+    // the time moved on below. On the card that step is one a period's end
+    // earned, under the claim; here it would be the fake clock's jump.
+    ticker_wakes(2);
     // A period and a half on: Core Audio would have asked by now, so the
     // ticker leaves the clock to it.
     clock.set(start + (1.5 * p) as u64);

@@ -37,10 +37,11 @@ through a pull request, what it has in flight. Last updated 2026-12-13.
 | Paradiso | #42 `docs-and-pins` | exact pins; README and hardware notes brought up to date | CI running |
 | Paradiso | #44 `card-overnight` | Mac card: its clock runs with no program open (installed and measured on the bench Mac), command hardening, safer `install.sh` | open, ready for review |
 | Paradiso | #45 `card-bridge` (draft, on top of #44) | new crate `paradiso-card-bridge`: the card command's bridge as a library a host drives, feeds and sends added and removed while running; the plug-in's version property | 6 of 8 tasks done; the command moves onto it next |
-| Paradiso | `receive-silence` (local) | exact receive reporting for Cielo: what each feed played, runs of silence with start and cause, loss told from restarts, read without the receiver's lock; additive, for 0.1.0-alpha.5 | written and tested, not pushed |
+| Paradiso | `receive-silence` (local) | exact receive reporting for Cielo: what each feed played, runs of silence with start and cause, loss told from restarts, read without the receiver's lock; additive, for the release after 0.1.0-alpha.4 | written, reviewed, fixed and tested; not pushed |
 | Paradiso | `linux-card` (local) | `paradiso card` on Linux, tasks 1 and 4 of the plan below | being written |
 | Cielo | #8 `ci-and-pins` | CI, sign-off check, exact pins; first build on Linux passed | CI running |
 | Primo Mobile | #9 `ci` | CI running `scripts/check.sh`, sign-off check | CI running |
+| Paradiso | `dns-crate` (local, on top of `send-identity`) | new crate `paradiso-dns` (plan 5b, tasks 1-2): the DNS code moved out of `paradiso-proto`, which re-exports it unchanged; then the codec's gaps | being written |
 | Primo Mobile | `plan-5a-net` | new crate `aes70-net` (device server and controller client over any byte stream); 8 commits, none signed off | handed over; its plan has not reached this session |
 
 ## `paradiso card` on Linux
@@ -121,19 +122,24 @@ which the command's status line uses, beside the brief's `take_peak` and
 passing).
 
 **`link_kind` on macOS was run on the bench Mac on 2026-12-13** (macOS
-27.2.1, Apple silicon, Wi-Fi and a USB Ethernet adapter both up): the
-Wi-Fi interface read `Wireless`, the adapter `Wired`, loopback `Unknown`
-(on Linux loopback reads `Wired`). Still unrun: Wi-Fi alone, the adapter
-alone, and Wi-Fi switched off. If Wi-Fi reported Ethernet media in one of
-those, it would read `Wired`, and a send that should be refused on Wi-Fi
-would go out over it. To run it again:
+27.2.1, Apple silicon, at commit 8e5d5c0). With Wi-Fi and a USB Ethernet
+adapter both up, the Wi-Fi interface read `Wireless`, the adapter `Wired`,
+loopback `Unknown` (on Linux loopback reads `Wired`). With only Wi-Fi up it
+read `Wireless` (the adapter's interface was gone from the system); with
+only the adapter up it read `Wired`; with Wi-Fi switched off its interface
+stays present but holds no address, so `link_kind` of the address it had is
+`Absent` (reasoned from the code, not called directly). Still untried: a
+built-in or Thunderbolt Ethernet port, a phone tether or personal hotspot,
+a VPN tunnel interface, a bridge. A tether or tunnel that reads `Wired`
+would let a send that should be refused go out, so callers should not rely
+on `link_kind` for those. To run it again:
 
     cargo test -p paradiso --lib link_kind_of_every_interface -- --ignored --nocapture
 
 ## Added, not breaking: what was played (`receive-silence`)
 
 For Cielo's dropout history, which estimates today. On the branch, for
-0.1.0-alpha.5; nothing published or pinned changes:
+the release after 0.1.0-alpha.4; nothing published or pinned changes:
 
 - `PlayerStats::delivery()` counts every device frame a feed handed to
   the card once, as audio or silence, at the point it was made; the
@@ -160,6 +166,53 @@ For Cielo's dropout history, which estimates today. On the branch, for
 - Unchanged and still read by the engine: `ReceiverStats::lost` (wrong
   across a restart, as documented), `underrun_frames` (frames read early,
   not played as silence), `gaps` (runs, not time).
+
+## `paradiso-dns` (plan 5b: discovery)
+
+The DNS code shared by RAVENNA discovery and AES70 discovery lives in a
+new crate, `crates/paradiso-dns`, with its own version line
+(0.1.0-alpha.1), MSRV 1.85, `no_std` with `alloc`, no dependencies.
+
+- `paradiso_proto::dns` is now `paradiso_dns::wire`, re-exported: the
+  same items under the same path, so nothing that uses it changes.
+  `paradiso-proto` pins `paradiso-dns` at `=0.1.0-alpha.1`.
+- New at the crate's root (not breaking: nothing used it before):
+  `Message`, `Question`, `Record` and `Edns`, non-exhaustive with public
+  fields (made by `new`, `query`, `response` or `default`, then set field
+  by field), the four sections apart, `opcode`, `rcode`, `edns` and
+  `skipped`; `RecordData` with `Aaaa`, `Nsec`, binary `Txt` and
+  `Other { record_type, data }`; `canonical_cmp` and `tiebreak`
+  (RFC 6762 §8.2); `Error`; a `Name` of its own, one buffer, private,
+  always valid, displayed with escapes. Reading is bounded:
+  `MAX_MESSAGE_LEN` (65535 bytes) and `MAX_ENTRIES` (1024), so at most
+  604 160 bytes plus 16 per input byte are set aside (1.65 MB for 64 KiB;
+  1.26 MB the most measured); a record that cannot be read, where its
+  end can be found, is skipped and counted, as is one that could not be
+  written again (data of the wrong length for its type, or of a type
+  that may hold compressed names and is not read here).
+- `wire` (`paradiso_proto::dns`) is unchanged in its interface and reads
+  through the root's reader. It now refuses what it used to read only
+  in these ways: a compression pointer that does not lead back to an
+  earlier name, or leads into the header; a name of 256 bytes; an OPT
+  record outside the additional section, a second one, or one not owned
+  by the root; a message past the two limits; and one whose names and
+  text strings would take more than 1 MiB as `String`s (the most a
+  legitimate message the tests build takes is 0.65 MB). It leaves out
+  records it used to keep: a PTR or SRV whose name runs past its data
+  (kept garbled before), an NSEC that cannot be read (kept as
+  `Other(47)`), an A of other than 4 bytes, an SRV of fewer than 7, and
+  the types it does not read that may hold compressed names. And it
+  reads what it used to refuse: a record whose name or data cannot be
+  read is left out instead of failing the message;
+  `wire::Message::parse_counting_skipped` (new, additive) says how many,
+  and RAVENNA discovery does not take a DNS server's list with any left
+  out as the whole list, so nothing is lost for it. `wire` is not safe
+  to read and write back (AAAA, NSEC and other types are kept only as
+  their type), as it never was. No known sender is affected.
+- `paradiso-proto`'s sources now differ from its published 0.1.0-alpha.3
+  (one module became a re-export and it gained a dependency). Its next
+  publication needs a new version, and `paradiso`'s pin on it must
+  follow; `paradiso-dns` must be published first.
 
 ## Next, in order
 

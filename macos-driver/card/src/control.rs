@@ -27,6 +27,8 @@ pub enum ControlError {
     /// A channel name or number the card would refuse, or names it sent
     /// that do not read; Core Audio was not asked, or the text is shown.
     BadNames(String),
+    /// The plug-in sent a version text that does not read.
+    BadVersion(String),
     /// Core Audio answered with this OSStatus.
     CoreAudio(i32),
 }
@@ -42,6 +44,7 @@ impl std::fmt::Display for ControlError {
                 "{inputs} in and {outputs} out: each count must be {MIN_CHANNELS} to {MAX_CHANNELS}."
             ),
             ControlError::BadNames(why) => f.write_str(why),
+            ControlError::BadVersion(text) => write!(f, "the card sent a version that does not read: {text:?}"),
             ControlError::CoreAudio(st) => write!(f, "Core Audio refused: {}", status_text(*st)),
         }
     }
@@ -157,6 +160,44 @@ pub fn plugin_status() -> Result<String, ControlError> {
     unsafe { get_text(dev, SEL_STATUS) }
 }
 
+/// What `pdVr` says: the plug-in's crate version and the lowest and highest
+/// layout of the shared memory it serves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginVersion {
+    pub version: String,
+    pub layouts: (u32, u32),
+}
+
+/// Reads "<version> layout <lowest>-<highest>"; None for any other text.
+pub fn parse_plugin_version(text: &str) -> Option<PluginVersion> {
+    let (version, layouts) = text.split_once(" layout ")?;
+    let (low, high) = layouts.split_once('-')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if version.is_empty() || version.contains(char::is_whitespace) || !digits(low) || !digits(high) {
+        return None;
+    }
+    let (low, high) = (low.parse().ok()?, high.parse().ok()?);
+    (low <= high).then(|| PluginVersion { version: version.to_string(), layouts: (low, high) })
+}
+
+/// The plug-in's version. `Ok(None)` when the card is there and a build
+/// before the property does not know it; Err when the card is not there,
+/// Core Audio refuses, or the text does not read (the text is in the error).
+pub fn plugin_version() -> Result<Option<PluginVersion>, ControlError> {
+    let dev = device()?;
+    version_from(unsafe { get_text(dev, SEL_VERSION) })
+}
+
+/// The answer of the version read: 'who?' (unknown property) is a build
+/// without the property.
+fn version_from(got: Result<String, ControlError>) -> Result<Option<PluginVersion>, ControlError> {
+    match got {
+        Ok(text) => parse_plugin_version(&text).map(Some).ok_or(ControlError::BadVersion(text)),
+        Err(ControlError::CoreAudio(st)) if st == fcc(b"who?") as i32 => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 // ---- Core Audio and Core Foundation, as few calls as the job needs ---------
 
 const fn fcc(s: &[u8; 4]) -> u32 {
@@ -170,6 +211,7 @@ const SEL_DEVICE_FOR_UID: u32 = fcc(b"uidd");
 const SEL_CHANNELS: u32 = fcc(b"pdCh");
 const SEL_STATUS: u32 = fcc(b"pdSt");
 const SEL_NAMES: u32 = fcc(b"pdNm");
+const SEL_VERSION: u32 = fcc(b"pdVr");
 const UTF8: u32 = 0x0800_0100;
 
 /// AudioObjectPropertyAddress.
@@ -335,6 +377,35 @@ mod tests {
         assert_eq!(text_room(10, -1), None);
         assert_eq!(text_room(-1, 0), None);
         assert_eq!(text_room(10, isize::MAX), None);
+    }
+
+    #[test]
+    fn a_version_text_parses() {
+        assert_eq!(
+            parse_plugin_version("0.1.0-alpha.2 layout 1-1"),
+            Some(PluginVersion { version: "0.1.0-alpha.2".into(), layouts: (1, 1) })
+        );
+        assert_eq!(parse_plugin_version("1.0 layout 2-5").map(|v| v.layouts), Some((2, 5)));
+    }
+
+    #[test]
+    fn a_version_text_that_is_not_one_is_refused() {
+        for bad in ["", "1.0", "1.0 layout 2-1", "1.0 layout a-b", "1.0 layout 1", " layout 1-1"] {
+            assert_eq!(parse_plugin_version(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_version_read_tells_missing_from_absent_from_present() {
+        let who = ControlError::CoreAudio(fcc(b"who?") as i32);
+        assert_eq!(version_from(Err(who)), Ok(None));
+        assert_eq!(version_from(Err(ControlError::NotInstalled)), Err(ControlError::NotInstalled));
+        assert_eq!(version_from(Err(ControlError::CoreAudio(-1))), Err(ControlError::CoreAudio(-1)));
+        assert_eq!(
+            version_from(Ok("2.0 layout 1-3".into())),
+            Ok(Some(PluginVersion { version: "2.0".into(), layouts: (1, 3) }))
+        );
+        assert_eq!(version_from(Ok("junk".into())), Err(ControlError::BadVersion("junk".into())));
     }
 
     #[test]

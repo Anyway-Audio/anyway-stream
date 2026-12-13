@@ -41,8 +41,9 @@ What changed in 0.1.0-alpha.4, for a user of the library:
   down to the device on Linux.
 - `PtpService::domain`; `CaptureReader` is `Clone`.
 
-Changes since 0.1.0-alpha.4 (not yet published), for a user of the
-library. Nothing is removed or changed in meaning:
+Changes since 0.1.0-alpha.4, not yet published.
+
+For a user of the library (nothing is removed or changed in meaning):
 
 - `delivery`: a playout counts every device frame it hands to the card
   once, as audio or as silence, whatever the block size and however far
@@ -79,9 +80,31 @@ library. Nothing is removed or changed in meaning:
   `RingWriter::note_restart`, `note_late` and `played`.
   `Receiver::reset` now counts as a restart.
 
+For a user of the `paradiso` command:
+
+- `paradiso discover` counts RAVENNA sessions by name and device address
+  (two devices that list one name count twice, and one withdrawing leaves
+  the other counted); it counted by name alone. The text of its lines is
+  unchanged.
+- `paradiso send` says when packets fail to send: its status line ends
+  with ` | N packets failed to send` (`1 packet` for one) once any have
+  (nothing is added before), the exit summary gains a line `N packets
+  failed to send.` (`1 packet failed to send.`; `All N packets failed to
+  send.` or `The 1 packet failed to send.` if none were sent), and the command exits with status 1
+  and an error when every packet failed. It said nothing, and exited 0.
+- `paradiso receive` says, once for each change, when reading from the
+  network starts failing (`Reading from the network is failing: ...`),
+  works again (`Reading from the network works again.`), or the receiving
+  thread has ended (`The receiving thread has stopped; no more packets
+  will arrive.`), on standard error. It read none of this before.
+- Documentation: `net::link_kind` on macOS has now been run with Wi-Fi
+  alone and with the wired adapter alone (see `docs/STATUS.md`); tethers,
+  tunnels, bridges and built-in Ethernet are still untried.
+
 | Crate | What it is |
 |---|---|
-| `crates/paradiso-proto` | Wire formats with no I/O and no dependencies: RTP, L16/L24 PCM, SDP (with the RFC 7273 clock attributes), SAP, PTPv2 messages, multicast DNS, RTSP DESCRIBE |
+| `crates/paradiso-proto` | Wire formats with no I/O: RTP, L16/L24 PCM, SDP (with the RFC 7273 clock attributes), SAP, PTPv2 messages, RTSP DESCRIBE, and multicast DNS (`dns`, re-exported from `paradiso-dns`) |
+| `crates/paradiso-dns` | DNS and multicast DNS messages for DNS-SD discovery (sections apart; A, AAAA, PTR, SRV, binary TXT, NSEC, other types kept as bytes; compression; the probe tiebreak), with no I/O, no dependencies, `no_std` with `alloc`; its own version line, 0.1.0-alpha.1. Shared by RAVENNA discovery here and AES70 discovery in Primo Mobile |
 | `crates/paradiso` | The engine: PTP ordinary clock (follower and grandmaster), clock model, receiver, packetizer, SAP directory, RAVENNA session browser, discovery of both as one library type (`browse`), clock-locked sound card playout and capture, plus sockets and real-time threads, and a session each for receiving and for sending a whole stream whose health can be read (`receive_session`, `send_session`) |
 | `crates/paradiso-audio` | Sound devices through the system's audio API (cpal): lists them, plays a received stream on one, captures one for sending. `Output` runs a `Mixer` on a device (several feeds, each on chosen channels; `start_playback` is one feed on one) |
 | `macos-driver/layout` (`paradiso-card-layout`) | The layout of the Mac sound card's shared memory, shared by the plug-in and the program that owns it |
@@ -221,7 +244,10 @@ the command locks a few seconds after it starts (5 s on a private PTP
 domain, 12 s on the AVIO's clock). On the Wi-Fi network tried, the PTP lock was
 too noisy for the card to follow and sends stayed silent. The card's shared
 memory is open to every local user account (mode 0666), so it is for
-single-user Macs for now. Not yet tried with a program other than a test client, or with
+single-user Macs for now. The bridge between the card and the network is a
+library, `crates/paradiso-card-bridge`, that a host drives to add and remove
+streams while audio runs (proved on the card over Wi-Fi on 2026-12-13: a
+looped stream stayed bit-exact through every add and remove). Not yet tried with a program other than a test client, or with
 the AVIO playing a stream from the card. See
 [macos-driver/docs/sound-card.md](macos-driver/docs/sound-card.md).
 
