@@ -10,6 +10,7 @@
 mod card;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod card_report;
+mod delivery_report;
 #[cfg(target_os = "macos")]
 mod mac_card;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -952,6 +953,19 @@ fn receive(
     let mut peak = 0f32;
     let mut frames_written = 0u64;
     let mut last = session.stats();
+    // What the sound card was given, exactly (see `paradiso::delivery`):
+    // the totals each interval, and the runs of silence as they end.
+    let played_rate = player.as_ref().map_or(0, |p| p.device_rate());
+    let mut silence_runs = player.as_ref().map(|p| p.stats.silence_runs());
+    let mut told_missed = 0u64;
+    let origin_ns = local_now_ns();
+    let totals = |player: &Option<audio::Player>| delivery_report::Totals {
+        played: player
+            .as_ref()
+            .map(|p| delivery_report::Played::of(&p.stats.delivery())),
+        packets: delivery_report::Packets::of(&session.counts()),
+    };
+    let mut last_totals = totals(&player);
     let mut last_gaps = 0u64;
     let mut last_faded = 0u64;
     let mut last_raises = 0u64;
@@ -1156,9 +1170,12 @@ fn receive(
                 Some(player) => player.stats.underrun_frames(),
                 None => reader.underrun_frames(),
             };
+            // Appended after everything the line always said.
+            let now_totals = totals(&player);
+            let delivered = delivery_report::interval_text(&last_totals, &now_totals, played_rate);
             println!(
                 "{timed} | {} pkt/s  lost {}  late {}  reordered {} | arrival jitter {:.3} ms | \
-                 transit {transit} | gaps {:.1} ms | peak {level}{card}{others}{fades}{recording}",
+                 transit {transit} | gaps {:.1} ms | peak {level}{card}{others}{fades}{recording}{delivered}",
                 stats.packets - last.packets,
                 stats.lost,
                 stats.too_late,
@@ -1166,6 +1183,25 @@ fn receive(
                 stats.jitter_ns / 1e6,
                 frames_to_ms((gaps - last_gaps) as f64),
             );
+            // Each dropout, as its run of silence ends.
+            if let (Some(cursor), Some(played)) = (&mut silence_runs, now_totals.played) {
+                while let Some(run) = cursor.next_run() {
+                    let line = delivery_report::dropout_line_for(
+                        &run,
+                        origin_ns,
+                        played_rate,
+                        played.threshold_frames,
+                    );
+                    if let Some(line) = line {
+                        eprintln!("{line}");
+                    }
+                }
+                if let Some(line) = delivery_report::missed_line(cursor.missed() - told_missed) {
+                    eprintln!("{line}");
+                }
+                told_missed = cursor.missed();
+            }
+            last_totals = now_totals;
             if let Some(line) = quiet.second(stats.packets - last.packets) {
                 eprintln!("{line}");
             }
@@ -1194,6 +1230,28 @@ fn receive(
     if last_faded > 0 {
         eprintln!("{last_faded} gaps in the audio played were faded at their edges.");
     }
+    // The dropouts since the last report, then the totals.
+    let final_totals = totals(&player);
+    if let (Some(cursor), Some(played)) = (&mut silence_runs, final_totals.played) {
+        while let Some(run) = cursor.next_run() {
+            let line = delivery_report::dropout_line_for(
+                &run,
+                origin_ns,
+                played_rate,
+                played.threshold_frames,
+            );
+            if let Some(line) = line {
+                eprintln!("{line}");
+            }
+        }
+        if let Some(line) = delivery_report::missed_line(cursor.missed() - told_missed) {
+            eprintln!("{line}");
+        }
+    }
+    eprintln!(
+        "{}",
+        delivery_report::summary_text(&final_totals, played_rate)
+    );
     if let Some(wav) = wav {
         wav.finish()?;
     }

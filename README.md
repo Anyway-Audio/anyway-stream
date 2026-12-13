@@ -264,6 +264,34 @@ For a user of the `paradiso` command:
   works again (`Reading from the network works again.`), or the receiving
   thread has ended (`The receiving thread has stopped; no more packets
   will arrive.`), on standard error. It read none of this before.
+- `paradiso receive` says what was really played, from the library's
+  exact counts (`PlayerStats::delivery`, `silence_runs`, and
+  `ReceiveSession::counts`; see the `delivery` module's "Counting
+  dropouts"). Nothing the status line said is changed or moved: this is
+  added at its end, each second, as ` | played audio 925.0 ms, silence
+  75.0 ms (packets missing 65.0 ms, packets late 10.0 ms) | dropouts of 20
+  ms or more 1 (65.0 ms) | packets lost 2 late 1 duplicate 4 | sender
+  restarts 1`: the audio and the silence given to the sound card in that
+  second, the silence split by cause (only causes with some), silence
+  under way (`, silence under way 7.0 ms`, when a run has not ended), the
+  dropouts that ended (runs of silence of at least the library's
+  threshold, 20 ms, not counting start-up silence) with their total time,
+  and the packets the receiver counted lost, late and duplicate and the
+  sender restarts, as differences over the second (the old `lost` and
+  `late` of the line stay totals). The playing part is left out when
+  nothing is played (no `--play`); the packet part is always there. On
+  standard error, each dropout gets a line when it ends, `Dropout at
+  12.500 s: 45.0 ms of silence, packets missing.` (seconds since the
+  command began playing; the cause is one of `not started`, `packets
+  missing`, `packets late`, `playout jumped`, `sender restarted`,
+  `stopped`), and `N runs of silence were not listed: ...` if the log
+  was overwritten before it was read (the counts still include them). At
+  exit, a line of totals: `Played: 58.0 s of audio and 2.0 s of silence
+  (...); 2 dropouts of 20 ms or more, 1850.0 ms in all; packets 9 lost, 3
+  late, 0 duplicate; sender 1 restart.` (`Counted: packets ...` without a
+  sound card). The status line has no documented format in this README
+  before this; there is no machine-readable mode. New:
+  `Player::device_rate` in `paradiso-audio`.
 - Documentation: `net::link_kind` on macOS has now been run with Wi-Fi
   alone and with the wired adapter alone (see `docs/STATUS.md`); tethers,
   tunnels, bridges and built-in Ethernet are still untried.
