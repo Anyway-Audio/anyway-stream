@@ -34,15 +34,32 @@ const SYNC_LOG_INTERVAL: i8 = -3;
 /// Followers may measure delay once a second.
 const DELAY_LOG_INTERVAL: i8 = 0;
 
-/// Announce flags: the time is on the PTP timescale and the UTC offset is valid.
-const FLAGS_ANNOUNCE: u16 = 0x0008 | 0x0004;
+/// Announce flag: the time is on the PTP timescale (TAI). Second octet of
+/// flagField, bit 3 (1588-2008 Table 20; TO VERIFY).
+const FLAG_PTP_TIMESCALE: u16 = 0x0008;
+/// Announce flag: the UTC offset announced is known to be right. Second
+/// octet of flagField, bit 2 (1588-2008 Table 20; TO VERIFY).
+const FLAG_UTC_OFFSET_VALID: u16 = 0x0004;
+/// Announce flags as this clock has always sent them; the tests compare
+/// against it.
+#[cfg(test)]
+const FLAGS_ANNOUNCE: u16 = FLAG_PTP_TIMESCALE | FLAG_UTC_OFFSET_VALID;
 /// TAI − UTC, unchanged since 2017.
 const UTC_OFFSET_S: i16 = 37;
-/// clockClass for a clock that may be master but has no outside reference.
+/// clockClass for a clock that may be master but has no outside reference:
+/// the worst class that may still be master, 255 being slave-only
+/// (1588-2008 Table 5, "default"; TO VERIFY).
 const CLASS_DEFAULT: u8 = 248;
+/// clockAccuracy "unknown" (1588-2008 Table 6; TO VERIFY).
 const ACCURACY_UNKNOWN: u8 = 0xfe;
+/// offsetScaledLogVariance when it has not been measured: the largest.
 const VARIANCE_UNKNOWN: u16 = 0xffff;
+/// timeSource INTERNAL_OSCILLATOR (1588-2008 Table 7; TO VERIFY).
 const TIME_SOURCE_INTERNAL_OSCILLATOR: u8 = 0xa0;
+
+/// priority1 and priority2 of a clock of last resort: the largest, so that
+/// any clock that is configured at all outranks it.
+pub const LAST_RESORT_PRIORITY: u8 = 255;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ClockConfig {
@@ -54,6 +71,41 @@ pub struct ClockConfig {
     /// default to 128, so a higher number makes this a clock of last resort.
     pub priority1: u8,
     pub priority2: u8,
+    /// Whether to announce the UTC offset (TAI − UTC, 37 s) as valid
+    /// (currentUtcOffsetValid). Set it only when the time served came from
+    /// a clock that is itself kept to UTC, such as a system clock that NTP
+    /// keeps; otherwise followers are told not to trust the offset.
+    pub utc_offset_valid: bool,
+}
+
+impl ClockConfig {
+    /// A clock that serves only when it hears no other master, and yields
+    /// to any that it does hear: priority1 and priority2 are
+    /// [`LAST_RESORT_PRIORITY`], and it describes itself as an
+    /// unsynchronised clock (class 248, accuracy and variance unknown,
+    /// internal oscillator). Ties between two such clocks go to the lower
+    /// identity. `utc_offset_valid` is as for
+    /// [`ClockConfig::utc_offset_valid`]. Cannot fail.
+    pub fn last_resort(domain: u8, identity: PortIdentity, utc_offset_valid: bool) -> Self {
+        ClockConfig {
+            domain,
+            identity,
+            master_capable: true,
+            priority1: LAST_RESORT_PRIORITY,
+            priority2: LAST_RESORT_PRIORITY,
+            utc_offset_valid,
+        }
+    }
+
+    /// The flags this clock's Announce carries: never traceable, never a
+    /// leap second.
+    fn announce_flags(&self) -> u16 {
+        if self.utc_offset_valid {
+            FLAG_PTP_TIMESCALE | FLAG_UTC_OFFSET_VALID
+        } else {
+            FLAG_PTP_TIMESCALE
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,7 +325,7 @@ impl OrdinaryClock {
             self.announce_sequence = self.announce_sequence.wrapping_add(1);
             let header = self.header(
                 ptp::ANNOUNCE,
-                FLAGS_ANNOUNCE,
+                self.config.announce_flags(),
                 self.announce_sequence,
                 ANNOUNCE_LOG_INTERVAL,
             );
@@ -367,7 +419,23 @@ mod tests {
             master_capable,
             priority1,
             priority2: 128,
+            utc_offset_valid: true,
         }
+    }
+
+    fn identity(last: u8) -> PortIdentity {
+        config(last, true, 128).identity
+    }
+
+    /// What a master sends first: its Announce, header and body.
+    fn first_announce(clock: &mut OrdinaryClock) -> (Header, Announce) {
+        assert!(clock.poll(0).is_empty());
+        let due = clock.poll(LISTEN_NS);
+        let (header, message) = ptp::parse(&due[0].bytes).unwrap();
+        let Message::Announce(announce) = message else {
+            panic!("expected Announce first")
+        };
+        (header, announce)
     }
 
     /// Clocks on one network segment sharing a simulated local timebase.
@@ -512,6 +580,91 @@ mod tests {
         assert_eq!(
             grandmaster,
             Some(ClockIdentity([0x02, 0x11, 0x22, 0xff, 0xfe, 0, 0, 9]))
+        );
+    }
+
+    #[test]
+    fn a_last_resort_master_announces_255_248_fe_ffff_255_a0() {
+        for (valid, flags) in [(false, 0x0008), (true, 0x0008 | 0x0004)] {
+            let config = ClockConfig::last_resort(0, identity(1), valid);
+            let mut master = OrdinaryClock::new(config, ClockModel::fixed(0, 0));
+            let (header, announce) = first_announce(&mut master);
+            // ptpTimescale, and currentUtcOffsetValid only when the host
+            // says so; never traceable, never a leap second.
+            assert_eq!(header.flags, flags, "utc_offset_valid {valid}");
+            assert_eq!(
+                (
+                    announce.priority1,
+                    announce.clock_class,
+                    announce.clock_accuracy,
+                    announce.variance,
+                    announce.priority2,
+                    announce.time_source,
+                ),
+                (255, 248, 0xfe, 0xffff, 255, 0xa0)
+            );
+            assert_eq!((announce.steps_removed, announce.utc_offset), (0, 37));
+            assert_eq!(announce.grandmaster, identity(1).clock);
+        }
+    }
+
+    #[test]
+    fn it_yields_to_the_avio_description() {
+        // As measured (docs/hardware-testing.md): priority 249/120,
+        // class 248; identity made up.
+        let mut avio_config = config(200, true, 249);
+        avio_config.priority2 = 120;
+        let avio = OrdinaryClock::new(avio_config, ClockModel::fixed(0, 7_000_000_000_000));
+        let last_resort = OrdinaryClock::new(
+            ClockConfig::last_resort(0, identity(1), false),
+            ClockModel::fixed(0, 1_000_000_000_000),
+        );
+        // The last resort is serving before the AVIO appears.
+        let mut network = Network::new(vec![last_resort, avio]);
+        network.running[1] = false;
+        network.run(5.0);
+        assert_eq!(network.role(0), Role::Master);
+        network.running[1] = true;
+        network.run(12.0);
+        assert_eq!(
+            (network.role(0), network.role(1)),
+            (Role::Follower, Role::Master)
+        );
+        assert!(network.clocks[0].status().locked());
+        assert!((network.time(0) - network.time(1)).abs() < 100);
+    }
+
+    #[test]
+    fn two_last_resort_clocks_split_on_identity_only() {
+        let mut low = OrdinaryClock::new(
+            ClockConfig::last_resort(0, identity(1), false),
+            ClockModel::fixed(0, 1_000_000_000_000),
+        );
+        let mut high = OrdinaryClock::new(
+            ClockConfig::last_resort(0, identity(2), true),
+            ClockModel::fixed(0, 5_000_000_000_000),
+        );
+        // Everything that ranks them is equal but the identity.
+        let (_, a) = first_announce(&mut low);
+        let (_, b) = first_announce(&mut high);
+        let (a, b) = (a.rank(), b.rank());
+        assert_eq!((a.0, a.1, a.2, a.3, a.4), (b.0, b.1, b.2, b.3, b.4));
+        assert!(a.5 < b.5);
+
+        let mut network = Network::new(vec![
+            OrdinaryClock::new(
+                ClockConfig::last_resort(0, identity(2), true),
+                ClockModel::fixed(0, 5_000_000_000_000),
+            ),
+            OrdinaryClock::new(
+                ClockConfig::last_resort(0, identity(1), false),
+                ClockModel::fixed(0, 1_000_000_000_000),
+            ),
+        ]);
+        network.run(12.0);
+        assert_eq!(
+            (network.role(0), network.role(1)),
+            (Role::Follower, Role::Master)
         );
     }
 

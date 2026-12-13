@@ -186,6 +186,9 @@ impl PtpService {
             master_capable: options.grandmaster,
             priority1: options.priority1,
             priority2: 128,
+            // As this has always announced it; whether the system clock is
+            // kept to UTC is not asked yet.
+            utc_offset_valid: true,
         };
         // If this becomes grandmaster with nothing to carry on from, it
         // serves the system clock's idea of the time.
@@ -312,6 +315,7 @@ mod tests {
             master_capable: false,
             priority1: 255,
             priority2: 128,
+            utc_offset_valid: true,
         };
         let shared = Arc::new(Shared {
             clock: Mutex::new(OrdinaryClock::new(config, own_time)),
