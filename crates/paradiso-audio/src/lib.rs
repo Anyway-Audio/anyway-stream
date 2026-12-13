@@ -13,6 +13,10 @@ use paradiso::playout::{LinkOffset, OffsetStep, Playout};
 use paradiso::resample::TAPS;
 use paradiso::ring::RingReader;
 
+pub mod mixer;
+
+pub use mixer::{feed_state, FeedConfig, FeedId, FeedState, Mixer, MixerCommand};
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 fn device_name(device: &cpal::Device) -> String {
@@ -146,22 +150,22 @@ pub fn list_devices() -> Result<()> {
 /// What the playout loop is doing, readable from another thread.
 #[derive(Default)]
 pub struct PlayerStats {
-    correction_ppb: AtomicI64,
-    error_us: AtomicI64,
-    resyncs: AtomicU64,
+    pub(crate) correction_ppb: AtomicI64,
+    pub(crate) error_us: AtomicI64,
+    pub(crate) resyncs: AtomicU64,
     /// Smallest gap seen between the last frame a block needed and the
     /// newest frame received, in microseconds; negative means silence was
     /// played. `i64::MAX` when no block has run since it was last read.
-    margin_us: AtomicI64,
+    pub(crate) margin_us: AtomicI64,
     /// Frames played as silence because they had not arrived.
-    underrun_frames: AtomicU64,
+    pub(crate) underrun_frames: AtomicU64,
     /// The link offset in use, in microseconds; 0 while the card is still
     /// being learned.
-    offset_us: AtomicI64,
+    pub(crate) offset_us: AtomicI64,
     /// Times the offset had to be raised.
-    offset_raises: AtomicU64,
+    pub(crate) offset_raises: AtomicU64,
     /// Runs of lost audio played, faded at their edges.
-    gaps: AtomicU64,
+    pub(crate) gaps: AtomicU64,
 }
 
 impl PlayerStats {

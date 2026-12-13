@@ -1,0 +1,717 @@
+//! Several received streams played on one output, each on chosen channels.
+//!
+//! [`Mixer::render`] is what a sound card's callback runs: once per block it
+//! plays every feed as [`crate::start_playback`] plays its one stream, and
+//! sums each into the output channels its map names. It needs no sound card,
+//! so it can be driven block by block from a test.
+//!
+//! Feeds come and go through a channel of [`MixerCommand`]s. Everything a
+//! feed needs is set aside by [`feed_state`] before it is sent, and a feed
+//! that is done with is sent back out on the retired channel rather than
+//! dropped, so the callback takes no lock and, once running, asks for no
+//! memory and frees none. The channels are `std::sync::mpsc::sync_channel`s:
+//! sending and receiving on a bounded channel asks for no memory.
+
+use std::fmt;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+use std::sync::Arc;
+
+use paradiso::clock::{ClockModel, ClockSource, MediaClock};
+use paradiso::playout::{LinkOffset, OffsetStep, Playout};
+use paradiso::resample::TAPS;
+use paradiso::ring::RingReader;
+
+use crate::{PlayerStats, RESERVED_FRAMES};
+
+/// The most feeds one mixer plays; another is refused.
+pub const MAX_FEEDS: usize = 64;
+
+/// How long a feed takes to fade in or out, and a channel taken over by
+/// another feed to fade out.
+const FADE_MS: u32 = 10;
+
+/// What a feed plays and where.
+pub struct FeedConfig {
+    pub reader: RingReader,
+    pub clock: Arc<dyn ClockSource>,
+    /// How late packets are running, in frames (see
+    /// [`crate::start_playback`]).
+    pub running_late: Arc<AtomicU32>,
+    pub media: MediaClock,
+    pub link_offset: LinkOffset,
+    pub stream_channels: usize,
+    /// For each stream channel, the output channel it feeds, or `None`.
+    pub map: Vec<Option<u16>>,
+}
+
+/// Names a feed to the mixer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FeedId(pub u32);
+
+/// What a mixer is told between blocks.
+#[derive(Debug)]
+pub enum MixerCommand {
+    /// Starts playing a feed. One whose id is already playing, one beyond
+    /// [`MAX_FEEDS`], or one made for another device is retired at once.
+    Add(FeedId, Box<FeedState>),
+    /// Fades a feed out and then retires it.
+    Remove(FeedId),
+}
+
+/// A feed made ready to play: its configuration and all the memory it
+/// will need. Made by [`feed_state`], outside the sound card's callback.
+pub struct FeedState {
+    id: Option<FeedId>,
+    reader: RingReader,
+    clock: Arc<dyn ClockSource>,
+    running_late: Arc<AtomicU32>,
+    media: MediaClock,
+    link_offset: LinkOffset,
+    stream_channels: usize,
+    map: Vec<Option<u16>>,
+    device_channels: usize,
+    device_rate: u32,
+    rate_ratio: f64,
+    playout: Playout,
+    scratch: Vec<f32>,
+    model: Option<ClockModel>,
+    /// The newest frame received as of the block before, to tell a stream
+    /// that is late from one that has stopped.
+    last_newest: Option<u32>,
+    stats: Arc<PlayerStats>,
+    /// Frames in a fade.
+    fade_frames: u32,
+    /// The feed's gain, in frames of a fade: 0 is silent, `fade_frames`
+    /// full.
+    level: u32,
+    /// Whether the feed has played audio, and so is fading in.
+    started: bool,
+    /// Whether the feed is fading out, to be retired.
+    removing: bool,
+    /// Each stream channel's own gain, in frames of a fade: a channel
+    /// another feed has taken fades to nothing.
+    channel_levels: Vec<u32>,
+    channel_taken: Vec<bool>,
+}
+
+impl FeedState {
+    /// What the feed is doing, readable from another thread.
+    pub fn stats(&self) -> Arc<PlayerStats> {
+        self.stats.clone()
+    }
+
+    /// The id it was added under, once it has been sent to a mixer.
+    pub fn id(&self) -> Option<FeedId> {
+        self.id
+    }
+
+    /// Runs one block of the feed's playout into its scratch space: the
+    /// per-block logic of [`crate::start_playback`]'s callback, unchanged.
+    /// Returns false when there is nothing to play yet (no clock, or the
+    /// card still being learned).
+    fn play(&mut self, frames: usize, play_local: i64, ahead: i64) -> bool {
+        let media = self.media;
+        let stream_channels = self.stream_channels;
+        // If the clock is being updated this instant, the last answer
+        // is as good.
+        // A clock that has gone away is carried on from the
+        // last it gave; before the first, there is nothing to play to.
+        if let Some(Some(latest)) = self.clock.try_clock() {
+            self.model = Some(latest);
+        }
+        let Some(model) = self.model else {
+            return false;
+        };
+        // What the card needs before audio can be late: its delay to
+        // playing this block, the block, and the resampler's reach
+        // ahead.
+        let block = (frames as f64 * self.rate_ratio).ceil() as u32;
+        let delay = (ahead as f64 * media.sample_rate as f64 / 1e9).ceil() as u32;
+        let card = delay + block + (TAPS / 2) as u32;
+        match self.link_offset.before_block(card, block) {
+            OffsetStep::Settling => return false,
+            OffsetStep::Play { raised } => {
+                if raised {
+                    self.playout.restart();
+                }
+            }
+        }
+        // Packets that come in bunches need more than the card does.
+        if self
+            .link_offset
+            .cover_network(self.running_late.load(Ordering::Relaxed))
+        {
+            self.playout.restart();
+        }
+        let offset = self.link_offset.frames();
+        let (frame, fraction) = media.position(model.ptp_ns(play_local));
+        let target = (media.timestamp(frame).wrapping_sub(offset), fraction);
+
+        self.scratch.resize(frames * stream_channels, 0.0);
+        self.playout
+            .render(&mut self.reader, target, &mut self.scratch);
+        let newest = self.reader.head();
+        let shared = &self.stats;
+        shared
+            .underrun_frames
+            .store(self.reader.underrun_frames(), Ordering::Relaxed);
+        if let (Some(newest), Some((next, _))) = (newest, self.playout.position()) {
+            let needed = next.wrapping_add((TAPS / 2) as u32);
+            let margin = newest.wrapping_sub(needed) as i32;
+            let margin_us = margin as i64 * 1_000_000 / media.sample_rate as i64;
+            shared.margin_us.fetch_min(margin_us, Ordering::Relaxed);
+            // Late while the stream keeps arriving: move the offset
+            // rather than play part of every block as silence.
+            let arrived = newest.wrapping_sub(self.last_newest.unwrap_or(newest));
+            self.last_newest = Some(newest);
+            if self.link_offset.after_block(margin, arrived, block) {
+                self.playout.restart();
+            }
+        }
+        let offset_us = self.link_offset.frames() as i64 * 1_000_000 / media.sample_rate as i64;
+        shared.offset_us.store(offset_us, Ordering::Relaxed);
+        shared
+            .offset_raises
+            .store(self.link_offset.raises() as u64, Ordering::Relaxed);
+
+        let s = self.playout.stats();
+        shared
+            .correction_ppb
+            .store((s.correction_ppm * 1e3) as i64, Ordering::Relaxed);
+        let error_us = s.error_frames * 1e6 / media.sample_rate as f64;
+        shared.error_us.store(error_us as i64, Ordering::Relaxed);
+        shared.resyncs.store(s.resyncs, Ordering::Relaxed);
+        shared.gaps.store(s.gaps, Ordering::Relaxed);
+        // Its first audio is playing: from here it fades in.
+        if newest.is_some() {
+            self.started = true;
+        }
+        true
+    }
+
+    /// Adds the block just played into `data` by the map, at the feed's
+    /// and each channel's gain, moving the fades on a frame at a time.
+    fn mix_into(&mut self, data: &mut [f32]) {
+        let fade = self.fade_frames as f32;
+        for (out, source) in data
+            .chunks_exact_mut(self.device_channels)
+            .zip(self.scratch.chunks_exact(self.stream_channels))
+        {
+            let feed_gain = self.level as f32 / fade;
+            for (channel, (sample, target)) in source.iter().zip(&self.map).enumerate() {
+                if let Some(target) = target {
+                    let gain = feed_gain * (self.channel_levels[channel] as f32 / fade);
+                    out[*target as usize] += *sample * gain;
+                }
+            }
+            if self.removing {
+                self.level = self.level.saturating_sub(1);
+            } else if self.level < self.fade_frames {
+                self.level += 1;
+            }
+            for (level, taken) in self.channel_levels.iter_mut().zip(&self.channel_taken) {
+                if *taken {
+                    *level = level.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    /// Whether it has faded out after being removed.
+    fn finished(&self) -> bool {
+        self.removing && self.level == 0
+    }
+}
+
+impl fmt::Debug for FeedState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FeedState")
+            .field("id", &self.id)
+            .field("stream_channels", &self.stream_channels)
+            .field("map", &self.map)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Makes a feed ready to send to a mixer for a device of `device_channels`
+/// channels at `device_rate`, setting aside all the memory it will need.
+/// Refuses a map that names a channel the device does not have.
+pub fn feed_state(
+    config: FeedConfig,
+    device_rate: u32,
+    device_channels: usize,
+) -> Result<Box<FeedState>, String> {
+    let FeedConfig {
+        reader,
+        clock,
+        running_late,
+        media,
+        link_offset,
+        stream_channels,
+        map,
+    } = config;
+    if stream_channels == 0 {
+        return Err("a stream has to have at least one channel".into());
+    }
+    if map.len() != stream_channels {
+        return Err(format!(
+            "the map has {} entries for a stream of {stream_channels} channels",
+            map.len()
+        ));
+    }
+    for (channel, target) in map.iter().enumerate() {
+        if let Some(target) = target.filter(|t| *t as usize >= device_channels) {
+            return Err(format!(
+                "stream channel {channel} is mapped to output channel {target}, \
+                 but the device has {device_channels} channels"
+            ));
+        }
+    }
+    let stats = Arc::new(PlayerStats::default());
+    stats.margin_us.store(i64::MAX, Ordering::Relaxed);
+    let fade_frames = (device_rate * FADE_MS / 1000).max(1);
+    let model = clock.clock();
+    Ok(Box::new(FeedState {
+        id: None,
+        reader,
+        clock,
+        running_late,
+        media,
+        link_offset,
+        stream_channels,
+        device_channels,
+        device_rate,
+        rate_ratio: media.sample_rate as f64 / device_rate as f64,
+        playout: Playout::new(stream_channels, media.sample_rate, device_rate),
+        scratch: Vec::with_capacity(RESERVED_FRAMES * stream_channels),
+        model,
+        last_newest: None,
+        stats,
+        fade_frames,
+        level: 0,
+        started: false,
+        removing: false,
+        channel_levels: vec![fade_frames; map.len()],
+        channel_taken: vec![false; map.len()],
+        map,
+    }))
+}
+
+/// Plays up to [`MAX_FEEDS`] feeds onto one output, each by its map.
+pub struct Mixer {
+    device_channels: usize,
+    device_rate: u32,
+    commands: Receiver<MixerCommand>,
+    retired: SyncSender<Box<FeedState>>,
+    // Boxed so that a feed comes and goes as the box it was made in: the
+    // callback neither makes nor frees one.
+    #[allow(clippy::vec_box)]
+    feeds: Vec<Box<FeedState>>,
+    /// Feeds done with that the retired channel had no room for yet,
+    /// oldest first.
+    #[allow(clippy::vec_box)]
+    retiring: Vec<Box<FeedState>>,
+}
+
+impl Mixer {
+    /// A mixer for a device of `device_channels` channels at
+    /// `device_rate`. Commands come in on `commands`; feeds it is done
+    /// with, removed or refused, go out on `retired`, to be dropped by
+    /// whoever receives them.
+    pub fn new(
+        device_channels: usize,
+        device_rate: u32,
+        commands: Receiver<MixerCommand>,
+        retired: SyncSender<Box<FeedState>>,
+    ) -> Mixer {
+        Mixer {
+            device_channels,
+            device_rate,
+            commands,
+            retired,
+            feeds: Vec::with_capacity(MAX_FEEDS),
+            retiring: Vec::with_capacity(MAX_FEEDS),
+        }
+    }
+
+    /// Fills `data` (interleaved, the device's channel count) with every
+    /// feed's audio. `play_local_ns` is the local time at which the
+    /// block's first frame reaches the converter, `ahead_ns` how long from
+    /// now that is. Takes no lock, and asks for no memory and frees none
+    /// for blocks of up to the reserved size.
+    pub fn render(&mut self, data: &mut [f32], play_local_ns: i64, ahead_ns: i64) {
+        self.send_retired();
+        // A refused feed has to have somewhere to wait if the retired
+        // channel is full, so commands wait while there is no room.
+        while self.retiring.len() < self.retiring.capacity() {
+            match self.commands.try_recv() {
+                Ok(MixerCommand::Add(id, feed)) => self.add(id, feed),
+                Ok(MixerCommand::Remove(id)) => {
+                    if let Some(feed) = self.feeds.iter_mut().find(|f| f.id == Some(id)) {
+                        feed.removing = true;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        data.fill(0.0);
+        let frames = data.len() / self.device_channels;
+        for feed in &mut self.feeds {
+            if feed.play(frames, play_local_ns, ahead_ns) && feed.started {
+                feed.mix_into(data);
+            }
+        }
+
+        let mut index = 0;
+        while index < self.feeds.len() {
+            if self.feeds[index].finished() && self.retiring.len() < self.retiring.capacity() {
+                let feed = self.feeds.remove(index);
+                self.retire(feed);
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    fn add(&mut self, id: FeedId, mut feed: Box<FeedState>) {
+        feed.id = Some(id);
+        if self.feeds.len() >= MAX_FEEDS
+            || feed.device_channels != self.device_channels
+            || feed.device_rate != self.device_rate
+            || self.feeds.iter().any(|f| f.id == Some(id))
+        {
+            self.retire(feed);
+            return;
+        }
+        // A later feed takes any channel it names from the feeds before.
+        for other in &mut self.feeds {
+            for (channel, target) in other.map.iter().enumerate() {
+                if target.is_some() && feed.map.contains(target) {
+                    other.channel_taken[channel] = true;
+                }
+            }
+        }
+        self.feeds.push(feed);
+    }
+
+    /// Sends a feed out, or keeps it to send on a later block, behind any
+    /// already waiting. The caller makes sure there is room to keep it.
+    fn retire(&mut self, feed: Box<FeedState>) {
+        if !self.retiring.is_empty() {
+            self.retiring.push(feed);
+            return;
+        }
+        if let Err(TrySendError::Full(feed) | TrySendError::Disconnected(feed)) =
+            self.retired.try_send(feed)
+        {
+            self.retiring.push(feed);
+        }
+    }
+
+    fn send_retired(&mut self) {
+        while !self.retiring.is_empty() {
+            let feed = self.retiring.remove(0);
+            if let Err(TrySendError::Full(feed) | TrySendError::Disconnected(feed)) =
+                self.retired.try_send(feed)
+            {
+                self.retiring.insert(0, feed);
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::TAU;
+    use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+
+    use paradiso::clock::ClockModel;
+    use paradiso::ring::{ring, RingWriter};
+    use paradiso::stream_clock::SharedStreamClock;
+
+    const RATE: u32 = 48_000;
+    /// 10 ms: a whole number of cycles of both test tones.
+    const BLOCK: usize = 480;
+    const BLOCK_NS: i64 = 10_000_000;
+    const AHEAD_NS: i64 = 5_000_000;
+    /// 50 ms: well beyond what this card needs.
+    const OFFSET: u32 = 2400;
+    const PTP_START: i64 = 1_797_000_000_000_000_000;
+    const MEDIA: MediaClock = MediaClock {
+        sample_rate: RATE,
+        offset: 0,
+    };
+    /// Blocks for a new feed to learn the card (200 ms) and fade in.
+    const SETTLED: usize = 40;
+
+    /// A sender of a cosine, writing a ring as packets would.
+    struct Tone {
+        writer: RingWriter,
+        channels: usize,
+        freq: f64,
+        level: f32,
+        next: i64,
+    }
+
+    impl Tone {
+        fn write_until(&mut self, end: i64) {
+            let mut samples = Vec::new();
+            for frame in self.next..end {
+                let cycles = frame.rem_euclid(RATE as i64) as f64 * self.freq / RATE as f64;
+                let sample = (cycles * TAU).cos() as f32 * self.level;
+                samples.extend(std::iter::repeat_n(sample, self.channels));
+            }
+            if !samples.is_empty() {
+                self.writer.put(MEDIA.timestamp(self.next), &samples);
+            }
+            self.next = self.next.max(end);
+        }
+    }
+
+    /// A mixer driven as a sound card would drive it, with exact timing.
+    struct Bench {
+        mixer: Mixer,
+        commands: SyncSender<MixerCommand>,
+        retired: Receiver<Box<FeedState>>,
+        clock: Arc<SharedStreamClock>,
+        tones: Vec<Tone>,
+        device_channels: usize,
+        block: i64,
+        /// What each output channel played.
+        out: Vec<Vec<f32>>,
+    }
+
+    impl Bench {
+        fn new(device_channels: usize) -> Self {
+            Self::with_retired(device_channels, 128)
+        }
+
+        fn with_retired(device_channels: usize, retired_capacity: usize) -> Self {
+            let (commands, command_rx) = sync_channel(128);
+            let (retired_tx, retired) = sync_channel(retired_capacity);
+            let clock = Arc::new(SharedStreamClock::new());
+            clock.publish(Some(ClockModel::fixed(0, PTP_START)));
+            Bench {
+                mixer: Mixer::new(device_channels, RATE, command_rx, retired_tx),
+                commands,
+                retired,
+                clock,
+                tones: Vec::new(),
+                device_channels,
+                block: 0,
+                out: vec![Vec::new(); device_channels],
+            }
+        }
+
+        fn now_frame(&self) -> i64 {
+            MEDIA.frame(PTP_START + self.block * BLOCK_NS)
+        }
+
+        fn config(&mut self, freq: f64, level: f32, map: Vec<Option<u16>>) -> FeedConfig {
+            let channels = map.len();
+            let (writer, reader) = ring(channels, RATE as usize);
+            self.tones.push(Tone {
+                writer,
+                channels,
+                freq,
+                level,
+                next: self.now_frame(),
+            });
+            FeedConfig {
+                reader,
+                clock: self.clock.clone(),
+                running_late: Arc::new(AtomicU32::new(0)),
+                media: MEDIA,
+                link_offset: LinkOffset::fixed(RATE, OFFSET),
+                stream_channels: channels,
+                map,
+            }
+        }
+
+        fn add(&mut self, id: u32, freq: f64, level: f32, map: Vec<Option<u16>>) {
+            let config = self.config(freq, level, map);
+            let feed = feed_state(config, RATE, self.device_channels).unwrap();
+            self.commands
+                .try_send(MixerCommand::Add(FeedId(id), feed))
+                .unwrap();
+        }
+
+        fn remove(&mut self, id: u32) {
+            self.commands
+                .try_send(MixerCommand::Remove(FeedId(id)))
+                .unwrap();
+        }
+
+        fn run(&mut self, blocks: usize) {
+            let mut data = vec![0.0f32; BLOCK * self.device_channels];
+            for _ in 0..blocks {
+                let local = self.block * BLOCK_NS;
+                let now = self.now_frame();
+                for tone in &mut self.tones {
+                    tone.write_until(now);
+                }
+                // Whatever the buffer held before must not come out.
+                data.fill(1.0);
+                self.mixer.render(&mut data, local + AHEAD_NS, AHEAD_NS);
+                for (channel, out) in self.out.iter_mut().enumerate() {
+                    out.extend(data.iter().skip(channel).step_by(self.device_channels));
+                }
+                self.block += 1;
+            }
+        }
+    }
+
+    /// The amplitude of a tone of freq Hz in samples that hold a whole
+    /// number of its cycles.
+    fn amplitude(samples: &[f32], freq: f64) -> f64 {
+        let (mut re, mut im) = (0.0, 0.0);
+        for (n, sample) in samples.iter().enumerate() {
+            let phase = n as f64 * freq / RATE as f64 * TAU;
+            re += *sample as f64 * phase.cos();
+            im += *sample as f64 * phase.sin();
+        }
+        2.0 * (re * re + im * im).sqrt() / samples.len() as f64
+    }
+
+    fn db(amplitude: f64) -> f64 {
+        20.0 * amplitude.log10()
+    }
+
+    fn largest_step(samples: &[f32]) -> f32 {
+        samples
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn two_feeds_play_on_their_own_channels() {
+        let mut bench = Bench::new(4);
+        bench.add(1, 1000.0, 0.5, vec![Some(0), Some(1)]);
+        bench.add(2, 2000.0, 0.25, vec![Some(2), Some(3)]);
+        bench.run(SETTLED + 20);
+        for (channel, out) in bench.out.iter().enumerate() {
+            let last = &out[out.len() - 10 * BLOCK..];
+            let (mine, level, other) = if channel < 2 {
+                (1000.0, 0.5, 2000.0)
+            } else {
+                (2000.0, 0.25, 1000.0)
+            };
+            let error = db(amplitude(last, mine)) - db(level);
+            assert!(error.abs() < 0.1, "channel {channel}: {error} dB off");
+            let crosstalk = db(amplitude(last, other));
+            assert!(crosstalk < -100.0, "channel {channel}: {crosstalk} dB");
+        }
+    }
+
+    #[test]
+    fn a_removed_feed_fades_and_is_retired() {
+        let mut bench = Bench::new(2);
+        bench.add(1, 1000.0, 0.5, vec![Some(0)]);
+        bench.run(SETTLED);
+        let start = bench.out[0].len();
+        bench.remove(1);
+        bench.run(3);
+        let out = &bench.out[0];
+        let own = largest_step(&out[start - BLOCK..start]);
+        assert!(own > 0.05, "the tone was not playing: {own}");
+        let fade = largest_step(&out[start - 1..start + BLOCK]);
+        let allowed = own + 1.0 / 480.0 + 1e-6;
+        assert!(
+            fade <= allowed,
+            "step of {fade} in the fade, {allowed} allowed"
+        );
+        assert!(
+            out[start + BLOCK..].iter().all(|s| *s == 0.0),
+            "sound after the fade"
+        );
+        let feed = bench.retired.try_recv().expect("the feed was not retired");
+        assert_eq!(feed.id(), Some(FeedId(1)));
+    }
+
+    #[test]
+    fn adding_a_feed_does_not_disturb_another() {
+        let mut alone = Bench::new(2);
+        alone.add(1, 1000.0, 0.5, vec![Some(0)]);
+        alone.run(30);
+        alone.run(SETTLED + 20);
+
+        let mut joined = Bench::new(2);
+        joined.add(1, 1000.0, 0.5, vec![Some(0)]);
+        joined.run(30);
+        joined.add(2, 2000.0, 0.25, vec![Some(1)]);
+        joined.run(SETTLED + 20);
+
+        assert!(amplitude(&alone.out[0][alone.out[0].len() - BLOCK..], 1000.0) > 0.4);
+        let other = &joined.out[1];
+        assert!(amplitude(&other[other.len() - BLOCK..], 2000.0) > 0.2);
+        assert!(alone.out[0] == joined.out[0], "feed A's channel changed");
+    }
+
+    #[test]
+    fn a_later_feed_takes_the_channel() {
+        let mut both = Bench::new(1);
+        both.add(1, 1000.0, 0.5, vec![Some(0)]);
+        both.run(SETTLED);
+        let start = both.out[0].len();
+        both.add(2, 2000.0, 0.25, vec![Some(0)]);
+        both.run(SETTLED + 20);
+
+        // What the second feed plays on its own, added at the same moment.
+        let mut second = Bench::new(1);
+        second.run(SETTLED);
+        second.add(2, 2000.0, 0.25, vec![Some(0)]);
+        second.run(SETTLED + 20);
+
+        let out = &both.out[0];
+        assert!(amplitude(&out[start - BLOCK..start], 1000.0) > 0.4);
+        let error = db(amplitude(&out[out.len() - 10 * BLOCK..], 2000.0)) - db(0.25);
+        assert!(error.abs() < 0.1, "second feed {error} dB off");
+        assert!(
+            out[start + BLOCK..] == second.out[0][start + BLOCK..],
+            "the first feed is still heard 10 ms after the second was added"
+        );
+    }
+
+    #[test]
+    fn a_map_beyond_the_device_is_refused() {
+        let mut bench = Bench::new(4);
+        let config = bench.config(1000.0, 0.5, vec![Some(0), Some(4)]);
+        let error = feed_state(config, RATE, 4).unwrap_err();
+        assert!(error.contains("output channel 4"), "{error}");
+    }
+
+    #[test]
+    fn a_65th_feed_is_retired_at_once() {
+        let mut bench = Bench::new(2);
+        for id in 0..65 {
+            bench.add(id, 1000.0, 0.1, vec![Some(0)]);
+        }
+        bench.run(1);
+        let feed = bench.retired.try_recv().expect("nothing retired");
+        assert_eq!(feed.id(), Some(FeedId(64)));
+        assert!(bench.retired.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_retired_feed_waits_for_room_rather_than_being_dropped() {
+        let mut bench = Bench::with_retired(2, 1);
+        bench.add(1, 1000.0, 0.5, vec![Some(0)]);
+        bench.add(2, 2000.0, 0.25, vec![Some(1)]);
+        bench.run(SETTLED);
+        bench.remove(1);
+        bench.remove(2);
+        bench.run(2);
+        let first = bench.retired.try_recv().expect("nothing retired");
+        assert!(bench.retired.try_recv().is_err(), "the channel holds one");
+        bench.run(1);
+        let second = bench.retired.try_recv().expect("the second was lost");
+        let mut ids = [first.id(), second.id()];
+        ids.sort_by_key(|id| id.map(|FeedId(n)| n));
+        assert_eq!(ids, [Some(FeedId(1)), Some(FeedId(2))]);
+    }
+}
