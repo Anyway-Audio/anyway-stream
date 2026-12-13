@@ -50,7 +50,7 @@ use paradiso::clock::{ClockModel, ClockSource};
 use paradiso::send_session::SendSession;
 
 use crate::line::InputFeed;
-use crate::main_thread::Superseded;
+use crate::main_thread::{Prime, Superseded};
 use crate::rules::Stopped;
 
 #[cfg(target_os = "macos")]
@@ -1133,6 +1133,56 @@ fn enter_real_time(shared: &Shared) {
 }
 
 #[cfg(target_os = "macos")]
+/// The time the real-time loop is paced by: the host's clock, or a test's.
+pub trait Pace {
+    /// Local nanoseconds now.
+    fn now(&self) -> i64;
+    /// Waits until local time `at` (not at all once it has passed).
+    fn sleep_until(&self, at: i64);
+}
+
+#[cfg(target_os = "macos")]
+/// The host's clock.
+struct HostTime;
+
+#[cfg(target_os = "macos")]
+impl Pace for HostTime {
+    fn now(&self) -> i64 {
+        local_now_ns()
+    }
+
+    fn sleep_until(&self, at: i64) {
+        net::sleep_until(at);
+    }
+}
+
+#[cfg(target_os = "macos")]
+/// One pass of the real-time loop, then the engine's tick. With no send it
+/// waits for the next millisecond of its own (`next_tick`). With sends, each
+/// sends what is due: the first waits for its packet's time, and the rest
+/// are due by then, since every send reaches the engine primed (see
+/// [`Prime`](crate::main_thread::Prime)): a send whose first packet were
+/// timed here would hold the pass until the end of the packet after the
+/// next, three milliseconds after the last tick, past the card's input lead.
+pub fn pace_and_tick<C: CardIo, S: Sending>(
+    engine: &mut Engine<C, S>,
+    time: &impl Pace,
+    next_tick: &mut i64,
+) -> Result<(), Stale> {
+    if !engine.sending() {
+        time.sleep_until(*next_tick);
+        *next_tick += TICK_NS;
+        let now = time.now();
+        if now - *next_tick > 10 * TICK_NS {
+            *next_tick = now + TICK_NS;
+        }
+    } else {
+        engine.send_all();
+    }
+    engine.tick(time.now())
+}
+
+#[cfg(target_os = "macos")]
 /// The real-time thread: runs the engine each millisecond until told to
 /// stop or the card is lost. `sends` take the first send slots before it
 /// starts. Sends are dropped here, after it leaves real-time scheduling, so
@@ -1152,19 +1202,7 @@ pub fn run_engine(
     let mut next_tick = local_now_ns() + TICK_NS;
     while !shared.stop.load(Ordering::Relaxed) {
         take_commands(&mut engine, &commands, &mut back);
-        if !engine.sending() {
-            net::sleep_until(next_tick);
-            next_tick += TICK_NS;
-            let now = local_now_ns();
-            if now - next_tick > 10 * TICK_NS {
-                next_tick = now + TICK_NS;
-            }
-        } else {
-            // The first send waits for its packet's time; the rest are due
-            // at the same moment.
-            engine.send_all();
-        }
-        if engine.tick(local_now_ns()).is_err() {
+        if pace_and_tick(&mut engine, &HostTime, &mut next_tick).is_err() {
             if let Some(stopped) = reattach(&mut engine, &shared) {
                 shared.note_stopped(stopped);
                 break;
@@ -1280,6 +1318,29 @@ impl Session for ReceiveSession {
     }
 }
 
+impl Prime for SendSlot {
+    /// Its first packet, silent, sent from the main thread (see [`Prime`]).
+    fn prime(&mut self) {
+        self.session.send_next(&mut Silence);
+    }
+}
+
+/// A packet of silence.
+struct Silence;
+
+impl paradiso::send_session::PacketSource for Silence {
+    fn fill(
+        &mut self,
+        frame: i64,
+        _: &ClockModel,
+        _: &paradiso::clock::MediaClock,
+        samples: &mut [f32],
+    ) -> i64 {
+        samples.fill(0.0);
+        frame
+    }
+}
+
 impl Superseded for SendSlot {
     fn leave_announced(&mut self) {
         self.session.leave_announced();
@@ -1292,6 +1353,7 @@ mod tests {
     use paradiso::ring::{ring, RingWriter};
     use paradiso::send_session::FRAMES_PER_PACKET;
     use std::cell::RefCell;
+    use std::rc::Rc;
     use std::sync::mpsc::sync_channel;
 
     const PTP_NOW: i64 = 1_797_000_000_000_000_000;
@@ -1356,6 +1418,8 @@ mod tests {
         delays_after: Option<(u32, u32)>,
         /// Calls of its tick.
         ticks: u64,
+        /// The local time of each call of its tick.
+        tick_times: Vec<u64>,
     }
 
     /// The Mac card's input lead and output lag, the fake card's by default.
@@ -1379,6 +1443,7 @@ mod tests {
                     delays: (lead, lag),
                     delays_after: None,
                     ticks: 0,
+                    tick_times: Vec::new(),
                 }),
             }
         }
@@ -1424,8 +1489,10 @@ mod tests {
         fn output_lag(&self) -> u32 {
             self.state.borrow().delays.1
         }
-        fn tick(&self, _: u64) {
-            self.state.borrow_mut().ticks += 1;
+        fn tick(&self, now_local_ns: u64) {
+            let mut state = self.state.borrow_mut();
+            state.ticks += 1;
+            state.tick_times.push(now_local_ns);
         }
         fn frame_at(&self, local_ns: i64) -> f64 {
             match self.state.borrow().line {
@@ -2710,5 +2777,319 @@ mod tests {
             }
             assert_eq!(bench.shared.sends[slot].silent.load(Ordering::Relaxed), 0);
         }
+    }
+
+    /// A test's clock: sleeping moves it on.
+    struct FakeTime(Rc<Cell<i64>>);
+
+    impl Pace for FakeTime {
+        fn now(&self) -> i64 {
+            self.0.get()
+        }
+        fn sleep_until(&self, at: i64) {
+            self.0.set(self.0.get().max(at));
+        }
+    }
+
+    /// A send timed as the library's `SendSession` times one, on a test's
+    /// clock: its first packet is the one from the packet boundary after the
+    /// time it is first asked for, sent once that packet's last frame is
+    /// due; each later one a packet on. Asking for a packet not yet due waits
+    /// (moves the clock on) until it is.
+    struct TimedSend {
+        clock: Rc<Cell<i64>>,
+        model: ClockModel,
+        outputs: Vec<u16>,
+        /// The first frame of its next packet, once its first was timed.
+        frame: Option<i64>,
+        sent: u64,
+    }
+
+    impl TimedSend {
+        fn new(clock: &Rc<Cell<i64>>, model: ClockModel, outputs: &[u16]) -> TimedSend {
+            TimedSend {
+                clock: clock.clone(),
+                model,
+                outputs: outputs.to_vec(),
+                frame: None,
+                sent: 0,
+            }
+        }
+
+        /// When the packet from `frame` is due.
+        fn due(&self, frame: i64) -> i64 {
+            self.model
+                .local_ns(MEDIA.ptp_ns(frame + FRAMES_PER_PACKET as i64))
+        }
+
+        /// The first frame of the first packet, asked for at `now`.
+        fn first(&self, now: i64) -> i64 {
+            let frame = MEDIA.frame(self.model.ptp_ns(now));
+            let packet = FRAMES_PER_PACKET as i64;
+            frame - frame.rem_euclid(packet) + packet
+        }
+
+        /// Primed off the real-time thread at the clock's time; gives when
+        /// that is done (its first packet sent), the time from which it can
+        /// be handed over.
+        fn primed(mut self) -> (TimedSend, i64) {
+            self.prime();
+            let first = self.frame.unwrap() - FRAMES_PER_PACKET as i64;
+            let done = self.due(first);
+            (self, done)
+        }
+    }
+
+    impl Sending for TimedSend {
+        fn send_next(&mut self, cutter: &Cutter<'_>) -> u64 {
+            let now = self.clock.get();
+            let frame = match self.frame {
+                Some(frame) => frame,
+                None => self.first(now),
+            };
+            let due = self.due(frame);
+            if due > now {
+                self.clock.set(due);
+            }
+            let mut samples = vec![0.0f32; FRAMES_PER_PACKET as usize * self.outputs.len()];
+            cutter
+                .cut(&self.outputs)
+                .fill(frame, &self.model, &MEDIA, &mut samples);
+            self.frame = Some(frame + FRAMES_PER_PACKET as i64);
+            self.sent += 1;
+            self.sent
+        }
+    }
+
+    impl Prime for TimedSend {
+        /// As `SendSlot`'s: its first packet, on the main thread, whose
+        /// wait does not hold the real-time thread's clock.
+        fn prime(&mut self) {
+            let first = self.first(self.clock.get());
+            self.frame = Some(first + FRAMES_PER_PACKET as i64);
+            self.sent += 1;
+        }
+    }
+
+    /// The card, a feed on inputs 1-2 and a test's clock, paced as the
+    /// real-time loop paces it.
+    struct Paced {
+        bench: Bench<TimedSend>,
+        model: ClockModel,
+        sender: Sender,
+        clock: Rc<Cell<i64>>,
+        next_tick: i64,
+    }
+
+    impl Paced {
+        /// Locked, the feed heard, no send yet.
+        fn new() -> Paced {
+            let model = model(0.0);
+            let capacity = Capacity { feeds: 1, sends: 3 };
+            let mut bench: Bench<TimedSend> =
+                Bench::on(FakeCard::new(6, 4), Clock::Fixed(model), capacity);
+            let (writer, reader) = ring(2, 48_000);
+            let mut sender = Sender::new(writer, MEDIA);
+            bench.command(ToEngine::Feed {
+                slot: 0,
+                feed: feed(0, reader, MEDIA),
+            });
+            bench.settle(Some((&mut sender, &model)));
+            bench.run(20, Some((&mut sender, &model)));
+            bench.engine.card.take_writes();
+            bench.engine.card.state.borrow_mut().tick_times.clear();
+            let clock = Rc::new(Cell::new(bench.now));
+            let next_tick = bench.now + TICK_NS;
+            Paced {
+                bench,
+                model,
+                sender,
+                clock,
+                next_tick,
+            }
+        }
+
+        fn send(&self, outputs: &[u16]) -> TimedSend {
+            TimedSend::new(&self.clock, self.model, outputs)
+        }
+
+        /// One pass of the real-time loop, the stream keeping up.
+        fn pass(&mut self) {
+            self.sender.run_to(&self.model, self.clock.get());
+            let time = FakeTime(self.clock.clone());
+            pace_and_tick(&mut self.bench.engine, &time, &mut self.next_tick).unwrap();
+        }
+
+        fn passes(&mut self, n: usize) {
+            for _ in 0..n {
+                self.pass();
+            }
+        }
+
+        /// Passes until the clock has reached `at`.
+        fn until(&mut self, at: i64) {
+            while self.clock.get() < at {
+                self.pass();
+            }
+        }
+
+        /// A send primed now (as the main thread primes it), handed over
+        /// once its first packet has gone.
+        fn add_primed(&mut self, slot: usize, send: TimedSend) {
+            let (send, done) = send.primed();
+            self.until(done);
+            self.bench.command(ToEngine::Send { slot, send });
+        }
+
+        /// The gaps between the engine's ticks since last asked.
+        fn tick_gaps(&self) -> Vec<i64> {
+            let times = std::mem::take(&mut self.bench.engine.card.state.borrow_mut().tick_times);
+            times
+                .windows(2)
+                .map(|w| w[1] as i64 - w[0] as i64)
+                .collect()
+        }
+
+        /// Every frame written since last asked, each exactly once and none
+        /// missed; the feed heard on inputs 1-2 in each. Gives how many.
+        fn written_whole(&self) -> usize {
+            let rows = self.bench.rows();
+            for pair in rows.windows(2) {
+                assert_eq!(
+                    pair[1].0,
+                    pair[0].0 + 1,
+                    "a hole or a frame again after {}",
+                    pair[0].0
+                );
+            }
+            for (frame, row) in &rows {
+                let ts = self.bench.heard(*frame, MEDIA);
+                assert_eq!(row[..2], [value(ts, 0), value(ts, 1)], "card frame {frame}");
+            }
+            rows.len()
+        }
+    }
+
+    #[test]
+    fn a_send_handed_over_unprimed_holds_a_pass_three_milliseconds_and_the_inputs_lose_them() {
+        // The cause of the hole the live run found: a send's first packet
+        // comes due at the end of the packet after the one under way.
+        let mut p = Paced::new();
+        let a = p.send(&[0, 1]);
+        p.add_primed(0, a);
+        p.passes(50);
+        p.tick_gaps();
+        p.passes(5);
+        p.written_whole();
+        let end = p.bench.engine.next_in.unwrap();
+        let b = p.send(&[2, 3]);
+        p.bench.command(ToEngine::Send { slot: 1, send: b });
+        p.passes(1);
+        // A waits to its packet's time, 1 ms; then B's first packet is the
+        // one from the next boundary, due 2 ms after that.
+        let gaps = p.tick_gaps();
+        assert_eq!(gaps[gaps.len() - 1], 3 * MS, "{gaps:?}");
+        assert!(gaps[..gaps.len() - 1].iter().all(|&g| g == MS));
+        // 3 ms is the card's whole input lead (144 frames): the pass finds
+        // the card at the frame it had written to, and begins again a lead
+        // ahead, so those 144 frames are never written.
+        assert!(p.bench.rows().is_empty());
+        assert_eq!(p.bench.engine.next_in, Some(end + 144));
+        p.passes(5);
+        assert_eq!(p.bench.rows()[0].0, end + 144);
+        let gaps = p.tick_gaps();
+        assert!(gaps.iter().all(|&g| g == MS), "{gaps:?}");
+    }
+
+    #[test]
+    fn a_primed_send_added_while_a_feed_and_a_send_run_moves_no_tick_and_leaves_no_hole() {
+        let mut p = Paced::new();
+        let a = p.send(&[0, 1]);
+        p.add_primed(0, a);
+        p.passes(50);
+        p.tick_gaps();
+        let frames = p.written_whole();
+        assert!(frames > 2_000, "{frames}");
+        let end = p.bench.engine.next_in.unwrap();
+        // B is primed and handed over while A and the feed run.
+        let b = p.send(&[2, 3]);
+        p.add_primed(1, b);
+        p.passes(50);
+        let gaps = p.tick_gaps();
+        assert!(gaps.iter().all(|&g| g == MS), "{gaps:?}");
+        let rows = p.bench.rows();
+        assert_eq!(rows[0].0, end);
+        for pair in rows.windows(2) {
+            assert_eq!(pair[1].0, pair[0].0 + 1);
+        }
+        // Both send a packet a pass, on time.
+        let sends = &p.bench.engine.sends;
+        let a_sent = sends[0].as_ref().unwrap().sent;
+        let b_sent = sends[1].as_ref().unwrap().sent;
+        assert!(a_sent > 100 && b_sent >= 50, "{a_sent} {b_sent}");
+        let due = |send: &TimedSend| send.due(send.frame.unwrap() - FRAMES_PER_PACKET as i64);
+        let now = p.clock.get();
+        assert_eq!(due(sends[0].as_ref().unwrap()), now);
+        assert_eq!(due(sends[1].as_ref().unwrap()), now);
+    }
+
+    #[test]
+    fn a_send_removed_moves_no_tick_and_leaves_no_hole() {
+        let mut p = Paced::new();
+        let (a, b) = (p.send(&[0, 1]), p.send(&[2, 3]));
+        p.add_primed(0, a);
+        p.add_primed(1, b);
+        p.passes(50);
+        p.tick_gaps();
+        p.written_whole();
+        let end = p.bench.engine.next_in.unwrap();
+        // One of two, then the last: the loop goes back to its own
+        // millisecond.
+        p.bench.command(ToEngine::Unsend(1));
+        p.passes(50);
+        let gaps = p.tick_gaps();
+        assert!(gaps.iter().all(|&g| g == MS), "{gaps:?}");
+        p.bench.command(ToEngine::Unsend(0));
+        p.passes(50);
+        let gaps = p.tick_gaps();
+        assert!(gaps.iter().all(|&g| (0..=MS).contains(&g)), "{gaps:?}");
+        let rows = p.bench.rows();
+        assert_eq!(rows[0].0, end);
+        for pair in rows.windows(2) {
+            assert_eq!(pair[1].0, pair[0].0 + 1);
+        }
+        assert!(matches!(
+            p.bench.returned.try_recv(),
+            Ok(Returned::Send { slot: 1, .. })
+        ));
+        assert!(matches!(
+            p.bench.returned.try_recv(),
+            Ok(Returned::Send { slot: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn the_first_send_takes_the_pace_from_the_loop_without_a_late_tick_or_a_hole() {
+        // With no send the loop keeps its own millisecond; the first send
+        // added, primed, paces it from then on.
+        let mut p = Paced::new();
+        p.passes(50);
+        let gaps = p.tick_gaps();
+        assert!(gaps.iter().all(|&g| g == MS), "{gaps:?}");
+        p.written_whole();
+        let end = p.bench.engine.next_in.unwrap();
+        // Primed half way between two of the loop's own ticks.
+        p.clock.set(p.clock.get() + MS / 2);
+        let a = p.send(&[0, 1]);
+        p.add_primed(0, a);
+        p.passes(50);
+        let gaps = p.tick_gaps();
+        assert!(gaps.iter().all(|&g| (0..=MS).contains(&g)), "{gaps:?}");
+        let rows = p.bench.rows();
+        assert_eq!(rows[0].0, end);
+        for pair in rows.windows(2) {
+            assert_eq!(pair[1].0, pair[0].0 + 1);
+        }
+        assert!(p.bench.engine.sends[0].as_ref().unwrap().sent >= 50);
     }
 }

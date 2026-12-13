@@ -1156,46 +1156,71 @@ that; at 60 s it adds send D of outputs 2 and 1 (a swapped pair, fed nowhere)
 and removes it at 65 s; at `--grow-at` it adds send C from outputs 9-10.
 Each action is printed with the time, and a plain status line once a second.
 
-Run once on Wi-Fi, domain 100, the card at 4 in, 4 out, with
+Run on Wi-Fi, domain 100, the card at 4 in, 4 out, with
 `bench loop --steps24 --play 1-4 --expect 1-2:1-2 --seconds 60` started
-10 s in:
+10 s in. The first run found a hole at every send added (below); this is
+the run after the fix:
 
 - PTP took the card from this Mac's clock 6 s in (one resync, before the
-  bench); feed A was given A's new description and received from 6.2 s.
+  bench); feed A was given A's new description and received from 6.1 s.
   From then to the grow, resyncs stayed 1 and feed A read lost 0, late 0.
-- The bench: `frames exact 2167254 zero 2125 wrong 712669 (stray 712669),
-  round trip 480`. Every wrong frame was a stray one, and all of them fall
-  between an "added feed B" line and the next "removed feed B" (B's own
-  audio arriving on inputs 3-4, which the bench was not told of); outside
-  those three 5 s spans there were 0 wrong. Removing feed B, removing send B
-  and removing send D did not disturb inputs 1-2.
-- **Each send added made a 3 ms gap.** At each of the four sends added
-  while the bench ran (B three times, D once) the card's input fell about
-  155 frames short ("input frames missing" 0, 156, 310, 465, 621) and the
-  bench saw about 155 frames of zero on inputs 1-2 (1,504 zero before the
-  first lock, 621 after it); once the owner's input lead read -26 frames.
-  Removing anything made no gap. The likely cause, from reading the code and
-  not from a run: a new send's first `send_next` on the real-time thread
-  waits for its own first packet's time, after the first send of the pass
-  has already waited for its own, which can hold the pass for a few
-  milliseconds. Not fixed here.
-- Send D sent 4,938 packets in its 5 s (from outputs 2 and 1, in that
-  order); feed A read lost 0, late 0 throughout, and the bench's frames on
-  inputs 1-2 stayed exact apart from the one gap at D's add.
+- The bench: `frames exact 2166172 zero 1504 wrong 713348 (stray 713348),
+  round trip 480`, owner input lead at least 89 frames, card input frames
+  missing 0 at the end. The 1,504 zero frames are all before the first lock,
+  as in every run; after it there was none. Every wrong frame was a stray
+  one, and all of them fall between an "added feed B" line and the next
+  "removed feed B" (B's own audio arriving on inputs 3-4, which the bench
+  was not told of); outside those three 5 s spans there were 0 wrong. Adding
+  and removing send B three times, feed B three times and send D once did
+  not disturb inputs 1-2.
+- Send D sent 4,981 packets in its 5 s (from outputs 2 and 1, in that
+  order).
 
-**The card's grow.** At 72 s, after the bench had ended (so that a size
-change, for which Core Audio rebuilds the device, could not disturb its
-count), with send A and feed A running, the example added send C on outputs
-9-10 to the card of 4 outputs. The card was attached again with 10 outputs
-227 ms after the request, and `add_send` returned at 235 ms. The card's
-memory, read afresh every 10 ms (148 reads, the longest gap between them
-15 ms), named this process as the owner at every read: the claim was kept
-well inside the 2 s after which an owner's claim goes stale, so no
+**Fixed: a send added made a 3 ms hole.** In the first run each of the
+four sends added while the bench ran (B three times, D once) cost the
+card's input about 155 frames ("input frames missing" 0, 156, 310, 465,
+621; 621 zero frames on inputs 1-2 after the lock; once the owner's lead
+read -26 frames). The cause: the real-time loop sends what is due and then
+ticks the card, the first send of a pass waiting for its packet's time. A
+send's first packet is the one from the packet boundary after the moment it
+is first asked for, sent when that packet's last frame is due. Handed to
+the loop just after a tick at T, the running send waited to T+1 ms, and the
+new one was then asked for its first packet, due at T+3 ms: the next tick
+came 3 ms (144 frames, the card's whole input lead) after the last, plus
+the new send's first announcement and the pass's own work, about 3.2 ms in
+all. A pass that finds the card past what it had written begins again a
+lead ahead, so the whole stall, about 155 frames, was never written (the
+lead of -26: the card 170 frames, 3.5 ms, past the owner's last write when
+the bench looked). Now each send is primed on the bridge's main thread
+before it is handed over: its first packet (silent) and first announcement
+are sent there, so its next packet is due within a packet, by the time the
+running sends' is, and the loop never waits for it. Tests with a fake card
+and sends timed as the library times them show the 3 ms pass and the
+144-frame hole for a send handed over unprimed, and none (every tick 1 ms
+apart, every frame written once) for a primed send added, a send removed,
+and the first send taking the pace from the loop's own millisecond.
+
+**The card's grow.** At 72 s, after the bench had ended, with send A and
+feed A running, the example added send C on outputs 9-10 to the card of 4
+outputs. The card was attached again with 10 outputs 225 ms after the
+request (227 ms in the first run), and `add_send` returned at 228 ms. The
+card's memory, read afresh every 10 ms (146 reads, the longest gap between
+them 13 ms), named this process as the owner at every read: the claim was
+kept well inside the 2 s after which an owner's claim goes stale, so no
 keep-alive during the grow is needed. The bridge told "card changed" then
 "attached again: 4 in, 10 out"; the line settled again (resyncs 2) and was
 locked about 3 s after the request; feed A read lost 0, late 0 through it,
-and send C sent 4,748 packets before it was removed. The card was then set
-back to 16 in, 16 out, with no owner.
+and send C sent 4,755 packets before it was removed.
+
+**A grow while a program plays and records.** A second, short run grew the
+card the same way (10 s in) while `bench loop --steps24 --play 1-2` ran:
+the bench kept its device. Core Audio announced the new stream layout, the
+bench's output buffer became 10 channels, one callback came 351 ms late
+and the card's sample time jumped 16,322 frames (340 ms). Inputs 1-2 read
+zero for 1.7 s (the rebuild, then the line settling again on PTP) and were
+exact again from then to the end, with 0 wrong. The grow took 238 ms, the
+claim again kept at every read. The card was then set back to 16 in, 16
+out, with no owner.
 
 **Giving up the lock wait.** `paradiso --interface <Wi-Fi address> --domain
 100 card --receive "Nobody Here@1-2"` (the default policy: no

@@ -54,7 +54,7 @@ pub const REOPEN_MOST_WAIT_NS: i64 = 30_000_000_000;
 pub trait Network {
     type Session: Session;
     /// One send, as the real-time thread drives it.
-    type Send: Superseded;
+    type Send: Superseded + Prime;
     /// Whether there is a PTP service at all.
     fn has_ptp(&self) -> bool;
     /// The PTP service's model, while it is locked.
@@ -112,6 +112,19 @@ pub trait Superseded {
     /// carries the same session id as the newer announcement, and could
     /// make a receiver drop that.
     fn leave_announced(&mut self);
+}
+
+/// A send about to be handed to the real-time thread.
+pub trait Prime {
+    /// Sends its first packet now, off the real-time thread (silent; with
+    /// its first announcement), so that its next packet is due within a
+    /// packet of now. A send's first packet comes due at the end of the
+    /// packet after the one under way when it is first asked for: up to two
+    /// packets on. Asked for there, the real-time thread would wait that
+    /// long in one pass, past the card's input lead (see
+    /// [`pace_and_tick`](crate::rt::pace_and_tick)). Takes up to two
+    /// packets' time.
+    fn prime(&mut self);
 }
 
 /// A stream refused, and what it was refused under.
@@ -500,6 +513,14 @@ impl<N: Network> Main<N> {
         std::mem::take(&mut self.to_tell)
     }
 
+    /// Hands send `send` to the real-time thread for `slot`, primed first
+    /// (see [`Prime`]) so that it never holds a pass waiting for its first
+    /// packet.
+    fn hand_send(&mut self, slot: usize, mut send: N::Send) {
+        send.prime();
+        self.tell(ToEngine::Send { slot, send });
+    }
+
     /// Hands a command to the real-time thread: now if the queue has room,
     /// else on a later pass, after those before it.
     pub fn tell(&mut self, command: ToEngine<N::Send>) {
@@ -697,7 +718,7 @@ impl<N: Network> Main<N> {
                     host.description = Some(description);
                     host.error = None;
                     any = true;
-                    self.tell(ToEngine::Send { slot, send });
+                    self.hand_send(slot, send);
                 }
                 Err(error) => {
                     host.error = Some(error.clone());
@@ -744,7 +765,7 @@ impl<N: Network> Main<N> {
                 Ok((send, description)) => {
                     host.description = Some(description);
                     host.error = None;
-                    self.tell(ToEngine::Send { slot, send });
+                    self.hand_send(slot, send);
                 }
                 Err(error) => {
                     host.error = Some(error);
@@ -906,7 +927,7 @@ impl<N: Network> Main<N> {
                     .open_send(&host.spec, with_ptp, model)
                     .map_err(BridgeError::Send)?;
                 host.description = Some(description);
-                self.tell(ToEngine::Send { slot, send });
+                self.hand_send(slot, send);
             }
         }
         self.next_send += 1;
@@ -1221,11 +1242,19 @@ mod tests {
     struct FakeSend {
         left_announced: Rc<Cell<bool>>,
         withdrawn: Rc<Cell<bool>>,
+        /// Primed before it was handed over.
+        primed: bool,
     }
 
     impl Superseded for FakeSend {
         fn leave_announced(&mut self) {
             self.left_announced.set(true);
+        }
+    }
+
+    impl Prime for FakeSend {
+        fn prime(&mut self) {
+            self.primed = true;
         }
     }
 
@@ -1342,6 +1371,7 @@ mod tests {
             let send = FakeSend {
                 left_announced: Rc::default(),
                 withdrawn: Rc::default(),
+                primed: false,
             };
             let channels = spec.outputs.len() as u16;
             Ok((
@@ -1509,6 +1539,7 @@ mod tests {
         FakeSend {
             left_announced: Rc::default(),
             withdrawn: withdrawn.clone(),
+            primed: false,
         }
     }
 
@@ -1950,6 +1981,49 @@ mod tests {
         b.pass(locked + 5 * S);
         assert_eq!(b.sent(), ["send 1"]);
         assert_eq!(b.main.net.send_opens.len(), 2);
+    }
+
+    /// The sends handed to the real-time thread since last asked: (slot,
+    /// primed).
+    fn handed(b: &Bench) -> Vec<(usize, bool)> {
+        std::iter::from_fn(|| b.commands.try_recv().ok())
+            .filter_map(|command| match command {
+                ToEngine::Send { slot, send } => Some((slot, send.primed)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_send_reaches_the_real_time_thread_primed() {
+        // Added while running, on the clock in force.
+        let net = FakeNet {
+            ptp: ptp(true, 1_000.0),
+            ..FakeNet::default()
+        };
+        let capacity = Capacity { feeds: 0, sends: 2 };
+        let mut b = host_bench(net, CardClock::Ptp, capacity);
+        b.main.add_send(send_of("Out", &[2, 3])).unwrap();
+        assert_eq!(handed(&b), [(0, true)]);
+        // Opened once a clock comes (a takeover: reopened), and waiting for
+        // a lock lost.
+        let net = FakeNet {
+            ptp: ptp(false, 0.0),
+            ..FakeNet::default()
+        };
+        let mut b = host_bench(net, CardClock::Waiting, capacity);
+        b.main.add_send(send_of("A", &[0, 1])).unwrap();
+        b.main.net.ptp = ptp(true, 1_000.0);
+        for s in 0..4 {
+            b.pass(T0 + s * S);
+        }
+        assert_eq!(handed(&b), [(0, true)]);
+        b.main.net.ptp = ptp(false, 0.0);
+        b.main.add_send(send_of("B", &[2, 3])).unwrap();
+        b.pass(T0 + 4 * S);
+        b.main.net.ptp = ptp(true, 1_000.0);
+        b.pass(T0 + 5 * S);
+        assert_eq!(handed(&b), [(1, true)]);
     }
 
     #[test]
@@ -2394,6 +2468,7 @@ mod tests {
         let old = FakeSend {
             left_announced: left.clone(),
             withdrawn: Rc::default(),
+            primed: false,
         };
         b.back.try_send(superseded(old)).ok().unwrap();
         b.pass(T0 + S + 1);
@@ -2430,6 +2505,7 @@ mod tests {
         let old = FakeSend {
             left_announced: left.clone(),
             withdrawn: Rc::default(),
+            primed: false,
         };
         b.back.try_send(superseded(old)).ok().unwrap();
         b.pass(T0 + SENDS_BACK_NS + 1);
@@ -2462,6 +2538,7 @@ mod tests {
         let old = FakeSend {
             left_announced: left.clone(),
             withdrawn: withdrawn.clone(),
+            primed: false,
         };
         b.back.try_send(superseded(old)).ok().unwrap();
         b.pass(T0 + SENDS_BACK_NS + 1);
@@ -2493,6 +2570,7 @@ mod tests {
             .try_send(superseded(FakeSend {
                 left_announced: Rc::default(),
                 withdrawn: Rc::default(),
+                primed: false,
             }))
             .ok()
             .unwrap();

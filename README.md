@@ -162,8 +162,8 @@ too noisy for the card to follow and sends stayed silent. The card's shared
 memory is open to every local user account (mode 0666), so it is for
 single-user Macs for now. The bridge between the card and the network is a
 library, `crates/paradiso-card-bridge`, that a host drives to add and remove
-streams while audio runs (proved on the card over Wi-Fi on 2026-12-13, with
-a 3 ms input gap each time a send is added). Not yet tried with a program other than a test client, or with
+streams while audio runs (proved on the card over Wi-Fi on 2026-12-13: a
+looped stream stayed bit-exact through every add and remove). Not yet tried with a program other than a test client, or with
 the AVIO playing a stream from the card. See
 [macos-driver/docs/sound-card.md](macos-driver/docs/sound-card.md).
 
