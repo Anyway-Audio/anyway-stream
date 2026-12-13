@@ -12,20 +12,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use paradiso::browse::{Browser, Lookup, StreamEvent, Via};
 use paradiso::clock::{ClockModel, MediaClock};
-use paradiso::discovery::{Directory, Event};
 use paradiso::follower::LockState;
 use paradiso::net::{self, local_now_ns};
 use paradiso::ordinary_clock::{ClockStatus, Role};
 use paradiso::playout::{LinkOffset, Playout};
 use paradiso::proto::dns;
 use paradiso::proto::ptp::ClockIdentity;
-use paradiso::proto::sap;
 use paradiso::proto::sdp::{RefClock, Sdp, StreamInfo};
 use paradiso::ptp_service::{PtpOptions, PtpService};
-use paradiso::ravenna::{RavennaBrowser, RavennaEvent};
 use paradiso::receive_session::{
-    ReadCursor, ReceiveOptions, ReceiveSession, Timing, NETWORK_ALLOWANCE_MS, STREAM_ALLOWANCE_MS,
+    ReadCursor, ReceiveOptions, ReceiveSession, Timing, Why, NETWORK_ALLOWANCE_MS,
+    STREAM_ALLOWANCE_MS,
 };
 use paradiso::resample::TAPS;
 use paradiso::send_session::{
@@ -366,6 +365,15 @@ fn ptp_line(status: &ClockStatus) -> String {
     }
 }
 
+/// The tool's words for why a stream is timed from its own packets.
+fn why_words(why: &Why) -> String {
+    match why {
+        Why::Asked => "--stream-clock".to_string(),
+        Why::NoLock => "no PTP lock in 15 s".to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// Waits for the PTP clock to have a time, reporting progress.
 fn wait_for_lock(ptp: &PtpService, seconds: u64) -> Option<ClockModel> {
     let give_up = local_now_ns() + seconds as i64 * 1_000_000_000;
@@ -394,74 +402,8 @@ fn wait_for_lock(ptp: &PtpService, seconds: u64) -> Option<ClockModel> {
 
 // ---------------------------------------------------------------- discover
 
-/// Where to look for streams.
-enum Lookup {
-    /// On the local network, with multicast: SAP announcements, and
-    /// multicast DNS for the sessions RAVENNA devices list.
-    Multicast,
-    /// By asking a DNS server for the sessions listed in a domain. Nothing
-    /// is sent to, or heard from, a multicast group.
-    Dns {
-        server: SocketAddrV4,
-        domain: String,
-    },
-}
-
-/// The ways streams are being looked for.
-struct Search {
-    sap: Option<std::net::UdpSocket>,
-    ravenna: Option<RavennaBrowser>,
-    directory: Directory,
-}
-
-impl Search {
-    fn start(interface: Ipv4Addr, lookup: &Lookup) -> Result<Self> {
-        let (sap, ravenna) = match lookup {
-            Lookup::Multicast => (
-                Some(net::open_receiver(
-                    sap::MULTICAST,
-                    sap::PORT,
-                    interface,
-                    true,
-                )?),
-                // Streams announced over SAP are still found without this.
-                RavennaBrowser::start(interface)
-                    .map_err(|error| eprintln!("Not looking for RAVENNA sessions: {error}"))
-                    .ok(),
-            ),
-            Lookup::Dns { server, domain } => (
-                None,
-                Some(RavennaBrowser::start_with_server(*server, domain)?),
-            ),
-        };
-        Ok(Search {
-            sap,
-            ravenna,
-            directory: Directory::new(),
-        })
-    }
-
-    /// Waits a moment for a SAP announcement, and says what it changed.
-    fn sap_event(&mut self) -> Result<Option<Event>> {
-        let Some(socket) = &self.sap else {
-            std::thread::sleep(Duration::from_millis(50));
-            return Ok(None);
-        };
-        let mut buf = [0u8; 4096];
-        match socket.recv_from(&mut buf) {
-            Ok((length, _)) => Ok(self.directory.handle_packet(&buf[..length], local_now_ns())),
-            Err(error) if net::is_timeout(&error) => Ok(None),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    fn ravenna_event(&self) -> Option<RavennaEvent> {
-        self.ravenna.as_ref().and_then(|r| r.next_event())
-    }
-}
-
 fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
-    let mut search = Search::start(interface, lookup)?;
+    let mut browser = start_browser(interface, lookup)?;
     match lookup {
         Lookup::Multicast => {
             eprintln!("Listening for SAP announcements and RAVENNA sessions for {seconds} s...")
@@ -472,31 +414,37 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
         ),
     }
     let mut ravenna_sessions: Vec<String> = Vec::new();
+    let mut events = Vec::new();
     let until = deadline(Some(seconds));
     while !stopped() && local_now_ns() < until {
-        match search.sap_event()? {
-            Some(Event::Added(session)) => {
-                for stream in &session.streams {
-                    println!("+ {stream}  from {}", session.origin);
-                }
-            }
-            Some(Event::Removed(session)) => println!("- \"{}\" withdrawn", session.name()),
-            None => {}
-        }
-        while let Some(event) = search.ravenna_event() {
+        browser.poll(&mut events)?;
+        for event in events.drain(..) {
             match event {
-                RavennaEvent::Added(session) => {
-                    for stream in &session.streams {
-                        println!(
-                            "+ {stream}  from {} (RAVENNA session \"{}\")",
-                            session.address, session.name
-                        );
-                    }
-                    if !ravenna_sessions.contains(&session.name) {
-                        ravenna_sessions.push(session.name);
+                StreamEvent::Found {
+                    stream,
+                    from,
+                    via: Via::Sap,
+                } => println!("+ {stream}  from {from}"),
+                StreamEvent::Found {
+                    stream,
+                    from,
+                    via: Via::Ravenna { session },
+                } => {
+                    println!("+ {stream}  from {from} (RAVENNA session \"{session}\")");
+                    if !ravenna_sessions.contains(&session) {
+                        ravenna_sessions.push(session);
                     }
                 }
-                RavennaEvent::Removed(name) => {
+                StreamEvent::Lost {
+                    name,
+                    via: Via::Sap,
+                    ..
+                } => println!("- \"{name}\" withdrawn"),
+                StreamEvent::Lost {
+                    name,
+                    via: Via::Ravenna { .. },
+                    ..
+                } => {
                     println!("- \"{name}\" withdrawn (RAVENNA session)");
                     ravenna_sessions.retain(|held| *held != name);
                 }
@@ -505,46 +453,40 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
     }
     eprintln!(
         "{} session(s) announced over SAP, {} listed by RAVENNA devices.",
-        search.directory.sessions().len(),
+        browser.sap_sessions(),
         ravenna_sessions.len()
     );
     Ok(())
 }
 
+/// Starts looking for streams, saying so when RAVENNA sessions cannot be
+/// looked for (streams announced over SAP are still found without that).
+fn start_browser(interface: Ipv4Addr, lookup: &Lookup) -> Result<Browser> {
+    let browser = Browser::start(interface, lookup)?;
+    if let Some(error) = browser.ravenna_unavailable() {
+        eprintln!("Not looking for RAVENNA sessions: {error}");
+    }
+    Ok(browser)
+}
+
 /// Looks for streams until one is named like `text`.
 fn find_stream(interface: Ipv4Addr, text: &str, lookup: &Lookup) -> Result<StreamInfo> {
-    let mut search = Search::start(interface, lookup)?;
-    let wanted = text.to_lowercase();
-    let mut listed: Vec<String> = Vec::new();
+    let mut browser = start_browser(interface, lookup)?;
+    let mut events = Vec::new();
     eprintln!("Looking for a stream named like \"{text}\" (up to 35 s)...");
     let until = deadline(Some(35));
     while !stopped() && local_now_ns() < until {
-        search.sap_event()?;
-        if let Some(stream) = search.directory.find(text) {
-            return Ok(stream.clone());
-        }
-        while let Some(event) = search.ravenna_event() {
-            let RavennaEvent::Added(session) = event else {
-                continue;
-            };
-            // A device may list a session under one name and describe
-            // its stream under another; either will do.
-            let by_session = session.name.to_lowercase().contains(&wanted);
-            let named = |s: &&StreamInfo| by_session || s.name.to_lowercase().contains(&wanted);
-            if let Some(stream) = session.streams.iter().find(named) {
-                return Ok(stream.clone());
-            }
-            listed.push(session.name);
+        browser.poll(&mut events)?;
+        events.clear();
+        if let Some(stream) = browser.find(text) {
+            return Ok(stream);
         }
     }
-    let mut heard: Vec<&str> = search
-        .directory
-        .sessions()
-        .iter()
-        .map(|s| s.name())
-        .collect();
-    heard.extend(listed.iter().map(String::as_str));
-    Err(format!("no stream named like \"{text}\" was found; heard: {heard:?}").into())
+    Err(format!(
+        "no stream named like \"{text}\" was found; heard: {:?}",
+        browser.heard()
+    )
+    .into())
 }
 
 /// Notices a stream whose packets have stopped arriving, which the
@@ -730,7 +672,9 @@ fn receive(
                 }
             }
         }
-        Timing::Stream { why } => eprintln!("Timing from the stream's own packets: {why}."),
+        Timing::Stream { why } => {
+            eprintln!("Timing from the stream's own packets: {}.", why_words(why))
+        }
     }
     if hold_delay && !stream_timed {
         eprintln!(
@@ -794,6 +738,8 @@ fn receive(
     let mut last_faded = 0u64;
     let mut last_raises = 0u64;
     let mut quiet = Quiet::default();
+    // A sound card's failure is said once, when it first appears.
+    let mut told_failure = false;
     // A clock that goes away is carried on from the last it gave.
     let mut held: Option<ClockModel> = None;
     let mut next_report = local_now_ns() + 1_000_000_000;
@@ -875,6 +821,10 @@ fn receive(
                 reading.advance(reader.head(), target, rate)
             }
         };
+        if let (false, Some(error)) = (told_failure, player.as_ref().and_then(|p| p.failed())) {
+            eprintln!("audio device: {error}");
+            told_failure = true;
+        }
         let now = local_now_ns();
         if let Some((from, frames)) = block {
             audio.resize(frames * channels, 0.0);
@@ -1288,6 +1238,19 @@ fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tool_keeps_its_words_for_why_the_stream_clock_is_used() {
+        assert_eq!(why_words(&Why::Asked), "--stream-clock");
+        assert_eq!(why_words(&Why::NoPtpNamed), "the stream names no PTP clock");
+        assert_eq!(why_words(&Why::NoLock), "no PTP lock in 15 s");
+        assert_eq!(
+            why_words(&Why::NoisyLock {
+                jitter_ns: 1_500_000.0
+            }),
+            "the PTP lock is too noisy (jitter 1.5 ms)"
+        );
+    }
 
     #[test]
     fn a_recording_cards_delay_grows_to_cover_late_packets_and_never_shrinks() {

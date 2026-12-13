@@ -3,12 +3,13 @@
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
+use paradiso::browse::{Browser, Lookup, StreamEvent, Via};
 use paradiso::clock::ClockModel;
 use paradiso::net;
 use paradiso::proto::pcm::Encoding;
 use paradiso::proto::sap::{self, SapPacket};
 use paradiso::proto::sdp::{RefClock, StreamInfo};
-use paradiso::receive_session::{ReceiveOptions, ReceiveSession, Timing};
+use paradiso::receive_session::{Health, ReceiveOptions, ReceiveSession, Timing, Why};
 use paradiso::send_session::{SendConfig, SendError, SendSession, Tone};
 
 /// The first interface with an address, or none on a machine without one.
@@ -58,9 +59,12 @@ fn a_session_stops_when_dropped() {
         },
     )
     .expect("the session starts");
-    assert!(
-        matches!(session.timing(), Timing::Stream { why } if why == "the stream names no PTP clock")
-    );
+    assert!(matches!(
+        session.timing(),
+        Timing::Stream {
+            why: Why::NoPtpNamed
+        }
+    ));
     assert!(session.stream_timed());
     assert!(!session.settled());
     assert_eq!(session.stats().packets, 0);
@@ -75,6 +79,18 @@ fn a_session_stops_when_dropped() {
     let mut audio = [1.0f32; 96];
     reader.read(0, &mut audio);
     assert!(audio.iter().all(|sample| *sample == 0.0));
+}
+
+#[test]
+fn a_session_reports_its_health() {
+    let Some(interface) = interface() else { return };
+    let stream = stream(interface, Ipv4Addr::new(239, 69, 250, 8));
+    let mut session = ReceiveSession::start(interface, &stream, None, ReceiveOptions::default())
+        .expect("the session starts");
+    assert_eq!(session.health(), Health::Running);
+    assert_eq!(session.last_packet_ns(), None);
+    session.stop();
+    assert_eq!(session.health(), Health::Stopped);
 }
 
 fn config(destination: Option<Ipv4Addr>, channels: u16) -> SendConfig {
@@ -117,6 +133,8 @@ fn a_tone_sent_is_received() {
 
     let stats = receiver.stats();
     assert!(stats.packets > 2500, "received {}", stats.packets);
+    let newest = receiver.last_packet_ns().expect("a packet arrived");
+    assert!(newest <= net::local_now_ns() && net::local_now_ns() - newest < 1_000_000_000);
     assert_eq!(stats.lost, 0);
     let mut reader = receiver.reader();
     let head = reader.head().expect("audio arrived");
@@ -230,4 +248,49 @@ fn a_stream_is_withdrawn_once_however_it_ends() {
     sender.withdraw();
     drop(sender);
     assert_eq!(withdrawals(&listener, "session withdrawn"), 3);
+}
+
+#[test]
+fn a_sent_stream_is_found_and_lost() {
+    let Some(interface) = interface() else { return };
+    let mut sender = SendSession::open(
+        interface,
+        SendConfig {
+            name: "browse test".to_string(),
+            ..config(Some(Ipv4Addr::new(239, 69, 250, 7)), 2)
+        },
+        None,
+        free_running(),
+    )
+    .expect("the sender opens");
+    let mut browser = Browser::start(interface, &Lookup::Multicast).expect("the browser starts");
+    let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
+    let mut events = Vec::new();
+
+    // The first packet announces the stream.
+    let began = Instant::now();
+    let mut found = false;
+    while !found && began.elapsed().as_secs_f64() < 3.0 {
+        sender.send_next(&mut tone);
+        browser.poll(&mut events).expect("the poll works");
+        found = events.iter().any(|event| {
+            matches!(event, StreamEvent::Found { stream, via: Via::Sap, .. }
+                if stream.name == "browse test")
+        });
+    }
+    assert!(found, "never found: {events:?}");
+    assert!(browser.find("browse").is_some());
+    assert!(browser.heard().contains(&"browse test".to_string()));
+
+    sender.withdraw();
+    events.clear();
+    let began = Instant::now();
+    let mut lost = false;
+    while !lost && began.elapsed().as_secs_f64() < 1.0 {
+        browser.poll(&mut events).expect("the poll works");
+        lost = events.iter().any(|event| {
+            matches!(event, StreamEvent::Lost { name, via: Via::Sap, .. } if name == "browse test")
+        });
+    }
+    assert!(lost, "never lost: {events:?}");
 }

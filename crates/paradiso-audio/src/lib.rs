@@ -1,17 +1,22 @@
 //! Sound card input and output through the system's audio API.
 
 use std::error::Error;
+use std::fmt::Display;
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, InputCallbackInfo, OutputCallbackInfo, SampleFormat, SizedSample, I24};
 use paradiso::capture::{self, CaptureReader};
 use paradiso::clock::{ClockSource, MediaClock};
 use paradiso::net::local_now_ns;
-use paradiso::playout::{LinkOffset, OffsetStep, Playout};
-use paradiso::resample::TAPS;
+use paradiso::playout::LinkOffset;
 use paradiso::ring::RingReader;
+
+pub mod mixer;
+
+pub use mixer::{feed_state, FeedConfig, FeedId, FeedState, Mixer, MixerCommand, MAX_FEEDS};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -146,22 +151,22 @@ pub fn list_devices() -> Result<()> {
 /// What the playout loop is doing, readable from another thread.
 #[derive(Default)]
 pub struct PlayerStats {
-    correction_ppb: AtomicI64,
-    error_us: AtomicI64,
-    resyncs: AtomicU64,
+    pub(crate) correction_ppb: AtomicI64,
+    pub(crate) error_us: AtomicI64,
+    pub(crate) resyncs: AtomicU64,
     /// Smallest gap seen between the last frame a block needed and the
     /// newest frame received, in microseconds; negative means silence was
     /// played. `i64::MAX` when no block has run since it was last read.
-    margin_us: AtomicI64,
+    pub(crate) margin_us: AtomicI64,
     /// Frames played as silence because they had not arrived.
-    underrun_frames: AtomicU64,
+    pub(crate) underrun_frames: AtomicU64,
     /// The link offset in use, in microseconds; 0 while the card is still
     /// being learned.
-    offset_us: AtomicI64,
+    pub(crate) offset_us: AtomicI64,
     /// Times the offset had to be raised.
-    offset_raises: AtomicU64,
+    pub(crate) offset_raises: AtomicU64,
     /// Runs of lost audio played, faded at their edges.
-    gaps: AtomicU64,
+    pub(crate) gaps: AtomicU64,
 }
 
 impl PlayerStats {
@@ -198,11 +203,20 @@ impl PlayerStats {
     }
 }
 
-/// A running output stream. Playback stops when this is dropped.
+/// A running output stream playing one feed. Playback stops when this is
+/// dropped.
 pub struct Player {
-    _stream: cpal::Stream,
+    output: Output,
     pub stats: Arc<PlayerStats>,
     pub description: String,
+}
+
+impl Player {
+    /// The last error the device reported, such as its being unplugged;
+    /// `None` while it is healthy.
+    pub fn failed(&self) -> Option<String> {
+        self.output.failed()
+    }
 }
 
 /// The largest block, in device frames, that space is set aside for. A
@@ -256,13 +270,39 @@ fn report(error: cpal::Error) {
     eprintln!("audio device: {error}");
 }
 
+/// The last error an output device reported, kept for its owner to read
+/// rather than printed. Written from the device's error callback, which
+/// is not the audio callback and may lock and allocate.
+#[derive(Clone, Default)]
+struct DeviceFailure(Arc<Mutex<Option<String>>>);
+
+impl DeviceFailure {
+    fn record(&self, error: impl Display) {
+        let text = error.to_string();
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(text);
+    }
+
+    /// The last error reported, or `None` while the device is healthy.
+    fn last(&self) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
 /// An output stream on a card of any supported sample type. `fill` always
 /// writes floats; for an integer card they are converted on the way out,
-/// through space set aside here so the callback asks for no memory.
+/// through space set aside here so the callback asks for no memory. The
+/// device's errors go to `failure`.
 fn output_stream<F>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     format: SampleFormat,
+    failure: DeviceFailure,
     mut fill: F,
 ) -> Result<cpal::Stream>
 where
@@ -271,6 +311,7 @@ where
     fn converting<T, F>(
         device: &cpal::Device,
         config: cpal::StreamConfig,
+        failure: DeviceFailure,
         mut fill: F,
     ) -> Result<cpal::Stream>
     where
@@ -285,7 +326,7 @@ where
                 fill(&mut floats, info);
                 to_device(&floats, data);
             },
-            report,
+            move |error| failure.record(error),
             None,
         )?)
     }
@@ -293,12 +334,12 @@ where
         SampleFormat::F32 => Ok(device.build_output_stream(
             config,
             move |data: &mut [f32], info: &OutputCallbackInfo| fill(data, info),
-            report,
+            move |error| failure.record(error),
             None,
         )?),
-        SampleFormat::I32 => converting::<i32, F>(device, config, fill),
-        SampleFormat::I24 => converting::<I24, F>(device, config, fill),
-        SampleFormat::I16 => converting::<i16, F>(device, config, fill),
+        SampleFormat::I32 => converting::<i32, F>(device, config, failure, fill),
+        SampleFormat::I24 => converting::<I24, F>(device, config, failure, fill),
+        SampleFormat::I16 => converting::<i16, F>(device, config, failure, fill),
         other => Err(format!(
             "output device uses {other} samples; float and 16-, 24- and 32-bit integer are supported"
         )
@@ -356,6 +397,220 @@ where
     }
 }
 
+/// The control side of a [`Mixer`]: what the thread that owns an
+/// [`Output`] uses to add and remove feeds. It uses the two channels as
+/// [`Mixer::new`] says: `try_send` for commands, `try_recv` for feeds
+/// the mixer is done with.
+struct Control {
+    channels: usize,
+    rate: u32,
+    commands: SyncSender<MixerCommand>,
+    retired: Receiver<Box<FeedState>>,
+    /// Every feed sent and not yet seen retired, and whether its removal
+    /// has been sent.
+    held: Vec<(FeedId, bool)>,
+    /// Removals the command channel had no room for, oldest first.
+    removals: Vec<FeedId>,
+    next_id: u32,
+}
+
+/// Room in each channel: more than the most feeds there can be.
+const CHANNEL_CAPACITY: usize = 128;
+
+impl Control {
+    /// A control and the mixer it commands, for a device of `channels`
+    /// channels at `rate`.
+    fn with_mixer(channels: usize, rate: u32) -> (Control, Mixer) {
+        let (commands, command_rx) = sync_channel(CHANNEL_CAPACITY);
+        let (retired_tx, retired) = sync_channel(CHANNEL_CAPACITY);
+        let control = Control {
+            channels,
+            rate,
+            commands,
+            retired,
+            held: Vec::new(),
+            removals: Vec::new(),
+            next_id: 0,
+        };
+        (control, Mixer::new(channels, rate, command_rx, retired_tx))
+    }
+
+    /// Lets go of the feeds the mixer is done with, and sends the removals
+    /// that had to wait.
+    fn settle(&mut self) {
+        while let Ok(feed) = self.retired.try_recv() {
+            if let Some(id) = feed.id() {
+                self.held.retain(|(held, _)| *held != id);
+                self.removals.retain(|waiting| *waiting != id);
+            }
+            drop(feed);
+        }
+        while let Some(&id) = self.removals.first() {
+            if self.commands.try_send(MixerCommand::Remove(id)).is_err() {
+                break;
+            }
+            self.removals.remove(0);
+        }
+    }
+
+    fn add(&mut self, config: FeedConfig) -> Result<(FeedId, Arc<PlayerStats>)> {
+        self.settle();
+        if self.held.len() >= MAX_FEEDS {
+            return Err(format!("the output already holds {MAX_FEEDS} feeds").into());
+        }
+        let state = feed_state(config, self.rate, self.channels)?;
+        let stats = state.stats();
+        let id = FeedId(self.next_id);
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .ok_or("the output has run out of feed ids")?;
+        if self
+            .commands
+            .try_send(MixerCommand::Add(id, state))
+            .is_err()
+        {
+            return Err("the output is busy; try again".into());
+        }
+        self.held.push((id, false));
+        Ok((id, stats))
+    }
+
+    fn remove(&mut self, id: FeedId) {
+        self.settle();
+        let Some((_, removed)) = self.held.iter_mut().find(|(held, _)| *held == id) else {
+            return;
+        };
+        if std::mem::replace(removed, true) {
+            return;
+        }
+        self.removals.push(id);
+        self.settle();
+    }
+
+    /// Feeds sent and not yet retired.
+    #[cfg(test)]
+    fn held(&self) -> usize {
+        self.held.len()
+    }
+
+    #[cfg(test)]
+    fn waiting_removals(&self) -> usize {
+        self.removals.len()
+    }
+}
+
+/// A sound device playing a [`Mixer`]'s feeds. Playback stops when this is
+/// dropped.
+pub struct Output {
+    // The stream comes first so that the callback has stopped before the
+    // channels' other ends are let go.
+    _stream: cpal::Stream,
+    control: Control,
+    failure: DeviceFailure,
+    pub description: String,
+    channels: usize,
+    rate: u32,
+}
+
+impl Output {
+    /// Opens an output device (the default one, or the one `device_name_part`
+    /// names) and starts it playing silence. The device's callback takes no
+    /// lock and, once running, asks for no memory.
+    pub fn open(device_name_part: Option<&str>) -> Result<Output> {
+        let host = cpal::default_host();
+        let device = match device_name_part {
+            Some(part) => find_device(host.output_devices()?, part, "output")?,
+            None => host
+                .default_output_device()
+                .ok_or("no default output device")?,
+        };
+        let supported = device.default_output_config()?;
+        let format = supported.sample_format();
+        let config = stream_config(supported);
+        let channels = config.channels as usize;
+        let rate = config.sample_rate;
+        if channels == 0 {
+            return Err("the output device has no output channels".into());
+        }
+        let description = format!(
+            "\"{}\" at {rate} Hz, {channels} channels, {format} samples",
+            device_name(&device)
+        );
+        let (control, mut mixer) = Control::with_mixer(channels, rate);
+        let failure = DeviceFailure::default();
+        let stream = output_stream(
+            &device,
+            config,
+            format,
+            failure.clone(),
+            move |data: &mut [f32], info: &OutputCallbackInfo| {
+                // When this block's first frame reaches the converter.
+                let timestamp = info.timestamp();
+                let ahead = timestamp
+                    .playback
+                    .duration_since(timestamp.callback)
+                    .as_nanos() as i64;
+                let play_local = local_now_ns() + ahead;
+                mixer.render(data, play_local, ahead);
+            },
+        )?;
+        stream.play()?;
+        Ok(Output {
+            _stream: stream,
+            control,
+            failure,
+            description,
+            channels,
+            rate,
+        })
+    }
+
+    /// The last error the device reported, such as its being unplugged;
+    /// `None` while it is healthy.
+    pub fn failed(&self) -> Option<String> {
+        self.failure.last()
+    }
+
+    /// The device's output channels.
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    /// The device's sample rate.
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    /// Starts playing a feed. Refused when the output already holds
+    /// [`MAX_FEEDS`], or is too busy to take it. Feeds the output has let
+    /// go of are dropped here.
+    pub fn add(&mut self, config: FeedConfig) -> Result<(FeedId, Arc<PlayerStats>)> {
+        self.control.add(config)
+    }
+
+    /// Fades a feed out and lets it go. If the output is too busy to take
+    /// this now, it is sent on the next call to this or `add`.
+    pub fn remove(&mut self, id: FeedId) {
+        self.control.remove(id);
+    }
+}
+
+/// The map of a feed that plays a stream of `stream_channels` on a device
+/// of `device_channels`: stream channels to outputs in order, a mono
+/// stream to every output, outputs beyond the stream's channels left alone.
+fn single_feed_map(stream_channels: usize, device_channels: usize) -> Vec<Option<u16>> {
+    (0..device_channels)
+        .map(|output| {
+            if stream_channels == 1 {
+                Some(0)
+            } else {
+                (output < stream_channels).then_some(output as u16)
+            }
+        })
+        .collect()
+}
+
 /// Starts playing a stream on an output device, reading it through
 /// `receiver`. The device's callback takes no lock and, once running, asks
 /// for no memory.
@@ -369,148 +624,32 @@ where
 /// when `running_late` (frames; zero when the clock is the network's) says
 /// packets are running later than it allows. Until
 /// the clock has given a time, silence is played.
+///
+/// This is an [`Output`] with one feed: stream channels play on the
+/// device's channels in order, and a mono stream on every channel.
 pub fn start_playback(
     device_name_part: Option<&str>,
-    mut receiver: RingReader,
+    receiver: RingReader,
     clock: Arc<dyn ClockSource>,
     running_late: Arc<AtomicU32>,
     media: MediaClock,
-    mut link_offset: LinkOffset,
+    link_offset: LinkOffset,
     stream_channels: usize,
 ) -> Result<Player> {
-    let host = cpal::default_host();
-    let device = match device_name_part {
-        Some(part) => find_device(host.output_devices()?, part, "output")?,
-        None => host
-            .default_output_device()
-            .ok_or("no default output device")?,
-    };
-    let supported = device.default_output_config()?;
-    let format = supported.sample_format();
-    let config = stream_config(supported);
-    let device_channels = config.channels as usize;
-    let device_rate = config.sample_rate;
-    let description = format!(
-        "\"{}\" at {device_rate} Hz, {device_channels} channels, {format} samples",
-        device_name(&device)
-    );
-
-    let stats = Arc::new(PlayerStats::default());
-    stats.margin_us.store(i64::MAX, Ordering::Relaxed);
-    let rate_ratio = media.sample_rate as f64 / device_rate as f64;
-    let shared = stats.clone();
-    let mut playout = Playout::new(stream_channels, media.sample_rate, device_rate);
-    let mut scratch: Vec<f32> = Vec::with_capacity(RESERVED_FRAMES * stream_channels);
-    let mut model = clock.clock();
-    // The newest frame received as of the block before, to tell a stream
-    // that is late from one that has stopped.
-    let mut last_newest: Option<u32> = None;
-
-    let stream = output_stream(
-        &device,
-        config,
-        format,
-        move |data: &mut [f32], info: &OutputCallbackInfo| {
-            // When this block's first frame reaches the converter.
-            let timestamp = info.timestamp();
-            let ahead = timestamp
-                .playback
-                .duration_since(timestamp.callback)
-                .as_nanos() as i64;
-            let play_local = local_now_ns() + ahead;
-
-            let frames = data.len() / device_channels;
-            // If the clock is being updated this instant, the last answer
-            // is as good.
-            // A clock that has gone away is carried on from the
-            // last it gave; before the first, there is nothing to play to.
-            if let Some(Some(latest)) = clock.try_clock() {
-                model = Some(latest);
-            }
-            let Some(model) = model else {
-                data.fill(0.0);
-                return;
-            };
-            // What the card needs before audio can be late: its delay to
-            // playing this block, the block, and the resampler's reach
-            // ahead.
-            let block = (frames as f64 * rate_ratio).ceil() as u32;
-            let delay = (ahead as f64 * media.sample_rate as f64 / 1e9).ceil() as u32;
-            let card = delay + block + (TAPS / 2) as u32;
-            match link_offset.before_block(card, block) {
-                OffsetStep::Settling => {
-                    data.fill(0.0);
-                    return;
-                }
-                OffsetStep::Play { raised } => {
-                    if raised {
-                        playout.restart();
-                    }
-                }
-            }
-            // Packets that come in bunches need more than the card does.
-            if link_offset.cover_network(running_late.load(Ordering::Relaxed)) {
-                playout.restart();
-            }
-            let offset = link_offset.frames();
-            let (frame, fraction) = media.position(model.ptp_ns(play_local));
-            let target = (media.timestamp(frame).wrapping_sub(offset), fraction);
-
-            scratch.resize(frames * stream_channels, 0.0);
-            playout.render(&mut receiver, target, &mut scratch);
-            let newest = receiver.head();
-            shared
-                .underrun_frames
-                .store(receiver.underrun_frames(), Ordering::Relaxed);
-            if let (Some(newest), Some((next, _))) = (newest, playout.position()) {
-                let needed = next.wrapping_add((TAPS / 2) as u32);
-                let margin = newest.wrapping_sub(needed) as i32;
-                let margin_us = margin as i64 * 1_000_000 / media.sample_rate as i64;
-                shared.margin_us.fetch_min(margin_us, Ordering::Relaxed);
-                // Late while the stream keeps arriving: move the offset
-                // rather than play part of every block as silence.
-                let arrived = newest.wrapping_sub(last_newest.unwrap_or(newest));
-                last_newest = Some(newest);
-                if link_offset.after_block(margin, arrived, block) {
-                    playout.restart();
-                }
-            }
-            let offset_us = link_offset.frames() as i64 * 1_000_000 / media.sample_rate as i64;
-            shared.offset_us.store(offset_us, Ordering::Relaxed);
-            shared
-                .offset_raises
-                .store(link_offset.raises() as u64, Ordering::Relaxed);
-
-            // Stream channels map to device channels in order; a mono
-            // stream goes to every channel.
-            for (out, source) in data
-                .chunks_exact_mut(device_channels)
-                .zip(scratch.chunks_exact(stream_channels))
-            {
-                for (channel, sample) in out.iter_mut().enumerate() {
-                    *sample = match source.get(channel) {
-                        Some(value) => *value,
-                        None if stream_channels == 1 => source[0],
-                        None => 0.0,
-                    };
-                }
-            }
-
-            let s = playout.stats();
-            shared
-                .correction_ppb
-                .store((s.correction_ppm * 1e3) as i64, Ordering::Relaxed);
-            let error_us = s.error_frames * 1e6 / media.sample_rate as f64;
-            shared.error_us.store(error_us as i64, Ordering::Relaxed);
-            shared.resyncs.store(s.resyncs, Ordering::Relaxed);
-            shared.gaps.store(s.gaps, Ordering::Relaxed);
-        },
-    )?;
-    stream.play()?;
+    let mut output = Output::open(device_name_part)?;
+    let (_, stats) = output.add(FeedConfig {
+        reader: receiver,
+        clock,
+        running_late,
+        media,
+        link_offset,
+        stream_channels,
+        map: single_feed_map(stream_channels, output.channels()),
+    })?;
     Ok(Player {
-        _stream: stream,
         stats,
-        description,
+        description: output.description.clone(),
+        output,
     })
 }
 
@@ -618,6 +757,17 @@ mod tests {
             hint: Some(hint.into()),
         })
         .collect()
+    }
+
+    #[test]
+    fn a_device_error_is_kept_for_the_owner_to_read() {
+        let failure = DeviceFailure::default();
+        assert_eq!(failure.last(), None);
+        failure.record("the device was unplugged");
+        assert_eq!(failure.last().as_deref(), Some("the device was unplugged"));
+        // The last one is what is read.
+        failure.record("the device is gone");
+        assert_eq!(failure.last().as_deref(), Some("the device is gone"));
     }
 
     #[test]
@@ -734,5 +884,102 @@ mod tests {
             block_frames(48_000, &cpal::SupportedBufferSize::Unknown),
             None
         );
+    }
+
+    /// A control and the mixer it commands, for a device of 2 channels at
+    /// 48 kHz, with no sound card.
+    fn control() -> (Control, Mixer) {
+        Control::with_mixer(2, 48_000)
+    }
+
+    fn feed() -> FeedConfig {
+        use paradiso::clock::ClockModel;
+        use paradiso::ring::ring;
+        use paradiso::stream_clock::SharedStreamClock;
+        let clock = Arc::new(SharedStreamClock::new());
+        clock.publish(Some(ClockModel::fixed(0, 1_797_000_000_000_000_000)));
+        let (_writer, reader) = ring(1, 48_000);
+        FeedConfig {
+            reader,
+            clock,
+            running_late: Arc::new(AtomicU32::new(0)),
+            media: MediaClock {
+                sample_rate: 48_000,
+                offset: 0,
+            },
+            link_offset: LinkOffset::fixed(48_000, 2400),
+            stream_channels: 1,
+            map: vec![Some(0), Some(0)],
+        }
+    }
+
+    /// Runs one block, as the sound card would.
+    fn block(mixer: &mut Mixer) {
+        let mut data = vec![0.0f32; 480 * 2];
+        mixer.render(&mut data, 5_000_000, 5_000_000);
+    }
+
+    #[test]
+    fn a_mono_stream_plays_on_every_channel_and_others_in_order() {
+        assert_eq!(single_feed_map(1, 2), [Some(0), Some(0)]);
+        assert_eq!(single_feed_map(1, 4), [Some(0); 4]);
+        assert_eq!(single_feed_map(2, 2), [Some(0), Some(1)]);
+        // More device channels than the stream has: the rest stay silent.
+        assert_eq!(single_feed_map(2, 4), [Some(0), Some(1), None, None]);
+        // More stream channels than the device has: the extra are unheard.
+        assert_eq!(single_feed_map(8, 2), [Some(0), Some(1)]);
+    }
+
+    #[test]
+    fn feed_ids_are_never_reused() {
+        let (mut control, mut mixer) = control();
+        let (first, _) = control.add(feed()).unwrap();
+        block(&mut mixer);
+        control.remove(first);
+        for _ in 0..3 {
+            block(&mut mixer);
+        }
+        let (second, _) = control.add(feed()).unwrap();
+        assert_ne!(first, second);
+        // The first feed has been retired by now and is let go.
+        assert_eq!(control.held(), 1);
+    }
+
+    #[test]
+    fn a_65th_feed_is_refused_rather_than_retired() {
+        let (mut control, mut mixer) = control();
+        for _ in 0..64 {
+            control.add(feed()).unwrap();
+        }
+        block(&mut mixer);
+        let error = control.add(feed()).err().expect("a 65th feed was taken");
+        assert!(error.to_string().contains("64"), "{error}");
+        assert_eq!(control.held(), 64);
+    }
+
+    #[test]
+    fn a_full_command_channel_refuses_an_add_and_keeps_a_removal() {
+        let (mut control, mut mixer) = control();
+        let (id, _) = control.add(feed()).unwrap();
+        block(&mut mixer);
+        // The mixer is not running: fill the channel with removals of
+        // feeds that do not exist, as a stand-in for anything queued.
+        while control
+            .commands
+            .try_send(MixerCommand::Remove(FeedId(u32::MAX)))
+            .is_ok()
+        {}
+        assert!(control.add(feed()).is_err());
+        control.remove(id);
+        assert_eq!(control.waiting_removals(), 1);
+        // Once the mixer has run, the next call sends it.
+        block(&mut mixer);
+        control.settle();
+        assert_eq!(control.waiting_removals(), 0);
+        for _ in 0..3 {
+            block(&mut mixer);
+        }
+        control.settle();
+        assert_eq!(control.held(), 0);
     }
 }
