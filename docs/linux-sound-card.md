@@ -313,8 +313,8 @@ What this does not show:
 
 - The rate difference here was small, about 10 ppm. The larger offsets
   (150 to 200 ppm) were only tried in the trial above.
-- The receiver was Paradiso on the same machine. A Dante device playing
-  the card's stream has not been tried.
+- The receiver was Paradiso on the same machine. (A Dante device
+  playing the card's stream: see below.)
 - In these runs, for stretches of some seconds, packets left up to
   0.7 ms late (up to about 200 of each second's 1000 over 0.25 ms). The
   sender does the same with its test tone and no card, so it is not the
@@ -322,6 +322,33 @@ What this does not show:
   in #24; with that fix a third run of 60 s had no late packets
   (worst 0.22 ms) and the same tone figures. Nothing was lost by the
   receiver in any run.
+
+**Played by a Dante device (2026-12-12).** The same arrangement, with
+the stream sent to the address the AVIO was subscribed to and the AVIO's
+USB side recorded, so the path is program, card, wire, Dante device.
+The sender had real-time permission and followed the AVIO's clock
+(jitter 5 to 11 µs). The laptop was on battery, booted with the
+display's power saving off (`amdgpu.dcdebugmask=0xc10`; see "Known
+problems" in hardware-testing.md).
+
+| Program | Time | What the AVIO played | Sender |
+|---|---|---|---|
+| `pw-play`, a file | 118 s | 1000.0000 Hz, -20.00 dBFS, THD+N -129.4 dB on both channels; no silences or steps | worst packet 0.20 ms late; 0 packets without audio in time, 0 blocks passed over |
+| `pw-cat` reading a pipe | 300 s, checked second by second | the same in 299 of the seconds; one silence of 5 ms, on both channels | worst packet 0.38 ms late; 0 and 0 as above |
+
+The one silence is the length of one cycle, and neither the sender nor
+the card counted anything: a cycle ran and the program's part of it was
+empty, as in the 1 ms runs above. Whether the program feeding the pipe
+was late or something in PipeWire was, is not known; PipeWire's error
+count for the player was not logged. The same night, free-running and
+received on the same machine, `pw-play` ran 10 minutes into the card
+with nothing lost and no silence (600,009 packets; THD+N -129.4 dB).
+
+No packet left more than 0.6 ms late in about 18 minutes of sending
+that night, where the 2 ms hold-ups had come about twice a second in
+bad stretches. That is encouraging for the display option, not proof:
+one earlier 7-minute stretch without it had a single late second. An
+hour has still not been run.
 
 Not done or not known:
 
@@ -380,7 +407,10 @@ What this does not show:
   floor are taken to come from there, not from the card, which adds
   nothing to Paradiso's own tone (first row); that was not checked
   separately.
-- Nothing has run for longer than about a minute.
+- The longest run is three and a half minutes: the Dante device's
+  stream on PTP, 214,971 packets with none lost or late and no cycle
+  with nothing new, 181 s of it recorded from the card with
+  `pw-record` as an unbroken 1000.0000 Hz tone.
 - How long the whole path takes, from the stream's timestamp to the
   recording program, was not measured. It is the delay above plus at
   least one cycle.
