@@ -99,7 +99,15 @@ the clock are another matter: a stream described as unicast is received
 as it is, but asking a device to send unicast (RTSP SETUP or SIP), and
 unicast PTP, are not built.
 
-Not yet proven: anything against a real device, as grandmaster or follower.
+Tried against one real device, a Dante AVIO USB-C adapter in AES67
+mode, from macOS and from Linux: following its PTP clock, finding its
+stream, and receiving it with nothing lost. From Linux on a wired
+network the adapter also played a stream Paradiso sent (five minutes,
+a clean tone with no breaks), and followed Paradiso as grandmaster when
+given a better priority. Not yet: runs of an hour, any other device, a
+RAVENNA device, a stream sent from macOS played by the adapter. A stream
+sent over Wi-Fi reaches a Dante receiver in pieces. The record is in
+[docs/hardware-testing.md](docs/hardware-testing.md).
 
 `--grandmaster` is a clock of last resort: its default priority (254)
 yields to any real device, and it never serves time unless asked to.
@@ -108,11 +116,10 @@ run (except over Wi-Fi on macOS, which hides the card's address;
 `--clock-id` sets one by hand). When the grandmaster changes, a sender
 announces a new version of its stream that names the new one.
 
-Arrival times come from the kernel (macOS; the Linux variant compiles but
-has not been run). Departure times are still read by the program, which is
+Arrival times come from the kernel, on macOS and on Linux. Departure times are still read by the program, which is
 now the larger share of the clock's noise.
 
 Not built yet: listing its own streams the RAVENNA way, unicast stream
 setup and unicast PTP, following PTP over Wi-Fi, kernel or hardware
 transmit timestamps, redundant streams (ST 2022-7), a virtual sound
-card on macOS or one programs can record from, control (AES70, NMOS).
+card on macOS, control (AES70, NMOS).
