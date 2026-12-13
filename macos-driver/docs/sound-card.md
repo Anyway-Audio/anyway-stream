@@ -858,9 +858,13 @@ binary (`install.sh` holds the same text as `build.sh` for it, between the
 holds nothing but folders and regular files; then it prints the binary's
 SHA-256 and keeps the SHA-256 of the whole bundle (every folder's path,
 every file's path and contents). As root it refuses if any path below, or
-`/Library/Audio/Plug-Ins` itself, is a symbolic link, or if a `.Paradiso.driver.old`
-exists (an install stopped part-way: it says whether the driver is in place
-and gives the one command for each case). The bundle is then copied into
+`/Library/Audio/Plug-Ins` itself, is a symbolic link; if `/Library/Audio/Plug-Ins`
+or its `HAL` folder is not owned by root or is writable by group or other
+(it prints the owner and mode found: another user could otherwise swap the
+checked copy before it is renamed in); or if a `.Paradiso.driver.old` or a
+`/Library/Audio/Plug-Ins/.Paradiso.driver.previous.old` exists (an install
+stopped part-way: it says whether the driver, or the saved copy, is in
+place and gives the one command for each case). The bundle is then copied into
 the root-owned staging name, owned by root and made unwritable by others,
 and every check that matters is made again on those bytes, which are the
 ones installed: the same SHA-256 of the whole tree (so no file added,
@@ -882,7 +886,7 @@ checkout you trust.
 | `/Library/Audio/Plug-Ins/.Paradiso.driver.old` | the old driver between the two renames; removed after | removed |
 | `/Library/Audio/Plug-Ins/Paradiso.driver.previous` | the saved copy, replaced (not when the build is the same) | left alone |
 | `/Library/Audio/Plug-Ins/.Paradiso.driver.previous.new` | the saved copy while it is made | removed |
-| `/Library/Audio/Plug-Ins/.Paradiso.driver.previous.old` | the copy it replaces, between the two renames and until the new driver is in place; refuses if it exists | left alone |
+| `/Library/Audio/Plug-Ins/.Paradiso.driver.previous.old` | the copy it replaces, between the two renames and until the new driver is in place; refuses if it exists | left alone, and says what to do with it |
 
 `build.sh`, run as the user, removes and remakes `macos-driver/build` and
 writes `macos-driver/target/bundle`; on a refusal it removes

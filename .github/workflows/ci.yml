@@ -82,6 +82,11 @@ jobs:
       - name: Tests, the sound card's workspace
         working-directory: macos-driver
         run: cargo test --workspace --no-fail-fast
+      # install.sh's logic against fake bundles in a temporary folder (never
+      # the system): needs only sh, clang, codesign, nm, strings and perl,
+      # all on the runner, and keeps build.sh's and install.sh's check the same.
+      - name: Installer sandbox tests
+        run: sh macos-driver/tests/install_sandbox.sh
 
   sign-off:
     name: Commits are signed off
