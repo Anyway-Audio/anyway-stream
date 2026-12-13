@@ -81,6 +81,28 @@ device, the default send of outputs 1-2, the states the Mac adds), and its
 "Piece 4" (resampled receives onto the card) touches `paradiso-audio`'s
 mixer. Piece 1 is #45.
 
+## Breaking: a send's identity and its clock (`send-identity`, P1)
+
+For Cielo's send side. The next release of `paradiso` (with
+`paradiso-proto` and `paradiso-audio`) carries these:
+
+- `SendConfig` gains `session_id: Option<u64>`. A struct literal must add
+  `session_id: None` to keep today's derived id. Two callers outside this
+  branch must follow: `tools/paradiso-cli/src/mac_card.rs` on `main`
+  (`open_sends`, macOS only: it does not build on macOS until it does),
+  and `crates/paradiso-card-bridge` on #45, whose `open_send` must pass
+  `spec.session_id`.
+- `SendError` gains `NoLock`, `Domain { asked, service }` and
+  `SessionId(u64)`; a `match` over it without a catch-all must add them.
+- `SendSession::open` now refuses a PTP service that is not locked
+  (`NoLock`) or follows another domain than `SendConfig::domain`
+  (`Domain`); see `send_session::check_clock`. Callers that wait for a
+  lock first, as the command and the Mac card do, are unaffected.
+
+Added, not breaking: `PtpService::domain`, `Clone for CaptureReader`,
+`capture::CaptureSource` and `DEFAULT_CAPTURE_DELAY_MS`,
+`net::LinkKind` and `net::link_kind`, `paradiso_audio::Input`.
+
 ## Next, in order
 
 1. Merge the pull requests above as their CI passes.

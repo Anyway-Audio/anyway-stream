@@ -110,9 +110,14 @@ pub struct SendConfig {
     pub destination: Option<Ipv4Addr>,
     pub port: u16,
     pub channels: u16,
-    /// The PTP domain of the clock service given with it. Unused when
-    /// free-running.
+    /// The PTP domain of the clock service given with it, which must be
+    /// the service's own (see [check_clock]). Unused when free-running.
     pub domain: u8,
+    /// The number that identifies the stream's session (the `o=` line), 1
+    /// to `u32::MAX`. A caller that keeps it keeps the stream's identity
+    /// across restarts, a new address and a new name. `None`: one settled
+    /// by the sender's address and the stream's name (see [session_id]).
+    pub session_id: Option<u64>,
 }
 
 /// Why a stream could not be sent.
@@ -121,6 +126,17 @@ pub enum SendError {
     Channels,
     NotMulticast(Ipv4Addr),
     Io(io::Error),
+    /// The clock service given has no lock: a stream sent now would carry
+    /// timestamps no receiver could place.
+    NoLock,
+    /// The stream asks for a PTP domain the clock service does not follow.
+    Domain {
+        asked: u8,
+        service: u8,
+    },
+    /// A session id of 0, or one past 32 bits, which SDP readers do not
+    /// all take.
+    SessionId(u64),
 }
 
 impl fmt::Display for SendError {
@@ -133,6 +149,16 @@ impl fmt::Display for SendError {
                 write!(f, "{destination} is not a multicast address")
             }
             SendError::Io(error) => error.fmt(f),
+            SendError::NoLock => f.write_str("the clock is not locked to a PTP master"),
+            SendError::Domain { asked, service } => write!(
+                f,
+                "the stream asks for PTP domain {asked}, and the clock service follows domain {service}"
+            ),
+            SendError::SessionId(id) => write!(
+                f,
+                "session id {id} is out of range: it must be 1 to {}",
+                u32::MAX
+            ),
         }
     }
 }
@@ -151,6 +177,34 @@ pub fn check_channels(channels: u16) -> Result<(), SendError> {
         return Err(SendError::Channels);
     }
     Ok(())
+}
+
+/// Whether a stream may be sent on a clock service: it must be locked
+/// (`locked`), and the domain the stream asks for (`asked`) must be the
+/// one the service follows (`service`). Another domain is refused first,
+/// since waiting for a lock would not mend it.
+pub fn check_clock(locked: bool, asked: u8, service: u8) -> Result<(), SendError> {
+    if asked != service {
+        return Err(SendError::Domain { asked, service });
+    }
+    if !locked {
+        return Err(SendError::NoLock);
+    }
+    Ok(())
+}
+
+/// The session id a stream is given: the caller's, if in range, or else
+/// the one derived from the sender's address and the stream's name.
+fn chosen_session_id(
+    given: Option<u64>,
+    interface: Ipv4Addr,
+    name: &str,
+) -> Result<u64, SendError> {
+    match given {
+        Some(id) if id == 0 || id > u32::MAX as u64 => Err(SendError::SessionId(id)),
+        Some(id) => Ok(id),
+        None => Ok(session_id(interface, name)),
+    }
 }
 
 /// What one call of [SendSession::send_next] did.
@@ -200,8 +254,9 @@ impl SendSession {
     /// [SendSession::send_next] is called.
     ///
     /// With a PTP service the stream is timed by it, starting from the
-    /// model given (the caller has waited for a lock), and names its
-    /// grandmaster. Without one it free-runs on the model given.
+    /// model given, and names its grandmaster. The service must be locked
+    /// and follow the domain the stream asks for (see [check_clock]).
+    /// Without one it free-runs on the model given.
     pub fn open(
         interface: Ipv4Addr,
         config: SendConfig,
@@ -209,11 +264,18 @@ impl SendSession {
         model: ClockModel,
     ) -> Result<SendSession, SendError> {
         check_channels(config.channels)?;
+        // The same session every run, so that a receiver takes a restart as
+        // a new version of the stream it knows and not as another stream.
+        // The version is the time, so each run's is higher than the last.
+        let session_id = chosen_session_id(config.session_id, interface, &config.name)?;
         let ref_clock = match &ptp {
-            Some(ptp) => RefClock::Ptp {
-                grandmaster: ptp.status().grandmaster().unwrap_or_default(),
-                domain: config.domain,
-            },
+            Some(ptp) => {
+                check_clock(ptp.clock().is_some(), config.domain, ptp.domain())?;
+                RefClock::Ptp {
+                    grandmaster: ptp.status().grandmaster().unwrap_or_default(),
+                    domain: config.domain,
+                }
+            }
             None => RefClock::Local,
         };
         let name = config.name;
@@ -223,10 +285,6 @@ impl SendSession {
         if !destination.is_multicast() {
             return Err(SendError::NotMulticast(destination));
         }
-        // The same session every run, so that a receiver takes a restart as
-        // a new version of the stream it knows and not as another stream.
-        // The version is the time, so each run's is higher than the last.
-        let session_id = session_id(interface, &name);
         let stream = StreamInfo {
             name,
             origin: interface,
@@ -448,5 +506,65 @@ mod tests {
         );
         // A number any SDP reader takes: not zero, and within 32 bits.
         assert!(id != 0 && id <= u32::MAX as u64);
+    }
+
+    #[test]
+    fn an_unlocked_clock_or_another_domain_is_refused() {
+        assert!(check_clock(true, 0, 0).is_ok());
+        assert!(check_clock(true, 127, 127).is_ok());
+        assert!(matches!(check_clock(false, 0, 0), Err(SendError::NoLock)));
+        assert!(matches!(
+            check_clock(true, 1, 0),
+            Err(SendError::Domain {
+                asked: 1,
+                service: 0
+            })
+        ));
+        // Another domain is refused even before a lock: waiting for one
+        // would not help.
+        assert!(matches!(
+            check_clock(false, 2, 0),
+            Err(SendError::Domain {
+                asked: 2,
+                service: 0
+            })
+        ));
+        assert_eq!(
+            SendError::NoLock.to_string(),
+            "the clock is not locked to a PTP master"
+        );
+        assert_eq!(
+            SendError::Domain {
+                asked: 1,
+                service: 0
+            }
+            .to_string(),
+            "the stream asks for PTP domain 1, and the clock service follows domain 0"
+        );
+
+        // And opening a stream asks the same of the service given.
+        let open = |domain: u8, service: u8| {
+            SendSession::open(
+                Ipv4Addr::new(192, 0, 2, 130),
+                SendConfig {
+                    name: "clock test".to_string(),
+                    destination: Some(Ipv4Addr::new(239, 69, 250, 12)),
+                    port: 5004,
+                    channels: 2,
+                    domain,
+                    session_id: None,
+                },
+                Some(Arc::new(PtpService::unstarted(service))),
+                ClockModel::fixed(0, 0),
+            )
+        };
+        assert!(matches!(open(0, 0), Err(SendError::NoLock)));
+        assert!(matches!(
+            open(3, 0),
+            Err(SendError::Domain {
+                asked: 3,
+                service: 0
+            })
+        ));
     }
 }

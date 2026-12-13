@@ -1191,6 +1191,7 @@ fn send(
             port,
             channels,
             domain: options.domain,
+            session_id: None,
         },
         ptp.clone(),
         model,

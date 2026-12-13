@@ -116,6 +116,7 @@ fn config(destination: Option<Ipv4Addr>, channels: u16) -> SendConfig {
         port: 5004,
         channels,
         domain: 0,
+        session_id: None,
     }
 }
 
@@ -190,6 +191,96 @@ fn bad_send_requests_are_refused() {
         )),
         "192.0.2.9 is not a multicast address"
     );
+}
+
+#[test]
+fn a_session_id_of_zero_or_past_32_bits_is_refused() {
+    let Some(interface) = interface() else { return };
+    for id in [0, u32::MAX as u64 + 1, u64::MAX] {
+        let refused = SendSession::open(
+            interface,
+            SendConfig {
+                session_id: Some(id),
+                ..config(Some(Ipv4Addr::new(239, 69, 250, 10)), 2)
+            },
+            None,
+            free_running(),
+        );
+        match refused {
+            Err(error @ SendError::SessionId(asked)) => {
+                assert_eq!(asked, id);
+                assert_eq!(
+                    error.to_string(),
+                    format!("session id {id} is out of range: it must be 1 to 4294967295")
+                );
+            }
+            Err(error) => panic!("refused for another reason: {error}"),
+            Ok(_) => panic!("session id {id} accepted"),
+        }
+    }
+    // The ends of the range are taken.
+    for id in [1, u32::MAX as u64] {
+        let session = SendSession::open(
+            interface,
+            SendConfig {
+                session_id: Some(id),
+                ..config(Some(Ipv4Addr::new(239, 69, 250, 10)), 2)
+            },
+            None,
+            free_running(),
+        )
+        .expect("the sender opens");
+        assert_eq!(session.stream().session_id, id);
+    }
+}
+
+#[test]
+fn a_given_session_id_is_announced() {
+    let Some(interface) = interface() else { return };
+    let listener = net::open_receiver(sap::MULTICAST, sap::PORT, interface, true)
+        .expect("the announcements can be heard");
+    let id = 0x5eed_0001;
+    let mut sender = SendSession::open(
+        interface,
+        SendConfig {
+            name: "session given id".to_string(),
+            session_id: Some(id),
+            ..config(Some(Ipv4Addr::new(239, 69, 250, 11)), 2)
+        },
+        None,
+        free_running(),
+    )
+    .expect("the sender opens");
+    assert_eq!(sender.stream().session_id, id);
+    // Not the one derived from the address and the name.
+    assert_ne!(
+        paradiso::send_session::session_id(interface, "session given id"),
+        id
+    );
+
+    let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
+    sender.send_next(&mut tone);
+    let until = Instant::now() + Duration::from_secs(1);
+    let mut buf = [0u8; 2048];
+    let mut heard = None;
+    while heard.is_none() && Instant::now() < until {
+        let Ok(length) = listener.recv(&mut buf) else {
+            continue;
+        };
+        let Ok(packet) = SapPacket::parse(&buf[..length]) else {
+            continue;
+        };
+        if !packet.deletion && packet.payload.contains("session given id") {
+            heard = Some(packet.payload.to_string());
+        }
+    }
+    let sdp = heard.expect("the stream was announced");
+    let origin = sdp
+        .lines()
+        .find(|line| line.starts_with("o="))
+        .expect("an origin line");
+    assert_eq!(origin.split(' ').nth(1), Some(id.to_string().as_str()));
+    sender.withdraw();
 }
 
 #[test]
