@@ -2,6 +2,9 @@
 //! and send a test tone.
 
 mod card;
+// The card command, a later task, uses the mapping; until then nothing does.
+#[allow(dead_code)]
+mod mapping;
 mod wav;
 
 use std::error::Error;

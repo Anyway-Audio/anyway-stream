@@ -1,0 +1,789 @@
+//! The mapping of AES67 streams to the channels of the macOS sound card,
+//! from command-line flags and a TOML file, with every rule checked.
+//!
+//! Channels are counted from 1 in everything here, as the user types them.
+
+use std::fmt;
+use std::net::Ipv4Addr;
+
+use paradiso::send_session::check_channels;
+use serde::Deserialize;
+
+/// The most channels a card has.
+const MAX_CHANNEL: u32 = 256;
+
+/// Channels first to last, counted from 1, both included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "RangeText")]
+pub struct Range {
+    pub first: u32,
+    pub last: u32,
+}
+
+impl Range {
+    /// How many channels it holds.
+    pub fn size(&self) -> u32 {
+        self.last.saturating_sub(self.first) + 1
+    }
+
+    /// The channels both ranges hold, if any.
+    fn shared(&self, other: &Range) -> Option<Range> {
+        let first = self.first.max(other.first);
+        let last = self.last.min(other.last);
+        (first <= last).then_some(Range { first, last })
+    }
+}
+
+impl fmt::Display for Range {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.first == self.last {
+            write!(f, "{}", self.first)
+        } else {
+            write!(f, "{}-{}", self.first, self.last)
+        }
+    }
+}
+
+/// A range in a TOML file: text such as "1-8", or a single number.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RangeText {
+    Text(String),
+    Number(u32),
+}
+
+impl TryFrom<RangeText> for Range {
+    type Error = MappingError;
+
+    fn try_from(value: RangeText) -> Result<Range, MappingError> {
+        match value {
+            RangeText::Text(text) => parse_range(&text),
+            RangeText::Number(n) => parse_range(&n.to_string()),
+        }
+    }
+}
+
+/// A stream received from the network onto the card's input channels.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiveMap {
+    pub stream: String,
+    pub channels: Range,
+    #[serde(default)]
+    pub names: Option<Vec<String>>,
+}
+
+/// A stream sent to the network from the card's output channels.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SendMap {
+    pub name: String,
+    pub channels: Range,
+    #[serde(default)]
+    pub names: Option<Vec<String>>,
+    #[serde(default)]
+    pub destination: Option<Ipv4Addr>,
+    #[serde(default)]
+    pub port: Option<u16>,
+}
+
+/// Which streams sit on which channels of the card.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mapping {
+    #[serde(default)]
+    pub inputs: Option<u32>,
+    #[serde(default)]
+    pub outputs: Option<u32>,
+    #[serde(default, rename = "receive")]
+    pub receives: Vec<ReceiveMap>,
+    #[serde(default, rename = "send")]
+    pub sends: Vec<SendMap>,
+}
+
+/// A rule the mapping breaks. Its text is what the user reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MappingError {
+    /// Text that is not a channel or a range of channels.
+    BadRange(String),
+    /// A range outside 1 to 256, or running backwards.
+    RangeOutside { text: String },
+    /// A flag that is not NAME@CHANNELS.
+    BadFlag(String),
+    /// The TOML file could not be read.
+    Toml(String),
+    /// Nothing to receive or send.
+    Empty,
+    /// A stream with no name.
+    NoName { kind: &'static str },
+    /// A stream on channels the card has not been told to have.
+    BeyondCard {
+        stream: String,
+        channels: Range,
+        side: &'static str,
+        count: u32,
+    },
+    /// Two streams of one direction on the same channels.
+    Overlap {
+        first: String,
+        second: String,
+        shared: Range,
+    },
+    /// A list of names that does not fit its range.
+    NamesCount {
+        stream: String,
+        channels: Range,
+        names: usize,
+    },
+    /// A sent stream with more channels than a stream may have.
+    TooManyChannels { stream: String, channels: Range },
+    /// Two sent streams with one name.
+    DuplicateSend(String),
+}
+
+impl fmt::Display for MappingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MappingError::BadRange(text) => write!(
+                f,
+                "\"{text}\" is not a channel or a range of channels (write 5 or 1-8)"
+            ),
+            MappingError::RangeOutside { text } => write!(
+                f,
+                "channels \"{text}\" are not within 1 to {MAX_CHANNEL}, first to last"
+            ),
+            MappingError::BadFlag(text) => write!(
+                f,
+                "\"{text}\" is not NAME@CHANNELS (for example \"Atmos 1-8@1-8\")"
+            ),
+            MappingError::Toml(message) => write!(f, "the mapping file is not valid: {message}"),
+            MappingError::Empty => write!(f, "the mapping has no stream to receive or send"),
+            MappingError::NoName { kind } => write!(f, "a {kind} has no name"),
+            MappingError::BeyondCard {
+                stream,
+                channels,
+                side,
+                count,
+            } => write!(
+                f,
+                "\"{stream}\" is on {side} channels {channels}, beyond the {count} {side}s the card is set to have"
+            ),
+            MappingError::Overlap {
+                first,
+                second,
+                shared,
+            } => {
+                let word = if shared.size() == 1 {
+                    "channel"
+                } else {
+                    "channels"
+                };
+                write!(f, "\"{first}\" and \"{second}\" both use {word} {shared}")
+            }
+            MappingError::NamesCount {
+                stream,
+                channels,
+                names,
+            } => write!(
+                f,
+                "\"{stream}\" has {names} channel names for channels {channels}, which are {}",
+                channels.size()
+            ),
+            MappingError::TooManyChannels { stream, channels } => write!(
+                f,
+                "\"{stream}\" is sent from channels {channels}, but a stream has 1 to 8 channels"
+            ),
+            MappingError::DuplicateSend(name) => {
+                write!(f, "two sent streams are both named \"{name}\"")
+            }
+        }
+    }
+}
+
+impl std::error::Error for MappingError {}
+
+/// Reads "5" or "1-8", counted from 1.
+pub fn parse_range(text: &str) -> Result<Range, MappingError> {
+    let number = |part: &str| {
+        let part = part.trim();
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(MappingError::BadRange(text.to_string()));
+        }
+        // Too many digits is out of range, not malformed.
+        Ok(part.parse::<u32>().unwrap_or(u32::MAX))
+    };
+    let (first, last) = match text.split_once('-') {
+        Some((first, last)) => (number(first)?, number(last)?),
+        None => {
+            let n = number(text)?;
+            (n, n)
+        }
+    };
+    if first < 1 || last > MAX_CHANNEL || first > last {
+        return Err(MappingError::RangeOutside {
+            text: text.to_string(),
+        });
+    }
+    Ok(Range { first, last })
+}
+
+/// Reads "NAME@CHANNELS", split at the last '@' so a name may hold one.
+pub fn parse_flag(text: &str) -> Result<(String, Range), MappingError> {
+    let (name, range) = text
+        .rsplit_once('@')
+        .ok_or_else(|| MappingError::BadFlag(text.to_string()))?;
+    if name.trim().is_empty() {
+        return Err(MappingError::BadFlag(text.to_string()));
+    }
+    Ok((name.to_string(), parse_range(range)?))
+}
+
+/// Reads a mapping file.
+pub fn from_toml(text: &str) -> Result<Mapping, MappingError> {
+    toml::from_str(text).map_err(|e| MappingError::Toml(e.to_string()))
+}
+
+impl Mapping {
+    /// Adds the streams and sizes given as flags to what the file said; a
+    /// size given as a flag replaces the file's.
+    pub fn merge_flags(
+        &mut self,
+        receives: &[String],
+        sends: &[String],
+        inputs: Option<u32>,
+        outputs: Option<u32>,
+    ) -> Result<(), MappingError> {
+        let mut new_receives = Vec::new();
+        for flag in receives {
+            let (stream, channels) = parse_flag(flag)?;
+            new_receives.push(ReceiveMap {
+                stream,
+                channels,
+                names: None,
+            });
+        }
+        let mut new_sends = Vec::new();
+        for flag in sends {
+            let (name, channels) = parse_flag(flag)?;
+            new_sends.push(SendMap {
+                name,
+                channels,
+                names: None,
+                destination: None,
+                port: None,
+            });
+        }
+        self.receives.extend(new_receives);
+        self.sends.extend(new_sends);
+        self.inputs = inputs.or(self.inputs);
+        self.outputs = outputs.or(self.outputs);
+        Ok(())
+    }
+
+    /// Checks every rule, naming the streams that break one.
+    pub fn check(&self) -> Result<(), MappingError> {
+        if self.receives.is_empty() && self.sends.is_empty() {
+            return Err(MappingError::Empty);
+        }
+        for r in &self.receives {
+            check_one(
+                "receive",
+                &r.stream,
+                r.channels,
+                r.names.as_deref(),
+                "input",
+                self.inputs,
+            )?;
+        }
+        for s in &self.sends {
+            check_one(
+                "send",
+                &s.name,
+                s.channels,
+                s.names.as_deref(),
+                "output",
+                self.outputs,
+            )?;
+            if check_channels(s.channels.size() as u16).is_err() {
+                return Err(MappingError::TooManyChannels {
+                    stream: s.name.clone(),
+                    channels: s.channels,
+                });
+            }
+        }
+        for (i, a) in self.receives.iter().enumerate() {
+            for b in &self.receives[i + 1..] {
+                if let Some(shared) = a.channels.shared(&b.channels) {
+                    return Err(MappingError::Overlap {
+                        first: a.stream.clone(),
+                        second: b.stream.clone(),
+                        shared,
+                    });
+                }
+            }
+        }
+        for (i, a) in self.sends.iter().enumerate() {
+            for b in &self.sends[i + 1..] {
+                if a.name == b.name {
+                    return Err(MappingError::DuplicateSend(a.name.clone()));
+                }
+                if let Some(shared) = a.channels.shared(&b.channels) {
+                    return Err(MappingError::Overlap {
+                        first: a.name.clone(),
+                        second: b.name.clone(),
+                        shared,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The card size to ask for, given its present size: stated sizes
+    /// exactly; otherwise grow to fit, never shrink.
+    pub fn card_size(&self, now: (u32, u32)) -> (u32, u32) {
+        let inputs = self.inputs.unwrap_or_else(|| {
+            let needed = self.receives.iter().map(|r| r.channels.last).max();
+            now.0.max(needed.unwrap_or(0))
+        });
+        let outputs = self.outputs.unwrap_or_else(|| {
+            let needed = self.sends.iter().map(|s| s.channels.last).max();
+            now.1.max(needed.unwrap_or(0))
+        });
+        (inputs, outputs)
+    }
+
+    /// (channel from 1, name) for every mapped input channel: the given
+    /// names, else "<stream> <n>".
+    pub fn input_names(&self) -> Vec<(u32, String)> {
+        self.receives
+            .iter()
+            .flat_map(|r| channel_names(&r.stream, r.channels, r.names.as_deref()))
+            .collect()
+    }
+
+    /// The same for the output channels.
+    pub fn output_names(&self) -> Vec<(u32, String)> {
+        self.sends
+            .iter()
+            .flat_map(|s| channel_names(&s.name, s.channels, s.names.as_deref()))
+            .collect()
+    }
+}
+
+/// The rules one stream must keep, whichever way it goes.
+fn check_one(
+    kind: &'static str,
+    name: &str,
+    channels: Range,
+    names: Option<&[String]>,
+    side: &'static str,
+    stated: Option<u32>,
+) -> Result<(), MappingError> {
+    if name.trim().is_empty() {
+        return Err(MappingError::NoName { kind });
+    }
+    if channels.first < 1 || channels.last > MAX_CHANNEL || channels.first > channels.last {
+        return Err(MappingError::RangeOutside {
+            text: channels.to_string(),
+        });
+    }
+    if let Some(count) = stated {
+        if channels.last > count {
+            return Err(MappingError::BeyondCard {
+                stream: name.to_string(),
+                channels,
+                side,
+                count,
+            });
+        }
+    }
+    if let Some(names) = names {
+        if names.len() != channels.size() as usize {
+            return Err(MappingError::NamesCount {
+                stream: name.to_string(),
+                channels,
+                names: names.len(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn channel_names(stream: &str, channels: Range, names: Option<&[String]>) -> Vec<(u32, String)> {
+    (channels.first..=channels.last)
+        .enumerate()
+        .map(|(i, channel)| {
+            let name = match names.and_then(|n| n.get(i)) {
+                Some(given) => given.clone(),
+                None if channels.size() == 1 => stream.to_string(),
+                None => format!("{stream} {}", i + 1),
+            };
+            (channel, name)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn range(first: u32, last: u32) -> Range {
+        Range { first, last }
+    }
+
+    fn receive(stream: &str, first: u32, last: u32) -> ReceiveMap {
+        ReceiveMap {
+            stream: stream.into(),
+            channels: range(first, last),
+            names: None,
+        }
+    }
+
+    fn send(name: &str, first: u32, last: u32) -> SendMap {
+        SendMap {
+            name: name.into(),
+            channels: range(first, last),
+            names: None,
+            destination: None,
+            port: None,
+        }
+    }
+
+    fn receiving(maps: Vec<ReceiveMap>) -> Mapping {
+        Mapping {
+            receives: maps,
+            ..Mapping::default()
+        }
+    }
+
+    fn sending(maps: Vec<SendMap>) -> Mapping {
+        Mapping {
+            sends: maps,
+            ..Mapping::default()
+        }
+    }
+
+    #[test]
+    fn ranges_are_read_from_one() {
+        assert_eq!(parse_range("5").unwrap(), range(5, 5));
+        assert_eq!(parse_range("1-8").unwrap(), range(1, 8));
+        assert_eq!(parse_range("256").unwrap(), range(256, 256));
+    }
+
+    #[test]
+    fn bad_ranges_are_refused() {
+        for text in [
+            "",
+            "0",
+            "8-1",
+            "257",
+            "1-257",
+            "a",
+            "1-",
+            "-3",
+            "1-2-3",
+            "99999999999",
+        ] {
+            assert!(parse_range(text).is_err(), "{text:?} should be refused");
+        }
+    }
+
+    #[test]
+    fn a_flag_splits_at_the_last_at_sign() {
+        assert_eq!(
+            parse_flag("Mic@FOH@1-2").unwrap(),
+            ("Mic@FOH".to_string(), range(1, 2))
+        );
+        assert_eq!(
+            parse_flag("Atmos 1-8@1-8").unwrap(),
+            ("Atmos 1-8".to_string(), range(1, 8))
+        );
+    }
+
+    #[test]
+    fn bad_flags_are_refused() {
+        for text in ["x@", "x", "x@0", "x@8-1", "x@257", "@1-2"] {
+            assert!(parse_flag(text).is_err(), "{text:?} should be refused");
+        }
+    }
+
+    #[test]
+    fn a_file_is_read() {
+        let mapping = from_toml(
+            r#"
+inputs = 16
+outputs = 4
+
+[[receive]]
+stream = "Atmos 1-8"
+channels = "1-8"
+names = ["L", "R", "C", "LFE", "Ls", "Rs", "Lb", "Rb"]
+
+[[send]]
+name = "Program"
+channels = "1-2"
+destination = "239.69.1.1"
+port = 5004
+"#,
+        )
+        .unwrap();
+        assert_eq!(mapping.inputs, Some(16));
+        assert_eq!(mapping.outputs, Some(4));
+        assert_eq!(mapping.receives[0].channels, range(1, 8));
+        assert_eq!(mapping.receives[0].names.as_ref().unwrap().len(), 8);
+        assert_eq!(mapping.sends[0].channels, range(1, 2));
+        assert_eq!(
+            mapping.sends[0].destination,
+            Some(Ipv4Addr::new(239, 69, 1, 1))
+        );
+        assert_eq!(mapping.sends[0].port, Some(5004));
+        mapping.check().unwrap();
+    }
+
+    #[test]
+    fn a_file_may_give_one_channel_as_a_number() {
+        let mapping = from_toml("[[receive]]\nstream = \"Mic\"\nchannels = 5\n").unwrap();
+        assert_eq!(mapping.receives[0].channels, range(5, 5));
+    }
+
+    #[test]
+    fn unknown_keys_are_refused() {
+        assert!(from_toml("speed = 3\n[[receive]]\nstream = \"a\"\nchannels = \"1\"\n").is_err());
+        assert!(
+            from_toml("[[receive]]\nstream = \"a\"\nchannels = \"1\"\ncolour = \"red\"\n").is_err()
+        );
+        assert!(from_toml("[[send]]\nname = \"a\"\nchannels = \"1\"\nttl = 4\n").is_err());
+    }
+
+    #[test]
+    fn a_bad_range_in_a_file_is_refused() {
+        assert!(from_toml("[[receive]]\nstream = \"a\"\nchannels = \"9-1\"\n").is_err());
+    }
+
+    #[test]
+    fn file_and_flags_merge() {
+        let mut mapping =
+            from_toml("inputs = 8\n[[receive]]\nstream = \"A\"\nchannels = \"1-2\"\n").unwrap();
+        mapping
+            .merge_flags(
+                &["B@3-4".to_string()],
+                &["Out@1-2".to_string()],
+                None,
+                Some(4),
+            )
+            .unwrap();
+        assert_eq!(mapping.receives.len(), 2);
+        assert_eq!(mapping.receives[1], receive("B", 3, 4));
+        assert_eq!(mapping.sends, vec![send("Out", 1, 2)]);
+        assert_eq!(mapping.inputs, Some(8));
+        assert_eq!(mapping.outputs, Some(4));
+        mapping.check().unwrap();
+    }
+
+    #[test]
+    fn a_size_flag_replaces_the_files() {
+        let mut mapping = from_toml("inputs = 8\n").unwrap();
+        mapping.merge_flags(&[], &[], Some(16), None).unwrap();
+        assert_eq!(mapping.inputs, Some(16));
+    }
+
+    #[test]
+    fn a_bad_flag_changes_nothing() {
+        let mut mapping = Mapping::default();
+        assert!(mapping
+            .merge_flags(&["A@1".to_string()], &["bad".to_string()], Some(4), None)
+            .is_err());
+        assert_eq!(mapping, Mapping::default());
+    }
+
+    #[test]
+    fn nothing_to_do_is_refused() {
+        assert_eq!(Mapping::default().check(), Err(MappingError::Empty));
+    }
+
+    #[test]
+    fn a_good_mapping_passes() {
+        let mapping = Mapping {
+            inputs: Some(16),
+            outputs: Some(8),
+            receives: vec![receive("A", 1, 8), receive("B", 9, 16)],
+            sends: vec![send("X", 1, 8)],
+        };
+        mapping.check().unwrap();
+    }
+
+    #[test]
+    fn a_range_outside_the_card_is_refused() {
+        let mapping = receiving(vec![receive("A", 250, 257)]);
+        assert!(matches!(
+            mapping.check(),
+            Err(MappingError::RangeOutside { .. })
+        ));
+        let mapping = sending(vec![send("A", 0, 2)]);
+        assert!(matches!(
+            mapping.check(),
+            Err(MappingError::RangeOutside { .. })
+        ));
+        let mapping = receiving(vec![receive("A", 5, 3)]);
+        assert!(matches!(
+            mapping.check(),
+            Err(MappingError::RangeOutside { .. })
+        ));
+    }
+
+    #[test]
+    fn streams_must_fit_the_stated_sizes() {
+        let mut mapping = receiving(vec![receive("Atmos", 1, 8)]);
+        mapping.inputs = Some(4);
+        let error = mapping.check().unwrap_err();
+        assert!(matches!(error, MappingError::BeyondCard { .. }));
+        let text = error.to_string();
+        assert!(
+            text.contains("Atmos") && text.contains("1-8") && text.contains('4'),
+            "{text}"
+        );
+
+        let mut mapping = sending(vec![send("Out", 3, 4)]);
+        mapping.outputs = Some(2);
+        assert!(matches!(
+            mapping.check(),
+            Err(MappingError::BeyondCard { side: "output", .. })
+        ));
+        // Another direction's size does not apply.
+        let mut mapping = sending(vec![send("Out", 3, 4)]);
+        mapping.inputs = Some(2);
+        mapping.check().unwrap();
+    }
+
+    #[test]
+    fn receives_may_not_overlap() {
+        let mapping = receiving(vec![receive("A", 1, 4), receive("B", 3, 6)]);
+        let error = mapping.check().unwrap_err();
+        assert!(matches!(error, MappingError::Overlap { .. }));
+        let text = error.to_string();
+        assert!(
+            text.contains("\"A\"") && text.contains("\"B\"") && text.contains("3-4"),
+            "{text}"
+        );
+        // Touching ranges are fine.
+        receiving(vec![receive("A", 1, 4), receive("B", 5, 6)])
+            .check()
+            .unwrap();
+    }
+
+    #[test]
+    fn sends_may_not_overlap() {
+        let mapping = sending(vec![send("A", 1, 2), send("B", 2, 3)]);
+        let error = mapping.check().unwrap_err();
+        let text = error.to_string();
+        assert!(
+            text.contains("\"A\"") && text.contains("\"B\"") && text.contains("channel 2"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_receive_and_a_send_may_share_numbers() {
+        let mapping = Mapping {
+            receives: vec![receive("A", 1, 2)],
+            sends: vec![send("B", 1, 2)],
+            ..Mapping::default()
+        };
+        mapping.check().unwrap();
+    }
+
+    #[test]
+    fn names_must_match_the_range() {
+        let mut map = receive("A", 1, 3);
+        map.names = Some(vec!["L".into(), "R".into()]);
+        let error = receiving(vec![map]).check().unwrap_err();
+        assert!(matches!(error, MappingError::NamesCount { names: 2, .. }));
+        assert!(error.to_string().contains("\"A\""));
+
+        let mut map = send("B", 1, 2);
+        map.names = Some(vec!["L".into()]);
+        assert!(matches!(
+            sending(vec![map]).check(),
+            Err(MappingError::NamesCount { .. })
+        ));
+    }
+
+    #[test]
+    fn a_sent_stream_has_at_most_eight_channels() {
+        let error = sending(vec![send("Big", 1, 9)]).check().unwrap_err();
+        assert!(matches!(error, MappingError::TooManyChannels { .. }));
+        assert!(error.to_string().contains("\"Big\""));
+        sending(vec![send("Ok", 1, 8)]).check().unwrap();
+        // A received stream is not so limited by this rule.
+        receiving(vec![receive("Wide", 1, 16)]).check().unwrap();
+    }
+
+    #[test]
+    fn names_may_not_be_empty() {
+        assert!(matches!(
+            receiving(vec![receive("", 1, 2)]).check(),
+            Err(MappingError::NoName { kind: "receive" })
+        ));
+        assert!(matches!(
+            sending(vec![send("  ", 1, 2)]).check(),
+            Err(MappingError::NoName { kind: "send" })
+        ));
+    }
+
+    #[test]
+    fn two_sends_may_not_share_a_name() {
+        let error = sending(vec![send("A", 1, 2), send("A", 3, 4)])
+            .check()
+            .unwrap_err();
+        assert_eq!(error, MappingError::DuplicateSend("A".into()));
+        assert!(error.to_string().contains("\"A\""));
+    }
+
+    #[test]
+    fn the_card_grows_to_fit_and_never_shrinks() {
+        let mapping = receiving(vec![receive("A", 9, 16)]);
+        assert_eq!(mapping.card_size((2, 2)), (16, 2));
+        assert_eq!(mapping.card_size((64, 64)), (64, 64));
+        let mapping = sending(vec![send("A", 1, 4)]);
+        assert_eq!(mapping.card_size((2, 2)), (2, 4));
+    }
+
+    #[test]
+    fn stated_sizes_are_exact() {
+        let mut mapping = receiving(vec![receive("A", 1, 2)]);
+        mapping.inputs = Some(8);
+        assert_eq!(mapping.card_size((64, 64)), (8, 64));
+        mapping.outputs = Some(2);
+        assert_eq!(mapping.card_size((64, 64)), (8, 2));
+    }
+
+    #[test]
+    fn channels_are_named_by_the_file_or_by_stream_and_number() {
+        let mut named = receive("Mix", 1, 2);
+        named.names = Some(vec!["Left".into(), "Right".into()]);
+        let mapping = receiving(vec![
+            named,
+            receive("Atmos 1-8", 3, 5),
+            receive("Mic", 9, 9),
+        ]);
+        assert_eq!(
+            mapping.input_names(),
+            vec![
+                (1, "Left".to_string()),
+                (2, "Right".to_string()),
+                (3, "Atmos 1-8 1".to_string()),
+                (4, "Atmos 1-8 2".to_string()),
+                (5, "Atmos 1-8 3".to_string()),
+                (9, "Mic".to_string()),
+            ]
+        );
+        assert!(mapping.output_names().is_empty());
+
+        let mapping = sending(vec![send("Out", 5, 6)]);
+        assert_eq!(
+            mapping.output_names(),
+            vec![(5, "Out 1".to_string()), (6, "Out 2".to_string())]
+        );
+    }
+}
