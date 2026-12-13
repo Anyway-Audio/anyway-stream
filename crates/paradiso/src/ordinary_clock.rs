@@ -108,10 +108,18 @@ pub const SLEW_RATE: f64 = 100e-6;
 /// Events kept for [`OrdinaryClock::events`]; older ones are dropped.
 pub const EVENTS_KEPT: usize = 64;
 
-/// Announces sent that are remembered, to tell this clock's own (heard back
-/// through multicast loopback, perhaps several times) from another clock's
-/// with the same identity. Sixteen seconds' worth at one a second.
-const ANNOUNCES_REMEMBERED: usize = 16;
+/// Announces sent that are remembered, by number and content, to tell this
+/// clock's own (heard back through multicast loopback, perhaps several
+/// times, perhaps changed on the way) from another clock's with the same
+/// identity: a minute's worth at one a second.
+const ANNOUNCES_REMEMBERED: usize = 64;
+/// An Announce with this clock's identity whose number it sent longer ago
+/// than [`ANNOUNCES_REMEMBERED`], but within this many numbers of its
+/// latest, is taken for a late copy of its own and ignored, neither echo
+/// nor twin. 1024 numbers is about 17 minutes at one a second: far longer
+/// than any network holds a packet, and short enough that a twin's numbers
+/// rarely (1 in 64) land in it by chance.
+const STALE_SEQUENCES: u64 = 1024;
 /// Signs of a twin (an Announce with this clock's identity that it did not
 /// send) needed, within [`CLASH_WINDOW_NS`], before it stops serving: two,
 /// so that one forged or corrupted packet unseats nothing.
@@ -409,8 +417,11 @@ pub struct OrdinaryClock {
     seen_master: Option<(PortIdentity, ClockIdentity)>,
     events: VecDeque<Timed>,
     event_sequence: u64,
-    /// The last Announces sent, byte for byte.
-    announced: VecDeque<Vec<u8>>,
+    /// The last Announces sent: number, and a hash of the message without
+    /// its flags and correction field.
+    announced: VecDeque<(u16, u64)>,
+    /// Announces sent since this clock was made.
+    announces_sent: u64,
     /// When Announces with this clock's identity that it did not send
     /// arrived, within [`CLASH_WINDOW_NS`].
     twin_heard: VecDeque<i64>,
@@ -433,6 +444,17 @@ pub struct OrdinaryClock {
 fn first_sequence(own_time: &ClockModel) -> u16 {
     let t = own_time.ptp_ref as u64;
     (t ^ (t >> 16) ^ (t >> 32) ^ (t >> 48)) as u16
+}
+
+/// A hash (64-bit FNV-1a) of an Announce as sent, without the flag field
+/// (header bytes 6 and 7) and the correction field (8 to 15).
+fn announce_hash(buf: &[u8]) -> u64 {
+    buf.iter()
+        .enumerate()
+        .map(|(index, &byte)| if (6..16).contains(&index) { 0 } else { byte })
+        .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ byte as u64).wrapping_mul(0x0100_0000_01b3)
+        })
 }
 
 /// A well-mixed 64-bit value from `x` (splitmix64's finaliser).
@@ -462,6 +484,7 @@ impl OrdinaryClock {
             events: VecDeque::new(),
             event_sequence: 0,
             announced: VecDeque::new(),
+            announces_sent: 0,
             twin_heard: VecDeque::new(),
             clash: false,
             clashes_cleared: 0,
@@ -474,15 +497,27 @@ impl OrdinaryClock {
         }
     }
 
-    /// Checks an Announce that carries this clock's identity. One equal,
-    /// byte for byte, to one it sent is its own, heard back through
-    /// multicast loopback, however many copies arrive. Any other (a number
-    /// it never sent, or different content under a number it did) is a sign
-    /// of another clock with the same identity; [`CLASH_EVIDENCE`] of them
-    /// within [`CLASH_WINDOW_NS`] make a clash.
-    fn heard_own_identity(&mut self, buf: &[u8], now_ns: i64) {
-        if self.announced.iter().any(|sent| sent.as_slice() == buf) {
-            return;
+    /// Checks an Announce that carries this clock's identity.
+    /// - One whose number and content match one it sent lately is its own,
+    ///   heard back through multicast loopback, however many copies arrive.
+    ///   Content is compared without the flags and the correction field,
+    ///   which a transparent clock or a bridge may change on the way.
+    /// - One whose number it sent longer ago (see [`STALE_SEQUENCES`]) is a
+    ///   late copy of its own, and ignored.
+    /// - Any other (a number it never sent, or different content under one
+    ///   it sent lately) is a sign of another clock with the same identity;
+    ///   [`CLASH_EVIDENCE`] of them within [`CLASH_WINDOW_NS`] make a clash.
+    fn heard_own_identity(&mut self, buf: &[u8], sequence: u16, now_ns: i64) {
+        let hash = announce_hash(buf);
+        match self.announced.iter().find(|(sent, _)| *sent == sequence) {
+            Some(&(_, sent_hash)) if sent_hash == hash => return,
+            Some(_) => {}
+            None => {
+                let back = self.announce_sequence.wrapping_sub(sequence) as u64;
+                if back < self.announces_sent.min(STALE_SEQUENCES) {
+                    return;
+                }
+            }
         }
         self.twin_heard.push_back(now_ns);
         while self
@@ -558,7 +593,7 @@ impl OrdinaryClock {
         if let (true, Message::Announce(_)) =
             (header.source.clock == self.config.identity.clock, &message)
         {
-            self.heard_own_identity(buf, rx_local_ns);
+            self.heard_own_identity(buf, header.sequence_id, rx_local_ns);
             self.update_role(rx_local_ns);
             return Vec::new();
         }
@@ -764,7 +799,9 @@ impl OrdinaryClock {
                 if self.announced.len() >= ANNOUNCES_REMEMBERED {
                     self.announced.pop_front();
                 }
-                self.announced.push_back(bytes.clone());
+                self.announced
+                    .push_back((self.announce_sequence, announce_hash(&bytes)));
+                self.announces_sent += 1;
                 out.push(Transmit {
                     port: Port::General,
                     bytes,
@@ -1646,6 +1683,15 @@ mod tests {
     /// `copies` times. Returns it, the time reached, and the numbers of the
     /// Announces it sent.
     fn serve_hearing_itself(copies: usize, seconds: i64) -> (OrdinaryClock, i64, Vec<u16>) {
+        serve_hearing_itself_changed(copies, seconds, |_| {})
+    }
+
+    /// The same, with each copy heard changed by `change` on the way.
+    fn serve_hearing_itself_changed(
+        copies: usize,
+        seconds: i64,
+        change: impl Fn(&mut Vec<u8>),
+    ) -> (OrdinaryClock, i64, Vec<u16>) {
         let mut master = clock(1, true, 128, 1_000);
         let mut announced = Vec::new();
         let mut now = 0;
@@ -1660,7 +1706,9 @@ mod tests {
                 }
                 for copy in 0..copies {
                     let at = now + 10_000 * (copy as i64 + 1);
-                    queue.extend(master.handle_message(&transmit.bytes, at));
+                    let mut bytes = transmit.bytes.clone();
+                    change(&mut bytes);
+                    queue.extend(master.handle_message(&bytes, at));
                 }
             }
             now += TICK_NS;
@@ -1687,6 +1735,53 @@ mod tests {
         // comes back three times. It is still this clock's own.
         let (master, _, announced) = serve_hearing_itself(3, 20);
         assert!(announced.len() >= 14);
+        let status = master.status();
+        assert!(status.serving());
+        assert_eq!(status.not_serving, None);
+    }
+
+    #[test]
+    fn our_own_announce_changed_on_the_way_is_no_sign_of_a_twin() {
+        // A transparent clock adds to the correction field; something on
+        // the way flips a flag bit.
+        let (master, _, announced) = serve_hearing_itself_changed(2, 20, |bytes| {
+            bytes[8..16].copy_from_slice(&(12_345i64 << 16).to_be_bytes());
+            bytes[7] ^= 0x20;
+        });
+        assert!(announced.len() >= 14);
+        assert!(master.twin_heard.is_empty());
+        assert!(master.status().serving());
+    }
+
+    #[test]
+    fn our_own_announces_replayed_late_are_no_clash() {
+        let mut master = clock(1, true, 128, 1_000);
+        let mut sent = Vec::new();
+        let mut now = 0;
+        while now < 40_000_000_000 {
+            now += TICK_NS;
+            for transmit in master.poll(now) {
+                if let Some(report) = transmit.report {
+                    master.sent(report, now);
+                }
+                if let Ok((_, Message::Announce(_))) = ptp::parse(&transmit.bytes) {
+                    master.handle_message(&transmit.bytes, now + 10_000);
+                    sent.push((now, transmit.bytes));
+                }
+            }
+            // Each Announce comes back again 20 s after it left.
+            let late: Vec<Vec<u8>> = sent
+                .iter()
+                .filter(|(at, _)| *at == now - 20_000_000_000)
+                .map(|(_, bytes)| bytes.clone())
+                .collect();
+            for bytes in late {
+                master.handle_message(&bytes, now);
+            }
+        }
+        // Well past the 16 s of Announces kept byte for byte.
+        assert!(sent.len() >= 30);
+        assert!(master.twin_heard.is_empty());
         let status = master.status();
         assert!(status.serving());
         assert_eq!(status.not_serving, None);
