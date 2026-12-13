@@ -41,7 +41,7 @@ What it holds now:
   records, refreshes them at 80-95 % of their TTL, follows goodbyes and
   cache flushes (§10.1, §10.2), and reports each instance found, changed
   or lost per interface. Everything it holds is bounded (`BrowseLimits`,
-  which states the worst case in bytes: 3.34 MB at the defaults, 52 KB
+  which states the worst case in bytes: 3.46 MB at the defaults, 54 KB
   with `BrowseLimits::small()`), and a packet it refuses costs no more
   than reading it.
 - `sd`: what the browser and the responder share: `ServiceType`,

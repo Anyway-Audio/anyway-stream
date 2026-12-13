@@ -459,3 +459,271 @@ fn places_go_to_the_longest_waiting() {
         assert!(asked, "dev-{i} not asked by 17 s");
     }
 }
+
+/// A TXT record for `label` that differs for each `n`, flushing the
+/// one before.
+fn fresh_txt(label: &str, n: u64) -> Record {
+    let mut r = Record::new(
+        instance(label),
+        4500,
+        RecordData::Txt(Txt::new([format!("n={n}").as_bytes()]).unwrap()),
+    );
+    r.cache_flush = true;
+    r
+}
+
+/// 32 fakes take every place at 0; every `every` ms each gets a TXT it
+/// did not hold (never an SRV). amp-1 comes at 1 s, answered by
+/// `answer`. Returns when amp-1 was first asked for its SRV and when it
+/// was found, if by `until`.
+fn under_attack(
+    every: u64,
+    until: u64,
+    mut answer: impl FnMut(&Message) -> Option<Vec<u8>>,
+) -> (Option<u64>, Option<u64>) {
+    let mut browser = browser_with(BrowseLimits::default());
+    let from = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 66)), 5353);
+    let fakes: Vec<Record> = (0..32).map(|i| ptr(&format!("fake-{i}"), 4500)).collect();
+    browser.handle(IF1, from, &response(fakes, vec![]), 0);
+    let (mut asked, mut found) = (None, None);
+    let mut now = 0;
+    let mut n = 0;
+    while now < until && found.is_none() {
+        let next = now + every;
+        if now <= 1_000 && 1_000 < next {
+            let sent = drive(&mut browser, now, 1_000, &mut answer);
+            asked = asked.or(sent
+                .iter()
+                .find(|(_, _, m)| asks(m, &instance("amp-1"), TYPE_SRV))
+                .map(|(t, _, _)| *t));
+            browser.handle(
+                IF1,
+                peer(),
+                &response(vec![ptr("amp-1", 4500)], vec![]),
+                1_000,
+            );
+        }
+        let sent = drive(&mut browser, now, next, &mut answer);
+        asked = asked.or(sent
+            .iter()
+            .find(|(_, _, m)| asks(m, &instance("amp-1"), TYPE_SRV))
+            .map(|(t, _, _)| *t));
+        now = next;
+        n += 1;
+        let feed = (0..32)
+            .map(|i| fresh_txt(&format!("fake-{i}"), n))
+            .collect();
+        browser.handle(IF1, from, &response(feed, vec![]), now);
+        if std::iter::from_fn(|| browser.poll_event())
+            .any(|e| matches!(&e, BrowseEvent::Found(i) if i.instance == "amp-1"))
+        {
+            found = Some(now);
+        }
+    }
+    (asked, found)
+}
+
+/// The bound on a place: four phases of at most 8.12 s each.
+const PLACE_BUDGET: u64 = 4 * 8_120;
+
+#[test]
+fn fed_fakes_hold_places_a_bounded_time_500ms() {
+    let (asked, found) = under_attack(500, 600_000, amp_answers);
+    eprintln!("500 ms attack: amp-1 asked at {asked:?}, found at {found:?} ms");
+    // Whatever the feed, amp-1 waits at most a place's budget, plus the
+    // 20-120 ms before a first query. Here only the first TXT (at
+    // 500 ms) fills a set the fakes had none of, so they start one more
+    // phase, and give up at most 8.12 s after it.
+    assert!(asked.is_some_and(|t| t <= PLACE_BUDGET + 120), "{asked:?}");
+    assert!(
+        asked.is_some_and(|t| t <= 500 + 8_120 + 120 + 120),
+        "{asked:?}"
+    );
+    assert!(found.is_some(), "{found:?}");
+}
+
+#[test]
+fn fed_fakes_hold_places_a_bounded_time_5s() {
+    let (asked, found) = under_attack(5_000, 600_000, amp_answers);
+    eprintln!("5 s attack: amp-1 asked at {asked:?}, found at {found:?} ms");
+    assert!(asked.is_some_and(|t| t <= PLACE_BUDGET + 120), "{asked:?}");
+    // The fakes park at 8.12 s, before the first feed at 5 s can count:
+    // or, fed at 5 s while still asking, one phase more.
+    assert!(
+        asked.is_some_and(|t| t <= 5_000 + 8_120 + 120 + 120),
+        "{asked:?}"
+    );
+    assert!(found.is_some(), "{found:?}");
+}
+
+/// A responder for amp-1 that stays silent for the first four queries
+/// about it, then answers.
+fn slow_amp() -> impl FnMut(&Message) -> Option<Vec<u8>> {
+    let mut seen = 0;
+    move |query: &Message| {
+        let about = query
+            .questions
+            .iter()
+            .any(|q| q.name == instance("amp-1") || q.name == name("amp-1.local"));
+        if !about {
+            return None;
+        }
+        seen += 1;
+        if seen <= 4 {
+            None
+        } else {
+            amp_answers(query)
+        }
+    }
+}
+
+#[test]
+fn slow_device_found_after_retry() {
+    let mut browser = browser_with(BrowseLimits::default());
+    browser.handle(IF1, peer(), &response(vec![ptr("amp-1", 4500)], vec![]), 0);
+    let mut answer = slow_amp();
+    let mut found = None;
+    let mut now = 0;
+    while now < 120_000 && found.is_none() {
+        drive(&mut browser, now, now + 100, &mut answer);
+        now += 100;
+        if std::iter::from_fn(|| browser.poll_event())
+            .any(|e| matches!(&e, BrowseEvent::Found(i) if i.instance == "amp-1"))
+        {
+            found = Some(now);
+        }
+    }
+    eprintln!("slow device found at {found:?} ms");
+    // Parked at most 8.12 s after its place came; tried again 20 s
+    // later; then found within a few queries.
+    assert!(found.is_some_and(|t| t <= 30_000), "{found:?}");
+}
+
+#[test]
+fn slow_device_found_under_attack() {
+    let (_, found) = under_attack(500, 600_000, slow_amp());
+    eprintln!("slow device under attack found at {found:?} ms");
+    assert!(found.is_some_and(|t| t <= 120_000), "{found:?}");
+}
+
+#[test]
+fn retries_never_starve_newcomers() {
+    let mut browser = browser_with(BrowseLimits::default());
+    let dead = (0..64).map(|i| ptr(&format!("dead-{i}"), 4500)).collect();
+    browser.handle(IF1, peer(), &response(dead, vec![]), 0);
+    drive(&mut browser, 0, 120_000, |_| None);
+    browser.handle(
+        IF1,
+        peer(),
+        &response(vec![ptr("amp-1", 4500)], vec![]),
+        120_000,
+    );
+    let sent = drive(&mut browser, 120_000, 200_000, amp_answers);
+    let asked = sent
+        .iter()
+        .find(|(_, _, m)| asks(m, &instance("amp-1"), TYPE_SRV))
+        .map(|(t, _, _)| *t - 120_000);
+    eprintln!("newcomer among 64 retrying: asked {asked:?} ms after it came");
+    // Ahead of every retry: at most one place's budget.
+    assert!(asked.is_some_and(|t| t <= PLACE_BUDGET + 120), "{asked:?}");
+    assert!(found_amp(&mut browser));
+}
+
+#[test]
+fn phases_are_limited() {
+    // 32 fakes with no TXT, fed a first SRV (to 4 hosts) at 7 s, then a
+    // first address for one host after another every 7 s: each fills a
+    // set they had none of, but a place has at most four phases.
+    let mut browser = browser_with(BrowseLimits::default());
+    let from = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 66)), 5353);
+    let fakes: Vec<Record> = (0..32).map(|i| ptr(&format!("fake-{i}"), 4500)).collect();
+    browser.handle(IF1, from, &response(fakes, vec![]), 0);
+    browser.handle(
+        IF1,
+        peer(),
+        &response(vec![ptr("amp-1", 4500)], vec![]),
+        1_000,
+    );
+    let mut sent = drive(&mut browser, 0, 7_000, amp_answers);
+    for step in 1..=4u64 {
+        let now = step * 7_000;
+        let feed: Vec<Record> = (0..32)
+            .flat_map(|i| {
+                if step == 1 {
+                    (0..4)
+                        .map(|h| srv(&format!("fake-{i}"), &format!("f{i}-{h}.local"), 4500))
+                        .collect::<Vec<_>>()
+                } else {
+                    vec![a(&format!("f{i}-{}.local", step - 2), AMP, 4500)]
+                }
+            })
+            .collect();
+        browser.handle(IF1, from, &response(feed, vec![]), now);
+        sent.extend(drive(&mut browser, now, now + 7_000, amp_answers));
+    }
+    let asked = sent
+        .iter()
+        .find(|(_, _, m)| asks(m, &instance("amp-1"), TYPE_SRV))
+        .map(|(t, _, _)| *t);
+    // Phases begin at 0, 7, 14 and 21 s; the fourth ends by 29.12 s.
+    assert!(
+        asked.is_some_and(|t| t <= 21_000 + 120 + 8_120 + 120),
+        "{asked:?}"
+    );
+}
+
+#[test]
+fn newcomers_go_before_a_backlog_of_retries() {
+    // One place, ten instances that never answer: by 120 s retries
+    // queue for the place.
+    let mut limits = BrowseLimits::default();
+    limits.max_resolving = 1;
+    let mut browser = browser_with(limits);
+    let dead = (0..10).map(|i| ptr(&format!("dead-{i}"), 4500)).collect();
+    browser.handle(IF1, peer(), &response(dead, vec![]), 0);
+    drive(&mut browser, 0, 120_000, |_| None);
+    browser.handle(
+        IF1,
+        peer(),
+        &response(vec![ptr("amp-1", 4500)], vec![]),
+        120_000,
+    );
+    let sent = drive(&mut browser, 120_000, 200_000, amp_answers);
+    let asked = sent
+        .iter()
+        .find(|(_, _, m)| asks(m, &instance("amp-1"), TYPE_SRV))
+        .map(|(t, _, _)| *t - 120_000);
+    eprintln!("newcomer behind retries for one place: asked {asked:?} ms after it came");
+    // The first place to free is its: within one phase.
+    assert!(asked.is_some_and(|t| t <= 8_120 + 120), "{asked:?}");
+}
+
+#[test]
+fn parked_retries_back_off() {
+    // One instance that never answers: four queries a round; rounds 20,
+    // 40, 80 and 160 s apart after each gives up: five in ten minutes.
+    let mut browser = browser_with(BrowseLimits::default());
+    browser.handle(IF1, peer(), &response(vec![ptr("dead", 4500)], vec![]), 0);
+    let sent = drive(&mut browser, 0, 600_000, |_| None);
+    let times: Vec<u64> = sent
+        .iter()
+        .filter(|(_, _, m)| asks(m, &instance("dead"), TYPE_SRV))
+        .map(|(t, _, _)| *t)
+        .collect();
+    let rounds: Vec<u64> = times
+        .iter()
+        .enumerate()
+        .filter(|(k, t)| *k == 0 || **t - times[k - 1] > 10_000)
+        .map(|(_, t)| *t)
+        .collect();
+    assert_eq!(times.len(), 20, "{times:?}");
+    assert_eq!(rounds.len(), 5, "{rounds:?}");
+    for (k, pair) in rounds.windows(2).enumerate() {
+        let gap = pair[1] - pair[0];
+        let backoff = 20_000 << k;
+        assert!(
+            (backoff + 8_000..=backoff + 8_240).contains(&gap),
+            "{rounds:?}"
+        );
+    }
+}

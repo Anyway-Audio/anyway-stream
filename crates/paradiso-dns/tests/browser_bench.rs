@@ -80,8 +80,9 @@ fn full_browser() -> (Browser, SocketAddr) {
     (browser, from)
 }
 
-/// The median of `runs` timings of `f`, in microseconds.
-fn time(runs: usize, mut f: impl FnMut(u64)) -> f64 {
+/// The median and the largest of `runs` timings of `f`, in
+/// microseconds.
+fn time(runs: usize, mut f: impl FnMut(u64)) -> (f64, f64) {
     let mut times: Vec<f64> = (0..runs)
         .map(|run| {
             let start = Instant::now();
@@ -90,7 +91,7 @@ fn time(runs: usize, mut f: impl FnMut(u64)) -> f64 {
         })
         .collect();
     times.sort_by(f64::total_cmp);
-    times[runs / 2]
+    (times[runs / 2], times[runs - 1])
 }
 
 #[test]
@@ -102,7 +103,9 @@ fn browser_cpu() {
     let garbage = [0x12, 0x34, 0x56];
     let mut now = 2;
 
-    let report = |label: &str, micros: f64| eprintln!("browser_cpu: {label}: {micros:.3} us");
+    let report = |label: &str, (median, worst): (f64, f64)| {
+        eprintln!("browser_cpu: {label}: median {median:.3} us, worst {worst:.3} us")
+    };
 
     let packet = Message::parse(&{
         let mut m = Message::response();
@@ -153,6 +156,43 @@ fn browser_cpu() {
         "accepted, 90 A records for held hosts",
         time(500, |run| {
             browser.handle(IF1, from, &bytes, now + run);
+        }),
+    );
+
+    // 90 PTRs for instances not held, into a full table: each run new
+    // names, so each must find room or be dropped.
+    let service = name("_oca._tcp.local");
+    report(
+        "accepted, 90 new bare PTRs into a full table",
+        time(500, |run| {
+            let mut message = Message::response();
+            for k in 0..90 {
+                let instance = Name::instance(&format!("new-{run}-{k}"), &service).unwrap();
+                message.answers.push(Record::new(
+                    service.clone(),
+                    4500,
+                    RecordData::Ptr(instance),
+                ));
+            }
+            let bytes = message.write().unwrap();
+            browser.handle(IF1, from, &bytes, now + 500 + run);
+        }),
+    );
+
+    // Every SRV and A record (TTL 120 s) of all 256 instances expiring
+    // in one call, on a fresh full table each run.
+    let mut fresh: Vec<Browser> = (0..20).map(|_| full_browser().0).collect();
+    report(
+        "handle_timeout, all 256 instances' SRV and A expiring",
+        time(20, |run| {
+            fresh[run as usize].handle_timeout(121_000);
+        }),
+    );
+    // Then their PTRs too (TTL 4500 s): all 256 instances lost at once.
+    report(
+        "handle_timeout, all 256 instances expiring",
+        time(20, |run| {
+            fresh[run as usize].handle_timeout(4_501_000);
         }),
     );
 }

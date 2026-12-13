@@ -106,6 +106,19 @@ const MAX_TTL: u32 = 4_500;
 /// Resolution queries an instance may send without an answer before it
 /// gives up its place; one second after the last, it does.
 const RESOLVE_ATTEMPTS: u8 = 4;
+/// Phases a place may have: the first, and at most one more each time
+/// an answer fills a set the instance had none of (its first SRV, its
+/// first TXT, its host's first address).
+const PHASES: u8 = 4;
+/// The longest one phase lasts: 20-120 ms, 1 s, 2 s and 4 s between its
+/// four queries, then a second for the last answer.
+const PHASE_MAX: u64 = 120 + 1_000 + 2_000 + 4_000 + GRACE;
+/// The longest an instance holds a place, whatever arrives: 32.48 s.
+const PLACE_BUDGET: u64 = PHASES as u64 * PHASE_MAX;
+/// A parked instance tries again after 20 s, then twice as long each
+/// time, up to an hour, behind every instance that has not had a place.
+const RETRY_FIRST: u64 = 20_000;
+const RETRY_MAX: u64 = 3_600_000;
 /// Refresh queries due within this many ms join a packet being sent on
 /// the same interface, never before 80 (85, 90, 95) % of the TTL.
 const BATCH_WINDOW: u64 = 100;
@@ -212,8 +225,8 @@ pub enum BrowseEvent {
 ///
 /// * tables: 4096, plus 1000 per service type (`max_services`), 64 per
 ///   interface (`max_interfaces`), and per instance (`max_instances`)
-///   1000 plus, per SRV and TXT pair (`max_records_per_set`), 820 +
-///   `max_txt_len` + 64 per address (`max_addresses_per_host`). An SRV
+///   1100 plus, per SRV and TXT pair (`max_records_per_set`), 840 +
+///   `max_txt_len` + 72 per address (`max_addresses_per_host`). An SRV
 ///   record's host, and its name, are held once however many addresses
 ///   it has and however many instances name it.
 /// * queues: 300 per `Lost` event (`max_events`; events for instances
@@ -221,8 +234,8 @@ pub enum BrowseEvent {
 ///   copy of their records: see [`BrowseEvent`]), and `max_message_len`
 ///   + 64 per packet (`max_transmits`).
 ///
-/// At the defaults: tables 2 988 288 (measured 2 886 101), queues
-/// 356 352, so 3.34 MB in all. Each call to [`Browser::handle`] also
+/// At the defaults: tables 3 099 904 (measured 2 994 645), queues
+/// 356 352, so 3.46 MB in all. Each call to [`Browser::handle`] also
 /// sets aside, for the time of the call, what reading the message takes
 /// (see [`Message::parse`]: at most 604 160 bytes plus 16 per byte, 748
 /// KB for a 9000-byte packet). [`BrowseLimits::small`] is sized for a
@@ -260,13 +273,24 @@ pub struct BrowseLimits {
     /// ones are dropped, so the instance is not found.
     pub max_txt_len: usize,
     /// Instances being resolved at once: asking for their missing SRV,
-    /// TXT or A records. Default 32. The others wait, and get a place in
-    /// the order they began to wait. An instance asks at most four times
-    /// without an answer (at 20-120 ms, then 1, 2 and 4 s later) and
-    /// gives up its place a second after the fourth, at most 8.12 s
-    /// after it got it; an answer that brings a new record starts its
-    /// four again. It then waits, held, until its PTR comes again (as it
-    /// does when the PTR is refreshed) or any record for it arrives.
+    /// TXT or A records. Default 32.
+    ///
+    /// The others wait. Places go first to instances that have never
+    /// had one, then to those trying again, each in the order they
+    /// began to wait.
+    ///
+    /// A place has phases of at most four queries (at 20-120 ms, then
+    /// 1, 2 and 4 s later), each phase ending a second after its fourth
+    /// query, so at most 8.12 s. An answer that fills a set the instance
+    /// had none of (its first SRV, its first TXT, its host's first
+    /// address) starts a new phase. There are at most four phases. No
+    /// packet extends a place past 32.48 s (4 × 8.12 s) from when it was
+    /// given.
+    ///
+    /// An instance that gives up its place unresolved is parked. It
+    /// waits for a place again as soon as any record for it arrives,
+    /// and in any case after a back-off: 20 s the first time, doubling
+    /// each time up to an hour, and reset once it resolves.
     pub max_resolving: usize,
     /// Packets waiting for [`Browser::poll_transmit`]. Default 32. Past
     /// it, the queries of an interface wait, due, until there is room,
@@ -309,8 +333,8 @@ impl BrowseLimits {
     /// (RFC 6763 §6.2's size for a 512-byte message), two addresses per
     /// host, four resolving at once, two packets of 1472 bytes and 16
     /// `Lost` events queued. By the formula of [`BrowseLimits`]: tables
-    /// 43 728 bytes (measured 39 611 with 255-byte names), queues 7 872,
-    /// so 51.6 KB, plus what reading one packet takes (for a packet of
+    /// 45 904 bytes (measured 41 403 with 255-byte names), queues 7 872,
+    /// so 53.8 KB, plus what reading one packet takes (for a packet of
     /// 1500 bytes, at most 628 KB by [`Message::parse`]'s bound; the
     /// driver may refuse longer packets before reading them).
     pub fn small() -> Self {
@@ -395,6 +419,9 @@ struct Rec<T> {
     /// Withdrawn (TTL 0) or flushed: in its last second, not refreshed,
     /// not given as a known answer.
     doomed: bool,
+    /// Tells records apart for events: each record taken with data not
+    /// held before gets the next number; renewing keeps it.
+    serial: u64,
 }
 
 fn ttl_ms(ttl: u32) -> u64 {
@@ -403,6 +430,7 @@ fn ttl_ms(ttl: u32) -> u64 {
 
 impl<T> Rec<T> {
     fn new(data: T, ttl: u32, now: u64, rng: &mut Rng) -> Self {
+        rng.serial += 1;
         let mut rec = Rec {
             data,
             ttl_ms: 0,
@@ -411,6 +439,7 @@ impl<T> Rec<T> {
             refresh: None,
             stage: 0,
             doomed: false,
+            serial: rng.serial,
         };
         rec.renew(ttl, now, rng);
         rec
@@ -571,14 +600,18 @@ enum Resolve {
     Done,
     /// Waiting for a place among `max_resolving`, since `since`.
     Waiting { since: u64, counted: bool },
-    /// Asking, the next time at `next_at`.
+    /// Asking, the next time at `next_at`, in phase `phase` of its
+    /// place, which it gives up at `until` whatever arrives.
     Asking {
         next_at: u64,
         interval: u64,
         sent: u8,
+        phase: u8,
+        until: u64,
     },
-    /// Gave up its place after four queries without an answer.
-    Parked,
+    /// Gave up its place; waits again from `retry_at`, or as soon as a
+    /// record for it arrives.
+    Parked { retry_at: u64 },
 }
 
 #[derive(Debug)]
@@ -594,11 +627,15 @@ struct Instance {
     srv: Vec<Rec<Srv>>,
     txt: Vec<Rec<Txt>>,
     resolve: Resolve,
-    /// A fingerprint of what it resolves to now, if it resolves.
-    now: Option<u64>,
-    /// The fingerprint last reported to the caller, if it was reported
-    /// found and not lost since.
-    told: Option<u64>,
+    /// Whether it has had a place: those that have not go first.
+    tried: bool,
+    /// How long it waits, parked, before it tries again.
+    retry: u64,
+    /// What it resolves to now, if it resolves.
+    now: Option<State>,
+    /// What was last reported to the caller, if it was reported found
+    /// and not lost since.
+    told: Option<State>,
     /// An event is queued for it.
     queued: bool,
     /// Changed: to be looked at again before the call ends.
@@ -613,6 +650,7 @@ impl Instance {
     fn times(&self) -> impl Iterator<Item = u64> + '_ {
         let asking = match self.resolve {
             Resolve::Asking { next_at, .. } => Some(next_at),
+            Resolve::Parked { retry_at } => Some(retry_at),
             _ => None,
         };
         self.ptr
@@ -670,16 +708,21 @@ enum Refresh {
 /// A small generator for the random delays RFC 6762 asks for, so that
 /// queriers started together do not stay together. Not for secrets.
 #[derive(Debug)]
-struct Rng(u64);
+struct Rng {
+    state: u64,
+    /// The last record serial given (see `Rec::serial`); kept here
+    /// because every record is made with the generator at hand.
+    serial: u64,
+}
 
 impl Rng {
     fn next(&mut self) -> u64 {
         // xorshift64*.
-        let mut x = self.0;
+        let mut x = self.state;
         x ^= x >> 12;
         x ^= x << 25;
         x ^= x >> 27;
-        self.0 = x;
+        self.state = x;
         x.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
 
@@ -696,7 +739,7 @@ impl Rng {
     }
 
     fn mix(&mut self, value: u64) {
-        self.0 = (self.0 ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        self.state = (self.state ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     }
 }
 
@@ -710,6 +753,29 @@ impl Rng {
 /// record's host (see [`BrowseLimits::max_resolving`]); and it asks again
 /// for every record it holds at 80, 85, 90 and 95 % of its TTL. It
 /// reports an instance once it has all of them.
+///
+/// # CPU
+///
+/// Measured on an x86-64 desktop, release build, at the default limits
+/// with all 256 instances held (each with 4 SRV records and 8 addresses
+/// per host), by the ignored test `browser_cpu` (`cargo test --release
+/// -p paradiso-dns --test browser_bench -- --ignored --nocapture`).
+/// Each figure is the worst of 3 runs; the reviewer's figures on another
+/// machine are given where they are higher:
+///
+/// - a packet rejected before any table work (wrong port, garbage, an
+///   empty response): under 3.2 µs;
+/// - [`Browser::poll_transmit`] with nothing due: under 0.8 µs here,
+///   1.3 µs for the reviewer;
+/// - 90 A records for held hosts: 78 µs here; median 47 µs for the
+///   reviewer;
+/// - 90 new bare PTRs into a full table: 134 µs here, 188 µs for the
+///   reviewer;
+/// - all 256 instances expiring in one call: 167 µs here, 291 µs for
+///   the reviewer;
+/// - all 9 216 SRV and A records of the 256 instances expiring in one
+///   call (1 024 hosts emptied, 256 instances waiting again): 1.47 ms.
+///   This is the worst case measured.
 #[derive(Debug)]
 pub struct Browser {
     types: Vec<ServiceType>,
@@ -771,7 +837,10 @@ impl Browser {
             events: VecDeque::new(),
             lost_queued: 0,
             transmits: VecDeque::new(),
-            rng: Rng(0x853c_49e6_748f_ea9b),
+            rng: Rng {
+                state: 0x853c_49e6_748f_ea9b,
+                serial: 0,
+            },
             now: 0,
             wake: NEVER,
             next_expiry: NEVER,
@@ -916,6 +985,7 @@ impl Browser {
         if now >= self.next_expiry {
             self.expire(now);
         }
+        self.wake_parked(now);
         self.settle(now);
         let waits = self.send_due(now);
         self.grant(now);
@@ -958,13 +1028,13 @@ impl Browser {
                         continue;
                     }
                     instance.queued = false;
-                    let event = match (instance.told, instance.now) {
+                    let event = match (&instance.told, &instance.now) {
                         (None, Some(now)) => {
-                            instance.told = Some(now);
+                            instance.told = Some(now.clone());
                             BrowseEvent::Found
                         }
                         (Some(told), Some(now)) if told != now => {
-                            instance.told = Some(now);
+                            instance.told = Some(now.clone());
                             BrowseEvent::Updated
                         }
                         (Some(_), None) => {
@@ -1065,35 +1135,69 @@ impl Browser {
         }
     }
 
-    /// Something new for the instance in `slot` arrived: if it had given
-    /// up, it waits for a place again; if it is asking, its four
-    /// attempts start again, since the answer changed what it asks.
-    fn progress(&mut self, slot: usize, now: u64, new: bool) {
+    /// A record for the instance in `slot` arrived. If it had given up
+    /// its place, it waits for one again at once. If it is asking and the
+    /// record fills a set it had none of (`filled`: its first SRV, first
+    /// TXT, or its host's first address), it starts a new phase of four
+    /// attempts, since what it asks has changed; there are at most
+    /// [`PHASES`], and the place ends at its `until` whatever arrives.
+    fn progress(&mut self, slot: usize, now: u64, filled: bool) {
         let Some(instance) = self.instance(slot) else {
             return;
         };
         match instance.resolve {
-            Resolve::Parked => self.set_resolve(
+            Resolve::Parked { .. } => self.set_resolve(
                 slot,
                 Resolve::Waiting {
                     since: now,
                     counted: false,
                 },
             ),
-            Resolve::Asking { .. } if new => {
-                let next_at = now.saturating_add(self.delay);
+            Resolve::Asking { phase, until, .. } if filled && phase + 1 < PHASES => {
+                let next_at = now.saturating_add(self.delay).min(until);
                 self.set_resolve(
                     slot,
                     Resolve::Asking {
                         next_at,
                         interval: FIRST_INTERVAL,
                         sent: 0,
+                        phase: phase + 1,
+                        until,
                     },
                 );
             }
             _ => {}
         }
         self.mark(slot);
+    }
+
+    /// The instance in `slot` gives up its place, and tries again after
+    /// its back-off.
+    fn park(&mut self, slot: usize, now: u64) {
+        let Some(instance) = self.instance(slot) else {
+            return;
+        };
+        let retry_at = now.saturating_add(instance.retry);
+        instance.retry = instance.retry.saturating_mul(2).min(RETRY_MAX);
+        self.set_resolve(slot, Resolve::Parked { retry_at });
+    }
+
+    /// Parked instances whose back-off has run out wait again.
+    fn wake_parked(&mut self, now: u64) {
+        let due: Vec<usize> = self
+            .live()
+            .filter(|(_, i)| matches!(i.resolve, Resolve::Parked { retry_at } if retry_at <= now))
+            .map(|(slot, _)| slot)
+            .collect();
+        for slot in due {
+            self.set_resolve(
+                slot,
+                Resolve::Waiting {
+                    since: now,
+                    counted: false,
+                },
+            );
+        }
     }
 
     fn take_ptr(&mut self, interface: IfIndex, record: &Record, target: &Name, now: u64) {
@@ -1151,6 +1255,8 @@ impl Browser {
             srv: Vec::new(),
             txt: Vec::new(),
             resolve: Resolve::Done,
+            tried: false,
+            retry: RETRY_FIRST,
             now: None,
             told: None,
             queued: false,
@@ -1282,6 +1388,10 @@ impl Browser {
             let Some(instance) = self.slots.get_mut(slot).and_then(Option::as_mut) else {
                 continue;
             };
+            let empty = match record.data {
+                RecordData::Srv { .. } => instance.srv.is_empty(),
+                _ => instance.txt.is_empty(),
+            };
             let (kept, new, unlinked, linked) = match &record.data {
                 RecordData::Srv {
                     priority,
@@ -1333,7 +1443,7 @@ impl Browser {
             if let Some(target) = unlinked {
                 self.unlink(interface, &target, slot);
             }
-            self.progress(slot, now, new);
+            self.progress(slot, now, new && empty);
         }
     }
 
@@ -1344,6 +1454,7 @@ impl Browser {
         else {
             return;
         };
+        let empty = host.addresses.is_empty();
         let done = upsert(
             &mut host.addresses,
             address,
@@ -1361,7 +1472,7 @@ impl Browser {
             return;
         }
         for slot in users {
-            self.progress(slot, now, done.new);
+            self.progress(slot, now, done.new && empty);
         }
     }
 
@@ -1429,11 +1540,12 @@ impl Browser {
     /// places to those waiting.
     fn settle(&mut self, now: u64) {
         while let Some(slot) = self.dirty.pop() {
-            let resolved = self.resolve(slot).map(|r| r.fingerprint());
+            let resolved = self.resolve(slot).map(|r| r.state());
             let Some(instance) = self.instance(slot) else {
                 continue;
             };
             instance.dirty = false;
+            let resolves = resolved.is_some();
             if resolved != instance.now {
                 instance.now = resolved;
                 if !instance.queued {
@@ -1445,8 +1557,11 @@ impl Browser {
             let Some(instance) = self.instance(slot) else {
                 continue;
             };
-            match (resolved.is_some(), instance.resolve) {
-                (true, _) => self.set_resolve(slot, Resolve::Done),
+            match (resolves, instance.resolve) {
+                (true, _) => {
+                    instance.retry = RETRY_FIRST;
+                    self.set_resolve(slot, Resolve::Done);
+                }
                 (false, Resolve::Done) => self.set_resolve(
                     slot,
                     Resolve::Waiting {
@@ -1460,30 +1575,36 @@ impl Browser {
         self.grant(now);
     }
 
-    /// Gives free places among `max_resolving` to the instances that have
-    /// waited longest; counts, once, those that must wait on.
+    /// Gives free places among `max_resolving`: first to the instances
+    /// that have never had one, then to those trying again, each in the
+    /// order they began to wait; counts, once, those that must wait on.
     fn grant(&mut self, now: u64) {
         if self.waiting == 0 {
             return;
         }
         let free = self.limits.max_resolving.saturating_sub(self.asking);
-        let mut waiting: Vec<(u64, usize)> = self
+        let mut waiting: Vec<(bool, u64, usize)> = self
             .live()
             .filter_map(|(slot, i)| match i.resolve {
-                Resolve::Waiting { since, .. } => Some((since, slot)),
+                Resolve::Waiting { since, .. } => Some((i.tried, since, slot)),
                 _ => None,
             })
             .collect();
         waiting.sort_unstable();
         let next_at = now.saturating_add(self.rng.first_delay());
-        for (index, (_, slot)) in waiting.into_iter().enumerate() {
+        for (index, (_, _, slot)) in waiting.into_iter().enumerate() {
             if index < free {
+                if let Some(instance) = self.instance(slot) {
+                    instance.tried = true;
+                }
                 self.set_resolve(
                     slot,
                     Resolve::Asking {
                         next_at,
                         interval: FIRST_INTERVAL,
                         sent: 0,
+                        phase: 0,
+                        until: now.saturating_add(PLACE_BUDGET),
                     },
                 );
             } else if let Some(instance) = self.instance(slot) {
@@ -1553,10 +1674,16 @@ impl Browser {
         }
         for (slot, instance) in self.live().filter(|(_, i)| i.interface == interface) {
             let name = || NameKey(instance.name.clone());
-            if let Resolve::Asking { next_at, sent, .. } = instance.resolve {
+            if let Resolve::Asking {
+                next_at,
+                sent,
+                until,
+                ..
+            } = instance.resolve
+            {
                 if next_at <= now && next_at != NEVER {
                     due.asking.push(slot);
-                    if sent < RESOLVE_ATTEMPTS {
+                    if sent < RESOLVE_ATTEMPTS && now < until {
                         if instance.srv.is_empty() {
                             due.questions.insert((TYPE_SRV, name()));
                         }
@@ -1623,24 +1750,33 @@ impl Browser {
             let Some(instance) = self.instance(slot) else {
                 continue;
             };
-            let Resolve::Asking { interval, sent, .. } = instance.resolve else {
+            let Resolve::Asking {
+                interval,
+                sent,
+                phase,
+                until,
+                ..
+            } = instance.resolve
+            else {
                 continue;
             };
-            let next = if sent >= RESOLVE_ATTEMPTS {
-                Resolve::Parked
+            if sent >= RESOLVE_ATTEMPTS || now >= until {
+                self.park(slot, now);
+                continue;
+            }
+            let sent = sent + 1;
+            // A second after the last attempt, it gives up.
+            let wait = if sent >= RESOLVE_ATTEMPTS {
+                GRACE
             } else {
-                let sent = sent + 1;
-                // A second after the last attempt, it gives up.
-                let wait = if sent >= RESOLVE_ATTEMPTS {
-                    GRACE
-                } else {
-                    interval
-                };
-                Resolve::Asking {
-                    next_at: now.saturating_add(wait),
-                    interval: interval.saturating_mul(2),
-                    sent,
-                }
+                interval
+            };
+            let next = Resolve::Asking {
+                next_at: now.saturating_add(wait).min(until),
+                interval: interval.saturating_mul(2),
+                sent,
+                phase,
+                until,
             };
             self.set_resolve(slot, next);
         }
@@ -1848,11 +1984,10 @@ impl Browser {
     /// What the instance in `slot` resolves to now.
     fn resolve(&self, slot: usize) -> Option<Resolved<'_>> {
         let instance = self.slots.get(slot)?.as_ref()?;
-        let txt = &instance
+        let txt = instance
             .txt
             .iter()
-            .max_by_key(|r| (!r.doomed, r.received))?
-            .data;
+            .max_by_key(|r| (!r.doomed, r.received))?;
         let (_, srv, addresses) = instance
             .srv
             .iter()
@@ -1867,7 +2002,7 @@ impl Browser {
                 addresses.sort_unstable();
                 addresses.dedup();
                 let rank = (rec.doomed, rec.data.priority, Reverse(rec.received));
-                Some((rank, &rec.data, addresses))
+                Some((rank, rec, addresses))
             })
             .min_by(|a, b| a.0.cmp(&b.0))?;
         Some(Resolved {
@@ -1886,11 +2021,11 @@ impl Browser {
             instance.name.clone(),
             service,
             instance.interface,
-            resolved.srv.target.clone(),
-            resolved.srv.port,
+            resolved.srv.data.target.clone(),
+            resolved.srv.data.port,
         );
         info.addresses = resolved.addresses.into_iter().map(IpAddr::V4).collect();
-        info.txt = resolved.txt.clone();
+        info.txt = resolved.txt.data.clone();
         Some(info)
     }
 }
@@ -1901,33 +2036,32 @@ impl Browser {
 /// last second, then the latest), and that host's addresses.
 struct Resolved<'a> {
     instance: &'a Instance,
-    srv: &'a Srv,
+    srv: &'a Rec<Srv>,
     addresses: Vec<Ipv4Addr>,
-    txt: &'a Txt,
+    txt: &'a Rec<Txt>,
+}
+
+/// What an instance resolves to, for telling whether it changed: which
+/// SRV and TXT records (their serials: a record with data not held
+/// before has a serial of its own) and which addresses. Compared in
+/// full, so nothing a sender chooses can hide a change; costs 40 bytes
+/// and 4 per address. A TXT or SRV record that expires and comes back
+/// with the same data, while the instance stays found by another, is
+/// reported `Updated` though nothing shows as changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct State {
+    srv: u64,
+    txt: u64,
+    addresses: Vec<Ipv4Addr>,
 }
 
 impl Resolved<'_> {
-    /// What tells one state from another, for events: a 64-bit FNV-1a
-    /// hash of host, port, addresses and TXT.
-    fn fingerprint(&self) -> u64 {
-        let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        let mut feed = |bytes: &[u8]| {
-            for byte in bytes {
-                hash ^= u64::from(*byte);
-                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-        };
-        feed(self.srv.target.as_wire());
-        feed(&self.srv.port.to_be_bytes());
-        feed(&(self.addresses.len() as u32).to_be_bytes());
-        for address in &self.addresses {
-            feed(&address.octets());
+    fn state(&self) -> State {
+        State {
+            srv: self.srv.serial,
+            txt: self.txt.serial,
+            addresses: self.addresses.clone(),
         }
-        for string in self.txt.strings() {
-            feed(&[string.len() as u8]);
-            feed(string);
-        }
-        hash
     }
 }
 

@@ -149,11 +149,11 @@ fn fill(limits: BrowseLimits) -> (usize, Browser) {
 /// The bounds `BrowseLimits` states, for these limits: what the tables
 /// hold, and what the two queues hold.
 fn bound(limits: &BrowseLimits) -> (usize, usize) {
-    let per_set = 820 + limits.max_txt_len + 64 * limits.max_addresses_per_host;
+    let per_set = 840 + limits.max_txt_len + 72 * limits.max_addresses_per_host;
     let tables = 4096
         + 1000 * limits.max_services
         + 64 * limits.max_interfaces
-        + limits.max_instances * (1000 + limits.max_records_per_set * per_set);
+        + limits.max_instances * (1100 + limits.max_records_per_set * per_set);
     let queues = 300 * limits.max_events + (limits.max_message_len + 64) * limits.max_transmits;
     (tables, queues)
 }
@@ -177,7 +177,9 @@ fn default_worst_case_within_stated_bound() {
         found += 1;
     }
     assert_eq!(found, limits.max_instances);
-    assert!(live() <= before);
+    // What was told is kept to compare with: its record serials and
+    // addresses, at most 64 bytes an instance here (in the bound).
+    assert!(live() <= before + 64 * found, "{}", live() - before);
     // Losing them all queues 256 `Lost`: within 300 bytes each.
     let before = live();
     browser.interface_down(IF1, 2);
