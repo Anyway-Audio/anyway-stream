@@ -13,18 +13,49 @@
 //! (RFC 6763): questions, and the pointer, service, text and address
 //! records.
 //!
-//! Reading goes through the root's reader. It refuses what the reader
-//! before it took in these ways only: a compression pointer that does
-//! not lead back to an earlier name (RFC 1035 §4.1.4 says "a prior
-//! occurance") or that leads into the header; a name of 256 bytes (255
-//! is the limit, RFC 1035 §2.3.4); an OPT record outside the additional
-//! section, a second one, or one not owned by the root (RFC 6891
-//! §6.1.1); and a message past the root's limits
-//! ([`MAX_MESSAGE_LEN`](crate::MAX_MESSAGE_LEN),
-//! [`MAX_ENTRIES`](crate::MAX_ENTRIES),
-//! [`LABEL_ALLOWANCE`](crate::LABEL_ALLOWANCE)). It takes more than
-//! before in one way: a record whose owner name or data cannot be read is
-//! left out, where before the whole message was refused.
+//! Reading goes through the root's reader, then each name becomes a
+//! `Vec<String>`, a `String` per label. Against the reader before it:
+//!
+//! Refused now, read before:
+//! - a compression pointer that does not lead back to an earlier name
+//!   (RFC 1035 §4.1.4 says "a prior occurance"), or that leads into the
+//!   header;
+//! - a name of 256 bytes (255 is the limit, RFC 1035 §2.3.4);
+//! - an OPT record outside the additional section, a second one, or one
+//!   not owned by the root (RFC 6891 §6.1.1);
+//! - a message past the root's limits
+//!   ([`MAX_MESSAGE_LEN`](crate::MAX_MESSAGE_LEN),
+//!   [`MAX_ENTRIES`](crate::MAX_ENTRIES)), or whose names and text
+//!   strings would take more than 1 MiB as `String`s (24 bytes each plus
+//!   its text); the most the tests' legitimate messages take is 0.65 MB.
+//!
+//! What reading sets aside is at most the more of two bounds, each a
+//! constant plus k bytes per input byte: the root reader's while it reads
+//! (604 160 bytes plus 16 per byte; see
+//! [`Message::parse`](crate::Message::parse)), and then, with the data
+//! this module does not keep dropped, 1.5 MB plus 1 per byte while it
+//! makes them again (the 1 MiB of `String`s above, which each take at
+//! least what the root's name or text they replace took, so the two
+//! together stay within it; the text bytes not yet replaced; and the
+//! lists of records of both, about 0.2 MB). For an input of 64 KiB, at
+//! most 1.65 MB; the most measured is 1.26 MB. Five questions pointing at a name of 33 labels (107 bytes)
+//! set aside 8.8 KB here.
+//!
+//! Left out now, where before the record was kept or the message
+//! refused:
+//! - a record whose owner name cannot be read, or a TXT string that
+//!   overruns its data (the message was refused);
+//! - a PTR or SRV whose name runs past its data (the record was kept,
+//!   its name read on into the bytes after);
+//! - an NSEC that cannot be read (kept as `Other(47)`);
+//! - an A record of other than 4 bytes, an SRV of fewer than 7, and the
+//!   types not read here whose data may hold compressed names: NS,
+//!   CNAME, SOA, MX and the rest of RFC 6762 §18.14's list (kept as
+//!   `Other`).
+//!
+//! Read now, refused before: an SRV with bytes after its target's end
+//! was refused by the first version of the new reader, and is read again
+//! as it always was.
 
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -69,6 +100,27 @@ impl fmt::Display for DnsError {
 }
 
 impl core::error::Error for DnsError {}
+
+/// The most the names and text strings of one message may take here:
+/// 1 MiB, each label or string counted as a `String` (24 bytes) and its
+/// bytes once read as UTF-8 (a run of bytes that are not becomes three).
+/// The densest legitimate shape the tests build takes 0.65 MB (1023
+/// PTRs whose owner and target point at names 12 labels deep).
+const MAX_MADE: usize = 1 << 20;
+
+/// What `text` takes made into a `String`, counted as [`MAX_MADE`] says.
+fn text_cost(text: &[u8]) -> usize {
+    let bytes: usize = text
+        .utf8_chunks()
+        .map(|chunk| chunk.valid().len() + if chunk.invalid().is_empty() { 0 } else { 3 })
+        .sum();
+    size_of::<String>() + bytes
+}
+
+/// What `name` takes as a `Vec<String>`'s labels.
+fn materialised(name: &crate::Name) -> usize {
+    name.labels().map(text_cost).sum()
+}
 
 fn error(error: message::Error) -> DnsError {
     match error {
@@ -292,7 +344,51 @@ impl Message {
     /// Reads a message; see the module's documentation for what it
     /// refuses.
     pub fn parse(buf: &[u8]) -> Result<Self, DnsError> {
-        let message = message::Message::parse(buf).map_err(error)?;
+        let mut message = message::Message::parse(buf).map_err(error)?;
+        // Drop at once the data this module does not keep (an NSEC's
+        // types, other types' bytes), so they are not held while the
+        // names are made again as `String`s.
+        for record in message
+            .answers
+            .iter_mut()
+            .chain(&mut message.authorities)
+            .chain(&mut message.additionals)
+        {
+            use message::RecordData::{Ptr, Srv, Txt, A};
+            if !matches!(record.data, A(_) | Ptr(_) | Srv { .. } | Txt(_)) {
+                record.data = message::RecordData::Other {
+                    record_type: record.record_type(),
+                    data: Vec::new(),
+                };
+            }
+        }
+        let names: usize = message
+            .questions
+            .iter()
+            .map(|question| materialised(&question.name))
+            .sum();
+        let records: usize = message
+            .answers
+            .iter()
+            .chain(&message.authorities)
+            .chain(&message.additionals)
+            .map(|record| {
+                materialised(&record.name)
+                    + match &record.data {
+                        message::RecordData::Ptr(name) => materialised(name),
+                        message::RecordData::Srv { target, .. } => materialised(target),
+                        message::RecordData::Txt(txt) => txt
+                            .strings()
+                            .filter(|text| !text.is_empty())
+                            .map(text_cost)
+                            .sum(),
+                        _ => 0,
+                    }
+            })
+            .sum();
+        if names + records > MAX_MADE {
+            return Err(DnsError::BadName);
+        }
         Ok(Message {
             id: message.id,
             response: message.response,

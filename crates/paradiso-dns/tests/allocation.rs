@@ -88,25 +88,107 @@ fn many_pointers(length: usize) -> Vec<u8> {
     bytes
 }
 
-/// A name of four labels of 63, 63, 63 and 61 bytes (255 in all, but
-/// only 4 labels against the allowance), then as many PTR records as
-/// the entry limit lets fit, owner and data both pointers to it.
-fn long_names(length: usize) -> Vec<u8> {
+/// A name of `labels` labels of `size` bytes each (at most 255 bytes
+/// in all).
+fn long_name(labels: usize, size: usize) -> Vec<u8> {
     let mut name = Vec::new();
-    for size in [63, 63, 63, 61] {
+    for _ in 0..labels {
         name.push(size as u8);
         name.extend(std::iter::repeat_n(b'x', size));
     }
     name.push(0);
+    assert!(name.len() <= 255);
+    name
+}
+
+/// That name in a question, then as many PTR records as fit in
+/// `length` and the entry limit, owner and data both pointers to it.
+fn pointers_to(name: &[u8], length: usize) -> Vec<u8> {
     let room = (length - 12 - name.len() - 4) / 14;
     let records = room.min(paradiso_dns::MAX_ENTRIES - 1);
     let mut bytes = header(1, records as u16);
-    bytes.extend_from_slice(&name);
+    bytes.extend_from_slice(name);
     bytes.extend_from_slice(&[0, 12, 0, 1]);
     for _ in 0..records {
         bytes.extend_from_slice(&[0xc0, 12, 0, 12, 0, 1, 0, 0, 0, 120, 0, 2, 0xc0, 12]);
     }
     bytes.resize(length, 0);
+    bytes
+}
+
+/// NSEC records each naming every type there is: 256 windows of 32
+/// bytes, as many records as fit.
+fn full_nsec(length: usize) -> Vec<u8> {
+    let mut bitmap = Vec::new();
+    for window in 0..=255u8 {
+        bitmap.extend_from_slice(&[window, 32]);
+        bitmap.extend_from_slice(&[0xff; 32]);
+    }
+    let record = 2 + 10 + 2 + bitmap.len();
+    let records = (length - 12 - 6 - 4) / record;
+    let mut bytes = header(1, records as u16);
+    bytes.extend_from_slice(&[1, b'x', 0, 0, 47, 0, 1]);
+    for _ in 0..records {
+        bytes.extend_from_slice(&[0xc0, 12, 0, 47, 0, 1, 0, 0, 0, 120]);
+        bytes.extend_from_slice(&((2 + bitmap.len()) as u16).to_be_bytes());
+        bytes.extend_from_slice(&[0xc0, 12]);
+        bytes.extend_from_slice(&bitmap);
+    }
+    bytes
+}
+
+/// Up to 1000 PTRs pointing at a name of four long labels, then as many
+/// NSEC records naming every type as fit: the names and the data both
+/// near their most.
+fn nsec_and_pointers(length: usize) -> Vec<u8> {
+    let name = long_name(4, 62);
+    let mut bitmap = Vec::new();
+    for window in 0..=255u8 {
+        bitmap.extend_from_slice(&[window, 32]);
+        bitmap.extend_from_slice(&[0xff; 32]);
+    }
+    let nsec = 14 + bitmap.len();
+    let pointers = 1000.min((length - 12 - name.len() - 4) / 14 / 2);
+    let records = (length - 12 - name.len() - 4 - pointers * 14) / nsec;
+    let mut bytes = header(1, (pointers + records) as u16);
+    bytes.extend_from_slice(&name);
+    bytes.extend_from_slice(&[0, 12, 0, 1]);
+    for _ in 0..pointers {
+        bytes.extend_from_slice(&[0xc0, 12, 0, 12, 0, 1, 0, 0, 0, 120, 0, 2, 0xc0, 12]);
+    }
+    for _ in 0..records {
+        bytes.extend_from_slice(&[0xc0, 12, 0, 47, 0, 1, 0, 0, 0, 120]);
+        bytes.extend_from_slice(&((2 + bitmap.len()) as u16).to_be_bytes());
+        bytes.extend_from_slice(&[0xc0, 12]);
+        bytes.extend_from_slice(&bitmap);
+    }
+    bytes
+}
+
+/// TXT records of one-byte strings that are not UTF-8, as many as fit:
+/// for `wire`, a `String` of three bytes for each two read.
+fn small_strings(length: usize) -> Vec<u8> {
+    let records = 2;
+    let strings = (length - 12 - 7 - 12 * records) / 2 / records;
+    let mut bytes = header(1, records as u16);
+    bytes.extend_from_slice(&[1, b'x', 0, 0, 16, 0, 1]);
+    for _ in 0..records {
+        bytes.extend_from_slice(&[0xc0, 12, 0, 16, 0, 1, 0, 0, 0, 120]);
+        bytes.extend_from_slice(&((2 * strings) as u16).to_be_bytes());
+        for _ in 0..strings {
+            bytes.extend_from_slice(&[1, 0xff]);
+        }
+    }
+    bytes
+}
+
+/// One record of unknown type holding all the bytes there are.
+fn one_big_record(length: usize) -> Vec<u8> {
+    let mut bytes = header(0, 1);
+    let data = length - 12 - 11;
+    bytes.extend_from_slice(&[0, 0xff, 0, 0, 1, 0, 0, 0, 0]);
+    bytes.extend_from_slice(&(data as u16).to_be_bytes());
+    bytes.resize(length, 7);
     bytes
 }
 
@@ -120,33 +202,76 @@ fn capped(mut bytes: Vec<u8>, at: usize) -> Vec<u8> {
     bytes
 }
 
+/// Five questions pointing at a name of 33 labels: small, but dense.
+fn five_questions() -> Vec<u8> {
+    let mut bytes = header(5, 0);
+    bytes.extend_from_slice(&long_name(33, 1));
+    bytes.extend_from_slice(&[0, 1, 0, 1]);
+    for _ in 0..4 {
+        bytes.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1]);
+    }
+    bytes
+}
+
 #[test]
-fn reading_sets_aside_a_bounded_multiple_of_the_input() {
+fn reading_sets_aside_at_most_a_constant_plus_a_multiple_of_the_input() {
     let mut report = Vec::new();
+    let mut shapes = vec![("five questions, 33 labels".to_string(), five_questions())];
     for length in [9000, 65_535] {
-        for (shape, bytes) in [
-            ("questions", many_questions(length)),
-            ("questions, capped", capped(many_questions(length), 4)),
-            ("pointers", many_pointers(length)),
-            ("pointers, capped", capped(many_pointers(length), 6)),
-            ("long names", long_names(length)),
-        ] {
-            let (peak, count) = measure(|| Message::parse(&bytes));
-            let (old_peak, old_count) = measure(|| wire::Message::parse(&bytes));
-            let outcome = match Message::parse(&bytes) {
-                Ok(message) => format!("read, {} records", message.answers.len()),
-                Err(error) => format!("{error:?}"),
-            };
-            report.push(format!(
-                "{shape}, {} B ({outcome}): {peak} B peak ({:.1} per byte), {count} allocations; \
-                 wire {old_peak} B ({:.1} per byte), {old_count} allocations",
-                bytes.len(),
-                peak as f64 / bytes.len() as f64,
-                old_peak as f64 / bytes.len() as f64,
-            ));
-            assert!(peak <= MAX_PEAK_PER_BYTE * bytes.len(), "{report:#?}");
-            assert!(old_peak <= MAX_PEAK_PER_BYTE * bytes.len(), "{report:#?}");
-            assert!(count <= MAX_ALLOCATIONS, "{report:#?}");
+        shapes.extend([
+            (format!("questions {length}"), many_questions(length)),
+            (
+                format!("questions, capped {length}"),
+                capped(many_questions(length), 4),
+            ),
+            (format!("pointers {length}"), many_pointers(length)),
+            (
+                format!("pointers, capped {length}"),
+                capped(many_pointers(length), 6),
+            ),
+            (
+                format!("pointers to 127 labels {length}"),
+                pointers_to(&long_name(127, 1), length),
+            ),
+            (
+                format!("pointers to 16 labels {length}"),
+                pointers_to(&long_name(16, 1), length),
+            ),
+            (
+                format!("pointers to 4 long labels {length}"),
+                pointers_to(&long_name(4, 62), length),
+            ),
+            (format!("full NSEC {length}"), full_nsec(length)),
+            (format!("one big record {length}"), one_big_record(length)),
+            (
+                format!("TXT of one-byte strings {length}"),
+                small_strings(length),
+            ),
+            (
+                format!("NSEC and pointers {length}"),
+                nsec_and_pointers(length),
+            ),
+        ]);
+    }
+    for (shape, bytes) in shapes {
+        let (peak, count) = measure(|| Message::parse(&bytes));
+        let (old_peak, old_count) = measure(|| wire::Message::parse(&bytes));
+        let outcome = |read: bool| if read { "read" } else { "refused" };
+        report.push(format!(
+            "{shape}, {} B: root {} {peak} B peak, {count} allocations; wire {} {old_peak} B peak, {old_count} allocations",
+            bytes.len(),
+            outcome(Message::parse(&bytes).is_ok()),
+            outcome(wire::Message::parse(&bytes).is_ok()),
+        ));
+        let bound = ROOT_BASE + ROOT_PER_BYTE * bytes.len();
+        assert!(peak <= bound, "{report:#?}");
+        assert!(
+            old_peak <= bound.max(WIRE_BASE + bytes.len()),
+            "{report:#?}"
+        );
+        assert!(count <= MAX_ALLOCATIONS, "{report:#?}");
+        if bytes.len() >= 65_000 {
+            assert!(peak.max(old_peak) <= 2_000_000, "{report:#?}");
         }
     }
     // Longer than any DNS message can be: refused unread.
@@ -156,9 +281,16 @@ fn reading_sets_aside_a_bounded_multiple_of_the_input() {
     println!("{report:#?}");
 }
 
-/// Peak bytes set aside per byte read, at most. Before the limits, the
-/// "questions" shape at 9000 bytes measured 523.
-const MAX_PEAK_PER_BYTE: usize = 64;
-/// Allocations per message, at most: two names and one buffer of data
-/// per entry, for at most MAX_ENTRIES entries, and the section lists.
+/// The bounds as `Message::parse` and the `wire` module state them. The
+/// root reader: 2048 names of at most 255 bytes and 1024 records of 80
+/// bytes, plus at most 16 bytes per input byte for data copied (an NSEC
+/// type bitmap read into a list of types: two bytes a bit). `wire`: that
+/// while the root reader reads, then at most 1.5 MB plus a byte per
+/// input byte.
+const ROOT_BASE: usize = 2048 * 255 + 1024 * 80;
+const ROOT_PER_BYTE: usize = 16;
+const WIRE_BASE: usize = 1_500_000;
+/// Allocations per message for the root reader, at most: two names and
+/// one buffer of data per entry, for at most MAX_ENTRIES entries, and
+/// the section lists.
 const MAX_ALLOCATIONS: usize = 2 * 1024 + 8;

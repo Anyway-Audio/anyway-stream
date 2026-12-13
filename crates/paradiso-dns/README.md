@@ -20,9 +20,13 @@ What it holds now:
 - Reading is for bytes off the network: every length, count and pointer
   is checked, a compression pointer may only lead back to an earlier
   name, nothing recurses, a record that cannot be read costs only
-  itself, and what is set aside is bounded (at most 65535 bytes read,
-  1024 questions and records, 128 labels plus one per two bytes; one
-  buffer per name). The tests change every byte of a sample response to
+  itself, and what is set aside is bounded (at most 65535 bytes read
+  and 1024 questions and records; one buffer per name, however many
+  pointers lead to it), at most 604 160 bytes plus 16 per input byte.
+  Records that cannot be written again (data of the wrong length for
+  their type, or of a type that may hold compressed names but is not
+  read here) are skipped and counted, so what is read can be relayed.
+  The tests change every byte of a sample response to
   every other value without a panic, and count what hostile messages
   make it set aside.
 - `wire`, legacy: questions and the pointer, service, text and address records,

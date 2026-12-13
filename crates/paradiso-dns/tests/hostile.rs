@@ -122,10 +122,10 @@ fn counts_beyond_the_bytes_are_refused_before_room_is_made() {
     // One record more than the bytes can hold, even at 11 bytes each.
     let mut bytes = header(0, 3);
     for _ in 0..2 {
-        bytes.extend_from_slice(&[0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
+        bytes.extend_from_slice(&[0, 0xff, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
     }
     assert_eq!(refused(&bytes), Error::Truncated);
-    bytes.extend_from_slice(&[0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
+    bytes.extend_from_slice(&[0, 0xff, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
     assert_eq!(Message::parse(&bytes).unwrap().answers.len(), 3);
     // Fewer bytes than a header.
     for length in 0..12 {
@@ -270,12 +270,7 @@ fn check(bytes: &[u8]) -> bool {
     let _ = wire::Message::parse(bytes);
     match Message::parse(bytes) {
         Ok(message) => {
-            // Data kept as bytes that may point into this message is
-            // refused rather than written into another.
-            let again = match message.write() {
-                Err(Error::Unwritable) => return true,
-                written => written.expect("a message read can be written"),
-            };
+            let again = message.write().expect("a message read can be written");
             // Skipped records are not written, so are not skipped again.
             let mut expected = message.clone();
             expected.skipped = 0;
@@ -374,4 +369,23 @@ fn a_bad_owner_name_costs_only_its_record() {
     let message = Message::parse(&bytes).unwrap();
     assert_eq!((message.answers.len(), message.skipped), (1, 1));
     assert_eq!(wire::Message::parse(&bytes).unwrap().records.len(), 1);
+}
+
+/// Data of the wrong length for a type read here, or of a type whose data
+/// may hold pointers into this message: left out and counted, so what is
+/// read can always be written into another message.
+#[test]
+fn what_is_read_can_always_be_written() {
+    let mut bytes = header(0, 5);
+    // A of 5 bytes, AAAA of 4, SRV of 6, a CNAME pointing back.
+    bytes.extend_from_slice(&[1, b'a', 0, 0, 1, 0, 1, 0, 0, 0, 9, 0, 5, 192, 0, 2, 1, 9]);
+    bytes.extend_from_slice(&[0xc0, 12, 0, 28, 0, 1, 0, 0, 0, 9, 0, 4, 0x20, 1, 0xd, 0xb8]);
+    bytes.extend_from_slice(&[0xc0, 12, 0, 33, 0, 1, 0, 0, 0, 9, 0, 6, 0, 0, 0, 0, 0, 80]);
+    bytes.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 9, 0, 2, 0xc0, 12]);
+    // And one that reads.
+    bytes.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 9, 0, 4, 192, 0, 2, 2]);
+    let message = Message::parse(&bytes).unwrap();
+    assert_eq!((message.answers.len(), message.skipped), (1, 4));
+    let again = Message::parse(&message.write().unwrap()).unwrap();
+    assert_eq!(again.answers, message.answers);
 }

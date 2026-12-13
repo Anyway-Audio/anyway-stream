@@ -59,7 +59,12 @@ impl Name {
     /// Reads a name as it displays: labels split at each `.` that is
     /// not escaped, with `\.`, `\\` and `\DDD` read as the byte they
     /// stand for. Empty labels (a leading, trailing or doubled dot) are
-    /// left out. For a name whose first label is free text, use
+    /// left out: `"a..b"` is `a.b`, `"local."` is `local`, and `""` or
+    /// `"."` is the root. Kept lenient on purpose: it is how
+    /// [`crate::wire::Name::new`] has always split text, so code moving
+    /// from it reads the same names, and the trailing dot of a fully
+    /// qualified name is common. A label cannot be empty on the wire, so
+    /// nothing is lost. For a name whose first label is free text, use
     /// [`Name::instance`].
     pub fn new(text: &str) -> Result<Self, Error> {
         let mut labels: Vec<Vec<u8>> = Vec::new();
@@ -258,14 +263,9 @@ pub(crate) fn extent(message: &[u8], mut at: usize) -> Result<usize, Error> {
 /// after it. A pointer may only lead to a name that began before the
 /// labels it ends, and never into the header, so each jump lands earlier
 /// than the last and no chain of pointers can loop; past 127 jumps, or
-/// 255 bytes of name, it is refused anyway. Each label read takes one
-/// from `labels_left`; when none are left, reading stops with
-/// [`Error::TooLarge`].
-pub(crate) fn read(
-    message: &[u8],
-    at: usize,
-    labels_left: &mut usize,
-) -> Result<(Name, usize), Error> {
+/// 255 bytes of name, it is refused anyway. What it sets aside is one
+/// buffer of at most 255 bytes.
+pub(crate) fn read(message: &[u8], at: usize) -> Result<(Name, usize), Error> {
     // Gathered here, then set aside once, at its length.
     let mut wire = [0u8; MAX_NAME];
     let mut length = 0;
@@ -288,7 +288,6 @@ pub(crate) fn read(
                 if length + 1 + size + 1 > MAX_NAME {
                     return Err(Error::NameTooLong);
                 }
-                *labels_left = labels_left.checked_sub(1).ok_or(Error::TooLarge)?;
                 let label = message.get(pos..pos + 1 + size).ok_or(Error::Truncated)?;
                 wire[length..length + 1 + size].copy_from_slice(label);
                 length += 1 + size;
@@ -373,8 +372,7 @@ mod tests {
     }
 
     fn read_all(bytes: &[u8], at: usize) -> Result<(Name, usize), Error> {
-        let mut unlimited = usize::MAX;
-        read(bytes, at, &mut unlimited)
+        read(bytes, at)
     }
 
     #[test]
@@ -427,16 +425,6 @@ mod tests {
         assert_eq!(read_all(&bytes, last), Err(Error::BadPointer));
         let short = 13 + 2 * 100;
         assert_eq!(read_all(&bytes, short).unwrap().0, Name::root());
-    }
-
-    #[test]
-    fn the_label_budget_is_spent_as_labels_are_read() {
-        let mut bytes = header();
-        bytes.extend_from_slice(&[1, b'a', 1, b'b', 0, 0xc0, 12]);
-        let mut left = 3;
-        assert_eq!(read(&bytes, 12, &mut left).unwrap().0, name("a.b"));
-        assert_eq!(left, 1);
-        assert_eq!(read(&bytes, 17, &mut left), Err(Error::TooLarge));
     }
 
     #[test]

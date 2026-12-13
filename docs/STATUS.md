@@ -147,17 +147,26 @@ new crate, `crates/paradiso-dns`, with its own version line
   `Other { record_type, data }`; `canonical_cmp` and `tiebreak`
   (RFC 6762 §8.2); `Error`; a `Name` of its own, one buffer, private,
   always valid, displayed with escapes. Reading is bounded:
-  `MAX_MESSAGE_LEN` (65535 bytes), `MAX_ENTRIES` (1024) and
-  `LABEL_ALLOWANCE` (128 labels plus one per two bytes); a record that
-  cannot be read, where its end can be found, is skipped and counted.
+  `MAX_MESSAGE_LEN` (65535 bytes) and `MAX_ENTRIES` (1024), so at most
+  604 160 bytes plus 16 per input byte are set aside (1.65 MB for 64 KiB;
+  1.26 MB the most measured); a record that cannot be read, where its
+  end can be found, is skipped and counted, as is one that could not be
+  written again (data of the wrong length for its type, or of a type
+  that may hold compressed names and is not read here).
 - `wire` (`paradiso_proto::dns`) is unchanged in its interface and reads
   through the root's reader. It now refuses what it used to read only
   in these ways: a compression pointer that does not lead back to an
   earlier name, or leads into the header; a name of 256 bytes; an OPT
   record outside the additional section, a second one, or one not owned
-  by the root; and a message past the three limits. It now reads what
-  it used to refuse in one: a record whose name or data cannot be read
-  is left out instead of failing the message. No known sender is
+  by the root; a message past the two limits; and one whose names and
+  text strings would take more than 1 MiB as `String`s (the most a
+  legitimate message the tests build takes is 0.65 MB). It leaves out
+  records it used to keep: a PTR or SRV whose name runs past its data
+  (kept garbled before), an NSEC that cannot be read (kept as
+  `Other(47)`), an A of other than 4 bytes, an SRV of fewer than 7, and
+  the types it does not read that may hold compressed names. And it
+  reads what it used to refuse: a record whose name or data cannot be
+  read is left out instead of failing the message. No known sender is
   affected.
 - `paradiso-proto`'s sources now differ from its published 0.1.0-alpha.3
   (one module became a re-export and it gained a dependency). Its next

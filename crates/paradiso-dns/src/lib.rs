@@ -18,8 +18,8 @@
 //! Reading takes bytes from the network: every length, count and
 //! pointer is checked, a pointer may only lead back to an earlier name,
 //! nothing recurses, a record that cannot be read costs only itself, and
-//! what is set aside is bounded ([`MAX_MESSAGE_LEN`], [`MAX_ENTRIES`],
-//! [`LABEL_ALLOWANCE`]).
+//! what is set aside is bounded ([`MAX_MESSAGE_LEN`], [`MAX_ENTRIES`];
+//! see [`Message::parse`]).
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -33,8 +33,8 @@ pub mod wire;
 
 pub use message::{
     tiebreak, Edns, Error, Message, Question, Record, RecordData, Txt, CLASS_ANY, CLASS_IN,
-    LABEL_ALLOWANCE, MAX_ENTRIES, MAX_MESSAGE_LEN, TYPE_A, TYPE_AAAA, TYPE_ANY, TYPE_NSEC,
-    TYPE_OPT, TYPE_PTR, TYPE_SRV, TYPE_TXT,
+    MAX_ENTRIES, MAX_MESSAGE_LEN, TYPE_A, TYPE_AAAA, TYPE_ANY, TYPE_NSEC, TYPE_OPT, TYPE_PTR,
+    TYPE_SRV, TYPE_TXT,
 };
 pub use name::Name;
 pub use wire::{MULTICAST, PORT, SERVER_PORT};

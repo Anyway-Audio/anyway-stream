@@ -49,19 +49,6 @@ pub const MAX_MESSAGE_LEN: usize = 65_535;
 /// More is refused with [`Error::TooLarge`] before anything is read.
 pub const MAX_ENTRIES: usize = 1024;
 
-/// With half the message's length, the most labels the names of one
-/// message may hold, counted as they are read, after pointers are
-/// followed. A label written out takes at least two bytes, so a message
-/// without compression never comes near it; compression lets a two-byte
-/// pointer stand for a whole name, and this is what stops a small
-/// message from standing for a great many long names. A message past it
-/// is refused with [`Error::TooLarge`].
-///
-/// For scale: a DNS-SD answer in the usual shape (a PTR whose owner and
-/// target point back at earlier names) reads about 7 labels from 14 to
-/// 20 bytes, about 0.35 to 0.5 per byte.
-pub const LABEL_ALLOWANCE: usize = 128;
-
 /// The types whose data may hold compressed names in multicast DNS
 /// (RFC 6762 §18.14): NS, CNAME, SOA, PTR, MX, RP, AFSDB, RT, PX, SRV,
 /// KX, DNAME, NSEC.
@@ -106,7 +93,7 @@ pub enum Error {
     /// a second one, or one whose owner is not the root.
     BadOpt,
     /// More than the limits allow: to read, a message past
-    /// [`MAX_MESSAGE_LEN`], [`MAX_ENTRIES`] or [`LABEL_ALLOWANCE`]; to
+    /// [`MAX_MESSAGE_LEN`] or [`MAX_ENTRIES`]; to
     /// write, more than 65535 questions or records in a section, data
     /// longer than 65535 bytes, a text string longer than 255, or an
     /// opcode or response code past 15.
@@ -296,17 +283,18 @@ pub enum RecordData {
         /// order to be written.
         types: Vec<u16>,
     },
-    /// A record of a type not read here, or of one that is but whose data
-    /// are not the length that type has (an A record of other than 4
-    /// bytes, an SRV of fewer than 7): its data as they were.
+    /// A record of a type not read here: its data as they were.
     ///
-    /// **Not to be relayed.** For the types whose data may hold
-    /// compressed names (RFC 6762 §18.14: NS, CNAME, PTR, DNAME, SOA, MX,
-    /// AFSDB, RT, KX, RP, PX, SRV, NSEC), those names may be pointers
-    /// into the message the record came from, and mean nothing in
-    /// another. Writing refuses an `Other` of those types
-    /// ([`Error::Unwritable`]). Multicast DNS-SD reads its own (PTR, SRV,
-    /// NSEC) and does not use the rest.
+    /// Never one of the types whose data may hold compressed names
+    /// (RFC 6762 §18.14: NS, CNAME, PTR, DNAME, SOA, MX, AFSDB, RT, KX,
+    /// RP, PX, SRV, NSEC): such names may be pointers into the message
+    /// the record came from and mean nothing in another, so reading
+    /// leaves those records out (counted in [`Message::skipped`]) unless
+    /// it reads them as their own variant, and writing refuses an `Other`
+    /// of those types ([`Error::Unwritable`]). Data of the wrong length
+    /// for a type read here (an A record of other than 4 bytes, an SRV of
+    /// fewer than 7) is left out the same way. So a message read can
+    /// always be written again.
     Other {
         /// The record's type. Writing refuses [`TYPE_OPT`] and the types
         /// with compressed names inside.
@@ -538,15 +526,22 @@ impl Message {
     /// The message fails as a whole if its header or a question cannot be
     /// read, if where a record ends cannot be found, if an OPT record is
     /// misplaced, or if it passes the limits that bound what reading sets
-    /// aside: [`MAX_MESSAGE_LEN`] bytes, [`MAX_ENTRIES`] questions and
-    /// records, and [`LABEL_ALLOWANCE`] plus one per two bytes of labels
-    /// read. A record whose owner name or data cannot be read, though
+    /// aside: [`MAX_MESSAGE_LEN`] bytes and [`MAX_ENTRIES`] questions and
+    /// records. A record whose owner name or data cannot be read, though
     /// where it ends can, is left out and counted in [`Message::skipped`].
     /// Bytes after the last record are not read.
     ///
-    /// What is set aside: one buffer per name (at most 255 bytes) and per
-    /// record's data (at most the record's length), for at most 1024
-    /// questions and records.
+    /// What is set aside is at most a constant plus 16 bytes per input
+    /// byte: 604 160 bytes (2048 names of at most 255 bytes, one owner
+    /// and one inside the data for each of at most 1024 entries, and
+    /// 1024 records of 80 bytes), plus the data copied, at most 16 bytes
+    /// per byte read (an NSEC type bitmap read into a list of types takes
+    /// two bytes for each bit set; every other copy one byte per byte).
+    /// For an input of 64 KiB, at most 1.65 MB; the most measured is
+    /// 1.26 MB. How many labels the names hold does not matter: each is
+    /// one buffer, however many pointers lead to it, so a small message
+    /// that names a long name many times costs little (five questions
+    /// pointing at a name of 33 labels, 107 bytes, set aside 495 bytes).
     pub fn parse(buf: &[u8]) -> Result<Self, Error> {
         if buf.len() > MAX_MESSAGE_LEN {
             return Err(Error::TooLarge);
@@ -568,7 +563,6 @@ impl Message {
         if least > buf.len() - HEADER {
             return Err(Error::Truncated);
         }
-        let mut labels_left = LABEL_ALLOWANCE + buf.len() / 2;
 
         let mut message = Message {
             id: u16_at(buf, 0)?,
@@ -586,7 +580,7 @@ impl Message {
         };
         let mut at = HEADER;
         for _ in 0..counts[0] {
-            let (name, next) = name::read(buf, at, &mut labels_left)?;
+            let (name, next) = name::read(buf, at)?;
             let class = u16_at(buf, next + 2)?;
             message.questions.push(Question {
                 name,
@@ -598,7 +592,7 @@ impl Message {
         }
         for (section, &count) in counts.iter().enumerate().skip(1) {
             for _ in 0..count {
-                let (read, next) = read_record(buf, at, &mut labels_left)?;
+                let (read, next) = read_record(buf, at)?;
                 at = next;
                 match (read, section) {
                     (Read::Record(record), 1) => message.answers.push(record),
@@ -690,7 +684,7 @@ impl Message {
 
 /// One record at `at`, and where the next begins. Fails only when where
 /// the record ends cannot be found, or a limit is passed.
-fn read_record(buf: &[u8], at: usize, labels_left: &mut usize) -> Result<(Read, usize), Error> {
+fn read_record(buf: &[u8], at: usize) -> Result<(Read, usize), Error> {
     let next = name::extent(buf, at)?;
     let record_type = u16_at(buf, next)?;
     let class = u16_at(buf, next + 2)?;
@@ -715,17 +709,11 @@ fn read_record(buf: &[u8], at: usize, labels_left: &mut usize) -> Result<(Read, 
     }
     // From here on, what cannot be read costs only this record, unless it
     // is a limit.
-    let skip_unless_limit = |error: Error| match error {
-        Error::TooLarge => Err(Error::TooLarge),
-        _ => Ok((Read::Skipped, end)),
+    let Ok((name, _)) = name::read(buf, at) else {
+        return Ok((Read::Skipped, end));
     };
-    let name = match name::read(buf, at, labels_left) {
-        Ok((name, _)) => name,
-        Err(error) => return skip_unless_limit(error),
-    };
-    let data = match read_rdata(buf, record_type, start, end, labels_left) {
-        Ok(data) => data,
-        Err(error) => return skip_unless_limit(error),
+    let Ok(data) = read_rdata(buf, record_type, start, end) else {
+        return Ok((Read::Skipped, end));
     };
     let record = Record {
         name,
@@ -737,79 +725,66 @@ fn read_record(buf: &[u8], at: usize, labels_left: &mut usize) -> Result<(Read, 
     Ok((Read::Record(record), end))
 }
 
-fn read_rdata(
-    buf: &[u8],
-    record_type: u16,
-    start: usize,
-    end: usize,
-    labels_left: &mut usize,
-) -> Result<RecordData, Error> {
+fn read_rdata(buf: &[u8], record_type: u16, start: usize, end: usize) -> Result<RecordData, Error> {
     let data = &buf[start..end];
     // A name inside the data may point anywhere earlier in the message,
     // but may not run past the data's end. Bytes left over after it are
     // passed over, as the reader before this crate did (no RFC asks a
     // reader to refuse them).
-    let name_within = |from: usize, labels_left: &mut usize| -> Result<Name, Error> {
-        let (name, after) = name::read(buf, from, labels_left)?;
+    let name_within = |from: usize| -> Result<Name, Error> {
+        let (name, after) = name::read(buf, from)?;
         if after > end {
             return Err(Error::BadRdata);
         }
         Ok(name)
     };
-    let other = || RecordData::Other {
-        record_type,
-        data: data.to_vec(),
-    };
+    // Data of the wrong length for its type is left out, as data that
+    // cannot be read are: kept as bytes, writing it again would fail.
+    let wrong_length = Error::BadRdata;
     Ok(match record_type {
-        TYPE_A => match <[u8; 4]>::try_from(data) {
-            Ok(octets) => RecordData::A(Ipv4Addr::from(octets)),
-            Err(_) => other(),
-        },
-        TYPE_AAAA => match <[u8; 16]>::try_from(data) {
-            Ok(octets) => RecordData::Aaaa(Ipv6Addr::from(octets)),
-            Err(_) => other(),
-        },
-        TYPE_PTR => RecordData::Ptr(name_within(start, labels_left)?),
+        TYPE_A => RecordData::A(Ipv4Addr::from(
+            <[u8; 4]>::try_from(data).map_err(|_| wrong_length)?,
+        )),
+        TYPE_AAAA => RecordData::Aaaa(Ipv6Addr::from(
+            <[u8; 16]>::try_from(data).map_err(|_| wrong_length)?,
+        )),
+        TYPE_PTR => RecordData::Ptr(name_within(start)?),
         // Priority, weight and port, and at least the root name.
         TYPE_SRV if data.len() >= 7 => RecordData::Srv {
             priority: u16_at(buf, start)?,
             weight: u16_at(buf, start + 2)?,
             port: u16_at(buf, start + 4)?,
-            target: name_within(start + 6, labels_left)?,
+            target: name_within(start + 6)?,
         },
-        TYPE_SRV => other(),
+        TYPE_SRV => return Err(wrong_length),
         TYPE_TXT => RecordData::Txt(read_txt(data)?),
         // In multicast DNS the next name may be compressed (RFC 6762
         // §18.14 lists NSEC among the types whose names "SHOULD also be
         // compressed"), though DNSSEC forbids it (RFC 4034 §4.1.1).
-        TYPE_NSEC => match read_nsec(buf, start, end, labels_left) {
-            Ok(Some((next, types))) => RecordData::Nsec { next, types },
+        TYPE_NSEC => match read_nsec(buf, start, end) {
+            Some((next, types)) => RecordData::Nsec { next, types },
             // RFC 6762 §6.1: such a record "MAY" be ignored, the
             // message not. Kept as bytes it could hold pointers into
             // this message, so it is left out.
-            Ok(None) => return Err(Error::BadRdata),
-            Err(error) => return Err(error),
+            None => return Err(Error::BadRdata),
         },
-        _ => other(),
+        // Not read here, and its data may hold pointers into this
+        // message (RFC 6762 §18.14), meaningless in another: left out.
+        _ if NAMES_INSIDE.contains(&record_type) => return Err(Error::BadRdata),
+        _ => RecordData::Other {
+            record_type,
+            data: data.to_vec(),
+        },
     })
 }
 
-/// `None` if it cannot be read; an error only for a limit passed.
-fn read_nsec(
-    buf: &[u8],
-    start: usize,
-    end: usize,
-    labels_left: &mut usize,
-) -> Result<Option<(Name, Vec<u16>)>, Error> {
-    let (next, after) = match name::read(buf, start, labels_left) {
-        Ok(read) => read,
-        Err(Error::TooLarge) => return Err(Error::TooLarge),
-        Err(_) => return Ok(None),
-    };
+/// `None` if it cannot be read.
+fn read_nsec(buf: &[u8], start: usize, end: usize) -> Option<(Name, Vec<u16>)> {
+    let (next, after) = name::read(buf, start).ok()?;
     if after > end {
-        return Ok(None);
+        return None;
     }
-    Ok(read_type_bitmap(&buf[after..end]).map(|types| (next, types)))
+    read_type_bitmap(&buf[after..end]).map(|types| (next, types))
 }
 
 fn read_txt(data: &[u8]) -> Result<Txt, Error> {
@@ -831,7 +806,9 @@ fn read_txt(data: &[u8]) -> Result<Txt, Error> {
 /// length of 1 to 32 and that many bytes of bits, the first bit of the
 /// first byte standing for type 0 of the window. `None` if malformed.
 fn read_type_bitmap(mut rest: &[u8]) -> Option<Vec<u16>> {
-    let mut types = Vec::new();
+    // Set aside once, exactly: two bytes for each bit set.
+    let bits = rest.iter().map(|byte| byte.count_ones() as usize).sum();
+    let mut types = Vec::with_capacity(bits);
     let mut last_window = None;
     while !rest.is_empty() {
         let [window, length, ..] = *rest else {
@@ -1079,8 +1056,8 @@ mod tests {
         // example.local TYPE65280 IN 120 [1, 2, 3]
         bytes.extend_from_slice(b"\x07example\x05local\x00");
         bytes.extend_from_slice(&[0xff, 0, 0, 1, 0, 0, 0, 120, 0, 3, 1, 2, 3]);
-        // example.local A with five bytes: kept, not read as an address.
-        bytes.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 120, 0, 5, 192, 0, 2, 1, 9]);
+        // example.local TYPE65281 with no data.
+        bytes.extend_from_slice(&[0xc0, 12, 0xff, 1, 0, 1, 0, 0, 0, 120, 0, 0]);
         let message = Message::parse(&bytes).unwrap();
         assert_eq!(
             message.answers[0].data,
@@ -1092,8 +1069,8 @@ mod tests {
         assert_eq!(
             message.answers[1].data,
             RecordData::Other {
-                record_type: TYPE_A,
-                data: vec![192, 0, 2, 1, 9]
+                record_type: 65281,
+                data: vec![]
             }
         );
         // Written back byte for byte (the second owner name compressed as
@@ -1342,18 +1319,13 @@ mod tests {
         assert_eq!(bytes[bytes.len() - 4..], [0, 255, 0x80, 1]);
         assert_eq!(Message::parse(&bytes).unwrap(), query);
 
-        // An AAAA of other than 16 bytes is kept as bytes.
+        // An AAAA of other than 16 bytes is left out.
         let mut bytes = vec![0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0];
         bytes.extend_from_slice(
             b"\x01x\x00\x00\x1c\x00\x01\x00\x00\x00\x78\x00\x04\x20\x01\x0d\xb8",
         );
-        assert!(matches!(
-            Message::parse(&bytes).unwrap().answers[0].data,
-            RecordData::Other {
-                record_type: TYPE_AAAA,
-                ..
-            }
-        ));
+        let parsed = Message::parse(&bytes).unwrap();
+        assert_eq!((parsed.answers.len(), parsed.skipped), (0, 1));
     }
 
     #[test]
@@ -1479,22 +1451,14 @@ mod tests {
         assert_eq!(Message::parse(&many), Err(Error::TooLarge));
         many[5] = 0x00;
         assert_eq!(Message::parse(&many).unwrap().questions.len(), 1024);
-        // Labels: one name of 127 labels, then questions pointing at it.
-        let mut bytes = vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        // Labels are not limited: 1023 questions pointing at one name of
+        // 127 labels read, 130 048 labels from 6 409 bytes.
+        let mut bytes = vec![0, 0, 0, 0, 0x04, 0x00, 0, 0, 0, 0, 0, 0];
         for _ in 0..127 {
             bytes.extend_from_slice(&[1, b'x']);
         }
         bytes.extend_from_slice(&[0, 0, 1, 0, 1]);
-        let questions = |bytes: &mut Vec<u8>, n: u16| {
-            bytes[4..6].copy_from_slice(&n.to_be_bytes());
-        };
-        // 271 bytes: 128 + 135 labels allowed; the name takes 127, one
-        // pointer to it 127 more, a second would pass.
-        bytes.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1]);
-        questions(&mut bytes, 2);
-        assert!(Message::parse(&bytes).is_ok());
-        bytes.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1]);
-        questions(&mut bytes, 3);
-        assert_eq!(Message::parse(&bytes), Err(Error::TooLarge));
+        bytes.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1].repeat(1023));
+        assert_eq!(Message::parse(&bytes).unwrap().questions.len(), 1024);
     }
 }
