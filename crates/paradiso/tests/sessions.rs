@@ -284,6 +284,42 @@ fn a_given_session_id_is_announced() {
 }
 
 #[test]
+fn a_restart_with_the_same_id_announces_a_higher_version() {
+    let Some(interface) = interface() else { return };
+    let id = 0x5eed_0002;
+    let open = || {
+        SendSession::open(
+            interface,
+            SendConfig {
+                name: "session restarted".to_string(),
+                session_id: Some(id),
+                ..config(Some(Ipv4Addr::new(239, 69, 250, 13)), 2)
+            },
+            None,
+            free_running(),
+        )
+        .expect("the sender opens")
+    };
+    let first = open();
+    let (origin, version) = (first.stream().origin, first.stream().session_version);
+    drop(first);
+    // The version is the time in whole seconds: a restart within the same
+    // second would announce the same version, so wait for the next one.
+    while net::system_tai_ns() as u64 / 1_000_000_000 <= version {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let second = open();
+    let stream = second.stream();
+    assert_eq!((stream.session_id, stream.origin), (id, origin));
+    assert!(stream.session_version > version);
+    let sdp = stream.to_sdp();
+    assert!(
+        sdp.contains(&format!("o=- {id} {} IN IP4 ", stream.session_version)),
+        "{sdp}"
+    );
+}
+
+#[test]
 fn a_stall_is_rejoined_without_a_burst() {
     let Some(interface) = interface() else { return };
     let mut sender = SendSession::open(

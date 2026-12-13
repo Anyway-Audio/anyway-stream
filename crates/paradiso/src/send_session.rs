@@ -114,9 +114,21 @@ pub struct SendConfig {
     /// the service's own (see [check_clock]). Unused when free-running.
     pub domain: u8,
     /// The number that identifies the stream's session (the `o=` line), 1
-    /// to `u32::MAX`. A caller that keeps it keeps the stream's identity
-    /// across restarts, a new address and a new name. `None`: one settled
-    /// by the sender's address and the stream's name (see [session_id]).
+    /// to `u32::MAX`. `None`: one settled by the sender's address and the
+    /// stream's name (see [session_id]), which changes when either does.
+    ///
+    /// A session is its id together with the origin address in the `o=`
+    /// line, which is always the sender's interface address. So a stream
+    /// opened again with the same id from the same address (after a
+    /// restart, a new destination or a new name) is the same session to a
+    /// receiver, announced with a newer version. From another address it
+    /// is a different session to receivers, whatever the id: receivers,
+    /// this crate's [`crate::browse::Browser`] among them, know a session
+    /// by its origin and id.
+    ///
+    /// The version is the TAI time in whole seconds when the stream was
+    /// opened: two opens within the same second announce the same
+    /// version, and a receiver may take the second for the first.
     pub session_id: Option<u64>,
 }
 
