@@ -623,7 +623,7 @@ fn spoof_flood_bounded() {
     limits.max_instances = 8;
     limits.max_events = 16;
     limits.max_transmits = 4;
-    limits.max_questions = 8;
+    limits.max_resolving = 4;
     limits.max_addresses_per_host = 4;
     let mut browser = browser_with(vec![oca()], limits);
     browser.handle(IF1, peer(), &full("amp-1", "amp-1.local", AMP, 120), 0);
@@ -667,8 +667,9 @@ fn spoof_flood_bounded() {
         }
         most_tx = most_tx.max(tx);
         if step % 50 == 0 {
+            // At most one per instance held, and 16 for instances gone.
             let events = events(&mut browser);
-            assert!(events.len() <= 16);
+            assert!(events.len() <= 16 + 8, "{}", events.len());
             lost_amp |= events
                 .iter()
                 .any(|e| matches!(e, BrowseEvent::Lost { instance, .. } if instance == "amp-1"));

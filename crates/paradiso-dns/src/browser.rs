@@ -13,52 +13,76 @@
 //! * Packets received on port 5353 go to [`Browser::handle`], with the
 //!   interface they arrived on and their source.
 //! * [`Browser::poll_transmit`] runs the timers and gives each query to
-//!   send, to 224.0.0.251:5353 on its interface, from port 5353
-//!   (RFC 6762 §5.2).
+//!   send.
 //! * [`Browser::poll_event`] gives what was found, changed or lost.
 //! * [`Browser::next_deadline`] says when to call `poll_transmit` again
 //!   if no packet comes first.
 //!
-//! What the caller must judge, since only it can see them (each is a
-//! rule of RFC 6762 the browser relies on):
+//! # What the caller (the driver) must do
 //!
-//! * Unicast responses: this browser never asks for one (it never sets
-//!   the QU bit, §5.4), so §6 says every unicast response is to be
-//!   ignored. Pass only packets sent to 224.0.0.251.
-//! * The source check of §11: a packet sent to 224.0.0.251 is from the
-//!   local link whatever its source address.
-//! * The interface a packet arrived on (`IP_PKTINFO` or the like), so
-//!   that what is found on one link is not mixed with another (§14).
+//! Each is a rule of RFC 6762 the browser relies on and cannot see:
 //!
-//! What the browser checks itself: that the source port is 5353 (§6),
-//! that the source is IPv4 (only IPv4 is browsed, for now), that the
-//! interface was brought up with [`Browser::interface_up`], and that the
-//! message is a response (records in a query's known-answer list are
-//! not cached, §7.1) with opcode 0 (§18.3) and response code 0 (§18.11).
-//! Its questions in a response are ignored (§6).
+//! * Send each [`Transmit`] from UDP port 5353 (§5.2) with an IP TTL of
+//!   255 (§11), on its interface.
+//! * Keep multicast loopback on (`IP_MULTICAST_LOOP`, on by default on
+//!   Linux and macOS), so that responders on the same machine (the
+//!   system's, or this crate's in the same process) hear the queries and
+//!   their answers reach this browser. The browser's own queries come
+//!   back to it too; they are queries, so it ignores them.
+//! * Pass only packets sent to 224.0.0.251. This browser never asks for
+//!   a unicast answer (it never sets the QU bit, §5.4), so §6 says every
+//!   unicast response is to be ignored. A packet sent to the group is
+//!   from the local link whatever its source address (§11).
+//! * Say which interface a packet arrived on (`IP_PKTINFO` or the like),
+//!   so that what is found on one link is not mixed with another (§14).
 //!
-//! Every packet is taken as hostile. All that grows with what arrives
-//! is bounded by [`BrowseLimits`]; what is dropped at a bound is counted
-//! in [`Browser::dropped`]. Only records for an instance of a browsed
-//! type are kept: the PTR naming it, its SRV and TXT, and the A records
-//! of the hosts its SRV records name.
+//! What the browser checks itself, before any other work: that the
+//! source port is 5353 (§6), that the source is IPv4 (only IPv4 is
+//! browsed, for now), that the interface is up, and that the message is
+//! a response (records in a query's known-answer list are not cached,
+//! §7.1) with opcode 0 (§18.3) and response code 0 (§18.11) holding at
+//! least one PTR, SRV, TXT or A record of class IN. Questions in a
+//! response are ignored (§6).
+//!
+//! # Hostile input
+//!
+//! Every packet is taken as hostile. All that grows with what arrives is
+//! bounded by [`BrowseLimits`], which states the worst case in bytes;
+//! what is dropped at a bound is counted in [`Browser::dropped`]. Only
+//! records for an instance of a browsed type are kept: the PTR naming
+//! it, its SRV and TXT, and the A records of the hosts its SRV records
+//! name. No TTL is held longer than 75 minutes (4500 s, the DNS-SD
+//! default; RFC 6762 §5.2 leaves the cache to the querier), so a forged
+//! long TTL holds its place no longer than that.
+//!
+//! Multicast DNS has no authentication. Anyone on the link can withdraw
+//! or replace a record within a second (a goodbye, §10.1, or a cache
+//! flush, §10.2), and complete sets of forged records are found like
+//! real ones and fill the table until their TTL ends. An instance found,
+//! or holding any of its SRV, TXT or A records, is never displaced by a
+//! new one (see [`BrowseLimits::max_instances`]).
+//!
+//! # Not done
+//!
+//! Duplicate question suppression (§7.3) and passive observation of
+//! failures (§10.5), both SHOULDs; reconfirmation on failure (§10.4);
+//! IPv6; SRV weights (RFC 6763 §5: one SRV is reported); more than one
+//! TXT record per instance (RFC 6763 §6.8: the latest is reported);
+//! service type and domain enumeration (RFC 6763 §9, §11).
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cmp::Reverse;
+use core::cmp::{Ordering, Reverse};
 use core::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 
 use crate::message::{
-    Error, Message, Question, Record, RecordData, Txt, CLASS_IN, TYPE_A, TYPE_PTR, TYPE_SRV,
-    TYPE_TXT,
+    Message, Question, Record, RecordData, Txt, CLASS_IN, TYPE_A, TYPE_PTR, TYPE_SRV, TYPE_TXT,
 };
 use crate::name::Name;
+pub use crate::sd::{IfIndex, ServiceType, Transmit};
+use crate::sd::{MDNS_GROUP_V4, MDNS_PORT};
 
-/// The multicast DNS port (RFC 6762 §3).
-const MDNS_PORT: u16 = 5353;
-/// The multicast DNS IPv4 group (RFC 6762 §3).
-const MDNS_GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 /// The first query of a series waits 20-120 ms (RFC 6762 §5.2).
 const FIRST_DELAY_MIN: u64 = 20;
 const FIRST_DELAY_SPAN: u64 = 101;
@@ -76,111 +100,17 @@ const REFRESH_JITTER_PERCENT: u64 = 2;
 /// a cache flush, to records received more than one second before it
 /// (§10.2).
 const GRACE: u64 = 1_000;
-/// Times saturate here: a query put off this far is never sent.
+/// The longest TTL held, in seconds: 75 minutes, the DNS-SD default
+/// (RFC 6762 §10).
+const MAX_TTL: u32 = 4_500;
+/// Resolution queries an instance may send without an answer before it
+/// gives up its place; one second after the last, it does.
+const RESOLVE_ATTEMPTS: u8 = 4;
+/// Refresh queries due within this many ms join a packet being sent on
+/// the same interface, never before 80 (85, 90, 95) % of the TTL.
+const BATCH_WINDOW: u64 = 100;
+/// Times saturate here: anything put off this far never happens.
 const NEVER: u64 = u64::MAX;
-
-/// A network interface, as the operating system numbers it (the
-/// `ifindex` of `if_nametoindex`). The browser only tells interfaces
-/// apart by it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct IfIndex(pub u32);
-
-/// A kind of service to browse for: `_oca._tcp` in `local`, perhaps
-/// narrowed to a subtype (RFC 6763 §4.1.2, §7.1).
-///
-/// Two compare equal without regard to ASCII case, as DNS names do
-/// (RFC 6763 §7.1 says this of subtypes too).
-#[derive(Debug, Clone)]
-pub struct ServiceType {
-    service: Name,
-    subtype: Option<String>,
-    domain: Name,
-    /// `<service>.<domain>`: the parent of every instance's name.
-    parent: Name,
-    /// The name browsed: the parent, or `<subtype>._sub.<parent>`.
-    browse: Name,
-}
-
-impl ServiceType {
-    /// A service type: `service` is the two labels of RFC 6763 §4.1.2,
-    /// each starting with `_` (`_oca._tcp`), and `domain` is where to
-    /// look (`local`, the only domain multicast DNS serves). Fails with
-    /// [`Error::BadLabel`] if `service` is not two such labels or the
-    /// domain is empty, or [`Error::NameTooLong`] if the two together
-    /// pass 255 bytes.
-    pub fn new(service: &str, domain: &str) -> Result<Self, Error> {
-        let service = Name::new(service)?;
-        let domain = Name::new(domain)?;
-        let two_labels = service.label_count() == 2
-            && service.labels().all(|label| label.first() == Some(&b'_'));
-        if !two_labels || domain.is_root() {
-            return Err(Error::BadLabel);
-        }
-        let parent = Name::from_labels(service.labels().chain(domain.labels()))?;
-        Ok(ServiceType {
-            service,
-            subtype: None,
-            domain,
-            browse: parent.clone(),
-            parent,
-        })
-    }
-
-    /// The same type narrowed to the instances that also advertise
-    /// `subtype` (RFC 6763 §7.1): browsing then asks for
-    /// `<subtype>._sub.<service>.<domain>`. The subtype is one label of
-    /// 1 to 63 bytes, taken as it is (dots included).
-    pub fn with_subtype(mut self, subtype: &str) -> Result<Self, Error> {
-        self.browse = Name::from_labels(
-            [subtype.as_bytes(), &b"_sub"[..]]
-                .into_iter()
-                .chain(self.parent.labels()),
-        )?;
-        self.subtype = Some(subtype.into());
-        Ok(self)
-    }
-
-    /// The service's two labels, such as `_oca._tcp`.
-    pub fn service(&self) -> &Name {
-        &self.service
-    }
-
-    /// The subtype, if the type is narrowed to one.
-    pub fn subtype(&self) -> Option<&str> {
-        self.subtype.as_deref()
-    }
-
-    /// The domain, such as `local`.
-    pub fn domain(&self) -> &Name {
-        &self.domain
-    }
-
-    /// The name PTR records are asked for: `_oca._tcp.local`, or
-    /// `_mixer._sub._oca._tcp.local` for a subtype.
-    pub fn browse_name(&self) -> &Name {
-        &self.browse
-    }
-
-    /// The name every instance of the service is directly under:
-    /// `_oca._tcp.local`, with or without a subtype.
-    pub fn instance_parent(&self) -> &Name {
-        &self.parent
-    }
-}
-
-impl PartialEq for ServiceType {
-    fn eq(&self, other: &Self) -> bool {
-        self.service == other.service
-            && self.domain == other.domain
-            && match (&self.subtype, &other.subtype) {
-                (None, None) => true,
-                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-                _ => false,
-            }
-    }
-}
-
-impl Eq for ServiceType {}
 
 /// A service instance found on one interface, with all it takes to reach
 /// it: its SRV record's host and port, that host's addresses, and its TXT
@@ -241,6 +171,11 @@ fn label_text(name: &Name) -> String {
 }
 
 /// What the browser has learned.
+///
+/// Events are made when polled, from what is held then: an instance
+/// that changes twice before [`Browser::poll_event`] is reported once,
+/// as it is by then, and one found and lost again in between is not
+/// reported at all. So a queued event holds no copy of a TXT record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BrowseEvent {
@@ -266,23 +201,35 @@ pub enum BrowseEvent {
     },
 }
 
-/// A packet to send: always a query, to 224.0.0.251:5353 on `interface`,
-/// to be sent from port 5353 (RFC 6762 §5.2).
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Transmit {
-    /// The interface to send it on.
-    pub interface: IfIndex,
-    /// Where to send it.
-    pub to: SocketAddr,
-    /// The message.
-    pub bytes: Vec<u8>,
-}
-
 /// The bounds on what the browser holds. Each says what is dropped when
 /// it is reached; [`Browser::dropped`] counts it.
 ///
-/// Non-exhaustive: start from `BrowseLimits::default()` and set fields.
+/// # Bytes
+///
+/// What the browser holds is at most, in bytes (names of up to 255
+/// bytes; measured by the test `browser_bytes`, which builds the worst
+/// case):
+///
+/// * tables: 4096, plus 1000 per service type (`max_services`), 64 per
+///   interface (`max_interfaces`), and per instance (`max_instances`)
+///   1000 plus, per SRV and TXT pair (`max_records_per_set`), 820 +
+///   `max_txt_len` + 64 per address (`max_addresses_per_host`). An SRV
+///   record's host, and its name, are held once however many addresses
+///   it has and however many instances name it.
+/// * queues: 300 per `Lost` event (`max_events`; events for instances
+///   still held are a few bytes each, one per instance, and carry no
+///   copy of their records: see [`BrowseEvent`]), and `max_message_len`
+///   + 64 per packet (`max_transmits`).
+///
+/// At the defaults: tables 2 988 288 (measured 2 886 101), queues
+/// 356 352, so 3.34 MB in all. Each call to [`Browser::handle`] also
+/// sets aside, for the time of the call, what reading the message takes
+/// (see [`Message::parse`]: at most 604 160 bytes plus 16 per byte, 748
+/// KB for a 9000-byte packet). [`BrowseLimits::small`] is sized for a
+/// microcontroller.
+///
+/// Non-exhaustive: start from `BrowseLimits::default()` or
+/// [`BrowseLimits::small`] and set fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct BrowseLimits {
@@ -292,12 +239,12 @@ pub struct BrowseLimits {
     /// Service types browsed. Default 32. Types past it given to
     /// [`Browser::new`] are left out (repeats are left out first).
     pub max_services: usize,
-    /// Instances tracked, over all interfaces and types, found or still
-    /// being resolved. Default 256. A PTR for a new instance past it
-    /// takes the place of the instance being resolved that was first
-    /// seen longest ago; an instance that has been reported found (and
-    /// not lost) is never displaced. If every place holds one, the new
-    /// PTR is dropped.
+    /// Instances held, over all interfaces and types. Default 256. A PTR
+    /// for a new instance past it takes the place of the instance first
+    /// seen longest ago among those holding nothing but their PTR: no
+    /// SRV, no TXT, never reported found. An instance holding any of its
+    /// records is never displaced by a new one, which holds none. If no
+    /// instance holds only its PTR, the new PTR is dropped.
     pub max_instances: usize,
     /// SRV records kept for one instance, and TXT records likewise.
     /// Default 4 (one is usual). Past it, a new record is dropped, unless
@@ -312,18 +259,26 @@ pub struct BrowseLimits {
     /// 1300, what RFC 6763 §6.2 says fits one Ethernet packet. Longer
     /// ones are dropped, so the instance is not found.
     pub max_txt_len: usize,
-    /// Questions waiting to be asked to resolve instances (SRV, TXT and
-    /// A), over all interfaces. Default 64. Past it, a question is not
-    /// queued until one ends; the browse questions, one per type and
-    /// interface, do not count.
-    pub max_questions: usize,
+    /// Instances being resolved at once: asking for their missing SRV,
+    /// TXT or A records. Default 32. The others wait, and get a place in
+    /// the order they began to wait. An instance asks at most four times
+    /// without an answer (at 20-120 ms, then 1, 2 and 4 s later) and
+    /// gives up its place a second after the fourth, at most 8.12 s
+    /// after it got it; an answer that brings a new record starts its
+    /// four again. It then waits, held, until its PTR comes again (as it
+    /// does when the PTR is refreshed) or any record for it arrives.
+    pub max_resolving: usize,
     /// Packets waiting for [`Browser::poll_transmit`]. Default 32. Past
-    /// it, a packet is dropped; its questions are asked again at their
-    /// next time.
+    /// it, the queries of an interface wait, due, until there is room,
+    /// and are sent then; interfaces take turns. One interface's queries
+    /// that take more packets than this on their own are cut to it, the
+    /// last known answers left out.
     pub max_transmits: usize,
-    /// Events waiting for [`Browser::poll_event`]. Default 1024. Past it,
-    /// an event is dropped; [`Browser::instances`] still tells what is
-    /// found.
+    /// Events for instances that are gone (`Lost` after the instance was
+    /// dropped) waiting for [`Browser::poll_event`]. Default 1024. Past
+    /// it, such an event is dropped. Events for instances still held
+    /// take no place of their own (at most one per instance is queued).
+    /// [`Browser::instances`] tells what is found, whatever was dropped.
     pub max_events: usize,
     /// The longest query sent, in bytes. Default 1472: a 1500-byte
     /// Ethernet packet less the IPv4 and UDP headers (RFC 6762 §17).
@@ -340,7 +295,7 @@ impl Default for BrowseLimits {
             max_records_per_set: 4,
             max_addresses_per_host: 8,
             max_txt_len: 1300,
-            max_questions: 64,
+            max_resolving: 32,
             max_transmits: 32,
             max_events: 1024,
             max_message_len: 1472,
@@ -348,8 +303,34 @@ impl Default for BrowseLimits {
     }
 }
 
-/// What has been dropped at each bound of [`BrowseLimits`] since the
-/// browser was made.
+impl BrowseLimits {
+    /// Limits for a microcontroller: one interface, two service types,
+    /// 16 instances with one SRV and one TXT of up to 400 bytes each
+    /// (RFC 6763 §6.2's size for a 512-byte message), two addresses per
+    /// host, four resolving at once, two packets of 1472 bytes and 16
+    /// `Lost` events queued. By the formula of [`BrowseLimits`]: tables
+    /// 43 728 bytes (measured 39 611 with 255-byte names), queues 7 872,
+    /// so 51.6 KB, plus what reading one packet takes (for a packet of
+    /// 1500 bytes, at most 628 KB by [`Message::parse`]'s bound; the
+    /// driver may refuse longer packets before reading them).
+    pub fn small() -> Self {
+        BrowseLimits {
+            max_interfaces: 1,
+            max_services: 2,
+            max_instances: 16,
+            max_records_per_set: 1,
+            max_addresses_per_host: 2,
+            max_txt_len: 400,
+            max_resolving: 4,
+            max_transmits: 2,
+            max_events: 16,
+            max_message_len: 1472,
+        }
+    }
+}
+
+/// What has been dropped, or made to wait, at each bound of
+/// [`BrowseLimits`] since the browser was made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Dropped {
@@ -362,29 +343,48 @@ pub struct Dropped {
     /// Records not kept: past `max_records_per_set`,
     /// `max_addresses_per_host` or `max_txt_len`.
     pub records: u64,
-    /// Times a question could not be queued: past `max_questions`.
-    pub questions: u64,
-    /// Packets not queued: past `max_transmits`.
+    /// Times an instance had to wait for a place among `max_resolving`:
+    /// once each time it begins to wait, however long it waits.
+    pub deferred: u64,
+    /// Packets not queued: one interface's queries past `max_transmits`.
     pub transmits: u64,
-    /// Events not queued: past `max_events`.
+    /// `Lost` events not queued: past `max_events`.
     pub events: u64,
 }
 
-/// A name as a key: its bytes in full, lower case, so that names equal
-/// without regard to ASCII case are the same key.
-type Key = Vec<u8>;
+/// A name ordered without regard to ASCII case, for maps; holds the name
+/// once.
+#[derive(Debug, Clone)]
+struct NameKey(Name);
 
-fn key(name: &Name) -> Key {
-    name.as_wire().to_ascii_lowercase()
+impl Ord for NameKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let (a, b) = (self.0.as_wire(), other.0.as_wire());
+        a.iter()
+            .map(u8::to_ascii_lowercase)
+            .cmp(b.iter().map(u8::to_ascii_lowercase))
+    }
 }
 
-/// A record held, with its clock.
+impl PartialOrd for NameKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for NameKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for NameKey {}
+
+/// A record held: its data and its clock.
 #[derive(Debug, Clone)]
-struct Cached {
-    /// The name as received, to be sent back in known answers.
-    name: Name,
-    data: RecordData,
-    /// The TTL it came with, in ms.
+struct Rec<T> {
+    data: T,
+    /// The TTL it came with (at most [`MAX_TTL`]), in ms.
     ttl_ms: u64,
     received: u64,
     expires: u64,
@@ -397,31 +397,274 @@ struct Cached {
     doomed: bool,
 }
 
-/// What one interface holds: records by type and name.
-#[derive(Debug, Default)]
-struct Cache {
-    sets: BTreeMap<(u16, Key), Vec<Cached>>,
+fn ttl_ms(ttl: u32) -> u64 {
+    u64::from(ttl.min(MAX_TTL)) * 1000
+}
+
+impl<T> Rec<T> {
+    fn new(data: T, ttl: u32, now: u64, rng: &mut Rng) -> Self {
+        let mut rec = Rec {
+            data,
+            ttl_ms: 0,
+            received: 0,
+            expires: 0,
+            refresh: None,
+            stage: 0,
+            doomed: false,
+        };
+        rec.renew(ttl, now, rng);
+        rec
+    }
+
+    fn renew(&mut self, ttl: u32, now: u64, rng: &mut Rng) {
+        self.ttl_ms = ttl_ms(ttl);
+        self.received = now;
+        self.expires = now.saturating_add(self.ttl_ms);
+        self.doomed = false;
+        self.stage = 0;
+        self.schedule(rng);
+    }
+
+    /// When refresh stage `stage` begins: 80 (85, 90, 95) % of the TTL.
+    fn stage_start(&self, stage: usize) -> Option<u64> {
+        let percent = REFRESH_PERCENT.get(stage)?;
+        Some(self.received.saturating_add(self.ttl_ms * percent / 100))
+    }
+
+    fn schedule(&mut self, rng: &mut Rng) {
+        self.refresh = match self.stage_start(self.stage) {
+            Some(start) if !self.doomed => {
+                let jitter = rng.below(self.ttl_ms * REFRESH_JITTER_PERCENT / 100 + 1);
+                Some(start.saturating_add(jitter))
+            }
+            _ => None,
+        };
+    }
+
+    /// Whether to ask for it again in a packet sent at `now`: its time
+    /// has come, or comes within [`BATCH_WINDOW`] and its stage has
+    /// begun.
+    fn refresh_due(&self, now: u64) -> bool {
+        let Some(at) = self.refresh else {
+            return false;
+        };
+        at != NEVER
+            && (at <= now
+                || (at <= now.saturating_add(BATCH_WINDOW)
+                    && self.stage_start(self.stage).is_some_and(|s| s <= now)))
+    }
+
+    /// After a refresh query: on to the next stage not yet begun.
+    fn refreshed(&mut self, now: u64, rng: &mut Rng) {
+        loop {
+            self.stage += 1;
+            self.schedule(rng);
+            if !self.refresh.is_some_and(|at| at <= now) {
+                break;
+            }
+        }
+    }
+
+    /// Puts it in its last second.
+    fn doom(&mut self, now: u64) {
+        self.expires = self.expires.min(now.saturating_add(GRACE));
+        self.doomed = true;
+        self.refresh = None;
+    }
+
+    /// The TTL to give it as a known answer in a query sent at `now`, if
+    /// it is to be one: not in its last second, more than half its TTL
+    /// left (RFC 6762 §7.1), and at least a second (a TTL of 0 would be a
+    /// goodbye).
+    fn known_ttl(&self, now: u64) -> Option<u32> {
+        let left = self.expires.saturating_sub(now);
+        (!self.doomed && left.saturating_mul(2) > self.ttl_ms && left >= 1000)
+            .then(|| u32::try_from(left / 1000).unwrap_or(u32::MAX))
+    }
+
+    /// The times it may need the browser to wake at.
+    fn times(&self) -> impl Iterator<Item = u64> {
+        core::iter::once(self.expires).chain(self.refresh)
+    }
+}
+
+/// What an [`upsert`] did.
+struct Upserted<T> {
+    /// Stored or renewed; false if dropped at the bound.
+    kept: bool,
+    /// Its data were not held before.
+    new: bool,
+    /// What made room for it.
+    evicted: Option<T>,
+}
+
+/// Takes a record with `data` into `set`, of at most `cap` records.
+fn upsert<T: PartialEq>(
+    set: &mut Vec<Rec<T>>,
+    data: T,
+    ttl: u32,
+    flush: bool,
+    cap: usize,
+    now: u64,
+    rng: &mut Rng,
+) -> Upserted<T> {
+    let mut done = Upserted {
+        kept: true,
+        new: false,
+        evicted: None,
+    };
+    if ttl == 0 {
+        // RFC 6762 §10.1: one second left.
+        for rec in set.iter_mut().filter(|r| r.data == data) {
+            rec.doom(now);
+        }
+        return done;
+    }
+    if flush {
+        // §10.2: the others, received more than a second ago, have one
+        // second left.
+        for rec in set.iter_mut() {
+            if rec.data != data && now.saturating_sub(rec.received) > GRACE {
+                rec.doom(now);
+            }
+        }
+    }
+    if let Some(rec) = set.iter_mut().find(|r| r.data == data) {
+        rec.renew(ttl, now, rng);
+        return done;
+    }
+    if set.len() >= cap {
+        // Only a record in its last second gives way.
+        let last = set
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.doomed)
+            .min_by_key(|(_, r)| r.expires)
+            .map(|(at, _)| at);
+        match last {
+            Some(at) => done.evicted = Some(set.remove(at).data),
+            None => {
+                done.kept = false;
+                return done;
+            }
+        }
+    }
+    // Grown one at a time: a set of one takes room for one.
+    set.reserve_exact(1);
+    set.push(Rec::new(data, ttl, now, rng));
+    done.new = true;
+    done
+}
+
+/// An SRV record's data (RFC 2782).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Srv {
+    priority: u16,
+    weight: u16,
+    port: u16,
+    target: Name,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Resolve {
+    /// Resolved: nothing to ask.
+    Done,
+    /// Waiting for a place among `max_resolving`, since `since`.
+    Waiting { since: u64, counted: bool },
+    /// Asking, the next time at `next_at`.
+    Asking {
+        next_at: u64,
+        interval: u64,
+        sent: u8,
+    },
+    /// Gave up its place after four queries without an answer.
+    Parked,
 }
 
 #[derive(Debug)]
 struct Instance {
+    interface: IfIndex,
+    ty: usize,
     name: Name,
-    /// When its PTR was first taken: the oldest unresolved instance is
-    /// the first displaced.
+    /// Tells this instance from one held in the same slot before.
+    generation: u64,
+    /// When its PTR was first taken.
     since: u64,
-    /// What was last reported, if it is found.
-    reported: Option<ServiceInfo>,
+    ptr: Rec<()>,
+    srv: Vec<Rec<Srv>>,
+    txt: Vec<Rec<Txt>>,
+    resolve: Resolve,
+    /// A fingerprint of what it resolves to now, if it resolves.
+    now: Option<u64>,
+    /// The fingerprint last reported to the caller, if it was reported
+    /// found and not lost since.
+    told: Option<u64>,
+    /// An event is queued for it.
+    queued: bool,
+    /// Changed: to be looked at again before the call ends.
+    dirty: bool,
+}
+
+impl Instance {
+    fn holds_nothing(&self) -> bool {
+        self.srv.is_empty() && self.txt.is_empty() && self.told.is_none() && self.now.is_none()
+    }
+
+    fn times(&self) -> impl Iterator<Item = u64> + '_ {
+        let asking = match self.resolve {
+            Resolve::Asking { next_at, .. } => Some(next_at),
+            _ => None,
+        };
+        self.ptr
+            .times()
+            .chain(self.srv.iter().flat_map(Rec::times))
+            .chain(self.txt.iter().flat_map(Rec::times))
+            .chain(asking)
+    }
+}
+
+/// A host an SRV record names, on one interface: its addresses, held
+/// once however many instances name it.
+#[derive(Debug, Default)]
+struct Host {
+    addresses: Vec<Rec<Ipv4Addr>>,
+    /// The instances (slots) whose SRV records name it.
+    users: Vec<usize>,
 }
 
 #[derive(Debug)]
-struct Query {
-    name: Name,
+struct Interface {
+    /// The browse questions of every type, asked together.
     next_at: u64,
     interval: u64,
-    /// A browse question, asked for as long as the interface is up;
-    /// otherwise a question to resolve an instance, asked while the
-    /// answer is missing.
+}
+
+#[derive(Debug)]
+enum Pending {
+    /// Look at the instance in `slot` when polled.
+    Change { slot: usize, generation: u64 },
+    /// An instance reported found and since dropped.
+    Lost {
+        interface: IfIndex,
+        ty: usize,
+        name: Name,
+    },
+}
+
+/// What is due on one interface: what to ask, and what to move on after.
+#[derive(Default)]
+struct Due {
     browse: bool,
+    asking: Vec<usize>,
+    refresh: Vec<Refresh>,
+    questions: BTreeSet<(u16, NameKey)>,
+}
+
+enum Refresh {
+    Ptr(usize),
+    Srv(usize, usize),
+    Txt(usize, usize),
+    A(NameKey, usize),
 }
 
 /// A small generator for the random delays RFC 6762 asks for, so that
@@ -448,43 +691,52 @@ impl Rng {
         }
     }
 
+    fn first_delay(&mut self) -> u64 {
+        FIRST_DELAY_MIN + self.below(FIRST_DELAY_SPAN)
+    }
+
     fn mix(&mut self, value: u64) {
         self.0 = (self.0 ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     }
 }
 
-/// Where an [`upsert`] left a record.
-#[derive(PartialEq, Eq)]
-enum Taken {
-    Kept,
-    Dropped,
-}
-
 /// A DNS-SD browser for some service types on some interfaces.
 ///
-/// For each type on each interface it asks for the type's PTR records,
+/// On each interface it asks for every type's PTR records together,
 /// first after 20-120 ms and then at intervals doubling from one second
 /// to at most an hour, with what it already knows as known answers
 /// (RFC 6762 §5.2, §7.1). For each instance a PTR names it asks for the
 /// SRV and TXT records that are missing, then the A records of the SRV
-/// record's host, on the same schedule; and it asks again for every
-/// record it holds at 80, 85, 90 and 95 % of its TTL. It reports an
-/// instance once it has all of them.
+/// record's host (see [`BrowseLimits::max_resolving`]); and it asks again
+/// for every record it holds at 80, 85, 90 and 95 % of its TTL. It
+/// reports an instance once it has all of them.
 #[derive(Debug)]
 pub struct Browser {
     types: Vec<ServiceType>,
-    /// Each type's browse name as a key, by index.
-    browse_keys: Vec<Key>,
     limits: BrowseLimits,
-    caches: BTreeMap<IfIndex, Cache>,
-    /// By interface, type (its index) and instance name.
-    instances: BTreeMap<(IfIndex, usize, Key), Instance>,
-    /// By interface, question type and name.
-    queries: BTreeMap<(IfIndex, u16, Key), Query>,
+    interfaces: BTreeMap<IfIndex, Interface>,
+    slots: Vec<Option<Instance>>,
+    free: Vec<usize>,
+    generation: u64,
+    by_name: BTreeMap<(IfIndex, NameKey), Vec<usize>>,
+    hosts: BTreeMap<(IfIndex, NameKey), Host>,
+    asking: usize,
+    waiting: usize,
+    events: VecDeque<Pending>,
+    lost_queued: usize,
     transmits: VecDeque<Transmit>,
-    events: VecDeque<BrowseEvent>,
     rng: Rng,
     now: u64,
+    /// No timer is due before this (it may be early, never late).
+    wake: u64,
+    /// No record expires before this (it may be early, never late).
+    next_expiry: u64,
+    /// An interface whose queries wait for room in the queue: it goes
+    /// first next time.
+    turn: Option<IfIndex>,
+    /// The delay of resolution queries started by the packet at hand.
+    delay: u64,
+    dirty: Vec<usize>,
     dropped: Dropped,
 }
 
@@ -495,7 +747,10 @@ impl Browser {
         let mut dropped = Dropped::default();
         let mut kept: Vec<ServiceType> = Vec::new();
         for service in types {
-            if kept.len() >= limits.max_services || kept.iter().any(|t| t.browse == service.browse)
+            if kept.len() >= limits.max_services
+                || kept
+                    .iter()
+                    .any(|t| t.browse_name() == service.browse_name())
             {
                 dropped.services += 1;
             } else {
@@ -503,16 +758,26 @@ impl Browser {
             }
         }
         Browser {
-            browse_keys: kept.iter().map(|t| key(&t.browse)).collect(),
             types: kept,
             limits,
-            caches: BTreeMap::new(),
-            instances: BTreeMap::new(),
-            queries: BTreeMap::new(),
-            transmits: VecDeque::new(),
+            interfaces: BTreeMap::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+            generation: 0,
+            by_name: BTreeMap::new(),
+            hosts: BTreeMap::new(),
+            asking: 0,
+            waiting: 0,
             events: VecDeque::new(),
+            lost_queued: 0,
+            transmits: VecDeque::new(),
             rng: Rng(0x853c_49e6_748f_ea9b),
             now: 0,
+            wake: NEVER,
+            next_expiry: NEVER,
+            turn: None,
+            delay: 0,
+            dirty: Vec::new(),
             dropped,
         }
     }
@@ -522,11 +787,11 @@ impl Browser {
         &self.types
     }
 
-    /// Starts browsing on `interface`: the first query of each type goes
-    /// 20-120 ms later. `addresses` are the interface's own; the browser
-    /// only stirs them into its random delays, so that hosts started
-    /// together query apart. Bringing up an interface already up changes
-    /// nothing else.
+    /// Starts browsing on `interface`: the first query, asking for every
+    /// type, goes 20-120 ms later. `addresses` are the interface's own;
+    /// the browser only stirs them into its random delays, so that hosts
+    /// started together query apart. Bringing up an interface already up
+    /// changes nothing else.
     pub fn interface_up(&mut self, interface: IfIndex, addresses: &[Ipv4Addr], now: u64) {
         let now = self.clock(now);
         self.rng.mix(u64::from(interface.0));
@@ -534,26 +799,22 @@ impl Browser {
             self.rng.mix(u64::from(u32::from(*address)));
         }
         self.rng.mix(now);
-        if self.caches.contains_key(&interface) {
+        if self.interfaces.contains_key(&interface) {
             return;
         }
-        if self.caches.len() >= self.limits.max_interfaces {
+        if self.interfaces.len() >= self.limits.max_interfaces {
             self.dropped.interfaces += 1;
             return;
         }
-        self.caches.insert(interface, Cache::default());
-        for (index, service) in self.types.iter().enumerate() {
-            let next_at = now.saturating_add(FIRST_DELAY_MIN + self.rng.below(FIRST_DELAY_SPAN));
-            self.queries.insert(
-                (interface, TYPE_PTR, self.browse_keys[index].clone()),
-                Query {
-                    name: service.browse.clone(),
-                    next_at,
-                    interval: FIRST_INTERVAL,
-                    browse: true,
-                },
-            );
-        }
+        let next_at = now.saturating_add(self.rng.first_delay());
+        self.interfaces.insert(
+            interface,
+            Interface {
+                next_at,
+                interval: FIRST_INTERVAL,
+            },
+        );
+        self.wake = self.wake.min(next_at);
     }
 
     /// Stops browsing on `interface` and forgets what was learned there
@@ -561,152 +822,32 @@ impl Browser {
     /// lost.
     pub fn interface_down(&mut self, interface: IfIndex, now: u64) {
         self.clock(now);
-        self.caches.remove(&interface);
-        self.queries.retain(|(at, _, _), _| *at != interface);
-        let gone: Vec<_> = self
-            .instances
-            .keys()
-            .filter(|(at, _, _)| *at == interface)
-            .cloned()
-            .collect();
-        for k in gone {
-            if let Some(Instance {
-                reported: Some(info),
-                ..
-            }) = self.instances.remove(&k)
-            {
-                self.push_event(lost(info));
-            }
+        if self.interfaces.remove(&interface).is_none() {
+            return;
         }
+        let gone: Vec<usize> = self
+            .live()
+            .filter(|(_, i)| i.interface == interface)
+            .map(|(slot, _)| slot)
+            .collect();
+        for slot in gone {
+            self.remove_instance(slot);
+        }
+        self.hosts.retain(|(at, _), _| *at != interface);
+        if self.turn == Some(interface) {
+            self.turn = None;
+        }
+        self.grant(self.now);
     }
 
     /// Takes a packet received on `interface` from `from`. See the
     /// module's documentation for what is checked here and what the
-    /// caller must check.
+    /// caller must check. A packet refused costs no more than reading it.
     pub fn handle(&mut self, interface: IfIndex, from: SocketAddr, bytes: &[u8], now: u64) {
-        let now = self.clock(now);
-        self.expire(now);
-        self.take(interface, from, bytes, now);
-        self.update(now);
-    }
-
-    /// Runs the timers up to `now`: records whose time is up are
-    /// dropped, instances they leave unreachable are reported lost, and
-    /// the queries due are queued. [`Browser::poll_transmit`] does this
-    /// first itself.
-    pub fn handle_timeout(&mut self, now: u64) {
-        let now = self.clock(now);
-        self.expire(now);
-        self.update(now);
-
-        let mut due: BTreeMap<(IfIndex, u16, Key), Name> = BTreeMap::new();
-        for ((interface, record_type, k), query) in &mut self.queries {
-            // u64::MAX is never: time cannot pass it.
-            if query.next_at <= now && query.next_at != NEVER {
-                due.insert((*interface, *record_type, k.clone()), query.name.clone());
-                query.next_at = now.saturating_add(query.interval);
-                query.interval = query.interval.saturating_mul(2).min(MAX_INTERVAL);
-            }
-        }
-        for (interface, cache) in &mut self.caches {
-            for ((record_type, k), set) in &mut cache.sets {
-                for cached in set.iter_mut() {
-                    if cached.refresh.is_some_and(|at| at <= now) {
-                        due.insert((*interface, *record_type, k.clone()), cached.name.clone());
-                        // Past every refresh time that has gone by.
-                        while cached.refresh.is_some_and(|at| at <= now) {
-                            cached.stage += 1;
-                            schedule(cached, &mut self.rng);
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut by_interface: BTreeMap<IfIndex, Vec<(Name, u16)>> = BTreeMap::new();
-        for ((interface, record_type, _), name) in due {
-            by_interface
-                .entry(interface)
-                .or_default()
-                .push((name, record_type));
-        }
-        for (interface, questions) in by_interface {
-            self.queue_queries(interface, questions, now);
-        }
-    }
-
-    /// The next packet to send, after running the timers up to `now`
-    /// ([`Browser::handle_timeout`]). Call until it gives `None`.
-    pub fn poll_transmit(&mut self, now: u64) -> Option<Transmit> {
-        self.handle_timeout(now);
-        self.transmits.pop_front()
-    }
-
-    /// The next event, if any.
-    pub fn poll_event(&mut self) -> Option<BrowseEvent> {
-        self.events.pop_front()
-    }
-
-    /// When to call [`Browser::poll_transmit`] next if no packet comes
-    /// first: now, if packets are waiting; otherwise the next query,
-    /// refresh or expiry. `None` if there is nothing to wait for (no
-    /// interface up).
-    pub fn next_deadline(&self) -> Option<u64> {
-        if !self.transmits.is_empty() {
-            return Some(self.now);
-        }
-        let queries = self
-            .queries
-            .values()
-            .map(|q| q.next_at)
-            .filter(|&t| t != NEVER);
-        let records = self.caches.values().flat_map(|cache| {
-            cache
-                .sets
-                .values()
-                .flatten()
-                .flat_map(|c| core::iter::once(c.expires).chain(c.refresh))
-        });
-        queries.chain(records).min()
-    }
-
-    /// Every instance found and not lost, as last reported.
-    pub fn instances(&self) -> impl Iterator<Item = &ServiceInfo> + '_ {
-        self.instances.values().filter_map(|i| i.reported.as_ref())
-    }
-
-    /// What has been dropped at the bounds of [`BrowseLimits`].
-    pub fn dropped(&self) -> Dropped {
-        self.dropped
-    }
-
-    fn clock(&mut self, now: u64) -> u64 {
-        self.now = self.now.max(now);
-        self.now
-    }
-
-    fn push_event(&mut self, event: BrowseEvent) {
-        if self.events.len() >= self.limits.max_events {
-            self.dropped.events += 1;
-        } else {
-            self.events.push_back(event);
-        }
-    }
-
-    /// Drops the records whose time is up.
-    fn expire(&mut self, now: u64) {
-        for cache in self.caches.values_mut() {
-            cache.sets.retain(|_, set| {
-                set.retain(|c| c.expires > now);
-                !set.is_empty()
-            });
-        }
-    }
-
-    fn take(&mut self, interface: IfIndex, from: SocketAddr, bytes: &[u8], now: u64) {
         // RFC 6762 §6: "MUST silently ignore any Multicast DNS responses
         // they receive where the source UDP port is not 5353".
-        if from.port() != MDNS_PORT || !from.is_ipv4() || !self.caches.contains_key(&interface) {
+        if from.port() != MDNS_PORT || !from.is_ipv4() || !self.interfaces.contains_key(&interface)
+        {
             return;
         }
         let Ok(message) = Message::parse(bytes) else {
@@ -717,14 +858,32 @@ impl Browser {
         if !message.response || message.opcode != 0 || message.rcode != 0 {
             return;
         }
-        // §6 and §12 of RFC 6763: answers and additional records alike
-        // (the authority section holds only what probes propose).
+        // Answers and additional records alike (RFC 6763 §12; the
+        // authority section holds only what probes propose).
         let records: Vec<&Record> = message
             .answers
             .iter()
             .chain(&message.additionals)
-            .filter(|r| r.class == CLASS_IN)
+            .filter(|r| {
+                r.class == CLASS_IN
+                    && matches!(
+                        r.data,
+                        RecordData::Ptr(_)
+                            | RecordData::Srv { .. }
+                            | RecordData::Txt(_)
+                            | RecordData::A(_)
+                    )
+            })
             .collect();
+        if records.is_empty() {
+            return;
+        }
+
+        let now = self.clock(now);
+        if now >= self.next_expiry {
+            self.expire(now);
+        }
+        self.delay = self.rng.first_delay();
         // PTRs first, so that the SRV and TXT records after them are for
         // a known instance; SRVs before As, likewise.
         for record in &records {
@@ -738,279 +897,912 @@ impl Browser {
             }
         }
         for record in &records {
-            if matches!(record.data, RecordData::A(_)) {
-                self.take_address(interface, record, now);
+            if let RecordData::A(address) = record.data {
+                self.take_address(interface, record, address, now);
             }
         }
+        self.settle(now);
+    }
+
+    /// Runs the timers up to `now`: records whose time is up are
+    /// dropped, instances they leave unreachable are reported lost, and
+    /// the queries due are queued. [`Browser::poll_transmit`] does this
+    /// first itself. With nothing due it does nothing.
+    pub fn handle_timeout(&mut self, now: u64) {
+        let now = self.clock(now);
+        if now < self.wake {
+            return;
+        }
+        if now >= self.next_expiry {
+            self.expire(now);
+        }
+        self.settle(now);
+        let waits = self.send_due(now);
+        self.grant(now);
+        self.recompute_wake(now, waits);
+    }
+
+    /// The next packet to send, after running the timers up to `now`
+    /// ([`Browser::handle_timeout`]). Call until it gives `None`.
+    pub fn poll_transmit(&mut self, now: u64) -> Option<Transmit> {
+        self.handle_timeout(now);
+        self.transmits.pop_front()
+    }
+
+    /// The next event, if any. See [`BrowseEvent`] for how events are
+    /// made.
+    pub fn poll_event(&mut self) -> Option<BrowseEvent> {
+        while let Some(pending) = self.events.pop_front() {
+            match pending {
+                Pending::Lost {
+                    interface,
+                    ty,
+                    name,
+                } => {
+                    self.lost_queued -= 1;
+                    let Some(service) = self.types.get(ty) else {
+                        continue;
+                    };
+                    return Some(BrowseEvent::Lost {
+                        instance: label_text(&name),
+                        name,
+                        service: service.clone(),
+                        interface,
+                    });
+                }
+                Pending::Change { slot, generation } => {
+                    let Some(Some(instance)) = self.slots.get_mut(slot) else {
+                        continue;
+                    };
+                    if instance.generation != generation {
+                        continue;
+                    }
+                    instance.queued = false;
+                    let event = match (instance.told, instance.now) {
+                        (None, Some(now)) => {
+                            instance.told = Some(now);
+                            BrowseEvent::Found
+                        }
+                        (Some(told), Some(now)) if told != now => {
+                            instance.told = Some(now);
+                            BrowseEvent::Updated
+                        }
+                        (Some(_), None) => {
+                            instance.told = None;
+                            let (name, interface) = (instance.name.clone(), instance.interface);
+                            let Some(service) = self.types.get(instance.ty) else {
+                                continue;
+                            };
+                            return Some(BrowseEvent::Lost {
+                                instance: label_text(&name),
+                                name,
+                                service: service.clone(),
+                                interface,
+                            });
+                        }
+                        _ => continue,
+                    };
+                    if let Some(info) = self.info(slot) {
+                        return Some(event(info));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// When to call [`Browser::poll_transmit`] next if no packet comes
+    /// first: now, if packets are waiting; otherwise the next query,
+    /// refresh or expiry (or a little before it). `None` if there is
+    /// nothing to wait for.
+    pub fn next_deadline(&self) -> Option<u64> {
+        if !self.transmits.is_empty() {
+            return Some(self.now);
+        }
+        (self.wake != NEVER).then_some(self.wake)
+    }
+
+    /// Every instance that resolves now, as it is now (which may be ahead
+    /// of the events not yet polled).
+    pub fn instances(&self) -> impl Iterator<Item = ServiceInfo> + '_ {
+        (0..self.slots.len()).filter_map(|slot| self.info(slot))
+    }
+
+    /// What has been dropped at the bounds of [`BrowseLimits`].
+    pub fn dropped(&self) -> Dropped {
+        self.dropped
+    }
+
+    fn clock(&mut self, now: u64) -> u64 {
+        self.now = self.now.max(now);
+        self.now
+    }
+
+    fn live(&self) -> impl Iterator<Item = (usize, &Instance)> + '_ {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, i)| i.as_ref().map(|i| (slot, i)))
+    }
+
+    fn instance(&mut self, slot: usize) -> Option<&mut Instance> {
+        self.slots.get_mut(slot).and_then(Option::as_mut)
+    }
+
+    fn mark(&mut self, slot: usize) {
+        if let Some(instance) = self.instance(slot) {
+            if !instance.dirty {
+                instance.dirty = true;
+                self.dirty.push(slot);
+            }
+        }
+    }
+
+    /// Takes `times` into account for when to wake.
+    fn note(&mut self, expires: u64, others: impl IntoIterator<Item = u64>) {
+        self.next_expiry = self.next_expiry.min(expires);
+        self.wake = others.into_iter().fold(self.wake.min(expires), u64::min);
+    }
+
+    fn set_resolve(&mut self, slot: usize, next: Resolve) {
+        let Some(instance) = self.instance(slot) else {
+            return;
+        };
+        let before = instance.resolve;
+        instance.resolve = next;
+        match before {
+            Resolve::Asking { .. } => self.asking -= 1,
+            Resolve::Waiting { .. } => self.waiting -= 1,
+            _ => {}
+        }
+        match next {
+            Resolve::Asking { next_at, .. } => {
+                self.asking += 1;
+                self.wake = self.wake.min(next_at);
+            }
+            Resolve::Waiting { .. } => self.waiting += 1,
+            _ => {}
+        }
+    }
+
+    /// Something new for the instance in `slot` arrived: if it had given
+    /// up, it waits for a place again; if it is asking, its four
+    /// attempts start again, since the answer changed what it asks.
+    fn progress(&mut self, slot: usize, now: u64, new: bool) {
+        let Some(instance) = self.instance(slot) else {
+            return;
+        };
+        match instance.resolve {
+            Resolve::Parked => self.set_resolve(
+                slot,
+                Resolve::Waiting {
+                    since: now,
+                    counted: false,
+                },
+            ),
+            Resolve::Asking { .. } if new => {
+                let next_at = now.saturating_add(self.delay);
+                self.set_resolve(
+                    slot,
+                    Resolve::Asking {
+                        next_at,
+                        interval: FIRST_INTERVAL,
+                        sent: 0,
+                    },
+                );
+            }
+            _ => {}
+        }
+        self.mark(slot);
     }
 
     fn take_ptr(&mut self, interface: IfIndex, record: &Record, target: &Name, now: u64) {
-        let Some(ty) = self
-            .types
-            .iter()
-            .position(|t| t.browse == record.name && target.is_instance_of(&t.parent))
-        else {
+        let Some(ty) = self.types.iter().position(|t| {
+            t.browse_name() == &record.name && target.is_instance_of(t.instance_parent())
+        }) else {
             return;
         };
-        let ptr_key = key(&record.name);
+        let k = (interface, NameKey(target.clone()));
+        let existing = self.by_name.get(&k).and_then(|slots| {
+            slots.iter().copied().find(|&s| {
+                self.slots
+                    .get(s)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|i| i.ty == ty)
+            })
+        });
         if record.ttl == 0 {
-            if let Some(cache) = self.caches.get_mut(&interface) {
-                goodbye(cache, TYPE_PTR, ptr_key, &record.data, now);
+            if let Some(slot) = existing {
+                if let Some(instance) = self.instance(slot) {
+                    instance.ptr.doom(now);
+                }
+                self.note(now.saturating_add(GRACE), []);
             }
             return;
         }
-        let instance_key = (interface, ty, key(target));
-        if !self.instances.contains_key(&instance_key) {
-            if self.instances.len() >= self.limits.max_instances && !self.displace_one() {
-                self.dropped.instances += 1;
+        // A browse PTR is a shared record (RFC 6763 §4.1): the cache-flush
+        // bit must never be set on one (RFC 6762 §10.2), and is not obeyed,
+        // so one packet cannot flush every other instance.
+        if let Some(slot) = existing {
+            let Some(instance) = self.slots.get_mut(slot).and_then(Option::as_mut) else {
                 return;
+            };
+            instance.ptr.renew(record.ttl, now, &mut self.rng);
+            let (expires, refresh) = (instance.ptr.expires, instance.ptr.refresh);
+            self.note(expires, refresh);
+            self.progress(slot, now, false);
+            return;
+        }
+        let held = self.slots.len() - self.free.len();
+        if held >= self.limits.max_instances && !self.displace_one() {
+            self.dropped.instances += 1;
+            return;
+        }
+        self.generation += 1;
+        let ptr = Rec::new((), record.ttl, now, &mut self.rng);
+        self.note(ptr.expires, ptr.refresh);
+        let instance = Instance {
+            interface,
+            ty,
+            name: target.clone(),
+            generation: self.generation,
+            since: now,
+            ptr,
+            srv: Vec::new(),
+            txt: Vec::new(),
+            resolve: Resolve::Done,
+            now: None,
+            told: None,
+            queued: false,
+            dirty: false,
+        };
+        let slot = match self.free.pop() {
+            Some(slot) => {
+                if let Some(place) = self.slots.get_mut(slot) {
+                    *place = Some(instance);
+                }
+                slot
             }
-            self.instances.insert(
-                instance_key,
-                Instance {
-                    name: target.clone(),
-                    since: now,
-                    reported: None,
-                },
-            );
-        }
-        if let Some(cache) = self.caches.get_mut(&interface) {
-            // A browse PTR is a shared record (RFC 6763 §4.1): the
-            // cache-flush bit must never be set on one (RFC 6762 §10.2),
-            // and is not obeyed, so one packet cannot flush every other
-            // instance. One PTR per instance, so no bound of its own.
-            upsert(
-                cache,
-                record,
-                ptr_key,
-                false,
-                usize::MAX,
-                now,
-                &mut self.rng,
-            );
-        }
+            None => {
+                self.slots.push(Some(instance));
+                self.slots.len() - 1
+            }
+        };
+        let slots = self.by_name.entry(k).or_default();
+        slots.reserve_exact(1);
+        slots.push(slot);
+        self.set_resolve(
+            slot,
+            Resolve::Waiting {
+                since: now,
+                counted: false,
+            },
+        );
+        self.mark(slot);
     }
 
-    /// Makes room for a new instance: drops the unresolved one seen
-    /// first, with its PTR. False if every instance is resolved.
+    /// Makes room for a new instance, which holds only its PTR: drops
+    /// the one first seen longest ago among those that hold only theirs.
+    /// False if none does.
     fn displace_one(&mut self) -> bool {
-        let Some(victim) = self
-            .instances
-            .iter()
-            .filter(|(_, i)| i.reported.is_none())
-            .min_by_key(|(_, i)| i.since)
-            .map(|(k, _)| k.clone())
-        else {
+        let victim = self
+            .live()
+            .filter(|(_, i)| i.holds_nothing())
+            .min_by_key(|(slot, i)| (i.since, *slot))
+            .map(|(slot, _)| slot);
+        let Some(slot) = victim else {
             return false;
         };
         self.dropped.instances += 1;
-        let (interface, ty, _) = victim;
-        let Some(gone) = self.instances.remove(&victim) else {
-            return false;
-        };
-        if let (Some(cache), Some(browse)) =
-            (self.caches.get_mut(&interface), self.browse_keys.get(ty))
-        {
-            if let Some(set) = cache.sets.get_mut(&(TYPE_PTR, browse.clone())) {
-                set.retain(|c| !matches!(&c.data, RecordData::Ptr(t) if *t == gone.name));
-            }
-        }
+        self.remove_instance(slot);
         true
     }
 
-    fn take_instance_record(&mut self, interface: IfIndex, record: &Record, now: u64) {
-        let k = key(&record.name);
-        let known = (0..self.types.len())
-            .any(|ty| self.instances.contains_key(&(interface, ty, k.clone())));
-        if !known {
+    fn remove_instance(&mut self, slot: usize) {
+        let Some(instance) = self.slots.get_mut(slot).and_then(Option::take) else {
+            return;
+        };
+        self.free.push(slot);
+        match instance.resolve {
+            Resolve::Asking { .. } => self.asking -= 1,
+            Resolve::Waiting { .. } => self.waiting -= 1,
+            _ => {}
+        }
+        let k = (instance.interface, NameKey(instance.name.clone()));
+        if let Some(slots) = self.by_name.get_mut(&k) {
+            slots.retain(|&s| s != slot);
+            if slots.is_empty() {
+                self.by_name.remove(&k);
+            }
+        }
+        for srv in &instance.srv {
+            self.unlink(instance.interface, &srv.data.target, slot);
+        }
+        if instance.told.is_some() {
+            if self.lost_queued >= self.limits.max_events {
+                self.dropped.events += 1;
+            } else {
+                self.lost_queued += 1;
+                self.events.push_back(Pending::Lost {
+                    interface: instance.interface,
+                    ty: instance.ty,
+                    name: instance.name,
+                });
+            }
+        }
+    }
+
+    fn link(&mut self, interface: IfIndex, target: &Name, slot: usize) {
+        let host = self
+            .hosts
+            .entry((interface, NameKey(target.clone())))
+            .or_default();
+        if !host.users.contains(&slot) {
+            host.users.reserve_exact(1);
+            host.users.push(slot);
+        }
+    }
+
+    /// The instance in `slot` no longer names `target` in an SRV record
+    /// (if it still does in another, nothing changes).
+    fn unlink(&mut self, interface: IfIndex, target: &Name, slot: usize) {
+        let still = self
+            .slots
+            .get(slot)
+            .and_then(Option::as_ref)
+            .is_some_and(|i| i.srv.iter().any(|r| r.data.target == *target));
+        if still {
             return;
         }
+        let k = (interface, NameKey(target.clone()));
+        if let Some(host) = self.hosts.get_mut(&k) {
+            host.users.retain(|&s| s != slot);
+            if host.users.is_empty() {
+                self.hosts.remove(&k);
+            }
+        }
+    }
+
+    fn take_instance_record(&mut self, interface: IfIndex, record: &Record, now: u64) {
+        let Some(slots) = self
+            .by_name
+            .get(&(interface, NameKey(record.name.clone())))
+            .cloned()
+        else {
+            return;
+        };
         if let RecordData::Txt(txt) = &record.data {
             if txt_len(txt) > self.limits.max_txt_len {
                 self.dropped.records += 1;
                 return;
             }
         }
-        let Some(cache) = self.caches.get_mut(&interface) else {
-            return;
-        };
         let cap = self.limits.max_records_per_set;
-        if upsert(
-            cache,
-            record,
-            k,
-            record.cache_flush,
-            cap,
-            now,
-            &mut self.rng,
-        ) == Taken::Dropped
-        {
-            self.dropped.records += 1;
-        }
-    }
-
-    fn take_address(&mut self, interface: IfIndex, record: &Record, now: u64) {
-        let Some(cache) = self.caches.get_mut(&interface) else {
-            return;
-        };
-        let wanted = srv_records(cache).any(|(_, target)| *target == record.name);
-        if !wanted {
-            return;
-        }
-        let cap = self.limits.max_addresses_per_host;
-        let k = key(&record.name);
-        if upsert(
-            cache,
-            record,
-            k,
-            record.cache_flush,
-            cap,
-            now,
-            &mut self.rng,
-        ) == Taken::Dropped
-        {
-            self.dropped.records += 1;
-        }
-    }
-
-    /// After anything changed: drops instances with no PTR left and the
-    /// records no instance needs, reports what changed, and sets which
-    /// questions to ask to resolve the rest.
-    fn update(&mut self, now: u64) {
-        // Instances whose PTR is gone.
-        let gone: Vec<_> = self
-            .instances
-            .iter()
-            .filter(|((interface, ty, _), instance)| {
-                let ptr = self
-                    .caches
-                    .get(interface)
-                    .zip(self.browse_keys.get(*ty))
-                    .and_then(|(cache, browse)| cache.sets.get(&(TYPE_PTR, browse.clone())));
-                !ptr.is_some_and(|set| {
-                    set.iter()
-                        .any(|c| matches!(&c.data, RecordData::Ptr(t) if *t == instance.name))
-                })
-            })
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in gone {
-            if let Some(Instance {
-                reported: Some(info),
-                ..
-            }) = self.instances.remove(&k)
-            {
-                self.push_event(lost(info));
-            }
-        }
-
-        // Records no instance needs: SRV and TXT of instances not
-        // tracked, A records of hosts no SRV names (RFC 6762 §5.2: no
-        // refresh without an interest).
-        let types = self.types.len();
-        for (interface, cache) in &mut self.caches {
-            let instances = &self.instances;
-            cache.sets.retain(|(record_type, k), _| match *record_type {
-                TYPE_SRV | TYPE_TXT => {
-                    (0..types).any(|ty| instances.contains_key(&(*interface, ty, k.clone())))
-                }
-                _ => true,
-            });
-            let hosts: BTreeSet<Key> = srv_records(cache).map(|(_, t)| key(t)).collect();
-            cache
-                .sets
-                .retain(|(record_type, k), _| *record_type != TYPE_A || hosts.contains(k));
-        }
-
-        // What each instance is now; what to ask for those not resolved.
-        let mut events = Vec::new();
-        let mut wanted: BTreeMap<(IfIndex, u16, Key), Name> = BTreeMap::new();
-        for ((interface, ty, k), instance) in &mut self.instances {
-            let (Some(cache), Some(service)) = (self.caches.get(interface), self.types.get(*ty))
-            else {
+        for slot in slots {
+            let Some(instance) = self.slots.get_mut(slot).and_then(Option::as_mut) else {
                 continue;
             };
-            let info = resolve(cache, k, &instance.name, service, *interface);
-            match (&instance.reported, &info) {
-                (None, Some(new)) => events.push(BrowseEvent::Found(new.clone())),
-                (Some(old), Some(new)) if old != new => {
-                    events.push(BrowseEvent::Updated(new.clone()))
+            let (kept, new, unlinked, linked) = match &record.data {
+                RecordData::Srv {
+                    priority,
+                    weight,
+                    port,
+                    target,
+                } => {
+                    let srv = Srv {
+                        priority: *priority,
+                        weight: *weight,
+                        port: *port,
+                        target: target.clone(),
+                    };
+                    let done = upsert(
+                        &mut instance.srv,
+                        srv,
+                        record.ttl,
+                        record.cache_flush,
+                        cap,
+                        now,
+                        &mut self.rng,
+                    );
+                    let linked = done.new.then(|| target.clone());
+                    (done.kept, done.new, done.evicted.map(|s| s.target), linked)
                 }
-                (Some(old), None) => events.push(lost(old.clone())),
+                RecordData::Txt(txt) => {
+                    let done = upsert(
+                        &mut instance.txt,
+                        txt.clone(),
+                        record.ttl,
+                        record.cache_flush,
+                        cap,
+                        now,
+                        &mut self.rng,
+                    );
+                    (done.kept, done.new, None, None)
+                }
+                _ => continue,
+            };
+            let times: Vec<u64> = instance.times().collect();
+            self.note(now.saturating_add(GRACE), times);
+            if !kept {
+                self.dropped.records += 1;
+                continue;
+            }
+            if let Some(target) = linked {
+                self.link(interface, &target, slot);
+            }
+            if let Some(target) = unlinked {
+                self.unlink(interface, &target, slot);
+            }
+            self.progress(slot, now, new);
+        }
+    }
+
+    fn take_address(&mut self, interface: IfIndex, record: &Record, address: Ipv4Addr, now: u64) {
+        let Some(host) = self
+            .hosts
+            .get_mut(&(interface, NameKey(record.name.clone())))
+        else {
+            return;
+        };
+        let done = upsert(
+            &mut host.addresses,
+            address,
+            record.ttl,
+            record.cache_flush,
+            self.limits.max_addresses_per_host,
+            now,
+            &mut self.rng,
+        );
+        let times: Vec<u64> = host.addresses.iter().flat_map(Rec::times).collect();
+        let users = host.users.clone();
+        self.note(now.saturating_add(GRACE), times);
+        if !done.kept {
+            self.dropped.records += 1;
+            return;
+        }
+        for slot in users {
+            self.progress(slot, now, done.new);
+        }
+    }
+
+    /// Drops the records whose time is up: an instance whose PTR goes
+    /// goes with it.
+    fn expire(&mut self, now: u64) {
+        let mut gone = Vec::new();
+        let mut unlinks = Vec::new();
+        let mut changed = Vec::new();
+        for (slot, place) in self.slots.iter_mut().enumerate() {
+            let Some(instance) = place else {
+                continue;
+            };
+            if instance.ptr.expires <= now {
+                gone.push(slot);
+                continue;
+            }
+            let before = instance.srv.len() + instance.txt.len();
+            for srv in instance.srv.iter().filter(|r| r.expires <= now) {
+                unlinks.push((instance.interface, srv.data.target.clone(), slot));
+            }
+            instance.srv.retain(|r| r.expires > now);
+            instance.txt.retain(|r| r.expires > now);
+            if instance.srv.len() + instance.txt.len() != before {
+                changed.push(slot);
+            }
+        }
+        for slot in gone {
+            self.remove_instance(slot);
+        }
+        for (interface, target, slot) in unlinks {
+            self.unlink(interface, &target, slot);
+        }
+        for host in self.hosts.values_mut() {
+            let before = host.addresses.len();
+            host.addresses.retain(|r| r.expires > now);
+            if host.addresses.len() != before {
+                changed.extend(host.users.iter().copied());
+            }
+        }
+        for slot in changed {
+            self.mark(slot);
+        }
+        self.next_expiry = self
+            .live()
+            .map(|(_, i)| {
+                let ptr = i.ptr.expires;
+                let srv = i.srv.iter().map(|r| r.expires);
+                let txt = i.txt.iter().map(|r| r.expires);
+                core::iter::once(ptr)
+                    .chain(srv)
+                    .chain(txt)
+                    .fold(NEVER, u64::min)
+            })
+            .chain(
+                self.hosts
+                    .values()
+                    .flat_map(|h| h.addresses.iter().map(|r| r.expires)),
+            )
+            .fold(NEVER, u64::min);
+    }
+
+    /// Looks again at the instances changed: what they resolve to, what
+    /// to report, and whether they still need to ask; then gives free
+    /// places to those waiting.
+    fn settle(&mut self, now: u64) {
+        while let Some(slot) = self.dirty.pop() {
+            let resolved = self.resolve(slot).map(|r| r.fingerprint());
+            let Some(instance) = self.instance(slot) else {
+                continue;
+            };
+            instance.dirty = false;
+            if resolved != instance.now {
+                instance.now = resolved;
+                if !instance.queued {
+                    instance.queued = true;
+                    let generation = instance.generation;
+                    self.events.push_back(Pending::Change { slot, generation });
+                }
+            }
+            let Some(instance) = self.instance(slot) else {
+                continue;
+            };
+            match (resolved.is_some(), instance.resolve) {
+                (true, _) => self.set_resolve(slot, Resolve::Done),
+                (false, Resolve::Done) => self.set_resolve(
+                    slot,
+                    Resolve::Waiting {
+                        since: now,
+                        counted: false,
+                    },
+                ),
                 _ => {}
             }
-            if info.is_none() {
-                for record_type in [TYPE_SRV, TYPE_TXT] {
-                    if !cache.sets.contains_key(&(record_type, k.clone())) {
-                        wanted.insert((*interface, record_type, k.clone()), instance.name.clone());
+        }
+        self.grant(now);
+    }
+
+    /// Gives free places among `max_resolving` to the instances that have
+    /// waited longest; counts, once, those that must wait on.
+    fn grant(&mut self, now: u64) {
+        if self.waiting == 0 {
+            return;
+        }
+        let free = self.limits.max_resolving.saturating_sub(self.asking);
+        let mut waiting: Vec<(u64, usize)> = self
+            .live()
+            .filter_map(|(slot, i)| match i.resolve {
+                Resolve::Waiting { since, .. } => Some((since, slot)),
+                _ => None,
+            })
+            .collect();
+        waiting.sort_unstable();
+        let next_at = now.saturating_add(self.rng.first_delay());
+        for (index, (_, slot)) in waiting.into_iter().enumerate() {
+            if index < free {
+                self.set_resolve(
+                    slot,
+                    Resolve::Asking {
+                        next_at,
+                        interval: FIRST_INTERVAL,
+                        sent: 0,
+                    },
+                );
+            } else if let Some(instance) = self.instance(slot) {
+                if let Resolve::Waiting { since, counted } = instance.resolve {
+                    if !counted {
+                        instance.resolve = Resolve::Waiting {
+                            since,
+                            counted: true,
+                        };
+                        self.dropped.deferred += 1;
                     }
                 }
-                if let Some(set) = cache.sets.get(&(TYPE_SRV, k.clone())) {
-                    for target in set.iter().filter_map(|c| srv_target(&c.data)) {
-                        let host = key(target);
-                        if !cache.sets.contains_key(&(TYPE_A, host.clone())) {
-                            wanted.insert((*interface, TYPE_A, host), target.clone());
+            }
+        }
+    }
+
+    /// Queues what is due on each interface, taking turns. Returns
+    /// whether an interface's queries wait for room.
+    fn send_due(&mut self, now: u64) -> bool {
+        let mut order: Vec<IfIndex> = self.interfaces.keys().copied().collect();
+        if let Some(first) = self.turn.and_then(|t| order.iter().position(|&i| i == t)) {
+            order.rotate_left(first);
+        }
+        self.turn = None;
+        for (index, interface) in order.iter().copied().enumerate() {
+            let due = self.collect_due(interface, now);
+            if due.questions.is_empty() && due.asking.is_empty() && !due.browse {
+                continue;
+            }
+            let packets = self.build(interface, &due.questions, now);
+            let room = self
+                .limits
+                .max_transmits
+                .saturating_sub(self.transmits.len());
+            if packets.len() > room && !self.transmits.is_empty() {
+                // Waits, due, for room; goes first then.
+                self.turn = Some(interface);
+                return true;
+            }
+            for (sent, bytes) in packets.into_iter().enumerate() {
+                if sent >= room {
+                    self.dropped.transmits += 1;
+                    continue;
+                }
+                let to = SocketAddr::V4(SocketAddrV4::new(MDNS_GROUP_V4, MDNS_PORT));
+                self.transmits
+                    .push_back(Transmit::new(interface, to, bytes));
+            }
+            self.commit(interface, due, now);
+            // The next interface goes first next time.
+            self.turn = order.get(index + 1).copied();
+        }
+        false
+    }
+
+    /// What is due on `interface` at `now`, and the questions it asks.
+    fn collect_due(&self, interface: IfIndex, now: u64) -> Due {
+        let mut due = Due::default();
+        if let Some(state) = self.interfaces.get(&interface) {
+            if state.next_at <= now && state.next_at != NEVER {
+                due.browse = true;
+                for service in &self.types {
+                    due.questions
+                        .insert((TYPE_PTR, NameKey(service.browse_name().clone())));
+                }
+            }
+        }
+        for (slot, instance) in self.live().filter(|(_, i)| i.interface == interface) {
+            let name = || NameKey(instance.name.clone());
+            if let Resolve::Asking { next_at, sent, .. } = instance.resolve {
+                if next_at <= now && next_at != NEVER {
+                    due.asking.push(slot);
+                    if sent < RESOLVE_ATTEMPTS {
+                        if instance.srv.is_empty() {
+                            due.questions.insert((TYPE_SRV, name()));
+                        }
+                        if instance.txt.is_empty() {
+                            due.questions.insert((TYPE_TXT, name()));
+                        }
+                        for srv in &instance.srv {
+                            let host = NameKey(srv.data.target.clone());
+                            let known = self
+                                .hosts
+                                .get(&(interface, host.clone()))
+                                .is_some_and(|h| !h.addresses.is_empty());
+                            if !known {
+                                due.questions.insert((TYPE_A, host));
+                            }
                         }
                     }
                 }
             }
-            instance.reported = info;
+            if instance.ptr.refresh_due(now) {
+                due.refresh.push(Refresh::Ptr(slot));
+                if let Some(service) = self.types.get(instance.ty) {
+                    due.questions
+                        .insert((TYPE_PTR, NameKey(service.browse_name().clone())));
+                }
+            }
+            for (index, rec) in instance.srv.iter().enumerate() {
+                if rec.refresh_due(now) {
+                    due.refresh.push(Refresh::Srv(slot, index));
+                    due.questions.insert((TYPE_SRV, name()));
+                }
+            }
+            for (index, rec) in instance.txt.iter().enumerate() {
+                if rec.refresh_due(now) {
+                    due.refresh.push(Refresh::Txt(slot, index));
+                    due.questions.insert((TYPE_TXT, name()));
+                }
+            }
         }
-        for event in events {
-            self.push_event(event);
+        for ((at, host), state) in &self.hosts {
+            if *at != interface {
+                continue;
+            }
+            for (index, rec) in state.addresses.iter().enumerate() {
+                if rec.refresh_due(now) {
+                    due.refresh.push(Refresh::A(host.clone(), index));
+                    due.questions.insert((TYPE_A, host.clone()));
+                }
+            }
         }
+        due
+    }
 
-        // Questions to resolve: those answered end (RFC 6762 §5.2: a
-        // unique answer ends the series); new ones start in 20-120 ms,
-        // all at the same time so that they share packets (§5.3).
-        self.queries
-            .retain(|k, q| q.browse || wanted.contains_key(k));
-        let mut resolving = self.queries.values().filter(|q| !q.browse).count();
-        let next_at = now.saturating_add(FIRST_DELAY_MIN + self.rng.below(FIRST_DELAY_SPAN));
-        for (k, name) in wanted {
-            if self.queries.contains_key(&k) {
-                continue;
+    /// Moves on what was sent: the browse schedule, each asking
+    /// instance's count, each refresh's stage.
+    fn commit(&mut self, interface: IfIndex, due: Due, now: u64) {
+        if due.browse {
+            if let Some(state) = self.interfaces.get_mut(&interface) {
+                state.next_at = now.saturating_add(state.interval);
+                state.interval = state.interval.saturating_mul(2).min(MAX_INTERVAL);
             }
-            if resolving >= self.limits.max_questions {
-                self.dropped.questions += 1;
+        }
+        for slot in due.asking {
+            let Some(instance) = self.instance(slot) else {
                 continue;
+            };
+            let Resolve::Asking { interval, sent, .. } = instance.resolve else {
+                continue;
+            };
+            let next = if sent >= RESOLVE_ATTEMPTS {
+                Resolve::Parked
+            } else {
+                let sent = sent + 1;
+                // A second after the last attempt, it gives up.
+                let wait = if sent >= RESOLVE_ATTEMPTS {
+                    GRACE
+                } else {
+                    interval
+                };
+                Resolve::Asking {
+                    next_at: now.saturating_add(wait),
+                    interval: interval.saturating_mul(2),
+                    sent,
+                }
+            };
+            self.set_resolve(slot, next);
+        }
+        for refresh in due.refresh {
+            let rng = &mut self.rng;
+            match refresh {
+                Refresh::Ptr(slot) => {
+                    if let Some(Some(i)) = self.slots.get_mut(slot) {
+                        i.ptr.refreshed(now, rng);
+                    }
+                }
+                Refresh::Srv(slot, index) => {
+                    if let Some(rec) = self
+                        .slots
+                        .get_mut(slot)
+                        .and_then(Option::as_mut)
+                        .and_then(|i| i.srv.get_mut(index))
+                    {
+                        rec.refreshed(now, rng);
+                    }
+                }
+                Refresh::Txt(slot, index) => {
+                    if let Some(rec) = self
+                        .slots
+                        .get_mut(slot)
+                        .and_then(Option::as_mut)
+                        .and_then(|i| i.txt.get_mut(index))
+                    {
+                        rec.refreshed(now, rng);
+                    }
+                }
+                Refresh::A(host, index) => {
+                    if let Some(rec) = self
+                        .hosts
+                        .get_mut(&(interface, host))
+                        .and_then(|h| h.addresses.get_mut(index))
+                    {
+                        rec.refreshed(now, rng);
+                    }
+                }
             }
-            resolving += 1;
-            self.queries.insert(
-                k,
-                Query {
-                    name,
-                    next_at,
-                    interval: FIRST_INTERVAL,
-                    browse: false,
-                },
-            );
         }
     }
 
-    /// Queues the queries asking `questions` on `interface`, with the
-    /// known answers to each: records held with more than half their TTL
-    /// left, given with the TTL they have left and never the cache-flush
-    /// bit (RFC 6762 §7.1, §10.2). Questions that do not fit one packet
-    /// go in another; known answers that do not fit follow in packets of
-    /// their own, each but the last with the TC bit (§7.2).
-    fn queue_queries(&mut self, interface: IfIndex, questions: Vec<(Name, u16)>, now: u64) {
+    fn recompute_wake(&mut self, now: u64, waits: bool) {
+        if waits {
+            self.wake = now;
+            return;
+        }
+        let interfaces = self.interfaces.values().map(|i| i.next_at);
+        let instances = self.live().flat_map(|(_, i)| i.times());
+        let hosts = self
+            .hosts
+            .values()
+            .flat_map(|h| h.addresses.iter().flat_map(Rec::times));
+        let earliest = interfaces
+            .chain(instances)
+            .chain(hosts)
+            .chain(core::iter::once(self.next_expiry))
+            .filter(|&t| t != NEVER)
+            .fold(NEVER, u64::min);
+        // Everything due at `now` was done; never wake again at it.
+        self.wake = if earliest == NEVER {
+            NEVER
+        } else {
+            earliest.max(now.saturating_add(1))
+        };
+    }
+
+    /// The known answers to one question on `interface`.
+    fn known(&self, interface: IfIndex, record_type: u16, name: &NameKey, now: u64) -> Vec<Record> {
+        let mut known = Vec::new();
+        match record_type {
+            TYPE_PTR => {
+                let Some(ty) = self.types.iter().position(|t| *t.browse_name() == name.0) else {
+                    return known;
+                };
+                for (_, instance) in self
+                    .live()
+                    .filter(|(_, i)| i.interface == interface && i.ty == ty)
+                {
+                    if let Some(ttl) = instance.ptr.known_ttl(now) {
+                        known.push(Record::new(
+                            name.0.clone(),
+                            ttl,
+                            RecordData::Ptr(instance.name.clone()),
+                        ));
+                    }
+                }
+            }
+            TYPE_SRV | TYPE_TXT => {
+                let first = self
+                    .by_name
+                    .get(&(interface, name.clone()))
+                    .and_then(|slots| slots.first())
+                    .and_then(|&s| self.slots.get(s))
+                    .and_then(Option::as_ref);
+                let Some(instance) = first else {
+                    return known;
+                };
+                if record_type == TYPE_SRV {
+                    for rec in &instance.srv {
+                        if let Some(ttl) = rec.known_ttl(now) {
+                            let data = RecordData::Srv {
+                                priority: rec.data.priority,
+                                weight: rec.data.weight,
+                                port: rec.data.port,
+                                target: rec.data.target.clone(),
+                            };
+                            known.push(Record::new(instance.name.clone(), ttl, data));
+                        }
+                    }
+                } else {
+                    for rec in &instance.txt {
+                        if let Some(ttl) = rec.known_ttl(now) {
+                            let data = RecordData::Txt(rec.data.clone());
+                            known.push(Record::new(instance.name.clone(), ttl, data));
+                        }
+                    }
+                }
+            }
+            TYPE_A => {
+                if let Some(host) = self.hosts.get(&(interface, name.clone())) {
+                    for rec in &host.addresses {
+                        if let Some(ttl) = rec.known_ttl(now) {
+                            known.push(Record::new(name.0.clone(), ttl, RecordData::A(rec.data)));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        known
+    }
+
+    /// The packets asking `questions` on `interface`, with the known
+    /// answers to each (RFC 6762 §7.1), never with the cache-flush bit
+    /// (§10.2). Questions that do not fit one packet go in another; known
+    /// answers that do not fit follow in packets of their own, each but
+    /// the last with the TC bit (§7.2).
+    fn build(
+        &self,
+        interface: IfIndex,
+        questions: &BTreeSet<(u16, NameKey)>,
+        now: u64,
+    ) -> Vec<Vec<u8>> {
         let max = self.limits.max_message_len;
-        let mut groups: Vec<Vec<(Name, u16)>> = Vec::new();
+        let mut groups: Vec<Vec<&(u16, NameKey)>> = Vec::new();
         let mut probe = Message::query(Vec::new());
         let mut group = Vec::new();
-        for (name, record_type) in questions {
+        for question in questions {
             probe
                 .questions
-                .push(Question::new(name.clone(), record_type));
+                .push(Question::new(question.1 .0.clone(), question.0));
             if size(&probe) > max && !group.is_empty() {
                 groups.push(core::mem::take(&mut group));
                 probe.questions.clear();
                 probe
                     .questions
-                    .push(Question::new(name.clone(), record_type));
+                    .push(Question::new(question.1 .0.clone(), question.0));
             }
-            group.push((name, record_type));
+            group.push(question);
         }
         if !group.is_empty() {
             groups.push(group);
@@ -1018,24 +1810,13 @@ impl Browser {
 
         let mut packets = Vec::new();
         for group in groups {
-            let mut known = Vec::new();
-            if let Some(cache) = self.caches.get(&interface) {
-                for (name, record_type) in &group {
-                    let Some(set) = cache.sets.get(&(*record_type, key(name))) else {
-                        continue;
-                    };
-                    for cached in set {
-                        let left = cached.expires.saturating_sub(now);
-                        if !cached.doomed && left.saturating_mul(2) > cached.ttl_ms {
-                            let ttl = u32::try_from(left / 1000).unwrap_or(u32::MAX);
-                            known.push(Record::new(cached.name.clone(), ttl, cached.data.clone()));
-                        }
-                    }
-                }
-            }
+            let known: Vec<Record> = group
+                .iter()
+                .flat_map(|(record_type, name)| self.known(interface, *record_type, name, now))
+                .collect();
             let questions = group
-                .into_iter()
-                .map(|(name, record_type)| Question::new(name, record_type))
+                .iter()
+                .map(|(record_type, name)| Question::new(name.0.clone(), *record_type))
                 .collect();
             let mut message = Message::query(questions);
             for record in known {
@@ -1061,30 +1842,92 @@ impl Browser {
                 packets.push(message);
             }
         }
+        packets.iter().filter_map(|m| m.write().ok()).collect()
+    }
 
-        for packet in packets {
-            let Ok(bytes) = packet.write() else {
-                continue;
-            };
-            if self.transmits.len() >= self.limits.max_transmits {
-                self.dropped.transmits += 1;
-                continue;
-            }
-            self.transmits.push_back(Transmit {
-                interface,
-                to: SocketAddr::V4(SocketAddrV4::new(MDNS_GROUP, MDNS_PORT)),
-                bytes,
-            });
-        }
+    /// What the instance in `slot` resolves to now.
+    fn resolve(&self, slot: usize) -> Option<Resolved<'_>> {
+        let instance = self.slots.get(slot)?.as_ref()?;
+        let txt = &instance
+            .txt
+            .iter()
+            .max_by_key(|r| (!r.doomed, r.received))?
+            .data;
+        let (_, srv, addresses) = instance
+            .srv
+            .iter()
+            .filter_map(|rec| {
+                let host = self
+                    .hosts
+                    .get(&(instance.interface, NameKey(rec.data.target.clone())))?;
+                let mut addresses: Vec<Ipv4Addr> = host.addresses.iter().map(|r| r.data).collect();
+                if addresses.is_empty() {
+                    return None;
+                }
+                addresses.sort_unstable();
+                addresses.dedup();
+                let rank = (rec.doomed, rec.data.priority, Reverse(rec.received));
+                Some((rank, &rec.data, addresses))
+            })
+            .min_by(|a, b| a.0.cmp(&b.0))?;
+        Some(Resolved {
+            instance,
+            srv,
+            addresses,
+            txt,
+        })
+    }
+
+    fn info(&self, slot: usize) -> Option<ServiceInfo> {
+        let resolved = self.resolve(slot)?;
+        let instance = resolved.instance;
+        let service = self.types.get(instance.ty)?.clone();
+        let mut info = ServiceInfo::new(
+            instance.name.clone(),
+            service,
+            instance.interface,
+            resolved.srv.target.clone(),
+            resolved.srv.port,
+        );
+        info.addresses = resolved.addresses.into_iter().map(IpAddr::V4).collect();
+        info.txt = resolved.txt.clone();
+        Some(info)
     }
 }
 
-fn lost(info: ServiceInfo) -> BrowseEvent {
-    BrowseEvent::Lost {
-        name: info.name,
-        instance: info.instance,
-        service: info.service,
-        interface: info.interface,
+/// What an instance resolves to: the SRV record whose host has an
+/// address (preferring one not in its last second, then the lowest
+/// priority, then the latest), the TXT record (preferring one not in its
+/// last second, then the latest), and that host's addresses.
+struct Resolved<'a> {
+    instance: &'a Instance,
+    srv: &'a Srv,
+    addresses: Vec<Ipv4Addr>,
+    txt: &'a Txt,
+}
+
+impl Resolved<'_> {
+    /// What tells one state from another, for events: a 64-bit FNV-1a
+    /// hash of host, port, addresses and TXT.
+    fn fingerprint(&self) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut feed = |bytes: &[u8]| {
+            for byte in bytes {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        feed(self.srv.target.as_wire());
+        feed(&self.srv.port.to_be_bytes());
+        feed(&(self.addresses.len() as u32).to_be_bytes());
+        for address in &self.addresses {
+            feed(&address.octets());
+        }
+        for string in self.txt.strings() {
+            feed(&[string.len() as u8]);
+            feed(string);
+        }
+        hash
     }
 }
 
@@ -1094,181 +1937,4 @@ fn size(message: &Message) -> usize {
 
 fn txt_len(txt: &Txt) -> usize {
     txt.strings().map(|s| s.len() + 1).sum()
-}
-
-fn srv_target(data: &RecordData) -> Option<&Name> {
-    match data {
-        RecordData::Srv { target, .. } => Some(target),
-        _ => None,
-    }
-}
-
-/// Every SRV record held, with its target.
-fn srv_records(cache: &Cache) -> impl Iterator<Item = (&Cached, &Name)> + '_ {
-    cache
-        .sets
-        .iter()
-        .filter(|((record_type, _), _)| *record_type == TYPE_SRV)
-        .flat_map(|(_, set)| set)
-        .filter_map(|c| srv_target(&c.data).map(|t| (c, t)))
-}
-
-/// Sets when to ask for `cached` again: the refresh time of its stage
-/// (RFC 6762 §5.2), or never once all four have passed or it is in its
-/// last second.
-fn schedule(cached: &mut Cached, rng: &mut Rng) {
-    cached.refresh = match REFRESH_PERCENT.get(cached.stage) {
-        Some(percent) if !cached.doomed => {
-            let at = cached.ttl_ms * percent / 100;
-            let jitter = rng.below(cached.ttl_ms * REFRESH_JITTER_PERCENT / 100 + 1);
-            Some(cached.received.saturating_add(at + jitter))
-        }
-        _ => None,
-    };
-}
-
-/// Puts `cached` in its last second.
-fn doom(cached: &mut Cached, now: u64) {
-    cached.expires = cached.expires.min(now.saturating_add(GRACE));
-    cached.doomed = true;
-    cached.refresh = None;
-}
-
-/// A goodbye: the record, if held, has one second left (RFC 6762 §10.1).
-fn goodbye(cache: &mut Cache, record_type: u16, k: Key, data: &RecordData, now: u64) {
-    if let Some(set) = cache.sets.get_mut(&(record_type, k)) {
-        for cached in set.iter_mut().filter(|c| c.data == *data) {
-            doom(cached, now);
-        }
-    }
-}
-
-/// Takes `record` into its set, of at most `cap` records.
-fn upsert(
-    cache: &mut Cache,
-    record: &Record,
-    k: Key,
-    flush: bool,
-    cap: usize,
-    now: u64,
-    rng: &mut Rng,
-) -> Taken {
-    let record_type = record.record_type();
-    if record.ttl == 0 {
-        goodbye(cache, record_type, k, &record.data, now);
-        return Taken::Kept;
-    }
-    let set = cache.sets.entry((record_type, k)).or_default();
-    if flush {
-        // RFC 6762 §10.2: the others of this name and type, received more
-        // than a second ago, have one second left.
-        for cached in set.iter_mut() {
-            if cached.data != record.data && now.saturating_sub(cached.received) > GRACE {
-                doom(cached, now);
-            }
-        }
-    }
-    let ttl_ms = u64::from(record.ttl) * 1000;
-    if let Some(cached) = set.iter_mut().find(|c| c.data == record.data) {
-        cached.name = record.name.clone();
-        cached.ttl_ms = ttl_ms;
-        cached.received = now;
-        cached.expires = now.saturating_add(ttl_ms);
-        cached.doomed = false;
-        cached.stage = 0;
-        schedule(cached, rng);
-        return Taken::Kept;
-    }
-    if set.len() >= cap {
-        // Only a record in its last second gives way.
-        let last = set
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.doomed)
-            .min_by_key(|(_, c)| c.expires)
-            .map(|(at, _)| at);
-        match last {
-            Some(at) => {
-                set.remove(at);
-            }
-            None => return Taken::Dropped,
-        }
-    }
-    let mut cached = Cached {
-        name: record.name.clone(),
-        data: record.data.clone(),
-        ttl_ms,
-        received: now,
-        expires: now.saturating_add(ttl_ms),
-        refresh: None,
-        stage: 0,
-        doomed: false,
-    };
-    schedule(&mut cached, rng);
-    set.push(cached);
-    Taken::Kept
-}
-
-/// What an instance is, if all of it is held: the SRV record whose host
-/// has an address (preferring one not in its last second, then the
-/// lowest priority, then the latest), the TXT record (preferring one not
-/// in its last second, then the latest), and that host's addresses.
-fn resolve(
-    cache: &Cache,
-    k: &Key,
-    name: &Name,
-    service: &ServiceType,
-    interface: IfIndex,
-) -> Option<ServiceInfo> {
-    let txt = cache
-        .sets
-        .get(&(TYPE_TXT, k.clone()))?
-        .iter()
-        .filter_map(|c| match &c.data {
-            RecordData::Txt(txt) => Some((c, txt)),
-            _ => None,
-        })
-        .max_by_key(|(c, _)| (!c.doomed, c.received))
-        .map(|(_, txt)| txt)?;
-    let (_, port, host, addresses) = cache
-        .sets
-        .get(&(TYPE_SRV, k.clone()))?
-        .iter()
-        .filter_map(|c| {
-            let RecordData::Srv {
-                priority,
-                port,
-                target,
-                ..
-            } = &c.data
-            else {
-                return None;
-            };
-            let addresses = addresses(cache, target);
-            (!addresses.is_empty()).then(|| {
-                let rank = (c.doomed, *priority, Reverse(c.received));
-                (rank, *port, target, addresses)
-            })
-        })
-        .min_by(|a, b| a.0.cmp(&b.0))?;
-    let mut info = ServiceInfo::new(name.clone(), service.clone(), interface, host.clone(), port);
-    info.addresses = addresses;
-    info.txt = txt.clone();
-    Some(info)
-}
-
-fn addresses(cache: &Cache, host: &Name) -> Vec<IpAddr> {
-    let mut addresses: Vec<IpAddr> = cache
-        .sets
-        .get(&(TYPE_A, key(host)))
-        .into_iter()
-        .flatten()
-        .filter_map(|c| match c.data {
-            RecordData::A(address) => Some(IpAddr::V4(address)),
-            _ => None,
-        })
-        .collect();
-    addresses.sort();
-    addresses.dedup();
-    addresses
 }

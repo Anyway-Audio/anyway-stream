@@ -40,7 +40,12 @@ What it holds now:
   RFC 6762 §5.2 and §7.1, resolves each instance's SRV, TXT and A
   records, refreshes them at 80-95 % of their TTL, follows goodbyes and
   cache flushes (§10.1, §10.2), and reports each instance found, changed
-  or lost per interface. Everything it holds is bounded (`BrowseLimits`).
+  or lost per interface. Everything it holds is bounded (`BrowseLimits`,
+  which states the worst case in bytes: 3.34 MB at the defaults, 52 KB
+  with `BrowseLimits::small()`), and a packet it refuses costs no more
+  than reading it.
+- `sd`: what the browser and the responder share: `ServiceType`,
+  `IfIndex`, `Transmit`, `MDNS_PORT` and `MDNS_GROUP_V4`.
 
 Planned in the same crate: a responder with no I/O of its own, then a
 thread that drives both over sockets behind a `std` feature.
