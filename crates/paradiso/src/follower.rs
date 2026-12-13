@@ -39,8 +39,22 @@ const LOCK_SAMPLES: usize = 8;
 /// Announce intervals without an Announce before a master is dropped:
 /// IEEE 1588-2008 announceReceiptTimeout, whose AES67 media profile
 /// default is 3 (range 2 to 10). TO VERIFY against 1588-2008 9.2.6.11
-/// and AES67-2018 Annex A.
+/// and AES67-2018 Annex A; also TO VERIFY whether 9.2.6.11 counts the
+/// local port's interval or the foreign master's (this takes the longer
+/// of the two, see [`announce_interval_ns`]).
 const ANNOUNCE_RECEIPT_TIMEOUT: i64 = 3;
+/// The announce interval this program sends at when it serves
+/// ([`crate::ordinary_clock`]): once a second.
+pub(crate) const ANNOUNCE_INTERVAL_NS: i64 = 1_000_000_000;
+/// The AES67 media profile's range of announce intervals, log 0 to 4
+/// (1 s to 16 s; AES67-2018 Annex A, TO VERIFY). A stated interval is
+/// held to it.
+const MIN_LOG_ANNOUNCE: i8 = 0;
+const MAX_LOG_ANNOUNCE: i8 = 4;
+const MAX_ANNOUNCE_INTERVAL_NS: i64 = 16_000_000_000;
+/// Never drop a master sooner than this, nor qualify one in less.
+const MIN_RECEIPT_TIMEOUT_NS: i64 = 3_000_000_000;
+const MIN_FOREIGN_WINDOW_NS: i64 = 4_000_000_000;
 /// A foreign master qualifies when this many of its Announces arrive
 /// within [`FOREIGN_MASTER_WINDOW`] of its announce intervals
 /// (FOREIGN_MASTER_THRESHOLD and FOREIGN_MASTER_TIME_WINDOW, 1588-2008
@@ -49,6 +63,20 @@ const FOREIGN_MASTER_THRESHOLD: usize = 2;
 const FOREIGN_MASTER_WINDOW: i64 = 4;
 /// Foreign masters remembered while they qualify; more is a strange network.
 const MAX_FOREIGN: usize = 16;
+
+/// The announce interval to assume for a master: the longest of the one it
+/// states (held to the profile's range), this program's own, and the gap
+/// actually measured between its last two Announces (at most the profile's
+/// longest). A master may state an interval shorter than it keeps, by
+/// mistake or not; trusting that would drop it between two Announces, and
+/// never let two of them qualify it. Overstating only makes this slower to
+/// notice it gone.
+fn announce_interval_ns(stated_log: i8, measured_gap_ns: Option<i64>) -> i64 {
+    let log = stated_log.clamp(MIN_LOG_ANNOUNCE, MAX_LOG_ANNOUNCE);
+    let stated = 1_000_000_000i64 << log;
+    let measured = measured_gap_ns.map_or(0, |gap| gap.clamp(0, MAX_ANNOUNCE_INTERVAL_NS));
+    stated.max(ANNOUNCE_INTERVAL_NS).max(measured)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockState {
@@ -225,7 +253,7 @@ impl Follower {
     /// Records an Announce from a clock not followed, and says whether that
     /// clock has now qualified.
     fn qualify(&mut self, source: PortIdentity, interval_ns: i64, now_ns: i64) -> bool {
-        let window_ns = FOREIGN_MASTER_WINDOW * interval_ns;
+        let window_ns = (FOREIGN_MASTER_WINDOW * interval_ns).max(MIN_FOREIGN_WINDOW_NS);
         let index = match self.foreign.iter().position(|f| f.port == source) {
             Some(index) => index,
             None => {
@@ -257,7 +285,6 @@ impl Follower {
     }
 
     fn handle_announce(&mut self, header: &Header, announce: Announce, now_ns: i64) {
-        let interval_ns = (1e9 * 2f64.powi(header.log_interval.clamp(-4, 4) as i32)) as i64;
         let current = self
             .master
             .as_ref()
@@ -270,6 +297,9 @@ impl Follower {
             if !better {
                 return;
             }
+            // The gap being judged cannot size its own window, so only the
+            // stated and own intervals count here.
+            let interval_ns = announce_interval_ns(header.log_interval, None);
             let qualified = self.qualify(header.source, interval_ns, now_ns);
             if (self.master.is_some() || self.qualify_first) && !qualified {
                 return;
@@ -277,7 +307,13 @@ impl Follower {
             self.foreign.retain(|f| f.port != header.source);
             self.reset_measurements();
         }
-        let timeout_ns = ANNOUNCE_RECEIPT_TIMEOUT * interval_ns;
+        let gap_ns = self
+            .master
+            .as_ref()
+            .filter(|m| m.port == header.source)
+            .map(|m| now_ns - m.last_seen_ns);
+        let interval_ns = announce_interval_ns(header.log_interval, gap_ns);
+        let timeout_ns = (ANNOUNCE_RECEIPT_TIMEOUT * interval_ns).max(MIN_RECEIPT_TIMEOUT_NS);
         self.master = Some(Master {
             port: header.source,
             announce,

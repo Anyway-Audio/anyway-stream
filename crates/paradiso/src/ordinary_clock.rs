@@ -28,9 +28,8 @@ use std::collections::VecDeque;
 use paradiso_proto::ptp::{self, Announce, ClockIdentity, Header, Message, PortIdentity};
 
 use crate::clock::ClockModel;
-use crate::follower::{Follower, LockState, Status};
+use crate::follower::{Follower, LockState, Status, ANNOUNCE_INTERVAL_NS};
 
-const ANNOUNCE_INTERVAL_NS: i64 = 1_000_000_000;
 /// The AES67 media profile's default announce interval, 2 s (log 1;
 /// AES67-2018 Annex A, TO VERIFY). A real master may announce this slowly.
 const PROFILE_ANNOUNCE_INTERVAL_NS: i64 = 2_000_000_000;
@@ -769,6 +768,10 @@ mod tests {
         /// Whether a sender hears its own messages too, as with multicast
         /// loopback on (which `PtpService` turns on).
         echo: bool,
+        /// Announces from clock `.0` say log interval `.1`, whatever they
+        /// are sent at, and only every `.2`th is delivered.
+        misstate: Option<(usize, i8, u32)>,
+        announces_seen: u32,
     }
 
     impl Network {
@@ -779,6 +782,8 @@ mod tests {
                 running,
                 now: 0,
                 echo: false,
+                misstate: None,
+                announces_seen: 0,
             }
         }
 
@@ -786,7 +791,19 @@ mod tests {
             let mut queue: Vec<(usize, Transmit)> =
                 transmits.into_iter().map(|t| (from, t)).collect();
             while !queue.is_empty() {
-                let (from, transmit) = queue.remove(0);
+                let (from, mut transmit) = queue.remove(0);
+                if let Some((index, log_interval, every)) = self.misstate {
+                    if let (true, Ok((mut header, message @ Message::Announce(_)))) =
+                        (from == index, ptp::parse(&transmit.bytes))
+                    {
+                        self.announces_seen += 1;
+                        if !self.announces_seen.is_multiple_of(every) {
+                            continue;
+                        }
+                        header.log_interval = log_interval;
+                        transmit.bytes = ptp::write(&header, &message).unwrap();
+                    }
+                }
                 if let Some(report) = transmit.report {
                     for follow in self.clocks[from].sent(report, self.now) {
                         queue.push((from, follow));
@@ -907,6 +924,58 @@ mod tests {
             grandmaster,
             Some(ClockIdentity([0x02, 0x11, 0x22, 0xff, 0xfe, 0, 0, 9]))
         );
+    }
+
+    #[test]
+    fn a_better_master_is_followed_whatever_interval_it_states() {
+        for stated in [-128i8, -3, 0, 1, 4, 127] {
+            for every in [1u32, 2] {
+                let case = format!("stated log {stated}, one Announce every {every} s");
+                // This clock serves first; the better one joins.
+                let mut network =
+                    Network::new(vec![clock(1, true, 200, 1_000), clock(2, true, 100, 5_000)]);
+                network.misstate = Some((1, stated, every));
+                network.running[1] = false;
+                network.run(8.0);
+                assert_eq!(network.role(0), Role::Master, "{case}");
+                network.running[1] = true;
+                let mut yielded = false;
+                for _ in 0..(40_000_000_000 / TICK_NS) {
+                    network.run(TICK_NS as f64 / 1e9);
+                    match network.role(0) {
+                        Role::Master => {
+                            assert!(!yielded, "{case}: served again at {}", network.now)
+                        }
+                        _ => yielded = true,
+                    }
+                }
+                assert!(yielded, "{case}: never yielded");
+                assert_eq!(
+                    (network.role(0), network.role(1)),
+                    (Role::Follower, Role::Master),
+                    "{case}"
+                );
+                assert!(network.clocks[0].status().locked(), "{case}");
+
+                // The better one serves first; this one joins, and never serves.
+                let mut network =
+                    Network::new(vec![clock(1, true, 200, 1_000), clock(2, true, 100, 5_000)]);
+                network.misstate = Some((1, stated, every));
+                network.running[0] = false;
+                network.run(8.0);
+                network.running[0] = true;
+                for _ in 0..(40_000_000_000 / TICK_NS) {
+                    network.run(TICK_NS as f64 / 1e9);
+                    assert_ne!(
+                        network.role(0),
+                        Role::Master,
+                        "{case}: served at {}",
+                        network.now
+                    );
+                }
+                assert!(network.clocks[0].status().locked(), "{case}");
+            }
+        }
     }
 
     #[test]
