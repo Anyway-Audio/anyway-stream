@@ -75,16 +75,23 @@
 //!   starts a check: three probes, as §8.1, while the name's records go
 //!   on being answered and defended and its announcements stand.
 //! * The check is contested, and the name given up (renamed, and for the
-//!   host name the services' SRV held for the new one), only if a
-//!   conflicting record comes while its probes are out (from the first
-//!   probe until 250 ms after the third: a real owner answers our probes,
-//!   §8.1), or we lose a simultaneous probe (§8.2). Uncontested, the name
-//!   is announced once more (cache-flush), to put right the caches the
-//!   conflicting record reached.
-//! * While a check runs, or within 5 s of the last one beginning, a
-//!   conflicting record is counted for the rate rules and starts nothing:
-//!   at most 3 probes each 5 s for a held name (36 a minute), and one
-//!   announcement each 5 s.
+//!   host name the services' SRV held for the new one), only on two signs
+//!   of another owner while its probes are out (from the first probe
+//!   until 250 ms after the third): two packets with a conflicting record,
+//!   or lost simultaneous probes (§8.2), or one of each. A real owner
+//!   defends each of our three probes (§6 lets it multicast every 250 ms
+//!   when defending); one forged packet in a window, however it is timed,
+//!   does not take the name. Uncontested, the name is announced once more
+//!   (cache-flush), to put right the caches the conflicting record
+//!   reached.
+//! * A check begins at most once each 5 s per name, counted from when its
+//!   probing begins. A conflicting record that comes while a check runs is
+//!   counted for the rate rules and starts nothing. One that comes within
+//!   5 s of the last check is remembered: one more check (one per name
+//!   and interface, not a queue) begins when the 5 s are up. A name's
+//!   spacing starts afresh when it is renamed. So a held name is probed
+//!   at most 3 times each 5 s (36 a minute), and announced at most once
+//!   each 5 s.
 //! * The rate rules above may delay a check (up to 15 s), but the name is
 //!   answered meanwhile.
 //! * A new name (first registered, or after a rename) is still not
@@ -92,16 +99,42 @@
 //!
 //! The cost: if another host really owns the name, it answers our first
 //! check, so we go on using its name for at most about 750 ms after its
-//! first conflicting record (one probe window and its reply), or, if a
+//! first conflicting record (one probe window and its replies), or, if a
 //! check began within the last 5 s, that and up to 5 s more; while the
 //! rate rules slow us, up to 15 s more again.
 //!
-//! Measured: a forged conflict every 1 s, 10 s or 10.5 s for ten
-//! minutes leaves the address and every service record answered 100 %
-//! of the time; we send at most 21, 19 and 18 probes a minute, and at
-//! most 7 announcements a minute. An attacker kept under both rate rules
-//! (a conflict every 10.5 s, 29 in five minutes) makes us send about 18
-//! probes a minute for as long as it goes on.
+//! Measured over ten minutes, a forged conflict every 1, 2, 5, 10 or
+//! 10.5 s: the address and every service record answered 100 % of the
+//! time, no rename, at most 21, 36, 36, 19 and 18 probes a minute and
+//! at most 12 announcements a minute.
+//!
+//! # Limits that remain
+//!
+//! * An attacker who sends conflicting records twice inside each probe
+//!   window looks the same as a real owner, and we rename. Without
+//!   authentication this is inherent. The rate rules bound the renames:
+//!   after the trip, at most 12 probes a minute for the name (the
+//!   reviewer measured 13 host renames in ten minutes). While a host
+//!   rename is under way, the host's address and the services' SRV go
+//!   unanswered; PTR and TXT stay answered.
+//! * An attacker kept under both rate rules (a conflict every 10.5 s, 29
+//!   in five minutes) makes us send about 18 probes a minute for as long
+//!   as it goes on.
+//! * The announcement after a check amplifies: one 57-byte forged packet
+//!   each 5 s can cause about 1 KB/s of multicast with 31 large services
+//!   (about 93 times in bytes, measured by the reviewer). The 5 s spacing
+//!   bounds it.
+//! * After a partition heals, both hosts may rename, and it may take more
+//!   than two renames to settle. The reviewer's simulation: both in 14 of
+//!   100 seeds, more than two renames in 16 of 100. In
+//!   `tests/responder.rs` (400 heals): 2 and 3 of 400, every one settled
+//!   on distinct names, the slowest quiet 6.2 s after the heal.
+//! * A record multicast within the last second is not sent again for a
+//!   query, but waits until the second is up (§6). The asker listed no
+//!   known answer, so it did not hear the record: a link just healed, or
+//!   a packet was lost.
+//! * The worst CPU time per hostile packet measured (by the reviewer, in
+//!   release): 3.6 ms, for a 20 KB response of 1000 records.
 //!
 //! The driver's duties, because only it can see the sockets:
 //!
@@ -199,6 +232,12 @@ const LONG_SLOW_PROBE: u64 = 15_000;
 /// hold; and a real owner, which answers the first check, is put up with
 /// for no longer than this and the check itself.
 const VERIFY_SPACING: u64 = 5000;
+/// A check is contested by two conflicting packets (or lost simultaneous
+/// probes) while its probes are out, not one: a real owner defends each
+/// of our three probes (§6 lets it multicast every 250 ms when
+/// defending), while one forged packet in a window, however it is timed,
+/// must not take a held name.
+const CONTESTS: u8 = 2;
 /// A record is multicast at most once a second on an interface (§6)...
 const MULTICAST_INTERVAL: u64 = 1000;
 /// ...or every 250 ms when defending a name against a probe (§6).
@@ -321,6 +360,9 @@ pub enum ResponderError {
     TooManyServices,
     /// No service has this id (it was withdrawn, or never registered).
     UnknownService,
+    /// A service type whose second label is not `_tcp` or `_udp`
+    /// (RFC 6763 §7). [`ServiceType`] itself allows any, for browsing.
+    BadServiceType,
     /// Limits that cannot work: see [`ResponderLimits`] for the least
     /// and most of each.
     BadLimits,
@@ -336,6 +378,7 @@ impl fmt::Display for ResponderError {
             ResponderError::TxtTooLong => "TXT record longer than the limit",
             ResponderError::TooManyServices => "too many services registered",
             ResponderError::UnknownService => "no such service",
+            ResponderError::BadServiceType => "service type not _tcp or _udp",
             ResponderError::BadLimits => "limits that cannot work",
             ResponderError::ShutDown => "the responder is shut down",
         })
@@ -652,8 +695,14 @@ struct Claim {
     slow: bool,
     /// ...until [`LONG_QUIET`] passes after this, its last conflict.
     last_conflict: u64,
-    /// When the last check of the name, held, began.
+    /// When the last check of the name, held, began probing (or will).
     verified_at: Option<u64>,
+    /// Conflicting packets (or lost simultaneous probes) while the
+    /// current check's probes are out.
+    contests: u8,
+    /// Interfaces where a conflict came within [`VERIFY_SPACING`] of the
+    /// last check: one check each, at `verified_at + VERIFY_SPACING`.
+    check_due: Vec<IfIndex>,
 }
 
 impl Claim {
@@ -667,6 +716,8 @@ impl Claim {
             slow: false,
             last_conflict: 0,
             verified_at: None,
+            contests: 0,
+            check_due: Vec::new(),
         }
     }
 
@@ -1399,6 +1450,11 @@ impl Responder {
         if self.shut {
             return Err(ResponderError::ShutDown);
         }
+        // RFC 6763 §7: `_tcp` for TCP, `_udp` for everything else.
+        let protocol = spec.service.service().labels().nth(1).unwrap_or_default();
+        if !protocol.eq_ignore_ascii_case(b"_tcp") && !protocol.eq_ignore_ascii_case(b"_udp") {
+            return Err(ResponderError::BadServiceType);
+        }
         let slot = match self.services.iter().position(Option::is_none) {
             Some(slot) => slot,
             None if self.services.len() < self.limits.max_services => {
@@ -1653,7 +1709,9 @@ impl Responder {
     pub fn next_deadline(&self) -> Option<u64> {
         let claims =
             core::iter::once(&self.host).chain(self.services.iter().flatten().map(|s| &s.claim));
+        let checks = claims.clone().filter_map(Self::check_due_at);
         let phases = claims.flat_map(|c| c.phases.iter().filter_map(|(_, p)| p.due()));
+        let phases = phases.chain(checks);
         let pending = self.pending.iter().map(|p| p.due);
         let leaving = self.leaving.iter().map(|l| l.at);
         let queued = self.transmits.iter().map(|(at, _)| *at);
@@ -2174,23 +2232,76 @@ impl Responder {
             };
             match claim.phase(interface) {
                 Some(Phase::Verifying { sent: 0, .. }) => {}
-                Some(Phase::Verifying { .. }) => self.rename(owner, now),
+                Some(Phase::Verifying { .. }) => {
+                    self.contest(owner, now);
+                }
                 _ => {
                     let spaced = claim
                         .verified_at
                         .is_none_or(|at| now.saturating_sub(at) >= VERIFY_SPACING);
-                    if !spaced {
+                    // A held service (its host name changing) is not
+                    // checked until it is announced again: a check would
+                    // publish its SRV early.
+                    let held = claim.phase(interface) == Some(Phase::Held);
+                    if !spaced || held {
+                        // Remembered: one check when the spacing allows.
+                        if let Some(claim) = self.claim_mut(owner) {
+                            if !claim.check_due.contains(&interface) {
+                                claim.check_due.push(interface);
+                            }
+                        }
                         continue;
                     }
-                    // Paced by the rate rules, but answered meanwhile.
-                    let start = self.probe_start(now, Some(owner));
-                    if let Some(claim) = self.claim_mut(owner) {
-                        claim.verified_at = Some(now);
-                        claim.set(interface, Phase::Verifying { sent: 0, at: start });
-                    }
+                    self.start_check(owner, interface, now);
                 }
             }
         }
+    }
+
+    /// One more sign, while a check's probes are out, that another host
+    /// holds the name. At [`CONTESTS`] the check is contested and the
+    /// name given up; returns whether it was.
+    fn contest(&mut self, owner: usize, now: u64) -> bool {
+        let Some(claim) = self.claim_mut(owner) else {
+            return false;
+        };
+        claim.contests = claim.contests.saturating_add(1);
+        if claim.contests < CONTESTS {
+            return false;
+        }
+        self.rename(owner, now);
+        true
+    }
+
+    /// Begins a check of a held name on an interface: paced by the rate
+    /// rules, but answered meanwhile.
+    fn start_check(&mut self, owner: usize, interface: IfIndex, now: u64) {
+        let start = self.probe_start(now, Some(owner));
+        if let Some(claim) = self.claim_mut(owner) {
+            // From when its probing begins: first probes of two checks
+            // are then at least VERIFY_SPACING apart.
+            claim.verified_at = Some(start);
+            claim.contests = 0;
+            claim.check_due.retain(|i| *i != interface);
+            claim.set(interface, Phase::Verifying { sent: 0, at: start });
+        }
+    }
+
+    /// When a remembered check is due for a claim, if one is. Not while
+    /// the name is held (its host name changing) on every interface it
+    /// waits for: winning the host name has its own deadline.
+    fn check_due_at(claim: &Claim) -> Option<u64> {
+        let waiting = claim
+            .check_due
+            .iter()
+            .any(|i| claim.phase(*i) != Some(Phase::Held));
+        if !waiting {
+            return None;
+        }
+        Some(match claim.verified_at {
+            Some(at) => later(at, VERIFY_SPACING),
+            None => 0,
+        })
     }
 
     /// The host name changed: on every interface, each service announced
@@ -2240,6 +2351,9 @@ impl Responder {
             self.host.name = to.clone();
             self.host.attempt = attempt;
             self.host.reported = false;
+            // A new name: its spacing starts afresh.
+            self.host.verified_at = None;
+            self.host.check_due.clear();
             for interface in &indexes {
                 let start = self.probe_start(now, Some(0));
                 self.host
@@ -2288,6 +2402,8 @@ impl Responder {
         service.claim.name = name;
         service.claim.attempt = attempt;
         service.claim.reported = false;
+        service.claim.verified_at = None;
+        service.claim.check_due.clear();
         let id = service.id;
         for (interface, start) in indexes.iter().zip(starts) {
             if service.serves(*interface) {
@@ -2513,8 +2629,9 @@ impl Responder {
         // simultaneous probe (§8.2): the check is contested; given up.
         if matches!(phase, Phase::Verifying { sent: 1.., .. }) && order == Ordering::Less {
             self.conflict(now, owner);
-            self.rename(owner, now);
-            return true;
+            if self.contest(owner, now) {
+                return true;
+            }
         }
         let defense: Vec<Ref> = Self::kinds(owner)
             .iter()
@@ -2637,6 +2754,32 @@ impl Responder {
     /// name is answered as ours before three probes for it have gone.
     fn tick_interface(&mut self, interface: IfIndex, now: u64) {
         let owners = self.present();
+        // Remembered checks now due.
+        for &owner in &owners {
+            let Some(claim) = self.claim(owner) else {
+                continue;
+            };
+            if !claim.check_due.contains(&interface)
+                || Self::check_due_at(claim).is_some_and(|at| at > now)
+            {
+                continue;
+            }
+            match claim.phase(interface) {
+                // A check runs already, or the name is not held here:
+                // nothing to remember.
+                Some(Phase::Verifying { .. })
+                | Some(Phase::Probing { .. })
+                | Some(Phase::Probed)
+                | None => {
+                    if let Some(claim) = self.claim_mut(owner) {
+                        claim.check_due.retain(|i| *i != interface);
+                    }
+                }
+                // Checked once it is announced again.
+                Some(Phase::Held) => {}
+                Some(_) => self.start_check(owner, interface, now),
+            }
+        }
         // Probes due, by owner.
         let mut probing: Vec<(usize, u8, bool)> = Vec::new();
         let mut probes: Vec<(Question, Vec<Record>)> = Vec::new();
@@ -2760,7 +2903,30 @@ impl Responder {
                         _ => out.extend(current.into_iter().map(|r| (r, DEFENSE_INTERVAL))),
                     }
                 }
-                None => out.extend(current.into_iter().map(|r| (r, MULTICAST_INTERVAL))),
+                None => {
+                    // §6: a record multicast within the last second waits
+                    // for the second to pass, not dropped: the asker did
+                    // not list it as known (§7.1), so did not hear it
+                    // (a link just healed, a packet lost).
+                    let (recent, ready): (Vec<Ref>, Vec<Ref>) =
+                        current.into_iter().partition(|r| {
+                            self.multicast_within(interface, *r, now, MULTICAST_INTERVAL)
+                        });
+                    out.extend(ready.into_iter().map(|r| (r, MULTICAST_INTERVAL)));
+                    let due = recent
+                        .iter()
+                        .filter_map(|r| self.last_multicast(interface, *r))
+                        .map(|at| later(at, MULTICAST_INTERVAL))
+                        .min();
+                    if let Some(due) = due {
+                        pending.refs = Refs::new(self.owners());
+                        for r in recent {
+                            pending.refs.insert(r);
+                        }
+                        pending.due = due.max(later(now, 1));
+                        waiting.push(pending);
+                    }
+                }
             }
         }
         self.pending = waiting;

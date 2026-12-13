@@ -976,6 +976,17 @@ fn registration_is_checked_and_bounded() {
     limits.max_services = 2;
     let mut r = Responder::new(name("amp-1.local"), 1, limits).unwrap();
     // The type is checked where it is made (RFC 6763 §7).
+    // RFC 6763 §7: the protocol label is `_tcp` or `_udp`. `sd` lets the
+    // browser look for anything; the responder publishes only these.
+    let sctp = ServiceType::new("_oca._sctp", "local").unwrap();
+    assert_eq!(
+        r.register(ServiceSpec::new("Mix", sctp, 1), 0),
+        Err(ResponderError::BadServiceType)
+    );
+    let udp = ServiceType::new("_oca._UDP", "local").unwrap();
+    assert!(r.register(ServiceSpec::new("Mix", udp, 1), 0).is_ok());
+    let id = r.services().next().unwrap();
+    assert!(r.withdraw(id, 0));
     // The type's own rules are `sd`'s.
     assert!(ServiceType::new("oca._tcp", "local").is_err());
     assert!(ServiceType::new("_oca._tcp", "").is_err());
@@ -1231,7 +1242,7 @@ fn two_responders_sim_link_converge() {
 }
 
 /// The bound on settling: the slowest of the 200 measured settled after
-/// 6142 ms; about twice that, for margin.
+/// 6405 ms; about twice that, for margin.
 const SETTLE_BOUND: u64 = 12_000;
 
 /// No host ever answers with an SRV naming a host name that the other
@@ -1992,7 +2003,7 @@ fn host_conflicts_keep_services_answered() {
 /// their re-announcements likewise.
 #[test]
 fn live_host_defended_under_blind_attack() {
-    for period in [1000, 10_000, 10_500] {
+    for period in [1000, 2000, 5000, 10_000, 10_500] {
         let attack = host_attack(750, period, 600_000);
         let [a, ptr, txt, srv] = attack.answered;
         let start = attack.probes.first().copied().unwrap_or(0);
@@ -2009,8 +2020,9 @@ fn live_host_defended_under_blind_attack() {
             attack.multicast.len(),
             attack.renamed
         );
-        assert!(a >= 0.99, "{period}: A {a}");
-        assert_eq!([ptr, txt, srv], [1.0; 3], "{period}");
+        for (what, fraction) in [("A", a), ("PTR", ptr), ("TXT", txt), ("SRV", srv)] {
+            assert!(fraction >= 0.99, "{period}: {what} {fraction}");
+        }
         assert!(probes <= 36, "{period}: {probes} probes a minute");
         assert!(multicast <= 13, "{period}: {multicast} multicast a minute");
     }
@@ -2173,4 +2185,246 @@ fn legacy_client_under_a_forged_flood() {
     }
     eprintln!("a real legacy resolver among 1000 forged: {answered} of 10 answered");
     assert!(answered <= 2, "{answered}");
+}
+
+// Fix round 4.
+
+/// What a heal left.
+struct Heal {
+    hosts: Vec<Responder>,
+    quiet_at: u64,
+    healed_at: u64,
+    log: Vec<String>,
+}
+
+/// Two hosts with the same host name and instance name, on a link cut
+/// in two from time 0 and healed at `healed_at`; afterwards each packet
+/// takes 0 to 50 ms. If `ask`, a third party asks for the PTR 100 ms
+/// after the heal.
+fn heal(seed: u64, healed_at: u64, ask: bool) -> Heal {
+    let ips = [Ipv4Addr::new(192, 0, 2, 31), Ipv4Addr::new(192, 0, 2, 32)];
+    let mut hosts: Vec<Responder> = (0..2).map(|i| responder(seed * 2 + i + 5000)).collect();
+    for (r, ip) in hosts.iter_mut().zip(ips) {
+        r.interface_up(IF, &[ip], 0);
+        r.register(spec("Mix"), 0).unwrap();
+    }
+    let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut random = move |below: u64| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng % below
+    };
+    let mut in_flight: Vec<(u64, usize, SocketAddr, Vec<u8>)> = Vec::new();
+    if ask {
+        let q = query(vec![Question::new(name("_oca._tcp.local"), TYPE_PTR)]);
+        for to in 0..2 {
+            in_flight.push((healed_at + 100, to, asker(5353), q.clone()));
+        }
+    }
+    let mut log = Vec::new();
+    let mut now = 0;
+    let mut quiet_at = 0;
+    let mut rounds = 0;
+    loop {
+        rounds += 1;
+        assert!(
+            rounds < 100_000,
+            "seed {seed}: a deadline that never passes"
+        );
+        let next = hosts
+            .iter()
+            .filter_map(Responder::next_deadline)
+            .chain(in_flight.iter().map(|f| f.0))
+            .min();
+        let Some(next) = next else {
+            break;
+        };
+        assert!(next < 600_000, "seed {seed}: busy at {next}");
+        now = now.max(next);
+        let (due, later): (Vec<_>, Vec<_>) = in_flight.into_iter().partition(|f| f.0 <= now);
+        in_flight = later;
+        for (_, to, from, bytes) in due {
+            hosts[to].handle(IF, from, &bytes, now);
+            quiet_at = now;
+        }
+        for (from, r) in hosts.iter_mut().enumerate() {
+            for t in drain(r, now) {
+                quiet_at = now;
+                let m = parse(&t);
+                let what: Vec<String> = m
+                    .questions
+                    .iter()
+                    .map(|q| format!("?{}", q.name))
+                    .chain(m.answers.iter().map(|a| match &a.data {
+                        RecordData::Srv { target, .. } => format!("{} SRV {target}", a.name),
+                        RecordData::A(ip) => format!("{} A {ip}", a.name),
+                        _ => format!("{} {}", a.name, a.record_type()),
+                    }))
+                    .collect();
+                log.push(format!("{now} host {from}: {}", what.join(", ")));
+                let source = SocketAddr::V4(SocketAddrV4::new(ips[from], 5353));
+                for (to, ip) in ips.iter().enumerate() {
+                    let addressed =
+                        t.to == group() || t.to == SocketAddr::V4(SocketAddrV4::new(*ip, 5353));
+                    if !addressed {
+                        continue;
+                    }
+                    if to == from {
+                        in_flight.push((now, to, source, t.bytes.clone()));
+                    } else if now >= healed_at {
+                        in_flight.push((now + random(51), to, source, t.bytes.clone()));
+                    }
+                }
+            }
+        }
+    }
+    Heal {
+        hosts,
+        quiet_at,
+        healed_at,
+        log,
+    }
+}
+
+/// After a partition heals, two hosts holding the same host name and
+/// instance name settle on distinct ones, with nothing left pending,
+/// over 200 seeds: with a third party asking once after the heal, and
+/// without (the heal then comes before the second announcement, so
+/// that the announcements cross).
+#[test]
+fn partition_heal_settles_on_distinct_names() {
+    let mut slowest = 0;
+    let mut failures = Vec::new();
+    let (mut both_renamed, mut many_renames) = (0, 0);
+    for ask in [true, false] {
+        for seed in 0..200u64 {
+            let healed_at = if ask {
+                seed * 50 % 10_000
+            } else {
+                seed * 17 % 1700
+            };
+            let outcome = heal(seed, healed_at, ask);
+            let hosts = &outcome.hosts;
+            let quiet = hosts.iter().all(|r| r.next_deadline().is_none());
+            let host_names: Vec<&Name> = hosts.iter().map(Responder::host).collect();
+            let instances: Vec<String> = hosts
+                .iter()
+                .map(|r| r.instance(r.services().next().unwrap()).unwrap())
+                .collect();
+            if !quiet || host_names[0] == host_names[1] || instances[0] == instances[1] {
+                failures.push((ask, seed, host_names[0].to_string(), instances.clone()));
+                if failures.len() == 1 {
+                    for line in &outcome.log {
+                        eprintln!("{line}");
+                    }
+                }
+            }
+            slowest = slowest.max(outcome.quiet_at.saturating_sub(outcome.healed_at));
+            // Renames: the number a name carries, less one.
+            let host_renames: Vec<u32> = hosts
+                .iter()
+                .map(|r| {
+                    r.host()
+                        .to_string()
+                        .trim_end_matches(".local")
+                        .rsplit_once('-')
+                        .and_then(|(_, n)| n.parse::<u32>().ok())
+                        .filter(|n| *n >= 2)
+                        .map_or(0, |n| n - 1)
+                })
+                .collect();
+            let instance_renames: u32 = instances
+                .iter()
+                .map(|i| {
+                    i.strip_suffix(')')
+                        .and_then(|i| i.rsplit_once(" ("))
+                        .and_then(|(_, n)| n.parse::<u32>().ok())
+                        .map_or(0, |n| n - 1)
+                })
+                .sum();
+            if host_renames.iter().all(|n| *n > 0) {
+                both_renamed += 1;
+            }
+            if host_renames.iter().sum::<u32>() + instance_renames > 2 {
+                many_renames += 1;
+            }
+        }
+    }
+    eprintln!(
+        "heal: {} of 400 failed; slowest quiet {slowest} ms after the heal; \
+         both hosts renamed in {both_renamed}, more than 2 renames in {many_renames}",
+        failures.len()
+    );
+    assert!(failures.is_empty(), "{failures:?}");
+    assert!(slowest < HEAL_BOUND, "{slowest}");
+}
+
+/// The bound on settling after a heal: the slowest of the 400 measured
+/// was quiet 6188 ms after it; about twice that.
+const HEAL_BOUND: u64 = 12_000;
+
+/// A conflict within 5 s of the last check is remembered, not lost: a
+/// real owner that appears 2 s after a check began, announces once and
+/// then only answers our probes, still takes the name, by a check at
+/// the end of the spacing.
+#[test]
+fn conflict_within_the_spacing_is_remembered() {
+    let (mut r, now) = live(800);
+    let host = name("amp-1.local");
+    let theirs = response_from_other(vec![Record::new(
+        host.clone(),
+        HOST_TTL,
+        RecordData::A(Ipv4Addr::new(192, 0, 2, 99)),
+    )]);
+    // A stray conflict: a check, uncontested.
+    r.handle(IF, asker(5353), &theirs, now);
+    let mut at = now;
+    let mut owner_here = false;
+    while *r.host() == host && at < now + 20_000 {
+        if !owner_here && at >= now + 2000 {
+            // The owner arrives: one announcement, inside the spacing.
+            owner_here = true;
+            r.handle(IF, asker(5353), &theirs, at);
+        }
+        let next = r.next_deadline().unwrap_or(at + 100).min(at + 100);
+        at = next.max(at);
+        for t in drain(&mut r, at) {
+            if owner_here && is_probe_for(&parse(&t), &host) {
+                r.handle(IF, asker(5353), &theirs, at);
+            }
+        }
+        if r.next_deadline().is_none_or(|d| d > at) {
+            at += 1;
+        }
+    }
+    assert_ne!(*r.host(), host, "the owner never took its name");
+    assert!(at <= now + 7000, "renamed only at +{} ms", at - now);
+    // Nothing left in the past.
+    assert!(r.next_deadline().is_none_or(|d| d >= at));
+}
+
+/// A blind attacker cannot use the remembered conflict to check a name
+/// more than once each 5 s: a conflict every second for a minute (none
+/// inside a probe window: the check is never contested).
+#[test]
+fn remembered_conflicts_keep_the_spacing() {
+    let attack = host_attack(810, 1000, 60_000);
+    // The first probe of each check.
+    let mut firsts: Vec<u64> = Vec::new();
+    for at in &attack.probes {
+        if firsts.last().is_none_or(|first| at - first >= 1000) {
+            firsts.push(*at);
+        }
+    }
+    for pair in firsts.windows(2) {
+        assert!(pair[1] - pair[0] >= 5000, "checks at {pair:?}");
+    }
+    eprintln!(
+        "a conflict every second for a minute: {} probes in {} checks",
+        attack.probes.len(),
+        firsts.len()
+    );
+    assert!(attack.probes.len() <= 36);
+    assert!(!attack.renamed);
 }

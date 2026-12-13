@@ -44,7 +44,10 @@ pub struct ServiceType {
 impl ServiceType {
     /// A service type: `service` is the two labels of RFC 6763 §4.1.2,
     /// each starting with `_` (`_oca._tcp`), and `domain` is where to
-    /// look (`local`, the only domain multicast DNS serves). Fails with
+    /// look (`local`, the only domain multicast DNS serves). Lenient for
+    /// the browser, which may look for anything: the second label need not
+    /// be `_tcp` or `_udp` here, though the responder publishes only those
+    /// (RFC 6763 §7; `ResponderError::BadServiceType`). Fails with
     /// [`Error::BadLabel`] if `service` is not two such labels or the
     /// domain is empty, or [`Error::NameTooLong`] if the two together
     /// pass 255 bytes.
