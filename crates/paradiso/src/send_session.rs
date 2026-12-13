@@ -149,6 +149,9 @@ pub enum SendError {
     /// A session id of 0, or one past 32 bits, which SDP readers do not
     /// all take.
     SessionId(u64),
+    /// A capture source was asked to read a capture buffer it cannot: the
+    /// text says why.
+    Capture(String),
 }
 
 impl fmt::Display for SendError {
@@ -166,6 +169,7 @@ impl fmt::Display for SendError {
                 f,
                 "the stream asks for PTP domain {asked}, and the clock service follows domain {service}"
             ),
+            SendError::Capture(why) => f.write_str(why),
             SendError::SessionId(id) => write!(
                 f,
                 "session id {id} is out of range: it must be 1 to {}",

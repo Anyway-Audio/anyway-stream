@@ -108,3 +108,41 @@ fn a_capture_source_allocates_nothing() {
         "{samples:?}"
     );
 }
+
+#[test]
+fn a_capture_source_allocates_nothing_at_the_extremes() {
+    let model = ClockModel::fixed(0, 0);
+    let media = MediaClock {
+        sample_rate: 48_000,
+        offset: 0,
+    };
+    // The fastest card taken, a pick of eight, with audio arriving.
+    let (mut writer, reader) = capture::buffer(2, 768_000, 768_000);
+    let block = vec![0.5f32; 7_680 * 2];
+    writer.write(&block, 0);
+    let mut source =
+        CaptureSource::new(reader, 2, 768_000, &[0, 1, 0, 1, 0, 1, 0, 1], 0.0).unwrap();
+    let mut samples = vec![0f32; 48 * 8];
+    // Packets in order, then jumps forward and back that make it resync,
+    // and packets far outside what the buffer holds.
+    let frames: Vec<i64> = (0..100)
+        .map(|p| p * 48)
+        .chain([480_000, 48, i64::from(u32::MAX) * 7, -1_000_000, 96])
+        .collect();
+    let (allocations, frees) = counted(|| {
+        for &frame in &frames {
+            source.fill(frame, &model, &media, &mut samples);
+        }
+    });
+    assert_eq!((allocations, frees), (0, 0));
+    // A packet of the wrong length, which a release build sends as
+    // silence (a debug build panics: see the capture module's tests).
+    if !cfg!(debug_assertions) {
+        let mut wrong = vec![0f32; 48 * 3];
+        let (allocations, frees) = counted(|| {
+            source.fill(4_800, &model, &media, &mut wrong);
+        });
+        assert_eq!((allocations, frees), (0, 0));
+        assert_eq!(source.mismatched_packets(), 1);
+    }
+}

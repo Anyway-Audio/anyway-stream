@@ -1279,8 +1279,15 @@ fn send(
                         ),
                         Some(margin_ms) => format!("{margin_ms:+.1} ms"),
                     };
+                    // Never with the pick made above; said if it happens.
+                    let mismatched = match input.mismatched_packets() {
+                        0 => String::new(),
+                        n => format!(
+                            ", {n} packets silent: the stream's channels are not the input's pick"
+                        ),
+                    };
                     format!(
-                        " | input {:+.1} ppm, margin {margin}, peak {level}",
+                        " | input {:+.1} ppm, margin {margin}, peak {level}{mismatched}",
                         input.correction_ppm()
                     )
                 }

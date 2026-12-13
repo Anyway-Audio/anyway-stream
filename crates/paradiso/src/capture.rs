@@ -54,6 +54,7 @@ pub fn buffer(
         CaptureReader {
             ring: reader,
             anchor,
+            rate: device_rate,
             device_rate: device_rate as f64,
         },
     )
@@ -86,6 +87,7 @@ impl CaptureWriter {
 pub struct CaptureReader {
     ring: RingReader,
     anchor: Arc<Snapshot<3>>,
+    rate: u32,
     device_rate: f64,
 }
 
@@ -123,8 +125,16 @@ impl FrameSource for CaptureReader {
 /// asked), read at the network's rate a fixed delay after capture.
 ///
 /// Every device channel is brought to the network's rate and the pick is
-/// taken from those; once made, it asks for no memory while it sends 1 ms
-/// packets.
+/// taken from those. Once made, filling a packet asks for no memory,
+/// whatever it is asked to fill.
+///
+/// The stream it feeds must have as many channels as the pick: each call
+/// of [`PacketSource::fill`] must ask for one 1 ms packet
+/// ([`FRAMES_PER_PACKET`] frames) of `pick.len()` channels, which is what
+/// a [`crate::send_session::SendSession`] whose `SendConfig::channels` is
+/// `pick.len()` asks for. Any other length is a bug in the caller: a
+/// debug build panics, and a release build sends the packet as silence
+/// and counts it in [`CaptureSource::mismatched_packets`].
 pub struct CaptureSource {
     reader: CaptureReader,
     playout: Playout,
@@ -138,7 +148,14 @@ pub struct CaptureSource {
     /// The smallest gap, in device frames, between the newest frame held
     /// and the last one a packet needed; `i32::MAX` when none was measured.
     margin_frames: i32,
+    /// Packets asked for at another length than one of the pick's.
+    mismatched: u64,
 }
+
+/// The fastest card a capture source takes. Its 1 ms of audio, with the
+/// resampler's reach, stays within what [`Playout`] sets aside, so that
+/// rendering never asks for memory.
+const MAX_DEVICE_RATE: u32 = 768_000;
 
 impl CaptureSource {
     /// A source reading `reader`, a buffer of all `device_channels` of a
@@ -146,8 +163,12 @@ impl CaptureSource {
     /// each sample `delay_ms` after it was captured (see
     /// [`DEFAULT_CAPTURE_DELAY_MS`]).
     ///
-    /// Refused with [`SendError::Channels`] for a pick that is empty,
-    /// longer than 8, or names a channel the device does not have.
+    /// `device_channels` and `device_rate` must be the reader's own (the
+    /// ones its [`buffer`] was made with), and the rate 1 to 768 kHz:
+    /// otherwise [`SendError::Capture`]. Refused with
+    /// [`SendError::Channels`] for a pick that is empty, longer than 8, or
+    /// names a channel the device does not have. The stream sent must have
+    /// `pick.len()` channels (see [`CaptureSource`]).
     pub fn new(
         reader: CaptureReader,
         device_channels: usize,
@@ -155,6 +176,18 @@ impl CaptureSource {
         pick: &[u16],
         delay_ms: f64,
     ) -> Result<CaptureSource, SendError> {
+        let held = (reader.ring.channels(), reader.rate);
+        if held != (device_channels, device_rate) {
+            return Err(SendError::Capture(format!(
+                "the capture buffer holds {} channels at {} Hz, not the {device_channels} channels at {device_rate} Hz given",
+                held.0, held.1
+            )));
+        }
+        if device_rate == 0 || device_rate > MAX_DEVICE_RATE {
+            return Err(SendError::Capture(format!(
+                "a capture device at {device_rate} Hz is not taken: 1 to {MAX_DEVICE_RATE} Hz"
+            )));
+        }
         check_channels(u16::try_from(pick.len()).unwrap_or(u16::MAX))?;
         if pick
             .iter()
@@ -172,7 +205,16 @@ impl CaptureSource {
             delay_frames: (delay_ms * SAMPLE_RATE as f64 / 1000.0).round() as i64,
             peak: 0.0,
             margin_frames: i32::MAX,
+            mismatched: 0,
         })
+    }
+
+    /// Packets sent as silence because they were asked for at another
+    /// length than one packet of the pick's channels (in a release build;
+    /// a debug build panics instead). Nonzero means the stream's channel
+    /// count is not the pick's length.
+    pub fn mismatched_packets(&self) -> u64 {
+        self.mismatched
     }
 
     /// The loudest sample sent since this was last called, as a fraction
@@ -206,15 +248,21 @@ impl PacketSource for CaptureSource {
         samples: &mut [f32],
     ) -> i64 {
         let first_frame = frame - self.delay_frames;
-        let taken_at = model.local_ns(media.ptp_ns(first_frame));
         let channels = self.pick.len();
-        let frames = samples.len() / channels;
-        let needed = frames * self.device_channels;
-        if self.block.len() < needed {
-            // Only for packets longer than the 1 ms one made room for.
-            self.block.resize(needed, 0.0);
+        let expected = FRAMES_PER_PACKET as usize * channels;
+        debug_assert!(
+            samples.len() == expected,
+            "asked for {} samples, not one packet of the pick's {channels} channels ({expected}): \
+             the stream's channel count must be the pick's length",
+            samples.len()
+        );
+        if samples.len() != expected {
+            samples.fill(0.0);
+            self.mismatched += 1;
+            return first_frame;
         }
-        let block = &mut self.block[..needed];
+        let taken_at = model.local_ns(media.ptp_ns(first_frame));
+        let block = &mut self.block[..];
         match self.reader.position_at(taken_at) {
             Some(target) => {
                 self.playout.render(&mut self.reader, target, block);
@@ -316,6 +364,62 @@ mod tests {
         assert!(!refused(8, &[0, 1, 2, 3, 4, 5, 6, 7]));
         assert!(!refused(16, &[15]));
         assert!(!refused(1, &[0, 0]));
+    }
+
+    #[test]
+    fn a_reader_of_other_channels_or_rate_is_refused() {
+        let text = |result: Result<CaptureSource, SendError>| match result {
+            Ok(_) => panic!("accepted"),
+            Err(error) => error.to_string(),
+        };
+        let (_, reader) = buffer(4, 48_000, 1024);
+        assert_eq!(
+            text(CaptureSource::new(reader.clone(), 2, 48_000, &[0], 25.0)),
+            "the capture buffer holds 4 channels at 48000 Hz, not the 2 channels at 48000 Hz given"
+        );
+        assert!(matches!(
+            CaptureSource::new(reader.clone(), 4, 44_100, &[0], 25.0),
+            Err(SendError::Capture(_))
+        ));
+        assert!(CaptureSource::new(reader, 4, 48_000, &[0], 25.0).is_ok());
+        for rate in [0, 768_001] {
+            let (_, reader) = buffer(1, rate, 1024);
+            assert_eq!(
+                text(CaptureSource::new(reader, 1, rate, &[0], 25.0)),
+                format!("a capture device at {rate} Hz is not taken: 1 to 768000 Hz")
+            );
+        }
+        let (_, reader) = buffer(1, 768_000, 1024);
+        assert!(CaptureSource::new(reader, 1, 768_000, &[0], 25.0).is_ok());
+    }
+
+    /// A packet whose length is not one packet of the pick's channels:
+    /// the stream's channel count differs from the pick's length.
+    fn fill_of_the_wrong_length() -> CaptureSource {
+        let reader = four_level_card();
+        let mut source = CaptureSource::new(reader, 4, 48_000, &[0, 1], 25.0).unwrap();
+        let mut samples = [1f32; 48 * 3];
+        source.fill(24_000, &ClockModel::fixed(0, 0), &MEDIA, &mut samples);
+        assert!(samples.iter().all(|s| *s == 0.0), "silence, not misread");
+        source
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "one packet of the pick's 2 channels")]
+    fn a_packet_of_another_length_is_a_bug() {
+        fill_of_the_wrong_length();
+    }
+
+    #[test]
+    #[cfg(not(debug_assertions))]
+    fn a_packet_of_another_length_is_silent_and_counted() {
+        let mut source = fill_of_the_wrong_length();
+        assert_eq!(source.mismatched_packets(), 1);
+        let mut samples = [0f32; 48 * 2];
+        source.fill(24_048, &ClockModel::fixed(0, 0), &MEDIA, &mut samples);
+        assert_eq!(source.mismatched_packets(), 1);
+        assert!(samples.iter().any(|s| *s != 0.0));
     }
 
     #[test]
