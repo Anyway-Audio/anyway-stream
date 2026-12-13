@@ -341,18 +341,26 @@ impl<N: Network> Main<N> {
     /// back while the new ones are awaited are withdrawn as they drop; old
     /// sends that come back after the new ones were opened are kept, not
     /// withdrawn (their withdrawal could take the new announcement down),
-    /// until the end of the run.
+    /// until the end of the run. The real-time thread hands sends back one
+    /// by one, in slot order ([`Returned::Send`]); a list of them is taken
+    /// in its order too.
     pub fn take_back(&mut self, item: Returned<N::Send>) {
-        let Returned::Sends(old) = item else {
-            return;
-        };
-        if old.is_empty() {
-            return;
+        match item {
+            Returned::Send(old) => self.take_back_send(old),
+            Returned::Sends(old) => {
+                for old in old {
+                    self.take_back_send(old);
+                }
+            }
+            Returned::Feed(_) | Returned::Clock(_) => {}
         }
+    }
+
+    fn take_back_send(&mut self, old: N::Send) {
         match self.reopen {
             Reopen::Withdrawing { .. } => self.reopen = Reopen::due_now(i64::MIN),
             Reopen::Due { .. } => {}
-            Reopen::No => self.superseded.extend(old),
+            Reopen::No => self.superseded.push(old),
         }
     }
 
@@ -697,16 +705,16 @@ mod tests {
             self.clock.clone()
         }
         fn feed(&self, range: Span) -> InputFeed {
-            InputFeed {
-                first_channel: (range.first - 1) as usize,
-                channels: range.size as usize,
-                reader: ring(range.size as usize, 4_800).1,
-                media: MediaClock {
+            InputFeed::span(
+                (range.first - 1) as usize,
+                range.size as usize,
+                ring(range.size as usize, 4_800).1,
+                MediaClock {
                     sample_rate: 48_000,
                     offset: 0,
                 },
-                delay_frames: 480,
-            }
+                480,
+            )
         }
     }
 
@@ -895,6 +903,8 @@ mod tests {
                     ToEngine::Clock(Clock::Held) => "hold".into(),
                     ToEngine::Clock(_) => "other clock".into(),
                     ToEngine::Sends(sends) => format!("sends {}", sends.len()),
+                    ToEngine::Send { slot, .. } => format!("send {slot}"),
+                    ToEngine::Unsend(slot) => format!("unsend {slot}"),
                 });
             }
             said

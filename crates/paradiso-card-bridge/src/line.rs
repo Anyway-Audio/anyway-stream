@@ -12,8 +12,9 @@
 //! [`OutputHistory`] keeps what the card played so packets can be cut from
 //! it by card frame.
 //!
-//! Everything here but [`Line::new`] and [`OutputHistory::new`] runs on a
-//! real-time thread: no allocation, locks, formatting or printing.
+//! Everything here but [`Line::new`], [`InputFeed::span`] and
+//! [`OutputHistory::new`] runs on a real-time thread: no allocation, locks,
+//! formatting or printing.
 
 use paradiso::clock::{ClockModel, MediaClock};
 use paradiso::ring::RingReader;
@@ -219,12 +220,16 @@ impl Line {
     }
 }
 
+/// A stream channel patched to no card input.
+pub const NO_INPUT: u16 = u16::MAX;
+
 /// One receive's place on the card.
 pub struct InputFeed {
-    /// The card input channel its first channel lands on, from 0.
-    pub first_channel: usize,
-    pub channels: usize,
-    /// The receive's ring, by RTP timestamp.
+    /// One entry per stream channel: the card input it lands on, from 0,
+    /// or [`NO_INPUT`]. Allocated off the real-time thread, and changed
+    /// there only in place.
+    pub map: Box<[u16]>,
+    /// The receive's ring, by RTP timestamp, as wide as `map`.
     pub reader: RingReader,
     /// The stream's media clock (its `mediaclk:direct=` offset).
     pub media: MediaClock,
@@ -232,12 +237,73 @@ pub struct InputFeed {
     pub delay_frames: u32,
 }
 
+impl InputFeed {
+    /// A feed whose `channels` stream channels land on the card's inputs
+    /// from `first_channel` (from 0) on, in order. Off the real-time thread:
+    /// it allocates the map. An input past what a map entry can name is
+    /// taken as one past the card, so the feed writes nothing.
+    pub fn span(
+        first_channel: usize,
+        channels: usize,
+        reader: RingReader,
+        media: MediaClock,
+        delay_frames: u32,
+    ) -> InputFeed {
+        let map = (first_channel..first_channel.saturating_add(channels))
+            .map(|input| match u16::try_from(input) {
+                Ok(input) if input != NO_INPUT => input,
+                _ => NO_INPUT - 1,
+            })
+            .collect();
+        InputFeed {
+            map,
+            reader,
+            media,
+            delay_frames,
+        }
+    }
+
+    /// Whether every input it names is on a card of `card_inputs` inputs.
+    pub fn fits(&self, card_inputs: usize) -> bool {
+        self.map
+            .iter()
+            .all(|&input| input == NO_INPUT || (input as usize) < card_inputs)
+    }
+
+    /// The input its first channel lands on, when its channels land on
+    /// consecutive inputs, in order.
+    fn contiguous(&self) -> Option<usize> {
+        let first = *self.map.first()?;
+        let consecutive = self
+            .map
+            .iter()
+            .enumerate()
+            .all(|(c, &input)| input != NO_INPUT && input as usize == first as usize + c);
+        consecutive.then_some(first as usize)
+    }
+
+    /// The loudest sample it put on `block` (`card_inputs` wide); 0 for a
+    /// feed that does not fit the card.
+    pub fn peak(&self, block: &[f32], card_inputs: usize) -> f32 {
+        if card_inputs == 0 || !self.fits(card_inputs) {
+            return 0.0;
+        }
+        block.chunks_exact(card_inputs).fold(0f32, |peak, row| {
+            self.map
+                .iter()
+                .filter(|&&input| input != NO_INPUT)
+                .fold(peak, |peak, &input| peak.max(row[input as usize].abs()))
+        })
+    }
+}
+
 /// Fills `block` (interleaved, `card_inputs` wide, zeroed first) for card
 /// frames [`first`, `first + frames`): for each feed, the stream's samples
 /// whose RTP timestamp is `media.timestamp(line.media_frame(f)) - delay`.
 ///
-/// Silence while the line is settling. A feed whose columns would pass the
-/// card's width writes nothing. `scratch` holds one read from a feed's ring;
+/// Each stream channel lands on the input its feed's map names; a channel
+/// mapped to [`NO_INPUT`] is not heard. Silence while the line is settling.
+/// A feed whose map names an input past the card's writes nothing. `scratch` holds one read from a feed's ring;
 /// one smaller than the block is used in pieces. A `block` shorter than
 /// `frames` frames is filled as far as it goes.
 ///
@@ -263,14 +329,11 @@ pub fn assemble_inputs(
     };
     let mut skipped = 0;
     for feed in feeds {
-        let width = feed.channels;
-        let past_card = feed
-            .first_channel
-            .checked_add(width)
-            .is_none_or(|end| end > card_inputs);
-        if width == 0 || past_card {
+        let width = feed.map.len();
+        if width == 0 || !feed.fits(card_inputs) {
             continue;
         }
+        let contiguous = feed.contiguous();
         let piece = scratch.len() / width;
         if piece == 0 {
             skipped += 1;
@@ -288,7 +351,16 @@ pub fn assemble_inputs(
             let rows =
                 block[done * card_inputs..(done + n) * card_inputs].chunks_exact_mut(card_inputs);
             for (row, frame) in rows.zip(samples.chunks_exact(width)) {
-                row[feed.first_channel..feed.first_channel + width].copy_from_slice(frame);
+                match contiguous {
+                    Some(first) => row[first..first + width].copy_from_slice(frame),
+                    None => {
+                        for (&input, &sample) in feed.map.iter().zip(frame) {
+                            if input != NO_INPUT {
+                                row[input as usize] = sample;
+                            }
+                        }
+                    }
+                }
             }
             done += n;
         }
@@ -822,16 +894,11 @@ mod tests {
             })
             .collect();
         writer.put(from, &samples);
-        InputFeed {
-            first_channel,
-            channels: 2,
-            reader,
-            media: MediaClock {
-                sample_rate: 48_000,
-                offset: media_offset,
-            },
-            delay_frames: delay,
-        }
+        let media = MediaClock {
+            sample_rate: 48_000,
+            offset: media_offset,
+        };
+        InputFeed::span(first_channel, 2, reader, media, delay)
     }
 
     #[test]

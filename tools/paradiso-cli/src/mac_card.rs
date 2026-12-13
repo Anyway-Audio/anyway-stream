@@ -36,8 +36,8 @@ use crate::card_report::{
 use crate::mapping::{self, Mapping};
 use paradiso_card_bridge::main_thread::{Main, Network, Receive, Told};
 use paradiso_card_bridge::rt::{
-    queue_sizes, run_engine, take_peak, timebase, Clock, Engine, HandBack, Returned, RtCard,
-    SendSlot, Shared, LEAST_DELAY,
+    queue_sizes, run_engine, take_peak, timebase, Capacity, Clock, Engine, HandBack, Returned,
+    RtCard, SendSlot, Shared, LEAST_DELAY,
 };
 use paradiso_card_bridge::rules::{settle_why, CardClock, SettleTimer};
 
@@ -347,13 +347,17 @@ pub fn run(
 
     // The real-time thread.
     timebase();
-    let receives = mapping.receives.len();
-    let shared = Arc::new(Shared::new(receives, sends.len()));
-    let engine = Engine::new(RtCard::new(card), engine_clock, receives, shared.clone());
-    let (commands_room, back_room) = queue_sizes(receives);
+    // Room for exactly the mapping's receives and sends.
+    let capacity = Capacity {
+        feeds: mapping.receives.len(),
+        sends: mapping.sends.len(),
+    };
+    let shared = Arc::new(Shared::new(capacity));
+    let engine = Engine::new(RtCard::new(card), engine_clock, capacity, shared.clone());
+    let (commands_room, back_room) = queue_sizes(capacity);
     let (to_engine, commands) = sync_channel(commands_room);
     let (back, returned) = sync_channel(back_room);
-    let back = HandBack::new(back, receives);
+    let back = HandBack::new(back, capacity);
     let needs = needs(&mapping);
     let thread = std::thread::Builder::new()
         .name("paradiso-card".into())

@@ -807,7 +807,6 @@ dependencies = [
 name = "paradiso-card-bridge"
 version = "0.1.0-alpha.3"
 dependencies = [
- "libc",
  "paradiso",
  "paradiso-card",
 ]

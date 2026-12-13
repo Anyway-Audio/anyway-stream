@@ -15,7 +15,10 @@
 //! two bounded queues, `std::sync::mpsc::sync_channel` used only with
 //! `try_send` and `try_recv`: its slots are allocated when it is made, and with no thread
 //! ever blocked on it neither call takes a lock. Both are sized from the
-//! mapping ([`queue_sizes`]). What the main thread cannot send yet waits in
+//! capacity the program fixes at start ([`Capacity`], [`queue_sizes`]):
+//! the receive slots a feed may take and the send slots a send may take.
+//! Every table the real-time thread keeps is allocated to that capacity
+//! before it starts. What the main thread cannot send yet waits in
 //! its [`Outbox`], in order, and is never dropped. What the real-time thread
 //! cannot hand back yet waits in its [`HandBack`], which has room for all
 //! that one command can hand back; the real-time thread takes no command
@@ -75,7 +78,7 @@ use paradiso_card::{
 };
 
 #[cfg(target_os = "macos")]
-use crate::line::{assemble_inputs, CardIo, Line, LineState, OutputHistory, Stale};
+use crate::line::{assemble_inputs, CardIo, Line, LineState, OutputHistory, Stale, NO_INPUT};
 #[cfg(target_os = "macos")]
 use crate::main_thread::Session;
 #[cfg(target_os = "macos")]
@@ -105,17 +108,27 @@ const SKIP_GAP: u64 = 48_000;
 /// The most channels the card has, each way.
 const MAX_CHANNELS: usize = 256;
 
+/// The slots the real-time thread has room for, fixed at start: `feeds`
+/// receive slots (a feed each) and `sends` send slots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Capacity {
+    pub feeds: usize,
+    pub sends: usize,
+}
+
 /// The room in the queue to the real-time thread, and in the one back. The
-/// first holds a takeover (a clock, the sends, a feed for every receive)
-/// with room to spare. The second holds what the real-time thread usually
-/// hands back between two of the main thread's drains: two queues' worth of
-/// commands each handing back one item, and a new clock handing back every
-/// feed on the card. Should it fill all the same (the main thread stalled),
-/// the real-time thread keeps what it cannot hand back and takes no command
-/// until it has (see [`HandBack`]).
-pub fn queue_sizes(receives: usize) -> (usize, usize) {
-    let commands = 2 * receives + 8;
-    (commands, 2 * commands + receives + 8)
+/// first holds a takeover (a clock, the sends, a feed for every receive
+/// slot) or a command for every slot, with room to spare. The second holds
+/// what the real-time thread usually hands back between two of the main
+/// thread's drains: two queues' worth of commands each handing back one
+/// item, a new clock handing back every feed on the card, and new sends
+/// handing back every send and their list. Should it fill all the same (the
+/// main thread stalled), the real-time thread keeps what it cannot hand
+/// back and takes no command until it has (see [`HandBack`]).
+pub fn queue_sizes(capacity: Capacity) -> (usize, usize) {
+    let slots = capacity.feeds + capacity.sends;
+    let commands = 2 * slots + 8;
+    (commands, 2 * commands + slots + 8)
 }
 
 /// Commands for the real-time thread the queue has no room for yet: sent
@@ -297,16 +310,26 @@ pub enum Clock {
 /// From the main thread to the real-time one. `S` is a send (a type of
 /// the tests' own there).
 pub enum ToEngine<S = SendSlot> {
-    /// Put this feed on the card for receive `slot` (replacing any it had).
+    /// Put this feed on the card for receive `slot` (replacing any it had,
+    /// which is handed back). The inputs its map names are taken from every
+    /// other slot's feed. A slot past the capacity hands the feed back.
     Feed { slot: usize, feed: InputFeed },
     /// Take receive `slot`'s feed off the card.
     Unfeed(usize),
     /// Follow this clock from now on. Unless it is `Held` the card settles
     /// again (one resync) and every feed is taken off.
     Clock(Clock),
-    /// Send these from now on; the ones sent until now are handed back to
-    /// be withdrawn. An empty list stops sending.
+    /// Send these from now on, in slots `0..len`, every other slot emptied;
+    /// the ones sent until now are handed back, one by one in slot order,
+    /// then the list (holding any past the capacity, never sent). An empty
+    /// list stops sending.
     Sends(Vec<S>),
+    /// Send this in `slot` from now on, counting its packets from 0;
+    /// the send the slot had is handed back. A slot past the capacity hands
+    /// the send back.
+    Send { slot: usize, send: S },
+    /// Stop the send in `slot` and hand it back.
+    Unsend(usize),
 }
 
 /// What the real-time thread hands back to be dropped off it. Only the
@@ -316,25 +339,29 @@ pub enum ToEngine<S = SendSlot> {
 pub enum Returned<S = SendSlot> {
     Feed(InputFeed),
     Clock(Clock),
+    /// The list a [`ToEngine::Sends`] came in, emptied of what was taken.
     Sends(Vec<S>),
+    /// A send let go of: replaced, stopped, or past the capacity.
+    Send(S),
 }
 
 /// The real-time thread's end of the queue back: what the queue has no
 /// room for is kept, in order, and handed back on later passes, never
 /// dropped here. Its room is allocated when it is made: enough for all
-/// that one command hands back (the old clock and every feed on the card),
-/// and the engine takes a command only while it keeps nothing
-/// ([`HandBack::ready`]), so keeping never allocates.
+/// that one command hands back (the old clock and every feed on the card,
+/// or every send and their list), and the engine takes a command only
+/// while it keeps nothing ([`HandBack::ready`]), so keeping never
+/// allocates.
 pub struct HandBack<S = SendSlot> {
     back: SyncSender<Returned<S>>,
     kept: VecDeque<Returned<S>>,
 }
 
 impl<S> HandBack<S> {
-    pub fn new(back: SyncSender<Returned<S>>, receives: usize) -> HandBack<S> {
+    pub fn new(back: SyncSender<Returned<S>>, capacity: Capacity) -> HandBack<S> {
         HandBack {
             back,
-            kept: VecDeque::with_capacity(receives + 2),
+            kept: VecDeque::with_capacity(capacity.feeds.max(capacity.sends) + 2),
         }
     }
 
@@ -393,8 +420,9 @@ pub struct Shared {
     /// The card's clock is not moving: on a plug-in without the idle ticker,
     /// no program is using it (see [`card_idle`]).
     pub card_idle: AtomicBool,
-    /// Each receive's loudest sample put on the card, as f32 bits.
+    /// Each receive slot's loudest sample put on the card, as f32 bits.
     pub receive_peaks: Vec<AtomicU32>,
+    /// Each send slot's counters.
     pub sends: Vec<SendCounters>,
     pub realtime_refused: AtomicBool,
     /// Set by the main thread: stop.
@@ -408,7 +436,7 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn new(receives: usize, sends: usize) -> Shared {
+    pub fn new(capacity: Capacity) -> Shared {
         Shared {
             line_state: AtomicU8::new(0),
             resyncs: AtomicU64::new(0),
@@ -417,8 +445,10 @@ impl Shared {
             too_wide: AtomicU64::new(0),
             waiting_for_card: AtomicBool::new(false),
             card_idle: AtomicBool::new(false),
-            receive_peaks: (0..receives).map(|_| AtomicU32::new(0)).collect(),
-            sends: (0..sends).map(|_| SendCounters::default()).collect(),
+            receive_peaks: (0..capacity.feeds).map(|_| AtomicU32::new(0)).collect(),
+            sends: (0..capacity.sends)
+                .map(|_| SendCounters::default())
+                .collect(),
             realtime_refused: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             stopped: AtomicU8::new(0),
@@ -474,17 +504,21 @@ pub fn take_peak(peak: &AtomicU32) -> f32 {
 #[cfg(target_os = "macos")]
 /// Everything the real-time thread does to the card. Its memory is
 /// allocated in [`Engine::new`]; after that nothing it does allocates, locks,
-/// formats or prints. (The send sessions beside it are the library's: see
-/// the module's comment.)
-pub struct Engine<C: CardIo> {
+/// formats or prints. (The send sessions it drives are the library's: see
+/// the module's comment.) `S` is a send (a type of the tests' own there).
+pub struct Engine<C: CardIo, S = SendSlot> {
     card: C,
     line: Line,
     clock: Clock,
     /// The latest model the clock gave.
     held: Option<ClockModel>,
-    /// The feeds on the card, and the receive slot of each.
+    capacity: Capacity,
+    /// The feeds on the card, and the receive slot of each: at most one a
+    /// slot, so never more than `capacity.feeds`.
     feeds: Vec<InputFeed>,
     feed_slots: Vec<usize>,
+    /// The send in each send slot, `capacity.sends` of them.
+    sends: Vec<Option<S>>,
     history: OutputHistory,
     /// The next card input frame to write: frames before it were written on
     /// this attachment, and are never written again.
@@ -498,15 +532,17 @@ pub struct Engine<C: CardIo> {
 }
 
 #[cfg(target_os = "macos")]
-impl<C: CardIo> Engine<C> {
-    pub fn new(card: C, clock: Clock, receives: usize, shared: Arc<Shared>) -> Engine<C> {
+impl<C: CardIo, S> Engine<C, S> {
+    pub fn new(card: C, clock: Clock, capacity: Capacity, shared: Arc<Shared>) -> Engine<C, S> {
         Engine {
             card,
             line: Line::new(),
             clock,
             held: None,
-            feeds: Vec::with_capacity(receives),
-            feed_slots: Vec::with_capacity(receives),
+            capacity,
+            feeds: Vec::with_capacity(capacity.feeds),
+            feed_slots: Vec::with_capacity(capacity.feeds),
+            sends: (0..capacity.sends).map(|_| None).collect(),
             history: OutputHistory::new(MAX_CHANNELS),
             next_in: None,
             next_out: None,
@@ -518,27 +554,29 @@ impl<C: CardIo> Engine<C> {
     }
 
     /// Carries out one command from the main thread. It hands back at most
-    /// the old clock and every feed on the card: no more than a
-    /// [`HandBack`] made for this many receives can keep.
-    pub fn command<S>(&mut self, command: ToEngine<S>, back: &mut HandBack<S>) {
+    /// the old clock and every feed on the card, or every send and their
+    /// list: no more than a [`HandBack`] made for this capacity can keep.
+    pub fn command(&mut self, command: ToEngine<S>, back: &mut HandBack<S>) {
         match command {
-            ToEngine::Feed { slot, feed } => {
-                match self.feed_slots.iter().position(|&s| s == slot) {
-                    Some(at) => {
-                        let old = std::mem::replace(&mut self.feeds[at], feed);
-                        back.give(Returned::Feed(old));
+            ToEngine::Feed { slot, feed } => self.feed(slot, feed, back),
+            ToEngine::Unfeed(slot) => self.unfeed(slot, back),
+            ToEngine::Sends(new) => self.replace_sends(new, back),
+            ToEngine::Send { slot, send } => match self.sends.get_mut(slot) {
+                Some(place) => {
+                    if let Some(old) = place.replace(send) {
+                        back.give(Returned::Send(old));
                     }
-                    // Within the capacity reserved: one feed per slot.
-                    None if self.feeds.len() < self.feeds.capacity() => {
-                        self.feeds.push(feed);
-                        self.feed_slots.push(slot);
+                    if let Some(counters) = self.shared.sends.get(slot) {
+                        counters.sent.store(0, Ordering::Relaxed);
                     }
-                    None => back.give(Returned::Feed(feed)),
+                }
+                None => back.give(Returned::Send(send)),
+            },
+            ToEngine::Unsend(slot) => {
+                if let Some(old) = self.sends.get_mut(slot).and_then(Option::take) {
+                    back.give(Returned::Send(old));
                 }
             }
-            ToEngine::Unfeed(slot) => self.unfeed(slot, back),
-            // The sends are the real-time loop's (see `run_engine`).
-            ToEngine::Sends(sends) => back.give(Returned::Sends(sends)),
             ToEngine::Clock(Clock::Held) => {
                 // Keep running on the last model; let go of its source.
                 let old = std::mem::replace(&mut self.clock, Clock::Held);
@@ -560,7 +598,65 @@ impl<C: CardIo> Engine<C> {
         }
     }
 
-    fn unfeed<S>(&mut self, slot: usize, back: &mut HandBack<S>) {
+    /// Puts `feed` on the card for receive `slot`. The inputs it names are
+    /// taken from the other slots' feeds, in place: the later feed wins
+    /// those inputs and no others.
+    fn feed(&mut self, slot: usize, feed: InputFeed, back: &mut HandBack<S>) {
+        if slot >= self.capacity.feeds {
+            back.give(Returned::Feed(feed));
+            return;
+        }
+        // The inputs the new feed names, one bit each, on the stack.
+        let mut taken = [0u64; (NO_INPUT as usize + 1) / 64];
+        for &input in feed.map.iter().filter(|&&input| input != NO_INPUT) {
+            taken[input as usize / 64] |= 1 << (input % 64);
+        }
+        for (other, _) in self
+            .feeds
+            .iter_mut()
+            .zip(&self.feed_slots)
+            .filter(|&(_, &other)| other != slot)
+        {
+            for input in other.map.iter_mut() {
+                let named =
+                    *input != NO_INPUT && (taken[*input as usize / 64] & (1 << (*input % 64))) != 0;
+                if named {
+                    *input = NO_INPUT;
+                }
+            }
+        }
+        match self.feed_slots.iter().position(|&s| s == slot) {
+            Some(at) => {
+                let old = std::mem::replace(&mut self.feeds[at], feed);
+                back.give(Returned::Feed(old));
+            }
+            // One feed a slot: within the room allocated.
+            None => {
+                self.feeds.push(feed);
+                self.feed_slots.push(slot);
+            }
+        }
+    }
+
+    /// The sends in `new` take slots `0..len` and every other slot is
+    /// emptied. Each send let go of is handed back, in slot order, then
+    /// `new`, holding any past the capacity: nothing grows.
+    fn replace_sends(&mut self, mut new: Vec<S>, back: &mut HandBack<S>) {
+        let take = new.len().min(self.sends.len());
+        let mut incoming = new.drain(..take);
+        for place in &mut self.sends {
+            if let Some(old) = std::mem::replace(place, incoming.next()) {
+                back.give(Returned::Send(old));
+            }
+        }
+        drop(incoming);
+        for counters in &self.shared.sends {
+            counters.sent.store(0, Ordering::Relaxed);
+        }
+        back.give(Returned::Sends(new));
+    }
+
+    fn unfeed(&mut self, slot: usize, back: &mut HandBack<S>) {
         if let Some(at) = self.feed_slots.iter().position(|&s| s == slot) {
             self.feed_slots.swap_remove(at);
             let feed = self.feeds.swap_remove(at);
@@ -653,15 +749,9 @@ impl<C: CardIo> Engine<C> {
                     .fetch_add(too_wide as u64, Ordering::Relaxed);
             }
             for (feed, &slot) in self.feeds.iter().zip(&self.feed_slots) {
-                let end = feed.first_channel + feed.channels;
-                if end > inputs {
-                    continue;
+                if let Some(peak) = self.shared.receive_peaks.get(slot) {
+                    raise_peak(peak, feed.peak(block, inputs));
                 }
-                let peak = block
-                    .chunks_exact(inputs)
-                    .flat_map(|row| &row[feed.first_channel..end])
-                    .fold(0f32, |p, s| p.max(s.abs()));
-                raise_peak(&self.shared.receive_peaks[slot], peak);
             }
             self.card.write_input(from, block)?;
             from += n as u64;
@@ -759,6 +849,55 @@ impl PacketSource for Cut<'_> {
     }
 }
 
+#[cfg(target_os = "macos")]
+/// A send as the real-time loop drives it.
+pub trait Sending {
+    /// The card outputs it sends: the first (from 0), and how many.
+    fn outputs(&self) -> (usize, usize);
+    /// Sends what is due, its packets cut by `cut` (the first send of a
+    /// pass waits for its packet's time); gives how many it has sent.
+    fn send_next(&mut self, cut: &mut Cut<'_>) -> u64;
+}
+
+#[cfg(target_os = "macos")]
+impl<C: CardIo, S: Sending> Engine<C, S> {
+    /// Whether any slot holds a send.
+    pub fn sending(&self) -> bool {
+        self.sends.iter().any(Option::is_some)
+    }
+
+    /// Drives each slot's send once, in slot order.
+    pub fn send_all(&mut self) {
+        for (send, counters) in self.sends.iter_mut().zip(&self.shared.sends) {
+            let Some(send) = send else {
+                continue;
+            };
+            let (first_channel, channels) = send.outputs();
+            let mut cut = Cut {
+                line: &self.line,
+                history: &self.history,
+                first_channel,
+                channels,
+                counters,
+            };
+            let sent = send.send_next(&mut cut);
+            counters.sent.store(sent, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Sending for SendSlot {
+    fn outputs(&self) -> (usize, usize) {
+        (self.first_channel, self.channels)
+    }
+
+    fn send_next(&mut self, cut: &mut Cut<'_>) -> u64 {
+        self.session.send_next(cut);
+        self.session.sent()
+    }
+}
+
 /// One send on the real-time thread.
 // Its channels are read by the real-time loop, which is macOS only.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -810,13 +949,13 @@ fn enter_real_time(shared: &Shared) {
 
 #[cfg(target_os = "macos")]
 /// The real-time thread: runs the engine each millisecond until told to
-/// stop or the card is lost. Sends are dropped here, after it leaves
-/// real-time scheduling, so their announcements are withdrawn; the engine,
-/// holding the card and the feeds, is handed back to be dropped by the
-/// caller.
+/// stop or the card is lost. `sends` take the first send slots before it
+/// starts. Sends are dropped here, after it leaves real-time scheduling, so
+/// their announcements are withdrawn; the engine, holding the card and the
+/// feeds, is handed back to be dropped by the caller.
 pub fn run_engine(
     mut engine: Engine<RtCard>,
-    mut sends: Vec<SendSlot>,
+    sends: Vec<SendSlot>,
     commands: Receiver<ToEngine>,
     mut back: HandBack,
     needs: (u32, u32),
@@ -824,11 +963,12 @@ pub fn run_engine(
     let shared = engine.shared.clone();
     let (numer, denom) = timebase();
     let ticks_per_second = 1e9 * denom as f64 / numer as f64;
+    engine.command(ToEngine::Sends(sends), &mut back);
     enter_real_time(&shared);
     let mut next_tick = local_now_ns() + TICK_NS;
     while !shared.stop.load(Ordering::Relaxed) {
-        take_commands(&mut engine, &mut sends, &commands, &mut back);
-        if sends.is_empty() {
+        take_commands(&mut engine, &commands, &mut back);
+        if !engine.sending() {
             net::sleep_until(next_tick);
             next_tick += TICK_NS;
             let now = local_now_ns();
@@ -838,11 +978,7 @@ pub fn run_engine(
         } else {
             // The first send waits for its packet's time; the rest are due
             // at the same moment.
-            for (send, counters) in sends.iter_mut().zip(&shared.sends) {
-                let mut cut = engine.cut(send.first_channel, send.channels, counters);
-                send.session.send_next(&mut cut);
-                counters.sent.store(send.session.sent(), Ordering::Relaxed);
-            }
+            engine.send_all();
         }
         if engine.tick(local_now_ns()).is_err() {
             if let Some(stopped) = reattach(&mut engine, needs, &shared) {
@@ -859,18 +995,18 @@ pub fn run_engine(
         shared.card_idle.store(idle, Ordering::Relaxed);
     }
     leave_real_time();
-    drop(sends);
+    for send in &mut engine.sends {
+        drop(send.take());
+    }
     drop(back);
     engine
 }
 
 #[cfg(target_os = "macos")]
 /// Carries out the main thread's commands, as long as everything handed
-/// back has gone (see [`HandBack`]); new sends replace `sends`, and count
-/// their packets from 0.
+/// back has gone (see [`HandBack`]). New sends count their packets from 0.
 fn take_commands<C: CardIo, S>(
-    engine: &mut Engine<C>,
-    sends: &mut Vec<S>,
+    engine: &mut Engine<C, S>,
     commands: &Receiver<ToEngine<S>>,
     back: &mut HandBack<S>,
 ) {
@@ -878,16 +1014,7 @@ fn take_commands<C: CardIo, S>(
         let Ok(command) = commands.try_recv() else {
             return;
         };
-        match command {
-            ToEngine::Sends(new) => {
-                let old = std::mem::replace(sends, new);
-                for counters in &engine.shared.sends {
-                    counters.sent.store(0, Ordering::Relaxed);
-                }
-                back.give(Returned::Sends(old));
-            }
-            command => engine.command(command, back),
-        }
+        engine.command(command, back);
     }
 }
 
@@ -953,13 +1080,13 @@ impl Session for ReceiveSession {
     /// Its width is the stream's, which equals the range's (checked before
     /// it started).
     fn feed(&self, range: Span) -> InputFeed {
-        InputFeed {
-            first_channel: (range.first - 1) as usize,
-            channels: range.size as usize,
-            reader: self.reader(),
-            media: self.media(),
-            delay_frames: self.read_behind_frames().max(LEAST_DELAY),
-        }
+        InputFeed::span(
+            (range.first - 1) as usize,
+            range.size as usize,
+            self.reader(),
+            self.media(),
+            self.read_behind_frames().max(LEAST_DELAY),
+        )
     }
 }
 
@@ -1081,13 +1208,14 @@ mod tests {
         (frame % 1_000_000) as f32 + 1.0 + channel as f32 * 0.25
     }
 
-    /// A received sample, by RTP timestamp and channel; never zero.
+    /// A received sample, by RTP timestamp and channel; never zero, and
+    /// each channel's apart from the others'.
     fn value(ts: u32, channel: usize) -> f32 {
         let v = (ts % 100_000) as f32 + 1.0;
-        if channel == 0 {
-            v
-        } else {
-            -v
+        match channel {
+            0 => v,
+            1 => -v,
+            _ => v + channel as f32 * 1_000_000.0,
         }
     }
 
@@ -1103,14 +1231,21 @@ mod tests {
     struct Sender {
         writer: RingWriter,
         media: MediaClock,
+        channels: usize,
         next: Option<u32>,
     }
 
     impl Sender {
+        /// Two channels.
         fn new(writer: RingWriter, media: MediaClock) -> Sender {
+            Sender::wide(writer, media, 2)
+        }
+
+        fn wide(writer: RingWriter, media: MediaClock, channels: usize) -> Sender {
             Sender {
                 writer,
                 media,
+                channels,
                 next: None,
             }
         }
@@ -1120,10 +1255,11 @@ mod tests {
             let head = self.media.timestamp_at(model.ptp_ns(now));
             let from = *self.next.get_or_insert(head.wrapping_sub(4_800));
             let frames = head.wrapping_sub(from);
+            let channels = self.channels;
             let samples: Vec<f32> = (0..frames)
                 .flat_map(|i| {
                     let ts = from.wrapping_add(i);
-                    [value(ts, 0), value(ts, 1)]
+                    (0..channels).map(move |c| value(ts, c))
                 })
                 .collect();
             self.writer.put(from, &samples);
@@ -1131,20 +1267,30 @@ mod tests {
         }
     }
 
-    struct Bench {
-        engine: Engine<FakeCard>,
+    struct Bench<S = SendSlot> {
+        engine: Engine<FakeCard, S>,
         shared: Arc<Shared>,
-        back: HandBack,
-        returned: Receiver<Returned>,
+        back: HandBack<S>,
+        returned: Receiver<Returned<S>>,
         now: i64,
     }
 
     impl Bench {
         fn new(clock: Clock, receives: usize, sends: usize) -> Bench {
-            let shared = Arc::new(Shared::new(receives, sends));
-            let engine = Engine::new(FakeCard::new(6, 4), clock, receives, shared.clone());
+            let capacity = Capacity {
+                feeds: receives,
+                sends,
+            };
+            Bench::on(FakeCard::new(6, 4), clock, capacity)
+        }
+    }
+
+    impl<S> Bench<S> {
+        fn on(card: FakeCard, clock: Clock, capacity: Capacity) -> Bench<S> {
+            let shared = Arc::new(Shared::new(capacity));
+            let engine = Engine::new(card, clock, capacity, shared.clone());
             let (back, returned) = sync_channel(16);
-            let back = HandBack::new(back, receives);
+            let back = HandBack::new(back, capacity);
             Bench {
                 engine,
                 shared,
@@ -1176,8 +1322,32 @@ mod tests {
             panic!("never locked");
         }
 
-        fn command(&mut self, command: ToEngine) {
+        fn command(&mut self, command: ToEngine<S>) {
             self.engine.command(command, &mut self.back);
+        }
+
+        /// Every card input frame written since last asked, in order.
+        fn rows(&self) -> Vec<(u64, Vec<f32>)> {
+            let inputs = self.engine.card.channels().0;
+            self.engine
+                .card
+                .take_writes()
+                .into_iter()
+                .flat_map(|(first, samples)| {
+                    samples
+                        .chunks_exact(inputs)
+                        .enumerate()
+                        .map(|(i, row)| (first + i as u64, row.to_vec()))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        }
+
+        /// The RTP timestamp a feed on `media` read at 480 frames behind is
+        /// heard at card frame `frame`.
+        fn heard(&self, frame: u64, media: MediaClock) -> u32 {
+            let media_frame = self.engine.line.media_frame(frame as i64).unwrap();
+            media.timestamp(media_frame).wrapping_sub(480)
         }
     }
 
@@ -1186,13 +1356,7 @@ mod tests {
         reader: paradiso::ring::RingReader,
         media: MediaClock,
     ) -> InputFeed {
-        InputFeed {
-            first_channel,
-            channels: 2,
-            reader,
-            media,
-            delay_frames: 480,
-        }
+        InputFeed::span(first_channel, 2, reader, media, 480)
     }
 
     /// Every write is the next stretch of frames: forward, each frame once.
@@ -1310,7 +1474,7 @@ mod tests {
             match item {
                 Returned::Feed(_) => feeds += 1,
                 Returned::Clock(_) => clocks += 1,
-                Returned::Sends(_) => unreachable!(),
+                Returned::Sends(_) | Returned::Send(_) => unreachable!(),
             }
         }
         assert_eq!((feeds, clocks), (1, 1));
@@ -1355,39 +1519,50 @@ mod tests {
     #[test]
     fn no_command_is_dropped_or_reordered_when_the_queue_is_full() {
         let (to, from) = sync_channel(2);
-        let mut outbox: Outbox = Outbox::new();
-        for slot in 0..5 {
-            outbox.push(ToEngine::Unfeed(slot));
-        }
+        let mut outbox: Outbox<u8> = Outbox::new();
+        outbox.push(ToEngine::Unfeed(0));
+        outbox.push(ToEngine::Send { slot: 1, send: 7 });
+        outbox.push(ToEngine::Unsend(2));
+        outbox.push(ToEngine::Unfeed(3));
+        outbox.push(ToEngine::Send { slot: 4, send: 8 });
+        // Each command, by the slot it names.
+        let take = |got: &mut Vec<usize>| {
+            while let Ok(command) = from.try_recv() {
+                got.push(match command {
+                    ToEngine::Unfeed(slot) | ToEngine::Unsend(slot) => slot,
+                    ToEngine::Send { slot, .. } => slot,
+                    _ => unreachable!(),
+                });
+            }
+        };
         outbox.flush(&to);
         let mut got = Vec::new();
-        while let Ok(ToEngine::Unfeed(slot)) = from.try_recv() {
-            got.push(slot);
-        }
+        take(&mut got);
         assert_eq!(got, [0, 1]);
         assert_eq!(outbox.pending.len(), 3);
         // Later passes send the rest, in order, as room is made.
         outbox.flush(&to);
-        while let Ok(ToEngine::Unfeed(slot)) = from.try_recv() {
-            got.push(slot);
-        }
+        take(&mut got);
         outbox.flush(&to);
-        while let Ok(ToEngine::Unfeed(slot)) = from.try_recv() {
-            got.push(slot);
-        }
+        take(&mut got);
         assert_eq!(got, [0, 1, 2, 3, 4]);
         assert_eq!(outbox.pending.len(), 0);
     }
 
     #[test]
     fn the_queues_hold_everything_one_pass_can_send_and_hand_back() {
-        for receives in [0, 1, 16, 256] {
-            let (commands, back) = queue_sizes(receives);
-            // A takeover: a clock, the sends, and a feed for every receive.
-            assert!(commands >= receives + 2);
-            // Between two drains: two queues' worth of commands each handing
-            // one item back, every feed that was on the card, the old clock.
-            assert!(back > 2 * commands + receives);
+        for feeds in [0, 1, 16, 256] {
+            for sends in [0, 1, 16, 256] {
+                let (commands, back) = queue_sizes(Capacity { feeds, sends });
+                // A takeover (a clock, the sends, a feed for every slot), or
+                // a command for every slot.
+                assert!(commands >= feeds + 2);
+                assert!(commands >= feeds + sends);
+                // Between two drains: two queues' worth of commands each
+                // handing one item back, every feed that was on the card and
+                // the old clock, every send and their list.
+                assert!(back > 2 * commands + feeds.max(sends) + 1);
+            }
         }
     }
 
@@ -1429,7 +1604,7 @@ mod tests {
         });
         // The old feed is handed back; the slot holds the new one alone.
         match bench.returned.try_recv() {
-            Ok(Returned::Feed(old)) => assert_eq!(old.first_channel, 0),
+            Ok(Returned::Feed(old)) => assert_eq!(*old.map, [0, 1]),
             _ => panic!("the old feed is handed back"),
         }
         assert!(bench.returned.try_recv().is_err());
@@ -1450,14 +1625,18 @@ mod tests {
 
     #[test]
     fn what_cannot_be_handed_back_is_kept_and_no_command_taken_until_it_is() {
-        let shared = Arc::new(Shared::new(3, 0));
-        let mut engine = Engine::new(FakeCard::new(6, 4), Clock::None, 3, shared);
+        let capacity = Capacity { feeds: 3, sends: 3 };
+        let shared = Arc::new(Shared::new(capacity));
+        let mut engine = Engine::new(FakeCard::new(6, 4), Clock::None, capacity, shared);
         // A main thread that stalled: the queue back has room for one.
         let (back, returned) = sync_channel(1);
-        let mut back: HandBack<()> = HandBack::new(back, 3);
+        let mut back: HandBack<u8> = HandBack::new(back, capacity);
         let room = back.kept.capacity();
         assert!(room > 3, "room for the old clock and every feed");
         let (to, commands) = sync_channel(16);
+        to.try_send(ToEngine::Send { slot: 1, send: 7 })
+            .ok()
+            .unwrap();
         for slot in 0..3 {
             to.try_send(ToEngine::Feed {
                 slot,
@@ -1471,43 +1650,68 @@ mod tests {
             .ok()
             .unwrap();
         to.try_send(ToEngine::Unfeed(0)).ok().unwrap();
-        let mut sends: Vec<()> = Vec::new();
-        take_commands(&mut engine, &mut sends, &commands, &mut back);
+        to.try_send(ToEngine::Unsend(1)).ok().unwrap();
+        take_commands(&mut engine, &commands, &mut back);
         assert_eq!(engine.feeds.len(), 0);
         assert_eq!(back.kept.len(), 3);
         // Kept without allocating, and the next command waits.
         assert_eq!(back.kept.capacity(), room);
-        take_commands(&mut engine, &mut sends, &commands, &mut back);
+        take_commands(&mut engine, &commands, &mut back);
         assert_eq!(back.kept.len(), 3);
+        assert_eq!(engine.sends, [None, Some(7), None]);
         let mut got = Vec::new();
         for _ in 0..10 {
             if let Ok(item) = returned.try_recv() {
-                got.push(matches!(item, Returned::Clock(_)));
+                got.push(match item {
+                    Returned::Clock(_) => "clock",
+                    Returned::Feed(_) => "feed",
+                    Returned::Send(7) => "send 7",
+                    _ => "other",
+                });
             }
-            take_commands(&mut engine, &mut sends, &commands, &mut back);
+            take_commands(&mut engine, &commands, &mut back);
         }
-        // Nothing dropped, in order: the clock, then the three feeds.
-        assert_eq!(got, [true, false, false, false]);
+        // Nothing dropped, in order: the clock, then the three feeds, then
+        // (the Unfeed having handed back nothing) the send stopped.
+        assert_eq!(got, ["clock", "feed", "feed", "feed", "send 7"]);
         assert!(back.kept.is_empty());
-        // Then the Unfeed was taken (with no feed on the card, nothing back).
+        assert_eq!(engine.sends, [None, None, None]);
         assert!(commands.try_recv().is_err());
         assert!(returned.try_recv().is_err());
     }
 
     #[test]
     fn new_sends_count_from_zero() {
-        let shared = Arc::new(Shared::new(0, 1));
-        shared.sends[0].sent.store(5_000, Ordering::Relaxed);
-        let mut engine = Engine::new(FakeCard::new(6, 4), Clock::None, 0, shared.clone());
-        let (back, returned) = sync_channel(4);
-        let mut back: HandBack<u8> = HandBack::new(back, 0);
+        let capacity = Capacity { feeds: 0, sends: 2 };
+        let shared = Arc::new(Shared::new(capacity));
+        let mut engine = Engine::new(FakeCard::new(6, 4), Clock::None, capacity, shared.clone());
+        let (back, returned) = sync_channel(8);
+        let mut back: HandBack<u8> = HandBack::new(back, capacity);
         let (to, commands) = sync_channel(4);
-        let mut sends = vec![1u8];
+        to.try_send(ToEngine::Sends(vec![1u8])).ok().unwrap();
+        take_commands(&mut engine, &commands, &mut back);
+        assert_eq!(engine.sends, [Some(1), None]);
+        assert!(matches!(returned.try_recv(), Ok(Returned::Sends(v)) if v.is_empty()));
+        shared.sends[0].sent.store(5_000, Ordering::Relaxed);
+        shared.sends[1].sent.store(6_000, Ordering::Relaxed);
         to.try_send(ToEngine::Sends(vec![2u8])).ok().unwrap();
-        take_commands(&mut engine, &mut sends, &commands, &mut back);
-        assert_eq!(sends, [2]);
+        take_commands(&mut engine, &commands, &mut back);
+        assert_eq!(engine.sends, [Some(2), None]);
         assert_eq!(shared.sends[0].sent.load(Ordering::Relaxed), 0);
-        assert!(matches!(returned.try_recv(), Ok(Returned::Sends(old)) if old == [1]));
+        assert_eq!(shared.sends[1].sent.load(Ordering::Relaxed), 0);
+        // The old send, then the list it came in, emptied.
+        assert!(matches!(returned.try_recv(), Ok(Returned::Send(1))));
+        assert!(matches!(returned.try_recv(), Ok(Returned::Sends(v)) if v.is_empty()));
+        // A send put in a slot counts from 0 too, and leaves the others.
+        shared.sends[0].sent.store(5_000, Ordering::Relaxed);
+        to.try_send(ToEngine::Send { slot: 1, send: 3 })
+            .ok()
+            .unwrap();
+        take_commands(&mut engine, &commands, &mut back);
+        assert_eq!(engine.sends, [Some(2), Some(3)]);
+        assert_eq!(shared.sends[0].sent.load(Ordering::Relaxed), 5_000);
+        assert_eq!(shared.sends[1].sent.load(Ordering::Relaxed), 0);
+        assert!(returned.try_recv().is_err());
     }
 
     #[test]
@@ -1583,7 +1787,7 @@ mod tests {
     #[test]
     fn card_time_reads_that_give_up_neither_resync_nor_unlock_the_line() {
         let resyncs = |as_zeros: bool| {
-            let shared = Arc::new(Shared::new(0, 0));
+            let shared = Arc::new(Shared::new(Capacity::default()));
             let card = FlakyCard {
                 card: FakeCard::new(6, 4),
                 tries: Cell::new(0),
@@ -1595,7 +1799,12 @@ mod tests {
                 as_zeros,
             };
             card.last.set(card.card_time());
-            let mut engine = Engine::new(card, Clock::Fixed(model(0.0)), 0, shared.clone());
+            let mut engine: Engine<FlakyCard> = Engine::new(
+                card,
+                Clock::Fixed(model(0.0)),
+                Capacity::default(),
+                shared.clone(),
+            );
             let mut now = START;
             let mut locked_at = None;
             for ms in 0..20_000 {
@@ -1651,5 +1860,215 @@ mod tests {
         assert_eq!(bench.shared.resyncs.load(Ordering::Relaxed), 0);
         let writes = bench.engine.card.take_writes();
         assert!(writes.iter().any(|(_, s)| s.iter().any(|&v| v != 0.0)));
+    }
+    #[test]
+    fn a_feed_lands_on_the_inputs_its_map_names() {
+        let model = model(10e-6);
+        let capacity = Capacity { feeds: 1, sends: 0 };
+        let mut bench: Bench = Bench::on(FakeCard::new(8, 4), Clock::Fixed(model), capacity);
+        let (writer, reader) = ring(4, 48_000);
+        let mut sender = Sender::wide(writer, MEDIA, 4);
+        let mut feed = InputFeed::span(0, 4, reader, MEDIA, 480);
+        feed.map = Box::new([5, NO_INPUT, 0, 2]);
+        bench.command(ToEngine::Feed { slot: 0, feed });
+        bench.settle(Some((&mut sender, &model)));
+        bench.rows();
+        bench.run(100, Some((&mut sender, &model)));
+        let rows = bench.rows();
+        assert!(!rows.is_empty());
+        for (frame, row) in rows {
+            let ts = bench.heard(frame, MEDIA);
+            let (one, three, four) = (value(ts, 0), value(ts, 2), value(ts, 3));
+            let want = [three, 0.0, four, 0.0, 0.0, one, 0.0, 0.0];
+            assert_eq!(row, want, "card frame {frame}");
+        }
+        assert!(take_peak(&bench.shared.receive_peaks[0]) > 0.0);
+    }
+
+    #[test]
+    fn a_later_feed_takes_only_the_inputs_it_names() {
+        let model = model(0.0);
+        let capacity = Capacity { feeds: 2, sends: 0 };
+        let mut bench: Bench = Bench::on(FakeCard::new(8, 4), Clock::Fixed(model), capacity);
+        let media_b = MediaClock {
+            sample_rate: 48_000,
+            offset: 50_000,
+        };
+        let (wa, ra) = ring(4, 48_000);
+        let (wb, rb) = ring(4, 48_000);
+        let mut a = Sender::wide(wa, MEDIA, 4);
+        let mut b = Sender::wide(wb, media_b, 4);
+        bench.command(ToEngine::Feed {
+            slot: 0,
+            feed: InputFeed::span(0, 4, ra, MEDIA, 480),
+        });
+        bench.command(ToEngine::Feed {
+            slot: 1,
+            feed: InputFeed::span(2, 4, rb, media_b, 480),
+        });
+        // Nothing is handed back: A keeps its slot, and the inputs B did
+        // not name.
+        assert!(bench.returned.try_recv().is_err());
+        assert_eq!(*bench.engine.feeds[0].map, [0, 1, NO_INPUT, NO_INPUT]);
+        assert_eq!(*bench.engine.feeds[1].map, [2, 3, 4, 5]);
+        for _ in 0..10_000 {
+            bench.now += MS;
+            a.run_to(&model, bench.now);
+            b.run_to(&model, bench.now);
+            bench.engine.tick(bench.now).unwrap();
+            if bench.shared.line_state.load(Ordering::Relaxed) == 2 {
+                break;
+            }
+        }
+        bench.rows();
+        for _ in 0..100 {
+            bench.now += MS;
+            a.run_to(&model, bench.now);
+            b.run_to(&model, bench.now);
+            bench.engine.tick(bench.now).unwrap();
+        }
+        let rows = bench.rows();
+        assert!(!rows.is_empty());
+        for (frame, row) in rows {
+            let (ts_a, ts_b) = (bench.heard(frame, MEDIA), bench.heard(frame, media_b));
+            let want = [
+                value(ts_a, 0),
+                value(ts_a, 1),
+                value(ts_b, 0),
+                value(ts_b, 1),
+                value(ts_b, 2),
+                value(ts_b, 3),
+                0.0,
+                0.0,
+            ];
+            assert_eq!(row, want, "card frame {frame}");
+        }
+    }
+
+    /// A send that cuts one packet a pass, from media frame `next` on, and
+    /// keeps what it cut.
+    #[derive(Debug, PartialEq)]
+    struct FakeSend {
+        name: u8,
+        first_channel: usize,
+        next: i64,
+        sent: u64,
+        cuts: Vec<(i64, Vec<f32>)>,
+    }
+
+    impl FakeSend {
+        fn new(name: u8, first_channel: usize, next: i64) -> FakeSend {
+            FakeSend {
+                name,
+                first_channel,
+                next,
+                sent: 0,
+                cuts: Vec::new(),
+            }
+        }
+    }
+
+    impl Sending for FakeSend {
+        fn outputs(&self) -> (usize, usize) {
+            (self.first_channel, 2)
+        }
+
+        fn send_next(&mut self, cut: &mut Cut<'_>) -> u64 {
+            let mut samples = vec![9.0f32; FRAMES_PER_PACKET as usize * 2];
+            let taken = cut.fill(self.next, &model(0.0), &MEDIA, &mut samples);
+            self.cuts.push((taken, samples));
+            self.next += FRAMES_PER_PACKET as i64;
+            self.sent += 1;
+            self.sent
+        }
+    }
+
+    #[test]
+    fn a_send_added_to_a_slot_leaves_the_other_sends_frames_untouched() {
+        let model = model(5e-6);
+        let capacity = Capacity { feeds: 0, sends: 3 };
+        // Slot 1's cuts, and what came back, with the commands or without.
+        let run = |commands: bool| {
+            let mut bench: Bench<FakeSend> =
+                Bench::on(FakeCard::new(6, 4), Clock::Fixed(model), capacity);
+            bench.settle(None);
+            bench.run(20, None);
+            let now = MEDIA.frame(model.ptp_ns(bench.now)) - 48;
+            bench.command(ToEngine::Sends(vec![
+                FakeSend::new(0, 0, now),
+                FakeSend::new(1, 2, now),
+            ]));
+            let mut back = Vec::new();
+            for ms in 0..200 {
+                if commands && ms == 100 {
+                    let now = MEDIA.frame(model.ptp_ns(bench.now)) - 48;
+                    bench.command(ToEngine::Send {
+                        slot: 2,
+                        send: FakeSend::new(2, 1, now),
+                    });
+                    bench.command(ToEngine::Unsend(0));
+                }
+                bench.run(1, None);
+                bench.engine.send_all();
+                while let Ok(item) = bench.returned.try_recv() {
+                    back.push(item);
+                }
+            }
+            let sends = std::mem::take(&mut bench.engine.sends);
+            (sends, back)
+        };
+        let (plain, plain_back) = run(false);
+        let (changed, back) = run(true);
+        let cuts = |sends: &[Option<FakeSend>], slot: usize| {
+            sends[slot].as_ref().map(|s| s.cuts.clone()).unwrap()
+        };
+        let slot_1 = cuts(&plain, 1);
+        assert_eq!(slot_1.len(), 200);
+        assert!(slot_1
+            .iter()
+            .all(|(_, samples)| samples.iter().all(|&s| s != 0.0)));
+        assert_eq!(cuts(&changed, 1), slot_1);
+        // Slot 2 sends from when it was added; slot 0 is empty.
+        assert_eq!(cuts(&changed, 2).len(), 100);
+        assert!(changed[0].is_none());
+        assert_eq!(bench_sent(&changed), [None, Some(200), Some(100)]);
+        // Each run handed back the emptied list; this one slot 0's send too,
+        // with the 100 packets it had cut.
+        assert!(matches!(&plain_back[..], [Returned::Sends(v)] if v.is_empty()));
+        match &back[..] {
+            [Returned::Sends(v), Returned::Send(old)] => {
+                assert!(v.is_empty());
+                assert_eq!((old.name, old.cuts.len()), (0, 100));
+            }
+            _ => panic!("the list, then slot 0's send"),
+        }
+    }
+
+    fn bench_sent(sends: &[Option<FakeSend>]) -> Vec<Option<u64>> {
+        sends.iter().map(|s| s.as_ref().map(|s| s.sent)).collect()
+    }
+
+    #[test]
+    fn a_slot_past_the_capacity_is_handed_back_unused() {
+        let capacity = Capacity { feeds: 1, sends: 1 };
+        let mut bench: Bench<u8> =
+            Bench::on(FakeCard::new(6, 4), Clock::Fixed(model(0.0)), capacity);
+        bench.command(ToEngine::Send { slot: 1, send: 4 });
+        assert!(matches!(bench.returned.try_recv(), Ok(Returned::Send(4))));
+        bench.command(ToEngine::Feed {
+            slot: 1,
+            feed: feed(0, ring(2, 4_800).1, MEDIA),
+        });
+        assert!(matches!(bench.returned.try_recv(), Ok(Returned::Feed(_))));
+        assert!(bench.returned.try_recv().is_err());
+        assert_eq!(bench.engine.sends, [None]);
+        assert!(bench.engine.feeds.is_empty() && bench.engine.feed_slots.is_empty());
+        // More sends than slots: the first takes the slot, the rest come back
+        // in their list, and the slots' table never grows.
+        bench.command(ToEngine::Sends(vec![1, 2, 3]));
+        assert_eq!(bench.engine.sends, [Some(1)]);
+        assert_eq!(bench.engine.sends.capacity(), 1);
+        assert!(matches!(bench.returned.try_recv(), Ok(Returned::Sends(v)) if v == [2, 3]));
+        assert!(bench.returned.try_recv().is_err());
     }
 }
