@@ -107,8 +107,10 @@ pub struct SendSpec {
     /// carries card output `outputs[k]`. At least one, each once, and no
     /// more than a stream has channels.
     pub outputs: Vec<u16>,
-    /// Unused in this build: the library's sends take their session id
-    /// from their name.
+    /// The number that identifies the stream's session (the `o=` line),
+    /// 1 to `u32::MAX`, kept by the host so that a send opened again is the
+    /// same session to receivers. `None`: one settled by the sender's
+    /// address and the stream's name.
     pub session_id: Option<u64>,
 }
 

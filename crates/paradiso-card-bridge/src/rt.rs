@@ -3276,15 +3276,12 @@ mod tests {
         let group = Ipv4Addr::new(239, 69, 0, 1);
         let receiver = net::open_receiver(group, 0, lo, true).unwrap();
         let port = receiver.local_addr().unwrap().port();
+        let mut config = SendConfig::new("Prime check", 2);
+        config.destination = Some(group);
+        config.port = port;
         let session = SendSession::open(
             lo,
-            SendConfig {
-                name: "Prime check".into(),
-                destination: Some(group),
-                port,
-                channels: 2,
-                domain: 0,
-            },
+            config,
             None,
             ClockModel::fixed(local_now_ns(), net::system_tai_ns()),
         )

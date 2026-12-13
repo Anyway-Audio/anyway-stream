@@ -1,6 +1,6 @@
 [package]
 name = "paradiso-card-layout"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 edition = "2021"
 license = "MPL-2.0"
 description = "Shared-memory layout of the Paradiso virtual sound card"

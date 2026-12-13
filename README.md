@@ -9,14 +9,37 @@ Licensed under the [Mozilla Public License 2.0](LICENSE) (releases up to
 `0.1.0-alpha.2` were MIT or Apache-2.0); see "Licence" at the end.
 
 On crates.io as alpha releases while it is tested against hardware; expect
-the interfaces to change. The library: `paradiso = "0.1.0-alpha.3"`.
+the interfaces to change. The library: `paradiso = "0.1.0-alpha.4"`
+(with `paradiso-audio` 0.1.0-alpha.4; `paradiso-proto` is unchanged at
+0.1.0-alpha.3).
 
-The command: `cargo install paradiso-cli@0.1.0-alpha.3`, or build it from
+The command: `cargo install paradiso-cli@0.1.0-alpha.4`, or build it from
 this repository with `cargo build --release -p paradiso-cli` (the program
-is `target/release/paradiso`). The alpha.2 command on crates.io no longer
-installs: it picks up the alpha.3 library and does not compile. The
-project's own crates are now held to exact versions, so from the next
-release on a later library cannot break an earlier command this way.
+is `target/release/paradiso`). The project's own crates are held to exact
+versions, so a later library cannot break an earlier command.
+
+What changed in 0.1.0-alpha.4, for a user of the library:
+
+- Breaking: `SendConfig` is non-exhaustive and is made with
+  `SendConfig::new(name, channels)` (the group and session id derived as
+  before, port 5004, PTP domain 0), then changed field by field. It has a
+  new field, `session_id`: a caller that keeps one keeps its stream's
+  session across restarts from the same address.
+- Breaking: `SendSession::open` refuses a PTP clock that is not locked,
+  or that follows another domain than the stream asks for
+  (`send_session::check_clock`). `SendError` is non-exhaustive, with new
+  reasons for these, for a session id of 0 or past 32 bits, and for a
+  capture source that cannot read its buffer.
+- `SendSession::leave_announced` lets a stream go without withdrawing it,
+  for a newer session of the same stream that replaces it.
+- `capture::CaptureSource` sends a pick of a sound device's input
+  channels, in the order picked; `paradiso_audio::Input` captures every
+  channel of an input device for it. `paradiso send --input` uses them,
+  with unchanged output.
+- `net::link_kind` says whether the interface holding an address is on
+  Wi-Fi, wired, absent or unknown, following bridges, bonds and VLANs
+  down to the device on Linux.
+- `PtpService::domain`; `CaptureReader` is `Clone`.
 
 | Crate | What it is |
 |---|---|

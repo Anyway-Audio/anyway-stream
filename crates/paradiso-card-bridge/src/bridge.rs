@@ -69,19 +69,13 @@ pub fn open_send(
     let outputs = send_outputs(&spec.name, &spec.outputs, MOST_CHANNELS)
         .map_err(|error| error.to_string())?;
     let channels = outputs.len();
-    let session = SendSession::open(
-        interface,
-        SendConfig {
-            name: spec.name.clone(),
-            destination: spec.destination,
-            port: spec.port,
-            channels: channels as u16,
-            domain,
-        },
-        ptp,
-        model,
-    )
-    .map_err(|error| error.to_string())?;
+    let mut config = SendConfig::new(spec.name.clone(), channels as u16);
+    config.destination = spec.destination;
+    config.port = spec.port;
+    config.domain = domain;
+    config.session_id = spec.session_id;
+    let session =
+        SendSession::open(interface, config, ptp, model).map_err(|error| error.to_string())?;
     let description = session.stream().clone();
     Ok((SendSlot::new(session, outputs), description))
 }
