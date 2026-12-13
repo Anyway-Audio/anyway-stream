@@ -224,6 +224,12 @@ pub enum BridgeError {
     },
     /// A send could not be opened.
     Send(String),
+    /// The card was asked for (inputs, outputs) `asked`, fewer than the
+    /// feeds and sends need on one side or both.
+    TooSmall {
+        asked: (u32, u32),
+        needs: (u32, u32),
+    },
 }
 
 impl fmt::Display for BridgeError {
@@ -245,6 +251,11 @@ impl fmt::Display for BridgeError {
                 *input as u32 + 1
             ),
             BridgeError::Send(error) => write!(f, "the send could not open: {error}"),
+            BridgeError::TooSmall { asked, needs } => write!(
+                f,
+                "a card of {} in, {} out is too small: the feeds and sends need {} in, {} out",
+                asked.0, asked.1, needs.0, needs.1
+            ),
         }
     }
 }
@@ -320,6 +331,16 @@ fn grown(card: (usize, usize), wants: (usize, usize)) -> Option<(u32, u32)> {
     // The card has at least 2 each way.
     let side = |now: usize, wants: usize| now.max(wants).clamp(2, MOST_CHANNELS) as u32;
     Some((side(card.0, wants.0), side(card.1, wants.1)))
+}
+
+/// Whether a host may size the card to `asked` (inputs, outputs) while
+/// the feeds and sends need `needs`: [`BridgeError::TooSmall`] below them
+/// on either side.
+pub fn holds_needs(asked: (u32, u32), needs: (u32, u32)) -> Result<(), BridgeError> {
+    if asked.0 < needs.0 || asked.1 < needs.1 {
+        return Err(BridgeError::TooSmall { asked, needs });
+    }
+    Ok(())
 }
 
 /// What the card's clock is doing, from the real-time thread's line state
@@ -419,6 +440,31 @@ mod tests {
             Err(BridgeError::SendOutputs)
         );
         assert_eq!(grow_for_send((16, 8), &[]), Err(BridgeError::SendOutputs));
+    }
+
+    #[test]
+    fn a_host_may_not_size_the_card_below_the_needs() {
+        assert_eq!(holds_needs((16, 8), (16, 8)), Ok(()));
+        assert_eq!(holds_needs((32, 2), (10, 0)), Ok(()));
+        assert_eq!(holds_needs((2, 2), (0, 0)), Ok(()));
+        for asked in [(15, 8), (16, 7), (2, 2)] {
+            let refused = holds_needs(asked, (16, 8));
+            assert_eq!(
+                refused,
+                Err(BridgeError::TooSmall {
+                    asked,
+                    needs: (16, 8)
+                })
+            );
+        }
+        assert_eq!(
+            BridgeError::TooSmall {
+                asked: (8, 2),
+                needs: (10, 4)
+            }
+            .to_string(),
+            "a card of 8 in, 2 out is too small: the feeds and sends need 10 in, 4 out"
+        );
     }
 
     #[test]

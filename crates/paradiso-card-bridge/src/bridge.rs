@@ -40,8 +40,8 @@ use crate::rt::{
 };
 use crate::rules::{settle_why, CardClock, SettleTimer, Stopped};
 use crate::state::{
-    clock_state, grow_for_feed, grow_for_send, BridgeConfig, BridgeError, BridgeState, ClockPolicy,
-    Event, FeedId, FeedSpec, FeedState, SendId, SendSpec, SendState,
+    clock_state, grow_for_feed, grow_for_send, holds_needs, BridgeConfig, BridgeError, BridgeState,
+    ClockPolicy, Event, FeedId, FeedSpec, FeedState, SendId, SendSpec, SendState,
 };
 
 /// How often the main thread makes a pass.
@@ -335,7 +335,7 @@ impl Bridge {
     /// outputs kept), and the feeds and sends carry on once it is attached
     /// again. [`BridgeError::Full`] past the capacity, and
     /// [`BridgeError::Map`] for an input past the most the card can have
-    /// (256).
+    /// (256). The call may take up to 5 s when the card has to grow.
     pub fn add_feed(&self, spec: FeedSpec) -> Result<FeedId, BridgeError> {
         self.ask(|answer| Request::AddFeed(spec, answer))
     }
@@ -360,7 +360,8 @@ impl Bridge {
     /// [`Bridge::add_feed`]. [`BridgeError::Full`] past the capacity,
     /// [`BridgeError::SendOutputs`] for outputs that are not consecutive or
     /// past the most the card can have (256), and
-    /// [`BridgeError::Send`] for an open that failed.
+    /// [`BridgeError::Send`] for an open that failed. The call may take up
+    /// to 5 s when the card has to grow.
     pub fn add_send(&self, spec: SendSpec) -> Result<SendId, BridgeError> {
         self.ask(|answer| Request::AddSend(spec, answer))
     }
@@ -404,14 +405,16 @@ impl Bridge {
         self.shared.channels()
     }
 
-    /// Sizes the card, waiting (up to 5 s) for the change to land. A card
-    /// sized below what the feeds and sends need stops the bridge
-    /// ([`Stopped::Resized`]).
+    /// Sizes the card, waiting (up to 5 s) for the change to land.
+    /// [`BridgeError::TooSmall`] below what the feeds and sends need, and
+    /// the card is left as it is. (A card resized below them by another
+    /// program stops the bridge: [`Stopped::Resized`].)
     pub fn set_channels(&self, inputs: u32, outputs: u32) -> Result<(), BridgeError> {
         let want = (inputs as usize, outputs as usize);
         if self.channels() == want {
             return Ok(());
         }
+        holds_needs((inputs, outputs), self.shared.needs())?;
         control::set_channels(inputs, outputs).map_err(|e| BridgeError::Card(e.to_string()))?;
         let give_up = local_now_ns() + RESIZE_NS;
         while local_now_ns() < give_up {
