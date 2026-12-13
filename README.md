@@ -225,6 +225,22 @@ and not yet run against a real network):
   §10.4 (reconfirmation), IPv6/AAAA.
   The new `sd` module has `ServiceType`, `IfIndex`, `Transmit` and the
   mDNS port and group.
+- `responder::Responder`: a sans-IO multicast DNS responder for DNS-SD
+  services (RFC 6762/6763) over IPv4. It probes and defends the host
+  name and each instance name, renames on a conflict, announces,
+  answers (with additional records, NSEC, known-answer suppression,
+  QU and legacy unicast), and says goodbye (`withdraw`, `shutdown`).
+  Unicast replies are rate limited against reflection; conflicts are
+  paced by RFC 6762 §8.1 and a long-window rule per name. Every queue
+  is bounded by `ResponderLimits` (428 432 bytes at the defaults,
+  30 768 with `small()`), and no packet, limit or time makes it panic.
+  One stated departure from RFC 6762 §9: a name it holds stays answered
+  while a conflicting record is checked with fresh probes, and is given
+  up only if they are contested, so that a forged packet a second
+  cannot silence a host. Not done: RFC 6762 §7.3/§7.4 (duplicate
+  question and answer suppression), §7.2 in part, QU probes, §8.4's
+  update rate (the caller's), §17 fragmentation, several subtypes per
+  service, IPv6/AAAA.
 
 For a user of the `paradiso` command:
 

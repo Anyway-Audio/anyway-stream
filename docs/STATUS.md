@@ -225,6 +225,41 @@ new crate, `crates/paradiso-dns`, with its own version line
   observation of failures); also not done: §10.4 (reconfirmation),
   AAAA/IPv6. Nothing uses it yet, and
   it has not met a real network: only simulated responders in tests.
+- Responder (plan 5b, task 4, branch `dns-responder`):
+  `paradiso_dns::responder`, a sans-IO multicast DNS responder for
+  DNS-SD over IPv4 only.
+  - It probes, settles simultaneous probes, renames on a conflict,
+    announces, answers (additionals, NSEC, known answers, QU, legacy
+    unicast) and says goodbye (twice; `shutdown` for everything).
+  - Nothing naming the host goes out before the host name is won.
+  - Unicast is rate limited (20/s, 2/s per address) against reflection.
+  - Conflicts are paced by §8.1 (per host) and a long-window rule per
+    name.
+  - All state is bounded by `ResponderLimits` (428 432 bytes at the
+    defaults). Fuzzed: no panic from packets, limits or times.
+  - Stated departure from RFC 6762 §9: a held name stays answered while
+    a conflicting record is checked with fresh probes, and is given up
+    only if they are contested. Without this, one forged packet a second
+    left the host's address answered 1.5 % of the time; with it, 100 %.
+    The cost: a real owner is intruded on for at most about 750 ms, plus
+    up to 5 s if a check ran lately.
+  - Not done:
+    - RFC 6762 §7.3 and §7.4 (duplicate question and answer
+      suppression);
+    - §7.2 for merged askers;
+    - QU probes;
+    - §8.3's optional extra announcements;
+    - §8.4's update rate (the caller's);
+    - §17 fragmentation;
+    - several subtypes per service;
+    - IPv6/AAAA.
+  - Known costs, documented:
+    - a legacy resolver among a forged flood goes unanswered;
+    - an unrelated registration waits about 5.8 s while §8.1's host-wide
+      rule holds;
+    - an attacker under both rate rules gets about 18 probes a minute
+      from us.
+  - Nothing uses it yet; it has not met a real network.
 
 ## Next, in order
 

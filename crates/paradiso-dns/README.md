@@ -33,22 +33,53 @@ What it holds now:
   as `paradiso-proto` has offered them since its first release
   (`paradiso_proto::dns` is this module, re-exported), now read and
   written through `Message`.
-
-- `browser`: a DNS-SD browser as a state machine with no I/O and no
-  clock (time in milliseconds is passed in): it asks for a service
-  type's PTR records with the timing and known-answer suppression of
-  RFC 6762 §5.2 and §7.1, resolves each instance's SRV, TXT and A
-  records, refreshes them at 80-95 % of their TTL, follows goodbyes and
-  cache flushes (§10.1, §10.2), and reports each instance found, changed
-  or lost per interface. Everything it holds is bounded (`BrowseLimits`,
-  which states the worst case in bytes: 3.46 MB at the defaults, 54 KB
-  with `BrowseLimits::small()`), and a packet it refuses costs no more
-  than reading it.
 - `sd`: what the browser and the responder share: `ServiceType`,
   `IfIndex`, `Transmit`, `MDNS_PORT` and `MDNS_GROUP_V4`.
 
-Planned in the same crate: a responder with no I/O of its own, then a
-thread that drives both over sockets behind a `std` feature.
+Planned in the same crate: a thread that drives the browser and the
+responder over sockets, behind a `std` feature.
+
+## Browser
+
+`browser`: a DNS-SD browser as a state machine with no I/O and no clock
+(time in milliseconds is passed in). It asks for a service type's PTR
+records with the timing and known-answer suppression of RFC 6762 §5.2
+and §7.1, resolves each instance's SRV, TXT and A records, refreshes
+them at 80-95 % of their TTL, follows goodbyes and cache flushes
+(§10.1, §10.2), and reports each instance found, changed or lost per
+interface. Everything it holds is bounded (`BrowseLimits`, which states
+the worst case in bytes: 3.46 MB at the defaults, 54 KB with
+`BrowseLimits::small()`), and a packet it refuses costs no more than
+reading it.
+
+## Responder
+
+`responder`: a multicast DNS responder for DNS-SD services as a state
+machine with no I/O and no clock (time and packets are passed in).
+
+- It probes the host name and each instance name, settles simultaneous
+  probes, renames on a conflict ("Name (2)", `host-2.local`), announces,
+  and says goodbye (twice, and for everything at `shutdown`).
+- It answers with the additional records, delays, multicast rate limit,
+  known-answer suppression, unicast replies, legacy unicast and NSEC
+  that RFC 6762 and RFC 6763 ask for.
+- Nothing naming the host goes out before the host name is won.
+- IPv4 only.
+- Unicast replies are rate limited against reflection off forged
+  sources.
+- Conflicts are paced by §8.1's rule and a long-window rule per name.
+- Every queue is bounded (`ResponderLimits`, which states the worst
+  case in bytes: 428 432 at the defaults, 30 768 with
+  `ResponderLimits::small()`).
+- No packet, limit or time can make it panic (fuzzed).
+
+One stated departure from RFC 6762 §9: a name it holds stays answered
+while a conflicting record is checked with fresh probes. It is given
+up only if the probes are contested, so that one forged packet a
+second cannot silence a host. The module documentation gives the rule
+and its bound.
+
+Not met a real network yet, and nothing in Paradiso uses it yet.
 
 Alpha: expect the interface to change.
 
