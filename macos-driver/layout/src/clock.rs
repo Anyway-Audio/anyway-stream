@@ -14,26 +14,35 @@
 //! wanted by at most [`SLEW_PPM`] per period, so Core Audio sees a ramp, never
 //! a step. The frame count never jumps and never restarts.
 //!
-//! The rate changes only when the plug-in is asked for a zero timestamp and
-//! a period boundary has passed (an "advance"), by at most one slew step
-//! however many periods that advance stepped. The correction takes the
-//! number of periods `n` the last advance stepped as the number the new rate
-//! will be in force for, a span of `n * ZERO_PERIOD` frames, and is the
-//! smallest of three: the frame error removed over about a second but never
-//! more than half of it in one span; [`MAX_CORRECTION_PPM`]; and the brake,
-//! the most the slew limit can still take back, one step a span, before the
-//! error reaches zero. Running an offset `u` from the ratio for a span, then
-//! `u - s`, `u - 2s` and so on, the last step whatever is left (slew `s`),
-//! gains at most `span * (u * (u + s) / (2 s) + s / 8)` frames; an offset no
-//! larger than the one for which that equals the error can always be brought
-//! back to the ratio as the error closes, so the error does not overshoot.
-//! An offset of one step or less needs no staircase, so the brake allows at
-//! least that, and the other term keeps it under half the error a span.
-//! When advances come at a steady cadence of any number of periods, the loop
-//! settles without ringing (tests from every period to every 50). Before
-//! the card settles, a cadence that changes from one advance to the next
-//! (a longer gap than the one before) can overshoot by a few frames, after
-//! which it settles all the same. A target whose
+//! The rate is picked once a period, at each period boundary, from the
+//! frame error against the target's line at that boundary. The correction
+//! is the smallest of three: the frame error removed over about a second;
+//! [`MAX_CORRECTION_PPM`]; and the brake, the most the slew limit can still
+//! take back, one step a period, before the error reaches zero. Running an
+//! offset `u` from the ratio for a period, then `u - s`, `u - 2s` and so on,
+//! the last step whatever is left (slew `s`), gains at most
+//! `ZERO_PERIOD * (u * (u + s) / (2 s) + s / 8)` frames; an offset no larger
+//! than the one for which that equals the error can always be brought back
+//! to the ratio as the error closes, so the error does not overshoot. An
+//! offset of one step or less needs no staircase, so the brake allows at
+//! least that; the one-second term keeps it to a third of the error a
+//! period.
+//!
+//! The plug-in only runs when Core Audio asks for a zero timestamp, which
+//! need not be once a period. [`CardClock::advance`] steps every period that
+//! has ended since the last call one at a time, each at its own rate,
+//! picking each next rate as above, so for gaps of up to [`MAX_STEPS`]
+//! periods the card's timeline is identical, period for period, to one
+//! asked once a period, whatever the cadence of the calls (a test checks
+//! this against random gaps). A gap longer than that runs its oldest
+//! periods at the rate in force, as an idle card would; the loop then
+//! settles again. What Core Audio sees between calls is the last zero
+//! timestamp's line; after a gap of `k` periods with the rate moving, the
+//! new zero timestamp can lie off that line by up to
+//! `ZERO_PERIOD * s * k * (k - 1) / 2` frames (none for `k = 1`): the frame
+//! numbers stay whole periods and never go back, but the host time Core
+//! Audio had extrapolated for them is corrected. While IO runs Core Audio
+//! asks many times a period, so `k` is 1. A target whose
 //! ratio sits at the [`MAX_PPM`] limit leaves any phase error uncorrected, by
 //! design of the clamp.
 //!
@@ -63,6 +72,9 @@ pub const SLEW_PPM: f64 = 20.0;
 /// Most the rate may run away from the target's ratio to remove a phase
 /// error, in ppm.
 pub const MAX_CORRECTION_PPM: f64 = 100.0;
+/// Most periods [`CardClock::advance`] works out one at a time; the older
+/// periods of a longer gap run at the rate in force.
+pub const MAX_STEPS: u64 = 64;
 
 /// Time over which the frame error against the target is removed, once the
 /// other limits on the correction allow.
@@ -140,40 +152,32 @@ impl CardClock {
         self.ticks_per_second / (SAMPLE_RATE as f64 * self.rate)
     }
 
-    /// Steps over every whole period that ended at or before `now_ticks`, at
-    /// the rate in force, and picks the next period's rate from `target`.
+    /// Steps over every whole period that ended at or before `now_ticks` and
+    /// returns the latest zero timestamp at or before `now_ticks`.
     ///
-    /// Cadence: the rate moves at most [`SLEW_PPM`] per advance that crosses
-    /// a period boundary, however many periods it crossed, so never more
-    /// than that per period either; an idle gap is stepped at the rate in
-    /// force. The correction plans for the new rate to hold as many periods
-    /// as this advance stepped (see the module notes), so the loop is stable
-    /// whether Core Audio asks every period or every 50; with IO running it
-    /// asks many times a period.
-    /// Returns the latest zero timestamp at or before `now_ticks`. Constant
-    /// time however long since the last call.
+    /// Cadence: the periods are stepped one at a time, each at the rate in
+    /// force during it, and at each boundary the next period's rate is
+    /// picked from `target` (moved at most [`SLEW_PPM`]), exactly as if
+    /// `advance` had been called once in every period. So the loop behaves
+    /// the same however often Core Audio asks, for gaps of up to
+    /// [`MAX_STEPS`] periods: the result is identical, period for period.
+    /// To stay bounded on the real-time thread, a longer gap has its oldest
+    /// periods (all but the last `MAX_STEPS`) stepped in one go at the rate
+    /// in force, as an idle card would run, and only the rest one at a time.
+    /// At most about `2 * MAX_STEPS` iterations of float arithmetic however
+    /// long since the last call.
     pub fn advance(&mut self, now_ticks: u64, target: Option<ClockTarget>) -> CardTime {
-        let period = ZERO_PERIOD as f64 * self.ticks_per_frame();
-        if now_ticks > self.host {
-            let since = (now_ticks - self.host) as f64 - self.host_frac;
-            let mut n = (since / period).floor().max(0.0) as u64;
-            // Rounding must not put the zero timestamp after now.
-            while n > 0
-                && self
-                    .host
-                    .saturating_add((n as f64 * period + self.host_frac) as u64)
-                    > now_ticks
-            {
-                n -= 1;
+        let n = self.periods_by(now_ticks);
+        if n > MAX_STEPS {
+            self.step(n - MAX_STEPS);
+        }
+        // About MAX_STEPS are left; a rising rate can fit one or two more.
+        for _ in 0..2 * MAX_STEPS {
+            if self.periods_by(now_ticks) == 0 {
+                break;
             }
-            if n > 0 {
-                let span = n as f64 * period + self.host_frac;
-                let whole = span.floor();
-                self.host += whole as u64;
-                self.host_frac = span - whole;
-                self.frame += n * ZERO_PERIOD as u64;
-                self.rate = self.next_rate(target, n);
-            }
+            self.step(1);
+            self.rate = self.next_rate(target);
         }
         CardTime {
             host_ticks: self.host,
@@ -182,18 +186,48 @@ impl CardClock {
         }
     }
 
+    /// Whole periods, at the rate in force, from the latest zero timestamp
+    /// to `now_ticks`, never so many that the zero timestamp after them
+    /// would fall after `now_ticks`.
+    fn periods_by(&self, now_ticks: u64) -> u64 {
+        if now_ticks <= self.host {
+            return 0;
+        }
+        let period = ZERO_PERIOD as f64 * self.ticks_per_frame();
+        let since = (now_ticks - self.host) as f64 - self.host_frac;
+        let mut n = (since / period).floor().max(0.0) as u64;
+        // Rounding must not put the zero timestamp after now.
+        while n > 0
+            && self
+                .host
+                .saturating_add((n as f64 * period + self.host_frac) as u64)
+                > now_ticks
+        {
+            n -= 1;
+        }
+        n
+    }
+
+    /// Moves the zero timestamp `n` periods on at the rate in force.
+    fn step(&mut self, n: u64) {
+        let period = ZERO_PERIOD as f64 * self.ticks_per_frame();
+        let span = n as f64 * period + self.host_frac;
+        let whole = span.floor();
+        self.host += whole as u64;
+        self.host_frac = span - whole;
+        self.frame += n * ZERO_PERIOD as u64;
+    }
+
     /// The rate for the period starting at the current zero timestamp: the
-    /// rate in force moved at most `SLEW_PPM` toward the one wanted. `periods`
-    /// is how many periods this advance stepped: the correction takes it as
-    /// the number the new rate will be in force for.
-    fn next_rate(&self, target: Option<ClockTarget>, periods: u64) -> f64 {
+    /// rate in force moved at most `SLEW_PPM` toward the one wanted.
+    fn next_rate(&self, target: Option<ClockTarget>) -> f64 {
         let max = MAX_PPM * 1e-6;
         let slew = SLEW_PPM * 1e-6;
         let want = match target {
             Some(t) => {
                 let dt = (self.host as i128 - t.host_ticks as i128) as f64 + self.host_frac;
                 let line = t.frame + dt * t.ratio * SAMPLE_RATE as f64 / self.ticks_per_second;
-                t.ratio + correction(line - self.frame as f64, periods)
+                t.ratio + correction(line - self.frame as f64)
             }
             None => 1.0,
         };
@@ -210,24 +244,20 @@ impl CardClock {
 }
 
 /// The offset from the target's ratio that works off a frame error of
-/// `error` (positive: the card is behind the line), for a rate that will be
-/// in force for `periods` periods (at least 1) before the next change. NaN
-/// for a NaN error.
-fn correction(error: f64, periods: u64) -> f64 {
+/// `error` (positive: the card is behind the line), for a rate in force for
+/// one period. NaN for a NaN error.
+fn correction(error: f64) -> f64 {
     if error.is_nan() {
         return f64::NAN;
     }
     let s = SLEW_PPM * 1e-6;
     let e = error.abs();
-    // Frames between rate changes.
-    let span = periods.max(1) as f64 * ZERO_PERIOD as f64;
-    // Over about a second, but never more than half the error in one span.
-    let over_time = e / (SAMPLE_RATE as f64 * CORRECTION_SECS).max(2.0 * span);
+    let over_time = e / (SAMPLE_RATE as f64 * CORRECTION_SECS);
     // The brake: the largest u whose staircase down to 0 gains no more than
-    // e, from span * (u * (u + s) / (2 s) + s / 8) >= the staircase's gain
-    // (see the module notes). An offset of one step or less can always be
-    // dropped at the next change, so the brake never asks for less than s.
-    let room = (e / span - s / 8.0).max(0.0);
+    // e, from ZERO_PERIOD * (u * (u + s) / (2 s) + s / 8) >= the staircase's
+    // gain (see the module notes). An offset of one step or less can always
+    // be dropped in the next period, so the brake never asks for less than s.
+    let room = (e / ZERO_PERIOD as f64 - s / 8.0).max(0.0);
     let brake = ((-s + (s * s + 8.0 * s * room).sqrt()) / 2.0).max(s);
     over_time
         .min(brake)
@@ -814,8 +844,10 @@ mod tests {
         }
 
         /// As `run`, but the plug-in is asked only every `every`
-        /// milliseconds (never, if `every` exceeds `ms`). `look` also sees
-        /// the rate in force, in ppm, every millisecond.
+        /// milliseconds (never, if `every` exceeds `ms`), and `look`, which
+        /// also sees the new rate in ppm, only when it is asked. Between
+        /// asks the card's timeline is not yet decided: the plug-in steps
+        /// the periods since the last ask when asked (see `advance`).
         fn run_sparse(
             &mut self,
             ms: u64,
@@ -828,18 +860,28 @@ mod tests {
                 let target = owner(self.now, &self.card);
                 let at = self.now + MS / 2;
                 if k % every != 0 {
-                    let e = target.map_or(0.0, |g| line(&g, at) - self.card.frame_at(at));
-                    look(at, e, ppm(&self.card));
                     continue;
                 }
                 let t = self.clock.advance(at, target);
-                // The frame count never jumps: each zero timestamp lies on
-                // the line of the one before, to within the tick it drops.
+                // The frame count never jumps: after k periods each zero
+                // timestamp lies on the line of the one before to within the
+                // tick it drops, plus what the rate's changes within the gap
+                // moved it (nothing for k = 1); and the rate changed at most
+                // SLEW_PPM a period.
+                let k = (t.frame - self.card.frame) / ZERO_PERIOD as u64;
+                let moved =
+                    ZERO_PERIOD as f64 * SLEW_PPM * 1e-6 * (k * k.saturating_sub(1)) as f64 / 2.0;
                 let drift = self.card.frame_at(t.host_ticks) - t.frame as f64;
                 assert!(
-                    drift.abs() <= 2.0 / t.ticks_per_frame.min(self.card.ticks_per_frame),
-                    "jumped {drift} frames"
+                    drift.abs() <= moved + 2.0 / t.ticks_per_frame.min(self.card.ticks_per_frame),
+                    "jumped {drift} frames over {k} periods"
                 );
+                let change = (ppm(&t) - ppm(&self.card)).abs();
+                assert!(
+                    change <= k as f64 * SLEW_PPM + 1e-9,
+                    "{change} ppm over {k} periods"
+                );
+                assert!(t.host_ticks <= at, "zero timestamp after now");
                 if t.host_ticks != self.card.host_ticks {
                     self.rates.push(ppm(&t));
                 }
@@ -1027,26 +1069,30 @@ mod tests {
     /// Milliseconds in a zero period.
     const PERIOD_MS: f64 = ZERO_PERIOD as f64 * 1e3 / SAMPLE_RATE as f64;
 
-    /// Checks a run on a fixed +500 ppm line: the rate limit held, the
-    /// error swung sign at most twice, and it settled (under a frame, within
-    /// 1 ppm) and stayed so for the last 60 s. `errors` and `rates` are per
-    /// millisecond. Returns the second it settled at.
-    fn assert_settles(what: &str, sim: &Sim, errors: &[f64], rates: &[f64]) -> f64 {
-        assert_slew(&sim.rates);
-        let swings = sign_changes(errors, FRAME_DITHER);
+    /// A zero timestamp's host time, its frame error and its rate in ppm.
+    type Sample = (u64, f64, f64);
+
+    /// Checks a run on a fixed +500 ppm line, from the zero timestamps the
+    /// plug-in returned: the error swung sign at most twice, and it settled
+    /// (under a frame, within 1 ppm) and stayed so for at least the last
+    /// 60 s. (`Sim` checks the rate limit at every advance.) Returns the
+    /// second it settled at.
+    fn assert_settles(what: &str, samples: &[Sample]) -> f64 {
+        let errors: Vec<f64> = samples.iter().map(|s| s.1).collect();
+        let swings = sign_changes(&errors, FRAME_DITHER);
         assert!(swings <= 2, "{what}: the error changed sign {swings} times");
-        let settled = errors
+        let k = samples
             .iter()
-            .zip(rates)
-            .rposition(|(e, p)| e.abs() >= 1.0 || (p - 500.0).abs() > 1.0)
+            .rposition(|(_, e, p)| e.abs() >= 1.0 || (p - 500.0).abs() > 1.0)
             .map_or(0, |k| k + 1);
+        assert!(k < samples.len(), "{what}: never settled");
+        let secs = |at: u64| (at - START) as f64 / TPS;
+        let (settled, end) = (secs(samples[k].0), secs(samples.last().unwrap().0));
         assert!(
-            settled + 60_000 <= errors.len(),
-            "{what}: not settled for 60 s (last unsettled at {} s of {} s)",
-            settled as f64 / 1e3,
-            errors.len() as f64 / 1e3
+            end - settled >= 60.0,
+            "{what}: settled at {settled} s, the run ends at {end} s"
         );
-        settled as f64 / 1e3
+        settled
     }
 
     #[test]
@@ -1058,20 +1104,18 @@ mod tests {
         };
         for periods in [2u64, 3, 5, 7, 10, 50] {
             let every = (periods as f64 * PERIOD_MS).round() as u64;
-            // The ramp and its error take longer the sparser the advances.
-            let ms = 240_000 + periods * 60_000;
+            // Stepped period by period, it settles as when asked every
+            // period (about 40 s in), seen at the next advance.
+            let ms = 180_000;
             let mut s = Sim::new();
-            let (mut errors, mut rates) = (Vec::new(), Vec::new());
+            let mut samples = Vec::new();
             s.run_sparse(
                 ms,
                 every,
                 |_, _| Some(target),
-                |_, e, p| {
-                    errors.push(e);
-                    rates.push(p);
-                },
+                |at, e, p| samples.push((at, e, p)),
             );
-            assert_settles(&format!("every {periods} periods"), &s, &errors, &rates);
+            assert_settles(&format!("every {periods} periods"), &samples);
         }
     }
 
@@ -1082,18 +1126,132 @@ mod tests {
             frame: 0.0,
             ratio: 1.0005,
         };
-        for periods in [2u64, 3, 5, 10, 20, 50] {
+        // Up to MAX_STEPS stepped one at a time; beyond, the oldest at the
+        // rate in force.
+        for periods in [2u64, 3, 5, 10, 20, 50, 64, 65, 200, 1_000] {
             let gap = (periods as f64 * PERIOD_MS).round() as u64;
             let mut s = Sim::new();
-            let (mut errors, mut rates) = (Vec::new(), Vec::new());
-            let mut look = |_: u64, e: f64, p: f64| {
-                errors.push(e);
-                rates.push(p);
-            };
+            let mut samples = Vec::new();
+            let mut look = |at: u64, e: f64, p: f64| samples.push((at, e, p));
             s.run_sparse(90_000, 1, |_, _| Some(target), &mut look);
             s.run_sparse(gap, gap + 1, |_, _| Some(target), &mut look);
             s.run_sparse(90_000, 1, |_, _| Some(target), &mut look);
-            assert_settles(&format!("gap of {periods} periods"), &s, &errors, &rates);
+            assert_settles(&format!("gap of {periods} periods"), &samples);
+        }
+    }
+
+    fn xorshift(mut seed: u64) -> impl FnMut() -> u64 {
+        move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        }
+    }
+
+    #[test]
+    fn advance_is_the_same_however_often_it_is_called() {
+        let targets = [
+            Some(ClockTarget {
+                host_ticks: START,
+                frame: 0.0,
+                ratio: 1.0005,
+            }),
+            Some(ClockTarget {
+                host_ticks: START,
+                frame: 480.0,
+                ratio: 1.000_005,
+            }),
+            Some(ClockTarget {
+                host_ticks: START,
+                frame: -300.0,
+                ratio: 0.9995,
+            }),
+            None,
+        ];
+        for (i, target) in targets.into_iter().enumerate() {
+            // One clock asked once a period...
+            let mut each = CardClock::new(START, TPS);
+            let mut t = each.advance(START, target);
+            let mut every = vec![t];
+            for _ in 0..3_000 {
+                t = each.advance(next_period(&t), target);
+                every.push(t);
+            }
+            // ...and one asked after random gaps of 1 to MAX_STEPS periods.
+            let mut rnd = xorshift(0x2545_F491_4F6C_DD1D + i as u64);
+            let mut gappy = CardClock::new(START, TPS);
+            gappy.advance(START, target);
+            let mut k = 0usize;
+            loop {
+                k += 1 + (rnd() % MAX_STEPS) as usize;
+                if k >= every.len() {
+                    break;
+                }
+                let want = every[k];
+                // Anywhere in period k: before the next boundary.
+                let now = want.host_ticks + rnd() % 8_000_000;
+                assert!(now < every[k + 1].host_ticks);
+                let got = gappy.advance(now, target);
+                assert_eq!(got.frame, want.frame, "target {i}, period {k}");
+                assert!(
+                    got.host_ticks.abs_diff(want.host_ticks) <= 1,
+                    "target {i}, period {k}: {got:?} {want:?}"
+                );
+                assert_eq!(
+                    got.ticks_per_frame, want.ticks_per_frame,
+                    "target {i}, period {k}"
+                );
+            }
+        }
+    }
+
+    /// Runs `sim` on `target` for at least `ms`, the plug-in asked after
+    /// each gap, in milliseconds, that `gap` gives.
+    fn run_gaps(
+        sim: &mut Sim,
+        target: ClockTarget,
+        ms: u64,
+        mut gap: impl FnMut() -> u64,
+    ) -> Vec<Sample> {
+        let mut samples = Vec::new();
+        let end = sim.now + ms * MS;
+        while sim.now < end {
+            let g = gap();
+            sim.run_sparse(
+                g,
+                g,
+                |_, _| Some(target),
+                |at, e, p| samples.push((at, e, p)),
+            );
+        }
+        samples
+    }
+
+    #[test]
+    fn fixed_line_settles_with_alternating_and_random_cadences() {
+        let target = ClockTarget {
+            host_ticks: START,
+            frame: 0.0,
+            ratio: 1.0005,
+        };
+        let ms_of = |periods: u64| (periods as f64 * PERIOD_MS).round() as u64;
+        for long in [10u64, 50] {
+            let mut s = Sim::new();
+            let mut short = false;
+            let samples = run_gaps(&mut s, target, 300_000, || {
+                short = !short;
+                ms_of(if short { 1 } else { long })
+            });
+            assert_settles(&format!("1 then {long} periods"), &samples);
+        }
+        for most in [10u64, 50] {
+            let mut s = Sim::new();
+            let mut rnd = xorshift(0x9E37_79B9_7F4A_7C15 ^ most);
+            let samples = run_gaps(&mut s, target, 300_000, || {
+                ms_of(1 + rnd() % most) + rnd() % 300
+            });
+            assert_settles(&format!("random 1 to {most} periods"), &samples);
         }
     }
 }

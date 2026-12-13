@@ -25,6 +25,12 @@ echo "This restarts Core Audio: all sound on this Mac stops for a moment."
 /bin/mkdir -p /Library/Audio/Plug-Ins/HAL
 /bin/rm -rf /Library/Audio/Plug-Ins/HAL/.Paradiso.driver.new
 /bin/cp -R "$SRC" /Library/Audio/Plug-Ins/HAL/.Paradiso.driver.new
+if [ -L /Library/Audio/Plug-Ins/HAL/.Paradiso.driver.new ]; then
+    # Removes the link itself, not what it points at.
+    /bin/rm -f /Library/Audio/Plug-Ins/HAL/.Paradiso.driver.new
+    echo "the copy came out as a symbolic link: refusing to install; nothing else changed" >&2
+    exit 1
+fi
 /usr/sbin/chown -R root:wheel /Library/Audio/Plug-Ins/HAL/.Paradiso.driver.new
 /bin/rm -rf /Library/Audio/Plug-Ins/HAL/ParadisoSpike.driver /Library/Audio/Plug-Ins/HAL/Paradiso.driver
 /bin/mv /Library/Audio/Plug-Ins/HAL/.Paradiso.driver.new /Library/Audio/Plug-Ins/HAL/Paradiso.driver

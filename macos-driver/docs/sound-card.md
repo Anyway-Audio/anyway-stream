@@ -274,11 +274,17 @@ Everything measured above was measured on the earlier build. What changed:
   the same ramp, a run at up to +600 ppm to work off the 106 frames lost on
   the way up, then under 1 frame and 1 ppm from about 40 s on, with no
   ringing; with the owner gone, the rate falls 20 ppm a period to exactly
-  0 (25 periods from +500), never below. The rate changes only when Core
-  Audio asks for a zero timestamp, at most 20 ppm each time; the correction
-  plans for the number of periods since the last ask, so it settles without
-  ringing whether asked every period or every 50 (simulated), and after an
-  idle gap.
+  0 (25 periods from +500), never below. The plug-in runs only when Core
+  Audio asks for a zero timestamp; each ask steps every period since the
+  last one by itself, each at its own rate, so for gaps of up to 64 periods
+  the card's timeline is identical, period for period, to one asked every
+  period (a test checks this against random gaps), whatever the cadence:
+  steady, alternating 1 and 50 periods, or random. A longer gap runs its
+  oldest periods at the rate in force, and the loop settles again after it.
+  The cost of stepping after the fact: what Core Audio extrapolated between
+  asks can be off the new zero timestamp by up to 0.16 k(k - 1) frames after
+  a gap of k periods while the rate is moving (none for k = 1, the case
+  while IO runs, since Core Audio then asks many times a period).
 - **A heartbeat stamped in the future is stale.** Both checks (the
   plug-in's on the clock target, and a claim's on a silent owner) now treat
   a heartbeat more than 1 ms ahead of the reader's clock as stale, instead
@@ -287,7 +293,8 @@ Everything measured above was measured on the earlier build. What changed:
   `/Library/Audio/Plug-Ins/HAL/.Paradiso.driver.new`, sets its owner, and
   only then removes the old driver and renames the new one into place, so a
   failed copy leaves the old driver installed. It refuses a bundle that is
-  a symbolic link. Both scripts call their
+  a symbolic link, and removes the temporary copy and stops if it came out
+  as one. Both scripts call their
   tools by full path and print their own full path when not run as root.
 
 ### Clock on this build
