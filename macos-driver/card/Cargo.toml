@@ -1,6 +1,6 @@
 [package]
 name = "paradiso-card"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 edition = "2021"
 license = "MPL-2.0"
 description = "Library for the program that owns the Paradiso virtual sound card"
@@ -12,5 +12,5 @@ default-target = "aarch64-apple-darwin"
 targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
 
 [dependencies]
-paradiso-card-layout = { path = "../layout", version = "0.1.0-alpha.2" }
+paradiso-card-layout = { path = "../layout", version = "=0.1.0-alpha.3" }
 libc = "0.2"

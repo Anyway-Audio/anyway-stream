@@ -10,7 +10,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-paradiso-card-layout = { path = "../layout", version = "0.1.0-alpha.2" }
+paradiso-card-layout = { path = "../layout", version = "=0.1.0-alpha.3" }
 libc = "0.2"
 
 [features]

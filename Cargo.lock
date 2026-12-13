@@ -797,7 +797,7 @@ dependencies = [
 
 [[package]]
 name = "paradiso-card"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "libc",
  "paradiso-card-layout",
@@ -805,7 +805,7 @@ dependencies = [
 
 [[package]]
 name = "paradiso-card-layout"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 
 [[package]]
 name = "paradiso-cli"
