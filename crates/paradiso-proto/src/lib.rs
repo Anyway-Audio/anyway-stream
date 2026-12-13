@@ -2,17 +2,21 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Wire formats used by AES67, with no I/O and no dependencies.
+//! Wire formats used by AES67, with no I/O. Its one dependency is
+//! `paradiso-dns`, which holds the DNS messages.
 //!
 //! * [`rtp`]: the RTP fixed header (RFC 3550)
 //! * [`pcm`]: L16 and L24 linear PCM payloads (RFC 3551, RFC 3190)
 //! * [`sdp`]: session descriptions, with the AES67 clock attributes (RFC 4566, RFC 7273)
 //! * [`sap`]: session announcements (RFC 2974)
 //! * [`ptp`]: IEEE 1588-2008 (PTPv2) messages
-//! * [`dns`]: multicast DNS messages, for finding RAVENNA sessions (RFC 6762, RFC 6763)
+//! * [`dns`]: multicast DNS messages, for finding RAVENNA sessions (RFC 6762, RFC 6763);
+//!   `paradiso_dns::wire`, re-exported
 //! * [`rtsp`]: fetching a session description over RTSP (RFC 2326)
 
-pub mod dns;
+/// The module moved to the crate `paradiso-dns`; it is the same module,
+/// so its types are the same types.
+pub use paradiso_dns::wire as dns;
 pub mod pcm;
 pub mod ptp;
 pub mod rtp;

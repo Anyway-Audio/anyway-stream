@@ -217,8 +217,8 @@ impl Browser {
     /// Feeds one message heard on the multicast DNS group, or received
     /// from the DNS server, sent from `source`.
     pub fn handle_packet(&mut self, buf: &[u8], source: Ipv4Addr, now_ns: i64) -> Vec<BrowseEvent> {
-        match Message::parse(buf) {
-            Ok(message) => self.handle_message(&message, source, now_ns),
+        match Message::parse_counting_skipped(buf) {
+            Ok((message, skipped)) => self.handle(&message, skipped == 0, source, now_ns),
             Err(_) => Vec::new(),
         }
     }
@@ -226,9 +226,25 @@ impl Browser {
     /// As [`Browser::handle_packet`], for a message already read. An answer
     /// a DNS server cut short ([`Message::truncated`]) is best left out and
     /// asked for again over TCP.
+    ///
+    /// The message is taken to be all its sender said. One read with
+    /// records left out ([`Message::parse_counting_skipped`]) is better
+    /// given to [`Browser::handle_packet`] as bytes, which knows.
     pub fn handle_message(
         &mut self,
         message: &Message,
+        source: Ipv4Addr,
+        now_ns: i64,
+    ) -> Vec<BrowseEvent> {
+        self.handle(message, true, source, now_ns)
+    }
+
+    /// `whole`: no record of the message was left out unread, so a list
+    /// in it is the whole list.
+    fn handle(
+        &mut self,
+        message: &Message,
+        whole: bool,
         source: Ipv4Addr,
         now_ns: i64,
     ) -> Vec<BrowseEvent> {
@@ -271,9 +287,11 @@ impl Browser {
             }
         }
         // A DNS server's answer to the browse question is the whole list.
-        // It is known by the id of the question it answers.
+        // It is known by the id of the question it answers. Not if it was
+        // cut short, or a record of it could not be read (which may be
+        // one of the list's): then it only adds.
         let is_list = self.list_ids.contains(&message.id);
-        if self.server && is_list && !message.truncated {
+        if self.server && is_list && !message.truncated && whole {
             let listed = |instance: &Name| {
                 message
                     .records
@@ -576,8 +594,8 @@ impl RavennaBrowser {
                         // A DNS server's answers come from the server.
                         Ok((_, SocketAddr::V4(from))) if browser.server && from != to => Vec::new(),
                         Ok((length, SocketAddr::V4(from))) => {
-                            match Message::parse(&buf[..length]) {
-                                Ok(message) if message.truncated && browser.server => {
+                            match Message::parse_counting_skipped(&buf[..length]) {
+                                Ok((message, _)) if message.truncated && browser.server => {
                                     // Too long for UDP: the same question
                                     // again, over TCP. A cut-short answer
                                     // need not repeat the question, so the
@@ -590,7 +608,9 @@ impl RavennaBrowser {
                                         })
                                         .unwrap_or_default()
                                 }
-                                Ok(message) => browser.handle_message(&message, *from.ip(), now),
+                                Ok((message, skipped)) => {
+                                    browser.handle(&message, skipped == 0, *from.ip(), now)
+                                }
                                 Err(_) => Vec::new(),
                             }
                         }
@@ -1011,6 +1031,56 @@ mod tests {
             browser.handle_packet(&empty, DEVICE, 3 * SECOND_NS),
             [lost("Mix")]
         );
+    }
+
+    /// A list from a DNS server with a record that could not be read is
+    /// not the whole list: what it lists is taken, but nothing is lost
+    /// for being left out of it.
+    #[test]
+    fn a_list_with_a_record_left_out_loses_nothing() {
+        let mut browser = Browser::in_domain("audio.example.com.");
+        let sessions = Name::new("_ravenna_session._sub._rtsp._tcp.audio.example.com");
+        let instance = Name::instance("Mix", &Name::new("_rtsp._tcp.audio.example.com"));
+        let list = |sent: &[Vec<u8>], records: Vec<Record>| {
+            Message {
+                response: true,
+                recursion_desired: false,
+                udp_payload_size: None,
+                records,
+                ..sent
+                    .iter()
+                    .map(|bytes| Message::parse(bytes).unwrap())
+                    .find(|query| query.questions[0].name == sessions)
+                    .expect("the browser asked for the list")
+            }
+            .write()
+            .unwrap()
+        };
+        let first = browser.poll(0);
+        let listed = list(
+            &first,
+            vec![record(&sessions, 60, RecordData::Ptr(instance.clone()))],
+        );
+        browser.handle_packet(&listed, DEVICE, 0);
+        assert_eq!(browser.entries.len(), 1);
+
+        // The same list again, its one PTR's data ending in a pointer past
+        // the message's end: that record is left out.
+        let again = browser.poll(31 * SECOND_NS);
+        let mut bytes = list(
+            &again,
+            vec![record(&sessions, 60, RecordData::Ptr(instance.clone()))],
+        );
+        let length = bytes.len();
+        bytes[length - 2..].copy_from_slice(&[0xff, 0xff]);
+        let (read, skipped) = Message::parse_counting_skipped(&bytes).unwrap();
+        assert_eq!((read.records.len(), skipped), (0, 1));
+        assert_eq!(browser.handle_packet(&bytes, DEVICE, 31 * SECOND_NS), []);
+        assert_eq!(browser.entries.len(), 1);
+        // A whole list without it still loses it.
+        let empty = list(&again, vec![]);
+        assert_eq!(browser.handle_packet(&empty, DEVICE, 31 * SECOND_NS), []);
+        assert!(browser.entries.is_empty());
     }
 
     #[test]

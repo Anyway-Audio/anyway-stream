@@ -3,11 +3,15 @@ name = "paradiso-proto"
 description = "AES67 wire formats: RTP, linear PCM, SDP, SAP and PTPv2 messages. No I/O."
 edition.workspace = true
 license.workspace = true
-# Unchanged since 0.1.0-alpha.3, so it keeps that version while the
-# crates that use it move on.
+# Published as 0.1.0-alpha.3. Since then its DNS module moved to
+# paradiso-dns and is re-exported unchanged; the next release of this
+# crate needs a new version (see docs/STATUS.md).
 version = "0.1.0-alpha.3"
 rust-version.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "../../README.md"
+
+[dependencies]
+paradiso-dns = { path = "../paradiso-dns", version = "=0.1.0-alpha.1" }

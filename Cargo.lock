@@ -832,8 +832,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "paradiso-dns"
+version = "0.1.0-alpha.1"
+
+[[package]]
 name = "paradiso-proto"
 version = "0.1.0-alpha.3"
+dependencies = [
+ "paradiso-dns",
+]
 
 [[package]]
 name = "pin-project-lite"
