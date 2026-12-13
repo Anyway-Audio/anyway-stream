@@ -1245,6 +1245,7 @@ fn send(
     let mut next_report = local_now_ns() + 1_000_000_000;
     let (mut resyncs, mut worst_late) = (0u64, 0i64);
     let (mut late_sum, mut late_count, mut over_quarter) = (0i64, 0u32, 0u32);
+    let mut failed = 0u64;
 
     while !stopped() && local_now_ns() < until {
         let source: &mut dyn PacketSource = match &mut feeding {
@@ -1257,6 +1258,7 @@ fn send(
             resyncs += 1;
             continue;
         }
+        failed += sent.failed as u64;
         worst_late = worst_late.max(sent.late_ns);
         late_sum += sent.late_ns;
         late_count += 1;
@@ -1314,10 +1316,11 @@ fn send(
                 Feeding::Tone(_) => String::new(),
             };
             println!(
-                "{clock} | {} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over 0.25 ms | resyncs {resyncs}{input}",
+                "{clock} | {} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over 0.25 ms | resyncs {resyncs}{input}{}",
                 session.sent(),
                 late_sum as f64 / late_count.max(1) as f64 / 1e6,
-                worst_late as f64 / 1e6
+                worst_late as f64 / 1e6,
+                failed_status(failed)
             );
             worst_late = 0;
             (late_sum, late_count, over_quarter) = (0, 0, 0);
@@ -1329,7 +1332,43 @@ fn send(
         "Stopped after {} packets; announcement withdrawn.",
         session.sent()
     );
+    if let Some(line) = failed_summary(session.sent(), failed) {
+        eprintln!("{line}");
+    }
+    if send_failed_entirely(session.sent(), failed) {
+        return Err(
+            "no packet could be sent: the network refused every one. Check that \
+                    the interface is up and has a route to the destination"
+                .into(),
+        );
+    }
     Ok(())
+}
+
+/// What the status line adds once packets have failed to send: nothing
+/// before, then the count so far.
+fn failed_status(failed: u64) -> String {
+    match failed {
+        0 => String::new(),
+        n => format!(" | {n} packets failed to send"),
+    }
+}
+
+/// What the exit summary adds when packets failed to send.
+fn failed_summary(sent: u64, failed: u64) -> Option<String> {
+    match (sent, failed) {
+        (_, 0) => None,
+        (0, n) => Some(format!("All {n} packets failed to send.")),
+        (_, n) => Some(format!("{n} packets failed to send.")),
+    }
+}
+
+/// Every packet that was tried failed. Like the other conditions that stop
+/// the command from doing what it was asked (no PTP master, an interface
+/// that cannot be used), that ends it with an error and status 1; some
+/// packets failing, as a link comes and goes, does not.
+fn send_failed_entirely(sent: u64, failed: u64) -> bool {
+    sent == 0 && failed > 0
 }
 
 #[cfg(test)]
@@ -1372,6 +1411,29 @@ mod tests {
         };
         count_ravenna(&mut held, sap, true);
         assert!(held.is_empty());
+    }
+
+    #[test]
+    fn a_send_that_is_failing_says_so_and_one_that_is_not_is_as_before() {
+        assert_eq!(failed_status(0), "");
+        assert_eq!(failed_status(3), " | 3 packets failed to send");
+        assert_eq!(failed_summary(100, 0), None);
+        assert_eq!(
+            failed_summary(100, 4).as_deref(),
+            Some("4 packets failed to send.")
+        );
+        assert_eq!(
+            failed_summary(0, 4).as_deref(),
+            Some("All 4 packets failed to send.")
+        );
+    }
+
+    #[test]
+    fn a_send_fails_as_a_command_only_when_every_packet_failed() {
+        assert!(send_failed_entirely(0, 1));
+        assert!(!send_failed_entirely(0, 0));
+        assert!(!send_failed_entirely(5, 1));
+        assert!(!send_failed_entirely(5, 0));
     }
 
     #[test]

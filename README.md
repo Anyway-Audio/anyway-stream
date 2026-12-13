@@ -47,6 +47,11 @@ What changes in the next version, for a user of the `paradiso` command:
   (two devices that list one name count twice, and one withdrawing leaves
   the other counted); it counted by name alone. The text of its lines is
   unchanged.
+- `paradiso send` says when packets fail to send: its status line ends
+  with ` | N packets failed to send` once any have (nothing is added
+  before), the exit summary gains a line `N packets failed to send.` (or
+  `All N packets failed to send.`), and the command exits with status 1
+  and an error when every packet failed. It said nothing, and exited 0.
 
 | Crate | What it is |
 |---|---|
