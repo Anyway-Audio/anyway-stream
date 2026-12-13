@@ -157,9 +157,11 @@ For a user of the library, PTP (serving when alone):
   own address (a hybrid follower's) is answered by unicast to its sender;
   one sent to the group is answered to the group, as before.
 - Tests: `tests/ptp_master.rs` runs a serving and a following process on
-  loopback (ignored; `PARADISO_PTP_TESTS=1 cargo test -p paradiso --test
-  ptp_master -- --ignored`): lock, offset, takeover without a step, and
-  one yield to a better clock.
+  loopback (built with the `test-hooks` feature, which is for this
+  crate's tests only; ignored; `PARADISO_PTP_TESTS=1 cargo test -p
+  paradiso --features test-hooks --test ptp_master -- --ignored`): lock,
+  offset, takeover without a step, and one yield to a better clock. CI's
+  Linux job runs them.
 
 For a user of the `paradiso` command:
 

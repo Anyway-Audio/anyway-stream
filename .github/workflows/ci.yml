@@ -49,6 +49,16 @@ jobs:
         run: cargo clippy --workspace --all-targets --features paradiso-cli/pipewire -- -D warnings
       - name: Tests, with the PipeWire card
         run: cargo test --workspace --features paradiso-cli/pipewire
+      # Two processes serving and following PTP on loopback only (high
+      # ports, a group of their own, multicast time to live 0), about 35 s.
+      # With PARADISO_PTP_TESTS=1 they fail, not skip, if loopback
+      # multicast does not work here.
+      - name: PTP between two processes, on loopback
+        env:
+          PARADISO_PTP_TESTS: "1"
+        run: |
+          cargo test -p paradiso --features test-hooks --lib a_test_clock_refuses_an_interface_other_than_loopback
+          cargo test -p paradiso --features test-hooks --test ptp_master -- --ignored --nocapture
       - name: paradiso-dns builds without the standard library
         run: cargo build -p paradiso-dns --target thumbv7em-none-eabihf
       - name: Docs

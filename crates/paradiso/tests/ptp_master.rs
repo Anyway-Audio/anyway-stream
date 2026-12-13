@@ -6,10 +6,13 @@
 //! it, through `PtpService` on real sockets: this test binary runs itself
 //! again as the serving child (`serving_child`).
 //!
-//! Ignored by default, and each test does nothing unless
-//! `PARADISO_PTP_TESTS=1`:
+//! Built only with the `test-hooks` feature, ignored by default, and each
+//! test does nothing unless `PARADISO_PTP_TESTS=1`:
 //!
-//! `PARADISO_PTP_TESTS=1 cargo test -p paradiso --test ptp_master -- --ignored --nocapture`
+//! `PARADISO_PTP_TESTS=1 cargo test -p paradiso --features test-hooks --test ptp_master -- --ignored --nocapture`
+//!
+//! With `PARADISO_PTP_TESTS=1` a test fails, never skips, if the two
+//! processes cannot hear each other (no loopback multicast, say).
 //!
 //! By default they run on loopback (127.0.0.1), on high ports and a
 //! multicast group of their own with a time to live of 0, so nothing

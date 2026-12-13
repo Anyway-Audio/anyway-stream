@@ -269,9 +269,11 @@ const PTP_NETWORK: Network = Network {
     ttl: 1,
 };
 
-/// For tests only, not a stable interface: where
+/// For tests only, behind the `test-hooks` feature, not a stable
+/// interface: where
 /// [`PtpService::start_for_test`] runs a clock instead of the PTP group
 /// and ports.
+#[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
 pub struct TestNetwork {
@@ -496,7 +498,8 @@ impl PtpService {
         Self::start_on(interface, config, PTP_NETWORK, net::link_kind(interface))
     }
 
-    /// For tests only, not a stable interface: starts a clock as
+    /// For tests only, behind the `test-hooks` feature, not a stable
+    /// interface: starts a clock as
     /// [`PtpService::start_with`] does, but on the group and ports in
     /// `network`, so that two test processes can serve and follow without
     /// the privilege PTP's own ports need. Refuses any interface but
@@ -504,6 +507,7 @@ impl PtpService {
     /// `PARADISO_PTP_TEST_ALLOW_NETWORK=1`, since a clock serving on a real
     /// network disturbs every PTP device on it. On loopback its multicast
     /// has a time to live of 0, so it never leaves this machine.
+    #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn start_for_test(
         interface: Ipv4Addr,
@@ -1003,6 +1007,7 @@ mod tests {
         assert_eq!(reply_to(&[], to(Some(here))), None);
     }
 
+    #[cfg(feature = "test-hooks")]
     #[test]
     fn a_test_clock_refuses_an_interface_other_than_loopback() {
         if std::env::var("PARADISO_PTP_TEST_ALLOW_NETWORK").is_ok() {

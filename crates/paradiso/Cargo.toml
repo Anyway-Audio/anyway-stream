@@ -17,3 +17,13 @@ if-addrs = "0.13"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[features]
+# For this crate's own tests only (tests/ptp_master.rs): exposes a way to
+# run a PTP clock on other ports and a group of a test's own. Not a stable
+# interface, off by default, and not for library users.
+test-hooks = []
+
+[[test]]
+name = "ptp_master"
+required-features = ["test-hooks"]

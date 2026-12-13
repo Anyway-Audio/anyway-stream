@@ -311,7 +311,8 @@ new crate, `crates/paradiso-dns`, with its own version line
   command (branch `ptp-service`). Measured between two processes on one
   Linux machine, over loopback on high ports and a group of their own
   (time to live 0, unprivileged; `crates/paradiso/tests/ptp_master.rs`,
-  `PARADISO_PTP_TESTS=1`, three runs): a clock of last resort serves
+  `--features test-hooks`, `PARADISO_PTP_TESTS=1`, three runs; CI's Linux
+  job runs it too): a clock of last resort serves
   6.0 s after it starts; a follower started beside it locks in 1.9 to
   2.0 s; offset within 2.9 to 10.7 µs (largest, over 10 s); with the
   server killed, the follower serves 5.1 to 5.4 s later, carrying the
@@ -327,6 +328,21 @@ new crate, `crates/paradiso-dns`, with its own version line
   hook for interface changes). The service's threads allocate a few small
   vectors per message sent or answered (about 10 a second); nothing on an
   audio thread changed.
+- PTP serving, two processes on one machine: `send` and `receive` both
+  bind the PTP ports with SO_REUSEPORT, so a Delay_Req sent by unicast to
+  this machine (a hybrid follower) reaches one of the two sockets by hash,
+  perhaps the process that is not serving, which ignores it; that
+  follower then gets no Delay_Resp for it. Multicast requests reach both.
+  Known; no fix planned yet (a single PTP service per host would).
+- PTP serving and `net::link_kind`: serving needs a link read as `Wired`,
+  which now takes evidence (see the README's behaviour change). On Linux
+  that is a heuristic for USB tethers (`rndis_host` and `ipheth` are
+  `Unknown`; a tether on `cdc_ether` reads `Wired`). The macOS rule (only
+  an `en` port of the Ethernet media type is `Wired`) is written by
+  reasoning and UNVERIFIED on a Mac: the Mac session should run the
+  ignored `link_kind_of_every_interface` with a bridge (Thunderbolt
+  Bridge), `awdl`, `llw`, `ap`, `utun`, an iPhone tether and a
+  Thunderbolt Ethernet port up.
 - PTP serving by default in the command: two `paradiso` commands on one
   machine with no master both serve when alone, each under an identity
   unique to the run; the lower one wins and the other follows it. The
