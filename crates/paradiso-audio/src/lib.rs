@@ -14,6 +14,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, InputCallbackInfo, OutputCallbackInfo, SampleFormat, SizedSample, I24};
 use paradiso::capture::{self, CaptureReader};
 use paradiso::clock::{ClockSource, MediaClock};
+use paradiso::delivery::{DeliveryCounts, DeliveryLog, RunCursor};
 use paradiso::net::local_now_ns;
 use paradiso::playout::LinkOffset;
 use paradiso::ring::RingReader;
@@ -162,7 +163,8 @@ pub struct PlayerStats {
     /// newest frame received, in microseconds; negative means silence was
     /// played. `i64::MAX` when no block has run since it was last read.
     pub(crate) margin_us: AtomicI64,
-    /// Frames played as silence because they had not arrived.
+    /// Stream frames read before they had arrived (see
+    /// [`PlayerStats::underrun_frames`]).
     pub(crate) underrun_frames: AtomicU64,
     /// The link offset in use, in microseconds; 0 while the card is still
     /// being learned.
@@ -171,6 +173,8 @@ pub struct PlayerStats {
     pub(crate) offset_raises: AtomicU64,
     /// Runs of lost audio played, faded at their edges.
     pub(crate) gaps: AtomicU64,
+    /// What the feed's playout handed to the card.
+    pub(crate) delivery: Arc<DeliveryLog>,
 }
 
 impl PlayerStats {
@@ -189,14 +193,48 @@ impl PlayerStats {
         (us > 0).then(|| (us as f64 / 1e3, self.offset_raises.load(Ordering::Relaxed)))
     }
 
-    /// Runs of lost audio played so far.
+    /// Runs of lost audio played so far: holes behind the newest frame
+    /// received, each counted once and faded at its edges. A stream that
+    /// stops or stalls is not a gap here, and the length of a gap is not
+    /// counted; [`PlayerStats::delivery`] counts both.
     pub fn gaps(&self) -> u64 {
         self.gaps.load(Ordering::Relaxed)
     }
 
-    /// Frames played as silence so far because they had not arrived.
+    /// Stream frames the playout read before they had arrived, as it
+    /// always has: every frame of each read counts, the resampler's reach
+    /// of 32 frames ahead and the overlap between one block's read and the
+    /// next included, so it runs high while audio is late; and frames lost
+    /// behind the newest one received do not count at all. Not the frames
+    /// played as silence: see [`PlayerStats::delivery`] for those.
     pub fn underrun_frames(&self) -> u64 {
         self.underrun_frames.load(Ordering::Relaxed)
+    }
+
+    /// Every device frame this feed's playout has handed to the card since
+    /// the feed was added, counted once as audio or as silence (see
+    /// [`paradiso::delivery`]), with the run of silence under way. Frames
+    /// played while the card was being learned, or before there was a
+    /// clock, are silence too. Counted before the mixer's gains: a feed
+    /// fading in or out, or whose outputs a later feed took, still counts
+    /// its audio as audio. Its long runs are those of 20 ms or more at the
+    /// card's rate. Read without a lock, though it waits out a block being
+    /// published (see [`DeliveryLog::try_counts`]); for how to count
+    /// dropouts from it, see [`paradiso::delivery`].
+    pub fn delivery(&self) -> DeliveryCounts {
+        self.delivery.counts()
+    }
+
+    /// The runs of silence this feed has played, from its first, in order,
+    /// as each ends (see [`RunCursor`]). Each call gives a cursor of its own.
+    pub fn silence_runs(&self) -> RunCursor {
+        self.delivery.cursor()
+    }
+
+    /// Where [`PlayerStats::delivery`] and [`PlayerStats::silence_runs`]
+    /// are read from.
+    pub fn delivery_log(&self) -> Arc<DeliveryLog> {
+        self.delivery.clone()
     }
 
     /// The tightest margin, in ms, since this was last called: how long

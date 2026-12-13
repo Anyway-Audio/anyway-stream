@@ -36,17 +36,25 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
+          # A target with no standard library, to build paradiso-dns on.
+          targets: thumbv7em-none-eabihf
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # By package: `--all` would also take in macos-driver/, which is
       # another workspace (see the macOS job).
       - name: Format
-        run: cargo fmt --check -p paradiso-proto -p paradiso -p paradiso-audio -p paradiso-cli
+        run: cargo fmt --check -p paradiso-dns -p paradiso-proto -p paradiso -p paradiso-audio -p paradiso-cli
       - name: Lints
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Lints, with the PipeWire card
         run: cargo clippy --workspace --all-targets --features paradiso-cli/pipewire -- -D warnings
       - name: Tests, with the PipeWire card
         run: cargo test --workspace --features paradiso-cli/pipewire
+      - name: paradiso-dns builds without the standard library
+        run: cargo build -p paradiso-dns --target thumbv7em-none-eabihf
+      - name: Docs
+        run: cargo doc -p paradiso --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
 
   macos:
     name: macOS (with the sound card)
@@ -64,7 +72,7 @@ jobs:
             macos-driver
       - name: Lints
         run: cargo clippy --workspace --all-targets -- -D warnings
-      # Five tests in crates/paradiso/tests/sessions.rs send a stream to a
+      # Six tests in crates/paradiso/tests/sessions.rs send a stream to a
       # multicast group and expect to hear it on the same interface. GitHub's
       # macOS runners do not deliver that, so they are left out here; the
       # Linux job runs them, and so does a Mac on a real network.
@@ -72,6 +80,7 @@ jobs:
         run: >
           cargo test --workspace --no-fail-fast --
           --skip a_tone_sent_is_received
+          --skip a_senders_rejoin_is_counted_as_a_restart_and_its_silence_said
           --skip a_stall_is_rejoined_without_a_burst
           --skip a_stream_is_withdrawn_once_however_it_ends
           --skip a_sent_stream_is_found_and_lost

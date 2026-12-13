@@ -30,18 +30,28 @@ pub const DELAY_RESP: u8 = 0x9;
 pub const ANNOUNCE: u8 = 0xb;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PtpError {
     Truncated,
     /// Not PTP version 2. Dante's native clock is PTPv1 on the same group, so
     /// this is routine on mixed networks.
     UnsupportedVersion(u8),
+    /// A timestamp that is used, past the year 2262, which an `i64` of
+    /// nanoseconds cannot hold, or with a nanoseconds field of a second or
+    /// more.
+    TimestampOutOfRange,
 }
+
+/// The most seconds a timestamp may carry: more would not fit an `i64` of
+/// nanoseconds (about the year 2262).
+pub const MAX_SECONDS: u64 = (i64::MAX / 1_000_000_000) as u64 - 1;
 
 impl fmt::Display for PtpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PtpError::Truncated => write!(f, "PTP message truncated"),
             PtpError::UnsupportedVersion(v) => write!(f, "PTP version {v}, expected 2"),
+            PtpError::TimestampOutOfRange => write!(f, "PTP timestamp out of range"),
         }
     }
 }
@@ -114,12 +124,20 @@ impl PortIdentity {
     }
 }
 
-fn read_timestamp_ns(b: &[u8]) -> i64 {
+fn read_timestamp_ns(b: &[u8]) -> Result<i64, PtpError> {
     let seconds = u64::from_be_bytes([0, 0, b[0], b[1], b[2], b[3], b[4], b[5]]);
     let nanos = u32::from_be_bytes([b[6], b[7], b[8], b[9]]);
-    (seconds as i64)
-        .wrapping_mul(1_000_000_000)
-        .wrapping_add(nanos as i64)
+    if seconds > MAX_SECONDS || nanos >= 1_000_000_000 {
+        return Err(PtpError::TimestampOutOfRange);
+    }
+    Ok(seconds as i64 * 1_000_000_000 + nanos as i64)
+}
+
+/// A timestamp no receiver acts on (an Announce's or Delay_Req's origin, a
+/// two-step Sync's own): out of range, it reads as 0 rather than hide the
+/// rest of the message.
+fn unused_timestamp_ns(b: &[u8]) -> i64 {
+    read_timestamp_ns(b).unwrap_or(0)
 }
 
 fn write_timestamp_ns(ns: i64, out: &mut [u8]) {
@@ -171,6 +189,14 @@ pub struct Announce {
 
 impl Announce {
     /// Ordering key for the best master clock comparison: lower is better.
+    ///
+    /// This is the comparison of two different grandmasters only. Not
+    /// implemented: the topology comparison for two Announces naming the
+    /// same grandmaster (stepsRemoved, then the identities of sender and
+    /// receiver; 1588-2008 9.3.4, Figures 27 and 28; TO VERIFY), and the
+    /// rule that an Announce with stepsRemoved of 255 or more is not
+    /// considered at all (9.3.2.5; TO VERIFY), which callers apply
+    /// themselves.
     pub fn rank(&self) -> (u8, u8, u8, u16, u8, ClockIdentity) {
         (
             self.priority1,
@@ -202,7 +228,12 @@ pub enum Message {
     Other,
 }
 
-/// Parses one PTPv2 message.
+/// Parses one PTPv2 message. Fails when it is shorter than its header or
+/// its stated length needs, is not version 2, or carries a timestamp out
+/// of range ([`PtpError::TimestampOutOfRange`]) that a receiver uses: a
+/// one-step Sync's, a Follow_Up's or a Delay_Resp's. An unused one out of
+/// range (an Announce's or Delay_Req's origin, a two-step Sync's) reads
+/// as 0.
 pub fn parse(buf: &[u8]) -> Result<(Header, Message), PtpError> {
     if buf.len() < HEADER_LEN {
         return Err(PtpError::Truncated);
@@ -239,25 +270,29 @@ pub fn parse(buf: &[u8]) -> Result<(Header, Message), PtpError> {
         SYNC => {
             need(10)?;
             Message::Sync {
-                origin_ns: read_timestamp_ns(body),
+                origin_ns: if header.two_step() {
+                    unused_timestamp_ns(body)
+                } else {
+                    read_timestamp_ns(body)?
+                },
             }
         }
         DELAY_REQ => {
             need(10)?;
             Message::DelayReq {
-                origin_ns: read_timestamp_ns(body),
+                origin_ns: unused_timestamp_ns(body),
             }
         }
         FOLLOW_UP => {
             need(10)?;
             Message::FollowUp {
-                precise_origin_ns: read_timestamp_ns(body),
+                precise_origin_ns: read_timestamp_ns(body)?,
             }
         }
         DELAY_RESP => {
             need(20)?;
             Message::DelayResp {
-                receive_ns: read_timestamp_ns(body),
+                receive_ns: read_timestamp_ns(body)?,
                 requesting: PortIdentity::read(&body[10..20]),
             }
         }
@@ -266,7 +301,7 @@ pub fn parse(buf: &[u8]) -> Result<(Header, Message), PtpError> {
             let mut grandmaster = [0u8; 8];
             grandmaster.copy_from_slice(&body[19..27]);
             Message::Announce(Announce {
-                origin_ns: read_timestamp_ns(body),
+                origin_ns: unused_timestamp_ns(body),
                 utc_offset: i16::from_be_bytes([body[10], body[11]]),
                 priority1: body[13],
                 clock_class: body[14],
@@ -358,6 +393,68 @@ mod tests {
     }
 
     const NOW_NS: i64 = 1_797_000_000_123_456_789;
+
+    #[test]
+    fn absurd_timestamps_are_rejected() {
+        let header = header(FOLLOW_UP);
+        let bytes = write(
+            &header,
+            &Message::FollowUp {
+                precise_origin_ns: 0,
+            },
+        )
+        .unwrap();
+        // The largest time that fits an i64 of nanoseconds is accepted.
+        let mut largest = bytes.clone();
+        largest[34..40].copy_from_slice(&MAX_SECONDS.to_be_bytes()[2..]);
+        largest[40..44].copy_from_slice(&999_999_999u32.to_be_bytes());
+        assert_eq!(
+            parse(&largest).unwrap().1,
+            Message::FollowUp {
+                precise_origin_ns: MAX_SECONDS as i64 * 1_000_000_000 + 999_999_999
+            }
+        );
+        // Past it, or nanoseconds of a second or more, is not.
+        let mut seconds = bytes.clone();
+        seconds[34..40].copy_from_slice(&[0xff; 6]);
+        assert_eq!(parse(&seconds), Err(PtpError::TimestampOutOfRange));
+        let mut nanos = bytes;
+        nanos[40..44].copy_from_slice(&1_000_000_000u32.to_be_bytes());
+        assert_eq!(parse(&nanos), Err(PtpError::TimestampOutOfRange));
+    }
+
+    #[test]
+    fn an_unused_timestamp_out_of_range_does_not_hide_the_message() {
+        let announce = Announce {
+            origin_ns: 0,
+            utc_offset: 37,
+            priority1: 100,
+            clock_class: 248,
+            clock_accuracy: 0xfe,
+            variance: 0xffff,
+            priority2: 128,
+            grandmaster: ClockIdentity([1; 8]),
+            steps_removed: 0,
+            time_source: 0xa0,
+        };
+        let cases = [
+            (header(ANNOUNCE), Message::Announce(announce)),
+            (header(DELAY_REQ), Message::DelayReq { origin_ns: 0 }),
+            // A two-step Sync's own timestamp is not used either.
+            (header(SYNC), Message::Sync { origin_ns: 0 }),
+        ];
+        for (header, message) in cases {
+            let mut bytes = write(&header, &message).unwrap();
+            bytes[34..40].copy_from_slice(&[0xff; 6]);
+            assert_eq!(parse(&bytes), Ok((header, message)), "{message:?}");
+        }
+        // A one-step Sync's timestamp is its time: out of range, rejected.
+        let mut one_step = header(SYNC);
+        one_step.flags = 0;
+        let mut bytes = write(&one_step, &Message::Sync { origin_ns: 0 }).unwrap();
+        bytes[34..40].copy_from_slice(&[0xff; 6]);
+        assert_eq!(parse(&bytes), Err(PtpError::TimestampOutOfRange));
+    }
 
     #[test]
     fn a_clock_identity_comes_from_a_hardware_address() {
