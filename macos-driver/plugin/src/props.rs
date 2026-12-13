@@ -1,0 +1,226 @@
+//! What the card answers to each property question, as plain values. The
+//! property set is the trial plug-in's, which Core Audio on macOS 27.2.1 loaded
+//! and listed.
+use crate::abi::{fcc, Addr};
+use paradiso_card_layout::SAMPLE_RATE;
+
+pub const PLUGIN: u32 = 1;
+pub const DEVICE: u32 = 2;
+pub const STREAM_IN: u32 = 3;
+pub const STREAM_OUT: u32 = 4;
+
+pub const NAME: &str = "Paradiso";
+pub const MAKER: &str = "Paradiso";
+pub const DEVICE_UID: &str = "ParadisoCard_UID";
+pub const MODEL_UID: &str = "ParadisoCard_Model";
+
+/// Channels as "in,out"; settable.
+pub const SEL_CHANNELS: u32 = fcc(b"pdCh");
+/// What the card is doing, as text; read-only.
+pub const SEL_STATUS: u32 = fcc(b"pdSt");
+
+/// Frames in Core Audio's ring for this device, and the clock's period.
+pub const PERIOD: u32 = 16_384;
+/// kAudioChannelLabel_Unknown.
+pub const UNKNOWN_LABEL: u32 = 0xFFFF_FFFF;
+
+const RATE: f64 = SAMPLE_RATE as f64;
+const CFSTRING: u32 = fcc(b"cfst");
+
+/// A property's value: raw bytes, or text the caller receives as a CFString.
+pub enum Val {
+    Bytes(Vec<u8>),
+    Text(String),
+}
+
+/// The state a property answer may depend on.
+pub struct Snapshot {
+    pub inputs: u32,
+    pub outputs: u32,
+    pub running: bool,
+    pub status: String,
+}
+
+fn u32s(v: &[u32]) -> Option<Val> {
+    Some(Val::Bytes(v.iter().flat_map(|x| x.to_ne_bytes()).collect()))
+}
+fn text(v: &str) -> Option<Val> {
+    Some(Val::Text(v.to_string()))
+}
+
+/// AudioStreamBasicDescription (with a rate range for AudioStreamRangedDescription):
+/// 32-bit float, packed, interleaved.
+fn format(channels: u32, ranged: bool) -> Option<Val> {
+    const FLOAT_PACKED: u32 = 1 | 8;
+    let mut b = Vec::with_capacity(56);
+    b.extend(RATE.to_ne_bytes());
+    for w in [fcc(b"lpcm"), FLOAT_PACKED, 4 * channels, 1, 4 * channels, channels, 32, 0] {
+        b.extend(w.to_ne_bytes());
+    }
+    if ranged {
+        b.extend(RATE.to_ne_bytes());
+        b.extend(RATE.to_ne_bytes());
+    }
+    Some(Val::Bytes(b))
+}
+
+/// AudioChannelLayout with one description per output channel: left, right,
+/// then unlabelled.
+fn layout(outputs: u32) -> Option<Val> {
+    let mut b = Vec::with_capacity(12 + 20 * outputs as usize);
+    for w in [0u32, 0, outputs] {
+        b.extend(w.to_ne_bytes());
+    }
+    for ch in 1..=outputs {
+        let label = if ch <= 2 { ch } else { UNKNOWN_LABEL };
+        b.extend(label.to_ne_bytes());
+        b.extend([0u8; 16]); // flags and coordinates
+    }
+    Some(Val::Bytes(b))
+}
+
+/// The value of a property, or None when the object does not have it.
+/// The qualifier is the text a UID lookup ('uidd') carries.
+pub fn value(obj: u32, addr: &Addr, qualifier: Option<&str>, s: &Snapshot) -> Option<Val> {
+    let sel = addr.sel.to_be_bytes();
+    let scope = addr.scope.to_be_bytes();
+    let streams: &[u32] = match &scope {
+        b"inpt" => &[STREAM_IN],
+        b"outp" => &[STREAM_OUT],
+        _ => &[STREAM_IN, STREAM_OUT],
+    };
+    match obj {
+        PLUGIN => match &sel {
+            b"bcls" => u32s(&[fcc(b"aobj")]),
+            b"clas" => u32s(&[fcc(b"aplg")]),
+            b"stdv" => u32s(&[0]),
+            b"lmak" => text(MAKER),
+            b"ownd" | b"dev#" => u32s(&[DEVICE]),
+            b"box#" | b"clk#" => u32s(&[]),
+            b"uidd" => u32s(&[if qualifier == Some(DEVICE_UID) { DEVICE } else { 0 }]),
+            b"uidb" | b"uidc" => u32s(&[0]),
+            b"rsrc" => text(""),
+            _ => None,
+        },
+        DEVICE => match &sel {
+            b"bcls" => u32s(&[fcc(b"aobj")]),
+            b"clas" => u32s(&[fcc(b"adev")]),
+            b"stdv" => u32s(&[PLUGIN]),
+            b"lnam" => text(NAME),
+            b"lmak" => text(MAKER),
+            b"uid " => text(DEVICE_UID),
+            b"muid" => text(MODEL_UID),
+            b"tran" => u32s(&[fcc(b"virt")]),
+            b"akin" => u32s(&[DEVICE]),
+            b"clkd" => u32s(&[0]),
+            b"livn" => u32s(&[1]),
+            b"goin" => u32s(&[s.running as u32]),
+            b"dflt" => u32s(&[1]),
+            b"sflt" => u32s(&[0]),
+            b"ltnc" | b"saft" => u32s(&[0]),
+            b"stm#" | b"ownd" => u32s(streams),
+            b"ctrl" => u32s(&[]),
+            b"nsrt" => Some(Val::Bytes(RATE.to_ne_bytes().to_vec())),
+            b"nsr#" => Some(Val::Bytes([RATE.to_ne_bytes(), RATE.to_ne_bytes()].concat())),
+            b"hidn" => u32s(&[0]),
+            b"dch2" => u32s(&[1, 2]),
+            b"srnd" => layout(s.outputs),
+            b"ring" => u32s(&[PERIOD]),
+            b"cstb" => u32s(&[1]),
+            b"cust" => u32s(&[SEL_CHANNELS, CFSTRING, 0, SEL_STATUS, CFSTRING, 0]),
+            b"pdCh" => Some(Val::Text(format!("{},{}", s.inputs, s.outputs))),
+            b"pdSt" => text(&s.status),
+            b"lchn" => {
+                let count = match &scope {
+                    b"inpt" => s.inputs,
+                    b"outp" => s.outputs,
+                    _ => 0,
+                };
+                (1..=count).contains(&addr.elem).then(|| Val::Text(format!("Paradiso {}", addr.elem)))
+            }
+            _ => None,
+        },
+        STREAM_IN | STREAM_OUT => {
+            let channels = if obj == STREAM_IN { s.inputs } else { s.outputs };
+            match &sel {
+                b"bcls" => u32s(&[fcc(b"aobj")]),
+                b"clas" => u32s(&[fcc(b"astr")]),
+                b"stdv" => u32s(&[DEVICE]),
+                b"sact" => u32s(&[1]),
+                b"sdir" => u32s(&[(obj == STREAM_IN) as u32]),
+                b"term" => u32s(&[if obj == STREAM_IN { fcc(b"micr") } else { fcc(b"spkr") }]),
+                b"schn" => u32s(&[1]),
+                b"ltnc" => u32s(&[0]),
+                b"sfmt" | b"pft " => format(channels, false),
+                b"sfma" | b"pfta" => format(channels, true),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether a property the object has may be set.
+pub fn settable(obj: u32, addr: &Addr) -> bool {
+    obj == DEVICE && addr.sel == SEL_CHANNELS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snap(inputs: u32, outputs: u32) -> Snapshot {
+        Snapshot { inputs, outputs, running: false, status: String::new() }
+    }
+    fn addr(sel: &[u8; 4], scope: &[u8; 4], elem: u32) -> Addr {
+        Addr { sel: fcc(sel), scope: fcc(scope), elem }
+    }
+    fn bytes(v: Option<Val>) -> Vec<u8> {
+        match v {
+            Some(Val::Bytes(b)) => b,
+            _ => panic!("expected bytes"),
+        }
+    }
+    fn word(b: &[u8], at: usize) -> u32 {
+        u32::from_ne_bytes(b[at..at + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn formats_follow_channel_count() {
+        let s = snap(64, 16);
+        for sel in [b"sfmt", b"pft ", b"sfma", b"pfta"] {
+            let a = addr(sel, b"glob", 0);
+            let input = bytes(value(STREAM_IN, &a, None, &s));
+            let output = bytes(value(STREAM_OUT, &a, None, &s));
+            // mBytesPerPacket, mBytesPerFrame, mChannelsPerFrame
+            assert_eq!((word(&input, 16), word(&input, 24), word(&input, 28)), (256, 256, 64));
+            assert_eq!((word(&output, 16), word(&output, 24), word(&output, 28)), (64, 64, 16));
+        }
+    }
+
+    #[test]
+    fn channel_names() {
+        let s = snap(64, 16);
+        let name = |scope: &[u8; 4], elem| match value(DEVICE, &addr(b"lchn", scope, elem), None, &s) {
+            Some(Val::Text(t)) => Some(t),
+            Some(Val::Bytes(_)) => panic!("lchn is text"),
+            None => None,
+        };
+        assert_eq!(name(b"inpt", 1).as_deref(), Some("Paradiso 1"));
+        assert_eq!(name(b"inpt", 64).as_deref(), Some("Paradiso 64"));
+        assert_eq!(name(b"inpt", 65), None);
+        assert_eq!(name(b"outp", 16).as_deref(), Some("Paradiso 16"));
+        assert_eq!(name(b"outp", 17), None);
+        assert_eq!(name(b"inpt", 0), None);
+        assert_eq!(name(b"glob", 1), None);
+    }
+
+    #[test]
+    fn layout_lists_every_output_channel() {
+        let b = bytes(value(DEVICE, &addr(b"srnd", b"outp", 0), None, &snap(2, 5)));
+        assert_eq!(b.len(), 12 + 5 * 20);
+        assert_eq!(word(&b, 8), 5);
+        let labels: Vec<u32> = (0..5).map(|i| word(&b, 12 + i * 20)).collect();
+        assert_eq!(labels, [1, 2, UNKNOWN_LABEL, UNKNOWN_LABEL, UNKNOWN_LABEL]);
+    }
+}
