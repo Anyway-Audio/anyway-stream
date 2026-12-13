@@ -953,6 +953,11 @@ mod tests {
         /// are sent at, and only every `.2`th is delivered.
         misstate: Option<(usize, i8, u32)>,
         announces_seen: u32,
+        /// When not empty, instead of every `.2`th: the gaps, in Announces
+        /// sent (so in seconds), between those delivered, taken in turn.
+        gaps: Vec<u32>,
+        gap_turn: usize,
+        next_delivered: u32,
         /// Every clock polls before anything is delivered, so two clocks
         /// that act in the same tick each send before hearing the other.
         together: bool,
@@ -968,6 +973,9 @@ mod tests {
                 echo: false,
                 misstate: None,
                 announces_seen: 0,
+                gaps: Vec::new(),
+                gap_turn: 0,
+                next_delivered: 1,
                 together: false,
             }
         }
@@ -982,8 +990,16 @@ mod tests {
                         (from == index, ptp::parse(&transmit.bytes))
                     {
                         self.announces_seen += 1;
-                        if !self.announces_seen.is_multiple_of(every) {
-                            continue;
+                        if self.gaps.is_empty() {
+                            if !self.announces_seen.is_multiple_of(every) {
+                                continue;
+                            }
+                        } else {
+                            if self.announces_seen != self.next_delivered {
+                                continue;
+                            }
+                            self.next_delivered += self.gaps[self.gap_turn % self.gaps.len()];
+                            self.gap_turn += 1;
                         }
                         header.log_interval = log_interval;
                         transmit.bytes = ptp::write(&header, &message).unwrap();
@@ -1193,6 +1209,151 @@ mod tests {
             }
         }
         (both_ns, changes, serves)
+    }
+
+    /// How long after a confirmed master announcing every `every` s
+    /// (saying log `stated`) stops, a clock that followed it serves.
+    fn takeover_after(stated: i8, every: u32) -> i64 {
+        let mut network =
+            Network::new(vec![clock(1, true, 100, 1_000), clock(2, true, 200, 5_000)]);
+        network.misstate = Some((0, stated, every));
+        network.run(30.0);
+        assert_eq!(network.role(1), Role::Follower);
+        network.running[0] = false;
+        let stopped = network.now;
+        while network.role(1) != Role::Master {
+            network.run(TICK_NS as f64 / 1e9);
+            assert!(network.now - stopped < 120_000_000_000, "never served");
+        }
+        network.now - stopped
+    }
+
+    /// How long a follow-only clock takes to lock to a master announcing
+    /// every `every` s (saying log `stated`) that is already serving.
+    fn follow_only_lock_after(stated: i8, every: u32) -> i64 {
+        let mut network = Network::new(vec![
+            clock(1, true, 100, 1_000),
+            clock(2, false, 128, 5_000),
+        ]);
+        network.misstate = Some((0, stated, every));
+        network.running[1] = false;
+        network.run(20.5);
+        network.running[1] = true;
+        let started = network.now;
+        while !network.clocks[1].status().locked() {
+            network.run(TICK_NS as f64 / 1e9);
+            assert!(network.now - started < 60_000_000_000, "never locked");
+        }
+        network.now - started
+    }
+
+    #[test]
+    fn a_regular_masters_loss_and_lock_take_what_they_always_have() {
+        // Measured before the time-out took the largest of recent gaps, and
+        // pinned: for a master that announces regularly nothing changed.
+        assert_eq!(takeover_after(0, 1), 2_010_000_000);
+        assert_eq!(takeover_after(1, 2), 5_010_000_000);
+        assert_eq!(follow_only_lock_after(1, 2), 1_380_000_000);
+        assert_eq!(follow_only_lock_after(-2, 1), 1_380_000_000);
+    }
+
+    #[test]
+    fn after_one_long_gap_a_masters_death_goes_unnoticed_longer() {
+        // The cost of judging a master by the largest of its last four
+        // gaps, pinned: a regular 1 s master loses one run of 14 Announces
+        // (a 15 s gap; we serve beside it for 13 s of that, then yield
+        // again), then announces every second. If it dies within the next
+        // four Announces, it is noticed 3 x 15 s after its last, not 3 s.
+        let death_noticed_after = |more_announces: u32| {
+            let mut network =
+                Network::new(vec![clock(1, true, 100, 1_000), clock(2, true, 200, 5_000)]);
+            network.misstate = Some((0, 0, 1));
+            let mut gaps = vec![1u32; 20];
+            gaps.push(15);
+            gaps.extend(std::iter::repeat_n(1, 200));
+            network.gaps = gaps;
+            // Its first Announce reaches us at 6 s; the long gap ends at 41 s.
+            network.run(41.0 + more_announces as f64 - 1.0 + 0.5);
+            assert_eq!(network.role(1), Role::Follower);
+            network.running[0] = false;
+            let stopped = network.now;
+            while network.role(1) != Role::Master {
+                network.run(TICK_NS as f64 / 1e9);
+            }
+            network.now - stopped
+        };
+        for more in 2..=4 {
+            assert_eq!(
+                death_noticed_after(more),
+                44_510_000_000,
+                "{more} Announces after"
+            );
+        }
+        for more in 5..=6 {
+            assert_eq!(
+                death_noticed_after(more),
+                2_510_000_000,
+                "{more} Announces after"
+            );
+        }
+    }
+
+    #[test]
+    fn a_follow_only_clock_holds_a_master_heard_once_for_48_s() {
+        let mut network = Network::new(vec![
+            clock(1, true, 100, 1_000),
+            clock(2, false, 128, 5_000),
+        ]);
+        network.running[1] = false;
+        network.run(10.5);
+        network.running[1] = true;
+        while network.clocks[1].status().follower.state == LockState::NoMaster {
+            network.run(TICK_NS as f64 / 1e9);
+        }
+        // One Announce heard, then the master is gone.
+        network.running[0] = false;
+        let stopped = network.now;
+        while network.clocks[1].status().follower.state != LockState::NoMaster {
+            network.run(TICK_NS as f64 / 1e9);
+        }
+        assert_eq!(network.now - stopped, 48_005_000_000);
+    }
+
+    #[test]
+    fn a_master_with_irregular_gaps_is_yielded_to_once() {
+        for stated in [-3i8, 0] {
+            // 1 s then 31 s is over the 16 s cap on a gap, but 3 x 16 s
+            // still outlasts 31 s: it is bounded too.
+            for gaps in [[1u32, 7], [1, 15], [1, 31]] {
+                let largest_ns = gaps[1] as i64 * 1_000_000_000;
+                let bound_ns = 3 * largest_ns + 1_000_000_000;
+                for it_joins in [true, false] {
+                    let case = format!(
+                        "stated log {stated}, gaps {gaps:?}, {}",
+                        if it_joins { "it joins" } else { "we join" }
+                    );
+                    let mut network =
+                        Network::new(vec![clock(1, true, 200, 1_000), clock(2, true, 100, 5_000)]);
+                    network.misstate = Some((1, stated, 1));
+                    network.gaps = gaps.to_vec();
+                    let first = if it_joins { 1 } else { 0 };
+                    network.running[first] = false;
+                    network.run(if it_joins { 8.0 } else { 40.0 });
+                    network.running[first] = true;
+                    let (both_ns, changes, serves) = run_counting(&mut network, 600);
+                    assert!(
+                        both_ns <= bound_ns,
+                        "{case}: two masters for {} s",
+                        both_ns as f64 / 1e9
+                    );
+                    assert!(
+                        changes <= 2 && serves <= 1,
+                        "{case}: flapped ({changes}, {serves})"
+                    );
+                    assert_eq!(network.role(0), Role::Follower, "{case}");
+                }
+            }
+        }
     }
 
     #[test]

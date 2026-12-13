@@ -54,12 +54,19 @@ const MAX_LOG_ANNOUNCE: i8 = 4;
 const MAX_ANNOUNCE_INTERVAL_NS: i64 = 16_000_000_000;
 /// Never drop a master sooner than this, nor qualify one in less.
 const MIN_RECEIPT_TIMEOUT_NS: i64 = 3_000_000_000;
-/// How long a master followed on its first Announce is kept before a
-/// second shows how often it really announces: three of the longest
-/// intervals the profile allows (48 s). Its stated interval may be shorter
-/// than the one it keeps; dropping it on that would have a clock serve
-/// beside it, then yield, again and again.
+/// How long a master is kept after its last Announce until
+/// [`GAPS_TO_CONFIRM`] gaps between its Announces show how often it really
+/// announces: three of the longest intervals the profile allows (48 s).
+/// Its stated interval may be shorter than the one it keeps, and one short
+/// gap says nothing of the long ones; dropping it on either would have a
+/// clock serve beside it, then yield, again and again.
 const UNCONFIRMED_TIMEOUT_NS: i64 = ANNOUNCE_RECEIPT_TIMEOUT * MAX_ANNOUNCE_INTERVAL_NS;
+/// Gaps measured before a master's time-out is taken from them.
+const GAPS_TO_CONFIRM: usize = 2;
+/// How long the record of a clock not followed (or no longer followed) is
+/// kept after its last Announce: four of the profile's longest intervals,
+/// the longest window in which it could still qualify.
+const FOREIGN_KEPT_NS: i64 = FOREIGN_MASTER_WINDOW * MAX_ANNOUNCE_INTERVAL_NS;
 const MIN_FOREIGN_WINDOW_NS: i64 = 4_000_000_000;
 /// A foreign master qualifies when this many of its Announces arrive
 /// within [`FOREIGN_MASTER_WINDOW`] of its announce intervals
@@ -113,11 +120,51 @@ pub struct Status {
     pub sync_count: u64,
 }
 
+/// Gaps between a clock's Announces that count toward its interval.
+const GAPS_KEPT: usize = 4;
+
+/// The last [`GAPS_KEPT`] gaps measured between a clock's Announces. Its
+/// interval is taken from the largest, so that a master whose gaps vary
+/// (1 s, then 15 s, then 1 s...) is judged by its long ones, not dropped
+/// in every long gap after a short one.
+#[derive(Clone, Default)]
+struct Gaps(VecDeque<i64>);
+
+impl Gaps {
+    fn push(&mut self, gap_ns: i64) {
+        if self.0.len() >= GAPS_KEPT {
+            self.0.pop_front();
+        }
+        self.0.push_back(gap_ns);
+    }
+
+    fn largest(&self) -> Option<i64> {
+        self.0.iter().copied().max()
+    }
+
+    /// Whether enough gaps are known to time the clock out by them.
+    fn confirmed(&self) -> bool {
+        self.0.len() >= GAPS_TO_CONFIRM
+    }
+
+    /// The time-out for a clock stating `stated_log`.
+    fn timeout_ns(&self, stated_log: i8) -> i64 {
+        if !self.confirmed() {
+            return UNCONFIRMED_TIMEOUT_NS;
+        }
+        (ANNOUNCE_RECEIPT_TIMEOUT * announce_interval_ns(stated_log, self.largest()))
+            .max(MIN_RECEIPT_TIMEOUT_NS)
+    }
+}
+
 struct Master {
     port: PortIdentity,
     announce: Announce,
     last_seen_ns: i64,
     timeout_ns: i64,
+    gaps: Gaps,
+    /// The log interval its last Announce stated.
+    stated_log: i8,
 }
 
 /// A clock that has announced itself but is not (yet) followed.
@@ -129,8 +176,10 @@ struct Foreign {
     window_ns: i64,
     /// How long after its last Announce it is still taken to be there.
     timeout_ns: i64,
-    /// The gap between its last two Announces, once two have arrived.
-    gap_ns: Option<i64>,
+    /// The gaps between its recent Announces, once two have arrived.
+    gaps: Gaps,
+    /// The log interval its last Announce stated.
+    stated_log: i8,
 }
 
 impl Foreign {
@@ -318,7 +367,8 @@ impl Follower {
                     arrivals: VecDeque::new(),
                     window_ns: MIN_FOREIGN_WINDOW_NS,
                     timeout_ns: MIN_RECEIPT_TIMEOUT_NS,
-                    gap_ns: None,
+                    gaps: Gaps::default(),
+                    stated_log: header.log_interval,
                 });
                 self.foreign.len() - 1
             }
@@ -328,15 +378,19 @@ impl Follower {
         // before it can: so a master that announces less often than it
         // says qualifies on its third Announce.
         let window_ns = (FOREIGN_MASTER_WINDOW
-            * announce_interval_ns(header.log_interval, record.gap_ns))
+            * announce_interval_ns(header.log_interval, record.gaps.largest()))
         .max(MIN_FOREIGN_WINDOW_NS);
         if let Some(&last) = record.arrivals.back() {
-            record.gap_ns = Some(now_ns.saturating_sub(last));
+            record.gaps.push(now_ns.saturating_sub(last));
         }
+        // While a foreign record, it is taken to be there for 3 intervals
+        // (holding a clock that could serve; see `heard_another`); once it
+        // is followed, until it is confirmed, for longer.
         record.timeout_ns = (ANNOUNCE_RECEIPT_TIMEOUT
-            * announce_interval_ns(header.log_interval, record.gap_ns))
+            * announce_interval_ns(header.log_interval, record.gaps.largest()))
         .max(MIN_RECEIPT_TIMEOUT_NS);
         record.announce = announce;
+        record.stated_log = header.log_interval;
         record.window_ns = window_ns;
         record.arrivals.push_back(now_ns);
         while record
@@ -377,10 +431,8 @@ impl Follower {
             // What the record measured carries over; with only this one
             // Announce heard, nothing is known of its real interval yet.
             let record = self.foreign.iter().find(|f| f.port == header.source);
-            let timeout_ns = match record {
-                Some(f) if f.gap_ns.is_some() => f.timeout_ns,
-                _ => UNCONFIRMED_TIMEOUT_NS,
-            };
+            let gaps = record.map(|f| f.gaps.clone()).unwrap_or_default();
+            let timeout_ns = gaps.timeout_ns(header.log_interval);
             self.foreign.retain(|f| f.port != header.source);
             self.reset_measurements();
             self.master = Some(Master {
@@ -388,21 +440,19 @@ impl Follower {
                 announce,
                 last_seen_ns: now_ns,
                 timeout_ns,
+                gaps,
+                stated_log: header.log_interval,
             });
             return;
         }
-        let gap_ns = self
-            .master
-            .as_ref()
-            .map(|m| now_ns.saturating_sub(m.last_seen_ns));
-        let interval_ns = announce_interval_ns(header.log_interval, gap_ns);
-        let timeout_ns = (ANNOUNCE_RECEIPT_TIMEOUT * interval_ns).max(MIN_RECEIPT_TIMEOUT_NS);
-        self.master = Some(Master {
-            port: header.source,
-            announce,
-            last_seen_ns: now_ns,
-            timeout_ns,
-        });
+        let Some(master) = self.master.as_mut() else {
+            return;
+        };
+        master.gaps.push(now_ns.saturating_sub(master.last_seen_ns));
+        master.timeout_ns = master.gaps.timeout_ns(header.log_interval);
+        master.stated_log = header.log_interval;
+        master.announce = announce;
+        master.last_seen_ns = now_ns;
     }
 
     fn reset_measurements(&mut self) {
@@ -528,24 +578,50 @@ impl Follower {
             .as_ref()
             .is_some_and(|m| now_local_ns - m.last_seen_ns > m.timeout_ns)
         {
-            self.lost = self.master.take().map(|m| m.announce.grandmaster);
+            let dropped = self.master.take().expect("checked above");
+            self.lost = Some(dropped.announce.grandmaster);
             self.reset_measurements();
+            self.foreign
+                .retain(|f| now_local_ns.saturating_sub(f.last_ns()) <= FOREIGN_KEPT_NS);
+            // What was learnt of its gaps is kept, should it come back.
+            if self.foreign.len() >= MAX_FOREIGN {
+                self.foreign.remove(0);
+            }
+            self.foreign.push(Foreign {
+                port: dropped.port,
+                announce: dropped.announce,
+                arrivals: VecDeque::from([dropped.last_seen_ns]),
+                window_ns: MIN_FOREIGN_WINDOW_NS,
+                timeout_ns: dropped.timeout_ns,
+                gaps: dropped.gaps,
+                stated_log: dropped.stated_log,
+            });
             // The best other clock still heard, if it has qualified, is
             // followed at once.
-            self.foreign.retain(|f| f.present(now_local_ns));
             let best = self
                 .foreign
                 .iter()
-                .filter(|f| f.qualified())
+                .filter(|f| f.qualified() && f.present(now_local_ns))
                 .min_by_key(|f| f.announce.rank())
-                .map(|f| (f.port, f.announce, f.last_ns(), f.timeout_ns));
-            if let Some((port, announce, last_seen_ns, timeout_ns)) = best {
+                .map(|f| {
+                    (
+                        f.port,
+                        f.announce,
+                        f.last_ns(),
+                        f.gaps.timeout_ns(f.stated_log),
+                        f.gaps.clone(),
+                        f.stated_log,
+                    )
+                });
+            if let Some((port, announce, last_seen_ns, timeout_ns, gaps, stated_log)) = best {
                 self.foreign.retain(|f| f.port != port);
                 self.master = Some(Master {
                     port,
                     announce,
                     last_seen_ns,
                     timeout_ns,
+                    gaps,
+                    stated_log,
                 });
             }
         }
@@ -935,8 +1011,8 @@ pub(crate) mod tests {
     #[test]
     fn a_master_heard_once_is_kept_until_its_interval_is_known() {
         // It says log -3, but nothing yet shows how often it really
-        // announces: it is kept for three of the profile's longest
-        // intervals, 48 s, not dropped after 3 s.
+        // announces: until two gaps are measured it is kept for three of
+        // the profile's longest intervals, 48 s, not dropped after 3 s.
         let network = Network::new(port(1));
         let mut follower = Follower::new(0, port(9));
         let mut header = network.header(ptp::ANNOUNCE, 0);
@@ -951,13 +1027,20 @@ pub(crate) mod tests {
         assert_eq!(follower.status().state, LockState::Locking);
         follower.poll_delay_req(48_100_000_000);
         assert_eq!(follower.status().state, LockState::NoMaster);
-        // A second, 8 s after the first, sets the time-out to three of
-        // those 8 s intervals.
-        follower.handle_message(&bytes, 50_000_000_000);
-        follower.handle_message(&bytes, 58_000_000_000);
-        follower.poll_delay_req(58_000_000_000 + 23_000_000_000);
+        // One gap is not enough: 8 s, then the master is still kept 48 s.
+        let mut follower = Follower::new(0, port(9));
+        follower.handle_message(&bytes, 0);
+        follower.handle_message(&bytes, 8_000_000_000);
+        follower.poll_delay_req(8_000_000_000 + 47_000_000_000);
         assert_eq!(follower.status().state, LockState::Locking);
-        follower.poll_delay_req(58_000_000_000 + 24_100_000_000);
+        // Two gaps of 8 s set the time-out to three of those intervals.
+        let mut follower = Follower::new(0, port(9));
+        for k in 0..3 {
+            follower.handle_message(&bytes, k * 8_000_000_000);
+        }
+        follower.poll_delay_req(16_000_000_000 + 23_000_000_000);
+        assert_eq!(follower.status().state, LockState::Locking);
+        follower.poll_delay_req(16_000_000_000 + 24_100_000_000);
         assert_eq!(follower.status().state, LockState::NoMaster);
     }
 
@@ -991,9 +1074,10 @@ pub(crate) mod tests {
                 &Message::Announce(announce(network.priority1, port(1))),
             )
             .unwrap();
-            // A first Announce, then one an interval later, which shows the
-            // interval and confirms the master.
+            // Three Announces an interval apart: two gaps show the interval
+            // and confirm the master.
             let last = 10 * interval_ns;
+            follower.handle_message(&bytes, last - 2 * interval_ns);
             follower.handle_message(&bytes, last - interval_ns);
             follower.handle_message(&bytes, last);
             assert_eq!(follower.status().state, LockState::Locking);
