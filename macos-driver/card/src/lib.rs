@@ -31,14 +31,23 @@
 //! - Publish the clock more often than every 0.5 s (see
 //!   [`Card::publish_clock`]).
 //!
-//! # The clock only moves while the card runs
+//! # When the clock moves
 //!
-//! The plug-in advances the card's clock, and applies a published target,
-//! only when Core Audio asks it for a zero timestamp, which it does while
-//! some program runs IO on the card. With no IO on the card a published
-//! target is not applied and the rate in [`Status::ppm`] stays where it was.
-//! So an owner that publishes its own fixed line (with
-//! [`Card::publish_target`]) while the card is idle will find the card that
+//! A plug-in with the idle ticker advances the card's clock, and applies a
+//! published target, all the time: when Core Audio asks it for a zero
+//! timestamp (while some program runs IO on the card) and, with no IO, from
+//! a thread of its own every quarter of a zero period. The card time
+//! ([`Card::time`]) is then never more than about 1.25 periods (0.43 s) old
+//! while no program has IO started, and up to about 2.25 periods (0.77 s)
+//! while one has IO started but Core Audio is not asking (the ticker steps
+//! in only once the latest zero timestamp is two periods old), so an owner
+//! can settle the card on its clock before any program starts.
+//!
+//! A plug-in without the idle ticker advances the clock only when Core Audio asks for a zero
+//! timestamp. With no IO on such a card the card time goes stale, a
+//! published target is not applied and the rate in [`Status::ppm`] stays
+//! where it was. So an owner that publishes its own fixed line (with
+//! [`Card::publish_target`]) while that card is idle will find the card that
 //! far off the line when IO starts, and the card then chases it, at up to
 //! 100 ppm off the line's ratio (the plug-in's `MAX_CORRECTION_PPM`, reached
 //! and left by its 20 ppm a period slew limit): about 4.8 frames a second, so
@@ -263,8 +272,22 @@ impl Card {
     }
 
     /// The card's latest zero timestamp (all zeros before the plug-in's first).
+    /// Its read may try many times while the plug-in writes it: not for a
+    /// real-time thread, which has [`Card::time_rt`].
     pub fn time(&self) -> CardTime {
         self.region.card_time()
+    }
+
+    /// [`Card::time`] for a real-time thread: None when the plug-in was in
+    /// the middle of writing it on each of a few tries.
+    pub fn time_rt(&self) -> Option<CardTime> {
+        self.region.card_time_rt()
+    }
+
+    /// Input frames the card found missing since it was set up, as
+    /// [`Status::input_missing`]: one atomic read, for a real-time thread.
+    pub fn input_missing(&self) -> u64 {
+        self.region.input_missing()
     }
 
     /// The card's frame count now, on the line of its latest zero timestamp.

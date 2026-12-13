@@ -415,8 +415,14 @@ fn card_loop(mode: Mode, ratio: f64) -> i32 {
             code
         })
     };
+    watch(worker, &sh, meter)
+}
+
+/// Prints for the loop thread until it ends, by itself or by failing
+/// (a panic, after which it never says it is done); the exit code.
+fn watch(worker: std::thread::JoinHandle<i32>, sh: &Shared, meter: bool) -> i32 {
     let mut last_print = Instant::now();
-    while !sh.done.load(Ordering::Acquire) {
+    while !sh.done.load(Ordering::Acquire) && !worker.is_finished() {
         std::thread::sleep(Duration::from_millis(20));
         if let Some(text) = sh.take_note() {
             eprintln!("{text}");
@@ -429,7 +435,13 @@ fn card_loop(mode: Mode, ratio: f64) -> i32 {
             println!("peak dBFS  {}", line.join("  "));
         }
     }
-    let code = worker.join().unwrap_or(1);
+    let code = match worker.join() {
+        Ok(code) => code,
+        Err(_) => {
+            eprintln!("the card's loop failed (its thread panicked); stopped, and the card is released");
+            1
+        }
+    };
     if let Some(text) = sh.take_note() {
         eprintln!("{text}");
     }
@@ -451,6 +463,16 @@ mod tests {
         for bad in [&["L"][..], &["x1=L"], &["i=L"], &["i0x=L"], &["i+1=L"], &["i-1=L"], &["i99999999999=L"], &["i1=L", "o"], &["i1=a\rb"]] {
             assert!(args(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_loop_thread_that_panics_ends_the_tool_with_a_failure() {
+        let sh = Shared::default();
+        let worker = std::thread::spawn(|| -> i32 { panic!("the loop fails") });
+        assert_eq!(watch(worker, &sh, false), 1);
+        let sh = Shared::default();
+        sh.done.store(true, Ordering::Release);
+        assert_eq!(watch(std::thread::spawn(|| 0), &sh, false), 0);
     }
 
     #[test]

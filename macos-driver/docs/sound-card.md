@@ -29,8 +29,10 @@ covers all of those but the Mach service.
 From `macos-driver/` (its own Cargo workspace):
 
     ./build.sh                          # builds and ad-hoc signs build/Paradiso.driver
-    sudo "$PWD/install.sh"              # copies it to /Library/Audio/Plug-Ins/HAL, restarts Core Audio
+    sudo "$PWD/install.sh"              # checks it, saves the installed driver, copies it to /Library/Audio/Plug-Ins/HAL, restarts Core Audio
     sudo "$PWD/uninstall.sh"            # removes it, restarts Core Audio
+
+`build.sh` builds the plug-in into `target/bundle`, a target directory nothing else uses (so a test build, which has the plug-in's test hooks, cannot replace the library before it is copied), and refuses the bundle, removing the whole of `build/Paradiso.driver`, if its binary carries test-hook text ("a ticker panic for a test", "refused for a test") or exports anything but `ParadisoCard_Create`; `./build.sh --check FILE` runs that check alone. It prints the binary's SHA-256 at the end. What `install.sh` checks before it touches anything, where it saves the driver it replaces, every path the two scripts can remove or write, and how to go back: "Before installing, and how to go back" below.
 
 Installing and removing restart Core Audio, which stops all sound on the Mac
 for a moment. The card then shows as "Paradiso", 2 in and 2 out at 48 kHz, in
@@ -241,8 +243,9 @@ paradiso-card loop running, `channels 64 64` at 8 s, `channels 2 2` at 18 s):
 1,216 zero (the first round trip); input frames missing 0 at 1 s and 0 at
 the end; the owner's input lead never below 91 frames.
 
-**One hour: not run yet** (set aside by Chase on 2026-12-12). Command: as for
-five minutes with `--seconds 3600 --every 60`.
+**One hour:** run on 2026-12-13 with `paradiso card` as the owner rather
+than `paradiso-card loop`; see "One hour" under "With the paradiso
+command".
 
 ## What failed
 
@@ -306,8 +309,9 @@ Everything measured above this section was measured on the earlier build. What c
   the same ramp, a run at up to +600 ppm to work off the 106 frames lost on
   the way up, then under 1 frame and 1 ppm from about 40 s on, with no
   ringing; with the owner gone, the rate falls 20 ppm a period to exactly
-  0 (25 periods from +500), never below. The plug-in runs only when Core
-  Audio asks for a zero timestamp; each ask steps every period since the
+  0 (25 periods from +500), never below. This build's plug-in runs only when Core
+  Audio asks for a zero timestamp (the build of 2026-12-13, "The clock with
+  no program" below, also steps it with no IO); each ask steps every period since the
   last one by itself, each at its own rate, so for gaps of up to 64 periods
   the card's timeline is identical, period for period, to one asked every
   period (a test checks this against random gaps), whatever the cadence:
@@ -321,7 +325,8 @@ Everything measured above this section was measured on the earlier build. What c
   plug-in's on the clock target, and a claim's on a silent owner) now treat
   a heartbeat more than 1 ms ahead of the reader's clock as stale, instead
   of fresh until the clock reaches it.
-- **install.sh** copies the new bundle in as
+- **install.sh** (as it was then; the current one is in "Before
+  installing, and how to go back" below) copies the new bundle in as
   `/Library/Audio/Plug-Ins/HAL/.Paradiso.driver.new`, sets its owner, and
   only then removes the old driver and renames the new one into place, so a
   failed copy leaves the old driver installed. It refuses a bundle that is
@@ -389,8 +394,9 @@ prints one status line: the clock, resyncs, the card's input frames missing
 and the owner's lead, and for each stream its packets a second, lost and
 late packets and peak, or why it is silent.
 
-**The command locks only once a program uses the card.** The plug-in's clock
-moves only while some program plays or records through the card (Core Audio
+**The command locks only once a program uses the card** (true of the
+plug-in installed for these runs, the build of 2026-12-12). That plug-in's
+clock moves only while some program plays or records through the card (Core Audio
 asks it for timestamps only then), so the command cannot settle the card on
 the network's clock before that: it prints "settling on PTP", and after 10 s
 "waiting for a program to use the card". Start the program, then judge. In
@@ -399,10 +405,13 @@ runs started about 4 s after the previous bench had stopped, the line had
 locked before the new bench began; why was not looked into. The likely
 cause, from reading the code and not from a run: the card's frame is
 extrapolated from its last zero timestamp without limit while the card is
-idle, and the plug-in's rate does not decay without IO, so a few seconds
+idle, and that plug-in's rate does not decay without IO, so a few seconds
 after a previous run the idle card still reads as running at the network's
 rate and the line measures as settled. A plug-in that
-moves its clock without IO would remove the wait; it is not built.
+moves its clock without IO would remove the wait: it is now built ("The
+clock with no program" below) and, installed on 2026-12-13, it locked 5 s
+after the command started with no program open ("Measured after the
+install").
 
 What was run, on this Mac (the one in "Measured", macOS 27.2.1), on the
 wired USB 2.5 Gb adapter en3 (`--interface <wired address>`) on the same
@@ -585,6 +594,55 @@ in way 1 above, no such line.
   frames; Core Audio's rate -25.3 to +22.2 ppm a second, -7.14 ppm over the
   run.
 
+### One hour
+
+Run on 2026-12-13 from 02:43:05 to 03:43:49, on battery (49 % at the start,
+35 % at the end), with nothing else building or running on the Mac. The
+plug-in was the one installed on 2026-12-12 ("This build", before the
+change in "The clock with no program"); `paradiso` and the bench were built
+from commit 6c3b3aa. Wired network, following the AVIO's PTP clock on
+domain 0 (jitter 25 to 60 µs):
+
+    target/release/paradiso --interface <wired address> card --send "Paradiso Loop@1-2" --receive "Paradiso Loop@1-2" --receive "<AVIO name> : 2@3-4" --seconds 3640
+    target/release/examples/bench loop --steps24 --play 1-2 --expect 1-2 --seconds 3600 --every 300    # 20 s later
+
+The bench:
+
+- 3600.1 s, 337,501 callbacks, the longest gap 11.01 ms; callbacks started
+  +0.02 to +2.22 ms from their now stamp.
+- The round trip locked at 480 frames 1.7 s after the bench started and
+  never changed.
+- 172,720,067 frames exact, 0 wrong, 0 stray, 80,445 zero, all before the
+  lock. Inputs 3-16 stayed exactly zero: the AVIO's stream carried silence.
+- Core Audio's rate over the run -8.38 ppm.
+- The owner's input lead never below 76 frames.
+- Card input frames missing 11,599,988 at 1 s and 11,630,577 at the end,
+  unchanged from the lock on: the difference, 30,589, is the settle.
+
+The command:
+
+- 3,640 status lines, every one "resyncs 0".
+- Both receives "lost 0 late 0 in all" throughout, at about 1000 packets a
+  second.
+- The lowest lead shown 77 frames.
+- 18,698 packets sent without the card's audio, all before the lock.
+- It ended "Stopped: sends withdrawn, streams left, card released", exit 0.
+
+Not shown by this run: audio content on the AVIO's stream (it was silent),
+a program other than the bench, mains power.
+
+### Checked by hand (2026-12-13)
+
+By Chase ("that's working. I also see the 16 receives in garageband"),
+with `paradiso card --send "Paradiso Mac@1-2"` running on the wired
+interface:
+
+- Dante Controller listed the stream as an AES67 transmitter.
+- GarageBand showed the card's 16 inputs.
+
+Not yet done: Dante Controller routing that stream to the AVIO and the AVIO
+playing it; channel names seen in a DAW.
+
 ### On Wi-Fi
 
 Run by the controller before these (Mac on Wi-Fi en0 only, domain 0, the
@@ -623,24 +681,395 @@ a loaded Mac they are where a stall would come from.
 
 ### Not tried with the command
 
-- A program other than the bench (Resolve, a DAW, Smaart).
-- The AVIO playing a stream of ours, or carrying audio into its stream:
-  both need Dante Controller.
+- A program other than the bench playing or recording through the card
+  (GarageBand has shown its 16 inputs, "Checked by hand" above; Resolve, a
+  DAW recording, Smaart untried).
+- The AVIO playing a stream of ours (Dante Controller lists it, but it has
+  not been routed to the AVIO), or carrying audio into its stream: both
+  need Dante Controller.
 - Wi-Fi with `--stream-clock`; any device other than the AVIO; a RAVENNA
-  device; more than 16 channels each way on the card; runs longer than ten
-  minutes; `--free-run` with sends; `--dns-domain`.
+  device; more than 16 channels each way on the card; runs longer than an
+  hour; `--free-run` with sends; `--dns-domain`.
 
 ### For Chase to try by hand (the command)
 
 - Resolve or a DAW: run `paradiso card --file macos-driver/docs/atmos-resolve.toml`
   and check the Paradiso device's channels show the 9.1.6 names (inputs) and
   the 7.1 names (outputs 1-8).
-- The AVIO both ways on the wired network: in Dante Controller route a
-  stream the command sends (for instance `--send "Paradiso Mac@1-2"`) to the
+- The AVIO both ways on the wired network: in Dante Controller (which
+  lists the stream, "Checked by hand" above) route a stream the command sends (for instance `--send "Paradiso Mac@1-2"`) to the
   AVIO's outputs, and put audio into the AVIO's own stream, received with
   `--receive "<AVIO name> : 2@1-2"`.
 - A Wi-Fi receive: `paradiso --interface <Wi-Fi address> card --stream-clock
   --receive "NAME@1-2"` with a program recording from the card.
+
+## The clock with no program (built and installed 2026-12-13)
+
+Built on branch `card-overnight` on 2026-12-13 and installed that morning.
+What was measured on it live is under "Measured after the install" below;
+everything else measured in this document was measured on the 2026-12-12
+build ("This build" above) or an earlier one.
+
+What changed:
+
+- **The clock runs with no program using the card.** A thread of the
+  plug-in's own ("paradiso-card-clock"), started at Initialize, wakes every
+  quarter of a zero period (85 ms) and steps the clock when no program runs
+  IO, as GetZeroTimeStamp does during IO: the published card time is never
+  more than about 1.25 periods (0.43 s) old while no program has IO
+  started, and up to about 2.25 periods (0.77 s) while one has IO started
+  but Core Audio is not asking (the thread steps in only once the latest
+  zero timestamp is two periods old); the rate follows the owner's
+  target at 20 ppm a period (correction cap 100 ppm) and comes home at the
+  same slew when the owner goes, all with no program open. When a program
+  starts IO, Core Audio's zero timestamps carry on along the same timeline:
+  the frame and host-time pairs it gets after an idle stretch are the ones a
+  card asked every period would have given (a test checks this against a
+  reference clock); no step and no new seed.
+- **Who steps the clock.** One claim (an atomic flag): its holder alone
+  steps the clock, publishes the card time and records the zero timestamp.
+  GetZeroTimeStamp and the thread only ever try for it with a
+  compare-exchange and never wait; a GetZeroTimeStamp that loses returns
+  the last zero timestamp recorded, the thread that loses tries again at its
+  next wake. The thread does not try while a program has IO started, unless
+  the latest zero timestamp is more than two periods old (Core Audio stopped
+  asking). A channel change takes the claim while it changes the generation
+  and the seed. The clock steps exactly the periods that ended since its
+  latest zero timestamp, so no order of these calls steps a period twice or
+  skips one (a stress test with IO starting and stopping under a busy
+  thread checks it, and fails against a claim released by a loser). The
+  rule is written out in `plugin/src/io.rs`.
+- **A long gap.** The host clock (`mach_absolute_time`) does not count
+  while the Mac sleeps, so sleep is no gap. A thread held off for longer
+  than 64 periods (22 s) gets the existing rule: the oldest periods at the
+  rate in force, the last 64 one at a time (bringing the rate home if the
+  owner is gone meanwhile); the frame count stays whole periods and never
+  goes back. Tested at ten hours.
+- **Idle cost:** one wake every 85 ms, a few atomic loads, and once a period
+  one step of the clock: microseconds. Nothing in the shared memory can make
+  it loop or spin: its waits are its own and the clock's step is bounded.
+- **If the thread cannot be made**, or later stops on a panic, the card
+  works as earlier builds did (the clock moves only during IO), and its
+  status says so: "the clock moves only during IO: no ticker thread" or
+  "...: the ticker thread stopped" (both tested).
+- **Test hooks are not in the bundle.** The injected host clock, the
+  thread's wake and counters, and the refused spawn exist only with the
+  plug-in's `test-hooks` cargo feature. Its in-process tests turn it on
+  (a dev-dependency of the package on itself); `build.sh` does not.
+  GetZeroTimeStamp in the bundle reads the host clock directly.
+- **A UID lookup** ('uidd') whose qualifier is not a CFString now finds
+  nothing; before, it aborted the plug-in's process.
+- **`paradiso card`** has no change of logic. Its "waiting for a program to
+  use the card" reason (shown when the card time is more than 1 s old) stays
+  right against the 2026-12-12 plug-in, and cannot show against this one
+  while it runs, since its card time is never more than about 0.77 s old
+  (0.43 s with no IO started).
+  The one live run made for this item was against the installed old
+  plug-in, not this build, and with a `paradiso` binary built before commit
+  9052703 (the same logic, the older wording): 14 s of `paradiso card
+  --free-run --receive` on a stream that does not exist (nothing played or
+  sent) owned the card and released it as before.
+
+Built with `macos-driver/build.sh` at 2026-12-13 03:51 EST from commit
+519e439 (the plug-in's behaviour as of c78f0be: later commits changed only
+doc comments in its source, and the scripts; the bundles of 01:49 and 02:34
+are replaced, and the binary is the same, byte for byte, as the one built
+at 02:42 from 12a0c7f): `macos-driver/build/Paradiso.driver`, ready for
+`install.sh`. The binary's SHA-256 is
+e232cedb7e33514f886a4fe97bdde8b63fb089a3c8636a96a143ab3e8eaea94e; build.sh
+checked it carries no test hooks and exports only `ParadisoCard_Create`.
+Installing it restarts Core Audio.
+
+### Before installing, and how to go back
+
+`install.sh` saves the driver it replaces. Before it touches anything it
+says what it will do and waits 10 s (Ctrl-C then stops it with nothing
+changed): it reminds you to stop `paradiso card` and the bench and to quit
+programs using the card, and says whether the installed driver will be
+saved. If the installed driver's binary has the same SHA-256 as the new one
+(a repeat install of the same build), it is not saved and the saved copy is
+left as it is. Otherwise it is copied to
+`/Library/Audio/Plug-Ins/Paradiso.driver.previous`, replacing the copy an earlier install
+saved there; when there is one, the script first prints that copy's binary
+SHA-256 and date, so you can stop and move it elsewhere. At the end it
+prints the saved copy's path and SHA-256 and the one command that puts it
+back:
+
+    sudo /bin/sh -c '[ -d /Library/Audio/Plug-Ins/Paradiso.driver.previous ] && [ ! -L /Library/Audio/Plug-Ins/Paradiso.driver.previous ] && [ -f /Library/Audio/Plug-Ins/Paradiso.driver.previous/Contents/MacOS/Paradiso ] && /bin/rm -rf /Library/Audio/Plug-Ins/HAL/Paradiso.driver && /bin/cp -R /Library/Audio/Plug-Ins/Paradiso.driver.previous /Library/Audio/Plug-Ins/HAL/Paradiso.driver && /usr/sbin/chown -R root:wheel /Library/Audio/Plug-Ins/HAL/Paradiso.driver && /usr/bin/killall coreaudiod'
+
+It removes the installed driver only once it has checked that the saved
+copy is a folder, not a symbolic link, holding the binary.
+
+Why there: Core Audio loads drivers from the bundles in
+`/Library/Audio/Plug-Ins/HAL`; the folder above it is root-owned like HAL, on the
+same disk (so a copy is renamed into place in one step), and the saved
+copy's name does not end in `.driver`. A name inside HAL that does not end
+in `.driver` might still be looked at, and a folder under `/var/db` would be
+hard to find. That Core Audio looks nowhere but HAL is from where drivers are
+meant to go, not checked on this Mac. The new copy and the old driver are
+staged beside it for the same reasons. `uninstall.sh` leaves the saved copy
+alone and says so.
+
+A later install of a different build replaces that saved copy, so before
+installing a new build keep a copy of your own as well (no sudo needed),
+and note its binary's SHA-256. If `~/Paradiso.driver.before` already
+exists, move it away first: `cp -R` would otherwise put the new copy inside
+it.
+
+    cp -R /Library/Audio/Plug-Ins/HAL/Paradiso.driver ~/Paradiso.driver.before
+    shasum -a 256 ~/Paradiso.driver.before/Contents/MacOS/Paradiso
+
+To go back to that copy, from `macos-driver/`: first check that
+`shasum -a 256 ~/Paradiso.driver.before/Contents/MacOS/Paradiso` still gives
+the value you noted (the copy is in your home folder, where any program you
+run could change it), then:
+
+    sudo "$PWD/uninstall.sh"
+    sudo cp -R ~/Paradiso.driver.before /Library/Audio/Plug-Ins/HAL/Paradiso.driver
+    sudo chown -R root:wheel /Library/Audio/Plug-Ins/HAL/Paradiso.driver
+    sudo killall coreaudiod
+
+After either way back (the saved copy or your own), check that
+`ps -axo pid,lstart,command | grep '[C]ore Audio Driver (Paradiso.driver)'`
+shows exactly one process, with a new start time, and that
+`target/release/paradiso-card status` says "plug-in says: ready". If
+`killall coreaudiod` leaves the old helper running (the same pid and start
+time), run `sudo killall -9 coreaudiod`.
+
+A bad plug-in takes down only its own helper process ("Core Audio Driver
+(Paradiso.driver)"), not Core Audio or the Mac's other devices.
+`uninstall.sh` needs no build, and the restart of Core Audio it makes brings
+the Mac's other sound back without the card.
+
+**What install.sh checks.** Before the root check, and before anything is
+touched, it refuses unless `build/Paradiso.driver` is a folder (not a
+symbolic link) holding no symbolic link, its binary
+`Contents/MacOS/Paradiso` is a regular file, `/usr/bin/codesign --verify`
+passes on the bundle and `build.sh --check` passes on the binary; then it
+prints the binary's SHA-256. As root it refuses if any path below, or
+`/Library/Audio/Plug-Ins` itself, is a symbolic link, or if a `.Paradiso.driver.old`
+exists (an install stopped part-way: it says whether the driver is in place
+and gives the one command for each case). The bundle is then copied into
+the root-owned staging name, owned by root and made unwritable by others,
+and every check that matters is made again on those bytes, which are the
+ones installed: no symbolic link, the same SHA-256, `codesign --verify` and
+`build.sh --check`. What no script can close: `install.sh` and `build.sh`
+are in a folder you can write, and root runs whatever is there; run them
+only from a checkout you trust.
+
+**Every path the scripts can remove or write**, all fixed:
+
+| Path | install.sh | uninstall.sh |
+|---|---|---|
+| `/Library/Audio/Plug-Ins/HAL` | made if missing | refuses if a symbolic link |
+| `/Library/Audio/Plug-Ins/HAL/Paradiso.driver` | replaced (renamed aside, then the new one renamed in) | removed |
+| `/Library/Audio/Plug-Ins/HAL/ParadisoSpike.driver` | removed (the trial's plug-in) | |
+| `/Library/Audio/Plug-Ins/HAL/.Paradiso.driver.new` | removed (the staging name of earlier versions) | removed |
+| `/Library/Audio/Plug-Ins/HAL/.Paradiso.driver.old` | refuses if it exists (an earlier version's) | removed |
+| `/Library/Audio/Plug-Ins/.Paradiso.driver.new` | the new copy while it is checked; removed or renamed in | removed |
+| `/Library/Audio/Plug-Ins/.Paradiso.driver.old` | the old driver between the two renames; removed after | removed |
+| `/Library/Audio/Plug-Ins/Paradiso.driver.previous` | the saved copy, replaced (not when the build is the same) | left alone |
+| `/Library/Audio/Plug-Ins/.Paradiso.driver.previous.new` | the saved copy while it is made | removed |
+
+`build.sh`, run as the user, removes and remakes `macos-driver/build` and
+writes `macos-driver/target/bundle`; on a refusal it removes
+`build/Paradiso.driver`. All three scripts set `CDPATH=` so that a relative
+call finds their own folder.
+
+**A failure part-way** leaves the old driver or the new one installed.
+From the first change on, a trap on a failed command, INT or TERM removes
+the half-made new copy, keeps a whole saved copy (or removes a half-made
+one) and, if the new driver is not in place but the old one has been
+renamed aside, renames the old one back. A failure while saving or copying
+therefore leaves the old driver untouched; if renaming the new copy into
+place fails, the old one is renamed back. Only if the script is killed
+with SIGKILL between the two renames, or the renaming back fails, is HAL
+left without `Paradiso.driver`: the old driver is then whole as
+`/Library/Audio/Plug-Ins/.Paradiso.driver.old` (and as the saved copy, unless it was the same
+build as the new one), and the next run of `install.sh` refuses and prints
+the command that renames it back. After the new driver is in place, a
+failed removal of the old one or a failed restart of Core Audio is reported
+with what to run, and the script carries on.
+
+### To measure after the install
+
+In this order, with no program using the card unless said. Commands run
+from `macos-driver/`. Build the tools first: `cargo build --release -p
+paradiso-card-tool` and `cargo build --release -p paradiso-card --example
+bench` there (`target/release/paradiso-card`, `target/release/examples/bench`),
+and `cargo build --release -p paradiso-cli` at the repository root for
+`paradiso card`.
+
+0. **Stop, save and confirm.** Stop `paradiso card` and the bench, and
+   quit audio programs (a DAW; Dante Controller can stay open). Keep your
+   own copy of the installed driver (above; `install.sh` also saves one).
+   Confirm that `shasum -a 256 build/Paradiso.driver/Contents/MacOS/Paradiso`
+   gives the value recorded above (`install.sh` prints the same before it
+   copies). Note, as the baseline for step 3, the output of
+   `ps -axo pid,lstart,command | grep '[C]ore Audio Driver (Paradiso.driver)'`
+   and the listings of `/Library/Logs/DiagnosticReports` and
+   `~/Library/Logs/DiagnosticReports`.
+1. **A status watch before installing**, kept running through the install
+   and for at least 10 s after it, written outside the repository:
+   `while :; do date +%T; target/release/paradiso-card status; sleep 0.5; done > "$TMPDIR/status-watch.txt"`.
+   The install restarts Core Audio, and for a moment the old and the new
+   helper can both be up on the one shared memory: the memory must be set up
+   afresh once (heads back to 0, generation 2) and `frame now` then move on
+   steadily from the new plug-in's start, never jumping back and forth (two
+   writers).
+2. **Install:** `sudo "$PWD/install.sh"`. Read what it says it will do with
+   the saved copy during its 10 s pause.
+3. **Smoke check, straight after:** exactly one "Core Audio Driver
+   (Paradiso.driver)" process, with a new pid and start time against the
+   step-0 baseline
+   (`ps -axo pid,lstart,command | grep '[C]ore Audio Driver (Paradiso.driver)'`);
+   `paradiso-card status` says "plug-in says: ready", with no "the clock
+   moves only during IO"; no "Core Audio Driver" crash report beyond the
+   step-0 listings in
+   `/Library/Logs/DiagnosticReports` or `~/Library/Logs/DiagnosticReports`;
+   ordinary system sound plays. If any of these fails, go back (above).
+4. **Lock time of `paradiso card` with no program open:** start it as in
+   "Loops on one Mac" (domain 100, this Mac the clock, and domain 0 on the
+   AVIO's clock) and time from the start to the first status line that is
+   no longer "settling". Expected: a few seconds after PTP locks, and never
+   "waiting for a program to use the card".
+5. **The +500 ppm ramp with no program open:** `paradiso-card clock 500`,
+   `paradiso-card status` every 0.3 s, no bench: +20 ppm each 0.34 s to
+   +500.0 in about 8.5 s, and after SIGINT down 20 a period to exactly 0.0,
+   never below; `frame now` advancing throughout.
+6. **A loop exact from the first callback:** with `paradiso card --send
+   "NAME@R" --receive "NAME@R'"` already locked, start `bench loop --steps24
+   --seconds 60`. Expected: zero frames only for the first round trip (480
+   card frames plus the bench's own buffer each way), then every frame
+   exact, against the 1,504 to 322,176 zero frames before the lock in "Loops
+   on one Mac".
+7. **Idle CPU of the driver helper:** with no program and no owner,
+   `ps -o time=` of "Core Audio Driver (Paradiso.driver)" over 60 s (as in
+   the channel-count table above). Expected: indistinguishable from 0 %.
+   Also check `paradiso-card status` shows `frame now` moving and the rate
+   at +0.0.
+8. **The idle wake cost:** the helper's wakeups with no program, from
+   `top -stats pid,command,cpu,idlew -l 3` (or Activity Monitor's "Idle
+   Wake Ups"): expected about 12 a second more than the old build (one
+   every 85 ms), and no other change.
+9. **Repeated starts of a program under CPU load:** with the Mac loaded (a
+   build running), start and stop the bench on the card twenty times, and
+   watch `log stream --predicate 'subsystem == "com.apple.audio"'` (and the
+   bench's own output) for overload or "skipping cycle" messages and for a
+   jump in the zero timestamps at each start.
+10. **Sleep and wake:** with no program, `paradiso-card status` every 0.5 s
+    through a sleep and a wake of the Mac: afterwards `frame now` moves on
+    steadily (no jump back, no stall).
+11. **A channel change with no program open:** `paradiso-card channels 2 2`,
+    then `channels 16 16`, with `paradiso-card status` every 0.5 s: the new
+    counts and generation show, and `frame now` carries on moving.
+12. **Bit-exact at 2, 64 and 256 channels again:** `paradiso-card loop` with
+    `bench loop --seconds 20` at each count, as in "Channel counts".
+13. **On battery or in Low Power Mode:** the ticker is an ordinary-priority
+    thread and its wakes may be coalesced, so watch the card time's age with
+    no program open. `paradiso-card status` does not print that age; a
+    `paradiso card` left running prints "waiting for a program to use the
+    card" if the card time is more than 1 s old, and in a status watch (as
+    in step 1) `frame now` should advance 48,000 a second by the `date`
+    stamps, with no stall.
+
+### Measured after the install (2026-12-13)
+
+The build above (binary SHA-256 ending `a94e`, as `install.sh` printed)
+was installed on 2026-12-13 at 09:50, the Mac on mains power, the wired
+network unplugged (Wi-Fi only). Steps 3 to 9, 11 and 12 of the list above
+were run, about three to ten minutes after the install; the bench was the
+only program on the card.
+
+- **Smoke check:** one "Core Audio Driver (Paradiso.driver)" process,
+  started at the install; `status` said "plug-in says: ready" with no "the
+  clock moves only during IO"; no new crash report; the counts (16 and 16)
+  survived. The step-0 baseline and the status watch through the install
+  (steps 0 and 1) were not taken, so the hand-over between the old and the
+  new helper was not observed.
+- **The clock moves with no program:** `frame now` advanced in every
+  status sample with no owner and no program, at +0.0 ppm.
+- **Lock with no program open (step 4, domain 100, this Mac the clock, over
+  Wi-Fi):** `card --grandmaster --domain 100 --priority1 1 --send
+  "Paradiso Loop@1-2" --receive "Paradiso Loop@1-2"` printed "PTP
+  grandmaster (this machine)" 3.1 s after its start, one "settling on PTP"
+  line at 4.1 s and the locked line at 5.1 s, with no program using the
+  card and never "waiting for a program to use the card". Input frames
+  missing stayed 0 for the whole run (it grew to 1,464,792 while settling
+  on the 2026-12-12 plug-in), and 2,003 packets were sent before the lock.
+  Domain 0 on the AVIO's clock is not yet measured on this build.
+- **A loop exact from the first callback (step 6):** `bench loop --steps24
+  --play 1-2 --expect 1-2 --seconds 60`, started 15 s after the command:
+  2,879,008 frames exact, 1,504 zero, 0 wrong, 0 stray, round trip 480,
+  longest gap 11.01 ms, 85 status lines all "resyncs 0", lost 0, late 0.
+  The 1,504 zero frames are the first round trip alone (480 + 512 + 512);
+  the same run on the old plug-in had 87,001.
+- **The +500 ppm ramp with no program (step 5):** `clock 500` with
+  `status` every 0.4 s and no bench: +20.0 ppm 0.4 s after the owner
+  appeared, then 20 ppm a period (40 where a sample spanned two) to +499.2
+  and +500.0 at 8.5 s, +500.0 in every sample after; after SIGINT down 20
+  ppm a period to +0.0 in 8.5 s and +0.0 in every one of the 37 samples
+  after, never below. `frame now` advanced throughout.
+- **Idle cost (steps 7 and 8):** over 45 s with no owner and no program the
+  helper used 0.02 s of CPU (`ps -o time=`: 0:00.26 to 0:00.28; 0.0 % in
+  `top`). `top`'s idle-wake column for the helper rose by 42 in those
+  45 s, about one a second and not the twelve a second the ticker's 85 ms
+  period would give; why that column counts fewer is not known, and no
+  figure from the old build was taken to compare.
+- **A channel change with no program (step 11):** `channels 2 2` then
+  `channels 16 16`, `status` every 0.6 s: the new counts showed in the
+  next sample each time (generation 2 to 4 to 6) and `frame now` carried
+  on at 48,000 a second across both, with no jump back.
+- **Bit-exact at 2, 64 and 256 channels (step 12):** `paradiso-card loop`
+  with `bench loop --seconds 20`:
+
+  | Channels | Frames exact | Wrong | Zero (at the start) | Round trip | Longest gap |
+  |---|---|---|---|---|---|
+  | 2 | 959,808 | 0 | 1,216 | 192 | 12.32 ms |
+  | 64 | 958,784 | 0 | 1,216 | 192 | 10.94 ms |
+  | 256 | 958,784 | 0 | 1,216 | 192 | 11.04 ms |
+
+- **Twenty starts under load (step 9):** with four busy loops running
+  (load average 6.8) and `paradiso-card loop` owning the card, `bench loop
+  --seconds 3` twenty times: every run 0 wrong, 1,216 zero (the first round
+  trip), round trip 192, longest gap 10.70 to 10.78 ms, rate within
+  +0.04 ppm. Core Audio's log for those 65 s had no overload or
+  skipped-cycle message, and each stop read "stopping with error 0".
+
+- **Sleep and wake with no program (step 10):** `status` every 0.6 s, on
+  mains power. A lid close of 15 s (asleep under a second, then a dark
+  wake) and a real sleep of 88 s: no jump back, no stall after the wake,
+  +0.0 ppm and "ready" throughout, the same helper process. `frame now`
+  moved 33,511 frames across the 88 s: the clock follows the Mac's running
+  clock, which stops in sleep. Not tried: sleep while `paradiso card` owns
+  the card on a network clock, where the card wakes behind the network.
+- **Low Power Mode (step 13), on mains power:** with no program `frame
+  now` advanced 48,000 a second over 25 s with no stall. The domain 100
+  loop of step 6 again: locked 5.1 s after the start, never "waiting for a
+  program to use the card", 30 s of `bench loop --steps24`: 1,439,776
+  exact, 1,504 zero, 0 wrong, 0 stray, round trip 480, resyncs 0.
+
+- **Domain 0, the AVIO's clock over the wire, on battery (steps 4, 6 and
+  13), measured later that day:** `card --send "Paradiso Loop@1-2" --receive
+  "Paradiso Loop@1-2"` with no program open printed "PTP locked" 2.1 s after
+  its start, nine "settling on PTP" lines, and the locked line at 12.1 s
+  (the lock's drift estimate moved from 0 to -15 ppm in those seconds;
+  jitter 27 to 54 µs), never "waiting for a program to use the card".
+  `bench loop --steps24 --play 1-2 --expect 1-2 --seconds 60`, started 20 s
+  after the command: 2,879,520 frames exact, 1,504 zero (the first round
+  trip alone; 322,176 on the old plug-in), 0 wrong, 0 stray, round trip 480,
+  longest gap 11.02 ms, 95 status lines all "resyncs 0", lost 0, late 0,
+  input frames missing 0. The Mac was on battery (90 %). The command was
+  the build of branch `card-bridge` after its second commit (the same
+  real-time code, moved into a library).
+
+Not yet measured on this build: sleep with the command running, and a long
+run.
+
+**From now on, at every install and every uninstall:** check that exactly
+one "Core Audio Driver (Paradiso.driver)" process runs afterwards (none
+after an uninstall), with a new pid. With the idle ticker, a helper that
+survived would be a second writer of the card time.
 
 ## Known gaps
 
@@ -652,9 +1081,15 @@ a loaded Mac they are where a stall would come from.
   installed the header could gain fields freely; now an owner built against
   another layout must be refused, so every change to it raises
   `LAYOUT_VERSION`.
-- **The one-hour run:** not done (see "Five minutes").
-- **The card's clock moves only during IO**, so `paradiso card` settles
-  only once a program uses the card (see "With the paradiso command").
+- **The one-hour run** ("One hour" under "With the paradiso command") was
+  on battery, with the bench as the only program and the AVIO's stream
+  silent: mains power, audio on the AVIO's stream and other programs are not
+  covered by it, and it was on the 2026-12-12 plug-in.
+- **The clock that runs with no program is measured only so far** for
+  minutes ("Measured
+  after the install"), on a private PTP domain over Wi-Fi and on the AVIO's
+  clock over the wire. Sleep with the command running and a long run are
+  still to do on it.
 - **A stream timed by its own packets goes silent when PTP takes the card**
   (it would need resampling, not built).
 - **The card's shared memory is open to every local user account on the
@@ -670,10 +1105,10 @@ a loaded Mac they are where a stall would come from.
 
 ## Not tried
 
-- The one-hour run (above).
 - Any other sample rate; two owners; a Mach service. (A clock from a real
   network: done with `paradiso card`, above.)
-- Programs other than the bench.
+- Programs other than the bench (GarageBand has only shown the card's
+  inputs).
 
 ## For Chase to try by hand
 

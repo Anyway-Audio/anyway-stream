@@ -221,17 +221,28 @@ unsafe fn cfstr(s: &str) -> Cf {
     }
 }
 
+/// The bytes to read a CFString of `units` UTF-16 units into, given Core
+/// Audio's largest UTF-8 size for it (`most`), with its terminating zero.
+/// None for a string longer than any the card gives (the names run to tens
+/// of kilobytes, under [`names::MAX_TEXT_UNITS`]) or a size that cannot be
+/// right, so no answer sizes an allocation without bound.
+fn text_room(units: isize, most: isize) -> Option<usize> {
+    // UTF-8 takes at most three bytes for a UTF-16 unit.
+    let most_ever = 3 * names::MAX_TEXT_UNITS;
+    if units < 0 || units as usize > names::MAX_TEXT_UNITS || most < 0 || most as usize > most_ever {
+        return None;
+    }
+    Some(most as usize + 1)
+}
+
 /// The text of `p` if it is a CFString; does not release it.
 unsafe fn text_of(p: Cf) -> Option<String> {
     if p.is_null() || CFGetTypeID(p) != CFStringGetTypeID() {
         return None;
     }
-    // Room for any text: the names run to tens of kilobytes.
-    let most = CFStringGetMaximumSizeForEncoding(CFStringGetLength(p), UTF8);
-    if most < 0 {
-        return None;
-    }
-    let mut buf = vec![0 as c_char; most as usize + 1];
+    let units = CFStringGetLength(p);
+    let room = text_room(units, CFStringGetMaximumSizeForEncoding(units, UTF8))?;
+    let mut buf = vec![0 as c_char; room];
     if CFStringGetCString(p, buf.as_mut_ptr(), buf.len() as isize, UTF8) == 0 {
         return None;
     }
@@ -312,6 +323,19 @@ unsafe fn set_text(dev: u32, sel: u32, text: &str) -> Result<(), ControlError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_is_read_only_into_room_of_a_bounded_size() {
+        assert_eq!(text_room(0, 0), Some(1));
+        assert_eq!(text_room(10, 30), Some(31));
+        let most = names::MAX_TEXT_UNITS as isize;
+        assert_eq!(text_room(most, 3 * most), Some(3 * most as usize + 1));
+        // Longer than any text the card has, or sizes that cannot be right.
+        assert_eq!(text_room(most + 1, 3 * most + 3), None);
+        assert_eq!(text_room(10, -1), None);
+        assert_eq!(text_room(-1, 0), None);
+        assert_eq!(text_room(10, isize::MAX), None);
+    }
 
     #[test]
     fn channel_text() {

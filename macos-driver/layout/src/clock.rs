@@ -32,8 +32,11 @@
 //! least that; the one-second term keeps it to a third of the error a
 //! period.
 //!
-//! The plug-in only runs when Core Audio asks for a zero timestamp, which
-//! need not be once a period. [`CardClock::advance`] steps every period that
+//! The plug-in steps the clock when Core Audio asks for a zero timestamp
+//! (while a program runs IO) and, otherwise, from a thread of its own every
+//! quarter period (a plug-in without the idle ticker has no such thread:
+//! its clock stands still with no IO). Neither comes exactly once a
+//! period. [`CardClock::advance`] steps every period that
 //! has ended since the last call one at a time, each at its own rate,
 //! picking each next rate as above, so for gaps of up to [`MAX_STEPS`]
 //! periods the card's timeline is identical, period for period, to one
@@ -46,7 +49,8 @@
 //! `ZERO_PERIOD * s * k * (k - 1) / 2` frames (none for `k = 1`): the frame
 //! numbers stay whole periods and never go back, but the host time Core
 //! Audio had extrapolated for them is corrected. While IO runs Core Audio
-//! asks many times a period, so `k` is 1. A target whose
+//! asks many times a period, so `k` is 1; with no IO the plug-in's thread
+//! keeps it at 1, or 2 when a wake comes late. A target whose
 //! ratio sits at the [`MAX_PPM`] limit leaves any phase error uncorrected, by
 //! design of the clamp.
 //!
@@ -1142,6 +1146,46 @@ mod tests {
             s.run_sparse(90_000, 1, |_, _| Some(target), &mut look);
             assert_settles(&format!("gap of {periods} periods"), &samples);
         }
+    }
+
+    #[test]
+    fn hours_between_advances_land_on_a_whole_period_before_now() {
+        // An owner had the card at +500 ppm or so; then the next advance
+        // comes ten hours later (the plug-in's thread held off that long).
+        let target = ClockTarget {
+            host_ticks: START,
+            frame: 0.0,
+            ratio: 1.0005,
+        };
+        let mut clock = CardClock::new(START, TPS);
+        let mut t = clock.advance(START, Some(target));
+        for _ in 0..30 {
+            t = clock.advance(next_period(&t), Some(target));
+        }
+        let before = t;
+        assert!(
+            before.ticks_per_frame < 500.0 * (1.0 - 450e-6),
+            "{before:?}"
+        );
+        let later = before.host_ticks + (10.0 * 3_600.0 * TPS) as u64;
+        let after = clock.advance(later, None);
+        // A whole period at or before now, the frames at most 1000 ppm
+        // ahead of 48 kHz (the oldest periods at the rate in force), and
+        // the rate home: the last MAX_STEPS periods each moved it 20 ppm.
+        assert_eq!(after.frame % ZERO_PERIOD as u64, 0);
+        assert!(
+            after.host_ticks <= later && later - after.host_ticks < PERIOD,
+            "{after:?}"
+        );
+        let frames = (after.frame - before.frame) as f64;
+        let ideal = (after.host_ticks - before.host_ticks) as f64 / 500.0;
+        assert!(
+            frames >= ideal && frames <= ideal * (1.0 + 1e-3),
+            "{frames} {ideal}"
+        );
+        assert_eq!(after.ticks_per_frame, 500.0);
+        // An earlier host time moves nothing.
+        assert_eq!(clock.advance(later - PERIOD * 10, None), after);
     }
 
     fn xorshift(mut seed: u64) -> impl FnMut() -> u64 {
