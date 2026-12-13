@@ -286,11 +286,45 @@ waits for the stream to report that it is running; 30 starts in a row
 were then clean. Not reported to PipeWire yet, and a change of format
 while running has not been tried.
 
+**Timed by a real PTP grandmaster (2026-12-12).** The sender followed a
+Dante AVIO adapter as grandmaster over wired Ethernet (software
+timestamps; this network card has no hardware clock), and so the card
+ran at the AVIO's rate, not the laptop's. `pw-play` played a 1 kHz tone
+at -20 dBFS into the card, and `paradiso receive` on the same machine
+wrote the stream to a file. Two runs:
+
+| | 90 s | 60 s |
+|---|---|---|
+| Packets received | 90,003, none lost, late or reordered | 60,007, none lost, late or reordered |
+| Packets the card had no audio for in time | 0 | 0 |
+| Blocks passed over | 0 | 0 |
+| Clock offset from the laptop, once settled | -13.3 to -1.4 ppm | about -7 to -13 ppm |
+| Tone received | -20.00 dBFS, THD+N -129.4 dB | 1000.00000 Hz, -20.00 dBFS, THD+N -129.5 dB |
+| Send lateness once settled | 0.002 to 0.03 ms typical, 0.18 ms worst | 0.002 to 0.03 ms typical, 0.45 ms worst |
+
+So a program's audio reaches the wire sample for sample while the card
+is paced by a clock that is not the computer's: the tone's frequency,
+counted in the stream's own samples, is unchanged, and nothing was
+dropped or repeated to make up the rate difference. The 90 s run's
+frequency reading was limited by the measurement to within 0.006 Hz;
+the 60 s run used a finer one.
+
+What this does not show:
+
+- The rate difference here was small, about 10 ppm. The larger offsets
+  (150 to 200 ppm) were only tried in the trial above.
+- The receiver was Paradiso on the same machine. A Dante device playing
+  the card's stream has not been tried.
+- In these runs, for stretches of some seconds, packets left up to
+  0.7 ms late (up to about 200 of each second's 1000 over 0.25 ms). The
+  sender does the same with its test tone and no card, so it is not the
+  card: a processor core asleep between packets is slow to wake. Fixed
+  in #24; with that fix a third run of 60 s had no late packets
+  (worst 0.22 ms) and the same tone figures. Nothing was lost by the
+  receiver in any run.
+
 Not done or not known:
 
-- Timed by a real PTP grandmaster. Only the free-running clock was
-  tried, which is this machine's own; the trial above is the evidence
-  that an outside rate is followed.
 - The recording direction (a card programs can record a network stream
   from), and more than one card.
 - Real sound cards in the same graph: whether their audio is clean while
