@@ -35,6 +35,10 @@ use paradiso_audio as audio;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+/// A card's cycle this far from its time means the clock or this machine
+/// jumped.
+const CARD_RESYNC_NS: i64 = 100_000_000;
+
 static STOP: AtomicBool = AtomicBool::new(false);
 
 fn stopped() -> bool {
@@ -130,6 +134,14 @@ enum Command {
         /// times more slowly
         #[arg(long)]
         hold_delay: bool,
+        /// Make a sound card in PipeWire that programs can record the
+        /// stream from, clocked by the stream; the card takes this name
+        /// (Linux, in builds with the `pipewire` feature)
+        #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "Paradiso in", conflicts_with_all = ["play", "device"])]
+        card: Option<String>,
+        /// With --card, how long each of the card's cycles is
+        #[arg(long, value_name = "MS", default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..=20))]
+        card_cycle_ms: u32,
     },
     /// Send a test tone as an announced stream (L24, 48 kHz, 1 ms packets)
     Send {
@@ -259,6 +271,8 @@ fn run(cli: Cli) -> Result<()> {
             device,
             stream_clock,
             hold_delay,
+            card,
+            card_cycle_ms,
         } => {
             let output = match (play, device) {
                 (_, Some(name)) => Output::Named(name),
@@ -283,6 +297,7 @@ fn run(cli: Cli) -> Result<()> {
                 output,
                 stream_clock,
                 hold_delay,
+                card.map(|name| (name, card_cycle_ms)),
             )
         }
         Command::Send {
@@ -581,6 +596,15 @@ impl Quiet {
     }
 }
 
+/// The delay a recording card should move to, when packets have been
+/// running `late` frames behind the earliest and that is more than the
+/// delay allows: that much and `spare` more, up to `ceiling`. `None`
+/// while the delay covers it.
+fn raised_delay(delay: u32, late: u32, spare: u32, ceiling: u32) -> Option<u32> {
+    let needed = (late + spare).min(ceiling);
+    (late > delay && needed > delay).then_some(needed)
+}
+
 // --------------------------------------------------------------------- ptp
 
 fn ptp(interface: Ipv4Addr, options: PtpOptions, seconds: Option<u64>) -> Result<()> {
@@ -638,6 +662,7 @@ fn receive(
     output: Output,
     stream_clock: bool,
     hold_delay: bool,
+    card: Option<(String, u32)>,
 ) -> Result<()> {
     let first_stream = |sdp: &str| -> Result<StreamInfo> {
         Ok(Sdp::parse(sdp)?
@@ -719,7 +744,12 @@ fn receive(
     let running_late = session.running_late();
     // The offset this loop reads the stream at, for the file and the
     // level; the sound card keeps its own (see audio::start_playback).
-    let link_offset = session.read_behind_frames();
+    // A card is heard as it plays, so it reads as close behind as playing
+    // would.
+    let link_offset = match (&card, link_offset_ms) {
+        (Some(_), None) if stream_timed => ms_to_frames(STREAM_ALLOWANCE_MS),
+        _ => session.read_behind_frames(),
+    };
     let mut reader = session.reader();
 
     let mut wav = match &wav_path {
@@ -768,21 +798,92 @@ fn receive(
     let mut held: Option<ClockModel> = None;
     let mut next_report = local_now_ns() + 1_000_000_000;
 
+    // A card in the sound server that programs record from. It runs when
+    // this loop says so: one cycle each time a cycle's worth of the
+    // stream is due by the stream's clock, so programs record at the
+    // network's rate and hear the samples that were sent.
+    let cycle = card.as_ref().map_or(0, |(_, ms)| ms_to_frames(*ms as f64));
+    let mut card = match &card {
+        Some((name, _)) => {
+            let card = card::start_source(name, channels, rate, cycle)?;
+            eprintln!(
+                "Programs can record from {}, {:.0} ms behind the stream",
+                card.description,
+                frames_to_ms(link_offset as f64)
+            );
+            if !paradiso::realtime::promote_current_thread(1_000_000, 100_000) {
+                eprintln!("Real-time scheduling was refused; the card's timing will be looser.");
+            }
+            Some(card)
+        }
+        None => None,
+    };
+    // The frame, by the stream's clock, at which the card's next cycle
+    // is due.
+    let mut cycle_due: Option<i64> = None;
+    // How far behind the stream the card reads. Over Wi-Fi packets come
+    // in bunches, and the delay grows to cover how late they run, unless
+    // it was given.
+    let mut card_delay = link_offset;
+    let card_delay_grows = stream_timed && link_offset_ms.is_none();
+
     while !stopped() && local_now_ns() < until {
-        std::thread::sleep(Duration::from_millis(5));
-        let now = local_now_ns();
         let current = clock.clock();
         held = current.or(held);
-
-        let target = held.map(|model| {
-            media
-                .timestamp_at(model.ptp_ns(now))
-                .wrapping_sub(link_offset)
-        });
-        if let Some((from, frames)) = reading.advance(reader.head(), target, rate) {
+        let block = match (&card, held) {
+            (Some(_), Some(model)) => {
+                let due_frame = *cycle_due.get_or_insert_with(|| {
+                    let frame = media.frame(model.ptp_ns(local_now_ns()));
+                    frame - frame.rem_euclid(cycle as i64) + cycle as i64
+                });
+                let due = model.local_ns(media.ptp_ns(due_frame));
+                if (local_now_ns() - due).abs() > CARD_RESYNC_NS {
+                    // This machine stalled, or the clock stepped: rejoin
+                    // the present.
+                    cycle_due = None;
+                    continue;
+                }
+                net::sleep_until(due);
+                cycle_due = Some(due_frame + cycle as i64);
+                let late = running_late.load(Ordering::Relaxed);
+                let (spare, ceiling) = (ms_to_frames(5.0), rate / 2);
+                match raised_delay(card_delay, late, spare, ceiling) {
+                    Some(delay) if card_delay_grows => {
+                        card_delay = delay;
+                        eprintln!(
+                            "Card delay raised to {:.0} ms: packets were running late.",
+                            frames_to_ms(delay as f64)
+                        );
+                    }
+                    _ => {}
+                }
+                let end = media.timestamp(due_frame).wrapping_sub(card_delay);
+                Some((end.wrapping_sub(cycle), cycle as usize))
+            }
+            (Some(_), None) => {
+                // No clock yet: nothing can be timed.
+                std::thread::sleep(Duration::from_millis(5));
+                None
+            }
+            (None, _) => {
+                std::thread::sleep(Duration::from_millis(5));
+                let target = held.map(|model| {
+                    media
+                        .timestamp_at(model.ptp_ns(local_now_ns()))
+                        .wrapping_sub(link_offset)
+                });
+                reading.advance(reader.head(), target, rate)
+            }
+        };
+        let now = local_now_ns();
+        if let Some((from, frames)) = block {
             audio.resize(frames * channels, 0.0);
             reader.read(from, &mut audio);
             peak = audio.iter().fold(peak, |p, s| p.max(s.abs()));
+            if let Some(card) = &mut card {
+                card.put(&audio);
+                card.start_cycle();
+            }
             if let Some(wav) = &mut wav {
                 wav.write(&audio)?;
             }
@@ -841,6 +942,10 @@ fn receive(
             } else {
                 "silent".to_string()
             };
+            let recording = match &card {
+                Some(card) => format!(" | card: {} cycles with nothing new", card.empty()),
+                None => String::new(),
+            };
             let card = match &player {
                 Some(player) => {
                     let (ppm, error_ms, resyncs) = player.stats.read();
@@ -884,7 +989,7 @@ fn receive(
             };
             println!(
                 "{timed} | {} pkt/s  lost {}  late {}  reordered {} | arrival jitter {:.3} ms | \
-                 transit {transit} | gaps {:.1} ms | peak {level}{card}{others}{fades}",
+                 transit {transit} | gaps {:.1} ms | peak {level}{card}{others}{fades}{recording}",
                 stats.packets - last.packets,
                 stats.lost,
                 stats.too_late,
@@ -1183,6 +1288,21 @@ fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recording_cards_delay_grows_to_cover_late_packets_and_never_shrinks() {
+        let (spare, ceiling) = (240, 24_000);
+        // Covered: nothing to do, however close.
+        assert_eq!(raised_delay(2_880, 0, spare, ceiling), None);
+        assert_eq!(raised_delay(2_880, 2_880, spare, ceiling), None);
+        // Outrun: move to what was seen, with room.
+        assert_eq!(raised_delay(2_880, 4_900, spare, ceiling), Some(5_140));
+        // Lateness that falls again does not bring the delay back down.
+        assert_eq!(raised_delay(5_140, 300, spare, ceiling), None);
+        // And there is a limit.
+        assert_eq!(raised_delay(5_140, 90_000, spare, ceiling), Some(24_000));
+        assert_eq!(raised_delay(24_000, 90_000, spare, ceiling), None);
+    }
 
     /// Feeds a second-by-second packet count and collects what is said.
     fn said(quiet: &mut Quiet, seconds: &[u64]) -> Vec<String> {

@@ -325,8 +325,7 @@ What this does not show:
 
 Not done or not known:
 
-- The recording direction (a card programs can record a network stream
-  from), and more than one card.
+- More than one card at once.
 - Real sound cards in the same graph: whether their audio is clean while
   following the card, and the graph's `rate_diff`, which is still not
   filled in.
@@ -335,6 +334,52 @@ Not done or not known:
   the delay it adds was not measured again.
 - More than two channels are placed as AUX0 upward; untried.
 - macOS has no equivalent here.
+
+### The recording direction: `paradiso receive --card` (2026-12-12)
+
+`paradiso receive <stream> --card` makes a second kind of card, one
+programs record from. It appears in PipeWire as an input called
+"Paradiso in" (or the name given), and a program recording from it gets
+the samples that were sent, at the network's rate, with nothing
+resampled.
+
+How it works: the receive loop reads one cycle of the stream (5 ms by
+default, `--card-cycle-ms`) each time that much is due by the stream's
+clock, hands it to the card, and starts the card's cycle. Each cycle
+the card gives programs the newest block it was handed. The clock is
+PTP, or with `--stream-clock` the stream's own packets, which is the
+one for Wi-Fi.
+
+The card reads a fixed time behind the stream: 10 ms on PTP, 60 ms
+with `--stream-clock`, or what `--link-offset-ms` says. With
+`--stream-clock` and no figure given, the delay grows when packets run
+later than it allows, to how late they ran plus 5 ms, up to half a
+second. It never shrinks, since a change of delay is a break in the
+sound.
+
+Tried, on one machine, without real-time permission:
+
+| Stream | Clock | Time | Result |
+|---|---|---|---|
+| Paradiso's 1 kHz tone, same machine | stream's packets | 34 s recorded from the card with `pw-record` | 1000.0000 Hz, -20.00 dBFS, THD+N -129.5 dB on both channels; no silences or steps; 0 cycles with nothing new |
+| A Dante device's stream, received over Wi-Fi | stream's packets | 66 s | 0 lost, no gaps, 0 cycles with nothing new; the delay was raised once, from 60 to 65 ms |
+
+Before the delay could grow, the same Wi-Fi run had 1.7 s of gaps in
+48 s: packets arrived up to 100 ms late in the first seconds and the
+fixed 60 ms did not cover them.
+
+What this does not show:
+
+- The Dante device's stream was silence at the time, so that run
+  measured arrival and gaps, not sound. The sound was checked only with
+  Paradiso's own tone.
+- The card on PTP, on the wire, has not been run. Nor has it been run
+  with real-time permission, or for longer than about a minute.
+- How long the whole path takes, from the stream's timestamp to the
+  recording program, was not measured. It is the delay above plus at
+  least one cycle.
+- A raise of the delay repeats a few milliseconds of sound.
+- `--card` cannot be used with `--play` or `--device`.
 
 ## 2 and 3. What exists, and what the maintainers would take
 

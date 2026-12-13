@@ -63,8 +63,9 @@ Tested by simulation only: sound card capture into a stream.
 
 On Linux, `paradiso send --card` makes a sound card in PipeWire that
 programs can play to and that runs at the network's rate, so nothing is
-resampled. It is a first version behind the `pipewire` build feature,
-tried only on one machine over loopback: see
+resampled, and `paradiso receive --card` makes one that programs can
+record a stream from. Both are a first version behind the `pipewire`
+build feature, tried on one machine: see
 [docs/linux-sound-card.md](docs/linux-sound-card.md).
 
 A stream can be received without PTP, which is what a laptop on Wi-Fi

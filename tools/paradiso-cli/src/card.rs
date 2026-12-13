@@ -1,6 +1,9 @@
 //! A sound card that exists only in PipeWire, clocked by the network.
 //!
-//! Programs play to it like any other output. It has no clock of its own:
+//! One kind programs play to, and its audio is sent; the other programs
+//! record from, and they hear a stream being received ([`Tap`]).
+//!
+//! Programs play to the first like any other output. It has no clock of its own:
 //! the sender starts each of the sound server's cycles when a packet is
 //! due by the network's clock, so programs run at the network's rate and
 //! their samples go into packets untouched, with nothing resampled.
@@ -106,8 +109,62 @@ impl Feed {
     }
 }
 
+/// Hands programs recording from a card the audio the receiver has
+/// written for them, one cycle at a time.
+///
+/// The receiver writes one cycle of audio and then starts the card's
+/// cycle, so each cycle finds exactly one new block: the newest.
+#[cfg_attr(not(all(target_os = "linux", feature = "pipewire")), allow(dead_code))]
+pub struct Tap {
+    reader: RingReader,
+    channels: usize,
+    last: Option<u32>,
+    empty: u64,
+}
+
+impl Tap {
+    #[cfg_attr(not(all(target_os = "linux", feature = "pipewire")), allow(dead_code))]
+    pub fn new(reader: RingReader, channels: usize) -> Self {
+        Tap {
+            reader,
+            channels,
+            last: None,
+            empty: 0,
+        }
+    }
+
+    /// Fills `out` (one cycle, interleaved) with the newest audio
+    /// written, or with silence when nothing has been written since the
+    /// last cycle.
+    #[cfg_attr(not(all(target_os = "linux", feature = "pipewire")), allow(dead_code))]
+    pub fn take(&mut self, out: &mut [f32]) -> bool {
+        let head = self.reader.head();
+        if head.is_none() || head == self.last {
+            // Waiting for the receiver to begin is not a fault.
+            self.empty += head.is_some() as u64;
+            out.fill(0.0);
+            return false;
+        }
+        self.last = head;
+        let frames = (out.len() / self.channels) as u32;
+        let head = head.expect("checked above");
+        self.reader.read(head.wrapping_sub(frames), out);
+        true
+    }
+
+    /// Cycles that ran with nothing new written for them.
+    #[cfg_attr(not(all(target_os = "linux", feature = "pipewire")), allow(dead_code))]
+    pub fn empty(&self) -> u64 {
+        self.empty
+    }
+}
+
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
-pub use self::pw::start;
+pub use self::pw::{start, start_source, Card};
+
+#[cfg(not(all(target_os = "linux", feature = "pipewire")))]
+const NO_CARD: &str = "this build has no PipeWire sound card. On Linux, build with \
+                       `--features pipewire`";
 
 /// The card where there is no PipeWire: it cannot be started.
 #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
@@ -123,6 +180,25 @@ impl Card {
     }
 }
 
+/// The recording card where there is no PipeWire: it cannot be started.
+#[cfg(not(all(target_os = "linux", feature = "pipewire")))]
+pub struct Source {
+    pub description: String,
+}
+
+#[cfg(not(all(target_os = "linux", feature = "pipewire")))]
+impl Source {
+    pub fn put(&mut self, _samples: &[f32]) {}
+
+    pub fn start_cycle(&self) -> bool {
+        false
+    }
+
+    pub fn empty(&self) -> u64 {
+        0
+    }
+}
+
 #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
 pub fn start(
     _name: &str,
@@ -131,16 +207,22 @@ pub fn start(
     _packet: u32,
     _cycle: u32,
 ) -> Result<Card, String> {
-    Err(
-        "this build has no PipeWire sound card. On Linux, build with \
-         `--features pipewire`"
-            .into(),
-    )
+    Err(NO_CARD.into())
+}
+
+#[cfg(not(all(target_os = "linux", feature = "pipewire")))]
+pub fn start_source(
+    _name: &str,
+    _channels: usize,
+    _rate: u32,
+    _cycle: u32,
+) -> Result<Source, String> {
+    Err(NO_CARD.into())
 }
 
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 mod pw {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{mpsc, Arc};
     use std::thread::JoinHandle;
 
@@ -149,34 +231,32 @@ mod pw {
     use pipewire::properties::properties;
     use pipewire::spa;
 
-    use super::Feed;
+    use super::{Feed, Tap};
 
     /// Above any real sound card's, so this node is the one that starts
     /// the cycles of every graph it is part of.
     const PRIORITY: &str = "30000";
 
-    /// A running card. It goes away when this is dropped.
-    pub struct Card {
-        pub feed: Feed,
-        pub description: String,
+    /// The node in the sound server, on its own thread. It goes away when
+    /// this is dropped.
+    struct Node {
         stream: *mut pw::sys::pw_stream,
         streaming: Arc<AtomicBool>,
         stop: Option<pw::channel::Sender<()>>,
         thread: Option<JoinHandle<()>>,
     }
 
-    impl Card {
-        /// Starts one cycle of the sound server: every program playing to
-        /// the card produces its next block. False until the server has
-        /// made this node the one that drives.
-        pub fn start_cycle(&self) -> bool {
+    impl Node {
+        /// Starts one cycle of the sound server. False until the server
+        /// has made this node the one that drives.
+        fn start_cycle(&self) -> bool {
             // A cycle started while the stream is still being set up
             // crashes PipeWire's converter (seen with 1.6.12), so wait
             // until the stream says it is running.
             if !self.streaming.load(Ordering::SeqCst) {
                 return false;
             }
-            // SAFETY: the stream lives on the card's thread, which ends
+            // SAFETY: the stream lives on the node's thread, which ends
             // only when this value is dropped. PipeWire allows a stream
             // that drives to be triggered from another thread.
             unsafe {
@@ -186,7 +266,7 @@ mod pw {
         }
     }
 
-    impl Drop for Card {
+    impl Drop for Node {
         fn drop(&mut self) {
             if let Some(stop) = self.stop.take() {
                 let _ = stop.send(());
@@ -195,6 +275,57 @@ mod pw {
                 let _ = thread.join();
             }
         }
+    }
+
+    /// A running card that programs play to.
+    pub struct Card {
+        pub feed: Feed,
+        pub description: String,
+        node: Node,
+    }
+
+    impl Card {
+        /// Starts one cycle: every program playing to the card produces
+        /// its next block.
+        pub fn start_cycle(&self) -> bool {
+            self.node.start_cycle()
+        }
+    }
+
+    /// A running card that programs record from.
+    pub struct Source {
+        pub description: String,
+        writer: RingWriter,
+        channels: usize,
+        position: u32,
+        empty: Arc<AtomicU64>,
+        node: Node,
+    }
+
+    impl Source {
+        /// Writes the audio of the next cycle (interleaved).
+        pub fn put(&mut self, samples: &[f32]) {
+            self.writer.put(self.position, samples);
+            let frames = (samples.len() / self.channels) as u32;
+            self.position = self.position.wrapping_add(frames);
+        }
+
+        /// Starts one cycle: every program recording from the card is
+        /// handed what was last written.
+        pub fn start_cycle(&self) -> bool {
+            self.node.start_cycle()
+        }
+
+        /// Cycles that ran with nothing new written for them.
+        pub fn empty(&self) -> u64 {
+            self.empty.load(Ordering::Relaxed)
+        }
+    }
+
+    /// Which way the audio goes, and the card's end of it.
+    enum Side {
+        Play { writer: RingWriter, position: u32 },
+        Record { tap: Tap, empty: Arc<AtomicU64> },
     }
 
     /// Makes a card called `name` that programs can play to, with
@@ -209,6 +340,58 @@ mod pw {
     ) -> Result<Card, String> {
         // A second of audio: far more than the two cycles ever waiting.
         let (writer, reader) = ring(channels, rate as usize);
+        let side = Side::Play {
+            writer,
+            position: 0,
+        };
+        Ok(Card {
+            node: launch(name, channels, rate, cycle, side)?,
+            feed: Feed::new(reader, packet, cycle),
+            description: format!(
+                "\"{name}\", a PipeWire output at {rate} Hz, {channels} channels, \
+                 {} ms a cycle",
+                cycle as f64 * 1e3 / rate as f64
+            ),
+        })
+    }
+
+    /// Makes a card called `name` that programs can record from, with
+    /// `channels` channels at `rate`, handing them `cycle` frames each
+    /// cycle.
+    pub fn start_source(
+        name: &str,
+        channels: usize,
+        rate: u32,
+        cycle: u32,
+    ) -> Result<Source, String> {
+        let (writer, reader) = ring(channels, rate as usize);
+        let empty = Arc::new(AtomicU64::new(0));
+        let side = Side::Record {
+            tap: Tap::new(reader, channels),
+            empty: empty.clone(),
+        };
+        Ok(Source {
+            node: launch(name, channels, rate, cycle, side)?,
+            description: format!(
+                "\"{name}\", a PipeWire input at {rate} Hz, {channels} channels, \
+                 {} ms a cycle",
+                cycle as f64 * 1e3 / rate as f64
+            ),
+            writer,
+            channels,
+            position: 0,
+            empty,
+        })
+    }
+
+    /// Starts the node's thread and waits until the node exists.
+    fn launch(
+        name: &str,
+        channels: usize,
+        rate: u32,
+        cycle: u32,
+        side: Side,
+    ) -> Result<Node, String> {
         let (ready, started) = mpsc::channel();
         let (stop, stopped) = pw::channel::channel::<()>();
         let streaming = Arc::new(AtomicBool::new(false));
@@ -222,7 +405,7 @@ mod pw {
                     channels,
                     rate,
                     cycle,
-                    writer,
+                    side,
                     is_streaming,
                     &ready,
                     stopped,
@@ -234,13 +417,7 @@ mod pw {
         let stream = started
             .recv()
             .map_err(|_| "the card's thread stopped".to_owned())??;
-        Ok(Card {
-            feed: Feed::new(reader, packet, cycle),
-            description: format!(
-                "\"{name}\", a PipeWire output at {rate} Hz, {channels} channels, \
-                 {} ms a cycle",
-                cycle as f64 * 1e3 / rate as f64
-            ),
+        Ok(Node {
             stream: stream as *mut pw::sys::pw_stream,
             streaming,
             stop: Some(stop),
@@ -253,8 +430,8 @@ mod pw {
         name: &str,
         channels: usize,
         rate: u32,
-        block: u32,
-        mut writer: RingWriter,
+        cycle: u32,
+        mut side: Side,
         streaming: Arc<AtomicBool>,
         ready: &mpsc::Sender<Result<usize, String>>,
         stopped: pw::channel::Receiver<()>,
@@ -264,22 +441,26 @@ mod pw {
         let context = pw::context::ContextRc::new(&mainloop, None)?;
         let core = context.connect_rc(None)?;
 
+        let (class, direction) = match side {
+            Side::Play { .. } => ("Audio/Sink", spa::utils::Direction::Input),
+            Side::Record { .. } => ("Audio/Source", spa::utils::Direction::Output),
+        };
         let props = properties! {
             *pw::keys::MEDIA_TYPE => "Audio",
-            *pw::keys::MEDIA_CLASS => "Audio/Sink",
+            *pw::keys::MEDIA_CLASS => class,
             *pw::keys::NODE_NAME => name,
             *pw::keys::NODE_DESCRIPTION => name,
             *pw::keys::NODE_DRIVER => "true",
             *pw::keys::PRIORITY_DRIVER => PRIORITY,
-            *pw::keys::NODE_LATENCY => format!("{block}/{rate}"),
-            "node.force-quantum" => block.to_string(),
+            *pw::keys::NODE_LATENCY => format!("{cycle}/{rate}"),
+            "node.force-quantum" => cycle.to_string(),
             *pw::keys::NODE_ALWAYS_PROCESS => "true",
         };
         let stream = pw::stream::StreamBox::new(&core, "paradiso", props)?;
 
         // Runs on PipeWire's real-time thread: no locks, no memory asked for.
-        let mut scratch: Vec<f32> = Vec::with_capacity(8192 * channels);
-        let mut position = 0u32;
+        let mut scratch: Vec<f32> = vec![0.0; 8192 * channels];
+        let stride = 4 * channels;
         let _listener = stream
             .add_local_listener_with_user_data(())
             .state_changed(move |_, _, _, state| {
@@ -293,16 +474,46 @@ mod pw {
                 let Some(data) = buffer.datas_mut().first_mut() else {
                     return;
                 };
-                let (offset, size) = (data.chunk().offset() as usize, data.chunk().size() as usize);
-                let Some(bytes) = data.data().and_then(|d| d.get(offset..offset + size)) else {
-                    return;
-                };
-                scratch.clear();
-                let whole = bytes.chunks_exact(4).take(scratch.capacity());
-                scratch.extend(whole.map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
-                let frames = scratch.len() / channels;
-                writer.put(position, &scratch[..frames * channels]);
-                position = position.wrapping_add(frames as u32);
+                match &mut side {
+                    Side::Play { writer, position } => {
+                        let (offset, size) =
+                            (data.chunk().offset() as usize, data.chunk().size() as usize);
+                        let Some(bytes) = data.data().and_then(|d| d.get(offset..offset + size))
+                        else {
+                            return;
+                        };
+                        let whole = bytes.chunks_exact(4).zip(scratch.iter_mut());
+                        let mut samples = 0;
+                        for (bytes, sample) in whole {
+                            *sample = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                            samples += 1;
+                        }
+                        let frames = samples / channels;
+                        writer.put(*position, &scratch[..frames * channels]);
+                        *position = position.wrapping_add(frames as u32);
+                    }
+                    Side::Record { tap, empty } => {
+                        let frames = match data.data() {
+                            Some(bytes) => {
+                                let frames = (bytes.len() / stride)
+                                    .min(cycle as usize)
+                                    .min(scratch.len() / channels);
+                                let block = &mut scratch[..frames * channels];
+                                tap.take(block);
+                                empty.store(tap.empty(), Ordering::Relaxed);
+                                for (bytes, sample) in bytes.chunks_exact_mut(4).zip(block.iter()) {
+                                    bytes.copy_from_slice(&sample.to_le_bytes());
+                                }
+                                frames
+                            }
+                            None => 0,
+                        };
+                        let chunk = data.chunk_mut();
+                        *chunk.offset_mut() = 0;
+                        *chunk.stride_mut() = stride as i32;
+                        *chunk.size_mut() = (frames * stride) as u32;
+                    }
+                }
             })
             .register()?;
 
@@ -339,7 +550,7 @@ mod pw {
         let mut params = [spa::pod::Pod::from_bytes(&bytes).ok_or(pw::Error::CreationFailed)?];
 
         stream.connect(
-            spa::utils::Direction::Input,
+            direction,
             None,
             pw::stream::StreamFlags::DRIVER
                 | pw::stream::StreamFlags::MAP_BUFFERS
@@ -497,5 +708,52 @@ mod tests {
         let tail = sent.len() - 30 * BLOCK as usize;
         assert!(sent[tail..].windows(2).all(|pair| pair[1] == pair[0] + 1.0));
         assert_eq!(sent[tail..], clean[tail..]);
+    }
+
+    /// Writes one cycle for a recording card: frames numbered from
+    /// index * 4, as the receiver would.
+    fn write_cycle(writer: &mut RingWriter, index: u32) {
+        write(writer, index);
+    }
+
+    fn tapped(tap: &mut Tap) -> (bool, Vec<f32>) {
+        let mut out = vec![9.0; BLOCK as usize];
+        let fresh = tap.take(&mut out);
+        (fresh, out)
+    }
+
+    #[test]
+    fn a_recording_program_gets_each_cycle_once_in_order() {
+        let (mut writer, reader) = ring(1, 64);
+        let mut tap = Tap::new(reader, 1);
+        for index in 0..6 {
+            write_cycle(&mut writer, index);
+            let first = (index * BLOCK) as f32;
+            assert_eq!(
+                tapped(&mut tap),
+                (true, vec![first, first + 1.0, first + 2.0, first + 3.0])
+            );
+        }
+        assert_eq!(tap.empty(), 0);
+    }
+
+    #[test]
+    fn a_cycle_with_nothing_new_is_silence_not_the_last_block_again() {
+        let (mut writer, reader) = ring(1, 64);
+        let mut tap = Tap::new(reader, 1);
+        // Before the receiver has written anything: silence, no fault.
+        assert_eq!(tapped(&mut tap), (false, vec![0.0; 4]));
+        assert_eq!(tap.empty(), 0);
+
+        write_cycle(&mut writer, 0);
+        assert!(tapped(&mut tap).0);
+        // A cycle the receiver did not start: nothing new was written.
+        assert_eq!(tapped(&mut tap), (false, vec![0.0; 4]));
+        assert_eq!(tap.empty(), 1);
+
+        // If the receiver got ahead, the newest block is the one heard.
+        write_cycle(&mut writer, 1);
+        write_cycle(&mut writer, 2);
+        assert_eq!(tapped(&mut tap), (true, vec![8.0, 9.0, 10.0, 11.0]));
     }
 }
