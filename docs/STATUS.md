@@ -83,8 +83,9 @@ mixer. Piece 1 is #45.
 
 ## Breaking: a send's identity and its clock (`send-identity`, P1)
 
-For Cielo's send side. The next release of `paradiso` (with
-`paradiso-proto` and `paradiso-audio`) carries these:
+For Cielo's send side. Release 0.1.0-alpha.4 of `paradiso`,
+`paradiso-audio` and `paradiso-cli` carries these (`paradiso-proto` is
+unchanged and stays at 0.1.0-alpha.3):
 
 - `SendConfig` gains `session_id: Option<u64>` and is now
   `#[non_exhaustive]`, so it can no longer be built by a struct literal
@@ -147,9 +148,14 @@ would go out over it. To run it again:
   2026-12-13 and did not start: the AVIO was no longer playing the stream
   it had been subscribed to the night before, and re-making a Dante
   subscription needs Dante Controller on the wired adapter.
-- `paradiso-cli` on #44 needs `SendSession::leave_announced`, a new public
-  method in `paradiso` that is not in the published 0.1.0-alpha.3: the next
-  release must include `paradiso`, and `paradiso-card` (changed) with it.
+- `paradiso-cli` needs `SendSession::leave_announced`, which is not in the
+  published `paradiso` 0.1.0-alpha.3: it is in 0.1.0-alpha.4. It also
+  uses `Card::time_rt` and `Card::input_missing`, which are not in the
+  published `paradiso-card` 0.1.0-alpha.2: before `paradiso-cli`
+  0.1.0-alpha.4 is published, `paradiso-card-layout` and `paradiso-card`
+  must be published at 0.1.0-alpha.3 and the command's pin on the card
+  moved to `=0.1.0-alpha.3`, or the command does not build on macOS from
+  crates.io.
 - The bench Mac has the 2026-12-13 plug-in installed; #45 builds a newer
   one (with the version property) that is not installed.
 - The files under `macos-driver/` are not rustfmt-clean in a fresh

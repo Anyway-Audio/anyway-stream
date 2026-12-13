@@ -3,7 +3,9 @@ name = "paradiso-proto"
 description = "AES67 wire formats: RTP, linear PCM, SDP, SAP and PTPv2 messages. No I/O."
 edition.workspace = true
 license.workspace = true
-version.workspace = true
+# Unchanged since 0.1.0-alpha.3, so it keeps that version while the
+# crates that use it move on.
+version = "0.1.0-alpha.3"
 rust-version.workspace = true
 repository.workspace = true
 keywords.workspace = true
