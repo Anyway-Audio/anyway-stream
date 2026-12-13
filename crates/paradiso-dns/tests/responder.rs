@@ -11,14 +11,14 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 use paradiso_dns::responder::{
     IfIndex, Responder, ResponderError, ResponderEvent, ResponderLimits, ServiceSpec, ServiceType,
-    Transmit, HOST_TTL, SERVICE_TTL,
+    ServiceTypeError, Transmit, HOST_TTL, SERVICE_TTL,
 };
 use paradiso_dns::{
     Message, Name, Question, Record, RecordData, Txt, TYPE_A, TYPE_AAAA, TYPE_ANY, TYPE_NSEC,
     TYPE_PTR, TYPE_SRV, TYPE_TXT,
 };
 
-const IF: IfIndex = 1;
+const IF: IfIndex = IfIndex(1);
 const OUR_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 10);
 
 fn name(text: &str) -> Name {
@@ -35,7 +35,7 @@ fn asker(port: u16) -> SocketAddr {
 }
 
 fn oca() -> ServiceType {
-    ServiceType::new(name("_oca._tcp"))
+    ServiceType::new("_oca._tcp", "local").unwrap()
 }
 
 fn spec(instance: &str) -> ServiceSpec {
@@ -488,13 +488,17 @@ fn legacy_unicast_ttl10() {
 fn own_interface_addresses_only() {
     let other_ip = Ipv4Addr::new(198, 51, 100, 10);
     let mut r = responder(60);
-    r.interface_up(1, &[OUR_IP], 0);
-    r.interface_up(2, &[other_ip], 0);
+    r.interface_up(IfIndex(1), &[OUR_IP], 0);
+    r.interface_up(IfIndex(2), &[other_ip], 0);
     r.register(spec("Mix"), 0).unwrap();
     let sent = run(&mut r, 0, 3000);
     for (_, t) in &sent {
         let m = parse(t);
-        let want = if t.interface == 1 { OUR_IP } else { other_ip };
+        let want = if t.interface == IfIndex(1) {
+            OUR_IP
+        } else {
+            other_ip
+        };
         for a in m
             .answers
             .iter()
@@ -502,11 +506,11 @@ fn own_interface_addresses_only() {
             .chain(&m.additionals)
             .filter(|r| r.record_type() == TYPE_A)
         {
-            assert_eq!(a.data, RecordData::A(want), "on {}", t.interface);
+            assert_eq!(a.data, RecordData::A(want), "on {:?}", t.interface);
         }
     }
     let ask = query(vec![Question::new(name("amp-1.local"), TYPE_A)]);
-    for (index, want) in [(1, OUR_IP), (2, other_ip)] {
+    for (index, want) in [(IfIndex(1), OUR_IP), (IfIndex(2), other_ip)] {
         r.handle(index, asker(5353), &ask, 5000);
         let sent = drain(&mut r, 5000);
         assert_eq!(sent.len(), 1);
@@ -881,7 +885,11 @@ fn withdraw_goodbye() {
 fn services_enumeration() {
     let (mut r, now) = live(130);
     r.register(spec("Second"), now).unwrap();
-    let mut ws = ServiceSpec::new("Mix", ServiceType::new(name("_ocaws._tcp")), 65001);
+    let mut ws = ServiceSpec::new(
+        "Mix",
+        ServiceType::new("_ocaws._tcp", "local").unwrap(),
+        65001,
+    );
     ws.txt = Txt::new(["txtvers=1"]).unwrap();
     r.register(ws, now).unwrap();
     run(&mut r, now, now + 3000);
@@ -957,13 +965,27 @@ fn registration_is_checked_and_bounded() {
     let mut limits = ResponderLimits::default();
     limits.max_services = 2;
     let mut r = Responder::new(name("amp-1.local"), 1, limits).unwrap();
+    // The type is checked where it is made (RFC 6763 §7).
     assert_eq!(
-        r.register(
-            ServiceSpec::new("x", ServiceType::new(name("oca._tcp")), 1),
-            0
-        ),
-        Err(ResponderError::BadServiceType)
+        ServiceType::new("oca._tcp", "local"),
+        Err(ServiceTypeError::BadService)
     );
+    assert_eq!(
+        ServiceType::new("_oca._sctp", "local"),
+        Err(ServiceTypeError::BadService)
+    );
+    assert_eq!(
+        ServiceType::new("_oca._tcp", ""),
+        Err(ServiceTypeError::BadDomain)
+    );
+    assert_eq!(
+        oca().with_subtype(&"s".repeat(64)),
+        Err(ServiceTypeError::BadSubtype)
+    );
+    let sub = oca().with_subtype("_amp").unwrap();
+    assert_eq!(sub.subtype(), Some("_amp"));
+    assert_eq!(sub.name(), &name("_oca._tcp.local"));
+    assert_eq!(sub.subtype_name(), Some(&name("_amp._sub._oca._tcp.local")));
     assert_eq!(
         r.register(ServiceSpec::new("", oca(), 1), 0),
         Err(ResponderError::BadInstance)
@@ -1190,8 +1212,8 @@ fn interface_down_and_unknown_ids() {
 fn bridged_interfaces_hear_themselves_without_conflict() {
     let ips = [OUR_IP, Ipv4Addr::new(198, 51, 100, 10)];
     let mut r = responder(180);
-    r.interface_up(1, &[ips[0]], 0);
-    r.interface_up(2, &[ips[1]], 0);
+    r.interface_up(IfIndex(1), &[ips[0]], 0);
+    r.interface_up(IfIndex(2), &[ips[1]], 0);
     r.register(spec("Mix"), 0).unwrap();
     let mut now = 0;
     for _ in 0..1000 {
@@ -1200,9 +1222,9 @@ fn bridged_interfaces_hear_themselves_without_conflict() {
         };
         now = now.max(next);
         for t in drain(&mut r, now) {
-            let from = ips[(t.interface - 1) as usize];
+            let from = ips[(t.interface.0 - 1) as usize];
             let source = SocketAddr::V4(SocketAddrV4::new(from, 5353));
-            for interface in [1, 2] {
+            for interface in [IfIndex(1), IfIndex(2)] {
                 r.handle(interface, source, &t.bytes, now);
             }
         }
