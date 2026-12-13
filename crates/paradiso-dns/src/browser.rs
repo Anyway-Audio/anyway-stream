@@ -285,7 +285,15 @@ pub struct BrowseLimits {
     /// had none of (its first SRV, its first TXT, its host's first
     /// address) starts a new phase. There are at most four phases. No
     /// packet extends a place past 32.48 s (4 × 8.12 s) from when it was
-    /// given.
+    /// given; this cap is what ends a place when the caller runs the
+    /// browser late and its phases stretch.
+    ///
+    /// So a burst of W names never seen before, placed just before a
+    /// real device, delays it once by about ceil(W / `max_resolving`)
+    /// × 32.48 s (the reviewer measured 29.4 s for 64 fakes, 59.4 s for
+    /// 128, 104 s for 254, at the default 32). It cannot be kept up:
+    /// once the fakes have had a place they are retries, behind every
+    /// name not yet tried.
     ///
     /// An instance that gives up its place unresolved is parked. It
     /// waits for a place again as soon as any record for it arrives,
@@ -770,12 +778,13 @@ impl Rng {
 /// - 90 A records for held hosts: 78 µs here; median 47 µs for the
 ///   reviewer;
 /// - 90 new bare PTRs into a full table: 134 µs here, 188 µs for the
-///   reviewer;
+///   reviewer; 265-417 µs for the reviewer under load, displacing
+///   instances: the worst accepted packet measured;
 /// - all 256 instances expiring in one call: 167 µs here, 291 µs for
 ///   the reviewer;
 /// - all 9 216 SRV and A records of the 256 instances expiring in one
-///   call (1 024 hosts emptied, 256 instances waiting again): 1.47 ms.
-///   This is the worst case measured.
+///   call (1 024 hosts emptied, 256 instances waiting again): 1.47 ms,
+///   the worst timer work measured.
 #[derive(Debug)]
 pub struct Browser {
     types: Vec<ServiceType>,

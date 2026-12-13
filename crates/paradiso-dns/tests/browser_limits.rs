@@ -727,3 +727,79 @@ fn parked_retries_back_off() {
         );
     }
 }
+
+#[test]
+fn place_cap_binds_when_polled_late() {
+    // A caller that runs the browser only every 5 s: each phase of the
+    // one place stretches to about 20 s, and a fake fills an empty set
+    // (SRV, TXT, then its host's address) just before each would end.
+    // Only the 32.48 s cap from the grant ends its place.
+    let mut limits = BrowseLimits::default();
+    limits.max_resolving = 1;
+    let mut browser = browser_with(limits);
+    let from = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 66)), 5353);
+    browser.handle(IF1, from, &response(vec![ptr("fake", 4500)], vec![]), 0);
+    browser.handle(
+        IF1,
+        peer(),
+        &response(vec![ptr("amp-1", 4500)], vec![]),
+        1_000,
+    );
+    let feeds = [
+        (12_500, srv("fake", "fake.local", 4500)),
+        (27_500, txt("fake", 4500)),
+        (42_500, a("fake.local", Ipv4Addr::new(192, 0, 2, 67), 4500)),
+    ];
+    let mut asked = None;
+    let mut now = 0;
+    while now <= 120_000 {
+        for (at, record) in &feeds {
+            if now < *at && *at <= now + 5_000 {
+                browser.handle(IF1, from, &response(vec![record.clone()], vec![]), *at);
+            }
+        }
+        now += 5_000;
+        while let Some(t) = browser.poll_transmit(now) {
+            let m = Message::parse(&t.bytes).unwrap();
+            if asked.is_none() && asks(&m, &instance("amp-1"), TYPE_SRV) {
+                asked = Some(now);
+            }
+        }
+    }
+    // The fake parks at the first poll at or past 32.48 s (35 s); amp-1
+    // is asked at the next (40 s).
+    assert_eq!(asked, Some(40_000));
+}
+
+#[test]
+fn back_off_resets_once_resolved() {
+    let mut browser = browser_with(BrowseLimits::default());
+    browser.handle(IF1, peer(), &response(vec![ptr("amp-1", 4500)], vec![]), 0);
+    // Silent: parked at about 8.1 s, tried at 28.1 s, parked at about
+    // 36.2 s; the next back-off would be 40 s.
+    drive(&mut browser, 0, 40_000, |_| None);
+    let all = vec![
+        srv("amp-1", "amp-1.local", 4500),
+        txt("amp-1", 4500),
+        a("amp-1.local", AMP, 4500),
+    ];
+    browser.handle(IF1, peer(), &response(all, vec![]), 40_000);
+    assert!(found_amp(&mut browser));
+    // Its SRV withdrawn: it asks again, silent, and parks at about
+    // 59.2 s. With the back-off reset it tries again 20 s later, not
+    // 80 s later.
+    let mut goodbye = srv("amp-1", "amp-1.local", 0);
+    goodbye.ttl = 0;
+    browser.handle(IF1, peer(), &response(vec![goodbye], vec![]), 50_000);
+    let sent = drive(&mut browser, 50_000, 100_000, |_| None);
+    let times: Vec<u64> = sent
+        .iter()
+        .filter(|(_, _, m)| asks(m, &instance("amp-1"), TYPE_SRV))
+        .map(|(t, _, _)| *t)
+        .collect();
+    assert_eq!(times.len(), 8, "{times:?}");
+    // 1 s after the 4th it parks; 20 s later it waits again; 20-120 ms
+    // later it asks.
+    let gap = times[4] - times[3];
+    assert!((21_020..=21_120).contains(&gap), "{times:?}");
+}
