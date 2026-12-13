@@ -1,0 +1,3 @@
+[workspace]
+resolver = "2"
+members = ["layout", "plugin", "card", "tool"]
