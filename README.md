@@ -57,6 +57,9 @@ What changes in the next version, for a user of the `paradiso` command:
   works again (`Reading from the network works again.`), or the receiving
   thread has ended (`The receiving thread has stopped; no more packets
   will arrive.`), on standard error. It read none of this before.
+- Documentation: `net::link_kind` on macOS has now been run with Wi-Fi
+  alone and with the wired adapter alone (see `docs/STATUS.md`); tethers,
+  tunnels, bridges and built-in Ethernet are still untried.
 
 | Crate | What it is |
 |---|---|
