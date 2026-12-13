@@ -361,12 +361,17 @@ impl SendSession {
     /// out. Said three times, since one lost packet would leave the stream
     /// listed until then. The withdrawal carries the whole description, as
     /// a Dante device's does: Dante Controller ignores one that carries
-    /// only the origin line. Done once; on drop if not before.
+    /// only the origin line. Done once; on drop if not before. A stream
+    /// that was never announced is not withdrawn.
     pub fn withdraw(&mut self) {
         if self.withdrawn {
             return;
         }
         self.withdrawn = true;
+        // Never announced: nothing to take back.
+        if self.announcements == 0 {
+            return;
+        }
         let withdrawal = sap::write(true, self.sap_hash, self.interface, &self.sdp);
         for n in 0..3 {
             if n > 0 {

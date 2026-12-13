@@ -214,11 +214,19 @@ fn a_stream_is_withdrawn_once_however_it_ends() {
         )
         .expect("the sender opens")
     };
-    // Dropped without a word.
-    drop(open("session dropped", 4));
+    let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
+    // Never announced, so there is nothing to withdraw: a sender that
+    // fails to start says nothing on the network.
+    drop(open("session unsent", 6));
+    assert_eq!(withdrawals(&listener, "session unsent"), 0);
+    // Announced, then dropped without a word.
+    let mut sender = open("session dropped", 4);
+    sender.send_next(&mut tone);
+    drop(sender);
     assert_eq!(withdrawals(&listener, "session dropped"), 3);
     // Withdrawn, then dropped.
     let mut sender = open("session withdrawn", 5);
+    sender.send_next(&mut tone);
     sender.withdraw();
     drop(sender);
     assert_eq!(withdrawals(&listener, "session withdrawn"), 3);
