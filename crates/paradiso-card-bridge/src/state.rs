@@ -1,0 +1,397 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! What a host gives the bridge and what it gets back: the configuration,
+//! the feeds and sends it adds, the state it reads and the events it drains
+//! (see `Bridge` on macOS). Built on every platform, so that the main
+//! thread's rules, which use them, are too.
+
+use std::fmt;
+use std::net::Ipv4Addr;
+
+use paradiso::proto::sdp::StreamInfo;
+
+use crate::line::NO_INPUT;
+use crate::main_thread::Told;
+use crate::rt::Capacity;
+use crate::rules::{CardClock, SettleWhy, Silence, Stopped};
+
+/// The card settling longer than this is worth saying why
+/// ([`ClockState::Settling`]).
+pub const LONG_SETTLE_NS: i64 = 10_000_000_000;
+
+/// What the card's clock may be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockPolicy {
+    /// PTP: the bridge waits for a lock as it starts and fails without one.
+    /// `grandmaster_priority1`: serve the clock from this machine, with
+    /// this election priority, when no better clock is present.
+    Ptp { grandmaster_priority1: Option<u8> },
+    /// This Mac's own clock until PTP gives a steady lock, which then takes
+    /// over. A PTP service that cannot start is done without.
+    PtpOrMac { grandmaster_priority1: Option<u8> },
+    /// No PTP: the card follows the first received stream's own clock.
+    StreamClock,
+}
+
+/// How the bridge starts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BridgeConfig {
+    pub interface: Ipv4Addr,
+    pub domain: u8,
+    pub policy: ClockPolicy,
+    /// The PTP clock's identity, when the default will not do.
+    pub clock_id: Option<[u8; 8]>,
+    /// The feeds and sends there is room for, fixed for the run.
+    pub capacity: Capacity,
+    /// How far behind their timestamps receives are read, in milliseconds;
+    /// by default as far as each stream's description asks.
+    pub link_offset_ms: Option<f64>,
+    /// Keep each receive's delay as it was first set.
+    pub hold_delay: bool,
+    /// How long [`ClockPolicy::Ptp`] waits for a lock as the bridge starts.
+    pub lock_wait_secs: u64,
+}
+
+/// A feed, as the host names it: never used again for another feed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FeedId(pub u32);
+
+/// A send, as the host names it: never used again for another send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SendId(pub u32);
+
+/// A stream to put on the card's inputs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FeedSpec {
+    /// The stream; `None` while it is not found: the feed is silent
+    /// ([`Silence::NotFound`]) until described.
+    pub description: Option<StreamInfo>,
+    /// For each stream channel (from 0), the card input it lands on (from
+    /// 0), or `None` for a channel not heard. The stream must have exactly
+    /// this many channels.
+    pub map: Vec<Option<u16>>,
+}
+
+/// Card outputs to send as a stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendSpec {
+    pub name: String,
+    /// The multicast address; by default one settled by the name.
+    pub destination: Option<Ipv4Addr>,
+    pub port: u16,
+    /// The card outputs it sends (from 0): consecutive, in order.
+    pub outputs: Vec<u16>,
+    /// Unused in this build: the library's sends take their session id
+    /// from their name.
+    pub session_id: Option<u64>,
+}
+
+/// What the card's clock is doing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClockState {
+    /// No clock yet: the card runs on this Mac's clock and its inputs are
+    /// silent.
+    None,
+    /// The card is settling on `clock`, for `for_ns` so far; `why`, once
+    /// that is longer than [`LONG_SETTLE_NS`].
+    Settling {
+        clock: CardClock,
+        for_ns: i64,
+        why: Option<SettleWhy>,
+    },
+    /// On PTP, from `grandmaster`.
+    Ptp { grandmaster: String, jitter_ns: f64 },
+    /// On the own clock of the stream of feed `feed`.
+    Stream { feed: FeedId },
+    /// On this Mac's clock.
+    Mac,
+    /// On the last model of a clock that went away.
+    Held,
+}
+
+/// One feed.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FeedState {
+    /// On the card: packets received and lost and too late in all, and the
+    /// loudest sample put on the card since the state was last taken.
+    Receiving {
+        packets: u64,
+        lost: u64,
+        late: u64,
+        peak: f32,
+    },
+    Silent(Silence),
+}
+
+/// One send.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SendState {
+    /// Packets sent since it was (last) opened.
+    pub packets: u64,
+    /// The loudest sample sent since the state was last taken.
+    pub peak: f32,
+    /// Packets sent without (all of) the card's audio.
+    pub without_audio: u64,
+    /// Opened and on the real-time thread; not while waiting for a clock.
+    pub open: bool,
+    /// Why its latest open failed, while it waits to try again.
+    pub error: Option<String>,
+}
+
+/// The bridge now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BridgeState {
+    pub clock: ClockState,
+    pub resyncs: u64,
+    pub input_missing: u64,
+    /// The least input lead, in frames, since the state was last taken.
+    pub lead_frames: Option<i64>,
+    pub feeds: Vec<(FeedId, FeedState)>,
+    pub sends: Vec<(SendId, SendState)>,
+    pub waiting_for_card: bool,
+    pub realtime_refused: bool,
+    /// Why the bridge stopped by itself, if it did.
+    pub stopped: Option<Stopped>,
+}
+
+impl Default for BridgeState {
+    fn default() -> BridgeState {
+        BridgeState {
+            clock: ClockState::None,
+            resyncs: 0,
+            input_missing: 0,
+            lead_frames: None,
+            feeds: Vec::new(),
+            sends: Vec::new(),
+            waiting_for_card: false,
+            realtime_refused: false,
+            stopped: None,
+        }
+    }
+}
+
+/// What happened, in order.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// What the main thread told (see [`Told`]).
+    Told(Told),
+    /// The card changed under the bridge: it waits to attach again.
+    CardStale,
+    /// The card is attached again (perhaps with another size).
+    Reattached,
+    /// The bridge stopped by itself.
+    Stopped(Stopped),
+}
+
+/// Why the bridge refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BridgeError {
+    /// The Paradiso sound card is not installed.
+    NotInstalled,
+    /// Another program owns the card.
+    Owned {
+        pid: u32,
+    },
+    Card(String),
+    /// The PTP service could not start.
+    Ptp(String),
+    /// No PTP lock within the wait ([`ClockPolicy::Ptp`]).
+    NoMaster,
+    /// No room: the capacity fixed at start is taken.
+    Full {
+        capacity: usize,
+    },
+    /// No feed or send has this id (any more).
+    UnknownId,
+    /// The outputs are not consecutive card outputs, in order, on the card.
+    SendOutputs,
+    /// A feed's map names card input `input` (from 0); the card has
+    /// `inputs`.
+    Map {
+        input: u16,
+        inputs: usize,
+    },
+    /// A send could not be opened.
+    Send(String),
+}
+
+impl fmt::Display for BridgeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BridgeError::NotInstalled => write!(f, "the Paradiso sound card is not installed"),
+            BridgeError::Owned { pid } => write!(f, "another program (pid {pid}) owns the card"),
+            BridgeError::Card(error) => write!(f, "the card: {error}"),
+            BridgeError::Ptp(error) => write!(f, "PTP could not start: {error}"),
+            BridgeError::NoMaster => write!(f, "no PTP master on this network"),
+            BridgeError::Full { capacity } => write!(f, "no room: all {capacity} are taken"),
+            BridgeError::UnknownId => write!(f, "no such feed or send"),
+            BridgeError::SendOutputs => {
+                write!(f, "a send takes consecutive card outputs, in order")
+            }
+            BridgeError::Map { input, inputs } => write!(
+                f,
+                "the map names input {} of a card with {inputs}",
+                *input as u32 + 1
+            ),
+            BridgeError::Send(error) => write!(f, "the send could not open: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for BridgeError {}
+
+/// A feed's map as the real-time thread takes it (a channel not heard is
+/// [`NO_INPUT`]), if every input it names is on a card of `inputs`.
+pub fn feed_map(map: &[Option<u16>], inputs: usize) -> Result<Box<[u16]>, BridgeError> {
+    map.iter()
+        .map(|input| match *input {
+            None => Ok(NO_INPUT),
+            Some(input) if (input as usize) < inputs && input != NO_INPUT => Ok(input),
+            Some(input) => Err(BridgeError::Map { input, inputs }),
+        })
+        .collect()
+}
+
+/// A send's outputs as (the first, how many), if they are consecutive card
+/// outputs, in order, on a card of `outputs`.
+pub fn send_outputs(chosen: &[u16], outputs: usize) -> Result<(usize, usize), BridgeError> {
+    let first = *chosen.first().ok_or(BridgeError::SendOutputs)? as usize;
+    let consecutive = chosen
+        .iter()
+        .enumerate()
+        .all(|(i, &output)| output as usize == first + i);
+    if !consecutive || first + chosen.len() > outputs {
+        return Err(BridgeError::SendOutputs);
+    }
+    Ok((first, chosen.len()))
+}
+
+/// What the card's clock is doing, from the real-time thread's line state
+/// (0 no clock, 1 settling, 2 locked), the clock the card follows, how long
+/// it has been settling, why it might be, the PTP service's grandmaster and
+/// jitter (if there is a service), and the feed whose clock times the card.
+pub fn clock_state(
+    line_state: u8,
+    card: CardClock,
+    settling_for_ns: Option<i64>,
+    why: SettleWhy,
+    ptp: Option<(String, f64)>,
+    stream: Option<FeedId>,
+) -> ClockState {
+    match (line_state, card) {
+        (0, _) => ClockState::None,
+        (1, CardClock::Waiting) => ClockState::Held,
+        (1, clock) => {
+            let for_ns = settling_for_ns.unwrap_or(0);
+            ClockState::Settling {
+                clock,
+                for_ns,
+                why: (for_ns > LONG_SETTLE_NS).then_some(why),
+            }
+        }
+        (_, CardClock::Ptp) => match ptp {
+            Some((grandmaster, jitter_ns)) => ClockState::Ptp {
+                grandmaster,
+                jitter_ns,
+            },
+            None => ClockState::Settling {
+                clock: CardClock::Ptp,
+                for_ns: 0,
+                why: None,
+            },
+        },
+        (_, CardClock::Stream) => match stream {
+            Some(feed) => ClockState::Stream { feed },
+            None => ClockState::Held,
+        },
+        (_, CardClock::Mac) => ClockState::Mac,
+        (_, CardClock::Waiting) => ClockState::Held,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_map_naming_an_input_past_the_card_is_refused_with_it() {
+        assert_eq!(
+            *feed_map(&[Some(3), None, Some(0)], 4).unwrap(),
+            [3, NO_INPUT, 0]
+        );
+        assert_eq!(
+            feed_map(&[Some(0), Some(4)], 4),
+            Err(BridgeError::Map {
+                input: 4,
+                inputs: 4
+            })
+        );
+        assert_eq!(
+            feed_map(&[Some(NO_INPUT)], 1 << 17),
+            Err(BridgeError::Map {
+                input: NO_INPUT,
+                inputs: 1 << 17
+            })
+        );
+    }
+
+    #[test]
+    fn a_send_takes_consecutive_outputs_on_the_card_only() {
+        assert_eq!(send_outputs(&[4, 5], 8), Ok((4, 2)));
+        assert_eq!(send_outputs(&[0], 2), Ok((0, 1)));
+        for refused in [&[][..], &[1, 3], &[3, 2], &[6, 7, 8]] {
+            assert_eq!(send_outputs(refused, 8), Err(BridgeError::SendOutputs));
+        }
+    }
+
+    #[test]
+    fn the_clock_state_says_what_the_status_line_said() {
+        let why = SettleWhy::NoProgram;
+        let ptp = || Some(("gm".to_string(), 1_000.0));
+        assert_eq!(
+            clock_state(0, CardClock::Ptp, None, why, ptp(), None),
+            ClockState::None
+        );
+        assert_eq!(
+            clock_state(1, CardClock::Waiting, Some(0), why, None, None),
+            ClockState::Held
+        );
+        assert_eq!(
+            clock_state(1, CardClock::Ptp, Some(LONG_SETTLE_NS), why, ptp(), None),
+            ClockState::Settling {
+                clock: CardClock::Ptp,
+                for_ns: LONG_SETTLE_NS,
+                why: None
+            }
+        );
+        assert_eq!(
+            clock_state(1, CardClock::Mac, Some(LONG_SETTLE_NS + 1), why, None, None),
+            ClockState::Settling {
+                clock: CardClock::Mac,
+                for_ns: LONG_SETTLE_NS + 1,
+                why: Some(why)
+            }
+        );
+        assert_eq!(
+            clock_state(2, CardClock::Ptp, None, why, ptp(), None),
+            ClockState::Ptp {
+                grandmaster: "gm".into(),
+                jitter_ns: 1_000.0
+            }
+        );
+        assert_eq!(
+            clock_state(2, CardClock::Stream, None, why, None, Some(FeedId(3))),
+            ClockState::Stream { feed: FeedId(3) }
+        );
+        assert_eq!(
+            clock_state(2, CardClock::Mac, None, why, None, None),
+            ClockState::Mac
+        );
+        assert_eq!(
+            clock_state(2, CardClock::Waiting, None, why, None, None),
+            ClockState::Held
+        );
+    }
+}

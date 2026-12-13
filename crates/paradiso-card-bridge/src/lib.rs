@@ -7,12 +7,16 @@
 //! frames from the card's frame count ([`line`](mod@line)), the decisions about
 //! clocks and streams ([`rules`]), the real-time thread that drives the card
 //! and the sends ([`rt`]), and the main thread that looks after the receives
-//! and the clock ([`main_thread`]).
+//! and the clock ([`main_thread`]), and on macOS the handle a host drives it
+//! by (`bridge::Bridge`, with the types of [`state`]).
 
+#[cfg(target_os = "macos")]
+pub mod bridge;
 pub mod line;
 pub mod main_thread;
 pub mod rt;
 pub mod rules;
+pub mod state;
 
 /// Channels on the card: `size` of them from channel `first`, counting
 /// from 1.

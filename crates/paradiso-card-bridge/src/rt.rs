@@ -83,8 +83,6 @@ use crate::line::{assemble_inputs, CardIo, Line, LineState, OutputHistory, Stale
 use crate::main_thread::Session;
 #[cfg(target_os = "macos")]
 use crate::rules::{after_reattach, card_idle, AfterStale, Reattached};
-#[cfg(target_os = "macos")]
-use crate::Span;
 
 #[cfg(target_os = "macos")]
 /// A packet carries card output this many frames behind the card frame of
@@ -324,8 +322,8 @@ pub enum ToEngine<S = SendSlot> {
     /// then the list (holding any past the capacity, never sent). An empty
     /// list stops sending.
     Sends(Vec<S>),
-    /// Send this in `slot` from now on, counting its packets from 0;
-    /// the send the slot had is handed back. A slot past the capacity hands
+    /// Send this in `slot` from now on, counting its packets (and those
+    /// without audio) from 0; the send the slot had is handed back. A slot past the capacity hands
     /// the send back.
     Send { slot: usize, send: S },
     /// Stop the send in `slot` and hand it back.
@@ -341,8 +339,25 @@ pub enum Returned<S = SendSlot> {
     Clock(Clock),
     /// The list a [`ToEngine::Sends`] came in, emptied of what was taken.
     Sends(Vec<S>),
-    /// A send let go of: replaced, stopped, or past the capacity.
-    Send(S),
+    /// The send let go of from `slot`, and why.
+    Send {
+        slot: usize,
+        send: S,
+        why: LetGo,
+    },
+}
+
+/// Why the real-time thread let a send go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LetGo {
+    /// By a command for its slot ([`ToEngine::Send`] replacing it,
+    /// [`ToEngine::Unsend`]), or never taken (its slot past the capacity):
+    /// to be withdrawn at once.
+    Removed,
+    /// By a new list of sends ([`ToEngine::Sends`], a takeover): newer sends
+    /// with the same session ids may follow (see
+    /// [`Main::take_back`](crate::main_thread::Main::take_back)).
+    Superseded,
 }
 
 /// The real-time thread's end of the queue back: what the queue has no
@@ -433,6 +448,10 @@ pub struct Shared {
     pub stopped_pid: AtomicU32,
     /// (inputs << 32 | outputs) of a card resized under the command.
     pub stopped_counts: AtomicU64,
+    /// (inputs << 32 | outputs): the card's channels now.
+    pub channels: AtomicU64,
+    /// Times the card was attached again after it changed.
+    pub reattaches: AtomicU64,
 }
 
 impl Shared {
@@ -454,7 +473,21 @@ impl Shared {
             stopped: AtomicU8::new(0),
             stopped_pid: AtomicU32::new(0),
             stopped_counts: AtomicU64::new(0),
+            channels: AtomicU64::new(0),
+            reattaches: AtomicU64::new(0),
         }
+    }
+
+    /// Notes the card's (inputs, outputs).
+    pub fn set_channels(&self, (inputs, outputs): (usize, usize)) {
+        let packed = ((inputs as u64) << 32) | (outputs as u64 & 0xffff_ffff);
+        self.channels.store(packed, Ordering::Relaxed);
+    }
+
+    /// The card's (inputs, outputs), as last noted.
+    pub fn channels(&self) -> (usize, usize) {
+        let packed = self.channels.load(Ordering::Relaxed);
+        ((packed >> 32) as usize, (packed & 0xffff_ffff) as usize)
     }
 
     /// Why the real-time thread stopped by itself, if it did.
@@ -564,17 +597,30 @@ impl<C: CardIo, S> Engine<C, S> {
             ToEngine::Send { slot, send } => match self.sends.get_mut(slot) {
                 Some(place) => {
                     if let Some(old) = place.replace(send) {
-                        back.give(Returned::Send(old));
+                        back.give(Returned::Send {
+                            slot,
+                            send: old,
+                            why: LetGo::Removed,
+                        });
                     }
                     if let Some(counters) = self.shared.sends.get(slot) {
                         counters.sent.store(0, Ordering::Relaxed);
+                        counters.silent.store(0, Ordering::Relaxed);
                     }
                 }
-                None => back.give(Returned::Send(send)),
+                None => back.give(Returned::Send {
+                    slot,
+                    send,
+                    why: LetGo::Removed,
+                }),
             },
             ToEngine::Unsend(slot) => {
                 if let Some(old) = self.sends.get_mut(slot).and_then(Option::take) {
-                    back.give(Returned::Send(old));
+                    back.give(Returned::Send {
+                        slot,
+                        send: old,
+                        why: LetGo::Removed,
+                    });
                 }
             }
             ToEngine::Clock(Clock::Held) => {
@@ -600,10 +646,15 @@ impl<C: CardIo, S> Engine<C, S> {
 
     /// Puts `feed` on the card for receive `slot`. The inputs it names are
     /// taken from the other slots' feeds, in place: the later feed wins
-    /// those inputs and no others.
+    /// those inputs and no others. A feed that does not fit the card writes
+    /// nothing, and takes no input from the others.
     fn feed(&mut self, slot: usize, feed: InputFeed, back: &mut HandBack<S>) {
         if slot >= self.capacity.feeds {
             back.give(Returned::Feed(feed));
+            return;
+        }
+        if !feed.fits(self.card.channels().0) {
+            self.place_feed(slot, feed, back);
             return;
         }
         // The inputs the new feed names, one bit each, on the stack.
@@ -625,6 +676,11 @@ impl<C: CardIo, S> Engine<C, S> {
                 }
             }
         }
+        self.place_feed(slot, feed, back);
+    }
+
+    /// Puts `feed` in receive `slot`, handing back the one it had.
+    fn place_feed(&mut self, slot: usize, feed: InputFeed, back: &mut HandBack<S>) {
         match self.feed_slots.iter().position(|&s| s == slot) {
             Some(at) => {
                 let old = std::mem::replace(&mut self.feeds[at], feed);
@@ -644,9 +700,13 @@ impl<C: CardIo, S> Engine<C, S> {
     fn replace_sends(&mut self, mut new: Vec<S>, back: &mut HandBack<S>) {
         let take = new.len().min(self.sends.len());
         let mut incoming = new.drain(..take);
-        for place in &mut self.sends {
+        for (slot, place) in self.sends.iter_mut().enumerate() {
             if let Some(old) = std::mem::replace(place, incoming.next()) {
-                back.give(Returned::Send(old));
+                back.give(Returned::Send {
+                    slot,
+                    send: old,
+                    why: LetGo::Superseded,
+                });
             }
         }
         drop(incoming);
@@ -989,6 +1049,7 @@ pub fn run_engine(
         shared
             .input_missing
             .store(engine.card.card.input_missing(), Ordering::Relaxed);
+        shared.set_channels(Card::channels(&engine.card.card));
         // SAFETY: reads the host clock.
         let now_ticks = unsafe { mach_absolute_time() };
         let idle = card_idle(engine.card.time().host_ticks, now_ticks, ticks_per_second);
@@ -1037,6 +1098,7 @@ fn reattach(engine: &mut Engine<RtCard>, needs: (u32, u32), shared: &Shared) -> 
         match after_reattach(reattached, needs) {
             AfterStale::CarryOn => {
                 engine.reattached();
+                shared.reattaches.fetch_add(1, Ordering::Relaxed);
                 break None;
             }
             AfterStale::Stop(stopped) => break Some(stopped),
@@ -1077,16 +1139,15 @@ impl Session for ReceiveSession {
         ReceiveSession::clock(self)
     }
 
-    /// Its width is the stream's, which equals the range's (checked before
+    /// Its width is the stream's, which equals the map's (checked before
     /// it started).
-    fn feed(&self, range: Span) -> InputFeed {
-        InputFeed::span(
-            (range.first - 1) as usize,
-            range.size as usize,
-            self.reader(),
-            self.media(),
-            self.read_behind_frames().max(LEAST_DELAY),
-        )
+    fn feed(&self, map: &[u16]) -> InputFeed {
+        InputFeed {
+            map: map.into(),
+            reader: self.reader(),
+            media: self.media(),
+            delay_frames: self.read_behind_frames().max(LEAST_DELAY),
+        }
     }
 }
 
@@ -1474,7 +1535,7 @@ mod tests {
             match item {
                 Returned::Feed(_) => feeds += 1,
                 Returned::Clock(_) => clocks += 1,
-                Returned::Sends(_) | Returned::Send(_) => unreachable!(),
+                Returned::Sends(_) | Returned::Send { .. } => unreachable!(),
             }
         }
         assert_eq!((feeds, clocks), (1, 1));
@@ -1665,7 +1726,7 @@ mod tests {
                 got.push(match item {
                     Returned::Clock(_) => "clock",
                     Returned::Feed(_) => "feed",
-                    Returned::Send(7) => "send 7",
+                    Returned::Send { send: 7, .. } => "send 7",
                     _ => "other",
                 });
             }
@@ -1700,7 +1761,14 @@ mod tests {
         assert_eq!(shared.sends[0].sent.load(Ordering::Relaxed), 0);
         assert_eq!(shared.sends[1].sent.load(Ordering::Relaxed), 0);
         // The old send, then the list it came in, emptied.
-        assert!(matches!(returned.try_recv(), Ok(Returned::Send(1))));
+        assert!(matches!(
+            returned.try_recv(),
+            Ok(Returned::Send {
+                slot: 0,
+                send: 1,
+                why: LetGo::Superseded
+            })
+        ));
         assert!(matches!(returned.try_recv(), Ok(Returned::Sends(v)) if v.is_empty()));
         // A send put in a slot counts from 0 too, and leaves the others.
         shared.sends[0].sent.store(5_000, Ordering::Relaxed);
@@ -1945,6 +2013,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_feed_that_does_not_fit_the_card_takes_no_inputs_from_the_others() {
+        let capacity = Capacity { feeds: 2, sends: 0 };
+        let mut bench: Bench = Bench::on(FakeCard::new(8, 4), Clock::Fixed(model(0.0)), capacity);
+        bench.command(ToEngine::Feed {
+            slot: 0,
+            feed: InputFeed::span(0, 4, ring(4, 4_800).1, MEDIA, 480),
+        });
+        // Input 8 is past the card: this feed writes nothing, so it wins
+        // no input either.
+        let mut past = InputFeed::span(2, 2, ring(2, 4_800).1, MEDIA, 480);
+        past.map = Box::new([2, 8]);
+        bench.command(ToEngine::Feed {
+            slot: 1,
+            feed: past,
+        });
+        assert!(bench.returned.try_recv().is_err());
+        assert_eq!(*bench.engine.feeds[0].map, [0, 1, 2, 3]);
+        assert_eq!(*bench.engine.feeds[1].map, [2, 8]);
+    }
+
+    #[test]
+    fn sends_let_go_say_why_and_a_new_send_counts_from_zero() {
+        let capacity = Capacity { feeds: 0, sends: 2 };
+        let mut bench: Bench<u8> =
+            Bench::on(FakeCard::new(6, 4), Clock::Fixed(model(0.0)), capacity);
+        bench.command(ToEngine::Sends(vec![1, 2]));
+        assert!(matches!(bench.returned.try_recv(), Ok(Returned::Sends(v)) if v.is_empty()));
+        bench.shared.sends[1].silent.store(9, Ordering::Relaxed);
+        bench.shared.sends[1].sent.store(9, Ordering::Relaxed);
+        // Replaced or stopped by a command for its slot: removed.
+        bench.command(ToEngine::Send { slot: 1, send: 3 });
+        bench.command(ToEngine::Unsend(0));
+        let back: Vec<_> = std::iter::from_fn(|| bench.returned.try_recv().ok())
+            .map(|item| match item {
+                Returned::Send { slot, send, why } => (slot, send, why),
+                _ => panic!("a send"),
+            })
+            .collect();
+        assert_eq!(back, [(1, 2, LetGo::Removed), (0, 1, LetGo::Removed)]);
+        assert_eq!(bench.shared.sends[1].silent.load(Ordering::Relaxed), 0);
+        assert_eq!(bench.shared.sends[1].sent.load(Ordering::Relaxed), 0);
+        // Replaced by a new list (a takeover): superseded.
+        bench.command(ToEngine::Sends(Vec::new()));
+        assert!(matches!(
+            bench.returned.try_recv(),
+            Ok(Returned::Send {
+                slot: 1,
+                send: 3,
+                why: LetGo::Superseded
+            })
+        ));
+        assert!(matches!(bench.returned.try_recv(), Ok(Returned::Sends(v)) if v.is_empty()));
+    }
+
     /// A send that cuts one packet a pass, from media frame `next` on, and
     /// keeps what it cut.
     #[derive(Debug, PartialEq)]
@@ -2036,7 +2159,11 @@ mod tests {
         // with the 100 packets it had cut.
         assert!(matches!(&plain_back[..], [Returned::Sends(v)] if v.is_empty()));
         match &back[..] {
-            [Returned::Sends(v), Returned::Send(old)] => {
+            [Returned::Sends(v), Returned::Send {
+                slot: 0,
+                send: old,
+                why: LetGo::Removed,
+            }] => {
                 assert!(v.is_empty());
                 assert_eq!((old.name, old.cuts.len()), (0, 100));
             }
@@ -2054,7 +2181,14 @@ mod tests {
         let mut bench: Bench<u8> =
             Bench::on(FakeCard::new(6, 4), Clock::Fixed(model(0.0)), capacity);
         bench.command(ToEngine::Send { slot: 1, send: 4 });
-        assert!(matches!(bench.returned.try_recv(), Ok(Returned::Send(4))));
+        assert!(matches!(
+            bench.returned.try_recv(),
+            Ok(Returned::Send {
+                slot: 1,
+                send: 4,
+                why: LetGo::Removed
+            })
+        ));
         bench.command(ToEngine::Feed {
             slot: 1,
             feed: feed(0, ring(2, 4_800).1, MEDIA),

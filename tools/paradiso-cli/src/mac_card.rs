@@ -34,12 +34,14 @@ use crate::card_report::{
     StreamState,
 };
 use crate::mapping::{self, Mapping};
+use paradiso_card_bridge::bridge;
 use paradiso_card_bridge::main_thread::{Main, Network, Receive, Told};
 use paradiso_card_bridge::rt::{
     queue_sizes, run_engine, take_peak, timebase, Capacity, Clock, Engine, HandBack, Returned,
     RtCard, SendSlot, Shared, LEAST_DELAY,
 };
 use paradiso_card_bridge::rules::{settle_why, CardClock, SettleTimer};
+use paradiso_card_bridge::state::SendSpec;
 
 /// The card settling longer than this is worth saying why.
 const LONG_SETTLE_NS: i64 = 10_000_000_000;
@@ -105,9 +107,13 @@ impl Network for Live {
         self.ptp.clone().map(|ptp| ptp as Arc<dyn ClockSource>)
     }
 
-    fn find(&self, name: &str) -> Option<StreamInfo> {
+    fn find(&self, slot: usize) -> Option<StreamInfo> {
+        let name = &self.mapping.receives.get(slot)?.stream;
         self.browser.as_ref().and_then(|browser| browser.find(name))
     }
+
+    /// The command finds its streams with its browser.
+    fn describe(&mut self, _: usize, _: Option<StreamInfo>) {}
 
     fn start(
         &mut self,
@@ -129,6 +135,16 @@ impl Network for Live {
             &mut self.opened,
         )
         .map_err(|e| e.to_string())
+    }
+
+    fn open_send(
+        &mut self,
+        spec: &SendSpec,
+        with_ptp: bool,
+        model: ClockModel,
+    ) -> Result<(SendSlot, StreamInfo), String> {
+        let ptp = self.ptp.clone().filter(|_| with_ptp);
+        bridge::open_send(self.interface, self.domain, ptp, spec, model)
     }
 }
 

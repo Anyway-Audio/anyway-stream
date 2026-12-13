@@ -2,8 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The main thread of a program that owns the card (`paradiso card` is one):
-//! finds the mapping's streams,
+//! The main thread of a program that owns the card (`paradiso card` is one,
+//! the [`Bridge`](crate::bridge) a host drives another):
+//! finds the streams to receive, adds and removes the host's feeds and sends,
 //! starts and stops their receive sessions, gives the card a stream's own
 //! clock or the PTP service's, takes over PTP when it locks late and opens
 //! the sends again under it. It tells the real-time thread what to do
@@ -23,12 +24,13 @@ use paradiso::proto::sdp::StreamInfo;
 use paradiso::receive_session::{ReceiveOptions, Timing};
 use paradiso::receiver::ReceiverStats;
 
-use crate::line::InputFeed;
-use crate::rt::{Clock, Outbox, Returned, ToEngine};
+use crate::line::{InputFeed, NO_INPUT};
+use crate::rt::{Capacity, Clock, LetGo, Outbox, Returned, ToEngine};
 use crate::rules::{
     may_hear, names_our_ptp, noisy, predict_timing, CardClock, Hearing, LateLock, LatePtp, Offer,
     Silence,
 };
+use crate::state::{feed_map, send_outputs, BridgeError, FeedId, FeedSpec, SendId, SendSpec};
 use crate::Span;
 
 /// After a stream was started and dropped (the lock changed between asking
@@ -60,8 +62,11 @@ pub trait Network {
     fn ptp_grandmaster(&self) -> String;
     /// The PTP service as a clock for the card; none with no service.
     fn ptp_clock(&self) -> Option<Arc<dyn ClockSource>>;
-    /// The stream found for this name, if one is.
-    fn find(&self, name: &str) -> Option<StreamInfo>;
+    /// The stream found for receive `slot`, if one is.
+    fn find(&self, slot: usize) -> Option<StreamInfo>;
+    /// The host's description of the stream for receive `slot` (none: not
+    /// found), which [`Network::find`] gives from now on.
+    fn describe(&mut self, slot: usize, description: Option<StreamInfo>);
     /// Starts receiving `stream`, timed by the PTP service if `with_ptp`.
     fn start(
         &mut self,
@@ -71,6 +76,15 @@ pub trait Network {
     ) -> Result<Self::Session, String>;
     /// Opens the mapping's sends under the PTP service, on `model`.
     fn open_sends(&mut self, model: ClockModel) -> Result<Vec<Self::Send>, String>;
+    /// Opens one of the host's sends on `model`, under the PTP service if
+    /// `with_ptp`; gives it and its description. Its outputs were checked
+    /// ([`send_outputs`]).
+    fn open_send(
+        &mut self,
+        spec: &SendSpec,
+        with_ptp: bool,
+        model: ClockModel,
+    ) -> Result<(Self::Send, StreamInfo), String>;
 }
 
 /// A receive session, as the main thread uses it.
@@ -86,8 +100,9 @@ pub trait Session {
     fn settled(&self) -> bool;
     /// Its own clock.
     fn clock(&self) -> Arc<dyn ClockSource>;
-    /// Its place on the card, on channels `range`.
-    fn feed(&self, range: Span) -> InputFeed;
+    /// Its place on the card: each of its channels on the input `map`
+    /// names (from 0), or none ([`NO_INPUT`]).
+    fn feed(&self, map: &[u16]) -> InputFeed;
 }
 
 /// A send that newer sends with the same session ids have replaced.
@@ -203,10 +218,18 @@ impl Reopen {
     }
 }
 
-/// One receive of the mapping.
+/// One receive: of the mapping, or a feed the host added.
 pub struct Receive<S> {
+    /// The host's name for it; none while the slot is free (a host's feed
+    /// was removed from it).
+    pub id: Option<FeedId>,
     pub name: String,
+    /// The card inputs it lands on, as told: for a host's feed, from the
+    /// lowest input its map names, as many as its channels.
     pub range: Span,
+    /// The input each of its channels lands on (from 0), or [`NO_INPUT`]:
+    /// the stream must have as many channels.
+    pub map: Box<[u16]>,
     pub running: Option<Running<S>>,
     pub silence: Silence,
     /// The stream last refused and what it was refused under: asked again
@@ -222,10 +245,40 @@ pub struct Receive<S> {
 }
 
 impl<S> Receive<S> {
+    /// A receive onto the card inputs `range`, in order.
     pub fn new(name: String, range: Span) -> Receive<S> {
+        let first = range.first.saturating_sub(1);
+        let map = (first..first.saturating_add(range.size))
+            .map(|input| {
+                u16::try_from(input)
+                    .unwrap_or(NO_INPUT - 1)
+                    .min(NO_INPUT - 1)
+            })
+            .collect();
+        Receive::onto(name, range, map)
+    }
+
+    /// A host's feed onto the inputs `map` names.
+    pub fn mapped(name: String, map: Box<[u16]>) -> Receive<S> {
+        let lowest = map.iter().filter(|&&input| input != NO_INPUT).min();
+        let range = Span {
+            first: lowest.map_or(1, |&input| input as u32 + 1),
+            size: map.len() as u32,
+        };
+        Receive::onto(name, range, map)
+    }
+
+    /// A free slot.
+    fn free() -> Receive<S> {
+        Receive::mapped(String::new(), Box::new([]))
+    }
+
+    fn onto(name: String, range: Span, map: Box<[u16]>) -> Receive<S> {
         Receive {
+            id: None,
             name,
             range,
+            map,
             running: None,
             silence: Silence::NotFound,
             refused: None,
@@ -256,11 +309,26 @@ impl<S> Receive<S> {
 
 pub struct Running<S> {
     pub session: S,
+    /// The stream it receives.
+    pub stream: StreamInfo,
     pub started_ns: i64,
     /// On the card.
     pub fed: bool,
     /// Its own clock is to time the card once settled.
     pub as_clock: bool,
+}
+
+/// One of the host's sends.
+pub struct HostSend {
+    pub id: SendId,
+    pub spec: SendSpec,
+    /// Its description while it is open (on the real-time thread, or on
+    /// its way there); none while it waits for a clock.
+    pub description: Option<StreamInfo>,
+    /// Why its latest open failed.
+    pub error: Option<String>,
+    /// After a failed open, not tried again before this local time.
+    pub retry_ns: i64,
 }
 
 /// What the main thread keeps.
@@ -279,9 +347,25 @@ pub struct Main<N: Network> {
     pub late_ptp: LatePtp,
     /// Old sends that came back after the new ones were opened: kept, not
     /// dropped, until the end of the run (see [`Main::let_go_superseded`]).
-    pub superseded: Vec<N::Send>,
+    /// Each with the slot it was in.
+    pub superseded: Vec<(usize, N::Send)>,
     /// What there is to tell, in order, until taken ([`Main::take_told`]).
     pub to_tell: Vec<Told>,
+    /// The room on the real-time thread: receive slots for the host's
+    /// feeds (by default as many as the receives given to [`Main::new`]),
+    /// send slots for its sends (by default none).
+    pub capacity: Capacity,
+    /// The card's (inputs, outputs) now, which a host's feeds and sends
+    /// must fit.
+    pub card_channels: (usize, usize),
+    /// The model of this Mac's clock, while the card follows it
+    /// ([`CardClock::Mac`]): the host's sends are opened on it.
+    pub mac_model: Option<ClockModel>,
+    /// The host's sends, by send slot; none for a free slot. (The
+    /// mapping's are the program's: see `has_sends`.)
+    pub sends: Vec<Option<HostSend>>,
+    next_feed: u32,
+    next_send: u32,
 }
 
 impl<N: Network> Main<N> {
@@ -294,6 +378,15 @@ impl<N: Network> Main<N> {
         to_engine: SyncSender<ToEngine<N::Send>>,
         has_sends: bool,
     ) -> Main<N> {
+        let mut receives = receives;
+        for (slot, receive) in receives.iter_mut().enumerate() {
+            receive.id = Some(FeedId(slot as u32));
+        }
+        let capacity = Capacity {
+            feeds: receives.len(),
+            sends: 0,
+        };
+        let next_feed = receives.len() as u32;
         Main {
             net,
             domain,
@@ -308,6 +401,12 @@ impl<N: Network> Main<N> {
             late_ptp: LatePtp::default(),
             superseded: Vec::new(),
             to_tell: Vec::new(),
+            capacity,
+            card_channels: (0, 0),
+            mac_model: None,
+            sends: Vec::new(),
+            next_feed,
+            next_send: 0,
         }
     }
 
@@ -327,54 +426,71 @@ impl<N: Network> Main<N> {
 
     /// One pass's work before the receives are looked after: drops what
     /// the real-time thread handed back, judges a late PTP lock, reopens
-    /// the sends when due, and sends what the outbox holds.
+    /// the sends when due, opens the host's sends that waited for a clock,
+    /// and sends what the outbox holds.
     pub fn housekeeping(&mut self, returned: &Receiver<Returned<N::Send>>, now: i64) {
         while let Ok(item) = returned.try_recv() {
             self.take_back(item);
         }
         self.watch_late_ptp(now);
         self.reopen_sends(now);
+        self.open_waiting_sends(now);
         self.outbox.flush(&self.to_engine);
     }
 
-    /// Drops something the real-time thread let go of. Old sends that come
-    /// back while the new ones are awaited are withdrawn as they drop; old
-    /// sends that come back after the new ones were opened are kept, not
-    /// withdrawn (their withdrawal could take the new announcement down),
-    /// until the end of the run. The real-time thread hands sends back one
-    /// by one, in slot order ([`Returned::Send`]); a list of them is taken
-    /// in its order too.
+    /// Whether there are sends: the mapping's, or the host's (open or
+    /// waiting for a clock).
+    pub fn has_sends(&self) -> bool {
+        self.has_sends || self.sends.iter().any(Option::is_some)
+    }
+
+    /// Drops something the real-time thread let go of. A send removed (by
+    /// the host) is withdrawn as it drops. Old sends superseded in a
+    /// takeover that come back while the new ones are awaited are withdrawn
+    /// as they drop; those that come back after the new ones were opened
+    /// are kept, not withdrawn (their withdrawal could take the new
+    /// announcement down), until the end of the run. The real-time thread
+    /// hands sends back one by one, in slot order ([`Returned::Send`]); a
+    /// list of them is taken in its order too.
     pub fn take_back(&mut self, item: Returned<N::Send>) {
         match item {
-            Returned::Send(old) => self.take_back_send(old),
+            Returned::Send {
+                slot,
+                send,
+                why: LetGo::Superseded,
+            } => self.take_back_send(slot, send),
+            Returned::Send {
+                why: LetGo::Removed,
+                ..
+            } => {}
             Returned::Sends(old) => {
                 for old in old {
-                    self.take_back_send(old);
+                    self.take_back_send(self.superseded.len(), old);
                 }
             }
             Returned::Feed(_) | Returned::Clock(_) => {}
         }
     }
 
-    fn take_back_send(&mut self, old: N::Send) {
+    fn take_back_send(&mut self, slot: usize, old: N::Send) {
         match self.reopen {
             Reopen::Withdrawing { .. } => self.reopen = Reopen::due_now(i64::MIN),
             Reopen::Due { .. } => {}
-            Reopen::No => self.superseded.push(old),
+            Reopen::No => self.superseded.push((slot, old)),
         }
     }
 
     /// At the end of the run, once the real-time thread has dropped (and so
     /// withdrawn) the new sends: lets go of the old sends kept by
-    /// [`Main::take_back`]. `announced(i)` says whether send `i`'s new
-    /// session was announced. If it was, the old one is left announced: the
-    /// new one's withdrawal, with the same session id, has taken the stream
-    /// down. If it never was (the run ended before its first packet), the
+    /// [`Main::take_back`]. `announced(slot)` says whether the new session
+    /// in the old send's slot was announced. If it was, the old one is left
+    /// announced: the new one's withdrawal, with the same session id, has
+    /// taken the stream down. If it never was (the run ended before its first packet), the
     /// old one is withdrawn, or it would stay listed until each receiver's
     /// announcement timeout.
     pub fn let_go_superseded(&mut self, announced: impl Fn(usize) -> bool) {
-        for (index, mut send) in self.superseded.drain(..).enumerate() {
-            if announced(index) {
+        for (slot, mut send) in self.superseded.drain(..) {
+            if announced(slot) {
                 send.leave_announced();
             }
         }
@@ -405,9 +521,18 @@ impl<N: Network> Main<N> {
         };
         let grandmaster = self.net.ptp_grandmaster();
         self.tell(ToEngine::Clock(Clock::Source(source)));
-        if self.has_sends {
+        let has_sends = self.has_sends();
+        let on_engine =
+            self.has_sends || self.sends.iter().flatten().any(|s| s.description.is_some());
+        if on_engine {
             self.tell(ToEngine::Sends(Vec::new()));
             self.reopen = Reopen::Withdrawing { asked_ns: now };
+        } else if has_sends {
+            // None to withdraw: open them under PTP at once.
+            self.reopen = Reopen::due_now(now);
+        }
+        for send in self.sends.iter_mut().flatten() {
+            send.description = None;
         }
         self.clock = CardClock::Ptp;
         self.clock_owner = None;
@@ -420,7 +545,7 @@ impl<N: Network> Main<N> {
         }
         self.to_tell.push(Told::TookPtp {
             grandmaster,
-            has_sends: self.has_sends,
+            has_sends,
         });
     }
 
@@ -448,14 +573,14 @@ impl<N: Network> Main<N> {
         let Some(model) = self.net.ptp_model() else {
             return;
         };
-        match self.net.open_sends(model) {
-            Ok(sends) => {
+        match self.open_every_send(model) {
+            Ok(false) => self.reopen = Reopen::No,
+            Ok(true) => {
                 self.to_tell.push(Told::SendsReopened);
                 let jitter_ns = self.net.ptp_jitter_ns();
                 if noisy(jitter_ns) {
                     self.to_tell.push(Told::SendsOnNoisyLock { jitter_ns });
                 }
-                self.tell(ToEngine::Sends(sends));
                 self.reopen = Reopen::No;
             }
             Err(error) => {
@@ -468,15 +593,242 @@ impl<N: Network> Main<N> {
         }
     }
 
+    /// Opens every send under PTP on `model` and hands them to the
+    /// real-time thread: the mapping's as one list, the host's each in its
+    /// slot. Whether there was any; none is kept when one fails.
+    fn open_every_send(&mut self, model: ClockModel) -> Result<bool, String> {
+        if self.has_sends {
+            let sends = self.net.open_sends(model)?;
+            self.tell(ToEngine::Sends(sends));
+            return Ok(true);
+        }
+        let mut opened = Vec::new();
+        for (slot, send) in self.sends.iter().enumerate() {
+            if let Some(send) = send {
+                opened.push((slot, self.net.open_send(&send.spec, true, model)?));
+            }
+        }
+        let any = !opened.is_empty();
+        for (slot, (send, description)) in opened {
+            if let Some(host) = &mut self.sends[slot] {
+                host.description = Some(description);
+                host.error = None;
+            }
+            self.tell(ToEngine::Send { slot, send });
+        }
+        Ok(any)
+    }
+
+    /// The clock a send opened now goes on: PTP's model while the card
+    /// follows a locked PTP (and under it), this Mac's while it follows
+    /// that; none while it waits for a clock or follows a stream's own.
+    fn send_clock(&self) -> Option<(bool, ClockModel)> {
+        match self.clock {
+            CardClock::Ptp => self.net.ptp_model().map(|model| (true, model)),
+            CardClock::Mac => self.mac_model.map(|model| (false, model)),
+            CardClock::Waiting | CardClock::Stream => None,
+        }
+    }
+
+    /// Opens the host's sends that wait for a clock, once there is one (not
+    /// during a takeover: that opens them all). One that fails is tried
+    /// again after [`REOPEN_FIRST_WAIT_NS`].
+    pub fn open_waiting_sends(&mut self, now: i64) {
+        if self.reopen != Reopen::No {
+            return;
+        }
+        let Some((with_ptp, model)) = self.send_clock() else {
+            return;
+        };
+        for slot in 0..self.sends.len() {
+            let Some(host) = &self.sends[slot] else {
+                continue;
+            };
+            if host.description.is_some() || now < host.retry_ns {
+                continue;
+            }
+            let opened = self.net.open_send(&host.spec, with_ptp, model);
+            let Some(host) = &mut self.sends[slot] else {
+                continue;
+            };
+            match opened {
+                Ok((send, description)) => {
+                    host.description = Some(description);
+                    host.error = None;
+                    self.tell(ToEngine::Send { slot, send });
+                }
+                Err(error) => {
+                    host.error = Some(error);
+                    host.retry_ns = now + REOPEN_FIRST_WAIT_NS;
+                }
+            }
+        }
+    }
+
+    /// The slot of the host's feed `id`.
+    fn feed_slot(&self, id: FeedId) -> Result<usize, BridgeError> {
+        self.receives
+            .iter()
+            .position(|receive| receive.id == Some(id))
+            .ok_or(BridgeError::UnknownId)
+    }
+
+    /// The slot of the host's send `id`.
+    fn send_slot(&self, id: SendId) -> Result<usize, BridgeError> {
+        self.sends
+            .iter()
+            .position(|send| send.as_ref().is_some_and(|send| send.id == id))
+            .ok_or(BridgeError::UnknownId)
+    }
+
+    /// Adds a host's feed in a free receive slot. It is joined on the
+    /// passes that follow, once described ([`Main::look_after`]); until
+    /// then it is silent, not found.
+    pub fn add_feed(&mut self, spec: FeedSpec) -> Result<FeedId, BridgeError> {
+        let map = feed_map(&spec.map, self.card_channels.0)?;
+        let slot = match self.receives.iter().position(|r| r.id.is_none()) {
+            Some(slot) => slot,
+            None if self.receives.len() < self.capacity.feeds => {
+                self.receives.push(Receive::free());
+                self.receives.len() - 1
+            }
+            None => {
+                return Err(BridgeError::Full {
+                    capacity: self.capacity.feeds,
+                })
+            }
+        };
+        let id = FeedId(self.next_feed);
+        self.next_feed += 1;
+        let name = spec
+            .description
+            .as_ref()
+            .map_or_else(String::new, |stream| stream.name.clone());
+        let mut receive = Receive::mapped(name, map);
+        receive.id = Some(id);
+        self.receives[slot] = receive;
+        self.net.describe(slot, spec.description);
+        Ok(id)
+    }
+
+    /// Gives a host's feed its stream's description now (none: it is not
+    /// found). A stream received under another description is left at
+    /// once, and joined again under this one on the next pass.
+    pub fn describe_feed(
+        &mut self,
+        id: FeedId,
+        description: Option<StreamInfo>,
+    ) -> Result<(), BridgeError> {
+        let slot = self.feed_slot(id)?;
+        let changed = self.receives[slot]
+            .running
+            .as_ref()
+            .is_some_and(|running| Some(&running.stream) != description.as_ref());
+        if changed {
+            self.leave(slot);
+            let receive = &mut self.receives[slot];
+            receive.silence = Silence::NotFound;
+            receive.rejoining = false;
+            receive.told = None;
+            receive.hold_until = 0;
+        }
+        if let Some(stream) = &description {
+            self.receives[slot].name = stream.name.clone();
+        }
+        self.net.describe(slot, description);
+        Ok(())
+    }
+
+    /// Takes a host's feed off the card and leaves its stream; its slot is
+    /// free for the next feed.
+    pub fn remove_feed(&mut self, id: FeedId) -> Result<(), BridgeError> {
+        let slot = self.feed_slot(id)?;
+        self.leave(slot);
+        self.receives[slot] = Receive::free();
+        self.net.describe(slot, None);
+        Ok(())
+    }
+
+    /// Adds a host's send in a free send slot: opened at once on the clock
+    /// in force and handed to the real-time thread, or, with no clock yet
+    /// (or during a takeover), kept and opened once there is one.
+    pub fn add_send(&mut self, spec: SendSpec) -> Result<SendId, BridgeError> {
+        send_outputs(&spec.outputs, self.card_channels.1)?;
+        let slot = match self.sends.iter().position(Option::is_none) {
+            Some(slot) => slot,
+            None if self.sends.len() < self.capacity.sends => {
+                self.sends.push(None);
+                self.sends.len() - 1
+            }
+            None => {
+                return Err(BridgeError::Full {
+                    capacity: self.capacity.sends,
+                })
+            }
+        };
+        let mut host = HostSend {
+            id: SendId(self.next_send),
+            spec,
+            description: None,
+            error: None,
+            retry_ns: i64::MIN,
+        };
+        if self.reopen == Reopen::No {
+            if let Some((with_ptp, model)) = self.send_clock() {
+                let (send, description) = self
+                    .net
+                    .open_send(&host.spec, with_ptp, model)
+                    .map_err(BridgeError::Send)?;
+                host.description = Some(description);
+                self.tell(ToEngine::Send { slot, send });
+            }
+        }
+        self.next_send += 1;
+        let id = host.id;
+        self.sends[slot] = Some(host);
+        Ok(id)
+    }
+
+    /// Stops a host's send: the real-time thread hands it back, and it is
+    /// withdrawn as it drops here ([`Main::take_back`]).
+    pub fn remove_send(&mut self, id: SendId) -> Result<(), BridgeError> {
+        let slot = self.send_slot(id)?;
+        if let Some(host) = self.sends[slot].take() {
+            if host.description.is_some() {
+                self.tell(ToEngine::Unsend(slot));
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes receive `slot` off the card and leaves its stream (its session
+    /// drops here); the card holds the last model of its clock if it gave
+    /// the card's.
+    fn leave(&mut self, slot: usize) {
+        if let Some(running) = self.receives[slot].running.take() {
+            if running.fed {
+                self.tell(ToEngine::Unfeed(slot));
+            }
+        }
+        if self.clock_owner == Some(slot) {
+            self.tell(ToEngine::Clock(Clock::Held));
+            self.clock = CardClock::Waiting;
+            self.clock_owner = None;
+        }
+    }
+
     /// Looks after receive `slot`: drops it when its packets stopped, gives
     /// the card its clock once settled, starts it when it is found.
     pub fn look_after(&mut self, slot: usize, now: i64) {
+        if self.receives[slot].id.is_none() {
+            return;
+        }
         if self.receives[slot].running.is_some() {
             self.check_running(slot, now);
             return;
         }
         let receive = &self.receives[slot];
-        let Some(stream) = self.net.find(&receive.name) else {
+        let Some(stream) = self.net.find(slot) else {
             if receive.silence != Silence::Stopped {
                 self.receives[slot].silence = Silence::NotFound;
             }
@@ -515,7 +867,8 @@ impl<N: Network> Main<N> {
         );
         let offer = Offer::new(stream.channels, stream.sample_rate, &stream.ref_clock);
         let range = self.receives[slot].range;
-        let as_clock = match may_hear(range.size, offer, self.domain, card, &timing) {
+        let width = self.receives[slot].map.len() as u32;
+        let as_clock = match may_hear(width, offer, self.domain, card, &timing) {
             Hearing::Yes => false,
             Hearing::AsClock => true,
             Hearing::Later => return,
@@ -564,9 +917,10 @@ impl<N: Network> Main<N> {
                 as_clock,
             });
         }
-        let feed = (!as_clock).then(|| session.feed(range));
+        let feed = (!as_clock).then(|| session.feed(&receive.map));
         receive.running = Some(Running {
             session,
+            stream: stream.clone(),
             started_ns: now,
             fed: feed.is_some(),
             as_clock,
@@ -591,16 +945,8 @@ impl<N: Network> Main<N> {
             .unwrap_or(running.started_ns)
             .max(running.started_ns);
         if running.session.stopped() || now - since > QUIET_NS {
-            if running.fed {
-                self.tell(ToEngine::Unfeed(slot));
-            }
-            if self.clock_owner == Some(slot) {
-                self.tell(ToEngine::Clock(Clock::Held));
-                self.clock = CardClock::Waiting;
-                self.clock_owner = None;
-            }
+            self.leave(slot);
             let receive = &mut self.receives[slot];
-            receive.running = None;
             receive.rejoining = true;
             let told = receive.silent(Silence::Stopped, None);
             self.to_tell.extend(told);
@@ -623,7 +969,7 @@ impl<N: Network> Main<N> {
                 && clock.clock().is_some()
                 && self.clock == CardClock::Waiting
             {
-                let feed = running.session.feed(self.receives[slot].range);
+                let feed = running.session.feed(&self.receives[slot].map);
                 self.tell(ToEngine::Clock(Clock::Source(clock)));
                 self.tell(ToEngine::Feed { slot, feed });
                 self.clock = CardClock::Stream;
@@ -651,6 +997,10 @@ mod tests {
     use paradiso::proto::pcm::Encoding;
     use paradiso::proto::sdp::RefClock;
     use paradiso::ring::ring;
+
+    use crate::line::NO_INPUT;
+    use crate::rt::{Capacity, LetGo};
+    use crate::state::{BridgeError, FeedSpec, SendSpec};
 
     const S: i64 = 1_000_000_000;
     const T0: i64 = 100 * S;
@@ -704,17 +1054,16 @@ mod tests {
         fn clock(&self) -> Arc<dyn ClockSource> {
             self.clock.clone()
         }
-        fn feed(&self, range: Span) -> InputFeed {
-            InputFeed::span(
-                (range.first - 1) as usize,
-                range.size as usize,
-                ring(range.size as usize, 4_800).1,
-                MediaClock {
+        fn feed(&self, map: &[u16]) -> InputFeed {
+            InputFeed {
+                map: map.into(),
+                reader: ring(map.len(), 4_800).1,
+                media: MediaClock {
                     sample_rate: 48_000,
                     offset: 0,
                 },
-                480,
-            )
+                delay_frames: 480,
+            }
         }
     }
 
@@ -749,6 +1098,13 @@ mod tests {
     struct FakeNet {
         ptp: Option<FakePtp>,
         streams: Vec<StreamInfo>,
+        /// The name of the stream each receive slot looks for.
+        names: Vec<String>,
+        /// The description the host gave each slot, if it gave one: found
+        /// instead of a stream by name.
+        described: Vec<Option<StreamInfo>>,
+        /// Each send opened alone: (name, under PTP, on model).
+        send_opens: Vec<(String, bool, ClockModel)>,
         /// Each session started: (stream name, timed by the PTP service).
         starts: Vec<(String, bool)>,
         /// Each session's state, in the order started.
@@ -781,8 +1137,18 @@ mod tests {
         fn ptp_clock(&self) -> Option<Arc<dyn ClockSource>> {
             self.ptp.as_ref().map(|p| p.clock.clone())
         }
-        fn find(&self, name: &str) -> Option<StreamInfo> {
-            self.streams.iter().find(|s| s.name == name).cloned()
+        fn find(&self, slot: usize) -> Option<StreamInfo> {
+            if let Some(described) = self.described.get(slot) {
+                return described.clone();
+            }
+            let name = self.names.get(slot)?;
+            self.streams.iter().find(|s| s.name == *name).cloned()
+        }
+        fn describe(&mut self, slot: usize, description: Option<StreamInfo>) {
+            if self.described.len() <= slot {
+                self.described.resize(slot + 1, None);
+            }
+            self.described[slot] = description;
         }
         fn start(
             &mut self,
@@ -816,6 +1182,27 @@ mod tests {
                 left_announced: Rc::default(),
                 withdrawn: Rc::default(),
             }])
+        }
+        fn open_send(
+            &mut self,
+            spec: &SendSpec,
+            with_ptp: bool,
+            model: ClockModel,
+        ) -> Result<(FakeSend, StreamInfo), String> {
+            self.send_opens.push((spec.name.clone(), with_ptp, model));
+            if self.failing_opens > 0 {
+                self.failing_opens -= 1;
+                return Err("no route to the group".into());
+            }
+            let send = FakeSend {
+                left_announced: Rc::default(),
+                withdrawn: Rc::default(),
+            };
+            let channels = spec.outputs.len() as u16;
+            Ok((
+                send,
+                stream(&spec.name, channels, 1, RefClock::PtpTraceable),
+            ))
         }
     }
 
@@ -855,7 +1242,8 @@ mod tests {
     }
 
     /// The receives are 2 channels each, on inputs 1-2, 3-4...
-    fn bench(net: FakeNet, clock: CardClock, names: &[&str], has_sends: bool) -> Bench {
+    fn bench(mut net: FakeNet, clock: CardClock, names: &[&str], has_sends: bool) -> Bench {
+        net.names = names.iter().map(|name| name.to_string()).collect();
         let (to_engine, commands) = sync_channel(64);
         let (back, returned) = sync_channel(64);
         let receives = names
@@ -913,6 +1301,375 @@ mod tests {
         fn starts(&self) -> usize {
             self.main.net.starts.len()
         }
+    }
+
+    /// A bench for a host's feeds and sends: none at start, room for
+    /// `capacity`, on a card of 16 inputs and 16 outputs.
+    fn host_bench(net: FakeNet, clock: CardClock, capacity: Capacity) -> Bench {
+        let mut b = bench(net, clock, &[], false);
+        b.main.capacity = capacity;
+        b.main.card_channels = (16, 16);
+        b
+    }
+
+    /// Stream `name` (2 channels, timed by PTP) onto inputs 1-2.
+    fn feed_of(name: &str, version: u64) -> FeedSpec {
+        FeedSpec {
+            description: Some(stream(name, 2, version, RefClock::PtpTraceable)),
+            map: vec![Some(0), Some(1)],
+        }
+    }
+
+    fn send_of(name: &str, outputs: &[u16]) -> SendSpec {
+        SendSpec {
+            name: name.into(),
+            destination: None,
+            port: 5004,
+            outputs: outputs.to_vec(),
+            session_id: None,
+        }
+    }
+
+    fn old_send(withdrawn: &Rc<Cell<bool>>) -> FakeSend {
+        FakeSend {
+            left_announced: Rc::default(),
+            withdrawn: withdrawn.clone(),
+        }
+    }
+
+    #[test]
+    fn a_feed_with_no_description_is_silent_not_found_and_joins_when_described() {
+        let net = FakeNet {
+            ptp: ptp(true, 1_000.0),
+            ..FakeNet::default()
+        };
+        let capacity = Capacity { feeds: 2, sends: 0 };
+        let mut b = host_bench(net, CardClock::Ptp, capacity);
+        let spec = FeedSpec {
+            description: None,
+            map: vec![Some(5), None],
+        };
+        let id = b.main.add_feed(spec).unwrap();
+        for s in 0..3 {
+            b.pass(T0 + s * S);
+        }
+        assert_eq!(b.starts(), 0);
+        assert!(b.sent().is_empty());
+        assert_eq!(b.main.receives[0].id, Some(id));
+        assert_eq!(b.main.receives[0].silence, Silence::NotFound);
+        let a = stream("A", 2, 1, RefClock::PtpTraceable);
+        b.main.describe_feed(id, Some(a.clone())).unwrap();
+        b.pass(T0 + 3 * S);
+        assert_eq!(b.main.net.starts, [("A".to_string(), true)]);
+        let commands: Vec<_> = std::iter::from_fn(|| b.commands.try_recv().ok()).collect();
+        match &commands[..] {
+            [ToEngine::Feed { slot: 0, feed }] => assert_eq!(*feed.map, [5, NO_INPUT]),
+            _ => panic!("its feed, in slot 0"),
+        }
+        assert!(matches!(
+            &b.main.take_told()[..],
+            [Told::Receiving { stream, .. }] if *stream == a
+        ));
+        assert_eq!(
+            b.main.describe_feed(FeedId(7), None),
+            Err(BridgeError::UnknownId)
+        );
+    }
+
+    #[test]
+    fn a_feed_whose_description_changes_is_left_and_joined_again_once() {
+        let net = FakeNet {
+            ptp: ptp(true, 1_000.0),
+            ..FakeNet::default()
+        };
+        let capacity = Capacity { feeds: 1, sends: 0 };
+        let mut b = host_bench(net, CardClock::Ptp, capacity);
+        let id = b.main.add_feed(feed_of("A", 1)).unwrap();
+        b.pass(T0);
+        assert_eq!(b.sent(), ["feed 0"]);
+        b.main.net.sessions[0].borrow_mut().last_packet_ns = Some(T0);
+        // The same description again changes nothing.
+        let same = feed_of("A", 1).description;
+        b.main.describe_feed(id, same).unwrap();
+        b.pass(T0 + 1);
+        assert!(b.sent().is_empty());
+        assert_eq!(b.starts(), 1);
+        // A new version: off the card and the stream left at once.
+        b.main
+            .describe_feed(id, feed_of("A", 2).description)
+            .unwrap();
+        assert_eq!(b.sent(), ["unfeed 0"]);
+        assert_eq!(Rc::strong_count(&b.main.net.sessions[0]), 1);
+        assert!(b.main.receives[0].running.is_none());
+        // Joined again on the next pass, and only once.
+        b.pass(T0 + 2);
+        assert_eq!(b.starts(), 2);
+        assert_eq!(b.sent(), ["feed 0"]);
+        for s in 1..6 {
+            b.main.net.sessions[1].borrow_mut().last_packet_ns = Some(T0 + s * S);
+            b.pass(T0 + s * S);
+        }
+        assert_eq!(b.starts(), 2);
+        assert!(b.sent().is_empty());
+    }
+
+    #[test]
+    fn a_removed_feed_is_unfed_and_its_session_dropped_off_the_real_time_thread() {
+        let net = FakeNet {
+            ptp: ptp(true, 1_000.0),
+            ..FakeNet::default()
+        };
+        let capacity = Capacity { feeds: 2, sends: 0 };
+        let mut b = host_bench(net, CardClock::Ptp, capacity);
+        let a = b.main.add_feed(feed_of("A", 1)).unwrap();
+        let mut spec_b = feed_of("B", 1);
+        spec_b.map = vec![Some(2), Some(3)];
+        let id_b = b.main.add_feed(spec_b).unwrap();
+        b.pass(T0);
+        assert_eq!(b.sent(), ["feed 0", "feed 1"]);
+        b.main.remove_feed(a).unwrap();
+        assert_eq!(b.sent(), ["unfeed 0"]);
+        // The session was dropped here, on the main thread.
+        assert_eq!(Rc::strong_count(&b.main.net.sessions[0]), 1);
+        assert_eq!(b.main.receives[0].id, None);
+        // The feed the real-time thread hands back is dropped here too.
+        let back = b.main.net.sessions.len();
+        b.back
+            .try_send(Returned::Feed(InputFeed::span(
+                0,
+                2,
+                ring(2, 4_800).1,
+                MediaClock {
+                    sample_rate: 48_000,
+                    offset: 0,
+                },
+                480,
+            )))
+            .ok()
+            .unwrap();
+        for s in 1..6 {
+            b.main.net.sessions[1].borrow_mut().last_packet_ns = Some(T0 + s * S);
+            b.pass(T0 + s * S);
+        }
+        assert!(b.returned.try_recv().is_err());
+        // Nothing else moved: B runs on, A is not joined again.
+        assert_eq!(b.main.net.sessions.len(), back);
+        assert!(b.sent().is_empty());
+        assert_eq!(b.main.receives[1].id, Some(id_b));
+        assert!(b.main.receives[1].running.is_some());
+        assert_eq!(b.main.remove_feed(a), Err(BridgeError::UnknownId));
+        // The next feed takes the free slot, under a new id.
+        let c = b.main.add_feed(feed_of("C", 1)).unwrap();
+        assert!(c != a && c != id_b);
+        assert_eq!(b.main.receives[0].id, Some(c));
+        b.pass(T0 + 6 * S);
+        assert_eq!(b.main.net.starts.last().unwrap().0, "C");
+        assert_eq!(b.sent(), ["feed 0"]);
+    }
+
+    #[test]
+    fn a_feed_added_past_the_capacity_is_refused_with_the_capacity() {
+        let net = FakeNet {
+            ptp: ptp(true, 1_000.0),
+            ..FakeNet::default()
+        };
+        let capacity = Capacity { feeds: 1, sends: 1 };
+        let mut b = host_bench(net, CardClock::Ptp, capacity);
+        let a = b.main.add_feed(feed_of("A", 1)).unwrap();
+        b.pass(T0);
+        assert_eq!(b.sent(), ["feed 0"]);
+        assert_eq!(
+            b.main.add_feed(feed_of("B", 1)),
+            Err(BridgeError::Full { capacity: 1 })
+        );
+        assert_eq!(b.main.receives.len(), 1);
+        assert_eq!(b.main.receives[0].id, Some(a));
+        b.main.net.sessions[0].borrow_mut().last_packet_ns = Some(T0 + S);
+        b.pass(T0 + S);
+        assert_eq!(b.starts(), 1);
+        assert!(b.sent().is_empty());
+        // The same for sends.
+        b.main.add_send(send_of("Out", &[0, 1])).unwrap();
+        assert_eq!(
+            b.main.add_send(send_of("More", &[2, 3])),
+            Err(BridgeError::Full { capacity: 1 })
+        );
+        assert_eq!(b.sent(), ["send 0"]);
+        assert_eq!(b.main.net.send_opens.len(), 1);
+        // A map past the card, or outputs out of order: refused, nothing kept.
+        b.main.remove_feed(a).unwrap();
+        assert_eq!(b.sent(), ["unfeed 0"]);
+        let past = FeedSpec {
+            description: None,
+            map: vec![Some(16)],
+        };
+        assert_eq!(
+            b.main.add_feed(past),
+            Err(BridgeError::Map {
+                input: 16,
+                inputs: 16
+            })
+        );
+        assert_eq!(b.main.receives[0].id, None);
+        assert_eq!(
+            b.main.add_send(send_of("Gaps", &[0, 2])),
+            Err(BridgeError::SendOutputs)
+        );
+        assert!(b.sent().is_empty());
+    }
+
+    #[test]
+    fn a_send_added_while_running_is_opened_on_the_clock_in_force_and_told_to_the_engine() {
+        // Under PTP: on its lock, timed by it.
+        let net = FakeNet {
+            ptp: ptp(true, 1_000.0),
+            ..FakeNet::default()
+        };
+        let capacity = Capacity { feeds: 0, sends: 2 };
+        let mut b = host_bench(net, CardClock::Ptp, capacity);
+        let id = b.main.add_send(send_of("Out", &[2, 3])).unwrap();
+        assert_eq!(b.sent(), ["send 0"]);
+        assert_eq!(b.main.net.send_opens, [("Out".to_string(), true, model())]);
+        let send = b.main.sends[0].as_ref().unwrap();
+        assert_eq!(send.id, id);
+        assert_eq!(send.description.as_ref().unwrap().name, "Out");
+        // On this Mac's clock: on its model, without PTP.
+        let mac = ClockModel::fixed(5, 7);
+        let net = FakeNet {
+            ptp: ptp(false, 0.0),
+            ..FakeNet::default()
+        };
+        let mut b = host_bench(net, CardClock::Mac, capacity);
+        b.main.mac_model = Some(mac);
+        b.main.add_send(send_of("Out", &[0, 1])).unwrap();
+        assert_eq!(b.sent(), ["send 0"]);
+        assert_eq!(b.main.net.send_opens, [("Out".to_string(), false, mac)]);
+        // An open that fails is refused and nothing is kept.
+        b.main.net.failing_opens = 1;
+        assert_eq!(
+            b.main.add_send(send_of("Fails", &[0, 1])),
+            Err(BridgeError::Send("no route to the group".into()))
+        );
+        assert!(b.main.sends[1].is_none());
+        assert!(b.sent().is_empty());
+    }
+
+    #[test]
+    fn a_send_added_while_waiting_for_a_clock_opens_when_there_is_one() {
+        let net = FakeNet {
+            ptp: ptp(false, 0.0),
+            ..FakeNet::default()
+        };
+        let capacity = Capacity { feeds: 0, sends: 2 };
+        let mut b = host_bench(net, CardClock::Waiting, capacity);
+        b.main.add_send(send_of("A", &[0, 1])).unwrap();
+        for s in 0..3 {
+            b.pass(T0 + s * S);
+        }
+        assert!(b.sent().is_empty());
+        assert!(b.main.net.send_opens.is_empty());
+        assert!(b.main.sends[0].as_ref().unwrap().description.is_none());
+        // PTP locks: once steady it takes the card, and the send opens on
+        // it (none was on the real-time thread to withdraw).
+        b.main.net.ptp = ptp(true, 1_000.0);
+        let locked = T0 + 3 * S;
+        for s in 0..4 {
+            b.pass(locked + s * S);
+        }
+        assert_eq!(b.sent(), ["clock", "send 0"]);
+        assert_eq!(b.main.net.send_opens, [("A".to_string(), true, model())]);
+        let told = b.main.take_told();
+        assert!(told.contains(&Told::TookPtp {
+            grandmaster: "00-00-00-ff-fe-00-00-01".into(),
+            has_sends: true
+        }));
+        assert!(told.contains(&Told::SendsReopened));
+        // On PTP with the lock lost, a new send waits for it to come back.
+        b.main.net.ptp = ptp(false, 0.0);
+        b.main.add_send(send_of("B", &[2, 3])).unwrap();
+        b.pass(locked + 4 * S);
+        assert!(b.sent().is_empty());
+        b.main.net.ptp = ptp(true, 1_000.0);
+        b.pass(locked + 5 * S);
+        assert_eq!(b.sent(), ["send 1"]);
+        assert_eq!(b.main.net.send_opens.len(), 2);
+    }
+
+    #[test]
+    fn after_a_takeover_every_send_added_since_start_is_reopened() {
+        let net = FakeNet {
+            ptp: ptp(false, 0.0),
+            ..FakeNet::default()
+        };
+        let capacity = Capacity { feeds: 0, sends: 3 };
+        let mut b = host_bench(net, CardClock::Mac, capacity);
+        b.main.mac_model = Some(ClockModel::fixed(5, 7));
+        let a = b.main.add_send(send_of("A", &[0, 1])).unwrap();
+        let gone = b.main.add_send(send_of("B", &[2, 3])).unwrap();
+        let c = b.main.add_send(send_of("C", &[4, 5])).unwrap();
+        b.main.remove_send(gone).unwrap();
+        assert_eq!(b.sent(), ["send 0", "send 1", "send 2", "unsend 1"]);
+        assert_eq!(b.main.remove_send(gone), Err(BridgeError::UnknownId));
+        // B comes back from the real-time thread: withdrawn at once.
+        let withdrawn_b = Rc::new(Cell::new(false));
+        b.back
+            .try_send(Returned::Send {
+                slot: 1,
+                send: old_send(&withdrawn_b),
+                why: LetGo::Removed,
+            })
+            .ok()
+            .unwrap();
+        b.pass(T0);
+        assert!(withdrawn_b.get());
+        assert!(b.main.superseded.is_empty());
+        // PTP locks steadily and takes the card: the sends are withdrawn.
+        b.main.net.ptp = ptp(true, 1_000.0);
+        let locked = T0 + S;
+        for s in 0..4 {
+            b.pass(locked + s * S);
+        }
+        assert_eq!(b.sent(), ["clock", "sends 0"]);
+        assert!(matches!(b.main.reopen, Reopen::Withdrawing { .. }));
+        // The old ones come back (and are withdrawn as they drop): A and C
+        // are opened again under PTP, each in its own slot.
+        let (withdrawn_a, withdrawn_c) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
+        for (slot, withdrawn) in [(0, &withdrawn_a), (2, &withdrawn_c)] {
+            b.back
+                .try_send(Returned::Send {
+                    slot,
+                    send: old_send(withdrawn),
+                    why: LetGo::Superseded,
+                })
+                .ok()
+                .unwrap();
+        }
+        b.back.try_send(Returned::Sends(Vec::new())).ok().unwrap();
+        b.pass(locked + 4 * S);
+        assert_eq!(b.sent(), ["send 0", "send 2"]);
+        assert_eq!(
+            b.main.net.send_opens[3..],
+            [
+                ("A".to_string(), true, model()),
+                ("C".to_string(), true, model())
+            ]
+        );
+        assert!(withdrawn_a.get() && withdrawn_c.get());
+        assert_eq!(b.main.reopen, Reopen::No);
+        let ids: Vec<_> = b
+            .main
+            .sends
+            .iter()
+            .map(|s| s.as_ref().map(|s| s.id))
+            .collect();
+        assert_eq!(ids, [Some(a), None, Some(c)]);
+        // A send added now takes the free slot, under PTP.
+        b.main.add_send(send_of("D", &[6, 7])).unwrap();
+        assert_eq!(b.sent(), ["send 1"]);
+        assert_eq!(
+            b.main.net.send_opens.last().unwrap(),
+            &("D".to_string(), true, model())
+        );
     }
 
     #[test]
