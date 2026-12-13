@@ -1546,6 +1546,11 @@ fn the_ticker_gives_way_while_io_runs_unless_core_audio_stops_asking() {
     let r = m.region();
     let p = period_ticks();
     card.start_io();
+    // Let a tick that began before IO started end: it looked for IO before
+    // this thread started it, and would step the clock when it then reads
+    // the time moved on below. On the card that step is one a period's end
+    // earned, under the claim; here it would be the fake clock's jump.
+    ticker_wakes(2);
     // A period and a half on: Core Audio would have asked by now, so the
     // ticker leaves the clock to it.
     clock.set(start + (1.5 * p) as u64);
