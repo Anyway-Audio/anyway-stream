@@ -357,12 +357,15 @@ later than it allows, to how late they ran plus 5 ms, up to half a
 second. It never shrinks, since a change of delay is a break in the
 sound.
 
-Tried, on one machine, without real-time permission:
+Tried on one machine. The first two rows ran without real-time
+permission, the last two on the wire, the last of them with it:
 
 | Stream | Clock | Time | Result |
 |---|---|---|---|
 | Paradiso's 1 kHz tone, same machine | stream's packets | 34 s recorded from the card with `pw-record` | 1000.0000 Hz, -20.00 dBFS, THD+N -129.5 dB on both channels; no silences or steps; 0 cycles with nothing new |
 | A Dante device's stream, received over Wi-Fi | stream's packets | 66 s | 0 lost, no gaps, 0 cycles with nothing new; the delay was raised once, from 60 to 65 ms |
+| A Dante device's stream on the wire, a 1 kHz tone played into the device | stream's packets | 45 s recorded from the card | 1000.0000 Hz, -30.19 dBFS, THD+N -108.7 dB; no silences or steps; 0 lost; 0 cycles with nothing new |
+| The same | PTP (jitter 3 to 4 µs), 10 ms behind | 62 s recorded from the card | 1000.0000 Hz, -30.19 dBFS, THD+N -108.7 dB; no silences or steps; 0 lost; packets 1.04 to 1.23 ms in transit; 0 cycles with nothing new |
 
 Before the delay could grow, the same Wi-Fi run had 1.7 s of gaps in
 48 s: packets arrived up to 100 ms late in the first seconds and the
@@ -370,11 +373,14 @@ fixed 60 ms did not cover them.
 
 What this does not show:
 
-- The Dante device's stream was silence at the time, so that run
-  measured arrival and gaps, not sound. The sound was checked only with
-  Paradiso's own tone.
-- The card on PTP, on the wire, has not been run. Nor has it been run
-  with real-time permission, or for longer than about a minute.
+- Over Wi-Fi the Dante device's stream was silence at the time, so
+  that run measured arrival and gaps, not sound.
+- The tone in the device's stream went through PipeWire and the
+  device's USB side on its way in. Its lower level and higher noise
+  floor are taken to come from there, not from the card, which adds
+  nothing to Paradiso's own tone (first row); that was not checked
+  separately.
+- Nothing has run for longer than about a minute.
 - How long the whole path takes, from the stream's timestamp to the
   recording program, was not measured. It is the delay above plus at
   least one cycle.
