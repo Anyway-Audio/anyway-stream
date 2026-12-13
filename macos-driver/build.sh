@@ -14,6 +14,7 @@
 # but ParadisoCard_Create, so no half-made bundle is left for install.sh.
 CDPATH=
 set -e
+START_DIR=$PWD
 cd "$(/usr/bin/dirname "$0")"
 
 # Text that is in the plug-in only with its test-hooks feature: the panic a
@@ -49,7 +50,12 @@ if [ "$1" = "--check" ]; then
         echo "usage: $0 --check FILE" >&2
         exit 2
     fi
-    check "$2"
+    # A relative FILE is relative to where the caller stood, not to this script.
+    case "$2" in
+        /*) F=$2 ;;
+        *) F=$START_DIR/$2 ;;
+    esac
+    check "$F"
     echo "$2: no test hooks, exports only ParadisoCard_Create"
     exit 0
 fi
