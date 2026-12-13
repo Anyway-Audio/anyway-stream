@@ -8,10 +8,42 @@
 //! Everything reached from GetZeroTimeStamp and the Begin/Do/End IO entries
 //! keeps the audio-thread rule: no locks, no allocation, no formatting, no
 //! system call other than reading the host clock.
+//!
+//! # Who steps the clock
+//!
+//! The clock moves in two ways: GetZeroTimeStamp (Core Audio's IO threads,
+//! while a program runs IO) and the ticker (`ticker.rs`, a plain thread
+//! that runs from Initialize, for when none does). The rule between them:
+//!
+//! - `CLOCK_BUSY` is the one claim on the clock. Its holder, and only its
+//!   holder, steps the `CardClock`, publishes the card time to the region
+//!   (the card-time seqlock has this one writer) and records the zero
+//!   timestamp in `LAST`. Each holder reads the host clock after taking
+//!   the claim and lets go of it before returning.
+//! - GetZeroTimeStamp and the ticker only ever try for it, once, with a
+//!   compare-exchange. A GetZeroTimeStamp that loses returns the last
+//!   recorded zero timestamp; a ticker that loses does nothing until its
+//!   next wake. Neither waits, so neither can hold up the other for longer
+//!   than the other's own step (a few hundred float operations).
+//! - The ticker gives way while IO runs: it does not try for the claim
+//!   while a program has IO started, unless the latest zero timestamp is
+//!   more than [`IO_SILENT_PERIODS`] old (Core Audio stopped asking).
+//! - Initialize, the reset and PerformDeviceConfigurationChange wait for
+//!   the claim (`hold_clock`): none of them is on an IO thread.
+//!
+//! No period is stepped twice or skipped whatever the interleaving: there
+//! is one `CardClock`, changed only under the claim, and
+//! `CardClock::advance` steps exactly the periods that ended between its
+//! latest zero timestamp and the host time given, and returns at once
+//! when none did (or the host time given is earlier). Which holder steps a
+//! period, and how many calls it takes, does not change the result: the
+//! clock's own tests show it is the same, period for period, at any
+//! cadence (up to its 64-period limit, which the ticker's wake every
+//! quarter period keeps far off in normal running).
 use crate::abi::{now_ticks, CycleInfo, OP_READ_INPUT, OP_WRITE_MIX};
 use crate::props::{STREAM_IN, STREAM_OUT};
 use crate::state;
-use paradiso_card_layout::{CardClock, Region};
+use paradiso_card_layout::{CardClock, Region, SAMPLE_RATE, ZERO_PERIOD};
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
@@ -26,6 +58,22 @@ static CLOCK: ClockCell = ClockCell(UnsafeCell::new(None));
 static CLOCK_BUSY: AtomicBool = AtomicBool::new(false);
 /// Host ticks per second as f64 bits, read once at Initialize.
 static TICKS_PER_SECOND: AtomicU64 = AtomicU64::new(0);
+/// A host time a test set in place of the host clock; 0 for the real one.
+static TEST_NOW: AtomicU64 = AtomicU64::new(0);
+
+/// The host clock the card's clock runs on: the real one, unless a test
+/// set its own. One atomic load more than `now_ticks`.
+fn host_now() -> u64 {
+    match TEST_NOW.load(Ordering::Relaxed) {
+        0 => now_ticks(),
+        t => t,
+    }
+}
+
+/// Sets the host time the clock reads (None: the real host clock again).
+pub(crate) fn set_test_now(t: Option<u64>) {
+    TEST_NOW.store(t.unwrap_or(0), Ordering::Relaxed);
+}
 /// The seed GetZeroTimeStamp hands Core Audio: private to the plug-in, so
 /// nothing written to the shared memory can change it. It changes only in
 /// PerformDeviceConfigurationChange (`new_timeline`).
@@ -33,7 +81,7 @@ static SEED: AtomicU64 = AtomicU64::new(FIRST_SEED);
 const FIRST_SEED: u64 = 1;
 
 /// A new seed for the zero timestamps. Only PerformDeviceConfigurationChange
-/// calls this, with IO stopped.
+/// calls this, with IO stopped and the clock held.
 pub(crate) fn new_timeline() {
     SEED.fetch_add(1, Ordering::Relaxed);
 }
@@ -101,12 +149,74 @@ fn last_zero() -> (u64, u64) {
 }
 
 /// Waits for the clock. Not for the audio thread, which only ever tries.
+/// The holder is done in microseconds; past a few spins this yields, so a
+/// holder that was preempted gets the core back.
 pub(crate) fn hold_clock() {
+    let mut spins = 0u32;
     while CLOCK_BUSY
         .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
     {
-        std::hint::spin_loop();
+        spins = spins.saturating_add(1);
+        if spins < 64 {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
+}
+
+/// The claim on the clock, let go when dropped (on a panic too).
+struct Claim;
+impl Drop for Claim {
+    fn drop(&mut self) {
+        CLOCK_BUSY.store(false, Ordering::Release);
+    }
+}
+
+/// The claim if nobody holds it; never waits. (A `Claim` is made only
+/// once taken: dropping one lets the claim go, whoever holds it.)
+fn try_claim() -> Option<Claim> {
+    match CLOCK_BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed) {
+        Ok(_) => Some(Claim),
+        Err(_) => None,
+    }
+}
+
+/// While a program has IO started, the ticker steps the clock only once
+/// the latest zero timestamp is this many zero periods old: Core Audio asks
+/// for one every IO cycle, so it has stopped asking.
+pub(crate) const IO_SILENT_PERIODS: f64 = 2.0;
+
+/// The ticker's step: brings the clock up to now, toward the owner's
+/// target, and publishes and records the zero timestamp if it moved, as
+/// GetZeroTimeStamp does. Gives way while IO runs (see the module notes)
+/// and when the clock is held. No locks, no allocation.
+pub(crate) fn tick() {
+    let Some(region) = state::region() else {
+        return;
+    };
+    let tps = f64::from_bits(TICKS_PER_SECOND.load(Ordering::Relaxed));
+    if state::io_running() {
+        let (_, latest) = last_zero();
+        let silent = IO_SILENT_PERIODS * ZERO_PERIOD as f64 * tps / SAMPLE_RATE as f64;
+        if (host_now().saturating_sub(latest) as f64) < silent {
+            return;
+        }
+    }
+    let Some(_claim) = try_claim() else {
+        return;
+    };
+    // SAFETY: the claim is held.
+    let Some(clock) = (unsafe { &mut *CLOCK.0.get() }) else {
+        return;
+    };
+    let now = host_now();
+    let t = clock.advance(now, region.target(now, tps));
+    // Under the claim this reads the holder's own latest record, whole.
+    if last_zero() != (t.frame, t.host_ticks) {
+        region.publish_card_time(t);
+        remember(t.frame, t.host_ticks);
     }
 }
 
@@ -114,7 +224,7 @@ pub(crate) fn hold_clock() {
 /// an owner can read the card's line before the first zero timestamp.
 pub fn start_clock(region: Region, ticks_per_second: f64) {
     TICKS_PER_SECOND.store(ticks_per_second.to_bits(), Ordering::Relaxed);
-    let now = now_ticks();
+    let now = host_now();
     let mut clock = CardClock::new(now, ticks_per_second);
     let t = clock.advance(now, None);
     hold_clock();
@@ -163,7 +273,7 @@ pub fn zero_timestamp() -> Option<(u64, u64, u64)> {
     // SAFETY: CLOCK_BUSY is held.
     let (frame, host) = match unsafe { &mut *CLOCK.0.get() } {
         Some(clock) => {
-            let now = now_ticks();
+            let now = host_now();
             let tps = f64::from_bits(TICKS_PER_SECOND.load(Ordering::Relaxed));
             let t = clock.advance(now, region.target(now, tps));
             region.publish_card_time(t);

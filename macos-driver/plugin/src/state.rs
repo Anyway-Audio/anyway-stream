@@ -7,7 +7,7 @@
 //! its backing memory sit behind mutexes that only non-audio calls take.
 use crate::abi::{cfstr, fcc, host_ticks_per_second, text_of, Addr, CFRelease, Host, HostInterface};
 use crate::props::{Names, Snapshot, DEVICE, SEL_NAMES};
-use crate::{io, shm};
+use crate::{io, shm, ticker};
 use paradiso_card_layout::names::{parse_edit, NamesEdit};
 use paradiso_card_layout::{valid_channels, Region, REGION_BYTES, SHM_NAME};
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
@@ -110,7 +110,12 @@ pub unsafe fn initialize(host: Host) {
     *backing = Some(held);
     REGION.store(ptr, Release);
     drop(backing);
-    set_status(&status);
+    // Without the ticker the card still works, its clock moving only
+    // while a program runs IO, as earlier builds did.
+    match ticker::start() {
+        Ok(()) => set_status(&status),
+        Err(e) => set_status(&format!("{status}; the clock moves only during IO: no ticker thread: {e}")),
+    }
 }
 
 fn region_name() -> String {
@@ -163,6 +168,11 @@ pub fn set_status(text: &str) {
 
 pub fn io_started() {
     IO_CLIENTS.fetch_add(1, Relaxed);
+}
+
+/// True while some program has IO started on the card.
+pub fn io_running() -> bool {
+    IO_CLIENTS.load(Relaxed) > 0
 }
 
 pub fn io_stopped() {
@@ -226,7 +236,9 @@ pub fn request_channels(text: &str) -> Result<(), Refused> {
 /// with IO stopped: the pending counts become the card's, the region takes
 /// them (its frame count and owner carry on), the zero timestamp's seed
 /// changes, and the host stores the counts for the next start. Nothing
-/// pending, nothing done.
+/// pending, nothing done. The region's generation and the seed change
+/// together under the clock's claim, so the ticker steps the clock either
+/// wholly before the change or wholly after it.
 pub fn perform_channel_change() {
     let taken = {
         let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
@@ -238,11 +250,13 @@ pub fn perform_channel_change() {
     };
     INPUTS.store(inputs, Relaxed);
     OUTPUTS.store(outputs, Relaxed);
+    io::hold_clock();
     if let Some(region) = region() {
         // Valid: they came through parse_channels.
         region.reconfigure(inputs, outputs);
     }
     io::new_timeline();
+    io::release_clock();
     unsafe {
         store_channels(host(), inputs, outputs);
         announce_channels(host());
@@ -419,9 +433,11 @@ pub fn snapshot(addr: &Addr) -> Snapshot {
     }
 }
 
-/// Back to the state before the first Initialize: the clock forgotten, the
-/// region let go, the default name. Only while no IO runs (tests).
+/// Back to the state before the first Initialize: the ticker stopped (and
+/// joined, before the region goes), the clock forgotten, the region let go,
+/// the default name. Only while no IO runs (tests).
 pub fn reset() {
+    ticker::stop();
     REGION.store(std::ptr::null_mut(), Release);
     io::stop_clock();
     match BACKING.lock().unwrap_or_else(|e| e.into_inner()).take() {

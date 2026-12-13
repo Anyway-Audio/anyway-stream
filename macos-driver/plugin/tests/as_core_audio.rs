@@ -3,17 +3,19 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Calls the plug-in the way Core Audio does, in this process.
-use paradiso_card_layout::{CardTime, ClockTarget, Region, REGION_BYTES, ZERO_PERIOD};
+use paradiso_card_layout::{CardClock, CardTime, ClockTarget, Region, REGION_BYTES, ZERO_PERIOD};
 use paradiso_card_plugin::abi::*;
 use paradiso_card_plugin::state::parse_channels;
 use paradiso_card_plugin::{
-    hold_clock_for_tests, release_clock_for_tests, reset_for_tests, set_region_name_for_tests,
-    ParadisoCard_Create,
+    hold_clock_for_tests, release_clock_for_tests, reset_for_tests, set_host_clock_for_tests, set_region_name_for_tests,
+    set_ticker_wake_for_tests, ticker_threads_for_tests, ParadisoCard_Create,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ffi::CString;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 /// The plug-in has one global state: tests take turns.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -1087,4 +1089,398 @@ fn asking_for_the_current_counts_cancels_a_pending_change() {
     assert_eq!((card.stream_channels(3), card.stream_channels(4)), (2, 2));
     assert_eq!(card.host.stored("channels"), None);
     assert_eq!(card.host.changes(), []);
+}
+
+// ---- the clock with no program using the card ------------------------------
+
+/// Puts the card's clock on a host time the test moves, with the ticker
+/// waking every `wake`. Made before the card, so dropped after it: back to
+/// the host clock and the usual wake.
+struct FakeClock;
+impl FakeClock {
+    fn at(ticks: u64, wake: Duration) -> FakeClock {
+        set_host_clock_for_tests(Some(ticks));
+        set_ticker_wake_for_tests(Some(wake));
+        FakeClock
+    }
+    fn set(&self, ticks: u64) {
+        set_host_clock_for_tests(Some(ticks));
+    }
+}
+impl Drop for FakeClock {
+    fn drop(&mut self) {
+        set_host_clock_for_tests(None);
+        set_ticker_wake_for_tests(None);
+    }
+}
+
+/// Host ticks in a zero period at 48 kHz.
+fn period_ticks() -> f64 {
+    ZERO_PERIOD as f64 * host_ticks_per_second() / 48_000.0
+}
+
+/// The card's rate in a zero timestamp, in ppm.
+fn ppm(t: &CardTime) -> f64 {
+    (host_ticks_per_second() / (48_000.0 * t.ticks_per_frame) - 1.0) * 1e6
+}
+
+/// Waits (at most 2 s) until the card time published is the latest zero
+/// timestamp at or before `now` (the host clock is held at `now`, well
+/// inside a period), and gives it.
+fn published_by(r: &Region, now: u64) -> CardTime {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let t = r.card_time();
+        let next = t.host_ticks as f64 + ZERO_PERIOD as f64 * t.ticks_per_frame;
+        if t.host_ticks <= now && (now as f64) < next - 1.0 {
+            return t;
+        }
+        assert!(Instant::now() < deadline, "the card time stayed at {t:?} with the host clock at {now}");
+        std::thread::sleep(Duration::from_micros(200));
+    }
+}
+
+/// The same zero timestamp, but for the host time rounded to a whole tick.
+fn assert_same(got: CardTime, want: CardTime, what: &str) {
+    assert_eq!(got.frame, want.frame, "{what}: {got:?} {want:?}");
+    assert!(got.host_ticks.abs_diff(want.host_ticks) <= 1, "{what}: {got:?} {want:?}");
+    assert_eq!(got.ticks_per_frame, want.ticks_per_frame, "{what}: {got:?} {want:?}");
+}
+
+/// Lets the test share a card with threads of its own, as Core Audio calls
+/// the plug-in from several threads.
+struct Shared<'a>(&'a Card);
+// SAFETY: the plug-in's entry points are made to be called from any thread.
+unsafe impl Sync for Shared<'_> {}
+impl Shared<'_> {
+    fn card(&self) -> &Card {
+        self.0
+    }
+}
+
+#[test]
+fn the_clock_runs_with_no_program_using_the_card() {
+    let _turn = serial();
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    // No IO, and nobody asks for a zero timestamp: the card moves by itself.
+    while r.card_time().frame < 2 * ZERO_PERIOD as u64 {
+        assert!(Instant::now() < deadline, "idle card stayed at {:?}", r.card_time());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let t = r.card_time();
+    assert_eq!(t.frame % ZERO_PERIOD as u64, 0, "{t:?}");
+    let age = now_ticks().saturating_sub(t.host_ticks) as f64;
+    assert!(age < 2.0 * period_ticks(), "latest zero timestamp {age} ticks old");
+}
+
+#[test]
+fn idle_card_follows_a_target_and_returns_home() {
+    let _turn = serial();
+    let start = now_ticks();
+    let clock = FakeClock::at(start, Duration::from_millis(1));
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    let tps = host_ticks_per_second();
+    let p = period_ticks();
+    assert_eq!(r.card_time().host_ticks, start);
+    // A fixed +500 ppm line from where the card starts; the same clock asked
+    // once a period is what the card must do.
+    let target = ClockTarget { host_ticks: start, frame: 0.0, ratio: 1.0005 };
+    let mut reference = CardClock::new(start, tps);
+    reference.advance(start, None);
+    r.publish_target(target, start);
+    // The host clock a quarter period past each boundary, the heartbeat
+    // after each move: never older than 0.5 s when the card looks.
+    let at = |k: u64| start + ((k as f64 + 0.25) * p) as u64;
+    let mut rates = vec![0.0];
+    for k in 1..=40 {
+        let now = at(k);
+        clock.set(now);
+        r.publish_target(target, now);
+        let t = published_by(&r, now);
+        assert_same(t, reference.advance(now, Some(target)), &format!("period {k}"));
+        rates.push(ppm(&t));
+    }
+    // The owner goes: no more heartbeats.
+    let last_beat = at(40);
+    for k in 41..=110 {
+        let now = at(k);
+        clock.set(now);
+        let t = published_by(&r, now);
+        let fresh = (now - last_beat) as f64 <= 0.5 * tps;
+        assert_same(t, reference.advance(now, fresh.then_some(target)), &format!("period {k}"));
+        rates.push(ppm(&t));
+    }
+    for (k, w) in rates.windows(2).enumerate() {
+        assert!((w[1] - w[0]).abs() <= 20.0 + 1e-6, "period {}: {} to {} ppm", k + 1, w[0], w[1]);
+    }
+    // 20 ppm a period up to the target's ratio...
+    for (k, rate) in rates.iter().enumerate().take(26) {
+        assert!((rate - 20.0 * k as f64).abs() < 0.01, "period {k}: {rate} ppm");
+    }
+    let top = rates.iter().cloned().fold(f64::MIN, f64::max);
+    assert!(top < 650.0, "{top} ppm");
+    // ...and home to exactly 48 kHz, never below, with the owner gone.
+    assert!(rates[41..].iter().all(|&x| x >= -1e-9), "{rates:?}");
+    assert_eq!(r.card_time().ticks_per_frame, tps / 48_000.0);
+}
+
+#[test]
+fn io_after_an_idle_stretch_continues_the_timeline() {
+    let _turn = serial();
+    let start = now_ticks();
+    let clock = FakeClock::at(start, Duration::from_millis(1));
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    let p = period_ticks();
+    let target = ClockTarget { host_ticks: start, frame: 0.0, ratio: 1.0002 };
+    let mut reference = CardClock::new(start, host_ticks_per_second());
+    reference.advance(start, None);
+    r.publish_target(target, start);
+    // Over 50 periods idle, the host clock moving 0.3 to 0.9 periods at a time.
+    let mut now = start;
+    for i in 0..100u64 {
+        now += ((0.3 + 0.6 * ((i * 7) % 10) as f64 / 10.0) * p) as u64;
+        clock.set(now);
+        r.publish_target(target, now);
+        let t = published_by(&r, now);
+        assert_same(t, reference.advance(now, Some(target)), &format!("idle step {i}"));
+    }
+    let idle = r.card_time();
+    assert!(idle.frame >= 50 * ZERO_PERIOD as u64, "{idle:?}");
+    // A program starts. Let a tick that began before it end.
+    card.start_io();
+    std::thread::sleep(Duration::from_millis(20));
+    let (sample, host, _) = card.zero();
+    assert_eq!((sample as u64, host), (idle.frame, idle.host_ticks), "the first zero timestamp is the idle card's");
+    for i in 0..30 {
+        now += (p / 3.0) as u64;
+        clock.set(now);
+        r.publish_target(target, now);
+        let (sample, host, _) = card.zero();
+        let want = reference.advance(now, Some(target));
+        assert_eq!(sample, want.frame as f64, "IO step {i}");
+        assert!(host.abs_diff(want.host_ticks) <= 1, "IO step {i}: {host} {want:?}");
+    }
+    card.stop_io();
+}
+
+#[test]
+fn io_starting_and_stopping_under_the_ticker_loses_and_doubles_no_period() {
+    let _turn = serial();
+    let start = now_ticks();
+    // The ticker as busy as it may be.
+    let clock = FakeClock::at(start, Duration::ZERO);
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    let tpf = host_ticks_per_second() / 48_000.0;
+    let p = period_ticks();
+    let began = Instant::now();
+    let done = AtomicBool::new(false);
+    // The host time the card reads, stored before the card's is moved: read
+    // after a zero timestamp, it is never earlier than the host time that
+    // zero timestamp was made at.
+    let host_now = AtomicU64::new(start);
+    let shared = Shared(&card);
+    let steps = 100_000u64;
+    // Most moves cross a period boundary, so most claims step the clock.
+    let at = |i: u64| start + (i as f64 * 0.9 * p) as u64;
+    let (seen, toggles) = std::thread::scope(|s| {
+        // Core Audio's IO threads, asking for zero timestamps all the time.
+        let askers: Vec<_> = (0..3)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut seen = Vec::new();
+                    let mut asked = 0u64;
+                    let mut ahead = Vec::new();
+                    while !done.load(Ordering::Relaxed) {
+                        let z = shared.card().zero();
+                        let now = host_now.load(Ordering::SeqCst);
+                        if z.1 > now {
+                            ahead.push((z, now));
+                        }
+                        asked += 1;
+                        if seen.last() != Some(&z) {
+                            seen.push(z);
+                        }
+                    }
+                    (seen, asked, ahead)
+                })
+            })
+            .collect();
+        // Programs starting and stopping IO.
+        let toggler = s.spawn(|| {
+            let mut n = 0u64;
+            while !done.load(Ordering::Relaxed) {
+                shared.card().start_io();
+                std::thread::yield_now();
+                shared.card().stop_io();
+                n += 1;
+            }
+            n
+        });
+        for i in 1..=steps {
+            host_now.store(at(i), Ordering::SeqCst);
+            clock.set(at(i));
+            for _ in 0..200 {
+                std::hint::spin_loop();
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        let seen: Vec<_> = askers.into_iter().map(|a| a.join().unwrap()).collect();
+        (seen, toggler.join().unwrap())
+    });
+    let end = at(steps);
+    let last = published_by(&r, end);
+    // With no target the card runs at exactly 48 kHz: every period is
+    // stepped once, so the latest zero timestamp is a whole number of
+    // periods from the start, on the start's line.
+    let periods = ((end - start) as f64 / p).floor() as u64;
+    assert_eq!(last.frame, periods * ZERO_PERIOD as u64, "{last:?}");
+    assert!(last.host_ticks.abs_diff(start + (last.frame as f64 * tpf).round() as u64) <= 1, "{last:?}");
+    assert!(toggles > 100, "IO started and stopped only {toggles} times");
+    let seed = seen[0].0[0].2;
+    for (asker, (zeros, asked, ahead)) in seen.iter().enumerate() {
+        assert!(*asked > 1_000, "asker {asker} asked only {asked} times");
+        // A period stepped twice puts the zero timestamp after now.
+        assert!(ahead.is_empty(), "asker {asker}: zero timestamps after now: {:?}", &ahead[..ahead.len().min(5)]);
+        assert!(zeros.len() > 10, "asker {asker} saw only {} zero timestamps", zeros.len());
+        for w in zeros.windows(2) {
+            assert!(w[1].0 >= w[0].0 && w[1].1 >= w[0].1, "asker {asker}: {:?} after {:?}", w[1], w[0]);
+        }
+        for &(sample, host, s) in zeros {
+            assert_eq!(s, seed);
+            let frame = sample as u64;
+            assert_eq!(frame % ZERO_PERIOD as u64, 0, "{sample}");
+            assert!(frame <= last.frame, "{sample} past {last:?}");
+            let want = start + (frame as f64 * tpf).round() as u64;
+            assert!(host.abs_diff(want) <= 1, "asker {asker}: frame {frame} at {host}, its line says {want}");
+        }
+    }
+    assert!(began.elapsed() < Duration::from_secs(30), "took {:?}", began.elapsed());
+}
+
+#[test]
+fn a_host_clock_jump_leaves_a_sane_timeline() {
+    let _turn = serial();
+    let start = now_ticks();
+    let clock = FakeClock::at(start, Duration::from_millis(1));
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    let tps = host_ticks_per_second();
+    let p = period_ticks();
+    // An owner has the card at +500 ppm or so...
+    let target = ClockTarget { host_ticks: start, frame: 0.0, ratio: 1.0005 };
+    r.publish_target(target, start);
+    let mut now = start;
+    for k in 1..=30u64 {
+        now = start + ((k as f64 + 0.25) * p) as u64;
+        clock.set(now);
+        r.publish_target(target, now);
+        published_by(&r, now);
+    }
+    let before = r.card_time();
+    assert!(ppm(&before) > 450.0, "{before:?}");
+    // ...then ten hours pass between two looks at the host clock.
+    let later = now + (10.0 * 3_600.0 * tps) as u64;
+    clock.set(later);
+    let after = published_by(&r, later);
+    assert_eq!(after.frame % ZERO_PERIOD as u64, 0, "{after:?}");
+    let frames = (after.frame - before.frame) as f64;
+    let ideal = (after.host_ticks - before.host_ticks) as f64 * 48_000.0 / tps;
+    // The oldest periods ran at the rate in force (as an idle card would);
+    // the last 64 brought the rate home, the owner long gone.
+    assert!(frames >= ideal && frames <= ideal * (1.0 + 1e-3), "{frames} frames in {ideal} at 48 kHz");
+    assert_eq!(ppm(&after), 0.0, "{after:?}");
+    // The host clock read going back moves nothing...
+    clock.set(later - (5.0 * tps) as u64);
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(r.card_time(), after);
+    let (sample, host, _) = card.zero();
+    assert_eq!((sample as u64, host), (after.frame, after.host_ticks));
+    // ...and going on again carries on, a period at a time.
+    let next = after.host_ticks + (1.25 * p) as u64;
+    clock.set(next);
+    let t = published_by(&r, next);
+    assert_eq!(t.frame, after.frame + ZERO_PERIOD as u64, "{t:?}");
+}
+
+#[test]
+fn a_channel_change_while_idle_waits_for_the_clock_and_keeps_the_timeline() {
+    let _turn = serial();
+    let start = now_ticks();
+    let clock = FakeClock::at(start, Duration::from_millis(1));
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    let tpf = host_ticks_per_second() / 48_000.0;
+    let p = period_ticks();
+    let now = start + (2.25 * p) as u64;
+    clock.set(now);
+    assert_eq!(published_by(&r, now).frame, 2 * ZERO_PERIOD as u64);
+    let (gen, seed) = (r.generation(), card.zero().2);
+    assert_eq!(card.set_text(2, &addr("pdCh", "glob", 0), "8,4"), 0);
+    assert_eq!(card.host.wait_for_requests(1), [(2, 1)]);
+    let shared = Shared(&card);
+    std::thread::scope(|s| {
+        // The change waits for whoever is stepping the clock.
+        let held = ClockHeld::take();
+        let perform = s.spawn(|| shared.card().perform(1));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!perform.is_finished(), "the change went ahead while the clock was held");
+        assert_eq!(r.generation(), gen);
+        drop(held);
+        assert_eq!(perform.join().unwrap(), 0);
+    });
+    assert_eq!(r.generation(), gen + 2);
+    let (sample, host, new_seed) = card.zero();
+    assert_ne!(new_seed, seed);
+    assert_eq!(sample as u64, 2 * ZERO_PERIOD as u64);
+    // The frame count carries on along the same line.
+    let now = start + (5.25 * p) as u64;
+    clock.set(now);
+    let t = published_by(&r, now);
+    assert_eq!(t.frame, 5 * ZERO_PERIOD as u64, "{t:?}");
+    assert!(t.host_ticks.abs_diff(start + (t.frame as f64 * tpf).round() as u64) <= 1, "{t:?}");
+    assert!(host <= t.host_ticks);
+}
+
+#[test]
+fn the_ticker_runs_from_initialize_until_reset() {
+    let _turn = serial();
+    assert_eq!(ticker_threads_for_tests(), 0);
+    let card = Card::start();
+    assert_eq!(ticker_threads_for_tests(), 1);
+    // A second Initialize keeps the one ticker.
+    assert_eq!(unsafe { (card.iface().initialize)(card.drv, card.host.as_host()) }, 0);
+    assert_eq!(ticker_threads_for_tests(), 1);
+    drop(card);
+    assert_eq!(ticker_threads_for_tests(), 0);
+}
+
+#[test]
+fn uid_lookup_with_a_qualifier_that_is_not_text_finds_nothing() {
+    let _turn = serial();
+    let card = Card::start();
+    let value = 2i32;
+    let a = addr("uidd", "glob", 0);
+    unsafe {
+        let number = CFNumberCreate(std::ptr::null(), 3, &value as *const i32 as _);
+        assert!(!number.is_null());
+        let mut size = 0u32;
+        let st = (card.iface().get_size)(card.drv, 1, 0, &a, 8, &number as *const _ as _, &mut size);
+        assert_eq!((st, size), (0, 4));
+        let mut id = 9u32;
+        let mut got = 0u32;
+        let st = (card.iface().get_data)(card.drv, 1, 0, &a, 8, &number as *const _ as _, 4, &mut got, &mut id as *mut _ as _);
+        CFRelease(number);
+        assert_eq!((st, got, id), (0, 4, 0));
+    }
 }

@@ -12,6 +12,7 @@ pub mod io;
 pub mod props;
 pub mod shm;
 pub mod state;
+mod ticker;
 
 use abi::*;
 use props::{Val, DEVICE, PLUGIN, SEL_NAMES, STREAM_OUT};
@@ -88,6 +89,26 @@ pub fn release_clock_for_tests() {
     io::release_clock();
 }
 
+/// Makes the card's clock read `ticks` as the host time, in place of the
+/// host clock (None: the host clock again). Not changed by a reset.
+#[doc(hidden)]
+pub fn set_host_clock_for_tests(ticks: Option<u64>) {
+    io::set_test_now(ticks);
+}
+
+/// How often the clock's ticker wakes (None: its usual quarter period).
+/// Not changed by a reset.
+#[doc(hidden)]
+pub fn set_ticker_wake_for_tests(wake: Option<std::time::Duration>) {
+    ticker::set_test_wake(wake);
+}
+
+/// How many ticker threads are running.
+#[doc(hidden)]
+pub fn ticker_threads_for_tests() -> u32 {
+    ticker::running()
+}
+
 /// Forget everything, so the next Initialize starts fresh.
 #[doc(hidden)]
 pub fn reset_for_tests() {
@@ -155,10 +176,12 @@ fn known(obj: u32) -> bool {
     (PLUGIN..=STREAM_OUT).contains(&obj)
 }
 
-/// The UID a 'uidd' question carries as its qualifier.
+/// The UID a 'uidd' question carries as its qualifier: None unless it is a
+/// CFString, like every other value from outside.
 unsafe fn uid_qualifier(a: &Addr, qsize: u32, qual: *const c_void) -> Option<String> {
     (a.sel == fcc(b"uidd") && qsize as usize == size_of::<*const c_void>() && !qual.is_null())
-        .then(|| from_cfstr(*(qual as *const *const c_void)))
+        .then(|| text_of(*(qual as *const *const c_void)))
+        .flatten()
 }
 
 unsafe extern "C" fn has_property(_d: Drv, obj: u32, _pid: i32, a: *const Addr) -> Bool {
