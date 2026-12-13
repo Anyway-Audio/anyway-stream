@@ -1,0 +1,326 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The card's state. Counts, the host and the region live in atomics, so
+//! the audio thread can read them; the status text, the region's name and
+//! its backing memory sit behind mutexes that only non-audio calls take.
+use crate::abi::{cfstr, fcc, host_ticks_per_second, text_of, Addr, CFRelease, Host, HostInterface};
+use crate::props::{Snapshot, DEVICE};
+use crate::{io, shm};
+use paradiso_card_layout::{valid_channels, Region, REGION_BYTES, SHM_NAME};
+use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering::*};
+use std::sync::Mutex;
+
+/// Inputs and outputs until the user sets others.
+pub const DEFAULT_CHANNELS: u32 = 2;
+/// The configuration change that applies the pending channel counts.
+pub const CHANGE_CHANNELS: u64 = 1;
+/// The host storage key for the counts, as "in,out".
+const STORAGE_KEY: &str = "channels";
+
+static INPUTS: AtomicU32 = AtomicU32::new(DEFAULT_CHANNELS);
+static OUTPUTS: AtomicU32 = AtomicU32::new(DEFAULT_CHANNELS);
+static IO_CLIENTS: AtomicU32 = AtomicU32::new(0);
+static HOST: AtomicPtr<HostInterface> = AtomicPtr::new(std::ptr::null_mut());
+static STATUS: Mutex<String> = Mutex::new(String::new());
+/// The initialised region, or null before Initialize.
+static REGION: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+/// What holds the region's memory, for letting it go.
+static BACKING: Mutex<Option<Backing>> = Mutex::new(None);
+/// The shared memory name; empty means `SHM_NAME`.
+static REGION_NAME: Mutex<String> = Mutex::new(String::new());
+/// Channel requests waiting for Core Audio's go-ahead. INPUTS and OUTPUTS
+/// change only when Core Audio performs the change, with IO stopped; the
+/// audio path never reads this.
+static PENDING: Mutex<Pending> = Mutex::new(Pending { counts: None, outstanding: 0 });
+
+struct Pending {
+    /// The newest counts a program asked for.
+    counts: Option<(u32, u32)>,
+    /// Changes asked of Core Audio that it has neither performed nor aborted.
+    /// Core Audio may abort an older one and still perform a newer one, so
+    /// the counts are dropped only when the last of them is aborted.
+    outstanding: u32,
+}
+
+enum Backing {
+    Shared(*mut u8),
+    Private(*mut u8),
+}
+// SAFETY: the pointer is only a handle to memory this module owns.
+unsafe impl Send for Backing {}
+
+fn private_layout() -> Layout {
+    // Aligned like a mapping; Region needs 64.
+    Layout::from_size_align(REGION_BYTES, 16_384).unwrap()
+}
+
+/// A number that differs from one Initialize to the next.
+fn random_instance() -> u64 {
+    let mut n = 0u64;
+    unsafe { libc::arc4random_buf(&mut n as *mut u64 as *mut libc::c_void, 8) };
+    n
+}
+
+/// Called from Initialize: remember Core Audio's host interface, take the
+/// channel counts from the host's storage (2 and 2 if none are stored, or
+/// they are not valid), map the region (private memory if it cannot be
+/// shared), write a fresh header and start the clock. A second Initialize
+/// keeps the region, the counts and the clock.
+///
+/// # Safety
+/// `host` is null or a host interface that lives as long as the plug-in.
+pub unsafe fn initialize(host: Host) {
+    HOST.store(host as *mut HostInterface, Relaxed);
+    let mut backing = BACKING.lock().unwrap_or_else(|e| e.into_inner());
+    if backing.is_some() {
+        return;
+    }
+    let (inputs, outputs) = stored_channels(host).unwrap_or((DEFAULT_CHANNELS, DEFAULT_CHANNELS));
+    INPUTS.store(inputs, Relaxed);
+    OUTPUTS.store(outputs, Relaxed);
+    let name = region_name();
+    let (ptr, held, status) = match shm::open_or_create(&name) {
+        Ok(p) => (p, Backing::Shared(p), "ready".to_string()),
+        Err(e) => {
+            let layout = private_layout();
+            let p = unsafe { alloc_zeroed(layout) };
+            if p.is_null() {
+                handle_alloc_error(layout);
+            }
+            let why = format!("private memory only: cannot share {name}: {e}");
+            (p, Backing::Private(p), why)
+        }
+    };
+    // SAFETY: ptr holds REGION_BYTES, 16 KiB aligned, until reset.
+    // The counts are valid: parse_channels or the defaults.
+    let region = unsafe { Region::init(ptr, inputs, outputs, random_instance()) };
+    io::start_clock(region, host_ticks_per_second());
+    *backing = Some(held);
+    REGION.store(ptr, Release);
+    drop(backing);
+    set_status(&status);
+}
+
+fn region_name() -> String {
+    let n = REGION_NAME.lock().unwrap_or_else(|e| e.into_inner());
+    if n.is_empty() {
+        SHM_NAME.to_string()
+    } else {
+        n.clone()
+    }
+}
+
+pub fn set_region_name(name: &str) {
+    let mut n = REGION_NAME.lock().unwrap_or_else(|e| e.into_inner());
+    n.clear();
+    n.push_str(name);
+}
+
+/// The card's region, or None before Initialize. Atomic loads only: safe on
+/// the audio thread.
+pub fn region() -> Option<Region> {
+    let p = REGION.load(Acquire);
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: REGION points at REGION_BYTES that stay mapped until reset.
+    unsafe { Region::open(p) }.ok()
+}
+
+/// Core Audio's host interface, or null before Initialize.
+pub fn host() -> Host {
+    HOST.load(Relaxed)
+}
+
+pub fn inputs() -> u32 {
+    INPUTS.load(Relaxed)
+}
+
+pub fn outputs() -> u32 {
+    OUTPUTS.load(Relaxed)
+}
+
+pub fn set_status(text: &str) {
+    let mut s = STATUS.lock().unwrap_or_else(|e| e.into_inner());
+    s.clear();
+    s.push_str(text);
+}
+
+pub fn io_started() {
+    IO_CLIENTS.fetch_add(1, Relaxed);
+}
+
+pub fn io_stopped() {
+    // Never below zero, whatever Core Audio sends.
+    let mut n = IO_CLIENTS.load(Relaxed);
+    while n > 0 {
+        match IO_CLIENTS.compare_exchange_weak(n, n - 1, Relaxed, Relaxed) {
+            Ok(_) => break,
+            Err(now) => n = now,
+        }
+    }
+}
+
+/// "in,out" with both counts within 2..=256; spaces round either number allowed.
+pub fn parse_channels(text: &str) -> Option<(u32, u32)> {
+    let (inputs, outputs) = text.split_once(',')?;
+    let count = |s: &str| s.trim().parse::<u32>().ok().filter(|&n| valid_channels(n));
+    Some((count(inputs)?, count(outputs)?))
+}
+
+/// Why a channel request was turned down.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// Not "in,out" with both within 2..=256.
+    BadValue,
+    /// No host to ask, or no thread to ask it from.
+    CannotAsk,
+}
+
+/// A program set the channel counts to `text`. New counts become pending
+/// and Core Audio is asked, from a thread of their own, to let the card
+/// change; nothing else changes until it calls `perform_channel_change`.
+/// The current counts drop any pending ones (the latest request wins).
+pub fn request_channels(text: &str) -> Result<(), Refused> {
+    let counts = parse_channels(text).ok_or(Refused::BadValue)?;
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if counts == (inputs(), outputs()) {
+        pending.counts = None;
+        return Ok(());
+    }
+    let host = HOST.load(Relaxed) as usize;
+    if host == 0 {
+        return Err(Refused::CannotAsk);
+    }
+    // Not from inside the property call: Core Audio may perform the change
+    // on the calling thread, and the property call holds its locks.
+    let asked = std::thread::Builder::new().name("paradiso-card-config".into()).spawn(move || {
+        let host = host as Host;
+        // SAFETY: the host interface Core Audio gave at Initialize lives as long as the plug-in.
+        unsafe { ((*host).request_device_configuration_change)(host, DEVICE, CHANGE_CHANNELS, std::ptr::null_mut()) };
+    });
+    if asked.is_err() {
+        return Err(Refused::CannotAsk);
+    }
+    pending.counts = Some(counts);
+    pending.outstanding += 1;
+    Ok(())
+}
+
+/// PerformDeviceConfigurationChange for the channels, called by Core Audio
+/// with IO stopped: the pending counts become the card's, the region takes
+/// them (its frame count and owner carry on), and the host stores them for
+/// the next start. Nothing pending, nothing done.
+pub fn perform_channel_change() {
+    let taken = {
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        pending.outstanding = pending.outstanding.saturating_sub(1);
+        pending.counts.take()
+    };
+    let Some((inputs, outputs)) = taken else {
+        return;
+    };
+    INPUTS.store(inputs, Relaxed);
+    OUTPUTS.store(outputs, Relaxed);
+    if let Some(region) = region() {
+        // Valid: they came through parse_channels.
+        region.reconfigure(inputs, outputs);
+    }
+    unsafe {
+        store_channels(host(), inputs, outputs);
+        announce_channels(host());
+    }
+}
+
+/// AbortDeviceConfigurationChange: one asked-for change is off. The pending
+/// counts are dropped once none is left, so an abort of an older request
+/// does not lose a newer one.
+pub fn abort_channel_change() {
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    pending.outstanding = pending.outstanding.saturating_sub(1);
+    if pending.outstanding == 0 {
+        pending.counts = None;
+    }
+}
+
+/// Tells programs listening on the device's channel counts that they changed.
+unsafe fn announce_channels(host: Host) {
+    if host.is_null() {
+        return;
+    }
+    let address = Addr { sel: fcc(b"pdCh"), scope: fcc(b"glob"), elem: 0 };
+    ((*host).properties_changed)(host, DEVICE, 1, &address);
+}
+
+/// The counts in the host's storage, if it holds valid ones. Storage is
+/// untrusted: anything but a CFString of valid counts reads as nothing.
+unsafe fn stored_channels(host: Host) -> Option<(u32, u32)> {
+    if host.is_null() {
+        return None;
+    }
+    let key = cfstr(STORAGE_KEY);
+    if key.is_null() {
+        return None;
+    }
+    let mut data: *const std::ffi::c_void = std::ptr::null();
+    let status = ((*host).copy_from_storage)(host, key, &mut data);
+    CFRelease(key);
+    if data.is_null() {
+        return None;
+    }
+    let text = text_of(data);
+    CFRelease(data);
+    if status != 0 {
+        return None;
+    }
+    parse_channels(&text?)
+}
+
+/// Writes the counts to the host's storage as "in,out".
+unsafe fn store_channels(host: Host, inputs: u32, outputs: u32) {
+    if host.is_null() {
+        return;
+    }
+    let key = cfstr(STORAGE_KEY);
+    let value = cfstr(&format!("{inputs},{outputs}"));
+    if !key.is_null() && !value.is_null() {
+        ((*host).write_to_storage)(host, key, value);
+    }
+    for p in [key, value] {
+        if !p.is_null() {
+            CFRelease(p);
+        }
+    }
+}
+
+/// The state as property answers see it. Takes the status lock: not for the audio thread.
+pub fn snapshot() -> Snapshot {
+    Snapshot {
+        inputs: INPUTS.load(Relaxed),
+        outputs: OUTPUTS.load(Relaxed),
+        running: IO_CLIENTS.load(Relaxed) > 0,
+        status: STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+    }
+}
+
+/// Back to the state before the first Initialize: the clock forgotten, the
+/// region let go, the default name. Only while no IO runs (tests).
+pub fn reset() {
+    REGION.store(std::ptr::null_mut(), Release);
+    io::stop_clock();
+    match BACKING.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        Some(Backing::Shared(p)) => unsafe { shm::unmap(p) },
+        Some(Backing::Private(p)) => unsafe { dealloc(p, private_layout()) },
+        None => {}
+    }
+    set_region_name("");
+    INPUTS.store(DEFAULT_CHANNELS, Relaxed);
+    OUTPUTS.store(DEFAULT_CHANNELS, Relaxed);
+    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Pending { counts: None, outstanding: 0 };
+    IO_CLIENTS.store(0, Relaxed);
+    HOST.store(std::ptr::null_mut(), Relaxed);
+    set_status("");
+}

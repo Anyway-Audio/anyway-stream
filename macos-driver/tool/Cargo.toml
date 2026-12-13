@@ -1,0 +1,19 @@
+[package]
+name = "paradiso-card-tool"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "Bench tool for the Paradiso virtual sound card"
+publish = false
+
+[lib]
+name = "paradiso_card_tool"
+path = "src/lib.rs"
+
+[[bin]]
+name = "paradiso-card"
+path = "src/main.rs"
+
+[dependencies]
+paradiso-card = { path = "../card" }
+libc = "0.2"

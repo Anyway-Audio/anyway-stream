@@ -1,0 +1,819 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Calls the plug-in the way Core Audio does, in this process.
+use paradiso_card_layout::{CardTime, ClockTarget, Region, REGION_BYTES, ZERO_PERIOD};
+use paradiso_card_plugin::abi::*;
+use paradiso_card_plugin::state::parse_channels;
+use paradiso_card_plugin::{
+    hold_clock_for_tests, release_clock_for_tests, reset_for_tests, set_region_name_for_tests,
+    ParadisoCard_Create,
+};
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::ffi::CString;
+use std::sync::{Mutex, MutexGuard};
+
+/// The plug-in has one global state: tests take turns.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A stand-in for Core Audio's side of the plug-in: storage in a map, and a
+/// record of every configuration change the plug-in asks for.
+#[repr(C)]
+struct FakeHost {
+    iface: HostInterface,
+    storage: Mutex<HashMap<String, String>>,
+    requests: Mutex<Vec<(u32, u64)>>,
+    /// Every PropertiesChanged address: (object, selector, scope, element).
+    changes: Mutex<Vec<(u32, u32, u32, u32)>>,
+}
+
+impl FakeHost {
+    fn new() -> Box<FakeHost> {
+        Box::new(FakeHost {
+            iface: HostInterface {
+                properties_changed: fake_properties_changed,
+                copy_from_storage: fake_copy_from_storage,
+                write_to_storage: fake_write_to_storage,
+                delete_from_storage: fake_delete_from_storage,
+                request_device_configuration_change: fake_request_change,
+            },
+            storage: Mutex::new(HashMap::new()),
+            requests: Mutex::new(Vec::new()),
+            changes: Mutex::new(Vec::new()),
+        })
+    }
+    fn as_host(&self) -> Host {
+        &self.iface
+    }
+    fn requests(&self) -> Vec<(u32, u64)> {
+        self.requests.lock().unwrap().clone()
+    }
+    fn changes(&self) -> Vec<(u32, u32, u32, u32)> {
+        self.changes.lock().unwrap().clone()
+    }
+    fn stored(&self, key: &str) -> Option<String> {
+        self.storage.lock().unwrap().get(key).cloned()
+    }
+    /// The requests once there are at least `n`, or whatever arrived within 1 s.
+    fn wait_for_requests(&self, n: usize) -> Vec<(u32, u64)> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            let r = self.requests();
+            if r.len() >= n || std::time::Instant::now() >= deadline {
+                return r;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+unsafe fn fake(host: Host) -> &'static FakeHost {
+    &*(host as *const FakeHost)
+}
+unsafe extern "C" fn fake_properties_changed(h: Host, obj: u32, n: u32, a: *const Addr) -> OSStatus {
+    for i in 0..n as usize {
+        let a = &*a.add(i);
+        fake(h).changes.lock().unwrap().push((obj, a.sel, a.scope, a.elem));
+    }
+    0
+}
+unsafe extern "C" fn fake_copy_from_storage(h: Host, key: *const c_void, out: *mut *const c_void) -> OSStatus {
+    let key = from_cfstr(key);
+    *out = match fake(h).storage.lock().unwrap().get(&key) {
+        Some(v) => cfstr(v),
+        None => std::ptr::null(),
+    };
+    0
+}
+unsafe extern "C" fn fake_write_to_storage(h: Host, key: *const c_void, data: *const c_void) -> OSStatus {
+    fake(h).storage.lock().unwrap().insert(from_cfstr(key), from_cfstr(data));
+    0
+}
+unsafe extern "C" fn fake_delete_from_storage(h: Host, key: *const c_void) -> OSStatus {
+    fake(h).storage.lock().unwrap().remove(&from_cfstr(key));
+    0
+}
+unsafe extern "C" fn fake_request_change(h: Host, dev: u32, action: u64, _info: *mut c_void) -> OSStatus {
+    fake(h).requests.lock().unwrap().push((dev, action));
+    0
+}
+
+/// This process's shared memory name for the card.
+fn test_name() -> String {
+    format!("/paradiso-card-t{}", std::process::id())
+}
+
+/// Unlinks a shared memory name when dropped, test failure included.
+struct Unlink(String);
+impl Drop for Unlink {
+    fn drop(&mut self) {
+        let c = CString::new(self.0.as_str()).unwrap();
+        unsafe { libc::shm_unlink(c.as_ptr()) };
+    }
+}
+
+/// A mapping of named shared memory, as an owning program makes one.
+struct Mapping {
+    ptr: *mut u8,
+    len: usize,
+}
+impl Mapping {
+    /// Opens `name`, creating it at `len` bytes when `len` is given.
+    fn open(name: &str, create: Option<usize>) -> Mapping {
+        let c = CString::new(name).unwrap();
+        unsafe {
+            let flags = if create.is_some() { libc::O_RDWR | libc::O_CREAT | libc::O_EXCL } else { libc::O_RDWR };
+            let fd = libc::shm_open(c.as_ptr(), flags, 0o600 as libc::c_uint);
+            assert!(fd >= 0, "shm_open {name}: {}", std::io::Error::last_os_error());
+            if let Some(len) = create {
+                assert_eq!(libc::ftruncate(fd, len as libc::off_t), 0);
+            }
+            let mut st: libc::stat = std::mem::zeroed();
+            assert_eq!(libc::fstat(fd, &mut st), 0);
+            let len = st.st_size as usize;
+            let p = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0);
+            libc::close(fd);
+            assert!(p != libc::MAP_FAILED, "mmap: {}", std::io::Error::last_os_error());
+            Mapping { ptr: p as *mut u8, len }
+        }
+    }
+    fn region(&self) -> Region {
+        assert_eq!(self.len, REGION_BYTES);
+        unsafe { Region::open(self.ptr) }.expect("a card region")
+    }
+}
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.ptr as *mut c_void, self.len) };
+    }
+}
+
+/// The plug-in as Core Audio holds it.
+struct Card {
+    drv: Drv,
+    host: Box<FakeHost>,
+    _name: Unlink,
+}
+
+impl Drop for Card {
+    fn drop(&mut self) {
+        // Let go of the region before its name is unlinked.
+        reset_for_tests();
+    }
+}
+
+impl Card {
+    /// A freshly initialised card with an empty fake host, on this test
+    /// process's own shared memory.
+    fn start() -> Card {
+        Card::start_on(&test_name())
+    }
+    fn start_on(name: &str) -> Card {
+        Card::start_with(name, &[])
+    }
+    /// A freshly initialised card whose host storage already holds `stored`.
+    fn start_with(name: &str, stored: &[(&str, &str)]) -> Card {
+        reset_for_tests();
+        set_region_name_for_tests(name);
+        let host = FakeHost::new();
+        host.storage.lock().unwrap().extend(stored.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        let drv = unsafe {
+            let uuid = CFUUIDCreateFromUUIDBytes(std::ptr::null(), TYPE_UUID);
+            let drv = ParadisoCard_Create(std::ptr::null(), uuid);
+            CFRelease(uuid);
+            drv
+        };
+        assert!(!drv.is_null(), "factory returned nothing");
+        let card = Card { drv, host, _name: Unlink(name.to_string()) };
+        assert_eq!(unsafe { (card.iface().initialize)(drv, card.host.as_host()) }, 0);
+        card
+    }
+    fn iface(&self) -> &Interface {
+        unsafe { &**(self.drv as *const *const Interface) }
+    }
+    fn has(&self, obj: u32, a: &Addr) -> bool {
+        unsafe { (self.iface().has_property)(self.drv, obj, 0, a) != 0 }
+    }
+    /// The raw bytes of a property, after checking size and data agree.
+    fn get(&self, obj: u32, a: &Addr) -> Result<Vec<u8>, OSStatus> {
+        unsafe {
+            let mut size = 0u32;
+            let st = (self.iface().get_size)(self.drv, obj, 0, a, 0, std::ptr::null(), &mut size);
+            if st != 0 {
+                return Err(st);
+            }
+            let mut data = vec![0u8; size as usize];
+            let mut got = 0u32;
+            let st = (self.iface().get_data)(
+                self.drv,
+                obj,
+                0,
+                a,
+                0,
+                std::ptr::null(),
+                size,
+                &mut got,
+                data.as_mut_ptr() as _,
+            );
+            if st != 0 {
+                return Err(st);
+            }
+            assert_eq!(got, size, "data and size disagree for {}", four(a.sel));
+            Ok(data)
+        }
+    }
+    fn get_text(&self, obj: u32, a: &Addr) -> String {
+        let b = self.get(obj, a).expect("text property");
+        assert_eq!(b.len(), 8);
+        unsafe {
+            let p = usize::from_ne_bytes(b.try_into().unwrap()) as *const c_void;
+            assert!(!p.is_null());
+            let s = from_cfstr(p);
+            CFRelease(p);
+            s
+        }
+    }
+    /// The shared region, mapped as the owning program would.
+    fn shared(&self) -> Mapping {
+        Mapping::open(&self._name.0, None)
+    }
+    fn start_io(&self) {
+        assert_eq!(unsafe { (self.iface().start_io)(self.drv, 2, 0) }, 0);
+    }
+    fn stop_io(&self) {
+        assert_eq!(unsafe { (self.iface().stop_io)(self.drv, 2, 0) }, 0);
+    }
+    /// GetZeroTimeStamp: (sample time, host time, seed).
+    fn zero(&self) -> (f64, u64, u64) {
+        let (mut s, mut h, mut seed) = (0.0, 0u64, 0u64);
+        assert_eq!(unsafe { (self.iface().get_zero)(self.drv, 2, 0, &mut s, &mut h, &mut seed) }, 0);
+        (s, h, seed)
+    }
+    /// One IO operation on `buf` (interleaved, 2 channels), in place, at
+    /// sample time `at`, framed by Begin and End as Core Audio does.
+    fn io(&self, op: u32, at: f64, buf: &mut [f32]) {
+        let frames = (buf.len() / 2) as u32;
+        let stream = if op == OP_WRITE_MIX { 4 } else { 3 };
+        unsafe {
+            let mut will = 0u8;
+            let mut in_place = 0u8;
+            assert_eq!((self.iface().will_do)(self.drv, 2, 0, op, &mut will, &mut in_place), 0);
+            assert_eq!((will, in_place), (1, 1), "{}", four(op));
+            let mut info: CycleInfo = std::mem::zeroed();
+            info.nominal = frames;
+            info.input.sample = at;
+            info.output.sample = at;
+            let i = &info as *const CycleInfo;
+            assert_eq!((self.iface().begin_io)(self.drv, 2, 0, op, frames, i), 0);
+            let st = (self.iface().do_io)(self.drv, 2, stream, 0, op, frames, i, buf.as_mut_ptr() as _, std::ptr::null_mut());
+            assert_eq!(st, 0);
+            assert_eq!((self.iface().end_io)(self.drv, 2, 0, op, frames, i), 0);
+        }
+    }
+    /// SetPropertyData with `text` as a CFString.
+    fn set_text(&self, obj: u32, a: &Addr, text: &str) -> OSStatus {
+        unsafe {
+            let s = cfstr(text);
+            let size = size_of::<*const c_void>() as u32;
+            let st = (self.iface().set_data)(self.drv, obj, 0, a, 0, std::ptr::null(), size, &s as *const _ as _);
+            CFRelease(s);
+            st
+        }
+    }
+    /// SetPropertyData with a caller-chosen size and data pointer.
+    fn set_raw(&self, obj: u32, a: &Addr, size: u32, data: *const c_void) -> OSStatus {
+        unsafe { (self.iface().set_data)(self.drv, obj, 0, a, 0, std::ptr::null(), size, data) }
+    }
+    /// PerformDeviceConfigurationChange on the device, as Core Audio would call it.
+    fn perform(&self, action: u64) -> OSStatus {
+        unsafe { (self.iface().perform_change)(self.drv, 2, action, std::ptr::null_mut()) }
+    }
+    fn abort(&self, action: u64) -> OSStatus {
+        unsafe { (self.iface().abort_change)(self.drv, 2, action, std::ptr::null_mut()) }
+    }
+    fn channels_text(&self) -> String {
+        self.get_text(2, &addr("pdCh", "glob", 0))
+    }
+    /// mChannelsPerFrame of a stream's format.
+    fn stream_channels(&self, stream: u32) -> u32 {
+        let f = self.get(stream, &addr("sfmt", "glob", 0)).unwrap();
+        u32::from_ne_bytes(f[28..32].try_into().unwrap())
+    }
+    fn get_u32s(&self, obj: u32, a: &Addr) -> Vec<u32> {
+        self.get(obj, a)
+            .expect("number property")
+            .chunks(4)
+            .map(|c| u32::from_ne_bytes(c.try_into().unwrap()))
+            .collect()
+    }
+}
+
+fn four(v: u32) -> String {
+    String::from_utf8_lossy(&v.to_be_bytes()).into_owned()
+}
+fn addr(sel: &str, scope: &str, elem: u32) -> Addr {
+    Addr {
+        sel: fcc(sel.as_bytes().try_into().unwrap()),
+        scope: fcc(scope.as_bytes().try_into().unwrap()),
+        elem,
+    }
+}
+
+const BAD_OBJECT: OSStatus = fcc(b"!obj") as i32;
+const TEXT: [&str; 8] = ["lnam", "lmak", "rsrc", "uid ", "muid", "lchn", "pdCh", "pdSt"];
+
+#[test]
+fn every_property_answers() {
+    let _turn = serial();
+    unsafe {
+        let wrong = CFUUIDCreateFromUUIDBytes(std::ptr::null(), DRIVER_IID);
+        assert!(ParadisoCard_Create(std::ptr::null(), wrong).is_null(), "factory accepted the wrong type");
+        CFRelease(wrong);
+    }
+    let card = Card::start();
+    let mut out = std::ptr::null_mut();
+    assert_eq!(unsafe { (card.iface().query)(card.drv, DRIVER_IID, &mut out) }, 0);
+    assert_eq!(out, card.drv);
+
+    let sels = [
+        "bcls", "clas", "stdv", "lnam", "lmak", "ownd", "dev#", "box#", "clk#", "rsrc", "uid ", "muid", "tran",
+        "akin", "clkd", "livn", "goin", "dflt", "sflt", "ltnc", "saft", "stm#", "ctrl", "nsrt", "nsr#", "hidn",
+        "dch2", "srnd", "ring", "cust", "cstb", "sact", "sdir", "term", "schn", "sfmt", "pft ", "sfma", "pfta",
+        "uidd", "lchn", "pdCh", "pdSt", "zzzz",
+    ];
+    let mut answered = 0;
+    for obj in 1..=4u32 {
+        for sel in sels {
+            for scope in ["glob", "inpt", "outp"] {
+                for elem in [0, 1] {
+                    let a = addr(sel, scope, elem);
+                    if !card.has(obj, &a) {
+                        continue;
+                    }
+                    if TEXT.contains(&sel) {
+                        card.get_text(obj, &a);
+                    } else {
+                        card.get(obj, &a).unwrap_or_else(|st| panic!("object {obj} {sel} {scope}: {st}"));
+                    }
+                    answered += 1;
+                }
+            }
+        }
+        assert!(!card.has(obj, &addr("zzzz", "glob", 0)), "object {obj} claims zzzz");
+    }
+    assert!(answered > 100, "only {answered} answers");
+
+    assert_eq!(card.get_text(2, &addr("lnam", "glob", 0)), "Paradiso");
+    assert_eq!(card.get_text(2, &addr("lmak", "glob", 0)), "Paradiso");
+    assert_eq!(card.get_text(2, &addr("uid ", "glob", 0)), "ParadisoCard_UID");
+    assert_eq!(card.get_text(2, &addr("lchn", "inpt", 1)), "Paradiso 1");
+    assert_eq!(card.get_u32s(2, &addr("stm#", "glob", 0)), [3, 4]);
+    assert_eq!(card.get_u32s(2, &addr("stm#", "inpt", 0)), [3]);
+    assert_eq!(card.get_u32s(2, &addr("stm#", "outp", 0)), [4]);
+    assert_eq!(card.get_u32s(2, &addr("dflt", "glob", 0)), [1]);
+    assert_eq!(card.get_u32s(2, &addr("sflt", "glob", 0)), [0]);
+    assert_eq!(card.get_u32s(2, &addr("dch2", "outp", 0)), [1, 2]);
+
+    let f = card.get(3, &addr("sfmt", "glob", 0)).unwrap();
+    assert_eq!(f64::from_ne_bytes(f[0..8].try_into().unwrap()), 48_000.0);
+    let w = |at: usize| u32::from_ne_bytes(f[at..at + 4].try_into().unwrap());
+    assert_eq!(w(8), fcc(b"lpcm"));
+    assert_eq!(w(24), 8, "bytes per frame");
+    assert_eq!(w(28), 2, "channels");
+
+    assert_eq!(card.get_text(2, &addr("pdCh", "glob", 0)), "2,2");
+    card.get_text(2, &addr("pdSt", "glob", 0));
+    let settable = |sel| {
+        let mut out = 9u8;
+        assert_eq!(unsafe { (card.iface().is_settable)(card.drv, 2, 0, &addr(sel, "glob", 0), &mut out) }, 0);
+        out != 0
+    };
+    assert!(settable("pdCh"));
+    assert!(!settable("pdSt"));
+    assert!(!settable("lnam"));
+
+    // The device is found by its UID.
+    unsafe {
+        let uid = cfstr("ParadisoCard_UID");
+        let a = addr("uidd", "glob", 0);
+        let mut id = 0u32;
+        let mut got = 0u32;
+        let st = (card.iface().get_data)(card.drv, 1, 0, &a, 8, &uid as *const _ as _, 4, &mut got, &mut id as *mut _ as _);
+        CFRelease(uid);
+        assert_eq!((st, got, id), (0, 4, 2));
+    }
+
+    assert!(!card.has(9, &addr("lnam", "glob", 0)));
+    assert_eq!(card.get(9, &addr("lnam", "glob", 0)), Err(BAD_OBJECT));
+    let mut out = 0u8;
+    assert_eq!(unsafe { (card.iface().is_settable)(card.drv, 9, 0, &addr("lnam", "glob", 0), &mut out) }, BAD_OBJECT);
+}
+
+const BAD_SIZE: OSStatus = fcc(b"!siz") as i32;
+const ILLEGAL_OPERATION: OSStatus = fcc(b"nope") as i32;
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFNumberCreate(alloc: *const c_void, kind: isize, value: *const c_void) -> *const c_void;
+}
+
+/// get_data with a caller-chosen buffer: (status, bytes written).
+unsafe fn get_raw(card: &Card, obj: u32, a: &Addr, size: u32, out: *mut c_void) -> (OSStatus, u32) {
+    let mut got = 0u32;
+    let st = (card.iface().get_data)(card.drv, obj, 0, a, 0, std::ptr::null(), size, &mut got, out);
+    (st, got)
+}
+
+#[test]
+fn empty_property_needs_no_buffer() {
+    let _turn = serial();
+    let card = Card::start();
+    for (obj, sel) in [(1, "box#"), (1, "clk#"), (2, "ctrl")] {
+        let r = unsafe { get_raw(&card, obj, &addr(sel, "glob", 0), 0, std::ptr::null_mut()) };
+        assert_eq!(r, (0, 0), "{sel}");
+    }
+    // A property with bytes to write still needs somewhere to put them.
+    let r = unsafe { get_raw(&card, 2, &addr("livn", "glob", 0), 4, std::ptr::null_mut()) };
+    assert_ne!(r.0, 0);
+}
+
+#[test]
+fn short_buffer_is_bad_size_for_a_scalar_not_a_list() {
+    let _turn = serial();
+    let card = Card::start();
+    let mut buf = [0u8; 8];
+    for (obj, sel) in [(2, "livn"), (2, "nsrt"), (3, "sfmt")] {
+        let r = unsafe { get_raw(&card, obj, &addr(sel, "glob", 0), 2, buf.as_mut_ptr() as _) };
+        assert_eq!(r.0, BAD_SIZE, "{sel}");
+    }
+    // A list gives the part that fits.
+    let r = unsafe { get_raw(&card, 2, &addr("stm#", "glob", 0), 4, buf.as_mut_ptr() as _) };
+    assert_eq!(r, (0, 4));
+    assert_eq!(u32::from_ne_bytes(buf[..4].try_into().unwrap()), 3);
+}
+
+fn ramp(frames: usize) -> Vec<f32> {
+    (0..frames * 2).map(|i| i as f32 / 1024.0 - 0.5).collect()
+}
+
+#[test]
+fn played_audio_reaches_the_owner() {
+    let _turn = serial();
+    let card = Card::start();
+    card.start_io();
+    let mut played = ramp(512);
+    let sent = played.clone();
+    card.io(OP_WRITE_MIX, 96_000.0, &mut played);
+    let m = card.shared();
+    let r = m.region();
+    let mut got = vec![0.0f32; 1024];
+    assert_eq!(r.take_output(r.generation(), 96_000, &mut got), Ok(512));
+    assert_eq!(got, sent);
+}
+
+#[test]
+fn owner_audio_reaches_programs() {
+    let _turn = serial();
+    let card = Card::start();
+    card.start_io();
+    let m = card.shared();
+    let r = m.region();
+    let sent = ramp(512);
+    r.put_input(r.generation(), 96_000, &sent).unwrap();
+    let mut got = vec![0.0f32; 1024];
+    card.io(OP_READ_INPUT, 96_000.0, &mut got);
+    assert_eq!(got, sent);
+}
+
+#[test]
+fn no_owner_is_silence() {
+    let _turn = serial();
+    let card = Card::start();
+    card.start_io();
+    let mut got = vec![1.0f32; 1024];
+    card.io(OP_READ_INPUT, 96_000.0, &mut got);
+    assert!(got.iter().all(|&x| x == 0.0));
+}
+
+#[test]
+fn clock_follows_published_target() {
+    // The brief asks for 3 s. The card starts on the line at 48 kHz and
+    // removes its frame error over about a second, so after 3 s (8 zero
+    // timestamps) the rate is still about 9 ppm off; 6 s brings it under 1 ppm.
+    let _turn = serial();
+    let card = Card::start();
+    card.start_io();
+    let m = card.shared();
+    let r = m.region();
+    let start = r.card_time();
+    assert!(start.host_ticks > 0, "no card time published at Initialize");
+    let target = ClockTarget { host_ticks: start.host_ticks, frame: start.frame as f64, ratio: 1.0005 };
+    let mut last = 0.0;
+    for _ in 0..120 {
+        r.publish_target(target, now_ticks());
+        let (sample, host, _) = card.zero();
+        assert_eq!(sample % ZERO_PERIOD as f64, 0.0, "{sample}");
+        assert!(sample >= last, "{sample} after {last}");
+        assert!(host > 0 && host <= now_ticks());
+        last = sample;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(last >= 16.0 * ZERO_PERIOD as f64, "only reached {last}");
+    let nominal = host_ticks_per_second() / 48_000.0 / 1.0005;
+    let tpf = r.card_time().ticks_per_frame;
+    assert!((tpf / nominal - 1.0).abs() < 1e-6, "{} ppm off", (tpf / nominal - 1.0) * 1e6);
+}
+
+#[test]
+fn clock_does_not_restart_with_io() {
+    let _turn = serial();
+    let card = Card::start();
+    card.start_io();
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let (before, _, _) = card.zero();
+    assert!(before >= ZERO_PERIOD as f64, "{before}");
+    card.stop_io();
+    card.start_io();
+    let (after, _, _) = card.zero();
+    assert!(after >= before, "{after} < {before}");
+}
+
+#[test]
+fn existing_region_is_reused() {
+    let _turn = serial();
+    let name = test_name();
+    let _unlink = Unlink(name.clone());
+    Unlink(name.clone()); // anything left over from an earlier run
+    let old = Mapping::open(&name, Some(REGION_BYTES));
+    unsafe { std::ptr::write_bytes(old.ptr, 0xFF, old.len) };
+    let _card = Card::start_on(&name);
+    // The plug-in wrote into the very object this mapping holds.
+    assert_eq!(old.region().channels(), Some((2, 2)));
+}
+
+#[test]
+fn wrong_sized_region_is_replaced() {
+    let _turn = serial();
+    let name = test_name();
+    let _unlink = Unlink(name.clone());
+    Unlink(name.clone());
+    drop(Mapping::open(&name, Some(4_096)));
+    let card = Card::start_on(&name);
+    let m = card.shared();
+    assert_eq!(m.len, REGION_BYTES);
+    assert_eq!(m.region().channels(), Some((2, 2)));
+}
+
+#[test]
+fn huge_buffer_is_safe() {
+    let _turn = serial();
+    let card = Card::start();
+    card.start_io();
+    let mut buf = ramp(16_384);
+    card.io(OP_WRITE_MIX, 1_000.0, &mut buf);
+    card.io(OP_READ_INPUT, 1_000.0, &mut buf);
+    assert!(buf.iter().all(|&x| x == 0.0));
+}
+
+#[test]
+fn unmappable_region_falls_back_to_private_memory() {
+    let _turn = serial();
+    // Longer than the 31 characters macOS allows.
+    let card = Card::start_on("/paradiso-card-name-far-too-long-to-map");
+    let status = card.get_text(2, &addr("pdSt", "glob", 0));
+    assert!(status.contains("private memory"), "{status}");
+    card.start_io();
+    let mut buf = ramp(512);
+    card.io(OP_WRITE_MIX, 0.0, &mut buf);
+    card.io(OP_READ_INPUT, 0.0, &mut buf);
+    assert!(buf.iter().all(|&x| x == 0.0));
+    card.zero();
+}
+
+/// Holds the plug-in's clock until dropped, as a GetZeroTimeStamp in progress.
+struct ClockHeld;
+impl ClockHeld {
+    fn take() -> ClockHeld {
+        hold_clock_for_tests();
+        ClockHeld
+    }
+}
+impl Drop for ClockHeld {
+    fn drop(&mut self) {
+        release_clock_for_tests();
+    }
+}
+
+#[test]
+fn losing_caller_gets_the_last_zero_timestamp() {
+    let _turn = serial();
+    let card = Card::start();
+    card.start_io();
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let first = card.zero();
+    assert!(first.0 >= ZERO_PERIOD as f64, "{first:?}");
+    let m = card.shared();
+    let r = m.region();
+    {
+        // Dropped before the card, whose reset waits for the clock.
+        let _held = ClockHeld::take();
+        // What a reader of the region could see from a winner caught mid-write.
+        r.publish_card_time(CardTime { host_ticks: 1, frame: 7, ticks_per_frame: 1.0 });
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert_eq!(card.zero(), first, "a loser must return the last zero timestamp");
+    }
+    let next = card.zero();
+    assert!(next.0 > first.0 && next.1 > first.1, "{next:?} after {first:?}");
+}
+
+// ---- changing the channel count -------------------------------------------
+
+const BAD_CHANNELS: [&str; 7] = ["0,2", "300,2", "2,1", "abc", "2", "2,2,2", ""];
+
+#[test]
+fn parse_channels_accepts_only_in_range_pairs() {
+    assert_eq!(parse_channels("2,2"), Some((2, 2)));
+    assert_eq!(parse_channels(" 64 , 16 "), Some((64, 16)));
+    assert_eq!(parse_channels("256,256"), Some((256, 256)));
+    for bad in BAD_CHANNELS {
+        assert_eq!(parse_channels(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn channel_change_end_to_end() {
+    let _turn = serial();
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    let gen = r.generation();
+    let pdch = addr("pdCh", "glob", 0);
+    assert_eq!(card.set_text(2, &pdch, "8,4"), 0);
+    assert_eq!(card.host.wait_for_requests(1), [(2, 1)]);
+    // Nothing changes until Core Audio says so.
+    assert_eq!(card.channels_text(), "2,2");
+    assert_eq!((card.stream_channels(3), card.stream_channels(4)), (2, 2));
+    assert_eq!(r.channels(), Some((2, 2)));
+    assert_eq!(card.host.stored("channels"), None);
+
+    assert_eq!(card.perform(1), 0);
+    assert_eq!(card.channels_text(), "8,4");
+    assert_eq!((card.stream_channels(3), card.stream_channels(4)), (8, 4));
+    assert_eq!(r.generation(), gen + 2);
+    assert_eq!(r.channels(), Some((8, 4)));
+    assert_eq!(card.host.stored("channels").as_deref(), Some("8,4"));
+    assert_eq!(card.host.requests().len(), 1);
+    // A program listening on pdCh hears of the change, once.
+    assert_eq!(card.host.changes(), [(2, fcc(b"pdCh"), fcc(b"glob"), 0)]);
+}
+
+#[test]
+fn bad_channel_requests_change_nothing() {
+    let _turn = serial();
+    let card = Card::start();
+    let pdch = addr("pdCh", "glob", 0);
+    for bad in BAD_CHANNELS {
+        assert_ne!(card.set_text(2, &pdch, bad), 0, "{bad:?}");
+    }
+    // The current value is accepted and does nothing.
+    assert_eq!(card.set_text(2, &pdch, "2,2"), 0);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(card.host.requests(), []);
+    assert_eq!(card.perform(1), 0);
+    assert_eq!(card.channels_text(), "2,2");
+    assert_eq!(card.host.stored("channels"), None);
+}
+
+#[test]
+fn abort_keeps_old_counts() {
+    let _turn = serial();
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    let gen = r.generation();
+    assert_eq!(card.set_text(2, &addr("pdCh", "glob", 0), "8,4"), 0);
+    assert_eq!(card.host.wait_for_requests(1), [(2, 1)]);
+    assert_eq!(card.abort(1), 0);
+    assert_eq!(card.channels_text(), "2,2");
+    assert_eq!(card.perform(1), 0);
+    assert_eq!(card.channels_text(), "2,2");
+    assert_eq!((card.stream_channels(3), card.stream_channels(4)), (2, 2));
+    assert_eq!(r.generation(), gen);
+    assert_eq!(card.host.stored("channels"), None);
+}
+
+#[test]
+fn counts_survive_restart() {
+    let _turn = serial();
+    {
+        let card = Card::start_with(&test_name(), &[("channels", "8,4")]);
+        assert_eq!(card.channels_text(), "8,4");
+        assert_eq!((card.stream_channels(3), card.stream_channels(4)), (8, 4));
+        assert_eq!(card.shared().region().channels(), Some((8, 4)));
+    }
+    let card = Card::start_with(&test_name(), &[("channels", "junk")]);
+    assert_eq!(card.channels_text(), "2,2");
+    assert_eq!(card.shared().region().channels(), Some((2, 2)));
+}
+
+#[test]
+fn channel_change_works_on_private_memory() {
+    let _turn = serial();
+    let card = Card::start_on("/paradiso-card-name-far-too-long-to-map");
+    assert_eq!(card.set_text(2, &addr("pdCh", "glob", 0), "8,4"), 0);
+    assert_eq!(card.host.wait_for_requests(1), [(2, 1)]);
+    assert_eq!(card.perform(1), 0);
+    assert_eq!(card.channels_text(), "8,4");
+    assert_eq!(card.host.stored("channels").as_deref(), Some("8,4"));
+}
+
+#[test]
+fn abort_of_an_older_request_keeps_the_newest() {
+    let _turn = serial();
+    let card = Card::start();
+    let pdch = addr("pdCh", "glob", 0);
+    assert_eq!(card.set_text(2, &pdch, "8,4"), 0);
+    assert_eq!(card.set_text(2, &pdch, "16,16"), 0);
+    assert_eq!(card.host.wait_for_requests(2), [(2, 1), (2, 1)]);
+    // Core Audio gives up on the first request and performs the second.
+    assert_eq!(card.abort(1), 0);
+    assert_eq!(card.channels_text(), "2,2");
+    assert_eq!(card.perform(1), 0);
+    assert_eq!(card.channels_text(), "16,16");
+    assert_eq!((card.stream_channels(3), card.stream_channels(4)), (16, 16));
+    assert_eq!(card.host.stored("channels").as_deref(), Some("16,16"));
+    // Nothing is left pending: another perform changes nothing.
+    assert_eq!(card.perform(1), 0);
+    assert_eq!(card.channels_text(), "16,16");
+    assert_eq!(card.host.changes().len(), 1);
+}
+
+#[test]
+fn abort_of_the_only_request_still_drops_it() {
+    let _turn = serial();
+    let card = Card::start();
+    let pdch = addr("pdCh", "glob", 0);
+    assert_eq!(card.set_text(2, &pdch, "8,4"), 0);
+    assert_eq!(card.abort(1), 0);
+    // A request made after the abort is not mistaken for the aborted one.
+    assert_eq!(card.set_text(2, &pdch, "4,4"), 0);
+    assert_eq!(card.host.wait_for_requests(2), [(2, 1), (2, 1)]);
+    assert_eq!(card.perform(1), 0);
+    assert_eq!(card.channels_text(), "4,4");
+}
+
+#[test]
+fn channel_value_that_is_not_text_is_refused() {
+    let _turn = serial();
+    let card = Card::start();
+    let pdch = addr("pdCh", "glob", 0);
+    let value = 8i32;
+    let number = unsafe { CFNumberCreate(std::ptr::null(), 3, &value as *const i32 as _) };
+    assert!(!number.is_null());
+    let st = card.set_raw(2, &pdch, size_of::<*const c_void>() as u32, &number as *const _ as _);
+    unsafe { CFRelease(number) };
+    assert_eq!(st, ILLEGAL_OPERATION);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(card.host.requests(), []);
+    assert_eq!(card.perform(1), 0);
+    assert_eq!(card.channels_text(), "2,2");
+    assert_eq!(card.host.changes(), []);
+}
+
+#[test]
+fn channel_data_too_small_or_missing_is_bad_size() {
+    let _turn = serial();
+    let card = Card::start();
+    let pdch = addr("pdCh", "glob", 0);
+    let s = unsafe { cfstr("8,4") };
+    let small = card.set_raw(2, &pdch, 4, &s as *const _ as _);
+    let none = card.set_raw(2, &pdch, size_of::<*const c_void>() as u32, std::ptr::null());
+    let zero = card.set_raw(2, &pdch, 0, &s as *const _ as _);
+    unsafe { CFRelease(s) };
+    assert_eq!((small, none, zero), (BAD_SIZE, BAD_SIZE, BAD_SIZE));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(card.host.requests(), []);
+    assert_eq!(card.perform(1), 0);
+    assert_eq!(card.channels_text(), "2,2");
+}
+
+#[test]
+fn asking_for_the_current_counts_cancels_a_pending_change() {
+    let _turn = serial();
+    let card = Card::start();
+    let pdch = addr("pdCh", "glob", 0);
+    assert_eq!(card.set_text(2, &pdch, "8,4"), 0);
+    assert_eq!(card.set_text(2, &pdch, "2,2"), 0);
+    assert_eq!(card.host.wait_for_requests(1), [(2, 1)]);
+    assert_eq!(card.perform(1), 0);
+    assert_eq!(card.channels_text(), "2,2");
+    assert_eq!((card.stream_channels(3), card.stream_channels(4)), (2, 2));
+    assert_eq!(card.host.stored("channels"), None);
+    assert_eq!(card.host.changes(), []);
+}
