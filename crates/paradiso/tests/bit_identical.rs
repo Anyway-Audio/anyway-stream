@@ -3,8 +3,9 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! What a playout plays, pinned bit for bit: a 48 kHz stream with lost
-//! packets, a stall and steps of the target both ways, played at several
-//! channel counts, device rates and block sizes, hashed. The hashes were
+//! packets, a stall and steps of the target both ways, and one through
+//! every kind of restart, played at several channel counts, device rates
+//! and block sizes, hashed. The hashes were
 //! made with the code before playout counted what it played (commit
 //! 1370410), so the counting is shown to change nothing that is played.
 //!
@@ -38,6 +39,12 @@ const PINNED: [(usize, u32, usize, u64); 7] = [
     (2, 96_000, 64, 0x00b6_e01e_47b3_c175),
 ];
 
+/// The same, for [`restarts`].
+const PINNED_RESTARTS: [(usize, u32, usize, u64); 2] = [
+    (2, 48_000, 32, 0x4ae6_52af_70e2_77aa),
+    (2, 44_100, 512, 0x7f4a_7188_2a62_895d),
+];
+
 /// A value for each sample that is unlike its neighbours.
 fn sample(frame: u32, channel: usize) -> f32 {
     let mixed = frame
@@ -46,17 +53,75 @@ fn sample(frame: u32, channel: usize) -> f32 {
     (mixed >> 16) as f32 / 32_768.0 - 1.0
 }
 
-/// When the packet of stream frame `frame` (since `FIRST`) arrives, if
-/// it does: on time, but for two holes and a stall.
-fn arrival_s(frame: u32) -> Option<f64> {
-    let ms = frame / PACKET;
-    if (500..505).contains(&ms) || (900..930).contains(&ms) {
-        return None;
+/// One packet as sent: when it arrives, from whom, its sequence number,
+/// and its first frame since `FIRST` (its timestamp less `FIRST`), which
+/// also says what audio it carries.
+struct Sent {
+    arrival_s: f64,
+    ssrc: u32,
+    sequence: u16,
+    frame: u32,
+}
+
+fn on_time(frame: u32) -> f64 {
+    (frame + PACKET) as f64 / RATE as f64 + 0.001
+}
+
+/// A steady stream but for two holes and a stall, its sequence number
+/// following its timestamp.
+fn holes_and_a_stall() -> Vec<Sent> {
+    (0..(SECONDS * 1000.0) as u32 + 100)
+        .filter_map(|ms| {
+            let frame = ms * PACKET;
+            let arrival_s = match ms {
+                500..505 | 900..930 => return None,
+                1200..1260 => 1.3,
+                _ => on_time(frame),
+            };
+            Some(Sent {
+                arrival_s,
+                ssrc: 0x1234,
+                sequence: 60_000u16.wrapping_add(ms as u16),
+                frame,
+            })
+        })
+        .collect()
+}
+
+/// Every way the receiver forgets or re-follows a stream: a new SSRC at
+/// 0.8 s; new sequence numbers at 1.2 s, with six packets of the old
+/// numbers coming after and two of them twice; and at 1.7 s timestamps
+/// that jump 1.5 s back, too old to store until the receiver lets go.
+fn restarts() -> Vec<Sent> {
+    let mut sent = Vec::new();
+    for ms in 0..(SECONDS * 1000.0) as u32 + 100 {
+        let frame = ms * PACKET;
+        let (ssrc, sequence) = match ms {
+            0..800 => (0x1234, 60_000u16.wrapping_add(ms as u16)),
+            800..1200 => (0x5678, 7_000 + ms as u16),
+            _ => (0x5678, 30_000 + ms as u16),
+        };
+        let (frame, arrival_s) = match ms {
+            1190..1196 => (frame, 1.25),
+            1700.. => ((ms - 1500) * PACKET, on_time(frame)),
+            _ => (frame, on_time(frame)),
+        };
+        sent.push(Sent {
+            arrival_s,
+            ssrc,
+            sequence,
+            frame,
+        });
+        if (1180..1182).contains(&ms) {
+            sent.push(Sent {
+                arrival_s: 1.26,
+                ssrc,
+                sequence,
+                frame,
+            });
+        }
     }
-    if (1200..1260).contains(&ms) {
-        return Some(1.3);
-    }
-    Some((frame + PACKET) as f64 / RATE as f64 + 0.001)
+    sent
 }
 
 /// Where the target is moved from the steady one at `play_s`: 5 ms on,
@@ -70,7 +135,13 @@ fn step_frames(play_s: f64) -> f64 {
     }
 }
 
-fn hash_of(channels: usize, device_rate: u32, block: usize) -> (u64, u64) {
+fn hash_of(
+    mut packets: Vec<Sent>,
+    steps: bool,
+    channels: usize,
+    device_rate: u32,
+    block: usize,
+) -> (u64, u64) {
     let mut receiver = Receiver::new(ReceiverConfig {
         payload_type: 97,
         encoding: Encoding::L24,
@@ -80,13 +151,7 @@ fn hash_of(channels: usize, device_rate: u32, block: usize) -> (u64, u64) {
     });
     let mut reader = receiver.reader();
     let mut playout = Playout::new(channels, RATE, device_rate);
-    let mut packets: Vec<(f64, u32)> = (0..(SECONDS * 1000.0) as u32 + 100)
-        .filter_map(|index| {
-            let frame = index * PACKET;
-            arrival_s(frame).map(|at| (at, frame))
-        })
-        .collect();
-    packets.sort_by(|a, b| a.0.total_cmp(&b.0));
+    packets.sort_by(|a, b| a.arrival_s.total_cmp(&b.arrival_s));
     let mut audio = vec![0f32; PACKET as usize * channels];
     let mut bytes = Vec::new();
     let mut next = 0;
@@ -97,23 +162,21 @@ fn hash_of(channels: usize, device_rate: u32, block: usize) -> (u64, u64) {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for n in 0..blocks {
         let play_s = 0.25 + (n * block as u64) as f64 / device_rate as f64;
-        while next < packets.len() && packets[next].0 <= play_s - lead_s {
-            let frame = packets[next].1;
+        while next < packets.len() && packets[next].arrival_s <= play_s - lead_s {
+            let p = &packets[next];
             for (index, slot) in audio.iter_mut().enumerate() {
-                *slot = sample(frame + (index / channels) as u32, index % channels);
+                *slot = sample(p.frame + (index / channels) as u32, index % channels);
             }
-            // The sequence number follows the timestamp, as a sender's
-            // would, whatever order the packets come in.
-            let sequence = 60_000u16.wrapping_add((frame / PACKET) as u16);
-            Packetizer::new(97, Encoding::L24, channels, 0x1234, sequence).packet(
-                FIRST.wrapping_add(frame),
+            Packetizer::new(97, Encoding::L24, channels, p.ssrc, p.sequence).packet(
+                FIRST.wrapping_add(p.frame),
                 &audio,
                 &mut bytes,
             );
             let _ = receiver.push(&bytes, 0, None);
             next += 1;
         }
-        let target = play_s * RATE as f64 + PHASE - OFFSET + step_frames(play_s);
+        let step = if steps { step_frames(play_s) } else { 0.0 };
+        let target = play_s * RATE as f64 + PHASE - OFFSET + step;
         let whole = target.floor();
         playout.render(
             &mut reader,
@@ -134,7 +197,7 @@ fn hash_of(channels: usize, device_rate: u32, block: usize) -> (u64, u64) {
 fn what_is_played_is_what_was_played_before_it_was_counted() {
     let print = std::env::var_os("PARADISO_PRINT_HASHES").is_some();
     for (channels, device_rate, block, pinned) in PINNED {
-        let (hash, resyncs) = hash_of(channels, device_rate, block);
+        let (hash, resyncs) = hash_of(holes_and_a_stall(), true, channels, device_rate, block);
         let at = format!("{channels} ch at {device_rate} Hz, {block}-frame blocks");
         if print {
             println!("({channels}, {device_rate}, {block}, {hash:#018x}), // {resyncs} resyncs");
@@ -142,6 +205,20 @@ fn what_is_played_is_what_was_played_before_it_was_counted() {
         }
         // The steps were jumped, not steered out.
         assert!(resyncs >= 2, "{at}: {resyncs} resyncs");
+        assert_eq!(hash, pinned, "{at}: {hash:#018x}");
+    }
+}
+
+#[test]
+fn what_is_played_across_restarts_is_what_was_played_before() {
+    let print = std::env::var_os("PARADISO_PRINT_HASHES").is_some();
+    for (channels, device_rate, block, pinned) in PINNED_RESTARTS {
+        let (hash, _) = hash_of(restarts(), false, channels, device_rate, block);
+        if print {
+            println!("restarts: ({channels}, {device_rate}, {block}, {hash:#018x}),");
+            continue;
+        }
+        let at = format!("{channels} ch at {device_rate} Hz, {block}-frame blocks");
         assert_eq!(hash, pinned, "{at}: {hash:#018x}");
     }
 }

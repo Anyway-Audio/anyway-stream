@@ -144,6 +144,28 @@ impl RingWriter {
         self.shared.played.store(NO_HEAD, ORDER);
     }
 
+    /// Whether the ring holds every one of the `frames` frames from
+    /// `position` as written: a packet that brings them again is a
+    /// duplicate, however long after. Loads one flag a frame.
+    pub(crate) fn holds(&self, position: u32, frames: u32) -> bool {
+        let Some(head) = self.head else {
+            return false;
+        };
+        let shared = &*self.shared;
+        let end = position.wrapping_add(frames);
+        let oldest = head.wrapping_sub(shared.capacity() as u32);
+        if end.wrapping_sub(head) as i32 > 0
+            || oldest.wrapping_sub(position) as i32 > 0
+            || self.floor.wrapping_sub(position) as i32 > 0
+        {
+            return false;
+        }
+        (0..frames).all(|index| {
+            let at = position.wrapping_add(index) as usize & shared.mask;
+            shared.written[at].load(ORDER)
+        })
+    }
+
     /// Says that `frames` frames were stored after they had been played
     /// (as silence): one atomic add, never waits. Readers see the total
     /// in [`RingReader::arrived_late_frames`].

@@ -25,13 +25,15 @@
 //!
 //! # Counting dropouts
 //!
-//! - Count from the totals, [`DeliveryLog::counts`]: they miss nothing.
-//!   [`DeliveryCounts::long_runs`] and `long_run_frames` are the runs of
-//!   silence of at least [`DeliveryCounts::long_run_threshold`] device
-//!   frames (20 ms at the device's rate unless the host chose otherwise
-//!   with [`crate::playout::Playout::with_long_run_threshold`]), start-up
+//! - Count from the totals, [`DeliveryLog::counts`]: they miss no run
+//!   that has ended. [`DeliveryCounts::long_runs`] and `long_run_frames`
+//!   are the ended runs of silence of at least
+//!   [`DeliveryCounts::long_run_threshold`] device frames (20 ms at the
+//!   device's rate unless the host chose otherwise with
+//!   [`crate::playout::Playout::with_long_run_threshold`]), start-up
 //!   silence left out; [`DeliveryCounts::silent_frames_for`] splits the
-//!   silence by cause.
+//!   ended silence by cause. A run counts there when it ends: a dropout
+//!   still under way is only in [`DeliveryCounts::open`].
 //! - Read the log, through a [`RunCursor`], for when and why: each run's
 //!   start (device frame, local time, RTP timestamp), length and
 //!   [`SilenceCause`]. It keeps 64 runs, so poll it at least every 250 ms
@@ -41,7 +43,11 @@
 //! - A run's `missing_frames` were not there when it ended; some may come
 //!   later. [`DeliveryCounts::arrived_late_frames`] counts, in stream
 //!   frames, those that came after they were played, whenever they came:
-//!   silence played = never came + `arrived_late_frames`.
+//!   silence played = never came + `arrived_late_frames`, exactly when the
+//!   device's rate is the stream's, and within 1 stream frame per run
+//!   when it differs (a run's `media_frames` is from the first stream
+//!   frame read to one past the last, and the read grid can step over a
+//!   frame at either end).
 //! - [`SilenceCause::SenderRestart`] is silence around a sender's restart;
 //!   the receiver's side of the story, lock-free, is
 //!   [`crate::receiver::ReceiveCounts`] (loss, lateness, restarts, the
@@ -226,7 +232,9 @@ pub struct DeliveryCounts {
     /// had ended by then or not, and read here each block. Of the stream
     /// frames of the ended runs that cover one range (`media_frames`),
     /// those never received are the rest: `Σ media_frames -
-    /// arrived_late_frames`, give or take the runs still open.
+    /// arrived_late_frames`, give or take the runs still open, exactly
+    /// when the device's rate is the stream's and within 1 stream frame
+    /// per run when it differs.
     ///
     /// The receiver counts for its ring, so with two playouts reading one
     /// ring this is what the one further ahead played as silence (see
@@ -235,7 +243,9 @@ pub struct DeliveryCounts {
     /// Ended runs at least [`DeliveryCounts::long_run_threshold`] device
     /// frames long, of any cause but [`SilenceCause::NotStarted`]: the
     /// dropouts a listener would call one. Counted as each run ends, so
-    /// none is missed however many runs the log has overwritten.
+    /// no ended run is missed however many the log has overwritten; a
+    /// dropout still under way is only in [`DeliveryCounts::open`] until
+    /// it ends.
     pub long_runs: u64,
     /// Device frames in those runs.
     pub long_run_frames: u64,
