@@ -2,8 +2,11 @@
 
 use paradiso_card::control::{plugin_status, set_channels};
 use paradiso_card::{AttachError, Card, Reconfigured, DEFAULT_INPUT_LEAD, DEFAULT_OUTPUT_LAG};
-use paradiso_card_tool::{make_thread_real_time, peak_db, tone_block};
-use std::sync::atomic::{AtomicBool, Ordering};
+use paradiso_card_tool::{
+    db, make_thread_real_time, make_thread_standard, peak, tone_block, Peaks, MAX_CHANNELS,
+};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage:
@@ -160,20 +163,47 @@ fn status() -> i32 {
     0
 }
 
-/// Where the loop has got to on this attachment, and what it measures.
-#[derive(Default)]
+/// Where the loop has got to on this attachment. The buffers are sized at
+/// start for the largest block and channel count, so the loop never
+/// allocates.
 struct State {
     next_in: Option<u64>,
     next_out: Option<u64>,
     buf: Vec<f32>,
     back: Vec<f32>,
-    peaks: Vec<f64>,
 }
 
 impl State {
+    fn new() -> State {
+        let most = MAX_BLOCK as usize * MAX_CHANNELS;
+        State { next_in: None, next_out: None, buf: vec![0.0; most], back: vec![0.0; most] }
+    }
+
     fn restart(&mut self) {
         self.next_in = None;
         self.next_out = None;
+    }
+}
+
+/// What the loop thread hands the printing thread.
+#[derive(Default)]
+struct Shared {
+    /// Meter mode: the peak of each output since the last line.
+    peaks: Peaks,
+    /// Output channels as attached, for the meter line.
+    outs: AtomicUsize,
+    /// A message to print, set only off the real-time policy.
+    note: Mutex<Option<String>>,
+    done: AtomicBool,
+}
+
+impl Shared {
+    fn note(&self, text: String) {
+        *self.note.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
+    }
+
+    fn take_note(&self) -> Option<String> {
+        self.note.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 }
 
@@ -193,40 +223,41 @@ fn span(next: &mut Option<u64>, to: u64) -> Option<(u64, usize)> {
     Some((from, n as usize))
 }
 
-/// One pass: feed or drain whatever the card is ready for.
-fn step(card: &Card, mode: &Mode, st: &mut State) -> Result<(), Reconfigured> {
+/// One pass: feed or drain whatever the card is ready for. No allocation,
+/// no formatting, no printing: it runs on the real-time thread.
+fn step(card: &Card, mode: &Mode, st: &mut State, sh: &Shared) -> Result<(), Reconfigured> {
     let (ins, outs) = card.channels();
     let now = card.frame_now() as u64;
     match mode {
         Mode::Clock => {}
         Mode::Tone { hz, level_db, only } => {
             if let Some((from, n)) = span(&mut st.next_in, now + DEFAULT_INPUT_LEAD) {
-                st.buf.resize(n * ins, 0.0);
-                tone_block(from, n, ins, *only, *hz, *level_db, &mut st.buf);
-                card.write_input(from, &st.buf)?;
+                let buf = &mut st.buf[..n * ins];
+                tone_block(from, n, ins, *only, *hz, *level_db, buf);
+                card.write_input(from, buf)?;
             }
         }
         Mode::Meter | Mode::Loop => {
             let to = now.saturating_sub(DEFAULT_OUTPUT_LAG);
             if let Some((from, n)) = span(&mut st.next_out, to) {
-                st.buf.resize(n * outs, 0.0);
-                card.read_output(from, &mut st.buf)?;
+                let buf = &mut st.buf[..n * outs];
+                card.read_output(from, buf)?;
                 if matches!(mode, Mode::Meter) {
-                    st.peaks.resize(outs, f64::NEG_INFINITY);
-                    for (c, p) in st.peaks.iter_mut().enumerate() {
-                        *p = p.max(peak_db(&st.buf, outs, c));
+                    sh.outs.store(outs, Ordering::Relaxed);
+                    for c in 0..outs {
+                        sh.peaks.note(c, peak(buf, outs, c));
                     }
                 } else {
                     // Output frame f comes back as input frame f + lead + lag,
                     // the card's own position plus the input lead.
-                    st.back.clear();
-                    st.back.resize(n * ins, 0.0);
+                    let back = &mut st.back[..n * ins];
+                    back.fill(0.0);
                     for c in 0..ins.min(outs) {
                         for i in 0..n {
-                            st.back[i * ins + c] = st.buf[i * outs + c];
+                            back[i * ins + c] = buf[i * outs + c];
                         }
                     }
-                    card.write_input(from + DEFAULT_INPUT_LEAD + DEFAULT_OUTPUT_LAG, &st.back)?;
+                    card.write_input(from + DEFAULT_INPUT_LEAD + DEFAULT_OUTPUT_LAG, back)?;
                 }
             }
         }
@@ -234,27 +265,27 @@ fn step(card: &Card, mode: &Mode, st: &mut State) -> Result<(), Reconfigured> {
     Ok(())
 }
 
-/// Owns the card and runs the loop until Ctrl-C; the exit code.
-fn own_loop(mode: Mode, ratio: f64) -> i32 {
-    install_signal_handlers();
-    // Each pass runs every millisecond and must not fall behind the card's
-    // input lead (3 ms) when the Mac is busy.
+/// Each pass runs every millisecond and must not fall behind the card's
+/// input lead (3 ms) when the Mac is busy.
+fn real_time(sh: &Shared) {
     if let Err(e) = make_thread_real_time(1_000_000, 250_000) {
-        eprintln!("could not make the loop real-time (kern_return {e}); it may fall behind when the Mac is busy");
+        sh.note(format!(
+            "could not make the loop real-time (kern_return {e}); it may fall behind when the Mac is busy"
+        ));
     }
-    let mut card = match Card::own() {
-        Ok(card) => card,
-        Err(e) => {
-            eprintln!("{e}");
-            return 1;
-        }
-    };
-    let mut st = State::default();
-    let mut last_print = Instant::now();
+}
+
+/// The loop thread: runs until Ctrl-C; the exit code.
+fn run_loop(mut card: Card, mode: Mode, ratio: f64, sh: &Shared) -> i32 {
+    let mut st = State::new();
+    real_time(sh);
     let mut complained = false;
     while !STOP.load(Ordering::Relaxed) {
         card.publish_clock(ratio);
-        if step(&card, &mode, &mut st).is_err() {
+        if step(&card, &mode, &mut st, sh).is_err() {
+            // Re-attaching blocks, allocates and makes system calls: do it
+            // on the ordinary policy, then go back to real time.
+            let _ = make_thread_standard();
             match card.reattach() {
                 Ok(()) => {
                     st.restart();
@@ -262,30 +293,62 @@ fn own_loop(mode: Mode, ratio: f64) -> i32 {
                     card.publish_clock(ratio);
                 }
                 Err(e @ AttachError::Busy { .. }) => {
-                    eprintln!("{e}");
+                    sh.note(e.to_string());
                     return 1;
                 }
                 Err(e) => {
                     // Core Audio may be mid-restart: keep trying.
                     if !complained {
-                        eprintln!("waiting for the card: {e}");
+                        sh.note(format!("waiting for the card: {e}"));
                         complained = true;
                     }
                 }
             }
-        }
-        if matches!(mode, Mode::Meter) && last_print.elapsed() >= Duration::from_secs(1) {
-            last_print = Instant::now();
-            let line: Vec<String> = st
-                .peaks
-                .iter()
-                .enumerate()
-                .map(|(c, p)| format!("{}: {p:.1}", c + 1))
-                .collect();
-            println!("peak dBFS  {}", line.join("  "));
-            st.peaks.fill(f64::NEG_INFINITY);
+            real_time(sh);
         }
         std::thread::sleep(Duration::from_millis(1));
     }
     0
+}
+
+/// Owns the card, runs the loop on its own real-time thread until Ctrl-C,
+/// and prints from this one; the exit code.
+fn own_loop(mode: Mode, ratio: f64) -> i32 {
+    install_signal_handlers();
+    let card = match Card::own() {
+        Ok(card) => card,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let meter = matches!(mode, Mode::Meter);
+    let sh = Arc::new(Shared::default());
+    let worker = {
+        let sh = Arc::clone(&sh);
+        std::thread::spawn(move || {
+            let code = run_loop(card, mode, ratio, &sh);
+            sh.done.store(true, Ordering::Release);
+            code
+        })
+    };
+    let mut last_print = Instant::now();
+    while !sh.done.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_millis(20));
+        if let Some(text) = sh.take_note() {
+            eprintln!("{text}");
+        }
+        if meter && last_print.elapsed() >= Duration::from_secs(1) {
+            last_print = Instant::now();
+            let line: Vec<String> = (0..sh.outs.load(Ordering::Relaxed))
+                .map(|c| format!("{}: {:.1}", c + 1, db(sh.peaks.take(c))))
+                .collect();
+            println!("peak dBFS  {}", line.join("  "));
+        }
+    }
+    let code = worker.join().unwrap_or(1);
+    if let Some(text) = sh.take_note() {
+        eprintln!("{text}");
+    }
+    code
 }

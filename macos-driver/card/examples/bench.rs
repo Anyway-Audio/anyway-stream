@@ -431,6 +431,8 @@ struct Shared {
     ins: AtomicU32,
     outs: AtomicU32,
     peaks: [AtomicU32; 256],
+    /// The checker's round trip in frames, u64::MAX before it found one.
+    delay: AtomicU64,
     ev_write: AtomicU64,
     ev: [[AtomicU64; 4]; EVENTS],
     changes: Mutex<Vec<(u64, String)>>,
@@ -559,6 +561,7 @@ unsafe extern "C" fn io_proc(
             sh.exact.fetch_add(n.exact, Relaxed);
             sh.zero.fetch_add(n.zero, Relaxed);
             sh.wrong.fetch_add(n.wrong, Relaxed);
+            sh.delay.store(io.checker.delay.unwrap_or(u64::MAX), Relaxed);
         }
     }
 
@@ -626,7 +629,7 @@ fn args() -> Result<Args, String> {
         Some("loop") => Mode::Loop,
         Some("record") => Mode::Record,
         Some("who") => Mode::Who,
-        _ => return Err("mode must be play, loop or record".into()),
+        _ => return Err("mode must be play, loop, record or who".into()),
     };
     let mut out = Args {
         mode,
@@ -658,7 +661,7 @@ fn main() {
         Ok(a) => a,
         Err(e) => {
             eprintln!(
-                "{e}\nusage: bench play|loop|record [--seconds n] [--buffer frames] [--every n]"
+                "{e}\nusage: bench play|loop|record|who [--seconds n] [--buffer frames] [--every n]"
             );
             std::process::exit(2);
         }
@@ -728,6 +731,7 @@ unsafe fn run(args: Args) {
         ins: AtomicU32::new(0),
         outs: AtomicU32::new(0),
         peaks: [const { AtomicU32::new(0) }; 256],
+        delay: AtomicU64::new(u64::MAX),
         ev_write: AtomicU64::new(0),
         ev: [const { [const { AtomicU64::new(0) }; 4] }; EVENTS],
         changes: Mutex::new(Vec::new()),
@@ -932,10 +936,7 @@ unsafe fn run(args: Args) {
                         n.exact - last.2.exact,
                         n.zero - last.2.zero,
                         n.wrong - last.2.wrong,
-                        (*sh.io.get())
-                            .checker
-                            .delay
-                            .map_or("-".into(), |d| d.to_string()),
+                        delay_text(sh.delay.load(Relaxed), "-"),
                         f64::from_bits(sh.ahead.load(Relaxed)),
                         f64::from_bits(sh.behind.load(Relaxed)),
                     )
@@ -1008,13 +1009,22 @@ unsafe fn run(args: Args) {
         n.exact,
         n.zero,
         n.wrong,
-        (*sh.io.get()).checker.delay.map_or("none".into(), |d| d.to_string()),
+        delay_text(sh.delay.load(Relaxed), "none"),
         sh.ev_write.load(Relaxed),
         total_wake_min as f64 / tps * 1e3,
         total_wake_max as f64 / tps * 1e3,
         missing_at_1s.map_or("?".into(), |v| v.to_string()),
         missing.map_or("?".into(), |v| v.to_string()),
     );
+}
+
+/// The round trip as published by the IO thread, or `none`.
+fn delay_text(d: u64, none: &str) -> String {
+    if d == u64::MAX {
+        none.to_string()
+    } else {
+        d.to_string()
+    }
 }
 
 /// Ids in an object-list property of obj.

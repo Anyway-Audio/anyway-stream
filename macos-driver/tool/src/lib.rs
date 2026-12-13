@@ -1,6 +1,9 @@
 //! Helpers for the bench tool: a test tone, a peak meter, and real-time
 //! scheduling for its loop.
 
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
+
 /// The card's sample rate.
 const RATE: f64 = 48_000.0;
 
@@ -31,12 +34,50 @@ pub fn tone_block(
 /// The highest absolute sample of `channel` in interleaved `samples`, in
 /// dBFS; negative infinity for silence.
 pub fn peak_db(samples: &[f32], channels: usize, channel: usize) -> f64 {
-    let peak = samples
+    db(peak(samples, channels, channel))
+}
+
+/// The highest absolute sample of `channel` in interleaved `samples`.
+pub fn peak(samples: &[f32], channels: usize, channel: usize) -> f32 {
+    samples
         .iter()
         .skip(channel)
         .step_by(channels)
-        .fold(0.0f32, |p, s| p.max(s.abs()));
+        .fold(0.0f32, |p, s| p.max(s.abs()))
+}
+
+/// A peak (0 or more) in dBFS; negative infinity for 0.
+pub fn db(peak: f32) -> f64 {
     20.0 * (peak as f64).log10()
+}
+
+/// The card's most channels each way.
+pub const MAX_CHANNELS: usize = 256;
+
+/// Peaks per channel, raised by one thread and taken by another without
+/// locking or allocating: the real-time loop notes, the printing thread takes.
+pub struct Peaks([AtomicU32; MAX_CHANNELS]);
+
+impl Default for Peaks {
+    fn default() -> Peaks {
+        Peaks([const { AtomicU32::new(0) }; MAX_CHANNELS])
+    }
+}
+
+impl Peaks {
+    /// Raises `channel`'s peak to `peak` (0 or more) if it is higher.
+    /// Channels from MAX_CHANNELS on are ignored.
+    pub fn note(&self, channel: usize, peak: f32) {
+        if let Some(p) = self.0.get(channel) {
+            // For floats of 0 or more, the order of the bits is the order of the values.
+            p.fetch_max(peak.abs().to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// `channel`'s peak since the last take, which starts it again at 0.
+    pub fn take(&self, channel: usize) -> f32 {
+        self.0.get(channel).map_or(0.0, |p| f32::from_bits(p.swap(0, Ordering::Relaxed)))
+    }
 }
 
 /// Mach absolute-time ticks in `ns` nanoseconds, for a timebase of
@@ -51,27 +92,6 @@ fn ns_to_ticks(ns: u64, numer: u32, denom: u32) -> u32 {
 /// measured falling more than 3 ms behind, past the card's input lead, so
 /// the frames it wrote late were never heard. `Err` holds the kern_return_t.
 pub fn make_thread_real_time(period_ns: u64, computation_ns: u64) -> Result<(), i32> {
-    #[repr(C)]
-    struct Timebase {
-        numer: u32,
-        denom: u32,
-    }
-    #[repr(C)]
-    struct TimeConstraint {
-        period: u32,
-        computation: u32,
-        constraint: u32,
-        preemptible: i32,
-    }
-    extern "C" {
-        fn mach_timebase_info(info: *mut Timebase) -> i32;
-        fn mach_thread_self() -> u32;
-        fn mach_port_deallocate(task: u32, name: u32) -> i32;
-        static mach_task_self_: u32;
-        fn thread_policy_set(thread: u32, flavor: u32, info: *mut TimeConstraint, count: u32) -> i32;
-    }
-    const THREAD_TIME_CONSTRAINT_POLICY: u32 = 2;
-    const THREAD_TIME_CONSTRAINT_POLICY_COUNT: u32 = 4;
     let mut tb = Timebase { numer: 0, denom: 0 };
     unsafe { mach_timebase_info(&mut tb) };
     let mut policy = TimeConstraint {
@@ -80,14 +100,48 @@ pub fn make_thread_real_time(period_ns: u64, computation_ns: u64) -> Result<(), 
         constraint: ns_to_ticks(period_ns, tb.numer, tb.denom),
         preemptible: 1,
     };
+    set_policy(
+        THREAD_TIME_CONSTRAINT_POLICY,
+        &mut policy as *mut TimeConstraint as *mut c_void,
+        THREAD_TIME_CONSTRAINT_POLICY_COUNT,
+    )
+}
+
+/// Puts the calling thread back on the ordinary policy, for work that may
+/// block or allocate (re-attaching after a channel change). `Err` holds the
+/// kern_return_t.
+pub fn make_thread_standard() -> Result<(), i32> {
+    const THREAD_STANDARD_POLICY: u32 = 1;
+    let mut none = 0u32;
+    set_policy(THREAD_STANDARD_POLICY, &mut none as *mut u32 as *mut c_void, 0)
+}
+
+#[repr(C)]
+struct Timebase {
+    numer: u32,
+    denom: u32,
+}
+#[repr(C)]
+struct TimeConstraint {
+    period: u32,
+    computation: u32,
+    constraint: u32,
+    preemptible: i32,
+}
+const THREAD_TIME_CONSTRAINT_POLICY: u32 = 2;
+const THREAD_TIME_CONSTRAINT_POLICY_COUNT: u32 = 4;
+extern "C" {
+    fn mach_timebase_info(info: *mut Timebase) -> i32;
+    fn mach_thread_self() -> u32;
+    fn mach_port_deallocate(task: u32, name: u32) -> i32;
+    static mach_task_self_: u32;
+    fn thread_policy_set(thread: u32, flavor: u32, info: *mut c_void, count: u32) -> i32;
+}
+
+fn set_policy(flavor: u32, info: *mut c_void, count: u32) -> Result<(), i32> {
     let st = unsafe {
         let thread = mach_thread_self();
-        let st = thread_policy_set(
-            thread,
-            THREAD_TIME_CONSTRAINT_POLICY,
-            &mut policy,
-            THREAD_TIME_CONSTRAINT_POLICY_COUNT,
-        );
+        let st = thread_policy_set(thread, flavor, info, count);
         mach_port_deallocate(mach_task_self_, thread);
         st
     };
@@ -116,6 +170,32 @@ mod tests {
     fn a_thread_can_be_made_real_time() {
         let r = std::thread::spawn(|| make_thread_real_time(1_000_000, 250_000)).join().unwrap();
         assert_eq!(r, Ok(()));
+    }
+
+    #[test]
+    fn a_real_time_thread_can_go_back_to_standard() {
+        let r = std::thread::spawn(|| {
+            make_thread_real_time(1_000_000, 250_000)?;
+            make_thread_standard()?;
+            make_thread_real_time(1_000_000, 250_000)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(r, Ok(()));
+    }
+
+    #[test]
+    fn peaks_keep_the_highest_until_taken() {
+        let p = Peaks::default();
+        p.note(3, 0.25);
+        p.note(3, 0.5);
+        p.note(3, 0.125);
+        p.note(MAX_CHANNELS, 1.0);
+        assert_eq!(p.take(3), 0.5);
+        assert_eq!(p.take(3), 0.0);
+        assert_eq!(p.take(0), 0.0);
+        assert_eq!(p.take(MAX_CHANNELS), 0.0);
+        assert_eq!(db(p.take(1)), f64::NEG_INFINITY);
     }
 
     #[test]
