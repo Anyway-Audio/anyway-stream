@@ -7,7 +7,7 @@
 //! card following the network's clock.
 //!
 //! The bridge between the card and the network is the library's
-//! (`paradiso_card_bridge::bridge::Bridge`); this is the command around it:
+//! (`paradiso_card_bridge::Bridge`); this is the command around it:
 //! the mapping, the card's size, the browser that finds the streams, the
 //! words, and the status line each second.
 
@@ -24,11 +24,10 @@ use paradiso_card::{AttachError, DEFAULT_INPUT_LEAD};
 
 use crate::card_report::{clocking, noisy_sends_note, stopped_words, told_words, Named, Streams};
 use crate::mapping::{self, Mapping};
-use paradiso_card_bridge::bridge::Bridge;
-use paradiso_card_bridge::main_thread::Told;
-use paradiso_card_bridge::rt::{least_delay, Capacity};
-use paradiso_card_bridge::rules::CardClock;
-use paradiso_card_bridge::state::{BridgeConfig, BridgeError, Event, FeedSpec, SendSpec};
+use paradiso_card_bridge::{
+    least_delay, Bridge, BridgeConfig, BridgeError, Capacity, CardClock, Event, FeedSpec, SendSpec,
+    Told,
+};
 
 /// What the command was given.
 pub struct CardArgs {
@@ -169,20 +168,17 @@ pub fn run(
         !mapping.sends.is_empty(),
         options.grandmaster.then_some(options.priority1),
     );
-    let config = BridgeConfig {
-        interface,
-        domain: options.domain,
-        policy: clocked.policy,
-        clock_id: options.identity.map(|identity| identity.0),
-        capacity: Capacity {
-            feeds: mapping.receives.len(),
-            sends: mapping.sends.len(),
-        },
-        link_offset_ms: args.link_offset_ms,
-        hold_delay: args.hold_delay,
-        lock_wait_secs: clocked.lock_wait_secs,
-        stream_timed_receives: clocked.stream_timed_receives,
+    let capacity = Capacity {
+        feeds: mapping.receives.len(),
+        sends: mapping.sends.len(),
     };
+    let mut config = BridgeConfig::new(interface, clocked.policy, capacity);
+    config.domain = options.domain;
+    config.clock_id = options.identity.map(|identity| identity.0);
+    config.link_offset_ms = args.link_offset_ms;
+    config.hold_delay = args.hold_delay;
+    config.lock_wait_secs = clocked.lock_wait_secs;
+    config.stream_timed_receives = clocked.stream_timed_receives;
     // Said once, after the first look that found no lock; Ctrl-C gives the
     // wait up.
     let seconds = config.lock_wait_secs;
@@ -224,7 +220,7 @@ pub fn run(
         CardClock::Mac => {
             eprintln!("Free-running: the card and the sends on this Mac's clock{later}.")
         }
-        CardClock::Stream => {}
+        _ => {}
     }
 
     let result = bridge_run(&bridge, interface, &lookup, &mapping, &args);
@@ -257,13 +253,9 @@ fn bridge_run(
 ) -> Started {
     let mut streams = Streams::default();
     for map in &mapping.sends {
-        let spec = SendSpec {
-            name: map.name.clone(),
-            destination: map.destination,
-            port: map.port.unwrap_or(5004),
-            outputs: map.outputs(),
-            session_id: None,
-        };
+        let mut spec = SendSpec::new(map.name.clone(), map.outputs());
+        spec.destination = map.destination;
+        spec.port = map.port.unwrap_or(5004);
         let id = match bridge.add_send(spec) {
             Ok(id) => id,
             Err(error) => return Started::Refused(bridge_words(error)),
@@ -290,13 +282,10 @@ fn bridge_run(
     };
     for receive in &mapping.receives {
         let first = receive.channels.first as u16 - 1;
-        let spec = FeedSpec {
-            name: receive.stream.clone(),
-            description: None,
-            map: (first..first + receive.channels.size() as u16)
-                .map(Some)
-                .collect(),
-        };
+        let map = (first..first + receive.channels.size() as u16)
+            .map(Some)
+            .collect();
+        let spec = FeedSpec::new(receive.stream.clone(), map);
         match bridge.add_feed(spec) {
             Ok(id) => streams
                 .feeds
@@ -315,7 +304,8 @@ fn say_events(bridge: &Bridge, streams: &Streams, said: &mut HashSet<u32>) -> Op
         let told = match event {
             Event::Told(told) => told,
             Event::Stopped(stopped) => return Some(stopped_words(&stopped)),
-            Event::CardStale | Event::Reattached => continue,
+            // The card going stale and coming back, and anything else.
+            _ => continue,
         };
         match told {
             Told::TookPtp { .. } => said.clear(),
@@ -447,8 +437,7 @@ mod tests {
 
     #[test]
     fn the_bridges_refusals_read_as_they_did_before_they_had_their_own_kinds() {
-        use paradiso_card_bridge::rules::Stopped;
-        use paradiso_card_bridge::state::BridgeThread;
+        use paradiso_card_bridge::{BridgeThread, Stopped};
         // In the system's or the card's own words.
         for text in ["no route to host", "kAudioHardwareIllegalOperationError"] {
             assert_eq!(bridge_words(BridgeError::Card(text.into())), text);

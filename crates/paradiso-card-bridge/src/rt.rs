@@ -89,7 +89,7 @@ use crate::rules::{after_reattach, card_idle, AfterStale, Reattached};
 /// ([`crate::line::CardIo::output_lag`]):
 /// the output lag and two packets, so the history was read that far a tick
 /// before. 144 on the Mac's card.
-pub const fn send_behind(output_lag: u32) -> i64 {
+pub(crate) const fn send_behind(output_lag: u32) -> i64 {
     output_lag as i64 + 96
 }
 
@@ -117,7 +117,9 @@ const MAX_CHANNELS: usize = 256;
 /// receive slots (a feed each) and `sends` send slots.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Capacity {
+    /// Feeds at once.
     pub feeds: usize,
+    /// Sends at once.
     pub sends: usize,
 }
 
@@ -130,7 +132,7 @@ pub struct Capacity {
 /// handing back every send and their list. Should it fill all the same (the
 /// main thread stalled), the real-time thread keeps what it cannot hand
 /// back and takes no command until it has (see [`HandBack`]).
-pub fn queue_sizes(capacity: Capacity) -> (usize, usize) {
+pub(crate) fn queue_sizes(capacity: Capacity) -> (usize, usize) {
     let slots = capacity.feeds + capacity.sends;
     let commands = 2 * slots + 8;
     (commands, 2 * commands + slots + 8)
@@ -138,7 +140,7 @@ pub fn queue_sizes(capacity: Capacity) -> (usize, usize) {
 
 /// Commands for the real-time thread the queue has no room for yet: sent
 /// on later passes, in order, and never dropped.
-pub struct Outbox<S = SendSlot> {
+pub(crate) struct Outbox<S = SendSlot> {
     pending: VecDeque<ToEngine<S>>,
 }
 
@@ -149,18 +151,18 @@ impl<S> Default for Outbox<S> {
 }
 
 impl<S> Outbox<S> {
-    pub fn new() -> Outbox<S> {
+    pub(crate) fn new() -> Outbox<S> {
         Outbox {
             pending: VecDeque::new(),
         }
     }
 
-    pub fn push(&mut self, command: ToEngine<S>) {
+    pub(crate) fn push(&mut self, command: ToEngine<S>) {
         self.pending.push_back(command);
     }
 
     /// Sends what the queue has room for, oldest first.
-    pub fn flush(&mut self, to: &SyncSender<ToEngine<S>>) {
+    pub(crate) fn flush(&mut self, to: &SyncSender<ToEngine<S>>) {
         while let Some(command) = self.pending.pop_front() {
             match to.try_send(command) {
                 Ok(()) => {}
@@ -194,7 +196,7 @@ extern "C" {
 }
 
 #[cfg(target_os = "macos")]
-pub fn timebase() -> (u32, u32) {
+pub(crate) fn timebase() -> (u32, u32) {
     *TIMEBASE.get_or_init(|| {
         let mut tb = Timebase { numer: 0, denom: 0 };
         // SAFETY: writes one Timebase.
@@ -224,7 +226,7 @@ fn ns_to_ticks(ns: i64, (numer, denom): (u32, u32)) -> u64 {
 /// writing it rather than spin; a read that gave up is taken as the last
 /// good one, whose line the card runs on until the next. (A give-up read
 /// as all zeros would put the card at frame 0 and unlock the line.)
-pub struct RtCard {
+pub(crate) struct RtCard {
     card: Card,
     last: Cell<CardTime>,
 }
@@ -232,7 +234,7 @@ pub struct RtCard {
 #[cfg(target_os = "macos")]
 impl RtCard {
     /// Off the real-time thread: reads the card's time the patient way.
-    pub fn new(card: Card) -> RtCard {
+    pub(crate) fn new(card: Card) -> RtCard {
         let last = Cell::new(card.time());
         RtCard { card, last }
     }
@@ -250,7 +252,7 @@ impl RtCard {
 
 #[cfg(target_os = "macos")]
 /// A card that can be attached again after it changed.
-pub trait Reattach {
+pub(crate) trait Reattach {
     /// Attaches again; gives the counts, or why not.
     fn reattach(&mut self) -> Reattached;
 }
@@ -330,7 +332,7 @@ impl CardIo for RtCard {
 // ------------------------------------------------------- the real-time side
 
 /// What times the card, on the real-time thread.
-pub enum Clock {
+pub(crate) enum Clock {
     /// No clock: the card is left on this Mac's clock and inputs are silent.
     None,
     /// A model that never changes: this Mac's own clock.
@@ -344,7 +346,7 @@ pub enum Clock {
 
 /// From the main thread to the real-time one. `S` is a send (a type of
 /// the tests' own there).
-pub enum ToEngine<S = SendSlot> {
+pub(crate) enum ToEngine<S = SendSlot> {
     /// Put this feed on the card for receive `slot` (replacing any it had,
     /// which is handed back). The inputs its map names are taken from every
     /// other slot's feed. A slot past the capacity hands the feed back.
@@ -371,7 +373,7 @@ pub enum ToEngine<S = SendSlot> {
 /// sends are looked at (see [`Main::take_back`](crate::main_thread::Main::take_back)); the rest is carried only so
 /// the main thread frees it.
 #[allow(dead_code)]
-pub enum Returned<S = SendSlot> {
+pub(crate) enum Returned<S = SendSlot> {
     Feed(InputFeed),
     Clock(Clock),
     /// The list a [`ToEngine::Sends`] came in, emptied of what was taken.
@@ -386,7 +388,7 @@ pub enum Returned<S = SendSlot> {
 
 /// Why the real-time thread let a send go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LetGo {
+pub(crate) enum LetGo {
     /// By a command for its slot ([`ToEngine::Send`] replacing it,
     /// [`ToEngine::Unsend`]), or never taken (its slot past the capacity):
     /// to be withdrawn at once.
@@ -404,13 +406,13 @@ pub enum LetGo {
 /// or every send and their list), and the engine takes a command only
 /// while it keeps nothing ([`HandBack::ready`]), so keeping never
 /// allocates.
-pub struct HandBack<S = SendSlot> {
+pub(crate) struct HandBack<S = SendSlot> {
     back: SyncSender<Returned<S>>,
     kept: VecDeque<Returned<S>>,
 }
 
 impl<S> HandBack<S> {
-    pub fn new(back: SyncSender<Returned<S>>, capacity: Capacity) -> HandBack<S> {
+    pub(crate) fn new(back: SyncSender<Returned<S>>, capacity: Capacity) -> HandBack<S> {
         HandBack {
             back,
             kept: VecDeque::with_capacity(capacity.feeds.max(capacity.sends) + 2),
@@ -418,7 +420,7 @@ impl<S> HandBack<S> {
     }
 
     /// Hands `item` back, or keeps it when the queue is full (or gone).
-    pub fn give(&mut self, item: Returned<S>) {
+    pub(crate) fn give(&mut self, item: Returned<S>) {
         // Behind what it keeps, so that the order holds.
         if !self.kept.is_empty() {
             self.kept.push_back(item);
@@ -433,7 +435,7 @@ impl<S> HandBack<S> {
 
     /// Hands back what it kept, as far as the queue has room; then whether
     /// it keeps nothing, so another command may be taken.
-    pub fn ready(&mut self) -> bool {
+    pub(crate) fn ready(&mut self) -> bool {
         while let Some(item) = self.kept.pop_front() {
             match self.back.try_send(item) {
                 Ok(()) => {}
@@ -449,64 +451,64 @@ impl<S> HandBack<S> {
 
 /// One send's counters.
 #[derive(Default)]
-pub struct SendCounters {
-    pub sent: AtomicU64,
+pub(crate) struct SendCounters {
+    pub(crate) sent: AtomicU64,
     /// The loudest sample since the main thread last took it, as f32 bits.
-    pub peak: AtomicU32,
+    pub(crate) peak: AtomicU32,
     /// Packets sent without (all of) the card's audio, in all: while the
     /// card settles, or cut before the card's output was read.
-    pub silent: AtomicU64,
+    pub(crate) silent: AtomicU64,
     /// The media frame of the latest packet cut (on the real-time thread):
     /// how far a send that catches up may go ([`Engine::send_all`]).
-    pub last_cut: AtomicI64,
+    pub(crate) last_cut: AtomicI64,
 }
 
 /// What the real-time thread tells the main thread.
-pub struct Shared {
+pub(crate) struct Shared {
     /// 0 no clock, 1 settling, 2 locked.
-    pub line_state: AtomicU8,
-    pub resyncs: AtomicU64,
-    pub input_missing: AtomicU64,
+    pub(crate) line_state: AtomicU8,
+    pub(crate) resyncs: AtomicU64,
+    pub(crate) input_missing: AtomicU64,
     /// The least input lead, in frames, since the main thread last took it;
     /// i64::MAX when nothing was written.
-    pub lead_min: AtomicI64,
-    pub too_wide: AtomicU64,
-    pub waiting_for_card: AtomicBool,
+    pub(crate) lead_min: AtomicI64,
+    pub(crate) too_wide: AtomicU64,
+    pub(crate) waiting_for_card: AtomicBool,
     /// The card's clock is not moving: on a plug-in without the idle ticker,
     /// no program is using it (see [`card_idle`]).
-    pub card_idle: AtomicBool,
+    pub(crate) card_idle: AtomicBool,
     /// Each receive slot's loudest sample put on the card, as f32 bits.
-    pub receive_peaks: Vec<AtomicU32>,
+    pub(crate) receive_peaks: Vec<AtomicU32>,
     /// Each send slot's counters.
-    pub sends: Vec<SendCounters>,
-    pub realtime_refused: AtomicBool,
+    pub(crate) sends: Vec<SendCounters>,
+    pub(crate) realtime_refused: AtomicBool,
     /// Set by the main thread: stop.
-    pub stop: AtomicBool,
+    pub(crate) stop: AtomicBool,
     /// Why the real-time thread stopped by itself: 0 it did not, 1 busy,
     /// 2 resized.
-    pub stopped: AtomicU8,
-    pub stopped_pid: AtomicU32,
+    pub(crate) stopped: AtomicU8,
+    pub(crate) stopped_pid: AtomicU32,
     /// (inputs << 32 | outputs) of a card resized under the command.
-    pub stopped_counts: AtomicU64,
+    pub(crate) stopped_counts: AtomicU64,
     /// (inputs << 32 | outputs): what the feeds and sends needed when the
     /// card was resized below it.
-    pub stopped_needs: AtomicU64,
+    pub(crate) stopped_needs: AtomicU64,
     /// Set by the main thread: the card inputs the feeds need (the highest
     /// a feed's map names, plus one). Read when the card is attached again.
-    pub needs_inputs: AtomicU32,
+    pub(crate) needs_inputs: AtomicU32,
     /// Set by the main thread: the card outputs the sends need.
-    pub needs_outputs: AtomicU32,
+    pub(crate) needs_outputs: AtomicU32,
     /// (inputs << 32 | outputs): the card's channels now.
-    pub channels: AtomicU64,
+    pub(crate) channels: AtomicU64,
     /// Times the card was attached again after it changed.
-    pub reattaches: AtomicU64,
+    pub(crate) reattaches: AtomicU64,
     /// The card's output lag ([`crate::line::CardIo::output_lag`]) as the
     /// real-time thread last read it: for the main thread's primes.
-    pub output_lag: AtomicU32,
+    pub(crate) output_lag: AtomicU32,
 }
 
 impl Shared {
-    pub fn new(capacity: Capacity) -> Shared {
+    pub(crate) fn new(capacity: Capacity) -> Shared {
         Shared {
             line_state: AtomicU8::new(0),
             resyncs: AtomicU64::new(0),
@@ -534,26 +536,26 @@ impl Shared {
     }
 
     /// Notes the card's (inputs, outputs).
-    pub fn set_channels(&self, (inputs, outputs): (usize, usize)) {
+    pub(crate) fn set_channels(&self, (inputs, outputs): (usize, usize)) {
         let packed = ((inputs as u64) << 32) | (outputs as u64 & 0xffff_ffff);
         self.channels.store(packed, Ordering::Relaxed);
     }
 
     /// The card's (inputs, outputs), as last noted.
-    pub fn channels(&self) -> (usize, usize) {
+    pub(crate) fn channels(&self) -> (usize, usize) {
         let packed = self.channels.load(Ordering::Relaxed);
         ((packed >> 32) as usize, (packed & 0xffff_ffff) as usize)
     }
 
     /// Notes the card's (inputs, outputs) the feeds and sends need; the
     /// real-time thread stops if the card is attached again with fewer.
-    pub fn set_needs(&self, (inputs, outputs): (u32, u32)) {
+    pub(crate) fn set_needs(&self, (inputs, outputs): (u32, u32)) {
         self.needs_inputs.store(inputs, Ordering::Relaxed);
         self.needs_outputs.store(outputs, Ordering::Relaxed);
     }
 
     /// The card's (inputs, outputs) the feeds and sends need, as last noted.
-    pub fn needs(&self) -> (u32, u32) {
+    pub(crate) fn needs(&self) -> (u32, u32) {
         (
             self.needs_inputs.load(Ordering::Relaxed),
             self.needs_outputs.load(Ordering::Relaxed),
@@ -561,7 +563,7 @@ impl Shared {
     }
 
     /// Why the real-time thread stopped by itself, if it did.
-    pub fn stopped(&self) -> Option<Stopped> {
+    pub(crate) fn stopped(&self) -> Option<Stopped> {
         match self.stopped.load(Ordering::Acquire) {
             1 => Some(Stopped::Busy(self.stopped_pid.load(Ordering::Relaxed))),
             2 => {
@@ -605,7 +607,7 @@ fn raise_peak(peak: &AtomicU32, value: f32) {
     }
 }
 
-pub fn take_peak(peak: &AtomicU32) -> f32 {
+pub(crate) fn take_peak(peak: &AtomicU32) -> f32 {
     f32::from_bits(peak.swap(0, Ordering::Relaxed))
 }
 
@@ -614,7 +616,7 @@ pub fn take_peak(peak: &AtomicU32) -> f32 {
 /// allocated in [`Engine::new`]; after that nothing it does allocates, locks,
 /// formats or prints. (The send sessions it drives are the library's: see
 /// the module's comment.) `S` is a send (a type of the tests' own there).
-pub struct Engine<C: CardIo, S = SendSlot> {
+pub(crate) struct Engine<C: CardIo, S = SendSlot> {
     card: C,
     line: Line,
     clock: Clock,
@@ -646,7 +648,12 @@ pub struct Engine<C: CardIo, S = SendSlot> {
 
 #[cfg(target_os = "macos")]
 impl<C: CardIo, S> Engine<C, S> {
-    pub fn new(card: C, clock: Clock, capacity: Capacity, shared: Arc<Shared>) -> Engine<C, S> {
+    pub(crate) fn new(
+        card: C,
+        clock: Clock,
+        capacity: Capacity,
+        shared: Arc<Shared>,
+    ) -> Engine<C, S> {
         let (input_lead, output_lag) = (card.input_lead(), card.output_lag());
         shared.output_lag.store(output_lag, Ordering::Relaxed);
         Engine {
@@ -673,7 +680,7 @@ impl<C: CardIo, S> Engine<C, S> {
     /// Carries out one command from the main thread. It hands back at most
     /// the old clock and every feed on the card, or every send and their
     /// list: no more than a [`HandBack`] made for this capacity can keep.
-    pub fn command(&mut self, command: ToEngine<S>, back: &mut HandBack<S>) {
+    pub(crate) fn command(&mut self, command: ToEngine<S>, back: &mut HandBack<S>) {
         match command {
             ToEngine::Feed { slot, feed } => self.feed(slot, feed, back),
             ToEngine::Unfeed(slot) => self.unfeed(slot, back),
@@ -827,7 +834,7 @@ impl<C: CardIo, S> Engine<C, S> {
     /// own tick ([`CardIo::tick`]) first, whatever the clock, then publishes
     /// the card's clock, writes its inputs (once locked) and reads its
     /// outputs.
-    pub fn tick(&mut self, now: i64) -> Result<(), Stale> {
+    pub(crate) fn tick(&mut self, now: i64) -> Result<(), Stale> {
         self.card.tick(now.max(0) as u64);
         let state = match self.model() {
             None => {
@@ -932,7 +939,7 @@ impl<C: CardIo, S> Engine<C, S> {
     /// After the card was attached again (off the real-time thread): settle
     /// again, write and read from the card's present, and take the card's
     /// lead and lag afresh.
-    pub fn reattached(&mut self) {
+    pub(crate) fn reattached(&mut self) {
         self.line.unlock();
         self.next_in = None;
         self.next_out = None;
@@ -944,6 +951,7 @@ impl<C: CardIo, S> Engine<C, S> {
     }
 
     /// What a send's packets are cut from: the card's output history.
+    #[cfg(test)]
     fn cutter<'a>(&'a self, counters: &'a SendCounters) -> Cutter<'a> {
         Cutter {
             line: &self.line,
@@ -955,7 +963,8 @@ impl<C: CardIo, S> Engine<C, S> {
 
     /// The source of one send's packets: the card outputs `outputs` names
     /// (from 0), in its order, from the card's output history.
-    pub fn cut<'a>(&'a self, outputs: &'a [u16], counters: &'a SendCounters) -> Cut<'a> {
+    #[cfg(test)]
+    pub(crate) fn cut<'a>(&'a self, outputs: &'a [u16], counters: &'a SendCounters) -> Cut<'a> {
         self.cutter(counters).cut(outputs)
     }
 }
@@ -963,7 +972,7 @@ impl<C: CardIo, S> Engine<C, S> {
 #[cfg(target_os = "macos")]
 /// The card's output history as one send's packets are cut from it, with
 /// that send's counters; [`Cutter::cut`] names the outputs.
-pub struct Cutter<'a> {
+pub(crate) struct Cutter<'a> {
     line: &'a Line,
     history: &'a OutputHistory,
     /// [`send_behind`] the card's output lag.
@@ -975,7 +984,7 @@ pub struct Cutter<'a> {
 impl<'a> Cutter<'a> {
     /// The source of the packets of a send of the card outputs `outputs`
     /// names (from 0), in its order: allocates nothing.
-    pub fn cut<'b>(&self, outputs: &'b [u16]) -> Cut<'b>
+    pub(crate) fn cut<'b>(&self, outputs: &'b [u16]) -> Cut<'b>
     where
         'a: 'b,
     {
@@ -991,7 +1000,7 @@ impl<'a> Cutter<'a> {
 
 #[cfg(target_os = "macos")]
 /// Cuts a send's packets from the card's output history.
-pub struct Cut<'a> {
+pub(crate) struct Cut<'a> {
     line: &'a Line,
     history: &'a OutputHistory,
     send_behind: i64,
@@ -1042,7 +1051,7 @@ const PACKET_NS: i64 = PACKET * 1_000_000_000 / paradiso::send_session::SAMPLE_R
 /// four passes late is back on time in the first pass, the burst is at most
 /// five packets (5 ms of audio, every one already due), and the pass's own
 /// cost stays a few sends' worth.
-pub const MOST_CATCH_UP: usize = 4;
+pub(crate) const MOST_CATCH_UP: usize = 4;
 
 #[cfg(target_os = "macos")]
 /// Whether the card's output history (read up to card frame `next_out`,
@@ -1058,16 +1067,16 @@ fn history_holds(line: &Line, next_out: Option<u64>, frame: i64, send_behind: i6
 #[cfg(target_os = "macos")]
 /// What one call of [`Sending::send_next`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SendProgress {
+pub(crate) struct SendProgress {
     /// How many packets the send has sent.
-    pub sent: u64,
+    pub(crate) sent: u64,
     /// How long after it was due the packet left (0 for none sent).
-    pub late_ns: i64,
+    pub(crate) late_ns: i64,
 }
 
 #[cfg(target_os = "macos")]
 /// A send as the real-time loop drives it.
-pub trait Sending {
+pub(crate) trait Sending {
     /// Sends its next packet once it is due, cut by `cutter` from the card
     /// outputs it names ([`Cutter::cut`]; the first send of a pass waits
     /// for its packet's time); gives how many it has sent, and how late
@@ -1078,7 +1087,7 @@ pub trait Sending {
 #[cfg(target_os = "macos")]
 impl<C: CardIo, S: Sending> Engine<C, S> {
     /// Whether any slot holds a send.
-    pub fn sending(&self) -> bool {
+    pub(crate) fn sending(&self) -> bool {
         self.sends.iter().any(Option::is_some)
     }
 
@@ -1092,7 +1101,7 @@ impl<C: CardIo, S: Sending> Engine<C, S> {
     /// sends a packet before its time, and a loop that ran late as a whole
     /// (a stall, when even the history is behind) sends one packet a send
     /// a pass as before, never silence it would not have sent.
-    pub fn send_all(&mut self) {
+    pub(crate) fn send_all(&mut self) {
         for (send, counters) in self.sends.iter_mut().zip(&self.shared.sends) {
             let Some(send) = send else {
                 continue;
@@ -1133,7 +1142,7 @@ impl Sending for SendSlot {
 /// One send on the real-time thread.
 // Its outputs are read by the real-time loop, which is macOS only.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub struct SendSlot {
+pub(crate) struct SendSlot {
     session: SendSession,
     /// Stream channel k carries card output `outputs[k]` (from 0).
     /// Allocated on the main thread; the slot goes back there to be
@@ -1144,7 +1153,7 @@ pub struct SendSlot {
 impl SendSlot {
     /// `session`, sending the card's outputs `outputs` names (from 0), in
     /// its order; as many as the session has channels.
-    pub fn new(session: SendSession, outputs: Box<[u16]>) -> SendSlot {
+    pub(crate) fn new(session: SendSession, outputs: Box<[u16]>) -> SendSlot {
         SendSlot { session, outputs }
     }
 }
@@ -1205,7 +1214,7 @@ fn enter_real_time(shared: &Shared) {
 
 #[cfg(target_os = "macos")]
 /// The time the real-time loop is paced by: the host's clock, or a test's.
-pub trait Pace {
+pub(crate) trait Pace {
     /// Local nanoseconds now.
     fn now(&self) -> i64;
     /// Waits until local time `at` (not at all once it has passed).
@@ -1232,12 +1241,12 @@ impl Pace for HostTime {
 /// waits for the next millisecond of its own (`next_tick`). With sends, each
 /// sends what is due: the first waits for its packet's time, and the rest
 /// are due by then, since every send reaches the engine primed (see
-/// [`Prime`](crate::main_thread::Prime)): a send whose first packet were
+/// [`Prime`]): a send whose first packet were
 /// timed here would hold the pass until the end of the packet after the
 /// next, three milliseconds after the last tick, past the card's input lead.
 /// A send taken a pass or more after its prime starts that many packets
 /// behind; it catches up without waiting ([`Engine::send_all`]).
-pub fn pace_and_tick<C: CardIo, S: Sending>(
+pub(crate) fn pace_and_tick<C: CardIo, S: Sending>(
     engine: &mut Engine<C, S>,
     time: &impl Pace,
     next_tick: &mut i64,
@@ -1261,7 +1270,7 @@ pub fn pace_and_tick<C: CardIo, S: Sending>(
 /// starts. Sends are dropped here, after it leaves real-time scheduling, so
 /// their announcements are withdrawn; the engine, holding the card and the
 /// feeds, is handed back to be dropped by the caller.
-pub fn run_engine(
+pub(crate) fn run_engine(
     mut engine: Engine<RtCard>,
     sends: Vec<SendSlot>,
     commands: Receiver<ToEngine>,

@@ -1082,7 +1082,7 @@ survived would be a second writer of the card time.
 
 **What moved.** The bridge between the card and the network left the
 `paradiso card` command and became a library, `crates/paradiso-card-bridge`
-(`paradiso_card_bridge::bridge::Bridge`). It holds the real-time thread (one
+(`paradiso_card_bridge::Bridge`). It holds the real-time thread (one
 pass a millisecond: the line that keeps the network's media clock a whole
 number of frames from the card's frame count, the card's inputs written, its
 outputs read, the sends cut), the main thread (each receive looked after, the

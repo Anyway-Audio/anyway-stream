@@ -59,7 +59,7 @@ const RESIZE_NS: i64 = 5_000_000_000;
 /// the order `spec.outputs` names them, on `model`, under `ptp` if given;
 /// gives it and its description. The list of outputs it carries is
 /// allocated here, off the real-time thread, and dropped off it.
-pub fn open_send(
+pub(crate) fn open_send(
     interface: Ipv4Addr,
     domain: u8,
     ptp: Option<Arc<PtpService>>,
@@ -299,7 +299,10 @@ impl Owned {
     }
 
     /// Settles the card's clock as `config.policy` says (waiting for a PTP
-    /// lock as [`lock_wait`] says, the heartbeat kept up meanwhile) and
+    /// lock where the policy waits, for up to `config.lock_wait_secs`
+    /// (under [`ClockPolicy::Ptp`] it looks at least once; under
+    /// [`ClockPolicy::PtpOrStream`] not at all for 0), the heartbeat kept
+    /// up meanwhile) and
     /// starts the bridge's threads, with room for `config.capacity`. No
     /// feed or send yet. [`Owned::start_watching`] with a wait never given
     /// up.

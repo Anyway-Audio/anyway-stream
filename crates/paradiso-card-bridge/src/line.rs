@@ -2,25 +2,28 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The bridge between the network's clock and the card's frame count.
-//!
-//! The card has one clock, its frame count. [`Line`] keeps the network's
-//! media clock (frames since the PTP epoch, at 48 kHz) a fixed whole number
-//! of frames from that count once the card has settled on the network's
-//! rate, and publishes the line the card should follow. [`assemble_inputs`]
-//! puts received streams on the card's input by card frame, and
-//! [`OutputHistory`] keeps what the card played so packets can be cut from
-//! it by card frame.
-//!
-//! Everything here but [`Line::new`], [`InputFeed::span`] and
-//! [`OutputHistory::new`] runs on a real-time thread: no allocation, locks,
-//! formatting or printing.
+//! What the bridge needs of a sound card ([`CardIo`]), for the cards of
+//! other systems than the Mac's.
+
+// The bridge between the network's clock and the card's frame count.
+//
+// The card has one clock, its frame count. `Line` keeps the network's
+// media clock (frames since the PTP epoch, at 48 kHz) a fixed whole number
+// of frames from that count once the card has settled on the network's
+// rate, and publishes the line the card should follow. `assemble_inputs`
+// puts received streams on the card's input by card frame, and
+// `OutputHistory` keeps what the card played so packets can be cut from
+// it by card frame.
+//
+// Everything here but `Line::new`, `InputFeed::span` and
+// `OutputHistory::new` runs on a real-time thread: no allocation, locks,
+// formatting or printing.
 
 use paradiso::clock::{ClockModel, MediaClock};
 use paradiso::ring::RingReader;
 
-/// What the bridge needs of the card; `paradiso_card::Card` implements it in
-/// the card command, tests use a fake.
+/// What the bridge needs of the card: the Mac's card implements it inside
+/// this crate (on `paradiso_card::Card`), tests use a fake.
 ///
 /// Every method is called on the real-time thread (but for
 /// [`CardIo::input_lead`] and [`CardIo::output_lag`], which are read when the
@@ -49,7 +52,12 @@ pub trait CardIo {
     /// Card frame `frame` should fall at host time `local_ns` (the
     /// library's local clock), running at `ratio`.
     fn publish_line(&self, local_ns: i64, frame: f64, ratio: f64);
+    /// Writes the card's inputs from card frame `frame` on: `samples`
+    /// interleaved, as many channels wide as the card has inputs.
     fn write_input(&self, frame: u64, samples: &[f32]) -> Result<(), Stale>;
+    /// Reads the card's outputs from card frame `frame` on into `out`,
+    /// interleaved, as many channels wide as the card has outputs; gives
+    /// how many frames were real (the rest silence).
     fn read_output(&self, frame: u64, out: &mut [f32]) -> Result<usize, Stale>;
 }
 
@@ -59,7 +67,7 @@ pub trait CardIo {
 pub struct Stale;
 
 /// The rate the line rises at: one card frame per media frame, at 48 kHz.
-pub const RATE: f64 = 48_000.0;
+pub(crate) const RATE: f64 = 48_000.0;
 /// The media clock the line counts in: frames since the PTP epoch.
 const MEDIA: MediaClock = MediaClock {
     sample_rate: 48_000,
@@ -67,12 +75,12 @@ const MEDIA: MediaClock = MediaClock {
 };
 
 /// How close, in ppm, the card's measured rate must stay to the model's.
-pub const SETTLED_PPM: f64 = 1.0;
+pub(crate) const SETTLED_PPM: f64 = 1.0;
 /// How long, in seconds, it must stay that close before the offset is fixed.
-pub const SETTLED_SECS: f64 = 1.0;
+pub(crate) const SETTLED_SECS: f64 = 1.0;
 /// How far, in frames, the card may stray from the locked line before the
 /// offset is chosen again.
-pub const RESYNC_FRAMES: f64 = 48.0;
+pub(crate) const RESYNC_FRAMES: f64 = 48.0;
 
 /// The card's rate is measured over at least this long a window of local
 /// time: 1 ppm over a second is 0.048 frames, well above what reading the
@@ -85,7 +93,7 @@ const READINGS: usize = (MEASURE_NS / READING_NS) as usize + 2;
 
 /// Whether the card has settled on the clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LineState {
+pub(crate) enum LineState {
     /// The card's rate is still moving toward the network's: no offset yet,
     /// and no audio.
     Settling,
@@ -102,7 +110,7 @@ pub enum LineState {
 /// never chase a phase error (which it closes at only 4.8 frames a second).
 /// Once locked it publishes the fixed line: card frame = media position at
 /// that local time less the offset, at ratio 1 + the model's drift.
-pub struct Line {
+pub(crate) struct Line {
     /// Some once locked.
     offset: Option<i64>,
     resyncs: u64,
@@ -123,7 +131,7 @@ impl Default for Line {
 }
 
 impl Line {
-    pub fn new() -> Line {
+    pub(crate) fn new() -> Line {
         Line {
             offset: None,
             resyncs: 0,
@@ -147,7 +155,12 @@ impl Line {
     /// number is no reading: the line settles (counting one resync if it was
     /// locked), publishes nothing and measures nothing until the card reads
     /// again.
-    pub fn tick(&mut self, card: &dyn CardIo, model: &ClockModel, now_local_ns: i64) -> LineState {
+    pub(crate) fn tick(
+        &mut self,
+        card: &dyn CardIo,
+        model: &ClockModel,
+        now_local_ns: i64,
+    ) -> LineState {
         let ratio = 1.0 + model.drift;
         let card_now = card.frame_at(now_local_ns);
         if !card_now.is_finite() {
@@ -215,7 +228,7 @@ impl Line {
     }
 
     /// The clock source changed: settle again. Counts a resync.
-    pub fn unlock(&mut self) {
+    pub(crate) fn unlock(&mut self) {
         self.offset = None;
         self.held = 0;
         self.newest = 0;
@@ -224,36 +237,36 @@ impl Line {
     }
 
     /// How many times the offset was given up.
-    pub fn resyncs(&self) -> u64 {
+    pub(crate) fn resyncs(&self) -> u64 {
         self.resyncs
     }
 
     /// The card frame of a media frame; None while settling.
-    pub fn card_frame(&self, media_frame: i64) -> Option<i64> {
+    pub(crate) fn card_frame(&self, media_frame: i64) -> Option<i64> {
         self.offset.map(|offset| media_frame - offset)
     }
 
     /// The media frame of a card frame; None while settling.
-    pub fn media_frame(&self, card_frame: i64) -> Option<i64> {
+    pub(crate) fn media_frame(&self, card_frame: i64) -> Option<i64> {
         self.offset.map(|offset| card_frame + offset)
     }
 }
 
 /// A stream channel patched to no card input.
-pub const NO_INPUT: u16 = u16::MAX;
+pub(crate) const NO_INPUT: u16 = u16::MAX;
 
 /// One receive's place on the card.
-pub struct InputFeed {
+pub(crate) struct InputFeed {
     /// One entry per stream channel: the card input it lands on, from 0,
     /// or [`NO_INPUT`]. Allocated off the real-time thread, and changed
     /// there only in place.
-    pub map: Box<[u16]>,
+    pub(crate) map: Box<[u16]>,
     /// The receive's ring, by RTP timestamp, as wide as `map`.
-    pub reader: RingReader,
+    pub(crate) reader: RingReader,
     /// The stream's media clock (its `mediaclk:direct=` offset).
-    pub media: MediaClock,
+    pub(crate) media: MediaClock,
     /// How far behind the media clock the stream is read, in frames.
-    pub delay_frames: u32,
+    pub(crate) delay_frames: u32,
 }
 
 impl InputFeed {
@@ -261,7 +274,8 @@ impl InputFeed {
     /// from `first_channel` (from 0) on, in order. Off the real-time thread:
     /// it allocates the map. An input past what a map entry can name is
     /// taken as one past the card, so the feed writes nothing.
-    pub fn span(
+    #[cfg(test)]
+    pub(crate) fn span(
         first_channel: usize,
         channels: usize,
         reader: RingReader,
@@ -283,7 +297,7 @@ impl InputFeed {
     }
 
     /// Whether every input it names is on a card of `card_inputs` inputs.
-    pub fn fits(&self, card_inputs: usize) -> bool {
+    pub(crate) fn fits(&self, card_inputs: usize) -> bool {
         self.map
             .iter()
             .all(|&input| input == NO_INPUT || (input as usize) < card_inputs)
@@ -303,7 +317,7 @@ impl InputFeed {
 
     /// The loudest sample it put on `block` (`card_inputs` wide); 0 for a
     /// feed that does not fit the card.
-    pub fn peak(&self, block: &[f32], card_inputs: usize) -> f32 {
+    pub(crate) fn peak(&self, block: &[f32], card_inputs: usize) -> f32 {
         if card_inputs == 0 || !self.fits(card_inputs) {
             return 0.0;
         }
@@ -332,7 +346,7 @@ impl InputFeed {
 /// one of their frames.
 // The real-time thread's pieces, passed apart so that none is borrowed twice.
 #[allow(clippy::too_many_arguments)]
-pub fn assemble_inputs(
+pub(crate) fn assemble_inputs(
     line: &Line,
     feeds: &mut [InputFeed],
     card_inputs: usize,
@@ -393,11 +407,11 @@ pub fn assemble_inputs(
 }
 
 /// Frames of the card's output an [`OutputHistory`] holds: 200 ms.
-pub const HISTORY_FRAMES: usize = 9_600;
+pub(crate) const HISTORY_FRAMES: usize = 9_600;
 
 /// The card's recent output, kept so that packets can be cut from it by
 /// card frame. Its memory is allocated once, in [`OutputHistory::new`].
-pub struct OutputHistory {
+pub(crate) struct OutputHistory {
     /// [`HISTORY_FRAMES`] frames at up to `max_channels`; frame `f` at slot
     /// `f % HISTORY_FRAMES`, `channels` wide.
     samples: Vec<f32>,
@@ -410,7 +424,7 @@ pub struct OutputHistory {
 }
 
 impl OutputHistory {
-    pub fn new(max_channels: usize) -> OutputHistory {
+    pub(crate) fn new(max_channels: usize) -> OutputHistory {
         OutputHistory {
             samples: vec![0.0; HISTORY_FRAMES * max_channels],
             max_channels,
@@ -424,7 +438,7 @@ impl OutputHistory {
     /// `first_frame` on. A push that does not follow the last one, or at
     /// another width, restarts: what was held before is gone. A width the
     /// history cannot hold leaves it holding nothing.
-    pub fn push(&mut self, first_frame: u64, channels: usize, samples: &[f32]) {
+    pub(crate) fn push(&mut self, first_frame: u64, channels: usize, samples: &[f32]) {
         if channels == 0 || channels > self.max_channels {
             self.channels = 0;
             return;
@@ -457,7 +471,8 @@ impl OutputHistory {
     /// are channels the output does not have; returns how many frames were
     /// real. An `out` shorter than `frames` frames is filled as far as it
     /// goes.
-    pub fn take(
+    #[cfg(test)]
+    pub(crate) fn take(
         &self,
         frame: i64,
         frames: usize,
@@ -501,7 +516,13 @@ impl OutputHistory {
     /// names a channel the output does not have; returns how many frames
     /// were real. An `out` shorter than `frames` frames is filled as far
     /// as it goes.
-    pub fn take_each(&self, frame: i64, frames: usize, outputs: &[u16], out: &mut [f32]) -> usize {
+    pub(crate) fn take_each(
+        &self,
+        frame: i64,
+        frames: usize,
+        outputs: &[u16],
+        out: &mut [f32],
+    ) -> usize {
         let n = outputs.len();
         if n == 0 {
             return 0;
