@@ -10,6 +10,7 @@
 mod card;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod card_report;
+mod delivery_report;
 #[cfg(target_os = "macos")]
 mod mac_card;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -952,6 +953,20 @@ fn receive(
     let mut peak = 0f32;
     let mut frames_written = 0u64;
     let mut last = session.stats();
+    // What the sound card was given, exactly (see `paradiso::delivery`):
+    // the totals each interval, and the runs of silence as they end.
+    let played_rate = player.as_ref().map_or(0, |p| p.device_rate());
+    let mut dropouts = player.as_ref().map(|p| {
+        delivery_report::DropoutWatch::new(&p.stats.delivery_log(), local_now_ns(), played_rate)
+    });
+    let mut last_report_ns = local_now_ns();
+    let totals = |player: &Option<audio::Player>| delivery_report::Totals {
+        played: player
+            .as_ref()
+            .map(|p| delivery_report::Played::of(&p.stats.delivery())),
+        packets: delivery_report::Packets::of(&session.counts()),
+    };
+    let mut last_totals = totals(&player);
     let mut last_gaps = 0u64;
     let mut last_faded = 0u64;
     let mut last_raises = 0u64;
@@ -993,6 +1008,11 @@ fn receive(
     let card_delay_grows = stream_timed && link_offset_ms.is_none();
 
     while !stopped() && local_now_ns() < until {
+        // Every pass (at most a few ms apart), not once a second: the log
+        // of runs holds 64.
+        if let Some(watch) = &mut dropouts {
+            watch.drain(|line| eprintln!("{line}"));
+        }
         let current = clock.clock();
         held = current.or(held);
         let block = match (&card, held) {
@@ -1156,9 +1176,12 @@ fn receive(
                 Some(player) => player.stats.underrun_frames(),
                 None => reader.underrun_frames(),
             };
+            // Appended after everything the line always said.
+            let now_totals = totals(&player);
+            let delivered = delivery_report::interval_text(&last_totals, &now_totals, played_rate);
             println!(
                 "{timed} | {} pkt/s  lost {}  late {}  reordered {} | arrival jitter {:.3} ms | \
-                 transit {transit} | gaps {:.1} ms | peak {level}{card}{others}{fades}{recording}",
+                 transit {transit} | gaps {:.1} ms | peak {level}{card}{others}{fades}{recording}{delivered}",
                 stats.packets - last.packets,
                 stats.lost,
                 stats.too_late,
@@ -1166,6 +1189,8 @@ fn receive(
                 stats.jitter_ns / 1e6,
                 frames_to_ms((gaps - last_gaps) as f64),
             );
+            last_totals = now_totals;
+            last_report_ns = now;
             if let Some(line) = quiet.second(stats.packets - last.packets) {
                 eprintln!("{line}");
             }
@@ -1194,6 +1219,25 @@ fn receive(
     if last_faded > 0 {
         eprintln!("{last_faded} gaps in the audio played were faded at their edges.");
     }
+    // The dropouts not yet said, the part of a second since the last
+    // status line, then the totals.
+    let final_totals = totals(&player);
+    if let Some(watch) = &mut dropouts {
+        watch.drain(|line| eprintln!("{line}"));
+    }
+    println!(
+        "{}",
+        delivery_report::last_interval_text(
+            &last_totals,
+            &final_totals,
+            played_rate,
+            (local_now_ns() - last_report_ns) as f64 / 1e9
+        )
+    );
+    eprintln!(
+        "{}",
+        delivery_report::summary_text(&final_totals, played_rate)
+    );
     if let Some(wav) = wav {
         wav.finish()?;
     }

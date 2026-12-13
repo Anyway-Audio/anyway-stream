@@ -105,11 +105,16 @@ meaning):
   announcement and the description are written into buffers made by
   `open` (sized for the largest description the stream can have; one that
   would not fit is not announced and is counted, `announcement_overflows`),
-  the clock is read with `PtpService::try_clock`, and the grandmaster is
-  read from a value a thread of the session's own keeps up to date (one
-  look at the service a second, 64 KiB of stack, interim; a grandmaster
-  change is seen up to two seconds after it happens, and `open` can fail
-  if the thread cannot be started). Its documentation lists the system calls it
+  the clock is read with `PtpService::try_clock`, and the grandmaster with
+  the new `PtpService::try_status_snapshot`, on every packet: the
+  service's own threads publish it (a `StatusSnapshot`: grandmaster,
+  domain, locked, serving, generation) in a lock-free snapshot at the end
+  of each pass that changes it, so a grandmaster change is seen about 3 ms
+  after it happens (derived: the timer's 2 ms pass and a 1 ms packet),
+  where it was up to two seconds. A session starts no thread of its own
+  now (the interim `paradiso-grandmaster` thread, one per session with a
+  clock service, is gone), and `open` no longer fails for a thread. Its
+  documentation lists the system calls it
   makes. `SendSession::announced` counts announcements. New:
   `StreamInfo::write_sdp`, `sap::write_header`, `sap::set_deletion`,
   `sap::id_hash_of_bytes`, `sap::HEADER_LEN`.
@@ -259,6 +264,46 @@ For a user of the `paradiso` command:
   works again (`Reading from the network works again.`), or the receiving
   thread has ended (`The receiving thread has stopped; no more packets
   will arrive.`), on standard error. It read none of this before.
+- `paradiso receive` says what was really played, from the library's
+  exact counts (`PlayerStats::delivery`, `silence_runs`, and
+  `ReceiveSession::counts`; see the `delivery` module's "Counting
+  dropouts"). Nothing the status line said is changed or moved: this is
+  added at its end, each second, as ` | played audio 925.0 ms, silence
+  75.0 ms (packets missing 65.0 ms, packets late 10.0 ms) | dropouts of 20
+  ms or more 1 (65.0 ms) | packets lost 2 late 1 duplicate 4 | sender
+  restarts 1`: the audio and the silence given to the sound card in that
+  interval, the silence split by cause (only causes with some), silence
+  under way (`, silence under way 7.0 ms`, when a run has not ended), the
+  dropouts that ended (runs of silence of at least the library's
+  threshold, 20 ms, not counting start-up silence) with their total time,
+  and the packets the receiver counted lost, late and duplicate and the
+  sender restarts, as differences over the interval (the old `lost` and
+  `late` of the line stay totals). A run of silence is counted whole in
+  the interval where it ends, so one line can show more silence than the
+  interval is long (a 3 s dropout ending in a 1 s interval shows 3000
+  ms). The lost figure is signed: the receiver's `lost` goes down when a
+  packet counted lost turns up late, so an interval can say `lost -2`;
+  the figures of the lines and the last line add up to the totals. The
+  playing part is left out when nothing is played (no `--play`); the
+  packet part is always there. On standard error, each dropout gets a
+  line as soon as it ends (the log of runs is read on every pass of the
+  loop, not once a second), `Dropout at 12.500 s: 45.0 ms of silence,
+  packets missing.`, the time in seconds since the loop that reports
+  began, not since playing began (the cause is one of `not started`,
+  `packets missing`, `packets late`, `playout jumped`, `sender
+  restarted`, `stopped`), and `N runs of silence were not listed: ...` if
+  the log was overwritten before it was read (the counts still include
+  them). At exit, a last line for the part of an interval since the last
+  status line (`Last 0.4 s | played audio ...`), on standard output, then
+  a line of totals on standard error: `Played: 58.0 s of audio and 2.0 s
+  of silence (...); 2 dropouts of 20 ms or more, 1850.0 ms in all; packets
+  9 lost, 3 late, 0 duplicate; sender 1 restart.` A run of silence still
+  under way at exit (the sender stopped, and the command ended later) is
+  counted in it, as `stopped`, and as a dropout if it is one, said so:
+  `... 10000.0 ms in all (1 still under way at exit); ...`. Without a
+  sound card the line is `Counted: packets ...`. The status line has no
+  documented format in this README before this; there is no
+  machine-readable mode. New: `Player::device_rate` in `paradiso-audio`.
 - Documentation: `net::link_kind` on macOS has now been run with Wi-Fi
   alone and with the wired adapter alone (see `docs/STATUS.md`); tethers,
   tunnels, bridges and built-in Ethernet are still untried.
