@@ -251,3 +251,40 @@ fn every_property_answers() {
     let mut out = 0u8;
     assert_eq!(unsafe { (card.iface().is_settable)(card.drv, 9, 0, &addr("lnam", "glob", 0), &mut out) }, BAD_OBJECT);
 }
+
+const BAD_SIZE: OSStatus = fcc(b"!siz") as i32;
+
+/// get_data with a caller-chosen buffer: (status, bytes written).
+unsafe fn get_raw(card: &Card, obj: u32, a: &Addr, size: u32, out: *mut c_void) -> (OSStatus, u32) {
+    let mut got = 0u32;
+    let st = (card.iface().get_data)(card.drv, obj, 0, a, 0, std::ptr::null(), size, &mut got, out);
+    (st, got)
+}
+
+#[test]
+fn empty_property_needs_no_buffer() {
+    let _turn = serial();
+    let card = Card::start();
+    for (obj, sel) in [(1, "box#"), (1, "clk#"), (2, "ctrl")] {
+        let r = unsafe { get_raw(&card, obj, &addr(sel, "glob", 0), 0, std::ptr::null_mut()) };
+        assert_eq!(r, (0, 0), "{sel}");
+    }
+    // A property with bytes to write still needs somewhere to put them.
+    let r = unsafe { get_raw(&card, 2, &addr("livn", "glob", 0), 4, std::ptr::null_mut()) };
+    assert_ne!(r.0, 0);
+}
+
+#[test]
+fn short_buffer_is_bad_size_for_a_scalar_not_a_list() {
+    let _turn = serial();
+    let card = Card::start();
+    let mut buf = [0u8; 8];
+    for (obj, sel) in [(2, "livn"), (2, "nsrt"), (3, "sfmt")] {
+        let r = unsafe { get_raw(&card, obj, &addr(sel, "glob", 0), 2, buf.as_mut_ptr() as _) };
+        assert_eq!(r.0, BAD_SIZE, "{sel}");
+    }
+    // A list gives the part that fits.
+    let r = unsafe { get_raw(&card, 2, &addr("stm#", "glob", 0), 4, buf.as_mut_ptr() as _) };
+    assert_eq!(r, (0, 4));
+    assert_eq!(u32::from_ne_bytes(buf[..4].try_into().unwrap()), 3);
+}

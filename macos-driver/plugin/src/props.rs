@@ -160,6 +160,15 @@ pub fn value(obj: u32, addr: &Addr, qualifier: Option<&str>, s: &Snapshot) -> Op
     }
 }
 
+/// Whether a property's value is a list, of which a short buffer gets the
+/// part that fits. Every other value must fit whole.
+pub fn is_list(addr: &Addr) -> bool {
+    matches!(
+        &addr.sel.to_be_bytes(),
+        b"ownd" | b"dev#" | b"box#" | b"clk#" | b"stm#" | b"ctrl" | b"nsr#" | b"cust" | b"sfma" | b"pfta"
+    )
+}
+
 /// Whether a property the object has may be set.
 pub fn settable(obj: u32, addr: &Addr) -> bool {
     obj == DEVICE && addr.sel == SEL_CHANNELS

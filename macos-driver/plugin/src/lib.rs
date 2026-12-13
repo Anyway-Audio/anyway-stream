@@ -176,20 +176,32 @@ unsafe extern "C" fn get_data(
     if !known(obj) {
         return BAD_OBJECT;
     }
-    if a.is_null() || out_size.is_null() || out.is_null() {
+    if a.is_null() || out_size.is_null() {
         return UNKNOWN_PROPERTY;
     }
     let q = uid_qualifier(&*a, qsize, qual);
     match props::value(obj, &*a, q.as_deref(), &state::snapshot()) {
         Some(Val::Bytes(b)) => {
-            // A shorter buffer gets the first part, as Core Audio expects for lists.
+            // A shorter buffer gets the first part of a list, as Core Audio
+            // expects; any other value must fit whole.
+            if b.len() > in_size as usize && !props::is_list(&*a) {
+                return BAD_SIZE;
+            }
             let n = b.len().min(in_size as usize);
-            std::ptr::copy_nonoverlapping(b.as_ptr(), out as *mut u8, n);
+            if n > 0 {
+                if out.is_null() {
+                    return UNKNOWN_PROPERTY;
+                }
+                std::ptr::copy_nonoverlapping(b.as_ptr(), out as *mut u8, n);
+            }
             *out_size = n as u32;
         }
         Some(Val::Text(v)) => {
             if (in_size as usize) < size_of::<*const c_void>() {
                 return BAD_SIZE;
+            }
+            if out.is_null() {
+                return UNKNOWN_PROPERTY;
             }
             *(out as *mut *const c_void) = cfstr(&v);
             *out_size = size_of::<*const c_void>() as u32;
