@@ -41,7 +41,229 @@ What changed in 0.1.0-alpha.4, for a user of the library:
   down to the device on Linux.
 - `PtpService::domain`; `CaptureReader` is `Clone`.
 
-What changes in the next version, for a user of the `paradiso` command:
+Changes since 0.1.0-alpha.4, not yet published.
+
+For a user of the library, receiving (nothing is removed or changed in
+meaning):
+
+- `delivery`: a playout counts every device frame it hands to the card
+  once, as audio or as silence, whatever the block size and however far
+  ahead the resampler reads, and logs each run of silence with its start
+  (device frame, local time, stream timestamp), its length in device
+  frames, how many of its stream frames had come (late) and how many were
+  missing when it ended, and a cause: not started, packets missing,
+  packets late, playout jumped, sender restarted, stopped. The totals
+  count the runs of at least 20 ms (or a threshold the host sets), and
+  the stream frames that came after they were played as silence. The
+  audio thread writes it without a lock or an allocation; the last 64
+  runs are kept, and a reader that falls behind is told how many it
+  missed. `Playout::delivery`, `render_timed`, `deliver_silence`,
+  `end_silence` and `with_long_run_threshold`; for a feed,
+  `PlayerStats::delivery`, `silence_runs` and `delivery_log`. How to
+  count dropouts from it is in the `delivery` module's documentation.
+- `receiver::ReceiveCounts`: loss told from a sender's restart (new SSRC,
+  new sequence base, timestamps that jump; an outage of any length is
+  loss), stragglers of the stream before a restart, duplicates, resets,
+  and packets kept that came after their audio was played.
+  `ReceiveSession::counts` and `counts_reader` read them without the lock
+  the receiving thread takes for each packet; `stats` still works and
+  takes it.
+- `ReceiverStats::lost` and `reordered` are counted as before, which is
+  wrong across a sender restart (a jump of the sequence numbers counts up
+  to 32,767 lost, or, backwards, every packet as reordered and the loss as
+  0) and for duplicates; their documentation now says so.
+  `PlayerStats::underrun_frames` is, as before, frames read before they
+  arrived, not frames played as silence; `gaps` counts runs, not time.
+- `playout::FrameSource` has five new methods, each with a default, so a
+  source that has only `read_frames` builds and plays as before (its
+  frames all count as audio). The ring has `RingReader::read_marked`,
+  `arrivals`, `arrived_late_frames`, `mark_played` and `restarts`, and
+  `RingWriter::note_restart`, `note_late` and `played`.
+  `Receiver::reset` now counts as a restart.
+
+Behaviour change, `net::link_kind`: it now says `Wired` only on evidence,
+and `Unknown` where it said `Wired` before for every interface on Linux
+that is not, or is not built on, a real network card: loopback, tunnels
+and VPNs (tun, WireGuard, PPP), tap, veth and dummy devices, bridges with
+no ports or with any virtual port (container and VM bridges), bonds with
+no members, VLANs on any of these, and phone tethers on `rndis_host` or
+`ipheth`, Thunderbolt host-to-host links (`thunderbolt-net`), WWAN
+modems (`qmi_wwan`, or any interface whose DEVTYPE is `wwan`), USB gadget
+and Bluetooth links (a heuristic: a tether on `cdc_ether` still reads
+`Wired`); DEVTYPE `wlan` reads `Wireless`. On
+macOS it says `Wired` only for an `en` interface of the Ethernet media
+type; a bridge (the Thunderbolt Bridge too), `utun`, `awdl`, `llw`, `ap`,
+`anpi` and any interface reporting no media read `Unknown` (by reasoning,
+not yet run on a Mac). A host that refuses to send on a link that is not
+wired now refuses these.
+
+For a user of the library, sending (nothing is removed or changed in
+meaning):
+
+- `SendSession::send_next` allocates and frees nothing and takes no lock
+  that another thread can hold, once the first packet has gone: the SAP
+  announcement and the description are written into buffers made by
+  `open` (sized for the largest description the stream can have; one that
+  would not fit is not announced and is counted, `announcement_overflows`),
+  the clock is read with `PtpService::try_clock`, and the grandmaster with
+  the new `PtpService::try_status_snapshot`, on every packet: the
+  service's own threads publish it (a `StatusSnapshot`: grandmaster,
+  domain, locked, serving, generation) in a lock-free snapshot at the end
+  of each pass that changes it, so a grandmaster change is seen about 3 ms
+  after it happens (derived: the timer's 2 ms pass and a 1 ms packet),
+  where it was up to two seconds. A session starts no thread of its own
+  now (the interim `paradiso-grandmaster` thread, one per session with a
+  clock service, is gone), and `open` no longer fails for a thread. Its
+  documentation lists the system calls it
+  makes. `SendSession::announced` counts announcements. New:
+  `StreamInfo::write_sdp`, `sap::write_header`, `sap::set_deletion`,
+  `sap::id_hash_of_bytes`, `sap::HEADER_LEN`.
+- The session version in a stream's `o=` line rises with every open of the
+  same session (same id from the same address) in a process and with each
+  change of grandmaster (above every version another open stream of the
+  session announced, too), and the SAP message id hash, made from the
+  description, changes with it. Two opens in the same second announced
+  the same version before (a receiver that caches by version could take
+  the second for the first); now they are one apart. The first version of
+  a session in a process is, as before, the TAI time in whole seconds;
+  after it, versions are unique for a session in a process and strictly
+  rising (each taken by one atomic add, so an open and a grandmaster
+  change cannot share one), and none is below a version this process has
+  announced and forgotten, even if the system clock is set back.
+
+For a contributor, testing: the tests that send real multicast
+(`crates/paradiso/tests/sessions.rs`, and one in `receive_session.rs`) used
+the first network interface with an address, and so sent announcements and
+audio to 239.69.250.x on a real network. They now use the loopback
+interface, after checking that multicast works there (else they print
+`skipped: set PARADISO_TEST_INTERFACE` and return), or the interface whose
+IPv4 address is in `PARADISO_TEST_INTERFACE`; see
+`docs/hardware-testing.md`. `a_stream_is_withdrawn_once_however_it_ends`
+no longer depends on its first packet being sent on time (see the commit).
+
+For a user of the library, PTP (serving when alone):
+
+- Breaking: `ordinary_clock::ClockConfig` and `ClockStatus` are
+  non-exhaustive. Make a `ClockConfig` with `ClockConfig::last_resort`
+  (priority 255/255, for serving only when nothing else does),
+  `ClockConfig::preferred(domain, identity, priority1, priority2)` or
+  `ClockConfig::follow_only`, then change fields. New fields:
+  `utc_offset_valid` (whether currentUtcOffsetValid is announced) and
+  `sequence_seed`. `ClockStatus` gains `generation` (up by one on each
+  step of the time given) and `not_serving`, with `serving()`.
+- `OrdinaryClock::events(&mut cursor)`: `PtpEvent`s (serving, following,
+  locked, master lost, slewing, time stepped, not serving), numbered and
+  timed. Yielding to a master within 1 ms (`SLEW_LIMIT_NS`) slews at
+  100 ppm (`SLEW_RATE`); beyond, the time steps once.
+- Breaking: `proto::ptp::PtpError` is non-exhaustive, with
+  `TimestampOutOfRange` for a used timestamp past `MAX_SECONDS`.
+- Behaviour: a clock listens 6 s before serving; a better master must
+  qualify (two Announces within four of its intervals, judged by the
+  longest of its stated, our own and its recent measured intervals)
+  before a serving clock yields (a follower switches on its first
+  Announce, as before); masters time out as before (four stated
+  intervals, at least 6 s), or later if the largest of their last four
+  measured gaps is longer (a dead master can then be held up to 64 s,
+  see the limits), and a qualified clock still announcing is followed
+  at once; a clock that could serve and has lost its master
+  waits before serving while a better clock heard lately may still be
+  there (`NotServing::HeardBetterClock`, up to 64 s); Announces 255 or more
+  steps removed are ignored; a clock that hears a twin using its
+  identity stops serving while it hears it. Limits are listed on
+  `ClockConfig::last_resort`.
+- `ordinary_clock::NotServing` gains `Wireless` and `UnknownLink`, and
+  `ptp_service::Serve` (`Never`, `IfAlone`, `Prefer { priority1 }`) says
+  whether a clock may serve: serving when alone only on a link
+  `net::link_kind` reads as wired, by preference or when alone.
+- `ptp_service::PtpConfig` (made with `PtpConfig::serve_if_alone`,
+  `follow` or `prefer(domain, priority1)`; fields `domain`, `serve`,
+  `identity`, `own_time`; non-exhaustive) and
+  `PtpService::start_with(interface, config)`. The link's kind is read
+  once, at start; a link that refuses serving leaves a clock that
+  follows, and `PtpService::status` says why in `not_serving`
+  (`Wireless`, `UnknownLink`; `FollowOnly` for `Serve::Never`). A clock
+  of last resort takes an identity unique to the run unless given one (a
+  preferred clock still takes the card's), so two programs on one card do
+  not clash. It serves the system's TAI by default (`own_time` to give
+  another), and announces the UTC offset as valid only when the kernel
+  says the system clock is synchronised (Linux with glibc, macOS).
+- `PtpService::events(&mut cursor)`: the clock's `PtpEvent`s, as
+  `OrdinaryClock::events` gives them.
+- `PtpService::link()`: the link's kind as read at start.
+- `ClockStatus::follow_ups_withheld`: Syncs a service sent with no
+  Follow_Up because the send call took over 200 µs, which would have put
+  up to half of it into a follower's time (a two-step follower discards
+  such a Sync).
+- Behaviour, for any service: unicast replies leave with a time to live
+  of 1, as multicast does, and an identity made up for a run is marked
+  locally administered (and never a group address).
+- `PtpService::start` and `PtpOptions` are unchanged in meaning: a
+  `grandmaster` clock still serves at its `priority1` on any link,
+  announces the UTC offset as valid, and takes the card's identity.
+- Behaviour, for any clock that serves: a Delay_Req sent to this machine's
+  own address (a hybrid follower's) is answered by unicast to its sender;
+  one sent to the group is answered to the group, as before.
+- Tests: `tests/ptp_master.rs` runs a serving and a following process on
+  loopback (built with the `test-hooks` feature, which is for this
+  crate's tests only; ignored; `PARADISO_PTP_TESTS=1 cargo test -p
+  paradiso --features test-hooks --test ptp_master -- --ignored`): lock,
+  offset, takeover without a step, and one yield to a better clock. CI's
+  Linux job runs them.
+
+For a user of `paradiso-dns` (additive; not yet used by anything here,
+and not yet run against a real network):
+
+- `browser::Browser`: a sans-IO DNS-SD browser (RFC 6762/6763) over
+  IPv4. It browses service types (and subtypes) on interfaces, resolves
+  each instance's SRV, TXT and A records, refreshes them by their TTL,
+  and reports `Found`, `Updated` and `Lost`. Time is passed in and
+  packets are handed out, so the host owns sockets and timers. Every
+  table and queue is bounded by `BrowseLimits` (3.46 MB at the
+  defaults, 54 KB with `small()`), and senders cannot hold the
+  resolution places. Not done: the RFC 6762 SHOULDs §7.3 (duplicate
+  question suppression) and §10.5 (passive observation of failures),
+  §10.4 (reconfirmation), IPv6/AAAA.
+  The new `sd` module has `ServiceType`, `IfIndex`, `Transmit` and the
+  mDNS port and group.
+- `responder::Responder`: a sans-IO multicast DNS responder for DNS-SD
+  services (RFC 6762/6763) over IPv4. It probes and defends the host
+  name and each instance name, renames on a conflict, announces,
+  answers (with additional records, NSEC, known-answer suppression,
+  QU and legacy unicast), and says goodbye (`withdraw`, `shutdown`).
+  Unicast replies are rate limited against reflection; conflicts are
+  paced by RFC 6762 §8.1 and a long-window rule per name. Every queue
+  is bounded by `ResponderLimits` (428 432 bytes at the defaults,
+  30 768 with `small()`), and no packet, limit or time makes it panic.
+  One stated departure from RFC 6762 §9: a name it holds stays answered
+  while a conflicting record is checked with fresh probes, and is given
+  up only if they are contested, so that a forged packet a second
+  cannot silence a host. Not done: RFC 6762 §7.3/§7.4 (duplicate
+  question and answer suppression), §7.2 in part, QU probes, §8.4's
+  update rate (the caller's), §17 fragmentation, several subtypes per
+  service, IPv6/AAAA.
+
+For a user of the `paradiso` command:
+
+- `paradiso ptp`, `receive` and `send` now serve PTP time when they hear
+  no master, as a clock of last resort (priority 255/255, which any
+  configured clock outranks), on a wired link only: they listen 6 s,
+  then serve the system's TAI, and yield to any real master that
+  appears. `--no-serve` makes them only follow, as before. On Wi-Fi, or
+  a link whose kind is not known, they only follow and say why.
+  `--grandmaster` is now refused on Wi-Fi and on a link not known to be
+  wired (it follows instead), and its clock announces the UTC offset as
+  valid only when the system clock is synchronised. `card` is unchanged
+  (its own session starts its PTP) and refuses `--no-serve`.
+- The PTP line that `paradiso ptp` prints each second, and that `receive`
+  and `send` print on locking, ends with what this machine does, in
+  brackets: `(serving)`, `(following; serves if the master goes)`,
+  `(serves if no master is heard)`, or `(not serving: <why>)` /
+  `(following; not serving: <why>)`, the reasons being `--no-serve
+  given`, `the interface is on Wi-Fi`, `the interface is not known to be
+  wired (it is loopback, a tunnel or VPN, ...)`, `no interface holds this
+  address...`, an identity clash, or a better clock heard lately. While waiting for a lock, `PTP: listening
+  for a master...` says `(not serving: <why>)` when it will not serve.
+  The line `send` repeats each second, and `card`'s, are unchanged.
 
 - `paradiso discover` counts RAVENNA sessions by name and device address
   (two devices that list one name count twice, and one withdrawing leaves
@@ -58,6 +280,46 @@ What changes in the next version, for a user of the `paradiso` command:
   works again (`Reading from the network works again.`), or the receiving
   thread has ended (`The receiving thread has stopped; no more packets
   will arrive.`), on standard error. It read none of this before.
+- `paradiso receive` says what was really played, from the library's
+  exact counts (`PlayerStats::delivery`, `silence_runs`, and
+  `ReceiveSession::counts`; see the `delivery` module's "Counting
+  dropouts"). Nothing the status line said is changed or moved: this is
+  added at its end, each second, as ` | played audio 925.0 ms, silence
+  75.0 ms (packets missing 65.0 ms, packets late 10.0 ms) | dropouts of 20
+  ms or more 1 (65.0 ms) | packets lost 2 late 1 duplicate 4 | sender
+  restarts 1`: the audio and the silence given to the sound card in that
+  interval, the silence split by cause (only causes with some), silence
+  under way (`, silence under way 7.0 ms`, when a run has not ended), the
+  dropouts that ended (runs of silence of at least the library's
+  threshold, 20 ms, not counting start-up silence) with their total time,
+  and the packets the receiver counted lost, late and duplicate and the
+  sender restarts, as differences over the interval (the old `lost` and
+  `late` of the line stay totals). A run of silence is counted whole in
+  the interval where it ends, so one line can show more silence than the
+  interval is long (a 3 s dropout ending in a 1 s interval shows 3000
+  ms). The lost figure is signed: the receiver's `lost` goes down when a
+  packet counted lost turns up late, so an interval can say `lost -2`;
+  the figures of the lines and the last line add up to the totals. The
+  playing part is left out when nothing is played (no `--play`); the
+  packet part is always there. On standard error, each dropout gets a
+  line as soon as it ends (the log of runs is read on every pass of the
+  loop, not once a second), `Dropout at 12.500 s: 45.0 ms of silence,
+  packets missing.`, the time in seconds since the loop that reports
+  began, not since playing began (the cause is one of `not started`,
+  `packets missing`, `packets late`, `playout jumped`, `sender
+  restarted`, `stopped`), and `N runs of silence were not listed: ...` if
+  the log was overwritten before it was read (the counts still include
+  them). At exit, a last line for the part of an interval since the last
+  status line (`Last 0.4 s | played audio ...`), on standard output, then
+  a line of totals on standard error: `Played: 58.0 s of audio and 2.0 s
+  of silence (...); 2 dropouts of 20 ms or more, 1850.0 ms in all; packets
+  9 lost, 3 late, 0 duplicate; sender 1 restart.` A run of silence still
+  under way at exit (the sender stopped, and the command ended later) is
+  counted in it, as `stopped`, and as a dropout if it is one, said so:
+  `... 10000.0 ms in all (1 still under way at exit); ...`. Without a
+  sound card the line is `Counted: packets ...`. The status line has no
+  documented format in this README before this; there is no
+  machine-readable mode. New: `Player::device_rate` in `paradiso-audio`.
 - Documentation: `net::link_kind` on macOS has now been run with Wi-Fi
   alone and with the wired adapter alone (see `docs/STATUS.md`); tethers,
   tunnels, bridges and built-in Ethernet are still untried.

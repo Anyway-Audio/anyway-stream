@@ -106,18 +106,44 @@ impl<'a> SapPacket<'a> {
     }
 }
 
+/// The bytes before the SDP in an IPv4 announcement written by this
+/// crate: the four of the header, the origin, and the payload type
+/// ("application/sdp", ended by a zero byte).
+pub const HEADER_LEN: usize = 4 + 4 + SDP_MIME.len() + 1;
+
+/// Writes the first [`HEADER_LEN`] bytes of an announcement (or deletion)
+/// of the session whose description will follow them, into `out`.
+///
+/// # Panics
+///
+/// If `out` is shorter than [`HEADER_LEN`].
+pub fn write_header(out: &mut [u8], deletion: bool, id_hash: u16, origin: Ipv4Addr) {
+    out[0] = 0x20 | if deletion { 0x04 } else { 0 };
+    out[1] = 0;
+    out[2..4].copy_from_slice(&id_hash.to_be_bytes());
+    out[4..8].copy_from_slice(&origin.octets());
+    out[8..8 + SDP_MIME.len()].copy_from_slice(SDP_MIME.as_bytes());
+    out[HEADER_LEN - 1] = 0;
+}
+
+/// Turns the announcement in `packet` (as [`write_header`] made it) into a
+/// deletion of the same session, or back: for a withdrawal that is sent
+/// from the buffer the announcement was, with no copy.
+///
+/// # Panics
+///
+/// If `packet` is empty.
+pub fn set_deletion(packet: &mut [u8], deletion: bool) {
+    packet[0] = (packet[0] & !0x04) | if deletion { 0x04 } else { 0 };
+}
+
 /// Builds an announcement (or deletion) carrying `payload` as SDP.
 ///
 /// For a deletion, send the description being withdrawn, as Dante devices
 /// do; Dante Controller ignores a deletion that carries only the `o=` line.
 pub fn write(deletion: bool, id_hash: u16, origin: Ipv4Addr, payload: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + SDP_MIME.len() + 1 + payload.len());
-    out.push(0x20 | if deletion { 0x04 } else { 0 });
-    out.push(0);
-    out.extend_from_slice(&id_hash.to_be_bytes());
-    out.extend_from_slice(&origin.octets());
-    out.extend_from_slice(SDP_MIME.as_bytes());
-    out.push(0);
+    let mut out = vec![0; HEADER_LEN];
+    write_header(&mut out, deletion, id_hash, origin);
     out.extend_from_slice(payload.as_bytes());
     out
 }
@@ -125,8 +151,13 @@ pub fn write(deletion: bool, id_hash: u16, origin: Ipv4Addr, payload: &str) -> V
 /// A 16-bit hash of a session description, never zero, for the message
 /// identifier field. It changes whenever the description changes.
 pub fn id_hash(sdp: &str) -> u16 {
+    id_hash_of_bytes(sdp.as_bytes())
+}
+
+/// [`id_hash`] of a description held as bytes.
+pub fn id_hash_of_bytes(sdp: &[u8]) -> u16 {
     let mut hash: u32 = 0x811c_9dc5;
-    for byte in sdp.bytes() {
+    for byte in sdp.iter().copied() {
         hash ^= byte as u32;
         hash = hash.wrapping_mul(0x0100_0193);
     }

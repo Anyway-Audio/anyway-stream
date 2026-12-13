@@ -37,6 +37,8 @@ through a pull request, what it has in flight. Last updated 2026-12-13.
 | Paradiso | #42 `docs-and-pins` | exact pins; README and hardware notes brought up to date | CI running |
 | Paradiso | #44 `card-overnight` | Mac card: its clock runs with no program open (installed and measured on the bench Mac), command hardening, safer `install.sh` | open, ready for review |
 | Paradiso | #45 `card-bridge` (draft, on top of #44) | new crate `paradiso-card-bridge`: the card command's bridge as a library a host drives, feeds and sends added and removed while running; the plug-in's version property | 6 of 8 tasks done; the command moves onto it next |
+| Paradiso | `receive-silence` (local) | exact receive reporting for Cielo: what each feed played, runs of silence with start and cause, loss told from restarts, read without the receiver's lock; additive, for the release after 0.1.0-alpha.4 | written, reviewed, fixed and tested; not pushed |
+| Paradiso | `ptp-service` (local) | PTP serve-when-alone, tasks 5-7: the link's kind decides whether to serve, `PtpService::start_with` and events, unicast Delay_Resp, `--no-serve`, a two-process test | reviewed and approved; pushed, no pull request yet |
 | Paradiso | `linux-card` (local) | `paradiso card` on Linux, tasks 1 and 4 of the plan below | being written |
 | Cielo | #8 `ci-and-pins` | CI, sign-off check, exact pins; first build on Linux passed | CI running |
 | Primo Mobile | #9 `ci` | CI running `scripts/check.sh`, sign-off check | CI running |
@@ -135,6 +137,37 @@ on `link_kind` for those. To run it again:
 
     cargo test -p paradiso --lib link_kind_of_every_interface -- --ignored --nocapture
 
+## Added, not breaking: what was played (`receive-silence`)
+
+For Cielo's dropout history, which estimates today. On the branch, for
+the release after 0.1.0-alpha.4; nothing published or pinned changes:
+
+- `PlayerStats::delivery()` counts every device frame a feed handed to
+  the card once, as audio or silence, at the point it was made; the
+  numbers do not depend on the block size. `PlayerStats::silence_runs()`
+  gives each run of silence once it ends: `start_frame` and `frames` in
+  device frames, `start_local_ns`, `media_start` (RTP timestamp),
+  `late_frames` and `missing_frames` as known when it ended, a `cause`
+  and an `index` with none skipped (a reader that falls more than 64
+  behind is told how many it missed). `delivery().open` is the run still
+  under way.
+- `ReceiveSession::counts()`: `lost` without restarts or duplicates in it
+  (an outage of any length is loss), `late` (kept, but after its audio
+  played), `duplicates`, `old_stream` (stragglers from before a restart),
+  and `ssrc_changes`, `sequence_restarts`, `timestamp_jumps`, `resets`.
+  No lock.
+- The recipe: count dropouts from the totals (`delivery().long_runs`,
+  runs of 20 ms or more at the card's rate, start-up left out); read the
+  log for when and why, polling at least every 250 ms to see every run
+  under heavy loss (50% loss is about 254 runs a second); a run's
+  `missing_frames` may still come, and `delivery().arrived_late_frames`
+  counts those that did, so silence = never came + arrived late;
+  `SenderRestart` runs are restarts, told apart on the receive side by
+  `ReceiveSession::counts()`.
+- Unchanged and still read by the engine: `ReceiverStats::lost` (wrong
+  across a restart, as documented), `underrun_frames` (frames read early,
+  not played as silence), `gaps` (runs, not time).
+
 ## `paradiso-dns` (plan 5b: discovery)
 
 The DNS code shared by RAVENNA discovery and AES70 discovery lives in a
@@ -181,6 +214,52 @@ new crate, `crates/paradiso-dns`, with its own version line
   (one module became a re-export and it gained a dependency). Its next
   publication needs a new version, and `paradiso`'s pin on it must
   follow; `paradiso-dns` must be published first.
+- Browser (plan 5b, task 3, branch `dns-browser`): `paradiso_dns::browser`,
+  a sans-IO DNS-SD browser over IPv4 only. It browses types and
+  subtypes per interface, resolves SRV, TXT and A, refreshes at 80-95 %
+  of TTL, and reports Found, Updated and Lost. All state is bounded by
+  `BrowseLimits` (3.46 MB at the defaults). A place among
+  `max_resolving` lasts at most 32.48 s, and an instance that gives up
+  retries after 20 s, doubling to an hour. RFC SHOULDs not done:
+  RFC 6762 §7.3 (duplicate question suppression) and §10.5 (passive
+  observation of failures); also not done: §10.4 (reconfirmation),
+  AAAA/IPv6. Nothing uses it yet, and
+  it has not met a real network: only simulated responders in tests.
+- Responder (plan 5b, task 4, branch `dns-responder`):
+  `paradiso_dns::responder`, a sans-IO multicast DNS responder for
+  DNS-SD over IPv4 only.
+  - It probes, settles simultaneous probes, renames on a conflict,
+    announces, answers (additionals, NSEC, known answers, QU, legacy
+    unicast) and says goodbye (twice; `shutdown` for everything).
+  - Nothing naming the host goes out before the host name is won.
+  - Unicast is rate limited (20/s, 2/s per address) against reflection.
+  - Conflicts are paced by §8.1 (per host) and a long-window rule per
+    name.
+  - All state is bounded by `ResponderLimits` (428 432 bytes at the
+    defaults). Fuzzed: no panic from packets, limits or times.
+  - Stated departure from RFC 6762 §9: a held name stays answered while
+    a conflicting record is checked with fresh probes, and is given up
+    only if they are contested. Without this, one forged packet a second
+    left the host's address answered 1.5 % of the time; with it, 100 %.
+    The cost: a real owner is intruded on for at most about 750 ms, plus
+    up to 5 s if a check ran lately.
+  - Not done:
+    - RFC 6762 §7.3 and §7.4 (duplicate question and answer
+      suppression);
+    - §7.2 for merged askers;
+    - QU probes;
+    - §8.3's optional extra announcements;
+    - §8.4's update rate (the caller's);
+    - §17 fragmentation;
+    - several subtypes per service;
+    - IPv6/AAAA.
+  - Known costs, documented:
+    - a legacy resolver among a forged flood goes unanswered;
+    - an unrelated registration waits about 5.8 s while §8.1's host-wide
+      rule holds;
+    - an attacker under both rate rules gets about 18 probes a minute
+      from us.
+  - Nothing uses it yet; it has not met a real network.
 
 ## Next, in order
 
@@ -213,6 +292,131 @@ new crate, `crates/paradiso-dns`, with its own version line
   one (with the version property) that is not installed.
 - The files under `macos-driver/` are not rustfmt-clean in a fresh
   checkout, so CI's format check leaves that workspace out.
+- PTP serve-when-alone (branch `ptp-serve`): a better clock that sends
+  Announce but never Sync is followed with no time, and an endpoint never
+  serves while it keeps announcing; streams that need a clock wait. The
+  rule that would fix it: require a Sync within a few Sync intervals of
+  adopting a master (say 8, 1 s at the AES67 default), or drop it and bar
+  it from being followed for a while (say a minute).
+- PTP serve-when-alone, following: for a follow-only user it is as in
+  0.1.0-alpha.4, pinned by tests against alpha.4's measured figures (a
+  master dropped 6 s after its last Announce at 1 s, 8 s at 2 s, 16 s at
+  4 s; lock kept through 5 lost Announces at 1 s; a better master
+  followed on its first Announce), with three differences. When the
+  master times out, another qualified clock still announcing is followed
+  at once. Gaps known to be short are not lengthened by an outage. And
+  the largest of a master's last four measured gaps (at most 16 s)
+  lengthens its time-out, also for a master dropped before its gaps were
+  known, judged by the gap that brings it back: a master that says 1 s
+  and sends every 8, 16 or 30 s is dropped once in 600 s (alpha.4: 19
+  times). That last is the one way a follower can do worse than alpha.4:
+  a dead master whose gaps are not yet known, or that understated its
+  interval, is held longer than 6 s, extrapolating time and not failing
+  over. Heard once, back after a gap of G s and then dead: 4 x G (12, 28,
+  40 s for 3, 7, 10 s), 64 s for G from 16 to 64 s, 6 s from 65 s on;
+  stating 1 s and sending every 8, 16, 30 s, then dead: 32, 64, 64 s; a
+  new device reusing a slow master's port identity within 64 s inherits
+  its record. Bound 64 s.
+- PTP serve-when-alone, unchanged from alpha.4: a stray better Announce
+  every 7 s (no Sync) keeps a follower unlocked almost all the time
+  (570 s of 600; alpha.4 560 s). The Sync rule above should bound it
+  (not tested).
+- PTP serve-when-alone, waiting to serve: a clock that would serve,
+  having no master, waits after a better clock's last Announce as long as
+  a follower would hold it (4 x the largest of its stated interval and
+  last four gaps, at least 6 s), or 48 s while fewer than two gaps of it
+  are known (status `NotServing::HeardBetterClock`); records go 64 s
+  after their last Announce. These costs fall only on a clock that would
+  serve: the network has no master for 48 s when a master heard once or
+  twice vanishes (a cable pulled just after it appeared), up to 64 s
+  when one returns from an outage and dies at once, and 59.5 s when a
+  1 s master dies within four Announces of a 15 s gap; one stray better
+  Announce delays serving from 6 s to 49 s. A device sending one better
+  Announce every 48 s or less keeps a listening endpoint from serving at
+  all, and unseats one already serving with three packets (108 to 110 s
+  of serving in 600 at 47 to 48 s). Same class as the Announce-without-
+  Sync item above, and cheaper than identity forgery; the same Sync rule
+  would bound it.
+- PTP serve-when-alone: irregular announcers (1 s and 7, 15 or 31 s in
+  turn, 2 and 14 s, 1, 1, 1, 13 s), once heard, are served beside at
+  most once, for at most 9 s in 600; joining mid-gap adds the serve
+  before the master is heard (2 serves and 14.2 s at 1, 1, 1, 13; 25 s
+  in a 31 s gap); with random gaps of 0.5 to 12 s, 0 to 22.7 s over 80 runs
+  before the master qualifies (the review saw 31.1 s; not a bound).
+  Followers lose such a master once, in its first long gap, except at 1,
+  1, 1, 13 s (37 times in 600 s, as alpha.4's rule gives). A master
+  announcing every 50 s (outside the AES67 profile) is served beside for
+  about 50 to 150 s of 600, depending on phase, before it first
+  qualifies. With Announces lost at
+  random, 0 s of two masters in 600 at 30% loss, 0 and 2 s at 50%. Twins
+  with one identity started in the same instant with the same
+  `sequence_seed` are never told apart (114 s of two masters in 120);
+  with the random seed `PtpService` gives each, equal first Announce
+  numbers are about 1 in 65,536.
+- PTP serve-when-alone, wired into `PtpService::start_with` and the
+  command (branch `ptp-service`). Measured between two processes on one
+  Linux machine, over loopback on high ports and a group of their own
+  (time to live 0, unprivileged; `crates/paradiso/tests/ptp_master.rs`,
+  `--features test-hooks`, `PARADISO_PTP_TESTS=1`, three runs; CI's Linux
+  job runs it too): a clock of last resort serves
+  6.0 s after it starts; a follower started beside it locks in 1.9 to
+  2.0 s; offset within 2.9 to 10.7 µs (largest, over 10 s); with the
+  server killed, the follower serves 5.1 to 5.4 s later, carrying the
+  time on (offset to the server's time 0.8 to 12.7 µs, no step); a
+  better clock of last resort joining one already serving makes it yield
+  once (by a 408 ns slew, in the run whose events were printed), and
+  never serves again in 20 s. Not yet run: on PTP's own ports (needs privilege), between two
+  machines on a wire, against the AVIO, on macOS. Loopback says little of
+  a wire: the departure stamp is still the program's own (`send_to` takes
+  2 to 3 µs, at worst 69 µs), and the path delay reads 0.
+- PTP serving: the link's kind is read once, when the service starts; an
+  address that moves to Wi-Fi later is not noticed (the service has no
+  hook for interface changes). The service's threads allocate a few small
+  vectors per message sent or answered (about 10 a second); nothing on an
+  audio thread changed.
+- PTP serving, two processes on one machine: `send` and `receive` both
+  bind the PTP ports with SO_REUSEPORT, so a Delay_Req sent by unicast to
+  this machine (a hybrid follower) reaches one of the two sockets by hash,
+  perhaps the process that is not serving, which ignores it; that
+  follower then gets no Delay_Resp for it. Multicast requests reach both.
+  Known; no fix planned yet (a single PTP service per host would).
+- PTP serving and `net::link_kind`: serving needs a link read as `Wired`,
+  which now takes evidence (see the README's behaviour change). On Linux
+  that is a heuristic for USB tethers (`rndis_host` and `ipheth` are
+  `Unknown`; a tether on `cdc_ether` reads `Wired`). The macOS rule (only
+  an `en` port of the Ethernet media type is `Wired`) is written by
+  reasoning and UNVERIFIED on a Mac: the Mac session should run the
+  ignored `link_kind_of_every_interface` with a bridge (Thunderbolt
+  Bridge), `awdl`, `llw`, `ap`, `utun`, an iPhone tether and a
+  Thunderbolt Ethernet port up.
+- PTP serving under load: a Sync whose send takes over 200 µs gets no
+  Follow_Up (`ClockStatus::follow_ups_withheld` counts them). Through a
+  long run of them followers keep the master (its loss is judged by
+  Announce only) and hold their last fit, silently, drifting by their
+  rate error (0.1 ppm is 360 µs an hour); only the server's counter shows
+  it, so a host should watch it. A slow Delay_Req send is still reported,
+  so up to half of its stall enters the delay measurement.
+- `net::link_kind` limits on Linux: a bridge holding a real card and a
+  VM's tap reads `Unknown`, so a host that refuses links that are not
+  wired (Cielo's sends) refuses there; a virtual card inside a VM
+  (virtio-net and the like) reads `Wired` by design; a phone tethering
+  over CDC Ethernet, and a modem on `cdc_ncm`/`cdc_mbim` that does not set
+  DEVTYPE `wwan`, read `Wired`. Thunderbolt host-to-host links
+  (`thunderbolt-net`), Qualcomm modems (`qmi_wwan`), and interfaces whose
+  DEVTYPE is `wwan`, `gadget` or `bluetooth` read `Unknown`; DEVTYPE
+  `wlan` reads `Wireless` even without sysfs's Wi-Fi markers. For the Mac
+  session to check besides the list above: an `en` Thunderbolt port
+  outside the bridge, an iPhone USB tether, Internet Sharing's bridge,
+  a third-party USB Wi-Fi driver.
+- PTP serving by default in the command: two `paradiso` commands on one
+  machine with no master both serve when alone, each under an identity
+  unique to the run; the lower one wins and the other follows it. The
+  card bridge and Cielo still start PTP as before (task 8).
+- PTP serve-when-alone: anyone on the network can send Announces with an
+  endpoint's own clock identity and keep it from serving (it takes them
+  for a twin). This is the same class as any forged PTP message, which
+  PTP without its security extensions cannot tell from a real one; known,
+  not planned.
 - GitHub's macOS runners do not deliver a multicast packet back to the
   interface that sent it; tests that send and listen are left out of the
   macOS job and run on Linux.

@@ -3,62 +3,75 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! The audio callback asks for no memory: once a mixer is built, rendering
-//! blocks, including taking in a feed and retiring one, neither allocates
-//! nor frees.
+//! blocks, including taking in a feed and retiring one, and counting what
+//! it played and logging its runs of silence, neither allocates nor frees.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::AtomicU32;
 use std::sync::mpsc::sync_channel;
 use std::sync::Arc;
 
 use paradiso::clock::{ClockModel, MediaClock};
+use paradiso::delivery::SilenceCause;
 use paradiso::playout::LinkOffset;
 use paradiso::ring::ring;
 use paradiso::stream_clock::SharedStreamClock;
 use paradiso_audio::{feed_state, FeedConfig, FeedId, Mixer, MixerCommand};
 
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
-static FREES: AtomicUsize = AtomicUsize::new(0);
-
 thread_local! {
-    /// Only the thread under test is counted, not the test harness's.
+    /// Whether this thread is being counted, and its own counts of
+    /// allocations and frees: the tests run on threads of their own at
+    /// once, and one test's allocations must not land in another's count.
     static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    static FREES: Cell<usize> = const { Cell::new(0) };
 }
 
 struct Counting;
 
-fn counting() -> bool {
-    COUNTING.try_with(Cell::get).unwrap_or(false)
+/// Adds one to `count` if this thread is being counted. Never allocates:
+/// the cells need no initialising, and a thread being torn down is not
+/// counted.
+fn count(count: &'static std::thread::LocalKey<Cell<usize>>) {
+    if COUNTING.try_with(Cell::get).unwrap_or(false) {
+        let _ = count.try_with(|c| c.set(c.get() + 1));
+    }
 }
 
 // SAFETY: every call is passed on to the system allocator unchanged.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if counting() {
-            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-        }
+        count(&ALLOCATIONS);
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        if counting() {
-            FREES.fetch_add(1, Ordering::Relaxed);
-        }
+        count(&FREES);
         unsafe { System.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if counting() {
-            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-            FREES.fetch_add(1, Ordering::Relaxed);
-        }
+        count(&ALLOCATIONS);
+        count(&FREES);
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
 
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
+
+/// Allocations and frees made by `work` on this thread.
+fn counted(work: impl FnOnce()) -> (usize, usize) {
+    let (allocations, frees) = (ALLOCATIONS.with(Cell::get), FREES.with(Cell::get));
+    COUNTING.with(|c| c.set(true));
+    work();
+    COUNTING.with(|c| c.set(false));
+    (
+        ALLOCATIONS.with(Cell::get) - allocations,
+        FREES.with(Cell::get) - frees,
+    )
+}
 
 fn feed() -> FeedConfig {
     let clock = Arc::new(SharedStreamClock::new());
@@ -99,21 +112,93 @@ fn render_allocates_nothing() {
         .try_send(MixerCommand::Add(FeedId(2), state))
         .unwrap();
 
-    let before = (
-        ALLOCATIONS.load(Ordering::Relaxed),
-        FREES.load(Ordering::Relaxed),
+    // The count sees what it should.
+    assert_eq!(
+        counted(|| drop(std::hint::black_box(vec![0u8; 64]))),
+        (1, 1)
     );
-    COUNTING.with(|counting| counting.set(true));
-    for block in 0..200i64 {
-        mixer.render(&mut data, 5_000_000 + block * 10_000_000, 5_000_000);
-    }
-    COUNTING.with(|counting| counting.set(false));
-    let after = (
-        ALLOCATIONS.load(Ordering::Relaxed),
-        FREES.load(Ordering::Relaxed),
-    );
+    let made = counted(|| {
+        for block in 0..200i64 {
+            mixer.render(&mut data, 5_000_000 + block * 10_000_000, 5_000_000);
+        }
+    });
 
-    assert_eq!(before, after, "render allocated or freed memory");
+    assert_eq!(made, (0, 0), "render allocated or freed memory");
     // The removal really happened inside the counted blocks.
     assert!(retired.try_recv().is_ok(), "no feed was retired");
+}
+
+/// A stream at 48 kHz played on a card at 44.1 kHz (the resampler's path)
+/// with a gap every 100 ms: the accounting counts every frame, logs more
+/// runs than the log holds, and ends the last as the feed is removed,
+/// all without asking for memory.
+#[test]
+fn counting_what_was_played_allocates_nothing() {
+    const DEVICE: u32 = 44_100;
+    const BLOCK: usize = 441;
+    let clock = Arc::new(SharedStreamClock::new());
+    clock.publish(Some(ClockModel::fixed(0, 0)));
+    let (mut writer, reader) = ring(1, 48_000);
+    let config = FeedConfig {
+        reader,
+        clock,
+        running_late: Arc::new(AtomicU32::new(0)),
+        media: MediaClock {
+            sample_rate: 48_000,
+            offset: 0,
+        },
+        link_offset: LinkOffset::fixed(48_000, 2400),
+        stream_channels: 1,
+        map: vec![Some(0), Some(0)],
+    };
+    let (commands, command_rx) = sync_channel(128);
+    let (retired_tx, retired) = sync_channel(128);
+    let mut mixer = Mixer::new(2, DEVICE, command_rx, retired_tx);
+    let state = feed_state(config, DEVICE, 2).unwrap();
+    let stats = state.stats();
+    let log = stats.delivery_log();
+    commands
+        .try_send(MixerCommand::Add(FeedId(0), state))
+        .unwrap();
+
+    let mut data = vec![0.0f32; BLOCK * 2];
+    let tone = vec![0.25f32; 480];
+    let mut made = (0, 0);
+    // 10 ms blocks; the stream is written up to "now" before each, with
+    // its first 5 ms of every 100 never sent.
+    for block in 0..1_000i64 {
+        let now = block as u32 * 480;
+        if block % 10 != 0 {
+            writer.put(now, &tone);
+        }
+        if block == 990 {
+            commands.try_send(MixerCommand::Remove(FeedId(0))).unwrap();
+        }
+        let local = block * 10_000_000;
+        let more = counted(|| mixer.render(&mut data, local + 5_000_000, 5_000_000));
+        made = (made.0 + more.0, made.1 + more.1);
+    }
+    assert_eq!(made, (0, 0), "render allocated or freed memory");
+
+    assert!(retired.try_recv().is_ok(), "the feed was not retired");
+    let counts = log.counts();
+    assert_eq!(
+        counts.audio_frames + counts.silent_frames,
+        counts.delivered_frames
+    );
+    assert!(
+        counts.runs > 64,
+        "{} runs, fewer than the log holds",
+        counts.runs
+    );
+    assert_eq!(counts.open, None, "removal ended the run under way");
+    let mut runs = stats.silence_runs();
+    let first = runs.next_run().expect("a run");
+    assert_eq!(first.index, counts.runs - 64, "the oldest still held");
+    assert_eq!(runs.missed(), counts.runs - 64);
+    let lost = std::iter::once(first)
+        .chain(std::iter::from_fn(|| runs.next_run()))
+        .filter(|r| r.cause == SilenceCause::Missing)
+        .count();
+    assert!(lost > 50, "{lost} lost runs");
 }

@@ -4,12 +4,50 @@
 
 //! Runs an [`OrdinaryClock`] on real sockets, in three background threads:
 //! one per PTP port to receive, and one to send what is due.
+//!
+//! [`PtpService::start_with`] takes a [`PtpConfig`], which says whether this
+//! clock may serve ([`Serve`]): by default a host follows the best master
+//! it hears and, on a wired link, serves time itself when it hears none
+//! ([`PtpConfig::serve_if_alone`]). [`PtpService::start`] takes the older
+//! [`PtpOptions`] and behaves exactly as it always has.
+//!
+//! When serving, it sends Announce (once a second) and two-step Sync and
+//! Follow_Up (eight a second) to the PTP group, and answers each Delay_Req
+//! with a Delay_Resp: to the group, or to the follower alone when the
+//! request came to this machine's own address (a hybrid follower). The
+//! same two sockets receive and send, so messages carry the PTP ports as
+//! their source.
+//!
+//! **Timestamps.** Arrivals are stamped by the kernel where it agrees
+//! ([`PtpService::kernel_timestamps`]). Departures are software stamps
+//! taken by this program: a Sync's departure is the midpoint of two
+//! readings of the local clock around the `send_to` call, which the
+//! Follow_Up then reports. The packet leaves somewhere inside that call,
+//! and later still on the wire, so the stamp is early by up to half the
+//! call's length plus the time from the call to the wire. A follower's
+//! offset carries that error. Measured on one Linux machine between two
+//! processes over loopback (`tests/ptp_master.rs`, 2026-12-13): `send_to`
+//! of a Sync takes 2.4 to 3.0 µs (median), 4 to 6 µs (99th percentile),
+//! up to 69 µs, so a stamp is off by about 1 to 3 µs and rarely by 35 µs;
+//! the follower's offset stayed within 11 µs. Loopback hides the wire and
+//! the network card (a packet is delivered inside the `send_to` call, so
+//! the measured path delay is 0): on a wire, expect tens to a few hundred
+//! microseconds, inside the 1 to 2 ms link offsets AES67 receivers use;
+//! not yet measured.
+//!
+//! **Threads and memory.** Nothing here runs on an audio thread; hosts
+//! read the time with [`PtpService::try_clock`] and the grandmaster, lock
+//! and role with [`PtpService::try_status_snapshot`], which never wait. The
+//! three PTP threads allocate: each message received that needs a reply,
+//! and each message sent, makes a small vector (the message's bytes and
+//! the list of what to send). That is a handful of allocations per message
+//! at about 10 messages a second, on threads that do nothing else.
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -17,14 +55,18 @@ use paradiso_proto::ptp::{self, ClockIdentity, PortIdentity};
 use socket2::SockRef;
 
 use crate::clock::{ClockModel, ClockSource};
-use crate::net::{self, local_now_ns};
-use crate::ordinary_clock::{ClockConfig, ClockStatus, OrdinaryClock, Port, Transmit};
+use crate::net::{self, local_now_ns, LinkKind};
+use crate::ordinary_clock::{
+    ClockConfig, ClockStatus, NotServing, OrdinaryClock, Port, Sent, Timed, Transmit,
+};
 use crate::ring::Snapshot;
 
 /// How often the sending thread looks for work.
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
 
-/// How this machine takes part in PTP.
+/// How this machine takes part in PTP, for [`PtpService::start`]. Newer
+/// hosts use [`PtpConfig`] and [`PtpService::start_with`], which can serve
+/// as a clock of last resort and refuse to serve on Wi-Fi.
 #[derive(Debug, Clone, Copy)]
 pub struct PtpOptions {
     pub domain: u8,
@@ -55,12 +97,274 @@ impl PtpOptions {
     }
 }
 
-/// The clock, and a copy of its time that can be read without the lock.
+/// Whether, and how, a clock may serve time to the network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Serve {
+    /// Follow only, never serve ([`NotServing::FollowOnly`]).
+    Never,
+    /// Serve as a clock of last resort when no other master is heard
+    /// ([`ClockConfig::last_resort`]: priority1 and priority2 255, so any
+    /// configured clock outranks it), and only on a link known to be
+    /// wired. On Wi-Fi ([`NotServing::Wireless`]), or a link whose kind
+    /// cannot be told ([`NotServing::UnknownLink`]), it only follows.
+    IfAlone,
+    /// Serve with this priority1 (priority2 128) when no better clock is
+    /// heard: for a clock meant to be master, or to stand behind a chosen
+    /// one. Only on a link known to be wired, as for
+    /// [`Serve::IfAlone`].
+    Prefer { priority1: u8 },
+}
+
+/// Why a clock asked to `serve` on a link of kind `link` will only follow,
+/// or `None` when it may serve.
+///
+/// The owner's ruling: never serve on Wi-Fi, and never on a link whose
+/// kind is not known, whether serving when alone or by preference.
+fn refusal(serve: Serve, link: LinkKind) -> Option<NotServing> {
+    match (serve, link) {
+        (Serve::Never, _) => Some(NotServing::FollowOnly),
+        (_, LinkKind::Wireless) => Some(NotServing::Wireless),
+        (_, LinkKind::Wired) => None,
+        _ => Some(NotServing::UnknownLink),
+    }
+}
+
+/// How this machine takes part in PTP, for [`PtpService::start_with`].
+/// Make one with [`PtpConfig::serve_if_alone`] (what a host normally
+/// wants), [`PtpConfig::follow`] or [`PtpConfig::prefer`], then change
+/// fields if need be; more fields may come.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct PtpConfig {
+    pub domain: u8,
+    pub serve: Serve,
+    /// This clock's identity, when the default will not do. By default a
+    /// clock that serves by preference ([`Serve::Prefer`]) takes it from
+    /// the network card, as [`PtpOptions::identity`] describes, so that it
+    /// is the same clock each run. Any other clock, a clock of last resort
+    /// included, takes an identity unique to this run, so that two programs
+    /// on one network card never share one ([`NotServing::IdentityClash`]).
+    pub identity: Option<ClockIdentity>,
+    /// The time to serve on becoming master with no followed time to carry
+    /// on from. By default the system clock on the PTP timescale (TAI, the
+    /// system's UTC plus 37 s), read once at start and then run on the
+    /// local clock. A clock that took over from a master it followed
+    /// serves that master's time instead, so nothing jumps.
+    ///
+    /// The UTC offset (currentUtcOffsetValid) is announced as valid only
+    /// when serving the system's time and the system says its clock is
+    /// kept by a time service (on Linux with glibc and on macOS, the
+    /// kernel's NTP state); never for a time given here.
+    pub own_time: Option<ClockModel>,
+}
+
+impl PtpConfig {
+    /// Follow the best master heard; never serve ([`Serve::Never`]).
+    pub fn follow(domain: u8) -> Self {
+        PtpConfig {
+            domain,
+            serve: Serve::Never,
+            identity: None,
+            own_time: None,
+        }
+    }
+
+    /// Follow the best master heard, and serve as a clock of last resort
+    /// when none is, on a wired link only ([`Serve::IfAlone`]).
+    pub fn serve_if_alone(domain: u8) -> Self {
+        PtpConfig {
+            serve: Serve::IfAlone,
+            ..PtpConfig::follow(domain)
+        }
+    }
+
+    /// Serve at `priority1` when no better clock is heard, on a wired link
+    /// only ([`Serve::Prefer`]).
+    pub fn prefer(domain: u8, priority1: u8) -> Self {
+        PtpConfig {
+            serve: Serve::Prefer { priority1 },
+            ..PtpConfig::follow(domain)
+        }
+    }
+}
+
+/// The clock a service is to run, decided before any socket is opened.
+struct Plan {
+    clock: ClockConfig,
+    /// Why the link keeps this clock from serving, when it does; shown in
+    /// [`PtpService::status`] in place of the clock's own
+    /// [`NotServing::FollowOnly`].
+    refused: Option<NotServing>,
+    own_time: ClockModel,
+    /// The link's kind as read at start.
+    link: LinkKind,
+}
+
+/// The system clock's time now, on the PTP timescale, as a model.
+fn system_time() -> ClockModel {
+    ClockModel::fixed(local_now_ns(), net::system_tai_ns())
+}
+
+impl Plan {
+    /// As [`PtpService::start`] has always run a clock.
+    fn legacy(options: &PtpOptions, identity: PortIdentity) -> Plan {
+        let mut clock = if options.grandmaster {
+            ClockConfig::preferred(options.domain, identity, options.priority1, 128)
+        } else {
+            ClockConfig::follow_only(options.domain, identity)
+        };
+        // As this has always announced it; whether the system clock is
+        // kept to UTC is not asked.
+        clock.utc_offset_valid = true;
+        Plan {
+            clock,
+            refused: None,
+            // Not asked here; `PtpService::start` reads it, only to say it.
+            link: LinkKind::Unknown,
+            // If this becomes grandmaster with nothing to carry on from, it
+            // serves the system clock's idea of the time.
+            own_time: system_time(),
+        }
+    }
+
+    /// The clock `config` asks for on a link of kind `link`;
+    /// `synchronised` is whether the system clock is kept to UTC.
+    fn new(config: &PtpConfig, link: LinkKind, identity: PortIdentity, synchronised: bool) -> Plan {
+        let refused = refusal(config.serve, link);
+        let utc_offset_valid = config.own_time.is_none() && synchronised;
+        let clock = match (config.serve, refused) {
+            (Serve::IfAlone, None) => {
+                ClockConfig::last_resort(config.domain, identity, utc_offset_valid)
+            }
+            (Serve::Prefer { priority1 }, None) => {
+                let mut clock = ClockConfig::preferred(config.domain, identity, priority1, 128);
+                clock.utc_offset_valid = utc_offset_valid;
+                clock
+            }
+            _ => ClockConfig::follow_only(config.domain, identity),
+        };
+        Plan {
+            clock,
+            refused: refused.filter(|why| *why != NotServing::FollowOnly),
+            link,
+            own_time: config.own_time.unwrap_or_else(system_time),
+        }
+    }
+}
+
+/// Where a service's messages go: the PTP group and ports, except in tests.
+#[derive(Debug, Clone, Copy)]
+struct Network {
+    group: Ipv4Addr,
+    event_port: u16,
+    general_port: u16,
+    /// Multicast time to live: 1, so PTP stays on its own link.
+    ttl: u32,
+}
+
+const PTP_NETWORK: Network = Network {
+    group: ptp::MULTICAST,
+    event_port: ptp::EVENT_PORT,
+    general_port: ptp::GENERAL_PORT,
+    ttl: 1,
+};
+
+/// For tests only, behind the `test-hooks` feature, not a stable
+/// interface: where
+/// [`PtpService::start_for_test`] runs a clock instead of the PTP group
+/// and ports.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct TestNetwork {
+    pub group: Ipv4Addr,
+    pub event_port: u16,
+    pub general_port: u16,
+    /// Taken as the link's kind instead of asking the system (loopback
+    /// reads as `Unknown`, which serving refuses).
+    pub link: Option<LinkKind>,
+}
+
+/// The clock, and copies of what real-time threads read of it, which can
+/// be read without the lock.
 struct Shared {
     clock: Mutex<OrdinaryClock>,
     /// Whether there is a time to give, then the three parts of the
     /// [`ClockModel`].
     model: Snapshot<4>,
+    /// The [`StatusSnapshot`], as words.
+    status: Snapshot<3>,
+    domain: u8,
+}
+
+/// What a real-time thread can read of a [`PtpService`] without waiting,
+/// by [`PtpService::try_status_snapshot`]: what the clock was at the end of
+/// the last pass of its threads that changed it. Small and `Copy`; more
+/// fields may come.
+///
+/// It is what [`PtpService::status`] says of the same things, published by
+/// the service's own threads before they let go of the clock's lock, so it
+/// is never behind `status()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StatusSnapshot {
+    /// The clock the network's time comes from, if one is established:
+    /// this one when serving. As [`ClockStatus::grandmaster`]. The SDP of a
+    /// stream timed by the service names it.
+    pub grandmaster: Option<ClockIdentity>,
+    /// The PTP domain the clock follows or serves, as
+    /// [`PtpService::domain`]. It does not change while the service runs.
+    pub domain: u8,
+    /// Whether the clock has a time to give ([`ClockStatus::locked`]):
+    /// whether [`PtpService::try_clock`] gives `Some(Some(_))`.
+    pub locked: bool,
+    /// Whether this clock is the grandmaster, serving time
+    /// ([`ClockStatus::serving`]).
+    pub serving: bool,
+    /// As [`ClockStatus::generation`]: goes up when the time steps.
+    pub generation: u64,
+}
+
+impl StatusSnapshot {
+    const HAS_GRANDMASTER: u64 = 1;
+    const LOCKED: u64 = 2;
+    const SERVING: u64 = 4;
+
+    fn of(status: &ClockStatus, domain: u8) -> Self {
+        StatusSnapshot {
+            grandmaster: status.grandmaster(),
+            domain,
+            locked: status.locked(),
+            serving: status.serving(),
+            generation: status.generation,
+        }
+    }
+
+    /// Flags and domain, the grandmaster's identity, the generation.
+    fn to_words(self) -> [u64; 3] {
+        let flags = [
+            (self.grandmaster.is_some(), Self::HAS_GRANDMASTER),
+            (self.locked, Self::LOCKED),
+            (self.serving, Self::SERVING),
+        ]
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .fold(0, |all, (_, bit)| all | bit);
+        let identity = self.grandmaster.map_or(0, |id| u64::from_be_bytes(id.0));
+        [flags | (self.domain as u64) << 8, identity, self.generation]
+    }
+
+    fn from_words([flags, identity, generation]: [u64; 3]) -> Self {
+        StatusSnapshot {
+            grandmaster: (flags & Self::HAS_GRANDMASTER != 0)
+                .then(|| ClockIdentity(identity.to_be_bytes())),
+            domain: (flags >> 8) as u8,
+            locked: flags & Self::LOCKED != 0,
+            serving: flags & Self::SERVING != 0,
+            generation,
+        }
+    }
 }
 
 /// A lock whose holder panicked is taken as it stands: the clock's state
@@ -70,12 +374,30 @@ fn recover<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
-    /// Runs `f` on the clock, then publishes the time it now gives.
+    fn new(clock: OrdinaryClock, domain: u8) -> Shared {
+        let status = StatusSnapshot::of(&clock.status(), domain).to_words();
+        Shared {
+            clock: Mutex::new(clock),
+            model: Snapshot::new([0; 4]),
+            status: Snapshot::new(status),
+            domain,
+        }
+    }
+
+    /// Runs `f` on the clock, then publishes the time it now gives and
+    /// its status.
     fn with<R>(&self, f: impl FnOnce(&mut OrdinaryClock) -> R) -> R {
         let mut clock = recover(&self.clock);
         let result = f(&mut clock);
-        // Still under the lock, so writes to the snapshot take turns.
+        // Still under the lock, so writes to the snapshots take turns.
         self.model.write(ClockModel::to_words(clock.clock()));
+        let status = StatusSnapshot::of(&clock.status(), self.domain).to_words();
+        // Written only when it changes, so that a reader finds it being
+        // written as seldom as can be. Nothing else writes it, and the
+        // lock is held, so a read here finds no write under way.
+        if self.status.try_read() != Some(status) {
+            self.status.write(status);
+        }
         result
     }
 }
@@ -96,17 +418,26 @@ pub struct PtpService {
     stop: Arc<AtomicBool>,
     kernel_timestamps: bool,
     domain: u8,
+    /// See [`Plan::refused`].
+    refused: Option<NotServing>,
+    link: LinkKind,
+    follow_ups_withheld: Arc<AtomicU64>,
 }
 
-/// This clock's identity on the network; see [`PtpOptions::identity`].
-fn identity(interface: Ipv4Addr, options: &PtpOptions) -> PortIdentity {
-    let from_card = || {
-        net::hardware_address(interface)
-            .filter(|_| options.grandmaster)
-            .map(ClockIdentity::from_mac)
-    };
-    let clock = options.identity.or_else(from_card).unwrap_or_else(|| {
+/// This clock's identity on the network: the one `given`, else, when
+/// `from_card`, the network card's (from `card`, its hardware address),
+/// else one unique to this run.
+fn identity_for(
+    given: Option<ClockIdentity>,
+    from_card: bool,
+    card: impl FnOnce() -> Option<[u8; 6]>,
+) -> PortIdentity {
+    let card_identity = || from_card.then(card).flatten().map(ClockIdentity::from_mac);
+    let clock = given.or_else(card_identity).unwrap_or_else(|| {
         let mut id = RandomState::new().build_hasher().finish().to_be_bytes();
+        // Locally administered and not a group address, as an EUI-48
+        // made up here must be, so it cannot pass for a vendor's.
+        id[0] = (id[0] | 0x02) & !0x01;
         id[3] = 0xff;
         id[4] = 0xfe;
         ClockIdentity(id)
@@ -114,27 +445,106 @@ fn identity(interface: Ipv4Addr, options: &PtpOptions) -> PortIdentity {
     PortIdentity { clock, port: 1 }
 }
 
+/// Where the reply to `message` must go when not to the group: the sender
+/// of a Delay_Req that was sent to this machine's own address (a hybrid
+/// follower, which asks by unicast and expects its answer so). A request
+/// sent to the group, or one whose destination the system did not say, is
+/// answered to the group, as before.
+fn reply_to(message: &[u8], addressing: net::Addressing) -> Option<Ipv4Addr> {
+    let delay_req = message
+        .first()
+        .is_some_and(|byte| byte & 0x0f == ptp::DELAY_REQ);
+    match (delay_req, addressing.destination, addressing.source) {
+        (true, Some(to), Some(from)) if !to.is_multicast() => Some(*from.ip()),
+        _ => None,
+    }
+}
+
+/// A send call that takes longer than this leaves a Sync's departure too
+/// uncertain to report: 200 µs.
+///
+/// Why 200 µs: the departure is taken as the midpoint of the call, so a
+/// call of T can be off by up to T/2. On one Linux machine the call took
+/// 2 to 3 µs (median), at worst 69 µs over 3000 calls; a stall past
+/// 200 µs is the thread being preempted or the system under load, and it
+/// could put up to half of itself into a follower's time. Withholding past
+/// 200 µs keeps what a stamp can add under 100 µs, well inside the 1 to
+/// 2 ms link offsets AES67 receivers use, while a healthy call is far
+/// below it. A follower would take a larger error out of its fit only past
+/// its step limit (50 ms), so it is withheld here instead.
+const LATE_SEND_NS: i64 = 200_000;
+
+/// Whether to report the departure of a message that took `took_ns` to
+/// send. A Sync sent too slowly ([`LATE_SEND_NS`]) gets no Follow_Up, and a
+/// two-step follower then discards the Sync.
+///
+/// Through a long run of withheld Follow_Ups (a loaded machine), followers
+/// still keep this master, as they judge its loss by Announce alone, and
+/// hold their last fit, saying nothing and drifting by their rate error
+/// (0.1 ppm is 360 µs an hour). Only this clock's
+/// [`ClockStatus::follow_ups_withheld`] shows it: a host should watch it.
+///
+/// A Delay_Req's departure is always reported, however slow its send:
+/// without it the follower's exchange is left open. So up to half of a
+/// stall in that send enters the follower's delay measurement.
+fn follow_up_due(report: Sent, took_ns: i64) -> bool {
+    match report {
+        Sent::Sync(_) => took_ns <= LATE_SEND_NS,
+        Sent::DelayReq(_) => true,
+    }
+}
+
+/// Sets up a PTP socket to send on `interface`: multicast with the
+/// network's time to live, and unicast (replies to hybrid followers) with
+/// a time to live of 1, so that PTP stays on its link and a forged
+/// Delay_Req cannot make this machine send beyond it.
+fn configure_socket(socket: &UdpSocket, interface: Ipv4Addr, network: Network) -> io::Result<()> {
+    let socket = SockRef::from(socket);
+    net::configure_sending(&socket, interface, network.ttl, net::DSCP_CLOCK)?;
+    socket.set_ttl(1)
+}
+
 struct Sockets {
     event: UdpSocket,
     general: UdpSocket,
+    network: Network,
+    /// See [`ClockStatus::follow_ups_withheld`].
+    follow_ups_withheld: Arc<AtomicU64>,
 }
 
 impl Sockets {
-    /// Sends messages, reporting departure times, until nothing more follows.
-    fn send(&self, clock: &Shared, mut queue: Vec<Transmit>) {
-        while !queue.is_empty() {
-            let transmit = queue.remove(0);
-            let (socket, port) = match transmit.port {
-                Port::Event => (&self.event, ptp::EVENT_PORT),
-                Port::General => (&self.general, ptp::GENERAL_PORT),
-            };
-            let before = local_now_ns();
-            let sent = socket.send_to(&transmit.bytes, SocketAddrV4::new(ptp::MULTICAST, port));
-            if let (Ok(_), Some(report)) = (sent, transmit.report) {
-                // The packet left somewhere inside the call.
-                let departure = (before + local_now_ns()) / 2;
-                queue.extend(clock.with(|clock| clock.sent(report, departure)));
+    /// Sends messages, reporting departure times, until nothing more
+    /// follows. With `reply_to`, the general messages among `transmits`
+    /// (the replies to one received message) go to that address alone;
+    /// everything else, and what follows, to the group.
+    fn send(&self, clock: &Shared, transmits: Vec<Transmit>, mut reply_to: Option<Ipv4Addr>) {
+        let mut pending = transmits;
+        while !pending.is_empty() {
+            let mut next = Vec::new();
+            for transmit in pending {
+                let (socket, port) = match transmit.port {
+                    Port::Event => (&self.event, self.network.event_port),
+                    Port::General => (&self.general, self.network.general_port),
+                };
+                let to = match (transmit.port, reply_to) {
+                    (Port::General, Some(address)) => address,
+                    _ => self.network.group,
+                };
+                let before = local_now_ns();
+                let sent = socket.send_to(&transmit.bytes, SocketAddrV4::new(to, port));
+                let after = local_now_ns();
+                if let (Ok(_), Some(report)) = (sent, transmit.report) {
+                    if follow_up_due(report, after - before) {
+                        // The packet left somewhere inside the call.
+                        let departure = (before + after) / 2;
+                        next.extend(clock.with(|clock| clock.sent(report, departure)));
+                    } else {
+                        self.follow_ups_withheld.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
             }
+            pending = next;
+            reply_to = None;
         }
     }
 }
@@ -164,41 +574,117 @@ fn port_error(error: io::Error, port: u16) -> io::Error {
 }
 
 impl PtpService {
+    /// Starts a clock as [`PtpOptions`] say, exactly as it always has: with
+    /// `grandmaster`, it may serve at `priority1` on any link, Wi-Fi and
+    /// links of unknown kind included. This path is deliberately not gated
+    /// by the link, so its existing callers behave as before. For serving
+    /// when alone, and refusing Wi-Fi and unknown links, use
+    /// [`PtpService::start_with`].
     pub fn start(interface: Ipv4Addr, options: PtpOptions) -> io::Result<Self> {
+        let identity = identity_for(options.identity, options.grandmaster, || {
+            net::hardware_address(interface)
+        });
+        let mut plan = Plan::legacy(&options, identity);
+        plan.link = net::link_kind(interface);
+        Self::launch(interface, plan, PTP_NETWORK)
+    }
+
+    /// Starts a clock as `config` says. Whether it may serve is decided
+    /// here, once, from [`net::link_kind`] of `interface`: a link that
+    /// changes kind later (the address moved to Wi-Fi) is not noticed.
+    /// When the link refuses it, it follows, and [`PtpService::status`]
+    /// says why in [`ClockStatus::not_serving`]. Fails as
+    /// [`PtpService::start`] does, when the PTP ports cannot be opened.
+    pub fn start_with(interface: Ipv4Addr, config: PtpConfig) -> io::Result<Self> {
+        Self::start_on(interface, config, PTP_NETWORK, net::link_kind(interface))
+    }
+
+    /// For tests only, behind the `test-hooks` feature, not a stable
+    /// interface: starts a clock as
+    /// [`PtpService::start_with`] does, but on the group and ports in
+    /// `network`, so that two test processes can serve and follow without
+    /// the privilege PTP's own ports need. Refuses any interface but
+    /// loopback unless the environment sets
+    /// `PARADISO_PTP_TEST_ALLOW_NETWORK=1`, since a clock serving on a real
+    /// network disturbs every PTP device on it. On loopback its multicast
+    /// has a time to live of 0, so it never leaves this machine.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn start_for_test(
+        interface: Ipv4Addr,
+        config: PtpConfig,
+        network: TestNetwork,
+    ) -> io::Result<Self> {
+        let allowed = std::env::var("PARADISO_PTP_TEST_ALLOW_NETWORK").is_ok_and(|v| v == "1");
+        if !interface.is_loopback() && !allowed {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "a test PTP clock runs on loopback only, not {interface}; \
+                     set PARADISO_PTP_TEST_ALLOW_NETWORK=1 to allow it"
+                ),
+            ));
+        }
+        let link = network.link.unwrap_or_else(|| net::link_kind(interface));
+        let network = Network {
+            group: network.group,
+            event_port: network.event_port,
+            general_port: network.general_port,
+            ttl: if interface.is_loopback() { 0 } else { 1 },
+        };
+        Self::start_on(interface, config, network, link)
+    }
+
+    fn start_on(
+        interface: Ipv4Addr,
+        config: PtpConfig,
+        network: Network,
+        link: LinkKind,
+    ) -> io::Result<Self> {
+        let may_serve = refusal(config.serve, link).is_none();
+        let from_card = may_serve && matches!(config.serve, Serve::Prefer { .. });
+        let identity = identity_for(config.identity, from_card, || {
+            net::hardware_address(interface)
+        });
+        let plan = Plan::new(&config, link, identity, net::system_clock_synchronised());
+        Self::launch(interface, plan, network)
+    }
+
+    fn launch(interface: Ipv4Addr, plan: Plan, network: Network) -> io::Result<Self> {
         let open = |port| {
-            net::open_receiver(ptp::MULTICAST, port, interface, false)
+            net::open_receiver(network.group, port, interface, false)
                 .map_err(|error| port_error(error, port))
         };
-        let event = open(ptp::EVENT_PORT)?;
-        let general = open(ptp::GENERAL_PORT)?;
+        let event = open(network.event_port)?;
+        let general = open(network.general_port)?;
         // Messages leave from the sockets bound to the PTP ports, so they
         // carry those ports as their source. Loopback stays on so that
         // other programs on this machine hear them.
         for socket in [&event, &general] {
-            net::configure_sending(&SockRef::from(socket), interface, 1, net::DSCP_CLOCK)?;
+            configure_socket(socket, interface, network)?;
+            // To tell a request sent to this machine alone from one sent
+            // to the group; without it, every reply goes to the group.
+            net::enable_destination_address(socket);
         }
         // Only event messages are timed, but stamping both costs nothing.
         let kernel_timestamps = net::enable_rx_timestamps(&event);
         net::enable_rx_timestamps(&general);
 
-        let config = ClockConfig {
-            domain: options.domain,
-            identity: identity(interface, &options),
-            master_capable: options.grandmaster,
-            priority1: options.priority1,
-            priority2: 128,
-        };
-        // If this becomes grandmaster with nothing to carry on from, it
-        // serves the system clock's idea of the time.
-        let own_time = ClockModel::fixed(local_now_ns(), net::system_tai_ns());
-        let clock = Arc::new(Shared {
-            clock: Mutex::new(OrdinaryClock::new(config, own_time)),
-            model: Snapshot::new([0; 4]),
-        });
+        let mut config = plan.clock;
+        // Two processes on one card that start in the same instant still
+        // number their Announces apart.
+        config.sequence_seed = RandomState::new().build_hasher().finish();
+        let clock = Arc::new(Shared::new(
+            OrdinaryClock::new(config, plan.own_time),
+            config.domain,
+        ));
         let stop = Arc::new(AtomicBool::new(false));
+        let follow_ups_withheld = Arc::new(AtomicU64::new(0));
         let sockets = Arc::new(Sockets {
             event: event.try_clone()?,
             general: general.try_clone()?,
+            network,
+            follow_ups_withheld: follow_ups_withheld.clone(),
         });
 
         spawn_receiver("ptp-event", event, &clock, &sockets, &stop)?;
@@ -212,7 +698,7 @@ impl PtpService {
                     crate::realtime::promote_current_thread(125_000_000, 100_000);
                     while !stop.load(Ordering::Relaxed) {
                         let due = clock.with(|clock| clock.poll(local_now_ns()));
-                        sockets.send(&clock, due);
+                        sockets.send(&clock, due, None);
                         std::thread::sleep(POLL_INTERVAL);
                     }
                 })?;
@@ -221,7 +707,10 @@ impl PtpService {
             clock,
             stop,
             kernel_timestamps,
-            domain: options.domain,
+            domain: config.domain,
+            refused: plan.refused,
+            link: plan.link,
+            follow_ups_withheld,
         })
     }
 
@@ -238,14 +727,63 @@ impl PtpService {
         self.clock.model.try_read().map(ClockModel::from_words)
     }
 
+    /// The clock's grandmaster, domain, lock and role as the service's
+    /// threads last left them, for a real-time thread.
+    ///
+    /// Safe on a real-time thread: no lock, no allocation, no system call;
+    /// a few atomic loads, which a writer never makes wait. The service's
+    /// threads write the snapshot, while they hold the clock's lock, each
+    /// time a pass changes what it says (a message handled, or the timer's
+    /// look every 2 ms), so what it says is what [`PtpService::status`]
+    /// would say now, and a change is visible at the end of the pass that
+    /// made it. The value is never torn: all its fields are from one pass.
+    ///
+    /// `None` means a write was under way at that instant; carry on with
+    /// the last answer and ask again (the next call finds it written: a
+    /// write is a few stores). It is never `None` for any other reason: a
+    /// service that has no master gives `Some` with `grandmaster: None`.
+    pub fn try_status_snapshot(&self) -> Option<StatusSnapshot> {
+        self.clock.status.try_read().map(StatusSnapshot::from_words)
+    }
+
     /// Whether arrivals are stamped by the kernel rather than read by this
     /// program after it wakes.
     pub fn kernel_timestamps(&self) -> bool {
         self.kernel_timestamps
     }
 
+    /// The clock's state: following, serving ([`ClockStatus::serving`]),
+    /// or neither, and why it does not serve ([`ClockStatus::not_serving`]),
+    /// which for a clock the link keeps from serving is
+    /// [`NotServing::Wireless`] or [`NotServing::UnknownLink`]. Takes the
+    /// clock's lock for a moment: not for a real-time thread.
     pub fn status(&self) -> ClockStatus {
-        recover(&self.clock.clock).status()
+        let mut status = recover(&self.clock.clock).status();
+        if self.refused.is_some() {
+            status.not_serving = self.refused;
+        }
+        status.follow_ups_withheld = self.follow_ups_withheld.load(Ordering::Relaxed);
+        status
+    }
+
+    /// What happened to the clock since `*cursor` (serving, following,
+    /// locked, master lost, slewing, time stepped, not serving), oldest
+    /// first, moving `*cursor` past them; start a cursor at 0. Each reader
+    /// keeps its own cursor and sees each event once; only the last
+    /// [`crate::ordinary_clock::EVENTS_KEPT`] are kept. See
+    /// [`OrdinaryClock::events`]. A refusal by the link is not an event:
+    /// it holds from the start, and [`PtpService::status`] says it. Takes
+    /// the clock's lock for a moment: not for a real-time thread.
+    pub fn events(&self, cursor: &mut u64) -> Vec<Timed> {
+        recover(&self.clock.clock).events(cursor)
+    }
+
+    /// The kind of link [`net::link_kind`] read for the interface when the
+    /// service started, which decided whether it may serve
+    /// ([`PtpService::start_with`]); for [`PtpService::start`], only
+    /// informative.
+    pub fn link(&self) -> LinkKind {
+        self.link
     }
 
     /// The PTP domain this clock follows (or serves), as it was started.
@@ -257,24 +795,24 @@ impl PtpService {
     /// locks: for tests of what refuses an unlocked clock.
     #[cfg(test)]
     pub(crate) fn unstarted(domain: u8) -> PtpService {
-        let config = ClockConfig {
+        let config = ClockConfig::follow_only(
             domain,
-            identity: PortIdentity {
+            PortIdentity {
                 clock: ClockIdentity([1; 8]),
                 port: 1,
             },
-            master_capable: false,
-            priority1: 255,
-            priority2: 128,
-        };
+        );
         PtpService {
-            clock: Arc::new(Shared {
-                clock: Mutex::new(OrdinaryClock::new(config, ClockModel::fixed(0, 0))),
-                model: Snapshot::new([0; 4]),
-            }),
+            clock: Arc::new(Shared::new(
+                OrdinaryClock::new(config, ClockModel::fixed(0, 0)),
+                domain,
+            )),
             stop: Arc::new(AtomicBool::new(true)),
             kernel_timestamps: false,
             domain,
+            refused: None,
+            link: LinkKind::Unknown,
+            follow_ups_withheld: Arc::default(),
         }
     }
 }
@@ -300,12 +838,12 @@ fn spawn_receiver(
             crate::realtime::promote_current_thread(125_000_000, 100_000);
             let mut buf = [0u8; 1500];
             while !stop.load(Ordering::Relaxed) {
-                match net::recv_timestamped(&socket, &mut buf) {
-                    Ok(received) => {
-                        let replies = clock.with(|clock| {
-                            clock.handle_message(&buf[..received.length], received.arrival_ns)
-                        });
-                        sockets.send(&clock, replies);
+                match net::recv_addressed(&socket, &mut buf) {
+                    Ok((received, addressing)) => {
+                        let message = &buf[..received.length];
+                        let replies =
+                            clock.with(|clock| clock.handle_message(message, received.arrival_ns));
+                        sockets.send(&clock, replies, reply_to(message, addressing));
                     }
                     Err(error) if net::is_timeout(&error) => {}
                     Err(_) => std::thread::sleep(Duration::from_millis(50)),
@@ -318,6 +856,7 @@ fn spawn_receiver(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ordinary_clock::{PtpEvent, Sent};
 
     #[test]
     fn a_refused_ptp_port_says_which_port_and_what_to_do() {
@@ -335,20 +874,14 @@ mod tests {
     #[test]
     fn status_survives_a_poisoned_lock() {
         let own_time = ClockModel::fixed(0, 0);
-        let config = ClockConfig {
-            domain: 0,
-            identity: PortIdentity {
+        let config = ClockConfig::follow_only(
+            0,
+            PortIdentity {
                 clock: ClockIdentity([1; 8]),
                 port: 1,
             },
-            master_capable: false,
-            priority1: 255,
-            priority2: 128,
-        };
-        let shared = Arc::new(Shared {
-            clock: Mutex::new(OrdinaryClock::new(config, own_time)),
-            model: Snapshot::new([0; 4]),
-        });
+        );
+        let shared = Arc::new(Shared::new(OrdinaryClock::new(config, own_time), 0));
         let poisoner = shared.clone();
         let _ = std::thread::spawn(move || {
             let _guard = poisoner.clock.lock().unwrap();
@@ -361,10 +894,297 @@ mod tests {
             stop: Arc::new(AtomicBool::new(true)),
             kernel_timestamps: false,
             domain: 0,
+            refused: None,
+            link: LinkKind::Unknown,
+            follow_ups_withheld: Arc::default(),
         };
         let _ = service.status();
         // Updates through the lock carry on too.
         let _ = service.clock.with(|clock| clock.status());
+    }
+
+    #[test]
+    fn serving_is_refused_on_wireless() {
+        let prefer = Serve::Prefer { priority1: 100 };
+        for serve in [Serve::IfAlone, prefer] {
+            assert_eq!(
+                refusal(serve, LinkKind::Wireless),
+                Some(NotServing::Wireless)
+            );
+            assert_eq!(refusal(serve, LinkKind::Wired), None);
+        }
+        // Serving needs a link known to be wired, by preference too.
+        for link in [LinkKind::Unknown, LinkKind::Absent] {
+            assert_eq!(refusal(Serve::IfAlone, link), Some(NotServing::UnknownLink));
+            assert_eq!(refusal(prefer, link), Some(NotServing::UnknownLink));
+        }
+        for link in [
+            LinkKind::Wired,
+            LinkKind::Wireless,
+            LinkKind::Unknown,
+            LinkKind::Absent,
+        ] {
+            assert_eq!(refusal(Serve::Never, link), Some(NotServing::FollowOnly));
+        }
+    }
+
+    fn port_identity(byte: u8) -> PortIdentity {
+        PortIdentity {
+            clock: ClockIdentity([byte; 8]),
+            port: 1,
+        }
+    }
+
+    #[test]
+    fn serve_if_alone_options_are_last_resort() {
+        let config = PtpConfig::serve_if_alone(7);
+        assert_eq!(config.serve, Serve::IfAlone);
+        let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true);
+        let last_resort = ClockConfig::last_resort(7, port_identity(3), true);
+        assert!(plan.clock.master_capable);
+        assert_eq!(plan.clock.domain, 7);
+        assert_eq!(plan.clock.priority1, last_resort.priority1);
+        assert_eq!(plan.clock.priority2, last_resort.priority2);
+        assert_eq!((plan.clock.priority1, plan.clock.priority2), (255, 255));
+        assert!(plan.clock.utc_offset_valid);
+        assert_eq!(plan.refused, None);
+        // Not kept to UTC, or serving a time the host gave: not valid.
+        let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), false);
+        assert!(!plan.clock.utc_offset_valid);
+        let mut given = config;
+        given.own_time = Some(ClockModel::fixed(5, 1_000_000_000));
+        let plan = Plan::new(&given, LinkKind::Wired, port_identity(3), true);
+        assert!(!plan.clock.utc_offset_valid);
+        assert_eq!(plan.own_time.ptp_ns(5), 1_000_000_000);
+        // Refused: follows only, and says why.
+        for (link, why) in [
+            (LinkKind::Wireless, NotServing::Wireless),
+            (LinkKind::Unknown, NotServing::UnknownLink),
+        ] {
+            let plan = Plan::new(&config, link, port_identity(3), true);
+            assert!(!plan.clock.master_capable, "{link:?}");
+            assert_eq!(plan.refused, Some(why));
+        }
+        let prefer = Plan::new(
+            &PtpConfig::prefer(0, 100),
+            LinkKind::Unknown,
+            port_identity(3),
+            false,
+        );
+        assert!(!prefer.clock.master_capable);
+        assert_eq!(prefer.refused, Some(NotServing::UnknownLink));
+        let prefer = Plan::new(
+            &PtpConfig::prefer(0, 100),
+            LinkKind::Wired,
+            port_identity(3),
+            false,
+        );
+        assert!(prefer.clock.master_capable);
+        assert_eq!((prefer.clock.priority1, prefer.clock.priority2), (100, 128));
+        let never = Plan::new(
+            &PtpConfig::follow(0),
+            LinkKind::Wired,
+            port_identity(3),
+            true,
+        );
+        assert!(!never.clock.master_capable);
+        // Configured so: the clock's own status says it.
+        assert_eq!(never.refused, None);
+    }
+
+    #[test]
+    fn old_options_keep_their_meaning() {
+        let mut options = PtpOptions::follow(4);
+        let plan = Plan::legacy(&options, port_identity(2));
+        assert!(!plan.clock.master_capable);
+        options.grandmaster = true;
+        options.priority1 = 254;
+        let plan = Plan::legacy(&options, port_identity(2));
+        assert!(plan.clock.master_capable);
+        assert_eq!((plan.clock.priority1, plan.clock.priority2), (254, 128));
+        assert!(plan.clock.utc_offset_valid);
+        // Never refused by the link: the old way never asked.
+        assert_eq!(plan.refused, None);
+    }
+
+    #[test]
+    fn only_a_preferred_clock_takes_the_cards_identity() {
+        let card = || Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        let from_card = ClockIdentity::from_mac([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        assert_eq!(identity_for(None, true, card).clock, from_card);
+        assert_ne!(identity_for(None, false, card).clock, from_card);
+        let given = ClockIdentity([9; 8]);
+        assert_eq!(identity_for(Some(given), true, card).clock, given);
+        assert_eq!(identity_for(Some(given), false, card).clock, given);
+    }
+
+    /// A service with no sockets and no threads, run by hand.
+    fn by_hand(plan: Plan) -> PtpService {
+        PtpService {
+            clock: Arc::new(Shared::new(
+                OrdinaryClock::new(plan.clock, plan.own_time),
+                plan.clock.domain,
+            )),
+            stop: Arc::new(AtomicBool::new(true)),
+            kernel_timestamps: false,
+            domain: plan.clock.domain,
+            refused: plan.refused,
+            link: plan.link,
+            follow_ups_withheld: Arc::default(),
+        }
+    }
+
+    /// Polls the service's clock every 100 ms for `seconds`, from `*now`.
+    fn run(service: &PtpService, now: &mut i64, seconds: i64) {
+        for _ in 0..seconds * 10 {
+            *now += 100_000_000;
+            let at = *now;
+            let _ = service.clock.with(|clock| clock.poll(at));
+        }
+    }
+
+    #[test]
+    fn events_cursor_sees_each_event_once() {
+        let plan = Plan::new(
+            &PtpConfig::serve_if_alone(0),
+            LinkKind::Wired,
+            port_identity(5),
+            false,
+        );
+        let service = by_hand(plan);
+        let (mut now, mut first, mut second) = (0, 0, 0);
+        assert!(service.events(&mut first).is_empty());
+        run(&service, &mut now, 10);
+        let seen = service.events(&mut first);
+        assert_eq!(
+            seen.iter().map(|timed| timed.event).collect::<Vec<_>>(),
+            vec![PtpEvent::Serving { carried_on: false }]
+        );
+        assert!(service.events(&mut first).is_empty());
+        // Another reader with its own cursor sees them too.
+        assert_eq!(service.events(&mut second), seen);
+        assert!(service.status().serving());
+        assert!(service.clock().is_some());
+    }
+
+    #[test]
+    fn a_refused_link_says_why_in_status() {
+        for (link, why) in [
+            (LinkKind::Wireless, NotServing::Wireless),
+            (LinkKind::Absent, NotServing::UnknownLink),
+        ] {
+            let plan = Plan::new(&PtpConfig::serve_if_alone(0), link, port_identity(5), false);
+            let service = by_hand(plan);
+            assert_eq!(service.link(), link);
+            let mut now = 0;
+            run(&service, &mut now, 10);
+            let status = service.status();
+            assert!(!status.serving());
+            assert_eq!(status.not_serving, Some(why));
+            assert!(service.clock().is_none());
+            assert!(service.events(&mut 0).is_empty());
+        }
+        let never = by_hand(Plan::new(
+            &PtpConfig::follow(0),
+            LinkKind::Wired,
+            port_identity(5),
+            false,
+        ));
+        assert_eq!(never.status().not_serving, Some(NotServing::FollowOnly));
+    }
+
+    #[test]
+    fn a_unicast_delay_req_is_answered_unicast() {
+        let delay_req = ptp::write(
+            &ptp::Header {
+                message_type: ptp::DELAY_REQ,
+                domain: 0,
+                flags: 0,
+                correction: 0,
+                source: port_identity(8),
+                sequence_id: 1,
+                log_interval: 0x7f,
+            },
+            &ptp::Message::DelayReq { origin_ns: 0 },
+        )
+        .unwrap();
+        let follower = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 20), ptp::EVENT_PORT);
+        let to = |destination| net::Addressing {
+            source: Some(follower),
+            destination,
+        };
+        let here = Ipv4Addr::new(192, 0, 2, 10);
+        assert_eq!(reply_to(&delay_req, to(Some(here))), Some(*follower.ip()));
+        assert_eq!(reply_to(&delay_req, to(Some(ptp::MULTICAST))), None);
+        // Not told where it was sent: to the group, as always.
+        assert_eq!(reply_to(&delay_req, to(None)), None);
+        let mut sync = delay_req.clone();
+        sync[0] = (sync[0] & 0xf0) | ptp::SYNC;
+        assert_eq!(reply_to(&sync, to(Some(here))), None);
+        assert_eq!(reply_to(&[], to(Some(here))), None);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_test_clock_refuses_an_interface_other_than_loopback() {
+        if std::env::var("PARADISO_PTP_TEST_ALLOW_NETWORK").is_ok() {
+            return;
+        }
+        let network = TestNetwork {
+            group: Ipv4Addr::new(239, 255, 80, 1),
+            event_port: 41990,
+            general_port: 41991,
+            link: Some(LinkKind::Wired),
+        };
+        // A documentation address: refused before any socket is opened.
+        let refused = PtpService::start_for_test(
+            Ipv4Addr::new(192, 0, 2, 1),
+            PtpConfig::serve_if_alone(0),
+            network,
+        );
+        let error = refused.err().expect("refused");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("loopback only"), "{error}");
+    }
+
+    #[test]
+    fn a_run_unique_identity_is_locally_administered_and_not_a_group() {
+        for _ in 0..64 {
+            let id = identity_for(None, false, || None).clock.0;
+            assert_eq!(id[0] & 0x03, 0x02, "{id:02x?}");
+            assert_eq!((id[3], id[4]), (0xff, 0xfe));
+        }
+    }
+
+    #[test]
+    fn a_sync_whose_send_was_slow_gets_no_follow_up() {
+        assert!(follow_up_due(Sent::Sync(1), 0));
+        assert!(follow_up_due(Sent::Sync(1), LATE_SEND_NS));
+        assert!(!follow_up_due(Sent::Sync(1), LATE_SEND_NS + 1));
+        assert!(!follow_up_due(Sent::Sync(1), 10_000_000));
+        // A Delay_Req's departure is always reported.
+        assert!(follow_up_due(Sent::DelayReq(1), 10_000_000));
+    }
+
+    #[test]
+    fn withheld_follow_ups_are_counted_in_status() {
+        let service = PtpService::unstarted(0);
+        assert_eq!(service.status().follow_ups_withheld, 0);
+        service.follow_ups_withheld.fetch_add(2, Ordering::Relaxed);
+        assert_eq!(service.status().follow_ups_withheld, 2);
+    }
+
+    #[test]
+    fn unicast_replies_stay_on_the_link() {
+        let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let network = Network {
+            ttl: 0,
+            ..PTP_NETWORK
+        };
+        configure_socket(&socket, Ipv4Addr::LOCALHOST, network).unwrap();
+        let socket = SockRef::from(&socket);
+        assert_eq!(socket.ttl().unwrap(), 1);
+        assert_eq!(socket.multicast_ttl_v4().unwrap(), 0);
     }
 
     #[test]
@@ -373,5 +1193,173 @@ mod tests {
         let error = port_error(busy, ptp::GENERAL_PORT);
         assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
         assert!(error.to_string().contains("320"), "{error}");
+    }
+
+    /// An Announce from the clock `byte`, better the lower `priority1`.
+    fn announce_from(byte: u8, priority1: u8, sequence_id: u16) -> Vec<u8> {
+        ptp::write(
+            &ptp::Header {
+                message_type: ptp::ANNOUNCE,
+                domain: 0,
+                flags: 0,
+                correction: 0,
+                source: port_identity(byte),
+                sequence_id,
+                log_interval: 0,
+            },
+            &ptp::Message::Announce(ptp::Announce {
+                origin_ns: 0,
+                utc_offset: 37,
+                priority1,
+                clock_class: 248,
+                clock_accuracy: 0xfe,
+                variance: 0xffff,
+                priority2: 128,
+                grandmaster: ClockIdentity([byte; 8]),
+                steps_removed: 0,
+                time_source: 0xa0,
+            }),
+        )
+        .unwrap()
+    }
+
+    /// What the snapshot should say of what `status()` says.
+    fn said_by(status: &ClockStatus, domain: u8) -> StatusSnapshot {
+        StatusSnapshot {
+            grandmaster: status.grandmaster(),
+            domain,
+            locked: status.locked(),
+            serving: status.serving(),
+            generation: status.generation,
+        }
+    }
+
+    #[test]
+    fn the_status_snapshot_follows_a_grandmaster_change_in_one_pass() {
+        // A follower, driven one pass at a time: after each, the snapshot
+        // says what `status()` says, with no waiting between.
+        let follower = by_hand(Plan::new(
+            &PtpConfig::follow(0),
+            LinkKind::Wired,
+            port_identity(0xf0),
+            false,
+        ));
+        let first = follower
+            .try_status_snapshot()
+            .expect("no write is under way");
+        assert_eq!(first, said_by(&follower.status(), 0));
+        assert_eq!(first.grandmaster, None);
+        assert!(!first.locked && !first.serving);
+
+        let mut now = 0;
+        let mut announce = |service: &PtpService, byte: u8, priority1: u8, seq: u16| {
+            now += 100_000_000;
+            let (bytes, at) = (announce_from(byte, priority1, seq), now);
+            service.clock.with(|clock| clock.handle_message(&bytes, at));
+            let seen = service.try_status_snapshot().unwrap();
+            assert_eq!(seen, said_by(&service.status(), 0));
+            seen
+        };
+        let one = announce(&follower, 0x10, 100, 1);
+        assert_eq!(one.grandmaster, Some(ClockIdentity([0x10; 8])));
+        // A better clock is followed on its first Announce.
+        let two = announce(&follower, 0x20, 50, 1);
+        assert_eq!(two.grandmaster, Some(ClockIdentity([0x20; 8])));
+        // The pass that loses the master (nothing heard for 10 s) says so.
+        let mut at = now;
+        for _ in 0..100 {
+            at += 100_000_000;
+            let _ = follower.clock.with(|clock| clock.poll(at));
+            assert_eq!(
+                follower.try_status_snapshot().unwrap(),
+                said_by(&follower.status(), 0)
+            );
+        }
+        assert_eq!(follower.try_status_snapshot().unwrap().grandmaster, None);
+    }
+
+    #[test]
+    fn a_serving_clock_is_serving_and_locked_in_the_snapshot() {
+        let plan = Plan::new(
+            &PtpConfig::serve_if_alone(3),
+            LinkKind::Wired,
+            port_identity(5),
+            false,
+        );
+        let service = by_hand(plan);
+        let before = service.try_status_snapshot().unwrap();
+        assert!(!before.serving && !before.locked);
+        assert_eq!(before.domain, 3);
+        let mut now = 0;
+        run(&service, &mut now, 10);
+        let after = service.try_status_snapshot().unwrap();
+        assert!(after.serving && after.locked);
+        assert_eq!(after.grandmaster, Some(ClockIdentity([5; 8])));
+        assert_eq!(after, said_by(&service.status(), 3));
+    }
+
+    #[test]
+    fn a_reader_never_waits_and_never_sees_a_torn_status() {
+        // One writer changes the grandmaster, the flags and the generation
+        // together, as "all bytes of one number"; a reader that sees any
+        // value must see one that was written whole.
+        let shared = Arc::new(Shared::new(
+            OrdinaryClock::new(
+                ClockConfig::follow_only(0, port_identity(1)),
+                ClockModel::fixed(0, 0),
+            ),
+            0,
+        ));
+        let done = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (shared, done) = (shared.clone(), done.clone());
+            std::thread::spawn(move || {
+                let mut n = 1u64;
+                while !done.load(Ordering::Relaxed) {
+                    let byte = (n % 250) as u8 + 1;
+                    shared.status.write(
+                        StatusSnapshot {
+                            grandmaster: Some(ClockIdentity([byte; 8])),
+                            domain: byte,
+                            locked: n.is_multiple_of(2),
+                            serving: n.is_multiple_of(3),
+                            generation: u64::from_be_bytes([byte; 8]),
+                        }
+                        .to_words(),
+                    );
+                    n += 1;
+                }
+                n
+            })
+        };
+        let (mut reads, mut busy) = (0u64, 0u64);
+        let mut slowest = std::time::Duration::ZERO;
+        let until = std::time::Instant::now() + Duration::from_secs(1);
+        while std::time::Instant::now() < until {
+            let started = std::time::Instant::now();
+            let seen = shared.status.try_read().map(StatusSnapshot::from_words);
+            slowest = slowest.max(started.elapsed());
+            match seen {
+                // The value it starts with, before the writer's first.
+                Some(snapshot) if snapshot.grandmaster.is_none() => reads += 1,
+                Some(snapshot) => {
+                    reads += 1;
+                    let byte = snapshot.domain;
+                    assert_eq!(snapshot.grandmaster, Some(ClockIdentity([byte; 8])));
+                    assert_eq!(snapshot.generation, u64::from_be_bytes([byte; 8]));
+                }
+                None => busy += 1,
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        let writes = writer.join().unwrap();
+        eprintln!(
+            "{reads} reads whole, {busy} while a write was under way, {writes} writes, \
+             slowest read {slowest:?}"
+        );
+        assert!(reads > 1_000, "{reads} reads");
+        // A read waits for nothing: it is a few loads, never a sleep or a
+        // lock. Generous, for a loaded machine.
+        assert!(slowest < Duration::from_millis(50), "{slowest:?}");
     }
 }

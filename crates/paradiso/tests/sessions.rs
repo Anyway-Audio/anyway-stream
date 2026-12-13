@@ -2,7 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The sessions that receive and send a stream, on a real interface.
+//! The sessions that receive and send a stream, through real sockets: on
+//! the loopback interface, or on the one `PARADISO_TEST_INTERFACE` names.
 
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
@@ -16,16 +17,68 @@ use paradiso::proto::sdp::{RefClock, StreamInfo};
 use paradiso::receive_session::{Health, ReceiveOptions, ReceiveSession, Timing, Why};
 use paradiso::send_session::{SendConfig, SendError, SendSession, Tone};
 
-/// The first interface with an address, or none on a machine without one.
+/// The interface the tests that send and receive real multicast use: the
+/// one whose address is in `PARADISO_TEST_INTERFACE`, or else the loopback
+/// interface if multicast works on it here (proved by sending a packet to
+/// a group and hearing it, once), and else none: the test says
+/// "skipped: set PARADISO_TEST_INTERFACE" and returns. Never another
+/// interface, since these tests send announcements and audio to groups
+/// that devices on a real audio network may be listening to.
 fn interface() -> Option<Ipv4Addr> {
-    let found = net::interfaces()
-        .into_iter()
-        .next()
-        .map(|(_, address)| address);
-    if found.is_none() {
-        eprintln!("no network interface: skipped");
+    static CHOSEN: std::sync::OnceLock<Option<Ipv4Addr>> = std::sync::OnceLock::new();
+    let chosen = *CHOSEN.get_or_init(|| {
+        match std::env::var("PARADISO_TEST_INTERFACE") {
+            Ok(text) => match text.parse::<Ipv4Addr>() {
+                Ok(address) => return Some(address),
+                Err(_) => panic!("PARADISO_TEST_INTERFACE must be an IPv4 address, not {text:?}"),
+            },
+            Err(std::env::VarError::NotPresent) => {}
+            Err(error) => panic!("PARADISO_TEST_INTERFACE: {error}"),
+        }
+        multicast_works_on(Ipv4Addr::LOCALHOST).then_some(Ipv4Addr::LOCALHOST)
+    });
+    if chosen.is_none() {
+        eprintln!("skipped: set PARADISO_TEST_INTERFACE");
     }
-    found
+    chosen
+}
+
+/// Whether a packet sent to a multicast group out of `interface` is heard
+/// by a socket that joined the group on it. On a private group and port,
+/// with nothing else listening.
+fn multicast_works_on(interface: Ipv4Addr) -> bool {
+    let group = Ipv4Addr::new(239, 69, 250, 250);
+    let Ok(listener) = net::open_receiver(group, 0, interface, true) else {
+        return false;
+    };
+    let Ok(port) = listener.local_addr().map(|address| address.port()) else {
+        return false;
+    };
+    let Ok(sender) = net::open_sender(interface, 1, 0) else {
+        return false;
+    };
+    let until = Instant::now() + Duration::from_secs(1);
+    let mut buf = [0u8; 16];
+    while Instant::now() < until {
+        if sender.send_to(b"probe", (group, port)).is_err() {
+            return false;
+        }
+        if listener.recv(&mut buf).is_ok_and(|length| length == 5) {
+            return true;
+        }
+    }
+    false
+}
+
+/// With no interface named, the tests that send multicast stay on the
+/// loopback interface, where no device on a real network hears them.
+#[test]
+fn the_tests_stay_off_real_interfaces_unless_one_is_named() {
+    if let Ok(named) = std::env::var("PARADISO_TEST_INTERFACE") {
+        assert_eq!(interface(), Some(named.parse().unwrap()));
+    } else if let Some(chosen) = interface() {
+        assert!(chosen.is_loopback(), "{chosen}");
+    }
 }
 
 fn stream(origin: Ipv4Addr, destination: Ipv4Addr) -> StreamInfo {
@@ -166,6 +219,74 @@ fn a_tone_sent_is_received() {
     assert!((level + 20.0).abs() < 0.5, "peak {level:.2} dBFS");
 }
 
+/// Through real sockets: the counts are read without the receiver's lock,
+/// a sender that stalls and rejoins the present (its sequence in order,
+/// its timestamps jumping) is a restart and not loss, and a playout reading
+/// the ring says so of the silence.
+#[test]
+fn a_senders_rejoin_is_counted_as_a_restart_and_its_silence_said() {
+    use paradiso::delivery::SilenceCause;
+    use paradiso::playout::Playout;
+
+    let Some(interface) = interface() else { return };
+    let group = Ipv4Addr::new(239, 69, 250, 12);
+    let mut sender = SendSession::open(interface, config(Some(group), 2), None, free_running())
+        .expect("the sender opens");
+    let receiver = ReceiveSession::start(
+        interface,
+        sender.stream(),
+        None,
+        ReceiveOptions {
+            stream_clock: true,
+            ..ReceiveOptions::default()
+        },
+    )
+    .expect("the receiver starts");
+    let counts = receiver.counts_reader();
+
+    let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
+    let send_for = |sender: &mut SendSession, tone: &mut Tone, seconds: f64| {
+        let began = Instant::now();
+        while began.elapsed().as_secs_f64() < seconds {
+            sender.send_next(tone);
+        }
+    };
+    send_for(&mut sender, &mut tone, 0.6);
+    std::thread::sleep(Duration::from_millis(250));
+    send_for(&mut sender, &mut tone, 0.6);
+    std::thread::sleep(Duration::from_millis(50));
+
+    let got = counts.read();
+    assert!(got.packets > 1000, "received {}", got.packets);
+    assert_eq!((got.lost, got.duplicates, got.late), (0, 0, 0), "{got:?}");
+    assert_eq!(
+        (got.timestamp_jumps, got.sequence_restarts, got.ssrc_changes),
+        (1, 0, 0),
+        "{got:?}"
+    );
+    assert_eq!(receiver.counts(), got);
+    assert_eq!(receiver.stats().lost, 0);
+
+    // Play the last second of the ring, after the fact.
+    let mut reader = receiver.reader();
+    let head = reader.head().expect("audio arrived");
+    let mut playout = Playout::new(2, 48_000, 48_000);
+    let log = playout.delivery();
+    let mut block = [0f32; 2 * 480];
+    let mut at = head.wrapping_sub(57_600);
+    while head.wrapping_sub(at) as i32 > 960 {
+        playout.render(&mut reader, (at, 0.0), &mut block);
+        at = at.wrapping_add(480);
+    }
+    let mut runs = log.cursor();
+    let run = runs.next_run().expect("the rejoin played as silence");
+    assert_eq!(runs.next_run(), None);
+    assert_eq!(run.cause, SilenceCause::SenderRestart, "{run:?}");
+    assert_eq!(run.frames, run.media_frames as u64);
+    let ms = run.frames as f64 / 48.0;
+    assert!((200.0..400.0).contains(&ms), "{ms} ms of silence");
+}
+
 #[test]
 fn bad_send_requests_are_refused() {
     let Some(interface) = interface() else { return };
@@ -301,11 +422,7 @@ fn a_restart_with_the_same_id_announces_a_higher_version() {
     let first = open();
     let (origin, version) = (first.stream().origin, first.stream().session_version);
     drop(first);
-    // The version is the time in whole seconds: a restart within the same
-    // second would announce the same version, so wait for the next one.
-    while net::system_tai_ns() as u64 / 1_000_000_000 <= version {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    // At once, in the same second: still a higher version.
     let second = open();
     let stream = second.stream();
     assert_eq!((stream.session_id, stream.origin), (id, origin));
@@ -340,12 +457,25 @@ fn a_stall_is_rejoined_without_a_burst() {
     assert_eq!(sender.sent(), 21);
 }
 
-/// How many withdrawals of the stream named arrive within 300 ms.
-fn withdrawals(listener: &std::net::UdpSocket, name: &str) -> usize {
-    let until = Instant::now() + Duration::from_millis(300);
+/// How many withdrawals of the stream named arrive: it waits (up to two
+/// seconds) for `expected`, then another 150 ms for more than that. A
+/// withdrawal is sent before `drop` or `withdraw` returns, so the ones due
+/// are waiting in the socket already.
+fn withdrawals(listener: &std::net::UdpSocket, name: &str, expected: usize) -> usize {
+    let began = Instant::now();
+    let mut settled = None;
     let mut buf = [0u8; 2048];
     let mut count = 0;
-    while Instant::now() < until {
+    loop {
+        let now = Instant::now();
+        if count >= expected {
+            let until = *settled.get_or_insert(now + Duration::from_millis(150));
+            if now >= until {
+                return count;
+            }
+        } else if now - began > Duration::from_secs(2) {
+            return count;
+        }
         let Ok(length) = listener.recv(&mut buf) else {
             continue;
         };
@@ -353,7 +483,20 @@ fn withdrawals(listener: &std::net::UdpSocket, name: &str) -> usize {
             count += (packet.deletion && packet.payload.contains(name)) as usize;
         }
     }
-    count
+}
+
+/// Sends until the stream has been announced: a call that finds this
+/// thread was held up for over 100 ms rejoins the present instead
+/// (`resynced`), sending and announcing nothing, and a stream that was
+/// never announced is not withdrawn.
+fn announce(sender: &mut SendSession, tone: &mut Tone) {
+    for _ in 0..2_000 {
+        if sender.announced() > 0 {
+            return;
+        }
+        sender.send_next(tone);
+    }
+    panic!("the stream was not announced in 2,000 calls");
 }
 
 #[test]
@@ -376,24 +519,24 @@ fn a_stream_is_withdrawn_once_however_it_ends() {
     // Never announced, so there is nothing to withdraw: a sender that
     // fails to start says nothing on the network.
     drop(open("session unsent", 6));
-    assert_eq!(withdrawals(&listener, "session unsent"), 0);
+    assert_eq!(withdrawals(&listener, "session unsent", 0), 0);
     // Announced, then dropped without a word.
     let mut sender = open("session dropped", 4);
-    sender.send_next(&mut tone);
+    announce(&mut sender, &mut tone);
     drop(sender);
-    assert_eq!(withdrawals(&listener, "session dropped"), 3);
+    assert_eq!(withdrawals(&listener, "session dropped", 3), 3);
     // Withdrawn, then dropped.
     let mut sender = open("session withdrawn", 5);
-    sender.send_next(&mut tone);
+    announce(&mut sender, &mut tone);
     sender.withdraw();
     drop(sender);
-    assert_eq!(withdrawals(&listener, "session withdrawn"), 3);
+    assert_eq!(withdrawals(&listener, "session withdrawn", 3), 3);
     // Replaced by a newer session: let go without a withdrawal.
     let mut sender = open("session replaced", 8);
-    sender.send_next(&mut tone);
+    announce(&mut sender, &mut tone);
     sender.leave_announced();
     drop(sender);
-    assert_eq!(withdrawals(&listener, "session replaced"), 0);
+    assert_eq!(withdrawals(&listener, "session replaced", 0), 0);
 }
 
 #[test]

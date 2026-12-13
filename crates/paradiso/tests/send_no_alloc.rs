@@ -1,0 +1,77 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! A stream is sent from a real-time thread: once the first packet has
+//! gone, `send_next` neither allocates nor frees, whatever it does in the
+//! packet: send it, announce the stream again, or look at the clock.
+//!
+//! The session is on the loopback interface, so that nothing is sent to a
+//! real network, and its announcement schedule is run a thousand times as
+//! fast: the 1, 2, 4, 8, 16 s of the burst and the 30 s between the
+//! announcements after it pass in milliseconds, and about 1.5 s of waiting
+//! is more than 70 s of stream time.
+//!
+//! A session with a clock service is proved in `send_no_alloc_clock.rs`,
+//! which needs the `test-hooks` feature.
+
+use std::net::Ipv4Addr;
+
+use paradiso::clock::ClockModel;
+use paradiso::net;
+use paradiso::send_session::{SendConfig, SendSession, Tone};
+
+mod common;
+use common::counted;
+
+#[global_allocator]
+static ALLOCATOR: common::Counting = common::Counting;
+
+#[test]
+fn sending_a_stream_allocates_nothing() {
+    // The count sees what it should.
+    assert_eq!(
+        counted(|| drop(std::hint::black_box(vec![0u8; 64]))),
+        (1, 1)
+    );
+
+    let mut config = SendConfig::new("no alloc test", 2);
+    config.destination = Some(Ipv4Addr::new(239, 69, 250, 77));
+    let model = ClockModel::fixed(net::local_now_ns(), net::system_tai_ns());
+    let mut session = match SendSession::open(Ipv4Addr::LOCALHOST, config, None, model) {
+        Ok(session) => session,
+        Err(error) => {
+            eprintln!("skipped: no multicast on the loopback interface here: {error}");
+            return;
+        }
+    };
+    session.set_time_scale_for_tests(1000);
+    let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
+
+    // Warm-up: the first packet, the first announcement, and the one-time
+    // set-up of the sleeps.
+    for _ in 0..20 {
+        session.send_next(&mut tone);
+    }
+    let (sent, announced) = (session.sent(), session.announced());
+    assert!(announced >= 1, "the stream has been announced");
+
+    // 1,500 packets: 1.5 s of waiting, and 1,500 s of announcement
+    // schedule at a thousandfold speed.
+    let (allocations, frees) = counted(|| {
+        for _ in 0..1_500 {
+            let sent = session.send_next(&mut tone);
+            assert!(!sent.failed && !sent.resynced);
+        }
+    });
+    let packets = session.sent() - sent;
+    let announcements = session.announced() - announced;
+    eprintln!(
+        "{packets} packets, {announcements} announcements: {allocations} allocations, {frees} frees"
+    );
+    assert!(packets >= 1_400, "{packets} packets");
+    // Many announcements, the burst's among them: 5 in the burst's 31 s
+    // and one every 30 s after, so more than two dozen in 1,500 s.
+    assert!(announcements >= 25, "{announcements} announcements");
+    assert_eq!((allocations, frees), (0, 0));
+}

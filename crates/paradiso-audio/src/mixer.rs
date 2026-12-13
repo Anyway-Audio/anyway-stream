@@ -144,6 +144,7 @@ impl FeedState {
             self.model = Some(latest);
         }
         let Some(model) = self.model else {
+            self.playout.deliver_silence(frames, Some(play_local));
             return false;
         };
         // What the card needs before audio can be late: its delay to
@@ -153,7 +154,10 @@ impl FeedState {
         let delay = (ahead as f64 * media.sample_rate as f64 / 1e9).ceil() as u32;
         let card = delay + block + (TAPS / 2) as u32;
         match self.link_offset.before_block(card, block) {
-            OffsetStep::Settling => return false,
+            OffsetStep::Settling => {
+                self.playout.deliver_silence(frames, Some(play_local));
+                return false;
+            }
             OffsetStep::Play { raised } => {
                 if raised {
                     self.playout.restart();
@@ -173,7 +177,7 @@ impl FeedState {
 
         self.scratch.resize(frames * stream_channels, 0.0);
         self.playout
-            .render(&mut self.reader, target, &mut self.scratch);
+            .render_timed(&mut self.reader, target, &mut self.scratch, play_local);
         let newest = self.reader.head();
         let shared = &self.stats;
         shared
@@ -301,7 +305,11 @@ pub fn feed_state(
             ));
         }
     }
-    let stats = Arc::new(PlayerStats::default());
+    let playout = Playout::new(stream_channels, media.sample_rate, device_rate);
+    let stats = Arc::new(PlayerStats {
+        delivery: playout.delivery(),
+        ..PlayerStats::default()
+    });
     stats.margin_us.store(i64::MAX, Ordering::Relaxed);
     let fade_frames = (device_rate * FADE_MS / 1000).max(1);
     let model = clock.clock();
@@ -316,7 +324,7 @@ pub fn feed_state(
         device_channels,
         device_rate,
         rate_ratio: media.sample_rate as f64 / device_rate as f64,
-        playout: Playout::new(stream_channels, media.sample_rate, device_rate),
+        playout,
         scratch: Vec::with_capacity(RESERVED_FRAMES * stream_channels),
         model,
         last_newest: None,
@@ -447,7 +455,8 @@ impl Mixer {
         let mut index = 0;
         while index < self.feeds.len() {
             if self.feeds[index].finished() && self.retiring.len() < self.retiring.capacity() {
-                let feed = self.feeds.remove(index);
+                let mut feed = self.feeds.remove(index);
+                feed.playout.end_silence();
                 self.retire(feed);
             } else {
                 index += 1;
@@ -888,6 +897,52 @@ mod tests {
             .try_recv()
             .expect("the later feed was not retired");
         assert_eq!(retired.id(), Some(FeedId(2)));
+    }
+
+    #[test]
+    fn a_feed_counts_what_it_played_and_logs_its_silence() {
+        use paradiso::delivery::SilenceCause;
+        let mut bench = Bench::new(1);
+        bench.add(1, 1000.0, 0.5, 1, vec![Some(0)]);
+        bench.run(SETTLED + 10);
+        // The network loses the next 20 ms.
+        let hole_block = bench.block;
+        let hole = bench.now_frame();
+        bench.tones[0].write_until(hole);
+        bench.tones[0].next = hole + 960;
+        bench.run(20);
+        let stats = bench.mixer.feeds[0].stats();
+        let counts = stats.delivery();
+        let blocks = (SETTLED + 30) as u64;
+        assert_eq!(counts.delivered_frames, blocks * BLOCK as u64);
+        assert_eq!(
+            counts.audio_frames + counts.silent_frames,
+            counts.delivered_frames
+        );
+        assert_eq!(counts.open, None);
+        let mut runs = stats.silence_runs();
+        let begun = runs.next_run().unwrap();
+        assert_eq!(begun.cause, SilenceCause::NotStarted);
+        assert_eq!(
+            (begun.start_frame, begun.start_local_ns),
+            (0, Some(AHEAD_NS))
+        );
+        let lost = runs.next_run().unwrap();
+        assert_eq!(lost.cause, SilenceCause::Missing);
+        assert_eq!(
+            (lost.frames, lost.media_frames, lost.missing_frames),
+            (960, 960, 960)
+        );
+        assert_eq!(lost.media_start, Some(MEDIA.timestamp(hole)));
+        // Read 50 ms (the offset) after it was due to be sent.
+        let due = hole_block * BLOCK_NS + OFFSET as i64 * 1_000_000_000 / RATE as i64;
+        assert_eq!(lost.start_local_ns, Some(due));
+        assert_eq!(runs.next_run(), None);
+        assert_eq!(
+            counts.silent_frames,
+            begun.frames + lost.frames,
+            "nothing else was silent"
+        );
     }
 
     #[test]

@@ -10,6 +10,7 @@
 mod card;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod card_report;
+mod delivery_report;
 #[cfg(target_os = "macos")]
 mod mac_card;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -28,13 +29,13 @@ use paradiso::browse::{Browser, Lookup, SessionKey, StreamEvent, Via};
 use paradiso::capture::{CaptureSource, DEFAULT_CAPTURE_DELAY_MS};
 use paradiso::clock::{ClockModel, MediaClock};
 use paradiso::follower::LockState;
-use paradiso::net::{self, local_now_ns};
-use paradiso::ordinary_clock::{ClockStatus, Role};
+use paradiso::net::{self, local_now_ns, LinkKind};
+use paradiso::ordinary_clock::{ClockStatus, NotServing, Role};
 use paradiso::playout::LinkOffset;
 use paradiso::proto::dns;
 use paradiso::proto::ptp::ClockIdentity;
 use paradiso::proto::sdp::{RefClock, Sdp, StreamInfo};
-use paradiso::ptp_service::{PtpOptions, PtpService};
+use paradiso::ptp_service::{PtpConfig, PtpOptions, PtpService};
 use paradiso::receive_session::{
     Health, ReadCursor, ReceiveOptions, ReceiveSession, Timing, Why, NETWORK_ALLOWANCE_MS,
     STREAM_ALLOWANCE_MS,
@@ -51,6 +52,8 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const CARD_RESYNC_NS: i64 = 100_000_000;
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// Set from `--no-serve` once, before any PTP service starts.
+static NO_SERVE: AtomicBool = AtomicBool::new(false);
 
 fn stopped() -> bool {
     STOP.load(Ordering::Relaxed)
@@ -65,9 +68,16 @@ struct Cli {
     /// PTP domain
     #[arg(long, global = true, default_value_t = 0)]
     domain: u8,
-    /// Serve as PTP grandmaster when no better clock is on the network
+    /// Serve as PTP grandmaster at --priority1 when no better clock is on
+    /// the network (only on a wired link). Without it this machine still
+    /// serves when it hears no master at all, as a clock of last resort
+    /// (priority 255), on a wired link only; see --no-serve
     #[arg(long, global = true)]
     grandmaster: bool,
+    /// Only follow PTP: never serve time, even when no master is heard
+    /// (for `ptp`, `receive` and `send`)
+    #[arg(long, global = true, conflicts_with = "grandmaster")]
+    no_serve: bool,
     /// Election priority when --grandmaster is given; lower wins, and
     /// devices default to 128, so the default here yields to any of them
     #[arg(long, global = true, default_value_t = 254)]
@@ -287,6 +297,16 @@ fn run(cli: Cli) -> Result<()> {
         priority1: cli.priority1,
         identity,
     };
+    if cli.no_serve && matches!(cli.command, Command::Card { .. }) {
+        return Err(
+            "--no-serve is for `ptp`, `receive` and `send`. `card` does not \
+                    take it: its PTP is started by its own session, which follows only, \
+                    or serves with --grandmaster; serving when alone is not offered \
+                    there yet"
+                .into(),
+        );
+    }
+    NO_SERVE.store(cli.no_serve, Ordering::Relaxed);
     let lookup = match (cli.dns_domain, cli.dns_server) {
         (Some(domain), server) => {
             let server = match server {
@@ -451,6 +471,66 @@ fn ptp_line(status: &ClockStatus) -> String {
     }
 }
 
+/// How the flags ask this machine to take part in PTP: preferred with
+/// --grandmaster, never serving with --no-serve, and otherwise serving
+/// when it hears no master, on a wired link.
+fn ptp_config(options: PtpOptions, no_serve: bool) -> PtpConfig {
+    let mut config = if options.grandmaster {
+        PtpConfig::prefer(options.domain, options.priority1)
+    } else if no_serve {
+        PtpConfig::follow(options.domain)
+    } else {
+        PtpConfig::serve_if_alone(options.domain)
+    };
+    config.identity = options.identity;
+    config
+}
+
+/// Starts the PTP service the flags ask for (see [`ptp_config`]).
+fn start_ptp(interface: Ipv4Addr, options: PtpOptions) -> std::io::Result<PtpService> {
+    PtpService::start_with(
+        interface,
+        ptp_config(options, NO_SERVE.load(Ordering::Relaxed)),
+    )
+}
+
+/// The tool's words for why this machine does not serve PTP time, on a
+/// link that [`net::link_kind`] read as `link`.
+fn why_not_serving(why: NotServing, link: LinkKind) -> &'static str {
+    match why {
+        NotServing::FollowOnly => "--no-serve given",
+        NotServing::Wireless => "the interface is on Wi-Fi",
+        NotServing::UnknownLink if link == LinkKind::Absent => {
+            "no interface holds this address, so its link is not known to be wired"
+        }
+        NotServing::UnknownLink => {
+            "the interface is not known to be wired (it is loopback, a tunnel or \
+             VPN, a virtual or container device, a phone tether, or a port the \
+             system does not describe), and serving needs a wired link"
+        }
+        NotServing::IdentityClash => {
+            "another clock uses this one's identity (give one with --clock-id)"
+        }
+        NotServing::HeardBetterClock => "waiting, as a better clock was heard lately",
+        _ => "for a reason this version does not name",
+    }
+}
+
+/// [`ptp_line`], then whether this machine follows, serves, or does not
+/// serve, and why.
+fn ptp_serve_line(status: &ClockStatus, link: LinkKind) -> String {
+    let serving = match (status.serving(), status.role, status.not_serving) {
+        (true, ..) => "serving".to_string(),
+        (_, Role::Follower, None) => "following; serves if the master goes".to_string(),
+        (_, Role::Follower, Some(why)) => {
+            format!("following; not serving: {}", why_not_serving(why, link))
+        }
+        (_, _, None) => "serves if no master is heard".to_string(),
+        (_, _, Some(why)) => format!("not serving: {}", why_not_serving(why, link)),
+    };
+    format!("{}  ({serving})", ptp_line(status))
+}
+
 /// The tool's words for why a stream is timed from its own packets.
 fn why_words(why: &Why) -> String {
     match why {
@@ -466,7 +546,7 @@ fn wait_for_lock(ptp: &PtpService, seconds: u64) -> Option<ClockModel> {
     let mut last = String::new();
     while !stopped() && local_now_ns() < give_up {
         if let Some(model) = ptp.clock() {
-            eprintln!("{}", ptp_line(&ptp.status()));
+            eprintln!("{}", ptp_serve_line(&ptp.status(), ptp.link()));
             return Some(model);
         }
         let status = ptp.status();
@@ -475,7 +555,13 @@ fn wait_for_lock(ptp: &PtpService, seconds: u64) -> Option<ClockModel> {
                 "PTP: locking to {}...",
                 status.grandmaster().unwrap_or_default()
             ),
-            _ => "PTP: listening for a master...".to_string(),
+            _ => match status.not_serving {
+                Some(why) => format!(
+                    "PTP: listening for a master (not serving: {})...",
+                    why_not_serving(why, ptp.link())
+                ),
+                None => "PTP: listening for a master...".to_string(),
+            },
         };
         if line != last {
             eprintln!("{line}");
@@ -683,7 +769,7 @@ fn raised_delay(delay: u32, late: u32, spare: u32, ceiling: u32) -> Option<u32> 
 // --------------------------------------------------------------------- ptp
 
 fn ptp(interface: Ipv4Addr, options: PtpOptions, seconds: Option<u64>) -> Result<()> {
-    let service = PtpService::start(interface, options)?;
+    let service = start_ptp(interface, options)?;
     eprintln!(
         "PTP domain {}, arrivals stamped by {}",
         options.domain,
@@ -697,7 +783,7 @@ fn ptp(interface: Ipv4Addr, options: PtpOptions, seconds: Option<u64>) -> Result
     while !stopped() && local_now_ns() < until {
         std::thread::sleep(Duration::from_secs(1));
         let status = service.status();
-        println!("{}", ptp_line(&status));
+        println!("{}", ptp_serve_line(&status, service.link()));
         if let (LockState::Locking, Some(a)) = (status.follower.state, status.follower.announce) {
             println!(
                 "  grandmaster priority {}/{} class {} accuracy 0x{:02x} steps {}",
@@ -775,7 +861,7 @@ fn receive(
             },
             _ => options,
         };
-        Some(Arc::new(PtpService::start(interface, options)?))
+        Some(Arc::new(start_ptp(interface, options)?))
     } else {
         None
     };
@@ -867,6 +953,20 @@ fn receive(
     let mut peak = 0f32;
     let mut frames_written = 0u64;
     let mut last = session.stats();
+    // What the sound card was given, exactly (see `paradiso::delivery`):
+    // the totals each interval, and the runs of silence as they end.
+    let played_rate = player.as_ref().map_or(0, |p| p.device_rate());
+    let mut dropouts = player.as_ref().map(|p| {
+        delivery_report::DropoutWatch::new(&p.stats.delivery_log(), local_now_ns(), played_rate)
+    });
+    let mut last_report_ns = local_now_ns();
+    let totals = |player: &Option<audio::Player>| delivery_report::Totals {
+        played: player
+            .as_ref()
+            .map(|p| delivery_report::Played::of(&p.stats.delivery())),
+        packets: delivery_report::Packets::of(&session.counts()),
+    };
+    let mut last_totals = totals(&player);
     let mut last_gaps = 0u64;
     let mut last_faded = 0u64;
     let mut last_raises = 0u64;
@@ -908,6 +1008,11 @@ fn receive(
     let card_delay_grows = stream_timed && link_offset_ms.is_none();
 
     while !stopped() && local_now_ns() < until {
+        // Every pass (at most a few ms apart), not once a second: the log
+        // of runs holds 64.
+        if let Some(watch) = &mut dropouts {
+            watch.drain(|line| eprintln!("{line}"));
+        }
         let current = clock.clock();
         held = current.or(held);
         let block = match (&card, held) {
@@ -1071,9 +1176,12 @@ fn receive(
                 Some(player) => player.stats.underrun_frames(),
                 None => reader.underrun_frames(),
             };
+            // Appended after everything the line always said.
+            let now_totals = totals(&player);
+            let delivered = delivery_report::interval_text(&last_totals, &now_totals, played_rate);
             println!(
                 "{timed} | {} pkt/s  lost {}  late {}  reordered {} | arrival jitter {:.3} ms | \
-                 transit {transit} | gaps {:.1} ms | peak {level}{card}{others}{fades}{recording}",
+                 transit {transit} | gaps {:.1} ms | peak {level}{card}{others}{fades}{recording}{delivered}",
                 stats.packets - last.packets,
                 stats.lost,
                 stats.too_late,
@@ -1081,6 +1189,8 @@ fn receive(
                 stats.jitter_ns / 1e6,
                 frames_to_ms((gaps - last_gaps) as f64),
             );
+            last_totals = now_totals;
+            last_report_ns = now;
             if let Some(line) = quiet.second(stats.packets - last.packets) {
                 eprintln!("{line}");
             }
@@ -1109,6 +1219,25 @@ fn receive(
     if last_faded > 0 {
         eprintln!("{last_faded} gaps in the audio played were faded at their edges.");
     }
+    // The dropouts not yet said, the part of a second since the last
+    // status line, then the totals.
+    let final_totals = totals(&player);
+    if let Some(watch) = &mut dropouts {
+        watch.drain(|line| eprintln!("{line}"));
+    }
+    println!(
+        "{}",
+        delivery_report::last_interval_text(
+            &last_totals,
+            &final_totals,
+            played_rate,
+            (local_now_ns() - last_report_ns) as f64 / 1e9
+        )
+    );
+    eprintln!(
+        "{}",
+        delivery_report::summary_text(&final_totals, played_rate)
+    );
     if let Some(wav) = wav {
         wav.finish()?;
     }
@@ -1210,12 +1339,13 @@ fn send(
     let ptp = if free_run {
         None
     } else {
-        Some(Arc::new(PtpService::start(interface, options)?))
+        Some(Arc::new(start_ptp(interface, options)?))
     };
     let model = match &ptp {
         Some(ptp) => wait_for_lock(ptp, 15).ok_or(
             "no PTP master on this network; AES67 receivers need one. \
-             Add --grandmaster to serve the clock from this machine, or \
+             Add --grandmaster to serve the clock from this machine (on a \
+             wired link), or \
              --free-run to send without one",
         )?,
         None => ClockModel::fixed(local_now_ns(), net::system_tai_ns()),
@@ -1405,12 +1535,45 @@ fn send_failed_entirely(sent: u64, failed: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use paradiso::ptp_service::Serve;
 
     fn listed(name: &str, last: u8) -> SessionKey {
         SessionKey::Ravenna {
             session: name.to_string(),
             address: Ipv4Addr::new(192, 0, 2, last),
         }
+    }
+
+    #[test]
+    fn the_flags_choose_how_this_machine_serves() {
+        let mut options = PtpOptions::follow(3);
+        options.identity = Some(ClockIdentity([7; 8]));
+        let by_default = ptp_config(options, false);
+        assert_eq!(by_default.serve, Serve::IfAlone);
+        assert_eq!(by_default.domain, 3);
+        assert_eq!(by_default.identity, Some(ClockIdentity([7; 8])));
+        assert_eq!(ptp_config(options, true).serve, Serve::Never);
+        options.grandmaster = true;
+        options.priority1 = 100;
+        assert_eq!(
+            ptp_config(options, false).serve,
+            Serve::Prefer { priority1: 100 }
+        );
+    }
+
+    #[test]
+    fn each_reason_not_to_serve_is_said() {
+        let said = |why| why_not_serving(why, LinkKind::Wired);
+        assert_eq!(said(NotServing::FollowOnly), "--no-serve given");
+        assert!(said(NotServing::Wireless).contains("Wi-Fi"));
+        assert!(said(NotServing::IdentityClash).contains("--clock-id"));
+        assert!(said(NotServing::HeardBetterClock).contains("better clock"));
+        // Which kind was found, and why it does not count as wired.
+        let unknown = why_not_serving(NotServing::UnknownLink, LinkKind::Unknown);
+        assert!(unknown.contains("not known to be wired"), "{unknown}");
+        assert!(unknown.contains("tunnel"), "{unknown}");
+        let absent = why_not_serving(NotServing::UnknownLink, LinkKind::Absent);
+        assert!(absent.contains("no interface holds"), "{absent}");
     }
 
     #[test]
