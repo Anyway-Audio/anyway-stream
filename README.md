@@ -52,6 +52,11 @@ What changes in the next version, for a user of the `paradiso` command:
   before), the exit summary gains a line `N packets failed to send.` (or
   `All N packets failed to send.`), and the command exits with status 1
   and an error when every packet failed. It said nothing, and exited 0.
+- `paradiso receive` says, once for each change, when reading from the
+  network starts failing (`Reading from the network is failing: ...`),
+  works again (`Reading from the network works again.`), or the receiving
+  thread has ended (`The receiving thread has stopped; no more packets
+  will arrive.`), on standard error. It read none of this before.
 
 | Crate | What it is |
 |---|---|

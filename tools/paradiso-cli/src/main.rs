@@ -38,7 +38,7 @@ use paradiso::proto::ptp::ClockIdentity;
 use paradiso::proto::sdp::{RefClock, Sdp, StreamInfo};
 use paradiso::ptp_service::{PtpOptions, PtpService};
 use paradiso::receive_session::{
-    ReadCursor, ReceiveOptions, ReceiveSession, Timing, Why, NETWORK_ALLOWANCE_MS,
+    Health, ReadCursor, ReceiveOptions, ReceiveSession, Timing, Why, NETWORK_ALLOWANCE_MS,
     STREAM_ALLOWANCE_MS,
 };
 use paradiso::send_session::{
@@ -645,6 +645,31 @@ impl Quiet {
     }
 }
 
+/// Takes the session's health as it is now and gives something to say when
+/// it has changed kind since it was last taken, once per change: a read from
+/// the network that starts failing (and not again while the error's words
+/// change), working again, or the receiving thread ending, which is for good.
+fn health_change(told: &mut Health, now: Health) -> Option<String> {
+    if std::mem::discriminant(told) == std::mem::discriminant(&now) {
+        return None;
+    }
+    let line = match (&*told, &now) {
+        (_, Health::Failing { error }) => {
+            format!("Reading from the network is failing: {error}.")
+        }
+        (Health::Failing { .. }, Health::Running) => {
+            "Reading from the network works again.".to_string()
+        }
+        (_, Health::Stopped) => {
+            "The receiving thread has stopped; no more packets will arrive.".to_string()
+        }
+        // Stopped does not come back.
+        (_, Health::Running) => return None,
+    };
+    *told = now;
+    Some(line)
+}
+
 /// The delay a recording card should move to, when packets have been
 /// running `late` frames behind the earliest and that is more than the
 /// delay allows: that much and `spare` more, up to `ceiling`. `None`
@@ -845,6 +870,7 @@ fn receive(
     let mut last_faded = 0u64;
     let mut last_raises = 0u64;
     let mut quiet = Quiet::default();
+    let mut health = Health::Running;
     // A sound card's failure is said once, when it first appears.
     let mut told_failure = false;
     // A clock that goes away is carried on from the last it gave.
@@ -1055,6 +1081,9 @@ fn receive(
                 frames_to_ms((gaps - last_gaps) as f64),
             );
             if let Some(line) = quiet.second(stats.packets - last.packets) {
+                eprintln!("{line}");
+            }
+            if let Some(line) = health_change(&mut health, session.health()) {
                 eprintln!("{line}");
             }
             last = stats;
@@ -1434,6 +1463,40 @@ mod tests {
         assert!(!send_failed_entirely(0, 0));
         assert!(!send_failed_entirely(5, 1));
         assert!(!send_failed_entirely(5, 0));
+    }
+
+    #[test]
+    fn a_change_of_health_is_said_once() {
+        let failing = |error: &str| Health::Failing {
+            error: error.to_string(),
+        };
+        let mut told = Health::Running;
+        assert_eq!(health_change(&mut told, Health::Running), None);
+        let line = health_change(&mut told, failing("network is down")).unwrap();
+        assert!(line.contains("failing: network is down"), "{line}");
+        // Not again while it stays failing, even as the error changes.
+        assert_eq!(health_change(&mut told, failing("network is down")), None);
+        assert_eq!(health_change(&mut told, failing("no route")), None);
+        let line = health_change(&mut told, Health::Running).unwrap();
+        assert!(line.contains("works again"), "{line}");
+        assert_eq!(health_change(&mut told, Health::Running), None);
+        // And it can fail again.
+        assert!(health_change(&mut told, failing("x")).is_some());
+    }
+
+    #[test]
+    fn a_receiving_thread_that_ended_is_said_once_and_stays_ended() {
+        let mut told = Health::Running;
+        let line = health_change(&mut told, Health::Stopped).unwrap();
+        assert!(line.contains("stopped"), "{line}");
+        assert_eq!(health_change(&mut told, Health::Stopped), None);
+        assert_eq!(health_change(&mut told, Health::Running), None);
+        assert_eq!(told, Health::Stopped);
+        // A failing session that then ends says that too.
+        let mut told = Health::Failing {
+            error: "x".to_string(),
+        };
+        assert!(health_change(&mut told, Health::Stopped).is_some());
     }
 
     #[test]
