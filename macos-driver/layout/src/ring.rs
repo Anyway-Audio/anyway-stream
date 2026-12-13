@@ -5,6 +5,14 @@
 //! reader. Frame `f` lives in slot `f % RING_FRAMES`, its samples interleaved
 //! at the configured channel count.
 //!
+//! Two contracts the callers keep:
+//!
+//! - one writer thread per ring: only the plug-in's IO thread writes the
+//!   output ring, only the owning program's one thread writes the input ring;
+//! - each frame is written at most once per generation. A second write of the
+//!   same frame would reuse its tag, so a reader racing it could mix samples
+//!   of the two writes.
+//!
 //! Samples are stored as `AtomicU32` bit patterns (relaxed), so a reader racing
 //! a writer is never a data race. Each slot also has a stamp saying which frame
 //! of which generation it holds; this is a per-slot seqlock:
@@ -33,8 +41,11 @@ pub struct Reconfigured;
 /// The stamp of a slot that holds no frame.
 const EMPTY: u64 = u64::MAX;
 
-/// What a slot's stamp holds for `frame` written under `gen`. Frames below
-/// 2^48 (about 186 years at 48 kHz) never collide across generations.
+/// What a slot's stamp holds for `frame` written under `gen`. Only the low
+/// 16 bits of the generation reach the tag (the shift drops the rest), so two
+/// generations 65,536 apart share tags. That is harmless: reconfigure empties
+/// every stamp, so no slot holds a frame of an earlier generation. Frames
+/// below 2^48 (about 186 years at 48 kHz) keep the generation bits clear.
 fn tag(gen: u32, frame: u64) -> u64 {
     frame ^ ((gen as u64) << 48)
 }
@@ -168,6 +179,7 @@ impl Ring<'_> {
     /// Writes whole frames of `samples`, the newest RING_FRAMES only.
     fn put(&self, frame: u64, samples: &[f32]) {
         let ch = self.channels;
+        debug_assert_eq!(samples.len() % ch, 0, "partial frame");
         let n = self.frames(samples.len());
         let skip = n.saturating_sub(RING_FRAMES);
         let first = frame.wrapping_add(skip as u64);
@@ -195,6 +207,7 @@ impl Ring<'_> {
     /// and any partial frame at the end are 0.0.
     fn take(&self, frame: u64, out: &mut [f32]) -> usize {
         let ch = self.channels;
+        debug_assert_eq!(out.len() % ch, 0, "partial frame");
         let n = self.frames(out.len());
         out[n * ch..].fill(0.0);
         let skip = n.saturating_sub(RING_FRAMES);
@@ -436,5 +449,63 @@ mod tests {
             done.store(frame, Ordering::Release);
         }
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn writer_laps_reader_freely() {
+        // Every sample of frame f holds f + 1 (0.0 is reserved for silence);
+        // frames stay below 2^24 so f32 holds them exactly.
+        const CH: usize = 64;
+        const BLOCK: usize = 32;
+        const TOTAL: u64 = 2_000_000;
+        let (_b, r, g) = card(2, CH as u32);
+        let writer = std::thread::spawn(move || {
+            let mut s = vec![0.0f32; BLOCK * CH];
+            let mut frame = 0u64;
+            while frame < TOTAL {
+                for (i, x) in s.iter_mut().enumerate() {
+                    *x = (frame + (i / CH) as u64 + 1) as f32;
+                }
+                r.put_output(g, frame, &s);
+                frame += BLOCK as u64;
+            }
+        });
+        let mut out = vec![0.0f32; BLOCK * CH];
+        let mut checked = 0u64;
+        let mut round = 0u64;
+        loop {
+            let head = r.output_head();
+            if head >= TOTAL {
+                break;
+            }
+            // Read near the head and close to one lap behind it, where the
+            // writer overwrites the slots being read.
+            let back = [0, BLOCK as u64, RING_FRAMES as u64 - BLOCK as u64][(round % 3) as usize];
+            round += 1;
+            let at = head.saturating_sub(back + BLOCK as u64);
+            let held = r.take_output(g, at, &mut out).unwrap();
+            let mut seen = 0;
+            for (i, frame) in out.chunks(CH).enumerate() {
+                if frame[0] == 0.0 {
+                    assert!(
+                        frame.iter().all(|&x| x == 0.0),
+                        "torn silence at {}",
+                        at + i as u64
+                    );
+                    continue;
+                }
+                let want = (at + i as u64 + 1) as f32;
+                assert!(
+                    frame.iter().all(|&x| x == want),
+                    "frame {} mixed",
+                    at + i as u64
+                );
+                seen += 1;
+            }
+            assert_eq!(seen, held);
+            checked += held as u64;
+        }
+        writer.join().unwrap();
+        assert!(checked > 0);
     }
 }
