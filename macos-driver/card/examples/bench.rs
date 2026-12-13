@@ -9,7 +9,8 @@
 //!           callbacks.
 //!   loop    plays the signal and records. With paradiso-card loop running,
 //!           checks that every recorded frame is a frame played, bit for
-//!           bit, and reports the round-trip delay.
+//!           bit, and reports the round-trip delay. With `paradiso card`
+//!           looping streams, use --steps24 and --play/--expect.
 //!   record  input only: the peak of each channel recorded.
 //!   who     opens nothing: says whether the card is the default input or
 //!           output, and lists the processes Core Audio says use the card.
@@ -17,6 +18,16 @@
 //!   --seconds <n>  how long to run (default 30)
 //!   --buffer <n>   IO buffer in frames (default: Core Audio's)
 //!   --every <n>    seconds between report lines (default 1)
+//!   --steps24      play whole 24-bit steps (k / 2^23, 1 <= |k| <= 838), so
+//!                  the signal comes back bit for bit through an L24 stream
+//!   --play <a-b>   play only these output channels (repeatable); the rest
+//!                  play 0.0. Default: every output channel
+//!   --expect <a-b>[:<c-d>]
+//!                  outputs a-b must come back on inputs c-d (default: a-b),
+//!                  each route at its own round trip (repeatable). Every
+//!                  input no route names must be exactly 0.0. Default: the
+//!                  --play ranges on the same inputs; with neither flag,
+//!                  every output on the input of its number
 //!
 //! Opens only the device whose UID is the Paradiso card's, and changes no
 //! default device. Every sample it plays is within -80 dBFS (1e-4).
@@ -36,6 +47,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const LEVEL: f32 = 1e-4;
 /// Longest round trip the check looks for, in frames.
 const MAX_DELAY: u64 = 24_000;
+/// Largest step of the 24-bit signal: 838 / 2^23 is just under LEVEL.
+const MAX_STEP: u32 = 838;
+/// Most routes (`--expect`) one run checks.
+const MAX_ROUTES: usize = 16;
+/// Frames a new round trip must hold for, where the buffer has them, before
+/// it is taken: one frame of a few channels of the 24-bit signal is too
+/// easily met by chance somewhere in MAX_DELAY frames.
+const VERIFY: usize = 16;
 
 fn mix64(mut z: u64) -> u64 {
     z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -44,29 +63,77 @@ fn mix64(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// The sample played on channel ch at output frame (sample time) frame:
-/// never 0, never above LEVEL.
-fn signal(frame: u64, ch: u32) -> f32 {
-    let k = (mix64(frame.wrapping_mul(512) ^ ch as u64) >> 40) as i32 - (1 << 23);
-    let k = if k == 0 { 1 } else { k };
-    k as f32 * (LEVEL / 8_388_608.0)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Signal {
+    /// Any f32 within LEVEL: exact through the card, not through L24.
+    Wide,
+    /// Whole 24-bit steps, k / 2^23 with 1 <= |k| <= MAX_STEP: exact through
+    /// L24 and f32 both ways.
+    Steps24,
+}
+
+/// The sample played on output channel ch (from 0) at output frame (sample
+/// time) frame: never 0, never above LEVEL.
+fn signal(sig: Signal, frame: u64, ch: u32) -> f32 {
+    let h = mix64(frame.wrapping_mul(512) ^ ch as u64);
+    match sig {
+        Signal::Wide => {
+            let k = (h >> 40) as i32 - (1 << 23);
+            let k = if k == 0 { 1 } else { k };
+            k as f32 * (LEVEL / 8_388_608.0)
+        }
+        Signal::Steps24 => {
+            let k = ((h >> 40) % MAX_STEP as u64) as i32 + 1;
+            let k = if h & 1 == 0 { k } else { -k };
+            k as f32 / 8_388_608.0
+        }
+    }
+}
+
+/// Output channels `out..out + len` expected back on inputs `inp..inp + len`
+/// (from 0), all at one round trip.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Route {
+    out: usize,
+    inp: usize,
+    len: usize,
+}
+
+impl Route {
+    /// This route cut to a card of ins inputs and outs outputs.
+    fn fit(self, ins: usize, outs: usize) -> Route {
+        Route {
+            len: self
+                .len
+                .min(ins.saturating_sub(self.inp))
+                .min(outs.saturating_sub(self.out)),
+            ..self
+        }
+    }
+
+    fn carries(&self, input: usize) -> bool {
+        (self.inp..self.inp + self.len).contains(&input)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Class {
     Unknown,
-    /// Every channel is the signal played a fixed delay earlier.
+    /// Every route is the signal played a fixed delay earlier (its own) and
+    /// every other input is exactly 0.0.
     Exact,
     /// Every channel is exactly 0.0.
     Zero,
-    /// Anything else: a repeat, a skip, a damaged sample.
+    /// Anything else: a repeat, a skip, a damaged sample, a route silent
+    /// while another plays, a stray sample.
     Wrong,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Ev {
     Class(Class),
-    Delay(u64),
+    /// Route (from 0) and its round trip.
+    Delay(usize, u64),
     InJump(i64),
     OutJump(i64),
     InChannels(u32),
@@ -78,41 +145,90 @@ struct Counts {
     exact: u64,
     zero: u64,
     wrong: u64,
+    /// Frames with a non-zero sample on an input no route names (also
+    /// counted wrong): bleed from one range into another.
+    stray: u64,
 }
 
 /// Classifies recorded frames against the signal.
 struct Checker {
-    delay: Option<u64>,
+    signal: Signal,
+    /// None: every output channel the card has comes back on the input of
+    /// the same number (the default, for paradiso-card loop).
+    routes: Option<([Route; MAX_ROUTES], usize)>,
+    delays: [Option<u64>; MAX_ROUTES],
     class: Class,
 }
 
-fn frame_is(f: &[f32], played: u64, outs: usize) -> bool {
-    f.iter().enumerate().all(|(c, v)| {
-        v.to_bits()
-            == if c < outs {
-                signal(played, c as u32).to_bits()
-            } else {
-                0
-            }
+/// Whether frame f carries route r's channels as played at frame played.
+fn route_is(sig: Signal, f: &[f32], r: Route, played: u64) -> bool {
+    (0..r.len).all(|k| f[r.inp + k].to_bits() == signal(sig, played, (r.out + k) as u32).to_bits())
+}
+
+/// The round trip at which route r's channels in the frames from rest's
+/// first (input frame t) on are the signal: checked over up to VERIFY
+/// frames.
+fn find_delay(sig: Signal, rest: &[f32], ins: usize, r: Route, t: u64) -> Option<u64> {
+    let want = rest[r.inp].to_bits();
+    let frames = (rest.len() / ins).min(VERIFY);
+    (0..=MAX_DELAY.min(t)).find(|&d| {
+        signal(sig, t - d, r.out as u32).to_bits() == want
+            && (0..frames)
+                .all(|j| route_is(sig, &rest[j * ins..(j + 1) * ins], r, t + j as u64 - d))
     })
 }
 
-fn find_delay(f: &[f32], t: u64, outs: usize) -> Option<u64> {
-    let want = f[0].to_bits();
-    (0..=MAX_DELAY.min(t)).find(|&d| signal(t - d, 0).to_bits() == want && frame_is(f, t - d, outs))
-}
-
 impl Checker {
-    fn new() -> Checker {
+    /// Every output back on the input of the same number.
+    fn all(signal: Signal) -> Checker {
         Checker {
-            delay: None,
+            signal,
+            routes: None,
+            delays: [None; MAX_ROUTES],
             class: Class::Unknown,
         }
     }
 
+    /// Only these routes; every other input must be zero.
+    fn routes(signal: Signal, routes: &[Route]) -> Checker {
+        assert!(routes.len() <= MAX_ROUTES);
+        let mut r = [Route {
+            out: 0,
+            inp: 0,
+            len: 0,
+        }; MAX_ROUTES];
+        r[..routes.len()].copy_from_slice(routes);
+        Checker {
+            routes: Some((r, routes.len())),
+            ..Checker::all(signal)
+        }
+    }
+
+    /// The routes as they fit a card of ins inputs and outs outputs.
+    fn fitted(&self, ins: usize, outs: usize) -> ([Route; MAX_ROUTES], usize) {
+        match self.routes {
+            Some((r, n)) => {
+                let mut f = r;
+                for x in f.iter_mut().take(n) {
+                    *x = x.fit(ins, outs);
+                }
+                (f, n)
+            }
+            None => {
+                let mut f = [Route {
+                    out: 0,
+                    inp: 0,
+                    len: 0,
+                }; MAX_ROUTES];
+                f[0].len = ins.min(outs);
+                (f, 1)
+            }
+        }
+    }
+
     /// Checks interleaved frames recorded from input sample time first on.
-    /// Searches for a new delay at most once a call (it costs up to
-    /// MAX_DELAY hashes).
+    /// Searches for a new delay at most once a call for each route (it costs
+    /// up to MAX_DELAY hashes).
     fn check(
         &mut self,
         first: u64,
@@ -122,30 +238,46 @@ impl Checker {
         n: &mut Counts,
         ev: &mut dyn FnMut(u64, Ev),
     ) {
-        let mut searched = false;
+        let sig = self.signal;
+        let (routes, count) = self.fitted(ins, outs);
+        let routes = &routes[..count];
+        let mut searched = 0u32;
         for (i, f) in samples.chunks_exact(ins).enumerate() {
             let t = first + i as u64;
             let class = if f.iter().all(|s| s.to_bits() == 0) {
                 Class::Zero
-            } else if self
-                .delay
-                .is_some_and(|d| t >= d && frame_is(f, t - d, outs))
-            {
-                Class::Exact
-            } else if !searched {
-                searched = true;
-                match find_delay(f, t, outs) {
-                    Some(d) => {
-                        if self.delay != Some(d) {
-                            self.delay = Some(d);
-                            ev(t, Ev::Delay(d));
-                        }
-                        Class::Exact
-                    }
-                    None => Class::Wrong,
-                }
             } else {
-                Class::Wrong
+                let stray = f
+                    .iter()
+                    .enumerate()
+                    .any(|(c, s)| s.to_bits() != 0 && !routes.iter().any(|r| r.carries(c)));
+                if stray {
+                    n.stray += 1;
+                }
+                let mut ok = !stray && routes.iter().any(|r| r.len > 0);
+                for (g, &r) in routes.iter().enumerate() {
+                    if r.len == 0 {
+                        continue;
+                    }
+                    let mut good =
+                        self.delays[g].is_some_and(|d| t >= d && route_is(sig, f, r, t - d));
+                    if !good && searched & (1 << g) == 0 {
+                        searched |= 1 << g;
+                        if let Some(d) = find_delay(sig, &samples[i * ins..], ins, r, t) {
+                            if self.delays[g] != Some(d) {
+                                self.delays[g] = Some(d);
+                                ev(t, Ev::Delay(g, d));
+                            }
+                            good = true;
+                        }
+                    }
+                    ok &= good;
+                }
+                if ok {
+                    Class::Exact
+                } else {
+                    Class::Wrong
+                }
             };
             match class {
                 Class::Exact => n.exact += 1,
@@ -158,6 +290,33 @@ impl Checker {
             }
         }
     }
+}
+
+/// A range of channels as typed, counted from 1: "3" or "3-4". Gives the
+/// first (from 0) and the count.
+fn parse_range(s: &str) -> Result<(usize, usize), String> {
+    let bad = || format!("bad channel range {s:?}: give 3 or 3-4, counted from 1");
+    let (a, b) = s.split_once('-').unwrap_or((s, s));
+    let a: usize = a.trim().parse().map_err(|_| bad())?;
+    let b: usize = b.trim().parse().map_err(|_| bad())?;
+    if a == 0 || b < a || b > 256 {
+        return Err(bad());
+    }
+    Ok((a - 1, b - a + 1))
+}
+
+/// An `--expect` value: "3-4" (outputs 3-4 on inputs 3-4) or "3-4:5-6"
+/// (outputs 3-4 on inputs 5-6).
+fn parse_route(s: &str) -> Result<Route, String> {
+    let (o, i) = s.split_once(':').unwrap_or((s, s));
+    let (out, len) = parse_range(o)?;
+    let (inp, ilen) = parse_range(i)?;
+    if len != ilen {
+        return Err(format!(
+            "--expect {s}: outputs and inputs must be the same number of channels"
+        ));
+    }
+    Ok(Route { out, inp, len })
 }
 
 // ---- Core Audio ------------------------------------------------------------------
@@ -431,8 +590,15 @@ struct Shared {
     ins: AtomicU32,
     outs: AtomicU32,
     peaks: [AtomicU32; 256],
-    /// The checker's round trip in frames, u64::MAX before it found one.
-    delay: AtomicU64,
+    stray: AtomicU64,
+    /// The checker's round trip of each route in frames, u64::MAX before
+    /// it found one.
+    delays: [AtomicU64; MAX_ROUTES],
+    /// Routes the checker has (1 for the default).
+    routes: usize,
+    signal: Signal,
+    /// Output channels played (bit c for channel c from 0); the rest are 0.0.
+    played: [u64; 4],
     ev_write: AtomicU64,
     ev: [[AtomicU64; 4]; EVENTS],
     changes: Mutex<Vec<(u64, String)>>,
@@ -446,7 +612,7 @@ impl Shared {
     fn push(&self, sample: u64, host: u64, e: Ev) {
         let (kind, value) = match e {
             Ev::Class(c) => (1, c as u64),
-            Ev::Delay(d) => (2, d),
+            Ev::Delay(g, d) => (2, d | (g as u64) << 48),
             Ev::InJump(j) => (3, j as u64),
             Ev::OutJump(j) => (4, j as u64),
             Ev::InChannels(n) => (5, n as u64),
@@ -516,7 +682,11 @@ unsafe extern "C" fn io_proc(
         let out = std::slice::from_raw_parts_mut(b.data as *mut f32, frames * ch as usize);
         for (i, f) in out.chunks_exact_mut(ch as usize).enumerate() {
             for (c, s) in f.iter_mut().enumerate() {
-                *s = signal(s0 + i as u64, c as u32);
+                *s = if c < 256 && sh.played[c / 64] & (1 << (c % 64)) != 0 {
+                    signal(sh.signal, s0 + i as u64, c as u32)
+                } else {
+                    0.0
+                };
             }
         }
         sh.ahead
@@ -561,7 +731,10 @@ unsafe extern "C" fn io_proc(
             sh.exact.fetch_add(n.exact, Relaxed);
             sh.zero.fetch_add(n.zero, Relaxed);
             sh.wrong.fetch_add(n.wrong, Relaxed);
-            sh.delay.store(io.checker.delay.unwrap_or(u64::MAX), Relaxed);
+            sh.stray.fetch_add(n.stray, Relaxed);
+            for (slot, d) in sh.delays.iter().zip(io.checker.delays) {
+                slot.store(d.unwrap_or(u64::MAX), Relaxed);
+            }
         }
     }
 
@@ -620,6 +793,11 @@ struct Args {
     seconds: f64,
     buffer: Option<u32>,
     every: f64,
+    signal: Signal,
+    /// Output channels played (from 0, first and count); None: all.
+    play: Option<Vec<(usize, usize)>>,
+    /// Routes checked; empty: every output on the input of its number.
+    routes: Vec<Route>,
 }
 
 fn args() -> Result<Args, String> {
@@ -636,9 +814,16 @@ fn args() -> Result<Args, String> {
         seconds: 30.0,
         buffer: None,
         every: 1.0,
+        signal: Signal::Wide,
+        play: None,
+        routes: Vec::new(),
     };
     let mut it = a[1..].iter();
     while let Some(flag) = it.next() {
+        if flag == "--steps24" {
+            out.signal = Signal::Steps24;
+            continue;
+        }
         let v = it.next().ok_or(format!("{flag} needs a value"))?;
         let num = |v: &str| {
             v.parse::<f64>()
@@ -650,10 +835,75 @@ fn args() -> Result<Args, String> {
             "--seconds" => out.seconds = num(v)?,
             "--every" => out.every = num(v)?,
             "--buffer" => out.buffer = Some(num(v)? as u32),
+            "--play" => out.play.get_or_insert_with(Vec::new).push(parse_range(v)?),
+            "--expect" => out.routes.push(parse_route(v)?),
             _ => return Err(format!("unknown option {flag}")),
         }
     }
+    settle_routes(&mut out)?;
     Ok(out)
+}
+
+/// With --play and no --expect, the played channels are expected back on
+/// the inputs of the same numbers. Every expected output must be played.
+fn settle_routes(a: &mut Args) -> Result<(), String> {
+    if let Some(play) = &a.play {
+        if a.routes.is_empty() {
+            a.routes = play
+                .iter()
+                .map(|&(out, len)| Route { out, inp: out, len })
+                .collect();
+        }
+        for r in &a.routes {
+            if !(r.out..r.out + r.len).all(|c| play.iter().any(|&(f, n)| (f..f + n).contains(&c))) {
+                return Err(format!(
+                    "--expect: outputs {} are not all played (--play)",
+                    range_text(r.out, r.len)
+                ));
+            }
+        }
+    }
+    if a.routes.len() > MAX_ROUTES {
+        return Err(format!("at most {MAX_ROUTES} --expect routes"));
+    }
+    for (i, r) in a.routes.iter().enumerate() {
+        if let Some(o) = a.routes[..i]
+            .iter()
+            .find(|o| (r.inp..r.inp + r.len).any(|c| o.carries(c)))
+        {
+            return Err(format!(
+                "--expect: inputs {} and {} overlap",
+                range_text(o.inp, o.len),
+                range_text(r.inp, r.len)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The played-channel mask for Shared::played.
+fn played_mask(play: &Option<Vec<(usize, usize)>>) -> [u64; 4] {
+    match play {
+        None => [u64::MAX; 4],
+        Some(p) => {
+            let mut m = [0u64; 4];
+            for &(f, n) in p {
+                for c in f..(f + n).min(256) {
+                    m[c / 64] |= 1 << (c % 64);
+                }
+            }
+            m
+        }
+    }
+}
+
+/// Channels from 0 shown as typed, from 1: "3" or "3-4".
+fn range_text(first: usize, len: usize) -> String {
+    if len == 1 {
+        format!("{}", first + 1)
+    } else {
+        format!("{}-{}", first + 1, first + len)
+    }
 }
 
 fn main() {
@@ -661,7 +911,7 @@ fn main() {
         Ok(a) => a,
         Err(e) => {
             eprintln!(
-                "{e}\nusage: bench play|loop|record|who [--seconds n] [--buffer frames] [--every n]"
+                "{e}\nusage: bench play|loop|record|who [--seconds n] [--buffer frames] [--every n] [--steps24] [--play 1-2 ...] [--expect 1-2[:5-6] ...]"
             );
             std::process::exit(2);
         }
@@ -709,7 +959,11 @@ unsafe fn run(args: Args) {
     let sh: &'static Shared = Box::leak(Box::new(Shared {
         mode: args.mode,
         io: UnsafeCell::new(IoState {
-            checker: Checker::new(),
+            checker: if args.routes.is_empty() {
+                Checker::all(args.signal)
+            } else {
+                Checker::routes(args.signal, &args.routes)
+            },
             last_call: 0,
             next_in: None,
             next_out: None,
@@ -731,7 +985,11 @@ unsafe fn run(args: Args) {
         ins: AtomicU32::new(0),
         outs: AtomicU32::new(0),
         peaks: [const { AtomicU32::new(0) }; 256],
-        delay: AtomicU64::new(u64::MAX),
+        stray: AtomicU64::new(0),
+        delays: [const { AtomicU64::new(u64::MAX) }; MAX_ROUTES],
+        routes: args.routes.len().max(1),
+        signal: args.signal,
+        played: played_mask(&args.play),
         ev_write: AtomicU64::new(0),
         ev: [const { [const { AtomicU64::new(0) }; 4] }; EVENTS],
         changes: Mutex::new(Vec::new()),
@@ -849,7 +1107,17 @@ unsafe fn run(args: Args) {
                     "recording is now {:?}",
                     [Class::Unknown, Class::Exact, Class::Zero, Class::Wrong][value as usize]
                 ),
-                2 => format!("round trip locked at {value} frames"),
+                2 => {
+                    let (g, d) = ((value >> 48) as usize, value & ((1 << 48) - 1));
+                    match args.routes.get(g) {
+                        Some(r) => format!(
+                            "round trip locked at {d} frames for outputs {} on inputs {}",
+                            range_text(r.out, r.len),
+                            range_text(r.inp, r.len)
+                        ),
+                        None => format!("round trip locked at {d} frames"),
+                    }
+                }
                 3 => format!("input sample time jumped by {} frames", value as i64),
                 4 => format!("output sample time jumped by {} frames", value as i64),
                 5 => format!("input buffer has {value} channels"),
@@ -910,6 +1178,7 @@ unsafe fn run(args: Args) {
                 exact: sh.exact.load(Relaxed),
                 zero: sh.zero.load(Relaxed),
                 wrong: sh.wrong.load(Relaxed),
+                stray: sh.stray.load(Relaxed),
             };
             let ppm = |a: (f64, u64), b: (f64, u64)| {
                 if b.1 > a.1 && a.1 != 0 {
@@ -930,13 +1199,14 @@ unsafe fn run(args: Args) {
                 Mode::Who => {}
                 Mode::Loop => {
                     line += &format!(
-                        " ch={}/{} exact={} zero={} wrong={} delay={} ahead={:.0} behind={:.0}",
+                        " ch={}/{} exact={} zero={} wrong={} stray={} delay={} ahead={:.0} behind={:.0}",
                         sh.ins.load(Relaxed),
                         sh.outs.load(Relaxed),
                         n.exact - last.2.exact,
                         n.zero - last.2.zero,
                         n.wrong - last.2.wrong,
-                        delay_text(sh.delay.load(Relaxed), "-"),
+                        n.stray - last.2.stray,
+                        delays_text(sh, "-"),
                         f64::from_bits(sh.ahead.load(Relaxed)),
                         f64::from_bits(sh.behind.load(Relaxed)),
                     )
@@ -996,20 +1266,22 @@ unsafe fn run(args: Args) {
         exact: sh.exact.load(Relaxed),
         zero: sh.zero.load(Relaxed),
         wrong: sh.wrong.load(Relaxed),
+        stray: sh.stray.load(Relaxed),
     };
     let whole = first.map_or(f64::NAN, |a: (f64, u64)| {
         ((stamp.0 - a.0) / ((stamp.1 - a.1) as f64 / tps) / 48_000.0 - 1.0) * 1e6
     });
     let missing = watcher.as_ref().map(|c| c.status().input_missing);
     println!(
-        "summary: {:.1} s, {} callbacks, longest gap {:.2} ms, rate over the run {whole:+.2} ppm, frames exact {} zero {} wrong {}, round trip {}, events {}, callbacks started {:+.2} to {:+.2} ms from their now stamp, owner input lead at least {total_lead_min:.0} frames, card input frames missing at 1 s {} and at the end {}",
+        "summary: {:.1} s, {} callbacks, longest gap {:.2} ms, rate over the run {whole:+.2} ppm, frames exact {} zero {} wrong {} (stray {}), round trip {}, events {}, callbacks started {:+.2} to {:+.2} ms from their now stamp, owner input lead at least {total_lead_min:.0} frames, card input frames missing at 1 s {} and at the end {}",
         started.elapsed().as_secs_f64(),
         sh.callbacks.load(Relaxed),
         total_max_gap as f64 / tps * 1e3,
         n.exact,
         n.zero,
         n.wrong,
-        delay_text(sh.delay.load(Relaxed), "none"),
+        n.stray,
+        delays_text(sh, "none"),
         sh.ev_write.load(Relaxed),
         total_wake_min as f64 / tps * 1e3,
         total_wake_max as f64 / tps * 1e3,
@@ -1018,13 +1290,17 @@ unsafe fn run(args: Args) {
     );
 }
 
-/// The round trip as published by the IO thread, or `none`.
-fn delay_text(d: u64, none: &str) -> String {
-    if d == u64::MAX {
-        none.to_string()
-    } else {
-        d.to_string()
-    }
+/// The round trip of each route as published by the IO thread (`none`
+/// for one not found), joined by '/'.
+fn delays_text(sh: &Shared, none: &str) -> String {
+    sh.delays[..sh.routes]
+        .iter()
+        .map(|d| match d.load(Relaxed) {
+            u64::MAX => none.to_string(),
+            d => d.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Ids in an object-list property of obj.
@@ -1105,63 +1381,108 @@ unsafe fn users(dev: u32) {
 mod tests {
     use super::*;
 
-    fn played(from: u64, frames: usize, chans: usize) -> Vec<f32> {
+    const W: Signal = Signal::Wide;
+    const S: Signal = Signal::Steps24;
+
+    fn played(sig: Signal, from: u64, frames: usize, chans: usize) -> Vec<f32> {
         (0..frames)
-            .flat_map(|i| (0..chans).map(move |c| signal(from + i as u64, c as u32)))
+            .flat_map(|i| (0..chans).map(move |c| signal(sig, from + i as u64, c as u32)))
             .collect()
+    }
+
+    fn run(
+        ch: &mut Checker,
+        first: u64,
+        rec: &[f32],
+        ins: usize,
+        outs: usize,
+    ) -> (Counts, Vec<(u64, Ev)>) {
+        let mut n = Counts::default();
+        let mut evs = Vec::new();
+        ch.check(first, rec, ins, outs, &mut n, &mut |t, e| evs.push((t, e)));
+        (n, evs)
     }
 
     #[test]
     fn signal_stays_below_minus_80_dbfs_and_is_never_zero() {
-        for f in 0..100_000u64 {
-            for c in 0..4 {
-                let s = signal(f, c);
-                assert!(s != 0.0 && s.abs() <= LEVEL, "{s}");
+        for sig in [W, S] {
+            for f in 0..100_000u64 {
+                for c in 0..4 {
+                    let s = signal(sig, f, c);
+                    assert!(s != 0.0 && s.abs() <= LEVEL, "{s}");
+                }
             }
         }
     }
 
     #[test]
+    fn steps24_is_whole_24_bit_steps_and_survives_rounding_to_24_bits() {
+        let mut seen = std::collections::HashSet::new();
+        for f in 0..200_000u64 {
+            let s = signal(S, f, (f % 8) as u32);
+            let k = s * 8_388_608.0;
+            assert_eq!(k, k.round(), "{s}");
+            assert!((1.0..=MAX_STEP as f32).contains(&k.abs()), "{k}");
+            // What an L24 encoder and decoder do to it.
+            assert_eq!(
+                (k.round() as i32 as f32 / 8_388_608.0).to_bits(),
+                s.to_bits()
+            );
+            seen.insert(k as i32);
+        }
+        // Every step, both signs.
+        assert_eq!(seen.len(), 2 * MAX_STEP as usize);
+    }
+
+    #[test]
     fn finds_the_delay_and_counts_exact_frames() {
-        let mut ch = Checker::new();
-        let mut n = Counts::default();
-        let mut evs = Vec::new();
-        let rec = played(1_000, 64, 2);
-        ch.check(1_192, &rec, 2, 2, &mut n, &mut |t, e| evs.push((t, e)));
+        let mut ch = Checker::all(W);
+        let (n, evs) = run(&mut ch, 1_192, &played(W, 1_000, 64, 2), 2, 2);
         assert_eq!(
             n,
             Counts {
                 exact: 64,
                 zero: 0,
-                wrong: 0
+                wrong: 0,
+                stray: 0
             }
         );
         assert_eq!(
             evs,
-            vec![(1_192, Ev::Delay(192)), (1_192, Ev::Class(Class::Exact))]
+            vec![(1_192, Ev::Delay(0, 192)), (1_192, Ev::Class(Class::Exact))]
         );
     }
 
     #[test]
     fn a_repeat_is_wrong_or_a_new_delay_and_zeros_are_zero() {
-        let mut ch = Checker::new();
+        let mut ch = Checker::all(W);
         let mut n = Counts::default();
         let mut evs = Vec::new();
-        ch.check(1_192, &played(1_000, 64, 2), 2, 2, &mut n, &mut |t, e| {
-            evs.push((t, e))
-        });
+        ch.check(
+            1_192,
+            &played(W, 1_000, 64, 2),
+            2,
+            2,
+            &mut n,
+            &mut |t, e| evs.push((t, e)),
+        );
         ch.check(1_256, &vec![0.0; 32 * 2], 2, 2, &mut n, &mut |t, e| {
             evs.push((t, e))
         });
         // The same 64 played frames again: they come back at a new delay.
-        ch.check(1_288, &played(1_000, 64, 2), 2, 2, &mut n, &mut |t, e| {
-            evs.push((t, e))
-        });
+        ch.check(
+            1_288,
+            &played(W, 1_000, 64, 2),
+            2,
+            2,
+            &mut n,
+            &mut |t, e| evs.push((t, e)),
+        );
         assert_eq!(n.exact, 128);
         assert_eq!(n.zero, 32);
-        assert!(evs.contains(&(1_288, Ev::Delay(288))), "{evs:?}");
+        assert!(evs.contains(&(1_288, Ev::Delay(0, 288))), "{evs:?}");
         // Something never played is wrong.
-        let mut junk = played(1_000, 4, 2);
+        let mut junk = played(W, 1_000, 4, 2);
         junk[3] = 0.5;
         ch.check(2_000, &junk, 2, 2, &mut n, &mut |_, _| {});
         assert!(n.wrong >= 1);
@@ -1169,13 +1490,195 @@ mod tests {
 
     #[test]
     fn channels_beyond_the_outputs_must_be_zero() {
-        let mut ch = Checker::new();
-        let mut n = Counts::default();
+        let mut ch = Checker::all(W);
         let mut rec = Vec::new();
         for i in 0..16u64 {
-            rec.extend([signal(500 + i, 0), signal(500 + i, 1), 0.0, 0.0]);
+            rec.extend([signal(W, 500 + i, 0), signal(W, 500 + i, 1), 0.0, 0.0]);
         }
-        ch.check(700, &rec, 4, 2, &mut n, &mut |_, _| {});
+        let (n, _) = run(&mut ch, 700, &rec, 4, 2);
         assert_eq!(n.exact, 16);
+    }
+
+    /// Frames of ins inputs with outputs (from 0) out.. played at frame
+    /// from + i - delay landing on inputs inp.. for each (out, inp, len,
+    /// delay).
+    fn routed(
+        sig: Signal,
+        t: u64,
+        frames: usize,
+        ins: usize,
+        routes: &[(usize, usize, usize, u64)],
+    ) -> Vec<f32> {
+        let mut rec = vec![0.0; frames * ins];
+        for (i, f) in rec.chunks_exact_mut(ins).enumerate() {
+            for &(out, inp, len, d) in routes {
+                for k in 0..len {
+                    f[inp + k] = signal(sig, t + i as u64 - d, (out + k) as u32);
+                }
+            }
+        }
+        rec
+    }
+
+    #[test]
+    fn steps24_on_one_channel_locks_at_the_true_delay() {
+        // 1676 values a sample: one frame alone is met by chance within
+        // MAX_DELAY frames; VERIFY frames are not.
+        for t in [30_000u64, 47_123, 90_001] {
+            let mut ch = Checker::routes(
+                S,
+                &[Route {
+                    out: 0,
+                    inp: 0,
+                    len: 1,
+                }],
+            );
+            let (n, evs) = run(&mut ch, t, &routed(S, t, 512, 1, &[(0, 0, 1, 4_321)]), 1, 1);
+            assert_eq!(n.exact, 512, "{evs:?}");
+            assert_eq!(evs[0], (t, Ev::Delay(0, 4_321)));
+        }
+    }
+
+    #[test]
+    fn outputs_come_back_on_other_inputs_each_at_its_own_delay() {
+        // Outputs 1-2 on inputs 1-2 and outputs 3-4 on inputs 5-6, of 8 in.
+        let routes = [
+            Route {
+                out: 0,
+                inp: 0,
+                len: 2,
+            },
+            Route {
+                out: 2,
+                inp: 4,
+                len: 2,
+            },
+        ];
+        let mut ch = Checker::routes(S, &routes);
+        let rec = routed(S, 10_000, 256, 8, &[(0, 0, 2, 300), (2, 4, 2, 301)]);
+        let (n, evs) = run(&mut ch, 10_000, &rec, 8, 16);
+        assert_eq!(
+            n,
+            Counts {
+                exact: 256,
+                zero: 0,
+                wrong: 0,
+                stray: 0
+            }
+        );
+        assert!(evs.contains(&(10_000, Ev::Delay(0, 300))), "{evs:?}");
+        assert!(evs.contains(&(10_000, Ev::Delay(1, 301))), "{evs:?}");
+    }
+
+    #[test]
+    fn bleed_onto_an_input_no_route_names_is_stray_and_wrong() {
+        let routes = [Route {
+            out: 2,
+            inp: 4,
+            len: 2,
+        }];
+        let mut ch = Checker::routes(S, &routes);
+        // Outputs 3-4 also land on inputs 3-4: a mapping bleeding.
+        let rec = routed(S, 10_000, 64, 8, &[(2, 4, 2, 200), (2, 2, 2, 200)]);
+        let (n, _) = run(&mut ch, 10_000, &rec, 8, 8);
+        assert_eq!(
+            n,
+            Counts {
+                exact: 0,
+                zero: 0,
+                wrong: 64,
+                stray: 64
+            }
+        );
+        // The wrong channels of the right signal on the route is wrong too.
+        let mut ch = Checker::routes(S, &routes);
+        let rec = routed(S, 10_000, 64, 8, &[(0, 4, 2, 200)]);
+        let (n, _) = run(&mut ch, 10_000, &rec, 8, 8);
+        assert_eq!((n.exact, n.wrong, n.stray), (0, 64, 0));
+    }
+
+    #[test]
+    fn one_route_silent_while_another_plays_is_wrong() {
+        let routes = [
+            Route {
+                out: 0,
+                inp: 0,
+                len: 2,
+            },
+            Route {
+                out: 2,
+                inp: 2,
+                len: 2,
+            },
+        ];
+        let mut ch = Checker::routes(S, &routes);
+        let rec = routed(S, 10_000, 64, 4, &[(0, 0, 2, 200)]);
+        let (n, _) = run(&mut ch, 10_000, &rec, 4, 4);
+        assert_eq!((n.exact, n.wrong, n.stray), (0, 64, 0));
+    }
+
+    fn parsed(v: &[&str]) -> Result<Args, String> {
+        let mut a = Args {
+            mode: Mode::Loop,
+            seconds: 1.0,
+            buffer: None,
+            every: 1.0,
+            signal: S,
+            play: None,
+            routes: Vec::new(),
+        };
+        let mut it = v.iter();
+        while let Some(&f) = it.next() {
+            let x = it.next().unwrap();
+            match f {
+                "--play" => a.play.get_or_insert_with(Vec::new).push(parse_range(x)?),
+                _ => a.routes.push(parse_route(x)?),
+            }
+        }
+        settle_routes(&mut a)?;
+        Ok(a)
+    }
+
+    #[test]
+    fn ranges_and_routes_are_typed_from_1() {
+        assert_eq!(parse_range("3"), Ok((2, 1)));
+        assert_eq!(parse_range("1-8"), Ok((0, 8)));
+        assert!(parse_range("0-2").is_err());
+        assert!(parse_range("4-3").is_err());
+        assert!(parse_range("x").is_err());
+        assert_eq!(
+            parse_route("3-4:5-6"),
+            Ok(Route {
+                out: 2,
+                inp: 4,
+                len: 2
+            })
+        );
+        assert!(parse_route("3-4:5-7").is_err());
+        // --play alone expects the same inputs back.
+        let a = parsed(&["--play", "1-2", "--play", "3-4"]).unwrap();
+        assert_eq!(
+            a.routes,
+            vec![
+                Route {
+                    out: 0,
+                    inp: 0,
+                    len: 2
+                },
+                Route {
+                    out: 2,
+                    inp: 2,
+                    len: 2
+                }
+            ]
+        );
+        assert_eq!(played_mask(&a.play), [0b1111, 0, 0, 0]);
+        assert_eq!(played_mask(&None), [u64::MAX; 4]);
+        // An expected output not played, and overlapping inputs, are refused.
+        assert!(parsed(&["--play", "1-2", "--expect", "3-4"]).is_err());
+        assert!(parsed(&["--play", "1-4", "--expect", "1-2:5-6", "--expect", "3-4:6-7"]).is_err());
+        assert!(parsed(&["--play", "1-4", "--expect", "1-2", "--expect", "3-4:5-6"]).is_ok());
+        assert_eq!(range_text(4, 2), "5-6");
+        assert_eq!(range_text(4, 1), "5");
     }
 }
