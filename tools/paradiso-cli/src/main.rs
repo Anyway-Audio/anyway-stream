@@ -215,11 +215,14 @@ enum Command {
         /// The card's output channels (default: as it is, grown to fit)
         #[arg(long)]
         outputs: Option<u32>,
-        /// Run without a PTP master: sends are timed by this Mac's clock
+        /// Run without waiting for a PTP master: sends are timed by this
+        /// Mac's clock until PTP locks, then the card moves to PTP and the
+        /// sends are announced again with the PTP clock
         #[arg(long)]
         free_run: bool,
         /// Time received streams from their own packets and ignore PTP: for
-        /// Wi-Fi
+        /// Wi-Fi. PTP stays off (unless sends need it), so a master that
+        /// appears later does not take the card's clock
         #[arg(long)]
         stream_clock: bool,
         /// With the stream clock, follow changes in the network's delay ten
@@ -411,32 +414,7 @@ fn run(cli: Cli) -> Result<()> {
             },
         ),
         #[cfg(not(target_os = "macos"))]
-        Command::Card {
-            file,
-            receive,
-            send,
-            inputs,
-            outputs,
-            free_run,
-            stream_clock,
-            hold_delay,
-            link_offset_ms,
-            seconds,
-        } => {
-            let _ = (
-                file,
-                receive,
-                send,
-                inputs,
-                outputs,
-                free_run,
-                stream_clock,
-                hold_delay,
-                link_offset_ms,
-                seconds,
-            );
-            Err(card_report::NOT_MACOS.into())
-        }
+        Command::Card { .. } => Err(card_report::NOT_MACOS.into()),
     }
 }
 

@@ -13,6 +13,46 @@ use crate::mapping::Range;
 /// The only rate the card runs at.
 pub const CARD_RATE: u32 = 48_000;
 
+/// A PTP lock with more jitter than this is too noisy to time a received
+/// stream by: the threshold the library's `choose_timing` applies (a test
+/// holds the two together).
+pub const NOISY_JITTER_NS: f64 = 1_000_000.0;
+
+/// Whether a PTP lock with this jitter is too noisy, as the library judges.
+pub fn noisy(jitter_ns: f64) -> bool {
+    jitter_ns > NOISY_JITTER_NS
+}
+
+/// No program is using the card: its latest zero timestamp (host ticks;
+/// 0 before the first) is more than a second old at `now_ticks`. The
+/// plug-in stamps one every 16,384 frames (0.34 s) while a program plays or
+/// records through the card, and none otherwise; its clock only moves then.
+pub fn card_idle(zero_ticks: u64, now_ticks: u64, ticks_per_second: f64) -> bool {
+    zero_ticks == 0 || now_ticks.saturating_sub(zero_ticks) as f64 > ticks_per_second
+}
+
+/// Why the card has been settling for long.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SettleWhy {
+    /// No program is using the card, so its clock is not moving.
+    NoProgram,
+    /// The clock it follows moves about too much to settle on; the PTP
+    /// jitter when that clock is PTP.
+    Unsteady { jitter_ns: Option<f64> },
+}
+
+/// The reason, from what the command can tell: whether the card is idle,
+/// what it follows, and the PTP jitter if there is a service.
+pub fn settle_why(card_idle: bool, clock: CardClock, ptp_jitter_ns: Option<f64>) -> SettleWhy {
+    if card_idle {
+        SettleWhy::NoProgram
+    } else {
+        SettleWhy::Unsteady {
+            jitter_ns: ptp_jitter_ns.filter(|_| clock == CardClock::Ptp),
+        }
+    }
+}
+
 /// What the card's clock follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CardClock {
@@ -267,6 +307,12 @@ pub enum ClockLine {
     Waiting,
     /// The card is settling on this clock: no audio yet.
     Settling(CardClock),
+    /// Settling for longer than it should take, and why.
+    SettlingLong {
+        clock: CardClock,
+        seconds: u64,
+        why: SettleWhy,
+    },
     /// Locked on PTP: the text `ptp_line` gives.
     Ptp(String),
     /// Locked on this stream's own clock.
@@ -283,6 +329,30 @@ impl fmt::Display for ClockLine {
         match self {
             ClockLine::Waiting => f.write_str("no clock yet (waiting for a stream)"),
             ClockLine::Settling(clock) => write!(f, "settling on {}", clock.words()),
+            ClockLine::SettlingLong {
+                clock,
+                seconds,
+                why,
+            } => {
+                write!(f, "settling on {} for {seconds} s: ", clock.words())?;
+                match why {
+                    SettleWhy::NoProgram => f.write_str(
+                        "waiting for a program to use the card (its clock only moves while a \
+                         program plays or records through it)",
+                    ),
+                    SettleWhy::Unsteady {
+                        jitter_ns: Some(jitter),
+                    } => write!(
+                        f,
+                        "the clock is too unsteady to follow (PTP jitter {:.1} ms; a wired \
+                         network gives well under 1 ms)",
+                        jitter / 1e6
+                    ),
+                    SettleWhy::Unsteady { jitter_ns: None } => {
+                        f.write_str("the clock is too unsteady to follow")
+                    }
+                }
+            }
             ClockLine::Ptp(text) => f.write_str(text),
             ClockLine::StreamTimed(name) => write!(f, "stream-timed by \"{name}\""),
             ClockLine::FreeRunning => f.write_str("free-running"),
@@ -329,7 +399,8 @@ pub enum StreamState {
         /// Packets in the last second.
         packets: u64,
         peak: f32,
-        /// Packets sent as silence while the card was settling, in all.
+        /// Packets sent without (all of) the card's audio, in all: while
+        /// the card settles, or before its output was read.
         silent: u64,
     },
     Silent(Silence),
@@ -374,7 +445,7 @@ pub fn status_line(card: &CardLine, streams: &[StreamLine]) -> String {
             } => (
                 "in",
                 format!(
-                    "{packets} pkt/s  lost {lost}  late {late}  peak {}",
+                    "{packets} pkt/s  lost {lost} late {late} in all  peak {}",
                     level(*peak)
                 ),
             ),
@@ -385,7 +456,7 @@ pub fn status_line(card: &CardLine, streams: &[StreamLine]) -> String {
             } => {
                 let silent = match silent {
                     0 => String::new(),
-                    n => format!("  {n} sent silent while settling"),
+                    n => format!("  {n} sent without the card's audio"),
                 };
                 (
                     "out",
@@ -708,7 +779,9 @@ mod tests {
         ];
         let text = status_line(&card(ClockLine::FreeRunning), &streams);
         assert!(
-            text.contains("| \"Atmos 1-8\" in 1-8: 1000 pkt/s  lost 2  late 1  peak -20.0 dBFS"),
+            text.contains(
+                "| \"Atmos 1-8\" in 1-8: 1000 pkt/s  lost 2 late 1 in all  peak -20.0 dBFS"
+            ),
             "{text}"
         );
         assert!(
@@ -721,10 +794,89 @@ mod tests {
         );
         assert!(
             text.contains(
-                "| \"Mic\" out 5: 1000 pkt/s  peak 0.0 dBFS  2400 sent silent while settling"
+                "| \"Mic\" out 5: 1000 pkt/s  peak 0.0 dBFS  2400 sent without the card's audio"
             ),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_long_settle_says_why() {
+        assert_eq!(
+            settle_why(true, CardClock::Ptp, Some(17e6)),
+            SettleWhy::NoProgram
+        );
+        assert_eq!(
+            settle_why(false, CardClock::Ptp, Some(17e6)),
+            SettleWhy::Unsteady {
+                jitter_ns: Some(17e6)
+            }
+        );
+        assert_eq!(
+            settle_why(false, CardClock::Stream, Some(17e6)),
+            SettleWhy::Unsteady { jitter_ns: None }
+        );
+        let idle = ClockLine::SettlingLong {
+            clock: CardClock::Ptp,
+            seconds: 12,
+            why: SettleWhy::NoProgram,
+        }
+        .to_string();
+        assert!(idle.starts_with("settling on PTP for 12 s"), "{idle}");
+        assert!(
+            idle.contains("waiting for a program to use the card"),
+            "{idle}"
+        );
+        let noisy = ClockLine::SettlingLong {
+            clock: CardClock::Ptp,
+            seconds: 30,
+            why: SettleWhy::Unsteady {
+                jitter_ns: Some(17.2e6),
+            },
+        }
+        .to_string();
+        assert!(noisy.contains("too unsteady"), "{noisy}");
+        assert!(noisy.contains("PTP jitter 17.2 ms"), "{noisy}");
+        let stream = ClockLine::SettlingLong {
+            clock: CardClock::Stream,
+            seconds: 11,
+            why: SettleWhy::Unsteady { jitter_ns: None },
+        }
+        .to_string();
+        assert!(
+            stream.contains("too unsteady") && !stream.contains("jitter"),
+            "{stream}"
+        );
+    }
+
+    #[test]
+    fn a_card_is_idle_when_its_latest_zero_timestamp_is_old() {
+        let second = 24_000_000.0;
+        // Zero timestamps come every 16,384 frames (0.34 s) while a program
+        // runs IO; none for over a second means none is.
+        assert!(!card_idle(1_000, 1_000 + 8_000_000, second));
+        assert!(!card_idle(1_000, 1_000 + 24_000_000, second));
+        assert!(card_idle(1_000, 1_000 + 24_000_001, second));
+        // Never stamped at all.
+        assert!(card_idle(0, 5_000_000_000, second));
+        // A stamp a little in the future (read in another order) is fresh.
+        assert!(!card_idle(1_000 + 100, 1_000, second));
+    }
+
+    #[test]
+    fn a_noisy_lock_is_judged_as_the_library_judges_it() {
+        assert_eq!(
+            choose_timing(false, true, true, NOISY_JITTER_NS),
+            Timing::Ptp
+        );
+        assert!(!noisy(NOISY_JITTER_NS));
+        assert!(matches!(
+            choose_timing(false, true, true, NOISY_JITTER_NS + 1.0),
+            Timing::Stream {
+                why: Why::NoisyLock { .. }
+            }
+        ));
+        assert!(noisy(NOISY_JITTER_NS + 1.0));
     }
 
     #[test]

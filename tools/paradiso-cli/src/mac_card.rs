@@ -10,14 +10,23 @@
 //! prints. They talk through two bounded queues, `std::sync::mpsc::sync_channel`
 //! used only with `try_send` and `try_recv`: its slots are allocated when it
 //! is made, and with no thread ever blocked on it neither call takes a lock.
-//! A feed's ring reader is made on the main thread; feeds and clocks the
-//! real-time thread lets go of are sent back to be dropped there. Counters
-//! go the other way through atomics ([`Shared`]).
+//! Both are sized from the mapping ([`queue_sizes`]); what the main thread
+//! cannot send yet waits in its [`Outbox`], in order, and is never dropped.
+//! A feed's ring reader is made on the main thread; feeds, clocks and sends
+//! the real-time thread lets go of are sent back to be dropped there.
+//! Counters go the other way through atomics ([`Shared`]).
+//!
+//! The engine's own work allocates nothing and takes no lock. The send
+//! sessions it drives are the library's, used as `paradiso send` uses them,
+//! and are not so strict: [`SendSession::send_next`] takes the PTP service's
+//! lock about once a second (to follow a change of grandmaster) and
+//! allocates each SAP announcement it sends, both on this thread.
 
+use std::collections::VecDeque;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -36,8 +45,9 @@ use paradiso_card::{
 
 use crate::bridge::{assemble_inputs, CardIo, InputFeed, Line, LineState, OutputHistory, Stale};
 use crate::card_report::{
-    after_reattach, may_hear, names_our_ptp, predict_timing, status_line, AfterStale, CardClock,
-    CardLine, ClockLine, Hearing, Offer, Reattached, Silence, Stopped, StreamLine, StreamState,
+    after_reattach, card_idle, may_hear, names_our_ptp, noisy, predict_timing, settle_why,
+    status_line, AfterStale, CardClock, CardLine, ClockLine, Hearing, Offer, Reattached, Silence,
+    Stopped, StreamLine, StreamState,
 };
 use crate::mapping::{self, Mapping, Range};
 
@@ -56,8 +66,54 @@ const MAX_BLOCK: usize = 960;
 const SKIP_GAP: u64 = 48_000;
 /// The most channels the card has, each way.
 const MAX_CHANNELS: usize = 256;
-/// Room in each queue between the threads.
-const QUEUE: usize = 64;
+/// After a stream was started and dropped (the lock changed between asking
+/// and starting), it is not asked again for this long.
+const HOLD_OFF_NS: i64 = 2_000_000_000;
+/// The card settling longer than this is worth saying why.
+const LONG_SETTLE_NS: i64 = 10_000_000_000;
+
+/// The room in the queue to the real-time thread, and in the one back. The
+/// first holds a takeover (a clock, the sends, a feed for every receive)
+/// with room to spare. The second holds everything the real-time thread can
+/// hand back between two of the main thread's drains: at most two queues'
+/// worth of commands (what was left in the queue and one pass's more), each
+/// handing back one item, and a new clock handing back every feed on the
+/// card. So the real-time thread never has to free anything itself.
+pub fn queue_sizes(receives: usize) -> (usize, usize) {
+    let commands = 2 * receives + 8;
+    (commands, 2 * commands + receives + 8)
+}
+
+/// Commands for the real-time thread the queue has no room for yet: sent
+/// on later passes, in order, and never dropped.
+pub struct Outbox {
+    pending: VecDeque<ToEngine>,
+}
+
+impl Outbox {
+    pub fn new() -> Outbox {
+        Outbox {
+            pending: VecDeque::new(),
+        }
+    }
+
+    pub fn push(&mut self, command: ToEngine) {
+        self.pending.push_back(command);
+    }
+
+    /// Sends what the queue has room for, oldest first.
+    pub fn flush(&mut self, to: &SyncSender<ToEngine>) {
+        while let Some(command) = self.pending.pop_front() {
+            match to.try_send(command) {
+                Ok(()) => {}
+                Err(TrySendError::Full(command) | TrySendError::Disconnected(command)) => {
+                    self.pending.push_front(command);
+                    return;
+                }
+            }
+        }
+    }
+}
 /// A receive with no packet for this long is dropped and joined again.
 const QUIET_NS: i64 = 5_000_000_000;
 /// How long the card may take to change its size at start.
@@ -91,7 +147,6 @@ struct Timebase {
 
 extern "C" {
     fn mach_timebase_info(info: *mut Timebase) -> i32;
-    #[cfg(test)]
     fn mach_absolute_time() -> u64;
 }
 
@@ -176,6 +231,9 @@ pub enum ToEngine {
     /// Follow this clock from now on. Unless it is `Held` the card settles
     /// again (one resync) and every feed is taken off.
     Clock(Clock),
+    /// Send these from now on; the ones sent until now are handed back to
+    /// be withdrawn. An empty list stops sending.
+    Sends(Vec<SendSlot>),
 }
 
 /// What the real-time thread hands back to be dropped off it. Nothing reads
@@ -184,6 +242,7 @@ pub enum ToEngine {
 pub enum Returned {
     Feed(InputFeed),
     Clock(Clock),
+    Sends(Vec<SendSlot>),
 }
 
 /// One send's counters.
@@ -192,7 +251,8 @@ pub struct SendCounters {
     pub sent: AtomicU64,
     /// The loudest sample since the main thread last took it, as f32 bits.
     pub peak: AtomicU32,
-    /// Packets sent as silence while the card was settling.
+    /// Packets sent without (all of) the card's audio, in all: while the
+    /// card settles, or cut before the card's output was read.
     pub silent: AtomicU64,
 }
 
@@ -207,6 +267,9 @@ pub struct Shared {
     pub lead_min: AtomicI64,
     pub too_wide: AtomicU64,
     pub waiting_for_card: AtomicBool,
+    /// No program is using the card, so its clock is not moving (see
+    /// [`card_idle`]).
+    pub card_idle: AtomicBool,
     /// Each receive's loudest sample put on the card, as f32 bits.
     pub receive_peaks: Vec<AtomicU32>,
     pub sends: Vec<SendCounters>,
@@ -230,6 +293,7 @@ impl Shared {
             lead_min: AtomicI64::new(i64::MAX),
             too_wide: AtomicU64::new(0),
             waiting_for_card: AtomicBool::new(false),
+            card_idle: AtomicBool::new(false),
             receive_peaks: (0..receives).map(|_| AtomicU32::new(0)).collect(),
             sends: (0..sends).map(|_| SendCounters::default()).collect(),
             realtime_refused: AtomicBool::new(false),
@@ -284,7 +348,8 @@ fn take_peak(peak: &AtomicU32) -> f32 {
 
 /// Everything the real-time thread does to the card. Its memory is
 /// allocated in [`Engine::new`]; after that nothing it does allocates, locks,
-/// formats or prints.
+/// formats or prints. (The send sessions beside it are the library's: see
+/// the module's comment.)
 pub struct Engine<C: CardIo> {
     card: C,
     line: Line,
@@ -350,6 +415,8 @@ impl<C: CardIo> Engine<C> {
                 }
             }
             ToEngine::Unfeed(slot) => self.unfeed(slot, back),
+            // The sends are the real-time loop's (see `run_engine`).
+            ToEngine::Sends(sends) => Self::give_back(back, Returned::Sends(sends)),
             ToEngine::Clock(Clock::Held) => {
                 // Keep running on the last model; let go of its source.
                 let old = std::mem::replace(&mut self.clock, Clock::Held);
@@ -546,13 +613,16 @@ impl PacketSource for Cut<'_> {
         match self.line.card_frame(taken_at) {
             Some(card_frame) if self.channels > 0 => {
                 let frames = samples.len() / self.channels;
-                self.history.take(
+                let real = self.history.take(
                     card_frame,
                     frames,
                     self.first_channel,
                     self.channels,
                     samples,
                 );
+                if real < frames {
+                    self.counters.silent.fetch_add(1, Ordering::Relaxed);
+                }
                 let peak = samples.iter().fold(0f32, |p, s| p.max(s.abs()));
                 raise_peak(&self.counters.peak, peak);
             }
@@ -611,11 +681,19 @@ pub fn run_engine(
     needs: (u32, u32),
 ) -> Engine<Card> {
     let shared = engine.shared.clone();
+    let (numer, denom) = timebase();
+    let ticks_per_second = 1e9 * denom as f64 / numer as f64;
     enter_real_time(&shared);
     let mut next_tick = local_now_ns() + TICK_NS;
     while !shared.stop.load(Ordering::Relaxed) {
         while let Ok(command) = commands.try_recv() {
-            engine.command(command, &back);
+            match command {
+                ToEngine::Sends(new) => {
+                    let old = std::mem::replace(&mut sends, new);
+                    Engine::<Card>::give_back(&back, Returned::Sends(old));
+                }
+                command => engine.command(command, &back),
+            }
         }
         if sends.is_empty() {
             net::sleep_until(next_tick);
@@ -642,6 +720,10 @@ pub fn run_engine(
         shared
             .input_missing
             .store(engine.card.status().input_missing, Ordering::Relaxed);
+        // SAFETY: reads the host clock.
+        let now_ticks = unsafe { mach_absolute_time() };
+        let idle = card_idle(engine.card.time().host_ticks, now_ticks, ticks_per_second);
+        shared.card_idle.store(idle, Ordering::Relaxed);
     }
     leave_real_time();
     drop(sends);
@@ -681,15 +763,52 @@ fn reattach(engine: &mut Engine<Card>, needs: (u32, u32), shared: &Shared) -> Op
 
 // ------------------------------------------------------------ the main side
 
+/// A stream refused, and what it was refused under.
+struct Refusal {
+    stream: StreamInfo,
+    card: CardClock,
+    /// The PTP lock was too noisy to time a stream by.
+    noisy: bool,
+}
+
+/// Whether to ask again about a stream: not while held off, and not while
+/// the stream, the card's clock and the lock's quality are those it was
+/// refused under.
+fn ask_again(
+    refused: Option<&Refusal>,
+    stream: &StreamInfo,
+    card: CardClock,
+    noisy: bool,
+    hold_until: i64,
+    now: i64,
+) -> bool {
+    if now < hold_until {
+        return false;
+    }
+    refused.is_none_or(|r| r.stream != *stream || r.card != card || r.noisy != noisy)
+}
+
+/// Where the sends are in being reopened under PTP.
+#[derive(Clone, Copy, PartialEq)]
+enum Reopen {
+    No,
+    /// Asked the real-time thread for them back.
+    Withdrawing,
+    /// Withdrawn: open them again once PTP gives a model.
+    Due,
+}
+
 /// One receive of the mapping, on the main thread.
 struct Receive {
     name: String,
     range: Range,
     running: Option<Running>,
     silence: Silence,
-    /// The stream last refused, and the card's clock it was refused under:
-    /// asked again only when either changes.
-    refused: Option<(StreamInfo, CardClock)>,
+    /// The stream last refused and what it was refused under: asked again
+    /// only when one of them changes.
+    refused: Option<Refusal>,
+    /// Not asked again before this local time.
+    hold_until: i64,
     /// The reason last printed, so each is printed once.
     told: Option<Silence>,
     /// Its packets stopped: it is joined again quietly until they return.
@@ -738,15 +857,17 @@ struct Main {
     clock_owner: Option<usize>,
     receives: Vec<Receive>,
     to_engine: SyncSender<ToEngine>,
+    outbox: Outbox,
+    has_sends: bool,
+    reopen: Reopen,
 }
 
 impl Main {
-    /// Hands a command to the real-time thread. The queue is far larger
-    /// than one pass sends.
-    fn tell(&self, command: ToEngine) {
-        if self.to_engine.try_send(command).is_err() {
-            eprintln!("warning: the card's thread is not taking commands");
-        }
+    /// Hands a command to the real-time thread: now if the queue has room,
+    /// else on a later pass, after those before it.
+    fn tell(&mut self, command: ToEngine) {
+        self.outbox.push(command);
+        self.outbox.flush(&self.to_engine);
     }
 
     /// PTP locked during a run that started without it: the card moves to
@@ -754,17 +875,27 @@ impl Main {
     fn take_ptp(&mut self, ptp: Arc<PtpService>) {
         let grandmaster = ptp.status().grandmaster().unwrap_or_default();
         self.tell(ToEngine::Clock(Clock::Source(ptp)));
+        if self.has_sends {
+            self.tell(ToEngine::Sends(Vec::new()));
+            self.reopen = Reopen::Withdrawing;
+        }
         self.clock = CardClock::Ptp;
         self.clock_owner = None;
         for receive in &mut self.receives {
             receive.running = None;
             receive.refused = None;
+            receive.hold_until = 0;
             receive.rejoining = false;
             receive.silence = Silence::NotFound;
         }
         eprintln!(
             "The clock is now PTP (grandmaster {grandmaster}); the card settles on it and the \
-             streams are joined again."
+             streams are joined again{}.",
+            if self.has_sends {
+                "; the sends are withdrawn and announced again with the PTP clock"
+            } else {
+                ""
+            }
         );
     }
 
@@ -792,18 +923,23 @@ impl Main {
             CardClock::Waiting if pending => CardClock::Stream,
             clock => clock,
         };
-        if self.receives[slot]
-            .refused
-            .as_ref()
-            .is_some_and(|(refused, under)| *refused == stream && *under == card)
-        {
-            return;
-        }
         let locked = self.ptp.as_ref().is_some_and(|ptp| ptp.clock().is_some());
         let jitter = self
             .ptp
             .as_ref()
             .map_or(0.0, |ptp| ptp.status().follower.jitter_ns);
+        let noisy = locked && noisy(jitter);
+        let receive = &self.receives[slot];
+        if !ask_again(
+            receive.refused.as_ref(),
+            &stream,
+            card,
+            noisy,
+            receive.hold_until,
+            now,
+        ) {
+            return;
+        }
         let timing = predict_timing(
             self.options.stream_clock,
             &stream.ref_clock,
@@ -819,7 +955,11 @@ impl Main {
             Hearing::Later => return,
             Hearing::No(silence) => {
                 let receive = &mut self.receives[slot];
-                receive.refused = Some((stream.clone(), card));
+                receive.refused = Some(Refusal {
+                    stream: stream.clone(),
+                    card,
+                    noisy,
+                });
                 receive.silent(silence, Some(&stream));
                 return;
             }
@@ -832,13 +972,20 @@ impl Main {
             Ok(session) => session,
             Err(error) => {
                 let receive = &mut self.receives[slot];
-                receive.refused = Some((stream.clone(), card));
+                receive.refused = Some(Refusal {
+                    stream: stream.clone(),
+                    card,
+                    noisy,
+                });
                 receive.silent(Silence::Failed(error.to_string()), Some(&stream));
                 return;
             }
         };
-        // The lock moved between asking and starting: ask again next time.
+        // The lock moved between asking and starting: drop it and ask again
+        // after a while, so a lock flickering about the threshold does not
+        // join and leave the stream every pass.
         if matches!(session.timing(), Timing::Ptp) != matches!(timing, Timing::Ptp) {
+            self.receives[slot].hold_until = now + HOLD_OFF_NS;
             return;
         }
         let receive = &mut self.receives[slot];
@@ -961,6 +1108,8 @@ fn size_card(card: &mut Card, mapping: &Mapping) -> crate::Result<()> {
     );
     let give_up = local_now_ns() + RESIZE_NS;
     while local_now_ns() < give_up {
+        // The heartbeat (it does nothing until the card is ours again).
+        card.publish_clock(1.0);
         std::thread::sleep(Duration::from_millis(100));
         match card.reattach() {
             Ok(()) if Card::channels(card) == (want.0 as usize, want.1 as usize) => return Ok(()),
@@ -1007,7 +1156,10 @@ pub fn run(
         return Err(AttachError::NotInstalled.into());
     }
     let mut card = Card::own()?;
+    // From here until the real-time thread runs, the heartbeat is kept up
+    // by hand: another program may take a card whose owner is silent for 2 s.
     size_card(&mut card, &mapping)?;
+    card.publish_clock(1.0);
     let (inputs, outputs) = Card::channels(&card);
     eprintln!("Owning the Paradiso sound card: {inputs} in, {outputs} out.");
     if let Err(error) = control::clear_names()
@@ -1015,14 +1167,20 @@ pub fn run(
     {
         eprintln!("Channel names not set: {error}");
     }
+    card.publish_clock(1.0);
 
-    // The clock. With --stream-clock and nothing to send, PTP is not wanted.
-    let use_ptp = !args.free_run && !(args.stream_clock && mapping.sends.is_empty());
+    // The clock. With --stream-clock PTP is started only for sends that
+    // need it; with --free-run it is started but not waited for, and takes
+    // the clock if it locks later.
+    let use_ptp = !args.stream_clock || (!mapping.sends.is_empty() && !args.free_run);
     let ptp = match use_ptp {
         true => Some(Arc::new(PtpService::start(interface, options)?)),
         false => None,
     };
-    let locked = ptp.as_ref().and_then(|ptp| crate::wait_for_lock(ptp, 15));
+    let locked = match &ptp {
+        Some(ptp) if !args.free_run => wait_for_lock(&card, ptp, 15),
+        _ => None,
+    };
     if crate::stopped() {
         return Ok(());
     }
@@ -1040,47 +1198,49 @@ pub fn run(
                 .into())
         }
     };
+    let later = match ptp.is_some() {
+        true => " until PTP locks",
+        false => "",
+    };
     match clock {
-        CardClock::Waiting if ptp.is_some() => {
-            eprintln!("No PTP lock: the card follows the first stream's own clock until PTP locks.")
+        CardClock::Waiting => {
+            eprintln!("No PTP lock: the card follows the first stream's own clock{later}.")
         }
-        CardClock::Waiting => eprintln!("The card follows the first stream's own clock."),
-        CardClock::Mac => eprintln!("Free-running: the card and the sends on this Mac's clock."),
+        CardClock::Mac => {
+            eprintln!("Free-running: the card and the sends on this Mac's clock{later}.")
+        }
         _ => {}
     }
 
-    let mut sends = Vec::new();
-    for map in &mapping.sends {
-        let session = SendSession::open(
+    let sends = match send_model {
+        Some(model) => open_sends(
             interface,
-            SendConfig {
-                name: map.name.clone(),
-                destination: map.destination,
-                port: map.port.unwrap_or(5004),
-                channels: map.channels.size() as u16,
-                domain: options.domain,
-            },
+            &mapping,
+            options.domain,
             ptp.clone().filter(|_| clock == CardClock::Ptp),
-            send_model.unwrap_or_else(|| ClockModel::fixed(0, 0)),
-        )?;
-        eprintln!("Sending {} from outputs {}", session.stream(), map.channels);
-        sends.push(SendSlot {
-            session,
-            first_channel: (map.channels.first - 1) as usize,
-            channels: map.channels.size() as usize,
-        });
+            model,
+        )?,
+        None => Vec::new(),
+    };
+    if clock == CardClock::Ptp && !sends.is_empty() {
+        if let Some(ptp) = &ptp {
+            note_noisy_sends(ptp);
+        }
     }
+    card.publish_clock(1.0);
     let browser = match mapping.receives.is_empty() {
         true => None,
         false => Some(crate::start_browser(interface, &lookup)?),
     };
+    card.publish_clock(1.0);
 
     // The real-time thread.
     timebase();
     let shared = Arc::new(Shared::new(mapping.receives.len(), sends.len()));
     let engine = Engine::new(card, engine_clock, mapping.receives.len(), shared.clone());
-    let (to_engine, commands) = sync_channel(QUEUE);
-    let (back, returned) = sync_channel(QUEUE * 4);
+    let (commands_room, back_room) = queue_sizes(mapping.receives.len());
+    let (to_engine, commands) = sync_channel(commands_room);
+    let (back, returned) = sync_channel(back_room);
     let needs = needs(&mapping);
     let thread = std::thread::Builder::new()
         .name("paradiso-card".into())
@@ -1106,24 +1266,100 @@ pub fn run(
                 running: None,
                 silence: Silence::NotFound,
                 refused: None,
+                hold_until: 0,
                 told: None,
                 rejoining: false,
                 last: ReceiverStats::default(),
             })
             .collect(),
         to_engine,
+        outbox: Outbox::new(),
+        has_sends: !mapping.sends.is_empty(),
+        reopen: Reopen::No,
     };
-    let result = main_loop(&mut main, browser, &shared, &mapping, &returned, &args);
+    let result = main_loop(
+        &mut main, browser, &shared, &mapping, &returned, &args, &thread,
+    );
 
     // Stop the real-time thread (it drops the sends, withdrawing their
     // announcements), then leave the streams, then release the card.
     shared.stop.store(true, Ordering::Relaxed);
-    let engine = thread.join().map_err(|_| "the card's thread failed")?;
+    let joined = thread.join();
     main.receives.clear();
     while returned.try_recv().is_ok() {}
-    drop(engine);
-    eprintln!("Stopped: sends withdrawn, streams left, card released.");
-    result
+    match joined {
+        Ok(engine) => {
+            drop(engine);
+            eprintln!("Stopped: sends withdrawn, streams left, card released.");
+            result
+        }
+        Err(_) => Err("the card's thread failed; the card is released".into()),
+    }
+}
+
+/// Waits up to `seconds` for a PTP lock, as `paradiso send` does, keeping
+/// the card's heartbeat up meanwhile.
+fn wait_for_lock(card: &Card, ptp: &PtpService, seconds: u64) -> Option<ClockModel> {
+    let give_up = local_now_ns() + seconds as i64 * 1_000_000_000;
+    let mut said = false;
+    while !crate::stopped() && local_now_ns() < give_up {
+        card.publish_clock(1.0);
+        if let Some(model) = ptp.clock() {
+            eprintln!("{}", crate::ptp_line(&ptp.status()));
+            return Some(model);
+        }
+        if !said {
+            eprintln!("PTP: waiting up to {seconds} s for a lock...");
+            said = true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    None
+}
+
+/// Says so when the sends are timed by a PTP lock noisier than receives
+/// accept.
+fn note_noisy_sends(ptp: &PtpService) {
+    let jitter = ptp.status().follower.jitter_ns;
+    if noisy(jitter) {
+        eprintln!(
+            "The PTP lock is noisy (jitter {:.1} ms, over the 1 ms receivers accept): the sends \
+             are timed by it all the same, and receivers may time them by their packets instead.",
+            jitter / 1e6
+        );
+    }
+}
+
+/// Opens the mapping's sends on `model`, under `ptp` if given.
+fn open_sends(
+    interface: Ipv4Addr,
+    mapping: &Mapping,
+    domain: u8,
+    ptp: Option<Arc<PtpService>>,
+    model: ClockModel,
+) -> crate::Result<Vec<SendSlot>> {
+    let mut sends = Vec::with_capacity(mapping.sends.len());
+    for map in &mapping.sends {
+        let session = SendSession::open(
+            interface,
+            SendConfig {
+                name: map.name.clone(),
+                destination: map.destination,
+                port: map.port.unwrap_or(5004),
+                channels: map.channels.size() as u16,
+                domain,
+            },
+            ptp.clone(),
+            model,
+        )?;
+        eprintln!("Sending {} from outputs {}", session.stream(), map.channels);
+        sends.push(SendSlot {
+            session,
+            first_channel: (map.channels.first - 1) as usize,
+            channels: map.channels.size() as usize,
+        });
+    }
+    Ok(sends)
 }
 
 fn main_loop(
@@ -1133,8 +1369,10 @@ fn main_loop(
     mapping: &Mapping,
     returned: &Receiver<Returned>,
     args: &CardArgs,
+    thread: &std::thread::JoinHandle<Engine<Card>>,
 ) -> crate::Result<()> {
     let until = crate::deadline(args.seconds);
+    let mut settling_since = None;
     let needs = needs(mapping);
     let mut events = Vec::new();
     let mut next_report = local_now_ns() + 1_000_000_000;
@@ -1144,13 +1382,49 @@ fn main_loop(
         if let Some(stopped) = shared.stopped(needs) {
             return Err(stopped.to_string().into());
         }
-        // What the real-time thread let go of is dropped here.
-        while returned.try_recv().is_ok() {}
+        if thread.is_finished() {
+            // It ends on its own only for a reason it gives, or by failing.
+            return Err(match shared.stopped(needs) {
+                Some(stopped) => stopped.to_string().into(),
+                None => "the card's thread ended unexpectedly".into(),
+            });
+        }
+        // What the real-time thread let go of is dropped here (sends
+        // dropped are withdrawn).
+        while let Ok(item) = returned.try_recv() {
+            if let Returned::Sends(old) = item {
+                if !old.is_empty() && main.reopen == Reopen::Withdrawing {
+                    main.reopen = Reopen::Due;
+                }
+            }
+        }
         if main.clock != CardClock::Ptp {
             if let Some(ptp) = main.ptp.clone().filter(|ptp| ptp.clock().is_some()) {
                 main.take_ptp(ptp);
             }
         }
+        if main.reopen == Reopen::Due {
+            if let Some((ptp, model)) = main
+                .ptp
+                .clone()
+                .and_then(|ptp| ptp.clock().map(|model| (ptp, model)))
+            {
+                let sends = open_sends(
+                    main.interface,
+                    mapping,
+                    main.domain,
+                    Some(ptp.clone()),
+                    model,
+                )?;
+                eprintln!(
+                    "The sends are announced again, with the PTP clock in their descriptions."
+                );
+                note_noisy_sends(&ptp);
+                main.tell(ToEngine::Sends(sends));
+                main.reopen = Reopen::No;
+            }
+        }
+        main.outbox.flush(&main.to_engine);
         match &mut browser {
             Some(browser) => {
                 browser.poll(&mut events)?;
@@ -1175,9 +1449,25 @@ fn main_loop(
         }
         next_report += 1_000_000_000;
         let line_state = shared.line_state.load(Ordering::Relaxed);
+        let settling = match line_state {
+            1 => *settling_since.get_or_insert(now),
+            _ => {
+                settling_since = None;
+                now
+            }
+        };
         let clock = match (line_state, main.clock) {
             (0, _) => ClockLine::Waiting,
             (1, CardClock::Waiting) => ClockLine::Held,
+            (1, clock) if now - settling > LONG_SETTLE_NS => ClockLine::SettlingLong {
+                clock,
+                seconds: ((now - settling) / 1_000_000_000) as u64,
+                why: settle_why(
+                    shared.card_idle.load(Ordering::Relaxed),
+                    clock,
+                    main.ptp.as_ref().map(|ptp| ptp.status().follower.jitter_ns),
+                ),
+            },
             (1, clock) => ClockLine::Settling(clock),
             (_, CardClock::Ptp) => match &main.ptp {
                 Some(ptp) => ClockLine::Ptp(crate::ptp_line(&ptp.status())),
@@ -1230,7 +1520,8 @@ fn main_loop(
                 name: map.name.clone(),
                 range: map.channels,
                 state: StreamState::Sending {
-                    packets: sent - last_sent[index],
+                    // A send reopened under PTP counts from 0 again.
+                    packets: sent.saturating_sub(last_sent[index]),
                     peak: take_peak(&counters.peak),
                     silent: counters.silent.load(Ordering::Relaxed),
                 },
@@ -1581,6 +1872,7 @@ mod tests {
             match item {
                 Returned::Feed(_) => feeds += 1,
                 Returned::Clock(_) => clocks += 1,
+                Returned::Sends(_) => unreachable!(),
             }
         }
         assert_eq!((feeds, clocks), (1, 1));
@@ -1620,6 +1912,104 @@ mod tests {
         bench.command(ToEngine::Clock(Clock::Fixed(model(10e-6))));
         bench.settle(None);
         assert_eq!(bench.shared.resyncs.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn no_command_is_dropped_or_reordered_when_the_queue_is_full() {
+        let (to, from) = sync_channel(2);
+        let mut outbox = Outbox::new();
+        for slot in 0..5 {
+            outbox.push(ToEngine::Unfeed(slot));
+        }
+        outbox.flush(&to);
+        let mut got = Vec::new();
+        while let Ok(ToEngine::Unfeed(slot)) = from.try_recv() {
+            got.push(slot);
+        }
+        assert_eq!(got, [0, 1]);
+        assert_eq!(outbox.pending.len(), 3);
+        // Later passes send the rest, in order, as room is made.
+        outbox.flush(&to);
+        while let Ok(ToEngine::Unfeed(slot)) = from.try_recv() {
+            got.push(slot);
+        }
+        outbox.flush(&to);
+        while let Ok(ToEngine::Unfeed(slot)) = from.try_recv() {
+            got.push(slot);
+        }
+        assert_eq!(got, [0, 1, 2, 3, 4]);
+        assert_eq!(outbox.pending.len(), 0);
+    }
+
+    #[test]
+    fn the_queues_hold_everything_one_pass_can_send_and_hand_back() {
+        for receives in [0, 1, 16, 256] {
+            let (commands, back) = queue_sizes(receives);
+            // A takeover: a clock, the sends, and a feed for every receive.
+            assert!(commands >= receives + 2);
+            // Between two drains: two queues' worth of commands each handing
+            // one item back, every feed that was on the card, the old clock.
+            assert!(back > 2 * commands + receives);
+        }
+    }
+
+    #[test]
+    fn a_packet_cut_before_the_history_holds_it_is_counted_as_without_audio() {
+        let model = model(0.0);
+        let mut bench = Bench::new(Clock::Fixed(model), 0, 1);
+        bench.settle(None);
+        bench.run(20, None);
+        // Well ahead of what has been read from the card.
+        let frame = MEDIA.frame(model.ptp_ns(bench.now)) + 4_800;
+        let mut samples = vec![9.0f32; FRAMES_PER_PACKET as usize * 2];
+        let silent = bench.shared.sends[0].silent.load(Ordering::Relaxed);
+        let mut cut = bench.engine.cut(0, 2, &bench.shared.sends[0]);
+        cut.fill(frame, &model, &MEDIA, &mut samples);
+        assert!(samples.iter().all(|&s| s == 0.0));
+        assert_eq!(
+            bench.shared.sends[0].silent.load(Ordering::Relaxed),
+            silent + 1
+        );
+    }
+
+    fn stream(version: u64) -> StreamInfo {
+        StreamInfo {
+            name: "A".into(),
+            origin: Ipv4Addr::new(192, 0, 2, 1),
+            session_id: 1,
+            session_version: version,
+            destination: Ipv4Addr::new(239, 69, 0, 1),
+            port: 5004,
+            ttl: 32,
+            payload_type: 97,
+            encoding: paradiso::proto::pcm::Encoding::L24,
+            sample_rate: 48_000,
+            channels: 2,
+            frames_per_packet: 48,
+            ref_clock: paradiso::proto::sdp::RefClock::Local,
+            media_clock_offset: Some(0),
+            source: None,
+        }
+    }
+
+    #[test]
+    fn a_refused_stream_is_asked_again_when_what_refused_it_changes() {
+        let refused = Refusal {
+            stream: stream(1),
+            card: CardClock::Ptp,
+            noisy: true,
+        };
+        let ask =
+            |s: &StreamInfo, card, noisy, now| ask_again(Some(&refused), s, card, noisy, 0, now);
+        assert!(!ask(&stream(1), CardClock::Ptp, true, 10));
+        // A new description, another clock, or the lock's quality changing side.
+        assert!(ask(&stream(2), CardClock::Ptp, true, 10));
+        assert!(ask(&stream(1), CardClock::Waiting, true, 10));
+        assert!(ask(&stream(1), CardClock::Ptp, false, 10));
+        // Never refused: asked, unless held off.
+        assert!(ask_again(None, &stream(1), CardClock::Ptp, false, 0, 10));
+        assert!(!ask_again(None, &stream(1), CardClock::Ptp, false, 20, 10));
+        assert!(ask_again(None, &stream(1), CardClock::Ptp, false, 20, 20));
     }
 
     #[test]
