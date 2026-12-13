@@ -100,8 +100,13 @@ For Cielo's send side. The next release of `paradiso` (with
   lock first, as the command and the Mac card do, are unaffected.
 
 Added, not breaking: `PtpService::domain`, `Clone for CaptureReader`,
-`capture::CaptureSource` and `DEFAULT_CAPTURE_DELAY_MS`,
-`net::LinkKind` and `net::link_kind`, `paradiso_audio::Input`.
+`capture::CaptureSource` (with `take_margin_ms`, which the command's
+status line needs, beside the brief's `take_peak` and `correction_ppm`)
+and `DEFAULT_CAPTURE_DELAY_MS`, `net::LinkKind` and `net::link_kind`,
+`paradiso_audio::Input`.
+
+Still to do on the bench Mac: `link_kind` there is type-checked only.
+Its Wi-Fi address must read `Wireless` and the wired adapter's `Wired`.
 
 ## Next, in order
 
