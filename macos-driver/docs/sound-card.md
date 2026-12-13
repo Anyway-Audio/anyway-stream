@@ -281,8 +281,8 @@ five minutes with `--seconds 3600 --every 60`.
 
 ## This build (after the 2026-12-12 measurements)
 
-Built on branch `mac-card-fixes`; not installed when this was written.
-Everything measured above was measured on the earlier build. What changed:
+Built on branch `mac-card-fixes` and installed late on 2026-12-12.
+Everything measured above this section was measured on the earlier build. What changed:
 
 - **The plug-in no longer trusts the shared header after Initialize.** It
   keeps the region it made for its whole life, without checking the mark
@@ -328,21 +328,46 @@ Everything measured above was measured on the earlier build. What changed:
 
 ### Clock on this build
 
-**TO BE MEASURED after the reinstall** (same commands as "Clock" above).
-Fill in: the plug-in's own rate and Core Audio's rate, second by second,
-for `clock 500` starting and stopping; peak and low of Core Audio's rate;
-time to come within 5 ppm of +500 and of 0.
+Measured after the reinstall late on 2026-12-12 (the card at 16 in, 16 out):
 
-| Seconds from the bench's start | Plug-in's own rate (ppm) | Core Audio's rate (ppm, the second ending then) |
+    target/release/examples/bench play --seconds 60 --every 1 &
+    sleep 5; target/release/paradiso-card clock 500 &      # stopped with SIGINT 35 s later
+    target/release/paradiso-card status                    # every 0.3 s throughout
+
+| | Plug-in's own rate (`status`) | Core Audio's rate (IOProc timestamps, 1 s windows) |
 |---|---|---|
-| (to be measured) | | |
+| Before the clock command | +0.0 ppm | +0.0 |
+| Seconds 1 to 8 after it started | +20 at once, then +20 more each 0.34 s (+100 at 1.4 s, +200 at 3.3 s, +300 at 5.1 s, +400 at 6.7 s) | +22.5, +57.8, +140.5, +207.4, +269.2, +331.4, +392.4, +452.9 |
+| 8.3 s after | +500.0, and every sample from there | +512.8, then a peak of +527.6 at 10 s |
+| 11 to 15 s after | +500.0 | +517.9, +512.5, +508.7, +506.6, +504.2 |
+| 20 to 35 s after | +500.0 | +501.4 falling to +500.0 (within 0.1 from 27 s) |
+| Seconds 1 to 8 after the stop | +480 falling 20 each 0.34 s to +20 | +492.1, +429.6, +363.7, +305.4, +245.2, +182.6, +118.5, +59.9 |
+| 8.4 s after | +0.0, and every sample from there | -1.0 |
+| 10 to 20 s after | +0.0 | +66.5 (one second), -30.2, -22.8, -19.0, -15.8, -14.5, -10.8, -9.0, -8.3, -6.1, -5.0 |
 
-## Known gaps, to do at the next reinstall
+The plug-in's rate now ramps at exactly 20 ppm per period in both
+directions, reaches +500.0 with no overshoot and comes back to exactly 0,
+never below. Core Audio's follower still overshoots what it is given, but
+less: a peak of +527.6 (it was +550 to +600 against the one-step change),
+within 5 ppm of +500 about 7 s after the plug-in arrived there; on the way
+home a low of -30 and within 5 ppm of 0 about 12 s after the plug-in
+arrived. The program never stalled: 5,627 callbacks in 60 s, the longest gap
+10.83 ms.
 
-The plug-in is installed, so each of these needs a rebuild and reinstall
-(sudo, a Core Audio restart) or a run that has not been done:
+Also checked on this build:
 
-- **This build is not installed or measured live** (see "This build").
+- **Counts across a Core Audio restart:** set to 16 in, 16 out before the
+  reinstall (which restarts Core Audio); still 16 and 16 after it, in
+  `status` and `system_profiler`.
+- **Names:** `paradiso-card names i1=L i2=R o1=Left o16=Sub`, then
+  `paradiso-card names` reads the four back.
+- **Exact at 16 channels:** `paradiso-card loop` with
+  `bench loop --seconds 60`: 2,879,296 frames exact, 0 wrong, 1,216 zero
+  (the first round trip), round trip 192, input frames missing 0, the
+  owner's lead never below 90 frames.
+
+## Known gaps
+
 - **The latency margins are constants.** The owner's input lead (144 frames)
   and output lag (48) are not settings, and `status` does not show them.
 - **uninstall.sh leaves the shared memory object** `/paradiso-card` until
@@ -351,16 +376,10 @@ The plug-in is installed, so each of these needs a rebuild and reinstall
   installed the header could gain fields freely; now an owner built against
   another layout must be refused, so every change to it raises
   `LAYOUT_VERSION`.
-- **Channel counts surviving a Core Audio restart:** not checked live (see
-  "Not tried").
 - **The one-hour run:** not done (see "Five minutes").
 
 ## Not tried
 
-- **Counts surviving a Core Audio restart.** Needs a restart of Core Audio
-  (sudo); not done. To check: `paradiso-card channels 64 64`, then
-  `sudo killall coreaudiod`, then `paradiso-card status` and `system_profiler`; then
-  return to 2 2.
 - The one-hour run (above).
 - Any other sample rate; a clock from a real network; two owners; a Mach
   service.
