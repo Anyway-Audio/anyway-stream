@@ -34,11 +34,23 @@
 //! (604 160 bytes plus 16 per byte; see
 //! [`Message::parse`](crate::Message::parse)), and then, with the data
 //! this module does not keep dropped, 1.5 MB plus 1 per byte while it
-//! makes them again (the 1 MiB of `String`s above, which each take at
-//! least what the root's name or text they replace took, so the two
-//! together stay within it; the text bytes not yet replaced; and the
-//! lists of records of both, about 0.2 MB). For an input of 64 KiB, at
-//! most 1.65 MB; the most measured is 1.26 MB. Five questions pointing at a name of 33 labels (107 bytes)
+//! makes them again. That is: the 1 MiB of `String`s above, each
+//! `String` and each `Vec` of them made at exactly its length, so the
+//! 1 MiB counts what is set aside; each takes at least what the root's
+//! name or text it replaces took, which is let go as it is made, so the
+//! two together stay within the 1 MiB but for one name; the EDNS options
+//! the root read, at most 1 per byte; and the lists of records of both,
+//! about 0.2 MB. For an input of 64 KiB, at most 1.65 MB. The most
+//! measured is 1.26 MB, in the root reader; in making the `String`s,
+//! 1.19 MB (998 PTRs whose owner and data point at a name of 21
+//! one-byte labels, 14 031 bytes).
+//!
+//! Not safe to read and write back: AAAA, NSEC and every other type not
+//! named in [`RecordData`] are read as `Other(type)`, which keeps only the
+//! type. Written back, such a record has no data, and one of NSEC's type
+//! (or another whose data may hold compressed names) makes
+//! [`Message::write`] give `None`. It has always been so. To relay
+//! records, use the crate's root. Five questions pointing at a name of 33 labels (107 bytes)
 //! set aside 8.8 KB here.
 //!
 //! Left out now, where before the record was kept or the message
@@ -108,13 +120,32 @@ impl core::error::Error for DnsError {}
 /// PTRs whose owner and target point at names 12 labels deep).
 const MAX_MADE: usize = 1 << 20;
 
-/// What `text` takes made into a `String`, counted as [`MAX_MADE`] says.
-fn text_cost(text: &[u8]) -> usize {
-    let bytes: usize = text
-        .utf8_chunks()
+/// The length of `text` made into a `String`: as
+/// `String::from_utf8_lossy` makes it, each run of bytes that are not
+/// UTF-8 becoming U+FFFD, three bytes.
+fn made_len(text: &[u8]) -> usize {
+    text.utf8_chunks()
         .map(|chunk| chunk.valid().len() + if chunk.invalid().is_empty() { 0 } else { 3 })
-        .sum();
-    size_of::<String>() + bytes
+        .sum()
+}
+
+/// `text` made into a `String` holding exactly its length, so that what
+/// is set aside is what [`text_cost`] counts.
+fn made(text: &[u8]) -> String {
+    let mut string = String::with_capacity(made_len(text));
+    for chunk in text.utf8_chunks() {
+        string.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            string.push(char::REPLACEMENT_CHARACTER);
+        }
+    }
+    string
+}
+
+/// What `text` takes made into a `String`, counted as [`MAX_MADE`] says:
+/// its place in the `Vec` (made at exactly its length) and its bytes.
+fn text_cost(text: &[u8]) -> usize {
+    size_of::<String>() + made_len(text)
 }
 
 /// What `name` takes as a `Vec<String>`'s labels.
@@ -165,11 +196,9 @@ impl Name {
     }
 
     fn from_root(name: crate::Name) -> Self {
-        Name(
-            name.labels()
-                .map(|label| String::from_utf8_lossy(label).into_owned())
-                .collect(),
-        )
+        let mut labels = Vec::with_capacity(name.label_count());
+        labels.extend(name.labels().map(made));
+        Name(labels)
     }
 }
 
@@ -283,12 +312,12 @@ fn from_root(record: message::Record) -> Record {
             port,
             target: Name::from_root(target),
         },
-        message::RecordData::Txt(txt) => RecordData::Txt(
-            txt.strings()
-                .filter(|text| !text.is_empty())
-                .map(|text| String::from_utf8_lossy(text).into_owned())
-                .collect(),
-        ),
+        message::RecordData::Txt(txt) => {
+            let texts = || txt.strings().filter(|text| !text.is_empty());
+            let mut strings = Vec::with_capacity(texts().count());
+            strings.extend(texts().map(made));
+            RecordData::Txt(strings)
+        }
         _ => RecordData::Other(record_type),
     };
     Record {
@@ -342,9 +371,23 @@ impl Message {
     }
 
     /// Reads a message; see the module's documentation for what it
-    /// refuses.
+    /// refuses. Records that cannot be read are left out without a word:
+    /// to know whether any were, use [`Message::parse_counting_skipped`].
     pub fn parse(buf: &[u8]) -> Result<Self, DnsError> {
+        Self::parse_counting_skipped(buf).map(|(message, _)| message)
+    }
+
+    /// As [`Message::parse`], also giving how many records were left out
+    /// because they could not be read (see the module's documentation).
+    /// A message with any left out is not all its sender said: an answer
+    /// that is meant to be a whole list, for one, is not whole.
+    ///
+    /// A function and not a field of [`Message`], whose fields are all
+    /// public, so that code that builds a `Message` field by field still
+    /// builds.
+    pub fn parse_counting_skipped(buf: &[u8]) -> Result<(Self, usize), DnsError> {
         let mut message = message::Message::parse(buf).map_err(error)?;
+        let skipped = message.skipped;
         // Drop at once the data this module does not keep (an NSEC's
         // types, other types' bytes), so they are not held while the
         // names are made again as `String`s.
@@ -389,7 +432,7 @@ impl Message {
         if names + records > MAX_MADE {
             return Err(DnsError::BadName);
         }
-        Ok(Message {
+        let message = Message {
             id: message.id,
             response: message.response,
             truncated: message.truncated,
@@ -411,7 +454,8 @@ impl Message {
                 .chain(message.additionals)
                 .map(from_root)
                 .collect(),
-        })
+        };
+        Ok((message, skipped))
     }
 
     /// The message as bytes, or `None` if a name in it is longer than

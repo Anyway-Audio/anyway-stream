@@ -171,8 +171,12 @@ new crate, `crates/paradiso-dns`, with its own version line
   `Other(47)`), an A of other than 4 bytes, an SRV of fewer than 7, and
   the types it does not read that may hold compressed names. And it
   reads what it used to refuse: a record whose name or data cannot be
-  read is left out instead of failing the message. No known sender is
-  affected.
+  read is left out instead of failing the message;
+  `wire::Message::parse_counting_skipped` (new, additive) says how many,
+  and RAVENNA discovery does not take a DNS server's list with any left
+  out as the whole list, so nothing is lost for it. `wire` is not safe
+  to read and write back (AAAA, NSEC and other types are kept only as
+  their type), as it never was. No known sender is affected.
 - `paradiso-proto`'s sources now differ from its published 0.1.0-alpha.3
   (one module became a re-export and it gained a dependency). Its next
   publication needs a new version, and `paradiso`'s pin on it must

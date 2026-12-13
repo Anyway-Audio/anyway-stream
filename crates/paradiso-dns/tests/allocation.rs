@@ -294,3 +294,89 @@ const WIRE_BASE: usize = 1_500_000;
 /// one buffer of data per entry, for at most MAX_ENTRIES entries, and
 /// the section lists.
 const MAX_ALLOCATIONS: usize = 2 * 1024 + 8;
+
+/// A name of `labels` labels in a question, then `records` PTRs whose
+/// owner and data both point at it.
+fn records_pointing_at(labels: usize, size: usize, records: usize) -> Vec<u8> {
+    let mut bytes = header(1, records as u16);
+    bytes.extend_from_slice(&long_name(labels, size));
+    bytes.extend_from_slice(&[0, 12, 0, 1]);
+    for _ in 0..records {
+        bytes.extend_from_slice(&[0xc0, 12, 0, 12, 0, 1, 0, 0, 0, 120, 0, 2, 0xc0, 12]);
+    }
+    bytes
+}
+
+/// What `wire` counts against its cap for a label of `size` UTF-8 bytes.
+fn label_cost(size: usize) -> usize {
+    24 + size
+}
+
+/// TXT records of `strings` one-byte strings that are not UTF-8 (each
+/// made into U+FFFD, three bytes), owned by a pointer to a name of 10
+/// labels of 24 bytes, as many as fit in 64 KiB.
+fn bad_text(strings: usize) -> Vec<u8> {
+    let record = 12 + 2 * strings;
+    let records = ((65_535 - 12 - 250 - 4) / record).min(paradiso_dns::MAX_ENTRIES - 1);
+    let mut bytes = header(1, records as u16);
+    bytes.extend_from_slice(&long_name(10, 24));
+    bytes.extend_from_slice(&[0, 16, 0, 1]);
+    for _ in 0..records {
+        bytes.extend_from_slice(&[0xc0, 12, 0, 16, 0, 1, 0, 0, 0, 120]);
+        bytes.extend_from_slice(&((2 * strings) as u16).to_be_bytes());
+        for _ in 0..strings {
+            bytes.extend_from_slice(&[1, 0xff]);
+        }
+    }
+    bytes
+}
+
+/// What `wire` may set aside, as its docs state it.
+fn wire_bound(length: usize) -> usize {
+    (ROOT_BASE + ROOT_PER_BYTE * length).max(WIRE_BASE + length)
+}
+
+/// `wire`'s names are a `String` per label in a `Vec`: the shapes that
+/// bring what it makes nearest its cap, at every depth of one-byte labels
+/// and for text that is not UTF-8, stay within its stated bound.
+#[test]
+fn wire_holds_to_its_bound_near_its_cap() {
+    const CAP: usize = 1 << 20;
+    let mut shapes = vec![
+        (
+            "322 PTRs, 65 labels".to_string(),
+            records_pointing_at(65, 1, 322),
+        ),
+        (
+            "511 PTRs, 33 labels".to_string(),
+            records_pointing_at(33, 1, 511),
+        ),
+    ];
+    for labels in 2..=127 {
+        // The question's name and each record's two, all under the cap.
+        let per_name = labels * label_cost(1);
+        let records = ((CAP / per_name - 1) / 2).min(paradiso_dns::MAX_ENTRIES - 1);
+        let records = records.min((65_535 - 12 - 2 * labels - 1 - 4) / 14);
+        shapes.push((
+            format!("{records} PTRs, {labels} labels"),
+            records_pointing_at(labels, 1, records),
+        ));
+    }
+    for strings in [1, 8, 33, 67, 128, 255] {
+        shapes.push((format!("TXT of {strings} bad strings"), bad_text(strings)));
+    }
+    let mut worst = (0, String::new());
+    for (shape, bytes) in shapes {
+        let (peak, _) = measure(|| wire::Message::parse(&bytes));
+        let read = wire::Message::parse(&bytes).is_ok();
+        assert!(
+            peak <= wire_bound(bytes.len()) && peak <= 2_000_000,
+            "{shape}, {} B: {peak} B peak (read: {read})",
+            bytes.len()
+        );
+        if peak > worst.0 {
+            worst = (peak, format!("{shape}, {} B, read: {read}", bytes.len()));
+        }
+    }
+    println!("worst: {} B peak, {}", worst.0, worst.1);
+}
