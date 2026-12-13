@@ -6,12 +6,27 @@
 //! an ordinary DNS server does, for finding services with DNS-SD
 //! (RFC 6763): questions, and the pointer, service, text and address
 //! records.
+//!
+//! This is the interface `paradiso-proto` has always offered (it
+//! re-exports this module as `paradiso_proto::dns`), kept as it was. It
+//! reads and writes through the crate's [`Message`](crate::Message),
+//! which keeps the sections apart, keeps every record's data and reads
+//! more types; new code should use that.
+//!
+//! Since moving onto it, reading here is stricter in three ways: a
+//! compression pointer must lead back to an earlier name (RFC 1035
+//! §4.1.4 says "a prior occurance"), a name of 256 bytes is refused (255
+//! is the limit, RFC 1035 §2.3.4), and a name inside a PTR or SRV record
+//! must end where the record's data do.
 
-use alloc::string::{String, ToString};
-use alloc::vec;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 use core::net::Ipv4Addr;
+
+use crate::message;
+use crate::name::Labels;
+pub use crate::name::Name;
 
 /// The UDP port multicast DNS uses.
 pub const PORT: u16 = 5353;
@@ -20,23 +35,10 @@ pub const SERVER_PORT: u16 = 53;
 /// The group multicast DNS uses.
 pub const MULTICAST: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 
-pub const TYPE_A: u16 = 1;
-pub const TYPE_PTR: u16 = 12;
-pub const TYPE_TXT: u16 = 16;
-pub const TYPE_SRV: u16 = 33;
-/// Not a real record: it carries the sender's limits (RFC 6891).
-const TYPE_OPT: u16 = 41;
-
-const CLASS_IN: u16 = 1;
-/// In a question: answer me directly. In a record: this replaces what you
-/// held. Either way it shares the class field.
-const CLASS_TOP_BIT: u16 = 0x8000;
-const FLAG_RESPONSE: u16 = 0x8000;
-const FLAG_AUTHORITATIVE: u16 = 0x0400;
-const FLAG_TRUNCATED: u16 = 0x0200;
-const FLAG_RECURSION_DESIRED: u16 = 0x0100;
-const MAX_LABEL: usize = 63;
-const MAX_NAME: usize = 255;
+pub const TYPE_A: u16 = message::TYPE_A;
+pub const TYPE_PTR: u16 = message::TYPE_PTR;
+pub const TYPE_TXT: u16 = message::TYPE_TXT;
+pub const TYPE_SRV: u16 = message::TYPE_SRV;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DnsError {
@@ -56,104 +58,12 @@ impl fmt::Display for DnsError {
 
 impl core::error::Error for DnsError {}
 
-/// A domain name as its labels, such as ["_rtsp", "_tcp", "local"]. A
-/// service instance's first label is free text and may hold spaces and
-/// dots. Names compare without regard to ASCII case, as DNS requires.
-#[derive(Debug, Clone, Default)]
-pub struct Name(pub Vec<String>);
-
-impl Name {
-    /// Splits text at its dots. For a name whose first label is free
-    /// text, use [`Name::instance`].
-    pub fn new(text: &str) -> Self {
-        Name(
-            text.split('.')
-                .filter(|label| !label.is_empty())
-                .map(str::to_string)
-                .collect(),
-        )
-    }
-
-    /// The name of an instance of a service: `instance` as one label,
-    /// whatever it contains, in front of `service`.
-    pub fn instance(instance: &str, service: &Name) -> Self {
-        let mut labels = vec![instance.to_string()];
-        labels.extend(service.0.iter().cloned());
-        Name(labels)
-    }
-
-    /// Whether this name is `parent` with exactly one label in front.
-    pub fn is_instance_of(&self, parent: &Name) -> bool {
-        self.0.len() == parent.0.len() + 1 && Name(self.0[1..].to_vec()) == *parent
-    }
-
-    fn read(message: &[u8], mut at: usize) -> Result<(Name, usize), DnsError> {
-        let mut labels = Vec::new();
-        // Where reading carries on after the name: past its first pointer.
-        let mut after = None;
-        let (mut jumps, mut length) = (0, 0);
-        loop {
-            let first = *message.get(at).ok_or(DnsError::Truncated)? as usize;
-            match first >> 6 {
-                0 if first == 0 => return Ok((Name(labels), after.unwrap_or(at + 1))),
-                0 => {
-                    let label = message
-                        .get(at + 1..at + 1 + first)
-                        .ok_or(DnsError::Truncated)?;
-                    length += first + 1;
-                    if length > MAX_NAME {
-                        return Err(DnsError::BadName);
-                    }
-                    labels.push(String::from_utf8_lossy(label).into_owned());
-                    at += 1 + first;
-                }
-                3 => {
-                    let low = *message.get(at + 1).ok_or(DnsError::Truncated)? as usize;
-                    after.get_or_insert(at + 2);
-                    jumps += 1;
-                    if jumps > 32 {
-                        return Err(DnsError::BadName);
-                    }
-                    at = (first & 0x3f) << 8 | low;
-                }
-                _ => return Err(DnsError::BadName),
-            }
+impl From<message::Error> for DnsError {
+    fn from(error: message::Error) -> Self {
+        match error {
+            message::Error::Truncated | message::Error::BadRdata => DnsError::Truncated,
+            _ => DnsError::BadName,
         }
-    }
-
-    fn write(&self, out: &mut Vec<u8>) -> Option<()> {
-        let length: usize = self.0.iter().map(|label| label.len() + 1).sum();
-        if length + 1 > MAX_NAME {
-            return None;
-        }
-        for label in &self.0 {
-            if label.is_empty() || label.len() > MAX_LABEL {
-                return None;
-            }
-            out.push(label.len() as u8);
-            out.extend_from_slice(label.as_bytes());
-        }
-        out.push(0);
-        Some(())
-    }
-}
-
-impl PartialEq for Name {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.len() == other.0.len()
-            && self
-                .0
-                .iter()
-                .zip(&other.0)
-                .all(|(a, b)| a.eq_ignore_ascii_case(b))
-    }
-}
-
-impl Eq for Name {}
-
-impl fmt::Display for Name {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0.join("."))
     }
 }
 
@@ -178,9 +88,11 @@ pub enum RecordData {
         port: u16,
         target: Name,
     },
-    /// The strings of a text record, usually `key=value`.
+    /// The strings of a text record, usually `key=value`. Empty strings
+    /// are left out, and bytes that are not UTF-8 read as U+FFFD.
     Txt(Vec<String>),
-    /// A record of a type not handled here.
+    /// A record of a type not handled here (AAAA and NSEC among them).
+    /// Written with no data.
     Other(u16),
 }
 
@@ -214,9 +126,73 @@ pub struct Message {
     pub records: Vec<Record>,
 }
 
-fn u16_at(buf: &[u8], at: usize) -> Result<u16, DnsError> {
-    let bytes = buf.get(at..at + 2).ok_or(DnsError::Truncated)?;
-    Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
+impl From<message::Record> for Record {
+    fn from(record: message::Record) -> Self {
+        let record_type = record.record_type();
+        let data = match record.data {
+            message::RecordData::A(address) => RecordData::A(address),
+            message::RecordData::Ptr(name) => RecordData::Ptr(name),
+            message::RecordData::Srv {
+                priority,
+                weight,
+                port,
+                target,
+            } => RecordData::Srv {
+                priority,
+                weight,
+                port,
+                target,
+            },
+            message::RecordData::Txt(txt) => RecordData::Txt(
+                txt.into_strings()
+                    .into_iter()
+                    .filter(|text| !text.is_empty())
+                    .map(|text| String::from_utf8_lossy(&text).into_owned())
+                    .collect(),
+            ),
+            _ => RecordData::Other(record_type),
+        };
+        Record {
+            name: record.name,
+            ttl: record.ttl,
+            cache_flush: record.cache_flush,
+            data,
+        }
+    }
+}
+
+impl From<&Record> for message::Record {
+    fn from(record: &Record) -> Self {
+        let data = match &record.data {
+            RecordData::A(address) => message::RecordData::A(*address),
+            RecordData::Ptr(name) => message::RecordData::Ptr(name.clone()),
+            RecordData::Srv {
+                priority,
+                weight,
+                port,
+                target,
+            } => message::RecordData::Srv {
+                priority: *priority,
+                weight: *weight,
+                port: *port,
+                target: target.clone(),
+            },
+            RecordData::Txt(strings) => message::RecordData::Txt(message::Txt::new(
+                strings
+                    .iter()
+                    .map(|text| text.as_bytes().to_vec())
+                    .collect(),
+            )),
+            RecordData::Other(record_type) => message::RecordData::Other {
+                record_type: *record_type,
+                data: Vec::new(),
+            },
+        };
+        message::Record {
+            cache_flush: record.cache_flush,
+            ..message::Record::new(record.name.clone(), record.ttl, data)
+        }
+    }
 }
 
 impl Message {
@@ -236,81 +212,29 @@ impl Message {
     }
 
     pub fn parse(buf: &[u8]) -> Result<Self, DnsError> {
-        let flags = u16_at(buf, 2)?;
-        let question_count = u16_at(buf, 4)? as usize;
-        let record_count =
-            u16_at(buf, 6)? as usize + u16_at(buf, 8)? as usize + u16_at(buf, 10)? as usize;
-        let mut at = 12;
-
-        let mut questions = Vec::new();
-        for _ in 0..question_count {
-            let (name, next) = Name::read(buf, at)?;
-            let class = u16_at(buf, next + 2)?;
-            questions.push(Question {
-                name,
-                record_type: u16_at(buf, next)?,
-                unicast_response: class & CLASS_TOP_BIT != 0,
-            });
-            at = next + 4;
-        }
-
-        let mut records = Vec::new();
-        let mut udp_payload_size = None;
-        for _ in 0..record_count {
-            let (name, next) = Name::read(buf, at)?;
-            let record_type = u16_at(buf, next)?;
-            let class = u16_at(buf, next + 2)?;
-            let ttl = (u16_at(buf, next + 4)? as u32) << 16 | u16_at(buf, next + 6)? as u32;
-            let length = u16_at(buf, next + 8)? as usize;
-            let start = next + 10;
-            let data = buf.get(start..start + length).ok_or(DnsError::Truncated)?;
-            at = start + length;
-            if record_type == TYPE_OPT {
-                udp_payload_size = Some(class);
-                continue;
-            }
-            let data = match record_type {
-                TYPE_A if length == 4 => {
-                    RecordData::A(Ipv4Addr::new(data[0], data[1], data[2], data[3]))
-                }
-                // Names inside a record may point anywhere in the message.
-                TYPE_PTR => RecordData::Ptr(Name::read(buf, start)?.0),
-                TYPE_SRV if length >= 7 => RecordData::Srv {
-                    priority: u16_at(buf, start)?,
-                    weight: u16_at(buf, start + 2)?,
-                    port: u16_at(buf, start + 4)?,
-                    target: Name::read(buf, start + 6)?.0,
-                },
-                TYPE_TXT => {
-                    let mut strings = Vec::new();
-                    let mut rest = data;
-                    while let Some((&size, tail)) = rest.split_first() {
-                        let text = tail.get(..size as usize).ok_or(DnsError::Truncated)?;
-                        if !text.is_empty() {
-                            strings.push(String::from_utf8_lossy(text).into_owned());
-                        }
-                        rest = &tail[size as usize..];
-                    }
-                    RecordData::Txt(strings)
-                }
-                other => RecordData::Other(other),
-            };
-            records.push(Record {
-                name,
-                ttl,
-                cache_flush: class & CLASS_TOP_BIT != 0,
-                data,
-            });
-        }
-
+        let message = message::Message::parse_with(buf, Labels::Lossy)?;
         Ok(Message {
-            id: u16_at(buf, 0)?,
-            response: flags & FLAG_RESPONSE != 0,
-            truncated: flags & FLAG_TRUNCATED != 0,
-            recursion_desired: flags & FLAG_RECURSION_DESIRED != 0,
-            udp_payload_size,
-            questions,
-            records,
+            id: message.id,
+            response: message.response,
+            truncated: message.truncated,
+            recursion_desired: message.recursion_desired,
+            udp_payload_size: message.udp_payload_size,
+            questions: message
+                .questions
+                .into_iter()
+                .map(|question| Question {
+                    name: question.name,
+                    record_type: question.record_type,
+                    unicast_response: question.unicast_response,
+                })
+                .collect(),
+            records: message
+                .answers
+                .into_iter()
+                .chain(message.authorities)
+                .chain(message.additionals)
+                .map(Record::from)
+                .collect(),
         })
     }
 
@@ -318,88 +242,26 @@ impl Message {
     /// DNS allows. Records all go in the answer section, and names are
     /// written in full.
     pub fn write(&self) -> Option<Vec<u8>> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&self.id.to_be_bytes());
-        let mut flags = 0;
-        for (set, flag) in [
-            (self.response, FLAG_RESPONSE | FLAG_AUTHORITATIVE),
-            (self.truncated, FLAG_TRUNCATED),
-            (self.recursion_desired, FLAG_RECURSION_DESIRED),
-        ] {
-            if set {
-                flags |= flag;
-            }
+        message::Message {
+            id: self.id,
+            response: self.response,
+            authoritative: self.response,
+            truncated: self.truncated,
+            recursion_desired: self.recursion_desired,
+            udp_payload_size: self.udp_payload_size,
+            questions: self
+                .questions
+                .iter()
+                .map(|question| message::Question {
+                    unicast_response: question.unicast_response,
+                    ..message::Question::new(question.name.clone(), question.record_type)
+                })
+                .collect(),
+            answers: self.records.iter().map(message::Record::from).collect(),
+            ..message::Message::default()
         }
-        out.extend_from_slice(&flags.to_be_bytes());
-        out.extend_from_slice(&(self.questions.len() as u16).to_be_bytes());
-        out.extend_from_slice(&(self.records.len() as u16).to_be_bytes());
-        let additional = self.udp_payload_size.is_some() as u16;
-        out.extend_from_slice(&[0, 0]);
-        out.extend_from_slice(&additional.to_be_bytes());
-
-        for question in &self.questions {
-            question.name.write(&mut out)?;
-            out.extend_from_slice(&question.record_type.to_be_bytes());
-            let class = CLASS_IN
-                | if question.unicast_response {
-                    CLASS_TOP_BIT
-                } else {
-                    0
-                };
-            out.extend_from_slice(&class.to_be_bytes());
-        }
-        for record in &self.records {
-            record.name.write(&mut out)?;
-            let mut data = Vec::new();
-            let record_type = match &record.data {
-                RecordData::A(address) => {
-                    data.extend_from_slice(&address.octets());
-                    TYPE_A
-                }
-                RecordData::Ptr(name) => {
-                    name.write(&mut data)?;
-                    TYPE_PTR
-                }
-                RecordData::Srv {
-                    priority,
-                    weight,
-                    port,
-                    target,
-                } => {
-                    for field in [priority, weight, port] {
-                        data.extend_from_slice(&field.to_be_bytes());
-                    }
-                    target.write(&mut data)?;
-                    TYPE_SRV
-                }
-                RecordData::Txt(strings) => {
-                    for text in strings {
-                        data.push(u8::try_from(text.len()).ok()?);
-                        data.extend_from_slice(text.as_bytes());
-                    }
-                    if strings.is_empty() {
-                        data.push(0);
-                    }
-                    TYPE_TXT
-                }
-                RecordData::Other(record_type) => *record_type,
-            };
-            out.extend_from_slice(&record_type.to_be_bytes());
-            let class = CLASS_IN | if record.cache_flush { CLASS_TOP_BIT } else { 0 };
-            out.extend_from_slice(&class.to_be_bytes());
-            out.extend_from_slice(&record.ttl.to_be_bytes());
-            out.extend_from_slice(&(data.len() as u16).to_be_bytes());
-            out.extend_from_slice(&data);
-        }
-        if let Some(size) = self.udp_payload_size {
-            // The root name, the type, the size where a class would be,
-            // then no flags and no options.
-            out.push(0);
-            out.extend_from_slice(&TYPE_OPT.to_be_bytes());
-            out.extend_from_slice(&size.to_be_bytes());
-            out.extend_from_slice(&[0; 6]);
-        }
-        Some(out)
+        .write_with(false)
+        .ok()
     }
 }
 

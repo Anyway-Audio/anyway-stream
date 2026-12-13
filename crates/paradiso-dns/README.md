@@ -11,9 +11,21 @@ its RAVENNA discovery and by AES70 device discovery.
 
 What it holds now:
 
+- `Message`, read and written with its four sections apart; records of
+  type A, AAAA, PTR, SRV, TXT (strings kept as bytes, `Txt::get` by
+  RFC 6763's key rules) and NSEC, any other kept as its bytes; questions
+  of any type (ANY) and class; names compressed on writing (RFC 6762
+  §18.14); `Record::canonical_cmp` and `tiebreak`, the order RFC 6762
+  §8.2 settles simultaneous probes by.
+- Reading is for bytes off the network: every length, count and pointer
+  is checked, a compression pointer may only lead back to an earlier
+  name, names are held to 255 bytes, room is made only for what the
+  bytes can hold, nothing recurses, and the tests change every byte of a
+  sample response to every other value without a panic.
 - `wire`: questions and the pointer, service, text and address records,
   as `paradiso-proto` has offered them since its first release
-  (`paradiso_proto::dns` is this module, re-exported).
+  (`paradiso_proto::dns` is this module, re-exported), now read and
+  written through `Message`.
 
 Planned in the same crate: a browser and a responder with no I/O of
 their own, then a thread that drives them over sockets behind a `std`
