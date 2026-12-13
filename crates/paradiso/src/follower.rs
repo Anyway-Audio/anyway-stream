@@ -36,13 +36,14 @@ const STEP_STRIKES: u32 = 3;
 const DELAY_WINDOW: usize = 16;
 /// Sync measurements needed, with a path delay, to call the clock locked.
 const LOCK_SAMPLES: usize = 8;
-/// Announce intervals without an Announce before a master is dropped:
-/// IEEE 1588-2008 announceReceiptTimeout, whose AES67 media profile
-/// default is 3 (range 2 to 10). TO VERIFY against 1588-2008 9.2.6.11
-/// and AES67-2018 Annex A; also TO VERIFY whether 9.2.6.11 counts the
-/// local port's interval or the foreign master's (this takes the longer
-/// of the two, see [`announce_interval_ns`]).
-const ANNOUNCE_RECEIPT_TIMEOUT: i64 = 3;
+/// Announce intervals without an Announce before a master is dropped: 4,
+/// as 0.1.0-alpha.4 (tested on hardware) had it, one more than the AES67
+/// media profile's default announceReceiptTimeout of 3 (range 2 to 10;
+/// 1588-2008 9.2.6.11 and AES67-2018 Annex A, TO VERIFY), so that a master
+/// is kept through three lost Announces. Also TO VERIFY whether 9.2.6.11
+/// counts the local port's interval or the foreign master's (this takes
+/// the longer of the two, see [`announce_interval_ns`]).
+const ANNOUNCE_RECEIPT_TIMEOUT: i64 = 4;
 /// The announce interval this program sends at when it serves
 /// ([`crate::ordinary_clock`]): once a second.
 pub(crate) const ANNOUNCE_INTERVAL_NS: i64 = 1_000_000_000;
@@ -52,8 +53,9 @@ pub(crate) const ANNOUNCE_INTERVAL_NS: i64 = 1_000_000_000;
 const MIN_LOG_ANNOUNCE: i8 = 0;
 const MAX_LOG_ANNOUNCE: i8 = 4;
 const MAX_ANNOUNCE_INTERVAL_NS: i64 = 16_000_000_000;
-/// Never drop a master sooner than this, nor qualify one in less.
-const MIN_RECEIPT_TIMEOUT_NS: i64 = 3_000_000_000;
+/// Never drop a master sooner than this after its last Announce, as in
+/// 0.1.0-alpha.4: a 1 s master is kept through five lost Announces.
+const MIN_RECEIPT_TIMEOUT_NS: i64 = 6_000_000_000;
 /// How long the record of a clock is kept after its last Announce, for
 /// qualifying it and for [`ServeGuard`]: four of the profile's longest
 /// intervals (64 s), the longest window in which it could still qualify.
@@ -134,9 +136,10 @@ impl Gaps {
         self.0.iter().copied().max()
     }
 
-    /// The receipt time-out for a clock stating `stated_log`: three of its
-    /// intervals (see [`announce_interval_ns`]), so three of the interval
-    /// it states while no gap is measured.
+    /// The receipt time-out for a clock stating `stated_log`: four of its
+    /// intervals (see [`announce_interval_ns`]) and at least 6 s, so as in
+    /// 0.1.0-alpha.4 while no gap is measured; a measured gap can only
+    /// lengthen it.
     fn timeout_ns(&self, stated_log: i8) -> i64 {
         (ANNOUNCE_RECEIPT_TIMEOUT * announce_interval_ns(stated_log, self.largest()))
             .max(MIN_RECEIPT_TIMEOUT_NS)
@@ -145,8 +148,9 @@ impl Gaps {
 
 /// How long a clock that could serve waits, after the last Announce of a
 /// better clock, when fewer than [`GAPS_TO_TRUST`] gaps between that
-/// clock's Announces are known: three of the profile's longest intervals.
-const CAUTIOUS_WAIT_NS: i64 = ANNOUNCE_RECEIPT_TIMEOUT * MAX_ANNOUNCE_INTERVAL_NS;
+/// clock's Announces are known (or longer, if a follower would hold that
+/// clock longer): three of the profile's longest intervals.
+const CAUTIOUS_WAIT_NS: i64 = 3 * MAX_ANNOUNCE_INTERVAL_NS;
 /// Gaps known of a clock before [`ServeGuard`] waits by them.
 const GAPS_TO_TRUST: usize = 2;
 
@@ -159,27 +163,32 @@ struct Heard {
 }
 
 impl Heard {
-    /// How long after its last Announce it may still be there.
+    /// How long after its last Announce it may still be there: never less
+    /// than a [`Follower`] that knew the same gaps would hold it.
     fn wait_ns(&self) -> i64 {
+        let follower = self.gaps.timeout_ns(self.stated_log);
         if self.gaps.0.len() < GAPS_TO_TRUST {
-            CAUTIOUS_WAIT_NS
+            follower.max(CAUTIOUS_WAIT_NS)
         } else {
-            self.gaps.timeout_ns(self.stated_log)
+            follower
         }
     }
 }
 
 /// Decides when a clock that has no master may start serving: not while a
 /// better clock heard lately may still be there. Each better clock is
-/// waited for, after its last Announce, for three of the largest of its
-/// last four gaps (each held to 16 s), or [`CAUTIOUS_WAIT_NS`] (48 s) while
-/// fewer than two gaps are known. A record is kept across that clock's
-/// being followed and dropped, and forgotten [`RECORD_KEPT_NS`] (64 s)
-/// after its last Announce.
+/// waited for, after its last Announce, as long as a [`Follower`] would
+/// hold it: four of the largest of its stated interval and its last four
+/// gaps (each held to 16 s), and at least 6 s; or, while fewer than two
+/// gaps are known, [`CAUTIOUS_WAIT_NS`] (48 s) if that is longer. Every
+/// gap counts here, outages included, so the guard never waits less than
+/// a follower beside it holds the same clock. A record is kept across
+/// that clock's being followed and dropped, and forgotten
+/// [`RECORD_KEPT_NS`] (64 s) after its last Announce.
 ///
 /// This only holds back a clock that would serve; whom to follow is the
-/// [`Follower`]'s, which drops a master at its plain receipt time-out.
-/// Waiting longer than that costs a network with no master for a while
+/// [`Follower`]'s, which drops a master at its receipt time-out. Waiting
+/// longer than that costs a network with no master for a while
 /// when a better clock really has gone; it spares one that announces
 /// irregularly (or less often than it says) a clock serving beside it in
 /// each of its long gaps.
@@ -257,6 +266,11 @@ struct Foreign {
     gaps: Gaps,
     /// The log interval its last Announce stated.
     stated_log: i8,
+    /// A master dropped at its time-out, kept so that if it comes back the
+    /// gap that brings it back can count: only if fewer than
+    /// [`GAPS_TO_TRUST`] gaps of it were known, so that a master shown to
+    /// announce often is not judged by an outage.
+    dropped: bool,
 }
 
 impl Foreign {
@@ -440,6 +454,7 @@ impl Follower {
                     timeout_ns: MIN_RECEIPT_TIMEOUT_NS,
                     gaps: Gaps::default(),
                     stated_log: header.log_interval,
+                    dropped: false,
                 });
                 self.foreign.len() - 1
             }
@@ -452,8 +467,11 @@ impl Follower {
             * announce_interval_ns(header.log_interval, record.gaps.largest()))
         .max(MIN_FOREIGN_WINDOW_NS);
         if let Some(&last) = record.arrivals.back() {
-            record.gaps.push(now_ns.saturating_sub(last));
+            if !record.dropped || record.gaps.0.len() < GAPS_TO_TRUST {
+                record.gaps.push(now_ns.saturating_sub(last));
+            }
         }
+        record.dropped = false;
         record.timeout_ns = record.gaps.timeout_ns(header.log_interval);
         record.announce = announce;
         record.stated_log = header.log_interval;
@@ -491,7 +509,10 @@ impl Follower {
             if !better {
                 return;
             }
-            if (self.master.is_some() || self.qualify_first) && !qualified {
+            // Only a clock that is serving waits for it to qualify, so that
+            // one stray Announce does not unseat it; a follower switches
+            // to a better master on its first Announce, as it always has.
+            if self.qualify_first && !qualified {
                 return;
             }
             // What the record measured carries over; with only this one
@@ -642,13 +663,26 @@ impl Follower {
             .as_ref()
             .is_some_and(|m| now_local_ns - m.last_seen_ns > m.timeout_ns)
         {
-            // Nothing of it is kept: should it come back, it is judged by
-            // what it does from then on.
             let dropped = self.master.take().expect("checked above");
             self.lost = Some(dropped.announce.grandmaster);
             self.reset_measurements();
             self.foreign
                 .retain(|f| now_local_ns.saturating_sub(f.last_ns()) <= RECORD_KEPT_NS);
+            // Kept, for 64 s, should it come back (see `Foreign::dropped`).
+            if self.foreign.len() >= MAX_FOREIGN {
+                self.foreign.remove(0);
+            }
+            self.foreign.push(Foreign {
+                port: dropped.port,
+                announce: dropped.announce,
+                arrivals: VecDeque::from([dropped.last_seen_ns]),
+                window_ns: MIN_FOREIGN_WINDOW_NS,
+                timeout_ns: dropped.timeout_ns,
+                gaps: dropped.gaps,
+                // Set again by its next Announce, before it is used.
+                stated_log: 0,
+                dropped: true,
+            });
             // The best other clock still heard, if it has qualified, is
             // followed at once.
             let best = self
@@ -1073,13 +1107,15 @@ pub(crate) mod tests {
 
     #[test]
     fn a_master_heard_once_is_timed_out_by_the_interval_it_states() {
-        // Nothing is measured yet, so three of the interval it states (held
-        // to 1 s at least) is all there is to go by: 3 s at log -3 and 0,
-        // 6 s at log 1.
+        // Nothing is measured yet, so four of the interval it states, and
+        // at least 6 s, as 0.1.0-alpha.4 had it: 6 s at log -3 and 0, 8 s
+        // at log 1, 16 s at log 2, 64 s at log 4.
         for (log, timeout_ns) in [
-            (-3i8, 3_000_000_000i64),
-            (0, 3_000_000_000),
-            (1, 6_000_000_000),
+            (-3i8, 6_000_000_000i64),
+            (0, 6_000_000_000),
+            (1, 8_000_000_000),
+            (2, 16_000_000_000),
+            (4, 64_000_000_000),
         ] {
             let bytes = announce_bytes(log);
             let mut follower = Follower::new(0, port(9));
@@ -1089,15 +1125,15 @@ pub(crate) mod tests {
             follower.poll_delay_req(timeout_ns + 1);
             assert_eq!(follower.status().state, LockState::NoMaster, "log {log}");
         }
-        // Two Announces 8 s apart: one gap of 8 s sets it to 24 s.
+        // Gaps of 2 s and 5 s: the larger sets it to 20 s.
         let bytes = announce_bytes(-3);
         let mut follower = Follower::new(0, port(9));
         follower.handle_message(&bytes, 0);
         follower.handle_message(&bytes, 2_000_000_000);
-        follower.handle_message(&bytes, 10_000_000_000);
-        follower.poll_delay_req(10_000_000_000 + 24_000_000_000);
+        follower.handle_message(&bytes, 7_000_000_000);
+        follower.poll_delay_req(7_000_000_000 + 20_000_000_000);
         assert_eq!(follower.status().state, LockState::Locking);
-        follower.poll_delay_req(10_000_000_000 + 24_000_000_001);
+        follower.poll_delay_req(7_000_000_000 + 20_000_000_001);
         assert_eq!(follower.status().state, LockState::NoMaster);
     }
 
@@ -1105,7 +1141,8 @@ pub(crate) mod tests {
     fn a_master_back_from_an_outage_is_judged_by_its_gaps_since() {
         // A master announcing once a second goes quiet (and is dropped),
         // comes back, announces a few more times and dies. Its gaps from
-        // before, and the outage itself, say nothing of it now.
+        // before were short, so the outage is not taken for one of them:
+        // it is timed out as any 1 s master is, 6 s after its last.
         let bytes = announce_bytes(0);
         for outage_s in [10i64, 65, 200] {
             for more in 1..=4i64 {
@@ -1124,10 +1161,70 @@ pub(crate) mod tests {
                 }
                 let last = now + (more - 1) * 1_000_000_000;
                 let case = format!("{outage_s} s out, {more} more");
-                follower.poll_delay_req(last + 3_000_000_000);
+                follower.poll_delay_req(last + 6_000_000_000);
                 assert_eq!(follower.status().state, LockState::Locking, "{case}");
-                follower.poll_delay_req(last + 3_000_000_001);
+                follower.poll_delay_req(last + 6_000_000_001);
                 assert_eq!(follower.status().state, LockState::NoMaster, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_master_dropped_before_its_gaps_were_known_learns_them_on_return() {
+        // It says 1 s but sends every 8 s (or 16 s): dropped 6 s after its
+        // first Announce, the gap that brings it back is the first known of
+        // it, and counts: 4 x 8 s (4 x 16 s) from then on, no more drops.
+        for (every_s, timeout_ns) in [(8i64, 32_000_000_000i64), (16, 64_000_000_000)] {
+            let bytes = announce_bytes(0);
+            let mut follower = Follower::new(0, port(9));
+            let every = every_s * 1_000_000_000;
+            follower.handle_message(&bytes, 0);
+            follower.poll_delay_req(6_000_000_001);
+            assert_eq!(follower.status().state, LockState::NoMaster);
+            follower.handle_message(&bytes, every);
+            let mut drops = 0;
+            for k in 2..40 {
+                for t in [k * every - 1, k * every] {
+                    follower.poll_delay_req(t);
+                    if follower.status().state == LockState::NoMaster {
+                        drops += 1;
+                    }
+                }
+                follower.handle_message(&bytes, k * every);
+            }
+            assert_eq!(drops, 0, "every {every_s} s");
+            let last = 39 * every;
+            follower.poll_delay_req(last + timeout_ns);
+            assert_eq!(follower.status().state, LockState::Locking);
+            follower.poll_delay_req(last + timeout_ns + 1);
+            assert_eq!(follower.status().state, LockState::NoMaster);
+        }
+    }
+
+    #[test]
+    fn a_follower_switches_to_a_better_master_on_its_first_announce() {
+        // As 0.1.0-alpha.4 did. Only a clock that is serving
+        // (`set_qualify_first`) waits for the better one to qualify.
+        let a = announce_bytes(0);
+        let network = Network::new(port(2));
+        let mut header = network.header(ptp::ANNOUNCE, 0);
+        header.log_interval = 0;
+        let b = ptp::write(&header, &Message::Announce(announce(1, port(2)))).unwrap();
+        for serving in [false, true] {
+            let mut follower = Follower::new(0, port(9));
+            follower.set_qualify_first(serving);
+            if !serving {
+                follower.handle_message(&a, 0);
+                follower.handle_message(&a, 1_000_000_000);
+            }
+            follower.handle_message(&b, 1_500_000_000);
+            let first = follower.status().master;
+            follower.handle_message(&b, 2_500_000_000);
+            let second = follower.status().master;
+            if serving {
+                assert_eq!((first, second), (None, Some(port(2))));
+            } else {
+                assert_eq!((first, second), (Some(port(2)), Some(port(2))));
             }
         }
     }
@@ -1147,17 +1244,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_guard_waits_three_of_the_longest_recent_gaps() {
+    fn the_guard_waits_as_long_as_a_follower_would() {
+        // As the follower's time-out: four of the largest of the last four
+        // gaps, at least 6 s. Gaps 1, 7, 1: 28 s after the last Announce.
         let better = announce(1, port(1));
-        // Gaps 1, 7, 1: 21 s after the last Announce.
         let mut guard = ServeGuard::default();
         for at in [0i64, 1, 8, 9] {
             guard.heard(port(1), &better, 0, at * 1_000_000_000);
         }
-        assert!(guard.holds(9_000_000_000 + 21_000_000_000));
-        assert!(!guard.holds(9_000_000_000 + 21_000_000_001));
-        // Regular 1 s gaps: 3 s. A stated 2 s interval: 6 s.
-        for (log, wait_ns) in [(0i8, 3_000_000_000i64), (1, 6_000_000_000)] {
+        assert!(guard.holds(9_000_000_000 + 28_000_000_000));
+        assert!(!guard.holds(9_000_000_000 + 28_000_000_001));
+        // Regular 1 s gaps: 6 s. A stated 2 s interval: 8 s.
+        for (log, wait_ns) in [(0i8, 6_000_000_000i64), (1, 8_000_000_000)] {
             let mut guard = ServeGuard::default();
             for at in 0..10i64 {
                 guard.heard(port(1), &better, log, at * 1_000_000_000);
@@ -1165,19 +1263,25 @@ pub(crate) mod tests {
             assert!(guard.holds(9_000_000_000 + wait_ns), "log {log}");
             assert!(!guard.holds(9_000_000_000 + wait_ns + 1), "log {log}");
         }
-        // A gap over 16 s counts as 16 s: 48 s.
+        // A gap over 16 s counts as 16 s: 64 s.
         let mut guard = ServeGuard::default();
         for at in [0i64, 1, 31, 32] {
             guard.heard(port(1), &better, 0, at * 1_000_000_000);
         }
-        assert!(guard.holds(32_000_000_000 + 48_000_000_000));
-        assert!(!guard.holds(32_000_000_000 + 48_000_000_001));
+        assert!(guard.holds(32_000_000_000 + 64_000_000_000));
+        assert!(!guard.holds(32_000_000_000 + 64_000_000_001));
+        // Heard once, stating log 4 (16 s): as a follower would hold it,
+        // 64 s, not 48 s.
+        let mut guard = ServeGuard::default();
+        guard.heard(port(1), &better, 4, 0);
+        assert!(guard.holds(64_000_000_000));
+        assert!(!guard.holds(64_000_000_001));
         // Only the last four gaps count.
         let mut guard = ServeGuard::default();
         for at in [0i64, 15, 16, 17, 18, 19] {
             guard.heard(port(1), &better, 0, at * 1_000_000_000);
         }
-        assert!(!guard.holds(19_000_000_000 + 3_000_000_001));
+        assert!(!guard.holds(19_000_000_000 + 6_000_000_001));
         // An Announce 255 steps removed is not heard at all.
         let mut far = better;
         far.steps_removed = 255;
@@ -1189,13 +1293,13 @@ pub(crate) mod tests {
     #[test]
     fn the_guard_forgets_a_clock_64_s_after_its_last_announce() {
         // Regular 1 s gaps, silent for `silent_s`, then three Announces 1 s
-        // apart. Kept (63 s), the silence counts as a 16 s gap: 48 s.
-        // Forgotten (65 s, 200 s), only the two new gaps count: 3 s.
+        // apart. Kept (63 s), the silence counts as a 16 s gap: 64 s.
+        // Forgotten (65 s, 200 s), only the two new gaps count: 6 s.
         let better = announce(1, port(1));
         for (silent_s, wait_ns) in [
-            (63i64, 48_000_000_000i64),
-            (65, 3_000_000_000),
-            (200, 3_000_000_000),
+            (63i64, 64_000_000_000i64),
+            (65, 6_000_000_000),
+            (200, 6_000_000_000),
         ] {
             let mut guard = ServeGuard::default();
             for at in 0..10i64 {
@@ -1231,7 +1335,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn receipt_timeout_is_three_announce_intervals() {
+    fn receipt_timeout_is_four_announce_intervals_and_at_least_6_s() {
         for (log_interval, interval_ns) in [(0i8, 1_000_000_000i64), (1, 2_000_000_000)] {
             let network = Network::new(port(1));
             let mut follower = Follower::new(0, port(9));
@@ -1242,24 +1346,24 @@ pub(crate) mod tests {
                 &Message::Announce(announce(network.priority1, port(1))),
             )
             .unwrap();
-            // Three Announces an interval apart: two gaps show the interval
-            // and confirm the master.
+            // As in 0.1.0-alpha.4: 6 s at 1 s, 8 s at 2 s.
+            let timeout_ns = (4 * interval_ns).max(6_000_000_000);
             let last = 10 * interval_ns;
             follower.handle_message(&bytes, last - 2 * interval_ns);
             follower.handle_message(&bytes, last - interval_ns);
             follower.handle_message(&bytes, last);
             assert_eq!(follower.status().state, LockState::Locking);
-            follower.poll_delay_req(last + 3 * interval_ns - 1_000_000);
+            follower.poll_delay_req(last + timeout_ns - 1_000_000);
             assert_eq!(
                 follower.status().state,
                 LockState::Locking,
-                "dropped before three intervals (log {log_interval})"
+                "dropped early (log {log_interval})"
             );
-            follower.poll_delay_req(last + 3 * interval_ns + 1_000_000);
+            follower.poll_delay_req(last + timeout_ns + 1_000_000);
             assert_eq!(
                 follower.status().state,
                 LockState::NoMaster,
-                "kept after three intervals (log {log_interval})"
+                "kept too long (log {log_interval})"
             );
         }
     }

@@ -171,39 +171,46 @@ on `link_kind` for those. To run it again:
   rule that would fix it: require a Sync within a few Sync intervals of
   adopting a master (say 8, 1 s at the AES67 default), or drop it and bar
   it from being followed for a while (say a minute).
-- PTP serve-when-alone, waiting to serve: whom to follow and when to
-  serve are decided apart. Following is as before this branch, with only
-  the largest of a master's last four measured gaps (at most 16 s) added
-  to its time-out: followers lose a master 3 s after its last Announce
-  (6 s at 2 s), even one heard only twice, and fail over to another
-  still announcing at once. A clock that would serve, having no master,
-  waits after a better clock's last Announce for 3 x the largest of its
-  last four gaps, or 48 s while fewer than two gaps of it are known
-  (status `NotServing::HeardBetterClock`); records go 64 s after their
-  last Announce. Those costs fall only on a clock that would serve: the
-  network has no master for 48 s when a master heard once or twice
-  vanishes (a cable pulled just after it appeared), and one stray better
+- PTP serve-when-alone, following: for a follow-only user it is as in
+  0.1.0-alpha.4, pinned by tests against alpha.4's measured figures (a
+  master dropped 6 s after its last Announce at 1 s, 8 s at 2 s, 16 s at
+  4 s; lock kept through 5 lost Announces at 1 s; a better master
+  followed on its first Announce), except that it can only keep a master
+  longer or find one sooner: the largest of a master's last four
+  measured gaps (at most 16 s) lengthens its time-out, so a master that
+  says 1 s and sends every 8 s or 16 s is dropped once rather than in
+  every gap; and when the master times out, another qualified clock still
+  announcing is followed at once.
+- PTP serve-when-alone, waiting to serve: a clock that would serve,
+  having no master, waits after a better clock's last Announce as long as
+  a follower would hold it (4 x the largest of its stated interval and
+  last four gaps, at least 6 s), or 48 s while fewer than two gaps of it
+  are known (status `NotServing::HeardBetterClock`); records go 64 s
+  after their last Announce. These costs fall only on a clock that would
+  serve: the network has no master for 48 s when a master heard once or
+  twice vanishes (a cable pulled just after it appeared), up to 64 s
+  when one returns from an outage and dies at once, and 59.5 s when a
+  1 s master dies within four Announces of a 15 s gap; one stray better
   Announce delays serving from 6 s to 49 s. A device sending one better
-  Announce every 47 s keeps a listening endpoint from serving at all,
-  and unseats one already serving with three packets (108 s of serving in
-  600). Same class as the Announce-without-Sync item above, and cheaper
-  than identity forgery; the same Sync rule would bound it.
+  Announce every 48 s or less keeps a listening endpoint from serving at
+  all, and unseats one already serving with three packets (108 to 110 s
+  of serving in 600 at 47 to 48 s). Same class as the Announce-without-
+  Sync item above, and cheaper than identity forgery; the same Sync rule
+  would bound it.
 - PTP serve-when-alone: irregular announcers (1 s and 7, 15 or 31 s in
-  turn, 2 and 14 s, 1, 1, 1, 13 s, random 0.5 to 12 s) are served beside
-  at most once, for at most 12.2 s in 600 (25 s when joining in a 31 s
-  gap before hearing the master), but followers, serving-capable or not,
-  lose such a master in most long gaps and find it again on its next
-  Announce (up to 75 times in 600 s), giving no time until they lock
-  again. A master that announces less often than every 48 s (outside the
-  AES67 profile) is served beside most of the time (at 50 s: 339 to
-  450 s of two masters in 600). After one long run of lost Announces (a
-  15 s gap), followers still lose a master 2.5 s after it dies, but a
-  clock that would serve waits 44.5 s within its next four Announces.
-  With Announces lost at random, 2 to 13 s of two masters in 600 at 30%
-  loss, 12 to 16 s at 50%. Twins with one identity started in the same
-  instant with the same `sequence_seed` are never told apart (114 s of
-  two masters in 120); with the random seed `PtpService` gives each, equal
-  first Announce numbers are about 1 in 65,536.
+  turn, 2 and 14 s, 1, 1, 1, 13 s) are served beside at most once, for at
+  most 9 s in 600 (25 s when joining in a 31 s gap before hearing the
+  master); with random gaps of 0.5 to 12 s, 0 to 22.7 s over 80 runs
+  before the master qualifies (the review saw 31.1 s; not a bound).
+  Followers lose such a master once, in its first long gap, except at 1,
+  1, 1, 13 s (37 times in 600 s, as alpha.4's rule gives). A master
+  announcing every 50 s (outside the AES67 profile) is served beside for
+  79 to 149 s of 600 before it first qualifies. With Announces lost at
+  random, 0 s of two masters in 600 at 30% loss, 0 and 2 s at 50%. Twins
+  with one identity started in the same instant with the same
+  `sequence_seed` are never told apart (114 s of two masters in 120);
+  with the random seed `PtpService` gives each, equal first Announce
+  numbers are about 1 in 65,536.
 - PTP serve-when-alone: anyone on the network can send Announces with an
   endpoint's own clock identity and keep it from serving (it takes them
   for a twin). This is the same class as any forged PTP message, which
