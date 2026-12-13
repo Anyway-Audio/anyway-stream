@@ -759,6 +759,7 @@ fn abort_of_the_only_request_still_drops_it() {
     assert_eq!(card.abort(1), 0);
     // A request made after the abort is not mistaken for the aborted one.
     assert_eq!(card.set_text(2, &pdch, "4,4"), 0);
+    assert_eq!(card.host.wait_for_requests(2), [(2, 1), (2, 1)]);
     assert_eq!(card.perform(1), 0);
     assert_eq!(card.channels_text(), "4,4");
 }
@@ -805,6 +806,7 @@ fn asking_for_the_current_counts_cancels_a_pending_change() {
     let pdch = addr("pdCh", "glob", 0);
     assert_eq!(card.set_text(2, &pdch, "8,4"), 0);
     assert_eq!(card.set_text(2, &pdch, "2,2"), 0);
+    assert_eq!(card.host.wait_for_requests(1), [(2, 1)]);
     assert_eq!(card.perform(1), 0);
     assert_eq!(card.channels_text(), "2,2");
     assert_eq!((card.stream_channels(3), card.stream_channels(4)), (2, 2));
