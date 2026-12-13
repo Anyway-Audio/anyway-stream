@@ -3,6 +3,7 @@
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
+use paradiso::browse::{BrowseEvent, Browser, Lookup, Via};
 use paradiso::clock::ClockModel;
 use paradiso::net;
 use paradiso::proto::pcm::Encoding;
@@ -230,4 +231,49 @@ fn a_stream_is_withdrawn_once_however_it_ends() {
     sender.withdraw();
     drop(sender);
     assert_eq!(withdrawals(&listener, "session withdrawn"), 3);
+}
+
+#[test]
+fn a_sent_stream_is_found_and_lost() {
+    let Some(interface) = interface() else { return };
+    let mut sender = SendSession::open(
+        interface,
+        SendConfig {
+            name: "browse test".to_string(),
+            ..config(Some(Ipv4Addr::new(239, 69, 250, 7)), 2)
+        },
+        None,
+        free_running(),
+    )
+    .expect("the sender opens");
+    let mut browser = Browser::start(interface, &Lookup::Multicast).expect("the browser starts");
+    let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
+    let mut events = Vec::new();
+
+    // The first packet announces the stream.
+    let began = Instant::now();
+    let mut found = false;
+    while !found && began.elapsed().as_secs_f64() < 3.0 {
+        sender.send_next(&mut tone);
+        browser.poll(&mut events).expect("the poll works");
+        found = events.iter().any(|event| {
+            matches!(event, BrowseEvent::Found { stream, via: Via::Sap, .. }
+                if stream.name == "browse test")
+        });
+    }
+    assert!(found, "never found: {events:?}");
+    assert!(browser.find("browse").is_some());
+    assert!(browser.heard().contains(&"browse test".to_string()));
+
+    sender.withdraw();
+    events.clear();
+    let began = Instant::now();
+    let mut lost = false;
+    while !lost && began.elapsed().as_secs_f64() < 1.0 {
+        browser.poll(&mut events).expect("the poll works");
+        lost = events.iter().any(|event| {
+            matches!(event, BrowseEvent::Lost { name, via: Via::Sap } if name == "browse test")
+        });
+    }
+    assert!(lost, "never lost: {events:?}");
 }

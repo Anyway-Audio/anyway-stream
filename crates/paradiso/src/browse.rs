@@ -1,0 +1,270 @@
+//! Looking for streams on the network: SAP announcements, and the sessions
+//! RAVENNA devices list, as one stream of events.
+
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::time::Duration;
+
+use paradiso_proto::sap;
+use paradiso_proto::sdp::StreamInfo;
+
+use crate::discovery::{Directory, Event};
+use crate::net::{self, local_now_ns};
+use crate::ravenna::{RavennaBrowser, RavennaEvent, RavennaSession};
+
+/// Where to look for streams.
+pub enum Lookup {
+    /// On the local network, with multicast: SAP announcements, and
+    /// multicast DNS for the sessions RAVENNA devices list.
+    Multicast,
+    /// By asking a DNS server for the sessions listed in a domain. Nothing
+    /// is sent to, or heard from, a multicast group.
+    Dns {
+        server: SocketAddrV4,
+        domain: String,
+    },
+}
+
+/// How a stream was found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Via {
+    /// Announced over SAP.
+    Sap,
+    /// Listed by a RAVENNA device, under this session name.
+    Ravenna { session: String },
+}
+
+/// A change in what is on offer.
+#[derive(Debug, Clone)]
+pub enum BrowseEvent {
+    /// A stream, from a session not seen before or a new version of one.
+    Found {
+        stream: StreamInfo,
+        from: IpAddr,
+        via: Via,
+    },
+    /// A session is no longer offered. For SAP the name is the session's
+    /// name; for RAVENNA, the session name the device lists.
+    Lost { name: String, via: Via },
+}
+
+/// The ways streams are being looked for.
+pub struct Browser {
+    sap: Option<UdpSocket>,
+    ravenna: Option<RavennaBrowser>,
+    ravenna_unavailable: Option<String>,
+    directory: Directory,
+    /// The RAVENNA sessions on offer.
+    sessions: Vec<RavennaSession>,
+}
+
+impl Browser {
+    /// Starts looking. A RAVENNA browser that cannot start is not an error
+    /// on multicast, since SAP still works: see [`Browser::ravenna_unavailable`].
+    pub fn start(interface: Ipv4Addr, lookup: &Lookup) -> io::Result<Browser> {
+        let (sap, ravenna, ravenna_unavailable) = match lookup {
+            Lookup::Multicast => {
+                let sap = net::open_receiver(sap::MULTICAST, sap::PORT, interface, true)?;
+                match RavennaBrowser::start(interface) {
+                    Ok(browser) => (Some(sap), Some(browser), None),
+                    Err(error) => (Some(sap), None, Some(error.to_string())),
+                }
+            }
+            Lookup::Dns { server, domain } => (
+                None,
+                Some(RavennaBrowser::start_with_server(*server, domain)?),
+                None,
+            ),
+        };
+        Ok(Browser {
+            sap,
+            ravenna,
+            ravenna_unavailable,
+            directory: Directory::new(),
+            sessions: Vec::new(),
+        })
+    }
+
+    /// Why RAVENNA sessions are not being looked for, when SAP still is.
+    pub fn ravenna_unavailable(&self) -> Option<&str> {
+        self.ravenna_unavailable.as_deref()
+    }
+
+    /// Waits at most 50 ms for a SAP announcement, then appends everything
+    /// new from both sources.
+    pub fn poll(&mut self, events: &mut Vec<BrowseEvent>) -> io::Result<()> {
+        match &self.sap {
+            None => std::thread::sleep(Duration::from_millis(50)),
+            Some(socket) => {
+                let mut buf = [0u8; 4096];
+                match socket.recv_from(&mut buf) {
+                    Ok((length, _)) => {
+                        match self.directory.handle_packet(&buf[..length], local_now_ns()) {
+                            Some(Event::Added(session)) => {
+                                for stream in session.streams {
+                                    events.push(BrowseEvent::Found {
+                                        stream,
+                                        from: session.origin,
+                                        via: Via::Sap,
+                                    });
+                                }
+                            }
+                            Some(Event::Removed(session)) => events.push(BrowseEvent::Lost {
+                                name: session.name().to_string(),
+                                via: Via::Sap,
+                            }),
+                            None => {}
+                        }
+                    }
+                    Err(error) if net::is_timeout(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        while let Some(event) = self.ravenna.as_ref().and_then(|r| r.next_event()) {
+            self.take_ravenna(event, events);
+        }
+        Ok(())
+    }
+
+    fn take_ravenna(&mut self, event: RavennaEvent, events: &mut Vec<BrowseEvent>) {
+        match event {
+            RavennaEvent::Added(session) => {
+                for stream in &session.streams {
+                    events.push(BrowseEvent::Found {
+                        stream: stream.clone(),
+                        from: IpAddr::V4(session.address),
+                        via: Via::Ravenna {
+                            session: session.name.clone(),
+                        },
+                    });
+                }
+                self.sessions.retain(|held| held.name != session.name);
+                self.sessions.push(session);
+            }
+            RavennaEvent::Removed(name) => {
+                self.sessions.retain(|held| held.name != name);
+                events.push(BrowseEvent::Lost {
+                    name: name.clone(),
+                    via: Via::Ravenna { session: name },
+                });
+            }
+        }
+    }
+
+    /// How many sessions are announced over SAP.
+    pub fn sap_sessions(&self) -> usize {
+        self.directory.sessions().len()
+    }
+
+    /// The names of the sessions heard so far, SAP then RAVENNA.
+    pub fn heard(&self) -> Vec<String> {
+        let sap = self.directory.sessions().iter().map(|s| s.name());
+        let ravenna = self.sessions.iter().map(|s| s.name.as_str());
+        sap.chain(ravenna).map(str::to_string).collect()
+    }
+
+    /// The first stream named like `text`, ignoring case: from SAP, else
+    /// from a RAVENNA session whose own name or whose stream's name
+    /// contains it (a device may list a session under one name and
+    /// describe its stream under another; either will do).
+    pub fn find(&self, text: &str) -> Option<StreamInfo> {
+        if let Some(stream) = self.directory.find(text) {
+            return Some(stream.clone());
+        }
+        let wanted = text.to_lowercase();
+        self.sessions.iter().find_map(|session| {
+            let by_session = session.name.to_lowercase().contains(&wanted);
+            session
+                .streams
+                .iter()
+                .find(|s| by_session || s.name.to_lowercase().contains(&wanted))
+                .cloned()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use paradiso_proto::pcm::Encoding;
+    use paradiso_proto::sdp::RefClock;
+
+    fn browser() -> Browser {
+        Browser {
+            sap: None,
+            ravenna: None,
+            ravenna_unavailable: Some("no multicast".to_string()),
+            directory: Directory::new(),
+            sessions: Vec::new(),
+        }
+    }
+
+    fn stream(name: &str) -> StreamInfo {
+        StreamInfo {
+            name: name.to_string(),
+            origin: Ipv4Addr::new(192, 0, 2, 5),
+            session_id: 1,
+            session_version: 1,
+            destination: Ipv4Addr::new(239, 69, 1, 1),
+            port: 5004,
+            ttl: 32,
+            payload_type: 97,
+            encoding: Encoding::L24,
+            sample_rate: 48_000,
+            channels: 2,
+            frames_per_packet: 48,
+            ref_clock: RefClock::Local,
+            media_clock_offset: Some(0),
+            source: None,
+        }
+    }
+
+    fn session(name: &str, stream_name: &str) -> RavennaSession {
+        RavennaSession {
+            name: name.to_string(),
+            address: Ipv4Addr::new(192, 0, 2, 9),
+            port: 554,
+            sdp: String::new(),
+            streams: vec![stream(stream_name)],
+        }
+    }
+
+    #[test]
+    fn a_ravenna_session_is_found_by_its_own_name_or_its_streams() {
+        let mut browser = browser();
+        let mut events = Vec::new();
+        browser.take_ravenna(
+            RavennaEvent::Added(session("Studio Mix", "Channel One")),
+            &mut events,
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [BrowseEvent::Found { from, via: Via::Ravenna { session }, .. }]
+                if *from == IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9)) && session == "Studio Mix"
+        ));
+        assert_eq!(browser.find("studio").unwrap().name, "Channel One");
+        assert_eq!(browser.find("CHANNEL").unwrap().name, "Channel One");
+        assert!(browser.find("absent").is_none());
+        assert_eq!(browser.heard(), ["Studio Mix"]);
+        assert_eq!(browser.ravenna_unavailable(), Some("no multicast"));
+    }
+
+    #[test]
+    fn a_ravenna_session_is_forgotten_when_removed() {
+        let mut browser = browser();
+        let mut events = Vec::new();
+        browser.take_ravenna(RavennaEvent::Added(session("Mix", "Mix")), &mut events);
+        browser.take_ravenna(RavennaEvent::Added(session("Mix", "Mix")), &mut events);
+        assert_eq!(browser.heard(), ["Mix"]);
+        events.clear();
+        browser.take_ravenna(RavennaEvent::Removed("Mix".to_string()), &mut events);
+        assert!(matches!(
+            events.as_slice(),
+            [BrowseEvent::Lost { name, via: Via::Ravenna { session } }]
+                if name == "Mix" && session == "Mix"
+        ));
+        assert!(browser.heard().is_empty());
+        assert!(browser.find("mix").is_none());
+    }
+}

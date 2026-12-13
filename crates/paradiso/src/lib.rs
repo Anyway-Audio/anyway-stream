@@ -10,6 +10,7 @@
 //! * [`sender`]: turns audio into RTP packets
 //! * [`playout`], [`capture`] and [`resample`]: connect a sound card whose clock is
 //!   not the network's
+//! * [`browse`]: looks for streams over SAP and RAVENNA, as one stream of events
 //! * [`discovery`]: tracks the streams announced over SAP
 //! * [`ravenna`]: finds the streams RAVENNA devices list over DNS-SD and RTSP
 //! * [`ring`]: shares audio with a sound card's callback without locks
@@ -20,6 +21,7 @@
 //! [`receive_session`] and [`send_session`] run a whole stream on them;
 //! [`realtime`] gets those threads scheduled on time.
 
+pub mod browse;
 pub mod capture;
 pub mod clock;
 pub mod discovery;
