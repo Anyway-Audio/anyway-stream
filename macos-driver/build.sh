@@ -12,6 +12,7 @@
 # copy. The bundle is then refused, and the whole of build/Paradiso.driver
 # removed, if its binary carries the test hooks' text or exports anything
 # but ParadisoCard_Create, so no half-made bundle is left for install.sh.
+CDPATH=
 set -e
 cd "$(/usr/bin/dirname "$0")"
 
