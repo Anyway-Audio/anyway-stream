@@ -486,10 +486,10 @@ mod pw {
                         else {
                             return;
                         };
-                        let whole = bytes.chunks_exact(4).zip(scratch.iter_mut());
+                        let whole = bytes.as_chunks::<4>().0.iter().zip(scratch.iter_mut());
                         let mut samples = 0;
                         for (bytes, sample) in whole {
-                            *sample = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                            *sample = f32::from_le_bytes(*bytes);
                             samples += 1;
                         }
                         let frames = samples / channels;
@@ -505,8 +505,9 @@ mod pw {
                                 let block = &mut scratch[..frames * channels];
                                 tap.take(block);
                                 empty.store(tap.empty(), Ordering::Relaxed);
-                                for (bytes, sample) in bytes.chunks_exact_mut(4).zip(block.iter()) {
-                                    bytes.copy_from_slice(&sample.to_le_bytes());
+                                let whole = bytes.as_chunks_mut::<4>().0;
+                                for (bytes, sample) in whole.iter_mut().zip(block.iter()) {
+                                    *bytes = sample.to_le_bytes();
                                 }
                                 frames
                             }
