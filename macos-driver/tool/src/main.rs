@@ -5,7 +5,7 @@
 //! `paradiso-card`: bench tool for the installed Paradiso sound card.
 
 use paradiso_card::control::{
-    clear_names, names_raw, plugin_status, set_channels, set_names, ControlError, NameLists,
+    clear_names, names_raw, plugin_status, plugin_version, set_channels, set_names, ControlError, NameLists,
 };
 use paradiso_card::names::parse_line;
 use paradiso_card::{AttachError, Card, Reconfigured, DEFAULT_INPUT_LEAD, DEFAULT_OUTPUT_LAG};
@@ -223,6 +223,11 @@ fn status() -> i32 {
     match plugin_status() {
         Ok(text) => println!("plug-in says: {text}"),
         Err(e) => println!("plug-in status: {e}"),
+    }
+    match plugin_version() {
+        Ok(Some(v)) => println!("plug-in version: {}, layouts {} to {}", v.version, v.layouts.0, v.layouts.1),
+        Ok(None) => println!("plug-in version: not given (a build before the version property)"),
+        Err(e) => println!("plug-in version: {e}"),
     }
     0
 }

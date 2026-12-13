@@ -6,7 +6,7 @@
 //! property set is the trial plug-in's, which Core Audio on macOS 27.2.1 loaded
 //! and listed.
 use crate::abi::{fcc, Addr};
-use paradiso_card_layout::SAMPLE_RATE;
+use paradiso_card_layout::{LAYOUT_VERSION, SAMPLE_RATE};
 use std::collections::BTreeMap;
 
 pub const PLUGIN: u32 = 1;
@@ -23,6 +23,8 @@ pub const MODEL_UID: &str = "ParadisoCard_Model";
 pub const SEL_CHANNELS: u32 = fcc(b"pdCh");
 /// What the card is doing, as text; read-only.
 pub const SEL_STATUS: u32 = fcc(b"pdSt");
+/// The plug-in's version and the shared-memory layouts it serves, as text; read-only.
+pub const SEL_VERSION: u32 = fcc(b"pdVr");
 /// Channel names as lines "i<N>=<name>" and "o<N>=<name>", N from 1; settable.
 pub const SEL_NAMES: u32 = fcc(b"pdNm");
 
@@ -115,6 +117,12 @@ fn layout(outputs: u32) -> Option<Val> {
     Some(Val::Bytes(b))
 }
 
+/// "<crate version> layout <lowest>-<highest>": the layouts of the shared
+/// memory this build serves (today only the one).
+pub fn version_text() -> String {
+    format!("{} layout {LAYOUT_VERSION}-{LAYOUT_VERSION}", env!("CARGO_PKG_VERSION"))
+}
+
 /// The value of a property, or None when the object does not have it.
 /// The qualifier is the text a UID lookup ('uidd') carries.
 pub fn value(obj: u32, addr: &Addr, qualifier: Option<&str>, s: &Snapshot) -> Option<Val> {
@@ -163,10 +171,11 @@ pub fn value(obj: u32, addr: &Addr, qualifier: Option<&str>, s: &Snapshot) -> Op
             b"srnd" => layout(s.outputs),
             b"ring" => u32s(&[PERIOD]),
             b"cstb" => u32s(&[1]),
-            b"cust" => u32s(&[SEL_CHANNELS, CFSTRING, 0, SEL_STATUS, CFSTRING, 0, SEL_NAMES, CFSTRING, 0]),
+            b"cust" => u32s(&[SEL_CHANNELS, CFSTRING, 0, SEL_STATUS, CFSTRING, 0, SEL_NAMES, CFSTRING, 0, SEL_VERSION, CFSTRING, 0]),
             b"pdCh" => Some(Val::Text(format!("{},{}", s.inputs, s.outputs))),
             b"pdSt" => text(&s.status),
             b"pdNm" => text(&s.names.text()),
+            b"pdVr" => text(&version_text()),
             b"lchn" => {
                 let count = match &scope {
                     b"inpt" => s.inputs,

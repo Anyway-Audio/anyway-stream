@@ -11,6 +11,7 @@ use std::fmt;
 use std::net::Ipv4Addr;
 
 use paradiso::send_session::check_channels;
+use paradiso_card_bridge::Span;
 use serde::Deserialize;
 
 /// The most channels a card has.
@@ -59,6 +60,26 @@ impl fmt::Display for Range {
     }
 }
 
+/// The card bridge's channels, from a range.
+impl From<Range> for Span {
+    fn from(range: Range) -> Span {
+        Span {
+            first: range.first,
+            size: range.size(),
+        }
+    }
+}
+
+/// A range, from the card bridge's channels.
+impl From<Span> for Range {
+    fn from(span: Span) -> Range {
+        Range {
+            first: span.first,
+            last: span.first + span.size.saturating_sub(1),
+        }
+    }
+}
+
 /// A range in a TOML file: text such as "1-8", or a single number.
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -100,6 +121,16 @@ pub struct SendMap {
     pub destination: Option<Ipv4Addr>,
     #[serde(default)]
     pub port: Option<u16>,
+}
+
+impl SendMap {
+    /// The card outputs it sends, from 0, in order: channels "3-4" are
+    /// `[2, 3]`.
+    pub fn outputs(&self) -> Vec<u16> {
+        (self.channels.first..=self.channels.last)
+            .map(|channel| channel.saturating_sub(1) as u16)
+            .collect()
+    }
 }
 
 /// Which streams sit on which channels of the card.
@@ -789,6 +820,21 @@ port = 5004
         assert_eq!(mapping.inputs, Some(8));
         assert_eq!(mapping.outputs, Some(4));
         mapping.check().unwrap();
+    }
+
+    #[test]
+    fn a_send_is_the_list_of_its_card_outputs_from_0() {
+        let mut mapping = from_toml("[[send]]\nname = \"Out\"\nchannels = \"1-2\"\n").unwrap();
+        mapping
+            .merge_flags(&[], &["NAME@3-4".to_string()], None, None)
+            .unwrap();
+        assert_eq!(mapping.sends[0].outputs(), [0, 1]);
+        assert_eq!(mapping.sends[1].outputs(), [2, 3]);
+        assert_eq!(send("One", 7, 7).outputs(), [6]);
+        assert_eq!(
+            send("Eight", 249, 256).outputs(),
+            (248..=255).collect::<Vec<u16>>()
+        );
     }
 
     #[test]
