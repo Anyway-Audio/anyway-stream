@@ -10,7 +10,7 @@ pub mod shm;
 pub mod state;
 
 use abi::*;
-use props::{Val, DEVICE, PLUGIN, STREAM_OUT};
+use props::{Val, DEVICE, PLUGIN, SEL_NAMES, STREAM_OUT};
 use std::ffi::c_void;
 
 const NO_ERROR: OSStatus = 0;
@@ -261,12 +261,13 @@ unsafe extern "C" fn set_data(
         return UNKNOWN_PROPERTY;
     }
     if props::settable(obj, &*a) {
-        // The channel counts, as a CFString "in,out".
+        // The channel counts as a CFString "in,out", or the channel names.
         if (in_size as usize) < size_of::<*const c_void>() || data.is_null() {
             return BAD_SIZE;
         }
         let text = text_of(*(data as *const *const c_void));
-        return match text.as_deref().map(state::request_channels) {
+        let request = if (*a).sel == SEL_NAMES { state::request_names } else { state::request_channels };
+        return match text.as_deref().map(request) {
             Some(Ok(())) => NO_ERROR,
             _ => ILLEGAL_OPERATION,
         };

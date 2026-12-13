@@ -322,7 +322,192 @@ fn addr(sel: &str, scope: &str, elem: u32) -> Addr {
 }
 
 const BAD_OBJECT: OSStatus = fcc(b"!obj") as i32;
-const TEXT: [&str; 8] = ["lnam", "lmak", "rsrc", "uid ", "muid", "lchn", "pdCh", "pdSt"];
+// ---- channel names ---------------------------------------------------------
+
+impl Card {
+    fn names_text(&self) -> String {
+        self.get_text(2, &addr("pdNm", "glob", 0))
+    }
+    fn set_names(&self, text: &str) -> OSStatus {
+        self.set_text(2, &addr("pdNm", "glob", 0), text)
+    }
+    fn lchn(&self, scope: &str, elem: u32) -> String {
+        self.get_text(2, &addr("lchn", scope, elem))
+    }
+}
+
+#[test]
+fn names_answer_through_the_element_name_property() {
+    let _turn = serial();
+    let card = Card::start();
+    assert_eq!(card.names_text(), "");
+    assert_eq!(card.set_names("i1=L\no2=Sub"), 0);
+    assert_eq!(card.lchn("inpt", 1), "L");
+    assert_eq!(card.lchn("outp", 2), "Sub");
+    // Channels without a name answer as they did.
+    assert_eq!(card.lchn("inpt", 2), "Paradiso 2");
+    assert_eq!(card.lchn("outp", 1), "Paradiso 1");
+    assert_eq!(card.names_text(), "i1=L\no2=Sub");
+    assert_eq!(card.host.stored("names").as_deref(), Some("i1=L\no2=Sub"));
+    // Names are not a configuration change.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(card.host.requests(), []);
+    let changes = card.host.changes();
+    for want in [
+        (2, fcc(b"lchn"), fcc(b"inpt"), 1),
+        (2, fcc(b"lchn"), fcc(b"outp"), 2),
+        (2, fcc(b"pdNm"), fcc(b"glob"), 0),
+    ] {
+        assert!(changes.contains(&want), "{want:?} not announced in {changes:?}");
+    }
+    assert_eq!(changes.len(), 3, "{changes:?}");
+}
+
+#[test]
+fn names_are_trimmed_cleared_and_listed_in_channel_order() {
+    let _turn = serial();
+    let card = Card::start();
+    assert_eq!(card.set_names("o1=  Main  \ni2= B \ni1=A"), 0);
+    assert_eq!(card.names_text(), "i1=A\ni2=B\no1=Main");
+    // An empty name clears one channel; the later line for a channel wins.
+    assert_eq!(card.set_names("i1=\ni2=X\ni2=Y"), 0);
+    assert_eq!(card.names_text(), "i2=Y\no1=Main");
+    assert_eq!(card.lchn("inpt", 1), "Paradiso 1");
+    assert_eq!(card.lchn("inpt", 2), "Y");
+    assert_eq!(card.set_names("clear"), 0);
+    assert_eq!(card.names_text(), "");
+    assert_eq!(card.lchn("outp", 1), "Paradiso 1");
+    assert_eq!(card.host.stored("names").as_deref(), Some(""));
+}
+
+#[test]
+fn setting_the_same_names_again_announces_nothing() {
+    let _turn = serial();
+    let card = Card::start();
+    assert_eq!(card.set_names("i1=L"), 0);
+    let n = card.host.changes().len();
+    assert_eq!(card.set_names("i1=L"), 0);
+    assert_eq!(card.host.changes().len(), n);
+}
+
+#[test]
+fn names_survive_a_restart() {
+    let _turn = serial();
+    {
+        let card = Card::start_with(&test_name(), &[("names", "i1=L\no2=Sub")]);
+        assert_eq!(card.lchn("inpt", 1), "L");
+        assert_eq!(card.lchn("outp", 2), "Sub");
+        assert_eq!(card.names_text(), "i1=L\no2=Sub");
+    }
+    // Storage is untrusted: what does not parse reads as no names.
+    for junk in ["junk", "i0=L", "i1=A\nx", "clear"] {
+        let card = Card::start_with(&test_name(), &[("names", junk)]);
+        assert_eq!(card.names_text(), "", "{junk:?}");
+        assert_eq!(card.lchn("inpt", 1), "Paradiso 1");
+    }
+}
+
+#[test]
+fn bad_names_change_nothing() {
+    let _turn = serial();
+    let card = Card::start();
+    assert_eq!(card.set_names("i1=Keep"), 0);
+    let changes = card.host.changes();
+    let long = "é".repeat(32); // 64 bytes
+    let bad = ["x1=L", "i0=L", "i257=L", "o0=L", "i1", "i=L", "i+1=L", "i1=A\nbad", "i1=A\n", "", "clear\ni1=A", &format!("i1={long}")];
+    for text in bad {
+        assert_eq!(card.set_names(text), ILLEGAL_OPERATION, "{text:?}");
+    }
+    assert_eq!(card.names_text(), "i1=Keep");
+    assert_eq!(card.host.stored("names").as_deref(), Some("i1=Keep"));
+    assert_eq!(card.host.changes(), changes);
+    // 63 bytes and channel 256 are fine; a good line beside a bad one is not applied.
+    let ok = format!("i256={}a", "é".repeat(31));
+    assert_eq!(card.set_names(&ok), 0);
+    assert_eq!(card.set_names("i2=Fine\ni0=Bad"), ILLEGAL_OPERATION);
+    assert_eq!(card.names_text(), format!("i1=Keep\n{ok}"));
+}
+
+#[test]
+fn names_value_that_is_not_text_or_too_small_is_refused() {
+    let _turn = serial();
+    let card = Card::start();
+    let pdnm = addr("pdNm", "glob", 0);
+    let value = 8i32;
+    let number = unsafe { CFNumberCreate(std::ptr::null(), 3, &value as *const i32 as _) };
+    assert!(!number.is_null());
+    let st = card.set_raw(2, &pdnm, size_of::<*const c_void>() as u32, &number as *const _ as _);
+    unsafe { CFRelease(number) };
+    assert_eq!(st, ILLEGAL_OPERATION);
+    let s = unsafe { cfstr("i1=L") };
+    let small = card.set_raw(2, &pdnm, 4, &s as *const _ as _);
+    let none = card.set_raw(2, &pdnm, size_of::<*const c_void>() as u32, std::ptr::null());
+    unsafe { CFRelease(s) };
+    assert_eq!((small, none), (BAD_SIZE, BAD_SIZE));
+    assert_eq!(card.names_text(), "");
+    assert_eq!(card.host.changes(), []);
+    assert_eq!(card.host.stored("names"), None);
+}
+
+#[test]
+fn names_for_channels_not_there_yet_apply_when_the_count_grows() {
+    let _turn = serial();
+    let card = Card::start();
+    assert_eq!(card.set_names("i9=Nine\no16=Last"), 0);
+    assert!(!card.has(2, &addr("lchn", "inpt", 9)));
+    assert_eq!(card.names_text(), "i9=Nine\no16=Last");
+    assert_eq!(card.set_text(2, &addr("pdCh", "glob", 0), "16,16"), 0);
+    assert_eq!(card.host.wait_for_requests(1), [(2, 1)]);
+    assert_eq!(card.perform(1), 0);
+    assert_eq!(card.lchn("inpt", 9), "Nine");
+    assert_eq!(card.lchn("outp", 16), "Last");
+    assert_eq!(card.lchn("inpt", 10), "Paradiso 10");
+}
+
+#[test]
+fn every_element_has_a_name_and_the_global_scope_has_none() {
+    let _turn = serial();
+    let card = Card::start();
+    assert_eq!(card.set_text(2, &addr("pdCh", "glob", 0), "8,4"), 0);
+    assert_eq!(card.host.wait_for_requests(1), [(2, 1)]);
+    assert_eq!(card.perform(1), 0);
+    assert_eq!(card.set_names("i3=Three\no4=Four"), 0);
+    for (scope, count) in [("inpt", 8), ("outp", 4)] {
+        for elem in 1..=count {
+            let a = addr("lchn", scope, elem);
+            assert!(card.has(2, &a), "{scope} {elem}");
+            let want = match (scope, elem) {
+                ("inpt", 3) => "Three".to_string(),
+                ("outp", 4) => "Four".to_string(),
+                _ => format!("Paradiso {elem}"),
+            };
+            assert_eq!(card.lchn(scope, elem), want);
+        }
+        assert!(!card.has(2, &addr("lchn", scope, 0)));
+        assert!(!card.has(2, &addr("lchn", scope, count + 1)));
+    }
+    assert!(!card.has(2, &addr("lchn", "glob", 1)));
+}
+
+#[test]
+fn all_512_names_fit_and_read_back() {
+    let _turn = serial();
+    let card = Card::start();
+    let name = "é".repeat(31);
+    let mut lines = Vec::new();
+    for d in ["i", "o"] {
+        for n in 1..=256 {
+            lines.push(format!("{d}{n}={name}"));
+        }
+    }
+    let text = lines.join("\n");
+    assert!(text.len() > 16_384);
+    assert_eq!(card.set_names(&text), 0);
+    assert_eq!(card.names_text(), text);
+    assert_eq!(card.host.stored("names").as_deref(), Some(text.as_str()));
+}
+
+const TEXT: [&str; 9] = ["lnam", "lmak", "rsrc", "uid ", "muid", "lchn", "pdCh", "pdSt", "pdNm"];
 
 #[test]
 fn every_property_answers() {
@@ -341,7 +526,7 @@ fn every_property_answers() {
         "bcls", "clas", "stdv", "lnam", "lmak", "ownd", "dev#", "box#", "clk#", "rsrc", "uid ", "muid", "tran",
         "akin", "clkd", "livn", "goin", "dflt", "sflt", "ltnc", "saft", "stm#", "ctrl", "nsrt", "nsr#", "hidn",
         "dch2", "srnd", "ring", "cust", "cstb", "sact", "sdir", "term", "schn", "sfmt", "pft ", "sfma", "pfta",
-        "uidd", "lchn", "pdCh", "pdSt", "zzzz",
+        "uidd", "lchn", "pdCh", "pdSt", "pdNm", "zzzz",
     ];
     let mut answered = 0;
     for obj in 1..=4u32 {

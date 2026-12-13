@@ -72,6 +72,31 @@ rate by Core Audio's timestamps, frames recorded exact, zero or wrong, the
 round trip, and what the shared memory says (owner, input frames missing, the
 owner's lead).
 
+## Channel names
+
+Each channel can be given a name, which Core Audio's own element-name
+property ('lchn', per channel in the input and output scopes) then answers,
+so programs and Audio MIDI Setup show it. A channel with no name answers
+"Paradiso N" as before.
+
+    target/release/paradiso-card names                 # print the names
+    target/release/paradiso-card names i1=L o2=Sub     # i = input, o = output, channels from 1
+    target/release/paradiso-card names i1=             # an empty name clears that channel
+    target/release/paradiso-card names clear           # clears every name
+
+In the plug-in this is one more custom device property, `pdNm` (CFString,
+settable): lines `i<N>=<name>` and `o<N>=<name>` separated by a line break,
+or the single word `clear`. Names are trimmed and at most 63 bytes of UTF-8;
+a line that does not parse, a channel above 256, or a longer name refuses the
+whole value and changes nothing. They apply at once (no configuration change,
+no pause in the audio), are kept in Core Audio's storage under `names` for
+the next start, and Core Audio is told that 'lchn' and `pdNm` changed. Names
+for channels above the current count are kept and show when the count grows.
+Reading `pdNm` gives all of them, inputs then outputs. Names are only touched
+from property calls and Initialize, never from the audio callbacks. A card
+installed before this build has no `pdNm`: `names` then prints Core Audio's
+error and exits 1.
+
 ## Measured (2026-12-12)
 
 This Mac: MacBook Neo (Apple silicon, 6 cores, 8 GB), macOS 27.2.1. Other

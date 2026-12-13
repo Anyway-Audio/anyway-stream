@@ -2,7 +2,7 @@
 //! the audio thread can read them; the status text, the region's name and
 //! its backing memory sit behind mutexes that only non-audio calls take.
 use crate::abi::{cfstr, fcc, host_ticks_per_second, text_of, Addr, CFRelease, Host, HostInterface};
-use crate::props::{Snapshot, DEVICE};
+use crate::props::{Names, Snapshot, DEVICE, SEL_NAMES};
 use crate::{io, shm};
 use paradiso_card_layout::{valid_channels, Region, REGION_BYTES, SHM_NAME};
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
@@ -15,6 +15,12 @@ pub const DEFAULT_CHANNELS: u32 = 2;
 pub const CHANGE_CHANNELS: u64 = 1;
 /// The host storage key for the counts, as "in,out".
 const STORAGE_KEY: &str = "channels";
+/// The host storage key for the channel names, as the pdNm text.
+const NAMES_KEY: &str = "names";
+/// Longest channel number a name may be given for.
+const MAX_NAMED_CHANNEL: u32 = 256;
+/// Longest name, in bytes of UTF-8.
+const MAX_NAME_BYTES: usize = 63;
 
 static INPUTS: AtomicU32 = AtomicU32::new(DEFAULT_CHANNELS);
 static OUTPUTS: AtomicU32 = AtomicU32::new(DEFAULT_CHANNELS);
@@ -23,6 +29,9 @@ static HOST: AtomicPtr<HostInterface> = AtomicPtr::new(std::ptr::null_mut());
 static STATUS: Mutex<String> = Mutex::new(String::new());
 /// The initialised region, or null before Initialize.
 static REGION: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+/// The channel names. Only property calls and Initialize take this lock,
+/// never the audio path.
+static NAMES: Mutex<Names> = Mutex::new(Names::new());
 /// What holds the region's memory, for letting it go.
 static BACKING: Mutex<Option<Backing>> = Mutex::new(None);
 /// The shared memory name; empty means `SHM_NAME`.
@@ -77,6 +86,7 @@ pub unsafe fn initialize(host: Host) {
     let (inputs, outputs) = stored_channels(host).unwrap_or((DEFAULT_CHANNELS, DEFAULT_CHANNELS));
     INPUTS.store(inputs, Relaxed);
     OUTPUTS.store(outputs, Relaxed);
+    *NAMES.lock().unwrap_or_else(|e| e.into_inner()) = stored_names(host).unwrap_or_default();
     let name = region_name();
     let (ptr, held, status) = match shm::open_or_create(&name) {
         Ok(p) => (p, Backing::Shared(p), "ready".to_string()),
@@ -247,6 +257,109 @@ pub fn abort_channel_change() {
     }
 }
 
+/// What a pdNm value asks for.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NamesEdit {
+    /// Every name goes.
+    Clear,
+    /// (is an input, channel from 1, name) in order; an empty name clears the channel.
+    Set(Vec<(bool, u32, String)>),
+}
+
+/// The pdNm text: "clear", or lines "i<N>=<name>" / "o<N>=<name>" with N from
+/// 1 to 256 and names trimmed, at most 63 bytes. Anything else is None, whole.
+pub fn parse_names(text: &str) -> Option<NamesEdit> {
+    if text == "clear" {
+        return Some(NamesEdit::Clear);
+    }
+    let mut edits = Vec::new();
+    for line in text.split('\n') {
+        let (key, name) = line.split_once('=')?;
+        let (side, number) = key.split_at_checked(1)?;
+        let input = match side {
+            "i" => true,
+            "o" => false,
+            _ => return None,
+        };
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let channel = number.parse::<u32>().ok().filter(|n| (1..=MAX_NAMED_CHANNEL).contains(n))?;
+        let name = name.trim();
+        if name.len() > MAX_NAME_BYTES {
+            return None;
+        }
+        edits.push((input, channel, name.to_string()));
+    }
+    Some(NamesEdit::Set(edits))
+}
+
+impl Names {
+    fn apply(&mut self, edit: NamesEdit) {
+        match edit {
+            NamesEdit::Clear => *self = Names::new(),
+            NamesEdit::Set(lines) => {
+                for (input, channel, name) in lines {
+                    let side = if input { &mut self.inputs } else { &mut self.outputs };
+                    if name.is_empty() {
+                        side.remove(&channel);
+                    } else {
+                        side.insert(channel, name);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The channels whose name differs between two sets: (is an input, channel).
+fn changed_names(before: &Names, after: &Names) -> Vec<(bool, u32)> {
+    let mut changed = Vec::new();
+    for (input, a, b) in [(true, &before.inputs, &after.inputs), (false, &before.outputs, &after.outputs)] {
+        let channels: std::collections::BTreeSet<u32> = a.keys().chain(b.keys()).copied().collect();
+        changed.extend(channels.into_iter().filter(|n| a.get(n) != b.get(n)).map(|n| (input, n)));
+    }
+    changed
+}
+
+/// A program set the channel names to `text`. They apply at once (this is
+/// not a device configuration change): stored in the card, written to the
+/// host's storage, and announced. A value that does not parse changes
+/// nothing. The host is called after the lock is let go.
+pub fn request_names(text: &str) -> Result<(), Refused> {
+    let edit = parse_names(text).ok_or(Refused::BadValue)?;
+    let (changed, stored) = {
+        let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+        let before = names.clone();
+        names.apply(edit);
+        (changed_names(&before, &names), names.text())
+    };
+    if !changed.is_empty() {
+        // SAFETY: the host is null or the interface Core Audio gave at Initialize.
+        unsafe {
+            store_names(host(), &stored);
+            announce_names(host(), &changed);
+        }
+    }
+    Ok(())
+}
+
+/// Tells programs listening that the names of `changed` channels (those
+/// the device has) and the pdNm text changed.
+unsafe fn announce_names(host: Host, changed: &[(bool, u32)]) {
+    if host.is_null() {
+        return;
+    }
+    let (ins, outs) = (inputs(), outputs());
+    let mut addresses: Vec<Addr> = changed
+        .iter()
+        .filter(|&&(input, n)| n <= if input { ins } else { outs })
+        .map(|(input, n)| Addr { sel: fcc(b"lchn"), scope: fcc(if *input { b"inpt" } else { b"outp" }), elem: *n })
+        .collect();
+    addresses.push(Addr { sel: SEL_NAMES, scope: fcc(b"glob"), elem: 0 });
+    ((*host).properties_changed)(host, DEVICE, addresses.len() as u32, addresses.as_ptr());
+}
+
 /// Tells programs listening on the device's channel counts that they changed.
 unsafe fn announce_channels(host: Host) {
     if host.is_null() {
@@ -259,10 +372,26 @@ unsafe fn announce_channels(host: Host) {
 /// The counts in the host's storage, if it holds valid ones. Storage is
 /// untrusted: anything but a CFString of valid counts reads as nothing.
 unsafe fn stored_channels(host: Host) -> Option<(u32, u32)> {
+    parse_channels(&stored_text(host, STORAGE_KEY)?)
+}
+
+/// The names in the host's storage, if it holds a valid list. Same trust as the counts.
+unsafe fn stored_names(host: Host) -> Option<Names> {
+    let mut names = Names::new();
+    match parse_names(&stored_text(host, NAMES_KEY)?)? {
+        // "clear" is a command, not something that is stored.
+        NamesEdit::Clear => return None,
+        set => names.apply(set),
+    }
+    Some(names)
+}
+
+/// The text the host's storage holds under `key`, if it is a CFString.
+unsafe fn stored_text(host: Host, key: &str) -> Option<String> {
     if host.is_null() {
         return None;
     }
-    let key = cfstr(STORAGE_KEY);
+    let key = cfstr(key);
     if key.is_null() {
         return None;
     }
@@ -277,16 +406,25 @@ unsafe fn stored_channels(host: Host) -> Option<(u32, u32)> {
     if status != 0 {
         return None;
     }
-    parse_channels(&text?)
+    text
+}
+
+/// Writes the names text to the host's storage.
+unsafe fn store_names(host: Host, text: &str) {
+    write_text(host, NAMES_KEY, text);
 }
 
 /// Writes the counts to the host's storage as "in,out".
 unsafe fn store_channels(host: Host, inputs: u32, outputs: u32) {
+    write_text(host, STORAGE_KEY, &format!("{inputs},{outputs}"));
+}
+
+unsafe fn write_text(host: Host, key: &str, text: &str) {
     if host.is_null() {
         return;
     }
-    let key = cfstr(STORAGE_KEY);
-    let value = cfstr(&format!("{inputs},{outputs}"));
+    let key = cfstr(key);
+    let value = cfstr(text);
     if !key.is_null() && !value.is_null() {
         ((*host).write_to_storage)(host, key, value);
     }
@@ -304,6 +442,7 @@ pub fn snapshot() -> Snapshot {
         outputs: OUTPUTS.load(Relaxed),
         running: IO_CLIENTS.load(Relaxed) > 0,
         status: STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        names: NAMES.lock().unwrap_or_else(|e| e.into_inner()).clone(),
     }
 }
 
@@ -321,6 +460,7 @@ pub fn reset() {
     INPUTS.store(DEFAULT_CHANNELS, Relaxed);
     OUTPUTS.store(DEFAULT_CHANNELS, Relaxed);
     *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Pending { counts: None, outstanding: 0 };
+    *NAMES.lock().unwrap_or_else(|e| e.into_inner()) = Names::new();
     IO_CLIENTS.store(0, Relaxed);
     HOST.store(std::ptr::null_mut(), Relaxed);
     set_status("");

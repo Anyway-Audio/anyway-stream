@@ -135,6 +135,8 @@ extern "C" {
     pub fn CFRelease(p: V);
     pub fn CFGetTypeID(p: V) -> usize;
     pub fn CFStringGetTypeID() -> usize;
+    pub fn CFStringGetLength(s: V) -> isize;
+    pub fn CFStringGetMaximumSizeForEncoding(length: isize, enc: u32) -> isize;
     pub fn CFUUIDGetUUIDBytes(u: V) -> UuidBytes;
     pub fn CFUUIDCreateFromUUIDBytes(alloc: V, b: UuidBytes) -> V;
 }
@@ -157,7 +159,12 @@ pub unsafe fn from_cfstr(p: V) -> String {
     if p.is_null() {
         return String::new();
     }
-    let mut buf = vec![0 as c_char; 16384];
+    // Room for any text: the channel names run to tens of kilobytes.
+    let most = CFStringGetMaximumSizeForEncoding(CFStringGetLength(p), UTF8);
+    if most < 0 {
+        return String::new();
+    }
+    let mut buf = vec![0 as c_char; most as usize + 1];
     if CFStringGetCString(p, buf.as_mut_ptr(), buf.len() as isize, UTF8) == 0 {
         return String::new();
     }

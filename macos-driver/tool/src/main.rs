@@ -1,6 +1,8 @@
 //! `paradiso-card`: bench tool for the installed Paradiso sound card.
 
-use paradiso_card::control::{plugin_status, set_channels};
+use paradiso_card::control::{
+    clear_names, names, names_text, plugin_status, set_channels, set_names, ControlError, NameLists,
+};
 use paradiso_card::{AttachError, Card, Reconfigured, DEFAULT_INPUT_LEAD, DEFAULT_OUTPUT_LAG};
 use paradiso_card_tool::{
     db, make_thread_real_time, make_thread_standard, peak, tone_block, Peaks, MAX_CHANNELS,
@@ -12,6 +14,9 @@ use std::time::{Duration, Instant};
 const USAGE: &str = "usage:
   paradiso-card status
   paradiso-card channels <in> <out>
+  paradiso-card names                (print the channel names)
+  paradiso-card names clear
+  paradiso-card names i1=L o2=Sub    (i = input, o = output, channels from 1; an empty name clears one)
   paradiso-card tone [--level <dBFS, default -20>] [--hz <default 1000>] [--channel <n from 1, default all>]
   paradiso-card meter                (read-only: works beside another program that owns the card)
   paradiso-card loop
@@ -103,6 +108,7 @@ fn run(args: &[String]) -> Result<i32, Fail> {
                 Err(e) => Err(Fail::Other(e.to_string())),
             }
         }
+        Some("names") => names_command(&rest),
         Some("tone") => {
             let (mut hz, mut level_db, mut only) = (1000.0, -20.0, None);
             let mut it = rest.into_iter();
@@ -149,6 +155,47 @@ fn run(args: &[String]) -> Result<i32, Fail> {
         }
         _ => usage("unknown command"),
     }
+}
+
+/// Channel names from the command line: `i<N>=<name>` or `o<N>=<name>`, N from 1.
+fn names_from_args(args: &[&str]) -> Result<NameLists, String> {
+    let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
+    for arg in args {
+        let parsed = arg.split_once('=').and_then(|(key, name)| {
+            let n = key.get(1..)?;
+            let n = if n.bytes().all(|b| b.is_ascii_digit()) { n.parse::<u32>().ok()? } else { return None };
+            Some((key.as_bytes()[0], n, name.to_string()))
+        });
+        match parsed {
+            Some((b'i', n, name)) => inputs.push((n, name)),
+            Some((b'o', n, name)) => outputs.push((n, name)),
+            _ => return Err(format!("\"{arg}\" is not i<channel>=<name> or o<channel>=<name>")),
+        }
+    }
+    Ok((inputs, outputs))
+}
+
+/// `names`: prints, clears or sets the channel names. Talks to Core Audio
+/// only; attaches to nothing.
+fn names_command(rest: &[&str]) -> Result<i32, Fail> {
+    let fail = |e: ControlError| Fail::Other(e.to_string());
+    match rest {
+        [] => {
+            let (i, o) = names().map_err(fail)?;
+            let text = names_text(&i, &o).map_err(fail)?;
+            println!("{}", if text.is_empty() { "no channel names set" } else { &text });
+        }
+        ["clear"] => {
+            clear_names().map_err(fail)?;
+            println!("cleared the channel names");
+        }
+        args => {
+            let (i, o) = names_from_args(args).or_else(usage)?;
+            set_names(&i, &o).map_err(fail)?;
+            println!("named {} channel(s)", i.len() + o.len());
+        }
+    }
+    Ok(0)
 }
 
 fn status() -> i32 {
@@ -387,6 +434,19 @@ fn card_loop(mode: Mode, ratio: f64) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn name_arguments() {
+        let args = |a: &[&str]| names_from_args(a);
+        let (i, o) = args(&["i1=L", "o2=Sub", "i3="]).unwrap_or_else(|_| panic!("parses"));
+        assert_eq!((i, o), (vec![(1, "L".to_string()), (3, String::new())], vec![(2, "Sub".to_string())]));
+        // A name may hold spaces and an equals sign.
+        let (i, _) = args(&["i4=Front Left=1"]).unwrap_or_else(|_| panic!("parses"));
+        assert_eq!(i, vec![(4, "Front Left=1".to_string())]);
+        for bad in [&["L"][..], &["x1=L"], &["i=L"], &["i0x=L"], &["i-1=L"], &["i99999999999=L"], &["i1=L", "o"]] {
+            assert!(args(bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn only_the_meter_watches() {
