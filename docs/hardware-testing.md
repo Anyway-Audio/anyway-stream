@@ -48,10 +48,10 @@ checks are those under "The checks, in order".
 | 2.5 Receive for one hour | Not passed on Linux yet. The first try stopped 71 s in and never resumed, for a reason outside Paradiso: the laptop's firewall dropped IGMP (see "Setting up"). With IGMP allowed, 200 s ran whole (199,960 packets, none lost); the full hour was not rerun here. |
 | 3.1 Send | Pass. Dante Controller lists a stream sent from Linux as an AES67 source, and the AVIO subscribes to it with no clock warning. Seen with the laptop on Wi-Fi (below); on the wire only the sender's side was measured: 49 s on the AVIO's clock, packets 0.006 ms late typically, 0.02 ms at worst, no resyncs (with #24; before it, some runs had a fifth of their packets 0.3 to 0.7 ms late). |
 | 3.2 The AVIO plays our stream | Pass on the wire. With the laptop sending from the wired adapter and real-time permission, the AVIO played the tone for 302 s, recorded from its USB side: 1000.0000 Hz, -20.00 dBFS, THD+N -129.5 dB on both channels, with no silences or steps. The sender followed the AVIO's clock with 6 to 9 µs of jitter; in those five minutes six packets left 0.26 to 0.46 ms late and the rest within 0.25 ms. Dante Controller was not watching (it needs the one wired adapter), so its latency figures and warnings were not read; the AVIO took the stream up by itself because it was sent to the address it had subscribed to over Wi-Fi (`--dest`). Not over Wi-Fi: with the laptop sending over Wi-Fi, the AVIO played the tone on both channels, recorded from its USB side, but in pieces: about a quarter to a half of the recording was silence, most of it holes of 1 to 5 ms and a few of over 100 ms. The AVIO allowed 2 ms; Dante Controller showed the packets taking 19.8 ms on average and 174 ms at most. So a stream sent over Wi-Fi does not suit a Dante receiver. |
-| 3.3 An hour of 3.2 | Not done. |
+| 3.3 An hour of 3.2 | Not passed. A run was stopped at 20 minutes: the AVIO played the tone but dropped 1 or 2 ms of it 286 times (about 450 ms in all), because the sender now and then sent two packets about 2 ms late and the AVIO allows 2 ms. The cause is outside Paradiso, in this laptop's display driver; see "Known problems". |
 | 4.1 Grandmaster-capable at the default priority | Pass. Stays a follower of the AVIO. |
 | 4.2 Grandmaster at priority 100 | The AVIO follows an outside PTPv2 master: once Paradiso took over, the AVIO's own announcement named Paradiso's clock, and its stream, received for 30 s on that clock, lost nothing (29,977 packets). Paradiso's identity was the same in three runs. When Paradiso stopped, the AVIO was grandmaster again within about 20 s. |
-| 4.3 Pull the AVIO's cable | Not done. |
+| 4.3 Pull the AVIO's cable | Pass. With the cable out for 10 s the sender said "PTP no master" for 19 s, was locking for 2 s, then locked again (jitter 4 to 5 µs); it kept sending throughout, with no resync and no restart. The AVIO's output was silent for 21.1 s and then played the tone again by itself, clean for the 66 s recorded after. |
 | The PipeWire sound card (`send --card`) on the AVIO's clock | Pass; see `linux-sound-card.md`. |
 
 ## Known problems
@@ -74,6 +74,23 @@ checks are those under "The checks, in order".
   with real-time permission the worst is about 0.2 ms, once the sender
   stopped letting the processor fall into a deep sleep between packets
   (#24).
+- **On a laptop with AMD graphics, the screen can hold up the sender for
+  2 ms.** Seen on the Framework (Fedora 44, kernel 7.3): about twice a
+  second, in stretches lasting minutes, two packets leave 1.7 to 2.8 ms
+  late, with or without PTP, whatever CPU the sender is on and with
+  real-time priority. A kernel trace (`trace-cmd`, events `sched`,
+  `irq`, `timer`, `workqueue`) showed why in all 33 stalls it caught: the
+  display driver's `amdgpu_dm_crtc_vblank_control_worker` runs on the
+  sender's CPU for 2.1 to 2.5 ms with interrupts off, so the timer that
+  should wake the sender cannot fire. The stalls fall on a half-second beat and
+  came while the lock screen or a terminal was showing, so the likely
+  trigger is a blinking cursor waking the panel from its power saving
+  twice a second; that was not confirmed. One 7-minute stretch had a
+  single late second. A Dante receiver set to 2 ms
+  drops those packets. Not yet tried: turning the panel's power saving
+  off (the driver's `dcdebugmask` option), which should stop the worker
+  doing this; a receiver set to 5 ms, which should ride through it.
+  Paradiso cannot prevent it from inside.
 - **The first status line of `paradiso receive` shows gaps of about 18 ms.**
   Start-up only: reading begins before the first packets are in. To fix.
 
