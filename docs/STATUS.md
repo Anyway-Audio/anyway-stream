@@ -140,16 +140,25 @@ new crate, `crates/paradiso-dns`, with its own version line
   same items under the same path, so nothing that uses it changes.
   `paradiso-proto` pins `paradiso-dns` at `=0.1.0-alpha.1`.
 - New at the crate's root (not breaking: nothing used it before):
-  `Message` with `answers`, `authorities` and `additionals` apart,
-  `opcode` and `rcode`; `Question` with `class`, `answered_by`;
-  `Record` with `class`, `rdata`, `canonical_cmp`; `RecordData` with
-  `Aaaa`, `Nsec`, binary `Txt` and `Other { record_type, data }`;
-  `tiebreak` (RFC 6762 §8.2.1); `Error`; `Name` gains `wire_len` and
-  `Hash`. `wire` reads and writes through it and is otherwise unchanged,
-  but reads more strictly: a compression pointer must lead back, a
-  256-byte name is refused, and a name inside a PTR or SRV must end
-  where its data do. No known sender breaks these; a message that does
-  is now dropped where before it was read.
+  `Message`, `Question`, `Record` and `Edns`, non-exhaustive with public
+  fields (made by `new`, `query`, `response` or `default`, then set field
+  by field), the four sections apart, `opcode`, `rcode`, `edns` and
+  `skipped`; `RecordData` with `Aaaa`, `Nsec`, binary `Txt` and
+  `Other { record_type, data }`; `canonical_cmp` and `tiebreak`
+  (RFC 6762 §8.2); `Error`; a `Name` of its own, one buffer, private,
+  always valid, displayed with escapes. Reading is bounded:
+  `MAX_MESSAGE_LEN` (65535 bytes), `MAX_ENTRIES` (1024) and
+  `LABEL_ALLOWANCE` (128 labels plus one per two bytes); a record that
+  cannot be read, where its end can be found, is skipped and counted.
+- `wire` (`paradiso_proto::dns`) is unchanged in its interface and reads
+  through the root's reader. It now refuses what it used to read only
+  in these ways: a compression pointer that does not lead back to an
+  earlier name, or leads into the header; a name of 256 bytes; an OPT
+  record outside the additional section, a second one, or one not owned
+  by the root; and a message past the three limits. It now reads what
+  it used to refuse in one: a record whose name or data cannot be read
+  is left out instead of failing the message. No known sender is
+  affected.
 - `paradiso-proto`'s sources now differ from its published 0.1.0-alpha.3
   (one module became a re-export and it gained a dependency). Its next
   publication needs a new version, and `paradiso`'s pin on it must

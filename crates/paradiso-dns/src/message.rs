@@ -5,28 +5,67 @@
 //! Whole messages (RFC 1035 §4), with their four sections kept apart,
 //! and the records multicast DNS and DNS-SD use (RFC 6762, RFC 6763).
 
-use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::fmt;
 use core::net::{Ipv4Addr, Ipv6Addr};
 
-use crate::name::{self, Compression, Labels, Name};
+use crate::name::{self, Compression, Name};
 
+/// A host's IPv4 address (RFC 1035 §3.4.1).
 pub const TYPE_A: u16 = 1;
+/// A pointer to another name; in DNS-SD, from a service to an instance
+/// (RFC 1035 §3.3.12, RFC 6763 §4.1).
 pub const TYPE_PTR: u16 = 12;
+/// Text strings; in DNS-SD, an instance's `key=value` pairs (RFC 6763 §6).
 pub const TYPE_TXT: u16 = 16;
+/// A host's IPv6 address (RFC 3596).
 pub const TYPE_AAAA: u16 = 28;
+/// Where a service instance is reached: host and port (RFC 2782).
 pub const TYPE_SRV: u16 = 33;
-/// Not a real record: it carries the sender's limits (RFC 6891).
-pub(crate) const TYPE_OPT: u16 = 41;
+/// Not a real record: it carries the sender's limits (RFC 6891). Read
+/// into [`Message::edns`], never into a [`Record`].
+pub const TYPE_OPT: u16 = 41;
+/// Which types a name has, and so which it has not (RFC 4034 §4,
+/// RFC 6762 §6.1).
 pub const TYPE_NSEC: u16 = 47;
 /// In a question only: every type the name has (RFC 1035 §3.2.3, "*").
 pub const TYPE_ANY: u16 = 255;
 
+/// The Internet class, the only one multicast DNS uses.
 pub const CLASS_IN: u16 = 1;
-/// In a question only: every class.
+/// In a question only: every class (RFC 1035 §3.2.5).
 pub const CLASS_ANY: u16 = 255;
+
+/// The longest message read: what a DNS message's length can say over
+/// TCP (RFC 1035 §4.2.2) and the most a UDP datagram can carry. Longer
+/// input is refused unread with [`Error::TooLarge`].
+pub const MAX_MESSAGE_LEN: usize = 65_535;
+
+/// The most questions and records, together, one message may hold to be
+/// read. A multicast DNS message is at most 9000 bytes (RFC 6762 §17),
+/// which leaves room for at most 818 records of 11 bytes; 1024 also
+/// covers what a DNS server sends over TCP for one DNS-SD question.
+/// More is refused with [`Error::TooLarge`] before anything is read.
+pub const MAX_ENTRIES: usize = 1024;
+
+/// With half the message's length, the most labels the names of one
+/// message may hold, counted as they are read, after pointers are
+/// followed. A label written out takes at least two bytes, so a message
+/// without compression never comes near it; compression lets a two-byte
+/// pointer stand for a whole name, and this is what stops a small
+/// message from standing for a great many long names. A message past it
+/// is refused with [`Error::TooLarge`].
+///
+/// For scale: a DNS-SD answer in the usual shape (a PTR whose owner and
+/// target point back at earlier names) reads about 7 labels from 14 to
+/// 20 bytes, about 0.35 to 0.5 per byte.
+pub const LABEL_ALLOWANCE: usize = 128;
+
+/// The types whose data may hold compressed names in multicast DNS
+/// (RFC 6762 §18.14): NS, CNAME, SOA, PTR, MX, RP, AFSDB, RT, PX, SRV,
+/// KX, DNAME, NSEC.
+const NAMES_INSIDE: [u16; 13] = [2, 5, 6, 12, 15, 17, 18, 21, 26, 33, 36, 39, 47];
 
 /// In a question: answer me directly. In a record: this replaces what you
 /// held. Either way it shares the class field (RFC 6762 §5.4, §10.2).
@@ -48,9 +87,9 @@ const MIN_RECORD: usize = 1 + 10;
 pub enum Error {
     /// The message ends before what it says it holds.
     Truncated,
-    /// A label of a type RFC 1035 reserves (a length byte of 64 to 191),
-    /// or one that is not UTF-8; or, to write, an empty label or one
-    /// longer than 63 bytes.
+    /// A label of a type RFC 1035 reserves (a length byte of 64 to 191);
+    /// or, to make a name, an empty label, one longer than 63 bytes, or
+    /// text with a bad escape.
     BadLabel,
     /// A name longer than 255 bytes.
     NameTooLong,
@@ -59,12 +98,25 @@ pub enum Error {
     /// a loop.
     BadPointer,
     /// A record's data does not hold together: a name in it runs past
-    /// its end or stops short of it, or a text string overruns it.
+    /// its end, or a text string overruns it. Only a record's own reading
+    /// fails with this; the message skips the record
+    /// ([`Message::skipped`]).
     BadRdata,
-    /// To write: more than 65535 questions or records in a section, data
+    /// An OPT record (RFC 6891 §6.1.1) outside the additional section,
+    /// a second one, or one whose owner is not the root.
+    BadOpt,
+    /// More than the limits allow: to read, a message past
+    /// [`MAX_MESSAGE_LEN`], [`MAX_ENTRIES`] or [`LABEL_ALLOWANCE`]; to
+    /// write, more than 65535 questions or records in a section, data
     /// longer than 65535 bytes, a text string longer than 255, or an
     /// opcode or response code past 15.
     TooLarge,
+    /// To write: a question or record with the top bit of its class set
+    /// (that bit is `unicast_response` or `cache_flush`), or an
+    /// [`RecordData::Other`] of type OPT (which goes in
+    /// [`Message::edns`]) or of a type whose data may hold compressed
+    /// names.
+    Unwritable,
 }
 
 impl fmt::Display for Error {
@@ -75,20 +127,28 @@ impl fmt::Display for Error {
             Error::NameTooLong => "DNS name longer than 255 bytes",
             Error::BadPointer => "DNS name compression pointer leads nowhere earlier",
             Error::BadRdata => "DNS record data malformed",
-            Error::TooLarge => "DNS message too large to write",
+            Error::BadOpt => "DNS message holds a misplaced or second OPT record",
+            Error::TooLarge => "DNS message past the limits",
+            Error::Unwritable => "DNS question or record cannot be written as given",
         })
     }
 }
 
 impl core::error::Error for Error {}
 
+/// A question: which records of a name are wanted.
+///
+/// Non-exhaustive, so that fields can be added without breaking callers:
+/// make one with [`Question::new`] and set fields after.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Question {
+    /// The name asked about.
     pub name: Name,
     /// A record type, or [`TYPE_ANY`].
     pub record_type: u16,
     /// [`CLASS_IN`], or [`CLASS_ANY`]; without the top bit, which is
-    /// `unicast_response`.
+    /// `unicast_response` (writing refuses a class with it set).
     pub class: u16,
     /// Ask for the answer to be sent to the asker alone rather than to
     /// the group (the QU bit, RFC 6762 §5.4).
@@ -117,31 +177,61 @@ impl Question {
 }
 
 /// The strings of a text record, in order, as bytes: DNS-SD's
-/// `key=value` pairs (RFC 6763 §6), which need not be UTF-8.
+/// `key=value` pairs (RFC 6763 §6), which need not be UTF-8. Held as the
+/// record's data, in one buffer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Txt(Vec<Vec<u8>>);
+pub struct Txt {
+    /// Each string as its length byte and its bytes.
+    data: Vec<u8>,
+}
 
 impl Txt {
-    pub fn new(strings: Vec<Vec<u8>>) -> Self {
-        Txt(strings)
+    /// A text record holding these strings, or [`Error::TooLarge`] if
+    /// one is longer than 255 bytes.
+    pub fn new<I, S>(strings: I) -> Result<Self, Error>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<[u8]>,
+    {
+        let mut txt = Txt::default();
+        for string in strings {
+            txt.push_bytes(string.as_ref())?;
+        }
+        Ok(txt)
     }
 
-    pub fn strings(&self) -> &[Vec<u8>] {
-        &self.0
+    /// The strings, in order.
+    pub fn strings(&self) -> impl Iterator<Item = &[u8]> + '_ {
+        let mut rest = &self.data[..];
+        core::iter::from_fn(move || {
+            let (&size, tail) = rest.split_first()?;
+            let (string, after) = tail.split_at(size as usize);
+            rest = after;
+            Some(string)
+        })
     }
 
-    pub fn into_strings(self) -> Vec<Vec<u8>> {
-        self.0
+    /// Whether it holds no strings at all (written as one empty string).
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
     }
 
-    /// Adds `key=value`, or `key` alone for an attribute with no value.
-    pub fn push(&mut self, key: &str, value: Option<&[u8]>) {
-        let mut string = key.as_bytes().to_vec();
+    /// Adds `key=value`, or `key` alone for an attribute with no value;
+    /// [`Error::TooLarge`] if that comes to more than 255 bytes.
+    pub fn push(&mut self, key: &str, value: Option<&[u8]>) -> Result<(), Error> {
+        let mut string = Vec::from(key.as_bytes());
         if let Some(value) = value {
             string.push(b'=');
             string.extend_from_slice(value);
         }
-        self.0.push(string);
+        self.push_bytes(&string)
+    }
+
+    fn push_bytes(&mut self, string: &[u8]) -> Result<(), Error> {
+        let size = u8::try_from(string.len()).map_err(|_| Error::TooLarge)?;
+        self.data.push(size);
+        self.data.extend_from_slice(string);
+        Ok(())
     }
 
     /// The value given for `key`: `None` if absent, `Some(None)` if the
@@ -150,69 +240,100 @@ impl Txt {
     /// only the first string with a key counts; a string with no key
     /// (starting with `=`) is passed over (RFC 6763 §6.4).
     pub fn get(&self, key: &str) -> Option<Option<&[u8]>> {
-        self.0.iter().find_map(|string| {
+        self.strings().find_map(|string| {
             let (found, value) = match string.iter().position(|&b| b == b'=') {
                 Some(0) => return None,
                 Some(at) => (&string[..at], Some(&string[at + 1..])),
-                None => (&string[..], None),
+                None => (string, None),
             };
             (!found.is_empty() && found.eq_ignore_ascii_case(key.as_bytes())).then_some(value)
         })
     }
+
+    /// The record's data: no strings is written as one empty string,
+    /// since a text record may not be empty (RFC 6763 §6.1).
+    fn rdata(&self) -> &[u8] {
+        if self.data.is_empty() {
+            &[0]
+        } else {
+            &self.data
+        }
+    }
 }
 
+/// What a record says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RecordData {
+    /// An IPv4 address.
     A(Ipv4Addr),
+    /// An IPv6 address.
     Aaaa(Ipv6Addr),
     /// For DNS-SD: an instance of the service the record is named for.
     Ptr(Name),
     /// Where a service instance is reached.
     Srv {
+        /// Lower is tried first.
         priority: u16,
+        /// Among equal priorities, the share of choices.
         weight: u16,
+        /// The port.
         port: u16,
+        /// The host.
         target: Name,
     },
-    /// Read as the strings it holds, each byte kept. A text record may
-    /// not be empty (RFC 6763 §6.1), so an empty list is written as one
-    /// empty string, and data of no bytes are read as one empty string.
+    /// Read as the strings it holds, each byte kept; data of no bytes are
+    /// read as one empty string (RFC 6763 §6.1).
     Txt(Txt),
-    /// Which types the name has, and so which it has not (RFC 4034 §4;
-    /// multicast DNS's use, RFC 6762 §6.1). `types` is in ascending order
-    /// with no repeats when read; it is put in that order to be written.
+    /// Which types the name has, and so which it has not.
     /// An NSEC record that cannot be read (a malformed type bitmap, a bad
-    /// next name) is kept as [`RecordData::Other`]: RFC 6762 §6.1 says a
-    /// message must not be ignored for one.
+    /// next name) is left out and counted in [`Message::skipped`]: RFC
+    /// 6762 §6.1 lets a reader ignore the record but not the message.
     Nsec {
+        /// For multicast DNS, the record's own name (RFC 6762 §6.1).
         next: Name,
+        /// In ascending order with no repeats when read; put in that
+        /// order to be written.
         types: Vec<u16>,
     },
     /// A record of a type not read here, or of one that is but whose data
-    /// is not the length that type has (an A record of other than 4
-    /// bytes) or, for NSEC, cannot be read: its data as they were.
+    /// are not the length that type has (an A record of other than 4
+    /// bytes, an SRV of fewer than 7): its data as they were.
     ///
-    /// For the types RFC 1035 defined with names inside (NS, CNAME, SOA,
-    /// MX and others), those names may be compressed and point into the
-    /// message the record came from, so such data are not portable to
-    /// another message. Multicast DNS-SD does not use those types.
+    /// **Not to be relayed.** For the types whose data may hold
+    /// compressed names (RFC 6762 §18.14: NS, CNAME, PTR, DNAME, SOA, MX,
+    /// AFSDB, RT, KX, RP, PX, SRV, NSEC), those names may be pointers
+    /// into the message the record came from, and mean nothing in
+    /// another. Writing refuses an `Other` of those types
+    /// ([`Error::Unwritable`]). Multicast DNS-SD reads its own (PTR, SRV,
+    /// NSEC) and does not use the rest.
     Other {
+        /// The record's type. Writing refuses [`TYPE_OPT`] and the types
+        /// with compressed names inside.
         record_type: u16,
+        /// The data, byte for byte.
         data: Vec<u8>,
     },
 }
 
+/// A resource record.
+///
+/// Non-exhaustive, so that fields can be added without breaking callers:
+/// make one with [`Record::new`] and set fields after.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Record {
+    /// The name the record is for.
     pub name: Name,
-    /// Without the top bit, which is `cache_flush`.
+    /// Without the top bit, which is `cache_flush` (writing refuses a
+    /// class with it set).
     pub class: u16,
     /// Seconds the record may be kept. Zero withdraws it.
     pub ttl: u32,
     /// The record replaces any held under its name, type and class,
     /// rather than adding to them (RFC 6762 §10.2).
     pub cache_flush: bool,
+    /// What it says.
     pub data: RecordData,
 }
 
@@ -228,6 +349,7 @@ impl Record {
         }
     }
 
+    /// The record's type, from its data.
     pub fn record_type(&self) -> u16 {
         match &self.data {
             RecordData::A(_) => TYPE_A,
@@ -249,21 +371,26 @@ impl Record {
     }
 
     /// The order multicast DNS settles simultaneous probes by
-    /// (RFC 6762 §8.2): class (without the cache-flush bit), then type,
-    /// then the data byte by byte with names in full, a shorter run of
-    /// bytes that is the start of a longer one coming first. `Greater`
-    /// means `self` is "lexicographically later". The name, TTL and
-    /// cache-flush bit do not count.
+    /// (RFC 6762 §8.2): class (without the cache-flush bit, whatever the
+    /// field holds), then type, then the data byte by byte with names in
+    /// full, a shorter run of bytes that is the start of a longer one
+    /// coming first. `Greater` means `self` is "lexicographically later".
+    /// The name, TTL and cache-flush bit do not count.
     ///
     /// RFC 6762 §8.2 compares "the binary content of the rdata without
     /// regard for meaning or structure", with names "uncompressed before
     /// comparison": so names inside are their bytes, case as given, not
     /// lowered as DNSSEC's canonical form would (RFC 4034 §6.2).
     pub fn canonical_cmp(&self, other: &Record) -> Ordering {
-        self.class
-            .cmp(&other.class)
-            .then(self.record_type().cmp(&other.record_type()))
-            .then_with(|| self.rdata().cmp(&other.rdata()))
+        self.sort_key().cmp(&other.sort_key())
+    }
+
+    fn sort_key(&self) -> (u16, u16, Vec<u8>) {
+        (
+            self.class & !CLASS_TOP_BIT,
+            self.record_type(),
+            self.rdata(),
+        )
     }
 }
 
@@ -277,10 +404,7 @@ impl Record {
 /// The rule for sets of records is RFC 6762 §8.2.1's.
 pub fn tiebreak(ours: &[Record], theirs: &[Record]) -> Ordering {
     let sorted = |records: &[Record]| {
-        let mut sorted: Vec<(u16, u16, Vec<u8>)> = records
-            .iter()
-            .map(|r| (r.class, r.record_type(), r.rdata()))
-            .collect();
+        let mut sorted: Vec<_> = records.iter().map(Record::sort_key).collect();
         sorted.sort();
         sorted
     };
@@ -292,9 +416,50 @@ pub fn tiebreak(ours: &[Record], theirs: &[Record]) -> Ordering {
         .unwrap_or_else(|| ours.len().cmp(&theirs.len()))
 }
 
+/// What an OPT record says (RFC 6891 §6.1): the sender's limits and its
+/// extension of the header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Edns {
+    /// The largest UDP message the sender will accept. Without an OPT
+    /// record a DNS server keeps its answers to 512 bytes.
+    pub udp_payload_size: u16,
+    /// The upper eight bits of the twelve-bit response code.
+    pub extended_rcode: u8,
+    /// The version of EDNS: 0.
+    pub version: u8,
+    /// The flags: the top bit is DO (DNSSEC answers wanted, RFC 3225);
+    /// the rest are zero.
+    pub flags: u16,
+    /// The options, as they were: each a code, a length and its data.
+    pub options: Vec<u8>,
+}
+
+impl Edns {
+    /// Version 0, no flags, no options.
+    pub fn new(udp_payload_size: u16) -> Self {
+        Edns {
+            udp_payload_size,
+            extended_rcode: 0,
+            version: 0,
+            flags: 0,
+            options: Vec::new(),
+        }
+    }
+}
+
+/// A DNS message.
+///
+/// Non-exhaustive, so that fields can be added without breaking callers:
+/// make one with [`Message::query`], [`Message::response`] or
+/// `Message::default()` and set fields after.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct Message {
+    /// Zero in multicast DNS, except in a reply to a legacy unicast
+    /// question (RFC 6762 §18.1).
     pub id: u16,
+    /// A response, rather than a query.
     pub response: bool,
     /// The kind of query (RFC 1035 §4.1.1): 0, a standard query, is the
     /// only one multicast DNS takes; a message with another is to be
@@ -312,19 +477,23 @@ pub struct Message {
     /// The response code; four bits. A multicast DNS message with one
     /// other than 0 is to be ignored (RFC 6762 §18.11).
     pub rcode: u8,
-    /// The largest UDP message the sender will accept, when it says (an
-    /// OPT record, RFC 6891, which is read into this from any section and
-    /// written last in the additional one). Without this a DNS server
-    /// keeps its answers to 512 bytes. The rest of the OPT record is not
-    /// kept.
-    pub udp_payload_size: Option<u16>,
+    /// The message's OPT record, if it has one: read from the additional
+    /// section (only there, and only one, RFC 6891 §6.1.1) and written
+    /// last in it.
+    pub edns: Option<Edns>,
+    /// The questions.
     pub questions: Vec<Question>,
+    /// The answer section.
     pub answers: Vec<Record>,
-    /// In a multicast DNS query, the records a probe proposes
-    /// (RFC 6762 §8.2).
+    /// The authority section: in a multicast DNS query, the records a
+    /// probe proposes (RFC 6762 §8.2).
     pub authorities: Vec<Record>,
-    /// Records the reader will want next (RFC 6763 §12).
+    /// The additional section: records the reader will want next
+    /// (RFC 6763 §12).
     pub additionals: Vec<Record>,
+    /// When read: the records left out because their owner name or data
+    /// could not be read, though where they ended could. Not written.
+    pub skipped: usize,
 }
 
 fn u16_at(buf: &[u8], at: usize) -> Result<u16, Error> {
@@ -336,6 +505,14 @@ fn u32_at(buf: &[u8], at: usize) -> Result<u32, Error> {
     Ok((u16_at(buf, at)? as u32) << 16 | u16_at(buf, at + 2)? as u32)
 }
 
+/// A record found, and how its reading went.
+enum Read {
+    Record(Record),
+    Opt(Edns),
+    /// Its extent was found but its name or data could not be read.
+    Skipped,
+}
+
 impl Message {
     /// A standard query holding `questions`.
     pub fn query(questions: Vec<Question>) -> Self {
@@ -345,23 +522,35 @@ impl Message {
         }
     }
 
-    /// Reads a message. Every length, count and pointer is checked
-    /// against the bytes there are: a message that claims more than it
-    /// holds is refused before room is made for it, a name is at most
-    /// 255 bytes however it is pointed together, and nothing recurses. A
-    /// label that is not UTF-8 is refused. Bytes after the last record
-    /// are not read.
-    ///
-    /// What is set aside is bounded by the message's length: at most one
-    /// question per 5 bytes and one record per 11, each with a name of at
-    /// most 255 bytes and 127 labels (compression lets many records share
-    /// one name's bytes, so the names read may total about 23 times the
-    /// message's length, plus a `String` per label).
-    pub fn parse(buf: &[u8]) -> Result<Self, Error> {
-        Self::parse_with(buf, Labels::Strict)
+    /// An empty response as multicast DNS sends one: id 0, authoritative
+    /// (RFC 6762 §18.4).
+    pub fn response() -> Self {
+        Message {
+            response: true,
+            authoritative: true,
+            ..Message::default()
+        }
     }
 
-    pub(crate) fn parse_with(buf: &[u8], labels: Labels) -> Result<Self, Error> {
+    /// Reads a message. Every length, count and pointer is checked
+    /// against the bytes there are; nothing recurses.
+    ///
+    /// The message fails as a whole if its header or a question cannot be
+    /// read, if where a record ends cannot be found, if an OPT record is
+    /// misplaced, or if it passes the limits that bound what reading sets
+    /// aside: [`MAX_MESSAGE_LEN`] bytes, [`MAX_ENTRIES`] questions and
+    /// records, and [`LABEL_ALLOWANCE`] plus one per two bytes of labels
+    /// read. A record whose owner name or data cannot be read, though
+    /// where it ends can, is left out and counted in [`Message::skipped`].
+    /// Bytes after the last record are not read.
+    ///
+    /// What is set aside: one buffer per name (at most 255 bytes) and per
+    /// record's data (at most the record's length), for at most 1024
+    /// questions and records.
+    pub fn parse(buf: &[u8]) -> Result<Self, Error> {
+        if buf.len() > MAX_MESSAGE_LEN {
+            return Err(Error::TooLarge);
+        }
         if buf.len() < HEADER {
             return Err(Error::Truncated);
         }
@@ -372,10 +561,14 @@ impl Message {
             u16_at(buf, 8)? as usize,
             u16_at(buf, 10)? as usize,
         ];
+        if counts.iter().sum::<usize>() > MAX_ENTRIES {
+            return Err(Error::TooLarge);
+        }
         let least = counts[0] * MIN_QUESTION + (counts[1] + counts[2] + counts[3]) * MIN_RECORD;
         if least > buf.len() - HEADER {
             return Err(Error::Truncated);
         }
+        let mut labels_left = LABEL_ALLOWANCE + buf.len() / 2;
 
         let mut message = Message {
             id: u16_at(buf, 0)?,
@@ -393,7 +586,7 @@ impl Message {
         };
         let mut at = HEADER;
         for _ in 0..counts[0] {
-            let (name, next) = name::read(buf, at, labels)?;
+            let (name, next) = name::read(buf, at, &mut labels_left)?;
             let class = u16_at(buf, next + 2)?;
             message.questions.push(Question {
                 name,
@@ -405,13 +598,15 @@ impl Message {
         }
         for (section, &count) in counts.iter().enumerate().skip(1) {
             for _ in 0..count {
-                let (record, next) = read_record(buf, at, labels, &mut message.udp_payload_size)?;
+                let (read, next) = read_record(buf, at, &mut labels_left)?;
                 at = next;
-                let Some(record) = record else { continue };
-                match section {
-                    1 => message.answers.push(record),
-                    2 => message.authorities.push(record),
-                    _ => message.additionals.push(record),
+                match (read, section) {
+                    (Read::Record(record), 1) => message.answers.push(record),
+                    (Read::Record(record), 2) => message.authorities.push(record),
+                    (Read::Record(record), _) => message.additionals.push(record),
+                    (Read::Opt(edns), 3) if message.edns.is_none() => message.edns = Some(edns),
+                    (Read::Opt(_), _) => return Err(Error::BadOpt),
+                    (Read::Skipped, _) => message.skipped += 1,
                 }
             }
         }
@@ -432,7 +627,7 @@ impl Message {
             return Err(Error::TooLarge);
         }
         let count = |n: usize| u16::try_from(n).map_err(|_| Error::TooLarge);
-        let additional = count(self.additionals.len() + self.udp_payload_size.is_some() as usize)?;
+        let additional = count(self.additionals.len() + self.edns.is_some() as usize)?;
         let mut flags = (self.opcode as u16) << 11 | self.rcode as u16;
         for (set, flag) in [
             (self.response, FLAG_RESPONSE),
@@ -459,7 +654,9 @@ impl Message {
         let mut table = Compression::default();
         let mut table = compress.then_some(&mut table);
         for question in &self.questions {
-            question.name.check()?;
+            if question.class & CLASS_TOP_BIT != 0 {
+                return Err(Error::Unwritable);
+            }
             name::write(&mut out, &question.name, table.as_deref_mut());
             out.extend_from_slice(&question.record_type.to_be_bytes());
             let top = if question.unicast_response {
@@ -477,27 +674,24 @@ impl Message {
         {
             write_record(&mut out, record, table.as_deref_mut())?;
         }
-        if let Some(size) = self.udp_payload_size {
-            // The root name, the type, the size where a class would be,
-            // then no extended code or flags and no options.
+        if let Some(edns) = &self.edns {
             out.push(0);
             out.extend_from_slice(&TYPE_OPT.to_be_bytes());
-            out.extend_from_slice(&size.to_be_bytes());
-            out.extend_from_slice(&[0; 6]);
+            out.extend_from_slice(&edns.udp_payload_size.to_be_bytes());
+            out.extend_from_slice(&[edns.extended_rcode, edns.version]);
+            out.extend_from_slice(&edns.flags.to_be_bytes());
+            let length = u16::try_from(edns.options.len()).map_err(|_| Error::TooLarge)?;
+            out.extend_from_slice(&length.to_be_bytes());
+            out.extend_from_slice(&edns.options);
         }
         Ok(out)
     }
 }
 
-/// One record at `at`, and where the next begins. An OPT record is read
-/// into `udp_payload_size` and gives no record.
-fn read_record(
-    buf: &[u8],
-    at: usize,
-    labels: Labels,
-    udp_payload_size: &mut Option<u16>,
-) -> Result<(Option<Record>, usize), Error> {
-    let (name, next) = name::read(buf, at, labels)?;
+/// One record at `at`, and where the next begins. Fails only when where
+/// the record ends cannot be found, or a limit is passed.
+fn read_record(buf: &[u8], at: usize, labels_left: &mut usize) -> Result<(Read, usize), Error> {
+    let next = name::extent(buf, at)?;
     let record_type = u16_at(buf, next)?;
     let class = u16_at(buf, next + 2)?;
     let ttl = u32_at(buf, next + 4)?;
@@ -506,49 +700,32 @@ fn read_record(
     let end = start + length;
     let data = buf.get(start..end).ok_or(Error::Truncated)?;
     if record_type == TYPE_OPT {
-        *udp_payload_size = Some(class);
-        return Ok((None, end));
-    }
-    // A name inside the data may point anywhere earlier in the message,
-    // but must end where the data do.
-    let name_filling = |from: usize| -> Result<Name, Error> {
-        let (name, after) = name::read(buf, from, labels)?;
-        if after != end {
-            return Err(Error::BadRdata);
+        // RFC 6891 §6.1.2: the owner "MUST be 0 (root domain)".
+        if next != at + 1 {
+            return Err(Error::BadOpt);
         }
-        Ok(name)
+        let edns = Edns {
+            udp_payload_size: class,
+            extended_rcode: (ttl >> 24) as u8,
+            version: (ttl >> 16) as u8,
+            flags: ttl as u16,
+            options: data.to_vec(),
+        };
+        return Ok((Read::Opt(edns), end));
+    }
+    // From here on, what cannot be read costs only this record, unless it
+    // is a limit.
+    let skip_unless_limit = |error: Error| match error {
+        Error::TooLarge => Err(Error::TooLarge),
+        _ => Ok((Read::Skipped, end)),
     };
-    let other = || RecordData::Other {
-        record_type,
-        data: data.to_vec(),
+    let name = match name::read(buf, at, labels_left) {
+        Ok((name, _)) => name,
+        Err(error) => return skip_unless_limit(error),
     };
-    let data = match record_type {
-        TYPE_A => match <[u8; 4]>::try_from(data) {
-            Ok(octets) => RecordData::A(Ipv4Addr::from(octets)),
-            Err(_) => other(),
-        },
-        TYPE_AAAA => match <[u8; 16]>::try_from(data) {
-            Ok(octets) => RecordData::Aaaa(Ipv6Addr::from(octets)),
-            Err(_) => other(),
-        },
-        TYPE_PTR => RecordData::Ptr(name_filling(start)?),
-        // Priority, weight and port, and at least the root name.
-        TYPE_SRV if length >= 7 => RecordData::Srv {
-            priority: u16_at(buf, start)?,
-            weight: u16_at(buf, start + 2)?,
-            port: u16_at(buf, start + 4)?,
-            target: name_filling(start + 6)?,
-        },
-        TYPE_SRV => other(),
-        TYPE_TXT => RecordData::Txt(read_txt(data)?),
-        // In multicast DNS the next name may be compressed (RFC 6762
-        // §18.14 lists NSEC among the types whose names "SHOULD also be
-        // compressed"), though DNSSEC forbids it (RFC 4034 §4.1.1).
-        TYPE_NSEC => match read_nsec(buf, start, end, labels) {
-            Some((next, types)) => RecordData::Nsec { next, types },
-            None => other(),
-        },
-        _ => other(),
+    let data = match read_rdata(buf, record_type, start, end, labels_left) {
+        Ok(data) => data,
+        Err(error) => return skip_unless_limit(error),
     };
     let record = Record {
         name,
@@ -557,48 +734,114 @@ fn read_record(
         cache_flush: class & CLASS_TOP_BIT != 0,
         data,
     };
-    Ok((Some(record), end))
+    Ok((Read::Record(record), end))
 }
 
-fn read_nsec(buf: &[u8], start: usize, end: usize, labels: Labels) -> Option<(Name, Vec<u16>)> {
-    let (next, after) = name::read(buf, start, labels).ok()?;
+fn read_rdata(
+    buf: &[u8],
+    record_type: u16,
+    start: usize,
+    end: usize,
+    labels_left: &mut usize,
+) -> Result<RecordData, Error> {
+    let data = &buf[start..end];
+    // A name inside the data may point anywhere earlier in the message,
+    // but may not run past the data's end. Bytes left over after it are
+    // passed over, as the reader before this crate did (no RFC asks a
+    // reader to refuse them).
+    let name_within = |from: usize, labels_left: &mut usize| -> Result<Name, Error> {
+        let (name, after) = name::read(buf, from, labels_left)?;
+        if after > end {
+            return Err(Error::BadRdata);
+        }
+        Ok(name)
+    };
+    let other = || RecordData::Other {
+        record_type,
+        data: data.to_vec(),
+    };
+    Ok(match record_type {
+        TYPE_A => match <[u8; 4]>::try_from(data) {
+            Ok(octets) => RecordData::A(Ipv4Addr::from(octets)),
+            Err(_) => other(),
+        },
+        TYPE_AAAA => match <[u8; 16]>::try_from(data) {
+            Ok(octets) => RecordData::Aaaa(Ipv6Addr::from(octets)),
+            Err(_) => other(),
+        },
+        TYPE_PTR => RecordData::Ptr(name_within(start, labels_left)?),
+        // Priority, weight and port, and at least the root name.
+        TYPE_SRV if data.len() >= 7 => RecordData::Srv {
+            priority: u16_at(buf, start)?,
+            weight: u16_at(buf, start + 2)?,
+            port: u16_at(buf, start + 4)?,
+            target: name_within(start + 6, labels_left)?,
+        },
+        TYPE_SRV => other(),
+        TYPE_TXT => RecordData::Txt(read_txt(data)?),
+        // In multicast DNS the next name may be compressed (RFC 6762
+        // §18.14 lists NSEC among the types whose names "SHOULD also be
+        // compressed"), though DNSSEC forbids it (RFC 4034 §4.1.1).
+        TYPE_NSEC => match read_nsec(buf, start, end, labels_left) {
+            Ok(Some((next, types))) => RecordData::Nsec { next, types },
+            // RFC 6762 §6.1: such a record "MAY" be ignored, the
+            // message not. Kept as bytes it could hold pointers into
+            // this message, so it is left out.
+            Ok(None) => return Err(Error::BadRdata),
+            Err(error) => return Err(error),
+        },
+        _ => other(),
+    })
+}
+
+/// `None` if it cannot be read; an error only for a limit passed.
+fn read_nsec(
+    buf: &[u8],
+    start: usize,
+    end: usize,
+    labels_left: &mut usize,
+) -> Result<Option<(Name, Vec<u16>)>, Error> {
+    let (next, after) = match name::read(buf, start, labels_left) {
+        Ok(read) => read,
+        Err(Error::TooLarge) => return Err(Error::TooLarge),
+        Err(_) => return Ok(None),
+    };
     if after > end {
-        return None;
+        return Ok(None);
     }
-    Some((next, read_type_bitmap(&buf[after..end]).ok()?))
+    Ok(read_type_bitmap(&buf[after..end]).map(|types| (next, types)))
 }
 
 fn read_txt(data: &[u8]) -> Result<Txt, Error> {
     // An empty record is not allowed, but "should be interpreted as the
     // same as a single empty string" (RFC 6763 §6.1).
     if data.is_empty() {
-        return Ok(Txt(vec![Vec::new()]));
+        return Ok(Txt { data: [0].into() });
     }
-    let mut strings = Vec::new();
     let mut rest = data;
     while let Some((&size, tail)) = rest.split_first() {
-        let string = tail.get(..size as usize).ok_or(Error::BadRdata)?;
-        strings.push(string.to_vec());
-        rest = &tail[size as usize..];
+        rest = tail.get(size as usize..).ok_or(Error::BadRdata)?;
     }
-    Ok(Txt(strings))
+    Ok(Txt {
+        data: data.to_vec(),
+    })
 }
 
 /// RFC 4034 §4.1.2: windows in ascending order, each with its number, a
 /// length of 1 to 32 and that many bytes of bits, the first bit of the
-/// first byte standing for type 0 of the window.
-fn read_type_bitmap(mut rest: &[u8]) -> Result<Vec<u16>, Error> {
+/// first byte standing for type 0 of the window. `None` if malformed.
+fn read_type_bitmap(mut rest: &[u8]) -> Option<Vec<u16>> {
     let mut types = Vec::new();
     let mut last_window = None;
     while !rest.is_empty() {
         let [window, length, ..] = *rest else {
-            return Err(Error::BadRdata);
+            return None;
         };
         let length = length as usize;
         if length == 0 || length > 32 || last_window.is_some_and(|last| last >= window) {
-            return Err(Error::BadRdata);
+            return None;
         }
-        let bits = rest.get(2..2 + length).ok_or(Error::BadRdata)?;
+        let bits = rest.get(2..2 + length)?;
         for (index, byte) in bits.iter().enumerate() {
             for bit in 0..8 {
                 if byte & (0x80 >> bit) != 0 {
@@ -609,7 +852,7 @@ fn read_type_bitmap(mut rest: &[u8]) -> Result<Vec<u16>, Error> {
         last_window = Some(window);
         rest = &rest[2 + length..];
     }
-    Ok(types)
+    Some(types)
 }
 
 fn write_type_bitmap(out: &mut Vec<u8>, types: &[u16]) {
@@ -643,14 +886,13 @@ fn write_record<'a>(
     record: &'a Record,
     mut table: Option<&mut Compression<'a>>,
 ) -> Result<(), Error> {
-    record.name.check()?;
-    match &record.data {
-        RecordData::Ptr(target) | RecordData::Srv { target, .. } => target.check()?,
-        RecordData::Nsec { next, .. } => next.check()?,
-        RecordData::Txt(txt) if txt.0.iter().any(|s| s.len() > 255) => {
-            return Err(Error::TooLarge);
+    if record.class & CLASS_TOP_BIT != 0 {
+        return Err(Error::Unwritable);
+    }
+    if let RecordData::Other { record_type, .. } = record.data {
+        if record_type == TYPE_OPT || NAMES_INSIDE.contains(&record_type) {
+            return Err(Error::Unwritable);
         }
-        _ => {}
     }
     name::write(out, &record.name, table.as_deref_mut());
     out.extend_from_slice(&record.record_type().to_be_bytes());
@@ -665,19 +907,13 @@ fn write_record<'a>(
     Ok(())
 }
 
-/// The data of a record, at the end of `out`. Names are compressed when
-/// there is a table, and written unchecked when there is not (for
-/// comparing, or after [`write_record`] has checked them).
+/// The data of a record, at the end of `out`, names compressed when
+/// there is a table.
 fn write_rdata<'a>(out: &mut Vec<u8>, data: &'a RecordData, table: Option<&mut Compression<'a>>) {
-    let name_out =
-        |out: &mut Vec<u8>, name: &'a Name, table: Option<&mut Compression<'a>>| match table {
-            Some(table) => name::write(out, name, Some(table)),
-            None => name::write_unchecked(out, name),
-        };
     match data {
         RecordData::A(address) => out.extend_from_slice(&address.octets()),
         RecordData::Aaaa(address) => out.extend_from_slice(&address.octets()),
-        RecordData::Ptr(name) => name_out(out, name, table),
+        RecordData::Ptr(name) => name::write(out, name, table),
         RecordData::Srv {
             priority,
             weight,
@@ -687,19 +923,11 @@ fn write_rdata<'a>(out: &mut Vec<u8>, data: &'a RecordData, table: Option<&mut C
             for field in [priority, weight, port] {
                 out.extend_from_slice(&field.to_be_bytes());
             }
-            name_out(out, target, table);
+            name::write(out, target, table);
         }
-        RecordData::Txt(txt) => {
-            for string in &txt.0 {
-                out.push(string.len().min(255) as u8);
-                out.extend_from_slice(string);
-            }
-            if txt.0.is_empty() {
-                out.push(0);
-            }
-        }
+        RecordData::Txt(txt) => out.extend_from_slice(txt.rdata()),
         RecordData::Nsec { next, types } => {
-            name_out(out, next, table);
+            name::write(out, next, table);
             write_type_bitmap(out, types);
         }
         RecordData::Other { data, .. } => out.extend_from_slice(data),
@@ -707,79 +935,119 @@ fn write_rdata<'a>(out: &mut Vec<u8>, data: &'a RecordData, table: Option<&mut C
 }
 
 #[cfg(test)]
+// Written as a caller outside the crate must, the types being
+// non-exhaustive: made by a constructor, then field by field.
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     fn name(text: &str) -> Name {
-        Name::new(text)
+        Name::new(text).unwrap()
     }
 
     fn a(owner: &str, octets: [u8; 4]) -> Record {
         Record::new(name(owner), 120, RecordData::A(Ipv4Addr::from(octets)))
     }
 
+    fn flushing(mut record: Record) -> Record {
+        record.cache_flush = true;
+        record
+    }
+
+    fn txt(strings: &[&[u8]]) -> Txt {
+        Txt::new(strings).unwrap()
+    }
+
     /// A response as a DNS-SD responder sends one: the instance in the
     /// answers, the rest in the additionals, plus a probe's authority.
     fn service_response() -> Message {
-        let instance = Name::instance("Mix 1", &name("_oca._tcp.local"));
+        let instance = Name::instance("Mix 1", &name("_oca._tcp.local")).unwrap();
         let host = name("example.local");
-        let mut txt = Txt::default();
-        txt.push("txtvers", Some(b"1"));
-        txt.push("protovers", Some(b"1"));
-        Message {
-            id: 0,
-            response: true,
-            authoritative: true,
-            questions: vec![Question::new(name("_oca._tcp.local"), TYPE_PTR)],
-            answers: vec![Record::new(
-                name("_oca._tcp.local"),
-                4500,
-                RecordData::Ptr(instance.clone()),
-            )],
-            authorities: vec![Record::new(
+        let mut text = Txt::default();
+        text.push("txtvers", Some(b"1")).unwrap();
+        text.push("protovers", Some(b"1")).unwrap();
+        let mut message = Message::response();
+        message.questions = vec![Question::new(name("_oca._tcp.local"), TYPE_PTR)];
+        message.answers = vec![Record::new(
+            name("_oca._tcp.local"),
+            4500,
+            RecordData::Ptr(instance.clone()),
+        )];
+        message.authorities = vec![Record::new(
+            instance.clone(),
+            120,
+            RecordData::Other {
+                record_type: 65280,
+                data: vec![1, 2, 3],
+            },
+        )];
+        message.additionals = vec![
+            flushing(Record::new(
                 instance.clone(),
                 120,
-                RecordData::Other {
-                    record_type: 65280,
-                    data: vec![1, 2, 3],
+                RecordData::Srv {
+                    priority: 0,
+                    weight: 0,
+                    port: 65000,
+                    target: host.clone(),
                 },
-            )],
-            additionals: vec![
-                Record {
-                    cache_flush: true,
-                    ..Record::new(
-                        instance.clone(),
-                        120,
-                        RecordData::Srv {
-                            priority: 0,
-                            weight: 0,
-                            port: 65000,
-                            target: host.clone(),
-                        },
-                    )
+            )),
+            Record::new(instance.clone(), 4500, RecordData::Txt(text)),
+            flushing(a("example.local", [192, 0, 2, 7])),
+            Record::new(
+                host.clone(),
+                120,
+                RecordData::Aaaa(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7)),
+            ),
+            Record::new(
+                host.clone(),
+                120,
+                RecordData::Nsec {
+                    next: host,
+                    types: vec![TYPE_A, TYPE_AAAA],
                 },
-                Record::new(instance.clone(), 4500, RecordData::Txt(txt)),
-                Record {
-                    cache_flush: true,
-                    ..a("example.local", [192, 0, 2, 7])
-                },
-                Record::new(
-                    host.clone(),
-                    120,
-                    RecordData::Aaaa(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7)),
-                ),
-                Record::new(
-                    host,
-                    120,
-                    RecordData::Nsec {
-                        next: name("example.local"),
-                        types: vec![TYPE_A, TYPE_AAAA],
-                    },
-                ),
-            ],
-            udp_payload_size: Some(1440),
-            ..Message::default()
+            ),
+        ];
+        message.edns = Some(Edns::new(1440));
+        message
+    }
+
+    /// Counts the names that end in a pointer, walking the message as
+    /// the reader does: each question's name, each record's owner, and
+    /// the names inside PTR, SRV and NSEC data.
+    fn pointers(bytes: &[u8]) -> usize {
+        let ends_in_pointer = |at: usize| {
+            let end = name::extent(bytes, at).unwrap();
+            (bytes[end - 2] & 0xc0 == 0xc0 && end - at >= 2 && {
+                // Walk the labels in place to be sure the last two bytes
+                // are a pointer and not the end of a label.
+                let mut pos = at;
+                while bytes[pos] & 0xc0 == 0 && bytes[pos] != 0 {
+                    pos += 1 + bytes[pos] as usize;
+                }
+                bytes[pos] & 0xc0 == 0xc0
+            }) as usize
+        };
+        let count = |at: usize| u16::from_be_bytes([bytes[at], bytes[at + 1]]) as usize;
+        let mut found = 0;
+        let mut at = 12;
+        for _ in 0..count(4) {
+            found += ends_in_pointer(at);
+            at = name::extent(bytes, at).unwrap() + 4;
         }
+        for _ in 0..count(6) + count(8) + count(10) {
+            found += ends_in_pointer(at);
+            let next = name::extent(bytes, at).unwrap();
+            let start = next + 10;
+            match count(next) as u16 {
+                TYPE_PTR | TYPE_NSEC => found += ends_in_pointer(start),
+                TYPE_SRV => found += ends_in_pointer(start + 6),
+                _ => {}
+            }
+            at = start + count(next + 8);
+        }
+        found
     }
 
     #[test]
@@ -792,22 +1060,17 @@ mod tests {
         assert_eq!(Message::parse(&bytes).unwrap(), message);
 
         // The header's other fields.
-        let odd = Message {
-            id: 0xbeef,
-            opcode: 5,
-            rcode: 3,
-            truncated: true,
-            recursion_desired: true,
-            ..Message::default()
-        };
+        let mut odd = Message::default();
+        odd.id = 0xbeef;
+        odd.opcode = 5;
+        odd.rcode = 3;
+        odd.truncated = true;
+        odd.recursion_desired = true;
         let bytes = odd.write().unwrap();
         assert_eq!(bytes[2..4], [0x2b, 0x03]);
         assert_eq!(Message::parse(&bytes).unwrap(), odd);
-        let too_big = Message {
-            opcode: 16,
-            ..Message::default()
-        };
-        assert_eq!(too_big.write(), Err(Error::TooLarge));
+        odd.opcode = 16;
+        assert_eq!(odd.write(), Err(Error::TooLarge));
     }
 
     #[test]
@@ -851,29 +1114,29 @@ mod tests {
         );
         assert_eq!(Message::parse(&compressed).unwrap(), message);
         assert_eq!(Message::parse(&full).unwrap(), message);
-        // The PTR's instance, the SRV's target and the NSEC's next name
-        // are all pointers into earlier names.
-        let ptr_data = &compressed[compressed.len() - 200..];
-        assert!(ptr_data.windows(2).filter(|w| w[0] & 0xc0 == 0xc0).count() > 5);
+        // Written in full, no name ends in a pointer (the address
+        // 192.0.2.7 has a byte of 0xc0 in it, which is not one).
+        assert_eq!(pointers(&full), 0);
+        assert!(full.contains(&0xc0));
+        // Compressed: every name but the first (the question's) points
+        // back: 7 owners, the PTR's instance, the SRV's target and the
+        // NSEC's next name.
+        assert_eq!(pointers(&compressed), 10);
     }
 
     #[test]
     fn nsec_round_trips() {
         // RFC 6762 §6.1's restricted form: the record's own name, window
         // 0 only. A and AAAA: bits 1 and 28, so four bytes of bitmap.
-        let record = Record::new(
+        let mut message = Message::response();
+        message.answers = vec![Record::new(
             name("example.local"),
             120,
             RecordData::Nsec {
                 next: name("example.local"),
                 types: vec![TYPE_AAAA, TYPE_A],
             },
-        );
-        let message = Message {
-            response: true,
-            answers: vec![record],
-            ..Message::default()
-        };
+        )];
         let bytes = message.write().unwrap();
         let rdata = &bytes[bytes.len() - 8..];
         assert_eq!(rdata, [0xc0, 12, 0, 4, 0x40, 0, 0, 0x08]);
@@ -896,109 +1159,84 @@ mod tests {
             },
         );
         let rdata = full.rdata();
-        let bitmap = &rdata[Name::wire_len(&name("next.example.local"))..];
-        assert_eq!(
-            bitmap[..7],
-            [0, 5, 0, 0, 0x80, 0, 0x40] // 16 is byte 2 bit 0; 33 byte 4 bit 1
-        );
+        let bitmap = &rdata[name("next.example.local").wire_len()..];
+        // 16 is byte 2 bit 0; 33 byte 4 bit 1.
+        assert_eq!(bitmap[..7], [0, 5, 0, 0, 0x80, 0, 0x40]);
         assert_eq!(bitmap[7..10], [1, 1, 0x40]);
         assert_eq!(bitmap[10..12], [0xff, 32]);
         assert_eq!(bitmap.len(), 12 + 32);
-        let message = Message {
-            answers: vec![full],
-            ..Message::default()
-        };
+        let mut message = Message::default();
+        message.answers = vec![full];
         let parsed = Message::parse(&message.write().unwrap()).unwrap();
         let RecordData::Nsec { types, .. } = &parsed.answers[0].data else {
             panic!();
         };
         assert_eq!(types, &[16, 33, 0x0101, 0xffff]);
 
-        // A bitmap that cannot be read (window length 33) is kept as
-        // bytes, and the rest of the message still read (RFC 6762 §6.1).
+        // A bitmap that cannot be read (window length 33): the record is
+        // left out, and the rest of the message still read (RFC 6762
+        // §6.1).
         let mut bytes = vec![0, 0, 0x84, 0, 0, 0, 0, 2, 0, 0, 0, 0];
         bytes.extend_from_slice(b"\x07example\x05local\x00");
         bytes.extend_from_slice(&[0, 47, 0, 1, 0, 0, 0, 120, 0, 37, 0xc0, 12, 0, 33]);
         bytes.extend_from_slice(&[0; 33]);
         bytes.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 120, 0, 4, 192, 0, 2, 1]);
         let parsed = Message::parse(&bytes).unwrap();
-        assert!(matches!(
-            parsed.answers[0].data,
-            RecordData::Other {
-                record_type: TYPE_NSEC,
-                ..
-            }
-        ));
-        assert_eq!(parsed.answers[1], a("example.local", [192, 0, 2, 1]));
+        assert_eq!(parsed.skipped, 1);
+        assert_eq!(parsed.answers, [a("example.local", [192, 0, 2, 1])]);
     }
 
     #[test]
     fn binary_txt_kept() {
-        let strings = vec![
-            b"key=\xff\x00bin".to_vec(),
-            Vec::new(),
-            b"=no key".to_vec(),
-            b"Flag".to_vec(),
-            b"empty=".to_vec(),
-            b"KEY=second".to_vec(),
+        let strings: [&[u8]; 6] = [
+            b"key=\xff\x00bin",
+            b"",
+            b"=no key",
+            b"Flag",
+            b"empty=",
+            b"KEY=second",
         ];
-        let record = Record::new(
+        let mut message = Message::default();
+        message.answers = vec![Record::new(
             name("x._oca._tcp.local"),
             4500,
-            RecordData::Txt(Txt::new(strings.clone())),
-        );
-        let message = Message {
-            answers: vec![record],
-            ..Message::default()
-        };
+            RecordData::Txt(txt(&strings)),
+        )];
         let parsed = Message::parse(&message.write().unwrap()).unwrap();
-        let RecordData::Txt(txt) = &parsed.answers[0].data else {
+        let RecordData::Txt(read) = &parsed.answers[0].data else {
             panic!();
         };
-        assert_eq!(txt.strings(), strings.as_slice());
+        assert!(read.strings().eq(strings.iter().copied()));
         // RFC 6763 §6.4: case ignored, the first wins, no key passed over.
-        assert_eq!(txt.get("Key"), Some(Some(&b"\xff\x00bin"[..])));
-        assert_eq!(txt.get("flag"), Some(None));
-        assert_eq!(txt.get("empty"), Some(Some(&b""[..])));
-        assert_eq!(txt.get(""), None);
-        assert_eq!(txt.get("absent"), None);
+        assert_eq!(read.get("Key"), Some(Some(&b"\xff\x00bin"[..])));
+        assert_eq!(read.get("flag"), Some(None));
+        assert_eq!(read.get("empty"), Some(Some(&b""[..])));
+        assert_eq!(read.get(""), None);
+        assert_eq!(read.get("absent"), None);
 
         // No strings at all is written as one empty string (RFC 6763
-        // §6.1), and read back as what is there.
-        let empty = Message {
-            answers: vec![Record::new(
-                name("x.local"),
-                1,
-                RecordData::Txt(Txt::default()),
-            )],
-            ..Message::default()
-        };
+        // §6.1), and read back as that.
+        let mut empty = Message::default();
+        empty.answers = vec![Record::new(
+            name("x.local"),
+            1,
+            RecordData::Txt(Txt::default()),
+        )];
         let bytes = empty.write().unwrap();
         assert_eq!(bytes[bytes.len() - 3..], [0, 1, 0]);
         let parsed = Message::parse(&bytes).unwrap();
-        assert_eq!(
-            parsed.answers[0].data,
-            RecordData::Txt(Txt::new(vec![vec![]]))
-        );
+        assert_eq!(parsed.answers[0].data, RecordData::Txt(txt(&[b""])));
         // Data of no bytes are read as that one empty string too.
         let mut zero = bytes.clone();
         zero.truncate(zero.len() - 3);
         zero.extend_from_slice(&[0, 0]);
         let parsed = Message::parse(&zero).unwrap();
-        assert_eq!(
-            parsed.answers[0].data,
-            RecordData::Txt(Txt::new(vec![vec![]]))
-        );
-        // A string of 256 bytes cannot be written.
-        let long = Message {
-            answers: vec![Record::new(
-                name("x.local"),
-                1,
-                RecordData::Txt(Txt::new(vec![vec![b'a'; 256]])),
-            )],
-            ..Message::default()
-        };
-        assert_eq!(long.write(), Err(Error::TooLarge));
+        assert_eq!(parsed.answers[0].data, RecordData::Txt(txt(&[b""])));
+        // A string of 256 bytes cannot be made.
+        assert_eq!(Txt::new([[b'a'; 256]]), Err(Error::TooLarge));
+        let mut long = Txt::default();
+        assert_eq!(long.push("k", Some(&[b'v'; 254])), Err(Error::TooLarge));
+        assert!(long.is_empty());
     }
 
     #[test]
@@ -1014,25 +1252,19 @@ mod tests {
             ),
             Ordering::Less
         );
-        // The name, TTL and cache-flush bit do not count.
-        let same = Record {
-            name: name("other.local"),
-            ttl: 1,
-            cache_flush: true,
-            ..later.clone()
-        };
+        // The name, TTL and cache-flush bit do not count, nor a top bit
+        // of the class field.
+        let mut same = later.clone();
+        same.name = name("other.local");
+        same.ttl = 1;
+        same.cache_flush = true;
+        same.class |= 0x8000;
         assert_eq!(same.canonical_cmp(&later), Ordering::Equal);
         // Class first, then type, then data.
-        let class_2 = Record {
-            class: 2,
-            ..earlier.clone()
-        };
+        let mut class_2 = earlier.clone();
+        class_2.class = 2;
         assert_eq!(class_2.canonical_cmp(&later), Ordering::Greater);
-        let txt = Record::new(
-            name("p.local"),
-            1,
-            RecordData::Txt(Txt::new(vec![vec![0xff]])),
-        );
+        let text = Record::new(name("p.local"), 1, RecordData::Txt(txt(&[b"\xff"])));
         let srv = Record::new(
             name("p.local"),
             1,
@@ -1043,65 +1275,51 @@ mod tests {
                 target: name("a.local"),
             },
         );
-        assert_eq!(srv.canonical_cmp(&txt), Ordering::Greater);
+        assert_eq!(srv.canonical_cmp(&text), Ordering::Greater);
         // A run of bytes that starts a longer one comes first.
-        let short = Record::new(
-            name("p.local"),
-            1,
-            RecordData::Txt(Txt::new(vec![b"ab".to_vec()])),
-        );
-        let long = Record::new(
-            name("p.local"),
-            1,
-            RecordData::Txt(Txt::new(vec![b"ab".to_vec(), Vec::new()])),
-        );
+        let short = Record::new(name("p.local"), 1, RecordData::Txt(txt(&[b"ab"])));
+        let long = Record::new(name("p.local"), 1, RecordData::Txt(txt(&[b"ab", b""])));
         assert_eq!(short.canonical_cmp(&long), Ordering::Less);
         // Names inside the data compare in full, as given: a record read
         // from a compressed message equals the one written, and case
         // counts.
-        let message = Message {
-            answers: vec![srv.clone(), a("a.local", [192, 0, 2, 1])],
-            ..Message::default()
-        };
+        let mut message = Message::default();
+        message.answers = vec![srv.clone(), a("a.local", [192, 0, 2, 1])];
         let bytes = message.write().unwrap();
         let read = Message::parse(&bytes).unwrap().answers.remove(0);
         assert_eq!(read.canonical_cmp(&srv), Ordering::Equal);
-        let upper = Record {
-            data: RecordData::Srv {
-                priority: 0,
-                weight: 0,
-                port: 1,
-                target: name("A.local"),
-            },
-            ..srv.clone()
+        let mut upper = srv.clone();
+        upper.data = RecordData::Srv {
+            priority: 0,
+            weight: 0,
+            port: 1,
+            target: name("A.local"),
         };
         assert_eq!(upper.canonical_cmp(&srv), Ordering::Less);
 
         // Sets (§8.2.1): sorted first, so order given does not matter...
         assert_eq!(
-            tiebreak(&[srv.clone(), txt.clone()], &[txt.clone(), srv.clone()]),
+            tiebreak(&[srv.clone(), text.clone()], &[text.clone(), srv.clone()]),
             Ordering::Equal
         );
         // ...the first pair to differ decides...
-        let srv_later = Record {
-            data: RecordData::Srv {
-                priority: 0,
-                weight: 0,
-                port: 2,
-                target: name("a.local"),
-            },
-            ..srv.clone()
+        let mut srv_later = srv.clone();
+        srv_later.data = RecordData::Srv {
+            priority: 0,
+            weight: 0,
+            port: 2,
+            target: name("a.local"),
         };
         assert_eq!(
-            tiebreak(&[txt.clone(), srv_later], &[srv.clone(), txt.clone()]),
+            tiebreak(&[text.clone(), srv_later], &[srv.clone(), text.clone()]),
             Ordering::Greater
         );
         // ...and with every pair the same, records left over win.
         assert_eq!(
-            tiebreak(core::slice::from_ref(&txt), &[txt.clone(), srv.clone()]),
+            tiebreak(core::slice::from_ref(&text), &[text.clone(), srv.clone()]),
             Ordering::Less
         );
-        assert_eq!(tiebreak(&[txt.clone(), srv], &[txt]), Ordering::Greater);
+        assert_eq!(tiebreak(&[text.clone(), srv], &[text]), Ordering::Greater);
     }
 
     #[test]
@@ -1110,22 +1328,16 @@ mod tests {
         assert!(Question::new(name("example.LOCAL"), TYPE_ANY).answered_by(&host));
         assert!(Question::new(name("example.local"), TYPE_A).answered_by(&host));
         assert!(!Question::new(name("example.local"), TYPE_AAAA).answered_by(&host));
-        let any_class = Question {
-            class: CLASS_ANY,
-            ..Question::new(name("example.local"), TYPE_A)
-        };
-        assert!(any_class.answered_by(&Record {
-            class: 3,
-            ..host.clone()
-        }));
-        assert!(
-            !Question::new(name("example.local"), TYPE_A).answered_by(&Record { class: 3, ..host })
-        );
+        let mut any_class = Question::new(name("example.local"), TYPE_A);
+        any_class.class = CLASS_ANY;
+        let mut chaos = host.clone();
+        chaos.class = 3;
+        assert!(any_class.answered_by(&chaos));
+        assert!(!Question::new(name("example.local"), TYPE_A).answered_by(&chaos));
 
-        let query = Message::query(vec![Question {
-            unicast_response: true,
-            ..Question::new(name("example.local"), TYPE_ANY)
-        }]);
+        let mut question = Question::new(name("example.local"), TYPE_ANY);
+        question.unicast_response = true;
+        let query = Message::query(vec![question]);
         let bytes = query.write().unwrap();
         assert_eq!(bytes[bytes.len() - 4..], [0, 255, 0x80, 1]);
         assert_eq!(Message::parse(&bytes).unwrap(), query);
@@ -1146,36 +1358,143 @@ mod tests {
 
     #[test]
     fn what_cannot_be_written_is_refused() {
-        let with = |record: Record| Message {
-            answers: vec![record],
-            ..Message::default()
+        let with = |record: Record| {
+            let mut message = Message::default();
+            message.answers = vec![record];
+            message.write()
         };
-        let long_label = Name(vec!["x".repeat(64)]);
-        assert_eq!(
-            with(Record::new(
-                long_label.clone(),
-                1,
-                RecordData::A(Ipv4Addr::LOCALHOST)
-            ))
-            .write(),
-            Err(Error::BadLabel)
-        );
-        assert_eq!(
-            with(Record::new(name("p.local"), 1, RecordData::Ptr(long_label))).write(),
-            Err(Error::BadLabel)
-        );
-        let long_name = Name(vec!["x".repeat(63); 4]);
-        assert_eq!(
-            with(Record::new(name("p.local"), 1, RecordData::Ptr(long_name))).write(),
-            Err(Error::NameTooLong)
-        );
         let big = RecordData::Other {
             record_type: 65280,
             data: vec![0; 65536],
         };
         assert_eq!(
-            with(Record::new(name("p.local"), 1, big)).write(),
+            with(Record::new(name("p.local"), 1, big)),
             Err(Error::TooLarge)
         );
+        // OPT goes only through `edns`.
+        let opt = RecordData::Other {
+            record_type: TYPE_OPT,
+            data: vec![],
+        };
+        assert_eq!(
+            with(Record::new(Name::root(), 1, opt)),
+            Err(Error::Unwritable)
+        );
+        // Data that may hold pointers into another message.
+        for record_type in [5, TYPE_SRV, TYPE_NSEC] {
+            let raw = RecordData::Other {
+                record_type,
+                data: vec![0xc0, 12],
+            };
+            assert_eq!(
+                with(Record::new(name("p.local"), 1, raw)),
+                Err(Error::Unwritable)
+            );
+        }
+        // A class with its top bit set: refused, not masked, for records
+        // and questions alike.
+        let mut flagged = a("p.local", [192, 0, 2, 1]);
+        flagged.class |= 0x8000;
+        assert_eq!(with(flagged), Err(Error::Unwritable));
+        let mut question = Question::new(name("p.local"), TYPE_A);
+        question.class = 0x8001;
+        assert_eq!(
+            Message::query(vec![question]).write(),
+            Err(Error::Unwritable)
+        );
+    }
+
+    #[test]
+    fn opt_is_one_in_the_additionals_and_owned_by_the_root() {
+        let mut message = Message::default();
+        let mut edns = Edns::new(4096);
+        edns.extended_rcode = 1;
+        edns.version = 0;
+        edns.flags = 0x8000;
+        edns.options = vec![0, 10, 0, 2, 0xab, 0xcd];
+        message.edns = Some(edns);
+        let bytes = message.write().unwrap();
+        assert_eq!(
+            bytes[12..],
+            [0, 0, 41, 0x10, 0, 1, 0, 0x80, 0, 0, 6, 0, 10, 0, 2, 0xab, 0xcd]
+        );
+        assert_eq!(Message::parse(&bytes).unwrap(), message);
+
+        let opt: [u8; 11] = [0, 0, 41, 2, 0, 0, 0, 0, 0, 0, 0];
+        let with = |counts: [u8; 3], records: &[&[u8]]| {
+            let mut bytes = vec![0, 0, 0, 0, 0, 0, 0, counts[0], 0, counts[1], 0, counts[2]];
+            for record in records {
+                bytes.extend_from_slice(record);
+            }
+            Message::parse(&bytes)
+        };
+        // In the additionals: read.
+        assert_eq!(with([0, 0, 1], &[&opt]).unwrap().edns, Some(Edns::new(512)));
+        // In the answers or the authorities: refused.
+        assert_eq!(with([1, 0, 0], &[&opt]), Err(Error::BadOpt));
+        assert_eq!(with([0, 1, 0], &[&opt]), Err(Error::BadOpt));
+        // Two: refused (RFC 6891 §6.1.1).
+        assert_eq!(with([0, 0, 2], &[&opt, &opt]), Err(Error::BadOpt));
+        // Owned by another name than the root: refused.
+        let owned: &[u8] = &[1, b'a', 0, 0, 41, 2, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(with([0, 0, 1], &[owned]), Err(Error::BadOpt));
+    }
+
+    #[test]
+    fn records_that_cannot_be_read_are_skipped_and_counted() {
+        let mut bytes = vec![0, 0, 0x84, 0, 0, 0, 0, 4, 0, 0, 0, 0];
+        // A pointer forward, from an owner name.
+        bytes.extend_from_slice(&[0xc0, 0xff, 0, 1, 0, 1, 0, 0, 0, 9, 0, 4, 192, 0, 2, 1]);
+        // A PTR whose name runs past its data.
+        bytes.extend_from_slice(&[1, b'a', 0, 0, 12, 0, 1, 0, 0, 0, 9, 0, 2, 1, b'b']);
+        // A TXT string overrunning its data.
+        bytes.extend_from_slice(&[0, 0, 16, 0, 1, 0, 0, 0, 9, 0, 2, 5, b'x']);
+        // And a good one.
+        bytes.extend_from_slice(&[1, b'c', 0, 0, 1, 0, 1, 0, 0, 0, 9, 0, 4, 192, 0, 2, 2]);
+        let message = Message::parse(&bytes).unwrap();
+        assert_eq!(message.skipped, 3);
+        assert_eq!(
+            message.answers,
+            [a("c", [192, 0, 2, 2])].map(|mut r| {
+                r.ttl = 9;
+                r
+            })
+        );
+        // Where a record ends cannot be found: the message fails.
+        let mut bytes = vec![0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        bytes.extend_from_slice(&[64, 0, 0, 1, 0, 1, 0, 0, 0, 9, 0, 0]);
+        assert_eq!(Message::parse(&bytes), Err(Error::BadLabel));
+    }
+
+    #[test]
+    fn the_limits_are_enforced() {
+        // Longer than a DNS message can be.
+        let mut long = vec![0; MAX_MESSAGE_LEN + 1];
+        long[2] = 0x84;
+        assert_eq!(Message::parse(&long), Err(Error::TooLarge));
+        assert!(Message::parse(&long[..MAX_MESSAGE_LEN]).is_ok());
+        // More entries than allowed, though the bytes would hold them.
+        let mut many = vec![0, 0, 0x84, 0, 0x04, 0x01, 0, 0, 0, 0, 0, 0];
+        many.extend_from_slice(&[0, 0, 1, 0, 1].repeat(1025));
+        assert_eq!(Message::parse(&many), Err(Error::TooLarge));
+        many[5] = 0x00;
+        assert_eq!(Message::parse(&many).unwrap().questions.len(), 1024);
+        // Labels: one name of 127 labels, then questions pointing at it.
+        let mut bytes = vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        for _ in 0..127 {
+            bytes.extend_from_slice(&[1, b'x']);
+        }
+        bytes.extend_from_slice(&[0, 0, 1, 0, 1]);
+        let questions = |bytes: &mut Vec<u8>, n: u16| {
+            bytes[4..6].copy_from_slice(&n.to_be_bytes());
+        };
+        // 271 bytes: 128 + 135 labels allowed; the name takes 127, one
+        // pointer to it 127 more, a second would pass.
+        bytes.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1]);
+        questions(&mut bytes, 2);
+        assert!(Message::parse(&bytes).is_ok());
+        bytes.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1]);
+        questions(&mut bytes, 3);
+        assert_eq!(Message::parse(&bytes), Err(Error::TooLarge));
     }
 }

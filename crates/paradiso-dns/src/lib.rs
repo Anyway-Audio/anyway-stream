@@ -11,16 +11,19 @@
 //!   other kept as its bytes ([`RecordData::Other`]); names compressed on
 //!   writing; [`Record::canonical_cmp`] and [`tiebreak`], the order
 //!   simultaneous probes are settled by (RFC 6762 §8.2).
-//! * [`wire`]: questions and the pointer, service, text and address
-//!   records, as `paradiso-proto` has always offered them (it re-exports
-//!   this module as `paradiso_proto::dns`).
+//! * [`wire`], legacy: questions and the pointer, service, text and
+//!   address records, as `paradiso-proto` has always offered them (it
+//!   re-exports this module as `paradiso_proto::dns`).
 //!
 //! Reading takes bytes from the network: every length, count and
 //! pointer is checked, a pointer may only lead back to an earlier name,
-//! nothing recurses, and room is made only for what the bytes can hold.
+//! nothing recurses, a record that cannot be read costs only itself, and
+//! what is set aside is bounded ([`MAX_MESSAGE_LEN`], [`MAX_ENTRIES`],
+//! [`LABEL_ALLOWANCE`]).
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 extern crate alloc;
 
@@ -29,8 +32,9 @@ mod name;
 pub mod wire;
 
 pub use message::{
-    tiebreak, Error, Message, Question, Record, RecordData, Txt, CLASS_ANY, CLASS_IN, TYPE_A,
-    TYPE_AAAA, TYPE_ANY, TYPE_NSEC, TYPE_PTR, TYPE_SRV, TYPE_TXT,
+    tiebreak, Edns, Error, Message, Question, Record, RecordData, Txt, CLASS_ANY, CLASS_IN,
+    LABEL_ALLOWANCE, MAX_ENTRIES, MAX_MESSAGE_LEN, TYPE_A, TYPE_AAAA, TYPE_ANY, TYPE_NSEC,
+    TYPE_OPT, TYPE_PTR, TYPE_SRV, TYPE_TXT,
 };
 pub use name::Name;
 pub use wire::{MULTICAST, PORT, SERVER_PORT};

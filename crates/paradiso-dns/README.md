@@ -19,10 +19,13 @@ What it holds now:
   §8.2 settles simultaneous probes by.
 - Reading is for bytes off the network: every length, count and pointer
   is checked, a compression pointer may only lead back to an earlier
-  name, names are held to 255 bytes, room is made only for what the
-  bytes can hold, nothing recurses, and the tests change every byte of a
-  sample response to every other value without a panic.
-- `wire`: questions and the pointer, service, text and address records,
+  name, nothing recurses, a record that cannot be read costs only
+  itself, and what is set aside is bounded (at most 65535 bytes read,
+  1024 questions and records, 128 labels plus one per two bytes; one
+  buffer per name). The tests change every byte of a sample response to
+  every other value without a panic, and count what hostile messages
+  make it set aside.
+- `wire`, legacy: questions and the pointer, service, text and address records,
   as `paradiso-proto` has offered them since its first release
   (`paradiso_proto::dns` is this module, re-exported), now read and
   written through `Message`.

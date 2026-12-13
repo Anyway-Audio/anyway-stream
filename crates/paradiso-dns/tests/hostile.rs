@@ -8,7 +8,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use paradiso_dns::{
-    wire, Error, Message, Name, Question, Record, RecordData, Txt, TYPE_A, TYPE_PTR,
+    wire, Edns, Error, Message, Name, Question, Record, RecordData, Txt, TYPE_A, TYPE_PTR,
 };
 
 /// A header announcing `answers` records, and nothing else.
@@ -114,6 +114,10 @@ fn counts_beyond_the_bytes_are_refused_before_room_is_made() {
         0, 0, 0x84, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
     ];
     bytes.extend_from_slice(&[0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
+    // Past MAX_ENTRIES: refused before anything else is looked at.
+    assert_eq!(refused(&bytes), Error::TooLarge);
+    // 1000 of them, each at least 11 bytes, in 23 bytes.
+    bytes[4..12].copy_from_slice(&[0, 0, 0x03, 0xe8, 0, 0, 0, 0]);
     assert_eq!(refused(&bytes), Error::Truncated);
     // One record more than the bytes can hold, even at 11 bytes each.
     let mut bytes = header(0, 3);
@@ -139,12 +143,14 @@ fn truncated_rdata_is_refused() {
     let mut bytes = header(0, 2);
     bytes.extend_from_slice(&[1, b'a', 0, 0, 12, 0, 1, 0, 0, 0, 9, 0, 2, 1, b'b']);
     bytes.extend_from_slice(&[0, 0, 1, 0, 1, 0, 0, 0, 9, 0, 4, 192, 0, 2, 1]);
-    assert_eq!(refused(&bytes), Error::BadRdata);
-    // An SRV whose target stops short of its data.
+    // Where the record ends is known, so only it is lost.
+    let message = Message::parse(&bytes).unwrap();
+    assert_eq!((message.answers.len(), message.skipped), (1, 1));
+    // An SRV whose target runs past its data.
     let mut bytes = header(0, 1);
-    bytes.extend_from_slice(&[1, b'a', 0, 0, 33, 0, 1, 0, 0, 0, 9, 0, 9]);
-    bytes.extend_from_slice(&[0, 0, 0, 0, 0, 80, 0, 0xaa, 0xbb]);
-    assert_eq!(refused(&bytes), Error::BadRdata);
+    bytes.extend_from_slice(&[1, b'a', 0, 0, 33, 0, 1, 0, 0, 0, 9, 0, 8]);
+    bytes.extend_from_slice(&[0, 0, 0, 0, 0, 80, 1, b'h', 0]);
+    assert_eq!(Message::parse(&bytes).unwrap().skipped, 1);
 }
 
 #[test]
@@ -153,38 +159,33 @@ fn a_txt_string_overrunning_its_rdata_is_refused() {
     let mut bytes = header(0, 1);
     bytes.extend_from_slice(&[1, b'a', 0, 0, 16, 0, 1, 0, 0, 0, 9, 0, 3, 5, b'k', b'=']);
     bytes.extend_from_slice(b"vwxyz");
-    assert_eq!(refused(&bytes), Error::BadRdata);
-    assert_eq!(wire::Message::parse(&bytes), Err(wire::DnsError::Truncated));
+    // The record is left out, and the message read.
+    let message = Message::parse(&bytes).unwrap();
+    assert_eq!((message.answers.len(), message.skipped), (0, 1));
+    assert_eq!(wire::Message::parse(&bytes).unwrap().records, []);
 }
 
 /// The old interface reads what the new one adds without failing.
 #[test]
 fn wire_reads_aaaa_and_nsec_as_other() {
-    let host = Name::new("example.local");
-    let message = Message {
-        response: true,
-        answers: vec![
-            Record::new(
-                host.clone(),
-                120,
-                RecordData::Aaaa(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
-            ),
-            Record::new(
-                host.clone(),
-                120,
-                RecordData::Nsec {
-                    next: host.clone(),
-                    types: vec![1],
-                },
-            ),
-            Record::new(
-                host.clone(),
-                120,
-                RecordData::A(Ipv4Addr::new(192, 0, 2, 1)),
-            ),
-        ],
-        ..Message::default()
-    };
+    let host = Name::new("example.local").unwrap();
+    let mut message = Message::response();
+    message.answers = vec![
+        Record::new(
+            host.clone(),
+            120,
+            RecordData::Aaaa(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+        ),
+        Record::new(
+            host.clone(),
+            120,
+            RecordData::Nsec {
+                next: host.clone(),
+                types: vec![1],
+            },
+        ),
+        Record::new(host, 120, RecordData::A(Ipv4Addr::new(192, 0, 2, 1))),
+    ];
     let old = wire::Message::parse(&message.write().unwrap()).unwrap();
     let data: Vec<_> = old.records.into_iter().map(|r| r.data).collect();
     assert_eq!(
@@ -197,74 +198,70 @@ fn wire_reads_aaaa_and_nsec_as_other() {
     );
 }
 
+fn flushing(mut record: Record) -> Record {
+    record.cache_flush = true;
+    record
+}
+
 /// The shape of a DNS-SD response as captured from a responder: a PTR
 /// answer, then SRV, TXT, A, AAAA and NSEC in the additionals, every name
 /// after the first compressed. Documentation names and addresses only.
 fn captured_shape() -> Vec<u8> {
-    let service = Name::new("_oca._tcp.local");
-    let instance = Name::instance("Amp. Left", &service);
-    let host = Name::new("example.local");
+    let service = Name::new("_oca._tcp.local").unwrap();
+    let instance = Name::instance("Amp. Left", &service).unwrap();
+    let host = Name::new("example.local").unwrap();
     let mut txt = Txt::default();
-    txt.push("txtvers", Some(b"1"));
-    txt.push("protovers", Some(b"1"));
-    txt.push("flag", None);
-    let flush = |record: Record| Record {
-        cache_flush: true,
-        ..record
-    };
-    Message {
-        response: true,
-        authoritative: true,
-        questions: vec![Question::new(service.clone(), TYPE_PTR)],
-        answers: vec![Record::new(
-            service,
-            4500,
-            RecordData::Ptr(instance.clone()),
-        )],
-        additionals: vec![
-            flush(Record::new(
-                instance.clone(),
-                120,
-                RecordData::Srv {
-                    priority: 0,
-                    weight: 0,
-                    port: 65000,
-                    target: host.clone(),
-                },
-            )),
-            flush(Record::new(instance.clone(), 4500, RecordData::Txt(txt))),
-            flush(Record::new(
-                host.clone(),
-                120,
-                RecordData::A(Ipv4Addr::new(192, 0, 2, 7)),
-            )),
-            flush(Record::new(
-                host.clone(),
-                120,
-                RecordData::Aaaa(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7)),
-            )),
-            flush(Record::new(
-                host.clone(),
-                120,
-                RecordData::Nsec {
-                    next: host,
-                    types: vec![TYPE_A, 28],
-                },
-            )),
-            flush(Record::new(
-                instance,
-                120,
-                RecordData::Other {
-                    record_type: 65280,
-                    data: vec![0xc0, 0x0c, 7],
-                },
-            )),
-        ],
-        udp_payload_size: Some(1440),
-        ..Message::default()
-    }
-    .write()
-    .unwrap()
+    txt.push("txtvers", Some(b"1")).unwrap();
+    txt.push("protovers", Some(b"1")).unwrap();
+    txt.push("flag", None).unwrap();
+    let mut message = Message::response();
+    message.questions = vec![Question::new(service.clone(), TYPE_PTR)];
+    message.answers = vec![Record::new(
+        service,
+        4500,
+        RecordData::Ptr(instance.clone()),
+    )];
+    message.additionals = vec![
+        flushing(Record::new(
+            instance.clone(),
+            120,
+            RecordData::Srv {
+                priority: 0,
+                weight: 0,
+                port: 65000,
+                target: host.clone(),
+            },
+        )),
+        flushing(Record::new(instance.clone(), 4500, RecordData::Txt(txt))),
+        flushing(Record::new(
+            host.clone(),
+            120,
+            RecordData::A(Ipv4Addr::new(192, 0, 2, 7)),
+        )),
+        flushing(Record::new(
+            host.clone(),
+            120,
+            RecordData::Aaaa(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7)),
+        )),
+        flushing(Record::new(
+            host.clone(),
+            120,
+            RecordData::Nsec {
+                next: host,
+                types: vec![TYPE_A, 28],
+            },
+        )),
+        flushing(Record::new(
+            instance,
+            120,
+            RecordData::Other {
+                record_type: 65280,
+                data: vec![0xc0, 0x0c, 7],
+            },
+        )),
+    ];
+    message.edns = Some(Edns::new(1440));
+    message.write().unwrap()
 }
 
 /// Whatever a reader makes of `bytes` it must not panic; what the new
@@ -273,12 +270,16 @@ fn check(bytes: &[u8]) -> bool {
     let _ = wire::Message::parse(bytes);
     match Message::parse(bytes) {
         Ok(message) => {
-            let again = message.write().expect("a message read can be written");
-            assert_eq!(
-                Message::parse(&again).as_ref(),
-                Ok(&message),
-                "{bytes:02x?}"
-            );
+            // Data kept as bytes that may point into this message is
+            // refused rather than written into another.
+            let again = match message.write() {
+                Err(Error::Unwritable) => return true,
+                written => written.expect("a message read can be written"),
+            };
+            // Skipped records are not written, so are not skipped again.
+            let mut expected = message.clone();
+            expected.skipped = 0;
+            assert_eq!(Message::parse(&again), Ok(expected), "{bytes:02x?}");
             true
         }
         Err(_) => false,
@@ -330,4 +331,47 @@ fn no_scatter_of_changes_panics() {
         let cut = bytes.len() - (next() as usize % 4) * (next() as usize % 16);
         check(&bytes[..cut]);
     }
+}
+
+/// An SRV with a byte of padding after its target, as the reader before
+/// this crate took it: both readers still do.
+#[test]
+fn srv_padding_is_tolerated() {
+    let mut bytes = header(0, 1);
+    bytes.extend_from_slice(&[1, b'a', 0, 0, 33, 0, 1, 0, 0, 0, 9, 0, 10]);
+    bytes.extend_from_slice(&[0, 0, 0, 0, 0, 80, 1, b'h', 0, 0]);
+    let old = wire::Message::parse(&bytes).unwrap();
+    assert!(
+        matches!(&old.records[0].data, wire::RecordData::Srv { port: 80, target, .. } if *target == wire::Name::new("h"))
+    );
+    let new = Message::parse(&bytes).unwrap();
+    assert!(matches!(
+        &new.answers[0].data,
+        RecordData::Srv { port: 80, .. }
+    ));
+}
+
+/// Two A records, the first owned by a name that is not UTF-8: the
+/// second is still read.
+#[test]
+fn a_bad_owner_name_costs_only_its_record() {
+    let mut bytes = header(0, 2);
+    bytes.extend_from_slice(&[1, 0xff, 0, 0, 1, 0, 1, 0, 0, 0, 9, 0, 4, 192, 0, 2, 1]);
+    bytes.extend_from_slice(&[1, b'b', 0, 0, 1, 0, 1, 0, 0, 0, 9, 0, 4, 192, 0, 2, 2]);
+    let message = Message::parse(&bytes).unwrap();
+    assert_eq!(
+        message.answers.last().unwrap().data,
+        RecordData::A(Ipv4Addr::new(192, 0, 2, 2))
+    );
+    // Its name is kept as its bytes; nothing was skipped.
+    assert_eq!(message.answers[0].name.first_label(), Some(&[0xff][..]));
+    assert_eq!(message.skipped, 0);
+    // A name that cannot be read at all (a pointer forward) costs only
+    // its record.
+    let mut bytes = header(0, 2);
+    bytes.extend_from_slice(&[0xc0, 0xf0, 0, 1, 0, 1, 0, 0, 0, 9, 0, 4, 192, 0, 2, 1]);
+    bytes.extend_from_slice(&[1, b'b', 0, 0, 1, 0, 1, 0, 0, 0, 9, 0, 4, 192, 0, 2, 2]);
+    let message = Message::parse(&bytes).unwrap();
+    assert_eq!((message.answers.len(), message.skipped), (1, 1));
+    assert_eq!(wire::Message::parse(&bytes).unwrap().records.len(), 1);
 }

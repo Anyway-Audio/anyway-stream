@@ -2,31 +2,37 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+//! **Legacy.** The interface `paradiso-proto` has always offered (it
+//! re-exports this module as `paradiso_proto::dns`), kept as it was, for
+//! the code that uses it. New code uses the crate's root:
+//! [`Message`](crate::Message) keeps the sections apart, keeps every
+//! record's data, reads more types and bounds what it sets aside.
+//!
 //! DNS messages (RFC 1035), as multicast DNS uses them (RFC 6762) and as
 //! an ordinary DNS server does, for finding services with DNS-SD
 //! (RFC 6763): questions, and the pointer, service, text and address
 //! records.
 //!
-//! This is the interface `paradiso-proto` has always offered (it
-//! re-exports this module as `paradiso_proto::dns`), kept as it was. It
-//! reads and writes through the crate's [`Message`](crate::Message),
-//! which keeps the sections apart, keeps every record's data and reads
-//! more types; new code should use that.
-//!
-//! Since moving onto it, reading here is stricter in three ways: a
-//! compression pointer must lead back to an earlier name (RFC 1035
-//! §4.1.4 says "a prior occurance"), a name of 256 bytes is refused (255
-//! is the limit, RFC 1035 §2.3.4), and a name inside a PTR or SRV record
-//! must end where the record's data do.
+//! Reading goes through the root's reader. It refuses what the reader
+//! before it took in these ways only: a compression pointer that does
+//! not lead back to an earlier name (RFC 1035 §4.1.4 says "a prior
+//! occurance") or that leads into the header; a name of 256 bytes (255
+//! is the limit, RFC 1035 §2.3.4); an OPT record outside the additional
+//! section, a second one, or one not owned by the root (RFC 6891
+//! §6.1.1); and a message past the root's limits
+//! ([`MAX_MESSAGE_LEN`](crate::MAX_MESSAGE_LEN),
+//! [`MAX_ENTRIES`](crate::MAX_ENTRIES),
+//! [`LABEL_ALLOWANCE`](crate::LABEL_ALLOWANCE)). It takes more than
+//! before in one way: a record whose owner name or data cannot be read is
+//! left out, where before the whole message was refused.
 
-use alloc::string::String;
+use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 use core::net::Ipv4Addr;
 
 use crate::message;
-use crate::name::Labels;
-pub use crate::name::Name;
 
 /// The UDP port multicast DNS uses.
 pub const PORT: u16 = 5353;
@@ -35,13 +41,19 @@ pub const SERVER_PORT: u16 = 53;
 /// The group multicast DNS uses.
 pub const MULTICAST: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 
+/// A host's address.
 pub const TYPE_A: u16 = message::TYPE_A;
+/// A pointer to another name.
 pub const TYPE_PTR: u16 = message::TYPE_PTR;
+/// Text strings.
 pub const TYPE_TXT: u16 = message::TYPE_TXT;
+/// Where a service instance is reached.
 pub const TYPE_SRV: u16 = message::TYPE_SRV;
 
+/// Why a message could not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DnsError {
+    /// The message ends before what it says it holds.
     Truncated,
     /// A name that points at itself, or is longer than names may be.
     BadName,
@@ -58,34 +70,104 @@ impl fmt::Display for DnsError {
 
 impl core::error::Error for DnsError {}
 
-impl From<message::Error> for DnsError {
-    fn from(error: message::Error) -> Self {
-        match error {
-            message::Error::Truncated | message::Error::BadRdata => DnsError::Truncated,
-            _ => DnsError::BadName,
-        }
+fn error(error: message::Error) -> DnsError {
+    match error {
+        message::Error::Truncated | message::Error::BadRdata => DnsError::Truncated,
+        _ => DnsError::BadName,
     }
 }
 
+/// A domain name as its labels, such as ["_rtsp", "_tcp", "local"]. A
+/// service instance's first label is free text and may hold spaces and
+/// dots. Names compare without regard to ASCII case, as DNS requires.
+#[derive(Debug, Clone, Default)]
+pub struct Name(pub Vec<String>);
+
+impl Name {
+    /// Splits text at its dots. For a name whose first label is free
+    /// text, use [`Name::instance`].
+    pub fn new(text: &str) -> Self {
+        Name(
+            text.split('.')
+                .filter(|label| !label.is_empty())
+                .map(str::to_string)
+                .collect(),
+        )
+    }
+
+    /// The name of an instance of a service: `instance` as one label,
+    /// whatever it contains, in front of `service`.
+    pub fn instance(instance: &str, service: &Name) -> Self {
+        let mut labels = vec![instance.to_string()];
+        labels.extend(service.0.iter().cloned());
+        Name(labels)
+    }
+
+    /// Whether this name is `parent` with exactly one label in front.
+    pub fn is_instance_of(&self, parent: &Name) -> bool {
+        self.0.len() == parent.0.len() + 1 && Name(self.0[1..].to_vec()) == *parent
+    }
+
+    fn to_root(&self) -> Option<crate::Name> {
+        crate::Name::from_labels(&self.0).ok()
+    }
+
+    fn from_root(name: crate::Name) -> Self {
+        Name(
+            name.labels()
+                .map(|label| String::from_utf8_lossy(label).into_owned())
+                .collect(),
+        )
+    }
+}
+
+impl PartialEq for Name {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self
+                .0
+                .iter()
+                .zip(&other.0)
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    }
+}
+
+impl Eq for Name {}
+
+impl fmt::Display for Name {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0.join("."))
+    }
+}
+
+/// A question.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Question {
+    /// The name asked about.
     pub name: Name,
+    /// The record type wanted.
     pub record_type: u16,
     /// Ask for the answer to be sent to the asker alone rather than to
     /// the group.
     pub unicast_response: bool,
 }
 
+/// What a record says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordData {
+    /// An address.
     A(Ipv4Addr),
     /// For DNS-SD: an instance of the service the record is named for.
     Ptr(Name),
     /// Where a service instance is reached.
     Srv {
+        /// Lower is tried first.
         priority: u16,
+        /// Among equal priorities, the share of choices.
         weight: u16,
+        /// The port.
         port: u16,
+        /// The host.
         target: Name,
     },
     /// The strings of a text record, usually `key=value`. Empty strings
@@ -96,20 +178,26 @@ pub enum RecordData {
     Other(u16),
 }
 
+/// A record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
+    /// The name the record is for.
     pub name: Name,
     /// Seconds the record may be kept. Zero withdraws it.
     pub ttl: u32,
     /// The record replaces any held under its name, rather than adding
     /// to them.
     pub cache_flush: bool,
+    /// What it says.
     pub data: RecordData,
 }
 
+/// A message.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Message {
+    /// The message's id.
     pub id: u16,
+    /// A response, rather than a query.
     pub response: bool,
     /// The answer did not fit and has been cut short. Ask again over TCP.
     pub truncated: bool,
@@ -119,6 +207,7 @@ pub struct Message {
     /// The largest UDP message the sender will accept, when it says.
     /// Without this a DNS server keeps its answers to 512 bytes.
     pub udp_payload_size: Option<u16>,
+    /// The questions.
     pub questions: Vec<Question>,
     /// Every record in the message. Multicast DNS puts records a reader
     /// will want next in the "additional" section, so the sections are
@@ -126,73 +215,62 @@ pub struct Message {
     pub records: Vec<Record>,
 }
 
-impl From<message::Record> for Record {
-    fn from(record: message::Record) -> Self {
-        let record_type = record.record_type();
-        let data = match record.data {
-            message::RecordData::A(address) => RecordData::A(address),
-            message::RecordData::Ptr(name) => RecordData::Ptr(name),
-            message::RecordData::Srv {
-                priority,
-                weight,
-                port,
-                target,
-            } => RecordData::Srv {
-                priority,
-                weight,
-                port,
-                target,
-            },
-            message::RecordData::Txt(txt) => RecordData::Txt(
-                txt.into_strings()
-                    .into_iter()
-                    .filter(|text| !text.is_empty())
-                    .map(|text| String::from_utf8_lossy(&text).into_owned())
-                    .collect(),
-            ),
-            _ => RecordData::Other(record_type),
-        };
-        Record {
-            name: record.name,
-            ttl: record.ttl,
-            cache_flush: record.cache_flush,
-            data,
-        }
+fn from_root(record: message::Record) -> Record {
+    let record_type = record.record_type();
+    let data = match record.data {
+        message::RecordData::A(address) => RecordData::A(address),
+        message::RecordData::Ptr(name) => RecordData::Ptr(Name::from_root(name)),
+        message::RecordData::Srv {
+            priority,
+            weight,
+            port,
+            target,
+        } => RecordData::Srv {
+            priority,
+            weight,
+            port,
+            target: Name::from_root(target),
+        },
+        message::RecordData::Txt(txt) => RecordData::Txt(
+            txt.strings()
+                .filter(|text| !text.is_empty())
+                .map(|text| String::from_utf8_lossy(text).into_owned())
+                .collect(),
+        ),
+        _ => RecordData::Other(record_type),
+    };
+    Record {
+        name: Name::from_root(record.name),
+        ttl: record.ttl,
+        cache_flush: record.cache_flush,
+        data,
     }
 }
 
-impl From<&Record> for message::Record {
-    fn from(record: &Record) -> Self {
-        let data = match &record.data {
-            RecordData::A(address) => message::RecordData::A(*address),
-            RecordData::Ptr(name) => message::RecordData::Ptr(name.clone()),
-            RecordData::Srv {
-                priority,
-                weight,
-                port,
-                target,
-            } => message::RecordData::Srv {
-                priority: *priority,
-                weight: *weight,
-                port: *port,
-                target: target.clone(),
-            },
-            RecordData::Txt(strings) => message::RecordData::Txt(message::Txt::new(
-                strings
-                    .iter()
-                    .map(|text| text.as_bytes().to_vec())
-                    .collect(),
-            )),
-            RecordData::Other(record_type) => message::RecordData::Other {
-                record_type: *record_type,
-                data: Vec::new(),
-            },
-        };
-        message::Record {
-            cache_flush: record.cache_flush,
-            ..message::Record::new(record.name.clone(), record.ttl, data)
-        }
-    }
+fn to_root(record: &Record) -> Option<message::Record> {
+    let data = match &record.data {
+        RecordData::A(address) => message::RecordData::A(*address),
+        RecordData::Ptr(name) => message::RecordData::Ptr(name.to_root()?),
+        RecordData::Srv {
+            priority,
+            weight,
+            port,
+            target,
+        } => message::RecordData::Srv {
+            priority: *priority,
+            weight: *weight,
+            port: *port,
+            target: target.to_root()?,
+        },
+        RecordData::Txt(strings) => message::RecordData::Txt(message::Txt::new(strings).ok()?),
+        RecordData::Other(record_type) => message::RecordData::Other {
+            record_type: *record_type,
+            data: Vec::new(),
+        },
+    };
+    let mut root = message::Record::new(record.name.to_root()?, record.ttl, data);
+    root.cache_flush = record.cache_flush;
+    Some(root)
 }
 
 impl Message {
@@ -211,19 +289,21 @@ impl Message {
         }
     }
 
+    /// Reads a message; see the module's documentation for what it
+    /// refuses.
     pub fn parse(buf: &[u8]) -> Result<Self, DnsError> {
-        let message = message::Message::parse_with(buf, Labels::Lossy)?;
+        let message = message::Message::parse(buf).map_err(error)?;
         Ok(Message {
             id: message.id,
             response: message.response,
             truncated: message.truncated,
             recursion_desired: message.recursion_desired,
-            udp_payload_size: message.udp_payload_size,
+            udp_payload_size: message.edns.map(|edns| edns.udp_payload_size),
             questions: message
                 .questions
                 .into_iter()
                 .map(|question| Question {
-                    name: question.name,
+                    name: Name::from_root(question.name),
                     record_type: question.record_type,
                     unicast_response: question.unicast_response,
                 })
@@ -233,7 +313,7 @@ impl Message {
                 .into_iter()
                 .chain(message.authorities)
                 .chain(message.additionals)
-                .map(Record::from)
+                .map(from_root)
                 .collect(),
         })
     }
@@ -242,26 +322,24 @@ impl Message {
     /// DNS allows. Records all go in the answer section, and names are
     /// written in full.
     pub fn write(&self) -> Option<Vec<u8>> {
-        message::Message {
+        let mut root = message::Message {
             id: self.id,
             response: self.response,
             authoritative: self.response,
             truncated: self.truncated,
             recursion_desired: self.recursion_desired,
-            udp_payload_size: self.udp_payload_size,
-            questions: self
-                .questions
-                .iter()
-                .map(|question| message::Question {
-                    unicast_response: question.unicast_response,
-                    ..message::Question::new(question.name.clone(), question.record_type)
-                })
-                .collect(),
-            answers: self.records.iter().map(message::Record::from).collect(),
+            edns: self.udp_payload_size.map(message::Edns::new),
             ..message::Message::default()
+        };
+        for question in &self.questions {
+            let mut asked = message::Question::new(question.name.to_root()?, question.record_type);
+            asked.unicast_response = question.unicast_response;
+            root.questions.push(asked);
         }
-        .write_with(false)
-        .ok()
+        for record in &self.records {
+            root.answers.push(to_root(record)?);
+        }
+        root.write_with(false).ok()
     }
 }
 
