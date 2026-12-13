@@ -19,6 +19,8 @@
 //! what [`OrdinaryClock::handle_message`] and [`OrdinaryClock::poll`]
 //! return, and report departures with [`OrdinaryClock::sent`].
 
+use std::collections::VecDeque;
+
 use paradiso_proto::ptp::{self, Announce, ClockIdentity, Header, Message, PortIdentity};
 
 use crate::clock::ClockModel;
@@ -56,6 +58,99 @@ const ACCURACY_UNKNOWN: u8 = 0xfe;
 const VARIANCE_UNKNOWN: u16 = 0xffff;
 /// timeSource INTERNAL_OSCILLATOR (1588-2008 Table 7; TO VERIFY).
 const TIME_SOURCE_INTERNAL_OSCILLATOR: u8 = 0xa0;
+
+/// The largest difference, between the time this clock was giving and the
+/// time of a master it has just locked to, that is closed by slewing rather
+/// than by stepping: 1 ms.
+///
+/// Why 1 ms: it is one packet time at AES67's default 48 samples per
+/// packet, and the jitter a receiver must already absorb. A sender whose
+/// timestamps are off by less than that still lands inside a receiver's
+/// buffer while the slew closes the gap, so its streams can carry on. Past
+/// it, a receiver would drop or misplace packets anyway, and the Paradiso
+/// bridge already resynchronises its line on any jump over 48 frames
+/// (1 ms at 48 kHz), so stepping at once, and saying so, costs nothing more.
+/// Two clocks that both followed one master, or a last resort seeded from
+/// an NTP-kept system clock, are usually well inside it; a free-running
+/// clock that never followed anything is far outside it.
+pub const SLEW_LIMIT_NS: i64 = 1_000_000;
+
+/// How fast a slew closes the difference, as a fraction of time: 100 parts
+/// per million, so the largest slew ([`SLEW_LIMIT_NS`]) takes 10 s.
+///
+/// Why 100 ppm: while slewing, the time given runs this much fast or slow
+/// against the master's, which to anything downstream looks like a clock a
+/// little off rate, of the order of an ordinary crystal's tolerance and a
+/// fifth of the largest drift [`crate::follower`] accepts from a master
+/// (500 ppm). Slower would leave streams off the master's time for
+/// minutes; much faster would look like a rate no real clock has.
+pub const SLEW_RATE: f64 = 100e-6;
+
+/// Events kept for [`OrdinaryClock::events`]; older ones are dropped.
+pub const EVENTS_KEPT: usize = 64;
+
+/// What happened to this clock, for hosts that must react: see
+/// [`OrdinaryClock::events`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PtpEvent {
+    /// This clock became the grandmaster. `carried_on`: it serves the time
+    /// it had been following, so nothing jumps; otherwise it serves its own
+    /// time (the seed given to [`OrdinaryClock::new`], or what it served
+    /// before), which also does not jump if it was giving that already.
+    Serving { carried_on: bool },
+    /// A master qualified and is now followed. Its time is not known until
+    /// [`PtpEvent::Locked`]; meanwhile [`OrdinaryClock::clock`] gives none,
+    /// and hosts carry on with the last model they had.
+    Following { grandmaster: ClockIdentity },
+    /// The followed master's time is now given. If a time was given
+    /// before, a [`PtpEvent::Slewing`] or [`PtpEvent::TimeStepped`] comes
+    /// just before this, saying how the two met.
+    Locked { grandmaster: ClockIdentity },
+    /// The master followed went quiet for the receipt time-out.
+    MasterLost { grandmaster: ClockIdentity },
+    /// The new master's time differs from the time given before by `by_ns`
+    /// (new minus old), at most [`SLEW_LIMIT_NS`]. The time given starts
+    /// where it was and moves to the master's at [`SLEW_RATE`], arriving
+    /// after `duration_ns`. Nothing jumps and the generation is unchanged:
+    /// running sends and receives carry on.
+    Slewing { by_ns: i64, duration_ns: i64 },
+    /// The time given jumped by `by_ns` (new minus old), more than
+    /// [`SLEW_LIMIT_NS`], and [`ClockStatus::generation`] went up by one.
+    /// Running sends and receives must resynchronise to the new time.
+    TimeStepped { by_ns: i64 },
+}
+
+/// An event, when it happened (local time), and its number. Numbers start
+/// at 1 and go up by one per event, so a gap means events were missed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timed {
+    pub at_local_ns: i64,
+    pub sequence: u64,
+    pub event: PtpEvent,
+}
+
+/// A slew in progress: the time given is the followed time less `by_ns`,
+/// closing at [`SLEW_RATE`] from `start_ns`.
+#[derive(Debug, Clone, Copy)]
+struct Slew {
+    start_ns: i64,
+    by_ns: i64,
+}
+
+impl Slew {
+    fn apply(&self, followed: ClockModel) -> ClockModel {
+        ClockModel {
+            local_ref: self.start_ns,
+            ptp_ref: followed.ptp_ns(self.start_ns) - self.by_ns,
+            drift: followed.drift + self.by_ns.signum() as f64 * SLEW_RATE,
+        }
+    }
+
+    fn done(&self, now_ns: i64) -> bool {
+        (now_ns - self.start_ns) as f64 * SLEW_RATE >= self.by_ns.abs() as f64
+    }
+}
 
 /// priority1 and priority2 of a clock of last resort: the largest, so that
 /// any clock that is configured at all outranks it.
@@ -146,6 +241,10 @@ pub struct ClockStatus {
     pub identity: ClockIdentity,
     /// State of the following side; meaningful when `role` is `Follower`.
     pub follower: Status,
+    /// Goes up by one each time the time given steps
+    /// ([`PtpEvent::TimeStepped`]), and at no other time: not on a slew,
+    /// not on a change of grandmaster that carries the time on. Starts at 0.
+    pub generation: u64,
 }
 
 impl ClockStatus {
@@ -177,6 +276,16 @@ pub struct OrdinaryClock {
     own_time: ClockModel,
     /// The last time followed, to carry on from when taking over.
     followed_time: Option<ClockModel>,
+    /// The last time given by [`OrdinaryClock::clock`], and whether it is
+    /// giving one now.
+    given: Option<ClockModel>,
+    giving: bool,
+    slew: Option<Slew>,
+    generation: u64,
+    /// The master and grandmaster followed when last looked at.
+    seen_master: Option<(PortIdentity, ClockIdentity)>,
+    events: VecDeque<Timed>,
+    event_sequence: u64,
     listen_until: Option<i64>,
     next_announce: i64,
     next_sync: i64,
@@ -195,6 +304,13 @@ impl OrdinaryClock {
             role: Role::Listening,
             own_time,
             followed_time: None,
+            given: None,
+            giving: false,
+            slew: None,
+            generation: 0,
+            seen_master: None,
+            events: VecDeque::new(),
+            event_sequence: 0,
             listen_until: None,
             next_announce: 0,
             next_sync: 0,
@@ -276,6 +392,7 @@ impl OrdinaryClock {
     }
 
     fn update_role(&mut self, now_ns: i64) {
+        let before = self.role;
         let following = self.follower.status().state != LockState::NoMaster;
         let role = if following {
             Role::Follower
@@ -289,16 +406,101 @@ impl OrdinaryClock {
                 Role::Master
             }
         };
+        let mut carried_on = false;
         if role == Role::Master && self.role != Role::Master {
             // Carry on from the time that was being followed, if any, so
             // nothing downstream sees a jump.
             if let Some(time) = self.followed_time.take() {
                 self.own_time = time;
+                carried_on = true;
             }
             self.next_announce = now_ns;
             self.next_sync = now_ns;
         }
         self.role = role;
+        self.observe(now_ns, before, carried_on);
+    }
+
+    fn push(&mut self, at_local_ns: i64, event: PtpEvent) {
+        self.event_sequence += 1;
+        if self.events.len() >= EVENTS_KEPT {
+            self.events.pop_front();
+        }
+        self.events.push_back(Timed {
+            at_local_ns,
+            sequence: self.event_sequence,
+            event,
+        });
+    }
+
+    /// Turns what changed since the last look into events, and decides how
+    /// a newly locked time meets the one given before.
+    fn observe(&mut self, now_ns: i64, before: Role, carried_on: bool) {
+        let status = self.follower.status();
+        let master = status.master.zip(status.grandmaster);
+        if master != self.seen_master {
+            if let (Some((_, grandmaster)), None) = (self.seen_master, master) {
+                self.push(now_ns, PtpEvent::MasterLost { grandmaster });
+            }
+            if let Some((_, grandmaster)) = master {
+                self.push(now_ns, PtpEvent::Following { grandmaster });
+            }
+            self.seen_master = master;
+        }
+        if self.role == Role::Master && before != Role::Master {
+            self.push(now_ns, PtpEvent::Serving { carried_on });
+        }
+
+        if self.slew.is_some_and(|slew| slew.done(now_ns)) || self.clock().is_none() {
+            self.slew = None;
+        }
+        let now_giving = self.clock();
+        if let (false, Some(model), Some(given)) = (self.giving, now_giving, self.given) {
+            let by_ns = model.ptp_ns(now_ns) - given.ptp_ns(now_ns);
+            let following = self.role == Role::Follower;
+            if by_ns.abs() > SLEW_LIMIT_NS {
+                self.generation += 1;
+                self.push(now_ns, PtpEvent::TimeStepped { by_ns });
+            } else if following && by_ns != 0 {
+                // A served time is never slewed: it already continues the
+                // time given, so this is only a followed one.
+                self.slew = Some(Slew {
+                    start_ns: now_ns,
+                    by_ns,
+                });
+                let duration_ns = (by_ns.abs() as f64 / SLEW_RATE).round() as i64;
+                self.push(now_ns, PtpEvent::Slewing { by_ns, duration_ns });
+            }
+        }
+        if let (false, Some(_), Role::Follower) = (self.giving, now_giving, self.role) {
+            if let Some(grandmaster) = status.grandmaster {
+                self.push(now_ns, PtpEvent::Locked { grandmaster });
+            }
+        }
+        let now_giving = self.clock();
+        if now_giving.is_some() {
+            self.given = now_giving;
+        }
+        self.giving = now_giving.is_some();
+    }
+
+    /// The events since `*cursor`, oldest first, and moves `*cursor` past
+    /// them. Start a cursor at 0 to read every event still kept. Each
+    /// reader keeps its own cursor, so any number of readers see every
+    /// event once. Only the last [`EVENTS_KEPT`] are kept: a reader that
+    /// falls further behind misses the oldest, which shows as a gap in
+    /// [`Timed::sequence`]. Never fails.
+    pub fn events(&self, cursor: &mut u64) -> Vec<Timed> {
+        let out: Vec<Timed> = self
+            .events
+            .iter()
+            .filter(|timed| timed.sequence > *cursor)
+            .copied()
+            .collect();
+        if let Some(last) = out.last() {
+            *cursor = last.sequence;
+        }
+        out
     }
 
     /// Returns what is due to be sent. Call every few milliseconds.
@@ -313,7 +515,16 @@ impl OrdinaryClock {
             });
         }
         if self.follower.locked() {
-            self.followed_time = self.follower.clock();
+            // What is being given, so that taking over continues it; if a
+            // slew is under way it stops where it is.
+            self.followed_time = self.follower.clock().map(|followed| {
+                let given = self.slew.map_or(followed, |slew| slew.apply(followed));
+                ClockModel {
+                    local_ref: now_ns,
+                    ptp_ref: given.ptp_ns(now_ns),
+                    drift: followed.drift,
+                }
+            });
         }
         self.update_role(now_ns);
         if self.role != Role::Master {
@@ -384,11 +595,18 @@ impl OrdinaryClock {
     }
 
     /// The map from local time to PTP time: this clock's own when master,
-    /// the followed clock's once locked, otherwise nothing.
+    /// the followed clock's once locked, otherwise nothing. While a slew is
+    /// under way ([`PtpEvent::Slewing`]) it is the followed clock's less
+    /// what is left of the slew; ask again at least every few milliseconds
+    /// (each [`OrdinaryClock::poll`]), as a model kept past the slew's end
+    /// overshoots at [`SLEW_RATE`].
     pub fn clock(&self) -> Option<ClockModel> {
         match self.role {
             Role::Master => Some(self.own_time),
-            Role::Follower if self.follower.locked() => self.follower.clock(),
+            Role::Follower if self.follower.locked() => {
+                let followed = self.follower.clock()?;
+                Some(self.slew.map_or(followed, |slew| slew.apply(followed)))
+            }
             _ => None,
         }
     }
@@ -398,6 +616,7 @@ impl OrdinaryClock {
             role: self.role,
             identity: self.config.identity.clock,
             follower: self.follower.status(),
+            generation: self.generation,
         }
     }
 }
@@ -666,6 +885,223 @@ mod tests {
             (network.role(0), network.role(1)),
             (Role::Follower, Role::Master)
         );
+    }
+
+    /// Every event the clock has, from the start.
+    fn all_events(clock: &OrdinaryClock) -> Vec<PtpEvent> {
+        let mut cursor = 0;
+        clock
+            .events(&mut cursor)
+            .into_iter()
+            .map(|t| t.event)
+            .collect()
+    }
+
+    fn ns_clock(last: u8, priority1: u8, epoch_ns: i64) -> OrdinaryClock {
+        OrdinaryClock::new(
+            config(last, true, priority1),
+            ClockModel::fixed(0, epoch_ns),
+        )
+    }
+
+    /// Runs `seconds`, and returns the largest jump, in the time clock
+    /// `index` gives, from one tick to the next; while it gives none,
+    /// the last model it gave is held, as a host would.
+    fn run_watching(network: &mut Network, index: usize, seconds: f64) -> i64 {
+        let mut held: Option<ClockModel> = network.clocks[index].clock();
+        let mut largest = 0i64;
+        let until = network.now + (seconds * 1e9) as i64;
+        while network.now < until {
+            network.run(TICK_NS as f64 / 1e9);
+            if let Some(model) = network.clocks[index].clock() {
+                if let Some(before) = held {
+                    let jump = model.ptp_ns(network.now) - before.ptp_ns(network.now);
+                    if jump.abs() > largest.abs() {
+                        largest = jump;
+                    }
+                }
+                held = Some(model);
+            }
+        }
+        largest
+    }
+
+    #[test]
+    fn serving_from_a_seed_continues_it_exactly() {
+        let seed = ClockModel {
+            local_ref: 123_456_789,
+            ptp_ref: 1_797_000_000_123_000_000,
+            drift: 12e-6,
+        };
+        let mut network = Network::new(vec![OrdinaryClock::new(
+            ClockConfig::last_resort(0, identity(1), false),
+            seed,
+        )]);
+        network.run(5.0);
+        assert_eq!(network.role(0), Role::Master);
+        // The seed itself, not a copy rebased somewhere.
+        assert_eq!(network.clocks[0].clock(), Some(seed));
+        assert_eq!(network.time(0), seed.ptp_ns(network.now));
+        assert_eq!(network.clocks[0].status().generation, 0);
+        assert_eq!(
+            all_events(&network.clocks[0]),
+            vec![PtpEvent::Serving { carried_on: false }]
+        );
+    }
+
+    #[test]
+    fn yielding_emits_one_time_step_of_the_true_size() {
+        // A last resort serving 1,000 s; a better master at 5,000 s joins.
+        let last_resort = OrdinaryClock::new(
+            ClockConfig::last_resort(0, identity(1), false),
+            ClockModel::fixed(0, 1_000_000_000_000),
+        );
+        let mut network = Network::new(vec![last_resort, clock(2, true, 100, 5_000)]);
+        network.running[1] = false;
+        network.run(5.0);
+        network.running[1] = true;
+        let jump = run_watching(&mut network, 0, 15.0);
+        assert_eq!(network.role(0), Role::Follower);
+
+        let events = all_events(&network.clocks[0]);
+        let steps: Vec<i64> = events
+            .iter()
+            .filter_map(|e| match e {
+                PtpEvent::TimeStepped { by_ns } => Some(*by_ns),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(steps.len(), 1, "{events:?}");
+        let true_size = 4_000_000_000_000;
+        assert!((steps[0] - true_size).abs() < 1_000, "step {}", steps[0]);
+        // The step reported is the one the time given actually took.
+        assert!((jump - steps[0]).abs() < 1_000, "jump {jump}");
+        assert_eq!(network.clocks[0].status().generation, 1);
+        let grandmaster = identity(2).clock;
+        assert_eq!(
+            events,
+            vec![
+                PtpEvent::Serving { carried_on: false },
+                PtpEvent::Following { grandmaster },
+                PtpEvent::TimeStepped { by_ns: steps[0] },
+                PtpEvent::Locked { grandmaster },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_yield_within_the_slew_limit_slews_and_beyond_it_steps() {
+        let master_epoch = 5_000_000_000_000;
+        for (offset_ns, slews) in [
+            (SLEW_LIMIT_NS - 100_000, true),
+            (-(SLEW_LIMIT_NS - 100_000), true),
+            (SLEW_LIMIT_NS + 100_000, false),
+            (-(SLEW_LIMIT_NS + 100_000), false),
+        ] {
+            // The last resort runs `offset_ns` behind the better master.
+            let last_resort = OrdinaryClock::new(
+                ClockConfig::last_resort(0, identity(1), false),
+                ClockModel::fixed(0, master_epoch - offset_ns),
+            );
+            let mut network = Network::new(vec![last_resort, ns_clock(2, 100, master_epoch)]);
+            network.running[1] = false;
+            network.run(5.0);
+            network.running[1] = true;
+            let jump = run_watching(&mut network, 0, 20.0);
+            assert_eq!(network.role(0), Role::Follower);
+            let events = all_events(&network.clocks[0]);
+            let status = network.clocks[0].status();
+            if slews {
+                let by = events
+                    .iter()
+                    .find_map(|e| match e {
+                        PtpEvent::Slewing { by_ns, duration_ns } => Some((*by_ns, *duration_ns)),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("offset {offset_ns}: {events:?}"));
+                assert!((by.0 - offset_ns).abs() < 1_000, "slew {by:?}");
+                assert!((by.1 - (offset_ns.abs() as f64 / SLEW_RATE) as i64).abs() < 20_000_000);
+                assert!(!events
+                    .iter()
+                    .any(|e| matches!(e, PtpEvent::TimeStepped { .. })));
+                assert_eq!(status.generation, 0);
+                // No jump, ever, in the time given: it moves at SLEW_RATE.
+                assert!(jump.abs() < 1_000, "offset {offset_ns}: jump {jump}");
+            } else {
+                assert!(!events.iter().any(|e| matches!(e, PtpEvent::Slewing { .. })));
+                let step = events
+                    .iter()
+                    .find_map(|e| match e {
+                        PtpEvent::TimeStepped { by_ns } => Some(*by_ns),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("offset {offset_ns}: {events:?}"));
+                assert!((step - jump).abs() < 1_000, "step {step}, jump {jump}");
+                assert!(
+                    (jump - offset_ns).abs() < 1_000,
+                    "offset {offset_ns}: jump {jump}"
+                );
+                assert_eq!(status.generation, 1);
+            }
+            // Either way it ends on the master's time.
+            assert!(
+                (network.time(0) - network.time(1)).abs() < 100,
+                "offset {offset_ns}: {} ns apart",
+                network.time(0) - network.time(1)
+            );
+        }
+    }
+
+    #[test]
+    fn retaking_after_the_better_master_leaves_carries_its_time() {
+        let last_resort = OrdinaryClock::new(
+            ClockConfig::last_resort(0, identity(1), false),
+            ClockModel::fixed(0, 1_000_000_000_000),
+        );
+        let mut network = Network::new(vec![last_resort, clock(2, true, 100, 5_000)]);
+        network.running[1] = false;
+        network.run(5.0);
+        network.running[1] = true;
+        network.run(10.0);
+        assert_eq!(network.role(0), Role::Follower);
+
+        network.running[1] = false;
+        let jump = run_watching(&mut network, 0, 5.0);
+        assert_eq!(network.role(0), Role::Master);
+        let better_time = 5_000_000_000_000 + network.now;
+        assert!(
+            (network.time(0) - better_time).abs() < 200,
+            "{} ns off",
+            network.time(0) - better_time
+        );
+        assert!(jump.abs() < 200, "jump {jump}");
+        let grandmaster = identity(2).clock;
+        let events = all_events(&network.clocks[0]);
+        assert_eq!(
+            events[events.len() - 2..],
+            [
+                PtpEvent::MasterLost { grandmaster },
+                PtpEvent::Serving { carried_on: true },
+            ]
+        );
+        // Taking over carried the time on: no second step.
+        assert_eq!(network.clocks[0].status().generation, 1);
+    }
+
+    #[test]
+    fn events_are_numbered_and_read_once_per_cursor() {
+        let mut network = Network::new(vec![clock(1, true, 200, 1_000)]);
+        network.run(5.0);
+        let mut cursor = 0;
+        let first = network.clocks[0].events(&mut cursor);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].sequence, 1);
+        assert_eq!(first[0].at_local_ns, LISTEN_NS);
+        assert_eq!(cursor, 1);
+        assert!(network.clocks[0].events(&mut cursor).is_empty());
+        // Another reader with its own cursor sees the same.
+        let mut other = 0;
+        assert_eq!(network.clocks[0].events(&mut other), first);
     }
 
     #[test]
