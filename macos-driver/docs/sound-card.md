@@ -181,10 +181,8 @@ paradiso-card loop running, `channels 64 64` at 8 s, `channels 2 2` at 18 s):
 1,216 zero (the first round trip); input frames missing 0 at 1 s and 0 at
 the end; the owner's input lead never below 91 frames.
 
-**One hour (the controller's run, to be filled in):** `____` callbacks, longest
-gap `____` ms; frames exact `____`, wrong `____`, zero `____`; input frames missing at
-1 s `____` and at the end `____`. Command: as for five minutes with
-`--seconds 3600 --every 60`.
+**One hour: not run yet** (set aside by Chase on 2026-12-12). Command: as for
+five minutes with `--seconds 3600 --every 60`.
 
 ## What failed
 
@@ -223,7 +221,7 @@ gap `____` ms; frames exact `____`, wrong `____`, zero `____`; input frames miss
   (sudo); not done. To check: `paradiso-card channels 64 64`, then
   `sudo killall coreaudiod`, then `paradiso-card status` and `system_profiler`; then
   return to 2 2.
-- The one-hour run (above, by the controller).
+- The one-hour run (above).
 - Any other sample rate; a clock from a real network; two owners; a Mach
   service.
 - Programs other than the bench.
