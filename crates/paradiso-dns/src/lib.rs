@@ -27,6 +27,7 @@
 
 extern crate alloc;
 
+pub mod browser;
 mod message;
 mod name;
 pub mod wire;
