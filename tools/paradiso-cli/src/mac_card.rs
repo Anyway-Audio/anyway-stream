@@ -1549,6 +1549,25 @@ mod tests {
     };
 
     #[test]
+    fn whole_24_bit_steps_survive_l24_bit_for_bit() {
+        // The bench's --steps24 signal (k / 2^23, 1 <= |k| <= 838) through
+        // a send's encoding and a receive's decoding.
+        use paradiso::proto::pcm::{decode_f32, encode_f32, Encoding};
+        let samples: Vec<f32> = (-838i32..=838)
+            .filter(|k| *k != 0)
+            .map(|k| k as f32 / 8_388_608.0)
+            .collect();
+        let mut bytes = vec![0u8; samples.len() * 3];
+        assert_eq!(encode_f32(Encoding::L24, &samples, &mut bytes), bytes.len());
+        let mut back = vec![1.0f32; samples.len()];
+        assert_eq!(decode_f32(Encoding::L24, &bytes, &mut back), samples.len());
+        for (a, b) in samples.iter().zip(&back) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        assert!(samples.iter().all(|s| s.abs() <= 1e-4));
+    }
+
+    #[test]
     fn local_time_becomes_host_ticks_exactly() {
         // Apple silicon: 125/3 ns a tick.
         assert_eq!(ns_to_ticks(0, (125, 3)), 0);
