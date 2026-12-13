@@ -289,6 +289,9 @@ fn check(script: impl Fn(u32) -> Script) -> Vec<(u32, Outcome)> {
             let silent: u64 = outcome.runs.iter().map(|r| r.frames).sum::<u64>()
                 + c.open.map_or(0, |open| open.frames);
             assert_eq!(silent, c.silent_frames, "{at}");
+            // One playout on the ring: what it says came late is what the
+            // receiver found late.
+            assert_eq!(c.arrived_late_frames, outcome.receive.late_frames, "{at}");
         }
         // Not a frame's difference between block sizes.
         let first = &outcomes[0];
@@ -382,7 +385,7 @@ fn an_outage_of_lost_packets_is_reported_exactly_at_every_block_size() {
                     run.frames
                 );
             }
-            assert_eq!(run.cause, SilenceCause::Lost, "{at}");
+            assert_eq!(run.cause, SilenceCause::Missing, "{at}");
             assert_eq!(run.late_frames, 0, "{at}");
             // What was reported before: frames read before they came,
             // reads overlapping. It misses a short outage altogether (its
@@ -393,7 +396,7 @@ fn an_outage_of_lost_packets_is_reported_exactly_at_every_block_size() {
                 1300 => assert!(outcome.underruns > run.frames, "{at}"),
                 _ => {}
             }
-            assert_eq!(run.lost_frames, run.media_frames, "{at}");
+            assert_eq!(run.missing_frames, run.media_frames, "{at}");
             let r = outcome.receive;
             assert_eq!((r.lost, r.late, r.restarts()), (ms as u64, 0, 0), "{at}");
             assert_eq!(outcome.legacy.lost, ms as u64, "{at}");
@@ -442,13 +445,17 @@ fn late_packets_play_as_silence_with_none_lost() {
             }
             assert_eq!(run.cause, SilenceCause::Late, "{at}");
             if ms <= 300 {
-                assert_eq!(run.lost_frames, 0, "{at}");
+                assert_eq!(run.missing_frames, 0, "{at}");
                 assert_eq!(run.late_frames, run.media_frames, "{at}");
             } else {
                 // Longer than the ring holds (0.68 s): its oldest frames
                 // were overwritten before it ended.
                 assert!(run.late_frames > 0 && run.late_frames < 32_768, "{at}");
-                assert_eq!(run.late_frames + run.lost_frames, run.media_frames, "{at}");
+                assert_eq!(
+                    run.late_frames + run.missing_frames,
+                    run.media_frames,
+                    "{at}"
+                );
             }
             let r = outcome.receive;
             assert_eq!((r.lost, r.restarts(), r.too_late), (0, 0, 0), "{at}");
@@ -458,6 +465,34 @@ fn late_packets_play_as_silence_with_none_lost() {
             assert_eq!(r.late, late, "{at}");
             assert_eq!(r.late_frames, (played - from) as u64, "{at}");
         }
+    }
+}
+
+#[test]
+fn a_packet_that_comes_after_its_run_has_ended_was_missing_then_late() {
+    // 40 ms late: 10 ms after its audio was due, and after the audio
+    // after it had played.
+    for (device_rate, outcome) in check(|_| {
+        let mut script = Script::steady(2.5);
+        let index = script.index_of(1000 * PACKET);
+        script.packets[index].arrival_s += 0.040;
+        script
+    }) {
+        let at = format!("{device_rate} Hz");
+        let [run] = outcome.runs[..] else {
+            panic!("{at}: {:?}", outcome.runs)
+        };
+        // As known when the run ended: not there.
+        assert_eq!(run.cause, SilenceCause::Missing, "{at}");
+        assert_eq!(run.late_frames, 0, "{at}");
+        assert_eq!(run.missing_frames, run.media_frames, "{at}");
+        if device_rate == RATE {
+            assert_eq!((run.frames, run.media_frames), (48, 48), "{at}");
+        }
+        // And then it came.
+        let r = outcome.receive;
+        assert_eq!((r.lost, r.late, r.late_frames), (0, 1, 48), "{at}");
+        assert_eq!(outcome.counts.arrived_late_frames, 48, "{at}");
     }
 }
 
@@ -675,6 +710,90 @@ fn a_stream_not_started_and_one_that_stops_say_so() {
             assert_eq!(
                 counts.silent_frames_for(SilenceCause::Stopped),
                 stopped.frames
+            );
+        }
+    }
+}
+
+/// A sender that pauses 300 ms and comes back with its sequence numbers
+/// in order and its timestamps those of now, played 500 ms behind: the
+/// restart is known before the silence begins, at every output rate and
+/// block size. It pauses 1.001 s in, off the 1/300 s grid on which 44.1
+/// and 48 kHz frames line up.
+#[test]
+fn a_restart_known_before_its_silence_is_a_restart_at_every_rate() {
+    const DELAY_S: f64 = 0.5;
+    for device_rate in [44_100, 48_000, 88_200, 96_000] {
+        // Where the read grid falls against the end of the old stream:
+        // at 44.1 kHz it steps over a frame in eleven.
+        let cases = [1usize, 32, 512, 4096].into_iter().flat_map(|block| {
+            let phases = if block < 512 { 2 } else { 10 };
+            (0..phases).map(move |i| (block, i as f64 / phases as f64))
+        });
+        for (block, phase) in cases {
+            let at = format!("{device_rate} Hz, {block}-frame blocks, phase {phase}");
+            let script = Script::steady(2.0).restart(1001, 300, |p| {
+                p.sequence = p.sequence.wrapping_sub(300);
+            });
+            let mut receiver = Receiver::new(ReceiverConfig {
+                payload_type: 97,
+                encoding: Encoding::L24,
+                channels: 1,
+                sample_rate: RATE,
+                capacity_frames: 48_000,
+            });
+            let mut reader = receiver.reader();
+            let mut playout = Playout::new(1, RATE, device_rate);
+            let log = playout.delivery();
+            let mut cursor = log.cursor();
+            let lead_s = block as f64 / device_rate as f64 + 0.001;
+            let mut bytes = Vec::new();
+            let mut next = 0;
+            let blocks = ((1.9 - START_S) * device_rate as f64) as u64 / block as u64;
+            let mut out = vec![0f32; block];
+            let mut runs = Vec::new();
+            for n in 0..blocks {
+                let play = play_s(n * block as u64, device_rate);
+                while next < script.packets.len() && script.packets[next].arrival_s <= play - lead_s
+                {
+                    let p = &script.packets[next];
+                    Packetizer::new(97, Encoding::L24, 1, p.ssrc, p.sequence).packet(
+                        FIRST.wrapping_add(p.frame),
+                        &[0.25; PACKET as usize],
+                        &mut bytes,
+                    );
+                    receiver.push(&bytes, 0, None).unwrap();
+                    next += 1;
+                }
+                let target = (play - DELAY_S) * RATE as f64 + phase;
+                let whole = target.floor();
+                playout.render_timed(
+                    &mut reader,
+                    (FIRST.wrapping_add(whole as u32), target - whole),
+                    &mut out,
+                    local_ns(play),
+                );
+                runs.extend(std::iter::from_fn(|| cursor.next_run()));
+            }
+            assert_eq!(receiver.counts().timestamp_jumps, 1, "{at}");
+            let ended: Vec<_> = runs
+                .iter()
+                .filter(|r| r.cause != SilenceCause::NotStarted)
+                .collect();
+            let [run] = ended[..] else {
+                panic!("{at}: {runs:?}")
+            };
+            assert_eq!(run.cause, SilenceCause::SenderRestart, "{at}: {run:?}");
+            // 300 ms of the stream; in device frames, as the playout's
+            // steering (within 1000 ppm) made it.
+            assert!(
+                run.media_frames.abs_diff(300 * PACKET) <= 1,
+                "{at}: {run:?}"
+            );
+            let exact = 0.3 * device_rate as f64;
+            assert!(
+                (run.frames as f64 - exact).abs() <= exact * 1e-3 + 2.0,
+                "{at}: {run:?}"
             );
         }
     }

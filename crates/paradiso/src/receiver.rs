@@ -530,7 +530,9 @@ impl Receiver {
             let behind = played.wrapping_sub(timestamp) as i32;
             if behind > 0 {
                 self.counts.late += 1;
-                self.counts.late_frames += (behind as u64).min(frames as u64);
+                let late = (behind as u64).min(frames as u64);
+                self.counts.late_frames += late;
+                self.ring.note_late(late);
             }
         }
 

@@ -65,6 +65,12 @@ pub trait FrameSource {
     fn restarts(&mut self) -> (u64, Option<u32>) {
         (0, None)
     }
+
+    /// Frames stored after they had been played, since the source was
+    /// made. By default none.
+    fn arrived_late_frames(&mut self) -> u64 {
+        0
+    }
 }
 
 /// Scales `samples` (interleaved) so the audio ramps down to nothing over
@@ -266,6 +272,8 @@ impl Playout {
         }
         let block_s = frames as f64 / self.device_rate;
         self.accountant.set_restarts(source.restarts());
+        self.accountant
+            .set_arrived_late(source.arrived_late_frames());
 
         // How far the read position is from where it should be.
         let error_s = self.position.map(|(whole, fraction)| {
@@ -351,18 +359,22 @@ impl Playout {
         for index in 0..frames {
             let at = fraction + index as f64 * step;
             let base = at.floor() as usize;
-            let local_ns =
-                play_local_ns.map(|ns| ns + (index as f64 * 1e9 / self.device_rate).round() as i64);
+            let media = whole.wrapping_add(base as u32);
             match self.marks[base + TAPS / 2 - 1] {
                 FrameState::Audio => {
                     let arrivals = match self.accountant.open_range() {
                         Some((from, end)) => source.arrivals(from, end.wrapping_sub(from)),
                         None => None,
                     };
-                    self.accountant.audio(arrivals);
+                    self.accountant.audio(media, arrivals);
                 }
                 _ => {
-                    let media = whole.wrapping_add(base as u32);
+                    // The time is wanted only by a run's first frame.
+                    let local_ns = match self.accountant.in_silence() {
+                        true => None,
+                        false => play_local_ns
+                            .map(|ns| ns + (index as f64 * 1e9 / self.device_rate).round() as i64),
+                    };
                     self.accountant.silent(1, Some(media), local_ns);
                 }
             }

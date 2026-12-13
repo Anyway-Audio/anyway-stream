@@ -55,12 +55,15 @@ pub enum SilenceCause {
     /// no clock yet, or the stream had not begun. Every playout starts with
     /// one of these unless its first frame is audio.
     NotStarted,
-    /// Audio that never came: when the run ended, the ring held at least
-    /// one of its stream frames as never received.
-    Lost,
-    /// Audio that came after its time: when the run ended, every one of its
-    /// stream frames that the ring still held had been received, after it
-    /// was played.
+    /// Audio that was not there when it was played: when the run ended,
+    /// at least one of its stream frames had not been received. It may
+    /// never come (lost) or still come late, after the run has ended; that
+    /// is counted in [`DeliveryCounts::arrived_late_frames`], and the run
+    /// is not changed.
+    Missing,
+    /// Audio known to have come after its time: when the run ended, every
+    /// one of its stream frames that the ring still held had been
+    /// received, after it was played.
     Late,
     /// The playout jumped while silent (the clock or the stream stepped,
     /// or the link offset was raised), so which stream frames the run
@@ -81,7 +84,7 @@ impl SilenceCause {
     /// Every cause, in the order of their numbers in the log.
     pub const ALL: [SilenceCause; CAUSES] = [
         SilenceCause::NotStarted,
-        SilenceCause::Lost,
+        SilenceCause::Missing,
         SilenceCause::Late,
         SilenceCause::Resync,
         SilenceCause::SenderRestart,
@@ -91,7 +94,7 @@ impl SilenceCause {
     fn index(self) -> usize {
         match self {
             SilenceCause::NotStarted => 0,
-            SilenceCause::Lost => 1,
+            SilenceCause::Missing => 1,
             SilenceCause::Late => 2,
             SilenceCause::Resync => 3,
             SilenceCause::SenderRestart => 4,
@@ -103,7 +106,7 @@ impl SilenceCause {
         Self::ALL
             .get(index as usize)
             .copied()
-            .unwrap_or(SilenceCause::Lost)
+            .unwrap_or(SilenceCause::Missing)
     }
 }
 
@@ -111,7 +114,7 @@ impl fmt::Display for SilenceCause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             SilenceCause::NotStarted => "not started",
-            SilenceCause::Lost => "packets lost",
+            SilenceCause::Missing => "packets missing",
             SilenceCause::Late => "packets late",
             SilenceCause::Resync => "playout jumped",
             SilenceCause::SenderRestart => "sender restarted",
@@ -145,14 +148,16 @@ pub struct SilenceRun {
     /// before the stream was read).
     pub media_frames: u32,
     /// Of those stream frames, how many the ring held received when the
-    /// run ended: they came after they were played, and were kept.
+    /// run ended: known to have come after they were played.
     pub late_frames: u32,
     /// The rest of those stream frames: not in the ring when the run ended,
-    /// because they never came, or because they are older than the ring
-    /// holds (for a run longer than the ring, the oldest frames of it,
-    /// whether or not they came late). `late_frames + lost_frames ==
-    /// media_frames`.
-    pub lost_frames: u32,
+    /// because they had not come yet (they may still come, late), never
+    /// will, or are older than the ring holds (for a run longer than the
+    /// ring, the oldest frames of it, whether or not they came late).
+    /// `late_frames + missing_frames == media_frames`. A run is written
+    /// once and never changed: what comes after it ended is counted in
+    /// [`DeliveryCounts::arrived_late_frames`].
+    pub missing_frames: u32,
     pub cause: SilenceCause,
 }
 
@@ -186,6 +191,19 @@ pub struct DeliveryCounts {
     pub runs: u64,
     /// The run of silence under way, if one is.
     pub open: Option<OpenSilence>,
+    /// Stream frames (at the stream's rate, not the device's) played as
+    /// silence whose packets came afterwards: counted by the receiver as
+    /// each such packet is stored (its
+    /// [`crate::receiver::ReceiveCounts::late_frames`]), whether the run
+    /// had ended by then or not, and read here each block. Of the stream
+    /// frames of the ended runs that cover one range (`media_frames`),
+    /// those never received are the rest: `Σ media_frames -
+    /// arrived_late_frames`, give or take the runs still open.
+    ///
+    /// The receiver counts for its ring, so with two playouts reading one
+    /// ring this is what the one further ahead played as silence (see
+    /// [`crate::ring::RingReader::mark_played`]).
+    pub arrived_late_frames: u64,
     by_cause: [u64; CAUSES],
 }
 
@@ -200,7 +218,7 @@ impl DeliveryCounts {
 pub const RUN_LOG_CAPACITY: usize = 64;
 
 const NONE: u64 = u64::MAX;
-const COUNT_WORDS: usize = 8 + CAUSES;
+const COUNT_WORDS: usize = 9 + CAUSES;
 const RUN_WORDS: usize = 8;
 
 fn local_word(ns: Option<i64>) -> u64 {
@@ -228,7 +246,7 @@ impl SilenceRun {
             local_word(self.start_local_ns),
             media_word(self.media_start),
             self.media_frames as u64,
-            self.late_frames as u64 | (self.lost_frames as u64) << 32,
+            self.late_frames as u64 | (self.missing_frames as u64) << 32,
             self.cause.index() as u64,
         ]
     }
@@ -242,7 +260,7 @@ impl SilenceRun {
             media_start: media_from(words[4]),
             media_frames: words[5] as u32,
             late_frames: words[6] as u32,
-            lost_frames: (words[6] >> 32) as u32,
+            missing_frames: (words[6] >> 32) as u32,
             cause: SilenceCause::from_index(words[7]),
         }
     }
@@ -318,13 +336,14 @@ impl DeliveryLog {
             media_start: media_from(words[6]),
         });
         let mut by_cause = [0; CAUSES];
-        by_cause.copy_from_slice(&words[8..]);
+        by_cause.copy_from_slice(&words[9..]);
         DeliveryCounts {
             delivered_frames: words[0],
             audio_frames: words[1],
             silent_frames: words[2],
             runs: words[3],
             open,
+            arrived_late_frames: words[8],
             by_cause,
         }
     }
@@ -422,6 +441,8 @@ struct Open {
     jumped: bool,
     /// Whether any audio had been played before it.
     after_audio: bool,
+    /// The stream frame the last audio before it was read from.
+    read_before: Option<u32>,
 }
 
 /// The counting a playout does, frame by frame. Lives on the audio
@@ -439,6 +460,10 @@ pub(crate) struct Accountant {
     /// run put down to a restart.
     restarts: (u64, Option<u32>),
     attributed: u64,
+    /// The stream frame the last audio frame was read from.
+    last_audio: Option<u32>,
+    /// The source's count of frames that came after they were played.
+    arrived_late: u64,
 }
 
 impl Accountant {
@@ -454,6 +479,8 @@ impl Accountant {
             played_audio: false,
             restarts: (0, None),
             attributed: 0,
+            last_audio: None,
+            arrived_late: 0,
         }
     }
 
@@ -463,6 +490,10 @@ impl Accountant {
 
     pub(crate) fn set_restarts(&mut self, restarts: (u64, Option<u32>)) {
         self.restarts = restarts;
+    }
+
+    pub(crate) fn set_arrived_late(&mut self, frames: u64) {
+        self.arrived_late = frames;
     }
 
     /// The playout jumped instead of reading on.
@@ -495,6 +526,7 @@ impl Accountant {
                     restarts_at_start: self.restarts.0,
                     jumped: false,
                     after_audio: self.played_audio,
+                    read_before: self.last_audio,
                 });
             }
             Some(open) => {
@@ -517,14 +549,20 @@ impl Accountant {
         self.silent += frames;
     }
 
-    /// One device frame of audio. `arrivals` is what the source holds of
-    /// [`Accountant::open_range`] as (received, never received), if a run
-    /// is ending.
-    pub(crate) fn audio(&mut self, arrivals: Option<(u32, u32)>) {
+    /// One device frame of audio, read from stream frame `media`.
+    /// `arrivals` is what the source holds of [`Accountant::open_range`] as
+    /// (received, never received), if a run is ending.
+    pub(crate) fn audio(&mut self, media: u32, arrivals: Option<(u32, u32)>) {
         self.close(arrivals, false);
         self.delivered += 1;
         self.audio += 1;
         self.played_audio = true;
+        self.last_audio = Some(media);
+    }
+
+    /// Whether a run of silence is under way.
+    pub(crate) fn in_silence(&self) -> bool {
+        self.open.is_some()
     }
 
     /// Ends the run under way as [`SilenceCause::Stopped`].
@@ -538,15 +576,28 @@ impl Accountant {
         };
         let (restarts, ended_at) = self.restarts;
         let media_start = open.media.map(|(first, _)| first);
+        // A restart not yet put down to a run, where the old stream ended
+        // within the run's first read step: after the last frame read as
+        // audio, at or before the first read as silence. The read grid
+        // steps over frames when the card's rate is below the stream's.
+        let began_where_it_ended = match (media_start, ended_at) {
+            (Some(start), Some(ended)) => {
+                start.wrapping_sub(ended) as i32 >= 0
+                    && open
+                        .read_before
+                        .map_or(start == ended, |last| ended.wrapping_sub(last) as i32 > 0)
+            }
+            _ => false,
+        };
         let restarted = restarts != open.restarts_at_start
-            || (restarts != self.attributed && ended_at.is_some() && ended_at == media_start);
+            || (restarts != self.attributed && began_where_it_ended);
         let media_frames = match open.media {
             Some((first, end)) if !open.jumped => end.wrapping_sub(first),
             _ => 0,
         };
         let (received, missing) = arrivals.unwrap_or((0, 0));
         let late = received.min(media_frames);
-        let lost = media_frames - late;
+        let missing_frames = media_frames - late;
         let cause = if stopped {
             SilenceCause::Stopped
         } else if restarted {
@@ -558,7 +609,7 @@ impl Accountant {
         } else if missing == 0 && late > 0 {
             SilenceCause::Late
         } else {
-            SilenceCause::Lost
+            SilenceCause::Missing
         };
         if restarted {
             self.attributed = restarts;
@@ -571,7 +622,7 @@ impl Accountant {
             media_start,
             media_frames,
             late_frames: late,
-            lost_frames: lost,
+            missing_frames,
             cause,
         };
         self.log.push(&run);
@@ -599,7 +650,8 @@ impl Accountant {
                 words[7] = local_word(None);
             }
         }
-        words[8..].copy_from_slice(&self.by_cause);
+        words[8] = self.arrived_late;
+        words[9..].copy_from_slice(&self.by_cause);
         self.log.counts.write(words);
     }
 }
@@ -618,7 +670,7 @@ mod tests {
             media_start: Some(u32::MAX - index as u32),
             media_frames: index as u32 * 2,
             late_frames: index as u32,
-            lost_frames: index as u32 + 1,
+            missing_frames: index as u32 + 1,
             cause: SilenceCause::ALL[index as usize % CAUSES],
         }
     }
@@ -698,7 +750,7 @@ mod tests {
         let log = a.log();
         a.silent(100, None, Some(0));
         for _ in 0..50 {
-            a.audio(None);
+            a.audio(0, None);
         }
         a.silent(10, Some(7), Some(5));
         a.publish();

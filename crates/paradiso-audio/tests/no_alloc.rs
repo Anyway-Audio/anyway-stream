@@ -198,7 +198,7 @@ fn counting_what_was_played_allocates_nothing() {
     assert_eq!(runs.missed(), counts.runs - 64);
     let lost = std::iter::once(first)
         .chain(std::iter::from_fn(|| runs.next_run()))
-        .filter(|r| r.cause == SilenceCause::Lost)
+        .filter(|r| r.cause == SilenceCause::Missing)
         .count();
     assert!(lost > 50, "{lost} lost runs");
 }

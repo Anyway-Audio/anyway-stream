@@ -46,6 +46,9 @@ struct Shared {
     /// frame held when it last did (`NO_HEAD` for none): see
     /// [`RingWriter::note_restart`].
     restarts: Snapshot<2>,
+    /// Frames the writer stored behind `played`: see
+    /// [`RingWriter::note_late`].
+    arrived_late: AtomicU64,
 }
 
 impl Shared {
@@ -69,6 +72,7 @@ pub fn ring(channels: usize, capacity_frames: usize) -> (RingWriter, RingReader)
         floor: AtomicU32::new(0),
         played: AtomicU64::new(NO_HEAD),
         restarts: Snapshot::new([0, NO_HEAD]),
+        arrived_late: AtomicU64::new(0),
     });
     (
         RingWriter {
@@ -117,7 +121,11 @@ impl RingWriter {
 
     /// One past the furthest frame any playout reading this ring has
     /// played, as [`RingReader::mark_played`] was told; `None` before the
-    /// first. A frame stored behind it arrived after its time to play.
+    /// first, and again after [`RingWriter::reset`] until a playout next
+    /// says. A frame stored behind it arrived after its time to play.
+    ///
+    /// With two playouts on one ring, this is the one further ahead: a
+    /// frame stored behind it may still be in time for the other.
     pub fn played(&self) -> Option<u32> {
         let played = self.shared.played.load(ORDER);
         (played != NO_HEAD).then_some(played as u32)
@@ -125,9 +133,22 @@ impl RingWriter {
 
     /// Forgets everything held. The next [`RingWriter::put`] starts afresh
     /// at whatever position it names.
+    ///
+    /// What has been played is forgotten too (see [`RingWriter::played`]):
+    /// a restarted stream's frames are not measured against the old one's.
+    /// A playout that says how far it has played just after may set it
+    /// from the old stream again, until it reads the new one.
     pub fn reset(&mut self) {
         self.head = None;
         self.shared.head.store(NO_HEAD, ORDER);
+        self.shared.played.store(NO_HEAD, ORDER);
+    }
+
+    /// Says that `frames` frames were stored after they had been played
+    /// (as silence): one atomic add, never waits. Readers see the total
+    /// in [`RingReader::arrived_late_frames`].
+    pub fn note_late(&self, frames: u64) {
+        self.shared.arrived_late.fetch_add(frames, ORDER);
     }
 
     /// Stores `samples` (interleaved) with its first frame at `position`.
@@ -395,6 +416,12 @@ impl RingReader {
         }
     }
 
+    /// Frames stored after they had been played, as the writer said
+    /// ([`RingWriter::note_late`]), since the ring was made. One load.
+    pub fn arrived_late_frames(&self) -> u64 {
+        self.shared.arrived_late.load(ORDER)
+    }
+
     /// How many times the writer has said the stream restarted (see
     /// [`RingWriter::note_restart`]), and where the old stream ended when it
     /// last did. Never waits: while the writer is saying it, the last
@@ -458,6 +485,10 @@ impl FrameSource for RingReader {
 
     fn restarts(&mut self) -> (u64, Option<u32>) {
         RingReader::restarts(self)
+    }
+
+    fn arrived_late_frames(&mut self) -> u64 {
+        RingReader::arrived_late_frames(self)
     }
 }
 
@@ -691,6 +722,14 @@ mod tests {
         writer.put(40, &[0.5; 8]);
         writer.note_restart();
         assert_eq!(reader.restarts(), (2, Some(48)));
+        // A reset forgets what was played; what came late is kept.
+        writer.note_late(30);
+        writer.note_late(12);
+        writer.reset();
+        assert_eq!(writer.played(), None);
+        assert_eq!(other.arrived_late_frames(), 42);
+        reader.mark_played(7);
+        assert_eq!(writer.played(), Some(7));
     }
 
     #[test]

@@ -928,9 +928,9 @@ mod tests {
             (0, Some(AHEAD_NS))
         );
         let lost = runs.next_run().unwrap();
-        assert_eq!(lost.cause, SilenceCause::Lost);
+        assert_eq!(lost.cause, SilenceCause::Missing);
         assert_eq!(
-            (lost.frames, lost.media_frames, lost.lost_frames),
+            (lost.frames, lost.media_frames, lost.missing_frames),
             (960, 960, 960)
         );
         assert_eq!(lost.media_start, Some(MEDIA.timestamp(hole)));
