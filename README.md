@@ -41,6 +41,13 @@ What changed in 0.1.0-alpha.4, for a user of the library:
   down to the device on Linux.
 - `PtpService::domain`; `CaptureReader` is `Clone`.
 
+What changes in the next version, for a user of the `paradiso` command:
+
+- `paradiso discover` counts RAVENNA sessions by name and device address
+  (two devices that list one name count twice, and one withdrawing leaves
+  the other counted); it counted by name alone. The text of its lines is
+  unchanged.
+
 | Crate | What it is |
 |---|---|
 | `crates/paradiso-proto` | Wire formats with no I/O and no dependencies: RTP, L16/L24 PCM, SDP (with the RFC 7273 clock attributes), SAP, PTPv2 messages, multicast DNS, RTSP DESCRIBE |

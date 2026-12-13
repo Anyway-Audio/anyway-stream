@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use paradiso::browse::{Browser, Lookup, StreamEvent, Via};
+use paradiso::browse::{Browser, Lookup, SessionKey, StreamEvent, Via};
 use paradiso::capture::{CaptureSource, DEFAULT_CAPTURE_DELAY_MS};
 use paradiso::clock::{ClockModel, MediaClock};
 use paradiso::follower::LockState;
@@ -501,7 +501,7 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
              (no multicast)..."
         ),
     }
-    let mut ravenna_sessions: Vec<String> = Vec::new();
+    let mut ravenna_sessions: Vec<SessionKey> = Vec::new();
     let mut events = Vec::new();
     let until = deadline(Some(seconds));
     while !stopped() && local_now_ns() < until {
@@ -518,12 +518,10 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
                     stream,
                     from,
                     via: Via::Ravenna { session },
-                    ..
+                    key,
                 } => {
                     println!("+ {stream}  from {from} (RAVENNA session \"{session}\")");
-                    if !ravenna_sessions.contains(&session) {
-                        ravenna_sessions.push(session);
-                    }
+                    count_ravenna(&mut ravenna_sessions, key, true);
                 }
                 StreamEvent::Lost {
                     name,
@@ -533,10 +531,11 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
                 StreamEvent::Lost {
                     name,
                     via: Via::Ravenna { .. },
+                    key,
                     ..
                 } => {
                     println!("- \"{name}\" withdrawn (RAVENNA session)");
-                    ravenna_sessions.retain(|held| *held != name);
+                    count_ravenna(&mut ravenna_sessions, key, false);
                 }
             }
         }
@@ -547,6 +546,24 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
         ravenna_sessions.len()
     );
     Ok(())
+}
+
+/// Keeps the sessions RAVENNA devices list, one per announcement: a
+/// session is told apart by the name it is listed under and the device's
+/// address, so two devices that list one name count twice and one of them
+/// withdrawing leaves the other counted. `found` is false for a withdrawal.
+/// Streams of other kinds of session are not counted.
+fn count_ravenna(held: &mut Vec<SessionKey>, key: SessionKey, found: bool) {
+    if !matches!(key, SessionKey::Ravenna { .. }) {
+        return;
+    }
+    if found {
+        if !held.contains(&key) {
+            held.push(key);
+        }
+    } else {
+        held.retain(|other| *other != key);
+    }
 }
 
 /// Starts looking for streams, saying so when RAVENNA sessions cannot be
@@ -1318,6 +1335,44 @@ fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn listed(name: &str, last: u8) -> SessionKey {
+        SessionKey::Ravenna {
+            session: name.to_string(),
+            address: Ipv4Addr::new(192, 0, 2, last),
+        }
+    }
+
+    #[test]
+    fn ravenna_sessions_are_counted_by_name_and_device() {
+        let mut held = Vec::new();
+        // Two streams of one session count once; a new version of it too.
+        count_ravenna(&mut held, listed("Mix", 1), true);
+        count_ravenna(&mut held, listed("Mix", 1), true);
+        assert_eq!(held.len(), 1);
+        // The same name from another device is another session.
+        count_ravenna(&mut held, listed("Mix", 2), true);
+        assert_eq!(held.len(), 2);
+        // One withdrawing leaves the other.
+        count_ravenna(&mut held, listed("Mix", 1), false);
+        assert_eq!(held, [listed("Mix", 2)]);
+        // A withdrawal of one never counted changes nothing.
+        count_ravenna(&mut held, listed("Other", 2), false);
+        assert_eq!(held.len(), 1);
+        count_ravenna(&mut held, listed("Mix", 2), false);
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn sap_sessions_are_not_counted_as_ravenna() {
+        let mut held = Vec::new();
+        let sap = SessionKey::Sap {
+            origin: "192.0.2.1".parse().unwrap(),
+            session_id: 7,
+        };
+        count_ravenna(&mut held, sap, true);
+        assert!(held.is_empty());
+    }
 
     #[test]
     fn an_input_device_error_is_printed_as_it_always_was() {
