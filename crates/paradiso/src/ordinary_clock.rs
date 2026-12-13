@@ -13,7 +13,11 @@
 //! message unseats nothing), and takes over when the master it was
 //! following goes quiet for three announce intervals.
 //! On taking over it carries on from the time it had been following, so
-//! streams in progress do not see the clock jump.
+//! streams in progress do not see the clock jump. On yielding it slews to
+//! the new master's time when the two are close ([`SLEW_LIMIT_NS`]) and
+//! steps when they are not, and says which in its [`PtpEvent`]s. A clock
+//! that hears another using its own identity stops serving for good
+//! ([`NotServing::IdentityClash`]).
 //!
 //! Like [`Follower`], this owns no sockets. Pass in what arrives, send
 //! what [`OrdinaryClock::handle_message`] and [`OrdinaryClock::poll`]
@@ -89,6 +93,26 @@ pub const SLEW_RATE: f64 = 100e-6;
 /// Events kept for [`OrdinaryClock::events`]; older ones are dropped.
 pub const EVENTS_KEPT: usize = 64;
 
+/// Announces sent that are remembered, to tell this clock's own (heard back
+/// through multicast loopback) from another clock's with the same identity.
+/// Sixteen seconds' worth at one a second.
+const ANNOUNCES_REMEMBERED: usize = 16;
+
+/// Why a clock is not serving time, and will not become master.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NotServing {
+    /// Another clock on the network uses this clock's identity: two
+    /// programs on one network card, both taking the card's address. Each
+    /// would drop the other's messages as its own, so neither could follow
+    /// the other and they would never settle. This one stops serving until
+    /// it is restarted; give one of them its own identity.
+    IdentityClash,
+    /// It was configured to follow only ([`ClockConfig::master_capable`]
+    /// false).
+    FollowOnly,
+}
+
 /// What happened to this clock, for hosts that must react: see
 /// [`OrdinaryClock::events`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +143,11 @@ pub enum PtpEvent {
     /// [`SLEW_LIMIT_NS`], and [`ClockStatus::generation`] went up by one.
     /// Running sends and receives must resynchronise to the new time.
     TimeStepped { by_ns: i64 },
+    /// This clock stopped serving, or will not start, for the reason given;
+    /// [`ClockStatus::not_serving`] says the same from then on. Sent when it
+    /// happens, not for how the clock was configured: a clock configured to
+    /// follow only says so in its status alone.
+    NotServing(NotServing),
 }
 
 /// An event, when it happened (local time), and its number. Numbers start
@@ -245,9 +274,16 @@ pub struct ClockStatus {
     /// ([`PtpEvent::TimeStepped`]), and at no other time: not on a slew,
     /// not on a change of grandmaster that carries the time on. Starts at 0.
     pub generation: u64,
+    /// Why this clock will not become master, if it will not.
+    pub not_serving: Option<NotServing>,
 }
 
 impl ClockStatus {
+    /// True when this clock is the grandmaster, serving time.
+    pub fn serving(&self) -> bool {
+        self.role == Role::Master
+    }
+
     /// The clock the network's time comes from, if one is established:
     /// this one when master.
     pub fn grandmaster(&self) -> Option<ClockIdentity> {
@@ -286,11 +322,24 @@ pub struct OrdinaryClock {
     seen_master: Option<(PortIdentity, ClockIdentity)>,
     events: VecDeque<Timed>,
     event_sequence: u64,
+    /// Sequence numbers of the last Announces sent, and whether each has
+    /// been heard back yet.
+    announced: VecDeque<(u16, bool)>,
+    /// Set for good once another clock is heard using this one's identity.
+    clash: bool,
     listen_until: Option<i64>,
     next_announce: i64,
     next_sync: i64,
     announce_sequence: u16,
     sync_sequence: u16,
+}
+
+/// Where this clock's Announce numbers start: from its seed time, so that
+/// two clocks that share an identity and started apart are unlikely to send
+/// the same numbers, and the clash shows even without multicast loopback.
+fn first_sequence(own_time: &ClockModel) -> u16 {
+    let t = own_time.ptp_ref as u64;
+    (t ^ (t >> 16) ^ (t >> 32) ^ (t >> 48)) as u16
 }
 
 impl OrdinaryClock {
@@ -311,11 +360,33 @@ impl OrdinaryClock {
             seen_master: None,
             events: VecDeque::new(),
             event_sequence: 0,
+            announced: VecDeque::new(),
+            clash: false,
             listen_until: None,
             next_announce: 0,
             next_sync: 0,
-            announce_sequence: 0,
+            announce_sequence: first_sequence(&own_time),
             sync_sequence: 0,
+        }
+    }
+
+    /// Checks an Announce that carries this clock's identity. Its own come
+    /// back once each through multicast loopback; one it never sent, or a
+    /// second copy of one it did, comes from another clock with the same
+    /// identity.
+    fn heard_own_identity(&mut self, sequence: u16, now_ns: i64) {
+        match self
+            .announced
+            .iter_mut()
+            .find(|(sent, _)| *sent == sequence)
+        {
+            Some((_, heard @ false)) => *heard = true,
+            _ => {
+                if !self.clash {
+                    self.clash = true;
+                    self.push(now_ns, PtpEvent::NotServing(NotServing::IdentityClash));
+                }
+            }
         }
     }
 
@@ -353,7 +424,17 @@ impl OrdinaryClock {
         let Ok((header, message)) = ptp::parse(buf) else {
             return Vec::new();
         };
-        if header.domain != self.config.domain || header.source == self.config.identity {
+        if header.domain != self.config.domain {
+            return Vec::new();
+        }
+        if let (true, Message::Announce(_)) =
+            (header.source.clock == self.config.identity.clock, &message)
+        {
+            self.heard_own_identity(header.sequence_id, rx_local_ns);
+            self.update_role(rx_local_ns);
+            return Vec::new();
+        }
+        if header.source == self.config.identity {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -396,7 +477,7 @@ impl OrdinaryClock {
         let following = self.follower.status().state != LockState::NoMaster;
         let role = if following {
             Role::Follower
-        } else if !self.config.master_capable {
+        } else if !self.config.master_capable || self.clash {
             Role::Listening
         } else {
             let until = *self.listen_until.get_or_insert(now_ns + LISTEN_NS);
@@ -534,6 +615,10 @@ impl OrdinaryClock {
         if now_ns >= self.next_announce {
             self.next_announce = now_ns + ANNOUNCE_INTERVAL_NS;
             self.announce_sequence = self.announce_sequence.wrapping_add(1);
+            if self.announced.len() >= ANNOUNCES_REMEMBERED {
+                self.announced.pop_front();
+            }
+            self.announced.push_back((self.announce_sequence, false));
             let header = self.header(
                 ptp::ANNOUNCE,
                 self.config.announce_flags(),
@@ -617,6 +702,13 @@ impl OrdinaryClock {
             identity: self.config.identity.clock,
             follower: self.follower.status(),
             generation: self.generation,
+            not_serving: if self.clash {
+                Some(NotServing::IdentityClash)
+            } else if !self.config.master_capable {
+                Some(NotServing::FollowOnly)
+            } else {
+                None
+            },
         }
     }
 }
@@ -663,6 +755,9 @@ mod tests {
         clocks: Vec<OrdinaryClock>,
         running: Vec<bool>,
         now: i64,
+        /// Whether a sender hears its own messages too, as with multicast
+        /// loopback on (which `PtpService` turns on).
+        echo: bool,
     }
 
     impl Network {
@@ -672,6 +767,7 @@ mod tests {
                 clocks,
                 running,
                 now: 0,
+                echo: false,
             }
         }
 
@@ -686,7 +782,7 @@ mod tests {
                     }
                 }
                 for to in 0..self.clocks.len() {
-                    if to != from && self.running[to] {
+                    if (to != from || self.echo) && self.running[to] {
                         let replies =
                             self.clocks[to].handle_message(&transmit.bytes, self.now + PATH_NS);
                         queue.extend(replies.into_iter().map(|t| (to, t)));
@@ -1102,6 +1198,171 @@ mod tests {
         // Another reader with its own cursor sees the same.
         let mut other = 0;
         assert_eq!(network.clocks[0].events(&mut other), first);
+    }
+
+    /// An Announce that claims to come from `identity`, with `sequence`.
+    fn announce_as(identity: PortIdentity, sequence: u16) -> Vec<u8> {
+        let mut bytes = foreign_announce(0, 255, sequence);
+        let header = Header {
+            message_type: ptp::ANNOUNCE,
+            domain: 0,
+            flags: FLAGS_ANNOUNCE,
+            correction: 0,
+            source: identity,
+            sequence_id: sequence,
+            log_interval: 0,
+        };
+        let (_, message) = ptp::parse(&bytes).unwrap();
+        let Message::Announce(mut announce) = message else {
+            unreachable!()
+        };
+        announce.grandmaster = identity.clock;
+        bytes = ptp::write(&header, &Message::Announce(announce)).unwrap();
+        bytes
+    }
+
+    fn masters(network: &Network) -> usize {
+        (0..network.clocks.len())
+            .filter(|&i| network.running[i] && network.role(i) == Role::Master)
+            .count()
+    }
+
+    #[test]
+    fn an_announce_with_our_identity_we_did_not_send_stops_serving() {
+        // It hears its own messages, as with multicast loopback on a real
+        // network: those are fine.
+        let mut master = clock(1, true, 128, 1_000);
+        let mut announced = Vec::new();
+        let mut now = 0;
+        while now < 10_000_000_000 {
+            let mut queue = master.poll(now);
+            while let Some(transmit) = queue.pop() {
+                if let Some(report) = transmit.report {
+                    queue.extend(master.sent(report, now));
+                }
+                if let Ok((header, Message::Announce(_))) = ptp::parse(&transmit.bytes) {
+                    announced.push(header.sequence_id);
+                }
+                queue.extend(master.handle_message(&transmit.bytes, now + 10_000));
+            }
+            now += TICK_NS;
+        }
+        let status = master.status();
+        assert_eq!(status.role, Role::Master);
+        assert!(status.serving());
+        assert_eq!(status.not_serving, None);
+        assert!(announced.len() >= 7);
+
+        // One it did not send: another clock has its identity.
+        let mut cursor = 0;
+        master.events(&mut cursor);
+        let other = announced.last().unwrap().wrapping_add(1_000);
+        master.handle_message(&announce_as(identity(1), other), now);
+        let status = master.status();
+        assert_ne!(status.role, Role::Master);
+        assert!(!status.serving());
+        assert_eq!(status.not_serving, Some(NotServing::IdentityClash));
+        assert!(master.clock().is_none());
+        let events: Vec<PtpEvent> = master
+            .events(&mut cursor)
+            .into_iter()
+            .map(|t| t.event)
+            .collect();
+        assert_eq!(
+            events,
+            vec![PtpEvent::NotServing(NotServing::IdentityClash)]
+        );
+
+        // And it stays silent.
+        for _ in 0..4_000 {
+            now += TICK_NS;
+            assert!(master.poll(now).is_empty());
+        }
+
+        // A second copy of one it did send: another clock with its identity
+        // and, by chance, the same numbering. The first copy is its own.
+        let mut twin = clock(1, true, 128, 1_000);
+        twin.poll(0);
+        let due = twin.poll(LISTEN_NS);
+        let own = due
+            .iter()
+            .find(|t| matches!(ptp::parse(&t.bytes), Ok((_, Message::Announce(_)))))
+            .unwrap()
+            .bytes
+            .clone();
+        twin.handle_message(&own, LISTEN_NS + 10_000);
+        assert_eq!(twin.status().not_serving, None);
+        assert!(twin.status().serving());
+        twin.handle_message(&own, LISTEN_NS + 20_000);
+        assert_eq!(twin.status().not_serving, Some(NotServing::IdentityClash));
+        assert!(!twin.status().serving());
+
+        // A clock that has sent nothing yet never starts serving.
+        let mut listening = clock(1, true, 128, 1_000);
+        listening.poll(0);
+        listening.handle_message(&announce_as(identity(1), 7), 1_000_000_000);
+        assert_eq!(
+            listening.status().not_serving,
+            Some(NotServing::IdentityClash)
+        );
+        assert!(listening.poll(LISTEN_NS + 1).is_empty());
+        assert_eq!(listening.status().role, Role::Listening);
+    }
+
+    #[test]
+    fn a_clash_never_leaves_two_masters() {
+        // (seed of the first, seed of the second, when the second starts):
+        // the second joining a running master; both at once with the same
+        // seed, so their Announces match number for number; both at once
+        // with different seeds.
+        for (seed_a, seed_b, b_starts) in [
+            (1_000, 5_000, 5.0),
+            (1_000, 1_000, 0.0),
+            (1_000, 5_000, 0.0),
+        ] {
+            let mut network = Network::new(vec![
+                clock(1, true, 128, seed_a),
+                clock(1, true, 128, seed_b),
+            ]);
+            network.echo = true;
+            if b_starts > 0.0 {
+                network.running[1] = false;
+                network.run(b_starts);
+                network.running[1] = true;
+            }
+            // Two may serve at once for as long as it takes to hear one
+            // Announce from the other; after that, never.
+            network.run(LISTEN_NS as f64 / 1e9 + 0.5);
+            for _ in 0..4_000 {
+                network.run(TICK_NS as f64 / 1e9);
+                assert!(
+                    masters(&network) <= 1,
+                    "case {seed_a}/{seed_b}/{b_starts}: two masters at {} ns",
+                    network.now
+                );
+            }
+            let clashed = (0..2)
+                .filter(|&i| {
+                    network.clocks[i].status().not_serving == Some(NotServing::IdentityClash)
+                })
+                .count();
+            assert!(clashed >= 1, "case {seed_a}/{seed_b}/{b_starts}");
+            if b_starts > 0.0 {
+                // The one already serving carries on; the newcomer stands aside.
+                assert_eq!(network.role(0), Role::Master);
+                assert_eq!(
+                    network.clocks[1].status().not_serving,
+                    Some(NotServing::IdentityClash)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_follow_only_clock_says_why_it_does_not_serve() {
+        let status = clock(1, false, 128, 1_000).status();
+        assert_eq!(status.not_serving, Some(NotServing::FollowOnly));
+        assert!(!status.serving());
     }
 
     #[test]
