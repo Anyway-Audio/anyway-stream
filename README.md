@@ -132,7 +132,7 @@ lock to the end of a ten-minute run, with the AVIO's own stream received
 beside it, and again for an hour on battery (no resync, no packet lost or
 late), on the plug-in installed on 2026-12-12. Since the 2026-12-13 build the card's clock runs with no program open, so
 the command locks a few seconds after it starts (measured on a private PTP
-domain; not yet again on the AVIO's clock, across sleep, or on battery). On the Wi-Fi network tried, the PTP lock was
+domain; not yet again on the AVIO's clock or on battery). On the Wi-Fi network tried, the PTP lock was
 too noisy for the card to follow and sends stayed silent. The card's shared
 memory is open to every local user account (mode 0666), so it is for
 single-user Macs for now. Not yet tried with a program other than a test client, or with

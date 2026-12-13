@@ -1036,9 +1036,22 @@ only program on the card.
   +0.04 ppm. Core Audio's log for those 65 s had no overload or
   skipped-cycle message, and each stop read "stopping with error 0".
 
+- **Sleep and wake with no program (step 10):** `status` every 0.6 s, on
+  mains power. A lid close of 15 s (asleep under a second, then a dark
+  wake) and a real sleep of 88 s: no jump back, no stall after the wake,
+  +0.0 ppm and "ready" throughout, the same helper process. `frame now`
+  moved 33,511 frames across the 88 s: the clock follows the Mac's running
+  clock, which stops in sleep. Not tried: sleep while `paradiso card` owns
+  the card on a network clock, where the card wakes behind the network.
+- **Low Power Mode (step 13), on mains power:** with no program `frame
+  now` advanced 48,000 a second over 25 s with no stall. The domain 100
+  loop of step 6 again: locked 5.1 s after the start, never "waiting for a
+  program to use the card", 30 s of `bench loop --steps24`: 1,439,776
+  exact, 1,504 zero, 0 wrong, 0 stray, round trip 480, resyncs 0.
+
 Not yet measured on this build: domain 0 on the AVIO's clock over the wire
-(steps 4 and 6 there), sleep and wake (step 10), battery and Low Power Mode
-(step 13), and a long run.
+(steps 4 and 6 there), battery power, sleep with the command running, and a
+long run.
 
 **From now on, at every install and every uninstall:** check that exactly
 one "Core Audio Driver (Paradiso.driver)" process runs afterwards (none
@@ -1061,8 +1074,8 @@ survived would be a second writer of the card time.
   covered by it, and it was on the 2026-12-12 plug-in.
 - **The clock that runs with no program is measured only so far:** on
   mains power, on a private PTP domain over Wi-Fi, for minutes ("Measured
-  after the install"). The AVIO's clock over the wire, sleep and wake,
-  battery and a long run are still to do on it.
+  after the install"). The AVIO's clock over the wire, battery power,
+  sleep with the command running and a long run are still to do on it.
 - **A stream timed by its own packets goes silent when PTP takes the card**
   (it would need resampling, not built).
 - **The card's shared memory is open to every local user account on the
