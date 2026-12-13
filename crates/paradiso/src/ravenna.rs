@@ -405,7 +405,7 @@ pub fn describe(address: Ipv4Addr, port: u16, name: &str, timeout: Duration) -> 
 const RTSP_PORT: u16 = 554;
 
 /// Fetches the description (SDP) of the session at an RTSP URL, such as
-/// `rtsp://192.168.1.20/by-name/Stage%20Left` or `rtsp://desk:8554/by-id/1`.
+/// `rtsp://192.0.2.20/by-name/Stage%20Left` or `rtsp://desk:8554/by-id/1`.
 /// This is all it takes to receive from a device whose address is known:
 /// one TCP connection to that device, and nothing sent to anyone else.
 pub fn describe_url(url: &str, timeout: Duration) -> io::Result<String> {
@@ -679,7 +679,7 @@ mod tests {
     use paradiso_proto::dns::Record;
     use std::net::TcpListener;
 
-    const DEVICE: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 20);
+    const DEVICE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 20);
 
     fn record(name: &Name, ttl: u32, data: RecordData) -> Record {
         Record {
@@ -836,7 +836,7 @@ mod tests {
         let first = Device::new("Mix");
         let mut second = Device::new("Mix");
         second.host = Name::new("rack.local");
-        let other = Ipv4Addr::new(192, 168, 1, 21);
+        let other = Ipv4Addr::new(192, 0, 2, 21);
         let mut browser = Browser::new();
         let all = |device: &Device, address| {
             response(vec![

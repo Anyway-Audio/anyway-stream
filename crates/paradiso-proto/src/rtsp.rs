@@ -113,8 +113,8 @@ mod tests {
     #[test]
     fn a_session_url_escapes_the_name() {
         assert_eq!(
-            session_url("192.168.1.20", 8554, "Stage Left/Mix 1 ü"),
-            "rtsp://192.168.1.20:8554/by-name/Stage%20Left%2FMix%201%20%C3%BC"
+            session_url("192.0.2.20", 8554, "Stage Left/Mix 1 ü"),
+            "rtsp://192.0.2.20:8554/by-name/Stage%20Left%2FMix%201%20%C3%BC"
         );
         assert_eq!(
             describe_request("rtsp://h:554/by-name/a", 3),

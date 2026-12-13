@@ -513,9 +513,9 @@ mod tests {
         bytes.extend_from_slice(&[0, 0, 0, 0, 2, 42]);
         let host_at = bytes.len() as u8;
         bytes.extend_from_slice(&[4, b'd', b'e', b's', b'k', 0xc0, service_at + 11]);
-        // Additional: desk.local A 192.168.1.20
+        // Additional: desk.local A 192.0.2.20
         bytes.extend_from_slice(&[0xc0, host_at, 0, 1, 0x80, 1, 0, 0, 0, 120, 0, 4]);
-        bytes.extend_from_slice(&[192, 168, 1, 20]);
+        bytes.extend_from_slice(&[192, 0, 2, 20]);
 
         let message = Message::parse(&bytes).unwrap();
         assert!(message.response);
@@ -537,7 +537,7 @@ mod tests {
         );
         assert_eq!(
             message.records[2].data,
-            RecordData::A(Ipv4Addr::new(192, 168, 1, 20))
+            RecordData::A(Ipv4Addr::new(192, 0, 2, 20))
         );
     }
 

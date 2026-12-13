@@ -402,7 +402,7 @@ mod tests {
     fn streams_from_one_machine_get_different_addresses() {
         let here = Ipv4Addr::new(192, 0, 2, 130);
         let a = default_group(here, "Paradiso test");
-        let b = default_group(here, "AVIO input loop");
+        let b = default_group(here, "Example input loop");
         assert_ne!(a, b);
         assert_eq!(a.octets()[..2], [239, 69]);
         // The same every run, so a subscription survives a restart.

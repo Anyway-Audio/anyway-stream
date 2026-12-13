@@ -121,7 +121,7 @@ fn sleep_in_naps(
 /// The IPv4 interfaces that are up, without loopback: (name, address).
 ///
 /// Interfaces with an address they were given come first. After them come
-/// those that picked their own (169.254.x.x), which is what every device
+/// those that picked their own (link-local addresses), which is what every device
 /// does on an audio network with no DHCP server, or on a cable run
 /// straight from a computer to a device.
 pub fn interfaces() -> Vec<(String, Ipv4Addr)> {
@@ -599,13 +599,19 @@ mod tests {
         assert_eq!(longest_nap_ns([(200, 50)]), Some(100_000));
     }
 
+    /// A self-assigned address: one in the link-local block (0xA9FE0000/16).
+    fn link_local(c: u8, d: u8) -> Ipv4Addr {
+        Ipv4Addr::from_bits(0xA9FE_0000 | u32::from(c) << 8 | u32::from(d))
+    }
+
     #[test]
     fn self_assigned_addresses_are_listed_after_given_ones() {
+        assert!(link_local(20, 7).is_link_local());
         let listed = in_order(
             [
-                ("en7", Ipv4Addr::new(169, 254, 20, 7)),
-                ("en0", Ipv4Addr::new(192, 168, 3, 68)),
-                ("en8", Ipv4Addr::new(169, 254, 1, 1)),
+                ("en7", link_local(20, 7)),
+                ("en0", Ipv4Addr::new(192, 0, 2, 68)),
+                ("en8", link_local(1, 1)),
                 ("en5", Ipv4Addr::new(10, 0, 0, 5)),
             ]
             .into_iter()

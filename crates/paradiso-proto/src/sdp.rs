@@ -494,7 +494,7 @@ mod tests {
 
     // In the form a Dante device in AES67 mode announces.
     const DANTE: &str = "v=0\r\n\
-        o=- 1311738121 1311738121 IN IP4 192.168.1.50\r\n\
+        o=- 1311738121 1311738121 IN IP4 192.0.2.50\r\n\
         s=Stagebox : 2\r\n\
         c=IN IP4 239.69.83.67/32\r\n\
         t=0 0\r\n\
@@ -537,7 +537,7 @@ mod tests {
         assert_eq!(streams.len(), 1);
         let s = &streams[0];
         assert_eq!(s.name, "Stagebox : 2");
-        assert_eq!(s.origin, Ipv4Addr::new(192, 168, 1, 50));
+        assert_eq!(s.origin, Ipv4Addr::new(192, 0, 2, 50));
         assert_eq!(s.destination, Ipv4Addr::new(239, 69, 83, 67));
         assert_eq!((s.port, s.ttl, s.payload_type), (5004, 32, 97));
         assert_eq!(
