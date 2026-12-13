@@ -7,8 +7,6 @@
 
 // The Mac sound card command's parts; only macOS has the card, but they
 // are built and tested everywhere.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-mod bridge;
 mod card;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod card_report;

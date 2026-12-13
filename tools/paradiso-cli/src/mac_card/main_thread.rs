@@ -21,12 +21,13 @@ use paradiso::receive_session::{ReceiveOptions, Timing};
 use paradiso::receiver::ReceiverStats;
 
 use super::{Clock, Outbox, Returned, ToEngine};
-use crate::bridge::InputFeed;
-use crate::card_report::{
-    late_lock_too_noisy, may_hear, names_our_ptp, noisy, predict_timing, CardClock, Hearing,
-    LateLock, LatePtp, Offer, Silence,
-};
+use crate::card_report::{late_lock_too_noisy, silence_words};
 use crate::mapping::Range;
+use paradiso_card_bridge::line::InputFeed;
+use paradiso_card_bridge::rules::{
+    may_hear, names_our_ptp, noisy, predict_timing, CardClock, Hearing, LateLock, LatePtp, Offer,
+    Silence,
+};
 
 /// After a stream was started and dropped (the lock changed between asking
 /// and starting), it is not asked again for this long.
@@ -205,12 +206,16 @@ impl<S> Receive<S> {
         if self.told.as_ref() != Some(&silence) {
             match found {
                 Some(stream) => eprintln!(
-                    "\"{}\" (found {stream}) is silent on inputs {}: {silence}.",
-                    self.name, self.range
+                    "\"{}\" (found {stream}) is silent on inputs {}: {}.",
+                    self.name,
+                    self.range,
+                    silence_words(&silence)
                 ),
                 None => eprintln!(
-                    "\"{}\" is silent on inputs {}: {silence}.",
-                    self.name, self.range
+                    "\"{}\" is silent on inputs {}: {}.",
+                    self.name,
+                    self.range,
+                    silence_words(&silence)
                 ),
             }
             self.told = Some(silence.clone());

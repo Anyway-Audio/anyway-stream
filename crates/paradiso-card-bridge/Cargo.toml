@@ -1,0 +1,21 @@
+[package]
+name = "paradiso-card-bridge"
+description = "Bridge between the Paradiso sound card for macOS and AES67 streams"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+
+# docs.rs builds on Linux by default; the card is macOS only.
+[package.metadata.docs.rs]
+default-target = "aarch64-apple-darwin"
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+
+[dependencies]
+paradiso = { path = "../paradiso", version = "0.1.0-alpha.3" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+paradiso-card = { path = "../../macos-driver/card", version = "0.1.0-alpha.2" }
+libc = "0.2"

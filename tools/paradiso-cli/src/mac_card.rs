@@ -59,13 +59,17 @@ use paradiso_card::{
     AttachError, Card, CardTime, ClockTarget, Reconfigured, DEFAULT_INPUT_LEAD, DEFAULT_OUTPUT_LAG,
 };
 
-use crate::bridge::{assemble_inputs, CardIo, InputFeed, Line, LineState, OutputHistory, Stale};
 use crate::card_report::{
-    after_reattach, card_idle, settle_why, status_line, AfterStale, CardClock, CardLine, ClockLine,
-    Reattached, SettleTimer, Stopped, StreamLine, StreamState,
+    status_line, stopped_words, CardLine, ClockLine, StreamLine, StreamState,
 };
 use crate::mapping::{self, Mapping, Range};
 use main_thread::{noisy_sends_note, Main, Network, Receive, Session, Superseded};
+use paradiso_card_bridge::line::{
+    assemble_inputs, CardIo, InputFeed, Line, LineState, OutputHistory, Stale,
+};
+use paradiso_card_bridge::rules::{
+    after_reattach, card_idle, settle_why, AfterStale, CardClock, Reattached, SettleTimer, Stopped,
+};
 
 /// A packet carries card output this many frames behind the card frame of
 /// its timestamp: the output lag and two packets, so the history was read
@@ -1327,12 +1331,12 @@ fn main_loop(
     let mut told_refused = false;
     while !crate::stopped() && local_now_ns() < until {
         if let Some(stopped) = shared.stopped(needs) {
-            return Err(stopped.to_string().into());
+            return Err(stopped_words(&stopped).into());
         }
         if thread.is_finished() {
             // It ends on its own only for a reason it gives, or by failing.
             return Err(match shared.stopped(needs) {
-                Some(stopped) => stopped.to_string().into(),
+                Some(stopped) => stopped_words(&stopped).into(),
                 None => "the card's thread ended unexpectedly".into(),
             });
         }
