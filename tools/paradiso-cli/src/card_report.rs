@@ -83,12 +83,15 @@ pub fn late_lock_too_noisy(jitter_ns: f64, kept: CardClock) -> String {
 
 /// The card's clock is not moving: its latest zero timestamp (host ticks;
 /// 0 before the first) is more than a second old at `now_ticks`. A
-/// plug-in built before 2026-12-13 stamps one every 16,384 frames (0.34 s)
+/// plug-in without the idle ticker stamps one every 16,384 frames (0.34 s)
 /// while a program plays or records through the card, and none otherwise:
 /// its clock only moves then, so this means no program is using it. A
-/// later plug-in stamps one every period with or without a program (a
-/// thread of its own wakes every quarter period), so this is never true of
-/// it while it runs.
+/// plug-in with the idle ticker stamps one every period with or without a
+/// program (a thread of its own wakes every quarter period), so its latest
+/// zero timestamp is at most about 1.25 periods (0.43 s) old while no
+/// program has IO started and about 2.25 periods (0.77 s) while one has IO
+/// started but Core Audio is not asking: this is never true of it while it
+/// runs.
 pub fn card_idle(zero_ticks: u64, now_ticks: u64, ticks_per_second: f64) -> bool {
     zero_ticks == 0 || now_ticks.saturating_sub(zero_ticks) as f64 > ticks_per_second
 }
@@ -96,8 +99,8 @@ pub fn card_idle(zero_ticks: u64, now_ticks: u64, ticks_per_second: f64) -> bool
 /// Why the card has been settling for long.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SettleWhy {
-    /// The card's clock is not moving: on a card built before 2026-12-13,
-    /// no program is using it (see [`card_idle`]).
+    /// The card's clock is not moving: on a plug-in without the idle
+    /// ticker, no program is using it (see [`card_idle`]).
     NoProgram,
     /// The clock it follows moves about too much to settle on; the PTP
     /// jitter when that clock is PTP.
@@ -1089,8 +1092,11 @@ mod tests {
         assert!(card_idle(0, 5_000_000_000, second));
         // A card that moves its clock with no program stamps every period
         // from a thread waking every quarter period: at most about 1.25
-        // periods (0.43 s) old, with room for a late wake.
+        // periods (0.43 s) old with no IO started, with room for a late
+        // wake, and about 2.25 periods (0.77 s) with IO started but Core
+        // Audio not asking.
         assert!(!card_idle(1_000, 1_000 + 10_240_000 + 8_000_000, second));
+        assert!(!card_idle(1_000, 1_000 + 18_432_000, second));
         // A stamp a little in the future (read in another order) is fresh.
         assert!(!card_idle(1_000 + 100, 1_000, second));
     }

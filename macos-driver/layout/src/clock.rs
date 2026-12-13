@@ -34,8 +34,8 @@
 //!
 //! The plug-in steps the clock when Core Audio asks for a zero timestamp
 //! (while a program runs IO) and, otherwise, from a thread of its own every
-//! quarter period (plug-ins built before 2026-12-13 have no such thread:
-//! their clock stands still with no IO). Neither comes exactly once a
+//! quarter period (a plug-in without the idle ticker has no such thread:
+//! its clock stands still with no IO). Neither comes exactly once a
 //! period. [`CardClock::advance`] steps every period that
 //! has ended since the last call one at a time, each at its own rate,
 //! picking each next rate as above, so for gaps of up to [`MAX_STEPS`]

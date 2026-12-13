@@ -1382,6 +1382,12 @@ unsafe fn run(args: Args) {
         let io = &mut *sh.io.get();
         let mut n = Counts::default();
         io.checker.finish(&mut n, &mut |_, _| {});
+        if n.wrong > 0 {
+            println!(
+                "at the end: {} frames held for a round trip being checked never got their {VERIFY} matching frames: counted wrong",
+                n.wrong
+            );
+        }
         sh.exact.fetch_add(n.exact, Relaxed);
         sh.zero.fetch_add(n.zero, Relaxed);
         sh.wrong.fetch_add(n.wrong, Relaxed);

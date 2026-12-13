@@ -33,14 +33,17 @@
 //!
 //! # When the clock moves
 //!
-//! The plug-in built from 2026-12-13 on advances the card's clock, and
-//! applies a published target, all the time: when Core Audio asks it for a
-//! zero timestamp (while some program runs IO on the card) and, with no IO,
-//! from a thread of its own every quarter of a zero period. The card time
-//! ([`Card::time`]) is then never more than about 1.25 periods (0.43 s) old,
-//! and an owner can settle the card on its clock before any program starts.
+//! A plug-in with the idle ticker advances the card's clock, and applies a
+//! published target, all the time: when Core Audio asks it for a zero
+//! timestamp (while some program runs IO on the card) and, with no IO, from
+//! a thread of its own every quarter of a zero period. The card time
+//! ([`Card::time`]) is then never more than about 1.25 periods (0.43 s) old
+//! while no program has IO started, and up to about 2.25 periods (0.77 s)
+//! while one has IO started but Core Audio is not asking (the ticker steps
+//! in only once the latest zero timestamp is two periods old), so an owner
+//! can settle the card on its clock before any program starts.
 //!
-//! An older plug-in advances the clock only when Core Audio asks for a zero
+//! A plug-in without the idle ticker advances the clock only when Core Audio asks for a zero
 //! timestamp. With no IO on such a card the card time goes stale, a
 //! published target is not applied and the rate in [`Status::ppm`] stays
 //! where it was. So an owner that publishes its own fixed line (with

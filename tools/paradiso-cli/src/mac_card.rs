@@ -370,8 +370,8 @@ pub struct Shared {
     pub lead_min: AtomicI64,
     pub too_wide: AtomicU64,
     pub waiting_for_card: AtomicBool,
-    /// The card's clock is not moving: on a card built before 2026-12-13, no
-    /// program is using it (see [`card_idle`]).
+    /// The card's clock is not moving: on a plug-in without the idle ticker,
+    /// no program is using it (see [`card_idle`]).
     pub card_idle: AtomicBool,
     /// Each receive's loudest sample put on the card, as f32 bits.
     pub receive_peaks: Vec<AtomicU32>,
