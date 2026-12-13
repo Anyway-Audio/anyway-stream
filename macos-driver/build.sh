@@ -17,6 +17,11 @@ set -e
 START_DIR=$PWD
 cd "$(/usr/bin/dirname "$0")"
 
+# ---- shared check: begin ----
+# This text, from the begin line to the end line, is the same in build.sh
+# and install.sh, so that build.sh --check and the installer give the same
+# verdict without root running build.sh; tests/install_sandbox.sh fails if
+# the two copies differ.
 # Text that is in the plug-in only with its test-hooks feature: the panic a
 # test can ask of the ticker and a test's refused spawn (plugin/src/ticker.rs).
 HOOK_TEXT_1="a ticker panic for a test"
@@ -44,6 +49,7 @@ check() {
         return 1
     fi
 }
+# ---- shared check: end ----
 
 if [ "$1" = "--check" ]; then
     if [ $# -ne 2 ]; then
