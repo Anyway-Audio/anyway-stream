@@ -779,7 +779,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "paradiso"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "if-addrs",
  "libc",
@@ -789,7 +789,7 @@ dependencies = [
 
 [[package]]
 name = "paradiso-audio"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "cpal",
  "paradiso",
@@ -797,7 +797,7 @@ dependencies = [
 
 [[package]]
 name = "paradiso-cli"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "clap",
  "ctrlc",
@@ -808,7 +808,7 @@ dependencies = [
 
 [[package]]
 name = "paradiso-proto"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 
 [[package]]
 name = "pin-project-lite"

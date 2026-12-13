@@ -4,6 +4,7 @@ description = "AES67 wire formats: RTP, linear PCM, SDP, SAP and PTPv2 messages.
 edition.workspace = true
 license.workspace = true
 version.workspace = true
+rust-version.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true

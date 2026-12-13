@@ -4,12 +4,12 @@ description = "Sound devices for Paradiso: plays and captures AES67 audio with c
 edition.workspace = true
 license.workspace = true
 version.workspace = true
+rust-version.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "../../README.md"
-publish = false
 
 [dependencies]
-paradiso = { path = "../paradiso", version = "0.1.0-alpha.1" }
+paradiso = { path = "../paradiso", version = "0.1.0-alpha.2" }
 cpal = "0.18.2"

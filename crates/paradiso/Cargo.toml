@@ -4,13 +4,14 @@ description = "AES67 audio over IP: PTP-locked sending and receiving, with strea
 edition.workspace = true
 license.workspace = true
 version.workspace = true
+rust-version.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "../../README.md"
 
 [dependencies]
-paradiso-proto = { path = "../paradiso-proto", version = "0.1.0-alpha.1" }
+paradiso-proto = { path = "../paradiso-proto", version = "0.1.0-alpha.2" }
 socket2 = { version = "0.5", features = ["all"] }
 if-addrs = "0.13"
 
