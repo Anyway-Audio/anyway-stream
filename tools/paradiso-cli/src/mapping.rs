@@ -23,6 +23,10 @@ const MAX_NAME_BYTES: usize = 63;
 /// The fewest channels a card has, in each direction.
 const MIN_CARD: u32 = 2;
 
+/// The most channels a sent stream has: what the library's
+/// `check_channels` lets through (a test holds the two together).
+const MAX_SEND_CHANNELS: u32 = 8;
+
 /// Channels first to last, counted from 1, both included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "RangeText")]
@@ -158,6 +162,11 @@ pub enum MappingError {
     },
     /// A sent stream with more channels than a stream may have.
     TooManyChannels { stream: String, channels: Range },
+    /// A range in a NAME@CHANNELS flag that does not read, for this stream.
+    FlagRange {
+        stream: String,
+        error: Box<MappingError>,
+    },
     /// Two sent streams with one name.
     DuplicateSend(String),
 }
@@ -179,7 +188,8 @@ impl fmt::Display for MappingError {
             ),
             MappingError::CardSize { side, count } => write!(
                 f,
-                "the card cannot have {count} {side}s: it has {MIN_CARD} to {MAX_CHANNEL}"
+                "the card cannot have {count} {side}{}: it has {MIN_CARD} to {MAX_CHANNEL}",
+                if *count == 1 { "" } else { "s" }
             ),
             MappingError::EmptyChannelName { stream } => {
                 write!(f, "\"{stream}\" has a channel name that is empty")
@@ -232,8 +242,9 @@ impl fmt::Display for MappingError {
             ),
             MappingError::TooManyChannels { stream, channels } => write!(
                 f,
-                "\"{stream}\" is sent from channels {channels}, but a stream has 1 to 8 channels"
+                "\"{stream}\" is sent from channels {channels}, but a stream has 1 to {MAX_SEND_CHANNELS} channels"
             ),
+            MappingError::FlagRange { stream, error } => write!(f, "\"{stream}\": {error}"),
             MappingError::DuplicateSend(name) => {
                 write!(f, "two sent streams are both named \"{name}\"")
             }
@@ -273,10 +284,15 @@ pub fn parse_flag(text: &str) -> Result<(String, Range), MappingError> {
     let (name, range) = text
         .rsplit_once('@')
         .ok_or_else(|| MappingError::BadFlag(text.to_string()))?;
-    if name.trim().is_empty() {
+    let name = name.trim();
+    if name.is_empty() {
         return Err(MappingError::BadFlag(text.to_string()));
     }
-    Ok((name.trim().to_string(), parse_range(range)?))
+    let range = parse_range(range).map_err(|error| MappingError::FlagRange {
+        stream: name.to_string(),
+        error: Box::new(error),
+    })?;
+    Ok((name.to_string(), range))
 }
 
 /// Reads a mapping file.
@@ -585,6 +601,42 @@ mod tests {
             parse_flag("Atmos 1-8@1-8").unwrap(),
             ("Atmos 1-8".to_string(), range(1, 8))
         );
+    }
+
+    #[test]
+    fn a_range_error_in_a_flag_names_the_stream() {
+        for text in ["Atmos@0", "Atmos@8-1", "Atmos@257", "Atmos@x", "Atmos@1-"] {
+            let error = parse_flag(text).unwrap_err();
+            assert!(error.to_string().starts_with("\"Atmos\": "), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_card_size_of_one_is_said_in_the_singular() {
+        let error = MappingError::CardSize {
+            side: "input",
+            count: 1,
+        };
+        assert_eq!(
+            error.to_string(),
+            "the card cannot have 1 input: it has 2 to 256"
+        );
+        let error = MappingError::CardSize {
+            side: "output",
+            count: 300,
+        };
+        assert!(error
+            .to_string()
+            .starts_with("the card cannot have 300 outputs:"));
+    }
+
+    #[test]
+    fn the_most_channels_a_send_has_is_the_librarys() {
+        assert!(check_channels(MAX_SEND_CHANNELS as u16).is_ok());
+        assert!(check_channels(MAX_SEND_CHANNELS as u16 + 1).is_err());
+        let error = sending(vec![send("Big", 1, 9)]).check().unwrap_err();
+        let most = format!("1 to {MAX_SEND_CHANNELS} channels");
+        assert!(error.to_string().contains(&most), "{error}");
     }
 
     #[test]
