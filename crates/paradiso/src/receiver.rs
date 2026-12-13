@@ -134,13 +134,25 @@ pub struct ReceiveCounts {
     pub timestamp_jumps: u64,
     /// As [`ReceiverStats::jitter_ns`].
     pub jitter_ns: f64,
+    /// Packets that continue the stream as it was before the last
+    /// sequence restart or timestamp jump: stragglers and duplicates of
+    /// the old stream. Each counts once here and nowhere else (not as a
+    /// restart, nor in `lost`, `reordered`, `duplicates` or `late`); they
+    /// are stored as any packet is.
+    pub old_stream: u64,
+    /// Times the receiver forgot the stream other than for the restarts
+    /// above: [`Receiver::reset`] called by its host, or a run of packets
+    /// too old to store (counted in `too_late` too).
+    pub resets: u64,
 }
 
 impl ReceiveCounts {
-    /// Every restart of every kind: SSRC changes, sequence restarts and
-    /// timestamp jumps.
+    /// Every restart of every kind: SSRC changes, sequence restarts,
+    /// timestamp jumps and resets. Each is told to the ring once, so this
+    /// is the count a playout reading it sees (see
+    /// [`crate::ring::RingReader::restarts`]).
     pub fn restarts(&self) -> u64 {
-        self.ssrc_changes + self.sequence_restarts + self.timestamp_jumps
+        self.ssrc_changes + self.sequence_restarts + self.timestamp_jumps + self.resets
     }
 
     fn words(&self) -> [u64; COUNT_WORDS] {
@@ -158,6 +170,8 @@ impl ReceiveCounts {
             self.sequence_restarts,
             self.timestamp_jumps,
             self.jitter_ns.to_bits(),
+            self.old_stream,
+            self.resets,
         ]
     }
 
@@ -176,11 +190,13 @@ impl ReceiveCounts {
             sequence_restarts: w[10],
             timestamp_jumps: w[11],
             jitter_ns: f64::from_bits(w[12]),
+            old_stream: w[13],
+            resets: w[14],
         }
     }
 }
 
-const COUNT_WORDS: usize = 13;
+const COUNT_WORDS: usize = 15;
 
 /// Reads a receiver's [`ReceiveCounts`] from any thread, without the
 /// receiver and without a lock: the receiver publishes them after each
@@ -222,6 +238,23 @@ enum Arrival {
     Reordered,
     Duplicate,
     Restart,
+    /// From the stream as it was before the last restart.
+    OldStream,
+}
+
+/// How many packets on from `from` (sequence number, timestamp) a packet
+/// is, if its timestamp moved by the same number of packets of `frames`
+/// as its sequence number did, counting the sequence number modulo 2^16:
+/// `None` if they disagree. The timestamp carries the distance, so an
+/// outage of any length up to 2^31 frames is told from a restart.
+fn continues(from: (u16, u32), sequence: u16, timestamp: u32, frames: u32) -> Option<i64> {
+    let moved = timestamp.wrapping_sub(from.1) as i32 as i64;
+    let frames = frames as i64;
+    if frames == 0 || moved % frames != 0 {
+        return None;
+    }
+    let packets = moved / frames;
+    (packets.rem_euclid(1 << 16) == sequence.wrapping_sub(from.0) as i64).then_some(packets)
 }
 
 /// The counting behind [`ReceiveCounts`]: the newest packet's header and
@@ -229,6 +262,8 @@ enum Arrival {
 struct Tracker {
     /// The newest packet's sequence number, timestamp and frames.
     newest: Option<(u16, u32, u32)>,
+    /// The newest packet before the last restart, to know its stragglers.
+    old: Option<(u16, u32, u32)>,
     /// For each sequence number modulo [`SEEN`], the last one seen there.
     seen: Box<[u32]>,
 }
@@ -237,12 +272,14 @@ impl Tracker {
     fn new() -> Self {
         Tracker {
             newest: None,
+            old: None,
             seen: vec![NOT_SEEN; SEEN].into_boxed_slice(),
         }
     }
 
     fn forget(&mut self) {
         self.newest = None;
+        self.old = None;
         self.seen.fill(NOT_SEEN);
     }
 
@@ -263,20 +300,31 @@ impl Tracker {
             self.mark(sequence);
             return Arrival::First;
         };
-        let packets = sequence.wrapping_sub(newest) as i16 as i64;
-        let moved = timestamp.wrapping_sub(newest_timestamp) as i32 as i64;
-        let alike = moved == packets * newest_frames as i64 || moved == packets * frames as i64;
-        if !alike {
-            if packets == 1 {
+        let from = (newest, newest_timestamp);
+        let packets = continues(from, sequence, timestamp, newest_frames)
+            .or_else(|| continues(from, sequence, timestamp, frames));
+        let Some(packets) = packets else {
+            let old = self.old.filter(|&(s, t, f)| {
+                continues((s, t), sequence, timestamp, f)
+                    .or_else(|| continues((s, t), sequence, timestamp, frames))
+                    .is_some()
+            });
+            if old.is_some() {
+                counts.old_stream += 1;
+                return Arrival::OldStream;
+            }
+            if sequence.wrapping_sub(newest) == 1 {
                 counts.timestamp_jumps += 1;
             } else {
                 counts.sequence_restarts += 1;
             }
+            let before = self.newest;
             self.forget();
+            self.old = before;
             self.newest = Some((sequence, timestamp, frames));
             self.mark(sequence);
             return Arrival::Restart;
-        }
+        };
         if packets > 0 {
             // Clear what was skipped, so that an old number wrapped round
             // is not taken for one just seen.
@@ -411,7 +459,7 @@ impl Receiver {
                 }
                 self.counts.ssrc_changes += 1;
                 self.ring.note_restart();
-                self.reset();
+                self.forget();
             }
             _ => {}
         }
@@ -477,7 +525,8 @@ impl Receiver {
         self.stale_run = 0;
 
         // Late but kept: some of it has already been played, as silence.
-        if let (Some(played), false) = (self.ring.played(), arrival == Arrival::Duplicate) {
+        let counted = !matches!(arrival, Arrival::Duplicate | Arrival::OldStream);
+        if let (Some(played), true) = (self.ring.played(), counted) {
             let behind = played.wrapping_sub(timestamp) as i32;
             if behind > 0 {
                 self.counts.late += 1;
@@ -492,7 +541,18 @@ impl Receiver {
     }
 
     /// Forgets the stream position, for a sender that restarted.
+    ///
+    /// This counts in [`ReceiveCounts::resets`] and is told to the ring as
+    /// a restart, so a playout reading it calls the silence that follows
+    /// [`crate::delivery::SilenceCause::SenderRestart`].
     pub fn reset(&mut self) {
+        self.counts.resets += 1;
+        self.published.write(self.counts.words());
+        self.ring.note_restart();
+        self.forget();
+    }
+
+    fn forget(&mut self) {
         self.ring.reset();
         self.tracker.forget();
         self.next_sequence = None;
@@ -844,6 +904,34 @@ mod tests {
     }
 
     #[test]
+    fn every_way_of_forgetting_the_stream_is_one_restart_told_to_playout() {
+        let mut r = receiver();
+        let mut reader = r.reader();
+        push_all(&mut r, &in_order(10, 100_000, 5));
+        // A new sender: once.
+        for (sequence, timestamp) in in_order(40_000, 200_000, RESTART_AFTER as u16) {
+            r.push(&packet(0x9999, sequence, timestamp), 0, None)
+                .unwrap();
+        }
+        assert_eq!((r.counts().restarts(), reader.restarts().0), (1, 1));
+        // The host forgets it.
+        r.reset();
+        assert_eq!((r.counts().resets, r.counts().restarts()), (1, 2));
+        assert_eq!(reader.restarts().0, 2);
+        // A run of packets too old to store.
+        r.push(&packet(0x9999, 500, 300_000), 0, None).unwrap();
+        let old: Vec<_> = in_order(1_000, 100_000, RESTART_AFTER as u16);
+        for &(sequence, timestamp) in &old {
+            r.push(&packet(0x9999, sequence, timestamp), 0, None)
+                .unwrap();
+        }
+        let counts = r.counts();
+        assert_eq!(counts.too_late, RESTART_AFTER as u64, "{counts:?}");
+        assert_eq!((counts.resets, reader.restarts().0), (2, 4), "{counts:?}");
+        assert_eq!(counts.restarts(), 4);
+    }
+
+    #[test]
     fn duplicates_are_neither_reordered_nor_found_loss() {
         let mut r = receiver();
         let all = in_order(65_530, 1000, 12);
@@ -862,6 +950,69 @@ mod tests {
         );
         // The old counts take the late one and each duplicate as reordered.
         assert_eq!(r.stats().reordered, 4);
+    }
+
+    /// Pushes `count` packets from `first` (sequence and frame index),
+    /// skipping the indices in `skip`.
+    fn push_run(r: &mut Receiver, sequence: u16, index: u64, count: u64, skip: &[u64]) {
+        for i in (index..index + count).filter(|i| !skip.contains(i)) {
+            let seq = sequence.wrapping_add((i - index) as u16);
+            let ts = 1000u32.wrapping_add((i * FRAMES as u64) as u32);
+            r.push(&packet(0x1234, seq, ts), 0, None).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_outage_of_any_length_is_loss_not_a_restart() {
+        // 40 s is past what a signed 16-bit difference holds; 70 s is past
+        // a whole turn of the sequence numbers.
+        for packets in [40_000u64, 70_000] {
+            let mut r = receiver();
+            push_run(&mut r, 10, 0, 5, &[]);
+            push_run(
+                &mut r,
+                15u16.wrapping_add(packets as u16),
+                5 + packets,
+                5,
+                &[],
+            );
+            let counts = r.counts();
+            assert_eq!((counts.lost, counts.restarts()), (packets, 0), "{packets}");
+        }
+    }
+
+    #[test]
+    fn the_sequence_wraps_with_and_without_loss() {
+        let mut r = receiver();
+        push_run(&mut r, 65_530, 0, 12, &[]);
+        assert_eq!((r.counts().lost, r.counts().restarts()), (0, 0));
+        let mut r = receiver();
+        push_run(&mut r, 65_530, 0, 12, &[5, 6, 7]);
+        assert_eq!((r.counts().lost, r.counts().restarts()), (3, 0));
+    }
+
+    #[test]
+    fn stragglers_and_duplicates_from_before_a_restart_are_the_old_stream() {
+        let mut r = receiver();
+        let mut reader = r.reader();
+        // The old stream, with three packets late.
+        push_run(&mut r, 100, 0, 10, &[5, 6, 7]);
+        assert_eq!(r.counts().lost, 3);
+        // It restarts with new numbers, 20 packets on.
+        push_run(&mut r, 30_000, 30, 5, &[]);
+        // Three stragglers and two duplicates from before it.
+        push_run(&mut r, 105, 5, 3, &[]);
+        push_run(&mut r, 100, 0, 2, &[]);
+        // And the new stream goes on.
+        push_run(&mut r, 30_005, 35, 5, &[]);
+        let counts = r.counts();
+        assert_eq!(counts.restarts(), 1, "{counts:?}");
+        assert_eq!(counts.old_stream, 5);
+        assert_eq!(
+            (counts.lost, counts.duplicates, counts.reordered),
+            (3, 0, 0)
+        );
+        assert_eq!(reader.restarts().0, 1, "told to the ring once");
     }
 
     #[test]
