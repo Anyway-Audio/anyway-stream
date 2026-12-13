@@ -13,6 +13,9 @@ use paradiso_dns::responder::{Responder, ResponderError, ResponderLimits, Servic
 use paradiso_dns::sd::{IfIndex, ServiceType};
 use paradiso_dns::{Message, Name, Question, Txt, TYPE_ANY, TYPE_PTR};
 
+const MDNS_GROUP: SocketAddr =
+    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(224, 0, 0, 251), 5353));
+
 struct Counting;
 
 thread_local! {
@@ -98,7 +101,14 @@ fn worst(limits: ResponderLimits) -> usize {
             break;
         };
         now = deadline;
-        while r.poll_transmit(now).is_some() {}
+        // Our own multicast is heard back, as a socket hears it.
+        while let Some(t) = r.poll_transmit(now) {
+            if t.to == MDNS_GROUP {
+                let ourselves =
+                    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 5353));
+                r.handle(t.interface, ourselves, &t.bytes, now);
+            }
+        }
     }
     note(&mut most);
     // Every unicast asker asks for every record: the PTR of the type,

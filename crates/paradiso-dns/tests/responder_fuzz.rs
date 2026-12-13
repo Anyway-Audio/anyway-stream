@@ -316,6 +316,12 @@ fn no_panic_from_limits_packets_or_times() {
                     );
                 }
                 ours_after_probes(&t, &mut probes, config);
+                // Our own multicast is heard back, as a socket hears it.
+                if t.to == group() {
+                    let ourselves =
+                        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 9), 5353));
+                    r.handle(t.interface, ourselves, &t.bytes, now);
+                }
             }
             while r.poll_event().is_some() {}
             let held = r.held();

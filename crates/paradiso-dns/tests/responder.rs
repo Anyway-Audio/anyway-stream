@@ -48,18 +48,43 @@ fn responder(seed: u64) -> Responder {
     Responder::new(name("amp-1.local"), seed, ResponderLimits::default()).unwrap()
 }
 
-/// Every transmit due at `now`.
+/// Where our own multicast comes back from: our address, port 5353.
+fn ourselves() -> SocketAddr {
+    SocketAddr::V4(SocketAddrV4::new(OUR_IP, 5353))
+}
+
+/// Every transmit due at `now`. Each multicast one is heard back at
+/// once on its interface, as a real socket hears its own multicast
+/// (`IP_MULTICAST_LOOP` is on by default); [`drain_alone`] is the switch
+/// for the few tests that must not.
 fn drain(r: &mut Responder, now: u64) -> Vec<Transmit> {
+    drain_with(r, now, true)
+}
+
+/// Every transmit due at `now`, none heard back.
+fn drain_alone(r: &mut Responder, now: u64) -> Vec<Transmit> {
+    drain_with(r, now, false)
+}
+
+fn drain_with(r: &mut Responder, now: u64, loopback: bool) -> Vec<Transmit> {
     let mut out = Vec::new();
     while let Some(t) = r.poll_transmit(now) {
+        assert!(out.len() < 100_000, "our own packets feed on themselves");
+        if loopback && t.to == group() {
+            r.handle(t.interface, ourselves(), &t.bytes, now);
+        }
         out.push(t);
     }
     out
 }
 
-/// Runs the responder alone from `from` to `until`, at each deadline,
-/// and returns what it sent, with the time.
+/// Runs the responder from `from` to `until`, at each deadline, and
+/// returns what it sent, with the time; its own multicast heard back.
 fn run(r: &mut Responder, from: u64, until: u64) -> Vec<(u64, Transmit)> {
+    run_with(r, from, until, true)
+}
+
+fn run_with(r: &mut Responder, from: u64, until: u64, loopback: bool) -> Vec<(u64, Transmit)> {
     let mut out = Vec::new();
     let mut now = from;
     for _ in 0..10_000 {
@@ -70,7 +95,7 @@ fn run(r: &mut Responder, from: u64, until: u64) -> Vec<(u64, Transmit)> {
             break;
         }
         now = now.max(deadline);
-        for t in drain(r, now) {
+        for t in drain_with(r, now, loopback) {
             out.push((now, t));
         }
     }
@@ -1117,7 +1142,12 @@ fn simulate(seed: u64, latency: u64, loss_percent: u64) -> Outcome {
     let mut hosts: Vec<Responder> = (0..2).map(|index| responder(seed * 2 + index)).collect();
     for (r, ip) in hosts.iter_mut().zip(ips) {
         r.interface_up(IF, &[ip], 0);
-        r.register(spec("Mix"), 0).unwrap();
+        let mut service = spec("Mix");
+        // Odd seeds: no TXT strings (one empty string on the wire).
+        if seed % 2 == 1 {
+            service.txt = Txt::default();
+        }
+        r.register(service, 0).unwrap();
     }
     let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     let mut random = move |below: u64| {
@@ -1150,7 +1180,7 @@ fn simulate(seed: u64, latency: u64, loss_percent: u64) -> Outcome {
             quiet_at = now;
         }
         for (from, r) in hosts.iter_mut().enumerate() {
-            for t in drain(r, now) {
+            for t in drain_alone(r, now) {
                 quiet_at = now;
                 let m = parse(&t);
                 if m.response {
@@ -1242,7 +1272,8 @@ fn two_responders_sim_link_converge() {
 }
 
 /// The bound on settling: the slowest of the 200 measured settled after
-/// 6405 ms; about twice that, for margin.
+/// 6405 ms (own multicast heard back; odd seeds with an empty TXT);
+/// about twice that, for margin.
 const SETTLE_BOUND: u64 = 12_000;
 
 /// No host ever answers with an SRV naming a host name that the other
@@ -2194,19 +2225,79 @@ struct Heal {
     hosts: Vec<Responder>,
     quiet_at: u64,
     healed_at: u64,
+    /// From when both host names and both instance names were distinct,
+    /// and stayed so to the end.
+    distinct_at: Option<u64>,
+    /// Packets each host sent.
+    sent: [usize; 2],
     log: Vec<String>,
+}
+
+/// A run of two hosts on one link.
+#[derive(Clone, Copy)]
+struct Plan {
+    seed: u64,
+    /// The link is cut in two until then.
+    healed_at: u64,
+    /// A third party asks for the PTR and the host's A 100 ms after the
+    /// heal, and then every `asks_every` ms if not zero, until 130 s.
+    ask: bool,
+    asks_every: u64,
+    /// Each packet to the other host takes 0 to `latency` ms and is lost
+    /// with `loss` % chance.
+    latency: u64,
+    loss: u64,
+    /// The services carry no TXT strings (one empty string on the wire).
+    empty_txt: bool,
+    /// The second host starts then (the first holds the names before).
+    joins_at: u64,
+    /// Each host hears its own multicast at once (the socket default).
+    loopback: bool,
+}
+
+impl Plan {
+    fn heal(seed: u64, healed_at: u64, ask: bool) -> Plan {
+        Plan {
+            seed,
+            healed_at,
+            ask,
+            asks_every: 0,
+            latency: 50,
+            loss: 0,
+            empty_txt: false,
+            joins_at: 0,
+            loopback: true,
+        }
+    }
 }
 
 /// Two hosts with the same host name and instance name, on a link cut
 /// in two from time 0 and healed at `healed_at`; afterwards each packet
-/// takes 0 to 50 ms. If `ask`, a third party asks for the PTR 100 ms
-/// after the heal.
+/// takes 0 to 50 ms; each host hears its own multicast. If `ask`, a
+/// third party asks for the PTR and the host's A 100 ms after the heal.
 fn heal(seed: u64, healed_at: u64, ask: bool) -> Heal {
+    link(Plan::heal(seed, healed_at, ask))
+}
+
+fn link(plan: Plan) -> Heal {
+    let Plan {
+        seed, healed_at, ..
+    } = plan;
     let ips = [Ipv4Addr::new(192, 0, 2, 31), Ipv4Addr::new(192, 0, 2, 32)];
     let mut hosts: Vec<Responder> = (0..2).map(|i| responder(seed * 2 + i + 5000)).collect();
-    for (r, ip) in hosts.iter_mut().zip(ips) {
-        r.interface_up(IF, &[ip], 0);
-        r.register(spec("Mix"), 0).unwrap();
+    let service = || {
+        let mut s = spec("Mix");
+        if plan.empty_txt {
+            s.txt = Txt::default();
+        }
+        s
+    };
+    hosts[0].interface_up(IF, &[ips[0]], 0);
+    hosts[0].register(service(), 0).unwrap();
+    let mut joined = plan.joins_at == 0;
+    if joined {
+        hosts[1].interface_up(IF, &[ips[1]], 0);
+        hosts[1].register(service(), 0).unwrap();
     }
     let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     let mut random = move |below: u64| {
@@ -2216,32 +2307,62 @@ fn heal(seed: u64, healed_at: u64, ask: bool) -> Heal {
         rng % below
     };
     let mut in_flight: Vec<(u64, usize, SocketAddr, Vec<u8>)> = Vec::new();
-    if ask {
-        let q = query(vec![Question::new(name("_oca._tcp.local"), TYPE_PTR)]);
-        for to in 0..2 {
-            in_flight.push((healed_at + 100, to, asker(5353), q.clone()));
+    if plan.ask {
+        let q = query(vec![
+            Question::new(name("_oca._tcp.local"), TYPE_PTR),
+            Question::new(name("amp-1.local"), TYPE_A),
+        ]);
+        let mut at = healed_at + 100;
+        while at < 130_000 {
+            for to in 0..2 {
+                if random(100) >= plan.loss {
+                    in_flight.push((at, to, asker(5353), q.clone()));
+                }
+            }
+            if plan.asks_every == 0 {
+                break;
+            }
+            at += plan.asks_every;
         }
     }
+    let names = |hosts: &[Responder]| -> (bool, bool) {
+        let instances: Vec<Option<String>> = hosts
+            .iter()
+            .map(|r| r.services().next().and_then(|id| r.instance(id)))
+            .collect();
+        (
+            hosts[0].host() != hosts[1].host(),
+            instances[0] != instances[1],
+        )
+    };
     let mut log = Vec::new();
     let mut now = 0;
     let mut quiet_at = 0;
+    let mut distinct_at = None;
+    let mut sent = [0usize; 2];
     let mut rounds = 0;
     loop {
         rounds += 1;
         assert!(
-            rounds < 100_000,
+            rounds < 200_000,
             "seed {seed}: a deadline that never passes"
         );
         let next = hosts
             .iter()
             .filter_map(Responder::next_deadline)
             .chain(in_flight.iter().map(|f| f.0))
+            .chain((!joined).then_some(plan.joins_at))
             .min();
         let Some(next) = next else {
             break;
         };
         assert!(next < 600_000, "seed {seed}: busy at {next}");
         now = now.max(next);
+        if !joined && now >= plan.joins_at {
+            joined = true;
+            hosts[1].interface_up(IF, &[ips[1]], now);
+            hosts[1].register(service(), now).unwrap();
+        }
         let (due, later): (Vec<_>, Vec<_>) = in_flight.into_iter().partition(|f| f.0 <= now);
         in_flight = later;
         for (_, to, from, bytes) in due {
@@ -2249,8 +2370,9 @@ fn heal(seed: u64, healed_at: u64, ask: bool) -> Heal {
             quiet_at = now;
         }
         for (from, r) in hosts.iter_mut().enumerate() {
-            for t in drain(r, now) {
+            for t in drain_alone(r, now) {
                 quiet_at = now;
+                sent[from] += 1;
                 let m = parse(&t);
                 let what: Vec<String> = m
                     .questions
@@ -2271,11 +2393,21 @@ fn heal(seed: u64, healed_at: u64, ask: bool) -> Heal {
                         continue;
                     }
                     if to == from {
-                        in_flight.push((now, to, source, t.bytes.clone()));
-                    } else if now >= healed_at {
-                        in_flight.push((now + random(51), to, source, t.bytes.clone()));
+                        if plan.loopback {
+                            in_flight.push((now, to, source, t.bytes.clone()));
+                        }
+                    } else if now >= healed_at && random(100) >= plan.loss {
+                        let delay = random(plan.latency + 1);
+                        in_flight.push((now + delay, to, source, t.bytes.clone()));
                     }
                 }
+            }
+        }
+        if joined {
+            match (names(&hosts), distinct_at) {
+                ((true, true), None) => distinct_at = Some(now),
+                ((true, true), Some(_)) => {}
+                _ => distinct_at = None,
             }
         }
     }
@@ -2283,6 +2415,8 @@ fn heal(seed: u64, healed_at: u64, ask: bool) -> Heal {
         hosts,
         quiet_at,
         healed_at,
+        distinct_at,
+        sent,
         log,
     }
 }
@@ -2361,7 +2495,8 @@ fn partition_heal_settles_on_distinct_names() {
 }
 
 /// The bound on settling after a heal: the slowest of the 400 measured
-/// was quiet 6188 ms after it; about twice that.
+/// (own multicast heard back) was quiet 5964 ms after it; about twice
+/// that.
 const HEAL_BOUND: u64 = 12_000;
 
 /// A conflict within 5 s of the last check is remembered, not lost: a
@@ -2427,4 +2562,239 @@ fn remembered_conflicts_keep_the_spacing() {
     );
     assert!(attack.probes.len() <= 36);
     assert!(!attack.renamed);
+}
+
+// Fix round 5: our own packets heard back.
+
+/// A responder live on two interfaces (192.0.2.10 and .11), its one
+/// service with `txt`, its own multicast heard back throughout.
+fn live_on_two(seed: u64, txt: Txt) -> (Responder, u64) {
+    let mut r = responder(seed);
+    assert!(r.interface_up(IF, &[OUR_IP], 0));
+    assert!(r.interface_up(IfIndex(2), &[Ipv4Addr::new(192, 0, 2, 11)], 0));
+    let mut service = spec("Mix");
+    service.txt = txt;
+    r.register(service, 0).unwrap();
+    run(&mut r, 0, 3000);
+    assert!(r.next_deadline().is_none(), "live and quiet");
+    (r, 3000)
+}
+
+/// One forged conflicting record, once, on any name we hold (the host
+/// name: A, NSEC; the instance: SRV, TXT, NSEC), with an empty TXT and
+/// with strings in it, and our own multicast heard back as a socket
+/// hears it: one check on the interface it came in on (3 probes and
+/// one announcement), none on the other, no rename, and nothing pending
+/// at all within 15 s (the responder keeps no timer for a record's
+/// TTL: nothing is due once a check is over).
+#[test]
+fn one_forged_conflict_leaves_us_quiet() {
+    let host = name("amp-1.local");
+    let forged: Vec<(&str, Record)> = vec![
+        (
+            "host A",
+            Record::new(
+                host.clone(),
+                HOST_TTL,
+                RecordData::A(Ipv4Addr::new(192, 0, 2, 99)),
+            ),
+        ),
+        (
+            "host NSEC",
+            Record::new(
+                host.clone(),
+                HOST_TTL,
+                RecordData::Nsec {
+                    next: host.clone(),
+                    types: vec![TYPE_A, TYPE_AAAA],
+                },
+            ),
+        ),
+        ("instance SRV", srv(&instance(), 9, "evil.local")),
+        (
+            "instance TXT",
+            Record::new(
+                instance(),
+                SERVICE_TTL,
+                RecordData::Txt(Txt::new(["evil=1"]).unwrap()),
+            ),
+        ),
+        (
+            "instance NSEC",
+            Record::new(
+                instance(),
+                HOST_TTL,
+                RecordData::Nsec {
+                    next: instance(),
+                    types: vec![TYPE_TXT],
+                },
+            ),
+        ),
+    ];
+    for (label, txt) in [
+        ("empty TXT", Txt::default()),
+        ("TXT", Txt::new(["txtvers=1"]).unwrap()),
+    ] {
+        for (what, record) in &forged {
+            let (mut r, start) = live_on_two(900, txt.clone());
+            events(&mut r);
+            let at = start + 1000;
+            r.handle(
+                IF,
+                asker(5353),
+                &response_from_other(vec![record.clone()]),
+                at,
+            );
+            let sent = run(&mut r, at, at + 15_000);
+            let on = |index: IfIndex| sent.iter().filter(|(_, t)| t.interface == index).count();
+            let probes = sent.iter().filter(|(_, t)| !parse(t).response).count();
+            eprintln!(
+                "{label}, one forged {what}: {} packets on the first interface ({probes} probes), \
+                 {} on the other, last at +{} ms",
+                on(IF),
+                on(IfIndex(2)),
+                sent.last().map_or(0, |(t, _)| t - at)
+            );
+            assert_eq!(probes, 3, "{label}, {what}: probes");
+            assert!(on(IF) <= 4, "{label}, {what}: {} packets", on(IF));
+            assert_eq!(on(IfIndex(2)), 0, "{label}, {what}");
+            assert_eq!(
+                r.next_deadline(),
+                None,
+                "{label}, {what}: not quiet at +15 s"
+            );
+            assert_eq!(*r.host(), host, "{label}, {what}");
+            assert_eq!(r.instance(r.services().next().unwrap()).unwrap(), "Mix");
+            assert!(events(&mut r).is_empty(), "{label}, {what}");
+        }
+    }
+}
+
+/// Our own records, heard back, are never a conflict: the empty TXT as
+/// written (one empty string, RFC 6763 §6.1) is the record we hold.
+#[test]
+fn own_empty_txt_heard_back_is_no_conflict() {
+    let (mut r, start) = live_on_two(901, Txt::default());
+    let ask = query(vec![Question::new(instance(), TYPE_ANY)]);
+    r.handle(IF, asker(5353), &ask, start + 1000);
+    // Our answer, heard back by `run`, starts nothing.
+    let sent = run(&mut r, start + 1000, start + 30_000);
+    assert_eq!(sent.len(), 1, "one answer, and nothing after it");
+    assert!(parse(&sent[0].1).response);
+    assert_eq!(r.next_deadline(), None);
+}
+
+/// The bound on settling after a heal with our own packets heard back:
+/// the slowest of the 800 measured was quiet 5160 ms after it (4598 ms
+/// at 0 ms latency); about twice that.
+const HEAL_QUIET_BOUND: u64 = 12_000;
+
+/// After a heal, at 0 ms latency and at 0 to 50 ms, over 200 seeds each,
+/// with each host hearing its own multicast and with an empty TXT and
+/// strings in it: distinct names, and both hosts quiet (nothing pending
+/// at all) within [`HEAL_QUIET_BOUND`] of the heal.
+#[test]
+fn heal_with_our_own_packets_heard_goes_quiet() {
+    for latency in [0, 50] {
+        for empty_txt in [true, false] {
+            let mut slowest = 0;
+            let mut most_sent = 0;
+            for seed in 0..200u64 {
+                let mut plan = Plan::heal(seed, seed * 50 % 10_000, true);
+                plan.latency = latency;
+                plan.empty_txt = empty_txt;
+                let outcome = link(plan);
+                let hosts = &outcome.hosts;
+                assert!(hosts.iter().all(|r| r.next_deadline().is_none()));
+                assert_ne!(hosts[0].host(), hosts[1].host(), "seed {seed}");
+                let instances: Vec<String> = hosts
+                    .iter()
+                    .map(|r| r.instance(r.services().next().unwrap()).unwrap())
+                    .collect();
+                assert_ne!(instances[0], instances[1], "seed {seed}");
+                slowest = slowest.max(outcome.quiet_at.saturating_sub(outcome.healed_at));
+                most_sent = most_sent.max(outcome.sent[0].max(outcome.sent[1]));
+            }
+            eprintln!(
+                "heal, latency 0-{latency} ms, empty TXT {empty_txt}: 200 seeds distinct and quiet; \
+                 slowest quiet {slowest} ms after the heal; at most {most_sent} packets from a host"
+            );
+            assert!(slowest < HEAL_QUIET_BOUND, "{slowest}");
+        }
+    }
+}
+
+/// A host that holds its names keeps them when a newcomer with the same
+/// names joins the link: over 200 seeds, at 0 to 50 ms, with an empty
+/// TXT and with strings, own multicast heard back. The newcomer renames
+/// both, and both hosts end quiet.
+#[test]
+fn a_newcomer_never_takes_a_held_name() {
+    let mut lost = Vec::new();
+    let mut slowest = 0;
+    for empty_txt in [true, false] {
+        for seed in 0..200u64 {
+            let mut plan = Plan::heal(seed, 0, false);
+            plan.empty_txt = empty_txt;
+            plan.joins_at = 5000 + seed * 37;
+            let outcome = link(plan);
+            let hosts = &outcome.hosts;
+            let instances: Vec<String> = hosts
+                .iter()
+                .map(|r| r.instance(r.services().next().unwrap()).unwrap())
+                .collect();
+            if hosts[0].host() != &name("amp-1.local") || instances[0] != "Mix" {
+                lost.push((
+                    empty_txt,
+                    seed,
+                    hosts[0].host().to_string(),
+                    instances[0].clone(),
+                ));
+            }
+            assert_ne!(hosts[1].host(), &name("amp-1.local"), "seed {seed}");
+            assert_ne!(instances[1], "Mix", "seed {seed}");
+            slowest = slowest.max(outcome.quiet_at - plan.joins_at);
+        }
+    }
+    eprintln!(
+        "newcomer: the holder lost a name in {} of 400; slowest quiet {slowest} ms after it joined",
+        lost.len()
+    );
+    assert!(lost.is_empty(), "{lost:?}");
+}
+
+/// A real owner on a lossy link (30 % loss, 0 to 200 ms, a third party
+/// asking every 10 s): how long two hosts hold the same name after a
+/// heal before it is given up, over 200 seeds. Measured; documented
+/// under "Limits that remain".
+#[test]
+fn lossy_heal_is_measured() {
+    let mut times = Vec::new();
+    let mut never = 0;
+    for seed in 0..200u64 {
+        let mut plan = Plan::heal(seed, 5000, true);
+        plan.asks_every = 10_000;
+        plan.latency = 200;
+        plan.loss = 30;
+        plan.empty_txt = seed % 2 == 1;
+        let outcome = link(plan);
+        match outcome.distinct_at {
+            Some(at) => times.push(at.saturating_sub(plan.healed_at)),
+            None => never += 1,
+        }
+        assert!(outcome.hosts.iter().all(|r| r.next_deadline().is_none()));
+    }
+    times.sort_unstable();
+    let worst = times.last().copied().unwrap_or(0);
+    let over = |bound: u64| times.iter().filter(|t| **t > bound).count();
+    eprintln!(
+        "lossy heal: distinct in {} of 200 (never {never}); median {} ms, worst {worst} ms \
+         after the heal; over 10 s {}, over 30 s {}, over 60 s {}",
+        times.len(),
+        times.get(times.len() / 2).copied().unwrap_or(0),
+        over(10_000),
+        over(30_000),
+        over(60_000)
+    );
+    assert_eq!(never, 0);
 }

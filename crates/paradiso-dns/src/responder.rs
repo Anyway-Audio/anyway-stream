@@ -104,9 +104,12 @@
 //! rate rules slow us, up to 15 s more again.
 //!
 //! Measured over ten minutes, a forged conflict every 1, 2, 5, 10 or
-//! 10.5 s: the address and every service record answered 100 % of the
-//! time, no rename, at most 21, 36, 36, 19 and 18 probes a minute and
-//! at most 12 announcements a minute.
+//! 10.5 s, with our own multicast heard back (as below): the address and
+//! every service record answered 100 % of the time, no rename, at most
+//! 21, 36, 36, 19 and 18 probes a minute and at most 12 announcements a
+//! minute. One forged conflicting record, once, on any name we hold:
+//! one check (3 probes, 1 announcement) on the interface it came in on,
+//! and then nothing pending at all.
 //!
 //! # Limits that remain
 //!
@@ -121,14 +124,23 @@
 //!   in five minutes) makes us send about 18 probes a minute for as long
 //!   as it goes on.
 //! * The announcement after a check amplifies: one 57-byte forged packet
-//!   each 5 s can cause about 1 KB/s of multicast with 31 large services
-//!   (about 93 times in bytes, measured by the reviewer). The 5 s spacing
-//!   bounds it.
+//!   each 5 s, for an instance with a 1.2 KB TXT, causes about 1 KB/s of
+//!   multicast (93 times in bytes; the reviewer's measure, and the same
+//!   with our own multicast heard back). The 5 s spacing bounds it.
 //! * After a partition heals, both hosts may rename, and it may take more
-//!   than two renames to settle. The reviewer's simulation: both in 14 of
-//!   100 seeds, more than two renames in 16 of 100. In
-//!   `tests/responder.rs` (400 heals): 2 and 3 of 400, every one settled
-//!   on distinct names, the slowest quiet 6.2 s after the heal.
+//!   than two renames to settle. In `tests/responder.rs` (400 heals, own
+//!   multicast heard back): both in 2 of 400, more than two renames in
+//!   2 of 400, every one settled on distinct names and quiet, the slowest
+//!   6.0 s after the heal. The reviewer's simulation, on this code: 1
+//!   and 1 of 100.
+//! * A real owner on a lossy link can be intruded on for a while: its
+//!   defence must land twice inside one of our checks' probe windows
+//!   before we give a name up. Two hosts holding the same names after a
+//!   heal, with 30 % loss, 0 to 200 ms of latency and a third party
+//!   asking every 10 s: distinct after a median of 13 s, at worst 73 s
+//!   (4 of 200 seeds over 60 s; `tests/responder.rs`); the reviewer's
+//!   simulation, 81 s at worst. With no loss and 0 to 50 ms: 2.1 s at
+//!   worst after the first question (the reviewer's simulation).
 //! * A record multicast within the last second is not sent again for a
 //!   query, but waits until the second is up (§6). The asker listed no
 //!   known answer, so it did not hear the record: a link just healed, or
@@ -140,6 +152,11 @@
 //!
 //! * Pass only packets received on the multicast DNS socket of the
 //!   interface named, with the source address and port as received.
+//!   That may include our own multicast heard back (`IP_MULTICAST_LOOP`
+//!   is on by default), or bridged from another of our interfaces
+//!   (§14): there is no need to filter it out. Our own records, as
+//!   written, are never a conflict, our own probes tie with ours (§8.2),
+//!   and every test simulation feeds each host its own multicast.
 //! * The source address check of RFC 6762 §11: a query or response from
 //!   off the link is to be ignored, judged by the packet's IP TTL (255
 //!   on the link) or the source's subnet; and whether a query came to
@@ -1048,10 +1065,31 @@ pub struct Responder {
     shut: bool,
 }
 
-/// Whether two records are the same record: name, type, class and data;
-/// TTL and cache-flush bit aside.
+/// Whether two records are the same record: name, type, class and data
+/// as on the wire; TTL and cache-flush bit aside.
 fn same(a: &Record, b: &Record) -> bool {
-    a.class == b.class && a.record_type() == b.record_type() && a.name == b.name && a.data == b.data
+    a.class == b.class
+        && a.record_type() == b.record_type()
+        && a.name == b.name
+        && match (&a.data, &b.data) {
+            (RecordData::Txt(x), RecordData::Txt(y)) => same_txt(x, y),
+            (x, y) => x == y,
+        }
+}
+
+/// Whether two text records are written the same. A text record with
+/// no strings is written as one empty string (RFC 6763 §6.1), and read
+/// back as that one empty string: so our own empty TXT, heard back
+/// (our multicast looped back to us, as a socket does by default), is
+/// still our record and no conflict.
+fn same_txt(a: &Txt, b: &Txt) -> bool {
+    fn written(t: &Txt) -> impl Iterator<Item = &[u8]> + '_ {
+        let empty: &[u8] = &[];
+        core::iter::once(empty)
+            .filter(move |_| t.is_empty())
+            .chain(t.strings())
+    }
+    written(a).eq(written(b))
 }
 
 fn push_new(list: &mut Vec<Record>, record: Record) {
