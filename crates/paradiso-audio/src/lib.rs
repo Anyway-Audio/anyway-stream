@@ -288,7 +288,7 @@ fn is_fatal(kind: cpal::ErrorKind) -> bool {
     )
 }
 
-/// The last fatal error an output device reported, kept for its owner to
+/// The last fatal error a device reported, kept for its owner to
 /// read rather than printed, and a count of the passing ones. Written from
 /// the device's error callback, which is not the audio callback and may
 /// lock and allocate.
@@ -376,25 +376,29 @@ where
 }
 
 /// An input stream on a card of any supported sample type; `take` always
-/// reads floats.
-fn input_stream<F>(
+/// reads floats. The device's errors go to `error`.
+fn input_stream<F, E>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     format: SampleFormat,
+    error: E,
     mut take: F,
 ) -> Result<cpal::Stream>
 where
     F: FnMut(&[f32], &InputCallbackInfo) + Send + 'static,
+    E: FnMut(cpal::Error) + Send + 'static,
 {
-    fn converting<T, F>(
+    fn converting<T, F, E>(
         device: &cpal::Device,
         config: cpal::StreamConfig,
+        error: E,
         mut take: F,
     ) -> Result<cpal::Stream>
     where
         T: SizedSample,
         f32: FromSample<T>,
         F: FnMut(&[f32], &InputCallbackInfo) + Send + 'static,
+        E: FnMut(cpal::Error) + Send + 'static,
     {
         let mut floats: Vec<f32> = Vec::with_capacity(RESERVED_FRAMES * config.channels as usize);
         Ok(device.build_input_stream(
@@ -404,7 +408,7 @@ where
                 from_device(data, &mut floats);
                 take(&floats, info);
             },
-            report,
+            error,
             None,
         )?)
     }
@@ -412,12 +416,12 @@ where
         SampleFormat::F32 => Ok(device.build_input_stream(
             config,
             move |data: &[f32], info: &InputCallbackInfo| take(data, info),
-            report,
+            error,
             None,
         )?),
-        SampleFormat::I32 => converting::<i32, F>(device, config, take),
-        SampleFormat::I24 => converting::<I24, F>(device, config, take),
-        SampleFormat::I16 => converting::<i16, F>(device, config, take),
+        SampleFormat::I32 => converting::<i32, F, E>(device, config, error, take),
+        SampleFormat::I24 => converting::<I24, F, E>(device, config, error, take),
+        SampleFormat::I16 => converting::<i16, F, E>(device, config, error, take),
         other => Err(format!(
             "input device uses {other} samples; float and 16-, 24- and 32-bit integer are supported"
         )
@@ -767,15 +771,9 @@ pub fn start_capture(device_name_part: Option<&str>, stream_channels: usize) -> 
         &device,
         config,
         format,
+        report,
         move |data: &[f32], info: &InputCallbackInfo| {
-            // When this block's first frame left the converter.
-            let timestamp = info.timestamp();
-            let behind = timestamp
-                .callback
-                .duration_since(timestamp.capture)
-                .as_nanos() as i64;
-            let captured_at = local_now_ns() - behind;
-
+            let captured_at = captured_at(info);
             scratch.clear();
             for frame in data.chunks_exact(device_channels) {
                 for channel in 0..stream_channels {
@@ -792,6 +790,103 @@ pub fn start_capture(device_name_part: Option<&str>, stream_channels: usize) -> 
         device_rate,
         description,
     })
+}
+
+/// When the first frame of an input block left the converter, in local
+/// time.
+fn captured_at(info: &InputCallbackInfo) -> i64 {
+    let timestamp = info.timestamp();
+    let behind = timestamp
+        .callback
+        .duration_since(timestamp.capture)
+        .as_nanos() as i64;
+    local_now_ns() - behind
+}
+
+/// A sound device's input, every channel of it, captured into a buffer
+/// that senders read through [`Input::reader`] (see
+/// [`paradiso::capture::CaptureSource`], which picks the channels to
+/// send). Capture stops when this is dropped.
+pub struct Input {
+    // The stream comes first so that the callback has stopped before the
+    // buffer's other end is let go.
+    _stream: cpal::Stream,
+    reader: CaptureReader,
+    failure: DeviceFailure,
+    pub description: String,
+    channels: usize,
+    rate: u32,
+}
+
+impl Input {
+    /// Opens an input device (the default one, or the one `part` names:
+    /// an id, or part of exactly one device's name) and starts capturing
+    /// all its channels into two seconds of buffer. The device's callback
+    /// takes no lock.
+    pub fn open(part: Option<&str>) -> Result<Input> {
+        let host = cpal::default_host();
+        let device = match part {
+            Some(part) => find_device(host.input_devices()?, part, "input")?,
+            None => host
+                .default_input_device()
+                .ok_or("no default input device")?,
+        };
+        let supported = device.default_input_config()?;
+        let format = supported.sample_format();
+        let config = stream_config(supported);
+        let channels = config.channels as usize;
+        let rate = config.sample_rate;
+        if channels == 0 {
+            return Err("the input device has no input channels".into());
+        }
+        let description = format!(
+            "\"{}\" at {rate} Hz, {channels} channels, {format} samples",
+            device_name(&device)
+        );
+        // Two seconds of audio: far more than any capture delay.
+        let (mut writer, reader) = capture::buffer(channels, rate, rate as usize * 2);
+        let failure = DeviceFailure::default();
+        let recorded = failure.clone();
+        let stream = input_stream(
+            &device,
+            config,
+            format,
+            move |error| recorded.record(error),
+            move |data: &[f32], info: &InputCallbackInfo| writer.write(data, captured_at(info)),
+        )?;
+        stream.play()?;
+        Ok(Input {
+            _stream: stream,
+            reader,
+            failure,
+            description,
+            channels,
+            rate,
+        })
+    }
+
+    /// The device's input channels, all of which are captured.
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    /// The device's sample rate.
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    /// A reader of the captured audio, of [`Input::channels`] channels at
+    /// [`Input::rate`]. Each call gives another, reading on its own.
+    pub fn reader(&self) -> CaptureReader {
+        self.reader.clone()
+    }
+
+    /// The last fatal error the device reported (it was unplugged, its
+    /// host went, its stream must be built again); `None` while it
+    /// captures. Passing conditions, such as an overrun, are not failures.
+    pub fn failed(&self) -> Option<String> {
+        self.failure.last()
+    }
 }
 
 #[cfg(test)]

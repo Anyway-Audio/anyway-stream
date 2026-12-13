@@ -27,11 +27,12 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use paradiso::browse::{Browser, Lookup, StreamEvent, Via};
+use paradiso::capture::{CaptureSource, DEFAULT_CAPTURE_DELAY_MS};
 use paradiso::clock::{ClockModel, MediaClock};
 use paradiso::follower::LockState;
 use paradiso::net::{self, local_now_ns};
 use paradiso::ordinary_clock::{ClockStatus, Role};
-use paradiso::playout::{LinkOffset, Playout};
+use paradiso::playout::LinkOffset;
 use paradiso::proto::dns;
 use paradiso::proto::ptp::ClockIdentity;
 use paradiso::proto::sdp::{RefClock, Sdp, StreamInfo};
@@ -40,7 +41,6 @@ use paradiso::receive_session::{
     ReadCursor, ReceiveOptions, ReceiveSession, Timing, Why, NETWORK_ALLOWANCE_MS,
     STREAM_ALLOWANCE_MS,
 };
-use paradiso::resample::TAPS;
 use paradiso::send_session::{
     self, PacketSource, SendConfig, SendSession, Tone, FRAMES_PER_PACKET, SAMPLE_RATE,
 };
@@ -185,7 +185,7 @@ enum Command {
         input_device: Option<String>,
         /// How long after capture a sample is sent; must cover the sound
         /// card's block size
-        #[arg(long, default_value_t = 25.0)]
+        #[arg(long, default_value_t = DEFAULT_CAPTURE_DELAY_MS)]
         capture_delay_ms: f64,
         /// Send what programs play to a sound card made in PipeWire and
         /// clocked by the network; the card takes this name (Linux, in
@@ -1090,38 +1090,21 @@ enum Source {
 
 /// A sound card input, read at the network's rate.
 struct InputSource {
-    recorder: audio::Recorder,
-    reader: Playout,
-    delay_frames: i64,
-    peak: f32,
-    margin_frames: i32,
+    /// Captures while held.
+    _input: audio::Input,
+    source: CaptureSource,
 }
 
-impl PacketSource for InputSource {
-    fn fill(
-        &mut self,
-        frame: i64,
-        model: &ClockModel,
-        media: &MediaClock,
-        samples: &mut [f32],
-    ) -> i64 {
-        let first_frame = frame - self.delay_frames;
-        let taken_at = model.local_ns(media.ptp_ns(first_frame));
-        let buffer = &mut self.recorder.buffer;
-        match buffer.position_at(taken_at) {
-            Some(target) => {
-                self.reader.render(buffer, target, samples);
-                if let Some((next, _)) = self.reader.position() {
-                    let needed = next.wrapping_add((TAPS / 2) as u32);
-                    let margin = buffer.head().wrapping_sub(needed) as i32;
-                    self.margin_frames = self.margin_frames.min(margin);
-                }
-            }
-            None => samples.fill(0.0),
-        }
-        self.peak = samples.iter().fold(self.peak, |p, s| p.max(s.abs()));
-        first_frame
-    }
+/// The device channels a stream of `channels` sends: in order, and the
+/// first where the device has too few, so that a mono device feeds every
+/// channel.
+fn input_pick(channels: u16, device_channels: usize) -> Vec<u16> {
+    (0..channels)
+        .map(|channel| match (channel as usize) < device_channels {
+            true => channel,
+            false => 0,
+        })
+        .collect()
 }
 
 /// A card in the sound server that runs when the sender says so: one
@@ -1209,16 +1192,18 @@ fn send(
             channels as usize,
         )),
         Source::Input { device, delay_ms } => {
-            let recorder = audio::start_capture(device.as_deref(), channels as usize)?;
-            eprintln!("Capturing from {}", recorder.description);
-            let reader = Playout::new(channels as usize, recorder.device_rate, SAMPLE_RATE);
-            let delay_frames = (delay_ms * SAMPLE_RATE as f64 / 1000.0).round() as i64;
+            let input = audio::Input::open(device.as_deref())?;
+            eprintln!("Capturing from {}", input.description);
+            let source = CaptureSource::new(
+                input.reader(),
+                input.channels(),
+                input.rate(),
+                &input_pick(channels, input.channels()),
+                delay_ms,
+            )?;
             Feeding::Input(Box::new(InputSource {
-                recorder,
-                reader,
-                delay_frames,
-                peak: 0.0,
-                margin_frames: i32::MAX,
+                _input: input,
+                source,
             }))
         }
         Source::Card { name, cycle_ms } => {
@@ -1245,7 +1230,7 @@ fn send(
     while !stopped() && local_now_ns() < until {
         let source: &mut dyn PacketSource = match &mut feeding {
             Feeding::Tone(tone) => tone,
-            Feeding::Input(input) => input.as_mut(),
+            Feeding::Input(input) => &mut input.source,
             Feeding::Card(card) => card,
         };
         let sent = session.send_next(source);
@@ -1276,25 +1261,20 @@ fn send(
             };
             let input = match &mut feeding {
                 Feeding::Input(input) => {
-                    let level = level(input.peak);
-                    let margin_ms =
-                        input.margin_frames as f64 * 1000.0 / input.recorder.device_rate as f64;
-                    let margin = if input.margin_frames == i32::MAX {
-                        "n/a".to_string()
-                    } else if margin_ms < 0.0 {
-                        format!(
+                    let input = &mut input.source;
+                    let level = level(input.take_peak());
+                    let margin = match input.take_margin_ms() {
+                        None => "n/a".to_string(),
+                        Some(margin_ms) if margin_ms < 0.0 => format!(
                             "{margin_ms:+.1} ms (audio captured too late: raise --capture-delay-ms by {:.0})",
                             (-margin_ms).ceil() + 2.0
-                        )
-                    } else {
-                        format!("{margin_ms:+.1} ms")
+                        ),
+                        Some(margin_ms) => format!("{margin_ms:+.1} ms"),
                     };
-                    let line = format!(
+                    format!(
                         " | input {:+.1} ppm, margin {margin}, peak {level}",
-                        input.reader.stats().correction_ppm
-                    );
-                    (input.peak, input.margin_frames) = (0.0, i32::MAX);
-                    line
+                        input.correction_ppm()
+                    )
                 }
                 Feeding::Card(source) => {
                     let level = level(source.peak);
@@ -1329,6 +1309,15 @@ fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_input_sends_its_channels_in_order_and_a_mono_one_on_every_channel() {
+        assert_eq!(input_pick(2, 2), [0, 1]);
+        assert_eq!(input_pick(2, 8), [0, 1]);
+        assert_eq!(input_pick(4, 1), [0, 0, 0, 0]);
+        // Channels the device lacks take its first, as they always have.
+        assert_eq!(input_pick(4, 2), [0, 1, 0, 0]);
+    }
 
     #[test]
     fn the_tool_keeps_its_words_for_why_the_stream_clock_is_used() {
