@@ -192,8 +192,18 @@ impl Playout {
             counted: None,
             stats: PlayoutStats::default(),
             marks: Vec::with_capacity(RESERVED_FRAMES),
-            accountant: Accountant::new(),
+            accountant: Accountant::new(device_rate as u64 / 50),
         }
+    }
+
+    /// Counts runs of silence of `frames` device frames or more in
+    /// [`crate::delivery::DeliveryCounts::long_runs`], instead of the
+    /// default, 20 ms at the device's rate. It makes the playout a new
+    /// [`DeliveryLog`]: call it before [`Playout::delivery`] and before
+    /// rendering.
+    pub fn with_long_run_threshold(mut self, frames: u64) -> Self {
+        self.accountant = Accountant::new(frames);
+        self
     }
 
     pub fn stats(&self) -> PlayoutStats {
@@ -772,6 +782,25 @@ mod tests {
         assert_eq!(runs.next_run(), None);
         // Each output frame is counted once, however the audio is read.
         assert_eq!(counts.audio_frames, 480 + 200 + 480);
+    }
+
+    #[test]
+    fn a_long_run_is_20_ms_at_the_devices_rate_unless_the_host_says() {
+        assert_eq!(
+            Playout::new(2, 48_000, 44_100)
+                .delivery()
+                .long_run_threshold(),
+            882
+        );
+        assert_eq!(
+            Playout::new(2, 48_000, 96_000)
+                .delivery()
+                .long_run_threshold(),
+            1920
+        );
+        let playout = Playout::new(2, 48_000, 48_000).with_long_run_threshold(240);
+        assert_eq!(playout.delivery().long_run_threshold(), 240);
+        assert_eq!(playout.delivery().counts().long_run_threshold, 240);
     }
 
     #[test]

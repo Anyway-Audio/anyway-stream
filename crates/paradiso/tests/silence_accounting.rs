@@ -377,6 +377,11 @@ fn an_outage_of_lost_packets_is_reported_exactly_at_every_block_size() {
                 // At the stream's rate, a frame of silence per frame lost.
                 assert_eq!(run.frames, (ms * PACKET) as u64, "{at}");
                 assert_eq!(run.media_frames, ms * PACKET, "{at}");
+                // A dropout of 20 ms or more, by default.
+                let c = outcome.counts;
+                assert_eq!(c.long_run_threshold, 960, "{at}");
+                let long = (ms >= 20) as u64;
+                assert_eq!((c.long_runs, c.long_run_frames), (long, long * run.frames));
             } else {
                 let exact = ms as f64 * device_rate as f64 / 1000.0;
                 assert!(

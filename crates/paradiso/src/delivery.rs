@@ -204,6 +204,17 @@ pub struct DeliveryCounts {
     /// ring this is what the one further ahead played as silence (see
     /// [`crate::ring::RingReader::mark_played`]).
     pub arrived_late_frames: u64,
+    /// Ended runs at least [`DeliveryCounts::long_run_threshold`] device
+    /// frames long: the dropouts a listener would call one. Counted as
+    /// each run ends, so none is missed however many runs the log has
+    /// overwritten.
+    pub long_runs: u64,
+    /// Device frames in those runs.
+    pub long_run_frames: u64,
+    /// The length, in device frames, from which a run counts in
+    /// `long_runs`: fixed when the log is made (see
+    /// [`DeliveryLog::long_run_threshold`]).
+    pub long_run_threshold: u64,
     by_cause: [u64; CAUSES],
 }
 
@@ -218,7 +229,7 @@ impl DeliveryCounts {
 pub const RUN_LOG_CAPACITY: usize = 64;
 
 const NONE: u64 = u64::MAX;
-const COUNT_WORDS: usize = 9 + CAUSES;
+const COUNT_WORDS: usize = 11 + CAUSES;
 const RUN_WORDS: usize = 8;
 
 fn local_word(ns: Option<i64>) -> u64 {
@@ -274,6 +285,7 @@ pub struct DeliveryLog {
     slots: Box<[Snapshot<RUN_WORDS>]>,
     /// Runs written so far.
     written: AtomicU64,
+    long_threshold: u64,
 }
 
 impl Default for DeliveryLog {
@@ -302,8 +314,15 @@ pub enum RunLookup {
 }
 
 impl DeliveryLog {
-    /// An empty log. Allocates; a playout makes its own when it is made.
+    /// An empty log whose long runs are those of 960 frames or more (20 ms
+    /// at 48 kHz). Allocates; a playout makes its own when it is made, with
+    /// the threshold it is given (see
+    /// [`crate::playout::Playout::with_long_run_threshold`]).
     pub fn new() -> Self {
+        DeliveryLog::with_threshold(960)
+    }
+
+    fn with_threshold(long_threshold: u64) -> Self {
         let mut counts = [0; COUNT_WORDS];
         counts[4] = NONE;
         DeliveryLog {
@@ -312,23 +331,30 @@ impl DeliveryLog {
                 .map(|_| Snapshot::new([NONE; RUN_WORDS]))
                 .collect(),
             written: AtomicU64::new(0),
+            long_threshold,
         }
+    }
+
+    /// The length, in device frames, from which an ended run counts in
+    /// [`DeliveryCounts::long_runs`].
+    pub fn long_run_threshold(&self) -> u64 {
+        self.long_threshold
     }
 
     /// The counts as of the end of the last block, read as one set. Waits
     /// out a block being published (it yields; never call it on a
     /// real-time thread, use [`DeliveryLog::try_counts`] there).
     pub fn counts(&self) -> DeliveryCounts {
-        Self::decode(self.counts.read())
+        self.decode(self.counts.read())
     }
 
     /// [`DeliveryLog::counts`], or `None` if a block is being published
     /// this instant. Never waits.
     pub fn try_counts(&self) -> Option<DeliveryCounts> {
-        self.counts.try_read().map(Self::decode)
+        self.counts.try_read().map(|words| self.decode(words))
     }
 
-    fn decode(words: [u64; COUNT_WORDS]) -> DeliveryCounts {
+    fn decode(&self, words: [u64; COUNT_WORDS]) -> DeliveryCounts {
         let open = (words[4] != NONE).then(|| OpenSilence {
             start_frame: words[4],
             frames: words[5],
@@ -336,7 +362,7 @@ impl DeliveryLog {
             media_start: media_from(words[6]),
         });
         let mut by_cause = [0; CAUSES];
-        by_cause.copy_from_slice(&words[9..]);
+        by_cause.copy_from_slice(&words[11..]);
         DeliveryCounts {
             delivered_frames: words[0],
             audio_frames: words[1],
@@ -344,6 +370,9 @@ impl DeliveryLog {
             runs: words[3],
             open,
             arrived_late_frames: words[8],
+            long_runs: words[9],
+            long_run_frames: words[10],
+            long_run_threshold: self.long_threshold,
             by_cause,
         }
     }
@@ -460,6 +489,8 @@ pub(crate) struct Accountant {
     /// run put down to a restart.
     restarts: (u64, Option<u32>),
     attributed: u64,
+    long_runs: u64,
+    long_run_frames: u64,
     /// The stream frame the last audio frame was read from.
     last_audio: Option<u32>,
     /// The source's count of frames that came after they were played.
@@ -467,9 +498,12 @@ pub(crate) struct Accountant {
 }
 
 impl Accountant {
-    pub(crate) fn new() -> Self {
+    /// Counting runs of `long_run_threshold` device frames or more apart.
+    pub(crate) fn new(long_run_threshold: u64) -> Self {
         Accountant {
-            log: Arc::new(DeliveryLog::new()),
+            log: Arc::new(DeliveryLog::with_threshold(long_run_threshold)),
+            long_runs: 0,
+            long_run_frames: 0,
             delivered: 0,
             audio: 0,
             silent: 0,
@@ -628,6 +662,10 @@ impl Accountant {
         self.log.push(&run);
         self.runs += 1;
         self.by_cause[cause.index()] += open.frames;
+        if open.frames >= self.log.long_threshold {
+            self.long_runs += 1;
+            self.long_run_frames += open.frames;
+        }
     }
 
     /// Publishes the counts as they stand: once a block.
@@ -651,7 +689,9 @@ impl Accountant {
             }
         }
         words[8] = self.arrived_late;
-        words[9..].copy_from_slice(&self.by_cause);
+        words[9] = self.long_runs;
+        words[10] = self.long_run_frames;
+        words[11..].copy_from_slice(&self.by_cause);
         self.log.counts.write(words);
     }
 }
@@ -745,8 +785,31 @@ mod tests {
     }
 
     #[test]
+    fn runs_at_least_as_long_as_the_threshold_are_counted_apart() {
+        let mut a = Accountant::new(10);
+        let log = a.log();
+        assert_eq!(log.long_run_threshold(), 10);
+        for frames in [9, 10, 15, 3] {
+            a.audio(0, None);
+            a.silent(frames, None, None);
+        }
+        a.audio(0, None);
+        // Under way: not counted until it ends.
+        a.silent(40, None, None);
+        a.publish();
+        let counts = log.counts();
+        assert_eq!(counts.runs, 4);
+        assert_eq!((counts.long_runs, counts.long_run_frames), (2, 25));
+        assert_eq!(counts.long_run_threshold, 10);
+        a.stop();
+        a.publish();
+        let counts = log.counts();
+        assert_eq!((counts.long_runs, counts.long_run_frames), (3, 65));
+    }
+
+    #[test]
     fn the_counts_say_the_run_under_way_and_the_ended_ones_by_cause() {
-        let mut a = Accountant::new();
+        let mut a = Accountant::new(960);
         let log = a.log();
         a.silent(100, None, Some(0));
         for _ in 0..50 {
