@@ -5,7 +5,7 @@ members = ["crates/*", "tools/*"]
 [workspace.package]
 edition = "2021"
 license = "MIT OR Apache-2.0"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 repository = "https://github.com/TheChaseFiore/paradiso"
 keywords = ["aes67", "audio", "aoip", "ptp", "rtp"]
 categories = ["multimedia::audio", "network-programming"]
