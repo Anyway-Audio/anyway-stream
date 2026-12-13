@@ -64,7 +64,9 @@ serving when alone; not yet wired into `PtpService` or the command):
   qualify (two Announces within four of its intervals, judged by the
   longest of its stated, our own and its recent measured intervals)
   before a serving clock yields; masters time out after three intervals
-  so judged; a master heard once is kept 48 s; Announces 255 or more
+  so judged; a clock that could serve and has lost its master waits
+  before serving while a better clock heard lately may still be there
+  (`NotServing::HeardBetterClock`, up to 48 s); Announces 255 or more
   steps removed are ignored; a clock that hears a twin using its
   identity stops serving while it hears it. Limits are listed on
   `ClockConfig::last_resort`.

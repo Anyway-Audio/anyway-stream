@@ -54,19 +54,11 @@ const MAX_LOG_ANNOUNCE: i8 = 4;
 const MAX_ANNOUNCE_INTERVAL_NS: i64 = 16_000_000_000;
 /// Never drop a master sooner than this, nor qualify one in less.
 const MIN_RECEIPT_TIMEOUT_NS: i64 = 3_000_000_000;
-/// How long a master is kept after its last Announce until
-/// [`GAPS_TO_CONFIRM`] gaps between its Announces show how often it really
-/// announces: three of the longest intervals the profile allows (48 s).
-/// Its stated interval may be shorter than the one it keeps, and one short
-/// gap says nothing of the long ones; dropping it on either would have a
-/// clock serve beside it, then yield, again and again.
-const UNCONFIRMED_TIMEOUT_NS: i64 = ANNOUNCE_RECEIPT_TIMEOUT * MAX_ANNOUNCE_INTERVAL_NS;
-/// Gaps measured before a master's time-out is taken from them.
-const GAPS_TO_CONFIRM: usize = 2;
-/// How long the record of a clock not followed (or no longer followed) is
-/// kept after its last Announce: four of the profile's longest intervals,
-/// the longest window in which it could still qualify.
-const FOREIGN_KEPT_NS: i64 = FOREIGN_MASTER_WINDOW * MAX_ANNOUNCE_INTERVAL_NS;
+/// How long the record of a clock is kept after its last Announce, for
+/// qualifying it and for [`ServeGuard`]: four of the profile's longest
+/// intervals (64 s), the longest window in which it could still qualify.
+/// Older records are forgotten, gaps and all.
+const RECORD_KEPT_NS: i64 = FOREIGN_MASTER_WINDOW * MAX_ANNOUNCE_INTERVAL_NS;
 const MIN_FOREIGN_WINDOW_NS: i64 = 4_000_000_000;
 /// A foreign master qualifies when this many of its Announces arrive
 /// within [`FOREIGN_MASTER_WINDOW`] of its announce intervals
@@ -142,18 +134,104 @@ impl Gaps {
         self.0.iter().copied().max()
     }
 
-    /// Whether enough gaps are known to time the clock out by them.
-    fn confirmed(&self) -> bool {
-        self.0.len() >= GAPS_TO_CONFIRM
-    }
-
-    /// The time-out for a clock stating `stated_log`.
+    /// The receipt time-out for a clock stating `stated_log`: three of its
+    /// intervals (see [`announce_interval_ns`]), so three of the interval
+    /// it states while no gap is measured.
     fn timeout_ns(&self, stated_log: i8) -> i64 {
-        if !self.confirmed() {
-            return UNCONFIRMED_TIMEOUT_NS;
-        }
         (ANNOUNCE_RECEIPT_TIMEOUT * announce_interval_ns(stated_log, self.largest()))
             .max(MIN_RECEIPT_TIMEOUT_NS)
+    }
+}
+
+/// How long a clock that could serve waits, after the last Announce of a
+/// better clock, when fewer than [`GAPS_TO_TRUST`] gaps between that
+/// clock's Announces are known: three of the profile's longest intervals.
+const CAUTIOUS_WAIT_NS: i64 = ANNOUNCE_RECEIPT_TIMEOUT * MAX_ANNOUNCE_INTERVAL_NS;
+/// Gaps known of a clock before [`ServeGuard`] waits by them.
+const GAPS_TO_TRUST: usize = 2;
+
+/// A better clock heard, as [`ServeGuard`] keeps it.
+struct Heard {
+    port: PortIdentity,
+    last_ns: i64,
+    gaps: Gaps,
+    stated_log: i8,
+}
+
+impl Heard {
+    /// How long after its last Announce it may still be there.
+    fn wait_ns(&self) -> i64 {
+        if self.gaps.0.len() < GAPS_TO_TRUST {
+            CAUTIOUS_WAIT_NS
+        } else {
+            self.gaps.timeout_ns(self.stated_log)
+        }
+    }
+}
+
+/// Decides when a clock that has no master may start serving: not while a
+/// better clock heard lately may still be there. Each better clock is
+/// waited for, after its last Announce, for three of the largest of its
+/// last four gaps (each held to 16 s), or [`CAUTIOUS_WAIT_NS`] (48 s) while
+/// fewer than two gaps are known. A record is kept across that clock's
+/// being followed and dropped, and forgotten [`RECORD_KEPT_NS`] (64 s)
+/// after its last Announce.
+///
+/// This only holds back a clock that would serve; whom to follow is the
+/// [`Follower`]'s, which drops a master at its plain receipt time-out.
+/// Waiting longer than that costs a network with no master for a while
+/// when a better clock really has gone; it spares one that announces
+/// irregularly (or less often than it says) a clock serving beside it in
+/// each of its long gaps.
+#[derive(Default)]
+pub(crate) struct ServeGuard {
+    heard: Vec<Heard>,
+}
+
+impl ServeGuard {
+    /// Records an Announce, arriving at `now_ns`, from a clock better than
+    /// this one. One that has passed through 255 boundary clocks or more is
+    /// not counted, as the [`Follower`] does not count it.
+    pub(crate) fn heard(
+        &mut self,
+        port: PortIdentity,
+        announce: &Announce,
+        stated_log: i8,
+        now_ns: i64,
+    ) {
+        if announce.steps_removed >= MAX_STEPS_REMOVED {
+            return;
+        }
+        self.forget(now_ns);
+        if let Some(record) = self.heard.iter_mut().find(|h| h.port == port) {
+            record.gaps.push(now_ns.saturating_sub(record.last_ns));
+            record.last_ns = now_ns;
+            record.stated_log = stated_log;
+            return;
+        }
+        if self.heard.len() >= MAX_FOREIGN {
+            self.heard.remove(0);
+        }
+        self.heard.push(Heard {
+            port,
+            last_ns: now_ns,
+            gaps: Gaps::default(),
+            stated_log,
+        });
+    }
+
+    /// Whether a better clock may still be there at `now_ns`, so that a
+    /// clock with no master must not start serving yet.
+    pub(crate) fn holds(&mut self, now_ns: i64) -> bool {
+        self.forget(now_ns);
+        self.heard
+            .iter()
+            .any(|h| now_ns.saturating_sub(h.last_ns) <= h.wait_ns())
+    }
+
+    fn forget(&mut self, now_ns: i64) {
+        self.heard
+            .retain(|h| now_ns.saturating_sub(h.last_ns) <= RECORD_KEPT_NS);
     }
 }
 
@@ -163,8 +241,6 @@ struct Master {
     last_seen_ns: i64,
     timeout_ns: i64,
     gaps: Gaps,
-    /// The log interval its last Announce stated.
-    stated_log: i8,
 }
 
 /// A clock that has announced itself but is not (yet) followed.
@@ -176,7 +252,8 @@ struct Foreign {
     window_ns: i64,
     /// How long after its last Announce it is still taken to be there.
     timeout_ns: i64,
-    /// The gaps between its recent Announces, once two have arrived.
+    /// The gaps between its recent Announces, once two have arrived. They
+    /// go with it if it is followed.
     gaps: Gaps,
     /// The log interval its last Announce stated.
     stated_log: i8,
@@ -343,18 +420,12 @@ impl Follower {
         self.lost.take()
     }
 
-    /// Whether a clock not followed has announced itself within its receipt
-    /// time-out. A clock that has lost its master and could serve waits
-    /// while one has, so that it does not serve for a moment beside a
-    /// better clock that has just taken over.
-    pub(crate) fn heard_another(&self, now_ns: i64) -> bool {
-        self.foreign.iter().any(|f| f.present(now_ns))
-    }
-
     /// Records an Announce from a clock not followed, and says whether that
     /// clock has now qualified.
     fn qualify(&mut self, header: &Header, announce: Announce, now_ns: i64) -> bool {
         let source = header.source;
+        self.foreign
+            .retain(|f| now_ns.saturating_sub(f.last_ns()) <= RECORD_KEPT_NS);
         let index = match self.foreign.iter().position(|f| f.port == source) {
             Some(index) => index,
             None => {
@@ -383,12 +454,7 @@ impl Follower {
         if let Some(&last) = record.arrivals.back() {
             record.gaps.push(now_ns.saturating_sub(last));
         }
-        // While a foreign record, it is taken to be there for 3 intervals
-        // (holding a clock that could serve; see `heard_another`); once it
-        // is followed, until it is confirmed, for longer.
-        record.timeout_ns = (ANNOUNCE_RECEIPT_TIMEOUT
-            * announce_interval_ns(header.log_interval, record.gaps.largest()))
-        .max(MIN_RECEIPT_TIMEOUT_NS);
+        record.timeout_ns = record.gaps.timeout_ns(header.log_interval);
         record.announce = announce;
         record.stated_log = header.log_interval;
         record.window_ns = window_ns;
@@ -429,7 +495,7 @@ impl Follower {
                 return;
             }
             // What the record measured carries over; with only this one
-            // Announce heard, nothing is known of its real interval yet.
+            // Announce heard, its stated interval is all there is.
             let record = self.foreign.iter().find(|f| f.port == header.source);
             let gaps = record.map(|f| f.gaps.clone()).unwrap_or_default();
             let timeout_ns = gaps.timeout_ns(header.log_interval);
@@ -441,7 +507,6 @@ impl Follower {
                 last_seen_ns: now_ns,
                 timeout_ns,
                 gaps,
-                stated_log: header.log_interval,
             });
             return;
         }
@@ -450,7 +515,6 @@ impl Follower {
         };
         master.gaps.push(now_ns.saturating_sub(master.last_seen_ns));
         master.timeout_ns = master.gaps.timeout_ns(header.log_interval);
-        master.stated_log = header.log_interval;
         master.announce = announce;
         master.last_seen_ns = now_ns;
     }
@@ -578,24 +642,13 @@ impl Follower {
             .as_ref()
             .is_some_and(|m| now_local_ns - m.last_seen_ns > m.timeout_ns)
         {
+            // Nothing of it is kept: should it come back, it is judged by
+            // what it does from then on.
             let dropped = self.master.take().expect("checked above");
             self.lost = Some(dropped.announce.grandmaster);
             self.reset_measurements();
             self.foreign
-                .retain(|f| now_local_ns.saturating_sub(f.last_ns()) <= FOREIGN_KEPT_NS);
-            // What was learnt of its gaps is kept, should it come back.
-            if self.foreign.len() >= MAX_FOREIGN {
-                self.foreign.remove(0);
-            }
-            self.foreign.push(Foreign {
-                port: dropped.port,
-                announce: dropped.announce,
-                arrivals: VecDeque::from([dropped.last_seen_ns]),
-                window_ns: MIN_FOREIGN_WINDOW_NS,
-                timeout_ns: dropped.timeout_ns,
-                gaps: dropped.gaps,
-                stated_log: dropped.stated_log,
-            });
+                .retain(|f| now_local_ns.saturating_sub(f.last_ns()) <= RECORD_KEPT_NS);
             // The best other clock still heard, if it has qualified, is
             // followed at once.
             let best = self
@@ -610,10 +663,9 @@ impl Follower {
                         f.last_ns(),
                         f.gaps.timeout_ns(f.stated_log),
                         f.gaps.clone(),
-                        f.stated_log,
                     )
                 });
-            if let Some((port, announce, last_seen_ns, timeout_ns, gaps, stated_log)) = best {
+            if let Some((port, announce, last_seen_ns, timeout_ns, gaps)) = best {
                 self.foreign.retain(|f| f.port != port);
                 self.master = Some(Master {
                     port,
@@ -621,7 +673,6 @@ impl Follower {
                     last_seen_ns,
                     timeout_ns,
                     gaps,
-                    stated_log,
                 });
             }
         }
@@ -1008,40 +1059,157 @@ pub(crate) mod tests {
         assert_eq!(follower.status().state, LockState::Locking);
     }
 
-    #[test]
-    fn a_master_heard_once_is_kept_until_its_interval_is_known() {
-        // It says log -3, but nothing yet shows how often it really
-        // announces: until two gaps are measured it is kept for three of
-        // the profile's longest intervals, 48 s, not dropped after 3 s.
+    /// An Announce from `port(1)` stating log interval `log`.
+    fn announce_bytes(log: i8) -> Vec<u8> {
         let network = Network::new(port(1));
-        let mut follower = Follower::new(0, port(9));
         let mut header = network.header(ptp::ANNOUNCE, 0);
-        header.log_interval = -3;
-        let bytes = ptp::write(
+        header.log_interval = log;
+        ptp::write(
             &header,
             &Message::Announce(announce(network.priority1, port(1))),
         )
-        .unwrap();
-        follower.handle_message(&bytes, 0);
-        follower.poll_delay_req(47_000_000_000);
-        assert_eq!(follower.status().state, LockState::Locking);
-        follower.poll_delay_req(48_100_000_000);
-        assert_eq!(follower.status().state, LockState::NoMaster);
-        // One gap is not enough: 8 s, then the master is still kept 48 s.
-        let mut follower = Follower::new(0, port(9));
-        follower.handle_message(&bytes, 0);
-        follower.handle_message(&bytes, 8_000_000_000);
-        follower.poll_delay_req(8_000_000_000 + 47_000_000_000);
-        assert_eq!(follower.status().state, LockState::Locking);
-        // Two gaps of 8 s set the time-out to three of those intervals.
-        let mut follower = Follower::new(0, port(9));
-        for k in 0..3 {
-            follower.handle_message(&bytes, k * 8_000_000_000);
+        .unwrap()
+    }
+
+    #[test]
+    fn a_master_heard_once_is_timed_out_by_the_interval_it_states() {
+        // Nothing is measured yet, so three of the interval it states (held
+        // to 1 s at least) is all there is to go by: 3 s at log -3 and 0,
+        // 6 s at log 1.
+        for (log, timeout_ns) in [
+            (-3i8, 3_000_000_000i64),
+            (0, 3_000_000_000),
+            (1, 6_000_000_000),
+        ] {
+            let bytes = announce_bytes(log);
+            let mut follower = Follower::new(0, port(9));
+            follower.handle_message(&bytes, 0);
+            follower.poll_delay_req(timeout_ns);
+            assert_eq!(follower.status().state, LockState::Locking, "log {log}");
+            follower.poll_delay_req(timeout_ns + 1);
+            assert_eq!(follower.status().state, LockState::NoMaster, "log {log}");
         }
-        follower.poll_delay_req(16_000_000_000 + 23_000_000_000);
+        // Two Announces 8 s apart: one gap of 8 s sets it to 24 s.
+        let bytes = announce_bytes(-3);
+        let mut follower = Follower::new(0, port(9));
+        follower.handle_message(&bytes, 0);
+        follower.handle_message(&bytes, 2_000_000_000);
+        follower.handle_message(&bytes, 10_000_000_000);
+        follower.poll_delay_req(10_000_000_000 + 24_000_000_000);
         assert_eq!(follower.status().state, LockState::Locking);
-        follower.poll_delay_req(16_000_000_000 + 24_100_000_000);
+        follower.poll_delay_req(10_000_000_000 + 24_000_000_001);
         assert_eq!(follower.status().state, LockState::NoMaster);
+    }
+
+    #[test]
+    fn a_master_back_from_an_outage_is_judged_by_its_gaps_since() {
+        // A master announcing once a second goes quiet (and is dropped),
+        // comes back, announces a few more times and dies. Its gaps from
+        // before, and the outage itself, say nothing of it now.
+        let bytes = announce_bytes(0);
+        for outage_s in [10i64, 65, 200] {
+            for more in 1..=4i64 {
+                let mut follower = Follower::new(0, port(9));
+                let mut now = 0;
+                for _ in 0..20 {
+                    follower.handle_message(&bytes, now);
+                    follower.poll_delay_req(now);
+                    now += 1_000_000_000;
+                }
+                now += (outage_s - 1) * 1_000_000_000;
+                follower.poll_delay_req(now);
+                assert_eq!(follower.status().state, LockState::NoMaster);
+                for k in 0..more {
+                    follower.handle_message(&bytes, now + k * 1_000_000_000);
+                }
+                let last = now + (more - 1) * 1_000_000_000;
+                let case = format!("{outage_s} s out, {more} more");
+                follower.poll_delay_req(last + 3_000_000_000);
+                assert_eq!(follower.status().state, LockState::Locking, "{case}");
+                follower.poll_delay_req(last + 3_000_000_001);
+                assert_eq!(follower.status().state, LockState::NoMaster, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_guard_waits_48_s_after_a_clock_heard_once_or_twice() {
+        let better = announce(1, port(1));
+        for heard in 1..=2i64 {
+            let mut guard = ServeGuard::default();
+            for k in 0..heard {
+                guard.heard(port(1), &better, 0, k * 1_000_000_000);
+            }
+            let last = (heard - 1) * 1_000_000_000;
+            assert!(guard.holds(last + 48_000_000_000), "heard {heard}");
+            assert!(!guard.holds(last + 48_000_000_001), "heard {heard}");
+        }
+    }
+
+    #[test]
+    fn the_guard_waits_three_of_the_longest_recent_gaps() {
+        let better = announce(1, port(1));
+        // Gaps 1, 7, 1: 21 s after the last Announce.
+        let mut guard = ServeGuard::default();
+        for at in [0i64, 1, 8, 9] {
+            guard.heard(port(1), &better, 0, at * 1_000_000_000);
+        }
+        assert!(guard.holds(9_000_000_000 + 21_000_000_000));
+        assert!(!guard.holds(9_000_000_000 + 21_000_000_001));
+        // Regular 1 s gaps: 3 s. A stated 2 s interval: 6 s.
+        for (log, wait_ns) in [(0i8, 3_000_000_000i64), (1, 6_000_000_000)] {
+            let mut guard = ServeGuard::default();
+            for at in 0..10i64 {
+                guard.heard(port(1), &better, log, at * 1_000_000_000);
+            }
+            assert!(guard.holds(9_000_000_000 + wait_ns), "log {log}");
+            assert!(!guard.holds(9_000_000_000 + wait_ns + 1), "log {log}");
+        }
+        // A gap over 16 s counts as 16 s: 48 s.
+        let mut guard = ServeGuard::default();
+        for at in [0i64, 1, 31, 32] {
+            guard.heard(port(1), &better, 0, at * 1_000_000_000);
+        }
+        assert!(guard.holds(32_000_000_000 + 48_000_000_000));
+        assert!(!guard.holds(32_000_000_000 + 48_000_000_001));
+        // Only the last four gaps count.
+        let mut guard = ServeGuard::default();
+        for at in [0i64, 15, 16, 17, 18, 19] {
+            guard.heard(port(1), &better, 0, at * 1_000_000_000);
+        }
+        assert!(!guard.holds(19_000_000_000 + 3_000_000_001));
+        // An Announce 255 steps removed is not heard at all.
+        let mut far = better;
+        far.steps_removed = 255;
+        let mut guard = ServeGuard::default();
+        guard.heard(port(1), &far, 0, 0);
+        assert!(!guard.holds(1));
+    }
+
+    #[test]
+    fn the_guard_forgets_a_clock_64_s_after_its_last_announce() {
+        // Regular 1 s gaps, silent for `silent_s`, then three Announces 1 s
+        // apart. Kept (63 s), the silence counts as a 16 s gap: 48 s.
+        // Forgotten (65 s, 200 s), only the two new gaps count: 3 s.
+        let better = announce(1, port(1));
+        for (silent_s, wait_ns) in [
+            (63i64, 48_000_000_000i64),
+            (65, 3_000_000_000),
+            (200, 3_000_000_000),
+        ] {
+            let mut guard = ServeGuard::default();
+            for at in 0..10i64 {
+                guard.heard(port(1), &better, 0, at * 1_000_000_000);
+            }
+            let back = 9_000_000_000 + silent_s * 1_000_000_000;
+            assert!(!guard.holds(back - 1));
+            for k in 0..3 {
+                guard.heard(port(1), &better, 0, back + k * 1_000_000_000);
+            }
+            let last = back + 2_000_000_000;
+            assert!(guard.holds(last + wait_ns), "silent {silent_s} s");
+            assert!(!guard.holds(last + wait_ns + 1), "silent {silent_s} s");
+        }
     }
 
     #[test]
