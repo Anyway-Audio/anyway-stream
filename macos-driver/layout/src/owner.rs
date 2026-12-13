@@ -25,8 +25,8 @@ impl Region {
     /// Tries to make `pid` (not 0) the owner. Succeeds if there is no owner,
     /// the owner is `pid` already, `alive(owner)` is false, or the owner's
     /// heartbeat is more than [`OWNER_SILENT_SECS`] older than `now_ticks`.
-    /// A fresh claim stamps the heartbeat with `now_ticks` and publishes no
-    /// clock target.
+    /// A fresh claim stamps the heartbeat with `now_ticks`; one that replaces
+    /// another owner also unsets that owner's clock target. It publishes none.
     pub fn claim(
         &self,
         pid: u32,
@@ -55,19 +55,27 @@ impl Region {
                 .compare_exchange(cur, u64::from(pid), Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                if cur != u64::from(pid) {
+                    // The previous owner's last line must not come back to life.
+                    self.clear_target();
+                }
                 return Ok(());
             }
         }
     }
 
-    /// Gives the card up, if `pid` holds it. Anyone else's call is ignored.
+    /// Gives the card up, if `pid` holds it, and withdraws its clock target.
+    /// Anyone else's call is ignored.
     pub fn release(&self, pid: u32) {
-        let _ = self.header().owner.compare_exchange(
+        let held = self.header().owner.compare_exchange(
             u64::from(pid),
             0,
             Ordering::AcqRel,
             Ordering::Relaxed,
         );
+        if held.is_ok() {
+            self.clear_target();
+        }
     }
 
     /// The owning process id, if any.
@@ -185,6 +193,54 @@ mod tests {
         let (_b, r) = region();
         r.claim(100, T0, TPS, live).unwrap();
         assert_eq!(r.target(T0, TPS), None);
+    }
+
+    fn publish(r: &Region, at: u64) -> ClockTarget {
+        let t = ClockTarget {
+            host_ticks: at,
+            frame: 0.0,
+            ratio: 1.0,
+        };
+        r.publish_target(t, at);
+        t
+    }
+
+    #[test]
+    fn replacing_claim_does_not_revive_the_old_target() {
+        let (_b, r) = region();
+        r.claim(100, T0, TPS, live).unwrap();
+        let t = publish(&r, T0);
+        assert_eq!(r.target(T0 + 1, TPS), Some(t));
+        // 100 goes silent; 200 takes over at +2.1 s.
+        let now = T0 + secs(2.1);
+        r.claim(200, now, TPS, live).unwrap();
+        assert_eq!(r.target(now, TPS), None);
+        // The new owner's own publish works.
+        let t2 = publish(&r, now + 1);
+        assert_eq!(r.target(now + 2, TPS), Some(t2));
+    }
+
+    #[test]
+    fn same_pid_reclaim_keeps_its_target() {
+        let (_b, r) = region();
+        r.claim(100, T0, TPS, live).unwrap();
+        let t = publish(&r, T0);
+        r.claim(100, T0 + 1, TPS, live).unwrap();
+        assert_eq!(r.target(T0 + 2, TPS), Some(t));
+    }
+
+    #[test]
+    fn release_withdraws_the_target() {
+        let (_b, r) = region();
+        r.claim(100, T0, TPS, live).unwrap();
+        publish(&r, T0);
+        r.release(200);
+        assert!(r.target(T0 + 1, TPS).is_some());
+        r.release(100);
+        assert_eq!(r.target(T0 + 1, TPS), None);
+        // A claim right after the release does not revive it either.
+        r.claim(300, T0 + 2, TPS, live).unwrap();
+        assert_eq!(r.target(T0 + 3, TPS), None);
     }
 
     #[test]

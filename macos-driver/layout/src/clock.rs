@@ -181,6 +181,19 @@ impl Region {
             .store((s | 1).wrapping_add(1), Ordering::Release);
     }
 
+    /// Unsets the target, as if never published: a generation that never
+    /// matches. Only the owner (or whoever just took the card from it) calls
+    /// this, as the target's one writer.
+    pub(crate) fn clear_target(&self) {
+        let h = self.header();
+        let s = h.target_seq.load(Ordering::Relaxed);
+        h.target_seq.store(s.wrapping_add(1) | 1, Ordering::Relaxed);
+        fence(Ordering::Release);
+        h.target_gen.store(0, Ordering::Relaxed);
+        h.target_seq
+            .store((s | 1).wrapping_add(1), Ordering::Release);
+    }
+
     /// Host time of the owner's latest heartbeat: the last `publish_target`
     /// or fresh claim. 0 after init.
     pub(crate) fn heartbeat(&self) -> u64 {
