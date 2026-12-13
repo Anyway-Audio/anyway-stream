@@ -1,6 +1,7 @@
 //! Calls the plug-in the way Core Audio does, in this process.
 use paradiso_card_layout::{CardTime, ClockTarget, Region, REGION_BYTES, ZERO_PERIOD};
 use paradiso_card_plugin::abi::*;
+use paradiso_card_plugin::state::parse_channels;
 use paradiso_card_plugin::{
     hold_clock_for_tests, release_clock_for_tests, reset_for_tests, set_region_name_for_tests,
     ParadisoCard_Create,
@@ -43,13 +44,22 @@ impl FakeHost {
     fn as_host(&self) -> Host {
         &self.iface
     }
-    #[allow(dead_code)]
     fn requests(&self) -> Vec<(u32, u64)> {
         self.requests.lock().unwrap().clone()
     }
-    #[allow(dead_code)]
     fn stored(&self, key: &str) -> Option<String> {
         self.storage.lock().unwrap().get(key).cloned()
+    }
+    /// The requests once there are at least `n`, or whatever arrived within 1 s.
+    fn wait_for_requests(&self, n: usize) -> Vec<(u32, u64)> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            let r = self.requests();
+            if r.len() >= n || std::time::Instant::now() >= deadline {
+                return r;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 }
 
@@ -151,9 +161,14 @@ impl Card {
         Card::start_on(&test_name())
     }
     fn start_on(name: &str) -> Card {
+        Card::start_with(name, &[])
+    }
+    /// A freshly initialised card whose host storage already holds `stored`.
+    fn start_with(name: &str, stored: &[(&str, &str)]) -> Card {
         reset_for_tests();
         set_region_name_for_tests(name);
         let host = FakeHost::new();
+        host.storage.lock().unwrap().extend(stored.iter().map(|(k, v)| (k.to_string(), v.to_string())));
         let drv = unsafe {
             let uuid = CFUUIDCreateFromUUIDBytes(std::ptr::null(), TYPE_UUID);
             let drv = ParadisoCard_Create(std::ptr::null(), uuid);
@@ -246,6 +261,31 @@ impl Card {
             assert_eq!(st, 0);
             assert_eq!((self.iface().end_io)(self.drv, 2, 0, op, frames, i), 0);
         }
+    }
+    /// SetPropertyData with `text` as a CFString.
+    fn set_text(&self, obj: u32, a: &Addr, text: &str) -> OSStatus {
+        unsafe {
+            let s = cfstr(text);
+            let size = size_of::<*const c_void>() as u32;
+            let st = (self.iface().set_data)(self.drv, obj, 0, a, 0, std::ptr::null(), size, &s as *const _ as _);
+            CFRelease(s);
+            st
+        }
+    }
+    /// PerformDeviceConfigurationChange on the device, as Core Audio would call it.
+    fn perform(&self, action: u64) -> OSStatus {
+        unsafe { (self.iface().perform_change)(self.drv, 2, action, std::ptr::null_mut()) }
+    }
+    fn abort(&self, action: u64) -> OSStatus {
+        unsafe { (self.iface().abort_change)(self.drv, 2, action, std::ptr::null_mut()) }
+    }
+    fn channels_text(&self) -> String {
+        self.get_text(2, &addr("pdCh", "glob", 0))
+    }
+    /// mChannelsPerFrame of a stream's format.
+    fn stream_channels(&self, stream: u32) -> u32 {
+        let f = self.get(stream, &addr("sfmt", "glob", 0)).unwrap();
+        u32::from_ne_bytes(f[28..32].try_into().unwrap())
     }
     fn get_u32s(&self, obj: u32, a: &Addr) -> Vec<u32> {
         self.get(obj, a)
@@ -566,4 +606,103 @@ fn losing_caller_gets_the_last_zero_timestamp() {
     }
     let next = card.zero();
     assert!(next.0 > first.0 && next.1 > first.1, "{next:?} after {first:?}");
+}
+
+// ---- changing the channel count -------------------------------------------
+
+const BAD_CHANNELS: [&str; 7] = ["0,2", "300,2", "2,1", "abc", "2", "2,2,2", ""];
+
+#[test]
+fn parse_channels_accepts_only_in_range_pairs() {
+    assert_eq!(parse_channels("2,2"), Some((2, 2)));
+    assert_eq!(parse_channels(" 64 , 16 "), Some((64, 16)));
+    assert_eq!(parse_channels("256,256"), Some((256, 256)));
+    for bad in BAD_CHANNELS {
+        assert_eq!(parse_channels(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn channel_change_end_to_end() {
+    let _turn = serial();
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    let gen = r.generation();
+    let pdch = addr("pdCh", "glob", 0);
+    assert_eq!(card.set_text(2, &pdch, "8,4"), 0);
+    assert_eq!(card.host.wait_for_requests(1), [(2, 1)]);
+    // Nothing changes until Core Audio says so.
+    assert_eq!(card.channels_text(), "2,2");
+    assert_eq!((card.stream_channels(3), card.stream_channels(4)), (2, 2));
+    assert_eq!(r.channels(), Some((2, 2)));
+    assert_eq!(card.host.stored("channels"), None);
+
+    assert_eq!(card.perform(1), 0);
+    assert_eq!(card.channels_text(), "8,4");
+    assert_eq!((card.stream_channels(3), card.stream_channels(4)), (8, 4));
+    assert_eq!(r.generation(), gen + 2);
+    assert_eq!(r.channels(), Some((8, 4)));
+    assert_eq!(card.host.stored("channels").as_deref(), Some("8,4"));
+    assert_eq!(card.host.requests().len(), 1);
+}
+
+#[test]
+fn bad_channel_requests_change_nothing() {
+    let _turn = serial();
+    let card = Card::start();
+    let pdch = addr("pdCh", "glob", 0);
+    for bad in BAD_CHANNELS {
+        assert_ne!(card.set_text(2, &pdch, bad), 0, "{bad:?}");
+    }
+    // The current value is accepted and does nothing.
+    assert_eq!(card.set_text(2, &pdch, "2,2"), 0);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(card.host.requests(), []);
+    assert_eq!(card.perform(1), 0);
+    assert_eq!(card.channels_text(), "2,2");
+    assert_eq!(card.host.stored("channels"), None);
+}
+
+#[test]
+fn abort_keeps_old_counts() {
+    let _turn = serial();
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    let gen = r.generation();
+    assert_eq!(card.set_text(2, &addr("pdCh", "glob", 0), "8,4"), 0);
+    assert_eq!(card.host.wait_for_requests(1), [(2, 1)]);
+    assert_eq!(card.abort(1), 0);
+    assert_eq!(card.channels_text(), "2,2");
+    assert_eq!(card.perform(1), 0);
+    assert_eq!(card.channels_text(), "2,2");
+    assert_eq!((card.stream_channels(3), card.stream_channels(4)), (2, 2));
+    assert_eq!(r.generation(), gen);
+    assert_eq!(card.host.stored("channels"), None);
+}
+
+#[test]
+fn counts_survive_restart() {
+    let _turn = serial();
+    {
+        let card = Card::start_with(&test_name(), &[("channels", "8,4")]);
+        assert_eq!(card.channels_text(), "8,4");
+        assert_eq!((card.stream_channels(3), card.stream_channels(4)), (8, 4));
+        assert_eq!(card.shared().region().channels(), Some((8, 4)));
+    }
+    let card = Card::start_with(&test_name(), &[("channels", "junk")]);
+    assert_eq!(card.channels_text(), "2,2");
+    assert_eq!(card.shared().region().channels(), Some((2, 2)));
+}
+
+#[test]
+fn channel_change_works_on_private_memory() {
+    let _turn = serial();
+    let card = Card::start_on("/paradiso-card-name-far-too-long-to-map");
+    assert_eq!(card.set_text(2, &addr("pdCh", "glob", 0), "8,4"), 0);
+    assert_eq!(card.host.wait_for_requests(1), [(2, 1)]);
+    assert_eq!(card.perform(1), 0);
+    assert_eq!(card.channels_text(), "8,4");
+    assert_eq!(card.host.stored("channels").as_deref(), Some("8,4"));
 }

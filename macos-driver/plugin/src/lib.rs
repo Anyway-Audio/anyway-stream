@@ -18,6 +18,7 @@ const UNKNOWN_PROPERTY: OSStatus = fcc(b"who?") as i32;
 const BAD_OBJECT: OSStatus = fcc(b"!obj") as i32;
 const BAD_SIZE: OSStatus = fcc(b"!siz") as i32;
 const UNSUPPORTED: OSStatus = fcc(b"unop") as i32;
+const ILLEGAL_OPERATION: OSStatus = fcc(b"nope") as i32;
 const E_POINTER: i32 = 0x8000_0003u32 as i32;
 const E_NOINTERFACE: i32 = 0x8000_0004u32 as i32;
 
@@ -124,10 +125,23 @@ unsafe extern "C" fn add_client(_d: Drv, _o: u32, _c: *const c_void) -> OSStatus
 unsafe extern "C" fn remove_client(_d: Drv, _o: u32, _c: *const c_void) -> OSStatus {
     NO_ERROR
 }
-unsafe extern "C" fn perform_change(_d: Drv, _o: u32, _a: u64, _i: *mut c_void) -> OSStatus {
+/// Core Audio's go-ahead for a change `request_channels` asked for; IO is stopped.
+unsafe extern "C" fn perform_change(_d: Drv, dev: u32, action: u64, _i: *mut c_void) -> OSStatus {
+    if dev != DEVICE {
+        return BAD_OBJECT;
+    }
+    if action == state::CHANGE_CHANNELS {
+        state::perform_channel_change();
+    }
     NO_ERROR
 }
-unsafe extern "C" fn abort_change(_d: Drv, _o: u32, _a: u64, _i: *mut c_void) -> OSStatus {
+unsafe extern "C" fn abort_change(_d: Drv, dev: u32, action: u64, _i: *mut c_void) -> OSStatus {
+    if dev != DEVICE {
+        return BAD_OBJECT;
+    }
+    if action == state::CHANGE_CHANNELS {
+        state::abort_channel_change();
+    }
     NO_ERROR
 }
 
@@ -237,8 +251,8 @@ unsafe extern "C" fn set_data(
     a: *const Addr,
     _qsize: u32,
     _qual: *const c_void,
-    _in_size: u32,
-    _data: *const c_void,
+    in_size: u32,
+    data: *const c_void,
 ) -> OSStatus {
     if !known(obj) {
         return BAD_OBJECT;
@@ -247,8 +261,15 @@ unsafe extern "C" fn set_data(
         return UNKNOWN_PROPERTY;
     }
     if props::settable(obj, &*a) {
-        // Changing the channel count arrives with the configuration-change path.
-        return UNSUPPORTED;
+        // The channel counts, as a CFString "in,out".
+        if (in_size as usize) < size_of::<*const c_void>() || data.is_null() {
+            return BAD_SIZE;
+        }
+        let text = text_of(*(data as *const *const c_void));
+        return match text.as_deref().map(state::request_channels) {
+            Some(Ok(())) => NO_ERROR,
+            _ => ILLEGAL_OPERATION,
+        };
     }
     // As the trial did: setting a fixed property to anything is quietly accepted.
     NO_ERROR

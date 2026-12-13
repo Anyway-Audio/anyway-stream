@@ -133,6 +133,8 @@ extern "C" {
     pub fn CFStringCreateWithCString(alloc: V, s: *const c_char, enc: u32) -> V;
     pub fn CFStringGetCString(s: V, buf: *mut c_char, size: isize, enc: u32) -> Bool;
     pub fn CFRelease(p: V);
+    pub fn CFGetTypeID(p: V) -> usize;
+    pub fn CFStringGetTypeID() -> usize;
     pub fn CFUUIDGetUUIDBytes(u: V) -> UuidBytes;
     pub fn CFUUIDCreateFromUUIDBytes(alloc: V, b: UuidBytes) -> V;
 }
@@ -142,6 +144,12 @@ const UTF8: u32 = 0x0800_0100;
 pub unsafe fn cfstr(s: &str) -> V {
     let c = CString::new(s.replace('\0', " ")).unwrap();
     CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), UTF8)
+}
+
+/// The text of `p` if it is a CFString (None for null or anything else); does
+/// not release it. For values from outside, which may be any CF type.
+pub unsafe fn text_of(p: V) -> Option<String> {
+    (!p.is_null() && CFGetTypeID(p) == CFStringGetTypeID()).then(|| from_cfstr(p))
 }
 
 /// The text of a CFString (empty for null or unreadable); does not release it.
