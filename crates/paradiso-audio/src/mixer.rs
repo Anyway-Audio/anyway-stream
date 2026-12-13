@@ -2,7 +2,9 @@
 //!
 //! [`Mixer::render`] is what a sound card's callback runs: once per block it
 //! plays every feed as [`crate::start_playback`] plays its one stream, and
-//! sums each into the output channels its map names. It needs no sound card,
+//! sums each into the output channels its map names. A feed added on an
+//! output another feed holds crossfades with it there once its first audio
+//! plays. It needs no sound card,
 //! so it can be driven block by block from a test.
 //!
 //! Feeds come and go through a channel of [`MixerCommand`]s. Everything a
@@ -41,7 +43,10 @@ pub struct FeedConfig {
     pub media: MediaClock,
     pub link_offset: LinkOffset,
     pub stream_channels: usize,
-    /// For each stream channel, the output channel it feeds, or `None`.
+    /// One entry for each output channel of the device: the stream channel
+    /// that feeds it, or `None` to leave it alone. One stream channel may
+    /// feed several outputs (`[Some(0), Some(0)]` plays a mono stream on
+    /// both channels of a stereo device).
     pub map: Vec<Option<u16>>,
 }
 
@@ -87,12 +92,17 @@ pub struct FeedState {
     level: u32,
     /// Whether the feed has played audio, and so is fading in.
     started: bool,
+    /// Whether this block's play gave the feed its first audio: earlier
+    /// feeds on its outputs start fading out now.
+    just_started: bool,
+    /// Whether this block's play gave anything to mix.
+    sounding: bool,
     /// Whether the feed is fading out, to be retired.
     removing: bool,
-    /// Each stream channel's own gain, in frames of a fade: a channel
-    /// another feed has taken fades to nothing.
-    channel_levels: Vec<u32>,
-    channel_taken: Vec<bool>,
+    /// Each output's own gain, in frames of a fade, by output channel: an
+    /// output a later feed has taken fades to nothing.
+    output_levels: Vec<u32>,
+    output_taken: Vec<bool>,
 }
 
 impl FeedState {
@@ -184,8 +194,9 @@ impl FeedState {
         shared.resyncs.store(s.resyncs, Ordering::Relaxed);
         shared.gaps.store(s.gaps, Ordering::Relaxed);
         // Its first audio is playing: from here it fades in.
-        if newest.is_some() {
+        if newest.is_some() && !self.started {
             self.started = true;
+            self.just_started = true;
         }
         true
     }
@@ -199,10 +210,10 @@ impl FeedState {
             .zip(self.scratch.chunks_exact(self.stream_channels))
         {
             let feed_gain = self.level as f32 / fade;
-            for (channel, (sample, target)) in source.iter().zip(&self.map).enumerate() {
-                if let Some(target) = target {
-                    let gain = feed_gain * (self.channel_levels[channel] as f32 / fade);
-                    out[*target as usize] += *sample * gain;
+            for (output, (slot, source_channel)) in out.iter_mut().zip(&self.map).enumerate() {
+                if let Some(source_channel) = source_channel {
+                    let gain = feed_gain * (self.output_levels[output] as f32 / fade);
+                    *slot += source[*source_channel as usize] * gain;
                 }
             }
             if self.removing {
@@ -210,7 +221,7 @@ impl FeedState {
             } else if self.level < self.fade_frames {
                 self.level += 1;
             }
-            for (level, taken) in self.channel_levels.iter_mut().zip(&self.channel_taken) {
+            for (level, taken) in self.output_levels.iter_mut().zip(&self.output_taken) {
                 if *taken {
                     *level = level.saturating_sub(1);
                 }
@@ -254,17 +265,17 @@ pub fn feed_state(
     if stream_channels == 0 {
         return Err("a stream has to have at least one channel".into());
     }
-    if map.len() != stream_channels {
+    if map.len() != device_channels {
         return Err(format!(
-            "the map has {} entries for a stream of {stream_channels} channels",
+            "the map has {} entries for a device of {device_channels} channels",
             map.len()
         ));
     }
-    for (channel, target) in map.iter().enumerate() {
-        if let Some(target) = target.filter(|t| *t as usize >= device_channels) {
+    for (output, source) in map.iter().enumerate() {
+        if let Some(source) = source.filter(|s| *s as usize >= stream_channels) {
             return Err(format!(
-                "stream channel {channel} is mapped to output channel {target}, \
-                 but the device has {device_channels} channels"
+                "output channel {output} is mapped to stream channel {source}, \
+                 but the stream has {stream_channels} channels"
             ));
         }
     }
@@ -291,9 +302,11 @@ pub fn feed_state(
         fade_frames,
         level: 0,
         started: false,
+        just_started: false,
+        sounding: false,
         removing: false,
-        channel_levels: vec![fade_frames; map.len()],
-        channel_taken: vec![false; map.len()],
+        output_levels: vec![fade_frames; map.len()],
+        output_taken: vec![false; map.len()],
         map,
     }))
 }
@@ -359,7 +372,28 @@ impl Mixer {
         data.fill(0.0);
         let frames = data.len() / self.device_channels;
         for feed in &mut self.feeds {
-            if feed.play(frames, play_local_ns, ahead_ns) && feed.started {
+            feed.sounding = feed.play(frames, play_local_ns, ahead_ns);
+        }
+        // A feed whose first audio plays now takes its outputs from the
+        // feeds before it, which fade out on them as it fades in. Until
+        // then they keep them, and they keep them for good if it never
+        // plays.
+        for index in 0..self.feeds.len() {
+            let (earlier, rest) = self.feeds.split_at_mut(index);
+            let feed = &mut rest[0];
+            if !std::mem::take(&mut feed.just_started) {
+                continue;
+            }
+            for other in earlier {
+                for (output, taken) in other.output_taken.iter_mut().enumerate() {
+                    if other.map[output].is_some() && feed.map[output].is_some() {
+                        *taken = true;
+                    }
+                }
+            }
+        }
+        for feed in &mut self.feeds {
+            if feed.sounding && feed.started {
                 feed.mix_into(data);
             }
         }
@@ -384,14 +418,6 @@ impl Mixer {
         {
             self.retire(feed);
             return;
-        }
-        // A later feed takes any channel it names from the feeds before.
-        for other in &mut self.feeds {
-            for (channel, target) in other.map.iter().enumerate() {
-                if target.is_some() && feed.map.contains(target) {
-                    other.channel_taken[channel] = true;
-                }
-            }
         }
         self.feeds.push(feed);
     }
@@ -463,7 +489,11 @@ mod tests {
             for frame in self.next..end {
                 let cycles = frame.rem_euclid(RATE as i64) as f64 * self.freq / RATE as f64;
                 let sample = (cycles * TAU).cos() as f32 * self.level;
-                samples.extend(std::iter::repeat_n(sample, self.channels));
+                // Odd stream channels carry it upside down, so that which
+                // stream channel an output plays can be seen.
+                for channel in 0..self.channels {
+                    samples.push(if channel % 2 == 1 { -sample } else { sample });
+                }
             }
             if !samples.is_empty() {
                 self.writer.put(MEDIA.timestamp(self.next), &samples);
@@ -511,8 +541,13 @@ mod tests {
             MEDIA.frame(PTP_START + self.block * BLOCK_NS)
         }
 
-        fn config(&mut self, freq: f64, level: f32, map: Vec<Option<u16>>) -> FeedConfig {
-            let channels = map.len();
+        fn config(
+            &mut self,
+            freq: f64,
+            level: f32,
+            channels: usize,
+            map: Vec<Option<u16>>,
+        ) -> FeedConfig {
             let (writer, reader) = ring(channels, RATE as usize);
             self.tones.push(Tone {
                 writer,
@@ -532,8 +567,8 @@ mod tests {
             }
         }
 
-        fn add(&mut self, id: u32, freq: f64, level: f32, map: Vec<Option<u16>>) {
-            let config = self.config(freq, level, map);
+        fn add(&mut self, id: u32, freq: f64, level: f32, channels: usize, map: Vec<Option<u16>>) {
+            let config = self.config(freq, level, channels, map);
             let feed = feed_state(config, RATE, self.device_channels).unwrap();
             self.commands
                 .try_send(MixerCommand::Add(FeedId(id), feed))
@@ -591,8 +626,8 @@ mod tests {
     #[test]
     fn two_feeds_play_on_their_own_channels() {
         let mut bench = Bench::new(4);
-        bench.add(1, 1000.0, 0.5, vec![Some(0), Some(1)]);
-        bench.add(2, 2000.0, 0.25, vec![Some(2), Some(3)]);
+        bench.add(1, 1000.0, 0.5, 2, vec![Some(0), Some(1), None, None]);
+        bench.add(2, 2000.0, 0.25, 2, vec![None, None, Some(0), Some(1)]);
         bench.run(SETTLED + 20);
         for (channel, out) in bench.out.iter().enumerate() {
             let last = &out[out.len() - 10 * BLOCK..];
@@ -606,12 +641,28 @@ mod tests {
             let crosstalk = db(amplitude(last, other));
             assert!(crosstalk < -100.0, "channel {channel}: {crosstalk} dB");
         }
+        // Each pair's second output plays its stream's second channel.
+        for pair in [0, 2] {
+            let (first, second) = (&bench.out[pair], &bench.out[pair + 1]);
+            assert!(first.iter().zip(second).all(|(a, b)| *a == -*b));
+        }
+    }
+
+    #[test]
+    fn a_mono_stream_plays_on_every_output_it_is_mapped_to() {
+        let mut bench = Bench::new(2);
+        bench.add(1, 1000.0, 0.5, 1, vec![Some(0), Some(0)]);
+        bench.run(SETTLED + 10);
+        let last = &bench.out[0][bench.out[0].len() - 10 * BLOCK..];
+        let error = db(amplitude(last, 1000.0)) - db(0.5);
+        assert!(error.abs() < 0.1, "{error} dB off");
+        assert!(bench.out[0] == bench.out[1], "the outputs differ");
     }
 
     #[test]
     fn a_removed_feed_fades_and_is_retired() {
         let mut bench = Bench::new(2);
-        bench.add(1, 1000.0, 0.5, vec![Some(0)]);
+        bench.add(1, 1000.0, 0.5, 1, vec![Some(0), None]);
         bench.run(SETTLED);
         let start = bench.out[0].len();
         bench.remove(1);
@@ -636,14 +687,14 @@ mod tests {
     #[test]
     fn adding_a_feed_does_not_disturb_another() {
         let mut alone = Bench::new(2);
-        alone.add(1, 1000.0, 0.5, vec![Some(0)]);
+        alone.add(1, 1000.0, 0.5, 1, vec![Some(0), None]);
         alone.run(30);
         alone.run(SETTLED + 20);
 
         let mut joined = Bench::new(2);
-        joined.add(1, 1000.0, 0.5, vec![Some(0)]);
+        joined.add(1, 1000.0, 0.5, 1, vec![Some(0), None]);
         joined.run(30);
-        joined.add(2, 2000.0, 0.25, vec![Some(1)]);
+        joined.add(2, 2000.0, 0.25, 1, vec![None, Some(0)]);
         joined.run(SETTLED + 20);
 
         assert!(amplitude(&alone.out[0][alone.out[0].len() - BLOCK..], 1000.0) > 0.4);
@@ -655,41 +706,63 @@ mod tests {
     #[test]
     fn a_later_feed_takes_the_channel() {
         let mut both = Bench::new(1);
-        both.add(1, 1000.0, 0.5, vec![Some(0)]);
+        both.add(1, 1000.0, 0.5, 1, vec![Some(0)]);
         both.run(SETTLED);
         let start = both.out[0].len();
-        both.add(2, 2000.0, 0.25, vec![Some(0)]);
+        both.add(2, 2000.0, 0.25, 1, vec![Some(0)]);
         both.run(SETTLED + 20);
 
         // What the second feed plays on its own, added at the same moment.
         let mut second = Bench::new(1);
         second.run(SETTLED);
-        second.add(2, 2000.0, 0.25, vec![Some(0)]);
+        second.add(2, 2000.0, 0.25, 1, vec![Some(0)]);
         second.run(SETTLED + 20);
+        let first_audio = second.out[0]
+            .iter()
+            .position(|s| *s != 0.0)
+            .expect("the second feed never played");
 
         let out = &both.out[0];
-        assert!(amplitude(&out[start - BLOCK..start], 1000.0) > 0.4);
+        // No gap: both tones peak together every millisecond, and through
+        // a crossfade their sum never falls below the quieter one's peak,
+        // less what the gains move within that millisecond (48 of 480).
+        let floor = 0.25 * (1.0 - 48.0 / 480.0) - 1e-6;
+        for (ms, window) in out[start - BLOCK..].as_chunks::<48>().0.iter().enumerate() {
+            let peak = window.iter().fold(0.0f32, |p, s| p.max(s.abs()));
+            assert!(peak >= floor, "peak {peak} {ms} ms before or after the Add");
+        }
         let error = db(amplitude(&out[out.len() - 10 * BLOCK..], 2000.0)) - db(0.25);
         assert!(error.abs() < 0.1, "second feed {error} dB off");
         assert!(
-            out[start + BLOCK..] == second.out[0][start + BLOCK..],
-            "the first feed is still heard 10 ms after the second was added"
+            out[first_audio + BLOCK..] == second.out[0][first_audio + BLOCK..],
+            "the first feed is still heard 10 ms after the second began"
         );
     }
 
     #[test]
-    fn a_map_beyond_the_device_is_refused() {
+    fn a_map_of_the_wrong_length_is_refused() {
         let mut bench = Bench::new(4);
-        let config = bench.config(1000.0, 0.5, vec![Some(0), Some(4)]);
+        let config = bench.config(1000.0, 0.5, 2, vec![Some(0), Some(1)]);
         let error = feed_state(config, RATE, 4).unwrap_err();
-        assert!(error.contains("output channel 4"), "{error}");
+        assert!(
+            error.contains("2 entries") && error.contains("4 channels"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_map_naming_a_stream_channel_the_stream_lacks_is_refused() {
+        let mut bench = Bench::new(4);
+        let config = bench.config(1000.0, 0.5, 2, vec![Some(0), Some(1), Some(2), None]);
+        let error = feed_state(config, RATE, 4).unwrap_err();
+        assert!(error.contains("stream channel 2"), "{error}");
     }
 
     #[test]
     fn a_65th_feed_is_retired_at_once() {
         let mut bench = Bench::new(2);
         for id in 0..65 {
-            bench.add(id, 1000.0, 0.1, vec![Some(0)]);
+            bench.add(id, 1000.0, 0.1, 1, vec![Some(0), None]);
         }
         bench.run(1);
         let feed = bench.retired.try_recv().expect("nothing retired");
@@ -700,8 +773,8 @@ mod tests {
     #[test]
     fn a_retired_feed_waits_for_room_rather_than_being_dropped() {
         let mut bench = Bench::with_retired(2, 1);
-        bench.add(1, 1000.0, 0.5, vec![Some(0)]);
-        bench.add(2, 2000.0, 0.25, vec![Some(1)]);
+        bench.add(1, 1000.0, 0.5, 1, vec![Some(0), None]);
+        bench.add(2, 2000.0, 0.25, 1, vec![None, Some(0)]);
         bench.run(SETTLED);
         bench.remove(1);
         bench.remove(2);
