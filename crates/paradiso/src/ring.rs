@@ -218,6 +218,11 @@ impl Clone for RingReader {
 }
 
 impl RingReader {
+    /// The channels of each frame held.
+    pub(crate) fn channels(&self) -> usize {
+        self.shared.channels
+    }
+
     /// One past the newest frame written.
     pub fn head(&self) -> Option<u32> {
         let head = self.shared.head.load(ORDER);

@@ -81,6 +81,54 @@ device, the default send of outputs 1-2, the states the Mac adds), and its
 "Piece 4" (resampled receives onto the card) touches `paradiso-audio`'s
 mixer. Piece 1 is #45.
 
+## Breaking: a send's identity and its clock (`send-identity`, P1)
+
+For Cielo's send side. Release 0.1.0-alpha.4 of `paradiso`,
+`paradiso-audio` and `paradiso-cli` carries these (`paradiso-proto` is
+unchanged and stays at 0.1.0-alpha.3):
+
+- `SendConfig` gains `session_id: Option<u64>` and is now
+  `#[non_exhaustive]`, so it can no longer be built by a struct literal
+  outside `paradiso`. Build it with `SendConfig::new(name, channels)`
+  (destination `None`, port 5004, domain 0, session id `None`: what
+  callers got before), then set fields. It has no `Default`: a name and a
+  channel count have no honest default. Callers that must follow:
+  - `tools/paradiso-cli/src/mac_card.rs` (`open_sends`, macOS only):
+    done on this branch (b9f64d7, `SendConfig::new`).
+  - `crates/paradiso-card-bridge` on #45: its `open_send` must use
+    `SendConfig::new` and pass `spec.session_id`.
+  - Cielo: `crates/cielo/src/runner.rs` and
+    `crates/cielo/tests/whole_engine.rs` build `SendConfig` by literal.
+- `SendError` is `#[non_exhaustive]` and gains `NoLock`,
+  `Domain { asked, service }`, `SessionId(u64)` and `Capture(String)`; a
+  `match` over it needs a catch-all arm.
+- `SendSession::open` now refuses a PTP service that is not locked
+  (`NoLock`) or follows another domain than `SendConfig::domain`
+  (`Domain`); see `send_session::check_clock`. Callers that wait for a
+  lock first, as the command and the Mac card do, are unaffected.
+- A kept session id keeps a stream's session only from the same origin
+  address (the sender's interface): from another address it is a
+  different session to receivers. Whether the caller should also give
+  the origin address is a question for the owner.
+
+Added, not breaking: `PtpService::domain`, `Clone for CaptureReader`,
+`capture::CaptureSource` (with `take_margin_ms` and `mismatched_packets`,
+which the command's status line uses, beside the brief's `take_peak` and
+`correction_ppm`) and `DEFAULT_CAPTURE_DELAY_MS`, `net::LinkKind`
+(`#[non_exhaustive]`) and `net::link_kind`, `paradiso_audio::Input` (with
+`open_reporting`, whose callback gets a `DeviceError` saying fatal or
+passing).
+
+**`link_kind` on macOS was run on the bench Mac on 2026-12-13** (macOS
+27.2.1, Apple silicon, Wi-Fi and a USB Ethernet adapter both up): the
+Wi-Fi interface read `Wireless`, the adapter `Wired`, loopback `Unknown`
+(on Linux loopback reads `Wired`). Still unrun: Wi-Fi alone, the adapter
+alone, and Wi-Fi switched off. If Wi-Fi reported Ethernet media in one of
+those, it would read `Wired`, and a send that should be refused on Wi-Fi
+would go out over it. To run it again:
+
+    cargo test -p paradiso --lib link_kind_of_every_interface -- --ignored --nocapture
+
 ## Next, in order
 
 1. Merge the pull requests above as their CI passes.
@@ -100,9 +148,14 @@ mixer. Piece 1 is #45.
   2026-12-13 and did not start: the AVIO was no longer playing the stream
   it had been subscribed to the night before, and re-making a Dante
   subscription needs Dante Controller on the wired adapter.
-- `paradiso-cli` on #44 needs `SendSession::leave_announced`, a new public
-  method in `paradiso` that is not in the published 0.1.0-alpha.3: the next
-  release must include `paradiso`, and `paradiso-card` (changed) with it.
+- `paradiso-cli` needs `SendSession::leave_announced`, which is not in the
+  published `paradiso` 0.1.0-alpha.3: it is in 0.1.0-alpha.4. It also
+  uses `Card::time_rt` and `Card::input_missing`, which are not in the
+  published `paradiso-card` 0.1.0-alpha.2: before `paradiso-cli`
+  0.1.0-alpha.4 is published, `paradiso-card-layout` and `paradiso-card`
+  must be published at 0.1.0-alpha.3 and the command's pin on the card
+  moved to `=0.1.0-alpha.3`, or the command does not build on macOS from
+  crates.io.
 - The bench Mac has the 2026-12-13 plug-in installed; #45 builds a newer
   one (with the version property) that is not installed.
 - The files under `macos-driver/` are not rustfmt-clean in a fresh
