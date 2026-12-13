@@ -6,69 +6,95 @@
 //! a stream may be heard on the card, what to do when the card changed
 //! under the command, and the status line printed each second. Pure: no
 //! card, no network, so it is built and tested on every system.
-
 use std::fmt;
 
-use paradiso::proto::sdp::RefClock;
-use paradiso::receive_session::{choose_timing, Timing, Why};
+use paradiso_card_bridge::main_thread::Told;
+use paradiso_card_bridge::rules::*;
+use paradiso_card_bridge::state::{
+    BridgeState, ClockPolicy, ClockState, FeedId, FeedState, SendId,
+};
 
 use crate::mapping::Range;
 
-/// The only rate the card runs at.
-pub const CARD_RATE: u32 = 48_000;
-
-/// A PTP lock with more jitter than this is too noisy to time a received
-/// stream by: the threshold the library's `choose_timing` applies (a test
-/// holds the two together).
-pub const NOISY_JITTER_NS: f64 = 1_000_000.0;
-
-/// Whether a PTP lock with this jitter is too noisy, as the library judges.
-pub fn noisy(jitter_ns: f64) -> bool {
-    jitter_ns > NOISY_JITTER_NS
-}
-
-/// How long a PTP lock heard after the start must stay locked and steady
-/// (not [`noisy`]) before it takes the card's clock, so a lock flickering
-/// round the threshold does not take it and lose it again.
-pub const STEADY_HOLD_NS: i64 = 3_000_000_000;
-
-/// What to do about a PTP lock heard after the start, while the card is on
-/// another clock.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum LateLock {
-    /// Keep the clock the card has (no lock, or not steady for long enough).
-    Wait,
-    /// Keep the clock the card has, and say once that a master was heard
-    /// whose lock is too unsteady to follow.
-    TooNoisy { jitter_ns: f64 },
-    /// The lock has been steady for the hold: PTP takes the card's clock.
-    Take,
-}
-
-/// Judges a late PTP lock, reading by reading (the main loop's 50 ms).
-#[derive(Debug, Default)]
-pub struct LatePtp {
-    steady_since: Option<i64>,
-    told_noisy: bool,
-}
-
-impl LatePtp {
-    /// `locked`: the service gives a model; `jitter_ns`: its jitter now.
-    pub fn judge(&mut self, locked: bool, jitter_ns: f64, now_ns: i64) -> LateLock {
-        if !locked || noisy(jitter_ns) {
-            self.steady_since = None;
-            if locked && !self.told_noisy {
-                self.told_noisy = true;
-                return LateLock::TooNoisy { jitter_ns };
+/// What is printed for each thing the main thread tells, as it tells it.
+pub fn told_words(told: &Told) -> String {
+    match told {
+        Told::Silent {
+            name,
+            found: Some(stream),
+            range,
+            silence,
+        } => format!(
+            "\"{name}\" (found {stream}) is silent on inputs {}: {}.",
+            Range::from(*range),
+            silence_words(silence)
+        ),
+        Told::Silent {
+            name,
+            found: None,
+            range,
+            silence,
+        } => format!(
+            "\"{name}\" is silent on inputs {}: {}.",
+            Range::from(*range),
+            silence_words(silence)
+        ),
+        Told::LateLockTooNoisy { jitter_ns, kept } => late_lock_too_noisy(*jitter_ns, *kept),
+        Told::TookPtp {
+            grandmaster,
+            has_sends,
+        } => format!(
+            "The clock is now PTP (grandmaster {grandmaster}); the card settles on it and the \
+             streams are joined again{}.",
+            if *has_sends {
+                "; the sends are withdrawn and announced again with the PTP clock"
+            } else {
+                ""
             }
-            return LateLock::Wait;
+        ),
+        Told::SendsNotBack => "The old sends did not come back from the card's thread within 2 s; \
+             the new ones are opened anyway (the card's thread lets go of the old ones \
+             before it starts the new)."
+            .to_string(),
+        Told::SendsReopened => {
+            "The sends are announced again, with the PTP clock in their descriptions.".to_string()
         }
-        let since = *self.steady_since.get_or_insert(now_ns);
-        match now_ns - since >= STEADY_HOLD_NS {
-            true => LateLock::Take,
-            false => LateLock::Wait,
-        }
+        Told::SendsOnNoisyLock { jitter_ns } => noisy_sends_words(*jitter_ns),
+        Told::ReopenFailed { error, wait_ns, .. } => format!(
+            "The sends could not be opened again under PTP: {error}. Trying again in \
+             {} s; the receives carry on.",
+            wait_ns / 1_000_000_000
+        ),
+        Told::Receiving {
+            stream,
+            range,
+            as_clock,
+        } => format!(
+            "Receiving {stream} onto inputs {}{}",
+            Range::from(*range),
+            if *as_clock {
+                "; the card will follow its own clock once it settles"
+            } else {
+                ""
+            }
+        ),
+        Told::PacketsAgain { name } => format!("\"{name}\": packets are arriving again."),
+        Told::FollowsStream { name } => format!("The card follows the clock of \"{name}\"."),
     }
+}
+
+/// What to say when the sends are timed by a PTP lock noisier than
+/// receives accept.
+pub fn noisy_sends_note(jitter_ns: f64) -> Option<String> {
+    noisy(jitter_ns).then(|| noisy_sends_words(jitter_ns))
+}
+
+fn noisy_sends_words(jitter_ns: f64) -> String {
+    format!(
+        "The PTP lock is noisy (jitter {:.1} ms, over the 1 ms receivers accept): the sends \
+         are timed by it all the same, and receivers may time them by their packets instead.",
+        jitter_ns / 1e6
+    )
 }
 
 /// What is printed, once, for [`LateLock::TooNoisy`].
@@ -77,318 +103,56 @@ pub fn late_lock_too_noisy(jitter_ns: f64, kept: CardClock) -> String {
         "A PTP master was heard, but its lock is too unsteady to follow (PTP jitter {:.1} ms; \
          a wired network gives well under 1 ms): the card stays on {}.",
         jitter_ns / 1e6,
-        kept.words()
+        clock_words(kept)
     )
 }
 
-/// The card's clock is not moving: its latest zero timestamp (host ticks;
-/// 0 before the first) is more than a second old at `now_ticks`. A
-/// plug-in without the idle ticker stamps one every 16,384 frames (0.34 s)
-/// while a program plays or records through the card, and none otherwise:
-/// its clock only moves then, so this means no program is using it. A
-/// plug-in with the idle ticker stamps one every period with or without a
-/// program (a thread of its own wakes every quarter period), so its latest
-/// zero timestamp is at most about 1.25 periods (0.43 s) old while no
-/// program has IO started and about 2.25 periods (0.77 s) while one has IO
-/// started but Core Audio is not asking: this is never true of it while it
-/// runs.
-pub fn card_idle(zero_ticks: u64, now_ticks: u64, ticks_per_second: f64) -> bool {
-    zero_ticks == 0 || now_ticks.saturating_sub(zero_ticks) as f64 > ticks_per_second
+/// Why a receive's channels are silent, in words for the terminal.
+pub fn silence_words(silence: &Silence) -> String {
+    match silence {
+        Silence::NotFound => "not on the network yet".to_string(),
+        Silence::Channels { stream, range } => format!(
+            "the stream has {stream} channel{}, its range {range}; it is not squeezed in or cut",
+            if *stream == 1 { "" } else { "s" }
+        ),
+        Silence::Rate(rate) => format!("the stream runs at {rate} Hz; the card at {CARD_RATE} Hz"),
+        Silence::OtherDomain { stream, ours } => format!(
+            "the stream names PTP domain {stream}; the card follows domain {ours}"
+        ),
+        Silence::OffClock { why } => format!(
+            "it would be timed by its own packets ({}) while the card follows PTP; that needs resampling",
+            crate::why_words(why)
+        ),
+        Silence::MacClock => "the card runs on this Mac's clock (--free-run), which no received stream is timed by".to_string(),
+        Silence::SecondStreamClock => "another stream's own clock times the card; a second one would need resampling".to_string(),
+        Silence::ClockSettling => "its clock is settling; the card will follow it".to_string(),
+        Silence::Stopped => "its packets stopped; it is joined again when it returns".to_string(),
+        Silence::Failed(error) => format!("could not join it: {error}"),
+    }
 }
 
-/// Why the card has been settling for long.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum SettleWhy {
-    /// The card's clock is not moving: on a plug-in without the idle
-    /// ticker, no program is using it (see [`card_idle`]).
-    NoProgram,
-    /// The clock it follows moves about too much to settle on; the PTP
-    /// jitter when that clock is PTP.
-    Unsteady { jitter_ns: Option<f64> },
-}
-
-/// The reason, from what the command can tell: whether the card is idle,
-/// what it follows, and the PTP jitter if there is a service.
-pub fn settle_why(card_idle: bool, clock: CardClock, ptp_jitter_ns: Option<f64>) -> SettleWhy {
-    if card_idle {
-        SettleWhy::NoProgram
-    } else {
-        SettleWhy::Unsteady {
-            jitter_ns: ptp_jitter_ns.filter(|_| clock == CardClock::Ptp),
+/// Why the command stopped while running, in words for the terminal.
+pub fn stopped_words(stopped: &Stopped) -> String {
+    match stopped {
+        Stopped::Busy(pid) => {
+            format!("Another program (process {pid}) took the Paradiso sound card; stopped.")
         }
+        Stopped::Resized { now, needs } => format!(
+            "The Paradiso sound card was resized under this command to {} in, {} out; \
+             the mapping needs at least {} in, {} out. Stopped.",
+            now.0, now.1, needs.0, needs.1
+        ),
+        Stopped::Failed => "A thread of the card's bridge failed; the card is released.".into(),
     }
 }
 
-/// How long the card has been settling on the clock it follows now: a
-/// change of clock (PTP taking over from a stream's own clock) starts the
-/// count again, so a long-settle reason is about the clock named.
-#[derive(Debug, Default)]
-pub struct SettleTimer {
-    since: Option<(i64, CardClock)>,
-}
-
-impl SettleTimer {
-    /// Nanoseconds the card has been settling on clock at now (local
-    /// nanoseconds), or None when it is not settling.
-    pub fn settling_for(&mut self, settling: bool, clock: CardClock, now: i64) -> Option<i64> {
-        if !settling {
-            self.since = None;
-            return None;
-        }
-        match self.since {
-            Some((start, on)) if on == clock => Some(now - start),
-            _ => {
-                self.since = Some((now, clock));
-                Some(0)
-            }
-        }
-    }
-}
-
-/// What the card's clock follows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CardClock {
-    /// Nothing yet (no PTP lock and no sends): the card runs on this Mac's
-    /// clock until the first receive's own clock has settled.
-    Waiting,
-    /// The PTP service, locked.
-    Ptp,
-    /// This Mac's own clock (`--free-run` with sends).
-    Mac,
-    /// A received stream's own clock.
-    Stream,
-}
-
-impl CardClock {
-    fn words(self) -> &'static str {
-        match self {
-            CardClock::Waiting => "no clock yet",
-            CardClock::Ptp => "PTP",
-            CardClock::Mac => "this Mac's clock",
-            CardClock::Stream => "a stream's own clock",
-        }
-    }
-}
-
-/// What a stream on the network offers, as far as hearing it goes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Offer {
-    pub channels: u16,
-    pub sample_rate: u32,
-    /// The PTP domain the stream names, when it names one.
-    pub ptp_domain: Option<u8>,
-}
-
-impl Offer {
-    pub fn new(channels: u16, sample_rate: u32, ref_clock: &RefClock) -> Offer {
-        let ptp_domain = match ref_clock {
-            RefClock::Ptp { domain, .. } => Some(*domain),
-            _ => None,
-        };
-        Offer {
-            channels,
-            sample_rate,
-            ptp_domain,
-        }
-    }
-}
-
-/// Whether a stream names the PTP clock this command follows: PTP in its
-/// domain, or any traceable PTP clock. Only then is the PTP service handed
-/// to its receive session.
-pub fn names_our_ptp(ref_clock: &RefClock, domain: u8) -> bool {
-    match ref_clock {
-        RefClock::Ptp { domain: named, .. } => *named == domain,
-        RefClock::PtpTraceable => true,
-        _ => false,
-    }
-}
-
-/// What the library will time a stream by if it is started now: its own
-/// decision ([`choose_timing`]) on what the session will be given.
-pub fn predict_timing(
-    stream_clock: bool,
-    ref_clock: &RefClock,
-    domain: u8,
-    locked: bool,
-    jitter_ns: f64,
-) -> Timing {
-    let ours = names_our_ptp(ref_clock, domain);
-    choose_timing(stream_clock, ours, ours && locked, jitter_ns)
-}
-
-/// What to do with a stream that has been found.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Hearing {
-    /// Start it and put it on the card.
-    Yes,
-    /// Start it; once its own clock has settled the card follows it.
-    AsClock,
-    /// The card's clock is about to change (PTP has locked): ask again then.
-    Later,
-    /// Leave its channels silent, for this reason.
-    No(Silence),
-}
-
-/// May this stream be heard on its channels? Only if it has exactly as
-/// many channels as its range, runs at the card's rate, and the library
-/// would time it by the clock the card follows: anything else would need
-/// squeezing, truncating or resampling.
-pub fn may_hear(
-    range_size: u32,
-    offer: Offer,
-    domain: u8,
-    card: CardClock,
-    timing: &Timing,
-) -> Hearing {
-    if offer.channels as u32 != range_size {
-        return Hearing::No(Silence::Channels {
-            stream: offer.channels,
-            range: range_size,
-        });
-    }
-    if offer.sample_rate != CARD_RATE {
-        return Hearing::No(Silence::Rate(offer.sample_rate));
-    }
-    match (card, timing) {
-        (CardClock::Ptp, _) if offer.ptp_domain.is_some_and(|d| d != domain) => {
-            Hearing::No(Silence::OtherDomain {
-                stream: offer.ptp_domain.unwrap_or_default(),
-                ours: domain,
-            })
-        }
-        (CardClock::Ptp, Timing::Ptp) => Hearing::Yes,
-        (CardClock::Ptp, Timing::Stream { why }) => Hearing::No(Silence::OffClock { why: *why }),
-        (CardClock::Mac, _) => Hearing::No(Silence::MacClock),
-        (CardClock::Waiting, Timing::Stream { .. }) => Hearing::AsClock,
-        (CardClock::Stream, Timing::Stream { .. }) => Hearing::No(Silence::SecondStreamClock),
-        // A PTP-timed stream while the card is not on PTP: PTP has just
-        // locked, and the card is about to take it.
-        (CardClock::Waiting | CardClock::Stream, Timing::Ptp) => Hearing::Later,
-    }
-}
-
-/// Why a receive's channels are silent.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Silence {
-    /// Not on the network (yet).
-    NotFound,
-    /// The stream has another channel count than its range.
-    Channels { stream: u16, range: u32 },
-    /// Not at the card's rate.
-    Rate(u32),
-    /// It names PTP in another domain than the one followed.
-    OtherDomain { stream: u8, ours: u8 },
-    /// The library would time it by its own packets while the card follows PTP.
-    OffClock { why: Why },
-    /// The card runs on this Mac's clock, which no received stream is timed by.
-    MacClock,
-    /// Another stream's own clock already times the card.
-    SecondStreamClock,
-    /// Its own clock is settling; the card will follow it.
-    ClockSettling,
-    /// Its packets stopped; it is joined again when it is found.
-    Stopped,
-    /// It could not be joined.
-    Failed(String),
-}
-
-impl fmt::Display for Silence {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Silence::NotFound => f.write_str("not on the network yet"),
-            Silence::Channels { stream, range } => write!(
-                f,
-                "the stream has {stream} channel{}, its range {range}; it is not squeezed in or cut",
-                if *stream == 1 { "" } else { "s" }
-            ),
-            Silence::Rate(rate) => write!(f, "the stream runs at {rate} Hz; the card at {CARD_RATE} Hz"),
-            Silence::OtherDomain { stream, ours } => write!(
-                f,
-                "the stream names PTP domain {stream}; the card follows domain {ours}"
-            ),
-            Silence::OffClock { why } => write!(
-                f,
-                "it would be timed by its own packets ({}) while the card follows PTP; that needs resampling",
-                crate::why_words(why)
-            ),
-            Silence::MacClock => f.write_str(
-                "the card runs on this Mac's clock (--free-run), which no received stream is timed by",
-            ),
-            Silence::SecondStreamClock => f.write_str(
-                "another stream's own clock times the card; a second one would need resampling",
-            ),
-            Silence::ClockSettling => f.write_str("its clock is settling; the card will follow it"),
-            Silence::Stopped => f.write_str("its packets stopped; it is joined again when it returns"),
-            Silence::Failed(error) => write!(f, "could not join it: {error}"),
-        }
-    }
-}
-
-/// What reattaching to a card that changed under the command gave.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reattached {
-    /// Attached again, with these (inputs, outputs).
-    Counts(usize, usize),
-    /// Another program owns the card now.
-    Busy(u32),
-    /// Not reachable for now (Core Audio restarting, say).
-    Unavailable,
-}
-
-/// What the command does after the card changed under it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AfterStale {
-    /// Settle again and carry on.
-    CarryOn,
-    /// Try again shortly.
-    TryAgain,
-    Stop(Stopped),
-}
-
-/// Why the command stopped while running.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Stopped {
-    Busy(u32),
-    /// The card's counts no longer hold the mapping.
-    Resized {
-        now: (usize, usize),
-        needs: (u32, u32),
-    },
-}
-
-impl fmt::Display for Stopped {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Stopped::Busy(pid) => write!(
-                f,
-                "Another program (process {pid}) took the Paradiso sound card; stopped."
-            ),
-            Stopped::Resized { now, needs } => write!(
-                f,
-                "The Paradiso sound card was resized under this command to {} in, {} out; \
-                 the mapping needs at least {} in, {} out. Stopped.",
-                now.0, now.1, needs.0, needs.1
-            ),
-        }
-    }
-}
-
-/// The decision after a reattach, given the highest (input, output)
-/// channel the mapping names (0 for a side it does not use).
-pub fn after_reattach(reattached: Reattached, needs: (u32, u32)) -> AfterStale {
-    match reattached {
-        Reattached::Counts(inputs, outputs)
-            if inputs >= needs.0 as usize && outputs >= needs.1 as usize =>
-        {
-            AfterStale::CarryOn
-        }
-        Reattached::Counts(inputs, outputs) => AfterStale::Stop(Stopped::Resized {
-            now: (inputs, outputs),
-            needs,
-        }),
-        Reattached::Busy(pid) => AfterStale::Stop(Stopped::Busy(pid)),
-        Reattached::Unavailable => AfterStale::TryAgain,
+/// What the card's clock follows, in words.
+fn clock_words(clock: CardClock) -> &'static str {
+    match clock {
+        CardClock::Waiting => "no clock yet",
+        CardClock::Ptp => "PTP",
+        CardClock::Mac => "this Mac's clock",
+        CardClock::Stream => "a stream's own clock",
     }
 }
 
@@ -420,13 +184,13 @@ impl fmt::Display for ClockLine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ClockLine::Waiting => f.write_str("no clock yet (waiting for a stream)"),
-            ClockLine::Settling(clock) => write!(f, "settling on {}", clock.words()),
+            ClockLine::Settling(clock) => write!(f, "settling on {}", clock_words(*clock)),
             ClockLine::SettlingLong {
                 clock,
                 seconds,
                 why,
             } => {
-                write!(f, "settling on {} for {seconds} s: ", clock.words())?;
+                write!(f, "settling on {} for {seconds} s: ", clock_words(*clock))?;
                 match why {
                     SettleWhy::NoProgram => f.write_str(
                         "waiting for a program to use the card (this card's clock only moves \
@@ -570,7 +334,7 @@ pub fn status_line(card: &CardLine, streams: &[StreamLine]) -> String {
                     format!("{packets} pkt/s  peak {}{silent}", level(*peak)),
                 )
             }
-            StreamState::Silent(why) => ("in", format!("silent: {why}")),
+            StreamState::Silent(why) => ("in", format!("silent: {}", silence_words(why))),
         };
         line.push_str(&format!(
             " | \"{}\" {side} {}: {what}",
@@ -578,6 +342,197 @@ pub fn status_line(card: &CardLine, streams: &[StreamLine]) -> String {
         ));
     }
     line
+}
+
+/// How the card is clocked for the command's flags, as the bridge takes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Clocking {
+    pub policy: ClockPolicy,
+    pub lock_wait_secs: u64,
+    pub stream_timed_receives: bool,
+}
+
+/// How long the command waits for a PTP lock as it starts.
+pub const LOCK_WAIT_SECS: u64 = 15;
+
+/// The clocking for `--free-run`, `--stream-clock`, whether the mapping
+/// has sends, and the grandmaster priority (`--grandmaster`, then
+/// `--priority1`). With --stream-clock PTP is started only for sends
+/// (with --free-run, not at all: the sends are on this Mac's clock), and
+/// the receives are timed by their own packets; with --free-run PTP is
+/// not waited for, and takes the clock if it locks later. Without sends,
+/// no lock leaves the card on the first stream's own clock.
+pub fn clocking(
+    free_run: bool,
+    stream_clock: bool,
+    has_sends: bool,
+    grandmaster_priority1: Option<u8>,
+) -> Clocking {
+    let ptp = ClockPolicy::Ptp {
+        grandmaster_priority1,
+    };
+    let (policy, lock_wait_secs) = match (stream_clock, free_run, has_sends) {
+        (true, _, false) => (ClockPolicy::StreamClock, 0),
+        (true, true, true) => (ClockPolicy::Mac, 0),
+        (true, false, true) | (false, false, true) => (ptp, LOCK_WAIT_SECS),
+        (false, true, true) => (
+            ClockPolicy::PtpOrMac {
+                grandmaster_priority1,
+            },
+            0,
+        ),
+        (false, free_run, false) => (
+            ClockPolicy::PtpOrStream {
+                grandmaster_priority1,
+            },
+            if free_run { 0 } else { LOCK_WAIT_SECS },
+        ),
+    };
+    Clocking {
+        policy,
+        lock_wait_secs,
+        stream_timed_receives: stream_clock && has_sends,
+    }
+}
+
+/// Packets sent in the last second, from a count now and a second ago. A
+/// send reopened under PTP counts from 0 again (the real-time thread sets
+/// its count to 0 as it takes the new send), and so does a receive started
+/// again: its count then is all it sent or received since.
+pub fn packets_since(count: u64, before: u64) -> u64 {
+    if count >= before {
+        count - before
+    } else {
+        count
+    }
+}
+
+/// One of the command's streams on the status line: the bridge's id for it,
+/// its name and channels in the mapping, and its packet count a line ago.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Named<I> {
+    pub id: I,
+    pub name: String,
+    pub range: Range,
+    pub last: u64,
+}
+
+impl<I> Named<I> {
+    pub fn new(id: I, name: String, range: Range) -> Named<I> {
+        Named {
+            id,
+            name,
+            range,
+            last: 0,
+        }
+    }
+}
+
+/// The command's receives and sends, in the mapping's order, for the
+/// status line.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Streams {
+    pub feeds: Vec<Named<FeedId>>,
+    pub sends: Vec<Named<SendId>>,
+}
+
+impl Streams {
+    /// The clock, as the status line gives it, from the bridge's state and
+    /// the PTP service's line (`ptp_line`), if there is a service.
+    fn clock_line(&self, clock: &ClockState, ptp: Option<&str>) -> ClockLine {
+        match clock {
+            ClockState::None => ClockLine::Waiting,
+            ClockState::Settling {
+                clock,
+                for_ns,
+                why: Some(why),
+            } => ClockLine::SettlingLong {
+                clock: *clock,
+                seconds: (*for_ns / 1_000_000_000) as u64,
+                why: *why,
+            },
+            ClockState::Settling { clock, .. } => ClockLine::Settling(*clock),
+            ClockState::Ptp { .. } => match ptp {
+                Some(text) => ClockLine::Ptp(text.to_string()),
+                None => ClockLine::Settling(CardClock::Ptp),
+            },
+            ClockState::Stream { feed } => ClockLine::StreamTimed(
+                self.feeds
+                    .iter()
+                    .find(|named| named.id == *feed)
+                    .map(|named| named.name.clone())
+                    .unwrap_or_default(),
+            ),
+            ClockState::Mac => ClockLine::FreeRunning,
+            ClockState::Held => ClockLine::Held,
+        }
+    }
+
+    /// The line printed each second, from the bridge's state taken once a
+    /// second and the PTP service's line; the packet counts are kept for
+    /// the next.
+    pub fn status_line(&mut self, state: &BridgeState, ptp: Option<&str>) -> String {
+        let card = CardLine {
+            clock: self.clock_line(&state.clock, ptp),
+            resyncs: state.resyncs,
+            input_missing: state.input_missing,
+            lead_frames: state.lead_frames,
+            feeds_too_wide: state.feeds_too_wide,
+            waiting_for_card: state.waiting_for_card,
+        };
+        let mut streams = Vec::new();
+        for feed in &mut self.feeds {
+            let found = state.feeds.iter().find(|(id, _)| *id == feed.id);
+            let state = match found.map(|(_, state)| state) {
+                Some(FeedState::Receiving {
+                    packets,
+                    lost,
+                    late,
+                    peak,
+                }) => {
+                    let since = packets_since(*packets, feed.last);
+                    feed.last = *packets;
+                    StreamState::Receiving {
+                        packets: since,
+                        lost: *lost,
+                        late: *late,
+                        peak: *peak,
+                    }
+                }
+                Some(FeedState::Silent(silence)) => {
+                    feed.last = 0;
+                    StreamState::Silent(silence.clone())
+                }
+                None => {
+                    feed.last = 0;
+                    StreamState::Silent(Silence::NotFound)
+                }
+            };
+            streams.push(StreamLine {
+                name: feed.name.clone(),
+                range: feed.range,
+                state,
+            });
+        }
+        for send in &mut self.sends {
+            let found = state.sends.iter().find(|(id, _)| *id == send.id);
+            let (packets, peak, silent) = found.map_or((0, 0.0, 0), |(_, state)| {
+                (state.packets, state.peak, state.without_audio)
+            });
+            let since = packets_since(packets, send.last);
+            send.last = packets;
+            streams.push(StreamLine {
+                name: send.name.clone(),
+                range: send.range,
+                state: StreamState::Sending {
+                    packets: since,
+                    peak,
+                    silent,
+                },
+            });
+        }
+        status_line(&card, &streams)
+    }
 }
 
 /// What `paradiso card` says on a system other than macOS.
@@ -588,10 +543,154 @@ pub const NOT_MACOS: &str = "paradiso card is for the Paradiso sound card on mac
 #[cfg(test)]
 mod tests {
     use super::*;
-    use paradiso::proto::ptp::ClockIdentity;
+    use paradiso::receive_session::{Timing, Why};
 
     fn range(first: u32, last: u32) -> Range {
         Range { first, last }
+    }
+
+    #[test]
+    fn everything_told_has_the_words_the_command_printed() {
+        use paradiso::proto::pcm::Encoding;
+        use paradiso::proto::sdp::{RefClock, StreamInfo};
+        use paradiso_card_bridge::Span;
+        let stream = StreamInfo {
+            name: "A".into(),
+            origin: std::net::Ipv4Addr::new(192, 0, 2, 1),
+            session_id: 1,
+            session_version: 1,
+            destination: std::net::Ipv4Addr::new(239, 69, 0, 1),
+            port: 5004,
+            ttl: 32,
+            payload_type: 97,
+            encoding: Encoding::L24,
+            sample_rate: 48_000,
+            channels: 2,
+            frames_per_packet: 48,
+            ref_clock: RefClock::PtpTraceable,
+            media_clock_offset: Some(0),
+            source: None,
+        };
+        let span = Span { first: 3, size: 2 };
+        let cases = [
+            (
+                Told::Silent {
+                    name: "A".into(),
+                    found: Some(stream.clone()),
+                    range: span,
+                    silence: Silence::NotFound,
+                },
+                format!("\"A\" (found {stream}) is silent on inputs 3-4: not on the network yet."),
+            ),
+            (
+                Told::Silent {
+                    name: "A".into(),
+                    found: None,
+                    range: Span { first: 5, size: 1 },
+                    silence: Silence::Stopped,
+                },
+                "\"A\" is silent on inputs 5: its packets stopped; it is joined again when it \
+                 returns."
+                    .to_string(),
+            ),
+            (
+                Told::LateLockTooNoisy {
+                    jitter_ns: 2_500_000.0,
+                    kept: CardClock::Stream,
+                },
+                "A PTP master was heard, but its lock is too unsteady to follow (PTP jitter 2.5 ms; \
+                 a wired network gives well under 1 ms): the card stays on a stream's own clock."
+                    .to_string(),
+            ),
+            (
+                Told::TookPtp {
+                    grandmaster: "xx-xx-xx-FF-FE-xx-xx-xx".into(),
+                    has_sends: true,
+                },
+                "The clock is now PTP (grandmaster xx-xx-xx-FF-FE-xx-xx-xx); the card settles on \
+                 it and the streams are joined again; the sends are withdrawn and announced again \
+                 with the PTP clock."
+                    .to_string(),
+            ),
+            (
+                Told::TookPtp {
+                    grandmaster: "xx-xx-xx-FF-FE-xx-xx-xx".into(),
+                    has_sends: false,
+                },
+                "The clock is now PTP (grandmaster xx-xx-xx-FF-FE-xx-xx-xx); the card settles on \
+                 it and the streams are joined again."
+                    .to_string(),
+            ),
+            (
+                Told::SendsNotBack,
+                "The old sends did not come back from the card's thread within 2 s; the new ones \
+                 are opened anyway (the card's thread lets go of the old ones before it starts \
+                 the new)."
+                    .to_string(),
+            ),
+            (
+                Told::SendsReopened,
+                "The sends are announced again, with the PTP clock in their descriptions."
+                    .to_string(),
+            ),
+            (
+                Told::SendsOnNoisyLock {
+                    jitter_ns: 1_500_000.0,
+                },
+                "The PTP lock is noisy (jitter 1.5 ms, over the 1 ms receivers accept): the sends \
+                 are timed by it all the same, and receivers may time them by their packets \
+                 instead."
+                    .to_string(),
+            ),
+            (
+                Told::ReopenFailed {
+                    name: "Resolve out".into(),
+                    error: "no route to the group".into(),
+                    wait_ns: 4_000_000_000,
+                },
+                "The sends could not be opened again under PTP: no route to the group. Trying \
+                 again in 4 s; the receives carry on."
+                    .to_string(),
+            ),
+            (
+                Told::Receiving {
+                    stream: stream.clone(),
+                    range: span,
+                    as_clock: false,
+                },
+                format!("Receiving {stream} onto inputs 3-4"),
+            ),
+            (
+                Told::Receiving {
+                    stream: stream.clone(),
+                    range: span,
+                    as_clock: true,
+                },
+                format!(
+                    "Receiving {stream} onto inputs 3-4; the card will follow its own clock once \
+                     it settles"
+                ),
+            ),
+            (
+                Told::PacketsAgain { name: "A".into() },
+                "\"A\": packets are arriving again.".to_string(),
+            ),
+            (
+                Told::FollowsStream { name: "A".into() },
+                "The card follows the clock of \"A\".".to_string(),
+            ),
+        ];
+        for (told, want) in cases {
+            assert_eq!(told_words(&told), want, "{told:?}");
+        }
+        // The note at the start is the same words, for a noisy lock only.
+        assert_eq!(
+            noisy_sends_note(1_500_000.0),
+            Some(told_words(&Told::SendsOnNoisyLock {
+                jitter_ns: 1_500_000.0
+            }))
+        );
+        assert_eq!(noisy_sends_note(1_000_000.0), None);
     }
 
     const PTP_HERE: Offer = Offer {
@@ -602,14 +701,6 @@ mod tests {
 
     fn stream_timed(why: Why) -> Timing {
         Timing::Stream { why }
-    }
-
-    #[test]
-    fn a_stream_on_the_cards_ptp_clock_is_heard() {
-        assert_eq!(
-            may_hear(8, PTP_HERE, 0, CardClock::Ptp, &Timing::Ptp),
-            Hearing::Yes
-        );
     }
 
     #[test]
@@ -624,24 +715,11 @@ mod tests {
                 })
             );
         }
-        let text = Silence::Channels {
+        let text = silence_words(&Silence::Channels {
             stream: 8,
             range: 2,
-        }
-        .to_string();
+        });
         assert!(text.contains('8') && text.contains('2'), "{text}");
-    }
-
-    #[test]
-    fn a_stream_at_another_rate_is_silent() {
-        let offer = Offer {
-            sample_rate: 96_000,
-            ..PTP_HERE
-        };
-        assert_eq!(
-            may_hear(8, offer, 0, CardClock::Ptp, &Timing::Ptp),
-            Hearing::No(Silence::Rate(96_000))
-        );
     }
 
     #[test]
@@ -660,7 +738,10 @@ mod tests {
         let Hearing::No(why) = hearing else {
             unreachable!()
         };
-        assert!(why.to_string().contains("names no PTP clock"), "{why}");
+        assert!(
+            silence_words(&why).contains("names no PTP clock"),
+            "{why:?}"
+        );
         // PTP in another domain.
         let offer = Offer {
             ptp_domain: Some(3),
@@ -689,73 +770,6 @@ mod tests {
     }
 
     #[test]
-    fn with_no_clock_yet_the_first_stream_times_the_card() {
-        assert_eq!(
-            may_hear(
-                8,
-                PTP_HERE,
-                0,
-                CardClock::Waiting,
-                &stream_timed(Why::NoLock)
-            ),
-            Hearing::AsClock
-        );
-        // PTP-timed while the card is not on PTP: PTP has just locked.
-        for card in [CardClock::Waiting, CardClock::Stream] {
-            assert_eq!(may_hear(8, PTP_HERE, 0, card, &Timing::Ptp), Hearing::Later);
-        }
-    }
-
-    #[test]
-    fn the_library_is_asked_with_what_the_session_will_be_given() {
-        let gm = ClockIdentity([1, 2, 3, 4, 5, 6, 7, 8]);
-        let here = RefClock::Ptp {
-            grandmaster: gm,
-            domain: 0,
-        };
-        let there = RefClock::Ptp {
-            grandmaster: gm,
-            domain: 5,
-        };
-        assert_eq!(predict_timing(false, &here, 0, true, 50_000.0), Timing::Ptp);
-        assert_eq!(
-            predict_timing(false, &RefClock::PtpTraceable, 0, true, 50_000.0),
-            Timing::Ptp
-        );
-        assert_eq!(
-            predict_timing(false, &there, 0, true, 50_000.0),
-            stream_timed(Why::NoPtpNamed)
-        );
-        assert_eq!(
-            predict_timing(false, &here, 0, false, 0.0),
-            stream_timed(Why::NoLock)
-        );
-        assert_eq!(
-            predict_timing(true, &here, 0, true, 50_000.0),
-            stream_timed(Why::Asked)
-        );
-        assert_eq!(
-            predict_timing(false, &RefClock::Local, 0, true, 50_000.0),
-            stream_timed(Why::NoPtpNamed)
-        );
-        assert!(names_our_ptp(&here, 0) && !names_our_ptp(&there, 0));
-        assert_eq!(Offer::new(2, 48_000, &there).ptp_domain, Some(5));
-        assert_eq!(Offer::new(2, 48_000, &RefClock::Local).ptp_domain, None);
-    }
-
-    #[test]
-    fn a_card_that_changed_but_still_holds_the_mapping_carries_on() {
-        assert_eq!(
-            after_reattach(Reattached::Counts(16, 8), (16, 8)),
-            AfterStale::CarryOn
-        );
-        assert_eq!(
-            after_reattach(Reattached::Counts(64, 64), (16, 0)),
-            AfterStale::CarryOn
-        );
-    }
-
-    #[test]
     fn a_card_resized_under_the_mapping_stops_the_command() {
         let after = after_reattach(Reattached::Counts(2, 2), (16, 8));
         assert_eq!(
@@ -768,7 +782,7 @@ mod tests {
         let AfterStale::Stop(stopped) = after else {
             unreachable!()
         };
-        let text = stopped.to_string();
+        let text = stopped_words(&stopped);
         assert!(
             text.contains("resized") && text.contains("16 in, 8 out"),
             "{text}"
@@ -784,7 +798,7 @@ mod tests {
     fn a_card_taken_by_another_program_stops_the_command_and_one_away_is_tried_again() {
         let after = after_reattach(Reattached::Busy(4242), (2, 2));
         assert_eq!(after, AfterStale::Stop(Stopped::Busy(4242)));
-        assert!(Stopped::Busy(4242).to_string().contains("4242"));
+        assert!(stopped_words(&Stopped::Busy(4242)).contains("4242"));
         assert_eq!(
             after_reattach(Reattached::Unavailable, (2, 2)),
             AfterStale::TryAgain
@@ -908,6 +922,226 @@ mod tests {
     }
 
     #[test]
+    fn each_flag_combination_has_its_clock_policy() {
+        let gm = Some(1);
+        let clocked = |policy, lock_wait_secs, stream_timed_receives| Clocking {
+            policy,
+            lock_wait_secs,
+            stream_timed_receives,
+        };
+        let ptp = ClockPolicy::Ptp {
+            grandmaster_priority1: gm,
+        };
+        // (--free-run, --stream-clock, sends)
+        let cases = [
+            (
+                false,
+                false,
+                false,
+                clocked(
+                    ClockPolicy::PtpOrStream {
+                        grandmaster_priority1: gm,
+                    },
+                    15,
+                    false,
+                ),
+            ),
+            (false, false, true, clocked(ptp, 15, false)),
+            (
+                true,
+                false,
+                false,
+                clocked(
+                    ClockPolicy::PtpOrStream {
+                        grandmaster_priority1: gm,
+                    },
+                    0,
+                    false,
+                ),
+            ),
+            (
+                true,
+                false,
+                true,
+                clocked(
+                    ClockPolicy::PtpOrMac {
+                        grandmaster_priority1: gm,
+                    },
+                    0,
+                    false,
+                ),
+            ),
+            (
+                false,
+                true,
+                false,
+                clocked(ClockPolicy::StreamClock, 0, false),
+            ),
+            (false, true, true, clocked(ptp, 15, true)),
+            (
+                true,
+                true,
+                false,
+                clocked(ClockPolicy::StreamClock, 0, false),
+            ),
+            (true, true, true, clocked(ClockPolicy::Mac, 0, true)),
+        ];
+        for (free_run, stream_clock, sends, want) in cases {
+            assert_eq!(
+                clocking(free_run, stream_clock, sends, gm),
+                want,
+                "--free-run {free_run}, --stream-clock {stream_clock}, sends {sends}"
+            );
+        }
+        // Without --grandmaster.
+        assert_eq!(
+            clocking(false, false, true, None).policy,
+            ClockPolicy::Ptp {
+                grandmaster_priority1: None
+            }
+        );
+    }
+
+    #[test]
+    fn the_status_line_from_a_bridge_state_is_the_line_the_command_printed() {
+        use paradiso_card_bridge::state::SendState;
+        let mut streams = Streams {
+            feeds: vec![Named::new(FeedId(0), "Paradiso Loop".into(), range(1, 2))],
+            sends: vec![Named::new(SendId(0), "Paradiso Loop".into(), range(1, 2))],
+        };
+        // Locked on PTP (this machine the grandmaster), one receive and one
+        // send: the line in sound-card.md, the second after the counts
+        // were 1000 and 1000.
+        streams.feeds[0].last = 1_000;
+        streams.sends[0].last = 1_000;
+        let peak = 10f32.powf(-80.0 / 20.0);
+        let locked = BridgeState {
+            clock: ClockState::Ptp {
+                grandmaster: "xx-xx-xx-FF-FE-xx-xx-xx".into(),
+                jitter_ns: 0.0,
+            },
+            input_missing: 1_464_792,
+            lead_frames: Some(85),
+            feeds: vec![(
+                FeedId(0),
+                FeedState::Receiving {
+                    packets: 2_016,
+                    lost: 0,
+                    late: 0,
+                    peak,
+                },
+            )],
+            sends: vec![(
+                SendId(0),
+                SendState {
+                    packets: 2_018,
+                    peak,
+                    without_audio: 4_942,
+                    open: true,
+                    error: None,
+                },
+            )],
+            ..BridgeState::default()
+        };
+        assert_eq!(
+            streams.status_line(
+                &locked,
+                Some("PTP grandmaster (this machine) xx-xx-xx-FF-FE-xx-xx-xx")
+            ),
+            "PTP grandmaster (this machine) xx-xx-xx-FF-FE-xx-xx-xx | resyncs 0 | card: input \
+             frames missing 1464792, lead 85 frames | \"Paradiso Loop\" in 1-2: 1016 pkt/s  \
+             lost 0 late 0 in all  peak -80.0 dBFS | \"Paradiso Loop\" out 1-2: 1018 pkt/s  \
+             peak -80.0 dBFS  4942 sent without the card's audio"
+        );
+        // Settling long, and why; a send reopened counts from 0 again.
+        let settling = BridgeState {
+            clock: ClockState::Settling {
+                clock: CardClock::Ptp,
+                for_ns: 12_500_000_000,
+                why: Some(SettleWhy::NoProgram),
+            },
+            resyncs: 1,
+            input_missing: 12,
+            feeds_too_wide: 2,
+            feeds: vec![(FeedId(0), FeedState::Silent(Silence::ClockSettling))],
+            sends: vec![(
+                SendId(0),
+                SendState {
+                    packets: 400,
+                    peak: 0.0,
+                    without_audio: 400,
+                    open: true,
+                    error: None,
+                },
+            )],
+            ..BridgeState::default()
+        };
+        assert_eq!(
+            streams.status_line(&settling, None),
+            "settling on PTP for 12 s: waiting for a program to use the card (this card's \
+             clock only moves while a program plays or records through it; a newer plug-in \
+             keeps the clock moving) | resyncs 1 | card: input frames missing 12, lead n/a, 2 \
+             feed reads too wide to make | \"Paradiso Loop\" in 1-2: silent: its clock is \
+             settling; the card will follow it | \"Paradiso Loop\" out 1-2: 400 pkt/s  peak \
+             silent  400 sent without the card's audio"
+        );
+        // Free-running, the receive silent; the card stale.
+        let mut free = Streams {
+            feeds: vec![Named::new(FeedId(3), "Atmos 9-16".into(), range(9, 16))],
+            sends: Vec::new(),
+        };
+        let free_running = BridgeState {
+            clock: ClockState::Mac,
+            waiting_for_card: true,
+            feeds: vec![(FeedId(3), FeedState::Silent(Silence::MacClock))],
+            ..BridgeState::default()
+        };
+        assert_eq!(
+            free.status_line(&free_running, None),
+            "free-running | resyncs 0 | card: waiting for the card to come back | \"Atmos \
+             9-16\" in 9-16: silent: the card runs on this Mac's clock (--free-run), which no \
+             received stream is timed by"
+        );
+        // Each clock state as the status line gave it.
+        let line = |clock: ClockState, ptp: Option<&str>| {
+            let state = BridgeState {
+                clock,
+                ..BridgeState::default()
+            };
+            let mut streams = Streams {
+                feeds: vec![Named::new(FeedId(0), "Wi-Fi mix".into(), range(1, 2))],
+                sends: Vec::new(),
+            };
+            let text = streams.status_line(&state, ptp);
+            text.split(" | ").next().unwrap().to_string()
+        };
+        assert_eq!(
+            line(ClockState::None, None),
+            "no clock yet (waiting for a stream)"
+        );
+        assert_eq!(
+            line(ClockState::Held, None),
+            "holding the last stream clock (its stream stopped)"
+        );
+        assert_eq!(
+            line(ClockState::Stream { feed: FeedId(0) }, None),
+            "stream-timed by \"Wi-Fi mix\""
+        );
+        let settling = ClockState::Settling {
+            clock: CardClock::Mac,
+            for_ns: 3_000_000_000,
+            why: None,
+        };
+        assert_eq!(line(settling, None), "settling on this Mac's clock");
+        let ptp = ClockState::Ptp {
+            grandmaster: "gm".into(),
+            jitter_ns: 0.0,
+        };
+        assert_eq!(line(ptp.clone(), Some("PTP locked gm")), "PTP locked gm");
+        assert_eq!(line(ptp, None), "settling on PTP");
+    }
+
+    #[test]
     fn a_long_settle_says_why() {
         assert_eq!(
             settle_why(true, CardClock::Ptp, Some(17e6)),
@@ -961,27 +1195,6 @@ mod tests {
     }
 
     #[test]
-    fn settling_is_counted_from_the_clock_the_card_settles_on() {
-        let s = 1_000_000_000;
-        let mut timer = SettleTimer::default();
-        assert_eq!(timer.settling_for(false, CardClock::Waiting, 0), None);
-        assert_eq!(timer.settling_for(true, CardClock::Stream, 5 * s), Some(0));
-        assert_eq!(
-            timer.settling_for(true, CardClock::Stream, 7 * s),
-            Some(2 * s)
-        );
-        // PTP takes over while the card settles on the stream: a new start.
-        assert_eq!(timer.settling_for(true, CardClock::Ptp, 8 * s), Some(0));
-        assert_eq!(
-            timer.settling_for(true, CardClock::Ptp, 19 * s),
-            Some(11 * s)
-        );
-        // Settled, then settling again on the same clock: a new start too.
-        assert_eq!(timer.settling_for(false, CardClock::Ptp, 20 * s), None);
-        assert_eq!(timer.settling_for(true, CardClock::Ptp, 30 * s), Some(0));
-    }
-
-    #[test]
     fn a_long_settle_with_low_jitter_is_not_called_unsteady_jitter() {
         // Seen live: a grandmaster that had just started, PTP jitter not
         // yet measured (0.0) or tens of microseconds.
@@ -1011,110 +1224,10 @@ mod tests {
     }
 
     #[test]
-    fn a_late_ptp_lock_takes_the_clock_only_once_steady_for_the_hold() {
-        let ms = 1_000_000;
-        let mut late = LatePtp::default();
-        // No lock: nothing to say.
-        assert_eq!(late.judge(false, 0.0, 0), LateLock::Wait);
-        // Locked and steady, but not yet for the hold.
-        assert_eq!(late.judge(true, 50_000.0, 100 * ms), LateLock::Wait);
-        assert_eq!(
-            late.judge(true, 50_000.0, 100 * ms + STEADY_HOLD_NS - 1),
-            LateLock::Wait
-        );
-        assert_eq!(
-            late.judge(true, 50_000.0, 100 * ms + STEADY_HOLD_NS),
-            LateLock::Take
-        );
-    }
-
-    #[test]
-    fn a_noisy_late_ptp_lock_is_told_once_and_does_not_take_the_clock() {
-        let s = 1_000_000_000;
-        let mut late = LatePtp::default();
-        assert_eq!(
-            late.judge(true, 15e6, 0),
-            LateLock::TooNoisy { jitter_ns: 15e6 }
-        );
-        for t in 1..30 {
-            assert_eq!(late.judge(true, 15e6, t * s), LateLock::Wait);
-        }
-        // Exactly at the threshold is not noisy (as the library judges).
-        assert_eq!(late.judge(true, NOISY_JITTER_NS, 30 * s), LateLock::Wait);
-        assert_eq!(
-            late.judge(true, NOISY_JITTER_NS, 30 * s + STEADY_HOLD_NS),
-            LateLock::Take
-        );
-    }
-
-    #[test]
-    fn a_late_ptp_lock_flickering_round_the_threshold_does_not_take_the_clock() {
-        let ms = 1_000_000;
-        let mut late = LatePtp::default();
-        let mut t = 0;
-        let mut told = 0;
-        // Steady for just under the hold, then one noisy reading, again and again.
-        for _ in 0..20 {
-            for _ in 0..(STEADY_HOLD_NS / (50 * ms) - 1) {
-                assert_eq!(late.judge(true, 0.9e6, t), LateLock::Wait);
-                t += 50 * ms;
-            }
-            if let LateLock::TooNoisy { .. } = late.judge(true, 1.1e6, t) {
-                told += 1;
-            }
-            t += 50 * ms;
-        }
-        assert_eq!(told, 1, "told once, not on every flicker");
-        // A lost lock starts the hold again too.
-        let mut late = LatePtp::default();
-        assert_eq!(late.judge(true, 0.1e6, 0), LateLock::Wait);
-        assert_eq!(late.judge(false, 0.0, STEADY_HOLD_NS / 2), LateLock::Wait);
-        assert_eq!(late.judge(true, 0.1e6, STEADY_HOLD_NS), LateLock::Wait);
-        assert_eq!(late.judge(true, 0.1e6, 2 * STEADY_HOLD_NS), LateLock::Take);
-    }
-
-    #[test]
     fn the_unsteady_late_lock_says_its_jitter_and_the_clock_kept() {
         let text = late_lock_too_noisy(15.3e6, CardClock::Mac);
         assert!(text.contains("PTP jitter 15.3 ms"), "{text}");
         assert!(text.contains("this Mac's clock"), "{text}");
-    }
-
-    #[test]
-    fn a_card_is_idle_when_its_latest_zero_timestamp_is_old() {
-        let second = 24_000_000.0;
-        // Zero timestamps come every 16,384 frames (0.34 s) while a program
-        // runs IO; none for over a second means none is.
-        assert!(!card_idle(1_000, 1_000 + 8_000_000, second));
-        assert!(!card_idle(1_000, 1_000 + 24_000_000, second));
-        assert!(card_idle(1_000, 1_000 + 24_000_001, second));
-        // Never stamped at all.
-        assert!(card_idle(0, 5_000_000_000, second));
-        // A card that moves its clock with no program stamps every period
-        // from a thread waking every quarter period: at most about 1.25
-        // periods (0.43 s) old with no IO started, with room for a late
-        // wake, and about 2.25 periods (0.77 s) with IO started but Core
-        // Audio not asking.
-        assert!(!card_idle(1_000, 1_000 + 10_240_000 + 8_000_000, second));
-        assert!(!card_idle(1_000, 1_000 + 18_432_000, second));
-        // A stamp a little in the future (read in another order) is fresh.
-        assert!(!card_idle(1_000 + 100, 1_000, second));
-    }
-
-    #[test]
-    fn a_noisy_lock_is_judged_as_the_library_judges_it() {
-        assert_eq!(
-            choose_timing(false, true, true, NOISY_JITTER_NS),
-            Timing::Ptp
-        );
-        assert!(!noisy(NOISY_JITTER_NS));
-        assert!(matches!(
-            choose_timing(false, true, true, NOISY_JITTER_NS + 1.0),
-            Timing::Stream {
-                why: Why::NoisyLock { .. }
-            }
-        ));
-        assert!(noisy(NOISY_JITTER_NS + 1.0));
     }
 
     #[test]
@@ -1132,11 +1245,9 @@ mod tests {
             Silence::Stopped,
             Silence::Failed("address in use".into()),
         ] {
-            assert!(!silence.to_string().is_empty());
+            assert!(!silence_words(&silence).is_empty());
         }
-        assert!(Silence::Rate(44_100).to_string().contains("44100"));
-        assert!(Silence::Failed("address in use".into())
-            .to_string()
-            .contains("address in use"));
+        assert!(silence_words(&Silence::Rate(44_100)).contains("44100"));
+        assert!(silence_words(&Silence::Failed("address in use".into())).contains("address in use"));
     }
 }
