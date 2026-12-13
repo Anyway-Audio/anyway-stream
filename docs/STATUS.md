@@ -113,6 +113,23 @@ mixer. Piece 1 is #45.
   rule that would fix it: require a Sync within a few Sync intervals of
   adopting a master (say 8, 1 s at the AES67 default), or drop it and bar
   it from being followed for a while (say a minute).
+- PTP serve-when-alone, the 48 s hold: a master followed on its first
+  Announce is kept 48 s until two gaps between its Announces are known.
+  If it vanishes, the network has no master for 48 s (follow-only clocks
+  stay in Locking that long); one stray better Announce delays serving
+  from 6 s to 49 s; a device sending one better Announce every 47 s keeps
+  an endpoint from serving at all, and unseats one already serving with
+  three packets (108 s of serving in 600). Same class as the
+  Announce-without-Sync item above, and cheaper than identity forgery;
+  the same Sync rule would bound it.
+- PTP serve-when-alone: a master that announces less often than every
+  48 s (outside the AES67 profile) is served beside, flapping (at 50 s:
+  19 to 20 role changes, 118 to 128 s of two masters in 600). Twins with
+  one identity that start serving in the same instant with the same first
+  Announce number (about 1 in 65,536 with the random seed) are never
+  told apart. After one long run of lost Announces, a master's death goes
+  unnoticed for up to 3 x that gap (44.5 s after a 15 s gap) for its next
+  four Announces.
 - PTP serve-when-alone: anyone on the network can send Announces with an
   endpoint's own clock identity and keep it from serving (it takes them
   for a twin). This is the same class as any forged PTP message, which

@@ -274,19 +274,49 @@ impl ClockConfig {
     /// identity. `utc_offset_valid` is as for
     /// [`ClockConfig::utc_offset_valid`]. Cannot fail.
     ///
-    /// Known limits, by design or not yet fixed:
-    /// - With heavy loss of a real master's Announces, this clock may take
-    ///   it for gone and serve beside it for a while, then yield to it
-    ///   again, slewing or stepping by the rules of [`SLEW_LIMIT_NS`]. In
-    ///   review's simulation: 15 s of 600 at 30% loss, 53 s at 50%.
-    /// - A better clock that announces but never sends Sync is followed and
-    ///   gives no time, and this clock never serves while it announces
+    /// Known limits, by design or not yet fixed (figures from the
+    /// simulation in this module's tests, deterministic, unless said):
+    /// - **Heavy Announce loss.** A real master whose Announces are lost
+    ///   may be taken for gone, and this clock serve beside it until it
+    ///   qualifies again, without stepping if the two are close. With each
+    ///   Announce lost at random: 2 s of two masters in 600 at 30% loss, 16 s
+    ///   at 50% (review measured 15 s and 53 s with its own harness, before
+    ///   the time-out took the largest of recent gaps).
+    /// - **The 48 s hold.** A master followed on its first Announce is kept
+    ///   48 s until two gaps between its Announces are known. If it then
+    ///   vanishes, the network has no master for 48 s (3 s before this
+    ///   rule; 2.5 s for a master heard three times at 1 s). A follow-only
+    ///   clock stays in Locking, not `NoMaster`, for those 48 s (tested).
+    ///   One stray better Announce heard while listening delays serving
+    ///   from 6 s to 49 s. A device sending one better Announce every 47 s
+    ///   keeps this clock from serving at all, and unseats one already
+    ///   serving with three packets (108 s of serving in 600). That is
+    ///   cheaper than forging this clock's identity (two packets every 4 s),
+    ///   and the same class as the Announce-without-Sync limit below.
+    /// - **After one long gap.** A master is timed out by the largest of
+    ///   its last four gaps (at most 16 s). After one run of lost Announces
+    ///   (a 15 s gap) from a regular 1 s master, its death within its next
+    ///   four Announces goes unnoticed for 44.5 s instead of 2.5 s (tested).
+    /// - **A master announcing less often than every 48 s** (outside the
+    ///   profile, which stops at 16 s) is served beside, flapping: at 50 s
+    ///   between Announces, 19 to 20 role changes and 118 to 128 s of two
+    ///   masters in 600.
+    /// - **A better clock that announces but never sends Sync** is followed
+    ///   and gives no time, and this clock never serves while it announces
     ///   (see docs/STATUS.md).
-    /// - Joining a network whose master announces less often than this
-    ///   clock listens (6 s), this clock may serve before it hears that
-    ///   master, then yield on its second Announce (its third, if it states
-    ///   a shorter interval than it keeps), stepping if their times are
-    ///   more than [`SLEW_LIMIT_NS`] apart.
+    /// - **Joining a network whose master announces less often than this
+    ///   clock listens (6 s)**, it may serve before it hears that master,
+    ///   then yield on its second Announce (its third, if it states a
+    ///   shorter interval than it keeps), stepping if their times are more
+    ///   than [`SLEW_LIMIT_NS`] apart.
+    /// - **Twins** (two clocks with one identity, [`NotServing::IdentityClash`]):
+    ///   detection is one-sided. The clock that starts later, or the one
+    ///   behind, stops within 1 to 2 s, and the other carries on; one that
+    ///   joins a twin already serving never serves. Two that start serving
+    ///   in the same instant with the same first Announce number send
+    ///   identical Announces and are never told apart: two masters for
+    ///   good. [`ClockConfig::sequence_seed`] makes equal first numbers
+    ///   about 1 in 65,536, whenever the two started.
     pub fn last_resort(domain: u8, identity: PortIdentity, utc_offset_valid: bool) -> Self {
         ClockConfig {
             domain,
