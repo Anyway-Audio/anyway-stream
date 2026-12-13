@@ -42,13 +42,18 @@ The bench tool, built with `cargo build --release -p paradiso-card-tool`:
     target/release/paradiso-card status            # counts, owner, ring heads, input frames missing, rate
     target/release/paradiso-card channels 64 64    # 2 to 256 each way; kept across Core Audio restarts (not yet checked, below)
     target/release/paradiso-card tone --level -80 --channel 64   # owns the card, feeds a sine into its inputs
-    target/release/paradiso-card meter             # owns the card, prints the peak of each output
+    target/release/paradiso-card meter             # read-only beside any owner (or none): peak of each output
     target/release/paradiso-card loop              # owns the card, output n comes back as input n
     target/release/paradiso-card clock 500         # owns the card, runs it 500 ppm fast (within ±1000)
 
 One program owns the card at a time; a second one is told which process owns
-it and exits with status 1. The owning commands run their loop as a
-real-time thread (see "What failed" for why).
+it and exits with status 1. The owning commands (`tone`, `loop`, `clock`)
+run their loop as a real-time thread (see "What failed" for why). `meter`
+only watches: it claims nothing and publishes no clock, so it runs with no
+owner or beside one (checked beside `tone`, which it leaves owning the card,
+and beside `loop` with the bench playing at -80 dBFS, where it read -80.0 on
+both outputs). It runs on the ordinary policy: a late pass can only delay or
+drop peaks from its own reading.
 
 The bench client is an example in the card crate, a Core Audio program that
 opens only the device whose UID is `ParadisoCard_UID` and changes no default
@@ -76,25 +81,45 @@ sessions were running builds and tests on it throughout: the load average was
 
 ### Clock
 
-    target/release/examples/bench play --seconds 50 &
-    sleep 5; target/release/paradiso-card clock 500 &     # stopped with SIGINT 30 s later
+    target/release/examples/bench play --seconds 40 &
+    sleep 5; target/release/paradiso-card clock 500 &     # stopped with SIGINT 20 s later
+    target/release/paradiso-card status                   # every 0.3 s throughout (its rate line)
 
-| | Rate by Core Audio's timestamps |
-|---|---|
-| Before the clock command | +0.0 ppm |
-| Seconds 1, 2, 3 after it started | +0.0, +597, +569 |
-| 10 s and 11 s after | +506, +504 (1 s windows) |
-| 20 s to 30 s after | +500.08 (10 s window), +500.03 (last 5 s) |
-| Seconds 1 to 4 after the stop | +480, +324, +150, -9 |
-| Seconds 5 to 11 after | -50, -35, -26, -17, -9, -6, -4.5 |
-| 11 to 15 s after | -0.4 (4 s window) |
+Two rates were measured at once (run of 2026-12-12, after the fix wave):
 
-The program never stalled: 4,689 callbacks in 50 s, the longest gap 10.86 ms
-(a 512-frame buffer is 10.67 ms). The rate first moves within 2 s of the command, overshoots to about +600 ppm and
-takes about 11 s to come within 5 ppm of +500; after the owner stops it passes
-0 within 4 s, undershoots to -50 ppm and takes about 11 s to come within
-5 ppm of 0. An earlier run with the ordinary-priority tool gave the same
-shape (peak +577, low -53). See "What failed".
+- **The plug-in's own rate**, from `paradiso-card status`: the rate of the
+  latest zero timestamp the plug-in published, one rate per zero period of
+  16,384 frames (0.34 s).
+- **Core Audio's rate**, from the bench: the rate of the host timestamps Core
+  Audio gave the bench's IOProc, over 1 s windows. Core Audio makes these
+  from the plug-in's zero timestamps with its own follower.
+
+| Seconds from the bench's start | Plug-in's own rate (ppm) | Core Audio's rate (ppm, the second ending then) |
+|---|---|---|
+| 0 to 4.9 (no owner) | +0.0 | +0.0 |
+| 5.0 | `clock 500` starts | |
+| 5.17 | +494.8 | |
+| 5.49 to 24.78 | +500.0 in every sample | 6: +374.8, 7: +548.4, 8: +443.8, 9: +550.3, 10: +533.4, 12: +516.7, 14: +508.3, 16: +504.0, 19: +501.3, 21 to 25: +499.3 to +500.7 |
+| 25.03 | SIGINT; the target goes stale 0.5 s later | |
+| 25.43 to 28.05 | +450, +400, +350, +300, +250, +200, +150, +100, +50 (one step per sample) | 26: +480.2, 27: +324.0, 28: +156.0 |
+| 28.38 to 40.1 | +0.0 in every sample, never below 0 | 29: -8.9, 30: -45.9, 31: -32.2, 32: -22.6, 34: -10.8, 36: -4.7, 37: +5.8, 38: -5.1, 40: -2.7 |
+
+The plug-in did what its code says: on the owner's +500 ppm line it went to
++500 within one zero period (the first period at +494.8 carried a small phase
+correction) and stayed exactly there; with the owner gone it eased back
+50 ppm per period, reaching 0 in 3.3 s, with no undershoot. The overshoot
+(+550 ppm peak, about 11 s to come within 5 ppm of +500) and the undershoot
+(-46 ppm, about 11 s to come within 5 ppm of 0) are Core Audio's: its follower
+reacting to a step and to a ramp in the zero timestamps. The earlier write-up
+put them on the plug-in's clock because it had only the bench's figure
+(+597 peak, -50 low in that run, and +577, -53 with the ordinary-priority
+tool). The card's frames are numbered by the plug-in, so what Core Audio's
+follower moves is the host time stamped on those frames, not which frame is
+which.
+
+The program never stalled: 3,752 callbacks in 40 s, the longest gap 12.08 ms
+(a 512-frame buffer is 10.67 ms). Raw samples: the fix-wave report
+(`.superpowers/sdd/2026-12-12-mac-sound-card/final-fix-report.md`).
 
 ### Sample-exact both ways, and the round trip
 
@@ -198,14 +223,21 @@ five minutes with `--seconds 3600 --every 60`.
   thread (1 ms period, 0.25 ms computation) the loop never fell below a lead
   of 60 frames and nothing went missing, in every run since. The engine that
   will own the card needs the same.
-- **The clock overshoots** (plug-in, not changed here). Following a
-  +500 ppm target it peaks near +600 ppm and is within 5 ppm only after about
-  11 s; back to the Mac's clock it undershoots to -50 ppm and settles within
-  5 ppm after about 11 s. The plan asked for +500 within 5 ppm (met once
-  settled: +500.08 over 10 s) and a return to 0 within 5 s (it passes 0 in
-  4 s but is not settled there). How much this matters depends on how
-  quickly a real network rate moves; the plug-in's easing is the place to
-  change it.
+- **A rate change reaches Core Audio as a step, and Core Audio's follower
+  rings on it** (plug-in, not changed here). Measured above: the plug-in's own
+  rate went from 0 to +500 ppm in one zero period and back down at 50 ppm a
+  period, without overshoot; the rate in Core Audio's timestamps peaked at
+  +550 ppm, undershot to -46 ppm on the way back, and took about 11 s each way
+  to settle within 5 ppm. The plan asked for +500 within 5 ppm (met: the
+  plug-in's rate is +500.0, and Core Audio's +499.3 to +500.7 once settled)
+  and a return to 0 within 5 s (the plug-in's rate is at 0 in 3.3 s; Core
+  Audio's passes 0 in 4 s but settles in about 11 s). The real gap: the design
+  says the card follows a change of rate smoothly, but the plug-in applies a
+  change of target of any size (up to 1000 ppm) in one step, and only the
+  release has an easing. The remedy, a slew limit on the target path in the
+  plug-in so that Core Audio sees a gentle ramp, is not done (see "Known
+  gaps"). How much it matters depends on how quickly a real network rate
+  moves; a network clock normally drifts by far less than 500 ppm at once.
 - **Other programs mix into the card's output.** For part of the bench the
   card was the Mac's default output device: Chase had chosen it in Sound
   settings for a moment (macOS did not choose it by itself, and the bench never
@@ -213,6 +245,40 @@ five minutes with `--seconds 3600 --every 60`.
   signal and looped back: 189,137 and 815,789 frames were wrong in two runs.
   Not a card fault, but it means a check of exactness needs the card not to be
   the default. Those runs were repeated with the card not the default.
+
+## Known gaps, to do at the next reinstall
+
+The plug-in is installed, so each of these needs a rebuild and reinstall
+(sudo, a Core Audio restart) or a run that has not been done:
+
+- **The header is trusted on every IO call.** The plug-in re-validates the
+  shared header's mark and version on every IO call and takes its timestamp
+  seed from the header's generation, so a stray or hostile write to the
+  header can make the timeline jump for every program on the card. Remedy:
+  keep the mapping without re-validating it and hold the seed privately in
+  the plug-in.
+- **No slew limit on the clock target.** A change of the owner's rate is
+  applied in one step, which Core Audio's follower overshoots (see "Clock"
+  and "What failed"). Remedy: limit how fast the plug-in's rate may move
+  toward the target.
+- **A heartbeat stamped in the future counts as fresh forever.** Both
+  staleness checks (the plug-in's on the clock target, and the claim's on a
+  silent owner) subtract with saturation, so a heartbeat ahead of the host
+  clock (a bug, or a damaged header) keeps the target in force, and a living
+  but silent owner's claim, until the host clock reaches the stamp: for a
+  stamp far ahead, for good. Remedy: treat a heartbeat from the future as
+  stale.
+- **The latency margins are constants.** The owner's input lead (144 frames)
+  and output lag (48) are not settings, and `status` does not show them.
+- **uninstall.sh leaves the shared memory object** `/paradiso-card` until
+  the Mac restarts.
+- **Any header change must bump the layout version.** Before the plug-in was
+  installed the header could gain fields freely; now an owner built against
+  another layout must be refused, so every change to it raises
+  `LAYOUT_VERSION`.
+- **Channel counts surviving a Core Audio restart:** not checked live (see
+  "Not tried").
+- **The one-hour run:** not done (see "Five minutes").
 
 ## Not tried
 
