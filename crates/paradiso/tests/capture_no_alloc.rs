@@ -1,0 +1,110 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! A send's packets are made on a real-time thread: once a capture source
+//! is built, filling a packet from it neither allocates nor frees.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use paradiso::capture::{self, CaptureSource, DEFAULT_CAPTURE_DELAY_MS};
+use paradiso::clock::{ClockModel, MediaClock};
+use paradiso::send_session::PacketSource;
+
+static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+static FREES: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// Only the thread under test is counted, not the test harness's.
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+}
+
+struct Counting;
+
+fn counting() -> bool {
+    COUNTING.try_with(Cell::get).unwrap_or(false)
+}
+
+// SAFETY: every call is passed on to the system allocator unchanged.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if counting() {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if counting() {
+            FREES.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if counting() {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+            FREES.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// Allocations and frees made by `work` on this thread.
+fn counted(work: impl FnOnce()) -> (usize, usize) {
+    let (allocations, frees) = (
+        ALLOCATIONS.load(Ordering::Relaxed),
+        FREES.load(Ordering::Relaxed),
+    );
+    COUNTING.with(|c| c.set(true));
+    work();
+    COUNTING.with(|c| c.set(false));
+    (
+        ALLOCATIONS.load(Ordering::Relaxed) - allocations,
+        FREES.load(Ordering::Relaxed) - frees,
+    )
+}
+
+#[test]
+fn a_capture_source_allocates_nothing() {
+    // The count sees what it should.
+    assert_eq!(
+        counted(|| drop(std::hint::black_box(vec![0u8; 64]))),
+        (1, 1)
+    );
+
+    // A 6-channel card at 44.1 kHz, so the audio is resampled, and a pick
+    // of three of its channels out of order.
+    let (mut writer, reader) = capture::buffer(6, 44_100, 88_200);
+    let block = vec![0.25f32; 441 * 6];
+    let mut source =
+        CaptureSource::new(reader, 6, 44_100, &[5, 0, 2], DEFAULT_CAPTURE_DELAY_MS).unwrap();
+    let model = ClockModel::fixed(0, 0);
+    let media = MediaClock {
+        sample_rate: 48_000,
+        offset: 0,
+    };
+    let mut samples = vec![0f32; 48 * 3];
+    // Packets before any audio, then with it arriving between them, as a
+    // card's callback would deliver it.
+    let mut fill = |from: i64, to: i64, writer: &mut capture::CaptureWriter| {
+        for packet in from..to {
+            if packet % 10 == 0 {
+                writer.write(&block, packet * 1_000_000);
+            }
+            source.fill(packet * 48, &model, &media, &mut samples);
+        }
+    };
+    // From the first packet on: nothing is set aside lazily.
+    let (allocations, frees) = counted(|| fill(0, 2_000, &mut writer));
+    assert_eq!((allocations, frees), (0, 0));
+    assert!(
+        samples.iter().all(|s| (s - 0.25).abs() < 1e-3),
+        "{samples:?}"
+    );
+}
