@@ -253,12 +253,12 @@ under a millisecond to produce its audio, and one late wake-up is a
 millisecond of silence: with the laptop doing other things (a browser
 playing audio, another stream being received), `pw-play` missed a cycle
 once or twice a minute, shown by PipeWire's own error count for it and
-by the recording. Two minutes at a time, a free-running sender, the tone
-received into a file:
+by the recording. Two minutes at a time, a free-running sender (one
+1 ms run followed PTP), the tone received into a file:
 
 | Cycle | Silences in the recording | Errors PipeWire counted for the player | THD+N |
 |---|---|---|---|
-| 1 ms (five runs) | 1 to 3 in each | 2 to 4 in each | -41 to -55 dB over the whole file |
+| 1 ms (five runs, one of them 1 minute) | 1 to 3 in each | 4 in each of the three runs where it was logged | -41 and -55 dB over the whole file, in the two runs where it was measured |
 | 5 ms (two runs) | none | none | -129.4 dB |
 
 The card's own count of packets without audio does not see these: the
