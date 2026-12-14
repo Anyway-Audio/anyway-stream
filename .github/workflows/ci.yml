@@ -218,21 +218,41 @@ jobs:
         run: cargo build -p paradiso-proto -p paradiso-dns -p paradiso -p paradiso-audio -p paradiso-card-bridge -p paradiso-cli -p paradiso-bench
       - name: paradiso-dns builds without the standard library
         run: cargo build -p paradiso-dns
+      # Each test step runs even after another failed (the job still
+      # fails), so one run shows every failure.
       - name: Tests, paradiso-proto
+        if: ${{ !cancelled() }}
         run: cargo test -p paradiso-proto
+      # Without worst_case_memory_at_large_configurations, which takes
+      # some 14 minutes here in a debug build and is platform-free
+      # arithmetic: the Linux and macOS jobs run it.
       - name: Tests, paradiso-dns
-        run: cargo test -p paradiso-dns
+        if: ${{ !cancelled() }}
+        run: cargo test -p paradiso-dns -- --skip worst_case_memory_at_large_configurations
+      # The three tests whose answers on Windows are worth reading, with
+      # what they print shown: whether MMCSS granted "Pro Audio", how long
+      # 1 ms waits took, and a session's sends on loopback. Left out of
+      # the next step, so nothing runs twice.
+      - name: Tests, printed (MMCSS, waits, sends on loopback)
+        if: ${{ !cancelled() }}
+        run: >
+          cargo test -p paradiso --lib -- --exact --nocapture
+          windows::mmcss::tests::a_thread_is_told_the_same_each_time_it_asks
+          windows::timer::tests::a_millisecond_wait_takes_about_a_millisecond
+          send_session::tests::a_session_sends_on_loopback_to_a_heard_and_an_unheard_group
       # Set, as on Linux, so that a test that sends multicast on loopback
       # fails here if loopback multicast does not work, and does not skip.
       - name: Tests, paradiso's library
+        if: ${{ !cancelled() }}
         env:
           PARADISO_TEST_INTERFACE: 127.0.0.1
-        run: cargo test -p paradiso --lib
-      # The Windows code's own tests again, with what they print shown
-      # (whether MMCSS granted "Pro Audio" here, the sleep read since boot).
-      - name: Tests, paradiso's Windows module, printed
-        run: cargo test -p paradiso --lib 'windows::' -- --nocapture
+        run: >
+          cargo test -p paradiso --lib --
+          --skip windows::mmcss::tests::a_thread_is_told_the_same_each_time_it_asks
+          --skip windows::timer::tests::a_millisecond_wait_takes_about_a_millisecond
+          --skip send_session::tests::a_session_sends_on_loopback_to_a_heard_and_an_unheard_group
       - name: Tests, paradiso-bench's Windows versions of its Unix calls
+        if: ${{ !cancelled() }}
         run: cargo test -p paradiso-bench --lib 'portable::'
 
   sign-off:
