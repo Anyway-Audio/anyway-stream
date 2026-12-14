@@ -243,7 +243,9 @@ pub struct SleepMonitor {
     total: AtomicI64,
     /// Records being written, and records written: a reader takes the
     /// count and total as one only when none was being written and none
-    /// was written while it read them.
+    /// was written while it read them. `writing` is raised before the
+    /// baseline moves, so that it is a sign of a sleep to anyone who reads
+    /// between the move and the count ([`SleepCursor::recording`]).
     writing: AtomicU64,
     written: AtomicU64,
     /// Sleep added to every reading by a test.
@@ -306,20 +308,32 @@ impl SleepMonitor {
                     Judged::Start => None,
                     Judged::Slept(grown) => Some(grown),
                 };
+                // A sleep is said to be under way before the baseline moves:
+                // a reader after the move sees no growth against it, and
+                // the old count, until the count is written, so it must
+                // see `writing` raised meanwhile (`SleepCursor::recording`).
+                if grown.is_some() {
+                    self.writing.fetch_add(1, Ordering::SeqCst);
+                }
                 // Only one reader moves the baseline from where it was;
                 // the others look again.
-                if self
+                let swapped = self
                     .baseline
                     .compare_exchange(base, reading, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_ok()
-                {
+                    .is_ok();
+                if swapped {
+                    #[cfg(test)]
+                    tests::between_swap_and_count();
                     if let Some(grown) = grown {
-                        self.writing.fetch_add(1, Ordering::SeqCst);
                         self.total.fetch_add(grown, Ordering::SeqCst);
                         self.count.fetch_add(1, Ordering::SeqCst);
                         self.written.fetch_add(1, Ordering::SeqCst);
-                        self.writing.fetch_sub(1, Ordering::SeqCst);
                     }
+                }
+                if grown.is_some() {
+                    self.writing.fetch_sub(1, Ordering::SeqCst);
+                }
+                if swapped {
                     break;
                 }
             }
@@ -364,6 +378,19 @@ impl SleepMonitor {
     }
 
     /// For tests only, behind the `test-hooks` feature, not a stable
+    /// interface: as if another thread were recording a sleep from now
+    /// (`on`) until called again with `on` false.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn recording_for_test(&self, on: bool) {
+        if on {
+            self.writing.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.writing.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// For tests only, behind the `test-hooks` feature, not a stable
     /// interface: every reading from now on is `slept_ns` higher, as if
     /// the machine had slept that long.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -402,6 +429,15 @@ impl SleepCursor {
         self.count = count;
         self.total = total;
         Some(slept)
+    }
+
+    /// Whether a sleep is being recorded at this moment, by another thread
+    /// (a few atomic operations): [`SleepCursor::check`] then reports
+    /// nothing yet, and the next call reports it. What is about to act on
+    /// the time should take this as a sign of a sleep and hold for this
+    /// call. Safe on a real-time thread.
+    pub fn recording(&self) -> bool {
+        self.monitor.writing.load(Ordering::SeqCst) != 0
     }
 
     /// The monitor's count of sleeps up to which this cursor has reported.
@@ -513,6 +549,53 @@ mod tests {
         assert!((last - first).abs() < 10 * MS, "{first} then {last}");
         let (a, b) = (through_sleep_ns(), through_sleep_ns());
         assert!(b >= a - 10 * MS);
+    }
+
+    std::thread_local! {
+        static BETWEEN: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Called by `record` after it moved the baseline, before it counts
+    /// the sleep: what a reader sees there.
+    pub(super) fn between_swap_and_count() {
+        // Taken out first: the reader's own poll records too.
+        if let Some(mut f) = BETWEEN.with(|hook| hook.borrow_mut().take()) {
+            f();
+        }
+    }
+
+    #[test]
+    fn a_reader_between_the_swap_and_the_count_is_told_a_sleep_is_being_recorded() {
+        // The sleep reviewer's case: one thread has moved the baseline to
+        // its reading after a sleep and is about to count it; another
+        // reads now. Its reading is no growth against the moved baseline,
+        // and the count is the old one: without a sign it would go on as
+        // if awake, and a stale packet could leave.
+        // Near the system's own reading, which the reader's poll takes.
+        let monitor = private_monitor();
+        let base = slept_ns().unwrap_or(0);
+        monitor.record(base);
+        let reader = monitor.cursor();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        {
+            let seen = seen.clone();
+            BETWEEN.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let mut reader = reader;
+                    let checked = reader.check();
+                    *seen.lock().unwrap() = Some((checked, reader.recording()));
+                }))
+            });
+        }
+        monitor.record(base + 276 * S);
+        assert_eq!(*seen.lock().unwrap(), Some((None, true)));
+        // Once counted, the reader is told it, and nothing is under way.
+        let mut reader = reader;
+        assert_eq!(reader.check(), Some(276 * S));
+        assert!(!reader.recording());
+        // A swap that is lost leaves nothing raised.
+        assert_eq!(monitor.writing.load(Ordering::SeqCst), 0);
     }
 
     fn private_monitor() -> &'static SleepMonitor {

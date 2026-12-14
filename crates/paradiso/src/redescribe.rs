@@ -22,6 +22,7 @@ use paradiso_proto::sap::{self, SapPacket};
 use paradiso_proto::sdp::{Sdp, StreamInfo};
 
 use crate::anchor::SourceKind;
+use crate::link::Membership;
 use crate::net;
 use crate::ravenna;
 
@@ -141,6 +142,9 @@ impl DescriptionWatch {
             DescriptionSource::Fixed => {}
             DescriptionSource::Sap { origin, session_id } => {
                 let socket = net::open_receiver(sap::MULTICAST, sap::PORT, interface, true)?;
+                // Joined again when the interface comes back after going
+                // away (see `crate::link`).
+                let mut membership = Membership::joined(sap::MULTICAST, interface);
                 watch.thread = Some(
                     std::thread::Builder::new()
                         .name("sap-redescribe".into())
@@ -150,6 +154,7 @@ impl DescriptionWatch {
                             // was started is not news.
                             let mut last = Some(stream.to_sdp());
                             while !stop.load(Ordering::Relaxed) {
+                                membership.poll(&socket, net::local_now_ns());
                                 let (length, from) = match socket.recv_from(&mut buf) {
                                     Ok((length, from)) => (length, from.ip()),
                                     Err(error)

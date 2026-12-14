@@ -38,6 +38,7 @@ pub mod clock;
 pub mod delivery;
 pub mod discovery;
 pub mod follower;
+pub mod link;
 pub mod net;
 pub mod ordinary_clock;
 pub mod playout;

@@ -19,7 +19,7 @@ mod wav;
 
 use std::error::Error;
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,6 +40,7 @@ use paradiso::receive_session::{
     Health, ReadCursor, ReceiveOptions, ReceiveSession, Timing, Why, NETWORK_ALLOWANCE_MS,
     STREAM_ALLOWANCE_MS,
 };
+use paradiso::receiver::ReceiverStats;
 use paradiso::redescribe::DescriptionSource;
 use paradiso::send_session::{
     self, PacketSource, SendConfig, SendSession, Tone, FRAMES_PER_PACKET, SAMPLE_RATE,
@@ -1185,6 +1186,9 @@ fn receive(
         ),
     };
     let mut last_totals = totals(&player);
+    // Said once, as the sender says it: the receive thread's request for
+    // real-time scheduling refused.
+    let mut told_realtime = false;
     let mut last_gaps = 0u64;
     let mut last_faded = 0u64;
     let mut last_raises = 0u64;
@@ -1474,6 +1478,13 @@ fn receive(
             if let Some(line) = health_change(&mut health, session.health()) {
                 eprintln!("{line}");
             }
+            if !told_realtime && session.realtime() == Some(false) {
+                told_realtime = true;
+                eprintln!(
+                    "Real-time scheduling was refused for the receive thread; on a busy \
+                     machine packets will reach the player later."
+                );
+            }
             last = stats;
             last_gaps = gaps;
             peak = 0.0;
@@ -1482,23 +1493,15 @@ fn receive(
 
     let stats = session.stats();
     eprintln!(
-        "Done: {} packets, {} lost, {} too late, {} reordered; {:.1} s of audio{}{}.",
-        stats.packets,
-        stats.lost,
-        stats.too_late,
-        stats.reordered,
-        frames_written as f64 / rate as f64,
-        match held_frames {
-            0 => String::new(),
-            held => format!(
-                " ({:.1} s of it silence, waiting for the stream's description)",
-                held as f64 / rate as f64
-            ),
-        },
-        match &wav_path {
-            Some(path) => format!(" written to {}", path.display()),
-            None => String::new(),
-        },
+        "{}",
+        done_text(
+            &stats,
+            stream.frames_per_packet as i64 * 1_000_000_000 / stream.sample_rate.max(1) as i64,
+            frames_written,
+            held_frames,
+            rate,
+            wav_path.as_deref(),
+        )
     );
     if last_faded > 0 {
         eprintln!("{last_faded} gaps in the audio played were faded at their edges.");
@@ -1702,7 +1705,20 @@ fn send(
             Feeding::Card(card) => card,
         };
         let held_before = session.held();
+        let away_before = session.interface_away();
         let sent = session.send_next(source);
+        match (away_before, session.interface_away()) {
+            (false, true) => eprintln!(
+                "The network interface went away: sending held (the stream keeps its time) \
+                 until it is back."
+            ),
+            (true, false) => eprintln!(
+                "The network interface is back: sending again, and announcing the stream \
+                 again ({} packets held).",
+                session.away_packets()
+            ),
+            _ => {}
+        }
         // A call that held after a sleep is not a resync: counted apart.
         let holding = session.held() > held_before;
         let why_waiting = || ptp.as_ref().and_then(|ptp| still_waiting_why(ptp));
@@ -1886,6 +1902,42 @@ impl Holds {
     }
 }
 
+/// The line a receive ends with: the packets, the audio they carried
+/// (`packet_ns` each), and apart from it the run's length (`run_frames`
+/// at `rate`: what was played or written, silence included), how much of
+/// it was held, and where it was written.
+fn done_text(
+    stats: &ReceiverStats,
+    packet_ns: i64,
+    run_frames: u64,
+    held_frames: u64,
+    rate: u32,
+    written: Option<&Path>,
+) -> String {
+    let seconds = |frames: u64| frames as f64 / rate.max(1) as f64;
+    format!(
+        "Done: {} packets, {} lost, {} too late, {} reordered; {:.1} s of audio received, \
+         in a run of {:.1} s{}{}.",
+        stats.packets,
+        stats.lost,
+        stats.too_late,
+        stats.reordered,
+        stats.packets as f64 * packet_ns as f64 / 1e9,
+        seconds(run_frames),
+        match held_frames {
+            0 => String::new(),
+            held => format!(
+                " ({:.1} s of it silence, waiting for the stream's description)",
+                seconds(held)
+            ),
+        },
+        match written {
+            Some(path) => format!(", the run written to {}", path.display()),
+            None => String::new(),
+        },
+    )
+}
+
 /// What the status line adds once packets have failed to send: nothing
 /// before, then the count so far.
 fn failed_status(failed: u64) -> String {
@@ -1919,6 +1971,35 @@ fn send_failed_entirely(sent: u64, failed: u64) -> bool {
 mod tests {
     use super::*;
     use paradiso::ptp_service::Serve;
+
+    /// A sender that stopped 3 s before the end of a 600 s run: the audio
+    /// received is what its packets carried, the run is said apart.
+    #[test]
+    fn the_closing_line_says_the_audio_received_and_the_run_apart() {
+        let stats = ReceiverStats {
+            packets: 597_000,
+            lost: 2,
+            ..ReceiverStats::default()
+        };
+        assert_eq!(
+            done_text(&stats, 1_000_000, 600 * 48_000, 0, 48_000, None),
+            "Done: 597000 packets, 2 lost, 0 too late, 0 reordered; 597.0 s of audio received, \
+             in a run of 600.0 s."
+        );
+        assert_eq!(
+            done_text(
+                &stats,
+                1_000_000,
+                600 * 48_000,
+                2 * 48_000,
+                48_000,
+                Some(Path::new("out.wav"))
+            ),
+            "Done: 597000 packets, 2 lost, 0 too late, 0 reordered; 597.0 s of audio received, \
+             in a run of 600.0 s (2.0 s of it silence, waiting for the stream's description), \
+             the run written to out.wav."
+        );
+    }
 
     fn listed(name: &str, last: u8) -> SessionKey {
         SessionKey::Ravenna {
