@@ -6,8 +6,9 @@
 # Runs `cargo semver-checks` on each published library crate that this
 # machine can build, against its latest version on crates.io, and says
 # what it finds. While the crates are alpha this is a report: it exits 0
-# whatever is found, unless --blocking is given (see CONTRIBUTING.md,
-# "Semver checks", for when that starts).
+# whatever breaking change is found, unless --blocking is given (see
+# CONTRIBUTING.md, "Semver checks", for when that starts). It exits 1
+# whenever a check could not run (no tool, a failed build, no crates.io).
 #
 # Checked, with the features a user gets:
 #   paradiso-dns          default features and `std` (the socket driver)
@@ -83,7 +84,13 @@ check paradiso-card-layout --manifest-path macos-driver/Cargo.toml --default-fea
   fi
 } | tee -a "$summary"
 
-if [ "$blocking" = 1 ] && [ $((${#broken[@]} + ${#failed[@]})) -gt 0 ]; then
+# A check that could not run fails, blocking or not: "could not run" must
+# never look like "nothing found".
+if [ ${#failed[@]} -gt 0 ]; then
+  echo "::error title=semver-checks::could not run for: ${failed[*]}"
+  exit 1
+fi
+if [ "$blocking" = 1 ] && [ ${#broken[@]} -gt 0 ]; then
   exit 1
 fi
 exit 0
