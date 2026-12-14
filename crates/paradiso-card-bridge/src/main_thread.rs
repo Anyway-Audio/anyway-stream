@@ -51,6 +51,13 @@ pub(crate) const SENDS_BACK_NS: i64 = 2_000_000_000;
 /// doubles with each failure, up to [`REOPEN_MOST_WAIT_NS`].
 pub(crate) const REOPEN_FIRST_WAIT_NS: i64 = 1_000_000_000;
 pub(crate) const REOPEN_MOST_WAIT_NS: i64 = 30_000_000_000;
+/// After a receive could not be started (its group not joined: "Can't
+/// assign requested address" while an interface's address is away, say),
+/// the wait before the next try: it doubles with each failure, up to
+/// [`JOIN_MOST_WAIT_NS`], and the tries go on until it starts or the feed
+/// is removed.
+pub(crate) const JOIN_FIRST_WAIT_NS: i64 = 1_000_000_000;
+pub(crate) const JOIN_MOST_WAIT_NS: i64 = 30_000_000_000;
 
 /// What the main thread uses of the network: the PTP service (if there is
 /// one), the streams found, and the sessions it starts.
@@ -108,6 +115,10 @@ pub(crate) trait Session {
     fn stopped(&self) -> bool;
     /// Its own clock has settled.
     fn settled(&self) -> bool;
+    /// Whether the network interface it comes in on is away now, as the
+    /// library's own watch of it says (it rejoins the stream's group by
+    /// itself when the interface is back, retrying a failed join).
+    fn interface_away(&mut self) -> bool;
     /// Its own clock.
     fn clock(&self) -> Arc<dyn ClockSource>;
     /// Its place on the card: each of its channels on the input `map`
@@ -143,17 +154,22 @@ pub(crate) trait Prime {
 pub(crate) struct Refusal {
     pub(crate) stream: StreamInfo,
     pub(crate) card: CardClock,
+    /// PTP was locked: a stream refused for no lock (one that would be
+    /// timed by its own packets while the card follows PTP) is asked
+    /// again when PTP locks, as after a sleep or a lost grandmaster.
+    pub(crate) locked: bool,
     /// The PTP lock was too noisy to time a stream by.
     pub(crate) noisy: bool,
 }
 
 /// Whether to ask again about a stream: not while held off, and not while
-/// the stream, the card's clock and the lock's quality are those it was
-/// refused under.
+/// the stream, the card's clock, whether PTP is locked and the lock's
+/// quality are those it was refused under.
 pub(crate) fn ask_again(
     refused: Option<&Refusal>,
     stream: &StreamInfo,
     card: CardClock,
+    locked: bool,
     noisy: bool,
     hold_until: i64,
     now: i64,
@@ -161,7 +177,9 @@ pub(crate) fn ask_again(
     if now < hold_until {
         return false;
     }
-    refused.is_none_or(|r| r.stream != *stream || r.card != card || r.noisy != noisy)
+    refused.is_none_or(|r| {
+        r.stream != *stream || r.card != card || r.locked != locked || r.noisy != noisy
+    })
 }
 
 /// Whether to stop waiting for the old sends, asked for back at `asked_ns`:
@@ -399,6 +417,9 @@ pub(crate) struct Receive<S> {
     pub(crate) refused: Option<Refusal>,
     /// Not asked again before this local time.
     pub(crate) hold_until: i64,
+    /// The wait after its next start that fails ([`JOIN_FIRST_WAIT_NS`]
+    /// after one that did not).
+    pub(crate) join_wait: i64,
     /// The reason last told, so each is told once.
     pub(crate) told: Option<Silence>,
     /// Its packets stopped: it is joined again quietly until they return.
@@ -446,6 +467,7 @@ impl<S> Receive<S> {
             silence: Silence::NotFound,
             refused: None,
             hold_until: 0,
+            join_wait: JOIN_FIRST_WAIT_NS,
             told: None,
             rejoining: false,
             last: ReceiverStats::default(),
@@ -483,6 +505,11 @@ pub(crate) struct Running<S> {
     pub(crate) fed: bool,
     /// Its own clock is to time the card once settled.
     pub(crate) as_clock: bool,
+    /// Its interface is away, as last looked at.
+    pub(crate) interface_away: bool,
+    /// The last local time its interface was seen away: its packets are
+    /// waited for from then, not from the last before it went.
+    pub(crate) away_seen_ns: Option<i64>,
 }
 
 /// One of the host's sends.
@@ -752,6 +779,7 @@ impl<N: Network> Main<N> {
             receive.running = None;
             receive.refused = None;
             receive.hold_until = 0;
+            receive.join_wait = JOIN_FIRST_WAIT_NS;
             receive.rejoining = false;
             receive.silence = Silence::NotFound;
         }
@@ -1030,6 +1058,7 @@ impl<N: Network> Main<N> {
             receive.rejoining = false;
             receive.told = None;
             receive.hold_until = 0;
+            receive.join_wait = JOIN_FIRST_WAIT_NS;
         }
         self.net.describe(slot, description);
         Ok(())
@@ -1257,6 +1286,7 @@ impl<N: Network> Main<N> {
             receive.refused.as_ref(),
             &stream,
             card,
+            locked,
             noisy,
             receive.hold_until,
             now,
@@ -1282,6 +1312,7 @@ impl<N: Network> Main<N> {
                 receive.refused = Some(Refusal {
                     stream: stream.clone(),
                     card,
+                    locked,
                     noisy,
                 });
                 let told = receive.silent(silence, Some(&stream));
@@ -1292,13 +1323,12 @@ impl<N: Network> Main<N> {
         let with_ptp = self.net.has_ptp() && names_our_ptp(&stream.ref_clock, self.domain);
         let session = match self.net.start(&stream, with_ptp, self.options) {
             Ok(session) => session,
+            // Never final: tried again after a wait that grows.
             Err(error) => {
                 let receive = &mut self.receives[slot];
-                receive.refused = Some(Refusal {
-                    stream: stream.clone(),
-                    card,
-                    noisy,
-                });
+                receive.refused = None;
+                receive.hold_until = now.saturating_add(receive.join_wait);
+                receive.join_wait = (receive.join_wait * 2).min(JOIN_MOST_WAIT_NS);
                 let told = receive.silent(Silence::Failed(error), Some(&stream));
                 self.to_tell.extend(told);
                 return;
@@ -1314,6 +1344,7 @@ impl<N: Network> Main<N> {
         let receive = &mut self.receives[slot];
         receive.last = session.stats();
         receive.refused = None;
+        receive.join_wait = JOIN_FIRST_WAIT_NS;
         if let (false, Some(feed)) = (receive.rejoining, receive.id) {
             receive.told = None;
             self.to_tell.push(Told::Receiving {
@@ -1330,6 +1361,8 @@ impl<N: Network> Main<N> {
             started_ns: now,
             fed: feed.is_some(),
             as_clock,
+            interface_away: false,
+            away_seen_ns: None,
         });
         receive.silence = if as_clock {
             Silence::ClockSettling
@@ -1342,15 +1375,25 @@ impl<N: Network> Main<N> {
     }
 
     fn check_running(&mut self, slot: usize, now: i64) {
-        let Some(running) = &self.receives[slot].running else {
+        let Some(running) = &mut self.receives[slot].running else {
             return;
         };
+        // While its interface is away the library holds the session and
+        // joins the group again once the interface is back (retrying a
+        // join that fails): kept, and its packets waited for from the
+        // last moment it was seen away. Dropping it would throw that away.
+        running.interface_away = running.session.interface_away();
+        if running.interface_away {
+            running.away_seen_ns = Some(now);
+        }
         let since = running
             .session
             .last_packet_ns()
             .unwrap_or(running.started_ns)
-            .max(running.started_ns);
-        if running.session.stopped() || now - since > QUIET_NS {
+            .max(running.started_ns)
+            .max(running.away_seen_ns.unwrap_or(i64::MIN));
+        let (stopped, heard) = (running.session.stopped(), running.session.last_packet_ns());
+        if stopped || now - since > QUIET_NS {
             self.leave(slot);
             let receive = &mut self.receives[slot];
             receive.rejoining = true;
@@ -1358,7 +1401,7 @@ impl<N: Network> Main<N> {
             self.to_tell.extend(told);
             return;
         }
-        if self.receives[slot].rejoining && running.session.last_packet_ns().is_some() {
+        if self.receives[slot].rejoining && heard.is_some() {
             let receive = &mut self.receives[slot];
             receive.rejoining = false;
             receive.told = None;
@@ -1439,6 +1482,8 @@ mod tests {
         last_packet_ns: Option<i64>,
         stopped: bool,
         settled: bool,
+        /// The library says the interface it comes in on is away.
+        away: bool,
     }
 
     struct FakeSession {
@@ -1462,6 +1507,9 @@ mod tests {
         }
         fn settled(&self) -> bool {
             self.state.borrow().settled
+        }
+        fn interface_away(&mut self) -> bool {
+            self.state.borrow().away
         }
         fn clock(&self) -> Arc<dyn ClockSource> {
             self.clock.clone()
@@ -1535,6 +1583,10 @@ mod tests {
         timing_flips: bool,
         /// Opens to fail before one succeeds.
         failing_opens: usize,
+        /// Starts (joins) to fail before one succeeds.
+        failing_starts: usize,
+        /// Starts tried, those that failed included.
+        start_tries: usize,
         /// The PTP service locks at this look at its model (from 1).
         lock_at_look: Option<usize>,
         /// Looks at the PTP service's model so far.
@@ -1590,6 +1642,11 @@ mod tests {
             with_ptp: bool,
             options: ReceiveOptions,
         ) -> Result<FakeSession, String> {
+            self.start_tries += 1;
+            if self.failing_starts > 0 {
+                self.failing_starts -= 1;
+                return Err("Can't assign requested address (os error 49)".into());
+            }
             let locked = self.ptp_model().is_some();
             let predicted = predict_timing(
                 options.stream_clock,
@@ -2726,6 +2783,149 @@ mod tests {
     }
 
     #[test]
+    fn a_feed_refused_for_no_lock_is_heard_again_when_ptp_locks_again() {
+        let net = FakeNet {
+            ptp: ptp(true, 1_000.0),
+            streams: vec![stream("A", 2, 1, RefClock::PtpTraceable)],
+            ..FakeNet::default()
+        };
+        let mut b = bench(net, CardClock::Ptp, &["A"], false);
+        b.pass(T0);
+        assert_eq!(b.sent(), ["feed 0"]);
+        // The machine sleeps: the sleep is recorded, PTP has no lock after
+        // the wake, and no packet comes while the senders hold.
+        b.main.sleep_for_test(76 * S);
+        b.main.net.ptp = ptp(false, 1_000.0);
+        b.main.net.sessions[0].borrow_mut().last_packet_ns = Some(T0);
+        b.pass(T0 + QUIET_NS + 1);
+        assert_eq!(b.sent(), ["unfeed 0"]);
+        assert_eq!(b.main.receives[0].silence, Silence::Stopped);
+        // Judged while PTP is unlocked: refused, as off the card's clock.
+        b.pass(T0 + QUIET_NS + 2);
+        assert!(matches!(
+            b.main.receives[0].silence,
+            Silence::OffClock {
+                why: paradiso::receive_session::Why::NoLock,
+                ..
+            }
+        ));
+        // Longer than the 15 s the words name, still unlocked: not asked.
+        for s in 1..=20 {
+            b.pass(T0 + QUIET_NS + 2 + s * S);
+        }
+        let starts = b.starts();
+        assert!(b.sent().is_empty());
+        // PTP locks again (the card was on PTP throughout): heard again.
+        b.main.net.ptp = ptp(true, 1_000.0);
+        b.pass(T0 + 30 * S);
+        assert_eq!(b.starts(), starts + 1);
+        assert_eq!(b.main.net.starts.last(), Some(&("A".to_string(), true)));
+        assert_eq!(b.sent(), ["feed 0"]);
+        assert!(b.main.receives[0].running.is_some());
+    }
+
+    #[test]
+    fn a_feed_whose_join_fails_is_tried_again_with_backoff_until_it_joins() {
+        let net = FakeNet {
+            ptp: ptp(true, 1_000.0),
+            streams: vec![stream("A", 2, 1, RefClock::PtpTraceable)],
+            failing_starts: 7,
+            ..FakeNet::default()
+        };
+        let mut b = bench(net, CardClock::Ptp, &["A"], false);
+        // Each pass 100 ms apart; a try at each wait's end: 1 s, then 2,
+        // 4, 8, 16, 30, 30 s (doubling, at most 30 s).
+        let mut tried_at = Vec::new();
+        let mut now = T0;
+        while b.main.receives[0].running.is_none() && now < T0 + 200 * S {
+            let before = b.main.net.start_tries;
+            b.pass(now);
+            if b.main.net.start_tries != before {
+                tried_at.push((now - T0) / 100_000_000);
+            }
+            now += 100_000_000;
+        }
+        // In tenths of a second from the first try.
+        assert_eq!(tried_at, [0, 10, 30, 70, 150, 310, 610, 910]);
+        assert_eq!(b.sent(), ["feed 0"]);
+        // Told once, though it failed seven times.
+        let told = b.main.take_told();
+        let failed = told
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t,
+                    Told::Silent {
+                        silence: Silence::Failed(_),
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(failed, 1, "{told:?}");
+        // Joined: the wait starts again from 1 s the next time.
+        b.main.net.failing_starts = 2;
+        b.main.net.sessions[0].borrow_mut().stopped = true;
+        let again = now + S;
+        b.pass(again);
+        assert_eq!(b.sent(), ["unfeed 0"]);
+        let before = b.main.net.start_tries;
+        b.pass(again + 1);
+        b.pass(again + 1 + S);
+        b.pass(again + 1 + 2 * S);
+        assert_eq!(b.main.net.start_tries - before, 2);
+        assert!(b.main.receives[0].running.is_none());
+        b.pass(again + 1 + 3 * S);
+        assert!(b.main.receives[0].running.is_some());
+    }
+
+    #[test]
+    fn a_feed_whose_interface_is_away_keeps_its_session_until_it_is_back() {
+        let net = FakeNet {
+            ptp: ptp(true, 1_000.0),
+            streams: vec![stream("A", 2, 1, RefClock::PtpTraceable)],
+            ..FakeNet::default()
+        };
+        let mut b = bench(net, CardClock::Ptp, &["A"], false);
+        b.pass(T0);
+        assert_eq!(b.sent(), ["feed 0"]);
+        let session = b.main.net.sessions[0].clone();
+        session.borrow_mut().last_packet_ns = Some(T0 + S);
+        // The interface goes away 1 s later, for 15 s: no packets.
+        session.borrow_mut().away = true;
+        for s in 2..=16 {
+            b.pass(T0 + s * S);
+            assert!(b.sent().is_empty(), "{s} s");
+            assert!(b.main.receives[0].running.is_some(), "{s} s");
+        }
+        assert_eq!(b.starts(), 1);
+        assert!(b.main.receives[0].running.as_ref().unwrap().interface_away);
+        // Back: its packets come again within a while of its return.
+        session.borrow_mut().away = false;
+        b.pass(T0 + 17 * S);
+        assert!(!b.main.receives[0].running.as_ref().unwrap().interface_away);
+        // Waited for QUIET_NS from the last look that found it away.
+        b.pass(T0 + 16 * S + QUIET_NS);
+        assert!(b.sent().is_empty());
+        session.borrow_mut().last_packet_ns = Some(T0 + 18 * S);
+        b.pass(T0 + 18 * S);
+        // The same session throughout: carried on, never started again.
+        assert_eq!(b.starts(), 1);
+        assert!(b.sent().is_empty());
+        assert!(b.main.receives[0].running.as_ref().unwrap().fed);
+
+        // Back, but no packet within QUIET_NS of the return: the sender
+        // stopped meanwhile, and it is dropped as any stopped stream.
+        session.borrow_mut().away = true;
+        b.pass(T0 + 30 * S);
+        session.borrow_mut().away = false;
+        b.pass(T0 + 31 * S);
+        b.pass(T0 + 31 * S + QUIET_NS + 1);
+        assert_eq!(b.sent(), ["unfeed 0"]);
+        assert_eq!(b.main.receives[0].silence, Silence::Stopped);
+    }
+
+    #[test]
     fn a_stream_started_on_a_lock_that_moved_is_held_off_before_it_is_asked_again() {
         let net = FakeNet {
             ptp: ptp(true, 1_000.0),
@@ -3118,20 +3318,24 @@ mod tests {
         let refused = Refusal {
             stream: stream("A", 2, 1, RefClock::Local),
             card: CardClock::Ptp,
+            locked: true,
             noisy: true,
         };
         let a = |v| stream("A", 2, v, RefClock::Local);
-        let ask =
-            |s: &StreamInfo, card, noisy, now| ask_again(Some(&refused), s, card, noisy, 0, now);
-        assert!(!ask(&a(1), CardClock::Ptp, true, 10));
-        // A new description, another clock, or the lock's quality changing side.
-        assert!(ask(&a(2), CardClock::Ptp, true, 10));
-        assert!(ask(&a(1), CardClock::Waiting, true, 10));
-        assert!(ask(&a(1), CardClock::Ptp, false, 10));
+        let ask = |s: &StreamInfo, card, locked, noisy, now| {
+            ask_again(Some(&refused), s, card, locked, noisy, 0, now)
+        };
+        assert!(!ask(&a(1), CardClock::Ptp, true, true, 10));
+        // A new description, another clock, the lock lost or found, or
+        // the lock's quality changing side.
+        assert!(ask(&a(2), CardClock::Ptp, true, true, 10));
+        assert!(ask(&a(1), CardClock::Waiting, true, true, 10));
+        assert!(ask(&a(1), CardClock::Ptp, false, true, 10));
+        assert!(ask(&a(1), CardClock::Ptp, true, false, 10));
         // Never refused: asked, unless held off.
-        assert!(ask_again(None, &a(1), CardClock::Ptp, false, 0, 10));
-        assert!(!ask_again(None, &a(1), CardClock::Ptp, false, 20, 10));
-        assert!(ask_again(None, &a(1), CardClock::Ptp, false, 20, 20));
+        assert!(ask_again(None, &a(1), CardClock::Ptp, true, false, 0, 10));
+        assert!(!ask_again(None, &a(1), CardClock::Ptp, true, false, 20, 10));
+        assert!(ask_again(None, &a(1), CardClock::Ptp, true, false, 20, 20));
     }
 
     #[test]

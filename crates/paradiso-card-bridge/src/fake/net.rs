@@ -219,6 +219,9 @@ impl Session for NoSession {
     fn settled(&self) -> bool {
         unreachable!("a network in memory starts no stream")
     }
+    fn interface_away(&mut self) -> bool {
+        unreachable!("a network in memory starts no stream")
+    }
     fn clock(&self) -> Arc<dyn ClockSource> {
         unreachable!("a network in memory starts no stream")
     }

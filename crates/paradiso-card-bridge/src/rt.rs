@@ -49,6 +49,7 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::time::Duration;
 
+use paradiso::anchor::ReceiveEvent;
 use paradiso::clock::{ClockModel, ClockSource, MediaClock};
 use paradiso::net::{self, local_now_ns};
 use paradiso::receive_session::{Health, ReceiveSession, Timing};
@@ -1423,29 +1424,90 @@ fn reattach_card<C: CardIo + Reattach, S>(
     stopped
 }
 
-impl Session for ReceiveSession {
+/// A receive session on the host's network, with what its own watch of
+/// the interface last said: the library tells it as events
+/// ([`ReceiveEvent::InterfaceGone`], [`ReceiveEvent::InterfaceBack`]),
+/// and joins the stream's group again by itself when the interface is
+/// back, retrying a join that fails (macOS gives "Can't assign requested
+/// address" until the address is back) once a second.
+pub(crate) struct HostReceive {
+    session: ReceiveSession,
+    /// Where its events were read up to.
+    cursor: u64,
+    away: AwayWatch,
+}
+
+impl HostReceive {
+    pub(crate) fn new(session: ReceiveSession) -> HostReceive {
+        HostReceive {
+            session,
+            cursor: 0,
+            away: AwayWatch::default(),
+        }
+    }
+}
+
+/// Whether a receive session's interface is away, from its events. Pure.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct AwayWatch {
+    /// Gone, and not back since.
+    gone: bool,
+    /// It has been away during this session.
+    went_away: bool,
+}
+
+impl AwayWatch {
+    pub(crate) fn note(&mut self, event: &ReceiveEvent) {
+        match event {
+            ReceiveEvent::InterfaceGone => {
+                self.gone = true;
+                self.went_away = true;
+            }
+            ReceiveEvent::InterfaceBack { .. } => self.gone = false,
+            _ => {}
+        }
+    }
+
+    /// Away from `InterfaceGone` until `InterfaceBack`, and after that
+    /// while the session is `failing` (joining the group again fails; the
+    /// library tries again each second).
+    pub(crate) fn away(&self, failing: bool) -> bool {
+        self.gone || (self.went_away && failing)
+    }
+}
+
+impl Session for HostReceive {
     fn timing_is_ptp(&self) -> bool {
-        matches!(ReceiveSession::timing(self), Timing::Ptp)
+        matches!(self.session.timing(), Timing::Ptp)
     }
 
     fn stats(&self) -> ReceiverStats {
-        ReceiveSession::stats(self)
+        self.session.stats()
     }
 
     fn last_packet_ns(&self) -> Option<i64> {
-        ReceiveSession::last_packet_ns(self)
+        self.session.last_packet_ns()
     }
 
     fn stopped(&self) -> bool {
-        ReceiveSession::health(self) == Health::Stopped
+        self.session.health() == Health::Stopped
     }
 
     fn settled(&self) -> bool {
-        ReceiveSession::settled(self)
+        self.session.settled()
+    }
+
+    /// As [`AwayWatch`] says from its events and health.
+    fn interface_away(&mut self) -> bool {
+        for event in self.session.events(&mut self.cursor) {
+            self.away.note(&event);
+        }
+        self.away
+            .away(matches!(self.session.health(), Health::Failing { .. }))
     }
 
     fn clock(&self) -> Arc<dyn ClockSource> {
-        ReceiveSession::clock(self)
+        self.session.clock()
     }
 
     /// Its width is the stream's, which equals the map's (checked before
@@ -1453,11 +1515,11 @@ impl Session for ReceiveSession {
     fn feed(&self, map: &[u16]) -> InputFeed {
         InputFeed {
             map: map.into(),
-            reader: self.reader(),
-            media: self.media(),
+            reader: self.session.reader(),
+            media: self.session.media(),
             // Never read nearer than the card's least delay: the engine
             // sees to that ([`least_delay`]).
-            delay_frames: self.read_behind_frames(),
+            delay_frames: self.session.read_behind_frames(),
         }
     }
 }
@@ -1504,6 +1566,26 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use std::sync::mpsc::sync_channel;
+
+    #[test]
+    fn a_receive_is_away_from_its_interface_gone_until_back_and_joined_again() {
+        let mut watch = AwayWatch::default();
+        // Never away: a failing read is not the interface away.
+        assert!(!watch.away(false));
+        assert!(!watch.away(true));
+        watch.note(&ReceiveEvent::NoFreshDescription);
+        assert!(!watch.away(true));
+        watch.note(&ReceiveEvent::InterfaceGone);
+        assert!(watch.away(false));
+        // Back, but joining the group again fails ("Can't assign requested
+        // address" until the address is back): still away.
+        watch.note(&ReceiveEvent::InterfaceBack {
+            away_ns: 15_000_000_000,
+        });
+        assert!(watch.away(true));
+        // Joined: back.
+        assert!(!watch.away(false));
+    }
 
     const PTP_NOW: i64 = 1_797_000_000_000_000_000;
     const START: i64 = 6_000_000_000;
@@ -3452,6 +3534,83 @@ mod tests {
         away.set((false, 5));
         bench.engine.send_all();
         assert_eq!(shown(&bench), (false, 5));
+    }
+
+    /// A send that sends nothing while its interface is away (its packets
+    /// fail; the library paces and tries each one) and sends again once
+    /// it is back, as the library's `SendSession` does; counts its calls.
+    struct FailingWhileAway {
+        away: Rc<Cell<bool>>,
+        calls: Rc<Cell<u64>>,
+        sent: u64,
+        not_sent: u64,
+    }
+
+    impl Sending for FailingWhileAway {
+        fn send_next(&mut self, _: &Cutter<'_>) -> SendProgress {
+            self.calls.set(self.calls.get() + 1);
+            if self.away.get() {
+                self.not_sent += 1;
+            } else {
+                self.sent += 1;
+            }
+            SendProgress {
+                sent: self.sent,
+                late_ns: 0,
+            }
+        }
+
+        fn interface_away(&self) -> (bool, u64) {
+            (self.away.get(), self.not_sent)
+        }
+    }
+
+    /// The card's send after an adapter pull on a Mac whose card follows
+    /// PTP (this machine the grandmaster): nothing in the engine parks a
+    /// send whose interface is away. It is called every pass, as a send
+    /// that is not away is (no hold, no wait for a resync: those are for
+    /// a sleep, [`Sending::held`]), and its count moves again at the first
+    /// pass after the interface is back.
+    #[test]
+    fn a_send_whose_interface_is_away_is_tried_every_pass_and_counts_again_once_back() {
+        let capacity = Capacity { feeds: 0, sends: 1 };
+        let mut bench: Bench<FailingWhileAway> =
+            Bench::on(FakeCard::new(6, 4), Clock::Fixed(model(0.0)), capacity);
+        let away = Rc::new(Cell::new(false));
+        let calls = Rc::new(Cell::new(0));
+        let send = FailingWhileAway {
+            away: away.clone(),
+            calls: calls.clone(),
+            sent: 0,
+            not_sent: 0,
+        };
+        bench.command(ToEngine::Send { slot: 0, send });
+        let sent = |bench: &Bench<FailingWhileAway>| {
+            let counters = &bench.shared.sends[0];
+            (
+                counters.sent.load(Ordering::Relaxed),
+                counters.away.load(Ordering::Relaxed),
+            )
+        };
+        for _ in 0..10 {
+            bench.engine.send_all();
+        }
+        assert_eq!(sent(&bench), (10, false));
+        // Away for 15 s of passes: tried each pass, nothing sent.
+        away.set(true);
+        for _ in 0..15_000 {
+            bench.engine.send_all();
+        }
+        assert_eq!(calls.get(), 15_010);
+        assert_eq!(sent(&bench), (10, true));
+        // Back: sending again at the next pass, and every pass after.
+        away.set(false);
+        bench.engine.send_all();
+        assert_eq!(sent(&bench), (11, false));
+        for _ in 0..999 {
+            bench.engine.send_all();
+        }
+        assert_eq!(sent(&bench), (1_010, false));
     }
 
     /// A send timed by PTP as the library's `SendSession` is after a sleep
