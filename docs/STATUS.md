@@ -184,28 +184,52 @@ and wakes:
   relocked, about a second; then `TimeStepped` by about the sleep and
   `generation` one up, always, however small the step. `PtpEvent::Resumed`
   comes first; `ClockStatus::resumes` and `StatusSnapshot::resumes` count.
+- **One record of sleeps** per process (`sleep::monitor`, lock-free): the
+  PTP service and every send session read it through a cursor of their
+  own, so they agree on whether and how often the machine slept.
 - **PTP serving**: stops at once (no Announce, Sync, Follow_Up or
-  Delay_Resp with the old time), listens 6 s as at start, then serves its
-  own time moved on by the sleep (continuous with real time, to the
-  accuracy of the kernel's measure of the sleep) or follows a better
-  clock heard meanwhile. A follower that took over meanwhile then yields
-  with a slew or a step of that error, which it reports.
-- **Send**: holds (nothing sent) from the first sign of a sleep until
-  PTP is locked at a newer generation, then re-anchors;
-  `SendSession::held()` and `resumes()` count. Free-run moves its time on
-  by the sleep. A follow-only send whose master never comes back holds
-  for good.
+  Delay_Resp with the old time) and listens 6 s as at start. A master
+  heard then (one that took over meanwhile, worse or better) is followed
+  until locked; from a worse one the role is taken back carrying its time
+  on, so nothing on the network steps, whatever the error in the
+  kernel's measure of the sleep (simulated: 100 ms and 1 s off, no
+  follower steps; the usual order of masters at the end). Hearing none,
+  it serves its own time moved on by the sleep.
+- **Stale messages**: on the pass that notices a sleep, both receiving
+  threads discard what is queued on their sockets unread
+  (`ClockStatus::stale_discarded`).
+- **Cost of a false report**: a follower relocks (about 1 s, and a send
+  holds that long); a serving clock is silent for 6 s, its followers lose
+  it after their receipt time-out and one that may serve takes over. It
+  needs three reads each preempted for over 100 ms, or clocks that move
+  apart while awake, which neither system's documentation allows.
+- **Send**: checks for a sleep at the start of each packet and again
+  last thing before it leaves (a sleep lands in the wait for the packet's
+  time), so no packet timed before a sleep leaves after it. It holds
+  until the service has acted on that sleep (`StatusSnapshot::resumes`
+  reaches the record's count) and is locked again, then re-anchors; a
+  locked service that has not acted within 250 ms ends the hold as a
+  false sign (`SendSession::false_sleep_signs()`), so nothing holds for
+  ever on a disagreement. `held()` and `resumes()` count. Free-run moves
+  its time on by the sleep. A follow-only send whose master never comes
+  back holds for good, and the CLI says so once a minute after 10 s.
 - **CLI**: `paradiso ptp` prints the clock's events as they happen;
-  `--seconds` of `discover`, `ptp`, `receive` and `send` count real time,
-  sleep included. `paradiso card` (macOS) still counts awake time.
+  `paradiso send` says when a hold begins and ends and counts holds apart
+  from resyncs; `--seconds` of `discover`, `ptp`, `receive` and `send`
+  count real time, sleep included. `paradiso card` (macOS) still counts
+  awake time.
 
 Not done here: receive and play (`receive_session.rs`, the player) do
 not act on a sleep yet (the restart work on `fix-restart` comes first);
 the card bridge's free-run model is not moved on. API: additive except
 that `PtpEvent::Resumed`, `ClockStatus::resumes` and
-`StatusSnapshot::resumes` are new (all `#[non_exhaustive]`), the new
-module `sleep`, `SendSession::held`/`resumes`, and a hidden
-`PtpService::fake_sleep_for_test` behind `test-hooks`. Two meanings
+`StatusSnapshot::resumes`, `ClockStatus::stale_discarded` are new (all
+`#[non_exhaustive]`), the new module `sleep` (`SleepWatch`,
+`SleepMonitor`, `SleepCursor`, `monitor`, `slept_ns`, `through_sleep_ns`),
+`SendSession::held`/`resumes`/`false_sleep_signs`, and hidden test hooks
+(`PtpService::fake_sleep_for_test`, `SleepMonitor::fake_sleep_for_test`,
+`SendSession::set_wait_for_test`). From a `PtpService`, `resumes` counts
+the process's record of sleeps it has acted on. Two meanings
 widen: `ClockStatus::generation` also goes up once on the first time
 after a sleep, and `Sent::resynced` is also set on each call that holds.
 

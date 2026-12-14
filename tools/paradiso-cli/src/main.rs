@@ -1539,6 +1539,7 @@ fn send(
     let (mut resyncs, mut worst_late) = (0u64, 0i64);
     let (mut late_sum, mut late_count, mut over_quarter) = (0i64, 0u32, 0u32);
     let mut failed = 0u64;
+    let mut holds = Holds::default();
 
     while running(until) {
         let source: &mut dyn PacketSource = match &mut feeding {
@@ -1546,9 +1547,16 @@ fn send(
             Feeding::Input(input) => &mut input.source,
             Feeding::Card(card) => card,
         };
+        let held_before = session.held();
         let sent = session.send_next(source);
+        // A call that held after a sleep is not a resync: counted apart.
+        let holding = session.held() > held_before;
+        let why_waiting = || ptp.as_ref().and_then(|ptp| still_waiting_why(ptp));
+        if let Some(line) = holds.after(holding, session.held(), local_now_ns(), why_waiting) {
+            eprintln!("{line}");
+        }
         if sent.resynced {
-            resyncs += 1;
+            resyncs += !holding as u64;
             continue;
         }
         failed += sent.failed as u64;
@@ -1609,10 +1617,11 @@ fn send(
                 Feeding::Tone(_) => String::new(),
             };
             println!(
-                "{clock} | {} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over 0.25 ms | resyncs {resyncs}{input}{}",
+                "{clock} | {} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over 0.25 ms | resyncs {resyncs}{}{input}{}",
                 session.sent(),
                 late_sum as f64 / late_count.max(1) as f64 / 1e6,
                 worst_late as f64 / 1e6,
+                held_status(session.held()),
                 failed_status(failed)
             );
             worst_late = 0;
@@ -1634,6 +1643,84 @@ fn send(
             .into());
     }
     Ok(())
+}
+
+/// What the status line adds once a send has held after a sleep: nothing
+/// before, then the packet times held so far.
+fn held_status(held: u64) -> String {
+    match held {
+        0 => String::new(),
+        n => format!(" | held {n} after sleeps"),
+    }
+}
+
+/// Why a send holding after a sleep may wait for good: no master heard,
+/// and this machine may not serve. `None` while either is not so.
+fn still_waiting_why(ptp: &PtpService) -> Option<String> {
+    let status = ptp.status();
+    if status.follower.state != LockState::NoMaster {
+        return None;
+    }
+    let why = status.not_serving?;
+    Some(why_not_serving(why, ptp.link()).to_string())
+}
+
+/// After this long holding, a send says if it may be waiting for good.
+const HOLD_SAY_AFTER_NS: i64 = 10_000_000_000;
+/// And says it again at most this often.
+const HOLD_SAY_EVERY_NS: i64 = 60_000_000_000;
+
+/// What the `send` command says of holds after a sleep.
+#[derive(Default)]
+struct Holds {
+    /// When the hold under way began, and the count of holds before it.
+    since: Option<(i64, u64)>,
+    /// When it last said it was still waiting.
+    said: Option<i64>,
+}
+
+impl Holds {
+    /// The line, if any, for a call that held (`holding`) or did not, with
+    /// [`SendSession::held`] now `held` at local time `now`. `why_waiting`
+    /// is asked only when a long hold may say why it waits on.
+    fn after(
+        &mut self,
+        holding: bool,
+        held: u64,
+        now: i64,
+        why_waiting: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
+        match (holding, self.since) {
+            (true, None) => {
+                self.since = Some((now, held.saturating_sub(1)));
+                self.said = None;
+                Some("Holding after the machine slept: waiting for PTP.".to_string())
+            }
+            (true, Some((since, _))) => {
+                let long = now - since >= HOLD_SAY_AFTER_NS;
+                let due = self.said.is_none_or(|said| now - said >= HOLD_SAY_EVERY_NS);
+                if !(long && due) {
+                    return None;
+                }
+                let why = why_waiting()?;
+                self.said = Some(now);
+                Some(format!(
+                    "Still holding after {:.0} s: no PTP master heard since the machine \
+                     slept, and this machine does not serve ({why}).",
+                    (now - since) as f64 / 1e9
+                ))
+            }
+            (false, Some((since, before))) => {
+                self.since = None;
+                Some(format!(
+                    "Sending again: PTP has a time after the sleep (held {} packets, {:.1} s).",
+                    held - before,
+                    (now - since) as f64 / 1e9
+                ))
+            }
+            (false, None) => None,
+        }
+    }
 }
 
 /// What the status line adds once packets have failed to send: nothing
@@ -1675,6 +1762,37 @@ mod tests {
             session: name.to_string(),
             address: Ipv4Addr::new(192, 0, 2, last),
         }
+    }
+
+    #[test]
+    fn a_hold_after_a_sleep_is_said_when_it_begins_while_it_lasts_and_when_it_ends() {
+        const S: i64 = 1_000_000_000;
+        let mut holds = Holds::default();
+        let none = || -> Option<String> { panic!("not asked") };
+        assert_eq!(holds.after(false, 0, 0, none), None);
+        assert_eq!(
+            holds.after(true, 1, S, none).as_deref(),
+            Some("Holding after the machine slept: waiting for PTP.")
+        );
+        assert_eq!(holds.after(true, 2, 2 * S, none), None);
+        // A master comes back, or this machine may serve: nothing more.
+        assert_eq!(holds.after(true, 3, 12 * S, || None), None);
+        let why = || Some("--no-serve given".to_string());
+        let still = "Still holding after 12 s: no PTP master heard since the machine slept, \
+                     and this machine does not serve (--no-serve given).";
+        assert_eq!(holds.after(true, 4, 13 * S, why).as_deref(), Some(still));
+        // At most once a minute.
+        for t in 14..73 {
+            assert_eq!(holds.after(true, 5, t * S, why), None);
+        }
+        assert!(holds.after(true, 6, 73 * S, why).is_some());
+        assert_eq!(
+            holds.after(false, 7_000, 80 * S, none).as_deref(),
+            Some("Sending again: PTP has a time after the sleep (held 7000 packets, 79.0 s).")
+        );
+        assert_eq!(holds.after(false, 7_000, 81 * S, none), None);
+        assert_eq!(held_status(0), "");
+        assert_eq!(held_status(7_000), " | held 7000 after sleeps");
     }
 
     #[test]
