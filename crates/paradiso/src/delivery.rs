@@ -110,9 +110,21 @@ pub enum SilenceCause {
     /// The run was still going when the playout stopped (its feed was
     /// removed): the stream had stopped, or had not come back yet.
     Stopped,
+    /// The stream's timestamps did not agree with its description (a
+    /// sender that restarted on a new media clock offset), and playback
+    /// was held, not reading the stream, while its description was read
+    /// again (see [`crate::anchor`]). A run of this begins when the hold
+    /// does and ends when it is let go, whatever ran before and after.
+    AwaitingDescription,
+    /// The machine slept, and playback was held, not reading the stream,
+    /// from when that was noticed until the stream's timestamps were
+    /// checked again against the clock after it (see [`crate::anchor`] and
+    /// [`crate::sleep`]). The audio sent meanwhile was never received; it
+    /// is not counted as lost.
+    Sleep,
 }
 
-const CAUSES: usize = 6;
+const CAUSES: usize = 8;
 
 impl SilenceCause {
     /// Every cause, in the order of their numbers in the log.
@@ -123,6 +135,8 @@ impl SilenceCause {
         SilenceCause::Resync,
         SilenceCause::SenderRestart,
         SilenceCause::Stopped,
+        SilenceCause::AwaitingDescription,
+        SilenceCause::Sleep,
     ];
 
     fn index(self) -> usize {
@@ -133,6 +147,8 @@ impl SilenceCause {
             SilenceCause::Resync => 3,
             SilenceCause::SenderRestart => 4,
             SilenceCause::Stopped => 5,
+            SilenceCause::AwaitingDescription => 6,
+            SilenceCause::Sleep => 7,
         }
     }
 
@@ -153,6 +169,8 @@ impl fmt::Display for SilenceCause {
             SilenceCause::Resync => "playout jumped",
             SilenceCause::SenderRestart => "sender restarted",
             SilenceCause::Stopped => "stopped",
+            SilenceCause::AwaitingDescription => "waiting for the stream's description",
+            SilenceCause::Sleep => "the machine slept",
         })
     }
 }
@@ -207,6 +225,11 @@ pub struct OpenSilence {
     pub start_local_ns: Option<i64>,
     /// As [`SilenceRun::media_start`].
     pub media_start: Option<u32>,
+    /// Whether it is [`SilenceCause::AwaitingDescription`]: playback held.
+    pub waiting: bool,
+    /// Whether it is [`SilenceCause::Sleep`]: playback held after the
+    /// machine slept.
+    pub asleep: bool,
 }
 
 /// Everything a playout has handed to the card, counted once per device
@@ -267,7 +290,7 @@ impl DeliveryCounts {
 pub const RUN_LOG_CAPACITY: usize = 64;
 
 const NONE: u64 = u64::MAX;
-const COUNT_WORDS: usize = 11 + CAUSES;
+const COUNT_WORDS: usize = 12 + CAUSES;
 const RUN_WORDS: usize = 8;
 
 fn local_word(ns: Option<i64>) -> u64 {
@@ -401,9 +424,11 @@ impl DeliveryLog {
             frames: words[5],
             start_local_ns: local_from(words[7]),
             media_start: media_from(words[6]),
+            waiting: words[11 + CAUSES] == Held::Waiting as u64,
+            asleep: words[11 + CAUSES] == Held::Asleep as u64,
         });
         let mut by_cause = [0; CAUSES];
-        by_cause.copy_from_slice(&words[11..]);
+        by_cause.copy_from_slice(&words[11..11 + CAUSES]);
         DeliveryCounts {
             delivered_frames: words[0],
             audio_frames: words[1],
@@ -513,6 +538,17 @@ struct Open {
     after_audio: bool,
     /// The stream frame the last audio before it was read from.
     read_before: Option<u32>,
+    /// Whether it is playback held (see [`Accountant::waiting`] and
+    /// [`Accountant::asleep`]), and why.
+    held: Held,
+}
+
+/// Why a run of silence is playback held, if it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    No = 0,
+    Waiting = 1,
+    Asleep = 2,
 }
 
 /// The counting a playout does, frame by frame. Lives on the audio
@@ -588,8 +624,29 @@ impl Accountant {
     /// `frames` device frames played as silence, the first at `local_ns`,
     /// read from stream frame `media` (`None`: not read from the stream).
     pub(crate) fn silent(&mut self, frames: u64, media: Option<u32>, local_ns: Option<i64>) {
+        self.silence(frames, media, local_ns, Held::No);
+    }
+
+    /// `frames` device frames of silence played while playback was held,
+    /// the stream not read: a run of their own
+    /// ([`SilenceCause::AwaitingDescription`]), ending the run before if
+    /// it was another, and ended by the next frame that is not one of them.
+    pub(crate) fn waiting(&mut self, frames: u64, local_ns: Option<i64>) {
+        self.silence(frames, None, local_ns, Held::Waiting);
+    }
+
+    /// As [`Accountant::waiting`], held because the machine slept
+    /// ([`SilenceCause::Sleep`]).
+    pub(crate) fn asleep(&mut self, frames: u64, local_ns: Option<i64>) {
+        self.silence(frames, None, local_ns, Held::Asleep);
+    }
+
+    fn silence(&mut self, frames: u64, media: Option<u32>, local_ns: Option<i64>, held: Held) {
         if frames == 0 {
             return;
+        }
+        if self.open.is_some_and(|open| open.held != held) {
+            self.close(None, false);
         }
         match &mut self.open {
             None => {
@@ -602,6 +659,7 @@ impl Accountant {
                     jumped: false,
                     after_audio: self.played_audio,
                     read_before: self.last_audio,
+                    held,
                 });
             }
             Some(open) => {
@@ -675,6 +733,10 @@ impl Accountant {
         let missing_frames = media_frames - late;
         let cause = if stopped {
             SilenceCause::Stopped
+        } else if open.held == Held::Waiting {
+            SilenceCause::AwaitingDescription
+        } else if open.held == Held::Asleep {
+            SilenceCause::Sleep
         } else if restarted {
             SilenceCause::SenderRestart
         } else if !open.after_audio {
@@ -686,7 +748,7 @@ impl Accountant {
         } else {
             SilenceCause::Missing
         };
-        if restarted {
+        if restarted && open.held == Held::No {
             self.attributed = restarts;
         }
         let run = SilenceRun {
@@ -722,6 +784,7 @@ impl Accountant {
                 words[5] = open.frames;
                 words[6] = media_word(open.media.map(|(first, _)| first));
                 words[7] = local_word(open.start_local_ns);
+                words[11 + CAUSES] = open.held as u64;
             }
             None => {
                 words[4] = NONE;
@@ -732,7 +795,7 @@ impl Accountant {
         words[8] = self.arrived_late;
         words[9] = self.long_runs;
         words[10] = self.long_run_frames;
-        words[11..].copy_from_slice(&self.by_cause);
+        words[11..11 + CAUSES].copy_from_slice(&self.by_cause);
         self.log.counts.write(words);
     }
 }
@@ -848,6 +911,90 @@ mod tests {
         a.publish();
         let counts = log.counts();
         assert_eq!((counts.long_runs, counts.long_run_frames), (3, 65));
+    }
+
+    #[test]
+    fn silence_while_held_is_a_run_of_its_own_and_the_totals_add_up() {
+        let mut a = Accountant::new(10);
+        let log = a.log();
+        for _ in 0..20 {
+            a.audio(0, None);
+        }
+        // Missing audio, then held, then audio not there yet, then audio.
+        a.silent(5, Some(20), Some(0));
+        a.waiting(30, Some(5));
+        a.publish();
+        let open = log.counts().open.unwrap();
+        assert!(open.waiting);
+        assert_eq!((open.frames, open.start_frame), (30, 25));
+        a.waiting(30, None);
+        a.silent(7, Some(900), Some(70));
+        a.audio(907, None);
+        a.publish();
+        let counts = log.counts();
+        assert_eq!(counts.open, None);
+        assert_eq!(
+            counts.silent_frames_for(SilenceCause::AwaitingDescription),
+            60
+        );
+        assert_eq!(counts.silent_frames_for(SilenceCause::Missing), 12);
+        assert_eq!(
+            counts.audio_frames + counts.silent_frames,
+            counts.delivered_frames
+        );
+        assert_eq!(counts.silent_frames, 72);
+        let mut cursor = log.cursor();
+        let causes: Vec<_> = std::iter::from_fn(|| cursor.next_run())
+            .map(|run| (run.cause, run.frames))
+            .collect();
+        assert_eq!(
+            causes,
+            [
+                (SilenceCause::Missing, 5),
+                (SilenceCause::AwaitingDescription, 60),
+                (SilenceCause::Missing, 7)
+            ]
+        );
+        // One long run (10 frames or more): the held one.
+        assert_eq!((counts.long_runs, counts.long_run_frames), (1, 60));
+        assert_eq!(
+            SilenceCause::AwaitingDescription.to_string(),
+            "waiting for the stream's description"
+        );
+    }
+
+    #[test]
+    fn silence_held_after_a_sleep_is_a_run_of_its_own_not_lost() {
+        let mut a = Accountant::new(10);
+        let log = a.log();
+        for _ in 0..20 {
+            a.audio(0, None);
+        }
+        a.asleep(40, Some(5));
+        a.publish();
+        let open = log.counts().open.unwrap();
+        assert!(open.asleep && !open.waiting);
+        // Checked, then held for the description: another run.
+        a.waiting(10, None);
+        a.asleep(5, None);
+        a.audio(100, None);
+        a.publish();
+        let counts = log.counts();
+        let mut cursor = log.cursor();
+        let causes: Vec<_> = std::iter::from_fn(|| cursor.next_run())
+            .map(|run| (run.cause, run.frames))
+            .collect();
+        assert_eq!(
+            causes,
+            [
+                (SilenceCause::Sleep, 40),
+                (SilenceCause::AwaitingDescription, 10),
+                (SilenceCause::Sleep, 5)
+            ]
+        );
+        assert_eq!(counts.silent_frames_for(SilenceCause::Sleep), 45);
+        assert_eq!(counts.silent_frames_for(SilenceCause::Missing), 0);
+        assert_eq!(SilenceCause::Sleep.to_string(), "the machine slept");
     }
 
     #[test]

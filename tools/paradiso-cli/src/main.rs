@@ -30,7 +30,7 @@ use paradiso::capture::{CaptureSource, DEFAULT_CAPTURE_DELAY_MS};
 use paradiso::clock::{ClockModel, MediaClock};
 use paradiso::follower::LockState;
 use paradiso::net::{self, local_now_ns, LinkKind};
-use paradiso::ordinary_clock::{ClockStatus, NotServing, Role};
+use paradiso::ordinary_clock::{ClockStatus, NotServing, PtpEvent, Role};
 use paradiso::playout::LinkOffset;
 use paradiso::proto::dns;
 use paradiso::proto::ptp::ClockIdentity;
@@ -40,9 +40,11 @@ use paradiso::receive_session::{
     Health, ReadCursor, ReceiveOptions, ReceiveSession, Timing, Why, NETWORK_ALLOWANCE_MS,
     STREAM_ALLOWANCE_MS,
 };
+use paradiso::redescribe::DescriptionSource;
 use paradiso::send_session::{
     self, PacketSource, SendConfig, SendSession, Tone, FRAMES_PER_PACKET, SAMPLE_RATE,
 };
+use paradiso::sleep::through_sleep_ns;
 use paradiso_audio as audio;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -109,13 +111,16 @@ enum Command {
     Devices,
     /// List the streams announced on the network
     Discover {
-        /// How long to listen; devices repeat announcements about every 30 s
+        /// How long to listen, in seconds of real time (any time the
+        /// machine sleeps counts); devices repeat announcements about every
+        /// 30 s
         #[arg(long, default_value_t = 35)]
         seconds: u64,
     },
     /// Follow the PTP grandmaster and report how well
     Ptp {
-        /// Stop after this long (default: until Ctrl-C)
+        /// Stop after this many seconds of real time, any time the machine
+        /// sleeps included (default: until Ctrl-C)
         #[arg(long)]
         seconds: Option<u64>,
     },
@@ -133,13 +138,14 @@ enum Command {
         /// Record to this 24-bit WAV file
         #[arg(long)]
         wav: Option<PathBuf>,
-        /// Stop after this long (default: until Ctrl-C)
+        /// Stop after this many seconds of real time, any time the machine
+        /// sleeps included (default: until Ctrl-C)
         #[arg(long)]
         seconds: Option<u64>,
         /// Delay from a sample's timestamp to its playout (default: 10; when
         /// playing, the sound card's own delay, measured, plus 10). Raised
-        /// when playing if the card cannot meet it
-        #[arg(long)]
+        /// when playing if the card cannot meet it. At most 2000
+        #[arg(long, value_parser = link_offset_ms)]
         link_offset_ms: Option<f64>,
         /// Play the stream on the default sound card output
         #[arg(long)]
@@ -205,7 +211,8 @@ enum Command {
         /// added to it. 1 leaves a program no room to wake late
         #[arg(long, value_name = "MS", default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..=20))]
         card_cycle_ms: u32,
-        /// Stop after this long (default: until Ctrl-C)
+        /// Stop after this many seconds of real time, any time the machine
+        /// sleeps included (default: until Ctrl-C)
         #[arg(long)]
         seconds: Option<u64>,
     },
@@ -443,8 +450,27 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
+/// When `seconds` of the local clock, which stops while the machine
+/// sleeps, have passed: awake time. Kept for the Mac card command; the
+/// others count real time with [`until`].
 fn deadline(seconds: Option<u64>) -> i64 {
     seconds.map_or(i64::MAX, |s| local_now_ns() + s as i64 * 1_000_000_000)
+}
+
+/// When `--seconds` runs out, on a clock that runs on while the machine
+/// sleeps ([`through_sleep_ns`]): `--seconds 600` ends 600 s of real time
+/// after the start, however much of it the machine slept, and at once on
+/// waking if the time ran out meanwhile. (On a system where a sleep cannot
+/// be told, it is the local clock.) Compare with [`running`].
+fn until(seconds: Option<u64>) -> i64 {
+    seconds.map_or(i64::MAX, |s| {
+        through_sleep_ns().saturating_add(s as i64 * 1_000_000_000)
+    })
+}
+
+/// Whether to carry on: not stopped, and [`until`] not reached.
+fn running(until: i64) -> bool {
+    !stopped() && through_sleep_ns() < until
 }
 
 fn ptp_line(status: &ClockStatus) -> String {
@@ -587,8 +613,8 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
     }
     let mut ravenna_sessions: Vec<SessionKey> = Vec::new();
     let mut events = Vec::new();
-    let until = deadline(Some(seconds));
-    while !stopped() && local_now_ns() < until {
+    let until = until(Some(seconds));
+    while running(until) {
         browser.poll(&mut events)?;
         for event in events.drain(..) {
             match event {
@@ -660,8 +686,13 @@ fn start_browser(interface: Ipv4Addr, lookup: &Lookup) -> Result<Browser> {
     Ok(browser)
 }
 
-/// Looks for streams until one is named like `text`.
-fn find_stream(interface: Ipv4Addr, text: &str, lookup: &Lookup) -> Result<StreamInfo> {
+/// Looks for streams until one is named like `text`; with where its
+/// description can be read again.
+fn find_stream(
+    interface: Ipv4Addr,
+    text: &str,
+    lookup: &Lookup,
+) -> Result<(StreamInfo, DescriptionSource)> {
     let mut browser = start_browser(interface, lookup)?;
     let mut events = Vec::new();
     eprintln!("Looking for a stream named like \"{text}\" (up to 35 s)...");
@@ -669,8 +700,8 @@ fn find_stream(interface: Ipv4Addr, text: &str, lookup: &Lookup) -> Result<Strea
     while !stopped() && local_now_ns() < until {
         browser.poll(&mut events)?;
         events.clear();
-        if let Some(stream) = browser.find(text) {
-            return Ok(stream);
+        if let Some(found) = browser.find_described(text) {
+            return Ok(found);
         }
     }
     Err(format!(
@@ -757,6 +788,64 @@ fn health_change(told: &mut Health, now: Health) -> Option<String> {
     Some(line)
 }
 
+/// Lateness beyond any delay is said at most this often.
+const LATE_SAID_GAP_NS: i64 = 10_000_000_000;
+
+/// A line for `count` counted resyncs of the player since the last line,
+/// naming the rule that made the last of them and how far off the read
+/// position was, so that a run on hardware says why it jumped.
+/// One line, said with the once-a-second figures: how many resyncs since
+/// the last line, which rule made the last, and what the card's callback
+/// and the clock did in its block (`detail`, from
+/// [`paradiso_audio::ResyncDetail`]'s words).
+fn resync_line(
+    count: u64,
+    last: Option<(paradiso::playout::ResyncRule, f64)>,
+    detail: Option<&str>,
+) -> Option<String> {
+    let (rule, error_ms) = last?;
+    let why = match rule {
+        paradiso::playout::ResyncRule::Step => format!(
+            "the read position was {error_ms:+.3} ms from where the clock says, beyond 2 ms \
+             for 3 blocks in a row"
+        ),
+        paradiso::playout::ResyncRule::Jump => format!(
+            "the read position was {error_ms:+.3} ms from where the clock says, beyond 50 ms \
+             at once"
+        ),
+        paradiso::playout::ResyncRule::Asked => "the stream was re-anchored".to_string(),
+        _ => format!("{error_ms:+.3} ms off"),
+    };
+    Some(format!(
+        "Playback resynced{}: the last because {why}{}.",
+        match count {
+            1 => String::new(),
+            n => format!(" {n} times since the last line"),
+        },
+        match detail {
+            Some(detail) => format!(" ({detail})"),
+            None => String::new(),
+        }
+    ))
+}
+
+/// The most `paradiso receive --link-offset-ms` takes: three times the
+/// latest a packet was seen to run anywhere (Wi-Fi stalls of up to 640
+/// ms), and the receiver's buffer holds twice it.
+const MAX_LINK_OFFSET_MS: f64 = 2000.0;
+
+fn link_offset_ms(text: &str) -> std::result::Result<f64, String> {
+    let ms: f64 = text
+        .parse()
+        .map_err(|_| format!("{text:?} is not a number"))?;
+    if !(0.0..=MAX_LINK_OFFSET_MS).contains(&ms) {
+        return Err(format!(
+            "{ms} ms is out of range: 0 to {MAX_LINK_OFFSET_MS:.0}"
+        ));
+    }
+    Ok(ms)
+}
+
 /// The delay a recording card should move to, when packets have been
 /// running `late` frames behind the earliest and that is more than the
 /// delay allows: that much and `spare` more, up to `ceiling`. `None`
@@ -779,10 +868,25 @@ fn ptp(interface: Ipv4Addr, options: PtpOptions, seconds: Option<u64>) -> Result
             "this program"
         }
     );
-    let until = deadline(seconds);
-    while !stopped() && local_now_ns() < until {
-        std::thread::sleep(Duration::from_secs(1));
+    let until = until(seconds);
+    let (mut cursor, mut said) = (0, PtpNarration::default());
+    let mut next_status = local_now_ns() + 1_000_000_000;
+    while running(until) {
+        std::thread::sleep(Duration::from_millis(50));
+        // What happened, as it happens, then the lock it left.
+        for timed in service.events(&mut cursor) {
+            if let Some(line) = said.event(&timed.event, service.link()) {
+                println!("{line}");
+            }
+        }
         let status = service.status();
+        if let Some(line) = said.lock(status.locked()) {
+            println!("{line}");
+        }
+        if local_now_ns() < next_status {
+            continue;
+        }
+        next_status = local_now_ns() + 1_000_000_000;
         println!("{}", ptp_serve_line(&status, service.link()));
         if let (LockState::Locking, Some(a)) = (status.follower.state, status.follower.announce) {
             println!(
@@ -792,6 +896,99 @@ fn ptp(interface: Ipv4Addr, options: PtpOptions, seconds: Option<u64>) -> Result
         }
     }
     Ok(())
+}
+
+/// A signed time, in the unit that suits it: "+276.000 s", "-3.5 µs".
+fn signed_time(ns: i64) -> String {
+    let sign = if ns < 0 { "-" } else { "+" };
+    format!("{sign}{}", time_words(ns.unsigned_abs()))
+}
+
+/// A length of time, in the unit that suits it.
+fn time_words(ns: u64) -> String {
+    let ns_f = ns as f64;
+    match ns {
+        0..1_000 => format!("{ns} ns"),
+        1_000..1_000_000 => format!("{:.1} µs", ns_f / 1e3),
+        1_000_000..1_000_000_000 => format!("{:.3} ms", ns_f / 1e6),
+        _ => format!("{:.3} s", ns_f / 1e9),
+    }
+}
+
+/// What the `ptp` command says of the clock's events and lock as they
+/// happen, in lines with no time of day in them.
+#[derive(Default)]
+struct PtpNarration {
+    /// Whether this machine was serving, after the last event.
+    serving: bool,
+    /// Whether it had a time to give at the last look; `None` before the
+    /// first.
+    locked: Option<bool>,
+    /// Whether it lost its lock at some point after having one.
+    lost: bool,
+}
+
+impl PtpNarration {
+    /// The line for one event, if it gets one.
+    fn event(&mut self, event: &PtpEvent, link: LinkKind) -> Option<String> {
+        let line = match *event {
+            PtpEvent::Serving { carried_on } => {
+                self.serving = true;
+                if carried_on {
+                    "PTP: took over as grandmaster, carrying on the time it followed".to_string()
+                } else {
+                    "PTP: took over as grandmaster, serving its own time".to_string()
+                }
+            }
+            PtpEvent::Following { grandmaster } if self.serving => {
+                self.serving = false;
+                format!("PTP: yielded to {grandmaster}")
+            }
+            PtpEvent::Following { grandmaster } => format!("PTP: following {grandmaster}"),
+            PtpEvent::Locked { grandmaster } => format!("PTP: locked to {grandmaster}"),
+            PtpEvent::MasterLost { grandmaster } => format!("PTP: lost grandmaster {grandmaster}"),
+            PtpEvent::Slewing { by_ns, duration_ns } => format!(
+                "PTP: slewing from offset {} over {}",
+                signed_time(by_ns),
+                time_words(duration_ns.unsigned_abs())
+            ),
+            PtpEvent::TimeStepped { by_ns } => {
+                format!("PTP: time stepped by {}", signed_time(by_ns))
+            }
+            PtpEvent::NotServing(why) => {
+                self.serving = false;
+                format!("PTP: not serving: {}", why_not_serving(why, link))
+            }
+            PtpEvent::Resumed { slept_ns } => {
+                let then = if self.serving {
+                    "stopped serving, listening again"
+                } else {
+                    "no time until relocked"
+                };
+                self.serving = false;
+                format!(
+                    "PTP: resumed after sleeping {}; {then}",
+                    time_words(slept_ns.unsigned_abs())
+                )
+            }
+            _ => return None,
+        };
+        Some(line)
+    }
+
+    /// A line when the clock loses its time, or has one again after losing
+    /// it.
+    fn lock(&mut self, locked: bool) -> Option<String> {
+        let before = self.locked.replace(locked);
+        match (before, locked) {
+            (Some(true), false) => {
+                self.lost = true;
+                Some("PTP: lock lost".to_string())
+            }
+            (Some(false), true) if self.lost => Some("PTP: lock regained".to_string()),
+            _ => None,
+        }
+    }
 }
 
 // ----------------------------------------------------------------- receive
@@ -832,12 +1029,17 @@ fn receive(
             .next()
             .ok_or("the description holds no L16 or L24 audio stream")?)
     };
-    let stream = match source {
-        StreamSource::SdpFile(path) => first_stream(&std::fs::read_to_string(&path)?)?,
+    // Where its description came from is where it is read again, should
+    // the sender restart on a new media clock offset.
+    let (stream, described) = match source {
+        StreamSource::SdpFile(path) => (
+            first_stream(&std::fs::read_to_string(&path)?)?,
+            DescriptionSource::Fixed,
+        ),
         StreamSource::Rtsp(url) => {
             let sdp = paradiso::ravenna::describe_url(&url, Duration::from_secs(3))
                 .map_err(|error| format!("could not fetch {url}: {error}"))?;
-            first_stream(&sdp)?
+            (first_stream(&sdp)?, DescriptionSource::Rtsp { url })
         }
         StreamSource::Named(name, lookup) => find_stream(interface, &name, &lookup)?,
     };
@@ -868,7 +1070,7 @@ fn receive(
     let locked = ptp
         .as_ref()
         .is_some_and(|ptp| wait_for_lock(ptp, 15).is_some());
-    let session = ReceiveSession::start(
+    let session = ReceiveSession::start_described(
         interface,
         &stream,
         ptp.clone(),
@@ -877,6 +1079,7 @@ fn receive(
             hold_delay,
             read_behind_frames: link_offset_ms.map(ms_to_frames),
         },
+        described,
     )?;
     let stream_timed = session.stream_timed();
     match session.timing() {
@@ -903,7 +1106,18 @@ fn receive(
     // A lock that comes after all is worth a word.
     let mut awaiting_lock = stream_timed && ptp.is_some() && !locked;
 
-    let (clock, media) = (session.clock(), session.media());
+    let clock = session.clock();
+    // Read again each pass: a sender that restarts may be re-anchored on
+    // a new offset (see paradiso::anchor).
+    let mut media = session.media();
+    let mut session_events = 0u64;
+    let mut ptp_events = 0u64;
+    // Said as the `ptp` command says it (one formatter for both).
+    let mut narration = PtpNarration::default();
+    if let Some(ptp) = &ptp {
+        // What it did while locking was said, or not needed.
+        ptp.events(&mut ptp_events);
+    }
     let running_late = session.running_late();
     // The offset this loop reads the stream at, for the file and the
     // level; the sound card keeps its own (see audio::start_playback).
@@ -932,7 +1146,7 @@ fn receive(
                 None if stream_timed => LinkOffset::told(rate, ms_to_frames(STREAM_ALLOWANCE_MS)),
                 None => LinkOffset::automatic(rate, ms_to_frames(NETWORK_ALLOWANCE_MS)),
             };
-            let player = audio::start_playback(
+            let player = audio::start_playback_anchored(
                 name,
                 reader.clone(),
                 clock.clone(),
@@ -940,6 +1154,7 @@ fn receive(
                 media,
                 offset,
                 channels,
+                session.anchor(),
             )?;
             eprintln!("Playing on {}", player.description);
             Some(player)
@@ -947,7 +1162,7 @@ fn receive(
         None => None,
     };
 
-    let until = deadline(seconds);
+    let until = until(seconds);
     let mut reading = ReadCursor::default();
     let mut audio = Vec::new();
     let mut peak = 0f32;
@@ -964,7 +1179,10 @@ fn receive(
         played: player
             .as_ref()
             .map(|p| delivery_report::Played::of(&p.stats.delivery())),
-        packets: delivery_report::Packets::of(&session.counts()),
+        packets: delivery_report::Packets::of(
+            &session.counts(),
+            stream.frames_per_packet as i64 * 1_000_000_000 / stream.sample_rate.max(1) as i64,
+        ),
     };
     let mut last_totals = totals(&player);
     let mut last_gaps = 0u64;
@@ -977,6 +1195,15 @@ fn receive(
     // A clock that goes away is carried on from the last it gave.
     let mut held: Option<ClockModel> = None;
     let mut next_report = local_now_ns() + 1_000_000_000;
+    // Whether the stream may be read (see paradiso::anchor), and the frames
+    // written as silence because it could not.
+    let anchor = session.anchor();
+    let mut held_frames = 0u64;
+    // When lateness beyond any delay was last said, and the resyncs then.
+    let mut late_said: Option<i64> = None;
+    let mut resyncs_said = 0u64;
+    // Why the session ended by itself, if it did.
+    let mut ended = None;
 
     // A card in the sound server that programs record from. It runs when
     // this loop says so: one cycle each time a cycle's worth of the
@@ -1007,11 +1234,31 @@ fn receive(
     let mut card_delay = link_offset;
     let card_delay_grows = stream_timed && link_offset_ms.is_none();
 
-    while !stopped() && local_now_ns() < until {
+    while running(until) {
         // Every pass (at most a few ms apart), not once a second: the log
         // of runs holds 64.
         if let Some(watch) = &mut dropouts {
             watch.drain(|line| eprintln!("{line}"));
+        }
+        for event in session.events(&mut session_events) {
+            eprintln!("{event}");
+        }
+        if let Some(ptp) = &ptp {
+            for timed in ptp.events(&mut ptp_events) {
+                if let Some(line) = narration.event(&timed.event, ptp.link()) {
+                    eprintln!("{line}");
+                }
+            }
+        }
+        if let Some(reason) = session.ended() {
+            ended = Some(reason);
+            break;
+        }
+        let now_media = session.media();
+        if now_media.offset != media.offset {
+            // Re-anchored: the card's cycles are timed afresh.
+            media = now_media;
+            cycle_due = None;
         }
         let current = clock.clock();
         held = current.or(held);
@@ -1067,7 +1314,14 @@ fn receive(
         let now = local_now_ns();
         if let Some((from, frames)) = block {
             audio.resize(frames * channels, 0.0);
-            reader.read(from, &mut audio);
+            if anchor.read().playing {
+                reader.read(from, &mut audio);
+            } else {
+                // Held: the timestamps cannot be read with the offset in
+                // use, so nothing is read with it.
+                audio.fill(0.0);
+                held_frames += frames as u64;
+            }
             peak = audio.iter().fold(peak, |p, s| p.max(s.abs()));
             if let Some(card) = &mut card {
                 card.put(&audio);
@@ -1138,6 +1392,29 @@ fn receive(
             let card = match &player {
                 Some(player) => {
                     let (ppm, error_ms, resyncs) = player.stats.read();
+                    if resyncs > resyncs_said {
+                        let detail = player.stats.last_resync_detail();
+                        let words = detail.map(|d| d.to_string());
+                        if let Some(line) = resync_line(
+                            resyncs - resyncs_said,
+                            detail.map(|d| (d.rule, d.error_ms)),
+                            words.as_deref(),
+                        ) {
+                            eprintln!("{line}");
+                        }
+                        resyncs_said = resyncs;
+                    }
+                    if let Some(ms) = player.stats.take_late_beyond_ms() {
+                        if late_said.is_none_or(|at| now - at >= LATE_SAID_GAP_NS) {
+                            late_said = Some(now);
+                            eprintln!(
+                                "warning: audio is arriving {ms:.0} ms late, beyond the {} ms \
+                                 the delay can cover: it plays as silence (counted as packets \
+                                 late).",
+                                paradiso::playout::MAX_OFFSET_MS
+                            );
+                        }
+                    }
                     let margin = match player.stats.take_margin_ms() {
                         Some(ms) if ms < 0.0 => format!("{ms:+.1} ms (audio arrived late)"),
                         Some(ms) => format!("{ms:+.1} ms"),
@@ -1205,12 +1482,19 @@ fn receive(
 
     let stats = session.stats();
     eprintln!(
-        "Done: {} packets, {} lost, {} too late, {} reordered; {:.1} s of audio{}.",
+        "Done: {} packets, {} lost, {} too late, {} reordered; {:.1} s of audio{}{}.",
         stats.packets,
         stats.lost,
         stats.too_late,
         stats.reordered,
         frames_written as f64 / rate as f64,
+        match held_frames {
+            0 => String::new(),
+            held => format!(
+                " ({:.1} s of it silence, waiting for the stream's description)",
+                held as f64 / rate as f64
+            ),
+        },
         match &wav_path {
             Some(path) => format!(" written to {}", path.display()),
             None => String::new(),
@@ -1241,7 +1525,10 @@ fn receive(
     if let Some(wav) = wav {
         wav.finish()?;
     }
-    Ok(())
+    match ended {
+        Some(reason) => Err(format!("stopped receiving: {reason}").into()),
+        None => Ok(()),
+    }
 }
 
 // -------------------------------------------------------------------- send
@@ -1398,7 +1685,7 @@ fn send(
         }
     };
 
-    let until = deadline(seconds);
+    let until = until(seconds);
     if !paradiso::realtime::promote_current_thread(1_000_000, 100_000) {
         eprintln!("Real-time scheduling was refused; packet timing will be looser.");
     }
@@ -1406,16 +1693,24 @@ fn send(
     let (mut resyncs, mut worst_late) = (0u64, 0i64);
     let (mut late_sum, mut late_count, mut over_quarter) = (0i64, 0u32, 0u32);
     let mut failed = 0u64;
+    let mut holds = Holds::default();
 
-    while !stopped() && local_now_ns() < until {
+    while running(until) {
         let source: &mut dyn PacketSource = match &mut feeding {
             Feeding::Tone(tone) => tone,
             Feeding::Input(input) => &mut input.source,
             Feeding::Card(card) => card,
         };
+        let held_before = session.held();
         let sent = session.send_next(source);
+        // A call that held after a sleep is not a resync: counted apart.
+        let holding = session.held() > held_before;
+        let why_waiting = || ptp.as_ref().and_then(|ptp| still_waiting_why(ptp));
+        if let Some(line) = holds.after(holding, session.held(), local_now_ns(), why_waiting) {
+            eprintln!("{line}");
+        }
         if sent.resynced {
-            resyncs += 1;
+            resyncs += !holding as u64;
             continue;
         }
         failed += sent.failed as u64;
@@ -1476,10 +1771,11 @@ fn send(
                 Feeding::Tone(_) => String::new(),
             };
             println!(
-                "{clock} | {} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over 0.25 ms | resyncs {resyncs}{input}{}",
+                "{clock} | {} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over 0.25 ms | resyncs {resyncs}{}{input}{}",
                 session.sent(),
                 late_sum as f64 / late_count.max(1) as f64 / 1e6,
                 worst_late as f64 / 1e6,
+                held_status(session.held()),
                 failed_status(failed)
             );
             worst_late = 0;
@@ -1501,6 +1797,93 @@ fn send(
             .into());
     }
     Ok(())
+}
+
+/// What the status line adds once a send has held after a sleep: nothing
+/// before, then the packet times held so far.
+fn held_status(held: u64) -> String {
+    match held {
+        0 => String::new(),
+        n => format!(" | held {n} after sleeps"),
+    }
+}
+
+/// Why a send holding after a sleep may wait for good: the clock service
+/// has not acted on the sleep (its threads have stopped), or no master is
+/// heard and this machine may not serve. `None` otherwise.
+fn still_waiting_why(ptp: &PtpService) -> Option<String> {
+    let status = ptp.status();
+    if status.resumes < paradiso::sleep::monitor().sleeps() {
+        return Some(
+            "the PTP clock service has not acted on the sleep: its threads may have stopped"
+                .to_string(),
+        );
+    }
+    if status.follower.state != LockState::NoMaster {
+        return None;
+    }
+    let why = status.not_serving?;
+    Some(format!(
+        "no PTP master heard since the machine slept, and this machine does not serve ({})",
+        why_not_serving(why, ptp.link())
+    ))
+}
+
+/// After this long holding, a send says if it may be waiting for good.
+const HOLD_SAY_AFTER_NS: i64 = 10_000_000_000;
+/// And says it again at most this often.
+const HOLD_SAY_EVERY_NS: i64 = 60_000_000_000;
+
+/// What the `send` command says of holds after a sleep.
+#[derive(Default)]
+struct Holds {
+    /// When the hold under way began, and the count of holds before it.
+    since: Option<(i64, u64)>,
+    /// When it last said it was still waiting.
+    said: Option<i64>,
+}
+
+impl Holds {
+    /// The line, if any, for a call that held (`holding`) or did not, with
+    /// [`SendSession::held`] now `held` at local time `now`. `why_waiting`
+    /// is asked only when a long hold may say why it waits on.
+    fn after(
+        &mut self,
+        holding: bool,
+        held: u64,
+        now: i64,
+        why_waiting: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
+        match (holding, self.since) {
+            (true, None) => {
+                self.since = Some((now, held.saturating_sub(1)));
+                self.said = None;
+                Some("Holding after the machine slept: waiting for PTP.".to_string())
+            }
+            (true, Some((since, _))) => {
+                let long = now - since >= HOLD_SAY_AFTER_NS;
+                let due = self.said.is_none_or(|said| now - said >= HOLD_SAY_EVERY_NS);
+                if !(long && due) {
+                    return None;
+                }
+                let why = why_waiting()?;
+                self.said = Some(now);
+                Some(format!(
+                    "Still holding after {:.0} s: {why}.",
+                    (now - since) as f64 / 1e9
+                ))
+            }
+            (false, Some((since, before))) => {
+                self.since = None;
+                Some(format!(
+                    "Sending again: PTP has a time after the sleep (held {} packets, {:.1} s).",
+                    held - before,
+                    (now - since) as f64 / 1e9
+                ))
+            }
+            (false, None) => None,
+        }
+    }
 }
 
 /// What the status line adds once packets have failed to send: nothing
@@ -1542,6 +1925,117 @@ mod tests {
             session: name.to_string(),
             address: Ipv4Addr::new(192, 0, 2, last),
         }
+    }
+
+    #[test]
+    fn a_hold_after_a_sleep_is_said_when_it_begins_while_it_lasts_and_when_it_ends() {
+        const S: i64 = 1_000_000_000;
+        let mut holds = Holds::default();
+        let none = || -> Option<String> { panic!("not asked") };
+        assert_eq!(holds.after(false, 0, 0, none), None);
+        assert_eq!(
+            holds.after(true, 1, S, none).as_deref(),
+            Some("Holding after the machine slept: waiting for PTP.")
+        );
+        assert_eq!(holds.after(true, 2, 2 * S, none), None);
+        // A master comes back, or this machine may serve: nothing more.
+        assert_eq!(holds.after(true, 3, 12 * S, || None), None);
+        let why = || Some("no PTP master heard".to_string());
+        let still = "Still holding after 12 s: no PTP master heard.";
+        assert_eq!(holds.after(true, 4, 13 * S, why).as_deref(), Some(still));
+        // At most once a minute.
+        for t in 14..73 {
+            assert_eq!(holds.after(true, 5, t * S, why), None);
+        }
+        assert!(holds.after(true, 6, 73 * S, why).is_some());
+        assert_eq!(
+            holds.after(false, 7_000, 80 * S, none).as_deref(),
+            Some("Sending again: PTP has a time after the sleep (held 7000 packets, 79.0 s).")
+        );
+        assert_eq!(holds.after(false, 7_000, 81 * S, none), None);
+        assert_eq!(held_status(0), "");
+        assert_eq!(held_status(7_000), " | held 7000 after sleeps");
+    }
+
+    #[test]
+    fn times_are_said_in_a_unit_that_suits_them() {
+        assert_eq!(signed_time(0), "+0 ns");
+        assert_eq!(signed_time(-3_540), "-3.5 µs");
+        assert_eq!(signed_time(2_751), "+2.8 µs");
+        assert_eq!(signed_time(-100_000_000), "-100.000 ms");
+        assert_eq!(signed_time(276_000_000_000), "+276.000 s");
+        assert_eq!(time_words(35_400_000), "35.400 ms");
+        assert_eq!(signed_time(i64::MIN), "-9223372036.855 s");
+    }
+
+    #[test]
+    fn the_ptp_command_says_each_event_as_it_happens() {
+        let gm = ClockIdentity([0x10; 8]);
+        let link = LinkKind::Wired;
+        let mut said = PtpNarration::default();
+        let mut lines = Vec::new();
+        let mut say = |said: &mut PtpNarration, event: PtpEvent| {
+            lines.extend(said.event(&event, link));
+        };
+        say(&mut said, PtpEvent::Serving { carried_on: false });
+        say(&mut said, PtpEvent::Following { grandmaster: gm });
+        say(
+            &mut said,
+            PtpEvent::Slewing {
+                by_ns: -3_540,
+                duration_ns: 35_400_000,
+            },
+        );
+        say(&mut said, PtpEvent::Locked { grandmaster: gm });
+        say(&mut said, PtpEvent::MasterLost { grandmaster: gm });
+        say(&mut said, PtpEvent::Serving { carried_on: true });
+        say(
+            &mut said,
+            PtpEvent::Resumed {
+                slept_ns: 276_000_000_000,
+            },
+        );
+        say(
+            &mut said,
+            PtpEvent::TimeStepped {
+                by_ns: 276_000_000_000,
+            },
+        );
+        say(&mut said, PtpEvent::Following { grandmaster: gm });
+        assert_eq!(
+            lines,
+            [
+                "PTP: took over as grandmaster, serving its own time",
+                "PTP: yielded to 10-10-10-10-10-10-10-10",
+                "PTP: slewing from offset -3.5 µs over 35.400 ms",
+                "PTP: locked to 10-10-10-10-10-10-10-10",
+                "PTP: lost grandmaster 10-10-10-10-10-10-10-10",
+                "PTP: took over as grandmaster, carrying on the time it followed",
+                "PTP: resumed after sleeping 276.000 s; stopped serving, listening again",
+                "PTP: time stepped by +276.000 s",
+                "PTP: following 10-10-10-10-10-10-10-10",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lost_lock_is_said_and_so_is_its_return() {
+        let mut said = PtpNarration::default();
+        // Not locked at first is no loss.
+        assert_eq!(said.lock(false), None);
+        assert_eq!(said.lock(true), None);
+        assert_eq!(said.lock(true), None);
+        assert_eq!(said.lock(false).as_deref(), Some("PTP: lock lost"));
+        assert_eq!(said.lock(false), None);
+        assert_eq!(said.lock(true).as_deref(), Some("PTP: lock regained"));
+    }
+
+    #[test]
+    fn seconds_count_real_time() {
+        let end = until(Some(2));
+        let left = end - through_sleep_ns();
+        assert!(left > 1_900_000_000 && left <= 2_000_000_000, "{left}");
+        assert_eq!(until(None), i64::MAX);
     }
 
     #[test]
@@ -1774,6 +2268,52 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("No packets have arrived"), "{}", lines[0]);
         assert!(!lines[0].contains("after"), "{}", lines[0]);
+    }
+
+    #[test]
+    fn a_resync_says_which_rule_made_it() {
+        use paradiso::playout::ResyncRule;
+        assert_eq!(resync_line(1, None, None), None);
+        let line = resync_line(1, Some((ResyncRule::Step, 2.5)), None).unwrap();
+        assert_eq!(
+            line,
+            "Playback resynced: the last because the read position was +2.500 ms from where \
+             the clock says, beyond 2 ms for 3 blocks in a row."
+        );
+        let line = resync_line(3, Some((ResyncRule::Jump, -80.0)), None).unwrap();
+        assert!(line.starts_with("Playback resynced 3 times since the last line"));
+        assert!(line.contains("-80.000 ms") && line.contains("beyond 50 ms at once"));
+        let line = resync_line(1, Some((ResyncRule::Asked, 0.0)), None).unwrap();
+        assert!(line.contains("re-anchored"));
+        // With what the callback and the clock did.
+        let line = resync_line(
+            1,
+            Some((ResyncRule::Jump, 80.0)),
+            Some("ahead 10.667 ms; callback +0.000 ms against its frames; clock model unchanged"),
+        )
+        .unwrap();
+        assert!(
+            line.ends_with(
+                "beyond 50 ms at once (ahead 10.667 ms; callback +0.000 ms against its frames; \
+                 clock model unchanged)."
+            ),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn the_link_offset_given_to_receive_is_bounded() {
+        assert_eq!(link_offset_ms("1500"), Ok(1500.0));
+        assert_eq!(link_offset_ms("0"), Ok(0.0));
+        assert!(link_offset_ms("2001").unwrap_err().contains("0 to 2000"));
+        assert!(link_offset_ms("-1").is_err());
+        assert!(link_offset_ms("soon").is_err());
+        assert!(
+            Cli::try_parse_from(["paradiso", "receive", "x", "--link-offset-ms", "5000"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["paradiso", "receive", "x", "--link-offset-ms", "1500"]).is_ok()
+        );
     }
 
     #[test]

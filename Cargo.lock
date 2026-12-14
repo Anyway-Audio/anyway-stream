@@ -783,6 +783,7 @@ version = "0.1.0-alpha.4"
 dependencies = [
  "if-addrs",
  "libc",
+ "paradiso-dns",
  "paradiso-proto",
  "socket2",
 ]
@@ -793,6 +794,17 @@ version = "0.1.0-alpha.4"
 dependencies = [
  "cpal",
  "paradiso",
+]
+
+[[package]]
+name = "paradiso-bench"
+version = "0.1.0-alpha.4"
+dependencies = [
+ "clap",
+ "ctrlc",
+ "libc",
+ "paradiso",
+ "socket2",
 ]
 
 [[package]]
@@ -833,7 +845,12 @@ dependencies = [
 
 [[package]]
 name = "paradiso-dns"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
+dependencies = [
+ "if-addrs",
+ "libc",
+ "socket2",
+]
 
 [[package]]
 name = "paradiso-proto"

@@ -2,3 +2,5 @@ target/
 .DS_Store
 .superpowers/
 *.wav
+# paradiso-bench reports hold addresses and clock identities.
+paradiso-bench-report*.txt

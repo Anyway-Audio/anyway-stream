@@ -20,8 +20,9 @@ use crate::proto::ptp::ClockIdentity;
 use crate::proto::rtp::HEADER_LEN as RTP_HEADER_LEN;
 use crate::proto::sap;
 use crate::proto::sdp::{RefClock, StreamInfo};
-use crate::ptp_service::PtpService;
+use crate::ptp_service::{PtpService, StatusSnapshot};
 use crate::sender::Packetizer;
+use crate::sleep::{self, SleepCursor};
 
 /// The rate streams are sent at.
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -32,6 +33,92 @@ const SAP_INTERVAL_NS: i64 = 30_000_000_000;
 /// Announce often at first so a listener finds the stream quickly.
 const SAP_BURST_S: [i64; 5] = [1, 2, 4, 8, 16];
 const RESYNC_NS: i64 = 100_000_000;
+/// One packet's time, which a call that holds waits.
+const PACKET_NS: i64 = FRAMES * 1_000_000_000 / SAMPLE_RATE as i64;
+
+/// What [`SendSession::send_next`] does about a sleep of the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    /// Nothing to do: send as usual.
+    Send,
+    /// The machine slept and the clock service has not acted on it and
+    /// relocked yet: send nothing.
+    Hold,
+    /// The service has a time again, given after the sleep: take it and
+    /// time the stream afresh from it.
+    Reanchor,
+    /// Free-running: the machine slept this long; move the model on by it.
+    Reseed(i64),
+}
+
+/// A sleep a session timed by PTP is holding for: the record's count of
+/// sleeps the service must have acted on.
+#[derive(Debug, Clone, Copy)]
+struct Hold {
+    sleeps: u64,
+}
+
+/// Decides [`Gate`] from what the session saw of the process's record of
+/// sleeps and what the clock service's snapshot says, call by call. Pure.
+///
+/// A session timed by PTP holds from the sleep it saw until the service
+/// has acted on that same sleep ([`StatusSnapshot::resumes`] has reached
+/// the record's count) and is locked again, so at a time given after it
+/// (the service gives none from the pass that acts on a sleep until it has
+/// a new one). Nothing else ends a hold: a service locked below that count
+/// has run no pass since the wake, so its snapshot and time are from
+/// before the sleep, however long that lasts. The service and the session
+/// read one record, so they cannot disagree on whether there was a sleep.
+#[derive(Debug, Clone, Copy, Default)]
+struct ResumeGate {
+    holding: Option<Hold>,
+    /// Calls that held, each a packet's time.
+    held: u64,
+    /// Sleeps acted on.
+    resumes: u64,
+}
+
+impl ResumeGate {
+    /// `sign`: a sleep the session saw this call, as
+    /// the record's count up to it and how long it was. `timed`: whether a
+    /// PTP service times the stream. `status`: its snapshot, `None` if a
+    /// write was under way or there is no service. `has_time`: whether its
+    /// time, read after the snapshot, was there to take.
+    fn step(
+        &mut self,
+        sign: Option<(u64, i64)>,
+        timed: bool,
+        status: Option<StatusSnapshot>,
+        has_time: bool,
+    ) -> Gate {
+        if !timed {
+            return match sign {
+                Some((_, slept)) => {
+                    self.resumes += 1;
+                    Gate::Reseed(slept)
+                }
+                None => Gate::Send,
+            };
+        }
+        if let Some((sleeps, _)) = sign {
+            if self.holding.is_none() {
+                self.resumes += 1;
+            }
+            // Another sleep while holding: wait for that one too.
+            self.holding = Some(Hold { sleeps });
+        }
+        let Some(hold) = self.holding else {
+            return Gate::Send;
+        };
+        let acted = status.is_some_and(|status| status.locked && status.resumes >= hold.sleeps);
+        if acted && has_time {
+            self.holding = None;
+            return Gate::Reanchor;
+        }
+        self.held += 1;
+        Gate::Hold
+    }
+}
 
 /// The multicast address a stream is sent to when none is given: in the
 /// range Dante devices accept (239.69.x.x), and settled by the sender's
@@ -263,8 +350,12 @@ fn chosen_session_id(
 pub struct Sent {
     /// How long after it was due the packet left.
     pub late_ns: i64,
-    /// This machine stalled, or the clock stepped: nothing was sent, and
-    /// the next packet rejoins the present.
+    /// Nothing was sent, and the next packet sent rejoins the present:
+    /// this machine stalled, or the clock stepped, or the machine slept
+    /// (the packet timed before it was kept back), or the session is
+    /// holding after a sleep until its clock has a time again. Each call
+    /// that holds also adds one to [SendSession::held], which tells holds
+    /// apart from resyncs.
     pub resynced: bool,
     /// The clock service follows another grandmaster now; the stream's
     /// description names it and has been announced again.
@@ -530,10 +621,21 @@ pub struct SendSession {
     samples: Vec<f32>,
     packet: Vec<u8>,
     withdrawn: bool,
+    /// Its place in the record of sleeps its clock service reads (the
+    /// process's), so the two agree on whether the machine slept.
+    sleeps: SleepCursor,
+    /// Waits until a local time: [`net::sleep_until`], but in tests.
+    wait: fn(i64),
+    /// What to do about it.
+    gate: ResumeGate,
     /// The announcement intervals are divided by this:
     /// 1 but in tests (see [SendSession::set_time_scale_for_tests]).
     time_scale: i64,
     announced: u64,
+    /// Packets still to be dropped for a test (see
+    /// [`SendSession::drop_next_packet_for_tests`]).
+    #[cfg(feature = "test-hooks")]
+    drop_for_tests: u32,
 }
 
 impl SendSession {
@@ -609,6 +711,10 @@ impl SendSession {
         );
         let packet_bytes = RTP_HEADER_LEN
             + FRAMES as usize * config.channels as usize * stream.encoding.bytes_per_sample();
+        let sleeps = ptp
+            .as_ref()
+            .map_or_else(sleep::monitor, |ptp| ptp.sleep_monitor())
+            .cursor();
         Ok(SendSession {
             announcement: Announcement::new(interface, stream),
             announced_version,
@@ -630,8 +736,13 @@ impl SendSession {
             samples: vec![0f32; FRAMES as usize * config.channels as usize],
             packet: Vec::with_capacity(packet_bytes),
             withdrawn: false,
+            sleeps,
+            wait: net::sleep_until,
+            gate: ResumeGate::default(),
             time_scale: 1,
             announced: 0,
+            #[cfg(feature = "test-hooks")]
+            drop_for_tests: 0,
         })
     }
 
@@ -653,6 +764,35 @@ impl SendSession {
         self.sent
     }
 
+    /// How many calls of [SendSession::send_next] sent nothing because the
+    /// machine had slept and the clock had no newer time yet: each waits
+    /// one packet's time (1 ms), so this is about the packets not sent.
+    pub fn held(&self) -> u64 {
+        self.gate.held
+    }
+
+    /// For tests only, behind the `test-hooks` feature, not a stable
+    /// interface: `send_next` waits for a packet's time with `wait`
+    /// instead of [`net::sleep_until`] (which `wait` should call), so a
+    /// test can make the machine "sleep" during that wait.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn set_wait_for_test(&mut self, wait: fn(i64)) {
+        self.wait = wait;
+    }
+
+    #[cfg(test)]
+    fn set_monitor_for_test(&mut self, monitor: &'static sleep::SleepMonitor) {
+        self.sleeps = monitor.cursor();
+    }
+
+    /// How many sleeps of the machine the session has acted on: held
+    /// until the clock had a time again (timed by PTP), or moved its
+    /// time on by the sleep (free-running).
+    pub fn resumes(&self) -> u64 {
+        self.gate.resumes
+    }
+
     /// How many announcements of the stream have been sent, grandmaster
     /// changes and repeats included; a withdrawal is not one.
     pub fn announced(&self) -> u64 {
@@ -667,6 +807,45 @@ impl SendSession {
     #[doc(hidden)]
     pub fn set_time_scale_for_tests(&mut self, scale: u32) {
         self.time_scale = scale.clamp(1, 1_000) as i64;
+    }
+
+    /// For tests only, behind the `test-hooks` feature, not a stable
+    /// interface: the next packet [`SendSession::send_next`] sends is built,
+    /// timed and counted in [`SendSession::sent`] as usual, and then not
+    /// handed to the network, as if the network had lost it. Called twice,
+    /// the next two are dropped. For a test of what a receiver makes of a
+    /// lost packet; nothing else changes.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn drop_next_packet_for_tests(&mut self) {
+        self.drop_for_tests = self.drop_for_tests.saturating_add(1);
+    }
+
+    /// Whether to drop this packet for a test: never without `test-hooks`.
+    #[cfg(feature = "test-hooks")]
+    fn dropped_for_tests(&mut self) -> bool {
+        let drop = self.drop_for_tests > 0;
+        self.drop_for_tests = self.drop_for_tests.saturating_sub(1);
+        drop
+    }
+
+    #[cfg(not(feature = "test-hooks"))]
+    fn dropped_for_tests(&mut self) -> bool {
+        false
+    }
+
+    /// A sleep the session has not seen yet: the record's count up to it,
+    /// and how long.
+    fn sleep_sign(&mut self) -> Option<(u64, i64)> {
+        let slept = self.sleeps.check()?;
+        Some((self.sleeps.seen(), slept))
+    }
+
+    /// Free-running after a sleep: the time carries on as if its clock had
+    /// run through it, and the stream is timed afresh.
+    fn reseed(&mut self, slept: i64) {
+        self.model.ptp_ref = self.model.ptp_ref.saturating_add(slept);
+        self.frame = None;
     }
 
     fn next_packet(&self, now: i64) -> i64 {
@@ -708,8 +887,35 @@ impl SendSession {
     ///   the packet's time: `clock_nanosleep` or `nanosleep`, in naps that
     ///   keep the processor out of its slow sleep states (see
     ///   [`net::sleep_until`]), so several a packet on a machine that has
-    ///   such states. Reading the time (`clock_gettime`) goes through the
-    ///   vDSO on Linux, without entering the kernel.
+    ///   such states. Reading the time (`clock_gettime`, of the local
+    ///   clock and, to notice a sleep, of `CLOCK_BOOTTIME` on Linux or
+    ///   `CLOCK_MONOTONIC_RAW` on macOS: see [`crate::sleep::slept_ns`])
+    ///   goes through the vDSO on Linux, without entering the kernel.
+    ///
+    /// **After the machine sleeps** the local clock has stopped while the
+    /// network's time ran on, so the model held is behind by the sleep.
+    /// The session reads the same record of sleeps as its clock service
+    /// ([`crate::sleep::monitor`]), at the start of each call and again as
+    /// the last thing before the packet leaves (a sleep almost always
+    /// falls in the wait for the packet's time, whose clock stopped), so
+    /// no packet timed before a sleep leaves after it:
+    /// * timed by PTP, it sends nothing until the service has acted on that
+    ///   sleep ([`StatusSnapshot::resumes`]) and is locked again, so at a
+    ///   time given after it ([`crate::ordinary_clock::PtpEvent::Resumed`]),
+    ///   then times the stream afresh from that time, as after a step. Each
+    ///   call meanwhile waits one packet's time and returns `resynced`; they
+    ///   are counted by [SendSession::held]. Nothing else ends the hold:
+    ///   a service locked but not yet acting on the sleep has run no pass
+    ///   since the wake and still has the time from before it. If the
+    ///   service never has a time again (its master is gone and it
+    ///   may not serve), it holds for good: better than sending a stream
+    ///   stamped minutes off;
+    /// * free-running, its time moves on by the sleep and the stream is
+    ///   timed afresh from it, so it stays on the system clock's time
+    ///   it started on (to the accuracy of the sleep's measure). The
+    ///   description does not change.
+    ///
+    /// [SendSession::resumes] counts both. Holding allocates nothing.
     ///
     /// What is not guaranteed: how long `sendto` and the sleep take, and
     /// the system's scheduling of the thread (see [`crate::realtime`] for
@@ -720,8 +926,42 @@ impl SendSession {
     /// to read the processor's sleep states from `/sys` (Linux); the
     /// calls after it do not.
     pub fn send_next(&mut self, source: &mut dyn PacketSource) -> Sent {
-        if let Some(locked) = self.ptp.as_ref().and_then(|ptp| ptp.try_clock()).flatten() {
-            self.model = locked; // otherwise hold the last model
+        let resynced = Sent {
+            late_ns: 0,
+            resynced: true,
+            grandmaster_changed: false,
+            failed: false,
+        };
+        // The status before the time: a time read after a status is from
+        // that pass or a later one.
+        let sign = self.sleep_sign();
+        let status = self.ptp.as_ref().and_then(|ptp| ptp.try_status_snapshot());
+        let locked = self.ptp.as_ref().and_then(|ptp| ptp.try_clock()).flatten();
+        match self
+            .gate
+            .step(sign, self.ptp.is_some(), status, locked.is_some())
+        {
+            Gate::Send => {
+                if let Some(locked) = locked {
+                    self.model = locked; // otherwise hold the last model
+                }
+            }
+            Gate::Hold => {
+                (self.wait)(local_now_ns() + PACKET_NS);
+                return resynced;
+            }
+            Gate::Reanchor => {
+                // Timed afresh from the new time, as after a step.
+                if let Some(locked) = locked {
+                    self.model = locked; // there always is one here
+                }
+                self.frame = None;
+                return resynced;
+            }
+            Gate::Reseed(slept) => {
+                self.reseed(slept);
+                return resynced;
+            }
         }
         let frame = match self.frame {
             Some(frame) => frame,
@@ -740,7 +980,7 @@ impl SendSession {
                 failed: false,
             };
         }
-        net::sleep_until(due);
+        (self.wait)(due);
         let late_ns = local_now_ns() - due;
 
         let first_frame = source.fill(frame, &self.model, &self.media, &mut self.samples);
@@ -749,7 +989,18 @@ impl SendSession {
             &self.samples,
             &mut self.packet,
         );
-        let failed = self.socket.send_to(&self.packet, self.to).is_err();
+        // The last thing before the packet leaves: a sleep almost always
+        // falls in the wait above (its clock stopped), or in the source's
+        // fill, and then this packet is stamped from before it.
+        if let Some(sign) = self.sleep_sign() {
+            match self.gate.step(Some(sign), self.ptp.is_some(), None, false) {
+                Gate::Reseed(slept) => self.reseed(slept),
+                _ => self.frame = None,
+            }
+            return resynced;
+        }
+        let failed =
+            !self.dropped_for_tests() && self.socket.send_to(&self.packet, self.to).is_err();
         if !failed {
             self.sent += 1;
         }
@@ -845,10 +1096,220 @@ impl Drop for SendSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn snapshot(locked: bool, generation: u64, resumes: u64) -> Option<StatusSnapshot> {
+        Some(StatusSnapshot {
+            grandmaster: Some(ClockIdentity([7; 8])),
+            domain: 0,
+            locked,
+            serving: false,
+            generation,
+            resumes,
+        })
+    }
+
+    const MS: i64 = 1_000_000;
+
+    #[test]
+    fn a_sleep_holds_through_the_stale_window_until_the_service_acted_and_relocked() {
+        let mut gate = ResumeGate::default();
+        let step =
+            |gate: &mut ResumeGate, sign, status, has_time| gate.step(sign, true, status, has_time);
+        for _ in 0..10 {
+            assert_eq!(
+                step(&mut gate, None, snapshot(true, 3, 0), true),
+                Gate::Send
+            );
+        }
+        // Woken: the session saw sleep 1 first; the service still says
+        // locked, with the old time, and has not acted.
+        let sign = Some((1, 276_000 * MS));
+        assert_eq!(
+            step(&mut gate, sign, snapshot(true, 3, 0), true),
+            Gate::Hold
+        );
+        assert_eq!(
+            step(&mut gate, None, snapshot(true, 3, 0), true),
+            Gate::Hold
+        );
+        // It acted: not locked.
+        for _ in 0..900 {
+            assert_eq!(
+                step(&mut gate, None, snapshot(false, 3, 1), false),
+                Gate::Hold
+            );
+        }
+        // A write under way, or a time not there to take: still holding.
+        assert_eq!(step(&mut gate, None, None, true), Gate::Hold);
+        assert_eq!(
+            step(&mut gate, None, snapshot(true, 4, 1), false),
+            Gate::Hold
+        );
+        // Relocked after acting on that sleep.
+        assert_eq!(
+            step(&mut gate, None, snapshot(true, 4, 1), true),
+            Gate::Reanchor
+        );
+        assert_eq!(
+            step(&mut gate, None, snapshot(true, 4, 1), true),
+            Gate::Send
+        );
+        assert_eq!((gate.held, gate.resumes), (904, 1));
+    }
+
+    #[test]
+    fn a_service_that_already_acted_and_relocked_is_taken_at_once() {
+        let mut gate = ResumeGate::default();
+        assert_eq!(
+            gate.step(None, true, snapshot(true, 2, 4), true),
+            Gate::Send
+        );
+        assert_eq!(
+            gate.step(Some((5, 5_000 * MS)), true, snapshot(true, 3, 5), true),
+            Gate::Reanchor
+        );
+        assert_eq!(gate.held, 0);
+    }
+
+    #[test]
+    fn a_higher_generation_alone_does_not_release() {
+        // Locked at a newer generation, but from a step before the service
+        // acted on this sleep: still the old time.
+        let mut gate = ResumeGate::default();
+        assert_eq!(
+            gate.step(Some((2, 60 * MS)), true, snapshot(true, 9, 1), true),
+            Gate::Hold
+        );
+        assert_eq!(
+            gate.step(None, true, snapshot(true, 10, 1), true),
+            Gate::Hold
+        );
+        assert_eq!(
+            gate.step(None, true, snapshot(true, 11, 2), true),
+            Gate::Reanchor
+        );
+    }
+
+    #[test]
+    fn a_session_holds_for_as_long_as_the_service_has_not_acted_on_the_sleep() {
+        // Locked and with a time, but its resumes below the sleep's count:
+        // the service has run no pass since the wake, so that snapshot and
+        // time are from before the sleep. However long that lasts (its
+        // threads stalled, or dead), the session sends nothing on it.
+        let mut gate = ResumeGate::default();
+        assert_eq!(
+            gate.step(Some((3, 60 * MS)), true, snapshot(true, 0, 2), true),
+            Gate::Hold
+        );
+        // A packet's time each, 100,000 calls: 100 s.
+        for _ in 0..100_000 {
+            assert_eq!(
+                gate.step(None, true, snapshot(true, 0, 2), true),
+                Gate::Hold
+            );
+        }
+        assert_eq!((gate.held, gate.resumes), (100_001, 1));
+        // Acted on, relocked: then it goes on.
+        assert_eq!(
+            gate.step(None, true, snapshot(true, 1, 3), true),
+            Gate::Reanchor
+        );
+    }
+
+    #[test]
+    fn a_second_sleep_while_holding_is_waited_for_too() {
+        let mut gate = ResumeGate::default();
+        gate.step(Some((1, 60 * MS)), true, snapshot(false, 0, 1), false);
+        assert_eq!(
+            gate.step(Some((2, 3_000 * MS)), true, snapshot(true, 1, 1), true),
+            Gate::Hold
+        );
+        assert_eq!(
+            gate.step(None, true, snapshot(true, 2, 2), true),
+            Gate::Reanchor
+        );
+        assert_eq!(gate.resumes, 1);
+    }
+
+    #[test]
+    fn a_lost_lock_alone_is_no_sleep_and_does_not_hold() {
+        // As before: the last model is kept and sending goes on.
+        let mut gate = ResumeGate::default();
+        assert_eq!(
+            gate.step(None, true, snapshot(true, 0, 0), true),
+            Gate::Send
+        );
+        assert_eq!(
+            gate.step(None, true, snapshot(false, 0, 0), false),
+            Gate::Send
+        );
+        assert_eq!(
+            gate.step(None, true, snapshot(true, 1, 0), true),
+            Gate::Send
+        );
+    }
+
+    #[test]
+    fn a_free_running_session_moves_its_time_on_once_per_sleep() {
+        let mut gate = ResumeGate::default();
+        assert_eq!(gate.step(None, false, None, false), Gate::Send);
+        assert_eq!(
+            gate.step(Some((1, 276_000 * MS)), false, None, false),
+            Gate::Reseed(276_000 * MS)
+        );
+        assert_eq!(gate.step(None, false, None, false), Gate::Send);
+        assert_eq!((gate.held, gate.resumes), (0, 1));
+    }
+
+    /// The record of sleeps of the test below, and whether its next wait
+    /// "sleeps".
+    static SLEEPS_IN_WAIT: sleep::SleepMonitor = sleep::SleepMonitor::new();
+    static SLEEP_IN_NEXT_WAIT: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    fn waiting_and_sleeping(until: i64) {
+        net::sleep_until(until);
+        if SLEEP_IN_NEXT_WAIT.swap(false, Ordering::SeqCst) {
+            SLEEPS_IN_WAIT.fake_sleep_for_test(276_000 * MS);
+        }
+    }
+
+    #[test]
+    fn a_sleep_during_the_wait_for_a_packet_keeps_that_packet_and_moves_the_time_on() {
+        let interface = std::env::var("PARADISO_TEST_INTERFACE")
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(Ipv4Addr::LOCALHOST);
+        let mut config = SendConfig::new("sleep in the wait", 2);
+        config.destination = Some(Ipv4Addr::new(239, 69, 250, 79));
+        let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
+        let mut session = SendSession::open(interface, config, None, model).unwrap();
+        session.set_monitor_for_test(&SLEEPS_IN_WAIT);
+        session.set_wait_for_test(waiting_and_sleeping);
+        let mut tone = Tone::new(1000.0, -20.0, SAMPLE_RATE, 2);
+        for _ in 0..5 {
+            assert!(!session.send_next(&mut tone).resynced);
+        }
+        let (sent, frame) = (session.sent(), session.frame.unwrap());
+        SLEEP_IN_NEXT_WAIT.store(true, Ordering::SeqCst);
+        let during = session.send_next(&mut tone);
+        // The packet waited for is not sent: it was timed before the sleep.
+        assert!(during.resynced);
+        assert_eq!(session.sent(), sent);
+        assert_eq!(session.resumes(), 1);
+        let moved = session.model.ptp_ref - model.ptp_ref;
+        assert!((moved - 276_000 * MS).abs() < MS, "{moved}");
+        // Timed afresh: the next packet's frames are the sleep further on.
+        assert!(!session.send_next(&mut tone).resynced);
+        assert_eq!(session.sent(), sent + 1);
+        let jumped = session.frame.unwrap() - frame;
+        // Give or take the few milliseconds the calls took.
+        assert!((jumped - 276 * SAMPLE_RATE as i64).abs() < 480, "{jumped}");
+    }
+
     use std::cell::Cell;
     use std::sync::atomic::AtomicBool;
 
-    // What an announcement gives, to compare with the allocating way.
     fn ptp_stream(grandmaster: u8, version: u64) -> StreamInfo {
         StreamInfo {
             name: "Announcement test".to_string(),
@@ -1368,5 +1829,63 @@ mod tests {
                 service: 0
             })
         ));
+    }
+
+    /// The test hook drops the packets it is asked to, as a network would:
+    /// each is counted as sent and never reaches a listener, and the ones
+    /// around it do. On loopback only.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_packet_dropped_for_a_test_is_counted_as_sent_and_never_arrives() {
+        let group = Ipv4Addr::new(239, 69, 250, 91);
+        let interface = Ipv4Addr::LOCALHOST;
+        let listener = match net::open_receiver(group, 5004, interface, true) {
+            Ok(socket) => socket,
+            Err(error) => {
+                eprintln!("no multicast on loopback here ({error}): skipped");
+                return;
+            }
+        };
+        let mut config = SendConfig::new("drop hook test", 2);
+        config.destination = Some(group);
+        let mut session = SendSession::open(
+            interface,
+            config,
+            None,
+            ClockModel::fixed(local_now_ns(), net::system_tai_ns()),
+        )
+        .expect("a free-running session opens on loopback");
+        let mut tone = Tone::new(1000.0, -20.0, SAMPLE_RATE, 2);
+        for n in 0..20 {
+            if n == 9 || n == 10 {
+                session.drop_next_packet_for_tests();
+            }
+            let sent = session.send_next(&mut tone);
+            assert!(!sent.failed && !sent.resynced, "packet {n}: {sent:?}");
+        }
+        assert_eq!(session.sent(), 20, "dropped packets count as sent");
+        let mut buf = [0u8; 2048];
+        let mut heard = Vec::new();
+        while let Ok(length) = listener.recv(&mut buf) {
+            let packet = crate::proto::rtp::RtpPacket::parse(&buf[..length]).unwrap();
+            heard.push(packet.header.sequence);
+            if heard.len() == 20 {
+                break;
+            }
+        }
+        if heard.is_empty() {
+            eprintln!("nothing heard on loopback multicast here: skipped");
+            return;
+        }
+        assert_eq!(heard.len(), 18, "{heard:?}");
+        let first = heard[0];
+        let expected: Vec<u16> = (0u16..20)
+            .filter(|n| *n != 9 && *n != 10)
+            .map(|n| first.wrapping_add(n))
+            .collect();
+        assert_eq!(
+            heard, expected,
+            "the ones around the dropped packets arrive"
+        );
     }
 }

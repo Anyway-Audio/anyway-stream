@@ -639,6 +639,49 @@ pub fn is_timeout(error: &io::Error) -> bool {
     )
 }
 
+/// True for a socket read cut short by a signal (`EINTR`, "Interrupted
+/// system call"): nothing went wrong, and the read is to be made again.
+/// [`recv_timestamped`] makes it again itself; a loop around a plain
+/// `recv` or `recv_from` should treat it as it treats a timeout.
+pub fn is_interrupted(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Interrupted
+}
+
+/// Makes `read` of `socket` again for as long as a signal cuts it short,
+/// within the socket's read timeout as it stood: each retry waits only
+/// for what is left of it, and when none is left the read times out.
+fn retrying<T>(socket: &UdpSocket, mut read: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let began = std::time::Instant::now();
+    // The timeout as it was, once a retry has changed it.
+    let mut changed: Option<Option<Duration>> = None;
+    let result = loop {
+        match read() {
+            Err(error) if is_interrupted(&error) => {
+                let timeout = match changed {
+                    Some(timeout) => timeout,
+                    None => socket.read_timeout().unwrap_or(None),
+                };
+                let Some(timeout) = timeout else {
+                    // No timeout: wait as long as it takes, as asked.
+                    continue;
+                };
+                let left = timeout.saturating_sub(began.elapsed());
+                if left.is_zero() {
+                    break Err(io::Error::from(io::ErrorKind::WouldBlock));
+                }
+                if socket.set_read_timeout(Some(left)).is_ok() {
+                    changed = Some(Some(timeout));
+                }
+            }
+            other => break other,
+        }
+    };
+    if let Some(timeout) = changed {
+        let _ = socket.set_read_timeout(timeout);
+    }
+    result
+}
+
 /// A received datagram and when it arrived.
 #[derive(Debug, Clone, Copy)]
 pub struct Received {
@@ -657,9 +700,20 @@ pub fn enable_rx_timestamps(socket: &UdpSocket) -> bool {
     stamps::enable(socket)
 }
 
-/// Receives one datagram with its arrival time.
+/// Receives one datagram with its arrival time. A read cut short by a
+/// signal is made again, not returned as an error.
 pub fn recv_timestamped(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<Received> {
-    stamps::recv(socket, buf)
+    retrying(socket, || stamps::recv(socket, buf))
+}
+
+/// Receives one datagram with its arrival time, as [`recv_timestamped`],
+/// and the address and port it came from, when the system says (it does
+/// for IPv4 on Linux and macOS).
+pub fn recv_timestamped_from(
+    socket: &UdpSocket,
+    buf: &mut [u8],
+) -> io::Result<(Received, Option<SocketAddrV4>)> {
+    recv_addressed(socket, buf).map(|(received, addressing)| (received, addressing.source))
 }
 
 /// Who sent a datagram, and the address it was sent to (a multicast
@@ -679,12 +733,12 @@ pub(crate) fn enable_destination_address(socket: &UdpSocket) -> bool {
 }
 
 /// Receives one datagram with its arrival time, its sender and the address
-/// it was sent to.
+/// it was sent to. A read cut short by a signal is made again.
 pub(crate) fn recv_addressed(
     socket: &UdpSocket,
     buf: &mut [u8],
 ) -> io::Result<(Received, Addressing)> {
-    stamps::recv_addressed(socket, buf)
+    retrying(socket, || stamps::recv_addressed(socket, buf))
 }
 
 /// Whether the system clock says it is kept to UTC by a time service (the
@@ -1328,6 +1382,28 @@ mod tests {
     }
 
     #[test]
+    fn a_timestamped_receive_can_say_who_sent_it() {
+        // Loopback only, multicast with a time to live of 0.
+        let group = Ipv4Addr::new(239, 255, 77, 79);
+        let receiver = open_receiver(group, 0, Ipv4Addr::LOCALHOST, false).unwrap();
+        let port = receiver.local_addr().unwrap().port();
+        enable_rx_timestamps(&receiver);
+        let sender = open_sender(Ipv4Addr::LOCALHOST, 0, DSCP_MEDIA).unwrap();
+        let from = match sender.local_addr().unwrap() {
+            std::net::SocketAddr::V4(address) => address,
+            other => panic!("{other}"),
+        };
+        sender
+            .send_to(b"rtp", SocketAddrV4::new(group, port))
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let (received, source) = recv_timestamped_from(&receiver, &mut buf).unwrap();
+        assert_eq!(&buf[..received.length], b"rtp");
+        assert_eq!(source, Some(from));
+        assert!(received.arrival_ns > 0);
+    }
+
+    #[test]
     fn loopback_is_not_wireless() {
         let kind = link_kind(Ipv4Addr::LOCALHOST);
         assert_ne!(kind, LinkKind::Wireless);
@@ -1495,6 +1571,122 @@ mod tests {
             let late_by = received.arrival_ns - before;
             assert!(late_by < 10_000_000, "stamp is {late_by} ns after sending");
         }
+    }
+
+    /// A read cut short by a signal, as one is when the program is told
+    /// something (a handler without `SA_RESTART`, or any handler for a
+    /// socket with a read timeout), is made again rather than failing.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_cut_short_by_a_signal_is_made_again() {
+        extern "C" fn nothing(_: libc::c_int) {}
+        // SAFETY: installs a handler that does nothing, without
+        // SA_RESTART, for a signal nothing else in these tests uses.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = nothing as extern "C" fn(libc::c_int) as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            action.sa_flags = 0;
+            assert_eq!(
+                libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut()),
+                0
+            );
+        }
+        let receiver = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let to = receiver.local_addr().unwrap();
+        let (tell, told) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            // SAFETY: only reads this thread's own handle.
+            tell.send(unsafe { libc::pthread_self() } as usize).unwrap();
+            let mut buf = [0u8; 16];
+            recv_timestamped(&receiver, &mut buf).map(|received| received.length)
+        });
+        let thread = told.recv().unwrap() as libc::pthread_t;
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(20));
+            // SAFETY: the thread is alive until it has read the datagram,
+            // which is sent only after this.
+            assert_eq!(unsafe { libc::pthread_kill(thread, libc::SIGUSR2) }, 0);
+        }
+        let sender = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        sender.send_to(b"after", to).unwrap();
+        assert_eq!(reader.join().unwrap().unwrap(), 5);
+        assert!(is_interrupted(&io::Error::from(io::ErrorKind::Interrupted)));
+        assert!(!is_interrupted(&io::Error::from(io::ErrorKind::TimedOut)));
+    }
+
+    /// Signals every 40 ms on a socket with a 300 ms read timeout and
+    /// nothing to read: it still times out after 300 ms, not never.
+    #[cfg(unix)]
+    #[test]
+    fn retries_after_a_signal_keep_to_the_timeout() {
+        extern "C" fn nothing(_: libc::c_int) {}
+        // SAFETY: as in `a_read_cut_short_by_a_signal_is_made_again`.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = nothing as extern "C" fn(libc::c_int) as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            action.sa_flags = 0;
+            assert_eq!(
+                libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut()),
+                0
+            );
+        }
+        let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let socket = std::sync::Arc::new(socket);
+        let (tell, told) = std::sync::mpsc::channel();
+        let (finished, result) = std::sync::mpsc::channel();
+        let (may_exit, exit) = std::sync::mpsc::channel::<()>();
+        let reading = socket.clone();
+        let reader = std::thread::spawn(move || {
+            // SAFETY: only reads this thread's own handle.
+            tell.send(unsafe { libc::pthread_self() } as usize).unwrap();
+            let began = std::time::Instant::now();
+            let result = recv_timestamped(&reading, &mut [0u8; 16]);
+            finished
+                .send((result.map(|r| r.length), began.elapsed()))
+                .unwrap();
+            // Alive until no more signals can come its way.
+            let _ = exit.recv();
+        });
+        let thread = told.recv().unwrap() as libc::pthread_t;
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let signalling = {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                for _ in 0..25 {
+                    std::thread::sleep(Duration::from_millis(40));
+                    if done.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    // SAFETY: the reader stays alive until this thread
+                    // has been joined.
+                    unsafe { libc::pthread_kill(thread, libc::SIGUSR2) };
+                }
+            })
+        };
+        let (result, took) = result.recv().unwrap();
+        done.store(true, Ordering::Relaxed);
+        signalling.join().unwrap();
+        may_exit.send(()).unwrap();
+        reader.join().unwrap();
+        assert!(is_timeout(&result.unwrap_err()));
+        assert!(
+            took >= Duration::from_millis(290) && took < Duration::from_millis(600),
+            "{took:?}"
+        );
+        assert_eq!(
+            socket.read_timeout().unwrap(),
+            Some(Duration::from_millis(300)),
+            "the timeout is as it was"
+        );
     }
 
     #[test]

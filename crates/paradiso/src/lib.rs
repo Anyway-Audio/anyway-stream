@@ -22,11 +22,16 @@
 //! * [`ring`]: shares audio with a sound card's callback without locks
 //! * [`stream_clock`]: recovers a stream's clock from its own packets, for a
 //!   receiver that cannot follow PTP
+//! * [`anchor`]: the media clock offset a stream is played with, and when its
+//!   timestamps stop agreeing with it (a sender restarted on a new one)
 //!
 //! [`net`] and [`ptp_service`] connect those to real sockets and threads, and
-//! [`receive_session`] and [`send_session`] run a whole stream on them;
-//! [`realtime`] gets those threads scheduled on time.
+//! [`receive_session`] and [`send_session`] run a whole stream on them,
+//! [`redescribe`] reads a stream's description again from where it came from;
+//! [`realtime`] gets those threads scheduled on time, and [`sleep`] notices
+//! that the machine slept, which the local clock cannot.
 
+pub mod anchor;
 pub mod browse;
 pub mod capture;
 pub mod clock;
@@ -41,10 +46,12 @@ pub mod ravenna;
 pub mod realtime;
 pub mod receive_session;
 pub mod receiver;
+pub mod redescribe;
 pub mod resample;
 pub mod ring;
 pub mod send_session;
 pub mod sender;
+pub mod sleep;
 pub mod stream_clock;
 
 pub use paradiso_proto as proto;

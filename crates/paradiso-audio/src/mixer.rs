@@ -24,12 +24,13 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
 
+use paradiso::anchor::{Anchor, MediaAnchor};
 use paradiso::clock::{ClockModel, ClockSource, MediaClock};
 use paradiso::playout::{LinkOffset, OffsetStep, Playout};
 use paradiso::resample::TAPS;
 use paradiso::ring::RingReader;
 
-use crate::{PlayerStats, RESERVED_FRAMES};
+use crate::{PlayerStats, NOT_KNOWN, RESERVED_FRAMES};
 
 /// The most feeds one mixer plays; another is refused.
 pub const MAX_FEEDS: usize = 64;
@@ -111,6 +112,22 @@ pub struct FeedState {
     /// output a later feed has taken fades to nothing.
     output_levels: Vec<u32>,
     output_taken: Vec<bool>,
+    /// Where the stream's media clock offset, and whether it may be played,
+    /// come from, if it can change (see [`FeedState::anchor_to`]), and what
+    /// it last said.
+    anchor: Option<(MediaAnchor, Anchor)>,
+    /// The stream's restarts as last seen, to tell the link offset of one.
+    restarts: u64,
+    /// Stream frames of blocks since the newest frame received last moved
+    /// on (a stall), and of blocks held: how long a discontinuity took.
+    quiet_frames: u32,
+    held_frames: u32,
+    /// The previous block's local time and device frames, to tell how the
+    /// callback's time moved against the frames it played.
+    last_block: Option<(i64, usize)>,
+    /// After a sleep, the stream frames held since the stream was checked
+    /// again (see [`FeedState::play`]); `None` when not waking.
+    waking: Option<u32>,
 }
 
 impl FeedState {
@@ -124,11 +141,91 @@ impl FeedState {
         self.id
     }
 
+    /// Plays the stream by `anchor` from now on: its offset in place of
+    /// the one in [`FeedConfig::media`], silence while it holds playback
+    /// (counted as [`paradiso::delivery::SilenceCause::AwaitingDescription`],
+    /// or [`paradiso::delivery::SilenceCause::Sleep`] after the machine
+    /// slept until the stream is checked again, and nothing read or
+    /// steered meanwhile), and one jump, counted as a resync, each time it
+    /// re-anchors. Call before sending the feed to a
+    /// mixer; the callback reads it without a lock.
+    pub fn anchor_to(&mut self, anchor: MediaAnchor) {
+        let now = anchor.read();
+        self.media.offset = now.offset;
+        self.anchor = Some((anchor, now));
+    }
+
     /// Runs one block of the feed's playout into its scratch space: the
     /// per-block logic of [`crate::start_playback`]'s callback, unchanged.
     /// Returns false when there is nothing to play yet (no clock, or the
     /// card still being learned).
     fn play(&mut self, frames: usize, play_local: i64, ahead: i64) -> bool {
+        // How far the callback's time moved beyond the frames played
+        // since the block before: said with a resync made in this block.
+        let callback_moved = self
+            .last_block
+            .replace((play_local, frames))
+            .map(|(at, played)| {
+                play_local - at - played as i64 * 1_000_000_000 / self.device_rate as i64
+            });
+        // The stream restarted, or was re-anchored: the blocks around it
+        // say nothing of the network, and a raise of the offset made from
+        // them is undone.
+        let stream_block = (frames as f64 * self.rate_ratio).ceil() as u32;
+        let (restarts, _) = self.reader.restarts();
+        if restarts != self.restarts {
+            self.restarts = restarts;
+            self.link_offset
+                .discontinuity(self.quiet_frames.saturating_add(stream_block));
+        }
+        if let Some((anchor, last)) = &mut self.anchor {
+            // Being written this instant: the last answer is as good.
+            let now = anchor.try_read().unwrap_or(*last);
+            if now.epoch != last.epoch {
+                self.playout.resync();
+                let took = self
+                    .held_frames
+                    .saturating_add(self.quiet_frames)
+                    .saturating_add(stream_block);
+                self.link_offset.discontinuity(took);
+                self.held_frames = 0;
+            }
+            *last = now;
+            self.media.offset = now.offset;
+            // The machine slept and the stream has not been checked since:
+            // the clock's time may be from before the sleep, so nothing is
+            // read by it.
+            if anchor.asleep(&now) {
+                self.waking = Some(0);
+                self.held_frames = self.held_frames.saturating_add(stream_block);
+                self.playout.deliver_asleep(frames, Some(play_local));
+                return false;
+            }
+            if !now.playing {
+                // Held for the stream's description: that is the cause
+                // from here.
+                self.waking = None;
+                self.held_frames = self.held_frames.saturating_add(stream_block);
+                self.playout.deliver_held(frames, Some(play_local));
+                return false;
+            }
+            // Checked after a sleep, the stream holds only the few packets
+            // that checked it: what the playout would read for a link
+            // offset and the card's delay more was sent while asleep, and
+            // its silence is the sleep's too.
+            if let Some(waited) = self.waking {
+                let delay = (ahead as f64 * self.media.sample_rate as f64 / 1e9).ceil() as u32;
+                let reach = self.link_offset.frames() + delay + 2 * stream_block;
+                if waited < reach {
+                    self.waking = Some(waited.saturating_add(stream_block));
+                    self.held_frames = self.held_frames.saturating_add(stream_block);
+                    self.playout.deliver_asleep(frames, Some(play_local));
+                    return false;
+                }
+                self.waking = None;
+                self.held_frames = 0;
+            }
+        }
         let media = self.media;
         let stream_channels = self.stream_channels;
         // Looked for from the first block on, settling or not, so that it
@@ -140,7 +237,13 @@ impl FeedState {
         // is as good.
         // A clock that has gone away is carried on from the
         // last it gave; before the first, there is nothing to play to.
+        // And whether the model was republished since, and how far that
+        // moved PTP time here.
+        let mut model_moved = None;
         if let Some(Some(latest)) = self.clock.try_clock() {
+            if let Some(before) = self.model.filter(|before| *before != latest) {
+                model_moved = Some(latest.ptp_ns(play_local) - before.ptp_ns(play_local));
+            }
             self.model = Some(latest);
         }
         let Some(model) = self.model else {
@@ -192,8 +295,16 @@ impl FeedState {
             // rather than play part of every block as silence.
             let arrived = newest.wrapping_sub(self.last_newest.unwrap_or(newest));
             self.last_newest = Some(newest);
+            self.quiet_frames = match arrived {
+                0 => self.quiet_frames.saturating_add(block),
+                _ => 0,
+            };
             if self.link_offset.after_block(margin, arrived, block) {
                 self.playout.restart();
+            }
+            if let Some(worst) = self.link_offset.take_beyond_ceiling() {
+                let worst_us = worst as i64 * 1_000_000 / media.sample_rate as i64;
+                shared.late_beyond_us.fetch_max(worst_us, Ordering::Relaxed);
             }
         }
         let offset_us = self.link_offset.frames() as i64 * 1_000_000 / media.sample_rate as i64;
@@ -208,6 +319,28 @@ impl FeedState {
             .store((s.correction_ppm * 1e3) as i64, Ordering::Relaxed);
         let error_us = s.error_frames * 1e6 / media.sample_rate as f64;
         shared.error_us.store(error_us as i64, Ordering::Relaxed);
+        if s.resyncs != shared.resyncs.load(Ordering::Relaxed) {
+            if let Some(resync) = self.playout.last_resync() {
+                shared
+                    .resync_ahead_us
+                    .store(ahead / 1_000, Ordering::Relaxed);
+                shared
+                    .resync_callback_ns
+                    .store(callback_moved.unwrap_or(NOT_KNOWN), Ordering::Relaxed);
+                shared
+                    .resync_model_ns
+                    .store(model_moved.unwrap_or(NOT_KNOWN), Ordering::Relaxed);
+                shared
+                    .resync_ppb
+                    .store((s.correction_ppm * 1e3) as i64, Ordering::Relaxed);
+                shared
+                    .last_resync_error_us
+                    .store((resync.error_s * 1e6) as i64, Ordering::Relaxed);
+                shared
+                    .last_resync_rule
+                    .store(resync.rule.code(), Ordering::Release);
+            }
+        }
         shared.resyncs.store(s.resyncs, Ordering::Relaxed);
         shared.gaps.store(s.gaps, Ordering::Relaxed);
         // Its first audio is playing once the whole of a block, with the
@@ -339,6 +472,12 @@ pub fn feed_state(
         output_levels: vec![fade_frames; map.len()],
         output_taken: vec![false; map.len()],
         map,
+        anchor: None,
+        restarts: 0,
+        quiet_frames: 0,
+        held_frames: 0,
+        last_block: None,
+        waking: None,
     }))
 }
 
@@ -590,6 +729,19 @@ mod tests {
                 block: 0,
                 out: vec![Vec::new(); device_channels],
             }
+        }
+
+        /// A bench of one output playing one tone, and the tone's stats.
+        fn with_one_tone() -> (Self, Arc<PlayerStats>) {
+            let mut bench = Bench::new(1);
+            let config = bench.config(1000.0, 0.5, 1, vec![Some(0)]);
+            let feed = feed_state(config, RATE, 1).unwrap();
+            let stats = feed.stats();
+            bench
+                .commands
+                .try_send(MixerCommand::Add(FeedId(1), feed))
+                .unwrap();
+            (bench, stats)
         }
 
         fn now_frame(&self) -> i64 {
@@ -943,6 +1095,199 @@ mod tests {
             begun.frames + lost.frames,
             "nothing else was silent"
         );
+    }
+
+    impl Bench {
+        /// Blocks played with nothing written: the stream stalls.
+        fn run_stalled(&mut self, blocks: usize) {
+            let mut data = vec![0.0f32; BLOCK * self.device_channels];
+            for _ in 0..blocks {
+                let local = self.block * BLOCK_NS;
+                self.mixer.render(&mut data, local + AHEAD_NS, AHEAD_NS);
+                for (channel, out) in self.out.iter_mut().enumerate() {
+                    out.extend(data.iter().skip(channel).step_by(self.device_channels));
+                }
+                self.block += 1;
+            }
+        }
+    }
+
+    /// The case seen on hardware: the sender restarts on timestamps half a
+    /// day from the old offset's. Held while its description is read
+    /// again, the feed plays silence of its own kind and resyncs not at
+    /// all; re-anchored, it resyncs once and plays, its offset untouched.
+    #[test]
+    fn a_resync_says_whether_the_callback_or_the_clock_model_moved() {
+        // The callback's time moves 100 ms beyond its frames: said so,
+        // the model unchanged.
+        let (mut bench, stats) = Bench::with_one_tone();
+        bench.run(SETTLED + 20);
+        assert_eq!(stats.read().2, 0);
+        assert_eq!(stats.last_resync_detail(), None);
+        bench.block += 10;
+        bench.run(1);
+        assert_eq!(stats.read().2, 1);
+        let detail = stats.last_resync_detail().unwrap();
+        assert_eq!(detail.rule, paradiso::playout::ResyncRule::Jump);
+        assert_eq!(detail.ahead_ms, 5.0);
+        assert_eq!(detail.callback_moved_ms, Some(100.0));
+        assert_eq!(detail.model_moved_ms, None);
+        // The clock model is republished 80 ms on: said so, the callback
+        // keeping time.
+        let (mut bench, stats) = Bench::with_one_tone();
+        bench.run(SETTLED + 20);
+        bench
+            .clock
+            .publish(Some(ClockModel::fixed(0, PTP_START + 80_000_000)));
+        bench.run(1);
+        assert_eq!(stats.read().2, 1);
+        let detail = stats.last_resync_detail().unwrap();
+        assert_eq!(detail.callback_moved_ms, Some(0.0));
+        assert_eq!(detail.model_moved_ms, Some(80.0));
+        assert!(detail.correction_ppm.is_finite());
+    }
+
+    #[test]
+    fn a_held_stream_is_silent_of_its_own_kind_and_resyncs_once_when_reanchored() {
+        use paradiso::delivery::SilenceCause;
+        const SKEW: u32 = 2_000_000_000;
+        let mut bench = Bench::new(1);
+        let mut anchor = paradiso::anchor::AnchorWriter::new(MEDIA.offset);
+        let config = bench.config(1000.0, 0.5, 1, vec![Some(0)]);
+        let mut feed = feed_state(config, RATE, 1).unwrap();
+        feed.anchor_to(anchor.reader());
+        let stats = feed.stats();
+        bench
+            .commands
+            .try_send(MixerCommand::Add(FeedId(1), feed))
+            .unwrap();
+        bench.run(SETTLED + 20);
+        let offset = stats.offset();
+        assert_eq!(stats.read().2, 0);
+        // The restart: the ring is told, and the tone carries on on
+        // timestamps SKEW frames on.
+        let tone = &mut bench.tones[0];
+        tone.writer.note_restart();
+        tone.writer.reset();
+        let skewed = |tone: &mut Tone, end: i64| {
+            let mut samples = Vec::new();
+            for frame in tone.next..end {
+                let cycles = frame.rem_euclid(RATE as i64) as f64 * 1000.0 / RATE as f64;
+                samples.push((cycles * TAU).cos() as f32 * 0.5);
+            }
+            if !samples.is_empty() {
+                let at = MEDIA.timestamp(tone.next).wrapping_add(SKEW);
+                tone.writer.put(at, &samples);
+            }
+            tone.next = tone.next.max(end);
+        };
+        anchor.hold(MEDIA.offset);
+        let mut data = vec![0.0f32; BLOCK];
+        for _ in 0..150 {
+            let now = bench.now_frame();
+            skewed(&mut bench.tones[0], now);
+            bench
+                .mixer
+                .render(&mut data, bench.block * BLOCK_NS + AHEAD_NS, AHEAD_NS);
+            assert!(data.iter().all(|s| *s == 0.0));
+            bench.block += 1;
+        }
+        let held = stats.delivery();
+        assert_eq!(
+            held.open.map(|o| (o.waiting, o.frames)),
+            Some((true, 150 * 480))
+        );
+        assert_eq!(stats.read().2, 0, "no resync while held");
+        // The new description: re-anchored on the new offset.
+        anchor.reanchor(MEDIA.offset.wrapping_add(SKEW));
+        let mut played = Vec::new();
+        for _ in 0..60 {
+            let now = bench.now_frame();
+            skewed(&mut bench.tones[0], now);
+            bench
+                .mixer
+                .render(&mut data, bench.block * BLOCK_NS + AHEAD_NS, AHEAD_NS);
+            played.extend_from_slice(&data);
+            bench.block += 1;
+        }
+        assert_eq!(stats.read().2, 1, "one resync, at the re-anchor");
+        assert_eq!(stats.offset(), offset, "the delay is as it was");
+        let error = db(amplitude(&played[played.len() - 10 * BLOCK..], 1000.0)) - db(0.5);
+        assert!(error.abs() < 0.1, "{error} dB off");
+        let counts = stats.delivery();
+        assert_eq!(
+            counts.silent_frames_for(SilenceCause::AwaitingDescription),
+            150 * 480
+        );
+        assert_eq!(
+            counts.audio_frames + counts.silent_frames,
+            counts.delivered_frames
+        );
+    }
+
+    /// A stream 400 ms late, steadily: later than any delay covers. It
+    /// plays as silence counted as late, the delay is not raised for it,
+    /// and how late it is can be said.
+    #[test]
+    fn audio_later_than_any_delay_is_late_silence_and_said() {
+        use paradiso::delivery::SilenceCause;
+        let mut bench = Bench::new(1);
+        let config = bench.config(1000.0, 0.5, 1, vec![Some(0)]);
+        let feed = feed_state(config, RATE, 1).unwrap();
+        let stats = feed.stats();
+        bench
+            .commands
+            .try_send(MixerCommand::Add(FeedId(1), feed))
+            .unwrap();
+        bench.run(SETTLED + 20);
+        let delay = stats.offset();
+        assert_eq!(stats.take_late_beyond_ms(), None);
+        let mut data = vec![0.0f32; BLOCK];
+        for _ in 0..200 {
+            let late_by = 400 * 48;
+            let now = bench.now_frame();
+            bench.tones[0].write_until(now - late_by);
+            bench
+                .mixer
+                .render(&mut data, bench.block * BLOCK_NS + AHEAD_NS, AHEAD_NS);
+            bench.block += 1;
+        }
+        assert_eq!(stats.offset(), delay, "not raised");
+        let late = stats.take_late_beyond_ms().expect("said");
+        assert!((340.0..460.0).contains(&late), "{late} ms");
+        let counts = stats.delivery();
+        let open = counts.open.map_or(0, |o| o.frames);
+        let late_frames = counts.silent_frames_for(SilenceCause::Late);
+        assert!(
+            late_frames + open > 150 * 480,
+            "{late_frames} late, {open} under way: {counts:?}"
+        );
+    }
+
+    #[test]
+    fn a_backlog_read_at_once_after_a_stall_leaves_the_delay_alone() {
+        let mut bench = Bench::new(1);
+        let config = bench.config(1000.0, 0.5, 1, vec![Some(0)]);
+        let config = FeedConfig {
+            link_offset: LinkOffset::automatic(RATE, 480),
+            ..config
+        };
+        let feed = feed_state(config, RATE, 1).unwrap();
+        let stats = feed.stats();
+        bench
+            .commands
+            .try_send(MixerCommand::Add(FeedId(1), feed))
+            .unwrap();
+        bench.run(SETTLED + 20);
+        let before = stats.offset().unwrap();
+        // Half a second with nothing, then 50 packets of it at once, then
+        // the stream in time again.
+        let stalled_at = bench.tones[0].next;
+        bench.run_stalled(50);
+        bench.tones[0].write_until(stalled_at + 50 * 48);
+        bench.run_stalled(1);
+        bench.run(50);
+        assert_eq!(stats.offset(), Some(before), "the delay was raised");
     }
 
     #[test]

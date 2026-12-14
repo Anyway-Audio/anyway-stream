@@ -745,3 +745,156 @@ fn time_near_its_end_no_panic() {
     // Everything has expired, and queries are put off for ever.
     assert_eq!(browser.next_deadline(), None);
 }
+
+/// What an instance reports now, as the browser lists it.
+fn now_reported(browser: &Browser) -> paradiso_dns::browser::ServiceInfo {
+    browser.instances().next().unwrap()
+}
+
+/// Old and new SRV held at once, received in the same millisecond (the
+/// old one answered just before the update's announcement, within the
+/// second RFC 6762 §10.2 spares): the later arrival is reported, with
+/// one `Updated`, and nothing flips afterwards: not the update's second
+/// announcement one second later (which, exactly a second after the
+/// old record, does not flush it), not the old record's expiry.
+#[test]
+fn srv_received_in_the_same_millisecond_the_later_is_reported() {
+    let mut browser = browser();
+    browser.handle(IF1, peer(), &full("amp-1", "amp-1.local", AMP, 120), 0);
+    assert_eq!(found(&events(&mut browser)).len(), 1);
+
+    // The old SRV again, with a TTL of 10 s, then the new one, both at
+    // 5000 ms.
+    browser.handle(
+        IF1,
+        peer(),
+        &response(vec![srv("amp-1", "amp-1.local", 30000, 10)]),
+        5_000,
+    );
+    assert!(browser.poll_event().is_none());
+    browser.handle(
+        IF1,
+        peer(),
+        &response(vec![srv("amp-1", "amp-1.local", 30001, 120)]),
+        5_000,
+    );
+    let seen = events(&mut browser);
+    let [BrowseEvent::Updated(info)] = &seen[..] else {
+        panic!("{seen:?}");
+    };
+    assert_eq!(info.port, 30001);
+
+    // The update's second announcement, one second later.
+    browser.handle(
+        IF1,
+        peer(),
+        &response(vec![srv("amp-1", "amp-1.local", 30001, 120)]),
+        6_000,
+    );
+    // Past the old record's expiry (15 s).
+    run(&mut browser, 6_000, 20_000);
+    let after = events(&mut browser);
+    assert!(after.is_empty(), "{after:?}");
+    assert_eq!(now_reported(&browser).port, 30001);
+}
+
+/// The same for TXT: the later arrival, one `Updated`, no flip back at
+/// the old record's expiry.
+#[test]
+fn txt_received_in_the_same_millisecond_the_later_is_reported() {
+    let mut browser = browser();
+    browser.handle(IF1, peer(), &full("amp-1", "amp-1.local", AMP, 120), 0);
+    assert_eq!(found(&events(&mut browser)).len(), 1);
+
+    browser.handle(
+        IF1,
+        peer(),
+        &response(vec![txt("amp-1", &["txtvers=1", "protovers=3"], 10)]),
+        5_000,
+    );
+    assert!(browser.poll_event().is_none());
+    browser.handle(
+        IF1,
+        peer(),
+        &response(vec![txt("amp-1", &["txtvers=1", "protovers=4"], 120)]),
+        5_000,
+    );
+    let seen = events(&mut browser);
+    let [BrowseEvent::Updated(info)] = &seen[..] else {
+        panic!("{seen:?}");
+    };
+    assert_eq!(info.txt.get("protovers"), Some(Some(&b"4"[..])));
+
+    run(&mut browser, 5_000, 20_000);
+    let after = events(&mut browser);
+    assert!(after.is_empty(), "{after:?}");
+    assert_eq!(
+        now_reported(&browser).txt.get("protovers"),
+        Some(Some(&b"4"[..]))
+    );
+}
+
+/// SRV and TXT follow one rule: the one received last, by arrival, not
+/// by where it sits in the cache. Here the old records arrive again
+/// after the new ones, in the same millisecond, as a late answer would:
+/// both go back to the old, together.
+#[test]
+fn srv_and_txt_follow_the_same_arrival_rule() {
+    let mut browser = browser();
+    browser.handle(IF1, peer(), &full("amp-1", "amp-1.local", AMP, 120), 0);
+    events(&mut browser);
+    browser.handle(
+        IF1,
+        peer(),
+        &response(vec![
+            srv("amp-1", "amp-1.local", 30001, 120),
+            txt("amp-1", &["txtvers=1", "protovers=4"], 120),
+        ]),
+        5_000,
+    );
+    browser.handle(
+        IF1,
+        peer(),
+        &response(vec![
+            srv("amp-1", "amp-1.local", 30000, 120),
+            txt("amp-1", &["txtvers=1", "protovers=3"], 120),
+        ]),
+        5_000,
+    );
+    let info = now_reported(&browser);
+    assert_eq!(info.port, 30000);
+    assert_eq!(info.txt.get("protovers"), Some(Some(&b"3"[..])));
+}
+
+/// Addresses are a set, not a choice (a host may have several): two
+/// received in the same millisecond are both reported, in ascending
+/// order whichever came first, with one `Updated`; the older one's
+/// expiry is one more `Updated`, as it should be (it is gone).
+#[test]
+fn addresses_received_in_the_same_millisecond_are_both_reported() {
+    let other = Ipv4Addr::new(192, 0, 2, 9);
+    for order in [[AMP, other], [other, AMP]] {
+        let mut browser = browser();
+        browser.handle(IF1, peer(), &full("amp-1", "amp-1.local", AMP, 120), 0);
+        events(&mut browser);
+        for (address, ttl) in order.iter().zip([10, 120]) {
+            browser.handle(
+                IF1,
+                peer(),
+                &response(vec![a("amp-1.local", *address, ttl, true)]),
+                5_000,
+            );
+        }
+        let seen = events(&mut browser);
+        let [BrowseEvent::Updated(info)] = &seen[..] else {
+            panic!("{seen:?}");
+        };
+        assert_eq!(info.addresses, vec![IpAddr::V4(other), IpAddr::V4(AMP)]);
+        run(&mut browser, 5_000, 20_000);
+        let after = events(&mut browser);
+        let [BrowseEvent::Updated(info)] = &after[..] else {
+            panic!("{after:?}");
+        };
+        assert_eq!(info.addresses, vec![IpAddr::V4(order[1])]);
+    }
+}
