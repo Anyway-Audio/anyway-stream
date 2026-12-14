@@ -1,0 +1,61 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# cargo-deny's configuration (`cargo deny check`), for this workspace and
+# for macos-driver/'s (`--manifest-path macos-driver/Cargo.toml --config
+# deny.toml`). CI runs it with a pinned cargo-deny; see CONTRIBUTING.md.
+
+[graph]
+# The systems the crates are built for: Linux, macOS (the Mac card), and
+# Windows (in flight). Every feature, so the PipeWire card's bindings and
+# the test hooks are in the graph too.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
+all-features = true
+
+[advisories]
+# A vulnerability fails the check (the default); so do unmaintained and
+# unsound crates anywhere in the graph, and a yanked version.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+# Each ignored advisory needs its id, a reason and an issue.
+ignore = []
+
+[licenses]
+# Every licence in Cargo.lock, each compatible with MPL-2.0 (a file-level
+# copyleft that may be combined with permissive code). A crate under
+# "A OR B" passes when one of them is here, so Unlicense, Zlib and
+# BSD-2-Clause, which appear only beside MIT, are not listed. No GPL, LGPL
+# or AGPL. A new licence is added here only after it is read.
+allow = [
+    "Apache-2.0",                      # cpal, clang-sys; and with MIT in most crates
+    "Apache-2.0 WITH LLVM-exception",  # target-lexicon (a build dependency of the PipeWire bindings)
+    "BSD-3-Clause",                    # bindgen (a build dependency of the PipeWire bindings)
+    "ISC",                             # libloading (a build dependency, through clang-sys)
+    "MIT",                             # many, alone or as one choice
+    "MPL-2.0",                         # this project's own crates
+    "Unicode-3.0",                     # unicode-ident: "(MIT OR Apache-2.0) AND Unicode-3.0"
+]
+confidence-threshold = 0.93
+
+[bans]
+# Two versions of one crate are said, not failed.
+multiple-versions = "warn"
+wildcards = "deny"
+# The workspace's own path dependencies all carry a version, so wildcards
+# here would mean a crate from elsewhere.
+allow-wildcard-paths = false
+
+[sources]
+# crates.io only: no other registry, no git.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

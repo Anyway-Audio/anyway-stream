@@ -258,3 +258,23 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: The workspace on 1.88, every target
         run: cargo +1.88 check --workspace --all-targets
+
+  # cargo-deny against deny.toml, for both workspaces: advisories
+  # (RustSec: a vulnerability, an unmaintained or unsound crate, a yanked
+  # version), licences (deny.toml's list, read against every crate in
+  # Cargo.lock), bans (duplicate versions warn) and sources (crates.io
+  # only). Blocking. A new advisory can turn it red with no change here.
+  deny:
+    name: Dependency audit (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: cargo-deny 0.22.3
+        run: cargo install --locked cargo-deny@0.22.3
+      - name: This workspace
+        run: cargo deny --locked check
+      # macos-driver/ uses only libc and its own crates, so most licences of
+      # the list are not met there; that is not a warning worth reading.
+      - name: macos-driver's workspace
+        run: cargo deny --manifest-path macos-driver/Cargo.toml --config deny.toml --locked check -A license-not-encountered
