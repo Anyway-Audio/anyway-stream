@@ -1714,6 +1714,53 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_stray_better_announce_every_7_s_no_longer_keeps_a_follower_unlocked() {
+        // A master syncing and announcing as usual, and a better clock
+        // that sends one Announce every 7 s and never a Sync. Before the
+        // Sync rule the follower switched to the stray at each Announce
+        // and was unlocked 570 s of 600 (the figure in docs/STATUS.md).
+        // Now the stray is followed once, dropped 16 s later (its Sync
+        // overdue at 8 s, its next Announce at 14 s, 2 s more) and barred
+        // 60 s; then again.
+        let mut master = Network::new(port(1));
+        let mut follower = Follower::new(0, port(9));
+        let stray = {
+            let network = Network::new(port(2));
+            let mut header = network.header(ptp::ANNOUNCE, 0);
+            header.log_interval = 0;
+            ptp::write(&header, &Message::Announce(announce(1, port(2)))).unwrap()
+        };
+        let mut now = master.run(&mut follower, 0, 10);
+        let (mut unlocked, mut dropped) = (0i64, 0);
+        for step in 0..600 * 8 {
+            if step % 8 == 0 {
+                master.send_announce(&mut follower, now);
+            }
+            if step % 56 == 0 {
+                follower.handle_message(&stray, now);
+            }
+            master.tick(&mut follower, now);
+            follower.poll_delay_req(now);
+            if follower.take_no_sync().is_some() {
+                dropped += 1;
+            }
+            if !follower.locked() {
+                unlocked += 125_000_000;
+            }
+            now += 125_000_000;
+        }
+        // A cycle of about 80 s (16 s following the stray, 60 s barred, up
+        // to 7 s to its next Announce) costs about 22 s unlocked: the 16 s,
+        // and relocking to the master. Measured: 180 s of 600.
+        assert!((7..=9).contains(&dropped), "dropped {dropped} times");
+        assert!(
+            unlocked <= 200_000_000_000,
+            "unlocked {} s of 600",
+            unlocked / 1_000_000_000
+        );
+    }
+
+    #[test]
     fn the_masters_barred_are_bounded() {
         let mut follower = Follower::new(0, port(9));
         for n in 0..100u8 {

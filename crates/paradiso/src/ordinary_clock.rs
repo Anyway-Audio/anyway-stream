@@ -761,10 +761,15 @@ impl OrdinaryClock {
             }
         }
         self.twin_heard.push_back(now_ns);
-        while self
-            .twin_heard
-            .front()
-            .is_some_and(|&t| now_ns.saturating_sub(t) > CLASH_WINDOW_NS)
+        // Only whether CLASH_EVIDENCE arrived within the window, and when
+        // the last did, is ever asked: the newest CLASH_EVIDENCE say both.
+        // Keeping more would let a flood of forged Announces grow this
+        // without bound (as many as arrive in 4 s).
+        while self.twin_heard.len() > CLASH_EVIDENCE
+            || self
+                .twin_heard
+                .front()
+                .is_some_and(|&t| now_ns.saturating_sub(t) > CLASH_WINDOW_NS)
         {
             self.twin_heard.pop_front();
         }
@@ -2801,6 +2806,21 @@ mod tests {
         assert!(!all_events(&master)
             .iter()
             .any(|e| matches!(e, PtpEvent::NotServing(_))));
+    }
+
+    #[test]
+    fn a_flood_of_forged_announces_with_our_identity_is_held_in_a_few_words() {
+        let (mut master, mut now, announced) = serve_hearing_itself(1, 13);
+        let first = announced.last().unwrap().wrapping_add(1_000);
+        // 100,000 in a second, each a number it never sent.
+        for k in 0..100_000u32 {
+            let sequence = first.wrapping_add((k % 30_000) as u16);
+            master.handle_message(&announce_as(identity(1), sequence), now);
+            now += 10_000;
+            assert!(master.twin_heard.len() <= CLASH_EVIDENCE);
+        }
+        // A clash, as two would make.
+        assert_eq!(master.status().not_serving, Some(NotServing::IdentityClash));
     }
 
     #[test]
