@@ -81,6 +81,11 @@ pub struct StepReport {
     /// Worth knowing, but not a failure.
     pub warnings: Vec<String>,
     pub figures: Vec<Figure>,
+    /// For a stream that was sent: whether its sending thread was given
+    /// real-time scheduling (the warning in `warnings` is its words).
+    /// `None` for other steps, for a stream nothing was sent of, and in
+    /// a report read back from its text.
+    pub sender_realtime: Option<bool>,
 }
 
 impl StepReport {
@@ -92,6 +97,7 @@ impl StepReport {
             reasons: Vec::new(),
             warnings: Vec::new(),
             figures: Vec::new(),
+            sender_realtime: None,
         }
     }
 }

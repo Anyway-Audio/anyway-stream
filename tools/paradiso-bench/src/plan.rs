@@ -819,6 +819,9 @@ pub fn stream_step(
                 .into(),
         );
     }
+    if send.sent > 0 {
+        step.sender_realtime = Some(send.realtime);
+    }
     if !send.realtime {
         step.warnings.push(
             "the sending thread was refused real-time scheduling: its timing is looser".into(),
@@ -1174,6 +1177,28 @@ mod tests {
         assert!(!go_on(&StepSpec::Ptp, Outcome::Fail));
         assert!(!go_on(&StepSpec::Ptp, Outcome::Stopped));
         assert!(!go_on(&StepSpec::Hello, Outcome::Fail));
+    }
+
+    /// Whether the sending thread had real-time scheduling is a flag of
+    /// the step, not only words in a warning, so that a test checking it
+    /// cannot be passed by rewording the warning.
+    #[test]
+    fn a_stream_step_says_whether_its_sender_was_real_time() {
+        let (mut send, recv) = clean();
+        assert_eq!(
+            stream_step(&spec(), &send, &recv, None).sender_realtime,
+            Some(true)
+        );
+        send.realtime = false;
+        let step = stream_step(&spec(), &send, &recv, None);
+        assert_eq!(step.sender_realtime, Some(false));
+        assert!(!step.warnings.is_empty());
+        // Nothing sent: nothing known.
+        send.sent = 0;
+        assert_eq!(
+            stream_step(&spec(), &send, &recv, None).sender_realtime,
+            None
+        );
     }
 
     #[test]
