@@ -1,0 +1,174 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Each side's PTP clock: started following only unless `--allow-serve`,
+//! never preferred as a grandmaster, and read for the report.
+
+use std::io;
+use std::net::Ipv4Addr;
+use std::sync::{Arc, Mutex};
+
+use paradiso::net::{local_now_ns, LinkKind};
+use paradiso::ordinary_clock::{NotServing, Role};
+use paradiso::ptp_service::{PtpConfig, PtpService};
+
+use crate::figures::PtpFigures;
+
+/// The PTP domain both sides use: AES67's default, and Dante's.
+pub const DOMAIN: u8 = 0;
+
+/// Starts a PTP clock on an interface; `allow_serve` is whether it may
+/// serve as a clock of last resort. The tool's own uses the library's real
+/// PTP ports; its tests use the library's loopback test hook.
+pub type PtpStarter = Arc<dyn Fn(Ipv4Addr, bool) -> io::Result<PtpService> + Send + Sync>;
+
+/// What a clock is asked to do: follow only, unless serving is allowed,
+/// and then only as a clock of last resort (priority 255/255, which any
+/// configured clock outranks), on a wired link. Never preferred.
+pub fn config(allow_serve: bool) -> PtpConfig {
+    if allow_serve {
+        PtpConfig::serve_if_alone(DOMAIN)
+    } else {
+        PtpConfig::follow(DOMAIN)
+    }
+}
+
+/// The real thing: PTP's own group and ports (which need privilege on
+/// Linux; see the README).
+pub fn real_starter() -> PtpStarter {
+    Arc::new(|interface, allow_serve| PtpService::start_with(interface, config(allow_serve)))
+}
+
+/// For tests: the library's loopback test hook (loopback only, high
+/// ports, a group of the test's own, multicast time to live 0). The link
+/// is said to be wired, as loopback cannot say, so that a clock of last
+/// resort may serve.
+#[cfg(feature = "test-hooks")]
+pub fn test_starter(network: paradiso::ptp_service::TestNetwork) -> PtpStarter {
+    Arc::new(move |interface, allow_serve| {
+        PtpService::start_for_test(interface, config(allow_serve), network)
+    })
+}
+
+/// A running clock, and when it was started and first locked.
+pub struct Clock {
+    pub service: Arc<PtpService>,
+    started_ns: i64,
+    locked_ns: Mutex<Option<i64>>,
+}
+
+impl Clock {
+    pub fn start(
+        starter: &PtpStarter,
+        interface: Ipv4Addr,
+        allow_serve: bool,
+    ) -> io::Result<Clock> {
+        let started_ns = local_now_ns();
+        let service = starter(interface, allow_serve)?;
+        Ok(Clock {
+            service: Arc::new(service),
+            started_ns,
+            locked_ns: Mutex::new(None),
+        })
+    }
+
+    /// Whether the clock has a time to give; the first time it is seen
+    /// to, that is its time to lock (to the polling's resolution).
+    pub fn locked(&self) -> bool {
+        let locked = self.service.clock().is_some();
+        let mut at = self.locked_ns.lock().unwrap_or_else(|p| p.into_inner());
+        if locked && at.is_none() {
+            *at = Some(local_now_ns());
+        }
+        locked
+    }
+
+    /// The PTP time now, if locked.
+    pub fn now(&self) -> Option<i64> {
+        self.service
+            .clock()
+            .map(|model| model.ptp_ns(local_now_ns()))
+    }
+
+    pub fn figures(&self) -> PtpFigures {
+        let locked = self.locked();
+        let status = self.service.status();
+        let follower = &status.follower;
+        let lock_ms = self
+            .locked_ns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .map(|at| ((at - self.started_ns).max(0) / 100_000_000 * 100) as u64);
+        PtpFigures {
+            locked,
+            role: match status.role {
+                Role::Master => "master",
+                Role::Follower => "follower",
+                _ => "listening",
+            }
+            .into(),
+            grandmaster: status.grandmaster(),
+            domain: self.service.domain(),
+            path_delay_ns: follower.path_delay_ns,
+            jitter_ns: follower.jitter_ns.max(0.0) as u64,
+            drift_ppb: (follower.drift_ppm * 1e3).round() as i64,
+            lock_ms,
+            not_serving: status
+                .not_serving
+                .map(|why| not_serving_words(why, self.service.link()).into()),
+            kernel_stamps: self.service.kernel_timestamps(),
+            error: None,
+        }
+    }
+}
+
+/// What to say of a clock that could not start.
+pub fn failed_figures(error: &io::Error) -> PtpFigures {
+    PtpFigures {
+        role: "listening".into(),
+        error: Some(error.to_string()),
+        ..PtpFigures::default()
+    }
+}
+
+fn not_serving_words(why: NotServing, link: LinkKind) -> &'static str {
+    match why {
+        NotServing::FollowOnly => "--allow-serve not given",
+        NotServing::Wireless => "the interface is on Wi-Fi",
+        NotServing::UnknownLink if link == LinkKind::Absent => "no interface holds the address",
+        NotServing::UnknownLink => "the interface is not known to be wired",
+        NotServing::IdentityClash => "another clock uses this one's identity",
+        NotServing::HeardBetterClock => "a better clock was heard lately",
+        _ => "a reason this version does not name",
+    }
+}
+
+/// The kind of link, as the report's word.
+pub fn link_word(link: LinkKind) -> &'static str {
+    match link {
+        LinkKind::Wired => "wired",
+        LinkKind::Wireless => "wireless",
+        LinkKind::Absent => "absent",
+        _ => "unknown",
+    }
+}
+
+/// This system, as the report names it.
+pub fn os_name() -> String {
+    format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use paradiso::ptp_service::Serve;
+
+    #[test]
+    fn a_clock_never_serves_unless_allowed_and_then_only_as_a_last_resort() {
+        assert_eq!(config(false).serve, Serve::Never);
+        assert_eq!(config(true).serve, Serve::IfAlone);
+        assert_eq!(config(true).domain, DOMAIN);
+        assert_eq!(config(true).identity, None);
+    }
+}

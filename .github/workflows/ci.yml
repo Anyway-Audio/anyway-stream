@@ -42,13 +42,15 @@ jobs:
       # By package: `--all` would also take in macos-driver/, which is
       # another workspace (see the macOS job).
       - name: Format
-        run: cargo fmt --check -p paradiso-dns -p paradiso-proto -p paradiso -p paradiso-audio -p paradiso-cli -p paradiso-card-bridge
+        run: cargo fmt --check -p paradiso-dns -p paradiso-proto -p paradiso -p paradiso-audio -p paradiso-cli -p paradiso-card-bridge -p paradiso-bench
       - name: Lints
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Lints, with the PipeWire card
         run: cargo clippy --workspace --all-targets --features paradiso-cli/pipewire -- -D warnings
       - name: Lints, with the test hooks
-        run: cargo clippy -p paradiso --all-targets --features test-hooks -- -D warnings
+        run: |
+          cargo clippy -p paradiso --all-targets --features test-hooks -- -D warnings
+          cargo clippy -p paradiso-bench --all-targets --features test-hooks -- -D warnings
       # The tests that send multicast (crates/paradiso/tests/sessions.rs)
       # are told to use the loopback interface: with the variable unset they
       # probe it and, if multicast does not work there, skip themselves and
@@ -60,14 +62,17 @@ jobs:
       # Two processes serving and following PTP on loopback only (high
       # ports, a group of their own, multicast time to live 0), about 35 s.
       # With PARADISO_PTP_TESTS=1 they fail, not skip, if loopback
-      # multicast does not work here.
+      # multicast does not work here. Then paradiso-bench's two roles in
+      # one process on loopback, PTP through the same hook, about 30 s.
       - name: PTP between two processes, on loopback
         env:
           PARADISO_PTP_TESTS: "1"
         run: |
           cargo test -p paradiso --features test-hooks --lib a_test_clock_refuses_an_interface_other_than_loopback
+          cargo test -p paradiso --features test-hooks --lib a_packet_dropped_for_a_test_is_counted_as_sent_and_never_arrives
           cargo test -p paradiso --features test-hooks --test ptp_master -- --ignored --nocapture
           cargo test -p paradiso --features test-hooks --test send_no_alloc_clock -- --ignored --nocapture
+          cargo test -p paradiso-bench --features test-hooks --test loopback -- --ignored --nocapture
       - name: paradiso-dns builds without the standard library
         run: cargo build -p paradiso-dns --target thumbv7em-none-eabihf
       - name: Docs

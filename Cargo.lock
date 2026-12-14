@@ -796,6 +796,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "paradiso-bench"
+version = "0.1.0-alpha.4"
+dependencies = [
+ "clap",
+ "ctrlc",
+ "paradiso",
+ "socket2",
+]
+
+[[package]]
 name = "paradiso-card"
 version = "0.1.0-alpha.4"
 dependencies = [

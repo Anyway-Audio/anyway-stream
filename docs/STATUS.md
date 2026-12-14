@@ -44,6 +44,7 @@ through a pull request, what it has in flight. Last updated 2026-12-13.
 | Primo Mobile | #9 `ci` | CI running `scripts/check.sh`, sign-off check | CI running |
 | Paradiso | `dns-crate` (local, on top of `send-identity`) | new crate `paradiso-dns` (plan 5b, tasks 1-2): the DNS code moved out of `paradiso-proto`, which re-exports it unchanged; then the codec's gaps | being written |
 | Primo Mobile | `plan-5a-net` | new crate `aes70-net` (device server and controller client over any byte stream); 8 commits, none signed off | handed over; its plan has not reached this session |
+| Paradiso | `bench-tool` (local) | new tool `paradiso-bench`: two machines test each other (PTP agreement, a sample-exact stream each way, one report); additive test hook `SendSession::drop_next_packet_for_tests` behind `test-hooks` | written and tested; run only on loopback so far (both roles in one process, PTP through the test hook); not yet between two machines or against a real grandmaster |
 
 ## `paradiso card` on Linux
 

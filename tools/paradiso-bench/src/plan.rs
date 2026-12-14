@@ -1,0 +1,1084 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The plans, the steps they are made of, and the rule each step is
+//! judged by. No I/O: the runner measures, this decides.
+
+use crate::figures::{PtpFigures, RecvFigures, SendFigures, Spread};
+use crate::report::{Figure, Outcome, StepReport};
+use crate::wire::{Side, MAX_STREAM_SECONDS};
+
+/// How long each side waits for its PTP clock to lock.
+pub const PTP_LOCK_S: u64 = 30;
+/// A soak's default length each way: 60 minutes.
+pub const SOAK_DEFAULT_MINUTES: u32 = 60;
+/// Streams this long or longer print a progress line each minute.
+pub const PROGRESS_S: u32 = 60;
+/// Frames a second, and in one packet.
+pub const RATE: u64 = 48_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanKind {
+    Quick,
+    Standard,
+    Soak,
+}
+
+impl PlanKind {
+    pub fn word(self) -> &'static str {
+        match self {
+            PlanKind::Quick => "quick",
+            PlanKind::Standard => "standard",
+            PlanKind::Soak => "soak",
+        }
+    }
+}
+
+/// Changes to a plan's lengths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanOptions {
+    /// Each stream of `quick` and `standard` (and of `soak` before its
+    /// soak) runs this long instead.
+    pub stream_seconds: Option<u32>,
+    /// The soak's length each way, at most 24 h.
+    pub soak_minutes: u32,
+}
+
+impl Default for PlanOptions {
+    fn default() -> Self {
+        PlanOptions {
+            stream_seconds: None,
+            soak_minutes: SOAK_DEFAULT_MINUTES,
+        }
+    }
+}
+
+/// Which way a stream goes: A is the machine that runs the plan, B the
+/// one that listens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    AToB,
+    BToA,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamSpec {
+    pub direction: Direction,
+    pub seconds: u32,
+    pub channels: u16,
+    pub soak: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepSpec {
+    Hello,
+    Ptp,
+    Stream(StreamSpec),
+}
+
+fn seconds_text(seconds: u32) -> String {
+    match seconds {
+        s if s % 3600 == 0 => format!("{} h", s / 3600),
+        s if s % 60 == 0 => format!("{} min", s / 60),
+        s => format!("{s} s"),
+    }
+}
+
+impl StepSpec {
+    pub fn name(&self) -> String {
+        match self {
+            StepSpec::Hello => "hello".into(),
+            StepSpec::Ptp => "ptp".into(),
+            StepSpec::Stream(s) => format!(
+                "{}stream {}, {} channel{}, {}",
+                if s.soak { "soak: " } else { "" },
+                match s.direction {
+                    Direction::AToB => "A->B",
+                    Direction::BToA => "B->A",
+                },
+                s.channels,
+                if s.channels == 1 { "" } else { "s" },
+                seconds_text(s.seconds)
+            ),
+        }
+    }
+
+    pub fn key(&self) -> String {
+        match self {
+            StepSpec::Hello => "hello".into(),
+            StepSpec::Ptp => "ptp".into(),
+            StepSpec::Stream(s) => format!(
+                "{}stream_{}_{}ch",
+                if s.soak { "soak_" } else { "" },
+                match s.direction {
+                    Direction::AToB => "a_to_b",
+                    Direction::BToA => "b_to_a",
+                },
+                s.channels
+            ),
+        }
+    }
+}
+
+/// The steps of a plan, in order.
+pub fn steps(kind: PlanKind, options: &PlanOptions) -> Vec<StepSpec> {
+    let stream = |direction, seconds: u32, channels, soak| {
+        StepSpec::Stream(StreamSpec {
+            direction,
+            seconds: seconds.clamp(1, MAX_STREAM_SECONDS),
+            channels,
+            soak,
+        })
+    };
+    let both = |seconds, channels, soak| {
+        [
+            stream(Direction::AToB, seconds, channels, soak),
+            stream(Direction::BToA, seconds, channels, soak),
+        ]
+    };
+    let mut plan = vec![StepSpec::Hello, StepSpec::Ptp];
+    match kind {
+        PlanKind::Quick => plan.extend(both(options.stream_seconds.unwrap_or(30), 2, false)),
+        PlanKind::Standard | PlanKind::Soak => {
+            plan.extend(both(options.stream_seconds.unwrap_or(600), 2, false));
+            plan.extend(both(options.stream_seconds.unwrap_or(120), 8, false));
+        }
+    }
+    if kind == PlanKind::Soak {
+        let seconds = options.soak_minutes.saturating_mul(60);
+        plan.extend(both(seconds, 2, true));
+    }
+    plan
+}
+
+/// Whether the plan goes on after a step ended so. A failed stream does
+/// not stop the next (its figures are still worth having); anything
+/// else that did not pass does, since what follows depends on it.
+pub fn go_on(step: &StepSpec, outcome: Outcome) -> bool {
+    match outcome {
+        Outcome::Pass => true,
+        Outcome::Fail => matches!(step, StepSpec::Stream(_)),
+        Outcome::Stopped | Outcome::NotRun => false,
+    }
+}
+
+// ------------------------------------------------------------------ hello
+
+/// The hello step: it passes once both sides have said who they are; a
+/// link that is not known to be wired is a warning.
+pub fn hello_step(this: &Side, peer: &Side) -> StepReport {
+    let mut step = StepReport::new("hello", "hello");
+    step.outcome = Outcome::Pass;
+    for (who, side) in [("A", this), ("B", peer)] {
+        if side.link != "wired" {
+            step.warnings.push(format!(
+                "{who}'s interface is not known to be wired (it reads {}): AES67 over Wi-Fi, \
+                 a tunnel or a virtual link stalls, and PTP will not serve there",
+                side.link
+            ));
+        }
+    }
+    step.figures = vec![
+        Figure::new(
+            "protocol",
+            "control protocol version",
+            crate::wire::PROTOCOL_VERSION,
+            "",
+        ),
+        Figure::new("a_os", "A's system", &this.os, ""),
+        Figure::new("b_os", "B's system", &peer.os, ""),
+        Figure::new("a_version", "A's paradiso-bench", &this.crate_version, ""),
+        Figure::new("b_version", "B's paradiso-bench", &peer.crate_version, ""),
+        Figure::new("a_link", "A's link", &this.link, ""),
+        Figure::new("b_link", "B's link", &peer.link, ""),
+        Figure::new("a_may_serve", "A may serve PTP", yes(this.serve), ""),
+        Figure::new("b_may_serve", "B may serve PTP", yes(peer.serve), ""),
+    ];
+    step
+}
+
+fn yes(flag: bool) -> &'static str {
+    if flag {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
+// -------------------------------------------------------------------- ptp
+
+/// How well the two sides' PTP times agree, from timestamped exchanges
+/// over the control channel: A stamps `t1` and sends, B stamps `t2` on
+/// its clock, A stamps `t3` when the answer is back. B's time less A's is
+/// `t2 - (t1 + t3) / 2`, give or take half the round trip, whatever the
+/// way the trip divides. The exchange with the shortest round trip is
+/// kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Agreement {
+    /// B's PTP time less A's.
+    pub offset_ns: i64,
+    /// Half the round trip of the exchange used: the most the true
+    /// difference can be from `offset_ns`.
+    pub bound_ns: i64,
+    pub exchanges: u32,
+}
+
+impl Agreement {
+    /// The best of the exchanges `(t1, t2, t3)`.
+    pub fn from_exchanges(exchanges: &[(i64, i64, i64)]) -> Option<Agreement> {
+        let (t1, t2, t3) = exchanges
+            .iter()
+            .copied()
+            .filter(|(t1, _, t3)| t3 >= t1)
+            .min_by_key(|(t1, _, t3)| t3 - t1)?;
+        Some(Agreement {
+            offset_ns: t2 - (t1 + (t3 - t1) / 2),
+            bound_ns: (t3 - t1 + 1) / 2,
+            exchanges: exchanges.len() as u32,
+        })
+    }
+
+    /// The two agree within this: the offset found plus its bound.
+    pub fn within_ns(&self) -> i64 {
+        self.offset_ns.abs() + self.bound_ns
+    }
+}
+
+fn us(ns: i64) -> String {
+    format!("{:.1}", ns as f64 / 1e3)
+}
+
+fn opt_us(ns: Option<i64>) -> String {
+    ns.map_or("n/a".into(), us)
+}
+
+/// The ptp step: PASS when both are locked to the same grandmaster;
+/// STOPPED when either has no master (nothing after it can run).
+pub fn ptp_step(a: &PtpFigures, b: &PtpFigures, agreement: Option<Agreement>) -> StepReport {
+    let mut step = StepReport::new("ptp", "ptp");
+    step.outcome = Outcome::Pass;
+    for (who, side) in [("A", a), ("B", b)] {
+        if let Some(error) = &side.error {
+            step.outcome = Outcome::Stopped;
+            step.reasons
+                .push(format!("{who}'s PTP clock could not start: {error}"));
+        } else if !side.locked {
+            step.outcome = Outcome::Stopped;
+            step.reasons.push(format!(
+                "{who} heard no PTP master in {PTP_LOCK_S} s{}",
+                match (&side.not_serving, side.role.as_str()) {
+                    (_, "follower") => " (it found one but did not lock)".to_string(),
+                    (Some(why), _) => format!(
+                        ", and does not serve itself: {why}. On a network with no master, \
+                         --allow-serve on both sides lets one serve as a clock of last resort"
+                    ),
+                    (None, _) => String::new(),
+                }
+            ));
+        }
+    }
+    if step.outcome == Outcome::Pass {
+        if a.grandmaster != b.grandmaster {
+            step.outcome = Outcome::Fail;
+            step.reasons.push(format!(
+                "the two follow different grandmasters (A {}, B {}): streams between them \
+                 would drift",
+                crate::wire::opt(a.grandmaster),
+                crate::wire::opt(b.grandmaster)
+            ));
+        }
+        if a.domain != b.domain {
+            step.outcome = Outcome::Fail;
+            step.reasons.push(format!(
+                "the two are on different PTP domains ({} and {})",
+                a.domain, b.domain
+            ));
+        }
+    }
+    for (who, side) in [("A", a), ("B", b)] {
+        if side.role == "master" {
+            step.warnings.push(format!(
+                "{who} serves the clock itself, as a clock of last resort (--allow-serve): \
+                 no other master was heard"
+            ));
+        }
+    }
+    let mut figures = Vec::new();
+    for (who, key, side) in [("A", "a", a), ("B", "b", b)] {
+        let f = |name: &str| format!("{key}_{name}");
+        figures.extend([
+            Figure::new(&f("locked"), &format!("{who} locked"), yes(side.locked), ""),
+            Figure::new(&f("role"), &format!("{who}'s role"), &side.role, ""),
+            Figure::new(
+                &f("grandmaster"),
+                &format!("{who}'s grandmaster"),
+                crate::wire::opt(side.grandmaster),
+                "",
+            ),
+            Figure::new(&f("domain"), &format!("{who}'s domain"), side.domain, ""),
+            Figure::new(
+                &f("path_delay_us"),
+                &format!("{who}'s path delay"),
+                opt_us(side.path_delay_ns),
+                "us",
+            ),
+            Figure::new(
+                &f("jitter_us"),
+                &format!("{who}'s jitter"),
+                us(side.jitter_ns as i64),
+                "us",
+            ),
+            Figure::new(
+                &f("drift_ppm"),
+                &format!("{who}'s drift"),
+                format!("{:+.3}", side.drift_ppb as f64 / 1e3),
+                "ppm",
+            ),
+            Figure::new(
+                &f("time_to_lock_s"),
+                &format!("{who}'s time to lock"),
+                side.lock_ms
+                    .map_or("n/a".into(), |ms| format!("{:.1}", ms as f64 / 1e3)),
+                "s",
+            ),
+            Figure::new(
+                &f("kernel_stamps"),
+                &format!("{who}'s arrivals stamped by the kernel"),
+                yes(side.kernel_stamps),
+                "",
+            ),
+        ]);
+    }
+    match agreement {
+        Some(agreement) => figures.extend([
+            Figure::new(
+                "agreement_within_us",
+                "A's and B's PTP times agree within",
+                us(agreement.within_ns()),
+                "us",
+            ),
+            Figure::new(
+                "agreement_offset_us",
+                "  B's time less A's, as measured",
+                us(agreement.offset_ns),
+                "us",
+            ),
+            Figure::new(
+                "agreement_bound_us",
+                "  give or take (half the best TCP round trip)",
+                us(agreement.bound_ns),
+                "us",
+            ),
+            Figure::new(
+                "agreement_exchanges",
+                "  exchanges over the control channel",
+                agreement.exchanges,
+                "",
+            ),
+        ]),
+        None => figures.push(Figure::new(
+            "agreement_within_us",
+            "A's and B's PTP times agree within",
+            "n/a",
+            "",
+        )),
+    }
+    step.figures = figures;
+    step
+}
+
+// ----------------------------------------------------------------- stream
+
+fn ms(frames: u64) -> String {
+    format!("{:.1}", frames as f64 * 1000.0 / RATE as f64)
+}
+
+/// Words for what a slip of `offset` frames means.
+fn slip_words(offset: i64) -> String {
+    match offset {
+        o if o % 48 == 0 && o < 0 => format!("audio {} packet(s) old: repeated", -o / 48),
+        o if o % 48 == 0 => format!("audio {} packet(s) early: out of order", o / 48),
+        o => format!("audio {o:+} sample(s) off"),
+    }
+}
+
+/// The figures and the result of one stream: PASS only with every frame
+/// sent arriving exactly (no wrong sample, none missing, so no silence a
+/// player would have played after the stream began), the sender with no
+/// failure or stall, and the two ends' packet counts agreeing (packets
+/// sent = received, less duplicates, + lost).
+pub fn stream_step(
+    spec: &StepSpec,
+    send: &SendFigures,
+    recv: &RecvFigures,
+    stopped: Option<String>,
+) -> StepReport {
+    let mut step = StepReport::new(spec.name(), spec.key());
+    step.outcome = Outcome::Pass;
+    fn fail(step: &mut StepReport, why: String) {
+        if step.outcome == Outcome::Pass {
+            step.outcome = Outcome::Fail;
+        }
+        step.reasons.push(why);
+    }
+    let complete = stopped.is_none();
+    if let Some(why) = stopped {
+        step.outcome = Outcome::Stopped;
+        step.reasons.push(why);
+        step.warnings.push(
+            "the stream did not run to its end: the figures are what was measured until then,              and its frames and packets are not all accounted for"
+                .into(),
+        );
+    }
+    if recv.wrong > 0 {
+        let mut kinds = Vec::new();
+        if recv.corrupt > 0 {
+            kinds.push(format!("{} corrupt", recv.corrupt));
+        }
+        if recv.slipped > 0 {
+            kinds.push(format!(
+                "{} shifted (mostly {})",
+                recv.slipped,
+                recv.slip_offset.map_or("?".into(), slip_words)
+            ));
+        }
+        if recv.swapped > 0 {
+            kinds.push(format!("{} with channels swapped", recv.swapped));
+        }
+        if recv.unclassified > 0 {
+            kinds.push(format!("{} not looked into", recv.unclassified));
+        }
+        fail(
+            &mut step,
+            format!(
+                "{} frames held wrong audio: {}",
+                recv.wrong,
+                kinds.join(", ")
+            ),
+        );
+    }
+    if !complete {
+        step.figures = stream_figures(send, recv);
+        return step;
+    }
+    if recv.missing > 0 {
+        fail(
+            &mut step,
+            format!(
+                "{} frames ({} ms) of the stream were not received in time: {} before the \
+                 first frame received, {} after the last, the rest in {} gap(s)",
+                recv.missing,
+                ms(recv.missing),
+                recv.head_missing,
+                recv.tail_missing,
+                recv.missing_runs
+            ),
+        );
+    }
+    if recv.silence_after_startup() > 0 {
+        fail(
+            &mut step,
+            format!(
+                "a player would have played {} ms of silence after the stream began: {} ms \
+                 packets missing, {} ms packets late, {} ms playout jumped, {} ms sender \
+                 restarted",
+                ms(recv.silence_after_startup()),
+                ms(recv.silent_missing),
+                ms(recv.silent_late),
+                ms(recv.silent_resync),
+                ms(recv.silent_restart)
+            ),
+        );
+    }
+    if recv.expected > 0 && recv.correct == 0 {
+        fail(&mut step, "no frame of the stream was received".into());
+    }
+    if recv.unaccounted != 0 {
+        fail(
+            &mut step,
+            format!(
+                "{} frames could not be placed in the window the sender reported",
+                recv.unaccounted
+            ),
+        );
+    }
+    let received = recv.packets.saturating_sub(recv.duplicates);
+    let accounted = received + recv.lost;
+    if send.sent != accounted {
+        fail(
+            &mut step,
+            format!(
+                "the two ends' packet counts do not agree: {} sent; {} received ({} \
+                 duplicates left out) + {} counted lost = {}, so {} {}",
+                send.sent,
+                received,
+                recv.duplicates,
+                recv.lost,
+                accounted,
+                send.sent.abs_diff(accounted),
+                if send.sent > accounted {
+                    "were lost where gaps could not show it (at the start or the end), or \
+                     never arrived at all"
+                } else {
+                    "more arrived than were sent (another sender on the group?)"
+                }
+            ),
+        );
+    }
+    if send.failed > 0 {
+        fail(
+            &mut step,
+            format!("{} packets could not be handed to the network", send.failed),
+        );
+    }
+    if send.resyncs > 0 {
+        fail(
+            &mut step,
+            format!(
+                "the sender stalled, or its clock stepped, {} time(s), and skipped audio",
+                send.resyncs
+            ),
+        );
+    }
+    if recv.restarts > 0 {
+        fail(
+            &mut step,
+            format!(
+                "the receiver saw the sender restart {} time(s)",
+                recv.restarts
+            ),
+        );
+    }
+    if let (Some(first), Some(end)) = (send.first, send.end) {
+        let sent_frames = end.wrapping_sub(first) as u64;
+        if recv.expected != 0 && recv.expected != sent_frames {
+            fail(
+                &mut step,
+                format!(
+                    "the receiver checked a window of {} frames, the sender sent {}",
+                    recv.expected, sent_frames
+                ),
+            );
+        }
+    }
+    if recv.timing == "stream" {
+        step.warnings.push(
+            "the receiver timed the stream from its packets, not PTP (no lock, or a noisy \
+             one)"
+                .into(),
+        );
+    }
+    if !send.realtime {
+        step.warnings.push(
+            "the sending thread was refused real-time scheduling: its timing is looser".into(),
+        );
+    }
+    if recv.other_senders > 0 {
+        step.warnings.push(format!(
+            "{} packets from another sender on the same group were ignored",
+            recv.other_senders
+        ));
+    }
+    if let Some(failure) = &recv.failure {
+        step.warnings.push(format!(
+            "reading from the network failed at times: {failure}"
+        ));
+    }
+    step.figures = stream_figures(send, recv);
+    step
+}
+
+fn spread_figures(key: &str, label: &str, spread: Option<Spread>) -> Vec<Figure> {
+    match spread {
+        Some(s) => vec![
+            Figure::new(
+                &format!("{key}_min"),
+                &format!("{label}, smallest"),
+                s.min,
+                "us",
+            ),
+            Figure::new(
+                &format!("{key}_median"),
+                &format!("{label}, median"),
+                s.median,
+                "us",
+            ),
+            Figure::new(
+                &format!("{key}_p99"),
+                &format!("{label}, 99th percentile"),
+                s.p99,
+                "us",
+            ),
+            Figure::new(
+                &format!("{key}_max"),
+                &format!("{label}, largest"),
+                s.max,
+                "us",
+            ),
+        ],
+        None => vec![Figure::new(&format!("{key}_median"), label, "n/a", "")],
+    }
+}
+
+fn stream_figures(send: &SendFigures, r: &RecvFigures) -> Vec<Figure> {
+    let mut f = vec![
+        Figure::new(
+            "frames_expected",
+            "frames sent (the window checked)",
+            r.expected,
+            "",
+        ),
+        Figure::new("frames_correct", "frames delivered exactly", r.correct, ""),
+        Figure::new("frames_wrong", "frames wrong", r.wrong, ""),
+    ];
+    if r.wrong > 0 {
+        f.extend([
+            Figure::new("wrong_corrupt", "  corrupt", r.corrupt, ""),
+            Figure::new("wrong_shifted", "  shifted in time", r.slipped, ""),
+            Figure::new(
+                "wrong_shift_frames",
+                "  most common shift",
+                crate::wire::opt(r.slip_offset),
+                "frames",
+            ),
+            Figure::new("wrong_swapped", "  channels swapped", r.swapped, ""),
+            Figure::new(
+                "wrong_at",
+                "  first wrong (RTP timestamp/channel)",
+                crate::wire::list(&r.wrong_at, |(t, c)| format!("{t}/{c}")),
+                "",
+            ),
+        ]);
+    }
+    f.extend([
+        Figure::new("frames_missing", "frames missing (silence)", r.missing, ""),
+        Figure::new(
+            "missing_head",
+            "  before the first received",
+            r.head_missing,
+            "",
+        ),
+        Figure::new(
+            "missing_tail",
+            "  after the last received",
+            r.tail_missing,
+            "",
+        ),
+        Figure::new("missing_gaps", "  gaps", r.missing_runs, ""),
+        Figure::new(
+            "missing_longest_ms",
+            "  longest gap",
+            ms(r.longest_missing),
+            "ms",
+        ),
+    ]);
+    if !r.missing_at.is_empty() {
+        f.push(Figure::new(
+            "missing_at",
+            "  first gaps (RTP timestamp/frames)",
+            crate::wire::list(&r.missing_at, |(t, n)| format!("{t}/{n}")),
+            "",
+        ));
+    }
+    f.extend([
+        Figure::new(
+            "played_startup_silence_ms",
+            "a player's silence before the stream began",
+            ms(r.startup_silence),
+            "ms",
+        ),
+        Figure::new(
+            "played_silence_ms",
+            "a player's silence after it began",
+            ms(r.silence_after_startup()),
+            "ms",
+        ),
+        Figure::new(
+            "played_silence_missing_ms",
+            "  packets missing",
+            ms(r.silent_missing),
+            "ms",
+        ),
+        Figure::new(
+            "played_silence_late_ms",
+            "  packets late",
+            ms(r.silent_late),
+            "ms",
+        ),
+        Figure::new(
+            "played_silence_resync_ms",
+            "  playout jumped",
+            ms(r.silent_resync),
+            "ms",
+        ),
+        Figure::new(
+            "played_silence_restart_ms",
+            "  sender restarted",
+            ms(r.silent_restart),
+            "ms",
+        ),
+        Figure::new(
+            "dropouts",
+            &format!("dropouts of {} ms or more", ms(r.long_threshold)),
+            r.long_runs,
+            "",
+        ),
+        Figure::new(
+            "dropout_lengths_ms",
+            "  their lengths",
+            crate::wire::list(&r.long_lengths, |n| ms(*n)),
+            "ms",
+        ),
+        Figure::new(
+            "arrived_after_played",
+            "frames that came after they were played",
+            r.arrived_late,
+            "",
+        ),
+        Figure::new("packets_sent", "packets sent", send.sent, ""),
+        Figure::new("packets_received", "packets received", r.packets, ""),
+        Figure::new("packets_lost", "packets lost", r.lost, ""),
+        Figure::new("packets_late", "packets late (kept)", r.late, ""),
+        Figure::new(
+            "packets_too_late",
+            "packets too late to keep",
+            r.too_late,
+            "",
+        ),
+        Figure::new("packets_duplicate", "packets duplicated", r.duplicates, ""),
+        Figure::new("packets_reordered", "packets out of order", r.reordered, ""),
+        Figure::new("sender_restarts", "sender restarts seen", r.restarts, ""),
+        Figure::new(
+            "send_failures",
+            "packets the network would not take",
+            send.failed,
+            "",
+        ),
+        Figure::new(
+            "send_resyncs",
+            "sender stalls (audio skipped)",
+            send.resyncs,
+            "",
+        ),
+    ]);
+    f.extend(spread_figures(
+        "arrival_us",
+        "arrival after the packet's timestamp",
+        r.arrival_us,
+    ));
+    f.push(Figure::new(
+        "arrival_packets",
+        "  packets timed",
+        r.arrivals,
+        "",
+    ));
+    f.extend(spread_figures(
+        "send_late_us",
+        "sender: packet left after its time",
+        send.late_us,
+    ));
+    f.push(Figure::new(
+        "send_late_over_1ms",
+        "  packets more than 1 ms late",
+        send.late_over_1ms,
+        "",
+    ));
+    f.push(Figure::new(
+        "timing",
+        "receiver timed by",
+        if r.timing.is_empty() {
+            "n/a"
+        } else {
+            &r.timing
+        },
+        "",
+    ));
+    f
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use paradiso::proto::ptp::ClockIdentity;
+
+    fn spec() -> StepSpec {
+        StepSpec::Stream(StreamSpec {
+            direction: Direction::AToB,
+            seconds: 30,
+            channels: 2,
+            soak: false,
+        })
+    }
+
+    /// A clean 30 s stream, as both ends would report it.
+    fn clean() -> (SendFigures, RecvFigures) {
+        let send = SendFigures {
+            sent: 30_000,
+            first: Some(1_000),
+            end: Some(1_000 + 1_440_000),
+            late_us: Some(Spread::default()),
+            realtime: true,
+            ..SendFigures::default()
+        };
+        let recv = RecvFigures {
+            timing: "ptp".into(),
+            expected: 1_440_000,
+            correct: 1_440_000,
+            startup_silence: 480,
+            long_threshold: 960,
+            packets: 30_000,
+            arrivals: 30_000,
+            ..RecvFigures::default()
+        };
+        (send, recv)
+    }
+
+    #[test]
+    fn the_plans_hold_the_steps_asked_for() {
+        let quick = steps(PlanKind::Quick, &PlanOptions::default());
+        let names: Vec<String> = quick.iter().map(StepSpec::name).collect();
+        assert_eq!(
+            names,
+            [
+                "hello",
+                "ptp",
+                "stream A->B, 2 channels, 30 s",
+                "stream B->A, 2 channels, 30 s"
+            ]
+        );
+        let standard = steps(PlanKind::Standard, &PlanOptions::default());
+        let names: Vec<String> = standard.iter().map(StepSpec::name).collect();
+        assert_eq!(
+            names[2..],
+            [
+                "stream A->B, 2 channels, 10 min",
+                "stream B->A, 2 channels, 10 min",
+                "stream A->B, 8 channels, 2 min",
+                "stream B->A, 8 channels, 2 min"
+            ]
+        );
+        let soak = steps(PlanKind::Soak, &PlanOptions::default());
+        assert_eq!(soak[..6], standard[..]);
+        let names: Vec<String> = soak[6..].iter().map(StepSpec::name).collect();
+        assert_eq!(
+            names,
+            [
+                "soak: stream A->B, 2 channels, 1 h",
+                "soak: stream B->A, 2 channels, 1 h"
+            ]
+        );
+        // A soak is held to 24 h, and short streams can be asked for.
+        let long = steps(
+            PlanKind::Soak,
+            &PlanOptions {
+                stream_seconds: Some(3),
+                soak_minutes: 100_000,
+            },
+        );
+        assert!(matches!(long[2], StepSpec::Stream(s) if s.seconds == 3));
+        assert!(matches!(long[7], StepSpec::Stream(s) if s.seconds == 86_400 && s.soak));
+        assert_eq!(long[7].key(), "soak_stream_b_to_a_2ch");
+    }
+
+    #[test]
+    fn a_failed_stream_lets_the_plan_go_on_and_nothing_else_does() {
+        assert!(go_on(&spec(), Outcome::Pass));
+        assert!(go_on(&spec(), Outcome::Fail));
+        assert!(!go_on(&spec(), Outcome::Stopped));
+        assert!(go_on(&StepSpec::Ptp, Outcome::Pass));
+        assert!(!go_on(&StepSpec::Ptp, Outcome::Fail));
+        assert!(!go_on(&StepSpec::Ptp, Outcome::Stopped));
+        assert!(!go_on(&StepSpec::Hello, Outcome::Fail));
+    }
+
+    #[test]
+    fn a_clean_stream_passes() {
+        let (send, recv) = clean();
+        let step = stream_step(&spec(), &send, &recv, None);
+        assert_eq!(step.outcome, Outcome::Pass, "{:?}", step.reasons);
+        assert!(step.reasons.is_empty());
+        let text = |key: &str| {
+            step.figures
+                .iter()
+                .find(|f| f.key == key)
+                .map(|f| f.value.clone())
+        };
+        assert_eq!(text("frames_correct").as_deref(), Some("1440000"));
+        assert_eq!(text("played_startup_silence_ms").as_deref(), Some("10.0"));
+        assert_eq!(text("packets_sent").as_deref(), Some("30000"));
+        // A clean stream shows no breakdown of wrong frames.
+        assert_eq!(text("wrong_corrupt"), None);
+    }
+
+    #[test]
+    fn each_fault_fails_the_stream_and_says_why() {
+        type Fault = fn(&mut SendFigures, &mut RecvFigures);
+        let faults: [(&str, Fault); 9] = [
+            ("wrong audio", |_, r| {
+                r.wrong = 1;
+                r.corrupt = 1;
+                r.correct -= 1;
+            }),
+            ("not received in time", |_, r| {
+                r.missing = 48;
+                r.correct -= 48;
+                r.missing_runs = 1;
+            }),
+            ("silence after the stream began", |_, r| r.silent_late = 48),
+            ("do not agree", |s, _| s.sent += 1),
+            ("handed to the network", |s, _| s.failed = 1),
+            ("stalled", |s, _| s.resyncs = 1),
+            ("restart", |_, r| r.restarts = 1),
+            ("could not be placed", |_, r| r.unaccounted = 5),
+            ("no frame", |_, r| {
+                r.correct = 0;
+                r.missing = r.expected;
+            }),
+        ];
+        for (words, fault) in faults {
+            let (mut send, mut recv) = clean();
+            fault(&mut send, &mut recv);
+            let step = stream_step(&spec(), &send, &recv, None);
+            assert_eq!(step.outcome, Outcome::Fail, "{words}");
+            assert!(
+                step.reasons.iter().any(|r| r.contains(words)),
+                "{words}: {:?}",
+                step.reasons
+            );
+        }
+    }
+
+    #[test]
+    fn a_lost_packet_is_named_with_its_cause_and_the_counts_still_agree() {
+        let (mut send, mut recv) = clean();
+        send.sent = 30_000;
+        recv.packets = 29_999;
+        recv.lost = 1;
+        recv.missing = 48;
+        recv.correct -= 48;
+        recv.missing_runs = 1;
+        recv.silent_missing = 48;
+        let step = stream_step(&spec(), &send, &recv, None);
+        assert_eq!(step.outcome, Outcome::Fail);
+        assert_eq!(step.reasons.len(), 2, "{:?}", step.reasons);
+        assert!(step.reasons[0].contains("48 frames (1.0 ms)"));
+        assert!(step.reasons[1].contains("1.0 ms packets missing"));
+        // Duplicates are not counted twice.
+        let (send, mut recv) = clean();
+        recv.packets += 3;
+        recv.duplicates = 3;
+        assert_eq!(
+            stream_step(&spec(), &send, &recv, None).outcome,
+            Outcome::Pass
+        );
+    }
+
+    #[test]
+    fn a_repeated_packet_is_described() {
+        let (send, mut recv) = clean();
+        recv.wrong = 48;
+        recv.slipped = 48;
+        recv.slip_offset = Some(-48);
+        recv.correct -= 48;
+        let step = stream_step(&spec(), &send, &recv, None);
+        assert!(
+            step.reasons[0].contains("1 packet(s) old: repeated"),
+            "{:?}",
+            step.reasons
+        );
+    }
+
+    #[test]
+    fn a_stopped_stream_keeps_what_was_measured() {
+        let (send, recv) = clean();
+        let (send, mut recv) = (send, recv);
+        recv.missing = 4_800; // the end not yet read
+        let step = stream_step(&spec(), &send, &recv, Some("the peer went away".into()));
+        assert_eq!(step.outcome, Outcome::Stopped);
+        assert_eq!(step.reasons, ["the peer went away"]);
+        assert!(step.warnings[0].contains("did not run to its end"));
+        assert!(!step.figures.is_empty());
+        // Wrong audio is still said, and the step still stopped.
+        recv.wrong = 1;
+        recv.corrupt = 1;
+        let step = stream_step(&spec(), &send, &recv, Some("interrupted".into()));
+        assert_eq!(step.outcome, Outcome::Stopped);
+        assert_eq!(step.reasons.len(), 2);
+    }
+
+    fn locked(gm: u8, role: &str) -> PtpFigures {
+        PtpFigures {
+            locked: true,
+            role: role.into(),
+            grandmaster: Some(ClockIdentity([gm; 8])),
+            lock_ms: Some(2_500),
+            ..PtpFigures::default()
+        }
+    }
+
+    #[test]
+    fn ptp_passes_on_one_grandmaster_and_stops_without_one() {
+        let agreement = Agreement::from_exchanges(&[
+            (1_000, 1_900, 2_000),
+            (10_000, 10_200, 10_200),
+            (20_000, 20_000, 19_000), // went backwards: ignored
+        ]);
+        assert_eq!(
+            agreement,
+            Some(Agreement {
+                offset_ns: 100,
+                bound_ns: 100,
+                exchanges: 3
+            })
+        );
+        assert_eq!(agreement.unwrap().within_ns(), 200);
+
+        let step = ptp_step(&locked(1, "follower"), &locked(1, "follower"), agreement);
+        assert_eq!(step.outcome, Outcome::Pass, "{:?}", step.reasons);
+        assert!(step.text_has("A's and B's PTP times agree within: 0.2 us"));
+
+        let step = ptp_step(&locked(1, "follower"), &locked(2, "follower"), agreement);
+        assert_eq!(step.outcome, Outcome::Fail);
+        assert!(step.reasons[0].contains("different grandmasters"));
+
+        let mut alone = PtpFigures {
+            role: "listening".into(),
+            not_serving: Some("--allow-serve not given".into()),
+            ..PtpFigures::default()
+        };
+        let step = ptp_step(&locked(1, "follower"), &alone, None);
+        assert_eq!(step.outcome, Outcome::Stopped);
+        assert!(step.reasons[0].starts_with("B heard no PTP master in 30 s"));
+        assert!(step.reasons[0].contains("--allow-serve on both sides"));
+
+        alone.error = Some("PTP needs UDP ports 319 and 320".into());
+        let step = ptp_step(&alone, &locked(1, "master"), None);
+        assert_eq!(step.outcome, Outcome::Stopped);
+        assert!(step.reasons[0].contains("could not start"));
+        assert!(step.warnings[0].contains("B serves the clock itself"));
+    }
+
+    #[test]
+    fn hello_warns_of_a_link_not_known_to_be_wired() {
+        let side = |link: &str| Side {
+            os: "linux".into(),
+            crate_version: "0.1.0".into(),
+            link: link.into(),
+            serve: false,
+        };
+        let step = hello_step(&side("wired"), &side("wired"));
+        assert_eq!((step.outcome, step.warnings.len()), (Outcome::Pass, 0));
+        let step = hello_step(&side("wired"), &side("wireless"));
+        assert_eq!(step.outcome, Outcome::Pass);
+        assert!(step.warnings[0].starts_with("B's interface is not known to be wired"));
+    }
+
+    impl StepReport {
+        fn text_has(&self, line: &str) -> bool {
+            self.figures
+                .iter()
+                .any(|f| format!("{}: {} {}", f.label, f.value, f.unit) == line)
+        }
+    }
+}
