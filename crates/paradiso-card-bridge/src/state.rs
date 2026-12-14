@@ -156,8 +156,9 @@ impl FeedId {
         self.0
     }
 
-    /// Feed id `number`, for a host's tests (feature `test-support`): a
-    /// host's own code takes ids from the bridge.
+    /// Feed id `number`, for a host's tests (feature `test-support`, outside
+    /// the crate's stability promise): a host's own code takes ids from
+    /// the bridge.
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_tests(number: u32) -> FeedId {
         FeedId(number)
@@ -175,8 +176,9 @@ impl SendId {
         self.0
     }
 
-    /// Send id `number`, for a host's tests (feature `test-support`): a
-    /// host's own code takes ids from the bridge.
+    /// Send id `number`, for a host's tests (feature `test-support`, outside
+    /// the crate's stability promise): a host's own code takes ids from
+    /// the bridge.
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_tests(number: u32) -> SendId {
         SendId(number)

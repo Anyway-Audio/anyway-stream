@@ -95,17 +95,19 @@
 //! let _: Option<paradiso::proto::sdp::RefClock> = None;
 //! ```
 //!
-//! Feature `test-support`: constructors of the values the bridge gives a
-//! host (`FeedId::for_tests`, `Told::silent` and the like, one for each
-//! variant with fields), and a sound card in memory (`FakeHost`, steered
-//! through a `FakeCardHandle`) to own, size, name and run a bridge on, on
-//! every system, for a host's own tests; a host's code never needs them.
+//! Feature `test-support`, for a host's own tests (a host's code never
+//! needs it), and **outside the crate's stability promise**: anything it
+//! adds may change in any release. It adds constructors of the values the
+//! bridge gives a host (`FeedId::for_tests`, `Told::silent` and the like,
+//! one for each variant with fields), and the module `fake`: a sound card
+//! and a network in memory, to own, size, name, start, feed and stop a
+//! bridge on, on every system (`Owned::start_in_memory`).
 
 #![warn(missing_docs)]
 
 mod bridge;
 #[cfg(any(test, feature = "test-support"))]
-mod fake_card;
+pub mod fake;
 #[cfg(any(test, feature = "test-support"))]
 mod for_tests;
 mod host;
@@ -118,8 +120,6 @@ mod rules;
 mod state;
 
 pub use bridge::{Bridge, Owned};
-#[cfg(any(test, feature = "test-support"))]
-pub use fake_card::{FakeCardHandle, FakeHost, FakeIo};
 pub use host::{CardError, CardHost, OwnError};
 #[cfg(target_os = "macos")]
 pub use mac::MacCard;

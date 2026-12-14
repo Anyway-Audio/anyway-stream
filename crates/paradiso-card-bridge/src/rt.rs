@@ -339,6 +339,10 @@ pub(crate) struct Shared {
     /// The card's output lag ([`crate::line::CardIo::output_lag`]) as the
     /// real-time thread last read it: for the main thread's primes.
     pub(crate) output_lag: AtomicU32,
+    /// Not the real-time thread's: how long the main thread waits for a
+    /// resize to land, in nanoseconds (the bridge's `RESIZE_NS`; only a
+    /// test that wants the time-out sets it shorter).
+    pub(crate) resize_wait_ns: AtomicI64,
 }
 
 impl Shared {
@@ -367,6 +371,7 @@ impl Shared {
             channels: AtomicU64::new(0),
             reattaches: AtomicU64::new(0),
             output_lag: AtomicU32::new(0),
+            resize_wait_ns: AtomicI64::new(crate::bridge::RESIZE_NS),
         }
     }
 
@@ -496,6 +501,17 @@ pub(crate) struct Engine<C: CardIo, S = SendSlot> {
     scratch: Vec<f32>,
     out: Vec<f32>,
     shared: Arc<Shared>,
+}
+
+/// Its sends go before its card, also when the real-time thread unwinds:
+/// a send is withdrawn while the card's real-time side is still held, as
+/// on a stop ([`run_engine`]).
+impl<C: CardIo, S> Drop for Engine<C, S> {
+    fn drop(&mut self) {
+        for send in &mut self.sends {
+            drop(send.take());
+        }
+    }
 }
 
 impl<C: CardIo, S> Engine<C, S> {
