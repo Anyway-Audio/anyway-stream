@@ -1660,13 +1660,17 @@ mod tests {
                 n
             })
         };
-        let (mut reads, mut busy) = (0u64, 0u64);
+        let (mut reads, mut busy, mut slow) = (0u64, 0u64, 0u64);
         let mut slowest = std::time::Duration::ZERO;
         let until = std::time::Instant::now() + Duration::from_secs(1);
         while std::time::Instant::now() < until {
             let started = std::time::Instant::now();
             let seen = shared.status.try_read().map(StatusSnapshot::from_words);
-            slowest = slowest.max(started.elapsed());
+            let took = started.elapsed();
+            slowest = slowest.max(took);
+            if took > Duration::from_millis(1) {
+                slow += 1;
+            }
             match seen {
                 // The value it starts with, before the writer's first.
                 Some(snapshot) if snapshot.grandmaster.is_none() => reads += 1,
@@ -1684,11 +1688,19 @@ mod tests {
         let writes = writer.join().unwrap();
         eprintln!(
             "{reads} reads whole, {busy} while a write was under way, {writes} writes, \
-             slowest read {slowest:?}"
+             slowest read {slowest:?}, {slow} over 1 ms"
         );
         assert!(reads > 1_000, "{reads} reads");
         // A read waits for nothing: it is a few loads, never a sleep or a
-        // lock. Generous, for a loaded machine.
-        assert!(slowest < Duration::from_millis(50), "{slowest:?}");
+        // lock. One slow read proves nothing either way: a shared machine
+        // may deschedule the reading thread in the middle of any read
+        // (93.9 ms seen on a CI runner). A read that slept or took a lock
+        // the writer holds would be slow often, so: fewer than 1 in 1000
+        // of the attempts over 1 ms.
+        let attempts = reads + busy;
+        assert!(
+            slow * 1_000 < attempts,
+            "{slow} of {attempts} reads over 1 ms (slowest {slowest:?})"
+        );
     }
 }

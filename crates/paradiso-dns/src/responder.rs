@@ -160,7 +160,8 @@
 //! * The source address check of RFC 6762 §11: a query or response from
 //!   off the link is to be ignored, judged by the packet's IP TTL (255
 //!   on the link) or the source's subnet; and whether a query came to
-//!   the group or by direct unicast (§5.5). This state machine takes
+//!   the group or by direct unicast (§5.5): a query by direct unicast
+//!   goes to [`Responder::handle_direct`]. This state machine takes
 //!   every packet given as from the link.
 //! * Drain [`Responder::poll_transmit`] until it returns `None` after
 //!   every [`Responder::handle`] and at each
@@ -1708,12 +1709,31 @@ impl Responder {
     /// [`Responder::poll_transmit`] after each call: a defence or a
     /// unique answer is due at once.
     pub fn handle(&mut self, interface: IfIndex, from: SocketAddr, bytes: &[u8], now: u64) {
+        self.take(interface, from, bytes, now, false);
+    }
+
+    /// As [`Responder::handle`], for a packet that came by direct unicast
+    /// to one of this host's own addresses rather than to the group (RFC
+    /// 6762 §5.5): each question of a query is taken as asking for a
+    /// unicast answer, as §5.5 says ("as it would for QU queries"). The
+    /// driver checks that the source is on the link's subnet (§5.5)
+    /// before it calls this.
+    pub fn handle_direct(&mut self, interface: IfIndex, from: SocketAddr, bytes: &[u8], now: u64) {
+        self.take(interface, from, bytes, now, true);
+    }
+
+    fn take(&mut self, interface: IfIndex, from: SocketAddr, bytes: &[u8], now: u64, direct: bool) {
         if self.shut || !self.interfaces.iter().any(|i| i.index == interface) {
             return;
         }
-        let Ok(message) = Message::parse(bytes) else {
+        let Ok(mut message) = Message::parse(bytes) else {
             return;
         };
+        if direct && !message.response {
+            for question in &mut message.questions {
+                question.unicast_response = true;
+            }
+        }
         if message.opcode != 0 || message.rcode != 0 {
             return;
         }

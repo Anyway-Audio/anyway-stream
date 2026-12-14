@@ -43,6 +43,7 @@ through a pull request, what it has in flight. Last updated 2026-12-13.
 | Cielo | #8 `ci-and-pins` | CI, sign-off check, exact pins; first build on Linux passed | CI running |
 | Primo Mobile | #9 `ci` | CI running `scripts/check.sh`, sign-off check | CI running |
 | Paradiso | `dns-crate` (local, on top of `send-identity`) | new crate `paradiso-dns` (plan 5b, tasks 1-2): the DNS code moved out of `paradiso-proto`, which re-exports it unchanged; then the codec's gaps | being written |
+| Paradiso | `dns-driver` (local) | plan 5b, task 5: `paradiso_dns::driver::Mdns`, the browser and responder on sockets; `RavennaBrowser` moved onto it | written and tested on loopback; not pushed |
 | Primo Mobile | `plan-5a-net` | new crate `aes70-net` (device server and controller client over any byte stream); 8 commits, none signed off | handed over; its plan has not reached this session |
 
 ## `paradiso card` on Linux
@@ -331,6 +332,98 @@ new crate, `crates/paradiso-dns`, with its own version line
     - an attacker under both rate rules gets about 18 probes a minute
       from us.
   - Nothing uses it yet; it has not met a real network.
+- Driver (plan 5b, task 5, branch `dns-driver`): `paradiso_dns::driver`,
+  behind the new `std` feature (the default build is still `no_std` and
+  builds for thumbv7em).
+  - What it does: `Mdns`, one thread and one IPv4 UDP socket running the
+    responder and any number of browses. Port 5353 with `SO_REUSEADDR`
+    and `SO_REUSEPORT`; bound to 224.0.0.251 on Linux (no unicast to
+    5353 is taken from the system's responder), 0.0.0.0 on macOS;
+    `IP_MULTICAST_ALL` off on Linux; the group joined per interface
+    (by index on Linux, by address on macOS); `IP_PKTINFO` gives each
+    packet's interface (passed as `IfIndex`) and destination;
+    `IP_MULTICAST_IF` per packet's interface (`ip_mreqn` by index on
+    Linux, by address on macOS); time to live 255 multicast and
+    unicast; multicast loop on. Received packets are dropped if cut
+    short (over 9000 bytes), from an interface not in use, or not from
+    the link (RFC 6762 §11: to the group, or from the interface's
+    subnet; TTL not checked). Interfaces listed every 5 s
+    (`RESCAN_INTERVAL`); all up multicast IPv4 interfaces but loopback
+    by default, or a list. The responder claims the host name only once
+    a service is registered. Bounded channels; a slow consumer never
+    blocks the thread (browse events wait, coalesced, in the bounded
+    browser; registration events are dropped and counted, with the
+    current name and liveness kept readable). Shutdown and the last
+    drop send the goodbyes and join the thread.
+  - `RavennaBrowser::start` now runs on it (with `paradiso_dns`'s
+    browser for `_rtsp._tcp` / `_ravenna_session`); its API, and the DNS
+    server path, are unchanged; its existing tests pass unmodified. Its
+    behaviour differences are listed in the README's changes.
+  - Loopback multicast on Linux (the study's TO VERIFY): `lo` here has
+    flags 0x9 (UP, LOOPBACK; no MULTICAST), and still joining a group on
+    it, sending with `IP_MULTICAST_IF` 127.0.0.1 and a multicast time to
+    live of 0, and receiving with `IP_PKTINFO` work: both sockets bound
+    to the group hear the packet, from 127.0.0.1, on ifindex 1, sent to
+    the group. So the tests run on the real socket code over `lo`.
+  - Run: on Linux loopback only, through the `test-hooks` hook (a group
+    239.255.83.x and port 47300 + x of each test's own, time to live 0,
+    loopback interfaces and loopback unicast only):
+    `tests/driver_loopback.rs` (register, browse and resolve; TXT
+    update; unregister seen as lost; a name conflict between two drivers
+    ends in "Mix" and "Mix (2)"; shutdown and drop; a slow consumer) and
+    `crates/paradiso/tests/ravenna_loopback.rs` (a RAVENNA session
+    registered and served over RTSP is added, then removed). Measured
+    here: browse to resolve 0.9 s; unregister to lost 1.05 s; shutdown
+    and drop 0.30 s; a browsing driver's drop 0.05 s; with a consumer
+    that reads nothing and a channel of 2, a command round trip at most
+    51 ms and a second browse finding all 20 services in 0.97 s.
+  - Not run: never beside a real system responder, never on a real
+    network. `tests/driver_system.rs` (`binds_beside_system_responder`,
+    `daemon_lookups_still_work`, on port 5353 and loopback only, behind
+    `PARADISO_MDNS_SYSTEM_TESTS=1`) is for a person to run. The macOS
+    socket code (`IP_PKTINFO`, join and `IP_MULTICAST_IF` by address,
+    bound to 0.0.0.0, flags from `getifaddrs`) is compiled for
+    aarch64-apple-darwin, not run. Windows compiles without
+    `IP_PKTINFO` (packets taken only while one interface is in use),
+    not run.
+  - Fix round 1: `RavennaBrowser` tries a session's description at its
+    host's addresses in order, those on a subnet of the interface first
+    and link-local (169.254/16) last unless the interface is itself
+    link-local, the next on a refusal before the session waits (the
+    browser lists addresses ascending, and its events carry no source
+    address, which the old browser used). A rescan rejoins an interface
+    by its new address when the one it was joined by is gone (chosen
+    over `IP_MULTICAST_IFINDEX`, which libc 0.2.191 does not have for
+    Apple targets), as a pure function tested on fake lists. Loopback is
+    `IFF_LOOPBACK` (sysfs on Linux, `getifaddrs` on macOS), 127/8 only
+    where flags cannot be read; the test hook takes only an interface
+    that is loopback and holds a 127/8 address. A query to one of our
+    own addresses (direct unicast, RFC 6762 §5.5, only possible on
+    macOS) goes to the new `Responder::handle_direct`, answered as QU;
+    browsers take only packets sent to the group. The macOS CI job runs
+    `driver_loopback` too (expected to tell whether XNU's loopback
+    multicast works on GitHub's runners; it fails the job if not).
+  - macOS, unverified: the socket binds 0.0.0.0:5353 and may take
+    unicast meant for the system responder. A Mac must check who
+    receives unicast on a shared port 5353; that `ipi_addr` is the
+    destination; that join and send by address work; that the driver
+    rejoins after an address change or a detach.
+  - A device that publishes no TXT record is never reported by
+    `RavennaBrowser` (the browser waits for SRV and TXT; RFC 6763 §6
+    requires a TXT record; not checked against real devices).
+  - Default host name: Linux `<first label of the kernel host
+    name>-mdns.local`; elsewhere `mdns-host.local`.
+  - Idle cost: about 20 wakeups a second per driver (the 50 ms command
+    poll).
+  - The plain workspace test `a_sent_stream_is_found_and_lost`
+    (`crates/paradiso/tests/sessions.rs`, run with
+    `PARADISO_TEST_INTERFACE=127.0.0.1`) starts a production driver on
+    port 5353 on loopback, through `Browser::start`: as before this
+    branch (the old browser bound 5353 too), but now bound to the group.
+  - Not done: IPv6; registration through the system's daemon; a link
+    that goes down and up between two rescans is not seen as such;
+    unicast replies go where the routing table sends them, not forced
+    onto the interface named.
 
 ## Next, in order
 
