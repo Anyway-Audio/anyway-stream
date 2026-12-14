@@ -23,6 +23,12 @@ pub struct Session {
 }
 
 impl Session {
+    /// What the session counts against [`MAX_DIRECTORY_BYTES`]: its
+    /// description and its streams' names.
+    pub fn held_bytes(&self) -> usize {
+        self.sdp.len() + self.streams.iter().map(|s| s.name.len()).sum::<usize>()
+    }
+
     pub fn name(&self) -> &str {
         self.streams.first().map_or("", |s| s.name.as_str())
     }
@@ -40,11 +46,24 @@ pub enum Event {
 /// from ever-changing origins cannot grow it without end.
 pub const MAX_SESSIONS: usize = 1024;
 
+/// The most bytes of descriptions a directory holds: each session's
+/// description plus its streams' copies of the session name
+/// ([`Session::held_bytes`]). A new session that would take it past this
+/// is dropped and counted, as one beyond [`MAX_SESSIONS`] is. Descriptions
+/// devices send are under 2 KiB, so 1024 of them fit in a quarter of it;
+/// it is there for descriptions as long as a datagram (64 KiB, with
+/// [`paradiso_proto::sdp::MAX_MEDIA`] streams each copying a name of up to
+/// [`paradiso_proto::sdp::MAX_NAME_LEN`] bytes), which would otherwise let
+/// 1024 sessions hold 80 MiB.
+pub const MAX_DIRECTORY_BYTES: usize = 4 << 20;
+
 #[derive(Default)]
 pub struct Directory {
     sessions: Vec<Session>,
     /// New sessions dropped because the directory was full.
     dropped: u64,
+    /// The sum of the sessions' [`Session::held_bytes`].
+    held_bytes: usize,
 }
 
 impl Directory {
@@ -56,7 +75,13 @@ impl Directory {
         &self.sessions
     }
 
-    /// How many new sessions have been dropped because [`MAX_SESSIONS`] were held.
+    /// The bytes held, counted against [`MAX_DIRECTORY_BYTES`].
+    pub fn held_bytes(&self) -> usize {
+        self.held_bytes
+    }
+
+    /// How many new sessions have been dropped because [`MAX_SESSIONS`]
+    /// were held, or [`MAX_DIRECTORY_BYTES`] would have been passed.
     pub fn dropped(&self) -> u64 {
         self.dropped
     }
@@ -76,7 +101,11 @@ impl Directory {
             .position(|s| s.origin == packet.origin && s.id_hash == packet.id_hash);
 
         if packet.deletion {
-            return known.map(|index| Event::Removed(self.sessions.remove(index)));
+            return known.map(|index| {
+                let session = self.sessions.remove(index);
+                self.held_bytes -= session.held_bytes();
+                Event::Removed(session)
+            });
         }
         if let Some(index) = known {
             self.sessions[index].last_seen_ns = now_ns;
@@ -91,16 +120,9 @@ impl Directory {
         // A changed description arrives under a new hash; it replaces the
         // old version of the same session rather than sitting beside it.
         let session_id = streams[0].session_id;
-        let before = self.sessions.len();
-        self.sessions.retain(|s| {
-            !(s.origin == packet.origin
-                && s.streams.first().map(|x| x.session_id) == Some(session_id))
+        let replaced = self.sessions.iter().position(|s| {
+            s.origin == packet.origin && s.streams.first().map(|x| x.session_id) == Some(session_id)
         });
-        let replaced = self.sessions.len() < before;
-        if !replaced && self.sessions.len() >= MAX_SESSIONS {
-            self.dropped += 1;
-            return None;
-        }
         let session = Session {
             origin: packet.origin,
             id_hash: packet.id_hash,
@@ -108,6 +130,16 @@ impl Directory {
             streams,
             last_seen_ns: now_ns,
         };
+        let freed = replaced.map_or(0, |index| self.sessions[index].held_bytes());
+        let full = replaced.is_none() && self.sessions.len() >= MAX_SESSIONS;
+        if full || self.held_bytes - freed + session.held_bytes() > MAX_DIRECTORY_BYTES {
+            self.dropped += 1;
+            return None;
+        }
+        if let Some(index) = replaced {
+            self.sessions.remove(index);
+        }
+        self.held_bytes = self.held_bytes - freed + session.held_bytes();
         self.sessions.push(session.clone());
         Some(Event::Added(session))
     }
@@ -119,6 +151,7 @@ impl Directory {
             .drain(..)
             .partition(|s| now_ns - s.last_seen_ns <= EXPIRY_NS);
         self.sessions = alive;
+        self.held_bytes = self.sessions.iter().map(Session::held_bytes).sum();
         gone
     }
 
@@ -219,6 +252,62 @@ mod tests {
         assert!(directory
             .handle_packet(&packet(5_000), EXPIRY_NS + 1)
             .is_some());
+    }
+
+    #[test]
+    fn the_directory_holds_at_most_max_directory_bytes() {
+        use paradiso_proto::sdp::{MAX_MEDIA, MAX_NAME_LEN};
+        let mut directory = Directory::new();
+        // As long as a datagram, with the most streams, each copying the
+        // longest name.
+        let packet = |n: u32| {
+            let mut text = format!(
+                "v=0\r\no=- {n} 1 IN IP4 192.0.2.5\r\ns={}\r\nc=IN IP4 239.69.0.5/32\r\n",
+                "n".repeat(MAX_NAME_LEN)
+            );
+            for _ in 0..MAX_MEDIA {
+                text += "m=audio 5004 RTP/AVP 97\r\na=rtpmap:97 L24/48000/2\r\n";
+            }
+            text += "a=x-padding:";
+            text += &"p".repeat(60_000 - text.len());
+            text += "\r\n";
+            sap::write(false, sap::id_hash(&text), ORIGIN, &text)
+        };
+        let mut taken = 0;
+        for n in 0..200 {
+            if directory.handle_packet(&packet(n), 0).is_some() {
+                taken += 1;
+            }
+            assert!(directory.held_bytes() <= MAX_DIRECTORY_BYTES);
+        }
+        let each = directory.sessions()[0].held_bytes();
+        assert!(each > 60_000 + MAX_MEDIA * MAX_NAME_LEN - 100, "{each}");
+        assert_eq!(taken, MAX_DIRECTORY_BYTES / each);
+        assert_eq!(directory.dropped(), 200 - taken as u64);
+        // A session already held may be replaced by its next version.
+        let first = directory.sessions()[0].streams[0].session_id as u32;
+        let next = {
+            let text = sdp("Small", 2).replace("o=- 77 2", &format!("o=- {first} 2"));
+            sap::write(false, sap::id_hash(&text), ORIGIN, &text)
+        };
+        assert!(matches!(
+            directory.handle_packet(&next, 1),
+            Some(Event::Added(_))
+        ));
+        assert_eq!(directory.sessions().len(), taken);
+        // Small ones fit in what that freed; the count is kept exact.
+        let held: usize = directory.sessions().iter().map(Session::held_bytes).sum();
+        assert_eq!(directory.held_bytes(), held);
+        assert!(directory
+            .handle_packet(&announce(&sdp("Tiny", 1)), 1)
+            .is_some());
+        // The big ones, last heard at 0, expire; the two heard at 1 stay.
+        directory.expire(EXPIRY_NS + 1);
+        let names: Vec<&str> = directory.sessions().iter().map(Session::name).collect();
+        assert_eq!(names, ["Small", "Tiny"]);
+        let held: usize = directory.sessions().iter().map(Session::held_bytes).sum();
+        assert_eq!(directory.held_bytes(), held);
+        assert!(held < 1000);
     }
 
     #[test]

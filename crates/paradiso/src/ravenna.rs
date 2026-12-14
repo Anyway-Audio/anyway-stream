@@ -54,6 +54,15 @@ const RESOLVE_MAX_NS: i64 = 60 * SECOND_NS;
 const SERVER_BROWSE_MAX_NS: i64 = 30 * SECOND_NS;
 /// The largest answer accepted from a DNS server over UDP.
 const UDP_PAYLOAD: u16 = 4096;
+/// The most sessions a [`Browser`] holds, as many as the SAP directory
+/// ([`crate::discovery::MAX_SESSIONS`]). A new one beyond it is left out
+/// and counted ([`Browser::dropped`]); those held still refresh.
+pub const MAX_ENTRIES: usize = 1024;
+/// The most host addresses a [`Browser`] holds. Only the address of a host
+/// a session held is at is taken, and a host is forgotten with the last
+/// session at it, so there are never more hosts than sessions; this is a
+/// second fence.
+pub const MAX_HOSTS: usize = 1024;
 
 /// A session a device lists, and where its description can be fetched.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +101,13 @@ impl Entry {
     fn name(&self) -> String {
         self.instance.0[0].clone()
     }
+
+    /// Whether its service record names `host`.
+    fn is_at(&self, host: &Name) -> bool {
+        self.target
+            .as_ref()
+            .is_some_and(|(target, _)| target == host)
+    }
 }
 
 /// Browses for RAVENNA sessions, over multicast DNS or through a DNS
@@ -109,6 +125,9 @@ pub struct Browser {
     hosts: Vec<(Name, Ipv4Addr)>,
     next_browse_ns: i64,
     browse_interval_ns: i64,
+    /// Sessions and addresses left out because [`MAX_ENTRIES`] or
+    /// [`MAX_HOSTS`] were held.
+    dropped: u64,
 }
 
 impl Default for Browser {
@@ -156,7 +175,24 @@ impl Browser {
             hosts: Vec::new(),
             next_browse_ns: i64::MIN,
             browse_interval_ns: SECOND_NS,
+            dropped: 0,
         }
+    }
+
+    /// Sessions and host addresses left out because [`MAX_ENTRIES`] or
+    /// [`MAX_HOSTS`] were held.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// Sessions held.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether no session is held.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     /// The questions due now, each a message to send: to the multicast
@@ -271,13 +307,15 @@ impl Browser {
                 self.remove(instance, Some(source), &mut events);
                 continue;
             }
-            let expires_ns = now_ns + record.ttl as i64 * SECOND_NS;
+            let expires_ns = now_ns.saturating_add(record.ttl as i64 * SECOND_NS);
+            let full = self.entries.len() >= MAX_ENTRIES;
             match self
                 .entries
                 .iter_mut()
                 .find(|e| e.instance == *instance && e.source == source)
             {
                 Some(entry) => entry.expires_ns = expires_ns,
+                None if full => self.dropped += 1,
                 None => self.entries.push(Entry {
                     instance: instance.clone(),
                     source,
@@ -336,6 +374,8 @@ impl Browser {
             if record.ttl == 0 {
                 continue;
             }
+            let wanted = self.entries.iter().any(|e| e.is_at(&record.name));
+            let full = self.hosts.len() >= MAX_HOSTS;
             match self.hosts.iter_mut().find(|(name, _)| *name == record.name) {
                 // A host with several addresses: the one it spoke from is
                 // the one on this network.
@@ -344,11 +384,29 @@ impl Browser {
                         *held = address;
                     }
                 }
+                // Only the address of a host a session is at is kept, so
+                // the hosts are never more than the sessions.
+                None if !wanted => {}
+                None if full => self.dropped += 1,
                 None => self.hosts.push((record.name.clone(), address)),
             }
         }
 
+        // Only a session whose host or service record came in this
+        // message can have moved, so only those are looked at: with many
+        // sessions held, each message costs as many looks as it has
+        // records, not sessions times hosts.
+        let moved = |entry: &Entry| {
+            message.records.iter().any(|r| match &r.data {
+                RecordData::Srv { .. } => r.name == entry.instance,
+                RecordData::A(_) => entry.is_at(&r.name),
+                _ => false,
+            })
+        };
         for entry in &mut self.entries {
+            if !moved(entry) {
+                continue;
+            }
             let Some((host, port)) = &entry.target else {
                 continue;
             };
@@ -406,6 +464,11 @@ impl Browser {
                 continue;
             }
             let entry = self.entries.remove(index);
+            if let Some((host, _)) = &entry.target {
+                if !self.entries.iter().any(|e| e.is_at(host)) {
+                    self.hosts.retain(|(name, _)| name != host);
+                }
+            }
             if let Some((address, _)) = entry.reported {
                 events.push(BrowseEvent::Lost {
                     name: entry.name(),
@@ -1202,6 +1265,44 @@ mod tests {
         assert_eq!(browser.expire(179 * SECOND_NS), []);
         assert_eq!(browser.expire(180 * SECOND_NS), [lost("Two")]);
         assert_eq!(browser.expire(181 * SECOND_NS), []);
+    }
+
+    #[test]
+    fn a_flood_of_sessions_and_hosts_is_held_to_its_bounds() {
+        let mut browser = Browser::new();
+        let device = Device::new("Held");
+        let held = response(vec![
+            device.pointer(120),
+            device.service(9010),
+            device.address(DEVICE),
+        ]);
+        assert_eq!(
+            browser.handle_packet(&held, DEVICE, 0),
+            vec![found("Held", 9010)]
+        );
+        // Far more sessions than are held, each with a host of its own.
+        let flood = 3 * MAX_ENTRIES;
+        for n in 0..flood {
+            let mut other = Device::new(&format!("Flood {n}"));
+            other.host = Name::new(&format!("flood-{n}.local"));
+            let records = vec![
+                other.pointer(4_294_967_295),
+                other.service(9000),
+                other.address(Ipv4Addr::new(198, 51, 100, (n % 250) as u8 + 1)),
+            ];
+            browser.handle_packet(&response(records), Ipv4Addr::new(198, 51, 100, 1), 1);
+            assert!(browser.len() <= MAX_ENTRIES);
+            assert!(browser.hosts.len() <= MAX_HOSTS);
+        }
+        assert_eq!(browser.len(), MAX_ENTRIES);
+        // Each session left out; their addresses were not wanted.
+        assert_eq!(browser.dropped(), (flood - (MAX_ENTRIES - 1)) as u64);
+        // The session held first still refreshes, and is still found
+        // where it was.
+        assert!(browser.handle_packet(&held, DEVICE, 2).is_empty());
+        assert!(browser.hosts.iter().any(|(name, _)| *name == device.host));
+        // A time to live as long as the field holds does not overflow.
+        assert!(browser.expire(i64::MAX).len() >= MAX_ENTRIES - 1);
     }
 
     #[test]
