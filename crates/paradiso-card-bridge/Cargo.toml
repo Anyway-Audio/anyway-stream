@@ -20,7 +20,7 @@ targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
 test-support = []
 
 [dependencies]
-paradiso = { path = "../paradiso", version = "=0.1.0-alpha.4" }
+paradiso = { path = "../paradiso", version = "=0.1.0-alpha.5" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

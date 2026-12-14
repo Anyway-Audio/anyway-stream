@@ -6,7 +6,7 @@ license.workspace = true
 # Published as 0.1.0-alpha.3. Since then its DNS module moved to
 # paradiso-dns and is re-exported unchanged; the next release of this
 # crate needs a new version (see docs/STATUS.md).
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 rust-version.workspace = true
 repository.workspace = true
 keywords.workspace = true
@@ -14,4 +14,4 @@ categories.workspace = true
 readme = "../../README.md"
 
 [dependencies]
-paradiso-dns = { path = "../paradiso-dns", version = "=0.1.0-alpha.2" }
+paradiso-dns = { path = "../paradiso-dns", version = "=0.1.0-alpha.3" }

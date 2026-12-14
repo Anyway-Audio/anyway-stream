@@ -11,7 +11,7 @@ categories.workspace = true
 readme = "../../README.md"
 
 [dependencies]
-paradiso = { path = "../paradiso", version = "=0.1.0-alpha.4" }
+paradiso = { path = "../paradiso", version = "=0.1.0-alpha.5" }
 cpal = "0.18.2"
 
 [features]
