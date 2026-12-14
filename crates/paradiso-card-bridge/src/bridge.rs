@@ -161,7 +161,7 @@ impl Network for HostNet {
     ) -> Result<HostReceive, String> {
         let ptp = self.ptp.clone().filter(|_| with_ptp);
         ReceiveSession::start(self.interface, stream, ptp, options)
-            .map(HostReceive::new)
+            .map(|session| HostReceive::new(session, self.interface))
             .map_err(|e| e.to_string())
     }
 

@@ -388,7 +388,7 @@ pub fn status_line(card: &CardLine, streams: &[StreamLine]) -> String {
                 "in",
                 format!(
                     "{}{packets} pkt/s  lost {lost} late {late} in all  peak {}",
-                    away_words(*interface_away),
+                    away_words(*interface_away && *packets == 0),
                     level(*peak)
                 ),
             ),
@@ -403,7 +403,10 @@ pub fn status_line(card: &CardLine, streams: &[StreamLine]) -> String {
                     0 => String::new(),
                     n => format!("  {n} sent without the card's audio"),
                 };
-                let not_sent = match (interface_away, away_packets) {
+                // Said only while nothing leaves: a send back at the
+                // first packet that leaves is not away.
+                let away = *interface_away && *packets == 0;
+                let not_sent = match (away, away_packets) {
                     (false, _) | (true, 0) => String::new(),
                     (true, n) => format!("  {n} not sent"),
                 };
@@ -411,7 +414,7 @@ pub fn status_line(card: &CardLine, streams: &[StreamLine]) -> String {
                     "out",
                     format!(
                         "{}{packets} pkt/s{not_sent}  peak {}{silent}",
-                        away_words(*interface_away),
+                        away_words(away),
                         level(*peak)
                     ),
                 )
@@ -1141,6 +1144,14 @@ mod tests {
              all  peak silent | \"Pull\\u{1b}[2J Loop\" out 1-2: interface away  0 pkt/s  3000 \
              not sent  peak silent"
         );
+        // Packets flowing in the last second: not said, though the
+        // state still says away (it is read once a second).
+        streams.feeds[0].last = 4_000;
+        streams.sends[0].last = 4_000;
+        let line = streams.status_line(&away, Some("PTP grandmaster (this machine)"));
+        assert!(!line.contains("interface away"), "{line}");
+        assert!(line.contains("in 1-2: 1000 pkt/s"), "{line}");
+        assert!(line.contains("out 1-2: 1000 pkt/s  peak"), "{line}");
         // A join that failed says it is tried again.
         let failed = silence_words(&Silence::Failed(
             "Can't assign requested address (os error 49)".into(),
