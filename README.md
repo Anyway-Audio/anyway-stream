@@ -585,7 +585,7 @@ On a network that keeps multicast down, streams can be found without it:
 ```
 target/release/paradiso discover --dns-domain audio.example.com         # ask the DNS server for the sessions in a domain
 target/release/paradiso receive "name" --dns-domain audio.example.com   # the same, then receive one
-target/release/paradiso receive --rtsp rtsp://10.0.0.20/by-name/Mix     # no searching: ask the device itself
+target/release/paradiso receive --rtsp rtsp://192.0.2.20/by-name/Mix    # no searching: ask the device itself
 target/release/paradiso receive --sdp stream.sdp                        # no network at all: a description on file
 ```
 

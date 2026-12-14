@@ -528,7 +528,7 @@ mod tests {
                     instance.clone(),
                     RecordData::Txt(vec!["txtvers=1".into(), "kind=mix".into()]),
                 ),
-                record(host, RecordData::A(Ipv4Addr::new(10, 0, 0, 9))),
+                record(host, RecordData::A(Ipv4Addr::new(198, 51, 100, 9))),
                 record(instance.clone(), RecordData::Txt(vec![])),
             ],
             ..Message::default()

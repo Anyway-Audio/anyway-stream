@@ -551,7 +551,7 @@ mod tests {
     // In the form a RAVENNA device announces: clock at session level,
     // sub-millisecond packets, source filter.
     const RAVENNA: &str = "v=0\n\
-        o=- 5 7 IN IP4 10.0.0.9\n\
+        o=- 5 7 IN IP4 198.51.100.9\n\
         s=Console out\n\
         t=0 0\n\
         a=clock-domain:PTPv2 0\n\
@@ -559,7 +559,7 @@ mod tests {
         a=mediaclk:direct=0 rate=48000/1\n\
         m=audio 5004/1 RTP/AVP 98\n\
         c=IN IP4 239.1.2.3/15\n\
-        a=source-filter: incl IN IP4 239.1.2.3 10.0.0.9\n\
+        a=source-filter: incl IN IP4 239.1.2.3 198.51.100.9\n\
         a=rtpmap:98 L24/48000/8\n\
         a=framecount:6\n\
         a=ptime:0.125\n\
@@ -608,7 +608,7 @@ mod tests {
         assert_eq!(s.packet_time_us(), 125);
         assert_eq!(s.ref_clock, RefClock::PtpTraceable);
         assert_eq!(s.media_clock_offset, Some(0));
-        assert_eq!(s.source, Some(Ipv4Addr::new(10, 0, 0, 9)));
+        assert_eq!(s.source, Some(Ipv4Addr::new(198, 51, 100, 9)));
     }
 
     #[test]
@@ -639,7 +639,7 @@ mod tests {
 
     #[test]
     fn defaults_and_odd_clocks() {
-        let text = "v=0\no=- 1 1 IN IP4 10.0.0.1\ns=x\nc=IN IP4 10.0.0.2\n\
+        let text = "v=0\no=- 1 1 IN IP4 192.0.2.1\ns=x\nc=IN IP4 192.0.2.2\n\
                     m=audio 5004 RTP/AVP 96\na=rtpmap:96 L16/44100\n\
                     a=ts-refclk:localmac=00-11-22-33-44-55\n";
         let s = Sdp::parse(text).unwrap().streams().remove(0);
@@ -654,9 +654,9 @@ mod tests {
 
     #[test]
     fn rejects_malformed_descriptions() {
-        assert!(Sdp::parse("o=- 1 1 IN IP4 10.0.0.1\ns=x\n").is_err());
+        assert!(Sdp::parse("o=- 1 1 IN IP4 192.0.2.1\ns=x\n").is_err());
         assert!(Sdp::parse("v=0\ns=x\n").is_err());
-        assert!(Sdp::parse("v=0\no=- 1 1 IN IP4 10.0.0.1\nnonsense\n").is_err());
-        assert!(Sdp::parse("v=0\no=- 1 1 IN IP4 10.0.0.1\nc=IN IP6 ff02::1\n").is_err());
+        assert!(Sdp::parse("v=0\no=- 1 1 IN IP4 192.0.2.1\nnonsense\n").is_err());
+        assert!(Sdp::parse("v=0\no=- 1 1 IN IP4 192.0.2.1\nc=IN IP6 ff02::1\n").is_err());
     }
 }

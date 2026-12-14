@@ -547,18 +547,26 @@ mod tests {
     #[test]
     fn the_system_reading_is_steady_while_awake() {
         // This machine does not sleep during the test (it would have to be
-        // suspended by hand), so the reading must not move past jitter.
+        // suspended by hand), so no sleep may be reported, and the reading
+        // may move only by jitter, of either sign. A reading is the
+        // through-sleep clock less the midpoint of two local readings that
+        // bracket it, so on a machine that never slept it can come out a
+        // little below zero (-55 ns was seen on a CI runner): the library
+        // absorbs any move smaller than SLEEP_THRESHOLD_NS, up or down
+        // (`SleepWatch::observe`), and that is the bound held here.
         let first = slept_ns().expect("readable here");
-        assert!(first >= 0, "{first}");
+        assert!(first > -SLEEP_THRESHOLD_NS, "{first}");
         let mut watch = SleepWatch::new();
         for _ in 0..100_000 {
             assert_eq!(watch.check(), None);
         }
         let last = slept_ns().unwrap();
-        // 10 ms: the first run on a Mac will be on a shared CI runner.
-        assert!((last - first).abs() < 10 * MS, "{first} then {last}");
+        assert!(
+            (last - first).abs() < SLEEP_THRESHOLD_NS,
+            "{first} then {last}"
+        );
         let (a, b) = (through_sleep_ns(), through_sleep_ns());
-        assert!(b >= a - 10 * MS);
+        assert!(b > a - SLEEP_THRESHOLD_NS, "{a} then {b}");
     }
 
     std::thread_local! {

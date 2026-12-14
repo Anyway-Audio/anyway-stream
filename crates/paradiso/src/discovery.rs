@@ -138,11 +138,11 @@ mod tests {
     use paradiso_proto::sap;
     use std::net::Ipv4Addr;
 
-    const ORIGIN: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 5);
+    const ORIGIN: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 5);
 
     fn sdp(name: &str, version: u32) -> String {
         format!(
-            "v=0\r\no=- 77 {version} IN IP4 10.0.0.5\r\ns={name}\r\nc=IN IP4 239.69.0.5/32\r\n\
+            "v=0\r\no=- 77 {version} IN IP4 192.0.2.5\r\ns={name}\r\nc=IN IP4 239.69.0.5/32\r\n\
              t=0 0\r\nm=audio 5004 RTP/AVP 97\r\na=rtpmap:97 L24/48000/2\r\na=ptime:1\r\n"
         )
     }
@@ -181,7 +181,7 @@ mod tests {
             true,
             sap::id_hash(&second),
             ORIGIN,
-            "o=- 77 2 IN IP4 10.0.0.5\r\n",
+            "o=- 77 2 IN IP4 192.0.2.5\r\n",
         );
         assert!(matches!(
             directory.handle_packet(&deletion, 3),
@@ -234,7 +234,7 @@ mod tests {
     fn ignores_what_it_cannot_use() {
         let mut directory = Directory::new();
         assert!(directory.handle_packet(b"junk", 0).is_none());
-        let video = "v=0\r\no=- 1 1 IN IP4 10.0.0.5\r\ns=V\r\nc=IN IP4 239.1.1.1/32\r\n\
+        let video = "v=0\r\no=- 1 1 IN IP4 192.0.2.5\r\ns=V\r\nc=IN IP4 239.1.1.1/32\r\n\
                      m=video 6000 RTP/AVP 100\r\na=rtpmap:100 raw/90000\r\n";
         assert!(directory.handle_packet(&announce(video), 0).is_none());
     }
