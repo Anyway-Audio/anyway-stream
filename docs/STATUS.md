@@ -208,10 +208,12 @@ and wakes:
   last thing before it leaves (a sleep lands in the wait for the packet's
   time), so no packet timed before a sleep leaves after it. It holds
   until the service has acted on that sleep (`StatusSnapshot::resumes`
-  reaches the record's count) and is locked again, then re-anchors; a
-  locked service that has not acted within 250 ms ends the hold as a
-  false sign (`SendSession::false_sleep_signs()`), so nothing holds for
-  ever on a disagreement. `held()` and `resumes()` count. Free-run moves
+  reaches the record's count) and is locked again, then re-anchors.
+  Nothing else ends a hold: a service locked below that count has run no
+  pass since the wake and still gives the time from before the sleep. The
+  two read one record, so they cannot disagree on whether there was a
+  sleep; a service whose threads have died is another failure, which the
+  CLI's still-waiting line shows. `held()` and `resumes()` count. Free-run moves
   its time on by the sleep. A follow-only send whose master never comes
   back holds for good, and the CLI says so once a minute after 10 s.
 - **CLI**: `paradiso ptp` prints the clock's events as they happen;
@@ -227,9 +229,9 @@ that `PtpEvent::Resumed`, `ClockStatus::resumes` and
 `StatusSnapshot::resumes`, `ClockStatus::stale_discarded` are new (all
 `#[non_exhaustive]`), the new module `sleep` (`SleepWatch`,
 `SleepMonitor`, `SleepCursor`, `monitor`, `slept_ns`, `through_sleep_ns`),
-`SendSession::held`/`resumes`/`false_sleep_signs`, and hidden test hooks
+`SendSession::held`/`resumes`, and hidden test hooks
 (`PtpService::fake_sleep_for_test`, `SleepMonitor::fake_sleep_for_test`,
-`SendSession::set_wait_for_test`). From a `PtpService`, `resumes` counts
+`SendSession::set_wait_for_test`, all behind `test-hooks`). From a `PtpService`, `resumes` counts
 the process's record of sleeps it has acted on. Two meanings
 widen: `ClockStatus::generation` also goes up once on the first time
 after a sleep, and `Sent::resynced` is also set on each call that holds.

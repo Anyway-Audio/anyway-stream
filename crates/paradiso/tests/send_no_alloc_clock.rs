@@ -180,7 +180,6 @@ fn sending_a_stream_with_a_clock_service_allocates_nothing_and_starts_no_thread(
     assert_eq!(sent_while_held, 0);
     // A serving clock listens 6 s again: some holds, however slow the runner.
     assert!(held >= 10, "held only {held} packet times");
-    assert_eq!(session.false_sleep_signs(), 0);
     assert_eq!(resumed_after, 500);
     assert!(status.serving && status.generation == generation + 1);
     assert_eq!((allocations, frees), (0, 0));

@@ -154,9 +154,11 @@ fn read_pair() -> Option<(i64, i64, i64)> {
 /// [`SLEEP_THRESHOLD_NS`] above the last reported one is a sleep, reported
 /// once with how long it was. Growth below the threshold is kept, not
 /// forgotten, so several short sleeps add up and are reported together
-/// once they pass it. A reading below the last (which the system clocks
-/// never give, but a reading torn by preemption can) moves the start down
-/// and reports nothing.
+/// once they pass it. A reading a little below the last (which the system
+/// clocks never give, but a reading torn by preemption can) moves the
+/// start down and reports nothing; one [`SLEEP_THRESHOLD_NS`] or more below
+/// is ignored (in a [`SleepMonitor`] it is a reading taken before a sleep
+/// another thread has recorded since).
 ///
 /// A watch of its own sees growth from its own last report: two watches
 /// read at different times can disagree on whether a sleep happened (one
@@ -199,7 +201,11 @@ impl SleepWatch {
 
 /// What a reading says, against the last reported one.
 enum Judged {
-    /// Where counting starts: the first reading, or one below the last.
+    /// Where counting starts: the first reading, or one a little below
+    /// the last (less than [`SLEEP_THRESHOLD_NS`]). One further below is
+    /// stale (taken before a sleep another reader recorded) and is
+    /// `Nothing`: moving the start back to it would record that sleep
+    /// twice.
     Start,
     /// A sleep of this long.
     Slept(i64),
@@ -213,7 +219,7 @@ fn judge(last: Option<i64>, reading: i64) -> Judged {
     let grown = reading.saturating_sub(last);
     if grown > SLEEP_THRESHOLD_NS {
         Judged::Slept(grown)
-    } else if grown < 0 {
+    } else if grown < 0 && grown > -SLEEP_THRESHOLD_NS {
         Judged::Start
     } else {
         Judged::Nothing
@@ -235,6 +241,11 @@ pub struct SleepMonitor {
     /// The sleeps recorded, and their total length.
     count: AtomicU64,
     total: AtomicI64,
+    /// Records being written, and records written: a reader takes the
+    /// count and total as one only when none was being written and none
+    /// was written while it read them.
+    writing: AtomicU64,
+    written: AtomicU64,
     /// Sleep added to every reading by a test.
     fake: AtomicI64,
 }
@@ -259,6 +270,8 @@ impl SleepMonitor {
             baseline: AtomicI64::new(NO_BASELINE),
             count: AtomicU64::new(0),
             total: AtomicI64::new(0),
+            writing: AtomicU64::new(0),
+            written: AtomicU64::new(0),
             fake: AtomicI64::new(0),
         }
     }
@@ -275,6 +288,16 @@ impl SleepMonitor {
     /// number of sleeps recorded. Safe on a real-time thread.
     pub fn poll(&self) -> u64 {
         if let Some(reading) = self.reading() {
+            self.record(reading);
+        }
+        self.count.load(Ordering::SeqCst)
+    }
+
+    /// Records what `reading`, taken at any time before, says. Apart from
+    /// [`SleepMonitor::poll`] so that a test can take readings and record
+    /// them in any order threads could.
+    fn record(&self, reading: i64) {
+        {
             loop {
                 let base = self.baseline.load(Ordering::SeqCst);
                 let last = (base != NO_BASELINE).then_some(base);
@@ -291,16 +314,16 @@ impl SleepMonitor {
                     .is_ok()
                 {
                     if let Some(grown) = grown {
-                        // The total first: a reader that sees the count
-                        // sees at least its total.
+                        self.writing.fetch_add(1, Ordering::SeqCst);
                         self.total.fetch_add(grown, Ordering::SeqCst);
                         self.count.fetch_add(1, Ordering::SeqCst);
+                        self.written.fetch_add(1, Ordering::SeqCst);
+                        self.writing.fetch_sub(1, Ordering::SeqCst);
                     }
                     break;
                 }
             }
         }
-        self.count.load(Ordering::SeqCst)
     }
 
     /// The sleeps recorded so far.
@@ -308,10 +331,31 @@ impl SleepMonitor {
         self.count.load(Ordering::SeqCst)
     }
 
-    /// A reader that will report the sleeps recorded from now on.
-    pub fn cursor(&'static self) -> SleepCursor {
+    /// The count of sleeps and their total, read as one: `None` if a sleep
+    /// was being recorded meanwhile (a few atomic operations; try again).
+    fn snapshot(&self) -> Option<(u64, i64)> {
+        let written = self.written.load(Ordering::SeqCst);
+        if self.writing.load(Ordering::SeqCst) != 0 {
+            return None;
+        }
         let count = self.count.load(Ordering::SeqCst);
         let total = self.total.load(Ordering::SeqCst);
+        let still = self.writing.load(Ordering::SeqCst) == 0
+            && self.written.load(Ordering::SeqCst) == written;
+        still.then_some((count, total))
+    }
+
+    /// A reader that will report the sleeps recorded from now on. Its
+    /// start is a count and total read as one, so a sleep being recorded
+    /// as it is made is either before it or reported by it, never lost.
+    /// Waits out a recording under way (not for real-time threads).
+    pub fn cursor(&'static self) -> SleepCursor {
+        let (count, total) = loop {
+            if let Some(read) = self.snapshot() {
+                break read;
+            }
+            std::thread::yield_now();
+        };
         SleepCursor {
             monitor: self,
             count,
@@ -319,8 +363,10 @@ impl SleepMonitor {
         }
     }
 
-    /// For tests only, not a stable interface: every reading from now on
-    /// is `slept_ns` higher, as if the machine had slept that long.
+    /// For tests only, behind the `test-hooks` feature, not a stable
+    /// interface: every reading from now on is `slept_ns` higher, as if
+    /// the machine had slept that long.
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn fake_sleep_for_test(&self, slept_ns: i64) {
         self.fake.fetch_add(slept_ns, Ordering::SeqCst);
@@ -339,18 +385,23 @@ impl SleepCursor {
     /// Polls the monitor; when it has recorded sleeps this cursor has not
     /// reported, says how long they were together. Safe on a real-time
     /// thread.
+    ///
+    /// While a sleep is being recorded by another thread (a few atomic
+    /// operations) it reports nothing and does not move on: the next call
+    /// reports it, so [`SleepCursor::seen`] never runs ahead of what was
+    /// reported.
     pub fn check(&mut self) -> Option<i64> {
-        let count = self.monitor.poll();
+        if self.monitor.poll() == self.count {
+            return None;
+        }
+        let (count, total) = self.monitor.snapshot()?;
         if count == self.count {
             return None;
         }
-        let total = self.monitor.total.load(Ordering::SeqCst);
         let slept = total.saturating_sub(self.total);
         self.count = count;
         self.total = total;
-        // A total read ahead of its count was reported with the sleep
-        // before.
-        (slept > 0).then_some(slept)
+        Some(slept)
     }
 
     /// The monitor's count of sleeps up to which this cursor has reported.
@@ -426,12 +477,15 @@ mod tests {
     }
 
     #[test]
-    fn a_reading_that_goes_back_moves_the_start_and_reports_nothing() {
+    fn a_reading_that_goes_back_a_little_moves_the_start_and_reports_nothing() {
         let mut watch = SleepWatch::new();
         watch.observe(10 * S);
-        assert_eq!(watch.observe(9 * S), None);
+        assert_eq!(watch.observe(10 * S - 2 * MS), None);
         // Measured from the lower start.
-        assert_eq!(watch.observe(9 * S + 60 * MS), Some(60 * MS));
+        assert_eq!(watch.observe(10 * S - 2 * MS + 60 * MS), Some(60 * MS));
+        // One a sleep below is ignored: the start stays.
+        assert_eq!(watch.observe(5 * S), None);
+        assert_eq!(watch.observe(10 * S + 60 * MS), None);
     }
 
     #[test]
@@ -484,6 +538,44 @@ mod tests {
         assert!((by_stream - 60 * MS).abs() < MS, "{by_stream}");
         assert_eq!((service.check(), stream.check()), (None, None));
         assert_eq!((service.seen(), stream.seen(), monitor.sleeps()), (1, 1, 1));
+    }
+
+    #[test]
+    fn a_reading_taken_before_a_sleep_and_recorded_after_it_is_ignored() {
+        // A thread reads, is frozen before it looks at the baseline, and
+        // meanwhile another reads after the machine slept and records the
+        // sleep. The first one's reading is then a whole sleep below the
+        // baseline: stale, not a new start. Were the baseline moved back to
+        // it, the next reading would record the same sleep again (a review
+        // found 2 sleeps, 552 s, for one of 276 s).
+        // Readings injected by hand: no poll, which would read the system.
+        let monitor = private_monitor();
+        let before = 1_000 * S;
+        monitor.record(before);
+        let stale = before + 3 * MS; // read, then frozen
+        monitor.record(before + 276 * S); // another thread, after the wake
+        monitor.record(stale); // the frozen one goes on
+        monitor.record(before + 276 * S + MS); // the next reader
+        assert_eq!(monitor.snapshot(), Some((1, 276 * S)));
+        // A small dip (a reading torn by preemption) still moves the start
+        // down, as with a watch, and a later sleep counts from there.
+        monitor.record(before + 276 * S - 2 * MS);
+        monitor.record(before + 276 * S - 2 * MS + 60 * MS);
+        assert_eq!(monitor.snapshot(), Some((2, 276 * S + 60 * MS)));
+    }
+
+    #[test]
+    fn a_count_and_total_are_read_together_or_not_at_all() {
+        // A record half written (its total added, its count not yet, as
+        // between the two writes of `record`) is never read as a whole.
+        let monitor = private_monitor();
+        monitor.writing.fetch_add(1, Ordering::SeqCst);
+        monitor.total.fetch_add(276 * S, Ordering::SeqCst);
+        assert_eq!(monitor.snapshot(), None);
+        monitor.count.fetch_add(1, Ordering::SeqCst);
+        monitor.written.fetch_add(1, Ordering::SeqCst);
+        monitor.writing.fetch_sub(1, Ordering::SeqCst);
+        assert_eq!(monitor.snapshot(), Some((1, 276 * S)));
     }
 
     #[test]

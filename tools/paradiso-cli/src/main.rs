@@ -1654,15 +1654,25 @@ fn held_status(held: u64) -> String {
     }
 }
 
-/// Why a send holding after a sleep may wait for good: no master heard,
-/// and this machine may not serve. `None` while either is not so.
+/// Why a send holding after a sleep may wait for good: the clock service
+/// has not acted on the sleep (its threads have stopped), or no master is
+/// heard and this machine may not serve. `None` otherwise.
 fn still_waiting_why(ptp: &PtpService) -> Option<String> {
     let status = ptp.status();
+    if status.resumes < paradiso::sleep::monitor().sleeps() {
+        return Some(
+            "the PTP clock service has not acted on the sleep: its threads may have stopped"
+                .to_string(),
+        );
+    }
     if status.follower.state != LockState::NoMaster {
         return None;
     }
     let why = status.not_serving?;
-    Some(why_not_serving(why, ptp.link()).to_string())
+    Some(format!(
+        "no PTP master heard since the machine slept, and this machine does not serve ({})",
+        why_not_serving(why, ptp.link())
+    ))
 }
 
 /// After this long holding, a send says if it may be waiting for good.
@@ -1705,8 +1715,7 @@ impl Holds {
                 let why = why_waiting()?;
                 self.said = Some(now);
                 Some(format!(
-                    "Still holding after {:.0} s: no PTP master heard since the machine \
-                     slept, and this machine does not serve ({why}).",
+                    "Still holding after {:.0} s: {why}.",
                     (now - since) as f64 / 1e9
                 ))
             }
@@ -1777,9 +1786,8 @@ mod tests {
         assert_eq!(holds.after(true, 2, 2 * S, none), None);
         // A master comes back, or this machine may serve: nothing more.
         assert_eq!(holds.after(true, 3, 12 * S, || None), None);
-        let why = || Some("--no-serve given".to_string());
-        let still = "Still holding after 12 s: no PTP master heard since the machine slept, \
-                     and this machine does not serve (--no-serve given).";
+        let why = || Some("no PTP master heard".to_string());
+        let still = "Still holding after 12 s: no PTP master heard.";
         assert_eq!(holds.after(true, 4, 13 * S, why).as_deref(), Some(still));
         // At most once a minute.
         for t in 14..73 {
