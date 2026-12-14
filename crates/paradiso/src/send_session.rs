@@ -935,6 +935,12 @@ impl SendSession {
         // The status before the time: a time read after a status is from
         // that pass or a later one.
         let sign = self.sleep_sign();
+        // A sleep being recorded by another thread this moment: not yet
+        // told, but no time from before it may be used. Next call tells it.
+        if sign.is_none() && self.sleeps.recording() {
+            (self.wait)(local_now_ns() + PACKET_NS / 8);
+            return resynced;
+        }
         let status = self.ptp.as_ref().and_then(|ptp| ptp.try_status_snapshot());
         let locked = self.ptp.as_ref().and_then(|ptp| ptp.try_clock()).flatten();
         match self
@@ -997,6 +1003,10 @@ impl SendSession {
                 Gate::Reseed(slept) => self.reseed(slept),
                 _ => self.frame = None,
             }
+            return resynced;
+        }
+        if self.sleeps.recording() {
+            // As above: this packet waits for the sleep to be told.
             return resynced;
         }
         let failed =
@@ -1305,6 +1315,48 @@ mod tests {
         let jumped = session.frame.unwrap() - frame;
         // Give or take the few milliseconds the calls took.
         assert!((jumped - 276 * SAMPLE_RATE as i64).abs() < 480, "{jumped}");
+    }
+
+    static RECORDING_IN_WAIT: sleep::SleepMonitor = sleep::SleepMonitor::new();
+    static RECORD_IN_NEXT_WAIT: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    fn waiting_while_recorded(until: i64) {
+        net::sleep_until(until);
+        if RECORD_IN_NEXT_WAIT.swap(false, Ordering::SeqCst) {
+            RECORDING_IN_WAIT.recording_for_test(true);
+        }
+    }
+
+    /// The sleep reviewer's case: another thread has begun to record a
+    /// sleep (its baseline moved, its count not yet) as the packet is
+    /// about to leave. The packet is held, not sent from before the sleep.
+    #[test]
+    fn a_sleep_being_recorded_as_a_packet_leaves_holds_it() {
+        let interface = std::env::var("PARADISO_TEST_INTERFACE")
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(Ipv4Addr::LOCALHOST);
+        let mut config = SendConfig::new("sleep being recorded", 2);
+        config.destination = Some(Ipv4Addr::new(239, 69, 250, 80));
+        let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
+        let mut session = SendSession::open(interface, config, None, model).unwrap();
+        session.set_monitor_for_test(&RECORDING_IN_WAIT);
+        session.set_wait_for_test(waiting_while_recorded);
+        let mut tone = Tone::new(1000.0, -20.0, SAMPLE_RATE, 2);
+        for _ in 0..3 {
+            assert!(!session.send_next(&mut tone).resynced);
+        }
+        let sent = session.sent();
+        RECORD_IN_NEXT_WAIT.store(true, Ordering::SeqCst);
+        assert!(session.send_next(&mut tone).resynced);
+        assert_eq!(session.sent(), sent);
+        // Still being recorded: held at the start of the call too.
+        assert!(session.send_next(&mut tone).resynced);
+        assert_eq!(session.sent(), sent);
+        RECORDING_IN_WAIT.recording_for_test(false);
+        assert!(!session.send_next(&mut tone).resynced);
+        assert_eq!(session.sent(), sent + 1);
     }
 
     use std::cell::Cell;

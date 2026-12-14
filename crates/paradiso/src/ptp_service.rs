@@ -524,17 +524,23 @@ impl Shared {
         f: impl FnOnce(&mut OrdinaryClock) -> R,
     ) -> Option<R> {
         let mut clock = recover(&self.clock);
-        {
+        let recording = {
             let mut sleeps = recover(&self.sleeps);
-            if let Some(slept) = sleeps.check() {
+            let told = sleeps.check();
+            if let Some(slept) = told {
                 clock.resumed(now(), slept);
                 for drain in &self.drain {
                     drain.store(true, Ordering::SeqCst);
                 }
             }
             self.acked.store(sleeps.seen(), Ordering::SeqCst);
-        }
-        let stale = port.is_some_and(|port| self.drain[port_index(port)].load(Ordering::SeqCst));
+            // A sleep another thread is recording this moment: not told
+            // yet (the next pass tells it), but this message may be from
+            // before it, so it is not handed to the clock.
+            told.is_none() && sleeps.recording()
+        };
+        let stale = port
+            .is_some_and(|port| recording || self.drain[port_index(port)].load(Ordering::SeqCst));
         let result = (!stale).then(|| f(&mut clock));
         // Still under the lock, so writes to the snapshots take turns.
         self.model.write(ClockModel::to_words(clock.clock()));

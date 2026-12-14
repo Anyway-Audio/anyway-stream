@@ -592,7 +592,16 @@ impl ReceiveSession {
                         // loss), and the stream checked again once the
                         // clock has a time after it.
                         if let (Some(cursor), Some(reanchoring)) = (&mut sleeps, &mut reanchoring) {
-                            if let Some(slept_ns) = cursor.check() {
+                            let mut told = cursor.check();
+                            // One being recorded by another thread this
+                            // moment (a few atomic operations): waited
+                            // for, so that no packet read after the sleep
+                            // goes by as if before it.
+                            while told.is_none() && cursor.recording() {
+                                std::thread::yield_now();
+                                told = cursor.check();
+                            }
+                            if let Some(slept_ns) = told {
                                 let woke = net::local_now_ns();
                                 recover(&receiver).note_sleep(woke);
                                 reanchoring.resumed(woke, cursor.seen(), slept_ns, &mut noticed);
