@@ -541,6 +541,14 @@ mod tests {
             "Another program (process 4242) is using the Paradiso sound card."
         );
         assert_eq!(owned_words(4242, None), other);
+        // A card taken (also during a resize before start: the bridge gives
+        // it as Owned) is told with the owner, and the hint where it is the
+        // Cielo engine (above); this test's own process is not.
+        let me = std::process::id();
+        assert_eq!(
+            bridge_words(BridgeError::owned(Some(me))),
+            format!("Another program (process {me}) is using the Paradiso sound card.")
+        );
         // A card that cannot name the process: none named.
         assert_eq!(
             bridge_words(BridgeError::owned(None)),

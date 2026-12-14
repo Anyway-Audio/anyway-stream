@@ -294,6 +294,15 @@ pub struct Owned<H: CardHost> {
 }
 
 impl<H: CardHost> Owned<H> {
+    /// A card the host has made itself (one that must be told something
+    /// first: which sound server, a node's name, a starting size), to size,
+    /// name and start like one from [`Bridge::own`], which is the short
+    /// form for a card that needs nothing: `Owned::new(H::own()?)`.
+    pub fn new(host: H) -> Owned<H> {
+        host.beat();
+        Owned { host }
+    }
+
     /// Keeps the card's heartbeat up.
     pub fn beat(&self) {
         self.host.beat();
@@ -307,32 +316,32 @@ impl<H: CardHost> Owned<H> {
 
     /// Sizes the card, waiting for the change to land (for as long as the
     /// card allows: the Mac's card 5 s, the heartbeat kept up):
-    /// [`BridgeError::Card`] if the card refused it or did not take it in
-    /// time, in its words; [`BridgeError::TooManyChannels`] past the most
-    /// a side it can have, before it is asked.
+    /// [`BridgeError::ResizeTimedOut`] if it did not, [`BridgeError::Owned`]
+    /// if another program took the card meanwhile, [`BridgeError::Card`] if
+    /// the card refused it, in its words; [`BridgeError::TooManyChannels`]
+    /// past the most a side it can have, before it is asked.
     pub fn set_channels(&mut self, inputs: u32, outputs: u32) -> Result<(), BridgeError> {
         within_most((inputs, outputs), self.host.most_channels())?;
         let want = (inputs as usize, outputs as usize);
         if self.channels() == want {
             return Ok(());
         }
-        self.host.set_channels(want.0, want.1)?;
-        Ok(())
+        self.host
+            .set_channels(want.0, want.1)
+            .map_err(|error| error.into_bridge(Some(((inputs, outputs), false))))
     }
 
-    /// Names the card's channels (from 1; an empty name clears one). The
-    /// card is given the names from channel 1 to the highest named on each
-    /// side, so a channel below that one and not named here loses its
-    /// name. A channel of 0 or past the most a side the card can have is
-    /// [`BridgeError::Card`], before it is asked.
+    /// Names the card's channels (from 1; an empty name clears one); every
+    /// other channel keeps its name. A channel of 0 or past the most a side
+    /// the card can have is [`BridgeError::Map`], before it is asked.
     pub fn set_names(
         &mut self,
         inputs: &[(u32, String)],
         outputs: &[(u32, String)],
     ) -> Result<(), BridgeError> {
-        let (inputs, outputs) = name_lists(inputs, outputs, self.host.most_channels())?;
+        names_within(inputs, outputs, self.host.most_channels())?;
         self.beat();
-        let named = self.host.set_names(&inputs, &outputs);
+        let named = self.host.set_names(inputs, outputs);
         self.beat();
         Ok(named?)
     }
@@ -500,33 +509,24 @@ fn within_most(asked: (u32, u32), most: usize) -> Result<(), BridgeError> {
     Ok(())
 }
 
-/// Names as a host gives them, (channel from 1, name) on each side, as a
-/// card takes them ([`CardHost::set_names`]): a list from channel 1 to
-/// the highest named, a channel not named there given an empty name (the
-/// last name given a channel twice is its). A channel of 0 or past `most`
-/// is [`BridgeError::Card`].
-fn name_lists(
+/// [`BridgeError::Map`] for a name of a channel the card cannot have:
+/// 0, or past `most` (channels count from 1), on either side.
+fn names_within(
     inputs: &[(u32, String)],
     outputs: &[(u32, String)],
     most: usize,
-) -> Result<(Vec<String>, Vec<String>), BridgeError> {
-    let list = |named: &[(u32, String)]| {
-        let mut list = Vec::new();
-        for (channel, name) in named {
-            let at = *channel as usize;
-            if at == 0 || at > most {
-                return Err(BridgeError::Card(format!(
-                    "channel {channel}: channels run from 1 to {most}"
-                )));
-            }
-            if list.len() < at {
-                list.resize(at, String::new());
-            }
-            list[at - 1] = name.clone();
+) -> Result<(), BridgeError> {
+    for (side, named) in [("input", inputs), ("output", outputs)] {
+        if let Some((channel, _)) = named
+            .iter()
+            .find(|(channel, _)| *channel == 0 || *channel as usize > most)
+        {
+            return Err(BridgeError::Map(format!(
+                "a name for {side} {channel}: channels run from 1 to {most}"
+            )));
         }
-        Ok(list)
-    };
-    Ok((list(inputs)?, list(outputs)?))
+    }
+    Ok(())
 }
 
 impl<H: CardHost> Bridge<H> {
@@ -536,9 +536,7 @@ impl<H: CardHost> Bridge<H> {
     /// (where the card knows it), or [`BridgeError::Card`] in the card's
     /// words ([`OwnError`](crate::OwnError)).
     pub fn own() -> Result<Owned<H>, BridgeError> {
-        let host = H::own()?;
-        host.beat();
-        Ok(Owned { host })
+        Ok(Owned::new(H::own()?))
     }
 
     /// Owns the card and starts the bridge on it: [`Bridge::own`], then
@@ -723,9 +721,12 @@ impl<H: CardHost> Bridge<H> {
 
     /// Names the card's channels as [`Owned::set_names`] does (from 1; an
     /// empty name clears one). [`BridgeError::Stopped`] once the bridge has
-    /// stopped, before anything is asked of the card. The main thread
-    /// carries it out; a card that a rename makes stale is attached again
-    /// as after a resize (a short break, told once: [`Event::CardStale`]).
+    /// stopped, before anything is asked of the card. The bridge's main
+    /// thread carries it out, one request after another with the resizes
+    /// and adds, and makes no pass while the card takes the names (on the
+    /// Mac, while Core Audio does); a card that a rename makes stale is
+    /// attached again as after a resize (a short break, told once:
+    /// [`Event::CardStale`]).
     pub fn set_names(
         &self,
         inputs: &[(u32, String)],
@@ -918,7 +919,9 @@ impl<H: CardHost, N: Network> MainThread<H, N> {
         let Some((inputs, outputs)) = to else {
             return Ok(());
         };
-        self.host.set_channels(inputs as usize, outputs as usize)?;
+        self.host
+            .set_channels(inputs as usize, outputs as usize)
+            .map_err(|error| error.into_bridge(Some(((inputs, outputs), true))))?;
         let give_up = local_now_ns() + RESIZE_NS;
         loop {
             let (now_in, now_out) = self.shared.channels();
@@ -952,7 +955,9 @@ impl<H: CardHost, N: Network> MainThread<H, N> {
             return Ok(());
         }
         holds_needs(asked, self.main.needs())?;
-        self.host.set_channels(want.0, want.1)?;
+        self.host
+            .set_channels(want.0, want.1)
+            .map_err(|error| error.into_bridge(Some((asked, false))))?;
         let give_up = local_now_ns() + RESIZE_NS;
         loop {
             if self.shared.channels() == want {
@@ -991,8 +996,8 @@ impl<H: CardHost, N: Network> MainThread<H, N> {
         outputs: &[(u32, String)],
     ) -> Result<(), BridgeError> {
         self.not_stopped()?;
-        let (inputs, outputs) = name_lists(inputs, outputs, self.host.most_channels())?;
-        Ok(self.host.set_names(&inputs, &outputs)?)
+        names_within(inputs, outputs, self.host.most_channels())?;
+        Ok(self.host.set_names(inputs, outputs)?)
     }
 
     /// A host's feed, the card grown for it first if it must.
@@ -1252,6 +1257,11 @@ mod tests {
         most: usize,
         panics: bool,
         asked: Asked,
+        /// The names it holds, "i1" or "o2" to the name, as the Mac's card
+        /// keeps them: named channels set, the others left.
+        names: Arc<Mutex<std::collections::BTreeMap<String, String>>>,
+        /// What a resize answers instead of landing.
+        resize_answer: Option<CardError>,
     }
 
     impl TestHost {
@@ -1271,6 +1281,8 @@ mod tests {
             most,
             panics: false,
             asked: asked.clone(),
+            names: Default::default(),
+            resize_answer: None,
         };
         (host, asked)
     }
@@ -1303,14 +1315,34 @@ mod tests {
         }
         fn set_channels(&mut self, inputs: usize, outputs: usize) -> Result<(), CardError> {
             self.ask(format!("size {inputs} {outputs}"))?;
+            if let Some(answer) = self.resize_answer.clone() {
+                return Err(answer);
+            }
             self.channels = (inputs, outputs);
             Ok(())
         }
-        fn set_names(&mut self, inputs: &[String], outputs: &[String]) -> Result<(), CardError> {
-            self.ask(format!("names {inputs:?} {outputs:?}"))
+        fn set_names(
+            &mut self,
+            inputs: &[(u32, String)],
+            outputs: &[(u32, String)],
+        ) -> Result<(), CardError> {
+            self.ask(format!("names {inputs:?} {outputs:?}"))?;
+            let mut names = self.names.lock().unwrap();
+            for (side, list) in [("i", inputs), ("o", outputs)] {
+                for (channel, name) in list {
+                    let key = format!("{side}{channel}");
+                    match name.is_empty() {
+                        true => names.remove(&key),
+                        false => names.insert(key, name.clone()),
+                    };
+                }
+            }
+            Ok(())
         }
         fn clear_names(&mut self) -> Result<(), CardError> {
-            self.ask("clear".into())
+            self.ask("clear".into())?;
+            self.names.lock().unwrap().clear();
+            Ok(())
         }
         fn io(&mut self) -> Result<TestIo, CardError> {
             Ok(TestIo {
@@ -1815,34 +1847,122 @@ mod tests {
     }
 
     #[test]
-    fn names_reach_the_card_as_lists_from_channel_1() {
+    fn names_reach_the_card_as_given_and_leave_the_others() {
         let (host, asked) = test_host((4, 4), 8);
+        let names = host.names.clone();
+        let held = || {
+            let names = names.lock().unwrap();
+            names
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+        };
         let mut owned = owning(Ok(host)).unwrap();
-        let names = [(3, "R".to_string()), (1, "L".to_string())];
         assert_eq!(owned.clear_names(), Ok(()));
-        assert_eq!(owned.set_names(&names, &[(2, "B".into())]), Ok(()));
-        assert_eq!(owned.set_names(&[], &[]), Ok(()));
+        assert_eq!(
+            owned.set_names(&[(1, "L".into())], &[(2, "B".into())]),
+            Ok(())
+        );
+        // Naming input 3 later leaves input 1 named.
+        assert_eq!(owned.set_names(&[(3, "R".into())], &[]), Ok(()));
+        assert_eq!(held(), ["i1=L", "i3=R", "o2=B"]);
+        // An empty name clears that one alone.
+        assert_eq!(owned.set_names(&[], &[(2, String::new())]), Ok(()));
+        assert_eq!(held(), ["i1=L", "i3=R"]);
         assert_eq!(
             *asked.lock().unwrap(),
-            ["clear", r#"names ["L", "", "R"] ["", "B"]"#, "names [] []"]
+            [
+                "clear",
+                r#"names [(1, "L")] [(2, "B")]"#,
+                r#"names [(3, "R")] []"#,
+                r#"names [] [(2, "")]"#
+            ]
         );
         // A channel the card cannot have is refused before it is asked.
-        let past = Err(BridgeError::Card(
-            "channel 9: channels run from 1 to 8".into(),
+        let past = Err(BridgeError::Map(
+            "a name for input 9: channels run from 1 to 8".into(),
         ));
         assert_eq!(owned.set_names(&[(9, "X".into())], &[]), past);
-        let none = Err(BridgeError::Card(
-            "channel 0: channels run from 1 to 8".into(),
+        let none = Err(BridgeError::Map(
+            "a name for output 0: channels run from 1 to 8".into(),
         ));
         assert_eq!(owned.set_names(&[], &[(0, "X".into())]), none);
-        assert_eq!(asked.lock().unwrap().len(), 3);
+        assert_eq!(asked.lock().unwrap().len(), 4);
 
         // Once started, the main thread names them, the same way.
         let (host, asked) = test_host((4, 4), 8);
+        let names = host.names.clone();
         let bridge = bridge_with(quiet_net(), host, true);
-        assert_eq!(bridge.set_names(&[], &[(2, "B".into())]), Ok(()));
+        assert_eq!(bridge.set_names(&[(1, "L".into())], &[]), Ok(()));
+        assert_eq!(bridge.set_names(&[(3, "R".into())], &[]), Ok(()));
         assert_eq!(bridge.set_names(&[(9, "X".into())], &[]), past);
-        assert_eq!(*asked.lock().unwrap(), [r#"names [] ["", "B"]"#]);
+        assert_eq!(asked.lock().unwrap().len(), 2);
+        assert_eq!(names.lock().unwrap().len(), 2);
+        assert_eq!(bridge.state().stopped, None);
+    }
+
+    #[test]
+    fn a_host_may_bring_a_card_it_made_itself() {
+        let (host, asked) = test_host((6, 2), 8);
+        let mut owned = Owned::new(host);
+        assert_eq!(owned.channels(), (6, 2));
+        assert_eq!(owned.set_channels(8, 2), Ok(()));
+        assert_eq!(*asked.lock().unwrap(), ["size 8 2"]);
+    }
+
+    #[test]
+    fn a_card_call_refused_is_told_as_the_bridge_told_it_before() {
+        let refusing = |answer: CardError| {
+            let (mut host, _) = test_host((4, 4), 8);
+            host.resize_answer = Some(answer);
+            host
+        };
+        // Before start.
+        let resize = |answer| Owned::new(refusing(answer)).set_channels(8, 6);
+        assert_eq!(
+            resize(CardError::timed_out()),
+            Err(BridgeError::ResizeTimedOut {
+                asked: (8, 6),
+                grow: false
+            })
+        );
+        assert_eq!(
+            resize(CardError::owned(Some(4242))),
+            Err(BridgeError::Owned { pid: Some(4242) })
+        );
+        assert_eq!(
+            resize(CardError::owned(None)),
+            Err(BridgeError::Owned { pid: None })
+        );
+        assert_eq!(
+            resize(CardError::refused("no such size")),
+            Err(BridgeError::Card("no such size".into()))
+        );
+        assert_eq!(
+            resize(CardError::other("the server went away")),
+            Err(BridgeError::Card("the server went away".into()))
+        );
+        // Once started: a host's resize, and a grow for a send.
+        let bridge = bridge_with(quiet_net(), refusing(CardError::timed_out()), true);
+        assert_eq!(
+            bridge.set_channels(8, 6),
+            Err(BridgeError::ResizeTimedOut {
+                asked: (8, 6),
+                grow: false
+            })
+        );
+        assert_eq!(
+            bridge.add_send(SendSpec::new("S", vec![6, 7])),
+            Err(BridgeError::ResizeTimedOut {
+                asked: (4, 8),
+                grow: true
+            })
+        );
+        let bridge = bridge_with(quiet_net(), refusing(CardError::owned(Some(7))), true);
+        assert_eq!(
+            bridge.set_channels(8, 6),
+            Err(BridgeError::Owned { pid: Some(7) })
+        );
         assert_eq!(bridge.state().stopped, None);
     }
 }

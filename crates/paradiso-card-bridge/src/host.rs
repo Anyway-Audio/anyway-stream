@@ -13,35 +13,58 @@ use crate::state::BridgeError;
 
 /// A system's sound card, as the bridge's threads that are not real time use it.
 ///
-/// Before start the bridge calls it from the host's thread (through
-/// [`Owned`](crate::Owned)); once started, from the bridge's main thread,
-/// which keeps it until the bridge stops, while the real-time side
-/// ([`CardHost::io`]) goes to the real-time thread. On stop the real-time
-/// side is dropped first, after the sends are withdrawn, then this.
+/// What an implementation must keep to:
+///
+/// - **Threads.** Before start every method is called on the host's thread
+///   (through [`Owned`](crate::Owned)). At start the value moves to the
+///   bridge's main thread, which keeps it until the bridge stops (hence
+///   `Send`): a system whose objects cannot move between threads keeps
+///   them on a thread of its own and makes this a handle to it. After start
+///   [`CardHost::set_channels`] and [`CardHost::set_names`] are called on
+///   that main thread, which makes no pass while they run: they must return
+///   quickly, once the request is accepted, and never wait for the change
+///   to land (the bridge waits for it, see below).
+/// - **The real-time side** ([`CardHost::io`], called once, at start)
+///   goes to the real-time thread. A card whose size changed, or whose
+///   names changed if that remakes its channels, must from then on answer
+///   [`Stale`](crate::line::Stale) to that side's
+///   [`CardIo::write_input`]/[`CardIo::read_output`]; it then attaches
+///   again ([`Reattach`]) and reports the new counts, which the bridge
+///   waits for after a resize.
+/// - **Stop.** The sends are withdrawn and the real-time side dropped
+///   first, then this. Whether the claim on the card is held by this or by
+///   the real-time side is the implementation's business.
 pub trait CardHost: Sized + Send + 'static {
     /// The real-time side of the same card.
     type Io: CardIo + Reattach + Send + 'static;
 
-    /// Takes the card for this process.
+    /// Takes the card for this process. (A card that must be told
+    /// something first is built by the host and given to
+    /// [`Owned::new`](crate::Owned::new).)
     fn own() -> Result<Self, OwnError>;
-    /// Channels now: (inputs, outputs).
+    /// Channels now: (inputs, outputs). After [`CardHost::io`] it may give
+    /// the counts at hand-over: the bridge reads the real-time side's then.
     fn channels(&self) -> (usize, usize);
     /// The most channels a side can have (Mac: 256).
     fn most_channels(&self) -> usize;
     /// Asks for a new size. The real-time side sees the card go stale and
     /// attaches again.
     ///
-    /// Before start ([`CardHost::io`] not yet called) it returns when the
-    /// card has the new size, or an error after its own time limit. After
-    /// start it returns when the request is accepted: a card whose size
-    /// changed must answer [`Stale`](crate::line::Stale) to the real-time
-    /// side, which attaches again and reports the new counts
-    /// ([`Reattach`]); the bridge waits for those.
+    /// Before start (`io` not yet called) it returns when the card has the
+    /// new size, or [`CardError::TimedOut`] after its own time limit. After
+    /// start it returns as soon as the request is accepted.
     fn set_channels(&mut self, inputs: usize, outputs: usize) -> Result<(), CardError>;
-    /// Names the channels: `inputs[i]` names input `i + 1`, and so for the
-    /// outputs; an empty name clears one. Channels past the lists keep
-    /// theirs. An implementation may make the card stale, as a resize does.
-    fn set_names(&mut self, inputs: &[String], outputs: &[String]) -> Result<(), CardError>;
+    /// Names the channels given, (channel, name) with channels counted from
+    /// 1 as the bridge's host counts them, on each side; an empty name
+    /// clears that channel's. Every other channel keeps its name. An
+    /// implementation whose channels must be remade to be renamed keeps
+    /// its own table of names and remakes them from it (and may make the
+    /// card stale, as a resize does).
+    fn set_names(
+        &mut self,
+        inputs: &[(u32, String)],
+        outputs: &[(u32, String)],
+    ) -> Result<(), CardError>;
     /// Clears every channel's name.
     fn clear_names(&mut self) -> Result<(), CardError>;
     /// Called by the bridge between its calls and during its waits before
@@ -60,8 +83,9 @@ pub enum OwnError {
     /// installed; elsewhere, no sound server reachable, say). The bridge
     /// gives [`BridgeError::NotInstalled`].
     Missing,
-    /// Another program owns the card: this process, if the card knows it.
-    /// The bridge gives [`BridgeError::Owned`].
+    /// Another program owns the card: this process, if the card knows it
+    /// ([`OwnError::owned`] builds it). The bridge gives
+    /// [`BridgeError::Owned`].
     #[non_exhaustive]
     Owned {
         /// The process that owns it, if known.
@@ -71,6 +95,28 @@ pub enum OwnError {
     /// [`BridgeError::Card`].
     Other(String),
 }
+
+impl OwnError {
+    /// [`OwnError::Owned`]: another program (`pid`, if known) owns the card.
+    pub fn owned(pid: Option<u32>) -> OwnError {
+        OwnError::Owned { pid }
+    }
+}
+
+impl fmt::Display for OwnError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OwnError::Missing => f.write_str("there is no such card here"),
+            OwnError::Owned { pid: Some(pid) } => {
+                write!(f, "another program (pid {pid}) has the card")
+            }
+            OwnError::Owned { pid: None } => f.write_str("another program has the card"),
+            OwnError::Other(words) => f.write_str(words),
+        }
+    }
+}
+
+impl std::error::Error for OwnError {}
 
 impl From<OwnError> for BridgeError {
     fn from(error: OwnError) -> BridgeError {
@@ -82,21 +128,84 @@ impl From<OwnError> for BridgeError {
     }
 }
 
-/// A card refused a call of [`CardHost`], in its own words. The bridge
-/// gives it as [`BridgeError::Card`].
+/// Why a card refused a call of [`CardHost`]. Each kind has a
+/// constructor, for a card outside this crate.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CardError(pub String);
+#[non_exhaustive]
+pub enum CardError {
+    /// The card said no, in its words. The bridge gives
+    /// [`BridgeError::Card`].
+    Refused(String),
+    /// The change did not land within the card's own time limit (a resize
+    /// before start). The bridge gives [`BridgeError::ResizeTimedOut`].
+    TimedOut,
+    /// Another program has the card (`pid`, if known). The bridge gives
+    /// [`BridgeError::Owned`].
+    #[non_exhaustive]
+    Owned {
+        /// The process that has it, if known.
+        pid: Option<u32>,
+    },
+    /// Anything else, in the system's words. The bridge gives
+    /// [`BridgeError::Card`].
+    Other(String),
+}
+
+impl CardError {
+    /// [`CardError::Refused`].
+    pub fn refused(words: impl Into<String>) -> CardError {
+        CardError::Refused(words.into())
+    }
+
+    /// [`CardError::TimedOut`].
+    pub fn timed_out() -> CardError {
+        CardError::TimedOut
+    }
+
+    /// [`CardError::Owned`].
+    pub fn owned(pid: Option<u32>) -> CardError {
+        CardError::Owned { pid }
+    }
+
+    /// [`CardError::Other`].
+    pub fn other(words: impl Into<String>) -> CardError {
+        CardError::Other(words.into())
+    }
+
+    /// The bridge's error for this, for a call asking for (inputs,
+    /// outputs) `asked` where it is a resize (`grow`: asked by the bridge
+    /// itself, for a feed or a send): [`BridgeError::ResizeTimedOut`] for a
+    /// time-out there, [`BridgeError::Owned`], else [`BridgeError::Card`].
+    pub(crate) fn into_bridge(self, resize: Option<((u32, u32), bool)>) -> BridgeError {
+        match (self, resize) {
+            (CardError::TimedOut, Some((asked, grow))) => {
+                BridgeError::ResizeTimedOut { asked, grow }
+            }
+            (CardError::Owned { pid }, _) => BridgeError::Owned { pid },
+            (CardError::Refused(words) | CardError::Other(words), _) => BridgeError::Card(words),
+            (error, None) => BridgeError::Card(error.to_string()),
+        }
+    }
+}
 
 impl fmt::Display for CardError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        match self {
+            CardError::Refused(words) | CardError::Other(words) => f.write_str(words),
+            CardError::TimedOut => f.write_str("the change did not land in the card's time"),
+            CardError::Owned { pid: Some(pid) } => {
+                write!(f, "another program (pid {pid}) has the card")
+            }
+            CardError::Owned { pid: None } => f.write_str("another program has the card"),
+        }
     }
 }
 
 impl std::error::Error for CardError {}
 
 impl From<CardError> for BridgeError {
-    fn from(CardError(words): CardError) -> BridgeError {
-        BridgeError::Card(words)
+    /// A card's refusal of a call that is not a resize.
+    fn from(error: CardError) -> BridgeError {
+        error.into_bridge(None)
     }
 }

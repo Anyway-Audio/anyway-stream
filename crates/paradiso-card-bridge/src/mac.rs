@@ -53,8 +53,9 @@ fn on_card<T>(call: impl FnOnce() -> T) -> T {
     call()
 }
 
-fn card_error(error: impl std::fmt::Display) -> CardError {
-    CardError(error.to_string())
+/// Core Audio's refusal of a control call, in its words.
+fn refused(error: control::ControlError) -> CardError {
+    CardError::refused(error.to_string())
 }
 
 impl MacCard {
@@ -69,14 +70,11 @@ impl MacCard {
             match card.reattach() {
                 Ok(()) if Card::channels(card) == want => return Ok(()),
                 Ok(()) => {}
-                Err(error @ AttachError::Busy { .. }) => return Err(card_error(error)),
+                Err(AttachError::Busy { pid }) => return Err(CardError::owned(Some(pid))),
                 Err(_) => {}
             }
         }
-        Err(CardError(format!(
-            "the card did not take {} in, {} out within 5 s",
-            want.0, want.1
-        )))
+        Err(CardError::timed_out())
     }
 }
 
@@ -111,26 +109,28 @@ impl CardHost for MacCard {
     }
 
     /// Before start it waits up to 5 s for the card to come back with the
-    /// size; a card another program took meanwhile is refused in the
-    /// card's words.
+    /// size: [`CardError::TimedOut`] if it did not come, and
+    /// [`CardError::Owned`] if another program took the card meanwhile.
     fn set_channels(&mut self, inputs: usize, outputs: usize) -> Result<(), CardError> {
-        on_card(|| control::set_channels(inputs as u32, outputs as u32)).map_err(card_error)?;
+        on_card(|| control::set_channels(inputs as u32, outputs as u32)).map_err(refused)?;
         match &mut self.card {
             Some(card) => MacCard::wait_for_size(card, (inputs, outputs)),
             None => Ok(()),
         }
     }
 
-    /// Names apply at once and leave the card as it is (not stale).
-    fn set_names(&mut self, inputs: &[String], outputs: &[String]) -> Result<(), CardError> {
-        let numbered =
-            |names: &[String]| -> Vec<(u32, String)> { (1..).zip(names.iter().cloned()).collect() };
-        let (inputs, outputs) = (numbered(inputs), numbered(outputs));
-        on_card(|| control::set_names(&inputs, &outputs)).map_err(card_error)
+    /// Names apply at once and leave the card as it is (not stale); the
+    /// channels not given keep their names.
+    fn set_names(
+        &mut self,
+        inputs: &[(u32, String)],
+        outputs: &[(u32, String)],
+    ) -> Result<(), CardError> {
+        on_card(|| control::set_names(inputs, outputs)).map_err(refused)
     }
 
     fn clear_names(&mut self) -> Result<(), CardError> {
-        on_card(control::clear_names).map_err(card_error)
+        on_card(control::clear_names).map_err(refused)
     }
 
     /// Publishes the card's clock as its owner's heartbeat, while it holds
@@ -145,7 +145,7 @@ impl CardHost for MacCard {
         let card = self
             .card
             .take()
-            .ok_or_else(|| CardError("the card was handed over already".into()))?;
+            .ok_or_else(|| CardError::other("the card was handed over already"))?;
         self.handed = Card::channels(&card);
         // Read once, on this thread, before the real-time thread starts.
         timebase();
