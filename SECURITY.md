@@ -1,0 +1,49 @@
+# Security policy
+
+## Reporting a vulnerability
+
+Report it privately, through GitHub's private vulnerability reporting:
+the **Report a vulnerability** button on this repository's **Security**
+tab (https://github.com/TheChaseFiore/paradiso/security/advisories/new).
+Please do not open a public issue, pull request or discussion for it.
+
+Private reporting must be enabled in the repository's settings by the
+maintainer; if the button is missing, open a public issue that says only
+that you have something to report privately, with no detail, and you
+will be answered there.
+
+Say what you found, the version or commit, how to reproduce it (a packet
+capture or a few bytes is ideal), and what it lets an attacker do. Remove
+your own network's addresses, host names and clock identities first.
+
+## In scope
+
+- Every parser fed by the network: RTP, SDP, SAP, PTP, RTSP, DNS and
+  multicast DNS, in `paradiso-proto`, `paradiso-dns` and `paradiso`.
+- Anything reachable from the local network while a `paradiso` command
+  runs: a panic, a hang, unbounded memory or CPU, reading or writing
+  outside a buffer, or a packet that makes Paradiso send what it should
+  not (for example serving PTP time it does not have).
+- The Mac sound card's install scripts and shared memory, and the Linux
+  card, where they let another local account or process do more than it
+  should.
+
+Out of scope: what the protocols themselves allow anyone on the LAN to
+do. AES67 assumes a trusted network: anyone on it can announce streams,
+send audio and answer as a PTP master, and Paradiso cannot tell them from
+a real device. Reports that Paradiso bounds such a case badly (a table
+that grows without limit, a forged master taking the clock for longer
+than the rules say) are in scope.
+
+## Supported versions
+
+Paradiso is alpha. Only the latest published version of each crate, and
+`main`, receive fixes; there are no backports.
+
+## What to expect
+
+The maintainer aims to acknowledge a report within seven days. The fix
+is made in the advisory's private fork, released as a new version of
+each affected crate, and the advisory is published with it, crediting
+you unless you ask not to be named. A published version with a security
+fault may be yanked.
