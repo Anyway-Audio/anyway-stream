@@ -1371,6 +1371,42 @@ mod tests {
         assert_eq!((gate.held, gate.resumes), (0, 1));
     }
 
+    /// A member of `group` on `interface`, port 5004, for as long as it is
+    /// held, so that a session's packets there have somewhere to go. On
+    /// CI's Windows runner a session's sends on loopback failed with no
+    /// member while a send with one succeeded; whether the member is why is
+    /// what the test below prints.
+    fn member_on(interface: Ipv4Addr, group: Ipv4Addr) -> std::net::UdpSocket {
+        net::open_receiver(group, 5004, interface, true).expect("a member on loopback")
+    }
+
+    /// A session's own socket sends to a group a socket of this machine
+    /// has joined on loopback, and (except on Windows, where it is only
+    /// printed) to one nobody joined. Its Windows answer is printed by
+    /// CI with --nocapture.
+    #[test]
+    fn a_session_sends_on_loopback_to_a_heard_and_an_unheard_group() {
+        let (heard, unheard) = (
+            Ipv4Addr::new(239, 69, 250, 84),
+            Ipv4Addr::new(239, 69, 250, 85),
+        );
+        let _member = member_on(Ipv4Addr::LOCALHOST, heard);
+        let mut config = SendConfig::new("heard and unheard", 2);
+        config.destination = Some(heard);
+        let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
+        let session = SendSession::open(Ipv4Addr::LOCALHOST, config, None, model).unwrap();
+        let packet = [0u8; 300];
+        let to_heard = session.socket.send_to(&packet, session.to);
+        let to_unheard = session
+            .socket
+            .send_to(&packet, SocketAddrV4::new(unheard, session.to.port()));
+        eprintln!("to a heard group: {to_heard:?}; to an unheard group: {to_unheard:?}");
+        to_heard.expect("a send to a heard group on loopback");
+        if !cfg!(windows) {
+            to_unheard.expect("a send to an unheard group on loopback");
+        }
+    }
+
     /// The record of sleeps of the test below, and whether its next wait
     /// "sleeps".
     static SLEEPS_IN_WAIT: sleep::SleepMonitor = sleep::SleepMonitor::new();
@@ -1392,6 +1428,7 @@ mod tests {
             .unwrap_or(Ipv4Addr::LOCALHOST);
         let mut config = SendConfig::new("sleep in the wait", 2);
         config.destination = Some(Ipv4Addr::new(239, 69, 250, 79));
+        let _member = member_on(interface, Ipv4Addr::new(239, 69, 250, 79));
         let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
         let mut session = SendSession::open(interface, config, None, model).unwrap();
         session.set_monitor_for_test(&SLEEPS_IN_WAIT);
@@ -1426,6 +1463,7 @@ mod tests {
     fn one_send_failing_as_gone_is_not_away_and_two_in_a_row_are() {
         let mut config = SendConfig::new("gone sends", 2);
         config.destination = Some(Ipv4Addr::new(239, 69, 250, 82));
+        let _member = member_on(Ipv4Addr::LOCALHOST, Ipv4Addr::new(239, 69, 250, 82));
         let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
         let mut session = SendSession::open(Ipv4Addr::LOCALHOST, config, None, model).unwrap();
         let mut tone = Tone::new(1000.0, -20.0, SAMPLE_RATE, 2);
@@ -1474,6 +1512,7 @@ mod tests {
             .unwrap_or(Ipv4Addr::LOCALHOST);
         let mut config = SendConfig::new("sleep being recorded", 2);
         config.destination = Some(Ipv4Addr::new(239, 69, 250, 80));
+        let _member = member_on(interface, Ipv4Addr::new(239, 69, 250, 80));
         let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
         let mut session = SendSession::open(interface, config, None, model).unwrap();
         session.set_monitor_for_test(&RECORDING_IN_WAIT);
