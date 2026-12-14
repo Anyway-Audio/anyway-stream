@@ -632,6 +632,10 @@ pub struct SendSession {
     /// 1 but in tests (see [SendSession::set_time_scale_for_tests]).
     time_scale: i64,
     announced: u64,
+    /// Packets still to be dropped for a test (see
+    /// [`SendSession::drop_next_packet_for_tests`]).
+    #[cfg(feature = "test-hooks")]
+    drop_for_tests: u32,
 }
 
 impl SendSession {
@@ -737,6 +741,8 @@ impl SendSession {
             gate: ResumeGate::default(),
             time_scale: 1,
             announced: 0,
+            #[cfg(feature = "test-hooks")]
+            drop_for_tests: 0,
         })
     }
 
@@ -801,6 +807,31 @@ impl SendSession {
     #[doc(hidden)]
     pub fn set_time_scale_for_tests(&mut self, scale: u32) {
         self.time_scale = scale.clamp(1, 1_000) as i64;
+    }
+
+    /// For tests only, behind the `test-hooks` feature, not a stable
+    /// interface: the next packet [`SendSession::send_next`] sends is built,
+    /// timed and counted in [`SendSession::sent`] as usual, and then not
+    /// handed to the network, as if the network had lost it. Called twice,
+    /// the next two are dropped. For a test of what a receiver makes of a
+    /// lost packet; nothing else changes.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn drop_next_packet_for_tests(&mut self) {
+        self.drop_for_tests = self.drop_for_tests.saturating_add(1);
+    }
+
+    /// Whether to drop this packet for a test: never without `test-hooks`.
+    #[cfg(feature = "test-hooks")]
+    fn dropped_for_tests(&mut self) -> bool {
+        let drop = self.drop_for_tests > 0;
+        self.drop_for_tests = self.drop_for_tests.saturating_sub(1);
+        drop
+    }
+
+    #[cfg(not(feature = "test-hooks"))]
+    fn dropped_for_tests(&mut self) -> bool {
+        false
     }
 
     /// A sleep the session has not seen yet: the record's count up to it,
@@ -968,7 +999,8 @@ impl SendSession {
             }
             return resynced;
         }
-        let failed = self.socket.send_to(&self.packet, self.to).is_err();
+        let failed =
+            !self.dropped_for_tests() && self.socket.send_to(&self.packet, self.to).is_err();
         if !failed {
             self.sent += 1;
         }
@@ -1797,5 +1829,63 @@ mod tests {
                 service: 0
             })
         ));
+    }
+
+    /// The test hook drops the packets it is asked to, as a network would:
+    /// each is counted as sent and never reaches a listener, and the ones
+    /// around it do. On loopback only.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_packet_dropped_for_a_test_is_counted_as_sent_and_never_arrives() {
+        let group = Ipv4Addr::new(239, 69, 250, 91);
+        let interface = Ipv4Addr::LOCALHOST;
+        let listener = match net::open_receiver(group, 5004, interface, true) {
+            Ok(socket) => socket,
+            Err(error) => {
+                eprintln!("no multicast on loopback here ({error}): skipped");
+                return;
+            }
+        };
+        let mut config = SendConfig::new("drop hook test", 2);
+        config.destination = Some(group);
+        let mut session = SendSession::open(
+            interface,
+            config,
+            None,
+            ClockModel::fixed(local_now_ns(), net::system_tai_ns()),
+        )
+        .expect("a free-running session opens on loopback");
+        let mut tone = Tone::new(1000.0, -20.0, SAMPLE_RATE, 2);
+        for n in 0..20 {
+            if n == 9 || n == 10 {
+                session.drop_next_packet_for_tests();
+            }
+            let sent = session.send_next(&mut tone);
+            assert!(!sent.failed && !sent.resynced, "packet {n}: {sent:?}");
+        }
+        assert_eq!(session.sent(), 20, "dropped packets count as sent");
+        let mut buf = [0u8; 2048];
+        let mut heard = Vec::new();
+        while let Ok(length) = listener.recv(&mut buf) {
+            let packet = crate::proto::rtp::RtpPacket::parse(&buf[..length]).unwrap();
+            heard.push(packet.header.sequence);
+            if heard.len() == 20 {
+                break;
+            }
+        }
+        if heard.is_empty() {
+            eprintln!("nothing heard on loopback multicast here: skipped");
+            return;
+        }
+        assert_eq!(heard.len(), 18, "{heard:?}");
+        let first = heard[0];
+        let expected: Vec<u16> = (0u16..20)
+            .filter(|n| *n != 9 && *n != 10)
+            .map(|n| first.wrapping_add(n))
+            .collect();
+        assert_eq!(
+            heard, expected,
+            "the ones around the dropped packets arrive"
+        );
     }
 }
