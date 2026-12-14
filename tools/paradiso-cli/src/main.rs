@@ -801,7 +801,15 @@ const LATE_SAID_GAP_NS: i64 = 10_000_000_000;
 /// A line for `count` counted resyncs of the player since the last line,
 /// naming the rule that made the last of them and how far off the read
 /// position was, so that a run on hardware says why it jumped.
-fn resync_line(count: u64, last: Option<(paradiso::playout::ResyncRule, f64)>) -> Option<String> {
+/// One line, said with the once-a-second figures: how many resyncs since
+/// the last line, which rule made the last, and what the card's callback
+/// and the clock did in its block (`detail`, from
+/// [`paradiso_audio::ResyncDetail`]'s words).
+fn resync_line(
+    count: u64,
+    last: Option<(paradiso::playout::ResyncRule, f64)>,
+    detail: Option<&str>,
+) -> Option<String> {
     let (rule, error_ms) = last?;
     let why = match rule {
         paradiso::playout::ResyncRule::Step => format!(
@@ -816,10 +824,14 @@ fn resync_line(count: u64, last: Option<(paradiso::playout::ResyncRule, f64)>) -
         _ => format!("{error_ms:+.3} ms off"),
     };
     Some(format!(
-        "Playback resynced{}: the last because {why}.",
+        "Playback resynced{}: the last because {why}{}.",
         match count {
             1 => String::new(),
             n => format!(" {n} times since the last line"),
+        },
+        match detail {
+            Some(detail) => format!(" ({detail})"),
+            None => String::new(),
         }
     ))
 }
@@ -1276,9 +1288,13 @@ fn receive(
                 Some(player) => {
                     let (ppm, error_ms, resyncs) = player.stats.read();
                     if resyncs > resyncs_said {
-                        if let Some(line) =
-                            resync_line(resyncs - resyncs_said, player.stats.last_resync())
-                        {
+                        let detail = player.stats.last_resync_detail();
+                        let words = detail.map(|d| d.to_string());
+                        if let Some(line) = resync_line(
+                            resyncs - resyncs_said,
+                            detail.map(|d| (d.rule, d.error_ms)),
+                            words.as_deref(),
+                        ) {
                             eprintln!("{line}");
                         }
                         resyncs_said = resyncs;
@@ -1978,18 +1994,32 @@ mod tests {
     #[test]
     fn a_resync_says_which_rule_made_it() {
         use paradiso::playout::ResyncRule;
-        assert_eq!(resync_line(1, None), None);
-        let line = resync_line(1, Some((ResyncRule::Step, 2.5))).unwrap();
+        assert_eq!(resync_line(1, None, None), None);
+        let line = resync_line(1, Some((ResyncRule::Step, 2.5)), None).unwrap();
         assert_eq!(
             line,
             "Playback resynced: the last because the read position was +2.500 ms from where \
              the clock says, beyond 2 ms for 3 blocks in a row."
         );
-        let line = resync_line(3, Some((ResyncRule::Jump, -80.0))).unwrap();
+        let line = resync_line(3, Some((ResyncRule::Jump, -80.0)), None).unwrap();
         assert!(line.starts_with("Playback resynced 3 times since the last line"));
         assert!(line.contains("-80.000 ms") && line.contains("beyond 50 ms at once"));
-        let line = resync_line(1, Some((ResyncRule::Asked, 0.0))).unwrap();
+        let line = resync_line(1, Some((ResyncRule::Asked, 0.0)), None).unwrap();
         assert!(line.contains("re-anchored"));
+        // With what the callback and the clock did.
+        let line = resync_line(
+            1,
+            Some((ResyncRule::Jump, 80.0)),
+            Some("ahead 10.667 ms; callback +0.000 ms against its frames; clock model unchanged"),
+        )
+        .unwrap();
+        assert!(
+            line.ends_with(
+                "beyond 50 ms at once (ahead 10.667 ms; callback +0.000 ms against its frames; \
+                 clock model unchanged)."
+            ),
+            "{line}"
+        );
     }
 
     #[test]

@@ -95,16 +95,20 @@ meaning):
   timestamps agree with it), and re-anchors on the new offset
   (`ReceiveSession::anchor`, a read-only `MediaAnchor` read without a
   lock by the sound card's callback; its one `AnchorWriter` stays with
-  the session). A fresh description is acted on only while playback is
-  held or in the minute after a sender restart, and an announcement only
-  from the address the stream's packets come from: otherwise a change in
-  it is said, at most once a minute, and ignored, so that no one else's
-  announcement can stop or shift a stream that plays well. Then a
-  description that changed in format, channels, rate, packet time,
+  the session). An announcement is acted on only from the address the
+  stream's packets come from. A changed offset is taken only while
+  playback is held, or in the minute after a sender restart when the
+  newest packet is impossible at the old offset and possible at the new;
+  a description that changed in format, channels, rate, packet time,
   payload type, address or PTP domain ends the session
   (`ReceiveSession::ended`) rather than play the stream as something it
-  is not; one that names another kind of reference clock (a device not
-  yet locked after a reboot) is waited out. What it noticed is in
+  is not, but only when the stream is seen to fail the old one: held,
+  stopped for a second, or its packets refused (another payload type or
+  size). Otherwise a change is said, at most once a minute, and ignored,
+  so that no forged announcement, even after a forged restart, can stop
+  or shift a stream that plays well. One that names another kind of
+  reference clock (a device not yet locked after a reboot) is waited
+  out. What it noticed is in
   `ReceiveSession::events` (`ReceiveEvent`, each a plain sentence),
   including a line a minute while held and a plain one after 5 minutes.
   New: `ReceiveSession::start_described` and `start_timed_by` (`start` is
@@ -112,8 +116,8 @@ meaning):
   `anchor::{MediaAnchor, AnchorWriter, Anchor, ReceiveEvent, RestartKind,
   SourceKind}`, `redescribe::DescriptionSource`, `FeedState::anchor_to`,
   `Output::add_anchored`, `start_playback_anchored`,
-  `PlayerStats::take_late_beyond_ms` and `last_resync` in
-  `paradiso-audio`, `Playout::resync`, `deliver_held` and `last_resync`
+  `PlayerStats::take_late_beyond_ms`, `last_resync` and
+  `last_resync_detail` (`ResyncDetail`) in `paradiso-audio`, `Playout::resync`, `deliver_held` and `last_resync`
   (`playout::{Resync, ResyncRule}`: which rule made a resync),
   `LinkOffset::discontinuity` and `take_beyond_ceiling`,
   `net::is_interrupted`, `SilenceCause::AwaitingDescription` (silence
@@ -404,7 +408,12 @@ For a user of the `paradiso` command:
   and the slews of a new grandmaster; each counted resync of the player,
   at most a line a second, with the rule that made it (`Playback
   resynced: the last because the read position was +2.500 ms from where
-  the clock says, beyond 2 ms for 3 blocks in a row.`); and, at most every
+  the clock says, beyond 2 ms for 3 blocks in a row (ahead 10.667 ms;
+  callback +0.000 ms against its frames; clock model unchanged; correction
+  -12.3 ppm).`: how far the callback's time moved against the frames it
+  played since the block before, and whether the PTP clock model was
+  republished since and how far it moved PTP time, to tell one from the
+  other); and, at most every
   10 s, `warning: audio is arriving N ms late, beyond the 250 ms the delay
   can cover: ...`. `--link-offset-ms` takes 0 to 2000. The status line is
   otherwise unchanged.

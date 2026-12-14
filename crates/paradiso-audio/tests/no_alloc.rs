@@ -262,3 +262,62 @@ fn an_anchored_feed_held_and_reanchored_allocates_nothing() {
     );
     assert_eq!(stats.read().2, 2, "one resync for each re-anchor");
 }
+
+/// Resyncs made by the card's callback time jumping and by the clock model
+/// being republished, each said with what moved, without asking for memory.
+#[test]
+fn a_resync_and_what_moved_with_it_allocate_nothing() {
+    let clock = Arc::new(SharedStreamClock::new());
+    clock.publish(Some(ClockModel::fixed(0, 0)));
+    let (mut writer, reader) = ring(1, 48_000);
+    let config = FeedConfig {
+        reader,
+        clock: clock.clone(),
+        running_late: Arc::new(AtomicU32::new(0)),
+        media: MediaClock {
+            sample_rate: 48_000,
+            offset: 0,
+        },
+        link_offset: LinkOffset::fixed(48_000, 2400),
+        stream_channels: 1,
+        map: vec![Some(0), Some(0)],
+    };
+    let (commands, command_rx) = sync_channel(128);
+    let (retired_tx, _retired) = sync_channel(128);
+    let mut mixer = Mixer::new(2, 48_000, command_rx, retired_tx);
+    let state = feed_state(config, 48_000, 2).unwrap();
+    let stats = state.stats();
+    commands
+        .try_send(MixerCommand::Add(FeedId(0), state))
+        .unwrap();
+    let mut data = vec![0.0f32; 480 * 2];
+    let tone = vec![0.25f32; 480];
+    let mut made = (0, 0);
+    // The callback's time jumps 100 ms at block 200; at block 400 the clock
+    // model moves PTP time 80 ms on (published between blocks, as the PTP
+    // thread does, outside the count).
+    let mut skip = 0;
+    for block in 0..600i64 {
+        if block == 200 {
+            skip = 10;
+        }
+        if block == 400 {
+            clock.publish(Some(ClockModel::fixed(0, 80_000_000)));
+        }
+        let at = block + skip;
+        writer.put(at as u32 * 480, &tone);
+        let local = at * 10_000_000;
+        let more = counted(|| mixer.render(&mut data, local + 5_000_000, 5_000_000));
+        made = (made.0 + more.0, made.1 + more.1);
+        if block == 200 {
+            let detail = stats.last_resync_detail().expect("a resync");
+            assert_eq!(detail.callback_moved_ms, Some(100.0));
+            assert_eq!(detail.model_moved_ms, None);
+        }
+    }
+    assert_eq!(made, (0, 0), "render allocated or freed memory");
+    let detail = stats.last_resync_detail().expect("a resync");
+    assert_eq!(detail.model_moved_ms, Some(80.0));
+    assert_eq!(detail.ahead_ms, 5.0);
+    assert_eq!(stats.read().2, 2, "one resync for each move");
+}

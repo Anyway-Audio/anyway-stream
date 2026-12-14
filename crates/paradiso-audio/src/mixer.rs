@@ -30,7 +30,7 @@ use paradiso::playout::{LinkOffset, OffsetStep, Playout};
 use paradiso::resample::TAPS;
 use paradiso::ring::RingReader;
 
-use crate::{PlayerStats, RESERVED_FRAMES};
+use crate::{PlayerStats, NOT_KNOWN, RESERVED_FRAMES};
 
 /// The most feeds one mixer plays; another is refused.
 pub const MAX_FEEDS: usize = 64;
@@ -122,6 +122,9 @@ pub struct FeedState {
     /// on (a stall), and of blocks held: how long a discontinuity took.
     quiet_frames: u32,
     held_frames: u32,
+    /// The previous block's local time and device frames, to tell how the
+    /// callback's time moved against the frames it played.
+    last_block: Option<(i64, usize)>,
 }
 
 impl FeedState {
@@ -152,6 +155,14 @@ impl FeedState {
     /// Returns false when there is nothing to play yet (no clock, or the
     /// card still being learned).
     fn play(&mut self, frames: usize, play_local: i64, ahead: i64) -> bool {
+        // How far the callback's time moved beyond the frames played
+        // since the block before: said with a resync made in this block.
+        let callback_moved = self
+            .last_block
+            .replace((play_local, frames))
+            .map(|(at, played)| {
+                play_local - at - played as i64 * 1_000_000_000 / self.device_rate as i64
+            });
         // The stream restarted, or was re-anchored: the blocks around it
         // say nothing of the network, and a raise of the offset made from
         // them is undone.
@@ -193,7 +204,13 @@ impl FeedState {
         // is as good.
         // A clock that has gone away is carried on from the
         // last it gave; before the first, there is nothing to play to.
+        // And whether the model was republished since, and how far that
+        // moved PTP time here.
+        let mut model_moved = None;
         if let Some(Some(latest)) = self.clock.try_clock() {
+            if let Some(before) = self.model.filter(|before| *before != latest) {
+                model_moved = Some(latest.ptp_ns(play_local) - before.ptp_ns(play_local));
+            }
             self.model = Some(latest);
         }
         let Some(model) = self.model else {
@@ -271,6 +288,18 @@ impl FeedState {
         shared.error_us.store(error_us as i64, Ordering::Relaxed);
         if s.resyncs != shared.resyncs.load(Ordering::Relaxed) {
             if let Some(resync) = self.playout.last_resync() {
+                shared
+                    .resync_ahead_us
+                    .store(ahead / 1_000, Ordering::Relaxed);
+                shared
+                    .resync_callback_ns
+                    .store(callback_moved.unwrap_or(NOT_KNOWN), Ordering::Relaxed);
+                shared
+                    .resync_model_ns
+                    .store(model_moved.unwrap_or(NOT_KNOWN), Ordering::Relaxed);
+                shared
+                    .resync_ppb
+                    .store((s.correction_ppm * 1e3) as i64, Ordering::Relaxed);
                 shared
                     .last_resync_error_us
                     .store((resync.error_s * 1e6) as i64, Ordering::Relaxed);
@@ -414,6 +443,7 @@ pub fn feed_state(
         restarts: 0,
         quiet_frames: 0,
         held_frames: 0,
+        last_block: None,
     }))
 }
 
@@ -665,6 +695,19 @@ mod tests {
                 block: 0,
                 out: vec![Vec::new(); device_channels],
             }
+        }
+
+        /// A bench of one output playing one tone, and the tone's stats.
+        fn with_one_tone() -> (Self, Arc<PlayerStats>) {
+            let mut bench = Bench::new(1);
+            let config = bench.config(1000.0, 0.5, 1, vec![Some(0)]);
+            let feed = feed_state(config, RATE, 1).unwrap();
+            let stats = feed.stats();
+            bench
+                .commands
+                .try_send(MixerCommand::Add(FeedId(1), feed))
+                .unwrap();
+            (bench, stats)
         }
 
         fn now_frame(&self) -> i64 {
@@ -1039,6 +1082,37 @@ mod tests {
     /// day from the old offset's. Held while its description is read
     /// again, the feed plays silence of its own kind and resyncs not at
     /// all; re-anchored, it resyncs once and plays, its offset untouched.
+    #[test]
+    fn a_resync_says_whether_the_callback_or_the_clock_model_moved() {
+        // The callback's time moves 100 ms beyond its frames: said so,
+        // the model unchanged.
+        let (mut bench, stats) = Bench::with_one_tone();
+        bench.run(SETTLED + 20);
+        assert_eq!(stats.read().2, 0);
+        assert_eq!(stats.last_resync_detail(), None);
+        bench.block += 10;
+        bench.run(1);
+        assert_eq!(stats.read().2, 1);
+        let detail = stats.last_resync_detail().unwrap();
+        assert_eq!(detail.rule, paradiso::playout::ResyncRule::Jump);
+        assert_eq!(detail.ahead_ms, 5.0);
+        assert_eq!(detail.callback_moved_ms, Some(100.0));
+        assert_eq!(detail.model_moved_ms, None);
+        // The clock model is republished 80 ms on: said so, the callback
+        // keeping time.
+        let (mut bench, stats) = Bench::with_one_tone();
+        bench.run(SETTLED + 20);
+        bench
+            .clock
+            .publish(Some(ClockModel::fixed(0, PTP_START + 80_000_000)));
+        bench.run(1);
+        assert_eq!(stats.read().2, 1);
+        let detail = stats.last_resync_detail().unwrap();
+        assert_eq!(detail.callback_moved_ms, Some(0.0));
+        assert_eq!(detail.model_moved_ms, Some(80.0));
+        assert!(detail.correction_ppm.is_finite());
+    }
+
     #[test]
     fn a_held_stream_is_silent_of_its_own_kind_and_resyncs_once_when_reanchored() {
         use paradiso::delivery::SilenceCause;

@@ -647,6 +647,15 @@ pub(crate) const REQUEST_GAP_NS: i64 = 5_000_000_000;
 /// restart, and only from the sender's own address.
 pub(crate) const RESTART_WINDOW_NS: i64 = 60_000_000_000;
 
+/// How long without a packet taken a stream is taken to have stopped, and
+/// how recent refused packets must be to say the stream is refused.
+const STOPPED_NS: i64 = 1_000_000_000;
+
+/// How many packets refused in a row (wrong payload type or size), with
+/// none taken between, say that the stream no longer has the format it is
+/// played by.
+const REFUSED_PACKETS: u64 = 8;
+
 /// Least time between two reports of the same kind of ignored
 /// announcement, and between two "still waiting" lines.
 const REPORT_GAP_NS: i64 = 60_000_000_000;
@@ -721,6 +730,13 @@ pub(crate) struct Reanchoring {
     /// Whether the clock reference has been said to have changed, since
     /// the last description that named the stream's own.
     clock_said: bool,
+    /// When the newest packet was taken.
+    last_taken_ns: Option<i64>,
+    /// The receiver's count of packets refused, as last heard; how many
+    /// of them came since the last packet taken, and when the newest did.
+    rejected_total: u64,
+    rejected_run: u64,
+    last_rejected_ns: Option<i64>,
     ignored: Throttled,
     elsewhere: Throttled,
     sample_rate: u32,
@@ -741,6 +757,10 @@ impl Reanchoring {
             last_request_ns: None,
             last_restart_ns: None,
             clock_said: false,
+            last_taken_ns: None,
+            rejected_total: 0,
+            rejected_run: 0,
+            last_rejected_ns: None,
             ignored: Throttled::default(),
             elsewhere: Throttled::default(),
             sample_rate: stream.sample_rate,
@@ -759,6 +779,38 @@ impl Reanchoring {
     fn transit_at(&self, offset: u32) -> Option<i32> {
         self.last_transit
             .map(|t| (t as u32).wrapping_add(offset.wrapping_sub(self.offset())) as i32)
+    }
+
+    /// Whether the stream is seen to no longer be what it is played by:
+    /// held, as its timestamps are impossible; stopped; or its packets
+    /// refused. None of this can be made by forged packets while the
+    /// sender's own still arrive and fit.
+    fn failing(&self, now_ns: i64) -> bool {
+        let stopped = self
+            .last_taken_ns
+            .is_none_or(|at| now_ns - at >= STOPPED_NS);
+        let refused = self.rejected_run >= REFUSED_PACKETS
+            && self
+                .last_rejected_ns
+                .is_some_and(|at| now_ns - at < STOPPED_NS);
+        self.holding() || stopped || refused
+    }
+
+    /// The receiver's count of packets it refused (wrong payload type or
+    /// size), heard after each packet read. When they start to be refused
+    /// in a run, the description is asked for again.
+    pub(crate) fn rejected(&mut self, now_ns: i64, total: u64) -> Vec<Action> {
+        let mut actions = Vec::new();
+        if total > self.rejected_total {
+            let before = self.rejected_run;
+            self.rejected_run += total - self.rejected_total;
+            self.last_rejected_ns = Some(now_ns);
+            if before < REFUSED_PACKETS && self.rejected_run >= REFUSED_PACKETS {
+                self.request(now_ns, false, &mut actions);
+            }
+        }
+        self.rejected_total = total;
+        actions
     }
 
     fn possible(&self, transit: Option<i32>) -> bool {
@@ -818,6 +870,8 @@ impl Reanchoring {
         events: &mut Vec<ReceiveEvent>,
     ) -> Vec<Action> {
         let mut actions = Vec::new();
+        self.last_taken_ns = Some(now_ns);
+        self.rejected_run = 0;
         if sender.is_some() {
             self.sender = sender;
         }
@@ -934,11 +988,15 @@ impl Reanchoring {
     /// from the address `from` it was announced from, when it was
     /// announced (SAP; `None` when it was asked of the device itself).
     ///
-    /// It is acted on only while playback is held, or in the minute after
-    /// a sender restart, and only when announced from the stream's own
-    /// sender; otherwise a change in it is said, at most once a minute,
-    /// and nothing more, so that an announcement from anyone else cannot
-    /// stop or shift a stream that plays well.
+    /// It is acted on only when announced from the stream's own sender,
+    /// and then: a description the stream cannot be played by ends the
+    /// session only when the stream is seen to fail the old one (held,
+    /// stopped or its packets refused); a changed offset is taken only
+    /// while held, or in the minute after a sender restart when the newest
+    /// packet is impossible at the old offset and possible at the new.
+    /// Otherwise a change in it is said, at most once a minute, and nothing
+    /// more, so that a forged announcement, even after a forged restart,
+    /// cannot stop or shift a stream that plays well.
     pub(crate) fn described(
         &mut self,
         now_ns: i64,
@@ -975,7 +1033,18 @@ impl Reanchoring {
         };
         let acting = self.holding() || self.just_restarted(now_ns);
         let comparison = compare(&self.current, &fresh);
-        if !acting {
+        let failing = self.failing(now_ns);
+        if let Err(refused) = &comparison {
+            if failing {
+                let reason = refused.reason().to_string();
+                events.push(ReceiveEvent::DescriptionRefused {
+                    reason: reason.clone(),
+                });
+                actions.push(Action::End(reason));
+                return actions;
+            }
+        }
+        if !acting || comparison.is_err() {
             let what = match &comparison {
                 Err(refused) => Some(
                     refused
@@ -1002,16 +1071,8 @@ impl Reanchoring {
             }
             return actions;
         }
-        let comparison = match comparison {
-            Ok(comparison) => comparison,
-            Err(refused) => {
-                let reason = refused.reason().to_string();
-                events.push(ReceiveEvent::DescriptionRefused {
-                    reason: reason.clone(),
-                });
-                actions.push(Action::End(reason));
-                return actions;
-            }
+        let Ok(comparison) = comparison else {
+            return actions;
         };
         if let Some(clock) = &comparison.clock {
             // Not the clock the stream is played by: nothing of it is
@@ -1062,23 +1123,27 @@ impl Reanchoring {
             }
             (State::Playing, Some(to)) => {
                 // Taken while playing only if the timestamps already
-                // follow it: nearer to a real transit than the old.
-                let now = self.last_transit.map(|t| (t as i64).abs());
-                let then = then.map(|t| (t as i64).abs());
-                events.push(ReceiveEvent::DescriptionChanged { from: old, to });
-                match (now, then) {
-                    (Some(now), Some(then)) if then < now => {
-                        self.current.media_clock_offset = Some(to);
-                        self.reanchor(to, now_ns, &mut actions);
-                        events.push(ReceiveEvent::Reanchored {
-                            offset: to,
-                            held_ns: 0,
-                        });
-                    }
-                    _ => {
-                        self.pending = Some((to, now_ns + RESTART_WINDOW_NS));
-                        events.push(ReceiveEvent::ChangeNotYetFollowed { to });
-                    }
+                // follow it: the newest packet impossible at the old
+                // offset (re-announced before the verdict), possible at
+                // the new. Otherwise kept, to be taken only on that
+                // verdict, which forged packets cannot bring about while
+                // the sender's own still fit.
+                let followed = self.last_transit.is_some()
+                    && !self.possible(self.last_transit)
+                    && self.possible(then);
+                if followed {
+                    events.push(ReceiveEvent::DescriptionChanged { from: old, to });
+                    self.current.media_clock_offset = Some(to);
+                    self.reanchor(to, now_ns, &mut actions);
+                    events.push(ReceiveEvent::Reanchored {
+                        offset: to,
+                        held_ns: 0,
+                    });
+                } else if self.pending.is_none_or(|(kept, _)| kept != to) {
+                    // Said once for each offset, however often repeated.
+                    events.push(ReceiveEvent::DescriptionChanged { from: old, to });
+                    self.pending = Some((to, now_ns + RESTART_WINDOW_NS));
+                    events.push(ReceiveEvent::ChangeNotYetFollowed { to });
                 }
             }
             (State::Playing, None) => {}
@@ -1444,7 +1509,7 @@ mod tests {
     }
 
     #[test]
-    fn a_description_in_another_format_ends_the_session_only_when_held_or_just_restarted() {
+    fn a_description_in_another_format_ends_the_session_only_when_the_stream_fails_the_old() {
         let mut wider = stream(5000);
         wider.channels = 8;
         // Held: ends.
@@ -1460,28 +1525,92 @@ mod tests {
             events.last(),
             Some(ReceiveEvent::DescriptionRefused { .. })
         ));
-        // Just restarted, still playing: ends.
+        // Just restarted, its packets still taken: said, ignored.
         let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
         run(&mut r, 0, 1_000, Some(53), 0, &mut events);
         r.restarted(1_000 * MS, RestartKind::NewSsrc, &mut events);
-        let actions = r.described(30_000 * MS, Some(SENDER), Ok(wider.clone()), &mut events);
-        assert!(
-            matches!(actions.as_slice(), [Action::End(_)]),
-            "{actions:?}"
-        );
-        // Over a minute after the restart, playing well: said, ignored.
-        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
-        run(&mut r, 0, 1_000, Some(53), 0, &mut events);
-        r.restarted(1_000 * MS, RestartKind::NewSsrc, &mut events);
+        run(&mut r, 1_000, 29_000, Some(53), 0, &mut events);
         events.clear();
-        let actions = r.described(62_000 * MS, Some(SENDER), Ok(wider), &mut events);
-        assert!(actions.is_empty());
+        let actions = r.described(30_000 * MS, Some(SENDER), Ok(wider.clone()), &mut events);
+        assert!(actions.is_empty(), "{actions:?}");
         assert_eq!(
             events,
             [ReceiveEvent::ChangeIgnored {
                 what: "channels 2 → 8".to_string()
             }]
         );
+        // Its packets now refused, as they would be in another format:
+        // asked for once, and the description ends it.
+        let mut asked = Vec::new();
+        for (k, at) in (30_000..31_000).enumerate() {
+            asked.extend(r.rejected(at * MS, k as u64 + 1));
+        }
+        assert_eq!(asked, [Action::Request]);
+        let actions = r.described(31_000 * MS, Some(SENDER), Ok(wider.clone()), &mut events);
+        assert!(
+            matches!(actions.as_slice(), [Action::End(reason)] if reason.contains("channels 2 → 8")),
+            "{actions:?}"
+        );
+        // A few refused among packets still taken are not enough.
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        for at in 0..2_000 {
+            r.packet(at * MS, Some(53), 0, Some(SENDER), &mut events);
+            if at % 10 == 0 {
+                r.rejected(at * MS, at as u64 / 10 + 1);
+            }
+        }
+        let actions = r.described(2_000 * MS, Some(SENDER), Ok(wider.clone()), &mut events);
+        assert!(actions.is_empty(), "{actions:?}");
+        // A stream that stopped: ends.
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        run(&mut r, 0, 1_000, Some(53), 0, &mut events);
+        let actions = r.described(5_000 * MS, Some(SENDER), Ok(wider), &mut events);
+        assert!(
+            matches!(actions.as_slice(), [Action::End(_)]),
+            "{actions:?}"
+        );
+    }
+
+    /// The reviewer's case: one forged RTP packet with the stream's SSRC
+    /// and a sequence that does not follow counts as a restart; in the
+    /// minute after, announcements forged from the sender's address that
+    /// would end the session or shift its playout are said and ignored,
+    /// since the stream's own packets still fit what is played by.
+    #[test]
+    fn a_forged_restart_lets_no_forged_announcement_end_or_shift_the_stream() {
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        let mut events = Vec::new();
+        let mut actions = run(&mut r, 0, 1_000, Some(53), 0, &mut events);
+        actions.extend(r.restarted(1_000 * MS, RestartKind::NewSequence, &mut events));
+        assert_eq!(actions, [Action::Request]);
+        actions.clear();
+        actions.extend(run(&mut r, 1_000, 1_000, Some(53), 0, &mut events));
+        events.clear();
+        // Would end it: another encoding.
+        let mut l16 = stream(1000);
+        l16.encoding = Encoding::L16;
+        actions.extend(r.described(2_000 * MS, Some(SENDER), Ok(l16), &mut events));
+        // Would shift it: an offset at which the newest transit is
+        // nearer nought than at the old.
+        actions.extend(described(&mut r, 2_001, sap(1000 - 100), &mut events));
+        // And the genuine packets go on for over the minute.
+        actions.extend(run(&mut r, 2_001, 70_000, Some(53), 0, &mut events));
+        assert!(actions.is_empty(), "{actions:?}");
+        assert_eq!(
+            events,
+            [
+                ReceiveEvent::ChangeIgnored {
+                    what: "encoding L24 → L16".to_string()
+                },
+                ReceiveEvent::DescriptionChanged {
+                    from: 1000,
+                    to: 900
+                },
+                ReceiveEvent::ChangeNotYetFollowed { to: 900 },
+            ]
+        );
+        assert!(!r.holding());
+        assert_eq!(r.offset(), 1000);
     }
 
     /// A forged announcement, from the sender's address or not, of a
@@ -1496,15 +1625,16 @@ mod tests {
         l16.encoding = Encoding::L16;
         let mut actions = Vec::new();
         for s in 0..30 {
+            run(&mut r, 1_000 + s * 1_000, 1_000, Some(53), 0, &mut events);
             actions.extend(r.described(
-                (1_000 + s * 1_000) * MS,
+                (2_000 + s * 1_000) * MS,
                 Some(SENDER),
                 Ok(l16.clone()),
                 &mut events,
             ));
             actions.extend(described(
                 &mut r,
-                1_500 + s * 1_000,
+                2_000 + s * 1_000,
                 sap(999_999),
                 &mut events,
             ));

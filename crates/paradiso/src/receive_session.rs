@@ -553,17 +553,21 @@ impl ReceiveSession {
                         let arrival_timestamp = clock
                             .clock()
                             .map(|model| media.timestamp_at(model.ptp_ns(arrival)));
-                        let (taken, restarted) = {
+                        let (taken, restarted, rejected) = {
                             let mut receiver = recover(&receiver);
                             let before = receiver.counts();
                             let taken = receiver.push(&buf[..length], arrival, arrival_timestamp);
-                            (taken, restarts_between(&before, &receiver.counts()))
+                            let after = receiver.counts();
+                            (taken, restarts_between(&before, &after), after.rejected)
                         };
                         if matches!(taken, Ok(Some(_))) {
                             last_packet.store(arrival, Ordering::Relaxed);
                         }
                         if let Some(reanchoring) = &mut reanchoring {
-                            let mut actions = Vec::new();
+                            // Packets refused (another payload type or
+                            // size): the one sign, with a stop, that a
+                            // description in another format is real.
+                            let mut actions = reanchoring.rejected(arrival, rejected);
                             for kind in restarted {
                                 actions.extend(reanchoring.restarted(arrival, kind, &mut noticed));
                             }

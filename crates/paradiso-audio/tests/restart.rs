@@ -101,6 +101,9 @@ struct Sending {
     quiet_until: i64,
     /// What it announces, if anything.
     announced: Option<StreamInfo>,
+    /// The format it sends in.
+    encoding: Encoding,
+    payload_type: u8,
 }
 
 /// A sender of a 1 kHz tone, 1 ms packets, timed by `clock`'s model, with
@@ -119,6 +122,8 @@ impl Sender {
             sequence: 100,
             quiet_until: 0,
             announced: Some(info.clone()),
+            encoding: Encoding::L24,
+            payload_type: 97,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let media = MediaClock {
@@ -147,14 +152,16 @@ impl Sender {
                         }
                         RtpHeader {
                             marker: false,
-                            payload_type: 97,
+                            payload_type: sending.payload_type,
                             sequence: sending.sequence,
                             timestamp: (next as u32).wrapping_add(sending.offset),
                             ssrc: sending.ssrc,
                         }
                         .write(&mut packet);
-                        pcm::encode_f32(Encoding::L24, &samples, &mut packet[12..]);
-                        let _ = socket.send_to(&packet, to);
+                        let encoding = sending.encoding;
+                        let length = 12 + 48 * encoding.bytes_per_sample();
+                        pcm::encode_f32(encoding, &samples, &mut packet[12..length]);
+                        let _ = socket.send_to(&packet[..length], to);
                         sending.sequence = sending.sequence.wrapping_add(1);
                         next += 48;
                     }
@@ -192,6 +199,15 @@ impl Sender {
         sending.ssrc = sending.ssrc.wrapping_add(0x1111);
         sending.sequence = sending.sequence.wrapping_add(20_000);
         sending.quiet_until = local_now_ns() + 200 * MS;
+    }
+
+    /// Restarts as [`Sender::restart`], sending from then on in another
+    /// format.
+    fn restart_in(&self, offset: u32, encoding: Encoding, payload_type: u8) {
+        self.restart(offset);
+        let mut sending = self.state.lock().unwrap();
+        sending.encoding = encoding;
+        sending.payload_type = payload_type;
     }
 
     fn announce(&self, info: StreamInfo) {
@@ -442,8 +458,8 @@ fn a_sender_restarted_with_no_new_description_is_held_quietly() {
 }
 
 /// (c) A description in another format, announced while the stream plays
-/// well and its sender has not restarted, is said and ignored; once the
-/// sender restarts, the same description ends the session.
+/// well, is said and ignored; once the sender really restarts in it, its
+/// packets refused as not of the format played by, it ends the session.
 #[test]
 fn a_sender_restarted_in_another_format_ends_the_session() {
     if !loopback_multicast() {
@@ -470,7 +486,8 @@ fn a_sender_restarted_in_another_format_ends_the_session() {
     );
     assert!(card.level(200) > 0.3, "still playing");
 
-    sender.restart(77u32.wrapping_add(SKEW));
+    changed.payload_type = 98;
+    sender.restart_in(77u32.wrapping_add(SKEW), Encoding::L16, 98);
     changed.media_clock_offset = Some(77u32.wrapping_add(SKEW));
     sender.announce(changed);
     card.play_for(800);
