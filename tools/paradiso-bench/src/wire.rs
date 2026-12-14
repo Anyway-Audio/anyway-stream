@@ -1032,6 +1032,58 @@ pub(crate) mod tests {
         ]
     }
 
+    /// Every request and reply, changed in one to four places from a
+    /// fixed seed (a byte set, dropped, put in or repeated, the line cut),
+    /// 2000 times each: read or refused with a reason, never a panic.
+    /// (The made ones are in [`hostile_lines`].)
+    #[test]
+    fn random_changes_to_every_line_are_read_or_refused() {
+        let mut seed: u64 = 0x5eed_0b0c;
+        let mut next = move || {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            seed.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+        let lines: Vec<String> = every_request()
+            .iter()
+            .map(Request::to_line)
+            .chain(every_reply().iter().map(Reply::to_line))
+            .collect();
+        for line in &lines {
+            let valid = line.as_bytes();
+            for cut in 0..=valid.len() {
+                let _ = Request::parse(&valid[..cut]);
+                let _ = Reply::parse(&valid[..cut]);
+            }
+            for _ in 0..2_000 {
+                let mut bytes = valid.to_vec();
+                for _ in 0..1 + next() % 4 {
+                    let at = (next() as usize) % (bytes.len() + 1);
+                    match next() % 6 {
+                        0 if at < bytes.len() => bytes[at] = next() as u8,
+                        1 if at < bytes.len() => {
+                            bytes.remove(at);
+                        }
+                        2 => bytes.insert(at, b" =%-\n0"[(next() % 6) as usize]),
+                        3 => bytes.truncate(at),
+                        4 if at < bytes.len() => {
+                            let stretch = bytes[at..].to_vec();
+                            bytes.extend_from_slice(&stretch);
+                        }
+                        _ => bytes.insert(at, b'9'),
+                    }
+                }
+                if let Ok(request) = Request::parse(&bytes) {
+                    assert!(request.to_line().len() < MAX_LINE + bytes.len());
+                }
+                if let Ok(reply) = Reply::parse(&bytes) {
+                    assert!(reply.to_line().len() < MAX_LINE + bytes.len());
+                }
+            }
+        }
+    }
+
     #[test]
     fn every_request_round_trips() {
         for request in every_request() {
@@ -1041,9 +1093,8 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn every_reply_round_trips() {
-        let replies = vec![
+    fn every_reply() -> Vec<Reply> {
+        vec![
             Reply::Welcome {
                 version: PROTOCOL_VERSION,
                 side: side(),
@@ -1103,8 +1154,12 @@ pub(crate) mod tests {
                 reason: "interrupted".into(),
             },
             Reply::Bye,
-        ];
-        for reply in replies {
+        ]
+    }
+
+    #[test]
+    fn every_reply_round_trips() {
+        for reply in every_reply() {
             let line = reply.to_line();
             assert!(line.len() < MAX_LINE, "{} bytes: {line}", line.len());
             assert_eq!(Reply::parse(line.as_bytes()), Ok(reply), "{line}");

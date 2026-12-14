@@ -718,6 +718,48 @@ mod tests {
             .collect()
     }
 
+    /// Real packets, each followed by one changed from a fixed seed in one
+    /// to four places (any byte, the header's counts and flags included;
+    /// the packet cut, lengthened or emptied): none panics, each is taken
+    /// or refused, and the stream is read throughout.
+    #[test]
+    fn hostile_packets_are_refused_or_taken_without_a_panic() {
+        let mut seed: u64 = 0x5eed_0e7e;
+        let mut next = move || {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            seed.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+        let mut r = receiver();
+        let mut reader = r.reader();
+        let mut out = vec![0f32; FRAMES * CHANNELS];
+        let mut pushed = 0u64;
+        for (n, real) in packets(1_000, 3_000).into_iter().enumerate() {
+            let mut changed = real.clone();
+            for _ in 0..1 + next() % 4 {
+                let at = (next() as usize) % (changed.len() + 1);
+                match next() % 6 {
+                    0 if at < changed.len() => changed[at] = next() as u8,
+                    1 if at < changed.len().min(12) => changed[at] = 0xff,
+                    2 => changed.truncate(at),
+                    3 => changed.extend((0..next() % 2000).map(|_| next() as u8)),
+                    4 => changed.clear(),
+                    _ if at < changed.len() => changed[at] ^= 1 << (next() % 8),
+                    _ => {}
+                }
+            }
+            for packet in [&real, &changed] {
+                let _ = r.push(packet, n as i64 * 1_000_000, None);
+                pushed += 1;
+            }
+            reader.read(1_000 + (n * FRAMES) as u32, &mut out);
+        }
+        let counts = r.counts();
+        assert!(counts.packets + counts.rejected <= pushed);
+        assert!(counts.packets >= 3_000);
+    }
+
     fn check(receiver: &Receiver, from: u32, frames: usize, missing: &[u32]) {
         let mut out = vec![9.0f32; frames * CHANNELS];
         receiver.reader().read(from, &mut out);
