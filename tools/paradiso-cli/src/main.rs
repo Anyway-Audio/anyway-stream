@@ -1186,6 +1186,9 @@ fn receive(
         ),
     };
     let mut last_totals = totals(&player);
+    // Said once, as the sender says it: the receive thread's request for
+    // real-time scheduling refused.
+    let mut told_realtime = false;
     let mut last_gaps = 0u64;
     let mut last_faded = 0u64;
     let mut last_raises = 0u64;
@@ -1474,6 +1477,13 @@ fn receive(
             }
             if let Some(line) = health_change(&mut health, session.health()) {
                 eprintln!("{line}");
+            }
+            if !told_realtime && session.realtime() == Some(false) {
+                told_realtime = true;
+                eprintln!(
+                    "Real-time scheduling was refused for the receive thread; on a busy \
+                     machine packets will reach the player later."
+                );
             }
             last = stats;
             last_gaps = gaps;
