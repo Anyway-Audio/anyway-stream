@@ -670,10 +670,11 @@ pub fn stream_step(
         fail(
             &mut step,
             format!(
-                "a player would have played {} ms of silence after the stream began: {} ms \
-                 packets missing, {} ms packets late, {} ms playout jumped, {} ms sender \
-                 restarted, {} ms held for the stream's description",
+                "a player would have played {} ms ({} frames) of silence after the stream \
+                 began: {} ms packets missing, {} ms packets late, {} ms playout jumped, {} ms \
+                 sender restarted, {} ms held for the stream's description",
                 ms(recv.silence_after_startup()),
+                recv.silence_after_startup(),
                 ms(recv.silent_missing),
                 ms(recv.silent_late),
                 ms(recv.silent_resync),

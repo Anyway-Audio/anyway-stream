@@ -315,8 +315,15 @@ fn a_dropped_packet_on_the_senders_side_is_counted_lost_and_fails() {
         "{:?}",
         s.reasons
     );
-    // The other way was clean.
-    assert_eq!(step(&report, "stream_b_to_a_2ch").outcome, Outcome::Pass);
+    // The other way was clean. Its figures, in frames, if not: on CI
+    // once it failed on a silence of under 0.05 ms (a frame or two) that
+    // the text could not name.
+    assert_eq!(
+        step(&report, "stream_b_to_a_2ch").outcome,
+        Outcome::Pass,
+        "{}",
+        report.machine()
+    );
     assert!(!end.passed());
 }
 
