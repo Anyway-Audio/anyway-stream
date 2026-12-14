@@ -169,6 +169,79 @@ the release after 0.1.0-alpha.4; nothing published or pinned changes:
   across a restart, as documented), `underrun_frames` (frames read early,
   not played as silence), `gaps` (runs, not time).
 
+## Mostly additive: when the machine sleeps (`fix-sleep`)
+
+Fix steps 1, 2, 6 and 7 of the suspend findings, for the release after
+0.1.0-alpha.4. What happens now when a machine running Paradiso sleeps
+and wakes:
+
+- **Noticed**: `paradiso::sleep` reads a clock that runs through sleep
+  beside the local one (Linux `CLOCK_BOOTTIME` less `CLOCK_MONOTONIC`;
+  macOS `CLOCK_MONOTONIC_RAW` less `CLOCK_UPTIME_RAW`; elsewhere
+  nothing). A growth of over 50 ms is a sleep (`SLEEP_THRESHOLD_NS`).
+- **PTP following**: at the first pass after waking the fit is dropped and
+  the master kept; no time is given (`try_clock` gives `Some(None)`, the
+  snapshot says not locked, the grandmaster is still named) until
+  relocked, about a second; then `TimeStepped` by about the sleep and
+  `generation` one up, always, however small the step. `PtpEvent::Resumed`
+  comes first; `ClockStatus::resumes` and `StatusSnapshot::resumes` count.
+- **One record of sleeps** per process (`sleep::monitor`, lock-free): the
+  PTP service and every send session read it through a cursor of their
+  own, so they agree on whether and how often the machine slept.
+- **PTP serving**: stops at once (no Announce, Sync, Follow_Up or
+  Delay_Resp with the old time) and listens 6 s as at start. A master
+  heard then (one that took over meanwhile, worse or better) is followed
+  until locked; from a worse one the role is taken back carrying its time
+  on, so nothing on the network steps, whatever the error in the
+  kernel's measure of the sleep (simulated: 100 ms and 1 s off, no
+  follower steps; the usual order of masters at the end). Hearing none,
+  it serves its own time moved on by the sleep.
+- **Stale messages**: on the pass that notices a sleep, both receiving
+  threads discard what is queued on their sockets unread
+  (`ClockStatus::stale_discarded`).
+- **Cost of a false report**: a follower relocks (about 1 s, and a send
+  holds that long); a serving clock is silent for 6 s, its followers lose
+  it after their receipt time-out and one that may serve takes over. It
+  needs three reads each preempted for over 100 ms, or clocks that move
+  apart while awake, which neither system's documentation allows.
+- **Send**: checks for a sleep at the start of each packet and again
+  last thing before it leaves (a sleep lands in the wait for the packet's
+  time), so no packet timed before a sleep leaves after it. It holds
+  until the service has acted on that sleep (`StatusSnapshot::resumes`
+  reaches the record's count) and is locked again, then re-anchors.
+  Nothing else ends a hold: a service locked below that count has run no
+  pass since the wake and still gives the time from before the sleep. The
+  two read one record, so they cannot disagree on whether there was a
+  sleep; a service whose threads have died is another failure, which the
+  CLI's still-waiting line shows. `held()` and `resumes()` count. Free-run moves
+  its time on by the sleep. A follow-only send whose master never comes
+  back holds for good, and the CLI says so once a minute after 10 s.
+- **CLI**: `paradiso ptp` prints the clock's events as they happen;
+  `paradiso send` says when a hold begins and ends and counts holds apart
+  from resyncs; `--seconds` of `discover`, `ptp`, `receive` and `send`
+  count real time, sleep included. `paradiso card` (macOS) still counts
+  awake time.
+
+Not done here: receive and play (`receive_session.rs`, the player) do
+not act on a sleep yet (the restart work on `fix-restart` comes first);
+the card bridge's free-run model is not moved on. API: additive except
+that `PtpEvent::Resumed`, `ClockStatus::resumes` and
+`StatusSnapshot::resumes`, `ClockStatus::stale_discarded` are new (all
+`#[non_exhaustive]`), the new module `sleep` (`SleepWatch`,
+`SleepMonitor`, `SleepCursor`, `monitor`, `slept_ns`, `through_sleep_ns`),
+`SendSession::held`/`resumes`, and hidden test hooks
+(`PtpService::fake_sleep_for_test`, `SleepMonitor::fake_sleep_for_test`,
+`SendSession::set_wait_for_test`, all behind `test-hooks`). From a `PtpService`, `resumes` counts
+the process's record of sleeps it has acted on. Two meanings
+widen: `ClockStatus::generation` also goes up once on the first time
+after a sleep, and `Sent::resynced` is also set on each call that holds.
+
+**Unverified**: everything above on a real suspend. Linux: what the
+kernel stamps and the socket backlog look like after resume, link-up and
+IGMP rejoin, whether `CLOCK_BOOTTIME` is read through the vDSO here, how
+exact the kernel's measure of a suspend is (it can come from the RTC, to
+a second). macOS: nothing of `paradiso::sleep` has run on a Mac.
+
 ## `paradiso-dns` (plan 5b: discovery)
 
 The DNS code shared by RAVENNA discovery and AES70 discovery lives in a
