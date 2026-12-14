@@ -1176,7 +1176,11 @@ mod tests {
             self.interface(name, entries);
             let device = self.0.join(name).join("device");
             std::fs::create_dir_all(&device).unwrap();
-            std::os::unix::fs::symlink(
+            #[cfg(unix)]
+            use std::os::unix::fs::symlink;
+            #[cfg(windows)]
+            use std::os::windows::fs::symlink_dir as symlink;
+            symlink(
                 format!("../../../../bus/drivers/{driver}"),
                 device.join("driver"),
             )
@@ -1206,6 +1210,7 @@ mod tests {
     /// `Wired` only on evidence: an Ethernet-type device on a bus, not a
     /// tether, or devices built only on such.
     #[test]
+    #[cfg_attr(not(unix), ignore = "a fake sysfs; Windows links need a privilege")]
     fn each_kind_of_device_reads_as_it_is() {
         use LinkKind::{Unknown, Wired, Wireless};
         let sysfs = FakeSysfs::new("kinds");
@@ -1334,6 +1339,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(unix), ignore = "a fake sysfs; Windows links need a privilege")]
     fn lower_devices_in_a_loop_or_too_deep_are_unknown() {
         let sysfs = FakeSysfs::new("deep");
         sysfs
@@ -1448,6 +1454,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(unix), ignore = "a fake sysfs; Windows links need a privilege")]
     fn sysfs_names_that_are_not_interfaces_are_unknown() {
         let sysfs = FakeSysfs::new("names");
         sysfs.nic("wlan0", "iwlwifi", &["wireless/"]);

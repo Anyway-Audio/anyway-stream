@@ -339,6 +339,8 @@ struct Shared {
 
 /// Messages a receiving thread discards, at most, when it drains its
 /// socket after a sleep: more than a socket holds of PTP at its rates.
+/// (Elsewhere than on Unix nothing is drained yet: see [`drain_queued`].)
+#[cfg(unix)]
 const DRAIN_LIMIT: u64 = 256;
 
 /// Discards what is queued on `socket` without waiting, up to
