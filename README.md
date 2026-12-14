@@ -327,6 +327,34 @@ For a user of the library, PTP (serving when alone):
   offset, takeover without a step, and one yield to a better clock. CI's
   Linux job runs them.
 
+For a user of the library, against hostile input (see
+[docs/robustness.md](docs/robustness.md)):
+
+- Behaviour, PTP: a master that goes on announcing but whose Syncs do
+  not come (never, or no longer) is dropped: 8 Sync intervals after the
+  last (at least 2 s; 1 s intervals before its first), once an Announce
+  shows it still there and one more Sync window passes. It is barred for
+  60 s, and the election moves on. Before, it was kept, and the follower
+  went on saying it was locked on its old fit for as long as its
+  Announces came. New (additive): `PtpEvent::NoSync`,
+  `ClockStatus::no_sync`. A master whose Announces stop with its Syncs is
+  lost at the Announce time-out as before.
+- Behaviour, PTP: a full table of foreign masters (16) pushes out one
+  that has not qualified before one that has, so a flood of new
+  identities cannot push out a backup master; at most two signs of an
+  identity twin are kept (a flood of forged Announces grew the list).
+- Behaviour, `paradiso-proto` (its next release): `Sdp::parse` refuses a
+  description of more than `sdp::MAX_MEDIA` (16) media sections or a
+  name longer than `sdp::MAX_NAME_LEN` (1024 bytes); `Sdp::streams`
+  leaves out a stream above `sdp::MAX_SAMPLE_RATE` (192 kHz), and takes
+  1 ms for a packet time over 1 s. `rtsp::Response::parse` refuses a
+  `Content-Length` that overflows (it panicked in a debug build).
+- Behaviour: the SAP directory also holds at most
+  `discovery::MAX_DIRECTORY_BYTES` (4 MiB) of descriptions; the RAVENNA
+  browser that asks a DNS server holds at most `ravenna::MAX_ENTRIES`
+  sessions and only the addresses of hosts they are at
+  (`Browser::dropped` counts what was left out).
+
 For a user of `paradiso-dns` (additive; not yet used by anything here,
 and not yet run against a real network):
 
@@ -809,6 +837,21 @@ What does not exist yet:
   time is supported for multicast DNS.
 - No sound card. An ASIO driver (for programs that use ASIO), then a
   kernel driver (a card every program sees), are planned and not started.
+
+## Trust and the network
+
+Paradiso is for a trusted LAN, as AES67 is. Anyone on the network can
+announce streams over SAP or multicast DNS, send audio to a stream's
+group, and send PTP messages: a forged Announce of a better clock is
+followed, a forged Announce with an endpoint's own identity keeps it from
+serving, and forged Syncs move its time. None of these protocols, as
+used here, says who sent a packet. What Paradiso does promise: no packet
+makes it panic; every table the network fills is bounded, with the
+bound written down; a master that announces but sends no Sync is
+dropped; and what was dropped is counted. The readers, the limits and
+what a hostile host can still do are in
+[docs/robustness.md](docs/robustness.md). Security reports: see
+[SECURITY.md](SECURITY.md).
 
 ## Licence
 

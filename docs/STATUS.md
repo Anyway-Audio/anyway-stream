@@ -49,6 +49,7 @@ the ones below is merged into main.
 | Paradiso | the bench | an 8-hour receive of the hardware sender on Linux, started 2026-12-14 | running: the wired network is in use |
 | Cielo | unknown | | not read from this repository |
 | Primo Mobile | unknown | | not read from this repository |
+| Paradiso | `hostile-input` | beta gates for hostile input (P-B-21, P-B-33, P-B-34, part of P-B-32): readers' hostile-input tests, SDP and table bounds, a master that announces but sends no Sync dropped and barred, `docs/robustness.md`, README "Trust and the network" | pushed; no pull request yet |
 | Paradiso | `windows-groundwork` (#25, draft #28) | Windows, first steps: a CI job that builds, lints and unit-tests for Windows (not required); the library and `paradiso-bench` clean there; MMCSS real-time threads, a local clock that stops in sleep, sleeps noticed, PTP sockets drained after a sleep, on Windows | built, linted and unit-tested on a Windows runner; never run on a Windows machine |
 
 ## `paradiso card` on Linux
@@ -558,12 +559,21 @@ research behind the route is not in the repository.
   cleared, and the cycle repeats before 8 samples gather. Unverified;
   if it happens on a real network, the report's PTP events (master lost,
   followed, locked, counted per step) should show it.
-- PTP serve-when-alone (branch `ptp-serve`): a better clock that sends
-  Announce but never Sync is followed with no time, and an endpoint never
-  serves while it keeps announcing; streams that need a clock wait. The
-  rule that would fix it: require a Sync within a few Sync intervals of
-  adopting a master (say 8, 1 s at the AES67 default), or drop it and bar
-  it from being followed for a while (say a minute).
+- PTP, a master that announces but sends no Sync (branch
+  `hostile-input`, gate P-B-21): dropped once a Sync is 8 intervals
+  overdue (its stated one held to 62.5 ms to 2 s, or its longest recent
+  gap up to 2 s; 1 s before its first; at least 2 s), an Announce shows
+  it still there, and one more Sync window (2 intervals, at least 1 s)
+  passes: 3 to 4 s after the last Sync at 8 a second, 9 to 11 s for one
+  that never sends any. `PtpEvent::NoSync`; barred 60 s; the election
+  moves on (another qualified master, or serving by the usual rules, at
+  255/255 for last resort). Tested on the sans-IO follower and on the
+  in-memory network (three clocks), not on a wire. The numbers are the
+  owner's to confirm. Before, such a master was kept with the follower
+  locked on its old fit for as long as it announced. Also caught by it:
+  a serving clock whose Follow_Ups are withheld (see "PTP serving under
+  load") for that long while it announces is dropped and barred by its
+  followers for 60 s.
 - PTP serve-when-alone, following: for a follow-only user it is as in
   0.1.0-alpha.4, pinned by tests against alpha.4's measured figures (a
   master dropped 6 s after its last Announce at 1 s, 8 s at 2 s, 16 s at
@@ -583,10 +593,12 @@ research behind the route is not in the repository.
   stating 1 s and sending every 8, 16, 30 s, then dead: 32, 64, 64 s; a
   new device reusing a slow master's port identity within 64 s inherits
   its record. Bound 64 s.
-- PTP serve-when-alone, unchanged from alpha.4: a stray better Announce
-  every 7 s (no Sync) keeps a follower unlocked almost all the time
-  (570 s of 600; alpha.4 560 s). The Sync rule above should bound it
-  (not tested).
+- PTP: a stray better Announce every 7 s (no Sync) kept a follower
+  unlocked almost all the time (570 s of 600; alpha.4 560 s). With the
+  Sync rule the stray is followed for 16 s, dropped and barred 60 s:
+  unlocked 180 s of 600 on the sans-IO follower
+  (`a_stray_better_announce_every_7_s_no_longer_keeps_a_follower_unlocked`).
+  Not measured for a clock that would serve.
 - PTP serve-when-alone, waiting to serve: a clock that would serve,
   having no master, waits after a better clock's last Announce as long as
   a follower would hold it (4 x the largest of its stated interval and
@@ -601,8 +613,10 @@ research behind the route is not in the repository.
   Announce every 48 s or less keeps a listening endpoint from serving at
   all, and unseats one already serving with three packets (108 to 110 s
   of serving in 600 at 47 to 48 s). Same class as the Announce-without-
-  Sync item above, and cheaper than identity forgery; the same Sync rule
-  would bound it.
+  Sync item above, and cheaper than identity forgery. Since the Sync rule
+  such a device, once followed, is dropped and barred and no longer holds
+  a clock back from serving for those 60 s; the figures above are from
+  before it and not measured again.
 - PTP serve-when-alone: irregular announcers (1 s and 7, 15 or 31 s in
   turn, 2 and 14 s, 1, 1, 1, 13 s), once heard, are served beside at
   most once, for at most 9 s in 600; joining mid-gap adds the serve
@@ -657,10 +671,11 @@ research behind the route is not in the repository.
   Thunderbolt Ethernet port up.
 - PTP serving under load: a Sync whose send takes over 200 µs gets no
   Follow_Up (`ClockStatus::follow_ups_withheld` counts them). Through a
-  long run of them followers keep the master (its loss is judged by
-  Announce only) and hold their last fit, silently, drifting by their
-  rate error (0.1 ppm is 360 µs an hour); only the server's counter shows
-  it, so a host should watch it. A slow Delay_Req send is still reported,
+  long run of them shorter than about 3 s followers keep the master and
+  hold their last fit, silently, drifting by their rate error (0.1 ppm is
+  360 µs an hour); only the server's counter shows it, so a host should
+  watch it. A longer run while it announces gets it dropped and barred
+  for 60 s by its followers (the Sync rule above). A slow Delay_Req send is still reported,
   so up to half of its stall enters the delay measurement.
 - `net::link_kind` limits on Linux: a bridge holding a real card and a
   VM's tap reads `Unknown`, so a host that refuses links that are not
@@ -683,6 +698,22 @@ research behind the route is not in the repository.
   for a twin). This is the same class as any forged PTP message, which
   PTP without its security extensions cannot tell from a real one; known,
   not planned.
+- Hostile input (branch `hostile-input`; `docs/robustness.md` has the
+  readers and the limits): every reader of network bytes in
+  `paradiso-proto` (RTP, SAP, SDP, PTP, RTSP), the receiver, and the
+  bench's control lines are fed cuts at every byte, lying lengths and
+  counts, extreme values and a few thousand fixed-seed random changes in
+  normal tests: no panic. Defects found and fixed: an RTSP
+  `Content-Length` near `usize::MAX` panicked (debug) or wrapped
+  (release); an SDP sample rate up to 4294967295 Hz was taken and would
+  size a receiver's ring at terabytes; a packet time over a second gave
+  frames up to `u32::MAX`; SDP media and names were unbounded; the SAP
+  directory could hold 80 MiB; the RAVENNA DNS-server browser's sessions
+  and hosts were unbounded (and cost sessions x hosts a message); PTP's
+  list of identity-twin signs grew with a flood; a flood of new PTP
+  identities could push a qualified backup master out of the foreign
+  table. Not done: long fuzzing (gate P-1-09) and the independent review
+  P-B-33 asks for.
 - GitHub's macOS runners do not deliver a multicast packet back to the
   interface that sent it; tests that send and listen are left out of the
   macOS job and run on Linux.
