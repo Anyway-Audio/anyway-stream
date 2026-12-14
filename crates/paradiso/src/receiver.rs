@@ -400,6 +400,9 @@ pub struct Receiver {
     /// The machine slept, noticed at this local time, and no packet of the
     /// sender has skipped or started the stream again since.
     asleep: Option<(Unheard, i64)>,
+    /// Whether the next packet is the old count's new sequence reference:
+    /// the first after a sleep or an away was noted.
+    rebase: bool,
     last_arrival: Option<(i64, u32)>,
     stats: ReceiverStats,
     scratch: Vec<f32>,
@@ -420,6 +423,7 @@ impl Receiver {
             stale_run: 0,
             restart_unstored: false,
             asleep: None,
+            rebase: false,
             last_arrival: None,
             stats: ReceiverStats::default(),
             scratch: Vec::new(),
@@ -517,7 +521,7 @@ impl Receiver {
             // After a sleep or the interface away, the gap may be past half
             // the sequence numbers: the first packet after it is the new
             // reference, not a reordered one (nor is its gap loss).
-            Some(_) if self.asleep.is_some() => {
+            Some(_) if self.rebase => {
                 self.next_sequence = Some(packet.header.sequence.wrapping_add(1));
             }
             Some(expected) => {
@@ -533,6 +537,7 @@ impl Receiver {
                 }
             }
         }
+        self.rebase = false;
 
         let held = self.ring.holds(timestamp, frames as u32);
         let slept_before = self.counts.slept + self.counts.away;
@@ -635,6 +640,7 @@ impl Receiver {
     /// buffer). Nor does the gap count as jitter.
     pub fn note_sleep(&mut self, noticed_ns: i64) {
         self.asleep = Some((Unheard::Slept, noticed_ns));
+        self.rebase = true;
         self.last_arrival = None;
     }
 
@@ -644,6 +650,7 @@ impl Receiver {
     /// [`Receiver::note_sleep`], counting the gap in [`ReceiveCounts::away`].
     pub fn note_away(&mut self, noticed_ns: i64) {
         self.asleep = Some((Unheard::Away, noticed_ns));
+        self.rebase = true;
         self.last_arrival = None;
     }
 

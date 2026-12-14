@@ -914,8 +914,9 @@ impl SendSession {
     ///   again (looked for at most once a second, by binding a socket to
     ///   it: no allocation). A fallback: on a Mac the old sockets did work
     ///   again by themselves after a 49 s adapter pull;
-    /// * not away, but every send failing, whatever the error, for a
-    ///   second ([`crate::link::CHECK_NS`]).
+    /// * not away, but every send failing as from a gone interface
+    ///   ([`crate::link::is_gone`]) for a second ([`crate::link::CHECK_NS`]).
+    ///   Other errors (`EPERM`, `EMSGSIZE`, `ENOBUFS`) never reopen.
     ///
     /// The first try is then; while the sends still fail (the open
     /// failing, with "address not available" say, or the sends failing on
@@ -923,7 +924,9 @@ impl SendSession {
     /// every 30 s, until a send works or the session is dropped. It is
     /// never given up. The session stays away meanwhile, and the stream
     /// keeps its time: its sequence numbers and timestamps go on as if
-    /// its packets had been sent. Each try is on the sending thread, and
+    /// its packets had been sent. A reopened socket has a new source port
+    /// (the system picks one): a receiver that keys a stream on its source
+    /// port sees it change. Each try is on the sending thread, and
     /// allocates nothing (`socket`, `bind`, `setsockopt` and `close`).
     pub fn reopen_attempts(&self) -> u64 {
         self.reopen_attempts
@@ -1244,10 +1247,13 @@ impl SendSession {
                         self.away_times += 1;
                         self.away_packets += u64::from(self.gone_in_a_row);
                     }
+                    self.recover(local_now_ns());
                 } else {
+                    // Not the interface (EPERM, EMSGSIZE, ENOBUFS...): no
+                    // reopen for it, and the run of gone sends is over.
                     self.gone_in_a_row = 0;
+                    self.failing_since = None;
                 }
-                self.recover(local_now_ns());
                 true
             }
         };
@@ -1319,7 +1325,7 @@ impl SendSession {
 }
 
 impl SendSession {
-    /// After a send that failed at local time `now`: opens the sockets
+    /// After a send that failed as gone at local time `now`: opens the sockets
     /// again if that is due (see [`SendSession::reopen_attempts`]).
     fn recover(&mut self, now: i64) {
         let since = *self.failing_since.get_or_insert(now);
