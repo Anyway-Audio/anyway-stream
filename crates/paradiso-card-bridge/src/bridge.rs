@@ -197,6 +197,11 @@ enum Request {
 /// Channel names as a host gives them: (channel from 1, name).
 type Names = Vec<(u32, String)>;
 
+/// The most events kept for a host that has not taken them
+/// ([`Bridge::events`]): past it the oldest are dropped, and counted in
+/// [`BridgeState::events_dropped`].
+pub(crate) const MOST_EVENTS: usize = 1024;
+
 /// What the main thread publishes for the host.
 #[derive(Default)]
 struct Published {
@@ -206,6 +211,17 @@ struct Published {
     sends: Vec<(SendId, StreamInfo)>,
     /// The thread of the bridge that failed, once one has.
     failed: Option<BridgeThread>,
+}
+
+impl Published {
+    /// Keeps the newest [`MOST_EVENTS`] events, counting those dropped.
+    fn bound_events(&mut self) {
+        let over = self.events.len().saturating_sub(MOST_EVENTS);
+        if over > 0 {
+            self.events.drain(..over);
+            self.state.events_dropped += over as u64;
+        }
+    }
 }
 
 fn lock(published: &Mutex<Published>) -> MutexGuard<'_, Published> {
@@ -705,13 +721,22 @@ impl<H: CardHost> Bridge<H> {
     /// outputs kept), and the feeds and sends carry on once it is attached
     /// again. [`BridgeError::Full`] past the capacity, and
     /// [`BridgeError::Map`] for an input past the most the card can have
-    /// ([`CardHost::most_channels`]; the Mac's card: 256). One feed an input: a map naming a card input another feed
-    /// (running or waiting for its stream) already names is refused with
-    /// [`BridgeError::Map`], naming both feeds and the first input they
-    /// share; remove that feed first. A channel not heard (`None`) clashes
-    /// with nothing. A map naming one input for two stream channels is
-    /// refused with [`BridgeError::Map`], naming the input and both channels
-    /// (from 1). The call may take up to 5 s when the card has to grow.
+    /// ([`CardHost::most_channels`]; the Mac's card: 256). One feed an
+    /// input: a map naming a card input another feed (running or waiting
+    /// for its stream) already names is refused with [`BridgeError::Map`],
+    /// naming both feeds and the first input they share; remove that feed
+    /// first. A channel not heard (`None`) clashes with nothing. A map
+    /// naming one input for two stream channels is refused with
+    /// [`BridgeError::Map`], naming the input and both channels (from 1).
+    /// The call may take up to 5 s when the card has to grow.
+    ///
+    /// **Limit.** A feed keeps the media clock offset its stream had when
+    /// the feed was made: it does not follow the receive session's anchor
+    /// (`paradiso::anchor::MediaAnchor`). After the sender
+    /// restarts on another offset, or after this machine sleeps, the feed
+    /// gives silence (the ring's bounds keep stale audio from playing), not
+    /// wrong audio, until it is removed ([`Bridge::remove_feed`]) and added
+    /// again.
     pub fn add_feed(&self, spec: FeedSpec) -> Result<FeedId, BridgeError> {
         self.ask(|answer| Request::AddFeed(spec, answer))
     }
@@ -799,7 +824,11 @@ impl<H: CardHost> Bridge<H> {
         state
     }
 
-    /// What happened since last asked, in order.
+    /// What happened since last asked, in order. At most the newest 1024
+    /// are kept between two calls: older ones are dropped, and counted in
+    /// [`BridgeState::events_dropped`]. A host asks at least every few
+    /// seconds (the bridge tells at most a few events a pass of its own,
+    /// every 50 ms).
     pub fn events(&self) -> Vec<Event> {
         std::mem::take(&mut lock(&self.published).events)
     }
@@ -1023,6 +1052,7 @@ impl<H: CardHost, N: Network> MainThread<H, N> {
             if published.state.stopped.is_none() {
                 published.state.stopped = Some(stopped);
                 published.events.push(Event::Stopped(stopped));
+                published.bound_events();
             }
             return true;
         }
@@ -1032,7 +1062,9 @@ impl<H: CardHost, N: Network> MainThread<H, N> {
     }
 
     /// Asks the card what is wrong with it: shown until it says nothing is,
-    /// and told when it is not what was shown already.
+    /// and told when it is not what was shown already (so a card's words
+    /// with a count or a time in them are told every pass they change:
+    /// [`CardHost::trouble`] asks for stable words).
     fn ask_trouble(&mut self) {
         let trouble = self.host.trouble().map(|trouble| trouble.to_string());
         if trouble != self.card_trouble {
@@ -1336,8 +1368,10 @@ impl<H: CardHost, N: Network> MainThread<H, N> {
             realtime_refused: shared.realtime_refused.load(Ordering::Relaxed),
             stopped: published.state.stopped,
             ptp_error: published.state.ptp_error.clone(),
+            events_dropped: published.state.events_dropped,
         };
         published.sends = descriptions;
+        published.bound_events();
     }
 
     fn finish(mut self) -> Result<(), BridgeError> {
@@ -2174,6 +2208,32 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn events_not_taken_are_kept_up_to_a_bound_the_oldest_dropped_and_counted() {
+        let (host, card) = fake_card((2, 2), 256);
+        let (mut thread, _requests) = main_thread_on(FakeNet::new(&card), host);
+        // A card whose words change every pass (a counter in them), and a
+        // host that never takes the events.
+        let passes = MOST_EVENTS + 10;
+        for pass in 0..passes {
+            card.set_trouble(Some(CardError::other(format!("trouble {pass}"))));
+            thread.ask_trouble();
+            thread.publish(0);
+        }
+        let published = lock(&thread.published);
+        assert_eq!(published.events.len(), MOST_EVENTS);
+        assert_eq!(published.state.events_dropped, 10);
+        assert_eq!(
+            published.events.first(),
+            Some(&Event::Told(Told::CardTrouble("trouble 10".into())))
+        );
+        let last = format!("trouble {}", passes - 1);
+        assert_eq!(
+            published.events.last(),
+            Some(&Event::Told(Told::CardTrouble(last)))
+        );
     }
 
     #[test]

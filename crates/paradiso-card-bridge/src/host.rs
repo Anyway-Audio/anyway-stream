@@ -83,8 +83,10 @@ pub trait CardHost: Sized + Send + 'static {
     /// ([`BridgeState::card_trouble`](crate::BridgeState::card_trouble),
     /// cleared when this next gives `None`) and told as an event
     /// ([`Told::CardTrouble`](crate::Told::CardTrouble)) when it is not
-    /// what was shown already, never once a pass; the bridge runs on. By
-    /// default none.
+    /// what was shown already, never once a pass; the bridge runs on. Keep
+    /// the words stable while the trouble is the same: words with a count
+    /// or a time in them change every pass and are told every pass (20
+    /// events a second). By default none.
     fn trouble(&mut self) -> Option<CardError> {
         None
     }

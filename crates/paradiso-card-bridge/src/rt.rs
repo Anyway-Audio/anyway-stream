@@ -551,6 +551,9 @@ pub(crate) struct Engine<C: CardIo, S = SendSlot> {
     /// The most channels a side of the card has: what the buffers below
     /// are sized for, and the most written or read.
     most_channels: usize,
+    /// The send slot a pass begins at: 0, but for the pass after one in
+    /// which a send held (then the slot after it; see [`Engine::send_all`]).
+    first_send: usize,
     block: Vec<f32>,
     scratch: Vec<f32>,
     out: Vec<f32>,
@@ -612,6 +615,7 @@ impl<C: CardIo, S> Engine<C, S> {
             output_lag,
             timing_epoch,
             most_channels,
+            first_send: 0,
             block: vec![0.0; MAX_BLOCK * most_channels],
             scratch: vec![0.0; MAX_BLOCK * most_channels],
             out: vec![0.0; MAX_BLOCK * most_channels],
@@ -1094,6 +1098,12 @@ pub(crate) trait Sending {
     /// for its packet's time); gives how many it has sent, and how late
     /// that packet left.
     fn send_next(&mut self, cutter: &Cutter<'_>) -> SendProgress;
+    /// How many of its calls held so far: sent nothing and waited a
+    /// packet's time (the library's `SendSession::held`, after a sleep of
+    /// the machine). By default none.
+    fn held(&self) -> u64 {
+        0
+    }
 }
 
 impl<C: CardIo, S: Sending> Engine<C, S> {
@@ -1112,11 +1122,32 @@ impl<C: CardIo, S: Sending> Engine<C, S> {
     /// sends a packet before its time, and a loop that ran late as a whole
     /// (a stall, when even the history is behind) sends one packet a send
     /// a pass as before, never silence it would not have sent.
+    ///
+    /// **A send that holds** (timed by PTP after a sleep of the machine,
+    /// until the service is locked again: [`Sending::held`]) waits a
+    /// packet's time in its call and sends nothing. So that a pass costs
+    /// one such wait, not one a send (256 sends: 256 ms a pass, for as
+    /// long as no master is back), the pass ends its sends at the first
+    /// call that held: the sends after it are not called in that pass, and
+    /// the next pass begins at the slot after it. While every send holds,
+    /// each pass makes one call, whose wait paces it a packet's time as a
+    /// send's own wait does, and the sends are asked in turn; once the
+    /// clock is back, the send asked is timed afresh at once (the library's
+    /// re-anchor, which waits for nothing), the sends after it in that pass
+    /// too, and the pass after begins at slot 0 again. A send that does
+    /// not hold, behind one that does in a pass (only a send on another
+    /// clock: the bridge's sends share one), is called a pass later, and
+    /// catches up as above.
     pub(crate) fn send_all(&mut self) {
-        for (send, counters) in self.sends.iter_mut().zip(&self.shared.sends) {
-            let Some(send) = send else {
+        let count = self.sends.len();
+        let start = self.first_send % count.max(1);
+        let mut held = None;
+        for k in 0..count {
+            let slot = (start + k) % count;
+            let (Some(send), counters) = (&mut self.sends[slot], &self.shared.sends[slot]) else {
                 continue;
             };
+            let held_before = send.held();
             let cutter = Cutter {
                 line: &self.line,
                 history: &self.history,
@@ -1124,6 +1155,11 @@ impl<C: CardIo, S: Sending> Engine<C, S> {
                 counters,
             };
             let mut progress = send.send_next(&cutter);
+            if send.held() != held_before {
+                held = Some(slot);
+                counters.sent.store(progress.sent, Ordering::Relaxed);
+                break;
+            }
             let mut more = 0;
             let behind = send_behind(self.output_lag);
             let next = || counters.last_cut.load(Ordering::Relaxed) + PACKET;
@@ -1136,6 +1172,7 @@ impl<C: CardIo, S: Sending> Engine<C, S> {
             }
             counters.sent.store(progress.sent, Ordering::Relaxed);
         }
+        self.first_send = held.map_or(0, |slot| slot + 1);
     }
 }
 
@@ -1146,6 +1183,10 @@ impl Sending for SendSlot {
             sent: self.session.sent(),
             late_ns: sent.late_ns,
         }
+    }
+
+    fn held(&self) -> u64 {
+        self.session.held()
     }
 }
 
@@ -3332,6 +3373,178 @@ mod tests {
             self.packets
                 .push((self.due(first), first, first - send_behind));
         }
+    }
+
+    /// A send timed by PTP as the library's `SendSession` is after a sleep
+    /// of the machine, on a test's clock: a call after a sleep it has not
+    /// yet acted on holds while the clock is not back (waits a packet's
+    /// time, sends nothing), and once it is back is timed afresh (a
+    /// re-anchor: no wait, no packet); otherwise each call sends a packet
+    /// on 1 ms boundaries, waiting until it is due. A first packet (at the
+    /// start, after a re-anchor) is the one from the boundary after the
+    /// time it is asked for, due a packet after that boundary, as the
+    /// library times it: so sends timed afresh one after another in a pass
+    /// each wait up to 2 ms.
+    struct HoldingSend {
+        clock: Rc<Cell<i64>>,
+        /// The process's record of sleeps, and whether the clock is back.
+        sleeps: Rc<Cell<u64>>,
+        back: Rc<Cell<bool>>,
+        seen: u64,
+        acting: bool,
+        held: u64,
+        reanchors: u64,
+        due: Option<i64>,
+        sent: u64,
+    }
+
+    impl HoldingSend {
+        fn new(clock: &Rc<Cell<i64>>, sleeps: &Rc<Cell<u64>>, back: &Rc<Cell<bool>>) -> Self {
+            HoldingSend {
+                clock: clock.clone(),
+                sleeps: sleeps.clone(),
+                back: back.clone(),
+                seen: sleeps.get(),
+                acting: false,
+                held: 0,
+                reanchors: 0,
+                due: None,
+                sent: 0,
+            }
+        }
+    }
+
+    impl Sending for HoldingSend {
+        fn send_next(&mut self, _: &Cutter<'_>) -> SendProgress {
+            let nothing = |sent| SendProgress { sent, late_ns: 0 };
+            if self.sleeps.get() > self.seen {
+                self.seen = self.sleeps.get();
+                self.acting = true;
+            }
+            if self.acting {
+                if !self.back.get() {
+                    self.clock.set(self.clock.get() + PACKET_NS);
+                    self.held += 1;
+                    return nothing(self.sent);
+                }
+                self.acting = false;
+                self.reanchors += 1;
+                self.due = None;
+                return nothing(self.sent);
+            }
+            let now = self.clock.get();
+            let due = self
+                .due
+                .unwrap_or(now - now.rem_euclid(PACKET_NS) + 2 * PACKET_NS);
+            self.clock.set(now.max(due));
+            self.due = Some(due + PACKET_NS);
+            self.sent += 1;
+            SendProgress {
+                sent: self.sent,
+                late_ns: self.clock.get() - due,
+            }
+        }
+
+        fn held(&self) -> u64 {
+            self.held
+        }
+    }
+
+    #[test]
+    fn sends_that_hold_after_a_sleep_cost_a_pass_one_wait_and_resume_once_the_clock_is_back() {
+        const SENDS: usize = 8;
+        let before = model(0.0);
+        let source = Settable::new(before);
+        let capacity = Capacity {
+            feeds: 0,
+            sends: SENDS,
+        };
+        let mut bench: Bench<HoldingSend> =
+            Bench::on(FakeCard::new(6, 4), Clock::Source(source.clone()), capacity);
+        bench.settle(None);
+        let clock = Rc::new(Cell::new(bench.now));
+        let sleeps = Rc::new(Cell::new(0));
+        let back = Rc::new(Cell::new(true));
+        for slot in 0..SENDS {
+            let send = HoldingSend::new(&clock, &sleeps, &back);
+            bench.command(ToEngine::Send { slot, send });
+        }
+        let time = FakeTime(clock.clone());
+        let mut next_tick = clock.get() + TICK_NS;
+        let mut passes = |bench: &mut Bench<HoldingSend>, n: usize| {
+            bench.engine.card.state.borrow_mut().tick_times.clear();
+            for _ in 0..n {
+                pace_and_tick(&mut bench.engine, &time, &mut next_tick).unwrap();
+            }
+            let times = std::mem::take(&mut bench.engine.card.state.borrow_mut().tick_times);
+            let gaps: Vec<i64> = times.windows(2).map(|w| (w[1] - w[0]) as i64).collect();
+            gaps.into_iter().max().unwrap()
+        };
+        let sent = |bench: &Bench<HoldingSend>| -> Vec<u64> {
+            bench
+                .engine
+                .sends
+                .iter()
+                .flatten()
+                .map(|s| s.sent)
+                .collect()
+        };
+        // Running (once the sends' first packets, timed one after another,
+        // are behind): a pass a millisecond, every send a packet each.
+        passes(&mut bench, 50);
+        let from = sent(&bench);
+        assert_eq!(passes(&mut bench, 50), TICK_NS);
+        for (now, then) in sent(&bench).iter().zip(&from) {
+            assert_eq!(*now, then + 50);
+        }
+        let resyncs = bench.shared.resyncs.load(Ordering::Relaxed);
+        // The machine slept; the PTP service has no time yet; every send
+        // holds. Each pass still takes a millisecond, not eight.
+        sleeps.set(1);
+        back.set(false);
+        bench.engine.sleep_for_test(SLEPT);
+        source.gives(None);
+        let held_from = sent(&bench);
+        assert_eq!(passes(&mut bench, 400), TICK_NS);
+        assert_eq!(sent(&bench), held_from);
+        // Asked in turn: each send held about as often as the others.
+        let held: Vec<u64> = bench
+            .engine
+            .sends
+            .iter()
+            .flatten()
+            .map(|s| s.held)
+            .collect();
+        assert!(held.iter().all(|&n| n == 50), "{held:?}");
+        // The clock is back: every send is timed afresh, once, and sends
+        // again; the engine takes the new time with the one resync the
+        // sleep cost. Timed afresh, the sends' first packets are waited for
+        // one after another, in one pass (up to 2 ms a send, the library's
+        // first packet), as after a stall; then a pass a millisecond.
+        back.set(true);
+        let after = ClockModel {
+            local_ref: clock.get(),
+            ptp_ref: before.ptp_ns(clock.get()) + SLEPT,
+            drift: before.drift,
+        };
+        source.gives(Some(after));
+        assert!(passes(&mut bench, 3) <= 2 * PACKET_NS * SENDS as i64);
+        assert_eq!(passes(&mut bench, 100), TICK_NS);
+        for send in bench.engine.sends.iter().flatten() {
+            assert_eq!(send.reanchors, 1);
+        }
+        let resumed = sent(&bench);
+        for (now, then) in resumed.iter().zip(&held_from) {
+            assert!(*now >= then + 100, "{resumed:?} from {held_from:?}");
+        }
+        for _ in 0..100 {
+            if bench.shared.line_state.load(Ordering::Relaxed) == 2 {
+                break;
+            }
+            assert_eq!(passes(&mut bench, 100), TICK_NS);
+        }
+        assert_eq!(bench.shared.line_state.load(Ordering::Relaxed), 2);
+        assert_eq!(bench.shared.resyncs.load(Ordering::Relaxed), resyncs + 1);
     }
 
     /// The card, a feed on inputs 1-2 and a test's clock, paced as the

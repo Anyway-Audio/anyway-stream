@@ -34,13 +34,16 @@ use paradiso::ring::RingReader;
 ///
 /// **Local time.** Every time given to or asked of a card is on the
 /// library's local clock, [`paradiso::net::local_now_ns`] (the one
-/// `paradiso` item a card implementer needs), in nanoseconds. That is the
-/// system's clock that stops while the machine sleeps, read raw: on macOS
-/// Mach's uptime clock (`CLOCK_UPTIME_RAW`, `mach_absolute_time` in
-/// nanoseconds); on Linux `CLOCK_MONOTONIC`, as the kernel gives it, with
-/// no offset, so a card may hand it to an interface on that clock (a
-/// PipeWire driver's `spa_io_clock.nsec`) as it is. A card on any other
-/// clock converts.
+/// `paradiso` item a card implementer needs), in nanoseconds. A card takes
+/// its timestamps from that function, and does not assume it is any one
+/// system clock: what it reads is the library's to document, and it may
+/// count from a point of its own. On macOS it is Mach's uptime clock
+/// (`CLOCK_UPTIME_RAW`, `mach_absolute_time` in nanoseconds), the clock
+/// the Mac's card is on. From the release in which the library documents
+/// it as the raw `CLOCK_MONOTONIC` reading on Linux, a card there may read
+/// `CLOCK_MONOTONIC` itself, or hand the library's time to an interface on
+/// that clock (a PipeWire driver's `spa_io_clock.nsec`) as it is; until
+/// then it converts, as a card on any other clock does.
 ///
 /// **Passes.** The engine makes one pass a millisecond, each calling
 /// [`CardIo::tick`] first: on the packet times of the first send when
@@ -84,6 +87,12 @@ pub trait CardIo {
     /// card's least delay follows the new lead. For a card whose timing can
     /// change while it runs (a cycle the system may lengthen); one whose
     /// timing cannot never overrides it. By default 0.
+    ///
+    /// A card whose timing changes stores the new lead and lag first and
+    /// the new epoch after them, the epoch with `Ordering::Release`, and
+    /// loads the epoch here with `Ordering::Acquire` (before the engine
+    /// loads the lead and lag): so the engine, seeing the new epoch, sees
+    /// the new lead and lag, never the epoch with the old ones.
     fn timing_epoch(&self) -> u32 {
         0
     }

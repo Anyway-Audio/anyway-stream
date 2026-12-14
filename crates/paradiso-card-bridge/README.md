@@ -42,6 +42,15 @@ for the local clock its times are in (`paradiso::net::local_now_ns`): no
 `paradiso` type is in the signatures of `CardHost`, `line::CardIo` or
 `line::Reattach`.
 
+## Limits
+
+- A feed does not follow its stream's media clock anchor (`paradiso`'s
+  `MediaAnchor`): it keeps the offset the stream had when the feed was
+  made. After the sender restarts on another offset, or after this
+  machine sleeps, the feed gives silence (the ring's bounds keep stale
+  audio from playing), not wrong audio, until it is removed and added
+  again.
+
 ## Licence
 
 MPL-2.0 (see LICENSE).

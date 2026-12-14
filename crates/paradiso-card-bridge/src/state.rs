@@ -400,6 +400,10 @@ pub struct BridgeState {
     /// ([`CardHost::trouble`](crate::CardHost::trouble)); none once it says
     /// nothing is.
     pub card_trouble: Option<String>,
+    /// Events dropped, since the start, because the host had not taken
+    /// them and more than the bound were waiting
+    /// ([`Bridge::events`](crate::Bridge::events)): the oldest go first.
+    pub events_dropped: u64,
     /// The least input lead, in frames, since the state was last taken.
     pub lead_frames: Option<i64>,
     /// Each feed.
@@ -429,6 +433,7 @@ impl Default for BridgeState {
             card_driven: true,
             card_unfinished: 0,
             card_trouble: None,
+            events_dropped: 0,
             lead_frames: None,
             feeds: Vec::new(),
             sends: Vec::new(),

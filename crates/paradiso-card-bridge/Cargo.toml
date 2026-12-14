@@ -1,6 +1,6 @@
 [package]
 name = "paradiso-card-bridge"
-description = "Bridge between the Paradiso sound card for macOS and AES67 streams"
+description = "Bridge between a sound card and AES67 streams: any card through its traits, and the Paradiso sound card on macOS"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
