@@ -194,6 +194,14 @@ jobs:
     name: Windows (build and lint)
     runs-on: windows-latest
     timeout-minutes: 30
+    # Every step in bash, which GitHub runs as `bash --noprofile --norc -e
+    # -o pipefail`, so a command that fails fails its step. Not the
+    # Windows default, PowerShell, whose step takes only the last
+    # command's exit code: a failing test was once hidden that way. And
+    # one command per step besides, so the job holds even without it.
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
@@ -210,16 +218,22 @@ jobs:
         run: cargo build -p paradiso-proto -p paradiso-dns -p paradiso -p paradiso-audio -p paradiso-card-bridge -p paradiso-cli -p paradiso-bench
       - name: paradiso-dns builds without the standard library
         run: cargo build -p paradiso-dns
+      - name: Tests, paradiso-proto
+        run: cargo test -p paradiso-proto
+      - name: Tests, paradiso-dns
+        run: cargo test -p paradiso-dns
       # Set, as on Linux, so that a test that sends multicast on loopback
       # fails here if loopback multicast does not work, and does not skip.
-      - name: Tests
+      - name: Tests, paradiso's library
         env:
           PARADISO_TEST_INTERFACE: 127.0.0.1
-        run: |
-          cargo test -p paradiso-proto
-          cargo test -p paradiso-dns
-          cargo test -p paradiso --lib
-          cargo test -p paradiso-bench --lib portable::
+        run: cargo test -p paradiso --lib
+      # The Windows code's own tests again, with what they print shown
+      # (whether MMCSS granted "Pro Audio" here, the sleep read since boot).
+      - name: Tests, paradiso's Windows module, printed
+        run: cargo test -p paradiso --lib 'windows::' -- --nocapture
+      - name: Tests, paradiso-bench's Windows versions of its Unix calls
+        run: cargo test -p paradiso-bench --lib 'portable::'
 
   sign-off:
     name: Commits are signed off
