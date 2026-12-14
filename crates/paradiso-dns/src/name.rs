@@ -35,8 +35,9 @@ const MAX_POINTER: usize = 0x3fff;
 ///
 /// Names compare and hash without regard to ASCII case, as DNS requires
 /// (RFC 1035 §2.3.3). They display with `.` and `\` inside a label
-/// escaped as `\.` and `\\`, and with control characters and bytes that
-/// are not UTF-8 as `\DDD` (decimal), so two different names never
+/// escaped as `\.` and `\\`, and with control characters, bidirectional
+/// overrides and isolates ([`crate::text::is_hidden`]) and bytes that are
+/// not UTF-8 as `\DDD` (decimal), so two different names never
 /// display alike; [`Name::new`] reads that form back.
 #[derive(Clone)]
 pub struct Name {
@@ -213,7 +214,7 @@ impl fmt::Display for Name {
                     match ch {
                         '.' => f.write_str("\\.")?,
                         '\\' => f.write_str("\\\\")?,
-                        ch if ch.is_control() => {
+                        ch if crate::text::is_hidden(ch) => {
                             let mut buf = [0; 4];
                             for byte in ch.encode_utf8(&mut buf).bytes() {
                                 write!(f, "\\{byte:03}")?;
@@ -473,6 +474,29 @@ mod tests {
         let (read_back, _) = read_all(&bytes, 12).unwrap();
         assert_eq!(read_back.first_label(), Some(&[0xff, b'a'][..]));
         assert_eq!(read_back.to_string(), "\\255a");
+    }
+
+    #[test]
+    fn names_with_escapes_or_bidi_overrides_display_escaped() {
+        let service = name("_rtsp._tcp.local");
+        for (label, shown) in [
+            ("A\u{1b}[2J", r"A\027[2J"),
+            ("B\u{9b}1m", r"B\194\1551m"),
+            ("C\u{1b}]52;c;eA==\u{7}", r"C\027]52;c;eA==\007"),
+            ("D\r\nE", r"D\013\010E"),
+            ("F\u{202e}G", r"F\226\128\174G"),
+            ("H\u{2066}I", r"H\226\129\166I"),
+        ] {
+            let each = Name::instance(label, &service).unwrap();
+            let text = each.to_string();
+            assert_eq!(
+                text,
+                alloc::format!("{shown}._rtsp._tcp.local"),
+                "{label:?}"
+            );
+            assert!(!text.chars().any(crate::text::is_hidden), "{text:?}");
+            assert_eq!(Name::new(&text).unwrap().as_wire(), each.as_wire());
+        }
     }
 
     #[test]

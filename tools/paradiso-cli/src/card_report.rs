@@ -14,6 +14,7 @@ use paradiso_card_bridge::{
 };
 
 use crate::mapping::Range;
+use paradiso::proto::text::shown;
 
 /// What is printed for each thing the main thread tells, as it tells it.
 pub fn told_words(told: &Told) -> String {
@@ -83,8 +84,12 @@ pub fn told_words(told: &Told) -> String {
                 ""
             }
         ),
-        Told::PacketsAgain { name, .. } => format!("\"{name}\": packets are arriving again."),
-        Told::FollowsStream { name, .. } => format!("The card follows the clock of \"{name}\"."),
+        Told::PacketsAgain { name, .. } => {
+            format!("\"{}\": packets are arriving again.", shown(name))
+        }
+        Told::FollowsStream { name, .. } => {
+            format!("The card follows the clock of \"{}\".", shown(name))
+        }
         other => format!("The bridge told: {other:?}."),
     }
 }

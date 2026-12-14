@@ -13,8 +13,9 @@ use std::time::Duration;
 use paradiso_proto::rtsp;
 use paradiso_proto::sap;
 use paradiso_proto::sdp::StreamInfo;
+use paradiso_proto::text::shown;
 
-use crate::discovery::{Directory, Event, Session};
+use crate::discovery::{named_like, Directory, Event, Session};
 use crate::link::Membership;
 use crate::net::{self, local_now_ns};
 use crate::ravenna::{RavennaBrowser, RavennaEvent, RavennaSession};
@@ -61,7 +62,9 @@ impl fmt::Display for SessionKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SessionKey::Sap { origin, session_id } => write!(f, "sap {origin} {session_id}"),
-            SessionKey::Ravenna { session, address } => write!(f, "ravenna {address} {session}"),
+            SessionKey::Ravenna { session, address } => {
+                write!(f, "ravenna {address} {}", shown(session))
+            }
         }
     }
 }
@@ -309,7 +312,7 @@ impl Browser {
             if let Some(stream) = session
                 .streams
                 .iter()
-                .find(|s| s.name.to_lowercase().contains(&wanted))
+                .find(|s| named_like(&s.name, &wanted))
             {
                 let source = DescriptionSource::Sap {
                     origin: session.origin,
@@ -319,11 +322,11 @@ impl Browser {
             }
         }
         self.sessions.iter().find_map(|session| {
-            let by_session = session.name.to_lowercase().contains(&wanted);
+            let by_session = named_like(&session.name, &wanted);
             let stream = session
                 .streams
                 .iter()
-                .find(|s| by_session || s.name.to_lowercase().contains(&wanted))?;
+                .find(|s| by_session || named_like(&s.name, &wanted))?;
             let url = rtsp::session_url(&session.address.to_string(), session.port, &session.name);
             Some((stream.clone(), DescriptionSource::Rtsp { url }))
         })
@@ -339,11 +342,11 @@ impl Browser {
         }
         let wanted = text.to_lowercase();
         self.sessions.iter().find_map(|session| {
-            let by_session = session.name.to_lowercase().contains(&wanted);
+            let by_session = named_like(&session.name, &wanted);
             session
                 .streams
                 .iter()
-                .find(|s| by_session || s.name.to_lowercase().contains(&wanted))
+                .find(|s| by_session || named_like(&s.name, &wanted))
                 .cloned()
         })
     }
@@ -407,6 +410,40 @@ mod tests {
     fn announce(name: &str, origin: Ipv4Addr) -> Vec<u8> {
         let text = sdp(name, origin);
         sap::write(false, sap::id_hash(&text), origin, &text)
+    }
+
+    #[test]
+    fn a_name_with_escapes_is_found_by_its_text_or_as_it_is_shown() {
+        let origin = Ipv4Addr::new(192, 0, 2, 5);
+        let mut browser = browser();
+        let mut events = Vec::new();
+        let raw = "Desk\u{1b}[2J\u{202e}A";
+        browser.take_sap(Some(&announce(raw, origin)), 0, &mut events);
+        browser
+            .sessions
+            .push(session("Rack\u{1b}]52;c;eA==\u{7}", "Out\u{9b}1m"));
+        // By the plain part of the name, by the raw name, and by the form
+        // printed (which a user can copy from `discover`).
+        for text in ["desk", raw, "desk\\u{1b}[2j\\u{202e}a", r"DESK\u{1B}"] {
+            let found = browser.find_described(text).map(|(s, _)| s.name);
+            assert_eq!(found.as_deref(), Some(raw), "{text:?}");
+            assert_eq!(browser.find(text).map(|s| s.name).as_deref(), Some(raw));
+        }
+        for text in ["rack\\u{1b}]52", "out\\u{9b}1m"] {
+            let found = browser.find(text).map(|s| s.name);
+            assert_eq!(found.as_deref(), Some("Out\u{9b}1m"), "{text:?}");
+        }
+        // What `heard` gives is the raw names; the command shows them escaped.
+        assert!(browser.heard().iter().any(|n| n == raw));
+        let key = SessionKey::Ravenna {
+            session: "Rack\u{1b}]52;c;eA==\u{7}".into(),
+            address: Ipv4Addr::new(192, 0, 2, 9),
+        };
+        let shown = key.to_string();
+        assert!(
+            !shown.chars().any(paradiso_proto::text::is_hidden),
+            "{shown:?}"
+        );
     }
 
     #[test]

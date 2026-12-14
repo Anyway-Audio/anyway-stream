@@ -161,8 +161,23 @@ impl Directory {
         self.sessions
             .iter()
             .flat_map(|s| s.streams.iter())
-            .find(|s| s.name.to_lowercase().contains(&text))
+            .find(|s| named_like(&s.name, &text))
     }
+}
+
+/// Whether `name` contains `wanted` (already lower case), ignoring case:
+/// as it came, or as it is shown ([`paradiso_proto::text::shown`]), so that
+/// a name holding escapes or bidirectional overrides is found by its plain
+/// part, by the raw text, or by the escaped form printed for it.
+pub(crate) fn named_like(name: &str, wanted: &str) -> bool {
+    name.to_lowercase().contains(wanted)
+        || (name
+            .chars()
+            .any(|c| c == '\\' || paradiso_proto::text::is_hidden(c))
+            && paradiso_proto::text::shown(name)
+                .to_string()
+                .to_lowercase()
+                .contains(wanted))
 }
 
 #[cfg(test)]

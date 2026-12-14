@@ -595,7 +595,8 @@ pub fn describe_url(url: &str, timeout: Duration) -> io::Result<String> {
     if response.status != 200 {
         return Err(io::Error::other(format!(
             "the RTSP server answered {} {}",
-            response.status, response.reason
+            response.status,
+            paradiso_proto::text::shown(&response.reason)
         )));
     }
     Ok(String::from_utf8_lossy(&response.body).into_owned())
@@ -1737,6 +1738,20 @@ mod tests {
             )),
             "{request}"
         );
+    }
+
+    #[test]
+    fn a_refusal_quoting_escapes_is_shown_escaped() {
+        let (port, server) =
+            serve_once(b"RTSP/1.0 404 No\x1b]52;c;eA==\x07\xe2\x80\xae\r\nCSeq: 1\r\n\r\n");
+        let error = describe(Ipv4Addr::LOCALHOST, port, "x", Duration::from_secs(2)).unwrap_err();
+        let text = error.to_string();
+        assert!(
+            !text.chars().any(paradiso_proto::text::is_hidden),
+            "{text:?}"
+        );
+        assert!(text.contains("404 No\\u{1b}]52"), "{text}");
+        server.join().unwrap();
     }
 
     #[test]

@@ -14,13 +14,15 @@ use std::net::Ipv4Addr;
 
 use crate::pcm::Encoding;
 use crate::ptp::ClockIdentity;
+use crate::text::shown;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SdpError(pub String);
 
 impl fmt::Display for SdpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SDP: {}", self.0)
+        // It may quote what it read: shown escaped.
+        write!(f, "SDP: {}", shown(&self.0))
     }
 }
 
@@ -361,7 +363,7 @@ impl fmt::Display for RefClock {
             }
             RefClock::PtpTraceable => write!(f, "ptp=IEEE1588-2008:traceable"),
             RefClock::Local => write!(f, "local"),
-            RefClock::Other(text) => write!(f, "{text}"),
+            RefClock::Other(text) => write!(f, "{}", shown(text)),
             RefClock::Unknown => Ok(()),
         }
     }
@@ -502,13 +504,16 @@ impl StreamInfo {
     }
 }
 
+/// The stream in one line for a terminal or a log: its name (shown escaped,
+/// see [`crate::text`]; `name` itself is kept as it came), where it is sent,
+/// its format and packet time, and its clock.
 impl fmt::Display for StreamInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let us = self.packet_time_us();
         write!(
             f,
             "\"{}\"  {}:{}  {}/{}/{}  {}.{:03} ms",
-            self.name,
+            shown(&self.name),
             self.destination,
             self.port,
             self.encoding.name(),
@@ -526,7 +531,7 @@ impl fmt::Display for StreamInfo {
             }
             RefClock::PtpTraceable => write!(f, "  PTP traceable"),
             RefClock::Local => write!(f, "  local clock"),
-            RefClock::Other(text) => write!(f, "  clock {text}"),
+            RefClock::Other(text) => write!(f, "  clock {}", shown(text)),
             RefClock::Unknown => write!(f, "  clock not stated"),
         }
     }
@@ -666,6 +671,36 @@ mod tests {
             let back = Sdp::parse(&s.to_sdp()).unwrap().streams().remove(0);
             assert_eq!(back.frames_per_packet, frames);
         }
+    }
+
+    #[test]
+    fn names_and_clocks_from_the_network_are_shown_escaped_and_kept_raw() {
+        use crate::text::is_hidden;
+        let name = "Stage\u{1b}[2J\u{9b}31m\u{1b}]52;c;ZXZpbA==\u{7}\rfake\u{202e}kcab\u{2066}";
+        let text = format!(
+            "v=0\no=- 1 1 IN IP4 192.0.2.1\ns={name}\nc=IN IP4 239.69.0.1\n\
+             m=audio 5004 RTP/AVP 96\na=rtpmap:96 L24/48000/2\n\
+             a=ts-refclk:odd\u{1b}[31m\u{202e}\n"
+        );
+        let s = Sdp::parse(&text).unwrap().streams().remove(0);
+        // Kept as it came, for matching.
+        assert_eq!(s.name, name);
+        let shown = s.to_string();
+        assert!(!shown.chars().any(is_hidden), "{shown:?}");
+        assert!(
+            shown.starts_with(
+                "\"Stage\\u{1b}[2J\\u{9b}31m\\u{1b}]52;c;ZXZpbA==\\u{7}\\u{d}fake\\u{202e}kcab\\u{2066}\""
+            ),
+            "{shown}"
+        );
+        assert!(shown.ends_with("clock odd\\u{1b}[31m\\u{202e}"), "{shown}");
+        let clock = s.ref_clock.to_string();
+        assert!(!clock.chars().any(is_hidden), "{clock:?}");
+        // An error quoting what it read.
+        let bad = "v=0\no=- 1 1 IN IP4 192.0.2.1\ns=x\nc=IN IP4 \u{1b}]52;c;eA==\u{7}\n";
+        let error = Sdp::parse(bad).unwrap_err().to_string();
+        assert!(!error.chars().any(is_hidden), "{error:?}");
+        assert!(error.contains("\\u{1b}]52"), "{error}");
     }
 
     #[test]

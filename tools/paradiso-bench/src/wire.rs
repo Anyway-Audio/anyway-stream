@@ -1235,6 +1235,15 @@ pub(crate) mod tests {
             b"HELLO version=4 os=x crate=x link=wired serve=2".to_vec(),
             b"HELLO version=4 os=x%zz crate=x link=wired serve=0".to_vec(),
             b"HELLO version=4 os=x%0A crate=x link=wired serve=0".to_vec(),
+            // Escapes a peer could have the terminal act on: ESC, 8-bit
+            // CSI, OSC 52, a carriage return, a bidirectional override.
+            // Text on the wire is printable ASCII only.
+            b"HELLO version=4 os=x%1B%5B2J crate=x link=wired serve=0".to_vec(),
+            b"HELLO version=4 os=x%C2%9B crate=x link=wired serve=0".to_vec(),
+            b"BYE reason=x%1B%5D52%3Bc%3BeA%3D%3D%07".to_vec(),
+            b"BYE reason=x%0D".to_vec(),
+            b"BYE reason=x%E2%80%AE".to_vec(),
+            b"BYE reason=x\x1b[2J".to_vec(),
             b"HELLO version=4 os=x crate=x link=wired serve=0 grandmaster=1".to_vec(),
             b"TIME t1=-0".to_vec(),
             b"TIME t1=9223372036854775808".to_vec(),
