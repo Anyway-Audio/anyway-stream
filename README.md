@@ -102,9 +102,10 @@ meaning):
   a description that changed in format, channels, rate, packet time,
   payload type, address or PTP domain ends the session
   (`ReceiveSession::ended`) rather than play the stream as something it
-  is not, but only when the stream is seen to fail the old one: held,
-  stopped for a second, or its packets refused (another payload type or
-  size). Otherwise a change is said, at most once a minute, and ignored,
+  is not, but only when the stream is seen to fail the old one: held, or
+  stopped for a second (as when every packet is refused, another payload
+  type or size, or goes to another address; refused packets alone are no
+  sign, as anyone can send them). Otherwise a change is said, at most once a minute, and ignored,
   so that no forged announcement, even after a forged restart, can stop
   or shift a stream that plays well. One that names another kind of
   reference clock (a device not yet locked after a reboot) is waited
@@ -402,7 +403,10 @@ For a user of the `paradiso` command:
   interval is long (a 3 s dropout ending in a 1 s interval shows 3000
   ms). The lost figure is signed: the receiver's `lost` goes down when a
   packet counted lost turns up late, so an interval can say `lost -2`;
-  the figures of the lines and the last line add up to the totals. The
+  the figures of the lines and the last line add up to the totals, the
+  packets missed while the machine slept (`slept N (X s)`, said only when
+  there were any, and a run of silence still under way at exit after a
+  sleep, counted as `the machine slept`) included. The
   playing part is left out when nothing is played (no `--play`); the
   packet part is always there. On standard error, each dropout gets a
   line as soon as it ends (the log of runs is read on every pass of the
@@ -644,10 +648,25 @@ lose it. `paradiso ptp` prints
 each such event as it happens (took over, yielded, stepped or slewed,
 resumed after sleeping, lock lost and regained), and `--seconds` counts
 real time, the time asleep included (except `paradiso card`, which still
-counts awake time). A receive does not yet act on a sleep. All of this is
+counts awake time). A receive holds its playout from the sleep (silence
+counted as the sleep's, and the packets missed then as `slept`, not
+lost), and once PTP has a time after it checks the stream's timestamps
+against it: a sender that carried on plays again at once, one that
+restarted meanwhile on a new offset is re-anchored as after any restart.
+All of this is
 tested in simulation and with a faked sleep on loopback; no machine has
 been suspended with it, on Linux or on a Mac, and the macOS reading has
 never run.
+
+Known limits of reading a stream's description again. One forged RTP
+packet with the stream's SSRC and a far timestamp, followed by a forged
+announcement of another offset, can move a stream that plays well onto
+that offset for as long as it takes the sender's next real announcement
+to come (up to about 30 s), after which it is re-anchored on the real one.
+A sender that changes format but keeps its payload type and a packet size
+the receiver accepts (L24 to L16 on one channel, 48 frames, for example)
+and its offset is neither refused nor impossible, so it plays as wrong
+audio until the session is restarted.
 
 Not built yet: listing its own streams the RAVENNA way, unicast stream
 setup and unicast PTP, following PTP over Wi-Fi, kernel or hardware

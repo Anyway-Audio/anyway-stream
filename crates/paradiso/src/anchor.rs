@@ -739,8 +739,7 @@ pub(crate) const RESTART_WINDOW_NS: i64 = 60_000_000_000;
 const STOPPED_NS: i64 = 1_000_000_000;
 
 /// How many packets refused in a row (wrong payload type or size), with
-/// none taken between, say that the stream no longer has the format it is
-/// played by.
+/// none taken between, ask for the description again.
 const REFUSED_PACKETS: u64 = 8;
 
 /// Least time between two reports of the same kind of ignored
@@ -842,13 +841,14 @@ pub(crate) struct Reanchoring {
     /// Whether the clock reference has been said to have changed, since
     /// the last description that named the stream's own.
     clock_said: bool,
-    /// When the newest packet was taken.
+    /// When the newest packet was taken, and whether the description has
+    /// been asked for since it was seen to have stopped.
     last_taken_ns: Option<i64>,
+    stop_asked: bool,
     /// The receiver's count of packets refused, as last heard; how many
-    /// of them came since the last packet taken, and when the newest did.
+    /// of them came since the last packet taken.
     rejected_total: u64,
     rejected_run: u64,
-    last_rejected_ns: Option<i64>,
     /// The check under way after a sleep, if one is.
     resume: Option<Resume>,
     ignored: Throttled,
@@ -872,9 +872,9 @@ impl Reanchoring {
             last_restart_ns: None,
             clock_said: false,
             last_taken_ns: None,
+            stop_asked: false,
             rejected_total: 0,
             rejected_run: 0,
-            last_rejected_ns: None,
             resume: None,
             ignored: Throttled::default(),
             elsewhere: Throttled::default(),
@@ -897,29 +897,30 @@ impl Reanchoring {
     }
 
     /// Whether the stream is seen to no longer be what it is played by:
-    /// held, as its timestamps are impossible; stopped; or its packets
-    /// refused. None of this can be made by forged packets while the
-    /// sender's own still arrive and fit.
+    /// held, as its timestamps are impossible, or stopped (no packet of
+    /// it taken for a second, as when it changed format or address and
+    /// every packet is refused or goes elsewhere). Neither can be made by
+    /// forged packets while the sender's own still arrive and fit. Packets
+    /// refused are not a sign by themselves: the receiver refuses a wrong
+    /// payload type or size before it looks at who sent it, so anyone can
+    /// send them.
     fn failing(&self, now_ns: i64) -> bool {
         let stopped = self
             .last_taken_ns
             .is_none_or(|at| now_ns - at >= STOPPED_NS);
-        let refused = self.rejected_run >= REFUSED_PACKETS
-            && self
-                .last_rejected_ns
-                .is_some_and(|at| now_ns - at < STOPPED_NS);
-        self.holding() || stopped || refused
+        self.holding() || stopped
     }
 
     /// The receiver's count of packets it refused (wrong payload type or
     /// size), heard after each packet read. When they start to be refused
-    /// in a run, the description is asked for again.
+    /// in a run, the description is asked for again (at most once in
+    /// [`REQUEST_GAP_NS`]), so that one in another format is at hand when
+    /// the stream is seen to have stopped.
     pub(crate) fn rejected(&mut self, now_ns: i64, total: u64) -> Vec<Action> {
         let mut actions = Vec::new();
         if total > self.rejected_total {
             let before = self.rejected_run;
             self.rejected_run += total - self.rejected_total;
-            self.last_rejected_ns = Some(now_ns);
             if before < REFUSED_PACKETS && self.rejected_run >= REFUSED_PACKETS {
                 self.request(now_ns, false, &mut actions);
             }
@@ -1097,7 +1098,12 @@ impl Reanchoring {
         } else if impossible >= RESUME_PACKETS {
             self.checked(now_ns, actions);
             self.watch.disarm();
-            self.impossible(now_ns, transit, actions, events);
+            match self.state {
+                // Held before the sleep and still: held as it was, since
+                // when it was, the minute's lines and the 5 minutes kept.
+                State::Holding { .. } => actions.push(Action::Hold(self.offset())),
+                State::Playing => self.impossible(now_ns, transit, actions, events),
+            }
         }
     }
 
@@ -1113,6 +1119,7 @@ impl Reanchoring {
     ) -> Vec<Action> {
         let mut actions = Vec::new();
         self.last_taken_ns = Some(now_ns);
+        self.stop_asked = false;
         self.rejected_run = 0;
         if sender.is_some() {
             self.sender = sender;
@@ -1165,6 +1172,22 @@ impl Reanchoring {
         let mut actions = Vec::new();
         if self.pending.is_some_and(|(_, until)| now_ns > until) {
             self.pending = None;
+        }
+        // A stream that stopped (none of its packets taken for a second)
+        // may have changed format or address: the description is asked
+        // for once, so that a repeat of one already heard is given again
+        // and can end the session.
+        // (Held, it is asked for once a minute anyway; after a sleep, the
+        // check under way has its own time limit.)
+        if !self.stop_asked
+            && !self.holding()
+            && self.resume.is_none()
+            && self
+                .last_taken_ns
+                .is_some_and(|at| now_ns - at >= STOPPED_NS)
+        {
+            self.stop_asked = true;
+            self.request(now_ns, true, &mut actions);
         }
         // No packet to check by after a sleep: playing again (or held, as
         // before it), the packets judged as ever from here.
@@ -1222,8 +1245,8 @@ impl Reanchoring {
     ///
     /// It is acted on only when announced from the stream's own sender,
     /// and then: a description the stream cannot be played by ends the
-    /// session only when the stream is seen to fail the old one (held,
-    /// stopped or its packets refused); a changed offset is taken only
+    /// session only when the stream is seen to fail the old one (held, or
+    /// no packet taken for a second); a changed offset is taken only
     /// while held, or in the minute after a sender restart when the newest
     /// packet is impossible at the old offset and possible at the new.
     /// Otherwise a change in it is said, at most once a minute, and nothing
@@ -1774,12 +1797,15 @@ mod tests {
             }]
         );
         // Its packets now refused, as they would be in another format:
-        // asked for once, and the description ends it.
+        // asked for once; refused alone is not enough (anyone can send
+        // packets that are), but none taken for a second ends it.
         let mut asked = Vec::new();
         for (k, at) in (30_000..31_000).enumerate() {
             asked.extend(r.rejected(at * MS, k as u64 + 1));
         }
         assert_eq!(asked, [Action::Request]);
+        let actions = r.described(30_900 * MS, Some(SENDER), Ok(wider.clone()), &mut events);
+        assert!(actions.is_empty(), "{actions:?}");
         let actions = r.described(31_000 * MS, Some(SENDER), Ok(wider.clone()), &mut events);
         assert!(
             matches!(actions.as_slice(), [Action::End(reason)] if reason.contains("channels 2 → 8")),
@@ -1795,14 +1821,45 @@ mod tests {
         }
         let actions = r.described(2_000 * MS, Some(SENDER), Ok(wider.clone()), &mut events);
         assert!(actions.is_empty(), "{actions:?}");
-        // A stream that stopped: ends.
+        // A stream that stopped: the description asked for once, and it
+        // ends.
         let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
         run(&mut r, 0, 1_000, Some(53), 0, &mut events);
+        assert!(r.tick(1_500 * MS, &mut events).is_empty());
+        assert_eq!(r.tick(2_000 * MS, &mut events), [Action::Request]);
+        assert!(r.tick(9_000 * MS, &mut events).is_empty());
         let actions = r.described(5_000 * MS, Some(SENDER), Ok(wider), &mut events);
         assert!(
             matches!(actions.as_slice(), [Action::End(_)]),
             "{actions:?}"
         );
+    }
+
+    /// The reviewer's second case: the receiver refuses a packet of the
+    /// wrong payload type or size before it looks at who sent it, so 8
+    /// refused in a row can come from anyone, between two of the sender's.
+    /// A forged format change after them is said and ignored.
+    #[test]
+    fn a_burst_of_refused_packets_from_anyone_lets_no_forged_format_end_the_stream() {
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        let mut events = Vec::new();
+        run(&mut r, 0, 1_000, Some(53), 0, &mut events);
+        // 8 foreign packets refused, all at once, then the sender's next.
+        for k in 1..=8 {
+            r.rejected(1_000 * MS, k);
+        }
+        events.clear();
+        let mut l16 = stream(1000);
+        l16.encoding = Encoding::L16;
+        let actions = r.described(1_000 * MS, Some(SENDER), Ok(l16), &mut events);
+        assert!(actions.is_empty(), "{actions:?}");
+        assert_eq!(
+            events,
+            [ReceiveEvent::ChangeIgnored {
+                what: "encoding L24 → L16".to_string()
+            }]
+        );
+        assert!(run(&mut r, 1_000, 1_000, Some(53), 0, &mut events).is_empty());
     }
 
     /// The reviewer's case: one forged RTP packet with the stream's SSRC
@@ -2095,6 +2152,36 @@ mod tests {
         assert_eq!(
             r.tick(11_000 * MS, &mut events),
             [Action::Checked(4), Action::Reanchor(1000)]
+        );
+    }
+
+    #[test]
+    fn a_sleep_while_held_keeps_the_hold_as_it_was() {
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        let mut events = Vec::new();
+        run(&mut r, 0, 2_000, Some(HALF_DAY), 0, &mut events);
+        assert!(r.holding());
+        events.clear();
+        r.resumed(30_000 * MS, 1, 10_000 * MS, &mut events);
+        let actions = run(&mut r, 30_000, 8, Some(HALF_DAY), 1, &mut events);
+        assert_eq!(actions, [Action::Checked(1), Action::Hold(1000)]);
+        assert_eq!(
+            events,
+            [ReceiveEvent::Slept {
+                slept_ns: 10_000 * MS
+            }]
+        );
+        // Held from 1 s as before: the minute's line at 61 s, not 90.
+        events.clear();
+        for t in (31_000..62_000).step_by(100) {
+            r.tick(t * MS, &mut events);
+        }
+        assert_eq!(
+            events,
+            [ReceiveEvent::StillWaiting {
+                waited_ns: 60_000 * MS,
+                from: SourceKind::Sap
+            }]
         );
     }
 

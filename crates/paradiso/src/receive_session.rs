@@ -549,13 +549,9 @@ impl ReceiveSession {
                         // clock has a time after it.
                         if let (Some(cursor), Some(reanchoring)) = (&mut sleeps, &mut reanchoring) {
                             if let Some(slept_ns) = cursor.check() {
-                                recover(&receiver).note_sleep();
-                                reanchoring.resumed(
-                                    net::local_now_ns(),
-                                    cursor.seen(),
-                                    slept_ns,
-                                    &mut noticed,
-                                );
+                                let woke = net::local_now_ns();
+                                recover(&receiver).note_sleep(woke);
+                                reanchoring.resumed(woke, cursor.seen(), slept_ns, &mut noticed);
                             }
                         }
                         // A read that timed out did not fail: the socket

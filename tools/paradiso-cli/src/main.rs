@@ -1179,7 +1179,10 @@ fn receive(
         played: player
             .as_ref()
             .map(|p| delivery_report::Played::of(&p.stats.delivery())),
-        packets: delivery_report::Packets::of(&session.counts()),
+        packets: delivery_report::Packets::of(
+            &session.counts(),
+            stream.frames_per_packet as i64 * 1_000_000_000 / stream.sample_rate.max(1) as i64,
+        ),
     };
     let mut last_totals = totals(&player);
     let mut last_gaps = 0u64;

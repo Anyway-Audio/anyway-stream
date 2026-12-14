@@ -510,7 +510,21 @@ fn a_sender_restarted_in_another_format_ends_the_session() {
     sender.restart_in(77u32.wrapping_add(SKEW), Encoding::L16, 98);
     changed.media_clock_offset = Some(77u32.wrapping_add(SKEW));
     sender.announce(changed);
-    card.play_for(800);
+    // Its packets refused, none taken: stopped a second after the last
+    // one taken, the description asked for, and the next announcement
+    // (100 ms apart here; about 1.1 s after the restart) ends it.
+    let restarted = local_now_ns();
+    let mut waited = 0;
+    while session.ended().is_none() && waited < 3_000 {
+        card.play_for(50);
+        waited += 50;
+    }
+    let took_ms = (local_now_ns() - restarted) / MS;
+    eprintln!("ended {took_ms} ms after the restart");
+    assert!(
+        (1_000..2_000).contains(&took_ms),
+        "ended after {took_ms} ms"
+    );
     let reason = session.ended().expect("the session ended");
     assert!(reason.contains("encoding L24 → L16"), "{reason}");
     let seen = events(&session, &mut cursor);
