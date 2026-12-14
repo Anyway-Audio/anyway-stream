@@ -532,6 +532,33 @@ looped stream stayed bit-exact through every add and remove). Not yet tried with
 the AVIO playing a stream from the card. See
 [macos-driver/docs/sound-card.md](macos-driver/docs/sound-card.md).
 
+**When the machine sleeps** (a laptop's lid closed, suspend, macOS
+sleep), the clock Paradiso times everything by stops, while the network's
+time runs on. Paradiso notices on waking (Linux: `CLOCK_BOOTTIME` against
+`CLOCK_MONOTONIC`; macOS: `CLOCK_MONOTONIC_RAW` against
+`CLOCK_UPTIME_RAW`; elsewhere nothing is noticed) and stops trusting what
+it measured before. Following PTP, it gives no time until it has relocked
+(about a second), then says the time stepped; serving PTP, it stops at
+once and listens again for 6 s as at start. If it hears a master then
+(one that took over while it slept), it follows it and takes the role
+back, if it ranks better, carrying that time on, so no clock on the
+network steps; hearing none, it serves on with its time moved on by the
+sleep. Whatever it measured before is discarded, queued messages
+included. A send holds, sending nothing (not even the packet it was
+waiting to send when the machine slept), until PTP has a time given
+after the sleep, then times the stream afresh, and says so; free-running,
+it carries on with its time moved on by the sleep. A false report of a
+sleep (unlikely: see `paradiso::sleep`) costs a following machine a
+second's relock and a serving one 6 s of silence, in which its followers
+lose it. `paradiso ptp` prints
+each such event as it happens (took over, yielded, stepped or slewed,
+resumed after sleeping, lock lost and regained), and `--seconds` counts
+real time, the time asleep included (except `paradiso card`, which still
+counts awake time). A receive does not yet act on a sleep. All of this is
+tested in simulation and with a faked sleep on loopback; no machine has
+been suspended with it, on Linux or on a Mac, and the macOS reading has
+never run.
+
 Not built yet: listing its own streams the RAVENNA way, unicast stream
 setup and unicast PTP, following PTP over Wi-Fi, kernel or hardware
 transmit timestamps, redundant streams (ST 2022-7), control (AES70, NMOS).
