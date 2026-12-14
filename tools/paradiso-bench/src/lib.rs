@@ -12,6 +12,9 @@ pub mod heard;
 pub mod listen;
 pub mod pattern;
 pub mod plan;
+// Windows's versions of what Unix calls do elsewhere (#25).
+#[cfg(any(not(unix), test))]
+mod portable;
 pub mod report;
 pub mod run;
 pub mod stream;

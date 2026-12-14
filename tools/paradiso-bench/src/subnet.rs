@@ -83,6 +83,7 @@ impl fmt::Display for PeerRule {
 }
 
 /// The mask of the interface that holds `address`, if one does.
+#[cfg(unix)]
 pub fn netmask(address: Ipv4Addr) -> Option<Ipv4Addr> {
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills `list` with a list this function frees
@@ -120,6 +121,9 @@ pub fn netmask(address: Ipv4Addr) -> Option<Ipv4Addr> {
     unsafe { libc::freeifaddrs(list) };
     found
 }
+
+#[cfg(not(unix))]
+pub use crate::portable::netmask;
 
 #[cfg(test)]
 mod tests {

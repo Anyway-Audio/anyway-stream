@@ -183,7 +183,8 @@ jobs:
   # plug-in), which needs macOS's frameworks.
   # Then the unit tests that need no network: paradiso-proto's and
   # paradiso-dns's (without `std`, so no driver), and paradiso's own (its
-  # library's tests, which use loopback only), not its integration tests.
+  # library's tests, which use loopback only), not its integration tests,
+  # and paradiso-bench's Windows versions of its Unix calls.
   # Nothing has been run on a Windows machine beyond this job.
   windows:
     name: Windows (build and lint)
@@ -214,6 +215,7 @@ jobs:
           cargo test -p paradiso-proto
           cargo test -p paradiso-dns
           cargo test -p paradiso --lib
+          cargo test -p paradiso-bench --lib portable::
 
   sign-off:
     name: Commits are signed off

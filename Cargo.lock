@@ -802,6 +802,7 @@ version = "0.1.0-alpha.4"
 dependencies = [
  "clap",
  "ctrlc",
+ "if-addrs",
  "libc",
  "paradiso",
  "socket2",
