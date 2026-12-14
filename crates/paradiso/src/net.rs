@@ -1372,7 +1372,8 @@ mod tests {
         let group = Ipv4Addr::new(239, 255, 77, 78);
         let receiver = open_receiver(group, 0, Ipv4Addr::LOCALHOST, false).unwrap();
         let port = receiver.local_addr().unwrap().port();
-        assert!(enable_destination_address(&receiver));
+        // Not yet on Windows (no IP_PKTINFO there: #25).
+        assert_eq!(enable_destination_address(&receiver), cfg!(unix));
         enable_rx_timestamps(&receiver);
         let sender = open_sender(Ipv4Addr::LOCALHOST, 0, DSCP_CLOCK).unwrap();
         let from = match sender.local_addr().unwrap() {
