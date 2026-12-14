@@ -975,8 +975,20 @@ impl PtpNarration {
             PtpEvent::Following { grandmaster } => format!("PTP: following {grandmaster}"),
             PtpEvent::Locked { grandmaster } => format!("PTP: locked to {grandmaster}"),
             PtpEvent::MasterLost { grandmaster } => format!("PTP: lost grandmaster {grandmaster}"),
-            PtpEvent::NoSync { grandmaster } => format!(
-                "PTP: grandmaster {grandmaster} announces but sends no Sync; not followed for 60 s"
+            PtpEvent::NoSync {
+                grandmaster,
+                barred_ns: None,
+            } => format!(
+                "PTP: grandmaster {grandmaster} announces but sends no Sync; still followed, no \
+                 lock, until its Syncs return"
+            ),
+            PtpEvent::NoSync {
+                grandmaster,
+                barred_ns: Some(barred_ns),
+            } => format!(
+                "PTP: grandmaster {grandmaster} announces but sends no Sync; another master is \
+                 followed, and it is not for {} s",
+                barred_ns / 1_000_000_000
             ),
             PtpEvent::Slewing { by_ns, duration_ns } => format!(
                 "PTP: slewing from offset {} over {}",
@@ -2156,6 +2168,20 @@ mod tests {
         );
         say(&mut said, PtpEvent::Locked { grandmaster: gm });
         say(&mut said, PtpEvent::MasterLost { grandmaster: gm });
+        say(
+            &mut said,
+            PtpEvent::NoSync {
+                grandmaster: gm,
+                barred_ns: None,
+            },
+        );
+        say(
+            &mut said,
+            PtpEvent::NoSync {
+                grandmaster: gm,
+                barred_ns: Some(20_000_000_000),
+            },
+        );
         say(&mut said, PtpEvent::Serving { carried_on: true });
         say(
             &mut said,
@@ -2178,6 +2204,10 @@ mod tests {
                 "PTP: slewing from offset -3.5 µs over 35.400 ms",
                 "PTP: locked to 10-10-10-10-10-10-10-10",
                 "PTP: lost grandmaster 10-10-10-10-10-10-10-10",
+                "PTP: grandmaster 10-10-10-10-10-10-10-10 announces but sends no Sync; \
+                 still followed, no lock, until its Syncs return",
+                "PTP: grandmaster 10-10-10-10-10-10-10-10 announces but sends no Sync; \
+                 another master is followed, and it is not for 20 s",
                 "PTP: took over as grandmaster, carrying on the time it followed",
                 "PTP: resumed after sleeping 276.000 s; stopped serving, listening again",
                 "PTP: time stepped by +276.000 s",
