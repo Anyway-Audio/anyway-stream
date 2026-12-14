@@ -347,9 +347,19 @@ For a user of the library, against hostile input (see
   of its intervals) before it displaces the master followed; 0.1.0-alpha.4
   switched on its first Announce. With no master followed, the first
   heard is still followed at once.
-- Behaviour, PTP serving: at most three Follow_Ups in a row are withheld
-  for slow Sync sends; the fourth is sent however slow, so followers do
-  not take a loaded server for one that sends no Sync.
+- Behaviour, PTP (make before break): a better master that qualifies
+  while the master followed is healthy waits for its own first Sync
+  (with its Follow_Up) before it is followed; meanwhile the old master
+  stays the parent and keeps the lock. One whose Syncs never come is
+  barred with no loss of lock; one that syncs is locked about 1 s after
+  its first Sync at 8 a second.
+- Behaviour, PTP serving: after three Follow_Ups in a row withheld for
+  slow Sync sends, the next is stamped if its send took at most 1 ms
+  (500 µs off at most), never if slower: so followers do not take a
+  server whose sends take up to 1 ms for one that sends no Sync, and no
+  stamp is off by more than 500 µs. New:
+  `ClockStatus::follow_ups_withheld_beyond_run`, those withheld past the
+  run of three.
 - Behaviour, PTP: a full table of foreign masters (16) pushes out one
   that has not qualified before one that has, so a flood of new
   identities cannot push out a backup master; at most two signs of an
@@ -369,6 +379,23 @@ For a user of the library, against hostile input (see
   types, and in every line the command prints (control characters, the
   8-bit CSI, bidirectional overrides; see docs/robustness.md). Fields
   keep the raw text; `--receive` matches it, or the escaped form printed.
+- Behaviour, `paradiso-dns` (its next release, 0.1.0-alpha.3) and so
+  `paradiso_proto::text`: `text::is_hidden` also takes the characters
+  that print as nothing (zero-width, soft hyphen, byte order mark,
+  invisible operators, tags, variation selectors) and the bidirectional
+  marks, so two different names never print alike; DNS names escape
+  them too (see docs/robustness.md).
+- Behaviour: `--receive NAME` (and `Browser::find`, `find_described`,
+  `Directory::find`) no longer takes the first stream that contains the
+  text: an exact name (raw or escaped, ignoring case) wins, and if more
+  than one contains it the command refuses and lists them with their
+  addresses (`Browser::choose`, new, gives `Ambiguous`, its candidates
+  read by `Ambiguous::candidates`); `NAME@ADDRESS` picks the sender when
+  no stream is named exactly the whole text; one stream found by SAP and
+  as a RAVENNA session is one choice, from SAP; `paradiso card` says
+  when a receive's name is ambiguous. Card channel names made from a stream's name blank
+  the same characters as controls, and a given name holding one is
+  refused.
 - Behaviour: the SAP directory also holds at most
   `discovery::MAX_DIRECTORY_BYTES` (4 MiB) of descriptions (a new
   version of a held session that does not fit removes the old one); the

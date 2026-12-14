@@ -14,6 +14,7 @@ use paradiso_card_bridge::{
 };
 
 use crate::mapping::Range;
+use paradiso::proto::sdp::StreamInfo;
 use paradiso::proto::text::shown;
 
 /// What is printed for each thing the main thread tells, as it tells it.
@@ -558,6 +559,33 @@ impl Streams {
     }
 }
 
+/// The stream a receive's name chooses this time round
+/// ([`paradiso::browse::Browser::choose`]), and what to say: when the name
+/// first chooses no stream because more than one is named so, the
+/// streams; when it chooses one again, nothing (the description given
+/// says so). `told` is whether the ambiguity was said, for this receive.
+pub fn chosen_feed<E: fmt::Display>(
+    feed: &str,
+    choice: Result<Option<StreamInfo>, E>,
+    told: &mut bool,
+) -> (Option<StreamInfo>, Option<String>) {
+    match choice {
+        Ok(found) => {
+            *told = false;
+            (found, None)
+        }
+        Err(_) if *told => (None, None),
+        Err(ambiguous) => {
+            *told = true;
+            let line = format!(
+                "The receive \"{}\" takes no stream yet: {ambiguous}",
+                shown(feed)
+            );
+            (None, Some(line))
+        }
+    }
+}
+
 /// What `paradiso card` says on a system other than macOS.
 #[cfg(not(target_os = "macos"))]
 pub const NOT_MACOS: &str = "paradiso card is for the Paradiso sound card on macOS. On Linux, \
@@ -566,6 +594,28 @@ pub const NOT_MACOS: &str = "paradiso card is for the Paradiso sound card on mac
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_receive_whose_name_is_ambiguous_says_so_once_and_takes_nothing() {
+        let mut told = false;
+        let ambiguous: Result<Option<StreamInfo>, String> = Err("more than one".into());
+        let (found, said) = chosen_feed("Stage", ambiguous.clone(), &mut told);
+        assert_eq!(found, None);
+        assert_eq!(
+            said.as_deref(),
+            Some("The receive \"Stage\" takes no stream yet: more than one")
+        );
+        assert_eq!(
+            chosen_feed("Stage", ambiguous.clone(), &mut told),
+            (None, None)
+        );
+        // Chosen again (or gone), and ambiguous later: said again.
+        assert_eq!(
+            chosen_feed::<String>("Stage", Ok(None), &mut told),
+            (None, None)
+        );
+        assert!(chosen_feed("Stage", ambiguous, &mut told).1.is_some());
+    }
     use paradiso::receive_session::Why;
 
     fn range(first: u32, last: u32) -> Range {

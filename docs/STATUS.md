@@ -328,6 +328,9 @@ new crate, `crates/paradiso-dns`, with its own version line
   out as the whole list, so nothing is lost for it. `wire` is not safe
   to read and write back (AAAA, NSEC and other types are kept only as
   their type), as it never was. No known sender is affected.
+- `paradiso-dns` changes again on `ptp-handover` (`text::is_hidden` takes
+  invisible characters and bidirectional marks): to go out in its
+  0.1.0-alpha.3 with the rest.
 - `paradiso-proto`'s sources now differ from its published 0.1.0-alpha.3
   (one module became a re-export and it gained a dependency). Its next
   publication needs a new version, and `paradiso`'s pin on it must
@@ -603,15 +606,19 @@ research behind the route is not in the repository.
   new device reusing a slow master's port identity within 64 s inherits
   its record. Bound 64 s.
 - PTP: a stray better Announce every 7 s (no Sync) kept a follower
-  unlocked almost all the time (570 s of 600; alpha.4 560 s). Now the
-  stray must qualify first (its third Announce, 14 s: the 7 s gap
-  before sizes the window), is followed 16 s, then left for the master
-  and barred 10, 20, 40, then 60 s: unlocked 136 s of 600 on the sans-IO
+  unlocked almost all the time (570 s of 600; alpha.4 560 s; 136 s in
+  0.1.0 with qualifying). Now (branch `ptp-handover`, make before
+  break) the stray qualifies (its third Announce), waits for its first
+  Sync with the master's lock kept, and is barred 10, 20, 40, then 60 s
+  when its Syncs are found missing: unlocked 0 s of 600 on the sans-IO
   follower
   (`a_stray_better_announce_every_7_s_no_longer_keeps_a_follower_unlocked`).
-  A sender that changes identity at every Announce moves no follower
-  now; one that sends two from each identity is followed by each for
-  about 11 s. Not measured for a clock that would serve.
+  A better master that does sync is followed at its first Sync and
+  locked about 1 s later at 8 Syncs a second
+  (`a_better_master_that_syncs_takes_over_at_its_first_sync`). The
+  parent reported stays the old master during the wait, unlike 1588's
+  UNCALIBRATED state (docs/robustness.md). Not measured for a clock
+  that would serve.
 - PTP serve-when-alone, waiting to serve: a clock that would serve,
   having no master, waits after a better clock's last Announce as long as
   a follower would hold it (4 x the largest of its stated interval and
@@ -683,12 +690,15 @@ research behind the route is not in the repository.
   Bridge), `awdl`, `llw`, `ap`, `utun`, an iPhone tether and a
   Thunderbolt Ethernet port up.
 - PTP serving under load: a Sync whose send takes over 200 µs gets no
-  Follow_Up (`ClockStatus::follow_ups_withheld` counts them), but never
-  more than three in a row: the fourth is stamped however slow its send,
-  its departure up to half the call off (under load possibly more than
-  100 µs; a follower's fit leaves out a point past twice the scatter).
-  So followers measure at least one Sync in four and never say `NoSync`
-  of a loaded server; a host should still watch the counter. A slow
+  Follow_Up (`ClockStatus::follow_ups_withheld` counts them). After
+  three in a row the next is stamped if its send took at most 1 ms (at
+  most 500 µs off; a quarter of the fit's points so off move it 125 µs
+  at most), never if slower (`follow_ups_withheld_beyond_run` counts
+  those; branch `ptp-handover`). So followers measure at least one Sync
+  in four (margin 4 intervals before their time-out of 8) while sends
+  take up to 1 ms, and say `NoSync` only when sends take over 1 ms for 8
+  Syncs in a row: then the server cannot give its time. Not measured
+  under real load. A host should watch both counters. A slow
   Delay_Req send is still reported, so up to half of its stall enters
   the delay measurement.
 - `net::link_kind` limits on Linux: a bridge holding a real card and a

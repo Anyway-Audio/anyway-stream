@@ -110,6 +110,10 @@ const BAR_MEMORY_NS: i64 = 600_000_000_000;
 /// bar ended (or ends) first gives way to a new one.
 const MAX_BARRED: usize = 16;
 
+/// A two-step Sync waiting for its Follow_Up: its sequence number, when it
+/// arrived (local time), and its correction.
+type PendingSync = (u16, i64, i64);
+
 /// A master whose Syncs did not come, as [`Follower::take_no_sync`] gives
 /// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -477,6 +481,12 @@ pub struct Follower {
     /// The grandmaster of a master dropped at its receipt time-out, until
     /// [`Follower::take_lost`] reads it.
     lost: Option<ClockIdentity>,
+    /// A better master that has qualified while the one followed was
+    /// healthy, waiting for its first Sync to be measured before it is
+    /// followed (make before break): with its own two-step Sync waiting
+    /// for its Follow_Up. Meanwhile the master followed stays the parent,
+    /// its lock kept.
+    candidate: Option<(Master, Option<PendingSync>)>,
     /// Whether a master must qualify even when none is followed; see
     /// [`Follower::set_qualify_first`].
     qualify_first: bool,
@@ -487,7 +497,7 @@ pub struct Follower {
     /// last and for [`BAR_MEMORY_NS`] after.
     barred: Vec<Bar>,
     /// A two-step Sync waiting for its Follow_Up: sequence, arrival, correction.
-    pending_sync: Option<(u16, i64, i64)>,
+    pending_sync: Option<PendingSync>,
     /// (arrival, origin − arrival) for each Sync. Not corrected for path
     /// delay, so the fit through them reads low by exactly that delay.
     samples: VecDeque<(i64, i64)>,
@@ -511,6 +521,7 @@ impl Follower {
             master: None,
             foreign: Vec::new(),
             lost: None,
+            candidate: None,
             qualify_first: false,
             no_sync: None,
             barred: Vec::new(),
@@ -540,6 +551,10 @@ impl Follower {
         }
         if let Message::Announce(announce) = message {
             self.handle_announce(&header, announce, rx_local_ns);
+            return;
+        }
+        if self.candidate.as_ref().map(|c| c.0.port) == Some(header.source) {
+            self.handle_candidate(&header, message, rx_local_ns);
             return;
         }
         if self.master.as_ref().map(|m| m.port) != Some(header.source) {
@@ -681,8 +696,75 @@ impl Follower {
         record.arrivals.len() >= FOREIGN_MASTER_THRESHOLD
     }
 
+    /// A Sync or Follow_Up of the master waiting to take over: its first
+    /// Sync measured (with its Follow_Up, if two-step) makes it the master
+    /// followed, measured afresh from that Sync.
+    fn handle_candidate(&mut self, header: &Header, message: Message, rx_ns: i64) {
+        let Some((candidate, pending)) = self.candidate.as_mut() else {
+            return;
+        };
+        let origin = match message {
+            Message::Sync { origin_ns } => {
+                candidate.sync.stated_log = Some(header.log_interval);
+                if header.two_step() {
+                    *pending = Some((header.sequence_id, rx_ns, header.correction_ns()));
+                    return;
+                }
+                (origin_ns.saturating_add(header.correction_ns()), rx_ns)
+            }
+            Message::FollowUp { precise_origin_ns } => match *pending {
+                Some((sequence, rx, correction)) if sequence == header.sequence_id => (
+                    precise_origin_ns
+                        .saturating_add(correction)
+                        .saturating_add(header.correction_ns()),
+                    rx,
+                ),
+                _ => return,
+            },
+            _ => return,
+        };
+        let (candidate, _) = self.candidate.take().expect("checked above");
+        self.reset_measurements();
+        self.master = Some(candidate);
+        self.add_sample(origin.0, origin.1);
+    }
+
+    /// Whether the master followed is healthy at `now_ns`: its Syncs are
+    /// measured and none is overdue. A better master that qualifies then
+    /// waits for its own first Sync before it is followed.
+    fn healthy(&self, now_ns: i64) -> bool {
+        self.master.as_ref().is_some_and(|m| {
+            m.sync.measured
+                && !m.sync.silent
+                && now_ns <= m.sync.last_ns.saturating_add(m.sync.timeout_ns())
+        })
+    }
+
+    /// Follows the master waiting to take over, if there is one, else
+    /// [`Follower::best_foreign`]: when the master followed is left.
+    fn follow_next(&mut self, now_ns: i64) {
+        match self.candidate.take() {
+            Some((candidate, _)) => self.master = Some(candidate),
+            None => self.follow_best_foreign(now_ns),
+        }
+    }
+
     fn handle_announce(&mut self, header: &Header, announce: Announce, now_ns: i64) {
         if announce.steps_removed >= MAX_STEPS_REMOVED || self.barred(header.source, now_ns) {
+            return;
+        }
+        if let Some((candidate, _)) = self
+            .candidate
+            .as_mut()
+            .filter(|(c, _)| c.port == header.source)
+        {
+            candidate
+                .gaps
+                .push(now_ns.saturating_sub(candidate.last_seen_ns));
+            candidate.timeout_ns = candidate.gaps.timeout_ns(header.log_interval);
+            candidate.announce = announce;
+            candidate.last_seen_ns = now_ns;
+            candidate.sync.announced(now_ns);
             return;
         }
         let current = self
@@ -712,16 +794,32 @@ impl Follower {
             let record = self.foreign.iter().find(|f| f.port == header.source);
             let gaps = record.map(|f| f.gaps.clone()).unwrap_or_default();
             let timeout_ns = gaps.timeout_ns(header.log_interval);
-            self.foreign.retain(|f| f.port != header.source);
-            self.reset_measurements();
-            self.master = Some(Master {
+            let next = Master {
                 port: header.source,
                 announce,
                 last_seen_ns: now_ns,
                 timeout_ns,
                 gaps,
                 sync: SyncWatch::new(now_ns),
-            });
+            };
+            // Make before break: while the master followed is healthy, the
+            // better one waits for its first Sync, the lock kept meanwhile
+            // (only one waits: the best).
+            if self.healthy(now_ns) {
+                let best_waiting = self
+                    .candidate
+                    .as_ref()
+                    .is_none_or(|(c, _)| announce.rank() < c.announce.rank());
+                if best_waiting {
+                    self.foreign.retain(|f| f.port != header.source);
+                    self.candidate = Some((next, None));
+                }
+                return;
+            }
+            self.foreign.retain(|f| f.port != header.source);
+            self.candidate = None;
+            self.reset_measurements();
+            self.master = Some(next);
             return;
         }
         let Some(master) = self.master.as_mut() else {
@@ -741,6 +839,10 @@ impl Follower {
         self.reset_measurements();
         if let Some(master) = self.master.as_mut() {
             master.sync = SyncWatch::new(now_ns);
+        }
+        if let Some((candidate, pending)) = self.candidate.as_mut() {
+            candidate.sync = SyncWatch::new(now_ns);
+            *pending = None;
         }
     }
 
@@ -790,6 +892,7 @@ impl Follower {
     /// that takes the role over from it, carrying its time on.
     pub(crate) fn forget_master(&mut self) {
         self.master = None;
+        self.candidate = None;
         self.reset_measurements();
     }
 
@@ -914,6 +1017,28 @@ impl Follower {
     /// due, with its sequence number. Also drops a master that has gone
     /// quiet, so call this regularly even when nothing is received.
     pub fn poll_delay_req(&mut self, now_local_ns: i64) -> Option<(Vec<u8>, u16)> {
+        // The master waiting to take over: gone quiet, it is forgotten; its
+        // Syncs not coming, it is barred (the master followed is there).
+        if self
+            .candidate
+            .as_ref()
+            .is_some_and(|(c, _)| now_local_ns - c.last_seen_ns > c.timeout_ns)
+        {
+            self.candidate = None;
+        }
+        if self
+            .candidate
+            .as_ref()
+            .is_some_and(|(c, _)| c.sync.unusable(now_local_ns))
+        {
+            let (dropped, _) = self.candidate.take().expect("checked above");
+            let barred_ns = self.bar(dropped.port, now_local_ns);
+            self.no_sync = Some(NoSync {
+                port: dropped.port,
+                grandmaster: dropped.announce.grandmaster,
+                barred_ns: Some(barred_ns),
+            });
+        }
         if self
             .master
             .as_ref()
@@ -937,7 +1062,7 @@ impl Follower {
                 stated_log: 0,
                 dropped: true,
             });
-            self.follow_best_foreign(now_local_ns);
+            self.follow_next(now_local_ns);
         }
         // Announcing, but its Syncs have not come: no lock is claimed on
         // its old fit. If another qualified master is there, it is left
@@ -950,7 +1075,7 @@ impl Follower {
             .as_ref()
             .is_some_and(|m| m.sync.unusable(now_local_ns))
         {
-            if self.best_foreign(now_local_ns).is_some() {
+            if self.candidate.is_some() || self.best_foreign(now_local_ns).is_some() {
                 let dropped = self.master.take().expect("checked above");
                 self.reset_measurements();
                 let barred_ns = self.bar(dropped.port, now_local_ns);
@@ -959,7 +1084,7 @@ impl Follower {
                     grandmaster: dropped.announce.grandmaster,
                     barred_ns: Some(barred_ns),
                 });
-                self.follow_best_foreign(now_local_ns);
+                self.follow_next(now_local_ns);
             } else if let Some(master) = self.master.as_mut().filter(|m| !m.sync.silent) {
                 master.sync.silent = true;
                 self.no_sync = Some(NoSync {
@@ -1750,6 +1875,7 @@ pub(crate) mod tests {
     /// each NoSync said, with when.
     fn best_without_sync_and_a_backup(
         follower: &mut Follower,
+        best_first: bool,
         seconds: i64,
         mut each: impl FnMut(&mut Follower, i64),
     ) -> Vec<(i64, NoSync)> {
@@ -1761,8 +1887,13 @@ pub(crate) mod tests {
         let mut now = 0;
         for step in 0..seconds * 8 {
             if step % 8 == 0 {
-                backup.send_announce(follower, now);
-                best.send_announce(follower, now + 1_000);
+                let (first, second) = if best_first {
+                    (&best, &backup)
+                } else {
+                    (&backup, &best)
+                };
+                first.send_announce(follower, now);
+                second.send_announce(follower, now + 1_000);
             }
             backup.tick(follower, now);
             follower.poll_delay_req(now);
@@ -1778,15 +1909,13 @@ pub(crate) mod tests {
     #[test]
     fn the_election_moves_on_from_a_master_that_sends_no_sync() {
         let mut follower = Follower::new(0, port(9));
-        // The best is followed, being better, until its Syncs are said not
-        // to come; the backup, qualified long since, is followed at once
-        // and locks; the best is barred 10 s and not taken back meanwhile.
+        // The best is heard first, and followed (no master yet), until its
+        // Syncs are said not to come; the backup, qualified long since, is
+        // followed at once and locks; the best is barred 10 s and not taken
+        // back meanwhile.
         let mut barred_from = None;
-        let said =
-            best_without_sync_and_a_backup(&mut follower, 21, |follower, now| match barred_from {
-                // The backup is heard first, and followed until the best
-                // qualifies, on its second Announce, 1 s in.
-                None if now < 1_000_001_000 => {}
+        let said = best_without_sync_and_a_backup(&mut follower, true, 21, |follower, now| {
+            match barred_from {
                 None if follower.status().master == Some(port(2)) => barred_from = Some(now),
                 None => {
                     assert_eq!(follower.status().master, Some(port(1)), "at {now}");
@@ -1797,11 +1926,12 @@ pub(crate) mod tests {
                     assert!(follower.barred(port(1), now));
                 }
                 Some(_) => {}
-            });
-        // Followed from 1 s; a Sync overdue at 9 s, its Announce at 10 s;
-        // 2 s more.
+            }
+        });
+        // Followed from 0; a Sync overdue at 8 s, its Announce at 9 s; 2 s
+        // more.
         let (at, first) = said[0];
-        assert!(at <= 12_250_000_000, "{at}");
+        assert!(at <= 11_250_000_000, "{at}");
         assert_eq!(first.barred_ns, Some(FIRST_BAR_NS));
         assert_eq!(Some(at), barred_from);
         assert_eq!(follower.status().master, Some(port(2)));
@@ -1809,9 +1939,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_healthy_master_is_not_left_for_a_better_one_that_sends_no_sync() {
+        // The backup is heard first and followed; the best qualifies on its
+        // second Announce, 1 s in, and waits for its first Sync, which never
+        // comes: the backup stays the parent, locked from when it first
+        // locked, and the best is barred 10 s (8 s, its next Announce, 2 s).
+        let mut follower = Follower::new(0, port(9));
+        let mut locked_since = None;
+        let said = best_without_sync_and_a_backup(&mut follower, false, 21, |follower, now| {
+            assert_eq!(follower.status().master, Some(port(2)), "at {now}");
+            match locked_since {
+                None if follower.locked() => locked_since = Some(now),
+                None => {}
+                Some(_) => assert!(follower.locked(), "at {now}"),
+            }
+        });
+        let (at, first) = said[0];
+        assert_eq!(first.port, port(1));
+        assert!(at <= 12_250_000_000, "{at}");
+        assert_eq!(first.barred_ns, Some(FIRST_BAR_NS));
+        assert!(locked_since.is_some_and(|at| at < 2_000_000_000));
+    }
+
+    #[test]
     fn a_master_barred_again_within_10_minutes_is_barred_twice_as_long_up_to_60_s() {
         let mut follower = Follower::new(0, port(9));
-        let said = best_without_sync_and_a_backup(&mut follower, 400, |_, _| {});
+        let said = best_without_sync_and_a_backup(&mut follower, false, 400, |_, _| {});
         let bars: Vec<i64> = said
             .iter()
             .map(|(_, n)| n.barred_ns.expect("barred: the backup is there"))
@@ -1873,11 +2026,12 @@ pub(crate) mod tests {
         // A master syncing and announcing as usual, and a better clock
         // that sends one Announce every 7 s and never a Sync. Before the
         // Sync rule the follower switched to the stray at each Announce
-        // and was unlocked 570 s of 600 (the figure in docs/STATUS.md).
-        // Now the stray must qualify before it displaces the master: its
-        // third Announce (14 s; the 7 s gap before sizes the window). It is
-        // then followed 16 s (its Sync overdue at 8 s, its next Announce,
-        // 2 s more), left for the master, which announces on, and barred:
+        // and was unlocked 570 s of 600 (the figure in docs/STATUS.md);
+        // with the Sync rule and qualifying, 136 s. Now the stray, once
+        // qualified (its third Announce), only waits to take over: the
+        // master is followed, and locked, until the stray's first Sync,
+        // which never comes. Its Syncs are said not to come as before (8 s
+        // after it qualified, its next Announce, 2 s more) and it is barred:
         // 10 s, then 20 s, 40 s, 60 s.
         let mut master = Network::new(port(1));
         let mut follower = Follower::new(0, port(9));
@@ -1899,8 +2053,10 @@ pub(crate) mod tests {
             master.tick(&mut follower, now);
             follower.poll_delay_req(now);
             if let Some(no_sync) = follower.take_no_sync() {
+                assert_eq!(no_sync.port, port(2));
                 said.push(no_sync.barred_ns);
             }
+            assert_eq!(follower.status().master, Some(port(1)), "at {now}");
             if !follower.locked() {
                 unlocked += 125_000_000;
             }
@@ -1912,11 +2068,92 @@ pub(crate) mod tests {
             said.starts_with(&[Some(10 * s), Some(20 * s), Some(40 * s), Some(60 * s)]),
             "{said:?}"
         );
-        // Each cycle costs about 18 s unlocked (16 s following the stray,
-        // relocking to the master). Measured: 136 s of 600, in 8 cycles
-        // (180 s with a fixed 60 s bar and no qualifying, 570 s before the
-        // Sync rule).
-        assert!(unlocked <= 150 * s, "unlocked {} s of 600", unlocked / s);
+        // Measured: 0 s unlocked of 600.
+        assert_eq!(unlocked, 0, "unlocked {} ms of 600 s", unlocked / 1_000_000);
+    }
+
+    #[test]
+    fn a_better_master_that_syncs_takes_over_at_its_first_sync() {
+        // A master locked, and a better clock that announces from 0 and
+        // starts its Syncs at 3 s. It qualifies on its second Announce (1 s)
+        // and waits: the master stays the parent, and locked, until the
+        // better one's first Sync with its Follow_Up. Then it is followed,
+        // measured afresh, and locked after 8 Syncs and a delay exchange.
+        let mut master = Network::new(port(1));
+        master.priority1 = 128;
+        let mut better = Network::new(port(2));
+        better.priority1 = 100;
+        let mut follower = Follower::new(0, port(9));
+        let start = master.run(&mut follower, 0, 10);
+        let mut switched = None;
+        let mut relocked = None;
+        for step in 0..10 * 8 {
+            let now = start + step * 125_000_000;
+            if step % 8 == 0 {
+                master.send_announce(&mut follower, now);
+                better.send_announce(&mut follower, now + 1_000);
+            }
+            // The old master answers Delay_Reqs only while followed (the
+            // harness answers whatever is asked).
+            if switched.is_none() {
+                master.tick(&mut follower, now + 2_000);
+            }
+            if now >= start + 3_000_000_000 {
+                better.tick(&mut follower, now + 3_000);
+            }
+            follower.poll_delay_req(now + 4_000);
+            let parent = follower.status().master;
+            match switched {
+                None if parent == Some(port(2)) => {
+                    switched = Some(now);
+                    // At its first Sync, measured.
+                    assert_eq!(now, start + 3_000_000_000);
+                    assert_eq!(follower.samples.len(), 1);
+                }
+                None => {
+                    assert_eq!(parent, Some(port(1)), "at {now}");
+                    assert!(follower.locked(), "at {now}");
+                }
+                Some(_) => {
+                    assert_eq!(parent, Some(port(2)));
+                    if relocked.is_none() && follower.locked() {
+                        relocked = Some(now);
+                    }
+                }
+            }
+        }
+        let switched = switched.expect("switched");
+        let took = relocked.expect("locked to the better one") - switched;
+        // 8 Syncs at 125 ms, and the Delay_Req due once the fit has one.
+        assert!(took <= 1_250_000_000, "{took} ns");
+        assert_eq!(follower.take_no_sync(), None);
+    }
+
+    #[test]
+    fn a_master_that_goes_while_a_better_one_waits_hands_over_to_it() {
+        // While the better one waits for its first Sync, the master's own
+        // Announces and Syncs stop: at its receipt time-out it is lost, as
+        // ever, and the one waiting is followed at once.
+        let mut master = Network::new(port(1));
+        let better = Network::new(port(2));
+        let mut follower = Follower::new(0, port(9));
+        let start = master.run(&mut follower, 0, 10);
+        let announce_better = |follower: &mut Follower, now: i64| {
+            let mut header = better.header(ptp::ANNOUNCE, 0);
+            header.log_interval = 0;
+            let bytes = ptp::write(&header, &Message::Announce(announce(100, port(2)))).unwrap();
+            follower.handle_message(&bytes, now);
+        };
+        announce_better(&mut follower, start);
+        announce_better(&mut follower, start + 1_000_000_000);
+        assert_eq!(follower.status().master, Some(port(1)));
+        for second in 2..10 {
+            let now = start + second * 1_000_000_000;
+            announce_better(&mut follower, now);
+            follower.poll_delay_req(now);
+        }
+        assert_eq!(follower.take_lost(), Some(port(1).clock));
+        assert_eq!(follower.status().master, Some(port(2)));
     }
 
     #[test]

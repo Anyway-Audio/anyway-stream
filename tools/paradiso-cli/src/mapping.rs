@@ -10,6 +10,7 @@
 use std::fmt;
 use std::net::Ipv4Addr;
 
+use paradiso::proto::text::is_hidden;
 use paradiso::send_session::check_channels;
 use paradiso_card_bridge::Span;
 use serde::Deserialize;
@@ -183,7 +184,8 @@ pub enum MappingError {
     },
     /// A channel name longer than the card takes.
     LongChannelName { stream: String, name: String },
-    /// A channel name holding a control character (a tab, a line break...).
+    /// A channel name holding a control character (a tab, a line break...),
+    /// a bidirectional override or an invisible character ([`is_hidden`]).
     ControlInChannelName { stream: String, name: String },
     /// A list of names that does not fit its range.
     NamesCount {
@@ -232,7 +234,8 @@ impl fmt::Display for MappingError {
             ),
             MappingError::ControlInChannelName { stream, name } => write!(
                 f,
-                "\"{stream}\" has a channel name with a control character in it, {name:?}"
+                "\"{}\" has a channel name with a control or invisible character in it, {name:?}",
+                paradiso::proto::text::shown(stream)
             ),
             MappingError::BadFlag(text) => write!(
                 f,
@@ -502,7 +505,7 @@ fn check_one(
         }
         for given in names {
             let given = given.trim();
-            if given.chars().any(char::is_control) {
+            if given.chars().any(is_hidden) {
                 return Err(MappingError::ControlInChannelName {
                     stream: name.to_string(),
                     name: given.to_string(),
@@ -527,13 +530,15 @@ fn check_one(
 }
 
 /// The given names (checked to fit the card), else names made from the
-/// stream's: its control characters become spaces and it is cut, between
+/// stream's: its control, bidirectional and invisible characters
+/// ([`is_hidden`], the characters shown escaped elsewhere; an escape could
+/// be cut by the length limit) become spaces and it is cut, between
 /// characters, so that with the channel's number it fits the card's
 /// [`MAX_NAME_BYTES`]. The number is never cut, so the names stay distinct.
 fn channel_names(stream: &str, channels: Range, names: Option<&[String]>) -> Vec<(u32, String)> {
     let stream: String = stream
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| if is_hidden(c) { ' ' } else { c })
         .collect();
     let fit = |suffix: &str| {
         let mut end = MAX_NAME_BYTES
@@ -1059,12 +1064,21 @@ port = 5004
 
     #[test]
     fn a_given_channel_name_with_a_control_character_is_refused() {
-        for bad in ["a\tb", "a\nb", "a\rb", "a\u{7f}b", "a\u{85}b"] {
+        for bad in [
+            "a\tb",
+            "a\nb",
+            "a\rb",
+            "a\u{7f}b",
+            "a\u{85}b",
+            "a\u{202e}b",
+            "a\u{200b}b",
+            "a\u{feff}b",
+        ] {
             let mut map = receive("Mix", 1, 2);
             map.names = Some(vec!["L".into(), bad.into()]);
             let error = receiving(vec![map]).check().unwrap_err();
             assert!(
-                error.to_string().contains("control character"),
+                error.to_string().contains("control or invisible character"),
                 "{bad:?}: {error}"
             );
         }
@@ -1112,5 +1126,10 @@ port = 5004
         let mapping = receiving(vec![receive("Mix\tA", 1, 2)]);
         assert_eq!(mapping.check(), Ok(()));
         assert_eq!(mapping.input_names()[0].1, "Mix A 1");
+        // And bidirectional overrides and invisible characters, which would
+        // make the name read otherwise than it is (paradiso_proto::text).
+        let mapping = receiving(vec![receive("Mix\u{202e}B\u{200b}C\u{2066}", 1, 2)]);
+        assert_eq!(mapping.check(), Ok(()));
+        assert_eq!(mapping.input_names()[0].1, "Mix B C 1");
     }
 }

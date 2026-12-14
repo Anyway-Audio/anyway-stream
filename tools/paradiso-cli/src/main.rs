@@ -682,7 +682,9 @@ fn start_browser(interface: Ipv4Addr, lookup: &Lookup) -> Result<Browser> {
 /// What `discover` prints for an event. Names from the network are shown
 /// escaped ([`paradiso::proto::text::shown`]): a stream whose name holds
 /// escapes is still selected with `--receive` by a plain part of its name,
-/// or by the escaped form printed here.
+/// or by the escaped form printed here. A text more than one stream
+/// contains is refused, the streams listed, unless one is named exactly;
+/// `NAME@ADDRESS` picks the sender ([`paradiso::browse::Browser::choose`]).
 fn discovery_line(event: &StreamEvent) -> String {
     match event {
         StreamEvent::Found {
@@ -729,8 +731,11 @@ fn find_stream(
     while !stopped() && local_now_ns() < until {
         browser.poll(&mut events)?;
         events.clear();
-        if let Some(found) = browser.find_described(text) {
-            return Ok(found);
+        // Exactly one, or an exact name; never the first of several.
+        match browser.choose(text) {
+            Ok(Some(found)) => return Ok(found),
+            Ok(None) => {}
+            Err(ambiguous) => return Err(ambiguous.to_string().into()),
         }
     }
     if let Some(left_out) = browser.left_out_named(text) {
