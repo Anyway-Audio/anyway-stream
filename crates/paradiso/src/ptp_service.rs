@@ -340,12 +340,11 @@ struct Shared {
 
 /// Messages a receiving thread discards, at most, when it drains its
 /// socket after a sleep: more than a socket holds of PTP at its rates.
-/// (Elsewhere than on Unix nothing is drained yet: see [`drain_queued`].)
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const DRAIN_LIMIT: u64 = 256;
 
 /// Discards what is queued on `socket` without waiting, up to
-/// `DRAIN_LIMIT` (on Unix); gives how many.
+/// `DRAIN_LIMIT` (Unix and Windows; elsewhere nothing); gives how many.
 fn drain_queued(socket: &UdpSocket) -> u64 {
     #[cfg(unix)]
     {
@@ -359,7 +358,11 @@ fn drain_queued(socket: &UdpSocket) -> u64 {
         }
         discarded
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        crate::windows::socket::drain_queued(socket, DRAIN_LIMIT)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = socket;
         0
