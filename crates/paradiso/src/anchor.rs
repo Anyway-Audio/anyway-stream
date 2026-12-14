@@ -734,13 +734,8 @@ pub(crate) const REQUEST_GAP_NS: i64 = 5_000_000_000;
 /// restart, and only from the sender's own address.
 pub(crate) const RESTART_WINDOW_NS: i64 = 60_000_000_000;
 
-/// How long without a packet taken a stream is taken to have stopped, and
-/// how recent refused packets must be to say the stream is refused.
+/// How long without a packet taken a stream is taken to have stopped.
 const STOPPED_NS: i64 = 1_000_000_000;
-
-/// How many packets refused in a row (wrong payload type or size), with
-/// none taken between, ask for the description again.
-const REFUSED_PACKETS: u64 = 8;
 
 /// Least time between two reports of the same kind of ignored
 /// announcement, and between two "still waiting" lines.
@@ -845,10 +840,6 @@ pub(crate) struct Reanchoring {
     /// been asked for since it was seen to have stopped.
     last_taken_ns: Option<i64>,
     stop_asked: bool,
-    /// The receiver's count of packets refused, as last heard; how many
-    /// of them came since the last packet taken.
-    rejected_total: u64,
-    rejected_run: u64,
     /// The check under way after a sleep, if one is.
     resume: Option<Resume>,
     ignored: Throttled,
@@ -873,8 +864,6 @@ impl Reanchoring {
             clock_said: false,
             last_taken_ns: None,
             stop_asked: false,
-            rejected_total: 0,
-            rejected_run: 0,
             resume: None,
             ignored: Throttled::default(),
             elsewhere: Throttled::default(),
@@ -911,36 +900,21 @@ impl Reanchoring {
         self.holding() || stopped
     }
 
-    /// The receiver's count of packets it refused (wrong payload type or
-    /// size), heard after each packet read. When they start to be refused
-    /// in a run, the description is asked for again (at most once in
-    /// [`REQUEST_GAP_NS`]), so that one in another format is at hand when
-    /// the stream is seen to have stopped.
-    pub(crate) fn rejected(&mut self, now_ns: i64, total: u64) -> Vec<Action> {
-        let mut actions = Vec::new();
-        if total > self.rejected_total {
-            let before = self.rejected_run;
-            self.rejected_run += total - self.rejected_total;
-            if before < REFUSED_PACKETS && self.rejected_run >= REFUSED_PACKETS {
-                self.request(now_ns, false, &mut actions);
-            }
-        }
-        self.rejected_total = total;
-        actions
-    }
-
     fn possible(&self, transit: Option<i32>) -> bool {
         transit.is_some_and(|t| self.watch.possible(t))
+    }
+
+    /// Whether the description may be asked for now, unforced.
+    fn request_due(&self, now_ns: i64) -> bool {
+        self.last_request_ns
+            .is_none_or(|at| now_ns - at >= REQUEST_GAP_NS)
     }
 
     fn request(&mut self, now_ns: i64, forced: bool, actions: &mut Vec<Action>) {
         if self.source == SourceKind::Fixed {
             return;
         }
-        let due = self
-            .last_request_ns
-            .is_none_or(|at| now_ns - at >= REQUEST_GAP_NS);
-        if forced || due {
+        if forced || self.request_due(now_ns) {
             self.last_request_ns = Some(now_ns);
             actions.push(Action::Request);
         }
@@ -1120,7 +1094,6 @@ impl Reanchoring {
         let mut actions = Vec::new();
         self.last_taken_ns = Some(now_ns);
         self.stop_asked = false;
-        self.rejected_run = 0;
         if sender.is_some() {
             self.sender = sender;
         }
@@ -1176,18 +1149,21 @@ impl Reanchoring {
         // A stream that stopped (none of its packets taken for a second)
         // may have changed format or address: the description is asked
         // for once, so that a repeat of one already heard is given again
-        // and can end the session.
+        // and can end the session. At most once in REQUEST_GAP_NS, so
+        // that a sender that keeps stopping is not asked every time: a
+        // stop too soon after the last request is asked about once due.
         // (Held, it is asked for once a minute anyway; after a sleep, the
         // check under way has its own time limit.)
         if !self.stop_asked
             && !self.holding()
             && self.resume.is_none()
+            && self.request_due(now_ns)
             && self
                 .last_taken_ns
                 .is_some_and(|at| now_ns - at >= STOPPED_NS)
         {
             self.stop_asked = true;
-            self.request(now_ns, true, &mut actions);
+            self.request(now_ns, false, &mut actions);
         }
         // No packet to check by after a sleep: playing again (or held, as
         // before it), the packets judged as ever from here.
@@ -1796,29 +1772,23 @@ mod tests {
                 what: "channels 2 → 8".to_string()
             }]
         );
-        // Its packets now refused, as they would be in another format:
-        // asked for once; refused alone is not enough (anyone can send
-        // packets that are), but none taken for a second ends it.
-        let mut asked = Vec::new();
-        for (k, at) in (30_000..31_000).enumerate() {
-            asked.extend(r.rejected(at * MS, k as u64 + 1));
-        }
-        assert_eq!(asked, [Action::Request]);
+        // Its packets now refused, as they would be in another format,
+        // so none taken: still ignored before a second has passed; then
+        // the stream has stopped, the description is asked for once, and
+        // it ends.
+        assert!(r.tick(30_900 * MS, &mut events).is_empty());
         let actions = r.described(30_900 * MS, Some(SENDER), Ok(wider.clone()), &mut events);
         assert!(actions.is_empty(), "{actions:?}");
+        assert_eq!(r.tick(31_000 * MS, &mut events), [Action::Request]);
         let actions = r.described(31_000 * MS, Some(SENDER), Ok(wider.clone()), &mut events);
         assert!(
             matches!(actions.as_slice(), [Action::End(reason)] if reason.contains("channels 2 → 8")),
             "{actions:?}"
         );
-        // A few refused among packets still taken are not enough.
+        // Packets still taken (whatever else is refused among them): not
+        // enough.
         let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
-        for at in 0..2_000 {
-            r.packet(at * MS, Some(53), 0, Some(SENDER), &mut events);
-            if at % 10 == 0 {
-                r.rejected(at * MS, at as u64 / 10 + 1);
-            }
-        }
+        run(&mut r, 0, 2_000, Some(53), 0, &mut events);
         let actions = r.described(2_000 * MS, Some(SENDER), Ok(wider.clone()), &mut events);
         assert!(actions.is_empty(), "{actions:?}");
         // A stream that stopped: the description asked for once, and it
@@ -1835,19 +1805,41 @@ mod tests {
         );
     }
 
+    /// A sender that stops for a second every two: its description is
+    /// asked for at most once in [`REQUEST_GAP_NS`], however often it
+    /// stops, and a stop not asked about for that is asked about once due.
+    #[test]
+    fn a_sender_that_keeps_stopping_is_asked_for_its_description_at_most_once_in_the_gap() {
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        let mut events = Vec::new();
+        let mut asked = Vec::new();
+        for stop in 0..3 {
+            let from = stop * 2_000;
+            asked.extend(run(&mut r, from, 1_000, Some(53), 0, &mut events));
+            for at in (from + 1_000..=from + 2_000).step_by(100) {
+                for action in r.tick(at * MS, &mut events) {
+                    asked.push(action);
+                }
+            }
+        }
+        // Three stops in 6 s, the first asked about at 2 s.
+        assert_eq!(asked, [Action::Request], "{events:?}");
+        // The third, still stopped, once 5 s have passed since: asked once.
+        assert_eq!(r.tick(7_000 * MS, &mut events), [Action::Request]);
+        assert!(r.tick(8_000 * MS, &mut events).is_empty());
+        assert!(r.tick(20_000 * MS, &mut events).is_empty());
+    }
+
     /// The reviewer's second case: the receiver refuses a packet of the
-    /// wrong payload type or size before it looks at who sent it, so 8
-    /// refused in a row can come from anyone, between two of the sender's.
-    /// A forged format change after them is said and ignored.
+    /// wrong payload type or size before it looks at who sent it, so a
+    /// run of refused packets can come from anyone, between two of the
+    /// sender's. They are not told here at all: a forged format change
+    /// while the sender's own packets are taken is said and ignored.
     #[test]
     fn a_burst_of_refused_packets_from_anyone_lets_no_forged_format_end_the_stream() {
         let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
         let mut events = Vec::new();
         run(&mut r, 0, 1_000, Some(53), 0, &mut events);
-        // 8 foreign packets refused, all at once, then the sender's next.
-        for k in 1..=8 {
-            r.rejected(1_000 * MS, k);
-        }
         events.clear();
         let mut l16 = stream(1000);
         l16.encoding = Encoding::L16;

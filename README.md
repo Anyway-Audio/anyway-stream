@@ -105,7 +105,9 @@ meaning):
   is not, but only when the stream is seen to fail the old one: held, or
   stopped for a second (as when every packet is refused, another payload
   type or size, or goes to another address; refused packets alone are no
-  sign, as anyone can send them). Otherwise a change is said, at most once a minute, and ignored,
+  sign, as anyone can send them); a stream seen to stop has its
+  description asked for again, at most once in 5 s however often it
+  stops. Otherwise a change is said, at most once a minute, and ignored,
   so that no forged announcement, even after a forged restart, can stop
   or shift a stream that plays well. One that names another kind of
   reference clock (a device not yet locked after a reboot) is waited

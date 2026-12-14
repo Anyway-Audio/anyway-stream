@@ -360,7 +360,9 @@ impl ReceiveSession {
             }
             _ => None,
         };
-        Self::launch(interface, stream, timed_by, timing, options, source, only_from)
+        Self::launch(
+            interface, stream, timed_by, timing, options, source, only_from,
+        )
     }
 
     /// Receives a stream timed by `clock`, taken to be the PTP clock the
@@ -610,7 +612,9 @@ impl ReceiveSession {
                             // Left out for its source (see `start_from`).
                             Ok((_, addressing))
                                 if only_from.is_some_and(|wanted| {
-                                    addressing.source.is_none_or(|source| *source.ip() != wanted)
+                                    addressing
+                                        .source
+                                        .is_none_or(|source| *source.ip() != wanted)
                                 }) =>
                             {
                                 foreign.fetch_add(1, Ordering::Relaxed);
@@ -643,21 +647,18 @@ impl ReceiveSession {
                             .clock()
                             .filter(|_| clocked)
                             .map(|model| media.timestamp_at(model.ptp_ns(arrival)));
-                        let (taken, restarted, rejected) = {
+                        let (taken, restarted) = {
                             let mut receiver = recover(&receiver);
                             let before = receiver.counts();
                             let taken = receiver.push(&buf[..length], arrival, arrival_timestamp);
                             let after = receiver.counts();
-                            (taken, restarts_between(&before, &after), after.rejected)
+                            (taken, restarts_between(&before, &after))
                         };
                         if matches!(taken, Ok(Some(_))) {
                             last_packet.store(arrival, Ordering::Relaxed);
                         }
                         if let Some(reanchoring) = &mut reanchoring {
-                            // Packets refused (another payload type or
-                            // size): the one sign, with a stop, that a
-                            // description in another format is real.
-                            let mut actions = reanchoring.rejected(arrival, rejected);
+                            let mut actions = Vec::new();
                             for kind in restarted {
                                 actions.extend(reanchoring.restarted(arrival, kind, &mut noticed));
                             }
