@@ -26,6 +26,23 @@ impl fmt::Display for SdpError {
 
 impl std::error::Error for SdpError {}
 
+/// The most media sections a description may have. AES67 sessions have
+/// one, or two for a redundant pair (ST 2022-7); RAVENNA allows a few
+/// more. Each becomes a [`StreamInfo`] holding a copy of the session's
+/// name, so this, with [`MAX_NAME_LEN`], bounds what one description from
+/// the network can make: a description with more is refused.
+pub const MAX_MEDIA: usize = 16;
+/// The longest session name (`s=`) taken, in bytes. Names devices give
+/// are tens of bytes (Dante's at most 31); a description with a longer one
+/// is refused.
+pub const MAX_NAME_LEN: usize = 1024;
+/// The highest sample rate a stream may state. Receivers size their
+/// buffers by the rate (a second or half a second of audio), so an absurd
+/// rate from the network must not reach them: a stream stating more is not
+/// offered ([`Sdp::streams`] leaves it out). AES67 uses 44.1, 48 and
+/// 96 kHz; 192 kHz is the highest rate in common use.
+pub const MAX_SAMPLE_RATE: u32 = 192_000;
+
 fn err<T>(message: impl Into<String>) -> Result<T, SdpError> {
     Err(SdpError(message.into()))
 }
@@ -131,7 +148,15 @@ impl Sdp {
                         address: f[5].to_string(),
                     });
                 }
-                "s" => name = value.to_string(),
+                "s" => {
+                    if value.len() > MAX_NAME_LEN {
+                        return err(format!(
+                            "session name of {} bytes, more than {MAX_NAME_LEN}",
+                            value.len()
+                        ));
+                    }
+                    name = value.to_string()
+                }
                 "i" => match media.last_mut() {
                     Some(m) => m.info = Some(value.to_string()),
                     None => info = Some(value.to_string()),
@@ -144,6 +169,9 @@ impl Sdp {
                     }
                 }
                 "m" => {
+                    if media.len() >= MAX_MEDIA {
+                        return err(format!("more than {MAX_MEDIA} media sections"));
+                    }
                     let f: Vec<&str> = value.split_whitespace().collect();
                     if f.len() < 4 {
                         return err(format!("media line too short: `{value}`"));
@@ -198,7 +226,8 @@ impl Sdp {
     }
 
     /// The audio streams this description offers that use an encoding this
-    /// crate handles. Other media sections are skipped.
+    /// crate handles. Other media sections are skipped, as are streams of
+    /// no channels or of a rate of 0 or above [`MAX_SAMPLE_RATE`].
     pub fn streams(&self) -> Vec<StreamInfo> {
         self.media.iter().filter_map(|m| self.stream(m)).collect()
     }
@@ -227,15 +256,17 @@ impl Sdp {
             Some(c) => c.parse().ok()?,
             None => 1,
         };
-        if sample_rate == 0 || channels == 0 {
+        if sample_rate == 0 || sample_rate > MAX_SAMPLE_RATE || channels == 0 {
             return None;
         }
 
+        // A packet time of no frames, or of more than a second, is not
+        // believed: 1 ms is taken instead.
         let frames_per_packet = attribute("ptime")
             .and_then(|p| p.trim().parse::<f64>().ok())
             .map(|ms| (ms * sample_rate as f64 / 1000.0).round() as u32)
-            .filter(|&frames| frames > 0)
-            .unwrap_or(sample_rate / 1000);
+            .filter(|&frames| frames > 0 && frames <= sample_rate)
+            .unwrap_or((sample_rate / 1000).max(1));
 
         let connection = media.connection.or(self.connection)?;
         let ref_clock = attribute("ts-refclk")

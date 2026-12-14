@@ -89,7 +89,9 @@ impl Response {
             None => 0,
         };
         let body_start = head_end + 4;
-        let Some(body) = buf.get(body_start..body_start + length) else {
+        // A length no buffer could hold is not waited for.
+        let body_end = body_start.checked_add(length).ok_or(RtspError::Malformed)?;
+        let Some(body) = buf.get(body_start..body_end) else {
             return Ok(None);
         };
         Ok(Some((
@@ -97,7 +99,7 @@ impl Response {
                 body: body.to_vec(),
                 ..response
             },
-            body_start + length,
+            body_end,
         )))
     }
 
