@@ -71,7 +71,14 @@ fn a_bridge_in_memory_refuses_a_policy_that_would_start_ptp() {
     let mut ptp = config();
     ptp.policy = ClockPolicy::ptp_or_mac(None);
     let refused = owned.start_in_memory(ptp, FakeNet::new(&card));
-    assert!(matches!(refused, Err(BridgeError::Ptp(_))));
+    assert_eq!(
+        refused.err(),
+        Some(BridgeError::Ptp(
+            "a network in memory has no PTP service: start on ClockPolicy::Mac, the only policy \
+             whose sends open in memory (or on ClockPolicy::StreamClock, with no sends)"
+                .into()
+        ))
+    );
     // Nothing left holding the card.
     assert_eq!(card.dropped(), (true, false));
 }

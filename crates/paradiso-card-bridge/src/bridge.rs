@@ -60,12 +60,10 @@ const PASS_NS: i64 = 50_000_000;
 pub(crate) const RESIZE_NS: i64 = 5_000_000_000;
 
 /// How long a host's request whose answer never came waits for the main
-/// thread to end or to publish what stopped it (a short wait in tests).
-const ASK_WAIT: Duration = if cfg!(test) {
-    Duration::from_millis(200)
-} else {
-    Duration::from_secs(5)
-};
+/// thread to end or to publish what stopped it (kept in
+/// [`Shared::ask_wait_ns`], where a test that wants the time-out sets it
+/// shorter).
+pub(crate) const ASK_WAIT_NS: i64 = 5_000_000_000;
 
 /// Opens one send of the card's outputs (checked: [`send_outputs`], on a
 /// card of `most` outputs), in the order `spec.outputs` names them, on
@@ -549,9 +547,14 @@ impl<H: CardHost> Owned<H> {
     /// `config.interface`: no socket is opened and nothing is sent, and
     /// the bridge's own threads run as on a real network (feature
     /// `test-support`, outside the crate's stability promise; mostly with
-    /// a [`FakeHost`](crate::fake::FakeHost)). There is no PTP service in
-    /// memory: a policy that would start one is refused
-    /// ([`BridgeError::Ptp`]); [`ClockPolicy::Mac`] opens sends at once.
+    /// a [`FakeHost`](crate::fake::FakeHost)). The network reports
+    /// `config.interface` as its own, and no address is looked for on this
+    /// machine. There is no PTP service in memory: a policy that would
+    /// start one is refused ([`BridgeError::Ptp`]). Only
+    /// [`ClockPolicy::Mac`] gives working sends (opened at once);
+    /// under [`ClockPolicy::StreamClock`] a send waits for ever
+    /// ([`Waiting::NoClock`](crate::Waiting::NoClock)), since no stream
+    /// is ever found in memory.
     pub fn start_in_memory(
         self,
         config: BridgeConfig,
@@ -559,9 +562,12 @@ impl<H: CardHost> Owned<H> {
     ) -> Result<Bridge<H>, BridgeError> {
         if ptp_to_start(config.policy).is_some() {
             return Err(BridgeError::Ptp(
-                "a network in memory has no PTP service: start on ClockPolicy::Mac or ClockPolicy::StreamClock".into(),
+                "a network in memory has no PTP service: start on ClockPolicy::Mac, the only policy \
+                 whose sends open in memory (or on ClockPolicy::StreamClock, with no sends)"
+                    .into(),
             ));
         }
+        net.set_interface(config.interface);
         self.start_on(config, || true, |_, _| net)
     }
 }
@@ -656,8 +662,9 @@ impl<H: CardHost> Bridge<H> {
         }
         // The main thread has ended, or is ending: one that panicked drops
         // the request before its failsafe records the failure. Waited for,
-        // up to ASK_WAIT, until it has ended or what stopped it is published.
-        let give_up = Instant::now() + ASK_WAIT;
+        // up to ASK_WAIT_NS, until it has ended or what stopped it is published.
+        let wait = self.shared.ask_wait_ns.load(Ordering::Relaxed).max(0) as u64;
+        let give_up = Instant::now() + Duration::from_nanos(wait);
         while Instant::now() < give_up {
             let ended = self.main.as_ref().is_none_or(JoinHandle::is_finished);
             let told = {
@@ -853,17 +860,19 @@ impl<H: CardHost> Bridge<H> {
         // would keep the card (and its sends announced) until the process
         // ends.
         let engine_failed = stop_engine(&self.shared, &self.engine);
-        match joined {
-            Ok(result) if !engine_failed => result,
-            _ => {
-                let mut published = lock(&self.published);
-                record_failure(&mut published, BridgeThread::Main);
-                Err(BridgeError::Stopped {
-                    why: published.state.stopped,
-                    failed: Some(BridgeThread::Main),
-                })
-            }
-        }
+        // The thread that failed: the main thread if it unwound, else the
+        // real-time thread found failed here. (One recorded before is kept.)
+        let failed = match joined {
+            Ok(result) if !engine_failed => return result,
+            Ok(_) => BridgeThread::RealTime,
+            Err(_) => BridgeThread::Main,
+        };
+        let mut published = lock(&self.published);
+        record_failure(&mut published, failed);
+        Err(BridgeError::Stopped {
+            why: published.state.stopped,
+            failed: published.failed,
+        })
     }
 }
 
@@ -1475,10 +1484,13 @@ mod tests {
         };
         let (requests, from_host) = mpsc::channel::<Request>();
         drop(from_host);
+        // A short wait: this test wants the time-out.
+        let shared = Arc::new(Shared::new(Capacity::default()));
+        shared.ask_wait_ns.store(200_000_000, Ordering::Relaxed);
         let bridge = Bridge::<FakeHost> {
             requests,
             published: Arc::new(Mutex::new(Published::default())),
-            shared: Arc::new(Shared::new(Capacity::default())),
+            shared,
             engine: Arc::new(Mutex::new(None)),
             main: Some(main),
             ptp: None,
@@ -1983,6 +1995,56 @@ mod tests {
         net.fail_opens(None);
         let open = send_state_when(&bridge, again, "the send opened", |send| send.open);
         assert_eq!(open.waiting, None);
+        assert_eq!(bridge.stop(), Ok(()));
+    }
+
+    #[test]
+    fn a_real_time_thread_found_failed_as_the_bridge_ends_is_named_not_the_main_thread() {
+        // A main thread that ended cleanly, and a real-time thread that
+        // had unwound: the end path finds the failure, and names it.
+        let main = std::thread::spawn(|| Ok(()));
+        let real_time = std::thread::spawn(|| std::panic::resume_unwind(Box::new(())));
+        while !real_time.is_finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (requests, from_host) = mpsc::channel::<Request>();
+        drop(from_host);
+        let bridge = Bridge::<FakeHost> {
+            requests,
+            published: Arc::new(Mutex::new(Published::default())),
+            shared: Arc::new(Shared::new(Capacity::default())),
+            engine: Arc::new(Mutex::new(Some(Box::new(real_time)))),
+            main: Some(main),
+            ptp: None,
+            started_on: CardClock::Mac,
+            card: PhantomData,
+        };
+        assert_eq!(
+            bridge.stop(),
+            Err(BridgeError::Stopped {
+                why: Some(Stopped::Failed),
+                failed: Some(BridgeThread::RealTime),
+            })
+        );
+    }
+
+    #[test]
+    fn a_request_waits_as_long_under_test_as_elsewhere_unless_a_test_shortens_it() {
+        let shared = Shared::new(Capacity::default());
+        assert_eq!(shared.ask_wait_ns.load(Ordering::Relaxed), 5_000_000_000);
+    }
+
+    #[test]
+    fn a_network_in_memory_reports_the_interface_the_bridge_was_given() {
+        let (host, card) = FakeHost::new();
+        let interface = Ipv4Addr::new(192, 0, 2, 77);
+        let config = BridgeConfig::new(interface, ClockPolicy::Mac, Capacity::new(1, 1).unwrap());
+        let bridge = Owned::new(host)
+            .start_in_memory(config, FakeNet::new(&card))
+            .unwrap();
+        let id = bridge.add_send(SendSpec::new("Desk", vec![0, 1])).unwrap();
+        let described = bridge.send_description(id).expect("opened at once");
+        assert_eq!(described.origin, interface);
         assert_eq!(bridge.stop(), Ok(()));
     }
 

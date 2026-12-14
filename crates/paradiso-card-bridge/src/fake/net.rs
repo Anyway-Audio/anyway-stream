@@ -46,7 +46,9 @@ use crate::state::SendSpec;
 /// - No streams: none is ever found, and a feed given a description does
 ///   not start (it stays silent, as one whose stream cannot be joined).
 /// - No packets, no announcements, no sockets: a send's description is
-///   made up from its name (on 239.69.0.1).
+///   made up from its name (on 239.69.0.1, from the interface the bridge
+///   was started on, `BridgeConfig::interface`, which it reports as its
+///   own).
 ///
 /// Clones are the same network. Outside the crate's stability promise, as
 /// all of [`crate::fake`].
@@ -65,6 +67,8 @@ struct NetShared {
     fail_sends: AtomicBool,
     /// The bridge's tests' switch: each send opened fails, in these words.
     fail_opens: Mutex<Option<String>>,
+    /// The interface the bridge was started on (`BridgeConfig::interface`).
+    interface: Mutex<Ipv4Addr>,
 }
 
 impl fmt::Debug for FakeNet {
@@ -85,6 +89,7 @@ impl FakeNet {
                 fail_descriptions: AtomicBool::new(false),
                 fail_sends: AtomicBool::new(false),
                 fail_opens: Mutex::new(None),
+                interface: Mutex::new(Ipv4Addr::new(192, 0, 2, 1)),
             }),
         }
     }
@@ -114,6 +119,16 @@ impl FakeNet {
     #[cfg(test)]
     pub(crate) fn fail_sends(&self) {
         self.shared.fail_sends.store(true, Ordering::Relaxed);
+    }
+
+    /// The interface it reports from now on: the one the bridge is
+    /// started on ([`Owned::start_in_memory`](crate::Owned::start_in_memory)).
+    pub(crate) fn set_interface(&self, interface: Ipv4Addr) {
+        *self
+            .shared
+            .interface
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = interface;
     }
 
     /// From now on each send opened fails with `error` (none: opens again).
@@ -217,7 +232,11 @@ impl Network for FakeNet {
     type Send = FakeSend;
 
     fn interface(&self) -> Ipv4Addr {
-        Ipv4Addr::new(192, 0, 2, 1)
+        *self
+            .shared
+            .interface
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
     fn has_ptp(&self) -> bool {
         false
@@ -274,7 +293,9 @@ impl Network for FakeNet {
             next_ns: None,
             left: false,
         };
-        Ok((send, stream(&spec.name)))
+        let mut description = stream(&spec.name);
+        description.origin = Network::interface(self);
+        Ok((send, description))
     }
 }
 

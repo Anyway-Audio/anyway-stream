@@ -367,6 +367,11 @@ pub(crate) struct Shared {
     /// resize to land, in nanoseconds (the bridge's `RESIZE_NS`; only a
     /// test that wants the time-out sets it shorter).
     pub(crate) resize_wait_ns: AtomicI64,
+    /// Not the real-time thread's: how long a host's request whose answer
+    /// never came waits for the main thread to end or to publish what
+    /// stopped it, in nanoseconds (the bridge's `ASK_WAIT_NS`; only a test
+    /// that wants the time-out sets it shorter).
+    pub(crate) ask_wait_ns: AtomicI64,
 }
 
 impl Shared {
@@ -396,6 +401,7 @@ impl Shared {
             reattaches: AtomicU64::new(0),
             output_lag: AtomicU32::new(0),
             resize_wait_ns: AtomicI64::new(crate::bridge::RESIZE_NS),
+            ask_wait_ns: AtomicI64::new(crate::bridge::ASK_WAIT_NS),
         }
     }
 
@@ -3208,7 +3214,14 @@ mod tests {
         use paradiso::send_session::SendConfig;
         use std::io::ErrorKind;
         use std::net::{Ipv4Addr, UdpSocket};
-        let lo = Ipv4Addr::LOCALHOST;
+        // The interface `PARADISO_TEST_INTERFACE` names, as the library's
+        // own socket tests take it; else loopback.
+        let lo = match std::env::var("PARADISO_TEST_INTERFACE") {
+            Ok(text) => text.parse::<Ipv4Addr>().unwrap_or_else(|_| {
+                panic!("PARADISO_TEST_INTERFACE must be an IPv4 address, not {text:?}")
+            }),
+            Err(_) => Ipv4Addr::LOCALHOST,
+        };
         let group = Ipv4Addr::new(239, 69, 0, 1);
         let receiver = net::open_receiver(group, 0, lo, true).unwrap();
         let port = receiver.local_addr().unwrap().port();
