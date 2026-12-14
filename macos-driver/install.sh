@@ -25,10 +25,13 @@
 # folder before step 1 but this script itself (install.sh is read from
 # there by whoever runs it), and it refuses unless this script, its folder,
 # the build folder and the bundle are owned by that user or by root, are
-# not writable by group or other and have no access list: otherwise another
-# user could change them between those checks and root's copy (see
-# checkout_ok for what this does not cover). When it runs as root with
-# no SUDO_UID (a root shell), they are made as root. Either way root reads the bundle once in
+# not writable by group or other, have no access list and are not symbolic
+# links, and no folder above them can be written by group or other (unless
+# sticky): otherwise another user could change or swap them between those
+# checks and root's copy (checkout_checks; the early checks look through
+# the inside of the bundle the same way). When it runs as root with
+# no SUDO_UID (a root shell), they are made as root, and the same check is
+# made against the owner of this script's folder. Either way root reads the bundle once in
 # step 1, to copy it (cp -RX copies a symbolic link or a special file as
 # such, without following or reading it), and what counts is the checks of
 # that copy.
@@ -93,7 +96,8 @@
 #   /Library/Audio/Plug-Ins/.Paradiso.driver.previous.old (the copy it replaces, for a moment)
 #   /Library/Audio/Plug-Ins/Paradiso.driver.put-back.sh   (the put-back command, as a file)
 #   /Library/Audio/Plug-Ins/.Paradiso.driver.put-back.sh.new (that file, in the making)
-# (the file is written whenever a saved copy is there at the end, and the
+# (the file is written whenever a saved copy is there at the end, and
+# removed when none is; the
 # command printed is then: sudo /bin/sh that-file; if it cannot be written
 # the whole command is printed as one line instead)
 # and the put-back command writes
@@ -138,8 +142,9 @@
 # PARADISO_TEST_ONLY=owner-ok (judge PARADISO_TEST_OWNERS, "OWNER-UID
 # SUDO-UID", as the owner of the checkout and the user who ran sudo),
 # PARADISO_TEST_ONLY=checkout-ok (judge PARADISO_TEST_DIR as a part of the
-# checkout, the user who ran sudo being PARADISO_TEST_EXPECT_UID) or
-# PARADISO_TEST_ONLY=here (print this script's folder).
+# checkout, the user who ran sudo being PARADISO_TEST_EXPECT_UID),
+# PARADISO_TEST_ONLY=checkout-checks (run the whole check of the checkout,
+# the same way) or PARADISO_TEST_ONLY=here (print this script's folder).
 # Without --sandbox none of this changes anything.
 #
 # install.sh --early-checks BUNDLE runs only the early checks of BUNDLE and
@@ -425,8 +430,8 @@ owner_ok() {
 # another user could change this script or the bundle between the checks
 # made as the user and root's copy. Says why on stderr and fails. These are
 # the owner, mode and access list as the system reports them: on a volume
-# mounted to ignore ownership they say little, and the folders above the
-# checkout are not looked at.
+# mounted to ignore ownership they say little. The folders above are
+# parent_ok's.
 checkout_ok() {
     if ! C_INFO="$(/usr/bin/stat -f '%u %Lp' "$1" 2>/dev/null)"; then
         echo "could not read the owner and mode of $1: refusing to install; nothing changed" >&2
@@ -454,6 +459,65 @@ checkout_ok() {
     fi
 }
 
+# Succeeds if $1, a folder above the checkout, cannot be used by another
+# user to swap what is below it: not writable by group or other, or sticky
+# (in a sticky folder only an entry's owner can rename or remove it).
+# Access lists are not looked at here: macOS puts one on the folders of a
+# home folder.
+parent_ok() {
+    if ! P_MODE="$(/usr/bin/stat -f '%p' "$1" 2>/dev/null)"; then
+        echo "could not read the mode of $1, a folder above the checkout: refusing to install; nothing changed" >&2
+        return 1
+    fi
+    case "$P_MODE" in
+        '' | *[!0-7]*)
+            echo "could not read the mode of $1, a folder above the checkout: refusing to install; nothing changed" >&2
+            return 1
+            ;;
+    esac
+    if [ $((0$P_MODE & 022)) -ne 0 ] && [ $((0$P_MODE & 01000)) -eq 0 ]; then
+        echo "$1, a folder above the checkout, can be written by its group or by everyone and is not sticky: another user could swap what gets installed; refusing to install; nothing changed" >&2
+        return 1
+    fi
+}
+
+# The whole check of the checkout for a run as root, $1 being the uid of
+# the user who ran sudo (or, in a root shell, the owner of this script's
+# folder): this script is not a symbolic link, nor are the build folder
+# and the bundle; this script, its folder, the build folder and the bundle
+# pass checkout_ok; and every folder above them, up to /, passes
+# parent_ok. (What is inside the bundle is looked through by the early
+# checks. With no bundle built, they say so.)
+checkout_checks() {
+    BUILD_DIR="$(/usr/bin/dirname "$SRC")"
+    for F in "$SELF" "$BUILD_DIR" "$SRC"; do
+        if [ -L "$F" ]; then
+            echo "$F is a symbolic link: refusing to install; nothing changed" >&2
+            return 1
+        fi
+    done
+    for F in "$HERE" "$SELF" "$BUILD_DIR" "$SRC"; do
+        if [ "$F" = "$HERE" ] || [ "$F" = "$SELF" ] || [ -e "$F" ]; then
+            checkout_ok "$F" "$1" || return 1
+        fi
+    done
+    for F in "$HERE" "$BUILD_DIR"; do
+        if [ ! -e "$F" ]; then
+            continue
+        fi
+        while [ "$F" != / ]; do
+            F="$(/usr/bin/dirname "$F")"
+            parent_ok "$F" || return 1
+        done
+    done
+}
+
+if [ "$TEST_ONLY" = checkout-checks ]; then
+    if checkout_checks "$TEST_EXPECT_UID"; then
+        exit 0
+    fi
+    exit 1
+fi
 if [ "$TEST_ONLY" = here ]; then
     echo "$HERE"
     exit 0
@@ -596,6 +660,25 @@ early_checks() {
         echo "$LINKS" >&2
         exit 1
     fi
+    # Anything in the bundle that another user can write (group or other
+    # write, an access list, or an owner other than the bundle's own or
+    # root) could be swapped between these checks and root's copy.
+    SRC_UID="$(/usr/bin/stat -f '%u' "$SRC" 2>/dev/null)" || SRC_UID=
+    case "$SRC_UID" in
+        '' | *[!0-9]*)
+            echo "could not read the owner of $SRC: refusing to install it" >&2
+            exit 1
+            ;;
+    esac
+    if ! LOOSE="$(/usr/bin/find "$SRC" \( -acl -o -perm -0020 -o -perm -0002 -o ! \( -user "$SRC_UID" -o -user 0 \) \) -print)"; then
+        echo "could not look through all of $SRC for what other users can write: refusing to install it" >&2
+        exit 1
+    fi
+    if [ -n "$LOOSE" ]; then
+        echo "$SRC holds files or folders with an access list, group or other write, or another owner than the bundle's: another user could change what gets installed; refusing to install it; run $HERE/build.sh" >&2
+        echo "$LOOSE" >&2
+        exit 1
+    fi
     # A bundle build.sh refused, or one assembled some other way, must not
     # replace a working driver. (These checks on the source are for a clear
     # answer without root; what counts is the same checks on the root-owned
@@ -691,19 +774,22 @@ case "$HOW" in
     "as uid "*)
         DROP_UID="${HOW#as uid }"
         # This script, its folder, the build folder and the bundle are
-        # that user's or root's, and no one else can write to them. (With
-        # no bundle built, the early checks say so.)
-        for F in "$HERE" "$SELF" "$HERE/build" "$SRC"; do
-            if [ "$F" = "$HERE" ] || [ "$F" = "$SELF" ] || [ -e "$F" ]; then
-                checkout_ok "$F" "$DROP_UID" || exit 1
-            fi
-        done
+        # that user's or root's, and no one else can write to them or
+        # swap them.
+        checkout_checks "$DROP_UID" || exit 1
         echo "checking $SRC as the user who ran sudo (uid $DROP_UID)"
         # sudo resets the environment; every path here is absolute.
         if ! TREE_SUM="$(/usr/bin/sudo -n -u "#$DROP_UID" -- /bin/sh "$SELF" --early-checks "$SRC")"; then
             echo "the checks of $SRC, run as uid $DROP_UID, refused it or could not be run: refusing to install; nothing changed" >&2
             exit 1
         fi
+        ;;
+    "as root")
+        # A root shell, with no user to compare with: the same check,
+        # against the owner of this script's folder.
+        HERE_UID="$(/usr/bin/stat -f '%u' "$HERE" 2>/dev/null)" || HERE_UID=
+        checkout_checks "$HERE_UID" || exit 1
+        TREE_SUM="$(early_checks "$SRC")" || exit 1
         ;;
     *)
         TREE_SUM="$(early_checks "$SRC")" || exit 1
@@ -989,4 +1075,8 @@ if [ -d "$SAVED" ]; then
     write_put_back
     echo "the saved copy is $SAVED (binary SHA-256 $(sha "$SAVED/Contents/MacOS/Paradiso")); to put it back:"
     echo "  $HOW_BACK"
+elif [ -f "$PUTBACK_SH" ] && [ ! -L "$PUTBACK_SH" ]; then
+    # No saved copy: a put-back file left from before has nothing to put
+    # back.
+    /bin/rm -f "$PUTBACK_SH" || echo "WARNING: there is no saved copy, but $PUTBACK_SH (the command that put one back) could not be removed; remove it: sudo /bin/rm -f $PUTBACK_SH" >&2
 fi

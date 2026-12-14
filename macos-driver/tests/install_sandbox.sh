@@ -363,11 +363,13 @@ add_extras() {
     /usr/bin/xattr -w com.example.test 1 "$1/Contents/MacOS/Paradiso"
     /bin/chmod u+s "$1/Contents/MacOS/Paradiso"
 }
-# h1: a source bundle with an ACL, an extended attribute and a setuid bit
-# is installed with none of them, and still verifies.
+# h1: a source bundle with an extended attribute and a setuid bit is
+# installed with neither, and still verifies. (One with an ACL is refused
+# by the early checks: n1.)
 new_sandbox h1-source A B C
-add_extras "$S/build/Paradiso.driver"
-check "h1 the source carries all three (the test's own check)" sh -c '[ -n "$1" ]' - "$(extras "$S/build/Paradiso.driver")"
+/usr/bin/xattr -w com.example.test 1 "$S/build/Paradiso.driver/Contents/MacOS/Paradiso"
+/bin/chmod u+s "$S/build/Paradiso.driver/Contents/MacOS/Paradiso"
+check "h1 the source carries both (the test's own check)" sh -c '[ -n "$1" ]' - "$(extras "$S/build/Paradiso.driver")"
 run_install
 check "h1 source with extras: installed" ok
 check "h1 source with extras: the driver carries none of them" no_extras "$P/HAL/Paradiso.driver"
@@ -694,6 +696,66 @@ check "m9 run through a symbolic link: the script's folder is the real one" sh -
 # The file m1 wrote holds the trap before the renames (the real body).
 check "m7 the written put-back file ignores the signals before its renames" sh -c '/usr/bin/grep -F -e "trap \"\" INT TERM HUP PIPE; if [ -e " "$1" >/dev/null' - "$BASE/m1/Plug-Ins/$PBF"
 check "m7 the written put-back file's last message cannot fail it" sh -c '/usr/bin/tail -n 1 "$1" | /usr/bin/grep -e "\" || true\$" >/dev/null' - "$BASE/m1/Plug-Ins/$PBF"
+
+echo "== n: the whole checkout check, the bundle's insides, a stale put-back file"
+# 1. Something inside the bundle that group or other can write, or with an
+# access list: the early checks refuse it.
+new_sandbox n1 - B C
+/bin/chmod 664 "$S/build/Paradiso.driver/Contents/Info.plist"
+run_install
+check "n1 a group-writable file inside the bundle: refused" failed
+check "n1 a group-writable file inside the bundle: says what and where" said "group or other write"
+check "n1 a group-writable file inside the bundle: names the file" said "Contents/Info.plist"
+check "n1 a group-writable file inside the bundle: installed is still B" is "$P/HAL/Paradiso.driver" B
+new_sandbox n1-acl - B C
+/bin/chmod +a "everyone allow write" "$S/build/Paradiso.driver/Contents/MacOS/Paradiso"
+run_install
+check "n1 an access list inside the bundle: refused" failed
+check "n1 an access list inside the bundle: installed is still B" is "$P/HAL/Paradiso.driver" B
+# 2. The whole check as the installer runs it through sudo
+# (PARADISO_TEST_ONLY=checkout-checks, the user who ran sudo being
+# PARADISO_TEST_EXPECT_UID), on the sandbox's own build folder and bundle.
+checkout_checks() { run_install PARADISO_TEST_ONLY=checkout-checks PARADISO_TEST_EXPECT_UID="$1"; }
+new_sandbox n2 - - C
+checkout_checks "$ME"
+check "n2 an ordinary checkout: accepted" ok
+checkout_checks $((ME + 1))
+check "n2 sudo by another user: refused" failed
+/bin/chmod 775 "$S/build"
+checkout_checks "$ME"
+check "n2 a group-writable build folder: refused" failed
+check "n2 a group-writable build folder: says so" said "$S/build can be written by its group or by everyone"
+/bin/chmod 755 "$S/build"
+/bin/chmod 777 "$S"
+checkout_checks "$ME"
+check "n2 a folder above the bundle that everyone can write: refused" failed
+check "n2 a folder above the bundle that everyone can write: says so" said "$S, a folder above"
+/bin/chmod 1777 "$S"
+checkout_checks "$ME"
+check "n2 the same folder with the sticky bit: accepted" ok
+/bin/chmod 755 "$S"
+/bin/mv "$S/build" "$S/real-build"
+/bin/ln -s "$S/real-build" "$S/build"
+checkout_checks "$ME"
+check "n2 a symbolic link at the build folder: refused" failed
+check "n2 a symbolic link at the build folder: says so" said "$S/build is a symbolic link"
+# 3. The script itself reached through a symbolic link.
+new_sandbox n3 - - C
+/bin/ln -s "$INSTALL" "$S/linked-install.sh"
+RC=0
+/usr/bin/env PARADISO_TEST_ONLY=checkout-checks PARADISO_TEST_EXPECT_UID="$ME" /bin/sh "$S/linked-install.sh" --sandbox "$S" >"$S/out" 2>&1 || RC=$?
+check "n3 install.sh run through a symbolic link to it: refused" failed
+check "n3 install.sh run through a symbolic link to it: says so" said "linked-install.sh is a symbolic link"
+# 4. An install that ends with no saved copy removes a put-back file left
+# from before: it would have nothing to put back.
+new_sandbox n4 - - C
+printf 'echo stale\n' >"$P/$PBF"
+run_install
+check "n4 no saved copy at the end: exit 0" ok
+check "n4 no saved copy at the end: the old put-back file is removed" absent "$P/$PBF"
+# 5. Static: a root shell with no SUDO_UID runs the same check, against the
+# owner of the script's folder.
+check "n5 a root shell runs the checkout check too" sh -c '/usr/bin/grep -A6 -e "^    \"as root\")\$" "$1" | /usr/bin/grep -e "checkout_checks \"\$HERE_UID\"" >/dev/null' - "$INSTALL"
 
 echo
 if [ "$FAILS" -ne 0 ]; then

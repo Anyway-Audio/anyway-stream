@@ -892,14 +892,17 @@ every file's path and contents). When it runs as root through `sudo`,
 these reads are made as the user who ran `sudo` (`SUDO_UID`, through
 `/usr/bin/sudo -u`, which runs `install.sh --early-checks`), so that root
 reads nothing in your folder before its own copy but `install.sh` itself; in a root shell with no
-`SUDO_UID` they are made as root. Through `sudo` it also refuses unless
+`SUDO_UID` they are made as root. As root it also refuses unless
 `install.sh`, its folder, the `build` folder and the bundle are owned by the
-user who ran `sudo` or by root, cannot be written by group or other and have
-no access list: otherwise another user could change what gets installed
-between those checks and root's copy. (It reads the owner, mode and access
-list as macOS reports them and does not look at the folders above the
-checkout: keep the checkout in your own home folder, on an ordinary volume,
-not one mounted to ignore ownership.) As root it refuses if any path below, or
+user who ran `sudo` (in a root shell: by the owner of the script's folder)
+or by root, cannot be written by group or other, have no access list and
+are not symbolic links; unless nothing inside the bundle has an access
+list, group or other write or another owner; and unless every folder above
+them, up to `/`, is either not writable by group or other or sticky.
+Otherwise another user could change or swap what gets installed between
+those checks and root's copy. (It reads the owner, mode and access list as
+macOS reports them: keep the checkout on an ordinary volume, not one
+mounted to ignore ownership.) As root it refuses if any path below, or
 `/Library/Audio/Plug-Ins` itself, is a symbolic link; if `/Library/Audio/Plug-Ins`
 or its `HAL` folder is not owned by root, is writable by group or other, or
 has an access list (an ACL, which can let other users add or remove what
@@ -940,7 +943,7 @@ checkout you trust.
 | `/Library/Audio/Plug-Ins/.Paradiso.driver.previous.new` | the saved copy while it is made | removed |
 | `/Library/Audio/Plug-Ins/.Paradiso.driver.previous.old` | the copy it replaces, between the two renames and until the new driver is in place; refuses if it exists | left alone, and says what to do with it |
 | `/Library/Audio/Plug-Ins/.Paradiso.driver.putback` | written only by the put-back command (the saved copy, before it is renamed into HAL) | removed |
-| `/Library/Audio/Plug-Ins/Paradiso.driver.put-back.sh` | the put-back command as a file, written whenever a saved copy is there at the end; refuses if a symbolic link | left alone; says how to run it, or, with no saved copy left, how to remove it |
+| `/Library/Audio/Plug-Ins/Paradiso.driver.put-back.sh` | the put-back command as a file, written whenever a saved copy is there at the end and removed when none is; refuses if a symbolic link | left alone; says how to run it, or, with no saved copy left, how to remove it |
 | `/Library/Audio/Plug-Ins/.Paradiso.driver.put-back.sh.new` | that file while it is made; refuses if a symbolic link | removed |
 
 `build.sh`, run as the user, removes and remakes `macos-driver/build` and
