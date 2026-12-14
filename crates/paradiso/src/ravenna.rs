@@ -615,7 +615,9 @@ impl RavennaBrowser {
                             }
                         }
                         Ok(_) => Vec::new(),
-                        Err(error) if net::is_timeout(&error) => Vec::new(),
+                        Err(error) if net::is_timeout(&error) || net::is_interrupted(&error) => {
+                            Vec::new()
+                        }
                         Err(_) => {
                             std::thread::sleep(Duration::from_millis(50));
                             Vec::new()

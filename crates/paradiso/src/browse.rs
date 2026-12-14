@@ -10,12 +10,14 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::time::Duration;
 
+use paradiso_proto::rtsp;
 use paradiso_proto::sap;
 use paradiso_proto::sdp::StreamInfo;
 
 use crate::discovery::{Directory, Event, Session};
 use crate::net::{self, local_now_ns};
 use crate::ravenna::{RavennaBrowser, RavennaEvent, RavennaSession};
+use crate::redescribe::DescriptionSource;
 
 /// Where to look for streams.
 pub enum Lookup {
@@ -223,7 +225,7 @@ impl Browser {
                 let mut buf = [0u8; 4096];
                 let packet = match socket.recv_from(&mut buf) {
                     Ok((length, _)) => Some(length),
-                    Err(error) if net::is_timeout(&error) => None,
+                    Err(error) if net::is_timeout(&error) || net::is_interrupted(&error) => None,
                     Err(error) => {
                         // Do not let a caller that loops spin on a socket that keeps failing.
                         std::thread::sleep(Duration::from_millis(50));
@@ -291,6 +293,35 @@ impl Browser {
         let sap = self.directory.sessions().iter().map(|s| s.name());
         let ravenna = self.sessions.iter().map(|s| s.name.as_str());
         sap.chain(ravenna).map(str::to_string).collect()
+    }
+
+    /// [`Browser::find`], with where the stream's description can be read
+    /// again: its SAP session, or the RTSP URL of the RAVENNA session it
+    /// was listed in (see [`crate::redescribe`]).
+    pub fn find_described(&self, text: &str) -> Option<(StreamInfo, DescriptionSource)> {
+        let wanted = text.to_lowercase();
+        for session in self.directory.sessions() {
+            if let Some(stream) = session
+                .streams
+                .iter()
+                .find(|s| s.name.to_lowercase().contains(&wanted))
+            {
+                let source = DescriptionSource::Sap {
+                    origin: session.origin,
+                    session_id: stream.session_id,
+                };
+                return Some((stream.clone(), source));
+            }
+        }
+        self.sessions.iter().find_map(|session| {
+            let by_session = session.name.to_lowercase().contains(&wanted);
+            let stream = session
+                .streams
+                .iter()
+                .find(|s| by_session || s.name.to_lowercase().contains(&wanted))?;
+            let url = rtsp::session_url(&session.address.to_string(), session.port, &session.name);
+            Some((stream.clone(), DescriptionSource::Rtsp { url }))
+        })
     }
 
     /// The first stream named like `text`, ignoring case: from SAP, else
@@ -536,6 +567,37 @@ mod tests {
         assert!(browser.find("absent").is_none());
         assert_eq!(browser.heard(), ["Studio Mix"]);
         assert_eq!(browser.ravenna_unavailable(), Some("no multicast"));
+    }
+
+    #[test]
+    fn a_stream_found_says_where_its_description_can_be_read_again() {
+        let origin = Ipv4Addr::new(192, 0, 2, 5);
+        let mut browser = browser();
+        let mut events = Vec::new();
+        browser.take_sap(Some(&announce("Stage", origin)), 0, &mut events);
+        browser.take_ravenna(
+            RavennaEvent::Added(session("Studio Mix", "Channel One")),
+            &mut events,
+        );
+        let (stream, source) = browser.find_described("stage").unwrap();
+        assert_eq!(stream.name, "Stage");
+        assert_eq!(
+            source,
+            DescriptionSource::Sap {
+                origin: IpAddr::V4(origin),
+                session_id: 77
+            }
+        );
+        let (stream, source) = browser.find_described("channel").unwrap();
+        assert_eq!(stream.name, "Channel One");
+        assert_eq!(
+            source,
+            DescriptionSource::Rtsp {
+                url: "rtsp://192.0.2.9:554/by-name/Studio%20Mix".to_string()
+            }
+        );
+        assert_eq!(browser.find("channel"), Some(stream));
+        assert!(browser.find_described("absent").is_none());
     }
 
     #[test]

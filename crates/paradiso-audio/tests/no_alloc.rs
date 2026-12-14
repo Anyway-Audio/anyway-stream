@@ -202,3 +202,63 @@ fn counting_what_was_played_allocates_nothing() {
         .count();
     assert!(lost > 50, "{lost} lost runs");
 }
+
+/// A feed played by a media anchor (see `paradiso::anchor`): held,
+/// re-anchored and held again, inside the counted blocks, while its stream
+/// carries on, without asking for memory.
+#[test]
+fn an_anchored_feed_held_and_reanchored_allocates_nothing() {
+    use paradiso::anchor::MediaAnchor;
+    let clock = Arc::new(SharedStreamClock::new());
+    clock.publish(Some(ClockModel::fixed(0, 0)));
+    let (mut writer, reader) = ring(1, 48_000);
+    let config = FeedConfig {
+        reader,
+        clock,
+        running_late: Arc::new(AtomicU32::new(0)),
+        media: MediaClock {
+            sample_rate: 48_000,
+            offset: 0,
+        },
+        link_offset: LinkOffset::fixed(48_000, 2400),
+        stream_channels: 1,
+        map: vec![Some(0), Some(0)],
+    };
+    let anchor = MediaAnchor::new(0);
+    let (commands, command_rx) = sync_channel(128);
+    let (retired_tx, _retired) = sync_channel(128);
+    let mut mixer = Mixer::new(2, 48_000, command_rx, retired_tx);
+    let mut state = feed_state(config, 48_000, 2).unwrap();
+    state.anchor_to(anchor.clone());
+    let stats = state.stats();
+    commands
+        .try_send(MixerCommand::Add(FeedId(0), state))
+        .unwrap();
+    let mut data = vec![0.0f32; 480 * 2];
+    let tone = vec![0.25f32; 480];
+    let mut made = (0, 0);
+    for block in 0..600i64 {
+        let now = block as u32 * 480;
+        writer.put(
+            now.wrapping_add(if block >= 200 { 1_000_000 } else { 0 }),
+            &tone,
+        );
+        match block {
+            200 => anchor.hold(0),
+            300 => anchor.reanchor(1_000_000),
+            450 => anchor.hold(1_000_000),
+            500 => anchor.reanchor(1_000_000),
+            _ => {}
+        }
+        let local = block * 10_000_000;
+        let more = counted(|| mixer.render(&mut data, local + 5_000_000, 5_000_000));
+        made = (made.0 + more.0, made.1 + more.1);
+    }
+    assert_eq!(made, (0, 0), "render allocated or freed memory");
+    let counts = stats.delivery();
+    assert_eq!(
+        counts.silent_frames_for(SilenceCause::AwaitingDescription),
+        150 * 480
+    );
+    assert_eq!(stats.read().2, 2, "one resync for each re-anchor");
+}

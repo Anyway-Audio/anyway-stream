@@ -30,7 +30,7 @@ use paradiso::capture::{CaptureSource, DEFAULT_CAPTURE_DELAY_MS};
 use paradiso::clock::{ClockModel, MediaClock};
 use paradiso::follower::LockState;
 use paradiso::net::{self, local_now_ns, LinkKind};
-use paradiso::ordinary_clock::{ClockStatus, NotServing, Role};
+use paradiso::ordinary_clock::{ClockStatus, NotServing, PtpEvent, Role};
 use paradiso::playout::LinkOffset;
 use paradiso::proto::dns;
 use paradiso::proto::ptp::ClockIdentity;
@@ -40,6 +40,7 @@ use paradiso::receive_session::{
     Health, ReadCursor, ReceiveOptions, ReceiveSession, Timing, Why, NETWORK_ALLOWANCE_MS,
     STREAM_ALLOWANCE_MS,
 };
+use paradiso::redescribe::DescriptionSource;
 use paradiso::send_session::{
     self, PacketSource, SendConfig, SendSession, Tone, FRAMES_PER_PACKET, SAMPLE_RATE,
 };
@@ -660,8 +661,13 @@ fn start_browser(interface: Ipv4Addr, lookup: &Lookup) -> Result<Browser> {
     Ok(browser)
 }
 
-/// Looks for streams until one is named like `text`.
-fn find_stream(interface: Ipv4Addr, text: &str, lookup: &Lookup) -> Result<StreamInfo> {
+/// Looks for streams until one is named like `text`; with where its
+/// description can be read again.
+fn find_stream(
+    interface: Ipv4Addr,
+    text: &str,
+    lookup: &Lookup,
+) -> Result<(StreamInfo, DescriptionSource)> {
     let mut browser = start_browser(interface, lookup)?;
     let mut events = Vec::new();
     eprintln!("Looking for a stream named like \"{text}\" (up to 35 s)...");
@@ -669,8 +675,8 @@ fn find_stream(interface: Ipv4Addr, text: &str, lookup: &Lookup) -> Result<Strea
     while !stopped() && local_now_ns() < until {
         browser.poll(&mut events)?;
         events.clear();
-        if let Some(stream) = browser.find(text) {
-            return Ok(stream);
+        if let Some(found) = browser.find_described(text) {
+            return Ok(found);
         }
     }
     Err(format!(
@@ -757,6 +763,38 @@ fn health_change(told: &mut Health, now: Health) -> Option<String> {
     Some(line)
 }
 
+/// A line for what the PTP clock did that bears on a stream timed by it,
+/// given the grandmaster it followed last (updated): the grandmaster
+/// changing, its time stepping or being slewed, and the lock lost and
+/// regained. `None` for the rest.
+fn ptp_event_line(event: &PtpEvent, grandmaster: &mut Option<ClockIdentity>) -> Option<String> {
+    match *event {
+        PtpEvent::Following { grandmaster: now } => match grandmaster.replace(now) {
+            Some(was) if was != now => Some(format!(
+                "PTP: the grandmaster changed: {was} → {now}; following it."
+            )),
+            _ => None,
+        },
+        PtpEvent::Locked { grandmaster: now } => {
+            *grandmaster = Some(now);
+            Some(format!("PTP: locked to grandmaster {now}."))
+        }
+        PtpEvent::MasterLost { grandmaster: was } => Some(format!(
+            "PTP: lost grandmaster {was}: lock lost; carrying on from its last time."
+        )),
+        PtpEvent::TimeStepped { by_ns } => Some(format!(
+            "PTP: the time stepped by {:+.3} ms.",
+            by_ns as f64 / 1e6
+        )),
+        PtpEvent::Slewing { by_ns, duration_ns } => Some(format!(
+            "PTP: the new grandmaster's time is {:+.3} ms from the last; moving to it over {:.1} s.",
+            by_ns as f64 / 1e6,
+            duration_ns as f64 / 1e9
+        )),
+        _ => None,
+    }
+}
+
 /// The delay a recording card should move to, when packets have been
 /// running `late` frames behind the earliest and that is more than the
 /// delay allows: that much and `spare` more, up to `ceiling`. `None`
@@ -832,12 +870,17 @@ fn receive(
             .next()
             .ok_or("the description holds no L16 or L24 audio stream")?)
     };
-    let stream = match source {
-        StreamSource::SdpFile(path) => first_stream(&std::fs::read_to_string(&path)?)?,
+    // Where its description came from is where it is read again, should
+    // the sender restart on a new media clock offset.
+    let (stream, described) = match source {
+        StreamSource::SdpFile(path) => (
+            first_stream(&std::fs::read_to_string(&path)?)?,
+            DescriptionSource::Fixed,
+        ),
         StreamSource::Rtsp(url) => {
             let sdp = paradiso::ravenna::describe_url(&url, Duration::from_secs(3))
                 .map_err(|error| format!("could not fetch {url}: {error}"))?;
-            first_stream(&sdp)?
+            (first_stream(&sdp)?, DescriptionSource::Rtsp { url })
         }
         StreamSource::Named(name, lookup) => find_stream(interface, &name, &lookup)?,
     };
@@ -868,7 +911,7 @@ fn receive(
     let locked = ptp
         .as_ref()
         .is_some_and(|ptp| wait_for_lock(ptp, 15).is_some());
-    let session = ReceiveSession::start(
+    let session = ReceiveSession::start_described(
         interface,
         &stream,
         ptp.clone(),
@@ -877,6 +920,7 @@ fn receive(
             hold_delay,
             read_behind_frames: link_offset_ms.map(ms_to_frames),
         },
+        described,
     )?;
     let stream_timed = session.stream_timed();
     match session.timing() {
@@ -903,7 +947,17 @@ fn receive(
     // A lock that comes after all is worth a word.
     let mut awaiting_lock = stream_timed && ptp.is_some() && !locked;
 
-    let (clock, media) = (session.clock(), session.media());
+    let clock = session.clock();
+    // Read again each pass: a sender that restarts may be re-anchored on
+    // a new offset (see paradiso::anchor).
+    let mut media = session.media();
+    let mut session_events = 0u64;
+    let mut ptp_events = 0u64;
+    let mut grandmaster = ptp.as_ref().and_then(|ptp| ptp.status().grandmaster());
+    if let Some(ptp) = &ptp {
+        // What it did while locking was said, or not needed.
+        ptp.events(&mut ptp_events);
+    }
     let running_late = session.running_late();
     // The offset this loop reads the stream at, for the file and the
     // level; the sound card keeps its own (see audio::start_playback).
@@ -932,7 +986,7 @@ fn receive(
                 None if stream_timed => LinkOffset::told(rate, ms_to_frames(STREAM_ALLOWANCE_MS)),
                 None => LinkOffset::automatic(rate, ms_to_frames(NETWORK_ALLOWANCE_MS)),
             };
-            let player = audio::start_playback(
+            let player = audio::start_playback_anchored(
                 name,
                 reader.clone(),
                 clock.clone(),
@@ -940,6 +994,7 @@ fn receive(
                 media,
                 offset,
                 channels,
+                session.anchor(),
             )?;
             eprintln!("Playing on {}", player.description);
             Some(player)
@@ -977,6 +1032,8 @@ fn receive(
     // A clock that goes away is carried on from the last it gave.
     let mut held: Option<ClockModel> = None;
     let mut next_report = local_now_ns() + 1_000_000_000;
+    // Why the session ended by itself, if it did.
+    let mut ended = None;
 
     // A card in the sound server that programs record from. It runs when
     // this loop says so: one cycle each time a cycle's worth of the
@@ -1012,6 +1069,26 @@ fn receive(
         // of runs holds 64.
         if let Some(watch) = &mut dropouts {
             watch.drain(|line| eprintln!("{line}"));
+        }
+        for event in session.events(&mut session_events) {
+            eprintln!("{event}");
+        }
+        if let Some(ptp) = &ptp {
+            for timed in ptp.events(&mut ptp_events) {
+                if let Some(line) = ptp_event_line(&timed.event, &mut grandmaster) {
+                    eprintln!("{line}");
+                }
+            }
+        }
+        if let Some(reason) = session.ended() {
+            ended = Some(reason);
+            break;
+        }
+        let now_media = session.media();
+        if now_media.offset != media.offset {
+            // Re-anchored: the card's cycles are timed afresh.
+            media = now_media;
+            cycle_due = None;
         }
         let current = clock.clock();
         held = current.or(held);
@@ -1241,7 +1318,10 @@ fn receive(
     if let Some(wav) = wav {
         wav.finish()?;
     }
-    Ok(())
+    match ended {
+        Some(reason) => Err(format!("stopped receiving: {reason}").into()),
+        None => Ok(()),
+    }
 }
 
 // -------------------------------------------------------------------- send
@@ -1774,6 +1854,39 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("No packets have arrived"), "{}", lines[0]);
         assert!(!lines[0].contains("after"), "{}", lines[0]);
+    }
+
+    #[test]
+    fn what_ptp_did_is_said_in_plain_words() {
+        let (one, two) = (ClockIdentity([1; 8]), ClockIdentity([2; 8]));
+        let mut followed = Some(one);
+        assert_eq!(
+            ptp_event_line(&PtpEvent::Following { grandmaster: one }, &mut followed),
+            None,
+            "the same grandmaster again is no change"
+        );
+        let line =
+            ptp_event_line(&PtpEvent::Following { grandmaster: two }, &mut followed).unwrap();
+        assert!(line.contains("grandmaster changed") && line.contains(&two.to_string()));
+        assert_eq!(followed, Some(two));
+        let line = ptp_event_line(&PtpEvent::MasterLost { grandmaster: two }, &mut followed);
+        assert!(line.unwrap().contains("lock lost"));
+        let line = ptp_event_line(&PtpEvent::Locked { grandmaster: two }, &mut followed);
+        assert!(line.unwrap().starts_with("PTP: locked to grandmaster"));
+        let line = ptp_event_line(&PtpEvent::TimeStepped { by_ns: -2_500_000 }, &mut followed);
+        assert_eq!(line.unwrap(), "PTP: the time stepped by -2.500 ms.");
+        let line = ptp_event_line(
+            &PtpEvent::Slewing {
+                by_ns: 400_000,
+                duration_ns: 4_000_000_000,
+            },
+            &mut followed,
+        );
+        assert!(line.unwrap().contains("+0.400 ms"));
+        assert_eq!(
+            ptp_event_line(&PtpEvent::Serving { carried_on: true }, &mut followed),
+            None
+        );
     }
 
     #[test]

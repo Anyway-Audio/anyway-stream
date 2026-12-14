@@ -639,6 +639,24 @@ pub fn is_timeout(error: &io::Error) -> bool {
     )
 }
 
+/// True for a socket read cut short by a signal (`EINTR`, "Interrupted
+/// system call"): nothing went wrong, and the read is to be made again.
+/// [`recv_timestamped`] makes it again itself; a loop around a plain
+/// `recv` or `recv_from` should treat it as it treats a timeout.
+pub fn is_interrupted(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Interrupted
+}
+
+/// Makes `read` again for as long as a signal cuts it short.
+fn retrying<T>(mut read: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match read() {
+            Err(error) if is_interrupted(&error) => continue,
+            other => return other,
+        }
+    }
+}
+
 /// A received datagram and when it arrived.
 #[derive(Debug, Clone, Copy)]
 pub struct Received {
@@ -657,9 +675,10 @@ pub fn enable_rx_timestamps(socket: &UdpSocket) -> bool {
     stamps::enable(socket)
 }
 
-/// Receives one datagram with its arrival time.
+/// Receives one datagram with its arrival time. A read cut short by a
+/// signal is made again, not returned as an error.
 pub fn recv_timestamped(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<Received> {
-    stamps::recv(socket, buf)
+    retrying(|| stamps::recv(socket, buf))
 }
 
 /// Who sent a datagram, and the address it was sent to (a multicast
@@ -679,12 +698,12 @@ pub(crate) fn enable_destination_address(socket: &UdpSocket) -> bool {
 }
 
 /// Receives one datagram with its arrival time, its sender and the address
-/// it was sent to.
+/// it was sent to. A read cut short by a signal is made again.
 pub(crate) fn recv_addressed(
     socket: &UdpSocket,
     buf: &mut [u8],
 ) -> io::Result<(Received, Addressing)> {
-    stamps::recv_addressed(socket, buf)
+    retrying(|| stamps::recv_addressed(socket, buf))
 }
 
 /// Whether the system clock says it is kept to UTC by a time service (the
@@ -1495,6 +1514,51 @@ mod tests {
             let late_by = received.arrival_ns - before;
             assert!(late_by < 10_000_000, "stamp is {late_by} ns after sending");
         }
+    }
+
+    /// A read cut short by a signal, as one is when the program is told
+    /// something (a handler without `SA_RESTART`, or any handler for a
+    /// socket with a read timeout), is made again rather than failing.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_cut_short_by_a_signal_is_made_again() {
+        extern "C" fn nothing(_: libc::c_int) {}
+        // SAFETY: installs a handler that does nothing, without
+        // SA_RESTART, for a signal nothing else in these tests uses.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = nothing as extern "C" fn(libc::c_int) as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            action.sa_flags = 0;
+            assert_eq!(
+                libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut()),
+                0
+            );
+        }
+        let receiver = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let to = receiver.local_addr().unwrap();
+        let (tell, told) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            // SAFETY: only reads this thread's own handle.
+            tell.send(unsafe { libc::pthread_self() } as usize).unwrap();
+            let mut buf = [0u8; 16];
+            recv_timestamped(&receiver, &mut buf).map(|received| received.length)
+        });
+        let thread = told.recv().unwrap() as libc::pthread_t;
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(20));
+            // SAFETY: the thread is alive until it has read the datagram,
+            // which is sent only after this.
+            assert_eq!(unsafe { libc::pthread_kill(thread, libc::SIGUSR2) }, 0);
+        }
+        let sender = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        sender.send_to(b"after", to).unwrap();
+        assert_eq!(reader.join().unwrap().unwrap(), 5);
+        assert!(is_interrupted(&io::Error::from(io::ErrorKind::Interrupted)));
+        assert!(!is_interrupted(&io::Error::from(io::ErrorKind::TimedOut)));
     }
 
     #[test]

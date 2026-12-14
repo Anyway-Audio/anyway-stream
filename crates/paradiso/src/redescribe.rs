@@ -1,0 +1,349 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Reading a stream's description again, from where it came from: its
+//! SAP announcements, or its device over RTSP. A description given once
+//! (a file) cannot be read again.
+//!
+//! A [`DescriptionWatch`] does the reading on a thread of its own, so that
+//! the thread receiving the stream never waits for the network: it asks
+//! with [`DescriptionWatch::request`] and takes what came with
+//! [`DescriptionWatch::take`], which never waits.
+
+use std::io;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use paradiso_proto::sap::{self, SapPacket};
+use paradiso_proto::sdp::{Sdp, StreamInfo};
+
+use crate::anchor::SourceKind;
+use crate::net;
+use crate::ravenna;
+
+/// How long a request to a device over RTSP may take.
+const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Where a stream's description came from, and so where it can be read
+/// again.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DescriptionSource {
+    /// Announced over SAP by `origin` (the announcing host), as the
+    /// session `session_id` of its description's origin line: read again
+    /// from its next announcement.
+    Sap { origin: IpAddr, session_id: u64 },
+    /// Fetched by RTSP DESCRIBE from this URL (a session a RAVENNA device
+    /// lists, or one named by hand): fetched again.
+    Rtsp { url: String },
+    /// Given once, from a file or by the caller: it cannot be read again.
+    Fixed,
+}
+
+impl DescriptionSource {
+    /// Which kind it is.
+    pub fn kind(&self) -> SourceKind {
+        match self {
+            DescriptionSource::Sap { .. } => SourceKind::Sap,
+            DescriptionSource::Rtsp { .. } => SourceKind::Rtsp,
+            DescriptionSource::Fixed => SourceKind::Fixed,
+        }
+    }
+}
+
+/// The stream of `stream`'s name in a description, else its only stream,
+/// else the one at its address and port.
+fn pick(streams: Vec<StreamInfo>, stream: &StreamInfo) -> Result<StreamInfo, String> {
+    let at = |s: &StreamInfo| (s.destination, s.port) == (stream.destination, stream.port);
+    if let Some(found) = streams.iter().find(|s| s.name == stream.name) {
+        return Ok(found.clone());
+    }
+    if streams.len() == 1 {
+        return Ok(streams[0].clone());
+    }
+    streams
+        .into_iter()
+        .find(at)
+        .ok_or_else(|| "the stream is no longer in its session's description".to_string())
+}
+
+/// What a SAP announcement says of the stream, if it is of its session.
+/// `sent` is the announcement last given; a repeat of it is given only
+/// when `asked`.
+pub(crate) fn from_announcement(
+    packet: &[u8],
+    origin: IpAddr,
+    session_id: u64,
+    stream: &StreamInfo,
+) -> Option<(String, Result<StreamInfo, String>)> {
+    let packet = SapPacket::parse(packet).ok()?;
+    if packet.deletion
+        || packet.origin != origin
+        || packet
+            .payload_type
+            .is_some_and(|mime| !mime.eq_ignore_ascii_case("application/sdp"))
+    {
+        return None;
+    }
+    let sdp = Sdp::parse(packet.payload).ok()?;
+    let streams = sdp.streams();
+    if streams.first()?.session_id != session_id {
+        return None;
+    }
+    Some((packet.payload.to_string(), pick(streams, stream)))
+}
+
+/// Reads a stream's description again, on a thread of its own. Stops
+/// when dropped.
+pub struct DescriptionWatch {
+    asked: Option<Sender<()>>,
+    wanted: Arc<AtomicBool>,
+    found: Receiver<Result<StreamInfo, String>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    kind: SourceKind,
+}
+
+impl DescriptionWatch {
+    /// Starts watching for `stream`'s description from `source`, on
+    /// `interface`. For SAP that joins the SAP group there and listens
+    /// all along: an announcement that differs from the last one heard is
+    /// given whether asked for or not, and a repeat only when asked for.
+    /// For RTSP it waits to be asked. A fixed description starts nothing.
+    pub fn start(
+        interface: Ipv4Addr,
+        source: &DescriptionSource,
+        stream: &StreamInfo,
+    ) -> io::Result<DescriptionWatch> {
+        let (give, found) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let wanted = Arc::new(AtomicBool::new(false));
+        let mut watch = DescriptionWatch {
+            asked: None,
+            wanted: wanted.clone(),
+            found,
+            stop: stop.clone(),
+            thread: None,
+            kind: source.kind(),
+        };
+        let stream = stream.clone();
+        match source.clone() {
+            DescriptionSource::Fixed => {}
+            DescriptionSource::Sap { origin, session_id } => {
+                let socket = net::open_receiver(sap::MULTICAST, sap::PORT, interface, true)?;
+                watch.thread = Some(
+                    std::thread::Builder::new()
+                        .name("sap-redescribe".into())
+                        .spawn(move || {
+                            let mut buf = [0u8; 4096];
+                            // The announcement as heard when the stream
+                            // was started is not news.
+                            let mut last = Some(stream.to_sdp());
+                            while !stop.load(Ordering::Relaxed) {
+                                let length = match socket.recv(&mut buf) {
+                                    Ok(length) => length,
+                                    Err(error)
+                                        if net::is_timeout(&error)
+                                            || net::is_interrupted(&error) =>
+                                    {
+                                        continue
+                                    }
+                                    Err(_) => {
+                                        std::thread::sleep(Duration::from_millis(50));
+                                        continue;
+                                    }
+                                };
+                                let Some((text, described)) =
+                                    from_announcement(&buf[..length], origin, session_id, &stream)
+                                else {
+                                    continue;
+                                };
+                                let news = last.as_deref() != Some(text.as_str());
+                                if news || wanted.swap(false, Ordering::Relaxed) {
+                                    last = Some(text);
+                                    if give.send(described).is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        })?,
+                );
+            }
+            DescriptionSource::Rtsp { url } => {
+                let (ask, asked) = mpsc::channel::<()>();
+                watch.asked = Some(ask);
+                watch.thread = Some(
+                    std::thread::Builder::new()
+                        .name("rtsp-redescribe".into())
+                        .spawn(move || {
+                            while !stop.load(Ordering::Relaxed) {
+                                match asked.recv_timeout(Duration::from_millis(50)) {
+                                    Ok(()) => {}
+                                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                                }
+                                // Requests that piled up meanwhile are one.
+                                while asked.try_recv().is_ok() {}
+                                let described = ravenna::describe_url(&url, DESCRIBE_TIMEOUT)
+                                    .map_err(|error| format!("{url}: {error}"))
+                                    .and_then(|text| {
+                                        Sdp::parse(&text).map_err(|error| format!("{url}: {error}"))
+                                    })
+                                    .and_then(|sdp| pick(sdp.streams(), &stream));
+                                if give.send(described).is_err() {
+                                    return;
+                                }
+                            }
+                        })?,
+                );
+            }
+        }
+        Ok(watch)
+    }
+
+    /// Where it reads from.
+    pub fn kind(&self) -> SourceKind {
+        self.kind
+    }
+
+    /// Asks for the description as it is now: over RTSP, fetched again;
+    /// over SAP, the next announcement heard, even a repeat. Never waits.
+    pub fn request(&self) {
+        match &self.asked {
+            Some(ask) => {
+                let _ = ask.send(());
+            }
+            None => self.wanted.store(true, Ordering::Relaxed),
+        }
+    }
+
+    /// A description read since the last call, if one was (or why reading
+    /// one failed). Never waits.
+    pub fn take(&self) -> Option<Result<StreamInfo, String>> {
+        self.found.try_recv().ok()
+    }
+}
+
+impl Drop for DescriptionWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.asked = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use paradiso_proto::pcm::Encoding;
+    use paradiso_proto::sdp::RefClock;
+
+    fn stream(name: &str, port: u16) -> StreamInfo {
+        StreamInfo {
+            name: name.to_string(),
+            origin: Ipv4Addr::new(192, 0, 2, 5),
+            session_id: 77,
+            session_version: 1,
+            destination: Ipv4Addr::new(239, 69, 1, 1),
+            port,
+            ttl: 32,
+            payload_type: 97,
+            encoding: Encoding::L24,
+            sample_rate: 48_000,
+            channels: 2,
+            frames_per_packet: 48,
+            ref_clock: RefClock::Local,
+            media_clock_offset: Some(1000),
+            source: None,
+        }
+    }
+
+    #[test]
+    fn only_an_announcement_of_the_session_is_taken() {
+        let origin = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 5));
+        let ours = stream("Stage", 5004);
+        let text = ours.to_sdp();
+        let packet = sap::write(
+            false,
+            sap::id_hash(&text),
+            Ipv4Addr::new(192, 0, 2, 5),
+            &text,
+        );
+        let (heard, found) = from_announcement(&packet, origin, 77, &ours).expect("ours");
+        assert_eq!(heard, text);
+        assert_eq!(found, Ok(ours.clone()));
+        // Another session id, another origin, a withdrawal: not ours.
+        assert!(from_announcement(&packet, origin, 78, &ours).is_none());
+        let elsewhere = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 6));
+        assert!(from_announcement(&packet, elsewhere, 77, &ours).is_none());
+        let gone = sap::write(
+            true,
+            sap::id_hash(&text),
+            Ipv4Addr::new(192, 0, 2, 5),
+            &text,
+        );
+        assert!(from_announcement(&gone, origin, 77, &ours).is_none());
+        assert!(from_announcement(b"junk", origin, 77, &ours).is_none());
+    }
+
+    #[test]
+    fn the_stream_is_picked_by_name_then_alone_then_by_address() {
+        let wanted = stream("Stage", 5004);
+        let renamed = stream("Renamed", 5004);
+        assert_eq!(pick(vec![renamed.clone()], &wanted), Ok(renamed.clone()));
+        let other = stream("Other", 5006);
+        assert_eq!(
+            pick(vec![other.clone(), renamed.clone()], &wanted),
+            Ok(renamed)
+        );
+        assert_eq!(
+            pick(vec![other.clone(), wanted.clone()], &wanted),
+            Ok(wanted.clone())
+        );
+        assert!(pick(vec![other.clone(), stream("More", 5008)], &wanted).is_err());
+    }
+
+    #[test]
+    fn a_fixed_description_starts_nothing_and_gives_nothing() {
+        let watch = DescriptionWatch::start(
+            Ipv4Addr::LOCALHOST,
+            &DescriptionSource::Fixed,
+            &stream("S", 5004),
+        )
+        .unwrap();
+        watch.request();
+        assert_eq!(watch.take(), None);
+        assert_eq!(watch.kind(), SourceKind::Fixed);
+    }
+
+    #[test]
+    fn an_rtsp_description_that_cannot_be_fetched_says_why() {
+        // A port nothing listens on, on this machine only.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let source = DescriptionSource::Rtsp {
+            url: format!("rtsp://127.0.0.1:{port}/by-name/S"),
+        };
+        let watch =
+            DescriptionWatch::start(Ipv4Addr::LOCALHOST, &source, &stream("S", 5004)).unwrap();
+        assert_eq!(watch.take(), None, "nothing before it is asked");
+        watch.request();
+        let began = std::time::Instant::now();
+        let found = loop {
+            if let Some(found) = watch.take() {
+                break found;
+            }
+            assert!(began.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(found.unwrap_err().contains(&port.to_string()));
+    }
+}

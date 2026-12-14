@@ -168,6 +168,8 @@ pub struct Playout {
     /// What each frame read for the block was.
     marks: Vec<FrameState>,
     accountant: Accountant,
+    /// The next jump is to be counted as a resync (see [`Playout::resync`]).
+    count_jump: bool,
 }
 
 impl Playout {
@@ -193,6 +195,7 @@ impl Playout {
             stats: PlayoutStats::default(),
             marks: Vec::with_capacity(RESERVED_FRAMES),
             accountant: Accountant::new(device_rate as u64 / 50),
+            count_jump: false,
         }
     }
 
@@ -227,6 +230,16 @@ impl Playout {
         self.accountant.publish();
     }
 
+    /// Counts `frames` device frames played as silence because playback is
+    /// held (the stream's timestamps cannot be read: see [`crate::anchor`]),
+    /// the first due at the converter at `play_local_ns`: a run of
+    /// [`crate::delivery::SilenceCause::AwaitingDescription`] of their own.
+    /// Nothing is read or steered, so nothing resyncs meanwhile.
+    pub fn deliver_held(&mut self, frames: usize, play_local_ns: Option<i64>) {
+        self.accountant.waiting(frames as u64, play_local_ns);
+        self.accountant.publish();
+    }
+
     /// Ends the run of silence under way, if one is, as
     /// [`crate::delivery::SilenceCause::Stopped`]: for a playout that is
     /// about to stop for good.
@@ -240,6 +253,14 @@ impl Playout {
     /// such as a raised link offset; not counted as a resync.
     pub fn restart(&mut self) {
         self.position = None;
+    }
+
+    /// Jumps to the next block's target, as [`Playout::restart`] does, and
+    /// counts it as one resync: for a target known to have moved, such as
+    /// a stream re-anchored on a new media clock offset.
+    pub fn resync(&mut self) {
+        self.position = None;
+        self.count_jump = true;
     }
 
     /// The stream position of the next frame to be produced.
@@ -309,9 +330,10 @@ impl Playout {
                 self.off_blocks = 0;
                 // First block, or the clock or stream jumped. The rate
                 // already learned is still right, so keep it.
-                if self.position.is_some() {
+                if self.position.is_some() || self.count_jump {
                     self.stats.resyncs += 1;
                 }
+                self.count_jump = false;
                 self.accountant.jumped();
                 self.smoothed_error_s = 0.0;
                 self.counted = None;
@@ -415,6 +437,13 @@ pub const MAX_OFFSET_MS: u32 = 250;
 pub const MAX_TOLD_OFFSET_MS: u32 = 500;
 /// What is allowed beyond the latest packets seen.
 const SPARE_MS: u32 = 5;
+/// After a discontinuity (see [`LinkOffset::discontinuity`]), late audio
+/// raises nothing for this long: what the blocks see then is the jump,
+/// not the network.
+const HOLD_MS: u32 = 500;
+/// A raise from late audio this recent when a discontinuity is told is
+/// taken to have been made from it, and undone.
+const UNDO_MS: u32 = 2_000;
 
 /// The link offset: how far behind the network clock audio leaves the
 /// sound card, in stream frames.
@@ -444,6 +473,14 @@ pub struct LinkOffset {
     spare: u32,
     /// Whether lateness is told rather than judged from late audio.
     told: bool,
+    /// Stream frames of blocks still to pass before late audio counts
+    /// again, after a discontinuity.
+    hold_left: u32,
+    /// The last raise from late audio: the offset before it, and the
+    /// stream frames of blocks played since.
+    last_late_raise: Option<(u32, u32)>,
+    undo_window: u32,
+    hold_window: u32,
 }
 
 /// The run of late blocks being weighed by [`LinkOffset::after_block`].
@@ -503,6 +540,10 @@ impl LinkOffset {
             late_window: LATE_MS * per_ms,
             spare: SPARE_MS * per_ms,
             told: false,
+            hold_left: 0,
+            last_late_raise: None,
+            undo_window: UNDO_MS * per_ms,
+            hold_window: HOLD_MS * per_ms,
         }
     }
 
@@ -559,12 +600,27 @@ impl LinkOffset {
     /// leave playout needlessly far behind for good. So the offset is
     /// raised after 20 ms (`LATE_MS`) of blocks that were all late and through
     /// which audio arrived at close to its usual rate, by the worst of them.
+    ///
+    /// Not every late block is lateness. Nothing is raised for blocks
+    /// within 500 ms after a [`LinkOffset::discontinuity`]; nor for a run
+    /// in which more than twice the audio it played arrived (a backlog
+    /// emptied all at once after a stall: that lateness was the stall's,
+    /// and is over); nor for one whose worst was beyond the ceiling (no
+    /// offset could cover it, so it is a jump, not a network).
     pub fn after_block(
         &mut self,
         margin_frames: i32,
         arrived_frames: u32,
         block_frames: u32,
     ) -> bool {
+        if let Some((_, since)) = &mut self.last_late_raise {
+            *since = since.saturating_add(block_frames.max(1));
+        }
+        if self.hold_left > 0 {
+            self.hold_left = self.hold_left.saturating_sub(block_frames.max(1));
+            self.late = Late::default();
+            return false;
+        }
         if margin_frames >= 0 || self.settle_left > 0 || self.told {
             self.late = Late::default();
             return false;
@@ -577,11 +633,38 @@ impl LinkOffset {
         }
         let late = std::mem::take(&mut self.late);
         // At least three quarters of the audio these blocks played arrived
-        // while they did.
-        if (late.arrived as u64) * 4 < (late.blocks as u64) * 3 {
+        // while they did, and not more than twice of it.
+        if (late.arrived as u64) * 4 < (late.blocks as u64) * 3
+            || late.arrived as u64 > 2 * late.blocks as u64
+            || late.worst > self.ceiling
+        {
             return false;
         }
-        self.raise_to(self.frames + late.worst + self.headroom)
+        let before = self.frames;
+        let raised = self.raise_to(self.frames + late.worst + self.headroom);
+        if raised {
+            self.last_late_raise = Some((before, 0));
+        }
+        raised
+    }
+
+    /// Tells the offset that the stream or its timing jumped: the sender
+    /// restarted, or the stream was held and re-anchored (see
+    /// [`crate::anchor`]). Late audio is not weighed for the next 500 ms,
+    /// and a raise from late audio made in the 2 s before is undone: it
+    /// was made from the jump. Raises for the card's delay, and for
+    /// lateness told (see [`LinkOffset::cover_network`]), are kept.
+    /// Returns whether the offset came down.
+    pub fn discontinuity(&mut self) -> bool {
+        self.late = Late::default();
+        self.hold_left = self.hold_window;
+        match self.last_late_raise.take() {
+            Some((before, since)) if since <= self.undo_window && before < self.frames => {
+                self.frames = before;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Told how late packets have been running, in frames (see
@@ -608,6 +691,8 @@ impl LinkOffset {
     }
 
     fn raise_to(&mut self, frames: u32) -> bool {
+        // Any raise but one from late audio is kept for good.
+        self.last_late_raise = None;
         let frames = frames.min(self.ceiling);
         if frames <= self.frames {
             return false;
@@ -1092,11 +1177,131 @@ mod tests {
 
     #[test]
     fn the_offset_has_a_ceiling() {
+        // Late by 240 ms, within the ceiling: the raise it asks for (to
+        // 282 ms) stops at the ceiling. (This used to be 10 s late; a run
+        // that late is now taken for a jump and raises nothing: see
+        // `a_margin_beyond_the_ceiling_raises_nothing`.)
         let mut offset = LinkOffset::fixed(RATE, 40 * MS);
         settle(&mut offset, &[1000]);
-        offset.after_block(-(10_000 * MS as i32), 512, 512);
-        offset.after_block(-(10_000 * MS as i32), 512, 512);
+        offset.after_block(-(240 * MS as i32), 512, 512);
+        offset.after_block(-(240 * MS as i32), 512, 512);
         assert_eq!(offset.frames(), MAX_OFFSET_MS * MS);
+    }
+
+    #[test]
+    fn a_margin_beyond_the_ceiling_raises_nothing() {
+        let mut offset = LinkOffset::fixed(RATE, 40 * MS);
+        settle(&mut offset, &[1000]);
+        for _ in 0..20 {
+            assert!(!offset.after_block(-(10_000 * MS as i32), 512, 512));
+        }
+        assert_eq!((offset.frames(), offset.raises()), (40 * MS, 0));
+    }
+
+    /// The burst seen on hardware: the stream stalls, then a backlog of 55
+    /// packets 1.37 s old is read at once, then the stream is in time.
+    #[test]
+    fn a_backlog_burst_after_a_stall_raises_nothing() {
+        for (worst_ms, backlog) in [(1374, 55u32), (120, 55), (60, 30)] {
+            let mut offset = LinkOffset::automatic(RATE, 10 * MS);
+            settle(&mut offset, &[1000]);
+            let before = offset.frames();
+            // The stall: blocks late, nothing arriving.
+            for block in 0..30 {
+                assert!(!offset.after_block(-(512 * block), 0, 512));
+            }
+            // The backlog, in one block, still behind.
+            assert!(!offset.after_block(-(worst_ms * MS as i32), backlog * 48, 512));
+            assert!(!offset.after_block(-(worst_ms * MS as i32) / 2, 48, 512));
+            // In time again.
+            for _ in 0..50 {
+                assert!(!offset.after_block(5 * MS as i32, 512, 512));
+            }
+            assert_eq!(
+                (offset.frames(), offset.raises()),
+                (before, 0),
+                "{worst_ms} ms"
+            );
+        }
+    }
+
+    #[test]
+    fn steady_lateness_still_raises_the_offset_after_a_discontinuity_has_passed() {
+        let mut offset = LinkOffset::fixed(RATE, 40 * MS);
+        settle(&mut offset, &[1000]);
+        assert!(!offset.discontinuity());
+        // Within the 500 ms after it, late audio counts for nothing.
+        let mut blocks = 0;
+        while !offset.after_block(-(4 * MS as i32), 512, 512) {
+            blocks += 1;
+            assert!(blocks < 100, "never raised");
+        }
+        // 500 ms is 46.9 blocks of 512, then 20 ms is 2 more.
+        assert_eq!(blocks, 47 + 1);
+        assert!(offset.frames() > 44 * MS);
+        assert_eq!(offset.raises(), 1);
+    }
+
+    #[test]
+    fn a_raise_just_before_a_discontinuity_is_undone_and_an_old_one_kept() {
+        let mut offset = LinkOffset::fixed(RATE, 40 * MS);
+        settle(&mut offset, &[1000]);
+        assert!(
+            offset.after_block(-(30 * MS as i32), 512, 512)
+                || offset.after_block(-(30 * MS as i32), 512, 512)
+        );
+        let raised = offset.frames();
+        assert!(raised > 70 * MS, "{raised}");
+        for _ in 0..10 {
+            offset.after_block(5 * MS as i32, 512, 512);
+        }
+        // 100 ms later the sender restarts: the raise was the jump's.
+        assert!(offset.discontinuity());
+        assert_eq!(offset.frames(), 40 * MS);
+        // A raise 3 s before one is kept.
+        let mut offset = LinkOffset::fixed(RATE, 40 * MS);
+        settle(&mut offset, &[1000]);
+        while !offset.after_block(-(30 * MS as i32), 512, 512) {}
+        let raised = offset.frames();
+        for _ in 0..290 {
+            offset.after_block(5 * MS as i32, 512, 512);
+        }
+        assert!(!offset.discontinuity());
+        assert_eq!(offset.frames(), raised);
+        // And one for the card is never undone.
+        let mut offset = LinkOffset::automatic(RATE, 10 * MS);
+        settle(&mut offset, &[1000]);
+        assert_eq!(
+            offset.before_block(3000, 512),
+            OffsetStep::Play { raised: true }
+        );
+        let raised = offset.frames();
+        assert!(!offset.discontinuity());
+        assert_eq!(offset.frames(), raised);
+    }
+
+    #[test]
+    fn a_resync_asked_for_is_counted_once() {
+        let mut stream = Stream::new();
+        stream.deliver_until(60_000.0);
+        let mut playout = Playout::new(1, RATE, RATE);
+        let mut block = [0f32; 512];
+        playout.render(&mut stream.reader, (10_000, 0.0), &mut block);
+        playout.resync();
+        playout.render(&mut stream.reader, (10_512, 0.0), &mut block);
+        assert_eq!(playout.stats().resyncs, 1);
+        playout.render(&mut stream.reader, (11_024, 0.0), &mut block);
+        assert_eq!(playout.stats().resyncs, 1);
+        // Held, nothing is read and nothing resyncs, however long.
+        for _ in 0..1000 {
+            playout.deliver_held(512, None);
+        }
+        assert_eq!(playout.stats().resyncs, 1);
+        let counts = playout.delivery().counts();
+        assert_eq!(
+            counts.open.map(|open| (open.waiting, open.frames)),
+            Some((true, 512_000))
+        );
     }
 
     #[test]

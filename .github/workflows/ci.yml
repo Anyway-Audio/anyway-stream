@@ -91,7 +91,8 @@ jobs:
             macos-driver
       - name: Lints
         run: cargo clippy --workspace --all-targets -- -D warnings
-      # Six tests in crates/paradiso/tests/sessions.rs send a stream to a
+      # Six tests in crates/paradiso/tests/sessions.rs, and the three of
+      # crates/paradiso-audio/tests/restart.rs, send a stream to a
       # multicast group and expect to hear it on the same interface. GitHub's
       # macOS runners do not deliver that, so they are left out here; the
       # Linux job runs them, and so does a Mac on a real network.
@@ -111,6 +112,9 @@ jobs:
           --skip a_stream_is_withdrawn_once_however_it_ends
           --skip a_sent_stream_is_found_and_lost
           --skip a_given_session_id_is_announced
+          --skip a_sender_restarted_on_a_new_offset_is_waited_for_and_played_again
+          --skip a_sender_restarted_with_no_new_description_is_held_quietly
+          --skip a_sender_restarted_in_another_format_ends_the_session
       - name: Lints, the sound card's workspace
         working-directory: macos-driver
         run: cargo clippy --workspace --all-targets -- -D warnings

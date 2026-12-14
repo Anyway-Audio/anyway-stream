@@ -32,6 +32,9 @@ pub struct Played {
     /// silence (nothing has been played yet).
     pub open_frames: u64,
     pub open_startup: bool,
+    /// Whether the silence under way is playback held while the stream's
+    /// description is read again ([`SilenceCause::AwaitingDescription`]).
+    pub open_waiting: bool,
     /// From this many device frames a run is a dropout.
     pub threshold_frames: u64,
 }
@@ -45,29 +48,33 @@ impl Played {
             long_run_frames: counts.long_run_frames,
             open_frames: counts.open.map_or(0, |open| open.frames),
             open_startup: counts.open.is_some() && counts.audio_frames == 0,
+            open_waiting: counts.open.is_some_and(|open| open.waiting),
             threshold_frames: counts.long_run_threshold,
         }
     }
 
     /// These totals as they stand if the playout stopped now: the run
     /// under way ended, as [`SilenceCause::Stopped`] (or start-up silence
-    /// if nothing was played yet), counted as a dropout when it is one.
+    /// if nothing was played yet, or [`SilenceCause::AwaitingDescription`]
+    /// if playback was held), counted as a dropout when it is one.
     /// Gives the totals and how many dropouts of them are that run (0 or 1).
     fn ended_now(&self) -> (Played, u64) {
         let mut ended = *self;
         if self.open_frames == 0 {
             return (ended, 0);
         }
-        let cause = match self.open_startup {
-            true => SilenceCause::NotStarted,
-            false => SilenceCause::Stopped,
+        let cause = match (self.open_waiting, self.open_startup) {
+            (true, _) => SilenceCause::AwaitingDescription,
+            (false, true) => SilenceCause::NotStarted,
+            (false, false) => SilenceCause::Stopped,
         };
         let index = SilenceCause::ALL.iter().position(|c| *c == cause);
         if let Some(index) = index {
             ended.silence_frames[index] += self.open_frames;
         }
         ended.open_frames = 0;
-        let dropout = !self.open_startup && self.open_frames >= self.threshold_frames;
+        let dropout =
+            (self.open_waiting || !self.open_startup) && self.open_frames >= self.threshold_frames;
         if dropout {
             ended.long_runs += 1;
             ended.long_run_frames += self.open_frames;
@@ -160,6 +167,9 @@ pub fn interval_text(before: &Totals, after: &Totals, rate: u32) -> String {
         );
         if after.open_frames > 0 {
             text += &format!(", silence under way {:.1} ms", ms(after.open_frames, rate));
+            if after.open_waiting {
+                text += &format!(" ({})", SilenceCause::AwaitingDescription);
+            }
         }
         text += &format!(
             " | dropouts of {:.0} ms or more {} ({:.1} ms)",
@@ -290,8 +300,9 @@ pub fn last_interval_text(before: &Totals, after: &Totals, rate: u32, seconds: f
 
 /// The line printed at exit: the totals since the start, from `Totals`
 /// read when it ended. A run of silence still under way is counted as if
-/// it ended then (as `stopped`, or `not started` if nothing was played),
-/// and as a dropout if it is one, said so.
+/// it ended then (as `stopped`, `not started` if nothing was played, or
+/// `waiting for the stream's description` if playback was held), and as a
+/// dropout if it is one, said so.
 pub fn summary_text(totals: &Totals, rate: u32) -> String {
     let p = totals.packets;
     let packets = format!(
@@ -479,6 +490,69 @@ mod tests {
             last_interval_text(&before, &after, RATE, 0.4),
             "Last 0.4 s | played audio 400.0 ms, silence 0.0 ms | dropouts of 20 ms or more 0 \
              (0.0 ms) | packets lost 0 late 0 duplicate 0 | sender restarts 0"
+        );
+    }
+
+    /// A sender restarted on a new offset: missing audio, then held while
+    /// its description is read again (silence of its own kind, said as it
+    /// goes), then played again; or still held at exit.
+    #[test]
+    fn silence_held_for_the_description_is_its_own_kind_and_adds_up() {
+        let before = Totals {
+            played: Some(played(5_000, &[(SilenceCause::NotStarted, 100)], (0, 0))),
+            packets: Packets::default(),
+        };
+        let mut during = Totals {
+            played: Some(played(
+                5_000,
+                &[
+                    (SilenceCause::NotStarted, 100),
+                    (SilenceCause::Missing, 1_200),
+                ],
+                (1, 1_200),
+            )),
+            packets: Packets {
+                restarts: 1,
+                ..Packets::default()
+            },
+        };
+        {
+            let held = during.played.as_mut().unwrap();
+            held.open_frames = 300;
+            held.open_waiting = true;
+        }
+        assert_eq!(
+            interval_text(&before, &during, RATE),
+            " | played audio 0.0 ms, silence 1200.0 ms (packets missing 1200.0 ms), \
+             silence under way 300.0 ms (waiting for the stream's description) \
+             | dropouts of 20 ms or more 1 (1200.0 ms) \
+             | packets lost 0 late 0 duplicate 0 | sender restarts 1"
+        );
+        let text = summary_text(&during, RATE);
+        assert_eq!(
+            text,
+            "Played: 5.0 s of audio and 1.6 s of silence (not started 100.0 ms, \
+             packets missing 1200.0 ms, waiting for the stream's description 300.0 ms); \
+             2 dropouts of 20 ms or more, 1500.0 ms in all (1 still under way at exit); \
+             packets 0 lost, 0 late, 0 duplicate; sender 1 restart."
+        );
+        // Ended: counted under its cause like any other.
+        let after = Totals {
+            played: Some(played(
+                5_500,
+                &[
+                    (SilenceCause::NotStarted, 100),
+                    (SilenceCause::Missing, 1_200),
+                    (SilenceCause::AwaitingDescription, 400),
+                ],
+                (2, 1_600),
+            )),
+            packets: during.packets,
+        };
+        let text = interval_text(&during, &after, RATE);
+        assert!(
+            text.contains("silence 400.0 ms (waiting for the stream's description 400.0 ms)"),
+            "{text}"
         );
     }
 

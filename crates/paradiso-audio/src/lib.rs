@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, InputCallbackInfo, OutputCallbackInfo, SampleFormat, SizedSample, I24};
+use paradiso::anchor::MediaAnchor;
 use paradiso::capture::{self, CaptureReader};
 use paradiso::clock::{ClockSource, MediaClock};
 use paradiso::delivery::{DeliveryCounts, DeliveryLog, RunCursor};
@@ -593,11 +594,22 @@ impl Control {
         &mut self,
         config: FeedConfig,
     ) -> std::result::Result<(FeedId, Arc<PlayerStats>), AddError> {
+        self.add_with(config, None)
+    }
+
+    fn add_with(
+        &mut self,
+        config: FeedConfig,
+        anchor: Option<MediaAnchor>,
+    ) -> std::result::Result<(FeedId, Arc<PlayerStats>), AddError> {
         self.collect();
         if self.held.len() >= MAX_FEEDS {
             return Err(AddError::Full);
         }
-        let state = feed_state(config, self.rate, self.channels).map_err(AddError::Map)?;
+        let mut state = feed_state(config, self.rate, self.channels).map_err(AddError::Map)?;
+        if let Some(anchor) = anchor {
+            state.anchor_to(anchor);
+        }
         let stats = state.stats();
         let id = FeedId(self.next_id);
         self.next_id = self.next_id.checked_add(1).ok_or(AddError::Full)?;
@@ -742,6 +754,18 @@ impl Output {
         self.control.add(config)
     }
 
+    /// [`Output::add`], the stream played by `anchor` (see
+    /// [`FeedState::anchor_to`]): the media clock offset a receiving
+    /// session re-anchors on after its sender restarts, and silence while
+    /// it holds playback.
+    pub fn add_anchored(
+        &mut self,
+        config: FeedConfig,
+        anchor: MediaAnchor,
+    ) -> std::result::Result<(FeedId, Arc<PlayerStats>), AddError> {
+        self.control.add_with(config, Some(anchor))
+    }
+
     /// Drops every feed the mixer has retired, and sends the removals that
     /// had to wait. Never blocks. `add` and `remove` do this too; call it
     /// when neither is coming and retired feeds should not linger.
@@ -796,8 +820,58 @@ pub fn start_playback(
     link_offset: LinkOffset,
     stream_channels: usize,
 ) -> Result<Player> {
+    start(
+        device_name_part,
+        receiver,
+        clock,
+        running_late,
+        media,
+        link_offset,
+        stream_channels,
+        None,
+    )
+}
+
+/// [`start_playback`], with the stream's media clock offset, and whether
+/// it may be played, taken from `anchor` (see
+/// [`paradiso::receive_session::ReceiveSession::anchor`]) block by block:
+/// silence while it holds playback, one jump each time it re-anchors.
+#[allow(clippy::too_many_arguments)]
+pub fn start_playback_anchored(
+    device_name_part: Option<&str>,
+    receiver: RingReader,
+    clock: Arc<dyn ClockSource>,
+    running_late: Arc<AtomicU32>,
+    media: MediaClock,
+    link_offset: LinkOffset,
+    stream_channels: usize,
+    anchor: MediaAnchor,
+) -> Result<Player> {
+    start(
+        device_name_part,
+        receiver,
+        clock,
+        running_late,
+        media,
+        link_offset,
+        stream_channels,
+        Some(anchor),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start(
+    device_name_part: Option<&str>,
+    receiver: RingReader,
+    clock: Arc<dyn ClockSource>,
+    running_late: Arc<AtomicU32>,
+    media: MediaClock,
+    link_offset: LinkOffset,
+    stream_channels: usize,
+    anchor: Option<MediaAnchor>,
+) -> Result<Player> {
     let mut output = Output::open(device_name_part)?;
-    let (_, stats) = output.add(FeedConfig {
+    let config = FeedConfig {
         reader: receiver,
         clock,
         running_late,
@@ -805,7 +879,8 @@ pub fn start_playback(
         link_offset,
         stream_channels,
         map: single_feed_map(stream_channels, output.channels()),
-    })?;
+    };
+    let (_, stats) = output.control.add_with(config, anchor)?;
     Ok(Player {
         stats,
         description: output.description.clone(),
