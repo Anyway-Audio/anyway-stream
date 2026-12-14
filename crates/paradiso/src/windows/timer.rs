@@ -2,15 +2,18 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Short waits on Windows. `std::thread::sleep` there is documented as
-//! the `Sleep` call, whose resolution is the system timer's (about
-//! 15.6 ms unless a process asks for finer): a 1 ms wait between packets
-//! can take 15 ms or more. A waitable timer made with
-//! `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` (Windows 10 1803 and later) is
+//! Short waits on Windows, on a waitable timer made with
+//! `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` (Windows 10 1803 and later),
 //! for waits where "short expiration delays on the order of a few
 //! milliseconds are unacceptable" (Microsoft's page on
-//! `CreateWaitableTimerExW`). One per thread, made at its first wait;
-//! where it cannot be made, `std::thread::sleep` as before.
+//! `CreateWaitableTimerExW`). `std::thread::sleep` does the same (read in
+//! std's source at Rust 1.88 and 1.100): it makes such a timer, sets it,
+//! waits and closes it on every call, and only if it cannot falls back to
+//! `Sleep`, whose resolution is the system timer's (about 15.6 ms). This
+//! module keeps one timer per thread, made at its first wait, so a wait
+//! between packets costs no create and close, rounds the due time up
+//! (std's rounds down to 100 ns), and does not depend on std keeping its
+//! choice. Where the timer cannot be made, `std::thread::sleep`.
 //!
 //! UNTESTED ON A REAL MACHINE: built, linted and unit-tested on CI's
 //! Windows runner only.
@@ -70,10 +73,13 @@ std::thread_local! {
     static TIMER: Option<Timer> = Timer::new();
 }
 
-/// Waits about `ns` nanoseconds, finer than `std::thread::sleep` does on
-/// Windows.
+/// Waits about `ns` nanoseconds, on this thread's timer. During the
+/// thread's teardown (the timer gone or going) or where it could not be
+/// made, `std::thread::sleep`.
 pub(crate) fn sleep_ns(ns: u64) {
-    let waited = TIMER.with(|timer| timer.as_ref().is_some_and(|timer| timer.wait(ns)));
+    let waited = TIMER
+        .try_with(|timer| timer.as_ref().is_some_and(|timer| timer.wait(ns)))
+        .unwrap_or(false);
     if !waited {
         std::thread::sleep(Duration::from_nanos(ns));
     }
@@ -93,7 +99,8 @@ mod tests {
     }
 
     /// A millisecond's wait, 20 times: the median is well under the
-    /// system timer's 15.6 ms. Printed, for the runner's log.
+    /// system timer's 15.6 ms, which only `Sleep` would keep to. Printed,
+    /// for the runner's log.
     #[test]
     fn a_millisecond_wait_takes_about_a_millisecond() {
         assert!(

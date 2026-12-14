@@ -788,8 +788,8 @@ What exists today:
   (interrupt time against it), discarding the PTP messages queued before
   one, telling that the interface went away and came back (from the
   system's list of adapter addresses, and the errors a send gets), and
-  waits between packets on a high-resolution timer (`Sleep` keeps to the
-  system timer's 15.6 ms). All
+  waits between packets on a high-resolution timer, one per thread
+  (`std::thread::sleep` makes and closes such a timer at each call). All
   are untested on a real machine: only CI's build, lints and unit tests
   have run them; no Windows machine has slept or lost an adapter under
   them.
