@@ -53,4 +53,12 @@ a real one, set `PARADISO_TEST_INTERFACE` to its IPv4 address (see
 [docs/hardware-testing.md](docs/hardware-testing.md)).
 
 A pull request runs all of these on both systems (`.github/workflows/ci.yml`),
-and checks that each of its commits is signed off.
+and checks that each of its commits is signed off. A third job, "Windows
+(build and lint)", builds and lints the library and the command for Windows
+and runs their unit tests there; it is not yet a required check (Windows
+support is in flight: #25). On Linux, without a Windows machine, the same
+lints can be had with `rustup target add x86_64-pc-windows-msvc` and
+
+    cargo clippy --target x86_64-pc-windows-msvc -p paradiso-proto -p paradiso-dns -p paradiso -p paradiso-audio -p paradiso-card-bridge -p paradiso-cli -p paradiso-bench --all-targets -- -D warnings
+
+which type-checks without linking.
