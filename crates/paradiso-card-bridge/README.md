@@ -42,6 +42,34 @@ for the local clock its times are in (`paradiso::net::local_now_ns`): no
 `paradiso` type is in the signatures of `CardHost`, `line::CardIo` or
 `line::Reattach`.
 
+## When the network goes away and comes back
+
+- **The interface goes away** (an adapter unplugged, Wi-Fi dropped): a
+  feed whose stream comes in on it is kept, silent, for as long as
+  `paradiso`'s receive session says the interface is away
+  (`FeedState::Receiving` with `interface_away`). The session joins the
+  stream's group again by itself when the interface is back, and retries
+  each second a join that fails (macOS refuses it with "Can't assign
+  requested address" until the adapter's address is back). Its packets
+  are then waited for 5 s from the last moment it was seen away; only a
+  stream whose packets stop while its interface is there (its sender
+  stopped) is dropped and joined again. A send carries on trying each
+  packet and is back at the first that leaves (`SendState::interface_away`
+  and `away_packets` meanwhile).
+- **A feed that cannot be joined** (its start fails, for any reason) is
+  never refused for good: it is tried again after 1 s, then 2, 4, 8, 16
+  and 30 s, and every 30 s after that, until it starts or is removed.
+- **PTP loses its lock while the card follows PTP** (after a sleep of the
+  machine, or a grandmaster lost): a feed judged meanwhile is refused as
+  off the card's clock (it would be timed by its own packets), and judged
+  again as soon as PTP locks again.
+- `paradiso card` says "interface away" on its status line for a feed and
+  a send while it is.
+
+Tested on the bridge's fakes (`main_thread.rs`, `rt.rs`), not yet on a
+real Mac: the re-run of the sleep on PTP and of the adapter pull is **not
+yet done** for this behaviour.
+
 ## Limits
 
 - A feed does not follow its stream's media clock anchor (`paradiso`'s
