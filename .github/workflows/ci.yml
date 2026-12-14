@@ -130,6 +130,8 @@ jobs:
       # multicast on a real interface; loopback is untried there): if it
       # fails, the job fails, and says so.
       - name: mDNS drivers on loopback
+        # Also after an earlier step failed (the job stays failed); not if cancelled.
+        if: ${{ !cancelled() }}
         continue-on-error: false
         env:
           PARADISO_MDNS_TESTS: "1"
