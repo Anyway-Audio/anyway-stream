@@ -454,6 +454,8 @@ fn received_well(state: JobState, f: &RecvFigures) -> bool {
         && f.missing == 0
         && f.unaccounted == 0
         && f.silence_after_startup() == 0
+        && f.slept == 0
+        && f.silent_sleep == 0
         && f.restarts == 0
 }
 
@@ -921,7 +923,7 @@ mod tests {
         }
     }
 
-    const HELLO: &[u8] = b"HELLO version=3 os=linux crate=0.1.0 link=wired serve=0";
+    const HELLO: &[u8] = b"HELLO version=4 os=linux crate=0.1.0 link=wired serve=0";
 
     /// A free TCP port on loopback, for a listener of a test.
     fn free_port() -> u16 {
@@ -1044,7 +1046,7 @@ mod tests {
         match handled.reply {
             Reply::Refused { reason } => {
                 assert!(
-                    reason.contains("protocol version 1 and this one 3"),
+                    reason.contains("protocol version 1 and this one 4"),
                     "{reason}"
                 )
             }

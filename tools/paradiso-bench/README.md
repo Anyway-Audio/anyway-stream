@@ -131,8 +131,13 @@ step, following and locking are what is expected.
 how many times each side's clock resumed after the machine slept (the
 library's `PtpEvent::Resumed`, with the longest sleep), and a stream the
 sender's own count (`SendSession::resumes`, and the packets it held back,
-`SendSession::held`). Any of them above 0 makes the step **INVALID**,
-not FAIL: what it measured is the sleep, not the network. The reason
+`SendSession::held`). The receiving side gives too the packets that fell
+in a gap while its machine slept (`ReceiveCounts::slept`, counted apart
+from lost, so the two ends' packet counts still agree) and the silence a
+player held after the sleep until the stream was checked against its
+clock again (`SilenceCause::Sleep`, not counted with the other silence).
+Any of them above 0 makes the step **INVALID**, not FAIL: what it
+measured is the sleep, not the network. The reason
 says which side slept and for how long; run the step again with sleep
 prevented (see "Before a run"). The whole report is then INVALID unless
 another step failed. A listener's own verdict (`--once`) is not a pass
@@ -211,13 +216,15 @@ Only the first 10,000 wrong frames are looked into; any more are counted
   its `delivery` log counts, as the library's "Counting dropouts" recipe
   says, what a player would have played as silence: before the stream
   began (start-up, not a fault), and after it began, by cause (packets
-  missing, packets late, playout jumped, sender restarted); dropouts of
+  missing, packets late, playout jumped, sender restarted, held for the
+  stream's description), and apart from those, after this machine slept;
+  dropouts of
   20 ms or more and the lengths of the first eight; and frames that came
   after they were played.
 
 **Packets**, as the library's `ReceiveCounts` counts them: received, lost,
 late (kept), too late to keep, duplicated, out of order, and sender
-restarts; and the foreign packets left out. And from the sender: packets sent, packets the network would
+restarts; missed while this machine slept (not lost); and the foreign packets left out. And from the sender: packets sent, packets the network would
 not take, and stalls (the sender fell more than 100 ms behind, or its
 clock stepped, and skipped audio).
 
@@ -235,7 +242,8 @@ Memory allocations are not measured.
 **PASS** only when: no frame is wrong; no frame is missing (from the
 sender's first frame to its last, so a lost first or last packet counts);
 a player would have played no silence after the stream began; the two
-ends' counts agree (packets sent = received, less duplicates, + lost); the
+ends' counts agree (packets sent = received, less duplicates, + lost +
+slept); the
 sender had no failure and no stall; and the receiver saw no sender
 restart. This is stricter than "no unexplained silence": a lost packet on
 a wired LAN fails the stream, and the report says why (missing frames,
