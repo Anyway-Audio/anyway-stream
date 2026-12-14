@@ -536,6 +536,15 @@ impl Session {
     }
 
     /// The clock, if it has started and is locked.
+    /// How far behind the PTP clock this side's player reads: 10 ms
+    /// ([`stream::LINK_OFFSET_FRAMES`]) but where a test says otherwise.
+    fn link_offset(&self) -> u32 {
+        #[cfg(feature = "test-hooks")]
+        return stream::link_offset(&self.config.faults);
+        #[cfg(not(feature = "test-hooks"))]
+        stream::LINK_OFFSET_FRAMES
+    }
+
     fn locked_clock(&mut self) -> Result<Arc<paradiso::ptp_service::PtpService>, &'static str> {
         match &self.clock {
             Some(Ok(clock)) if clock.locked() => {
@@ -735,6 +744,7 @@ impl Session {
                     channels,
                     seed,
                     seconds,
+                    self.link_offset(),
                     self.config.stop.clone(),
                 ) {
                     Ok(job) => {

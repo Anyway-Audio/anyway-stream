@@ -98,13 +98,28 @@ fn bench_interrupted(
     (ran.report, ran.end)
 }
 
+/// How far behind the PTP clock both sides' players read in these tests:
+/// 40 ms, not the 10 ms of a real run. A shared CI runner can take the
+/// processor from a sending thread for several milliseconds even with
+/// real-time scheduling (a hypervisor does not ask); at 10 ms a stall of
+/// about 5 ms plays a frame or two of silence, and the clean direction of
+/// a test fails for the runner, not for the code. At 40 ms only a stall
+/// of over 30 ms does. Real runs keep 10 ms and fail on any silence; so
+/// do these, on any silence a lost or wrong packet makes.
+const TEST_LINK_OFFSET_FRAMES: u32 = 1_920;
+
 fn bench_with(
     base: u16,
     control_port: u16,
-    faults: Faults,
-    listener_faults: Faults,
+    mut faults: Faults,
+    mut listener_faults: Faults,
     interrupt: Interrupt,
 ) -> Ran {
+    for faults in [&mut faults, &mut listener_faults] {
+        faults
+            .link_offset_frames
+            .get_or_insert(TEST_LINK_OFFSET_FRAMES);
+    }
     let network = TestNetwork {
         group: Ipv4Addr::new(239, 255, 81, (base % 200) as u8),
         event_port: base,
@@ -182,6 +197,19 @@ fn bench_with(
     };
     let report = run::run(&runner);
     println!("{}", report.text());
+    // Where real-time scheduling is given (CI sets this), a stream sent
+    // without it is a broken setup, not a result: a sending thread
+    // refused it stalled 4.3 ms once and its stream played silence.
+    if std::env::var("PARADISO_EXPECT_REALTIME").is_ok_and(|v| v == "1") {
+        for step in &report.steps {
+            assert_ne!(
+                step.sender_realtime,
+                Some(false),
+                "{}: its sending thread was refused real-time scheduling",
+                step.key
+            );
+        }
+    }
     let end = listening
         .join()
         .unwrap()

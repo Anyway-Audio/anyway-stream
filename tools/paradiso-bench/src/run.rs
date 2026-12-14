@@ -196,6 +196,15 @@ pub fn run(config: &RunConfig) -> Report {
 }
 
 impl Runner<'_> {
+    /// How far behind the PTP clock this side's player reads: 10 ms
+    /// ([`stream::LINK_OFFSET_FRAMES`]) but where a test says otherwise.
+    fn link_offset(&self) -> u32 {
+        #[cfg(feature = "test-hooks")]
+        return stream::link_offset(&self.config.faults);
+        #[cfg(not(feature = "test-hooks"))]
+        stream::LINK_OFFSET_FRAMES
+    }
+
     /// Sends one request and reads its reply. An ERROR or ABORT from the
     /// peer, or no reply in time, halts.
     fn ask(&mut self, request: &Request, stop: &AtomicBool) -> Result<Reply, Halt> {
@@ -702,6 +711,7 @@ impl Runner<'_> {
             stream.channels,
             seed,
             stream.seconds,
+            self.link_offset(),
             stop.clone(),
         ) {
             Ok(job) => job,
