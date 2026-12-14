@@ -707,7 +707,8 @@ the AVIO playing a stream from the card. See
 sleep), the clock Paradiso times everything by stops, while the network's
 time runs on. Paradiso notices on waking (Linux: `CLOCK_BOOTTIME` against
 `CLOCK_MONOTONIC`; macOS: `CLOCK_MONOTONIC_RAW` against
-`CLOCK_UPTIME_RAW`; elsewhere nothing is noticed) and stops trusting what
+`CLOCK_UPTIME_RAW`; Windows, untested on a real machine: interrupt time
+against unbiased interrupt time; elsewhere nothing is noticed) and stops trusting what
 it measured before. Following PTP, it gives no time until it has relocked
 (about a second), then says the time stepped; serving PTP, it stops at
 once and listens again for 6 s as at start. If it hears a master then
@@ -765,7 +766,49 @@ audio until the session is restarted.
 
 Not built yet: listing its own streams the RAVENNA way, unicast stream
 setup and unicast PTP, following PTP over Wi-Fi, kernel or hardware
-transmit timestamps, redundant streams (ST 2022-7), control (AES70, NMOS).
+transmit timestamps, redundant streams (ST 2022-7), control (AES70, NMOS),
+and Windows support, which is planned and in flight (see Windows below).
+
+## Windows
+
+Windows support is planned, not yet supported, and in flight: tracked in
+[#25](https://github.com/TheChaseFiore/paradiso/issues/25).
+
+What exists today:
+
+- CI builds and lints the library (`paradiso`, `paradiso-proto`,
+  `paradiso-dns`, `paradiso-audio`), the `paradiso` command (without the
+  PipeWire card, which is Linux's) and `paradiso-bench` for Windows, on
+  GitHub's Windows runner, and runs the library's unit tests there. That
+  job is not yet a required check.
+- Windows pieces of the library: real-time scheduling for the threads
+  that keep time (MMCSS, the "Pro Audio" task), a local clock that stops
+  while the machine sleeps (unbiased interrupt time, as on Linux and
+  macOS; Rust's `Instant` counts sleep on Windows), noticing a sleep
+  (interrupt time against it), discarding the PTP messages queued before
+  one, telling that the interface went away and came back (from the
+  system's list of adapter addresses, and the errors a send gets), and
+  waits between packets on a high-resolution timer, one per thread
+  (`std::thread::sleep` makes and closes such a timer at each call). All
+  are untested on a real machine: only CI's build, lints and unit tests
+  have run them; no Windows machine has slept or lost an adapter under
+  them.
+
+What does not exist yet:
+
+- The command has not been run on Windows: no stream has been sent,
+  received or timed there. On loopback, Windows refuses a send to a
+  multicast group that no socket of the machine has joined: the send
+  fails with `WSAENETUNREACH` (10051), which Paradiso reads as a gone
+  interface. CI's runner shows this, and the tests join the group first.
+  A real sender on a real interface sends to groups that only other
+  machines have joined. If the refusal happens only on loopback, it
+  changes nothing for that sender. That is not proven until a real
+  Windows machine sends on a real network. Arrival times are read by
+  the program, not stamped by the system, and only one interface at a
+  time is supported for multicast DNS.
+- No sound card. An ASIO driver (for programs that use ASIO), then a
+  kernel driver (a card every program sees), are planned and not started.
 
 ## Licence
 

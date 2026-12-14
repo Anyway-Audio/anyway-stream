@@ -22,6 +22,8 @@ through a pull request, what it has in flight. Last updated 2026-12-14.
   unsigned commit.
 - A pull request runs fmt, clippy and the tests on Linux and on macOS.
   A change to the library is checked on both, whichever machine wrote it.
+  A third job, "Windows (build and lint)", builds, lints and unit-tests
+  for Windows; it is not yet a required check (#25).
 - The project's own crates require each other at exact versions
   (`=0.1.0-alpha.N`). A breaking change to a library's API is written
   here before it is merged, with the crates that must follow.
@@ -47,6 +49,7 @@ the ones below is merged into main.
 | Paradiso | the bench | an 8-hour receive of the hardware sender on Linux, started 2026-12-14 | running: the wired network is in use |
 | Cielo | unknown | | not read from this repository |
 | Primo Mobile | unknown | | not read from this repository |
+| Paradiso | `windows-groundwork` (#25, draft #28) | Windows, first steps: a CI job that builds, lints and unit-tests for Windows (not required); the library and `paradiso-bench` clean there; MMCSS real-time threads, a local clock that stops in sleep, sleeps noticed, PTP sockets drained after a sleep, on Windows | built, linted and unit-tested on a Windows runner; never run on a Windows machine |
 
 ## `paradiso card` on Linux
 
@@ -425,11 +428,12 @@ new crate, `crates/paradiso-dns`, with its own version line
     `PARADISO_MDNS_SYSTEM_TESTS=1`) is for a person to run. The macOS
     socket code (`IP_PKTINFO`, join and `IP_MULTICAST_IF` by address,
     bound to 0.0.0.0, flags from `getifaddrs`) is compiled for
-    aarch64-apple-darwin, not run. Windows: no CI job builds or checks
-    any Windows target. Type-checked by hand (`cargo check --target
-    x86_64-pc-windows-msvc`, `paradiso-dns` and `paradiso`, at the
-    `follow-up` branch), never linked, never run; its path has no
-    `IP_PKTINFO` (packets taken only while one interface is in use).
+    aarch64-apple-darwin, not run. Windows: CI's "Windows (build and
+    lint)" job (not a required check) builds `paradiso-dns` with and
+    without `std` and lints it with `-D warnings` on `windows-latest`,
+    and runs its tests without `std` (so not the driver's); the driver
+    there has no `IP_PKTINFO` (packets taken only while one interface is
+    in use) and has never run.
   - Fix round 1: `RavennaBrowser` tries a session's description at its
     host's addresses in order, those on a subnet of the interface first
     and link-local (169.254/16) last unless the interface is itself
@@ -468,6 +472,49 @@ new crate, `crates/paradiso-dns`, with its own version line
     that goes down and up between two rescans is not seen as such;
     unicast replies go where the routing table sends them, not forced
     onto the interface named.
+
+## Windows (#25)
+
+Planned, not yet supported, and in flight. Tracked in issue #25; the
+research behind the route is not in the repository.
+
+- **CI.** The job "Windows (build and lint)" on `windows-latest`, not a
+  required check, every step in bash (`-e -o pipefail`) and one command
+  per step (its first run, in PowerShell, passed with a test failing): `cargo clippy --all-targets -D warnings` and `cargo
+  build` of `paradiso-proto`, `paradiso-dns` (with `std`, and on its own
+  without), `paradiso`, `paradiso-audio`, `paradiso-card-bridge`,
+  `paradiso-cli` (no `pipewire` feature; the Mac card is a macOS-only
+  dependency) and `paradiso-bench`; then `cargo test` of
+  `paradiso-proto`, `paradiso-dns` (without `std`), `paradiso --lib`
+  (with `PARADISO_TEST_INTERFACE=127.0.0.1`), and paradiso-bench's
+  `portable` module. Not built: `macos-driver/` (a workspace of its own,
+  on macOS's frameworks). Ignored on Windows: three `net.rs` tests that
+  build a fake Linux sysfs of symbolic links.
+- **In the library, UNTESTED ON A REAL MACHINE** (CI's build, lints and
+  unit tests only): `realtime::promote_current_thread` joins MMCSS's
+  "Pro Audio" task; `net::local_now_ns` is unbiased interrupt time
+  (`QueryUnbiasedInterruptTimePrecise`), which stops in sleep, where it
+  was `Instant` (QueryPerformanceCounter, which counts sleep); `sleep`
+  reads interrupt time beside it (`QueryInterruptTimePrecise`); PTP
+  sockets are drained after a sleep (`ioctlsocket(FIONREAD)`, then
+  reads that cannot wait); `link::is_gone` takes Winsock's codes;
+  `sleep_until`'s naps wait on a high-resolution waitable timer. All in
+  `crates/paradiso/src/windows/`. Unknown: whether Modern Standby counts
+  as sleep for the unbiased count.
+- **Found.** On loopback, Windows refuses a send to a group that no
+  socket of the machine has joined: `WSAENETUNREACH` (10051), which
+  `link::is_gone` takes for a gone interface. A send to a joined group
+  passes (run 49231406983, `a_session_sends_on_loopback_to_a_heard_and_an_unheard_group`,
+  which now asserts both). The session tests hold a member. **Open:**
+  a real sender's groups are joined only by other machines. Loopback-only,
+  the rule changes nothing for it; unproven until a real Windows machine
+  sends on a real interface.
+- **Not done.** The command has never run on Windows. Arrival times are
+  read by the program (no `SIO_TIMESTAMPING`), no destination address
+  (`IP_PKTINFO`), no hardware address or link kind (so, by the code, a
+  Windows machine only follows PTP, never serves it), DSCP marking
+  unchecked. No sound card: an ASIO driver, then a kernel driver, are
+  planned and not started.
 
 ## Next, in order
 

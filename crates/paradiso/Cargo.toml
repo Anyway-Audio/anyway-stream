@@ -20,6 +20,20 @@ if-addrs = "0.13"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Windows (in flight: #25): MMCSS for real-time threads, FIONREAD to
+# drain a PTP socket after a sleep, a high-resolution waitable timer
+# for the waits between packets, and the two interrupt-time clocks
+# (the local clock and the one that runs through sleep). The version
+# if-addrs already brings into the build.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }
+
 [features]
 # For this crate's own tests only (tests/ptp_master.rs,
 # tests/ravenna_loopback.rs): exposes a way to run a PTP clock, and a

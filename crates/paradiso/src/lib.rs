@@ -54,5 +54,7 @@ pub mod send_session;
 pub mod sender;
 pub mod sleep;
 pub mod stream_clock;
+#[cfg(windows)]
+mod windows;
 
 pub use paradiso_proto as proto;
