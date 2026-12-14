@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::clock::{ClockModel, MediaClock};
@@ -21,7 +21,6 @@ use crate::proto::rtp::HEADER_LEN as RTP_HEADER_LEN;
 use crate::proto::sap;
 use crate::proto::sdp::{RefClock, StreamInfo};
 use crate::ptp_service::PtpService;
-use crate::ring::Snapshot;
 use crate::sender::Packetizer;
 
 /// The rate streams are sent at.
@@ -404,6 +403,9 @@ struct Announcement {
     hash: u16,
     /// How many new descriptions did not fit, and were not announced.
     overflows: u64,
+    /// The grandmaster whose description did not fit, so that it is not
+    /// tried (and counted, and a version taken) again on every packet.
+    refused: Option<ClockIdentity>,
 }
 
 impl Announcement {
@@ -440,6 +442,7 @@ impl Announcement {
             len: 0,
             hash: 0,
             overflows: 0,
+            refused: None,
         };
         announcement.render().then_some(announcement)
     }
@@ -472,15 +475,17 @@ impl Announcement {
         else {
             return false;
         };
-        if *named == grandmaster {
+        if *named == grandmaster || self.refused == Some(grandmaster) {
             return false;
         }
         let (before, version) = (*named, self.stream.session_version);
         *named = grandmaster;
         self.stream.session_version = raise(record, version);
         if self.render() {
+            self.refused = None;
             return true;
         }
+        self.refused = Some(grandmaster);
         // Back to what is announced (the version taken is left unused).
         if let RefClock::Ptp { grandmaster, .. } = &mut self.stream.ref_clock {
             *grandmaster = before;
@@ -503,80 +508,10 @@ impl Announcement {
     }
 }
 
-/// The grandmaster of a clock service, read once in a while by a thread of
-/// its own, so that a sending thread need not take the service's lock for
-/// it: it reads what the thread last found.
-struct GrandmasterWatch {
-    /// Whether there is a grandmaster, then its identity.
-    latest: Arc<Snapshot<2>>,
-    stop: Arc<AtomicBool>,
-    thread: std::thread::Thread,
-}
-
-impl GrandmasterWatch {
-    /// How often the thread asks the service. Once a second: the rate at
-    /// which `send_next` asked itself before, so that a session costs the
-    /// service's lock one take a second, as then (for 16 sessions, 16).
-    const EVERY: Duration = Duration::from_secs(1);
-
-    fn start(ptp: &Arc<PtpService>) -> io::Result<GrandmasterWatch> {
-        let words = |grandmaster: Option<ClockIdentity>| match grandmaster {
-            Some(identity) => [1, u64::from_be_bytes(identity.0)],
-            None => [0, 0],
-        };
-        let latest = Arc::new(Snapshot::new(words(ptp.status().grandmaster())));
-        let stop = Arc::new(AtomicBool::new(false));
-        let (service, shared, halt) = (Arc::downgrade(ptp), latest.clone(), stop.clone());
-        let handle = std::thread::Builder::new()
-            .name("paradiso-grandmaster".into())
-            // It copies a few words out of the service: no deep stack.
-            .stack_size(64 * 1024)
-            .spawn(move || Self::run(service, &shared, &halt, words))?;
-        Ok(GrandmasterWatch {
-            latest,
-            stop,
-            thread: handle.thread().clone(),
-        })
-    }
-
-    fn run(
-        service: Weak<PtpService>,
-        latest: &Snapshot<2>,
-        stop: &AtomicBool,
-        words: impl Fn(Option<ClockIdentity>) -> [u64; 2],
-    ) {
-        while !stop.load(Ordering::Relaxed) {
-            // The service may be gone while the session is still open.
-            let Some(ptp) = service.upgrade() else { break };
-            let grandmaster = ptp.status().grandmaster();
-            drop(ptp);
-            latest.write(words(grandmaster));
-            std::thread::park_timeout(Self::EVERY);
-        }
-    }
-
-    /// The grandmaster as last found, if there is one; `None` too if it
-    /// was being written at that instant. Never waits.
-    fn grandmaster(&self) -> Option<ClockIdentity> {
-        match self.latest.try_read()? {
-            [1, identity] => Some(ClockIdentity(identity.to_be_bytes())),
-            _ => None,
-        }
-    }
-}
-
-impl Drop for GrandmasterWatch {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.thread.unpark();
-    }
-}
-
 /// One stream being sent. Its announcement is withdrawn when it is
 /// dropped.
 pub struct SendSession {
     announcement: Announcement,
-    watch: Option<GrandmasterWatch>,
     /// The newest version of this session announced in this process.
     announced_version: Arc<AtomicU64>,
     sap_socket: UdpSocket,
@@ -591,12 +526,11 @@ pub struct SendSession {
     frame: Option<i64>,
     next_sap: i64,
     announcements: usize,
-    next_check: i64,
     sent: u64,
     samples: Vec<f32>,
     packet: Vec<u8>,
     withdrawn: bool,
-    /// The announcement and status-check intervals are divided by this:
+    /// The announcement intervals are divided by this:
     /// 1 but in tests (see [SendSession::set_time_scale_for_tests]).
     time_scale: i64,
     announced: u64,
@@ -611,9 +545,8 @@ impl SendSession {
     /// and follow the domain the stream asks for (see [check_clock]).
     /// Without one it free-runs on the model given.
     ///
-    /// With a PTP service, a thread of the session's own is started to
-    /// read its grandmaster (see [SendSession::send_next]); if it cannot be
-    /// started, this fails with [`SendError::Io`].
+    /// Opening starts no thread; it reads the service's grandmaster once
+    /// (see [SendSession::send_next] for how it follows it after).
     pub fn open(
         interface: Ipv4Addr,
         config: SendConfig,
@@ -664,7 +597,6 @@ impl SendSession {
             media_clock_offset: Some(0),
             source: None,
         };
-        let watch = ptp.as_ref().map(GrandmasterWatch::start).transpose()?;
         let sap_socket = net::open_sender(interface, stream.ttl as u32, 0)?;
         let socket = net::open_sender(interface, stream.ttl as u32, net::DSCP_MEDIA)?;
         let seed = local_now_ns() as u64 ^ stream.session_version;
@@ -679,7 +611,6 @@ impl SendSession {
             + FRAMES as usize * config.channels as usize * stream.encoding.bytes_per_sample();
         Ok(SendSession {
             announcement: Announcement::new(interface, stream),
-            watch,
             announced_version,
             sap_socket,
             sap_to: SocketAddrV4::new(sap::MULTICAST, sap::PORT),
@@ -695,7 +626,6 @@ impl SendSession {
             frame: None,
             next_sap: 0,
             announcements: 0,
-            next_check: local_now_ns() + 1_000_000_000,
             sent: 0,
             samples: vec![0f32; FRAMES as usize * config.channels as usize],
             packet: Vec::with_capacity(packet_bytes),
@@ -730,8 +660,7 @@ impl SendSession {
     }
 
     /// For tests: makes the announcement schedule (1, 2, 4, 8, 16 s, then
-    /// every 30 s) and the once-a-second look at the clock service run
-    /// `scale` times as fast, so that minutes of announcements pass in
+    /// every 30 s) run `scale` times as fast, so that minutes of announcements pass in
     /// seconds. Not for use outside tests; it may change or go. The scale
     /// is held to 1 to 1,000 (30 s between announcements become 30 ms at
     /// most), so that no value makes a session announce on every packet.
@@ -759,16 +688,18 @@ impl SendSession {
     ///   network and counted, see [`SendSession::announcement_overflows`]);
     /// * takes no lock that another thread can hold: the clock is read
     ///   with [`PtpService::try_clock`] (the last model is kept when a
-    ///   write is under way), and the grandmaster from a value that a
-    ///   thread of the session's own keeps up to date, read without
-    ///   waiting. That thread, started by [`SendSession::open`] when there
-    ///   is a clock service, is the one that takes the service's lock
-    ///   (for the length of copying out its status), every second. A
-    ///   grandmaster change is therefore seen up to two seconds after it
-    ///   happens (the thread's look, then `send_next`'s check, each once a
-    ///   second). The thread costs the service's lock one take a second
-    ///   for each open session with a service, and 64 KiB of stack; it is
-    ///   interim, until the service publishes its status without a lock;
+    ///   write is under way), and the grandmaster with
+    ///   [`PtpService::try_status_snapshot`], on every packet (the last
+    ///   one is kept when a write is under way). No thread of the
+    ///   session's own is involved. The service's own threads publish the
+    ///   grandmaster at the end of each pass that changes it (a message
+    ///   handled, or the timer's look, which runs every 2 ms), so a
+    ///   change is seen at most one such pass plus one packet after it
+    ///   happens: derived, not measured, about 2 ms for the timer plus
+    ///   the pass's own time, plus 1 ms, the interval of the packets
+    ///   (48 frames at 48 kHz), so about 3 ms; a change heard in a message
+    ///   is published as the message is handled, and seen one packet
+    ///   later;
     /// * calls these system calls, and no others: `sendto` for the packet
     ///   (one per call, on a UDP socket that is not set non-blocking, so
     ///   it can block as the kernel's send queue does), `sendto` again on
@@ -826,20 +757,22 @@ impl SendSession {
 
         let now = local_now_ns();
         let mut grandmaster_changed = false;
-        if now >= self.next_check {
-            self.next_check += 1_000_000_000 / self.time_scale;
-            // The description names the grandmaster, so a new one means a
-            // new version of the session, announced straight away.
-            let grandmaster = self.watch.as_ref().and_then(|watch| watch.grandmaster());
-            if grandmaster.is_some_and(|g| {
-                self.announcement
-                    .follow_grandmaster(g, &self.announced_version)
-            }) {
-                self.announced_version
-                    .fetch_max(self.announcement.stream.session_version, Ordering::Relaxed);
-                (self.next_sap, self.announcements) = (0, 0);
-                grandmaster_changed = true;
-            }
+        // The description names the grandmaster, so a new one means a new
+        // version of the session, announced straight away. Looked at on
+        // every packet: a few atomic loads.
+        let grandmaster = self
+            .ptp
+            .as_ref()
+            .and_then(|ptp| ptp.try_status_snapshot())
+            .and_then(|status| status.grandmaster);
+        if grandmaster.is_some_and(|g| {
+            self.announcement
+                .follow_grandmaster(g, &self.announced_version)
+        }) {
+            self.announced_version
+                .fetch_max(self.announcement.stream.session_version, Ordering::Relaxed);
+            (self.next_sap, self.announcements) = (0, 0);
+            grandmaster_changed = true;
         }
         if now >= self.next_sap {
             let wait = SAP_BURST_S
@@ -913,6 +846,7 @@ impl Drop for SendSession {
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use std::sync::atomic::AtomicBool;
 
     // What an announcement gives, to compare with the allocating way.
     fn ptp_stream(grandmaster: u8, version: u64) -> StreamInfo {
@@ -1011,6 +945,24 @@ mod tests {
         assert!(announcement.follow_grandmaster(ClockIdentity([0xff; 8]), &AtomicU64::new(0)));
         assert_eq!(announcement.overflows, 0);
         assert_eq!(announcement.stream.session_version, u64::MAX);
+    }
+
+    #[test]
+    fn an_unfitting_grandmaster_is_counted_once_however_often_it_is_seen() {
+        let stream = ptp_stream(1, 9);
+        let exact = stream.to_sdp().len();
+        let mut announcement = Announcement::with_capacity(stream.origin, stream, exact).unwrap();
+        let record = AtomicU64::new(0);
+        // One packet a millisecond: a second's worth of the same change.
+        for _ in 0..1_000 {
+            assert!(!announcement.follow_grandmaster(ClockIdentity([2; 8]), &record));
+        }
+        assert_eq!(announcement.overflows, 1);
+        assert_eq!(
+            record.load(Ordering::Relaxed),
+            10,
+            "one version taken, not 1,000"
+        );
     }
 
     #[test]
@@ -1260,31 +1212,6 @@ mod tests {
         // 12 bytes of RTP header, 48 frames of 8 channels of 3 bytes.
         assert_eq!(session.packet.capacity(), 12 + 48 * 8 * 3);
         assert_eq!(session.samples.len(), 48 * 8);
-    }
-
-    #[test]
-    fn the_grandmaster_is_found_by_a_thread_and_read_without_waiting() {
-        let service = Arc::new(PtpService::unstarted(0));
-        let watch = GrandmasterWatch::start(&service).unwrap();
-        // An unlocked, follow-only service has none.
-        assert_eq!(watch.grandmaster(), None);
-        // What the thread wrote is what is read back.
-        watch.latest.write([1, u64::from_be_bytes([9; 8])]);
-        assert_eq!(watch.grandmaster(), Some(ClockIdentity([9; 8])));
-        // A write under way is not waited for.
-        watch.latest.write([0, 0]);
-        assert_eq!(watch.grandmaster(), None);
-        // The thread stops with the watch, and with the service.
-        drop(watch);
-        let weak = Arc::downgrade(&service);
-        drop(service);
-        // The thread holds the service only for the length of a look, and
-        // drop does not wait for it to end: wait, up to 5 s.
-        let until = std::time::Instant::now() + Duration::from_secs(5);
-        while weak.upgrade().is_some() && std::time::Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(weak.upgrade().is_none(), "the service is still held");
     }
 
     // The counting allocator of this crate's tests: the work of a call that

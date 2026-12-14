@@ -58,12 +58,9 @@ mod mac {
     use paradiso::net::{self, local_now_ns};
     use paradiso::proto::sdp::StreamInfo;
     use paradiso_card::Card;
-    use paradiso_card_bridge::bridge::Bridge;
-    use paradiso_card_bridge::main_thread::Told;
-    use paradiso_card_bridge::rt::Capacity;
-    use paradiso_card_bridge::state::{
-        BridgeConfig, BridgeState, ClockPolicy, ClockState, Event, FeedId, FeedSpec, FeedState,
-        SendId, SendSpec,
+    use paradiso_card_bridge::{
+        Bridge, BridgeConfig, BridgeState, Capacity, ClockPolicy, ClockState, Event, FeedId,
+        FeedSpec, FeedState, SendId, SendSpec, Told,
     };
 
     struct Args {
@@ -288,13 +285,7 @@ mod mac {
                 .collect::<Vec<_>>();
             let id = self
                 .bridge
-                .add_send(SendSpec {
-                    name: format!("Live Patch {name}"),
-                    destination: None,
-                    port: 5004,
-                    outputs,
-                    session_id: None,
-                })
+                .add_send(SendSpec::new(format!("Live Patch {name}"), outputs))
                 .map_err(|e| format!("send {name}: {e}"))?;
             self.sends.push((name, id));
             if let Some(stream) = self.bridge.send_description(id) {
@@ -334,10 +325,13 @@ mod mac {
             let given = self.bridge.send_description(send);
             let feed = self
                 .bridge
-                .add_feed(FeedSpec {
-                    name: format!("Live Patch {name}"),
-                    description: given.clone(),
-                    map: vec![Some(first), Some(first + 1)],
+                .add_feed({
+                    let mut spec = FeedSpec::new(
+                        format!("Live Patch {name}"),
+                        vec![Some(first), Some(first + 1)],
+                    );
+                    spec.description = given.clone();
+                    spec
                 })
                 .map_err(|e| format!("feed {name}: {e}"))?;
             self.loops.push(Looped {
@@ -402,6 +396,7 @@ mod mac {
                         format!("the card is attached again: {i} in, {o} out")
                     }
                     Event::Stopped(stopped) => format!("the bridge stopped: {stopped:?}"),
+                    other => format!("{other:?}"),
                 };
                 self.say(format!("event: {text}"));
             }
@@ -439,6 +434,7 @@ mod mac {
                     FeedState::Silent(why) => {
                         format!(" | feed {}: silent ({why:?})", feed_name(*id))
                     }
+                    other => format!(" | feed {}: {other:?}", feed_name(*id)),
                 };
             }
             for (id, send) in &state.sends {
@@ -472,13 +468,7 @@ mod mac {
             let asked = Instant::now();
             let (added, returned, seen) = std::thread::scope(|scope| {
                 let watcher = scope.spawn(|| watch_grow(bridge, &done, asked, pid));
-                let added = bridge.add_send(SendSpec {
-                    name: "Live Patch C".into(),
-                    destination: None,
-                    port: 5004,
-                    outputs: vec![8, 9],
-                    session_id: None,
-                });
+                let added = bridge.add_send(SendSpec::new("Live Patch C", vec![8, 9]));
                 let returned = asked.elapsed();
                 // Watched a little longer, to see it bridging again.
                 std::thread::sleep(Duration::from_millis(1_500));
@@ -594,7 +584,9 @@ mod mac {
     fn clock_text(clock: &ClockState) -> String {
         match clock {
             ClockState::None => "none".into(),
-            ClockState::Settling { clock, for_ns, why } => {
+            ClockState::Settling {
+                clock, for_ns, why, ..
+            } => {
                 let mut text = format!("settling on {clock:?} for {:.1} s", *for_ns as f64 / 1e9);
                 if let Some(why) = why {
                     text += &format!(" ({why:?})");
@@ -604,10 +596,12 @@ mod mac {
             ClockState::Ptp {
                 grandmaster,
                 jitter_ns,
+                ..
             } => format!("PTP from {grandmaster}, jitter {:.1} us", jitter_ns / 1e3),
-            ClockState::Stream { feed } => format!("the stream of feed {}", feed.0),
+            ClockState::Stream { feed, .. } => format!("the stream of feed {}", feed.get()),
             ClockState::Mac => "this Mac".into(),
             ClockState::Held => "held".into(),
+            other => format!("{other:?}"),
         }
     }
 
@@ -628,6 +622,7 @@ mod mac {
                 stream,
                 range,
                 as_clock,
+                ..
             } => format!(
                 "receiving {:?} onto inputs {}-{}{}",
                 stream.name,
@@ -658,21 +653,10 @@ mod mac {
             "{} owning the card: {inputs} in, {outputs} out",
             stamp(start)
         );
-        let bridge = owned
-            .start(BridgeConfig {
-                interface: args.interface,
-                domain: args.domain,
-                policy: ClockPolicy::PtpOrMac {
-                    grandmaster_priority1: Some(1),
-                },
-                clock_id: None,
-                capacity: Capacity { feeds: 8, sends: 8 },
-                link_offset_ms: None,
-                hold_delay: false,
-                lock_wait_secs: 0,
-                stream_timed_receives: false,
-            })
-            .map_err(|e| e.to_string())?;
+        let policy = ClockPolicy::ptp_or_mac(Some(1));
+        let mut config = BridgeConfig::new(args.interface, policy, Capacity::new(8, 8));
+        config.domain = args.domain;
+        let bridge = owned.start(config).map_err(|e| e.to_string())?;
         let mut run = Run {
             bridge,
             start,

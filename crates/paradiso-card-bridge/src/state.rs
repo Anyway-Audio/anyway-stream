@@ -20,41 +20,87 @@ use crate::rules::{CardClock, SettleWhy, Silence, Stopped};
 
 /// A host's send's [`SendState::error`] when the bridge has no clock it
 /// could ever open on: no PTP service and not on this Mac's clock
-/// ([`ClockPolicy::StreamClock`]).
+/// ([`ClockPolicy::StreamClock`]). Public because that error is text: a
+/// host tells this case (it will never open) from an open that failed and
+/// is tried again by comparing with it.
 pub const NO_CLOCK_FOR_SENDS: &str = "no clock for sends: the bridge is on the stream clock";
 
 /// The card settling longer than this is worth saying why
 /// ([`ClockState::Settling`]).
 pub const LONG_SETTLE_NS: i64 = 10_000_000_000;
 
-/// What the card's clock may be.
+/// What the card's clock may be. In each with PTP,
+/// `grandmaster_priority1` serves the clock from this machine, with this
+/// election priority, when no better clock is present (none: only follow).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ClockPolicy {
     /// PTP: the bridge waits for a lock as it starts and fails without one.
-    /// `grandmaster_priority1`: serve the clock from this machine, with
-    /// this election priority, when no better clock is present.
-    Ptp { grandmaster_priority1: Option<u8> },
+    #[non_exhaustive]
+    Ptp {
+        /// Serve the clock from this machine, with this priority.
+        grandmaster_priority1: Option<u8>,
+    },
     /// PTP, waited for up to `lock_wait_secs` as the bridge starts (0: not
     /// waited for); without a lock the card follows the first received
     /// stream's own clock, and a steady PTP lock takes over later. A PTP
     /// service that cannot start is done without
     /// ([`BridgeState::ptp_error`]).
-    PtpOrStream { grandmaster_priority1: Option<u8> },
+    #[non_exhaustive]
+    PtpOrStream {
+        /// Serve the clock from this machine, with this priority.
+        grandmaster_priority1: Option<u8>,
+    },
     /// This Mac's own clock until PTP gives a steady lock, which then takes
     /// over; not waited for. A PTP service that cannot start is done without
     /// ([`BridgeState::ptp_error`]).
-    PtpOrMac { grandmaster_priority1: Option<u8> },
+    #[non_exhaustive]
+    PtpOrMac {
+        /// Serve the clock from this machine, with this priority.
+        grandmaster_priority1: Option<u8>,
+    },
     /// This Mac's own clock, with no PTP service at all.
     Mac,
     /// No PTP: the card follows the first received stream's own clock.
     StreamClock,
 }
 
-/// How the bridge starts.
+impl ClockPolicy {
+    /// [`ClockPolicy::Ptp`], serving the clock at `grandmaster_priority1`
+    /// if given.
+    pub fn ptp(grandmaster_priority1: Option<u8>) -> ClockPolicy {
+        ClockPolicy::Ptp {
+            grandmaster_priority1,
+        }
+    }
+
+    /// [`ClockPolicy::PtpOrStream`], serving the clock at
+    /// `grandmaster_priority1` if given.
+    pub fn ptp_or_stream(grandmaster_priority1: Option<u8>) -> ClockPolicy {
+        ClockPolicy::PtpOrStream {
+            grandmaster_priority1,
+        }
+    }
+
+    /// [`ClockPolicy::PtpOrMac`], serving the clock at
+    /// `grandmaster_priority1` if given.
+    pub fn ptp_or_mac(grandmaster_priority1: Option<u8>) -> ClockPolicy {
+        ClockPolicy::PtpOrMac {
+            grandmaster_priority1,
+        }
+    }
+}
+
+/// How the bridge starts: [`BridgeConfig::new`], with the parts that have
+/// a default set afterwards as needed.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct BridgeConfig {
+    /// The address of the network interface the streams and PTP use.
     pub interface: Ipv4Addr,
+    /// The PTP domain: the one the PTP service follows and the sends name.
     pub domain: u8,
+    /// What the card's clock may be.
     pub policy: ClockPolicy,
     /// The PTP clock's identity, when the default will not do.
     pub clock_id: Option<[u8; 8]>,
@@ -74,16 +120,72 @@ pub struct BridgeConfig {
     pub stream_timed_receives: bool,
 }
 
-/// A feed, as the host names it: never used again for another feed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct FeedId(pub u32);
+impl BridgeConfig {
+    /// The bridge on `interface`, its clock as `policy` says, with room
+    /// for `capacity`; PTP domain 0, the default PTP clock identity, each
+    /// receive read as far behind as its description asks and its delay
+    /// free to move, a wait of [`BridgeConfig::LOCK_WAIT_SECS`] for a PTP
+    /// lock where the policy waits, and receives timed by PTP or this Mac's
+    /// clock while those time the card.
+    pub fn new(interface: Ipv4Addr, policy: ClockPolicy, capacity: Capacity) -> BridgeConfig {
+        BridgeConfig {
+            interface,
+            domain: 0,
+            policy,
+            clock_id: None,
+            capacity,
+            link_offset_ms: None,
+            hold_delay: false,
+            lock_wait_secs: BridgeConfig::LOCK_WAIT_SECS,
+            stream_timed_receives: false,
+        }
+    }
 
-/// A send, as the host names it: never used again for another send.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct SendId(pub u32);
+    /// The wait for a PTP lock [`BridgeConfig::new`] sets: 15 s.
+    pub const LOCK_WAIT_SECS: u64 = 15;
+}
 
-/// A stream to put on the card's inputs.
+/// A feed, as the bridge names it to the host: never used again for
+/// another feed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FeedId(pub(crate) u32);
+
+impl FeedId {
+    /// Its number, for showing it.
+    pub fn get(self) -> u32 {
+        self.0
+    }
+
+    /// Feed id `number`, for a host's tests (feature `test-support`): a
+    /// host's own code takes ids from the bridge.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_tests(number: u32) -> FeedId {
+        FeedId(number)
+    }
+}
+
+/// A send, as the bridge names it to the host: never used again for
+/// another send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SendId(pub(crate) u32);
+
+impl SendId {
+    /// Its number, for showing it.
+    pub fn get(self) -> u32 {
+        self.0
+    }
+
+    /// Send id `number`, for a host's tests (feature `test-support`): a
+    /// host's own code takes ids from the bridge.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_tests(number: u32) -> SendId {
+        SendId(number)
+    }
+}
+
+/// A stream to put on the card's inputs: [`FeedSpec::new`].
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct FeedSpec {
     /// The host's name for the feed: what the [`Told`]s about it name it.
     pub name: String,
@@ -96,12 +198,31 @@ pub struct FeedSpec {
     pub map: Vec<Option<u16>>,
 }
 
-/// Card outputs to send as a stream.
+impl FeedSpec {
+    /// Feed `name`, its stream's channel k onto card input `map[k]` (from
+    /// 0; `None`: not heard), not yet described.
+    pub fn new(name: impl Into<String>, map: Vec<Option<u16>>) -> FeedSpec {
+        FeedSpec {
+            name: name.into(),
+            description: None,
+            map,
+        }
+    }
+}
+
+/// Card outputs to send as a stream: [`SendSpec::new`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SendSpec {
+    /// The stream's name (the `s=` line): not empty, at most
+    /// [`SendSpec::MOST_NAME_BYTES`] bytes, no control characters, and not
+    /// the name of another send of the bridge.
     pub name: String,
-    /// The multicast address; by default one settled by the name.
+    /// The multicast address; by default one settled by the sender's
+    /// address and the name. With the port, not the group and port of
+    /// another send of the bridge (as asked, or by default).
     pub destination: Option<Ipv4Addr>,
+    /// The UDP port: not 0.
     pub port: u16,
     /// The card outputs it sends (from 0), in order: stream channel k
     /// carries card output `outputs[k]`. At least one, each once, and no
@@ -110,27 +231,62 @@ pub struct SendSpec {
     /// The number that identifies the stream's session (the `o=` line),
     /// 1 to `u32::MAX`, kept by the host so that a send opened again is the
     /// same session to receivers. `None`: one settled by the sender's
-    /// address and the stream's name.
+    /// address and the stream's name. Not the session id of another send of
+    /// the bridge (as asked, or by default).
     pub session_id: Option<u64>,
+}
+
+impl SendSpec {
+    /// Send `name` of the card outputs `outputs` (from 0, in stream
+    /// channel order), to the group and with the session id settled by the
+    /// sender's address and the name, on port 5004 (AES67's).
+    pub fn new(name: impl Into<String>, outputs: Vec<u16>) -> SendSpec {
+        SendSpec {
+            name: name.into(),
+            destination: None,
+            port: 5004,
+            outputs,
+            session_id: None,
+        }
+    }
+
+    /// The longest name a send may have, in bytes: its announcement stays
+    /// well within one packet.
+    pub const MOST_NAME_BYTES: usize = 255;
 }
 
 /// What the card's clock is doing.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum ClockState {
     /// No clock yet: the card runs on this Mac's clock and its inputs are
     /// silent.
     None,
     /// The card is settling on `clock`, for `for_ns` so far; `why`, once
     /// that is longer than [`LONG_SETTLE_NS`].
+    #[non_exhaustive]
     Settling {
+        /// The clock it settles on.
         clock: CardClock,
+        /// How long it has settled so far, in nanoseconds.
         for_ns: i64,
+        /// Why it might take so long, once it has taken long.
         why: Option<SettleWhy>,
     },
     /// On PTP, from `grandmaster`.
-    Ptp { grandmaster: String, jitter_ns: f64 },
+    #[non_exhaustive]
+    Ptp {
+        /// The grandmaster's clock identity, as printed.
+        grandmaster: String,
+        /// The PTP service's jitter now, in nanoseconds.
+        jitter_ns: f64,
+    },
     /// On the own clock of the stream of feed `feed`.
-    Stream { feed: FeedId },
+    #[non_exhaustive]
+    Stream {
+        /// The feed whose stream's clock times the card.
+        feed: FeedId,
+    },
     /// On this Mac's clock.
     Mac,
     /// On the last model of a clock that went away.
@@ -139,20 +295,28 @@ pub enum ClockState {
 
 /// One feed.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum FeedState {
-    /// On the card: packets received and lost and too late in all, and the
-    /// loudest sample put on the card since the state was last taken.
+    /// On the card.
+    #[non_exhaustive]
     Receiving {
+        /// Packets received in all.
         packets: u64,
+        /// Packets lost in all.
         lost: u64,
+        /// Packets that came too late to be played, in all.
         late: u64,
+        /// The loudest sample put on the card since the state was last
+        /// taken.
         peak: f32,
     },
+    /// Its inputs are silent, for this reason.
     Silent(Silence),
 }
 
 /// One send.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct SendState {
     /// Packets sent since it was (last) opened.
     pub packets: u64,
@@ -168,17 +332,27 @@ pub struct SendState {
 
 /// The bridge now.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct BridgeState {
+    /// What the card's clock is doing.
     pub clock: ClockState,
+    /// Times the line stepped back into place since the start.
     pub resyncs: u64,
+    /// Input frames the card found unwritten when it read them, since the
+    /// start (the card's own count).
     pub input_missing: u64,
     /// The least input lead, in frames, since the state was last taken.
     pub lead_frames: Option<i64>,
+    /// Each feed.
     pub feeds: Vec<(FeedId, FeedState)>,
+    /// Each send.
     pub sends: Vec<(SendId, SendState)>,
+    /// The card changed under the bridge, which waits to attach it again.
     pub waiting_for_card: bool,
     /// Feed reads too wide for the card's thread to make, since the start.
     pub feeds_too_wide: u64,
+    /// The system refused the card's thread real-time scheduling: it runs
+    /// unraised, and may miss frames when the machine is busy.
     pub realtime_refused: bool,
     /// Why the bridge stopped by itself, if it did.
     pub stopped: Option<Stopped>,
@@ -207,6 +381,7 @@ impl Default for BridgeState {
 
 /// What happened, in order.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Event {
     /// What the main thread told (see [`Told`]).
     Told(Told),
@@ -220,27 +395,43 @@ pub enum Event {
 
 /// Why the bridge refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BridgeError {
     /// The Paradiso sound card is not installed.
     NotInstalled,
     /// Another program owns the card.
-    Owned { pid: u32 },
+    #[non_exhaustive]
+    Owned {
+        /// The process that owns it.
+        pid: u32,
+    },
     /// Core Audio or the card refused (a size, a name, an attach): in its
     /// words.
     Card(String),
     /// The card did not take the size asked for, (inputs, outputs)
     /// `asked`, within 5 s: asked by the host, or (`grow`) by the bridge
     /// itself, to fit a feed or a send.
-    ResizeTimedOut { asked: (u32, u32), grow: bool },
+    #[non_exhaustive]
+    ResizeTimedOut {
+        /// The (inputs, outputs) asked for.
+        asked: (u32, u32),
+        /// Asked by the bridge, to fit a feed or a send.
+        grow: bool,
+    },
     /// A thread of the bridge could not be started: in the system's words.
     Spawn(String),
     /// The bridge has stopped. Every call on a `Bridge` after it stopped
     /// by itself or after a thread of it failed returns it, and
     /// `Bridge::stop` too after a failure. `why` is what stopped it,
     /// where known ([`BridgeState::stopped`]); `failed` is the thread
-    /// that failed, given by the call that found it (`Bridge::stop`).
+    /// that failed, once one has (a call waiting for its answer when the
+    /// main thread failed is told so too, once that is known: it waits up
+    /// to 5 s for it, then is told what is known).
+    #[non_exhaustive]
     Stopped {
+        /// What stopped it, where known.
         why: Option<Stopped>,
+        /// The thread that failed, where the call found one.
         failed: Option<BridgeThread>,
     },
     /// The PTP service could not start.
@@ -251,7 +442,11 @@ pub enum BridgeError {
     /// the card was released and the PTP service stopped.
     GaveUp,
     /// No room: the capacity fixed at start is taken.
-    Full { capacity: usize },
+    #[non_exhaustive]
+    Full {
+        /// The room fixed at start, of the kind asked for.
+        capacity: usize,
+    },
     /// No feed or send has this id (any more).
     UnknownId,
     /// A feed's map names an input past the card or one another feed takes,
@@ -260,16 +455,24 @@ pub enum BridgeError {
     Map(String),
     /// A send could not be opened.
     Send(String),
+    /// A send was refused as given, before anything was done for it: a part
+    /// of its [`SendSpec`] out of range, or the same stream as a send the
+    /// bridge has. What is wrong, in words, naming the send (and the other).
+    Spec(String),
     /// The card was asked for (inputs, outputs) `asked`, fewer than the
     /// feeds and sends need on one side or both.
+    #[non_exhaustive]
     TooSmall {
+        /// The (inputs, outputs) asked for.
         asked: (u32, u32),
+        /// The (inputs, outputs) the feeds and sends need.
         needs: (u32, u32),
     },
 }
 
 /// One of the bridge's two threads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BridgeThread {
     /// The main thread: the receives, the clock, the host's requests.
     Main,
@@ -312,7 +515,7 @@ impl fmt::Display for BridgeError {
             BridgeError::GaveUp => write!(f, "the wait for a PTP lock was given up"),
             BridgeError::Full { capacity } => write!(f, "no room: all {capacity} are taken"),
             BridgeError::UnknownId => write!(f, "no such feed or send"),
-            BridgeError::Map(what) => write!(f, "{what}"),
+            BridgeError::Map(what) | BridgeError::Spec(what) => write!(f, "{what}"),
             BridgeError::Send(error) => write!(f, "the send could not open: {error}"),
             BridgeError::TooSmall { asked, needs } => write!(
                 f,
@@ -327,11 +530,27 @@ impl std::error::Error for BridgeError {}
 
 /// A feed's map as the real-time thread takes it (a channel not heard is
 /// [`NO_INPUT`]), if every input it names is on a card of `inputs`.
-pub fn feed_map(map: &[Option<u16>], inputs: usize) -> Result<Box<[u16]>, BridgeError> {
+/// A feed's map naming one input for two stream channels is refused,
+/// naming the input and both channels (all from 1).
+pub(crate) fn feed_map(map: &[Option<u16>], inputs: usize) -> Result<Box<[u16]>, BridgeError> {
     map.iter()
-        .map(|input| match *input {
+        .enumerate()
+        .map(|(channel, input)| match *input {
             None => Ok(NO_INPUT),
-            Some(input) if (input as usize) < inputs && input != NO_INPUT => Ok(input),
+            Some(input) if (input as usize) < inputs && input != NO_INPUT => {
+                match map[..channel]
+                    .iter()
+                    .position(|&other| other == Some(input))
+                {
+                    Some(first) => Err(BridgeError::Map(format!(
+                        "the map puts stream channels {} and {} both on input {}",
+                        first + 1,
+                        channel + 1,
+                        input as u32 + 1
+                    ))),
+                    None => Ok(input),
+                }
+            }
             Some(input) => Err(BridgeError::Map(format!(
                 "the map names input {} of a card with {inputs}",
                 input as u32 + 1
@@ -340,12 +559,62 @@ pub fn feed_map(map: &[Option<u16>], inputs: usize) -> Result<Box<[u16]>, Bridge
         .collect()
 }
 
+/// What can be known wrong with a send before it is opened, without a
+/// clock: [`BridgeError::Spec`] for a name that is empty, longer than
+/// [`SendSpec::MOST_NAME_BYTES`] or holds a control character (it is a
+/// line of the stream's description), a port of 0, a session id of 0 or
+/// past 32 bits, or a destination that is not an IPv4 multicast address.
+/// Its outputs are [`send_outputs`]'s.
+pub(crate) fn check_send(spec: &SendSpec) -> Result<(), BridgeError> {
+    let refused = |what: String| Err(BridgeError::Spec(what));
+    let name = &spec.name;
+    if name.is_empty() {
+        return refused("a send's name is empty".into());
+    }
+    if name.len() > SendSpec::MOST_NAME_BYTES {
+        return refused(format!(
+            "a send's name is {} bytes, more than {}",
+            name.len(),
+            SendSpec::MOST_NAME_BYTES
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return refused(format!(
+            "send \"{}\" has a control character in its name",
+            name.escape_debug()
+        ));
+    }
+    if spec.port == 0 {
+        return refused(format!("send \"{name}\" has port 0"));
+    }
+    if let Some(id) = spec.session_id {
+        if id == 0 || id > u32::MAX as u64 {
+            return refused(format!(
+                "send \"{name}\" has session id {id}: it must be 1 to {}",
+                u32::MAX
+            ));
+        }
+    }
+    if let Some(destination) = spec.destination {
+        if !destination.is_multicast() {
+            return refused(format!(
+                "send \"{name}\" has destination {destination}, not an IPv4 multicast address"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Send `name`'s outputs as the real-time thread takes them, if they are
 /// at least one, no more than a stream has channels (the library's
 /// `check_channels`), each named once, and all on a card of `outputs`;
 /// else [`BridgeError::Map`], naming the send. Off the real-time thread: it
 /// allocates the list, which goes back to be dropped off it.
-pub fn send_outputs(name: &str, chosen: &[u16], outputs: usize) -> Result<Box<[u16]>, BridgeError> {
+pub(crate) fn send_outputs(
+    name: &str,
+    chosen: &[u16],
+    outputs: usize,
+) -> Result<Box<[u16]>, BridgeError> {
     let refused = |what: String| Err(BridgeError::Map(format!("send \"{name}\" {what}")));
     if chosen.is_empty() {
         return refused("names no card outputs".into());
@@ -374,12 +643,37 @@ pub fn send_outputs(name: &str, chosen: &[u16], outputs: usize) -> Result<Box<[u
 /// The most channels the card has each way.
 pub const MOST_CHANNELS: usize = 256;
 
+impl SendSpec {
+    /// What can be known wrong with this send alone, with no bridge and no
+    /// card, as `Bridge::add_send` would refuse it: [`BridgeError::Spec`]
+    /// for a name that is empty, longer than [`SendSpec::MOST_NAME_BYTES`]
+    /// or holds a control character, a port of 0, a session id of 0 or past
+    /// 32 bits, or a destination that is not IPv4 multicast;
+    /// [`BridgeError::Map`] for outputs that are none, more than a stream
+    /// has channels, one twice, or one past [`MOST_CHANNELS`]. Not known
+    /// here: whether it is the same stream as another send of the bridge.
+    pub fn check(&self) -> Result<(), BridgeError> {
+        check_send(self)?;
+        send_outputs(&self.name, &self.outputs, MOST_CHANNELS).map(drop)
+    }
+}
+
+impl FeedSpec {
+    /// What can be known wrong with this feed alone, with no bridge and no
+    /// card, as `Bridge::add_feed` would refuse it: [`BridgeError::Map`]
+    /// for a map naming an input past [`MOST_CHANNELS`] or one input for
+    /// two stream channels. Not known here: the inputs another feed takes.
+    pub fn check(&self) -> Result<(), BridgeError> {
+        feed_map(&self.map, MOST_CHANNELS).map(drop)
+    }
+}
+
 /// The card's (inputs, outputs) to ask for so that a feed's `map` fits a
 /// card of `card` now: none when it fits already. The inputs grow to the
 /// highest the map names, the outputs are kept; nothing shrinks. An input
 /// past the most the card can have is [`BridgeError::Map`], with
 /// [`MOST_CHANNELS`].
-pub fn grow_for_feed(
+pub(crate) fn grow_for_feed(
     card: (usize, usize),
     map: &[Option<u16>],
 ) -> Result<Option<(u32, u32)>, BridgeError> {
@@ -398,7 +692,7 @@ pub fn grow_for_feed(
 /// outputs grow to the highest it names, plus one; the inputs are kept;
 /// nothing shrinks. Outputs [`send_outputs`] refuses on a card of the
 /// most channels ([`MOST_CHANNELS`]) are [`BridgeError::Map`].
-pub fn grow_for_send(
+pub(crate) fn grow_for_send(
     card: (usize, usize),
     name: &str,
     outputs: &[u16],
@@ -421,7 +715,7 @@ fn grown(card: (usize, usize), wants: (usize, usize)) -> Option<(u32, u32)> {
 /// Whether a host may size the card to `asked` (inputs, outputs) while
 /// the feeds and sends need `needs`: [`BridgeError::TooSmall`] below them
 /// on either side.
-pub fn holds_needs(asked: (u32, u32), needs: (u32, u32)) -> Result<(), BridgeError> {
+pub(crate) fn holds_needs(asked: (u32, u32), needs: (u32, u32)) -> Result<(), BridgeError> {
     if asked.0 < needs.0 || asked.1 < needs.1 {
         return Err(BridgeError::TooSmall { asked, needs });
     }
@@ -432,7 +726,7 @@ pub fn holds_needs(asked: (u32, u32), needs: (u32, u32)) -> Result<(), BridgeErr
 /// (0 no clock, 1 settling, 2 locked), the clock the card follows, how long
 /// it has been settling, why it might be, the PTP service's grandmaster and
 /// jitter (if there is a service), and the feed whose clock times the card.
-pub fn clock_state(
+pub(crate) fn clock_state(
     line_state: u8,
     card: CardClock,
     settling_for_ns: Option<i64>,
@@ -476,6 +770,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_spec_checks_what_it_can_know_alone() {
+        let mut send = SendSpec::new("Desk", vec![0, 1]);
+        assert_eq!(send.check(), Ok(()));
+        send.port = 0;
+        assert_eq!(
+            send.check(),
+            Err(BridgeError::Spec("send \"Desk\" has port 0".into()))
+        );
+        let past = SendSpec::new("Desk", vec![0, MOST_CHANNELS as u16]);
+        assert_eq!(
+            past.check(),
+            Err(BridgeError::Map(
+                "send \"Desk\" names card output 257 of a card with 256".into()
+            ))
+        );
+        assert_eq!(FeedSpec::new("Stage", vec![Some(0), None]).check(), Ok(()));
+        let twice = FeedSpec::new("Stage", vec![Some(3), Some(3)]);
+        assert_eq!(
+            twice.check(),
+            Err(BridgeError::Map(
+                "the map puts stream channels 1 and 2 both on input 4".into()
+            ))
+        );
+        let past = FeedSpec::new("Stage", vec![Some(MOST_CHANNELS as u16)]);
+        assert_eq!(
+            past.check(),
+            Err(BridgeError::Map(
+                "the map names input 257 of a card with 256".into()
+            ))
+        );
+    }
+
+    #[test]
     fn a_map_naming_an_input_past_the_card_is_refused_with_it() {
         assert_eq!(
             *feed_map(&[Some(3), None, Some(0)], 4).unwrap(),
@@ -487,6 +814,17 @@ mod tests {
                 "the map names input 5 of a card with 4".into()
             ))
         );
+        // One input twice: the input and both stream channels, from 1.
+        assert_eq!(
+            feed_map(&[Some(2), Some(7), None, Some(7)], 16),
+            Err(BridgeError::Map(
+                "the map puts stream channels 2 and 4 both on input 8".into()
+            ))
+        );
+        assert!(matches!(
+            grow_for_feed((2, 2), &[Some(30), Some(30)]),
+            Err(BridgeError::Map(_))
+        ));
         assert_eq!(
             feed_map(&[Some(NO_INPUT)], 1 << 17),
             Err(BridgeError::Map(

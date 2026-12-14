@@ -30,6 +30,7 @@ extern crate alloc;
 pub mod browser;
 mod message;
 mod name;
+pub mod responder;
 pub mod sd;
 pub mod wire;
 

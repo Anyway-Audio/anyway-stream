@@ -259,6 +259,12 @@ impl Player {
     pub fn failed(&self) -> Option<String> {
         self.output.failed()
     }
+
+    /// The device's sample rate: the rate of the frames counted by
+    /// [`PlayerStats::delivery`].
+    pub fn device_rate(&self) -> u32 {
+        self.output.rate()
+    }
 }
 
 /// The largest block, in device frames, that space is set aside for. A

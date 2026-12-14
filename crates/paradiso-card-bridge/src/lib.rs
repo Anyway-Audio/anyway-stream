@@ -3,25 +3,155 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! The bridge between the Paradiso sound card for macOS and AES67 streams:
-//! the line that keeps the network's media clock a fixed whole number of
-//! frames from the card's frame count ([`line`](mod@line)), the decisions about
-//! clocks and streams ([`rules`]), the real-time thread that drives the card
-//! and the sends ([`rt`]), and the main thread that looks after the receives
-//! and the clock ([`main_thread`]), and on macOS the handle a host drives it
-//! by (`bridge::Bridge`, with the types of [`state`]).
+//! a host program puts streams from the network on the card's inputs and
+//! sends the card's outputs as streams, with the card following the
+//! network's clock.
+//!
+//! What a host does, in order:
+//!
+//! 1. Owns the card: [`Bridge::own`] gives an [`Owned`] card, which it may
+//!    size ([`Owned::set_channels`]) and name ([`Owned::set_names`]) first.
+//! 2. Starts the bridge with a [`BridgeConfig`] ([`Owned::start`]): the
+//!    interface, the [`ClockPolicy`], and the room ([`Capacity`]) for the
+//!    feeds and sends of the whole run.
+//! 3. Adds sends ([`Bridge::add_send`], a [`SendSpec`] of card outputs)
+//!    and feeds ([`Bridge::add_feed`], a [`FeedSpec`] mapping a stream's
+//!    channels onto card inputs), and removes them, while audio runs. The
+//!    bridge finds no streams itself: the host describes each feed's stream
+//!    ([`Bridge::describe_feed`], [`Bridge::remember_description`]), from
+//!    a browser such as `paradiso::browse`.
+//! 4. Reads the [`BridgeState`] ([`Bridge::state`]) and drains the
+//!    [`Event`]s ([`Bridge::events`]), each [`Told`] the data behind a
+//!    line a program would print: the words are the host's.
+//! 5. Stops it ([`Bridge::stop`], or by dropping it): the sends withdrawn,
+//!    the streams left, the card released.
+//!
+//! ```no_run
+//! # #[cfg(target_os = "macos")]
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use std::net::Ipv4Addr;
+//!
+//! use paradiso_card_bridge::paradiso::browse::{Browser, Lookup};
+//! use paradiso_card_bridge::{
+//!     Bridge, BridgeConfig, Capacity, ClockPolicy, Event, FeedSpec, SendSpec,
+//! };
+//!
+//! let interface = Ipv4Addr::new(192, 0, 2, 10);
+//! let mut owned = Bridge::own()?;
+//! owned.set_channels(8, 8)?;
+//! let policy = ClockPolicy::ptp_or_mac(None);
+//! let bridge = owned.start(BridgeConfig::new(interface, policy, Capacity::new(4, 4)))?;
+//!
+//! // Card outputs 1-2 as the stream "Desk"; the stream "Stage" onto inputs 1-2,
+//! // described as the browser finds it.
+//! let desk = bridge.add_send(SendSpec::new("Desk", vec![0, 1]))?;
+//! let stage = bridge.add_feed(FeedSpec::new("Stage", vec![Some(0), Some(1)]))?;
+//! let mut browser = Browser::start(interface, &Lookup::Multicast)?;
+//! let mut heard = Vec::new();
+//! let found = loop {
+//!     browser.poll(&mut heard)?;
+//!     heard.clear();
+//!     if let Some(found) = browser.find("Stage") {
+//!         break found;
+//!     }
+//! };
+//! bridge.describe_feed(stage, Some(found))?;
+//!
+//! for _ in 0..60 {
+//!     for event in bridge.events() {
+//!         if let Event::Stopped(why) = event {
+//!             eprintln!("stopped: {why:?}");
+//!         }
+//!     }
+//!     let state = bridge.state();
+//!     println!("{:?} {:?}", state.clock, bridge.send_description(desk));
+//!     std::thread::sleep(std::time::Duration::from_secs(1));
+//! }
+//! bridge.stop()?;
+//! # Ok(())
+//! # }
+//! # #[cfg(not(target_os = "macos"))]
+//! # fn main() {}
+//! ```
+//!
+//! The card is macOS only, and so are [`Bridge`] and [`Owned`]; the rest
+//! is built on every system. The trait a card is driven through,
+//! [`line::CardIo`], is public for the cards of other systems.
+//!
+//! The types of the `paradiso` library this crate's own types carry are
+//! re-exported here ([`StreamInfo`], [`ClockStatus`], [`Why`]), and so is
+//! the library itself ([`paradiso`]), at the version this crate is built
+//! on, for the types inside those and for its browser: a host need not
+//! depend on `paradiso` itself.
+//!
+//! ```
+//! use paradiso_card_bridge::{paradiso, ClockStatus, StreamInfo, Why};
+//!
+//! fn _described(_: Option<StreamInfo>, _: Option<ClockStatus>, _: Why) {}
+//! let _: Option<paradiso::browse::Lookup> = None;
+//! let _: Option<paradiso::proto::sdp::RefClock> = None;
+//! ```
+//!
+//! Feature `test-support`: constructors of the values the bridge gives a
+//! host (`FeedId::for_tests`, `Told::silent` and the like, one for each
+//! variant with fields), for a host's own tests; a host's code never needs
+//! them.
+
+#![warn(missing_docs)]
 
 #[cfg(target_os = "macos")]
-pub mod bridge;
+mod bridge;
+// Everything below is built on every system, for the cards of other systems
+// to come; until then only the macOS bridge uses most of it, so elsewhere
+// what it alone uses is not warned of as unused. These allows must go when a
+// card of another system uses these modules: from then on, dead code there
+// is dead.
+#[cfg(any(test, feature = "test-support"))]
+mod for_tests;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub mod line;
-pub mod main_thread;
-pub mod rt;
-pub mod rules;
-pub mod state;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod main_thread;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod rt;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod rules;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod state;
+
+#[cfg(target_os = "macos")]
+pub use bridge::{Bridge, Owned};
+pub use main_thread::Told;
+pub use rt::{least_delay, Capacity};
+pub use rules::{noisy, CardClock, SettleWhy, Silence, Stopped, CARD_RATE, NOISY_JITTER_NS};
+pub use state::{
+    BridgeConfig, BridgeError, BridgeState, BridgeThread, ClockPolicy, ClockState, Event, FeedId,
+    FeedSpec, FeedState, SendId, SendSpec, SendState, LONG_SETTLE_NS, MOST_CHANNELS,
+    NO_CLOCK_FOR_SENDS,
+};
+
+/// The `paradiso` library this crate is built on, at the version it pins:
+/// for the types inside the re-exported ones below, and for its browser.
+/// What is reached through this name is `paradiso`'s own promise, not this
+/// crate's: it changes when the pinned `paradiso` does, and each such change
+/// is a new release of this crate.
+pub use paradiso;
+/// The PTP service's status (from `paradiso::ordinary_clock`), as
+/// `Bridge::ptp_status` gives it.
+pub use paradiso::ordinary_clock::ClockStatus;
+/// A stream's description (from `paradiso::proto::sdp`): what a feed is
+/// described by and a send is described as.
+pub use paradiso::proto::sdp::StreamInfo;
+/// Why the library would time a stream by its own packets (from
+/// `paradiso::receive_session`), as [`Silence::OffClock`] carries it.
+pub use paradiso::receive_session::Why;
 
 /// Channels on the card: `size` of them from channel `first`, counting
 /// from 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
+    /// The first channel, from 1.
     pub first: u32,
+    /// How many channels.
     pub size: u32,
 }

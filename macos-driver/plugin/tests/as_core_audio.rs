@@ -259,6 +259,33 @@ impl Card {
         assert_eq!(unsafe { (self.iface().get_zero)(self.drv, 2, 0, &mut s, &mut h, &mut seed) }, 0);
         (s, h, seed)
     }
+    /// GetZeroTimeStamp, asked again (for at most 2 s) while it answers
+    /// `last`: a call that meets the ticker holding the clock is given the
+    /// last zero timestamp, by design, so one answer equal to the last is
+    /// no sign that the timeline has stopped.
+    fn zero_after(&self, last: (f64, u64, u64)) -> (f64, u64, u64) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let now = self.zero();
+            if now != last || Instant::now() >= deadline {
+                return now;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+    /// GetZeroTimeStamp, asked again (for at most 2 s) until the card has
+    /// reached its first zero period: for the same reason as zero_after,
+    /// one early answer may be the idle card's last record.
+    fn zero_from_first_period(&self) -> (f64, u64, u64) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let now = self.zero();
+            if now.0 >= ZERO_PERIOD as f64 || Instant::now() >= deadline {
+                return now;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
     /// One IO operation on `buf` (interleaved, 2 channels), in place, at
     /// sample time `at`, framed by Begin and End as Core Audio does.
     fn io(&self, op: u32, at: f64, buf: &mut [f32]) {
@@ -800,7 +827,7 @@ fn clock_does_not_restart_with_io() {
     let card = Card::start();
     card.start_io();
     std::thread::sleep(std::time::Duration::from_millis(400));
-    let (before, _, _) = card.zero();
+    let (before, _, _) = card.zero_from_first_period();
     assert!(before >= ZERO_PERIOD as f64, "{before}");
     card.stop_io();
     card.start_io();
@@ -868,7 +895,7 @@ fn scribbled_header_does_not_move_the_timeline() {
     let m = card.shared();
     let tps = host_ticks_per_second();
     std::thread::sleep(std::time::Duration::from_millis(400));
-    let first = card.zero();
+    let first = card.zero_from_first_period();
     assert!(first.0 >= ZERO_PERIOD as f64, "{first:?}");
     let seed = first.2;
     let mut last = first;
@@ -885,7 +912,10 @@ fn scribbled_header_does_not_move_the_timeline() {
         let mut inp = vec![1.0f32; 1024];
         card.io(OP_READ_INPUT, last.0, &mut inp);
         std::thread::sleep(std::time::Duration::from_millis(400));
-        let now = card.zero();
+        // On a slow machine the sleep can outlast IO_SILENT_PERIODS, the
+        // ticker steps the clock, and this call can meet it holding the
+        // clock: see zero_after.
+        let now = card.zero_after(last);
         assert_eq!(now.2, seed, "seed moved with generation {scribble}");
         assert_eq!(now.0 % ZERO_PERIOD as f64, 0.0, "{now:?}");
         assert!(now.0 > last.0 && now.1 > last.1, "{now:?} after {last:?}");
@@ -912,7 +942,7 @@ fn losing_caller_gets_the_last_zero_timestamp() {
     let card = Card::start();
     card.start_io();
     std::thread::sleep(std::time::Duration::from_millis(400));
-    let first = card.zero();
+    let first = card.zero_from_first_period();
     assert!(first.0 >= ZERO_PERIOD as f64, "{first:?}");
     let m = card.shared();
     let r = m.region();
