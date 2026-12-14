@@ -948,6 +948,9 @@ impl PtpNarration {
             PtpEvent::Following { grandmaster } => format!("PTP: following {grandmaster}"),
             PtpEvent::Locked { grandmaster } => format!("PTP: locked to {grandmaster}"),
             PtpEvent::MasterLost { grandmaster } => format!("PTP: lost grandmaster {grandmaster}"),
+            PtpEvent::NoSync { grandmaster } => format!(
+                "PTP: grandmaster {grandmaster} announces but sends no Sync; not followed for 60 s"
+            ),
             PtpEvent::Slewing { by_ns, duration_ns } => format!(
                 "PTP: slewing from offset {} over {}",
                 signed_time(by_ns),

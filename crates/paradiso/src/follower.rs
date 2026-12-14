@@ -74,6 +74,36 @@ const MAX_FOREIGN: usize = 16;
 /// not considered at all (1588-2008 9.3.2.5; TO VERIFY).
 const MAX_STEPS_REMOVED: u16 = 255;
 
+/// Sync intervals without a Sync measured before a master is taken to be
+/// unusable (release gate P-B-21; OWNER DECIDES). A master can go on
+/// announcing itself, and so stay elected, while its Syncs (or the
+/// Follow_Ups that give their times) never come or have stopped: a
+/// device whose clock is broken, a forged Announce, a network that
+/// carries one message and not the other. Without this its last fit
+/// would be given as the time for as long as its Announces came.
+const SYNC_RECEIPT_TIMEOUT: i64 = 8;
+/// The AES67 media profile's range of Sync intervals, log -4 to 1
+/// (62.5 ms to 2 s; AES67-2018 Annex A, TO VERIFY). A stated interval is
+/// held to it, and a measured gap counts up to the longest.
+const MIN_LOG_SYNC: i8 = -4;
+const MAX_LOG_SYNC: i8 = 1;
+const MAX_SYNC_INTERVAL_NS: i64 = 2_000_000_000;
+/// The Sync interval taken before a master's first Sync has said its own:
+/// 1 s, the default profile's, so a master is given 8 s from when it is
+/// followed. Any master in the profile's range sends one sooner.
+const FIRST_SYNC_INTERVAL_NS: i64 = 1_000_000_000;
+/// Never judge a master unusable sooner than this after its last Sync: at
+/// the media profile's default of 8 a second, 8 intervals would be 1 s,
+/// which a burst of loss on a busy network could reach.
+const MIN_SYNC_TIMEOUT_NS: i64 = 2_000_000_000;
+/// How long a master judged unusable is not followed, or counted towards
+/// qualifying, after (release gate P-B-21; OWNER DECIDES). Then it is
+/// heard afresh, and judged again if its Syncs still do not come.
+const SYNC_BAR_NS: i64 = 60_000_000_000;
+/// Masters barred at once; the one whose bar ends first gives way to a
+/// new one.
+const MAX_BARRED: usize = 16;
+
 /// The announce interval to assume for a master: the longest of the one it
 /// states (held to the profile's range), this program's own, and the gap
 /// actually measured between its last two Announces (at most the profile's
@@ -218,8 +248,16 @@ impl ServeGuard {
             record.stated_log = stated_log;
             return;
         }
+        // Full: a clock heard fewest times goes, the one heard longest ago
+        // among them, not the first recorded: so a flood of Announces each
+        // from a new identity pushes out only one another, never a clock
+        // heard announcing regularly.
         if self.heard.len() >= MAX_FOREIGN {
-            self.heard.remove(0);
+            let victim = (0..self.heard.len())
+                .min_by_key(|&i| (self.heard[i].gaps.0.len(), self.heard[i].last_ns));
+            if let Some(victim) = victim {
+                self.heard.remove(victim);
+            }
         }
         self.heard.push(Heard {
             port,
@@ -242,6 +280,12 @@ impl ServeGuard {
         self.heard
             .retain(|h| now_ns.saturating_sub(h.last_ns) <= RECORD_KEPT_NS);
     }
+
+    /// Forgets `port`: a master found unusable ([`Follower::barred`]),
+    /// which does not hold back a clock that could serve.
+    pub(crate) fn forget_port(&mut self, port: PortIdentity) {
+        self.heard.retain(|h| h.port != port);
+    }
 }
 
 struct Master {
@@ -250,6 +294,96 @@ struct Master {
     last_seen_ns: i64,
     timeout_ns: i64,
     gaps: Gaps,
+    /// Its Syncs: when the last was measured (or, before the first, when
+    /// it was followed), the gaps between them, and the log interval its
+    /// last Sync stated.
+    sync: SyncWatch,
+}
+
+/// What is known of a master's Syncs, for [`SYNC_RECEIPT_TIMEOUT`].
+struct SyncWatch {
+    /// When the last Sync was measured, or, before the first, when the
+    /// master was followed.
+    last_ns: i64,
+    measured: bool,
+    gaps: Gaps,
+    stated_log: Option<i8>,
+    /// The first Announce of the master that arrived with its Sync
+    /// overdue. A master that announces but sends no Sync is unusable
+    /// [`SyncWatch::window_ns`] after it: time for a master back from an
+    /// outage, whose Announce came first, to send its Sync.
+    strike_ns: Option<i64>,
+}
+
+impl SyncWatch {
+    fn new(now_ns: i64) -> Self {
+        SyncWatch {
+            last_ns: now_ns,
+            measured: false,
+            gaps: Gaps::default(),
+            stated_log: None,
+            strike_ns: None,
+        }
+    }
+
+    fn measured(&mut self, rx_ns: i64) {
+        if self.measured {
+            self.gaps.push(rx_ns.saturating_sub(self.last_ns));
+        }
+        self.measured = true;
+        self.last_ns = rx_ns;
+        self.strike_ns = None;
+    }
+
+    /// The master's Sync interval as taken here: the longest of the one it
+    /// states (held to the profile's range) and its last four gaps (each
+    /// held to 2 s), or 1 s while it has stated none.
+    fn interval_ns(&self) -> i64 {
+        let stated = self.stated_log.map_or(FIRST_SYNC_INTERVAL_NS, |log| {
+            let log = log.clamp(MIN_LOG_SYNC, MAX_LOG_SYNC);
+            if log >= 0 {
+                1_000_000_000 << log
+            } else {
+                1_000_000_000 >> -log
+            }
+        });
+        let measured = self
+            .gaps
+            .largest()
+            .map_or(0, |gap| gap.clamp(0, MAX_SYNC_INTERVAL_NS));
+        stated.max(measured)
+    }
+
+    /// How long after the last Sync measured (or after being followed) a
+    /// Sync is overdue: [`SYNC_RECEIPT_TIMEOUT`] intervals, and at least
+    /// [`MIN_SYNC_TIMEOUT_NS`].
+    fn timeout_ns(&self) -> i64 {
+        (SYNC_RECEIPT_TIMEOUT * self.interval_ns()).max(MIN_SYNC_TIMEOUT_NS)
+    }
+
+    /// How long after an Announce that came with the Sync overdue the Sync
+    /// is still waited for: two intervals, and at least 1 s.
+    fn window_ns(&self) -> i64 {
+        (2 * self.interval_ns()).max(1_000_000_000)
+    }
+
+    /// Notes an Announce of the master at `now_ns`.
+    fn announced(&mut self, now_ns: i64) {
+        if self.strike_ns.is_none() && now_ns > self.last_ns.saturating_add(self.timeout_ns()) {
+            self.strike_ns = Some(now_ns);
+        }
+    }
+
+    /// Whether the master is unusable at `now_ns`: an Announce came with
+    /// its Sync overdue, and still no Sync a window later. So it is there
+    /// and not sending them. A master that has gone altogether (Syncs and
+    /// Announces stop together) is left to the Announce receipt time-out,
+    /// as ever; one back from such an outage sends its Sync within the
+    /// window of its first Announce, and goes on being followed.
+    fn unusable(&self, now_ns: i64) -> bool {
+        self.strike_ns
+            .is_some_and(|strike| now_ns > strike.saturating_add(self.window_ns()))
+    }
 }
 
 /// A clock that has announced itself but is not (yet) followed.
@@ -315,6 +449,11 @@ pub struct Follower {
     /// Whether a master must qualify even when none is followed; see
     /// [`Follower::set_qualify_first`].
     qualify_first: bool,
+    /// A master dropped because its Syncs did not come, until
+    /// [`Follower::take_no_sync`] reads it: its port and grandmaster.
+    no_sync: Option<(PortIdentity, ClockIdentity)>,
+    /// Masters so dropped, each with when its bar ends.
+    barred: Vec<(PortIdentity, i64)>,
     /// A two-step Sync waiting for its Follow_Up: sequence, arrival, correction.
     pending_sync: Option<(u16, i64, i64)>,
     /// (arrival, origin − arrival) for each Sync. Not corrected for path
@@ -341,6 +480,8 @@ impl Follower {
             foreign: Vec::new(),
             lost: None,
             qualify_first: false,
+            no_sync: None,
+            barred: Vec::new(),
             pending_sync: None,
             samples: VecDeque::new(),
             fit: None,
@@ -374,6 +515,9 @@ impl Follower {
         }
         match message {
             Message::Sync { origin_ns } => {
+                if let Some(master) = self.master.as_mut() {
+                    master.sync.stated_log = Some(header.log_interval);
+                }
                 if header.two_step() {
                     self.pending_sync =
                         Some((header.sequence_id, rx_local_ns, header.correction_ns()));
@@ -434,6 +578,23 @@ impl Follower {
         self.lost.take()
     }
 
+    /// Makes room for one more record of a foreign master when
+    /// [`MAX_FOREIGN`] are held: one that has not qualified goes first,
+    /// the one heard longest ago among them, so that a flood of Announces
+    /// each from a new identity (one each, never qualifying) cannot push
+    /// out a qualified master ready to take over. Only if every record has
+    /// qualified does the one heard longest ago go.
+    fn make_room(&mut self) {
+        if self.foreign.len() < MAX_FOREIGN {
+            return;
+        }
+        let victim = (0..self.foreign.len())
+            .min_by_key(|&i| (self.foreign[i].qualified(), self.foreign[i].last_ns()));
+        if let Some(victim) = victim {
+            self.foreign.remove(victim);
+        }
+    }
+
     /// Records an Announce from a clock not followed, and says whether that
     /// clock has now qualified.
     fn qualify(&mut self, header: &Header, announce: Announce, now_ns: i64) -> bool {
@@ -443,9 +604,7 @@ impl Follower {
         let index = match self.foreign.iter().position(|f| f.port == source) {
             Some(index) => index,
             None => {
-                if self.foreign.len() >= MAX_FOREIGN {
-                    self.foreign.remove(0);
-                }
+                self.make_room();
                 self.foreign.push(Foreign {
                     port: source,
                     announce,
@@ -491,7 +650,7 @@ impl Follower {
     }
 
     fn handle_announce(&mut self, header: &Header, announce: Announce, now_ns: i64) {
-        if announce.steps_removed >= MAX_STEPS_REMOVED {
+        if announce.steps_removed >= MAX_STEPS_REMOVED || self.barred(header.source, now_ns) {
             return;
         }
         let current = self
@@ -528,6 +687,7 @@ impl Follower {
                 last_seen_ns: now_ns,
                 timeout_ns,
                 gaps,
+                sync: SyncWatch::new(now_ns),
             });
             return;
         }
@@ -538,12 +698,43 @@ impl Follower {
         master.timeout_ns = master.gaps.timeout_ns(header.log_interval);
         master.announce = announce;
         master.last_seen_ns = now_ns;
+        master.sync.announced(now_ns);
     }
 
     /// After the machine slept: everything measured is on a local clock
-    /// that stopped, so it goes; the master is kept, and measured afresh.
-    pub(crate) fn resumed(&mut self) {
+    /// that stopped, so it goes; the master is kept, and measured afresh,
+    /// its Syncs waited for as if it had just been followed at `now_ns`.
+    pub(crate) fn resumed(&mut self, now_ns: i64) {
         self.reset_measurements();
+        if let Some(master) = self.master.as_mut() {
+            master.sync = SyncWatch::new(now_ns);
+        }
+    }
+
+    /// Whether `port` was dropped for sending no Sync less than
+    /// [`SYNC_BAR_NS`] before `now_ns`: its Announces are not heard.
+    pub(crate) fn barred(&self, port: PortIdentity, now_ns: i64) -> bool {
+        self.barred
+            .iter()
+            .any(|&(barred, until)| barred == port && now_ns < until)
+    }
+
+    /// The port and grandmaster of the master last dropped because its
+    /// Syncs did not come ([`SYNC_RECEIPT_TIMEOUT`]), once.
+    pub(crate) fn take_no_sync(&mut self) -> Option<(PortIdentity, ClockIdentity)> {
+        self.no_sync.take()
+    }
+
+    fn bar(&mut self, port: PortIdentity, now_ns: i64) {
+        self.barred.retain(|&(_, until)| now_ns < until);
+        self.barred.retain(|&(barred, _)| barred != port);
+        if self.barred.len() >= MAX_BARRED {
+            if let Some(soonest) = (0..self.barred.len()).min_by_key(|&i| self.barred[i].1) {
+                self.barred.swap_remove(soonest);
+            }
+        }
+        self.barred.push((port, now_ns.saturating_add(SYNC_BAR_NS)));
+        self.foreign.retain(|f| f.port != port);
     }
 
     /// Stops following the master without counting it lost, for a clock
@@ -566,6 +757,9 @@ impl Follower {
     /// Records a Sync that left the master at `origin_ns` (PTP time) and
     /// arrived at `rx_ns` (local time).
     fn add_sample(&mut self, origin_ns: i64, rx_ns: i64) {
+        if let Some(master) = self.master.as_mut() {
+            master.sync.measured(rx_ns);
+        }
         let y = origin_ns.saturating_sub(rx_ns);
         if let Some(fit) = &self.fit {
             if y.saturating_sub(fit.at(rx_ns)).saturating_abs() > STEP_NS {
@@ -682,9 +876,7 @@ impl Follower {
             self.foreign
                 .retain(|f| now_local_ns.saturating_sub(f.last_ns()) <= RECORD_KEPT_NS);
             // Kept, for 64 s, should it come back (see `Foreign::dropped`).
-            if self.foreign.len() >= MAX_FOREIGN {
-                self.foreign.remove(0);
-            }
+            self.make_room();
             self.foreign.push(Foreign {
                 port: dropped.port,
                 announce: dropped.announce,
@@ -696,32 +888,21 @@ impl Follower {
                 stated_log: 0,
                 dropped: true,
             });
-            // The best other clock still heard, if it has qualified, is
-            // followed at once.
-            let best = self
-                .foreign
-                .iter()
-                .filter(|f| f.qualified() && f.present(now_local_ns))
-                .min_by_key(|f| f.announce.rank())
-                .map(|f| {
-                    (
-                        f.port,
-                        f.announce,
-                        f.last_ns(),
-                        f.gaps.timeout_ns(f.stated_log),
-                        f.gaps.clone(),
-                    )
-                });
-            if let Some((port, announce, last_seen_ns, timeout_ns, gaps)) = best {
-                self.foreign.retain(|f| f.port != port);
-                self.master = Some(Master {
-                    port,
-                    announce,
-                    last_seen_ns,
-                    timeout_ns,
-                    gaps,
-                });
-            }
+            self.follow_best_foreign(now_local_ns);
+        }
+        // Announcing, but its Syncs have not come: not usable. It is
+        // dropped (so this clock claims no lock on its old fit) and barred
+        // for a while, and the election moves on as if it were gone.
+        if self
+            .master
+            .as_ref()
+            .is_some_and(|m| m.sync.unusable(now_local_ns))
+        {
+            let dropped = self.master.take().expect("checked above");
+            self.no_sync = Some((dropped.port, dropped.announce.grandmaster));
+            self.reset_measurements();
+            self.bar(dropped.port, now_local_ns);
+            self.follow_best_foreign(now_local_ns);
         }
         self.master.as_ref()?;
         if self.fit.is_none() || now_local_ns < self.next_delay_req_ns {
@@ -740,6 +921,36 @@ impl Follower {
         };
         let bytes = ptp::write(&header, &Message::DelayReq { origin_ns: 0 })?;
         Some((bytes, self.delay_sequence))
+    }
+
+    /// Follows the best other clock still heard, if it has qualified and
+    /// is not barred, at once.
+    fn follow_best_foreign(&mut self, now_ns: i64) {
+        let best = self
+            .foreign
+            .iter()
+            .filter(|f| f.qualified() && f.present(now_ns) && !self.barred(f.port, now_ns))
+            .min_by_key(|f| f.announce.rank())
+            .map(|f| {
+                (
+                    f.port,
+                    f.announce,
+                    f.last_ns(),
+                    f.gaps.timeout_ns(f.stated_log),
+                    f.gaps.clone(),
+                )
+            });
+        if let Some((port, announce, last_seen_ns, timeout_ns, gaps)) = best {
+            self.foreign.retain(|f| f.port != port);
+            self.master = Some(Master {
+                port,
+                announce,
+                last_seen_ns,
+                timeout_ns,
+                gaps,
+                sync: SyncWatch::new(now_ns),
+            });
+        }
     }
 
     /// Reports when the Delay_Req with this sequence number left.
@@ -1106,6 +1317,25 @@ pub(crate) mod tests {
         assert_eq!(follower.status().state, LockState::Locking);
     }
 
+    /// `announce` heard at `now`, and a one-step Sync from the same master
+    /// just after: for tests of Announce timing, whose masters are not to
+    /// be dropped for sending no Sync.
+    fn announced(follower: &mut Follower, announce: &[u8], now: i64) {
+        follower.handle_message(announce, now);
+        let mut network = Network::new(port(1));
+        network.two_step = false;
+        let mut header = network.header(ptp::SYNC, 1);
+        header.log_interval = 0;
+        let sync = ptp::write(
+            &header,
+            &Message::Sync {
+                origin_ns: network.ptp_at(now),
+            },
+        )
+        .unwrap();
+        follower.handle_message(&sync, now);
+    }
+
     /// An Announce from `port(1)` stating log interval `log`.
     fn announce_bytes(log: i8) -> Vec<u8> {
         let network = Network::new(port(1));
@@ -1162,7 +1392,7 @@ pub(crate) mod tests {
                 let mut follower = Follower::new(0, port(9));
                 let mut now = 0;
                 for _ in 0..20 {
-                    follower.handle_message(&bytes, now);
+                    announced(&mut follower, &bytes, now);
                     follower.poll_delay_req(now);
                     now += 1_000_000_000;
                 }
@@ -1170,7 +1400,7 @@ pub(crate) mod tests {
                 follower.poll_delay_req(now);
                 assert_eq!(follower.status().state, LockState::NoMaster);
                 for k in 0..more {
-                    follower.handle_message(&bytes, now + k * 1_000_000_000);
+                    announced(&mut follower, &bytes, now + k * 1_000_000_000);
                 }
                 let last = now + (more - 1) * 1_000_000_000;
                 let case = format!("{outage_s} s out, {more} more");
@@ -1191,10 +1421,10 @@ pub(crate) mod tests {
             let bytes = announce_bytes(0);
             let mut follower = Follower::new(0, port(9));
             let every = every_s * 1_000_000_000;
-            follower.handle_message(&bytes, 0);
+            announced(&mut follower, &bytes, 0);
             follower.poll_delay_req(6_000_000_001);
             assert_eq!(follower.status().state, LockState::NoMaster);
-            follower.handle_message(&bytes, every);
+            announced(&mut follower, &bytes, every);
             let mut drops = 0;
             for k in 2..40 {
                 for t in [k * every - 1, k * every] {
@@ -1203,7 +1433,7 @@ pub(crate) mod tests {
                         drops += 1;
                     }
                 }
-                follower.handle_message(&bytes, k * every);
+                announced(&mut follower, &bytes, k * every);
             }
             assert_eq!(drops, 0, "every {every_s} s");
             let last = 39 * every;
@@ -1327,6 +1557,257 @@ pub(crate) mod tests {
             assert!(guard.holds(last + wait_ns), "silent {silent_s} s");
             assert!(!guard.holds(last + wait_ns + 1), "silent {silent_s} s");
         }
+    }
+
+    /// Announces from `network` once a second, and no Sync, from `start`
+    /// for `seconds`, polling every 125 ms. Returns when the follower
+    /// dropped it for sending no Sync, if it did.
+    fn announce_only(
+        network: &Network,
+        follower: &mut Follower,
+        start: i64,
+        seconds: i64,
+    ) -> Option<i64> {
+        let mut dropped = None;
+        for step in 0..seconds * 8 {
+            let now = start + step * 125_000_000;
+            if step % 8 == 0 {
+                network.send_announce(follower, now);
+            }
+            follower.poll_delay_req(now);
+            if let Some((port, grandmaster)) = follower.take_no_sync() {
+                assert_eq!((port, grandmaster), (network.master, network.master.clock));
+                assert!(dropped.is_none(), "dropped twice");
+                dropped = Some(now);
+                assert_eq!(follower.status().state, LockState::NoMaster);
+                assert!(follower.clock().is_none() && !follower.locked());
+            }
+        }
+        dropped
+    }
+
+    #[test]
+    fn a_master_whose_syncs_stop_while_it_announces_is_dropped_and_barred() {
+        let mut network = Network::new(port(1));
+        let mut follower = Follower::new(0, port(9));
+        let end = network.run(&mut follower, 0, 5);
+        assert!(follower.locked());
+        let last_sync = end - 125_000_000 + DELAY_NS;
+
+        // Syncs every 125 ms, stated so: overdue 2 s after the last; the
+        // next Announce shows the master still there; 1 s after that it is
+        // dropped. Until then it is still locked, as it always was.
+        let mut now = end;
+        while now < last_sync + 2_000_000_000 {
+            if (now / 125_000_000) % 8 == 0 {
+                network.send_announce(&mut follower, now);
+            }
+            follower.poll_delay_req(now);
+            assert!(follower.locked(), "dropped early at {now}");
+            now += 125_000_000;
+        }
+        let dropped = announce_only(&network, &mut follower, now, 70).expect("dropped");
+        let after = dropped - last_sync;
+        assert!(
+            after > 3_000_000_000 && after <= 4_125_000_000,
+            "after {after} ns"
+        );
+        // Barred for 60 s, through all the Announces that came meanwhile,
+        // and then followed again: it announced since the bar ended.
+        let barred_until = dropped + 60_000_000_000;
+        assert!(follower.barred(port(1), barred_until - 1));
+        assert!(!follower.barred(port(1), barred_until));
+        assert_eq!(follower.status().master, Some(port(1)));
+        assert_eq!(follower.status().state, LockState::Locking);
+        assert_eq!(follower.take_lost(), None, "no MasterLost with it");
+    }
+
+    #[test]
+    fn a_master_barred_for_sending_no_sync_is_not_heard_until_the_bar_ends() {
+        let network = Network::new(port(1));
+        let mut follower = Follower::new(0, port(9));
+        let dropped = announce_only(&network, &mut follower, 0, 20).expect("dropped");
+        // Followed at 0 on its first Announce; a Sync overdue at 8 s, the
+        // Announce at 9 s shows it there; dropped 2 s after that (an
+        // interval of 1 s taken while none is stated).
+        assert_eq!(dropped, 11_125_000_000);
+        for second in 12..=70 {
+            let now = second * 1_000_000_000;
+            network.send_announce(&mut follower, now);
+            follower.poll_delay_req(now);
+            let barred = now < dropped + SYNC_BAR_NS;
+            assert_eq!(follower.status().master.is_none(), barred, "at {second} s");
+            assert_eq!(follower.barred(port(1), now), barred);
+        }
+        // Followed again from 72 s: and dropped again the same way.
+        let again = announce_only(&network, &mut follower, 72_000_000_000, 15);
+        assert!(again.is_some());
+    }
+
+    #[test]
+    fn the_election_moves_on_from_a_master_that_sends_no_sync() {
+        let mut best = Network::new(port(1));
+        best.priority1 = 100;
+        let mut backup = Network::new(port(2));
+        backup.priority1 = 200;
+        let mut follower = Follower::new(0, port(9));
+        // The backup announces and syncs; the best only announces, and is
+        // followed, being better.
+        let mut now = 0;
+        let mut dropped = None;
+        for step in 0..40 * 8 {
+            if step % 8 == 0 {
+                backup.send_announce(&mut follower, now);
+                best.send_announce(&mut follower, now + 1_000);
+            }
+            backup.tick(&mut follower, now);
+            follower.poll_delay_req(now);
+            if follower.take_no_sync().is_some() {
+                dropped = Some(now);
+            }
+            if dropped.is_none() {
+                assert_eq!(follower.status().master, Some(port(1)), "step {step}");
+                assert!(!follower.locked());
+            }
+            now += 125_000_000;
+        }
+        // Dropped, and the backup, qualified long since, followed at once
+        // and locked; the best's Announces do not take it back while barred.
+        assert!(
+            dropped.is_some_and(|at| at <= 11_250_000_000),
+            "{dropped:?}"
+        );
+        assert_eq!(follower.status().master, Some(port(2)));
+        assert!(follower.locked());
+    }
+
+    #[test]
+    fn a_healthy_master_is_kept_through_a_short_sync_gap_and_an_outage() {
+        for (gap_ns, announcing) in [
+            // Syncs lost for 1.9 s with Announces coming: under 2 s.
+            (1_900_000_000i64, true),
+            // For 2.9 s: overdue, an Announce comes, and the Syncs return
+            // within the second after it.
+            (2_900_000_000, true),
+            // Both gone for 4 s (past the Sync time-out, short of the
+            // Announce one), then back: the Announce comes first, and its
+            // Sync just after.
+            (4_000_000_000, false),
+        ] {
+            let mut network = Network::new(port(1));
+            let mut follower = Follower::new(0, port(9));
+            let mut now = network.run(&mut follower, 0, 5);
+            let resume = now + gap_ns;
+            while now < resume {
+                if announcing && (now / 125_000_000) % 8 == 0 {
+                    network.send_announce(&mut follower, now);
+                }
+                follower.poll_delay_req(now);
+                now += 125_000_000;
+            }
+            network.run(&mut follower, now, 10);
+            let case = format!("gap {gap_ns} ns, announcing {announcing}");
+            assert_eq!(follower.take_no_sync(), None, "{case}");
+            assert!(follower.locked(), "{case}");
+            assert_eq!(follower.status().master, Some(port(1)), "{case}");
+        }
+    }
+
+    #[test]
+    fn the_masters_barred_are_bounded() {
+        let mut follower = Follower::new(0, port(9));
+        for n in 0..100u8 {
+            follower.bar(port(n), n as i64);
+            assert!(follower.barred.len() <= MAX_BARRED);
+        }
+        // The newest are held; the bar of each runs its 60 s.
+        assert!(follower.barred(port(99), SYNC_BAR_NS + 98));
+        assert!(!follower.barred(port(99), SYNC_BAR_NS + 99));
+        assert!(!follower.barred(port(0), 1));
+    }
+
+    #[test]
+    fn a_flood_of_new_identities_does_not_push_out_a_qualified_backup() {
+        let mut master = Network::new(port(1));
+        master.priority1 = 100;
+        let mut follower = Follower::new(0, port(9));
+        let backup = {
+            let network = Network::new(port(2));
+            let mut header = network.header(ptp::ANNOUNCE, 0);
+            header.log_interval = 0;
+            ptp::write(&header, &Message::Announce(announce(150, port(2)))).unwrap()
+        };
+        let mut now = master.run(&mut follower, 0, 3);
+        // The backup qualifies while the master is followed.
+        follower.handle_message(&backup, now - 2_000_000_000);
+        follower.handle_message(&backup, now - 1_000_000_000);
+        // The master goes quiet. The backup announces every second, and
+        // between its Announces come 50 from identities never heard before
+        // or after (to the follower, each a new foreign master).
+        let mut strangers = 0u32;
+        let mut followed = None;
+        for second in 0..12 {
+            follower.handle_message(&backup, now);
+            for _ in 0..50 {
+                strangers += 1;
+                let stranger = PortIdentity {
+                    clock: ClockIdentity([
+                        2,
+                        0,
+                        0,
+                        0xff,
+                        0xfe,
+                        0,
+                        (strangers >> 8) as u8,
+                        strangers as u8,
+                    ]),
+                    port: 1,
+                };
+                let network = Network::new(stranger);
+                let mut header = network.header(ptp::ANNOUNCE, 0);
+                header.log_interval = 0;
+                let bytes =
+                    ptp::write(&header, &Message::Announce(announce(120, stranger))).unwrap();
+                now += 10_000_000;
+                follower.handle_message(&bytes, now);
+                assert!(follower.foreign.len() <= MAX_FOREIGN);
+                follower.poll_delay_req(now);
+                if followed.is_none() && follower.status().master != Some(port(1)) {
+                    followed = Some((second, follower.status().master));
+                }
+            }
+            now += 500_000_000;
+        }
+        // When the master was dropped, the backup's record, qualified, was
+        // still there, and it was followed at once. (A clock first heard
+        // during such a flood is pushed out before its second Announce:
+        // it cannot qualify until the flood stops.)
+        assert_eq!(followed.map(|(_, master)| master), Some(Some(port(2))));
+    }
+
+    #[test]
+    fn a_flood_of_new_identities_does_not_push_a_regular_clock_out_of_the_guard() {
+        let mut guard = ServeGuard::default();
+        let regular = announce(1, port(1));
+        let mut now = 0;
+        for second in 0..5 {
+            now = second * 1_000_000_000;
+            guard.heard(port(1), &regular, 0, now);
+        }
+        for n in 0..500u32 {
+            let stranger = PortIdentity {
+                clock: ClockIdentity([0x02, 0, 0, 0xff, 0xfe, 0, (n >> 8) as u8, n as u8]),
+                port: 1,
+            };
+            guard.heard(
+                stranger,
+                &announce(1, stranger),
+                0,
+                now + n as i64 * 1_000_000,
+            );
+            assert!(guard.heard.len() <= MAX_FOREIGN);
+        }
+        assert!(guard.heard.iter().any(|h| h.port == port(1)));
     }
 
     #[test]
