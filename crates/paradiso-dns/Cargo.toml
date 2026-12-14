@@ -1,6 +1,6 @@
 [package]
 name = "paradiso-dns"
-description = "DNS and multicast DNS messages for DNS-SD discovery (RFC 1035, RFC 6762, RFC 6763). No I/O, no_std with alloc."
+description = "DNS and multicast DNS messages, browser and responder for DNS-SD (RFC 1035, RFC 6762, RFC 6763): no I/O and no_std with alloc by default; the std feature adds a socket driver."
 edition.workspace = true
 license.workspace = true
 # Its own version line, released only when it changes: Paradiso and
