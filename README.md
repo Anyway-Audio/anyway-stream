@@ -82,7 +82,9 @@ What changed in 0.1.0-alpha.4, for a user of the library:
   down to the device on Linux.
 - `PtpService::domain`; `CaptureReader` is `Clone`.
 
-Changes since 0.1.0-alpha.4, not yet published.
+Changes since 0.1.0-alpha.4, not yet published (to go out as `paradiso`
+0.1.0-alpha.5, `paradiso-proto` 0.1.0-alpha.4 and `paradiso-dns`
+0.1.0-alpha.3; crate by crate in [CHANGELOG.md](CHANGELOG.md)).
 
 For a user of the library, receiving (nothing is removed or changed in
 meaning):

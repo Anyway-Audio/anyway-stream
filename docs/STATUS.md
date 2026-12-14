@@ -35,11 +35,11 @@ through a pull request, what it has in flight. Last updated 2026-12-14
 
 ## In flight
 
-What git shows at `e5ae822` (main after pull request #32), with the open
+What git shows at `b712b3c` (main after pull request #33), with the open
 pull requests and issues. The repository was recreated; its pull
 requests are numbered from #1 again, and the numbers #38 to #46 in older
 notes are those of the repository before. Every branch on the remote but
-`card-host` (#20) and `docs-beta` (#33) is merged into main.
+`card-host` (#20) and `release-alpha5` is merged into main.
 
 | Repository | Branch or pull request | What | State |
 |---|---|---|---|
@@ -47,7 +47,7 @@ notes are those of the repository before. Every branch on the remote but
 | Paradiso | issue #25 | Windows support (tracking) | open; planned, not yet supported |
 | Paradiso | issue #26 | card bridge: the first pass after a clock relock is slow with many sends | open |
 | Paradiso | `linux-card` (local worktree) | `paradiso card` on Linux | not on the remote; 2 commits (the pure parts) |
-| Paradiso | #33 `docs-beta` | the beta's documentation gates: this file, the README's platforms and sound-card track, `docs/HELP-WANTED.md`, `docs/TROUBLESHOOTING.md`, issue forms | open, in review |
+| Paradiso | `release-alpha5` | the next alpha prepared, not published: `paradiso-dns` 0.1.0-alpha.3, `paradiso-proto` 0.1.0-alpha.4, the workspace 0.1.0-alpha.5, `CHANGELOG.md` | pushed; waits for the hardware check with the maintainer; publishing the command also needs `paradiso-card` 0.1.0-alpha.4 on crates.io |
 | Cielo | unknown | | not read from this repository |
 | Primo Mobile | unknown | | not read from this repository |
 
@@ -538,18 +538,18 @@ research behind the route is not in the repository.
 
 ## Next, in order
 
-1. The beta's documentation gates (`docs-beta`): review and merge.
-2. Linux on the bench with the Dante device: suspend while receiving
+1. Linux on the bench with the Dante device: suspend while receiving
    and sending, the device's power cycled, cable pulls, the device
    playing our stream for 10 minutes. 0.1.0-alpha.5 waits for these.
-3. Version bumps (`paradiso-dns`, `paradiso-proto`, the workspace to
-   0.1.0-alpha.5) and publishing the alpha.5 libraries.
-4. The Mac's checks (sleep, adapter out and back, the device playing a
+2. Publishing what `release-alpha5` prepares (`paradiso-dns`
+   0.1.0-alpha.3, `paradiso-proto` 0.1.0-alpha.4, the workspace
+   0.1.0-alpha.5), in the order of `docs/RELEASING.md`.
+3. The Mac's checks (sleep, adapter out and back, the device playing a
    stream sent from the Mac, the runs #20 waits on), and the two
    machines against each other with `paradiso-bench`.
-5. `paradiso card` on Linux: the PipeWire nodes, then the laptop checks,
+4. `paradiso card` on Linux: the PipeWire nodes, then the laptop checks,
    then the bench (on the sound cards' own track).
-6. Cielo and Primo Mobile, as in their own repositories.
+5. Cielo and Primo Mobile, as in their own repositories.
 
 ## Known and open
 
@@ -557,14 +557,12 @@ research behind the route is not in the repository.
   2026-12-13 and did not start: the AVIO was no longer playing the stream
   it had been subscribed to the night before, and re-making a Dante
   subscription needs Dante Controller on the wired adapter.
-- `paradiso-cli` needs `SendSession::leave_announced`, which is not in the
-  published `paradiso` 0.1.0-alpha.3: it is in 0.1.0-alpha.4. It also
-  uses `Card::time_rt` and `Card::input_missing`, which are not in the
-  published `paradiso-card` 0.1.0-alpha.2: before `paradiso-cli`
-  0.1.0-alpha.4 is published, `paradiso-card-layout` and `paradiso-card`
-  must be published at 0.1.0-alpha.3 and the command's pin on the card
-  moved to `=0.1.0-alpha.3`, or the command does not build on macOS from
-  crates.io.
+- `paradiso-cli` and `paradiso-card-bridge` pin `paradiso-card`
+  `=0.1.0-alpha.4` (macOS only), which is not on crates.io (0.1.0-alpha.3
+  is). Cargo resolves the macOS-only dependency on every system, so
+  neither can be published, from Linux either, until `paradiso-card`
+  0.1.0-alpha.4 is (the sound cards' own track: the Mac session's and the
+  maintainer's call). The libraries do not depend on it.
 - The bench Mac has the 2026-12-13 plug-in installed; #45 builds a newer
   one (with the version property) that is not installed.
 - The files under `macos-driver/` are not rustfmt-clean in a fresh
