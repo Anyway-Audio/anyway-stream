@@ -331,14 +331,25 @@ For a user of the library, against hostile input (see
 [docs/robustness.md](docs/robustness.md)):
 
 - Behaviour, PTP: a master that goes on announcing but whose Syncs do
-  not come (never, or no longer) is dropped: 8 Sync intervals after the
-  last (at least 2 s; 1 s intervals before its first), once an Announce
-  shows it still there and one more Sync window passes. It is barred for
-  60 s, and the election moves on. Before, it was kept, and the follower
-  went on saying it was locked on its old fit for as long as its
-  Announces came. New (additive): `PtpEvent::NoSync`,
-  `ClockStatus::no_sync`. A master whose Announces stop with its Syncs is
-  lost at the Announce time-out as before.
+  not come (never, or no longer) gives no time and claims no lock: 8
+  Sync intervals after the last (at least 2 s; 1 s intervals before its
+  first), once an Announce shows it still there and one more Sync
+  window passes. If no other qualified master is known it stays
+  followed, its last fit held, not barred, and nothing serves in its
+  place; its first Sync back locks again at once within 16 s. If another
+  is known, that one is followed and this one barred 10 s, doubling on a
+  repeat within 10 minutes, up to 60 s. Before, it was kept, and the
+  follower went on saying it was locked on its old fit for as long as
+  its Announces came. New (additive): `PtpEvent::NoSync { grandmaster,
+  barred_ns }`, `ClockStatus::no_sync`. A master whose Announces stop
+  with its Syncs is lost at the Announce time-out as before.
+- Behaviour, PTP: a better clock must qualify (two Announces within four
+  of its intervals) before it displaces the master followed; 0.1.0-alpha.4
+  switched on its first Announce. With no master followed, the first
+  heard is still followed at once.
+- Behaviour, PTP serving: at most three Follow_Ups in a row are withheld
+  for slow Sync sends; the fourth is sent however slow, so followers do
+  not take a loaded server for one that sends no Sync.
 - Behaviour, PTP: a full table of foreign masters (16) pushes out one
   that has not qualified before one that has, so a flood of new
   identities cannot push out a backup master; at most two signs of an
@@ -346,14 +357,28 @@ For a user of the library, against hostile input (see
 - Behaviour, `paradiso-proto` (its next release): `Sdp::parse` refuses a
   description of more than `sdp::MAX_MEDIA` (16) media sections or a
   name longer than `sdp::MAX_NAME_LEN` (1024 bytes); `Sdp::streams`
-  leaves out a stream above `sdp::MAX_SAMPLE_RATE` (192 kHz), and takes
-  1 ms for a packet time over 1 s. `rtsp::Response::parse` refuses a
-  `Content-Length` that overflows (it panicked in a debug build).
+  leaves out a stream above `sdp::MAX_SAMPLE_RATE` (384 kHz, so
+  RAVENNA's DXD rates are taken) or whose receive buffer would pass
+  `sdp::MAX_RING_BYTES` (64 MiB: 256 channels at 48 kHz, 32 at 384 kHz),
+  and `Sdp::left_out` (new) gives those; it takes 1 ms for a packet time
+  over 1 s. `rtsp::Response::parse` refuses a `Content-Length` that
+  overflows (it panicked in a debug build). New: `paradiso_proto::text`
+  (from `paradiso-dns`), to show text from the network.
+- Behaviour, display: names and text from the network are shown escaped
+  by `StreamInfo`, `RefClock`, `SdpError`, `SessionKey` and both DNS name
+  types, and in every line the command prints (control characters, the
+  8-bit CSI, bidirectional overrides; see docs/robustness.md). Fields
+  keep the raw text; `--receive` matches it, or the escaped form printed.
 - Behaviour: the SAP directory also holds at most
-  `discovery::MAX_DIRECTORY_BYTES` (4 MiB) of descriptions; the RAVENNA
-  browser that asks a DNS server holds at most `ravenna::MAX_ENTRIES`
-  sessions and only the addresses of hosts they are at
-  (`Browser::dropped` counts what was left out).
+  `discovery::MAX_DIRECTORY_BYTES` (4 MiB) of descriptions (a new
+  version of a held session that does not fit removes the old one); the
+  RAVENNA browser that asks a DNS server holds at most
+  `ravenna::MAX_ENTRIES` sessions and only the addresses of hosts they
+  are at (`Browser::dropped` counts what was left out). A stream over a
+  limit is said: `StreamEvent::LeftOut` (a new variant),
+  `Browser::left_out`, and `discover` prints it marked `!`. New fields:
+  `discovery::Session::left_out`, `RavennaSession::left_out`.
+  `ReceiveSession` also refuses a stream over the SDP limits.
 
 For a user of `paradiso-dns` (additive; not yet used by anything here,
 and not yet run against a real network):
@@ -847,8 +872,9 @@ followed, a forged Announce with an endpoint's own identity keeps it from
 serving, and forged Syncs move its time. None of these protocols, as
 used here, says who sent a packet. What Paradiso does promise: no packet
 makes it panic; every table the network fills is bounded, with the
-bound written down; a master that announces but sends no Sync is
-dropped; and what was dropped is counted. The readers, the limits and
+bound written down; a master that announces but sends no Sync is not
+taken to give time; what was dropped or left out is counted; and text
+from the network is shown escaped. The readers, the limits and
 what a hostile host can still do are in
 [docs/robustness.md](docs/robustness.md). Security reports: see
 [SECURITY.md](SECURITY.md).

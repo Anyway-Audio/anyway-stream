@@ -49,7 +49,7 @@ the ones below is merged into main.
 | Paradiso | the bench | an 8-hour receive of the hardware sender on Linux, started 2026-12-14 | running: the wired network is in use |
 | Cielo | unknown | | not read from this repository |
 | Primo Mobile | unknown | | not read from this repository |
-| Paradiso | `hostile-input` | beta gates for hostile input (P-B-21, P-B-33, P-B-34, part of P-B-32): readers' hostile-input tests, SDP and table bounds, a master that announces but sends no Sync dropped and barred, `docs/robustness.md`, README "Trust and the network" | pushed; no pull request yet |
+| Paradiso | `hostile-input` | beta gates for hostile input (P-B-21, P-B-33, P-B-34, part of P-B-32): readers' hostile-input tests, SDP and table bounds, a master that announces but sends no Sync gives no time (held if alone, left and barred 10 to 60 s if another is there), qualifying before displacing, names from the network shown escaped, DXD rates and a receive-buffer bound, streams left out said, `docs/robustness.md`, README "Trust and the network" | PR #31, review round 1 answered |
 | Paradiso | `windows-groundwork` (#25, draft #28) | Windows, first steps: a CI job that builds, lints and unit-tests for Windows (not required); the library and `paradiso-bench` clean there; MMCSS real-time threads, a local clock that stops in sleep, sleeps noticed, PTP sockets drained after a sleep, on Windows | built, linted and unit-tested on a Windows runner; never run on a Windows machine |
 
 ## `paradiso card` on Linux
@@ -560,25 +560,34 @@ research behind the route is not in the repository.
   if it happens on a real network, the report's PTP events (master lost,
   followed, locked, counted per step) should show it.
 - PTP, a master that announces but sends no Sync (branch
-  `hostile-input`, gate P-B-21): dropped once a Sync is 8 intervals
-  overdue (its stated one held to 62.5 ms to 2 s, or its longest recent
-  gap up to 2 s; 1 s before its first; at least 2 s), an Announce shows
-  it still there, and one more Sync window (2 intervals, at least 1 s)
-  passes: 3 to 4 s after the last Sync at 8 a second, 9 to 11 s for one
-  that never sends any. `PtpEvent::NoSync`; barred 60 s; the election
-  moves on (another qualified master, or serving by the usual rules, at
-  255/255 for last resort). Tested on the sans-IO follower and on the
-  in-memory network (three clocks), not on a wire. The numbers are the
-  owner's to confirm. Before, such a master was kept with the follower
-  locked on its old fit for as long as it announced. Also caught by it:
-  a serving clock whose Follow_Ups are withheld (see "PTP serving under
-  load") for that long while it announces is dropped and barred by its
-  followers for 60 s.
+  `hostile-input`, gate P-B-21): its Syncs are said not to come once one
+  is 8 intervals overdue (its stated one held to 62.5 ms to 2 s, or its
+  longest recent gap up to 2 s; 1 s before its first; at least 2 s), an
+  Announce shows it still there, and one more Sync window (2 intervals,
+  at least 1 s) passes: 3 to 4 s after the last Sync at 8 a second, 9 to
+  11 s for one that never sends any. `PtpEvent::NoSync`; no time given,
+  no lock claimed. With no other qualified master known it stays
+  followed, its last fit held, not barred, and no clock serves in its
+  place (a forged one alone keeps the network unlocked for as long as it
+  announces); a Sync within 16 s locks again at once, a later one starts
+  the fit afresh. With another known, that one is followed and this one
+  barred 10 s, doubling on each repeat within 10 minutes, up to 60 s.
+  Tested on the sans-IO follower (the backoff, the hold, a 5 s gap) and
+  on the in-memory network (three clocks: the only grandmaster with a
+  5 s gap is neither barred nor replaced by the clock of last resort,
+  and both followers lock again within a second, with no step), not on
+  a wire. The numbers are the owner's to confirm. Before, such a master
+  was kept with the follower locked on its old fit for as long as it
+  announced. A serving clock withholding Follow_Ups under load (see "PTP
+  serving under load") withholds at most three in a row, so its
+  followers do not take it for one that sends no Sync.
 - PTP serve-when-alone, following: for a follow-only user it is as in
   0.1.0-alpha.4, pinned by tests against alpha.4's measured figures (a
   master dropped 6 s after its last Announce at 1 s, 8 s at 2 s, 16 s at
-  4 s; lock kept through 5 lost Announces at 1 s; a better master
-  followed on its first Announce), with three differences. When the
+  4 s; lock kept through 5 lost Announces at 1 s), with four
+  differences. A better master is followed once it qualifies (two
+  Announces within four of its intervals), not on its first Announce, so
+  that an identity heard once unseats nobody. When the
   master times out, another qualified clock still announcing is followed
   at once. Gaps known to be short are not lengthened by an outage. And
   the largest of a master's last four measured gaps (at most 16 s)
@@ -594,11 +603,15 @@ research behind the route is not in the repository.
   new device reusing a slow master's port identity within 64 s inherits
   its record. Bound 64 s.
 - PTP: a stray better Announce every 7 s (no Sync) kept a follower
-  unlocked almost all the time (570 s of 600; alpha.4 560 s). With the
-  Sync rule the stray is followed for 16 s, dropped and barred 60 s:
-  unlocked 180 s of 600 on the sans-IO follower
+  unlocked almost all the time (570 s of 600; alpha.4 560 s). Now the
+  stray must qualify first (its third Announce, 14 s: the 7 s gap
+  before sizes the window), is followed 16 s, then left for the master
+  and barred 10, 20, 40, then 60 s: unlocked 136 s of 600 on the sans-IO
+  follower
   (`a_stray_better_announce_every_7_s_no_longer_keeps_a_follower_unlocked`).
-  Not measured for a clock that would serve.
+  A sender that changes identity at every Announce moves no follower
+  now; one that sends two from each identity is followed by each for
+  about 11 s. Not measured for a clock that would serve.
 - PTP serve-when-alone, waiting to serve: a clock that would serve,
   having no master, waits after a better clock's last Announce as long as
   a follower would hold it (4 x the largest of its stated interval and
@@ -614,9 +627,9 @@ research behind the route is not in the repository.
   all, and unseats one already serving with three packets (108 to 110 s
   of serving in 600 at 47 to 48 s). Same class as the Announce-without-
   Sync item above, and cheaper than identity forgery. Since the Sync rule
-  such a device, once followed, is dropped and barred and no longer holds
-  a clock back from serving for those 60 s; the figures above are from
-  before it and not measured again.
+  such a device, once followed and with another master there, is barred
+  and no longer holds a clock back from serving while barred; the
+  figures above are from before it and not measured again.
 - PTP serve-when-alone: irregular announcers (1 s and 7, 15 or 31 s in
   turn, 2 and 14 s, 1, 1, 1, 13 s), once heard, are served beside at
   most once, for at most 9 s in 600; joining mid-gap adds the serve
@@ -670,13 +683,14 @@ research behind the route is not in the repository.
   Bridge), `awdl`, `llw`, `ap`, `utun`, an iPhone tether and a
   Thunderbolt Ethernet port up.
 - PTP serving under load: a Sync whose send takes over 200 µs gets no
-  Follow_Up (`ClockStatus::follow_ups_withheld` counts them). Through a
-  long run of them shorter than about 3 s followers keep the master and
-  hold their last fit, silently, drifting by their rate error (0.1 ppm is
-  360 µs an hour); only the server's counter shows it, so a host should
-  watch it. A longer run while it announces gets it dropped and barred
-  for 60 s by its followers (the Sync rule above). A slow Delay_Req send is still reported,
-  so up to half of its stall enters the delay measurement.
+  Follow_Up (`ClockStatus::follow_ups_withheld` counts them), but never
+  more than three in a row: the fourth is stamped however slow its send,
+  its departure up to half the call off (under load possibly more than
+  100 µs; a follower's fit leaves out a point past twice the scatter).
+  So followers measure at least one Sync in four and never say `NoSync`
+  of a loaded server; a host should still watch the counter. A slow
+  Delay_Req send is still reported, so up to half of its stall enters
+  the delay measurement.
 - `net::link_kind` limits on Linux: a bridge holding a real card and a
   VM's tap reads `Unknown`, so a host that refuses links that are not
   wired (Cielo's sends) refuses there; a virtual card inside a VM
@@ -712,8 +726,15 @@ research behind the route is not in the repository.
   and hosts were unbounded (and cost sessions x hosts a message); PTP's
   list of identity-twin signs grew with a flood; a flood of new PTP
   identities could push a qualified backup master out of the foreign
-  table. Not done: long fuzzing (gate P-1-09) and the independent review
-  P-B-33 asks for.
+  table. From review round 1: names from the network reached the
+  terminal raw (escape sequences, OSC 52, bidi overrides; now shown
+  escaped everywhere, `--receive` matching the raw or the printed
+  form); 65535 channels at 48 kHz were taken while DXD (352.8, 384 kHz)
+  was not (now a 384 kHz cap and a 64 MiB receive-buffer bound, and a
+  stream over a limit is said, not dropped silently); a SAP version too
+  big for the directory kept the old one (now removes it). Not done:
+  long fuzzing (gate P-1-09) and the independent review P-B-33 asks
+  for.
 - GitHub's macOS runners do not deliver a multicast packet back to the
   interface that sent it; tests that send and listen are left out of the
   macOS job and run on Linux.

@@ -700,9 +700,6 @@ impl Follower {
             if !better {
                 return;
             }
-            // Only a clock that is serving waits for it to qualify, so that
-            // one stray Announce does not unseat it; a follower switches
-            // to a better master on its first Announce, as it always has.
             // A clock must qualify before it displaces the master followed
             // (or, for a clock that is serving, before it is followed at
             // all): so that a better identity heard once, as from a sender
