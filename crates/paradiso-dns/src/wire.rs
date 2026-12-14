@@ -508,10 +508,10 @@ mod tests {
     fn names_show_escapes_and_bidi_overrides_escaped() {
         let name = Name(vec![
             "Mix\u{1b}]52;c;eA==\u{7}\u{202e}".to_string(),
-            "local".to_string(),
+            "_rtsp".to_string(),
         ]);
-        assert_eq!(name.to_string(), r"Mix\027]52;c;eA==\007\226\128\174.local");
-        assert_eq!(Name::new("desk.local").to_string(), "desk.local");
+        assert_eq!(name.to_string(), r"Mix\027]52;c;eA==\007\226\128\174._rtsp");
+        assert_eq!(Name::new("_rtsp._tcp").to_string(), "_rtsp._tcp");
     }
 
     fn record(name: Name, data: RecordData) -> Record {
