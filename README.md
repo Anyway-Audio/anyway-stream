@@ -15,8 +15,49 @@ the interfaces to change. The library: `paradiso = "0.1.0-alpha.4"`
 
 The command: `cargo install paradiso-cli@0.1.0-alpha.4`, or build it from
 this repository with `cargo build --release -p paradiso-cli` (the program
-is `target/release/paradiso`). The project's own crates are held to exact
+is `target/release/paradiso`). This README, `docs/HELP-WANTED.md` and
+`docs/TROUBLESHOOTING.md` describe main, which has changed since
+alpha.4: `--no-serve`, serving as a clock of last resort by default, the
+`Counted:` and `Played:` closing lines, the `!` lines of streams left out,
+`NAME@ADDRESS`, and the messages about sleep and Syncs that do not come
+are on main only, until 0.1.0-alpha.5 is published. To follow them,
+build from a checkout of main. The project's own crates are held to exact
 versions, so a later library cannot break an earlier command.
+
+## Platforms
+
+| | The library (`paradiso`, `paradiso-audio`, `paradiso-proto`, `paradiso-dns`) | The command (`paradiso`) | The sound card |
+|---|---|---|---|
+| Linux | In alpha. Run on real hardware on one machine, an x86-64 laptop with a USB network adapter, kernel 7.3, PipeWire 1.6: on Fedora 44 for the checks of 2026-12-12, on Fedora 45 from 2026-12-13 (the 8-hour receive included). CI: the container image `fedora:latest`, on x86-64. | In alpha, as the library. | The PipeWire card (`send --card`, `receive --card`, build feature `pipewire`): on its own track, first version, tried on that one machine. |
+| macOS | In alpha. Run on real hardware on one Mac: macOS 27.2.1, Apple silicon. Intel Macs never run. CI: GitHub's macOS runner. | In alpha, as the library. | The Core Audio card (`paradiso card`, plug-in in `macos-driver/`): on its own track, single-user Macs only for now. |
+| Windows | Planned, not yet supported. CI builds, lints and unit-tests it; it has never run on a real Windows machine (#25). | Planned, not yet supported. Builds in CI; never run. | Planned, not started. |
+
+Tested with Audinate's stack only: every hardware check so far is against
+one Dante device in AES67 mode. No RAVENNA device and no other maker's
+gear has been tried; the maintainer has waived those for the first beta
+(they are wanted for 1.0). The minimum versions are not known: nothing
+older than the versions above has been tried. What has been checked, on
+what, is in [docs/hardware-testing.md](docs/hardware-testing.md).
+
+**The sound cards are on their own track.** The macOS Core Audio card and
+the Linux PipeWire card are not part of the first beta of the library and
+the command: they stay alpha, and change on their own schedule. How to
+build and use them is unchanged: [macos-driver/docs/sound-card.md](macos-driver/docs/sound-card.md)
+and [docs/linux-sound-card.md](docs/linux-sound-card.md).
+
+## Help wanted: hardware and setups we could not test
+
+If you have gear or a setup we could not test (RAVENNA
+devices, other makers' AES67 devices, IGMP-snooping or PTP-aware
+switches, boundary clocks, 96 kHz and up, other Linux distributions and
+macOS versions, Intel Macs, Windows machines), a report helps more than
+anything: [docs/HELP-WANTED.md](docs/HELP-WANTED.md) says what to run and
+what to send. When something does not work:
+[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md). Bugs and hardware
+reports go through the issue forms; security reports privately (see
+[SECURITY.md](SECURITY.md)).
+
+## Changes
 
 What changed in 0.1.0-alpha.4, for a user of the library:
 
@@ -327,6 +368,86 @@ For a user of the library, PTP (serving when alone):
   offset, takeover without a step, and one yield to a better clock. CI's
   Linux job runs them.
 
+For a user of the library, against hostile input (see
+[docs/robustness.md](docs/robustness.md)):
+
+- Behaviour, PTP: a master that goes on announcing but whose Syncs do
+  not come (never, or no longer) gives no time and claims no lock: 8
+  Sync intervals after the last (at least 2 s; 1 s intervals before its
+  first), once an Announce shows it still there and one more Sync
+  window passes. If no other qualified master is known it stays
+  followed, its last fit held, not barred, and nothing serves in its
+  place; its first Sync back locks again at once within 16 s. If another
+  is known, that one is followed and this one barred 10 s, doubling on a
+  repeat within 10 minutes, up to 60 s. Before, it was kept, and the
+  follower went on saying it was locked on its old fit for as long as
+  its Announces came. New (additive): `PtpEvent::NoSync { grandmaster,
+  barred_ns }`, `ClockStatus::no_sync`. A master whose Announces stop
+  with its Syncs is lost at the Announce time-out as before.
+- Behaviour, PTP: a better clock must qualify (two Announces within four
+  of its intervals) before it displaces the master followed; 0.1.0-alpha.4
+  switched on its first Announce. With no master followed, the first
+  heard is still followed at once.
+- Behaviour, PTP (make before break): a better master that qualifies
+  while the master followed is healthy waits for its own first Sync
+  (with its Follow_Up) before it is followed; meanwhile the old master
+  stays the parent and keeps the lock. One whose Syncs never come is
+  barred with no loss of lock; one that syncs is locked about 1 s after
+  its first Sync at 8 a second.
+- Behaviour, PTP serving: after three Follow_Ups in a row withheld for
+  slow Sync sends, the next is stamped if its send took at most 1 ms
+  (500 µs off at most), never if slower: so followers do not take a
+  server whose sends take up to 1 ms for one that sends no Sync, and no
+  stamp is off by more than 500 µs. New:
+  `ClockStatus::follow_ups_withheld_beyond_run`, those withheld past the
+  run of three.
+- Behaviour, PTP: a full table of foreign masters (16) pushes out one
+  that has not qualified before one that has, so a flood of new
+  identities cannot push out a backup master; at most two signs of an
+  identity twin are kept (a flood of forged Announces grew the list).
+- Behaviour, `paradiso-proto` (its next release): `Sdp::parse` refuses a
+  description of more than `sdp::MAX_MEDIA` (16) media sections or a
+  name longer than `sdp::MAX_NAME_LEN` (1024 bytes); `Sdp::streams`
+  leaves out a stream above `sdp::MAX_SAMPLE_RATE` (384 kHz, so
+  RAVENNA's DXD rates are taken) or whose receive buffer would pass
+  `sdp::MAX_RING_BYTES` (64 MiB: 256 channels at 48 kHz, 32 at 384 kHz),
+  and `Sdp::left_out` (new) gives those; it takes 1 ms for a packet time
+  over 1 s. `rtsp::Response::parse` refuses a `Content-Length` that
+  overflows (it panicked in a debug build). New: `paradiso_proto::text`
+  (from `paradiso-dns`), to show text from the network.
+- Behaviour, display: names and text from the network are shown escaped
+  by `StreamInfo`, `RefClock`, `SdpError`, `SessionKey` and both DNS name
+  types, and in every line the command prints (control characters, the
+  8-bit CSI, bidirectional overrides; see docs/robustness.md). Fields
+  keep the raw text; `--receive` matches it, or the escaped form printed.
+- Behaviour, `paradiso-dns` (its next release, 0.1.0-alpha.3) and so
+  `paradiso_proto::text`: `text::is_hidden` also takes the characters
+  that print as nothing (zero-width, soft hyphen, byte order mark,
+  invisible operators, tags, variation selectors) and the bidirectional
+  marks, so two different names never print alike; DNS names escape
+  them too (see docs/robustness.md).
+- Behaviour: `--receive NAME` (and `Browser::find`, `find_described`,
+  `Directory::find`) no longer takes the first stream that contains the
+  text: an exact name (raw or escaped, ignoring case) wins, and if more
+  than one contains it the command refuses and lists them with their
+  addresses (`Browser::choose`, new, gives `Ambiguous`, its candidates
+  read by `Ambiguous::candidates`); `NAME@ADDRESS` picks the sender when
+  no stream is named exactly the whole text; one stream found by SAP and
+  as a RAVENNA session is one choice, from SAP; `paradiso card` says
+  when a receive's name is ambiguous. Card channel names made from a stream's name blank
+  the same characters as controls, and a given name holding one is
+  refused.
+- Behaviour: the SAP directory also holds at most
+  `discovery::MAX_DIRECTORY_BYTES` (4 MiB) of descriptions (a new
+  version of a held session that does not fit removes the old one); the
+  RAVENNA browser that asks a DNS server holds at most
+  `ravenna::MAX_ENTRIES` sessions and only the addresses of hosts they
+  are at (`Browser::dropped` counts what was left out). A stream over a
+  limit is said: `StreamEvent::LeftOut` (a new variant),
+  `Browser::left_out`, and `discover` prints it marked `!`. New fields:
+  `discovery::Session::left_out`, `RavennaSession::left_out`.
+  `ReceiveSession` also refuses a stream over the SDP limits.
+
 For a user of `paradiso-dns` (additive; not yet used by anything here,
 and not yet run against a real network):
 
@@ -567,6 +688,11 @@ Use a wired interface on the same switch as the devices (`paradiso interfaces`
 lists addresses; pass one with `--interface`). Dante devices need AES67 mode
 switched on in Dante Controller.
 
+Every command and flag below exists in the published 0.1.0-alpha.4 and on
+main. One difference: on main, `ptp`, `receive` and `send` serve PTP as a
+clock of last resort on a wired link when no master is heard, unless
+given `--no-serve` (main only); alpha.4 serves only with `--grandmaster`.
+
 ```
 cargo build --release
 target/release/paradiso discover                      # streams announced over SAP or listed by RAVENNA devices
@@ -667,7 +793,12 @@ mode, from macOS and from Linux: following its PTP clock, finding its
 stream, and receiving it with nothing lost. From Linux on a wired
 network the adapter also played a stream Paradiso sent (five minutes,
 a clean tone with no breaks), and followed Paradiso as grandmaster when
-given a better priority. Not yet: runs of an hour, any other device, a
+given a better priority. On Linux its stream was received for eight
+hours on 2026-12-14 with no packet lost or late and the clock locked
+throughout (a build of main at ea01724, Fedora 45, the laptop busy with
+builds and test runs the whole time; the adapter sent silence, so the
+audio itself was not checked). Not yet: an hour of the adapter playing
+our stream, any other device, a
 RAVENNA device, a stream sent from macOS played by the adapter. A stream
 sent over Wi-Fi reaches a Dante receiver in pieces. The record is in
 [docs/hardware-testing.md](docs/hardware-testing.md).
@@ -809,6 +940,22 @@ What does not exist yet:
   time is supported for multicast DNS.
 - No sound card. An ASIO driver (for programs that use ASIO), then a
   kernel driver (a card every program sees), are planned and not started.
+
+## Trust and the network
+
+Paradiso is for a trusted LAN, as AES67 is. Anyone on the network can
+announce streams over SAP or multicast DNS, send audio to a stream's
+group, and send PTP messages: a forged Announce of a better clock is
+followed, a forged Announce with an endpoint's own identity keeps it from
+serving, and forged Syncs move its time. None of these protocols, as
+used here, says who sent a packet. What Paradiso does promise: no packet
+makes it panic; every table the network fills is bounded, with the
+bound written down; a master that announces but sends no Sync is not
+taken to give time; what was dropped or left out is counted; and text
+from the network is shown escaped. The readers, the limits and
+what a hostile host can still do are in
+[docs/robustness.md](docs/robustness.md). Security reports: see
+[SECURITY.md](SECURITY.md).
 
 ## Licence
 

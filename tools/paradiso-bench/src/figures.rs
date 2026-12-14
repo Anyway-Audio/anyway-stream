@@ -283,7 +283,8 @@ impl EventFigures {
                 PtpEvent::Serving { .. } => self.served += 1,
                 PtpEvent::Following { .. } => self.followed += 1,
                 PtpEvent::Locked { .. } => self.locked += 1,
-                PtpEvent::MasterLost { .. } => self.master_lost += 1,
+                // A master that announces but sends no Sync is lost too.
+                PtpEvent::MasterLost { .. } | PtpEvent::NoSync { .. } => self.master_lost += 1,
                 PtpEvent::Slewing { by_ns, .. } => {
                     self.slewed += 1;
                     self.largest_slew_ns = larger(self.largest_slew_ns, by_ns);

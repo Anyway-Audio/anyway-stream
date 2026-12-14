@@ -23,3 +23,4 @@ pub mod rtp;
 pub mod rtsp;
 pub mod sap;
 pub mod sdp;
+pub use paradiso_dns::text;

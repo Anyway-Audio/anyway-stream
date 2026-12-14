@@ -88,6 +88,18 @@ pub struct Faults {
     /// from this address (a second loopback address), sends packets of
     /// the same format to the same group and port.
     pub foreign_from: Option<Ipv4Addr>,
+    /// On the receiving side: the player reads this many frames behind
+    /// the PTP clock instead of [`LINK_OFFSET_FRAMES`]. For the loopback
+    /// tests, whose shared runners can stall a sending thread for longer
+    /// than 10 ms allows; a real run is always at 10 ms.
+    pub link_offset_frames: Option<u32>,
+}
+
+/// How far behind the PTP clock this side's player reads: 10 ms
+/// ([`LINK_OFFSET_FRAMES`]), or what a test's faults say.
+#[cfg(feature = "test-hooks")]
+pub fn link_offset(faults: &Faults) -> u32 {
+    faults.link_offset_frames.unwrap_or(LINK_OFFSET_FRAMES)
 }
 
 /// A second sender on a stream's group, for a test (see
@@ -357,8 +369,10 @@ pub struct RecvJob {
 }
 
 /// Joins `group`, as described by the control channel (no SAP), and
-/// starts checking what arrives. Gives up `seconds` plus
-/// [`END_WAIT_S`] later if it has not been told where the stream ended.
+/// starts checking what arrives, its player `link_offset` frames behind
+/// the PTP clock ([`LINK_OFFSET_FRAMES`] but in tests). Gives up
+/// `seconds` plus [`END_WAIT_S`] later if it has not been told where the
+/// stream ended.
 #[allow(clippy::too_many_arguments)]
 pub fn start_recv(
     interface: Ipv4Addr,
@@ -368,6 +382,7 @@ pub fn start_recv(
     channels: u16,
     seed: u64,
     seconds: u32,
+    link_offset: u32,
     stop_all: Arc<AtomicBool>,
 ) -> io::Result<RecvJob> {
     let grandmaster = ptp.status().grandmaster().unwrap_or_default();
@@ -379,7 +394,7 @@ pub fn start_recv(
         &stream,
         Some(ptp.clone()),
         ReceiveOptions {
-            read_behind_frames: Some(LINK_OFFSET_FRAMES),
+            read_behind_frames: Some(link_offset),
             ..ReceiveOptions::default()
         },
         origin,
@@ -402,6 +417,7 @@ pub fn start_recv(
     let thread = {
         let (stop, end, live) = (stop.clone(), end.clone(), live.clone());
         let checking = Checking {
+            link_offset,
             reading: reading.clone(),
             session,
             seed,
@@ -502,6 +518,8 @@ fn time_arrivals(
 }
 
 struct Checking {
+    /// How far behind the PTP clock its player reads, in frames.
+    link_offset: u32,
     /// Set once the check has begun reading.
     reading: Arc<AtomicBool>,
     session: ReceiveSession,
@@ -563,7 +581,7 @@ impl Checking {
             // What a player at the link offset plays now, as a card whose
             // clock is this machine's would.
             let (frame, fraction) = media.position(model.ptp_ns(at));
-            let target = media.timestamp(frame).wrapping_sub(LINK_OFFSET_FRAMES);
+            let target = media.timestamp(frame).wrapping_sub(self.link_offset);
             playout.render_timed(&mut play_reader, (target, fraction), &mut out, at);
             // And every frame up to there, checked.
             let from = *cursor.get_or_insert(target);

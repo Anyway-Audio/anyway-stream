@@ -43,6 +43,7 @@ mod message;
 mod name;
 pub mod responder;
 pub mod sd;
+pub mod text;
 pub mod wire;
 
 pub use message::{

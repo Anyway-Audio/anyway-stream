@@ -429,7 +429,9 @@ impl RingReader {
     }
 
     /// Tells the writer that every frame before `end` has been played, so
-    /// that a packet stored behind it is known to have come late. Several
+    /// that a packet stored behind it is known to have come late. Said
+    /// before the frames are read (as [`crate::playout::Playout`] does),
+    /// a packet stored while they are being played is counted late too. Several
     /// playouts may read one ring: the furthest any has played is kept.
     /// Never waits; it may retry while another playout is saying the same.
     pub fn mark_played(&self, end: u32) {

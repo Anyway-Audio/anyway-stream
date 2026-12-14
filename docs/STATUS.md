@@ -2,7 +2,8 @@
 
 Kept by the project manager session (the Linux laptop). Every session
 working on any of the three repositories reads this first and says here,
-through a pull request, what it has in flight. Last updated 2026-12-14.
+through a pull request, what it has in flight. Last updated 2026-12-14
+(at main b712b3c).
 
 ## Who owns what
 
@@ -13,7 +14,7 @@ through a pull request, what it has in flight. Last updated 2026-12-14.
 | Everything else in Paradiso | the project manager session |
 | Primo Mobile | the project manager session (handed over 2026-12-13) |
 | Cielo | the project manager session |
-| The bench (one Dante AVIO, one switch, one wired adapter until a second arrives) | one test at a time; say here before a long run |
+| The bench (a Linux laptop and a Mac on a wired network through one managed switch, with one Dante device in AES67 mode) | one test at a time; say here before a long run |
 
 ## Rules every session follows
 
@@ -34,22 +35,40 @@ through a pull request, what it has in flight. Last updated 2026-12-14.
 
 ## In flight
 
-What git shows at `60b1387` (main after pull request #27), with the
-open pull requests and issues. The repository was recreated; its pull
+What git shows at `b712b3c` (main after pull request #33), with the open
+pull requests and issues. The repository was recreated; its pull
 requests are numbered from #1 again, and the numbers #38 to #46 in older
 notes are those of the repository before. Every branch on the remote but
-the ones below is merged into main.
+`card-host` (#20) is merged into main.
 
 | Repository | Branch or pull request | What | State |
 |---|---|---|---|
-| Paradiso | #20 `card-host` (draft) | `paradiso-card-bridge`: the card through a trait (`CardHost`), for a Linux card | open; 17 commits not in main |
+| Paradiso | #20 `card-host` (draft) | `paradiso-card-bridge`: the card through a trait (`CardHost`), for a Linux card | open (draft); reviewed and run on a Mac at 0166e44, then main (b712b3c) merged into it; 21 commits not in main |
+| Paradiso | issue #25 | Windows support (tracking) | open; planned, not yet supported |
 | Paradiso | issue #26 | card bridge: the first pass after a clock relock is slow with many sends | open |
-| Paradiso | `release-machinery` | release machinery: `scripts/privacy-scan.sh` (in CI), MSRV jobs (1.88; `paradiso-dns` 1.85), a semver report (not blocking in alpha), `cargo deny` with `deny.toml`, `SECURITY.md`, `docs/RELEASING.md` | pushed; no pull request yet |
-| Paradiso | `linux-card` (local worktree) | `paradiso card` on Linux | unknown: not on the remote |
-| Paradiso | the bench | an 8-hour receive of the hardware sender on Linux, started 2026-12-14 | running: the wired network is in use |
+| Paradiso | `linux-card` (local worktree) | `paradiso card` on Linux | not on the remote; 2 commits (the pure parts) |
 | Cielo | unknown | | not read from this repository |
 | Primo Mobile | unknown | | not read from this repository |
-| Paradiso | `windows-groundwork` (#25, draft #28) | Windows, first steps: a CI job that builds, lints and unit-tests for Windows (not required); the library and `paradiso-bench` clean there; MMCSS real-time threads, a local clock that stops in sleep, sleeps noticed, PTP sockets drained after a sleep, on Windows | built, linted and unit-tested on a Windows runner; never run on a Windows machine |
+
+Merged since the last update of this table: release machinery (#29),
+Windows groundwork (#28: a CI job that builds, lints and unit-tests for
+Windows, not required; never run on a Windows machine), a bench test
+flake (#30), hostile input (#31, with `docs/robustness.md`), and PTP make
+before break with unambiguous stream names (#32), and the beta's
+documentation gates (#33: this file, the README's platforms and
+sound-card track, `docs/HELP-WANTED.md`, `docs/TROUBLESHOOTING.md`,
+issue forms). The 8-hour receive of
+the hardware sender on Linux has finished: 0 lost, 0 late, PTP locked
+throughout (`docs/hardware-testing.md`, check 2.5).
+
+## The sound cards' own track
+
+The virtual sound cards, the macOS Core Audio card (`macos-driver/`,
+`paradiso card`) and the Linux PipeWire card (`send --card`,
+`receive --card`, and `paradiso card` on Linux when it lands), with
+`paradiso-card-bridge`, are on their own track, ruled by the maintainer:
+they are not part of the first beta of the library and the command, and
+stay alpha. Their build and use are documented as before.
 
 ## `paradiso card` on Linux
 
@@ -327,6 +346,9 @@ new crate, `crates/paradiso-dns`, with its own version line
   out as the whole list, so nothing is lost for it. `wire` is not safe
   to read and write back (AAAA, NSEC and other types are kept only as
   their type), as it never was. No known sender is affected.
+- `paradiso-dns` changes again on `ptp-handover` (`text::is_hidden` takes
+  invisible characters and bidirectional marks): to go out in its
+  0.1.0-alpha.3 with the rest.
 - `paradiso-proto`'s sources now differ from its published 0.1.0-alpha.3
   (one module became a re-export and it gained a dependency). Its next
   publication needs a new version, and `paradiso`'s pin on it must
@@ -518,16 +540,18 @@ research behind the route is not in the repository.
 
 ## Next, in order
 
-1. Merge the pull requests above as their CI passes.
-2. `paradiso card` on Linux: the pure parts, then the PipeWire nodes, then
-   the laptop checks, then the bench.
-3. Bench, when the network is free: the one-hour run of the Linux card
-   into the AVIO; Cielo's engine on Linux against the AVIO.
-4. Cielo: the engine's send side; the three parked decisions in
-   `docs/engine-receive-open-items.md` of that repository.
-5. Primo Mobile: finish `aes70-net`; network announcement (mDNS/DNS-SD),
-   which Cielo's controller app needs.
-6. The controller app's design.
+1. The beta's documentation gates (`docs-beta`): review and merge.
+2. Linux on the bench with the Dante device: suspend while receiving
+   and sending, the device's power cycled, cable pulls, the device
+   playing our stream for 10 minutes. 0.1.0-alpha.5 waits for these.
+3. Version bumps (`paradiso-dns`, `paradiso-proto`, the workspace to
+   0.1.0-alpha.5) and publishing the alpha.5 libraries.
+4. The Mac's checks (sleep, adapter out and back, the device playing a
+   stream sent from the Mac, the runs #20 waits on), and the two
+   machines against each other with `paradiso-bench`.
+5. `paradiso card` on Linux: the PipeWire nodes, then the laptop checks,
+   then the bench (on the sound cards' own track).
+6. Cielo and Primo Mobile, as in their own repositories.
 
 ## Known and open
 
@@ -558,17 +582,35 @@ research behind the route is not in the repository.
   cleared, and the cycle repeats before 8 samples gather. Unverified;
   if it happens on a real network, the report's PTP events (master lost,
   followed, locked, counted per step) should show it.
-- PTP serve-when-alone (branch `ptp-serve`): a better clock that sends
-  Announce but never Sync is followed with no time, and an endpoint never
-  serves while it keeps announcing; streams that need a clock wait. The
-  rule that would fix it: require a Sync within a few Sync intervals of
-  adopting a master (say 8, 1 s at the AES67 default), or drop it and bar
-  it from being followed for a while (say a minute).
+- PTP, a master that announces but sends no Sync (branch
+  `hostile-input`, gate P-B-21): its Syncs are said not to come once one
+  is 8 intervals overdue (its stated one held to 62.5 ms to 2 s, or its
+  longest recent gap up to 2 s; 1 s before its first; at least 2 s), an
+  Announce shows it still there, and one more Sync window (2 intervals,
+  at least 1 s) passes: 3 to 4 s after the last Sync at 8 a second, 9 to
+  11 s for one that never sends any. `PtpEvent::NoSync`; no time given,
+  no lock claimed. With no other qualified master known it stays
+  followed, its last fit held, not barred, and no clock serves in its
+  place (a forged one alone keeps the network unlocked for as long as it
+  announces); a Sync within 16 s locks again at once, a later one starts
+  the fit afresh. With another known, that one is followed and this one
+  barred 10 s, doubling on each repeat within 10 minutes, up to 60 s.
+  Tested on the sans-IO follower (the backoff, the hold, a 5 s gap) and
+  on the in-memory network (three clocks: the only grandmaster with a
+  5 s gap is neither barred nor replaced by the clock of last resort,
+  and both followers lock again within a second, with no step), not on
+  a wire. The numbers are the owner's to confirm. Before, such a master
+  was kept with the follower locked on its old fit for as long as it
+  announced. A serving clock withholding Follow_Ups under load (see "PTP
+  serving under load") withholds at most three in a row, so its
+  followers do not take it for one that sends no Sync.
 - PTP serve-when-alone, following: for a follow-only user it is as in
   0.1.0-alpha.4, pinned by tests against alpha.4's measured figures (a
   master dropped 6 s after its last Announce at 1 s, 8 s at 2 s, 16 s at
-  4 s; lock kept through 5 lost Announces at 1 s; a better master
-  followed on its first Announce), with three differences. When the
+  4 s; lock kept through 5 lost Announces at 1 s), with four
+  differences. A better master is followed once it qualifies (two
+  Announces within four of its intervals), not on its first Announce, so
+  that an identity heard once unseats nobody. When the
   master times out, another qualified clock still announcing is followed
   at once. Gaps known to be short are not lengthened by an outage. And
   the largest of a master's last four measured gaps (at most 16 s)
@@ -583,10 +625,20 @@ research behind the route is not in the repository.
   stating 1 s and sending every 8, 16, 30 s, then dead: 32, 64, 64 s; a
   new device reusing a slow master's port identity within 64 s inherits
   its record. Bound 64 s.
-- PTP serve-when-alone, unchanged from alpha.4: a stray better Announce
-  every 7 s (no Sync) keeps a follower unlocked almost all the time
-  (570 s of 600; alpha.4 560 s). The Sync rule above should bound it
-  (not tested).
+- PTP: a stray better Announce every 7 s (no Sync) kept a follower
+  unlocked almost all the time (570 s of 600; alpha.4 560 s; 136 s in
+  0.1.0 with qualifying). Now (`ptp-handover`, merged in #32; make before
+  break) the stray qualifies (its third Announce), waits for its first
+  Sync with the master's lock kept, and is barred 10, 20, 40, then 60 s
+  when its Syncs are found missing: unlocked 0 s of 600 on the sans-IO
+  follower
+  (`a_stray_better_announce_every_7_s_no_longer_keeps_a_follower_unlocked`).
+  A better master that does sync is followed at its first Sync and
+  locked about 1 s later at 8 Syncs a second
+  (`a_better_master_that_syncs_takes_over_at_its_first_sync`). The
+  parent reported stays the old master during the wait, unlike 1588's
+  UNCALIBRATED state (docs/robustness.md). Not measured for a clock
+  that would serve.
 - PTP serve-when-alone, waiting to serve: a clock that would serve,
   having no master, waits after a better clock's last Announce as long as
   a follower would hold it (4 x the largest of its stated interval and
@@ -601,8 +653,10 @@ research behind the route is not in the repository.
   Announce every 48 s or less keeps a listening endpoint from serving at
   all, and unseats one already serving with three packets (108 to 110 s
   of serving in 600 at 47 to 48 s). Same class as the Announce-without-
-  Sync item above, and cheaper than identity forgery; the same Sync rule
-  would bound it.
+  Sync item above, and cheaper than identity forgery. Since the Sync rule
+  such a device, once followed and with another master there, is barred
+  and no longer holds a clock back from serving while barred; the
+  figures above are from before it and not measured again.
 - PTP serve-when-alone: irregular announcers (1 s and 7, 15 or 31 s in
   turn, 2 and 14 s, 1, 1, 1, 13 s), once heard, are served beside at
   most once, for at most 9 s in 600; joining mid-gap adds the serve
@@ -620,7 +674,7 @@ research behind the route is not in the repository.
   with the random seed `PtpService` gives each, equal first Announce
   numbers are about 1 in 65,536.
 - PTP serve-when-alone, wired into `PtpService::start_with` and the
-  command (branch `ptp-service`). Measured between two processes on one
+  command (`ptp-service`, merged). Measured between two processes on one
   Linux machine, over loopback on high ports and a group of their own
   (time to live 0, unprivileged; `crates/paradiso/tests/ptp_master.rs`,
   `--features test-hooks`, `PARADISO_PTP_TESTS=1`, three runs; CI's Linux
@@ -656,12 +710,17 @@ research behind the route is not in the repository.
   Bridge), `awdl`, `llw`, `ap`, `utun`, an iPhone tether and a
   Thunderbolt Ethernet port up.
 - PTP serving under load: a Sync whose send takes over 200 µs gets no
-  Follow_Up (`ClockStatus::follow_ups_withheld` counts them). Through a
-  long run of them followers keep the master (its loss is judged by
-  Announce only) and hold their last fit, silently, drifting by their
-  rate error (0.1 ppm is 360 µs an hour); only the server's counter shows
-  it, so a host should watch it. A slow Delay_Req send is still reported,
-  so up to half of its stall enters the delay measurement.
+  Follow_Up (`ClockStatus::follow_ups_withheld` counts them). After
+  three in a row the next is stamped if its send took at most 1 ms (at
+  most 500 µs off; a quarter of the fit's points so off move it 125 µs
+  at most), never if slower (`follow_ups_withheld_beyond_run` counts
+  those; `ptp-handover`, merged in #32). So followers measure at least one Sync
+  in four (margin 4 intervals before their time-out of 8) while sends
+  take up to 1 ms, and say `NoSync` only when sends take over 1 ms for 8
+  Syncs in a row: then the server cannot give its time. Not measured
+  under real load. A host should watch both counters. A slow
+  Delay_Req send is still reported, so up to half of its stall enters
+  the delay measurement.
 - `net::link_kind` limits on Linux: a bridge holding a real card and a
   VM's tap reads `Unknown`, so a host that refuses links that are not
   wired (Cielo's sends) refuses there; a virtual card inside a VM
@@ -683,6 +742,29 @@ research behind the route is not in the repository.
   for a twin). This is the same class as any forged PTP message, which
   PTP without its security extensions cannot tell from a real one; known,
   not planned.
+- Hostile input (`hostile-input`, merged in #31; `docs/robustness.md` has the
+  readers and the limits): every reader of network bytes in
+  `paradiso-proto` (RTP, SAP, SDP, PTP, RTSP), the receiver, and the
+  bench's control lines are fed cuts at every byte, lying lengths and
+  counts, extreme values and a few thousand fixed-seed random changes in
+  normal tests: no panic. Defects found and fixed: an RTSP
+  `Content-Length` near `usize::MAX` panicked (debug) or wrapped
+  (release); an SDP sample rate up to 4294967295 Hz was taken and would
+  size a receiver's ring at terabytes; a packet time over a second gave
+  frames up to `u32::MAX`; SDP media and names were unbounded; the SAP
+  directory could hold 80 MiB; the RAVENNA DNS-server browser's sessions
+  and hosts were unbounded (and cost sessions x hosts a message); PTP's
+  list of identity-twin signs grew with a flood; a flood of new PTP
+  identities could push a qualified backup master out of the foreign
+  table. From review round 1: names from the network reached the
+  terminal raw (escape sequences, OSC 52, bidi overrides; now shown
+  escaped everywhere, `--receive` matching the raw or the printed
+  form); 65535 channels at 48 kHz were taken while DXD (352.8, 384 kHz)
+  was not (now a 384 kHz cap and a 64 MiB receive-buffer bound, and a
+  stream over a limit is said, not dropped silently); a SAP version too
+  big for the directory kept the old one (now removes it). Not done:
+  long fuzzing (gate P-1-09) and the independent review P-B-33 asks
+  for.
 - GitHub's macOS runners do not deliver a multicast packet back to the
   interface that sent it; tests that send and listen are left out of the
   macOS job and run on Linux.

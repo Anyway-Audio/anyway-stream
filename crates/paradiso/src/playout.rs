@@ -50,7 +50,11 @@ pub trait FrameSource {
         marks.fill(FrameState::Audio);
     }
 
-    /// Every frame before `end` has been played. By default, nothing.
+    /// Every frame before `end` has been played, or is being played: a
+    /// playout says it just before it reads them, so that a frame stored
+    /// after its read is known to have come late. One stored between the
+    /// two (a few loads apart) is counted late though it played. By
+    /// default, nothing.
     fn played_to(&mut self, _end: u32) {}
 
     /// Of the `frames` frames from `position`, how many the source holds
@@ -431,6 +435,12 @@ impl Playout {
         self.block.resize(source_frames * channels, 0.0);
         let first = whole.wrapping_sub((TAPS / 2 - 1) as u32);
         self.marks.resize(source_frames, FrameState::Audio);
+        // Said before the read, not after: a packet stored while this
+        // block is rendered (0.6 ms in a debug build) came after the
+        // frames it plays were read, so after their time, and its
+        // receiver must see that when it stores it. Said after, it was
+        // played as silence and never counted as having come late.
+        source.played_to(whole.wrapping_add(end.floor() as u32));
         source.read_frames_marked(first, &mut self.block, &mut self.marks);
 
         // Lost audio, looked for a fade's length either side of what was
@@ -490,7 +500,6 @@ impl Playout {
         }
 
         self.position = Some((whole.wrapping_add(end.floor() as u32), end - end.floor()));
-        source.played_to(whole.wrapping_add(end.floor() as u32));
         self.accountant.publish();
         self.stats.error_frames = self.smoothed_error_s * self.stream_rate;
         self.stats.correction_ppm = correction * 1e6;
