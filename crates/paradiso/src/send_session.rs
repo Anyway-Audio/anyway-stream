@@ -1434,9 +1434,15 @@ mod tests {
         session.set_monitor_for_test(&SLEEPS_IN_WAIT);
         session.set_wait_for_test(waiting_and_sleeping);
         let mut tone = Tone::new(1000.0, -20.0, SAMPLE_RATE, 2);
+        // When the last packet before the sleep was asked for, and how
+        // late it left: the bounds below are from these, not from how
+        // promptly a runner schedules the test.
+        let (mut asked, mut late) = (0, 0);
         for n in 0..5 {
+            asked = local_now_ns();
             let packet = session.send_next(&mut tone);
             assert!(!packet.resynced && !packet.failed, "packet {n}: {packet:?}");
+            late = packet.late_ns;
         }
         let (sent, frame) = (session.sent(), session.frame.unwrap());
         SLEEP_IN_NEXT_WAIT.store(true, Ordering::SeqCst);
@@ -1448,11 +1454,23 @@ mod tests {
         let moved = session.model.ptp_ref - model.ptp_ref;
         assert!((moved - 276_000 * MS).abs() < MS, "{moved}");
         // Timed afresh: the next packet's frames are the sleep further on.
-        assert!(!session.send_next(&mut tone).resynced);
+        let after = session.send_next(&mut tone);
+        let done = local_now_ns();
+        assert!(!after.resynced && !after.failed, "{after:?}");
         assert_eq!(session.sent(), sent + 1);
         let jumped = session.frame.unwrap() - frame;
-        // Give or take the few milliseconds the calls took.
-        assert!((jumped - 276 * SAMPLE_RATE as i64).abs() < 480, "{jumped}");
+        // The frames moved on by the sleep, plus the time that passed
+        // between the old next packet's due time and the new one's timing:
+        // at least the sleep, less a packet of rounding each way; at most
+        // the sleep plus the time measured here since the last packet
+        // before it was asked for (its due time is no earlier than that,
+        // less how late it left), plus the same rounding.
+        let slept = 276 * SAMPLE_RATE as i64;
+        let passed = (done - asked + late.max(0)) * SAMPLE_RATE as i64 / 1_000_000_000;
+        assert!(
+            jumped >= slept - 2 * FRAMES && jumped <= slept + passed + 2 * FRAMES,
+            "jumped {jumped} frames: the sleep is {slept}, {passed} passed meanwhile"
+        );
     }
 
     /// One send that fails as from a gone interface (`ENETUNREACH` from a
