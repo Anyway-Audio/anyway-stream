@@ -1437,6 +1437,31 @@ mod tests {
         }
     }
 
+    /// A stream's packets go with a time to live of 32 (`SendSession`),
+    /// the tests above with 0: both leave a socket bound to loopback, on
+    /// loopback only, and arrive. On Windows the first run of CI saw every
+    /// send of a session on loopback fail; this names the error.
+    #[test]
+    fn a_multicast_packet_with_a_time_to_live_leaves_a_loopback_socket() {
+        let group = Ipv4Addr::new(239, 255, 77, 80);
+        let receiver = open_receiver(group, 0, Ipv4Addr::LOCALHOST, false).unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let port = receiver.local_addr().unwrap().port();
+        let mut buf = [0u8; 16];
+        for ttl in [0, 1, 32] {
+            let sender = open_sender(Ipv4Addr::LOCALHOST, ttl, DSCP_MEDIA).unwrap();
+            sender
+                .send_to(b"ttl", SocketAddrV4::new(group, port))
+                .unwrap_or_else(|error| panic!("time to live {ttl}: {error:?}"));
+            let (length, _) = receiver
+                .recv_from(&mut buf)
+                .unwrap_or_else(|error| panic!("time to live {ttl}, nothing heard: {error}"));
+            assert_eq!(&buf[..length], b"ttl");
+        }
+    }
+
     #[test]
     fn a_timestamped_receive_can_say_who_sent_it() {
         // Loopback only, multicast with a time to live of 0.

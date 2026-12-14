@@ -1397,8 +1397,9 @@ mod tests {
         session.set_monitor_for_test(&SLEEPS_IN_WAIT);
         session.set_wait_for_test(waiting_and_sleeping);
         let mut tone = Tone::new(1000.0, -20.0, SAMPLE_RATE, 2);
-        for _ in 0..5 {
-            assert!(!session.send_next(&mut tone).resynced);
+        for n in 0..5 {
+            let packet = session.send_next(&mut tone);
+            assert!(!packet.resynced && !packet.failed, "packet {n}: {packet:?}");
         }
         let (sent, frame) = (session.sent(), session.frame.unwrap());
         SLEEP_IN_NEXT_WAIT.store(true, Ordering::SeqCst);
