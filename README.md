@@ -347,6 +347,12 @@ For a user of the library, against hostile input (see
   of its intervals) before it displaces the master followed; 0.1.0-alpha.4
   switched on its first Announce. With no master followed, the first
   heard is still followed at once.
+- Behaviour, PTP (make before break): a better master that qualifies
+  while the master followed is healthy waits for its own first Sync
+  (with its Follow_Up) before it is followed; meanwhile the old master
+  stays the parent and keeps the lock. One whose Syncs never come is
+  barred with no loss of lock; one that syncs is locked about 1 s after
+  its first Sync at 8 a second.
 - Behaviour, PTP serving: at most three Follow_Ups in a row are withheld
   for slow Sync sends; the fourth is sent however slow, so followers do
   not take a loaded server for one that sends no Sync.

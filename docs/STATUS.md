@@ -603,15 +603,19 @@ research behind the route is not in the repository.
   new device reusing a slow master's port identity within 64 s inherits
   its record. Bound 64 s.
 - PTP: a stray better Announce every 7 s (no Sync) kept a follower
-  unlocked almost all the time (570 s of 600; alpha.4 560 s). Now the
-  stray must qualify first (its third Announce, 14 s: the 7 s gap
-  before sizes the window), is followed 16 s, then left for the master
-  and barred 10, 20, 40, then 60 s: unlocked 136 s of 600 on the sans-IO
+  unlocked almost all the time (570 s of 600; alpha.4 560 s; 136 s in
+  0.1.0 with qualifying). Now (branch `ptp-handover`, make before
+  break) the stray qualifies (its third Announce), waits for its first
+  Sync with the master's lock kept, and is barred 10, 20, 40, then 60 s
+  when its Syncs are found missing: unlocked 0 s of 600 on the sans-IO
   follower
   (`a_stray_better_announce_every_7_s_no_longer_keeps_a_follower_unlocked`).
-  A sender that changes identity at every Announce moves no follower
-  now; one that sends two from each identity is followed by each for
-  about 11 s. Not measured for a clock that would serve.
+  A better master that does sync is followed at its first Sync and
+  locked about 1 s later at 8 Syncs a second
+  (`a_better_master_that_syncs_takes_over_at_its_first_sync`). The
+  parent reported stays the old master during the wait, unlike 1588's
+  UNCALIBRATED state (docs/robustness.md). Not measured for a clock
+  that would serve.
 - PTP serve-when-alone, waiting to serve: a clock that would serve,
   having no master, waits after a better clock's last Announce as long as
   a follower would hold it (4 x the largest of its stated interval and

@@ -106,16 +106,44 @@ known:
   receiver's `only_from`) refuses other senders.
 - PTP has no authentication: a forged Announce of a better clock is
   followed once it qualifies (two Announces within four of its
-  intervals); a better identity heard once displaces nobody, so a
-  sender that changes identity at each Announce moves no follower. One
-  that sends two from each identity still does: each is followed until
-  its Syncs are found missing (below), about 11 s, then barred, and the
-  next identity starts afresh. A stray better clock announcing every 7 s
-  and never syncing costs a follower 136 s unlocked in 600 (it qualifies
-  on its third Announce; bars of 10, 20, 40, then 60 s). The only master
+  intervals) and, while the master followed is healthy, only once its
+  first Sync is measured (make before break, below). A better identity
+  heard once displaces nobody, and one that announces without Syncs
+  displaces nobody either: it waits, the master's lock kept, until its
+  Syncs are found missing (below), and is barred. A stray better clock
+  announcing every 7 s and never syncing costs a follower nothing in 600 s
+  (it was 136 s unlocked with switching at qualification, 570 s before
+  the Sync rule). A forged better clock that also sends Syncs is
+  followed. With no master followed, the first heard is followed. The only master
   heard that sends no Sync keeps every follower unlocked for as long as
   it announces: a forged one, alone, stops the network's time. One that
   sends forged Syncs is followed.
+
+## Changing master: make before break
+
+A better master that qualifies while the master followed is healthy
+(its Syncs measured, none overdue) is not followed at once. It waits,
+and the master followed stays the parent (`Status::master`,
+`grandmaster`) and keeps its lock, until the better one's first Sync is
+measured (for a two-step master, its first Sync with its Follow_Up).
+Then the better one is followed, measured afresh from that Sync (one
+resync, as before), and locked after 8 Syncs and a delay exchange: at
+the media profile's 8 Syncs a second about 1 s after its first Sync, at
+1 a second about 8 s. Only the best one waits; a better still replaces
+it. If its Syncs do not come by the rule below (8 intervals after it
+qualified, at least 2 s, then an Announce and a window: 9 to 11 s at
+1 s Announces) it is barred as below, the lock on the master followed
+never dropped. If the master followed goes meanwhile (its Announces
+stop, or its Syncs are found missing), the one waiting is followed at
+once. A master that is not healthy, or none, is replaced as before, at
+qualification.
+
+IEEE 1588-2008 makes the new master the parent at the state decision
+(the port goes UNCALIBRATED, then SLAVE once it has synchronised;
+9.2.5, 9.3.5, TO VERIFY): the parent data set changes at once and the
+port claims no lock meanwhile. Here the parent reported stays the old
+master until the switch, a deliberate difference: a clock reported as
+parent that has sent no Sync gives no time, and the old one still does.
 
 ## A master that announces but sends no Sync
 
