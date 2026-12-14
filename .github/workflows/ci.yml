@@ -205,7 +205,7 @@ jobs:
   # patterns only here: the private deny-list is never in CI (see
   # docs/RELEASING.md).
   privacy:
-    name: Privacy scan
+    name: Privacy scan and licence notices
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -213,6 +213,8 @@ jobs:
         run: scripts/test-privacy-scan.sh
       - name: Tracked files and packaged crates
         run: scripts/privacy-scan.sh
+      - name: Every source file carries the MPL notice
+        run: scripts/check-mpl-notice.sh
 
   # Each published crate builds on the rust-version it declares: 1.88 for
   # the workspace (`rust-version` in Cargo.toml's [workspace.package]),
