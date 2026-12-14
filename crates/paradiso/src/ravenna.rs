@@ -12,7 +12,9 @@
 //! [`Browser`] is the DNS-SD side as a state machine with no I/O: pass in
 //! what arrives and send what it asks for. [`describe`] fetches one
 //! description. [`RavennaBrowser`] runs both on a thread and reports the
-//! streams found.
+//! streams found: over multicast DNS on `paradiso_dns`'s driver
+//! ([`paradiso_dns::driver::Mdns`]) and its DNS-SD browser, through a DNS
+//! server with [`Browser`].
 //!
 //! None of this needs multicast. On a small network the questions go to
 //! the multicast DNS group and every device answers for itself. On a
@@ -22,17 +24,20 @@
 //! [`RavennaBrowser::start_with_server`]. And a session whose address is
 //! already known needs no browsing at all: see [`describe_url`].
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use paradiso_dns::browser::BrowseEvent as DnsSdEvent;
+use paradiso_dns::driver::{self, InterfaceChoice, Mdns, MdnsConfig};
+use paradiso_dns::sd::{IfIndex, ServiceType};
 use paradiso_proto::dns::{self, Message, Name, RecordData};
 use paradiso_proto::rtsp;
 use paradiso_proto::sdp::{Sdp, StreamInfo};
-use socket2::SockRef;
 
 use crate::net::{self, local_now_ns};
 
@@ -544,15 +549,39 @@ pub struct RavennaBrowser {
     stop: Arc<AtomicBool>,
 }
 
+/// How long the multicast DNS thread waits for an event before it looks
+/// at descriptions due and at whether it is to stop.
+const EVENT_WAIT: Duration = Duration::from_millis(50);
+
 impl RavennaBrowser {
-    /// Browses the local network on `interface`, with multicast DNS.
+    /// Browses the local network on `interface`, with multicast DNS: a
+    /// [`paradiso_dns::driver::Mdns`] of its own on that interface only,
+    /// sharing port 5353 with the system's own multicast DNS service.
+    /// Fails if no interface holds the address, or if the port cannot be
+    /// shared.
     pub fn start(interface: Ipv4Addr) -> io::Result<Self> {
-        // Shares the port with the system's own multicast DNS service.
-        let socket = net::open_receiver(dns::MULTICAST, dns::PORT, interface, false)?;
-        // Multicast DNS stays on the local link, and says so with this TTL.
-        net::configure_sending(&SockRef::from(&socket), interface, 255, 0)?;
-        let group = SocketAddrV4::new(dns::MULTICAST, dns::PORT);
-        Self::run(socket, group, Browser::new())
+        let held = driver::list_interfaces()?
+            .iter()
+            .any(|i| i.ipv4().contains(&interface));
+        if !held {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("no interface has the address {interface}"),
+            ));
+        }
+        let mut config = MdnsConfig::default();
+        config.interfaces = InterfaceChoice::Addresses(vec![interface]);
+        Self::run_mdns(Mdns::start(config)?)
+    }
+
+    /// For tests only, behind the `test-hooks` feature, not a stable
+    /// interface: browses as [`RavennaBrowser::start`] does, on a driver
+    /// made by [`paradiso_dns::driver::Mdns::start_for_test`]: loopback
+    /// only, on the group and port in `network`, nothing transmitted.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn start_for_test(network: paradiso_dns::driver::TestNetwork) -> io::Result<Self> {
+        Self::run_mdns(Mdns::start_for_test(MdnsConfig::default(), network)?)
     }
 
     /// Browses `domain` by asking the DNS `server` that holds its records.
@@ -564,6 +593,35 @@ impl RavennaBrowser {
         Self::run(socket, server, Browser::in_domain(domain))
     }
 
+    /// Reports what `mdns`'s DNS-SD browser finds of RAVENNA sessions.
+    fn run_mdns(mdns: Mdns) -> io::Result<Self> {
+        let browse = mdns.browse(vec![ravenna_sessions()])?;
+        let (sender, events) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+
+        std::thread::Builder::new()
+            .name("ravenna-browse".into())
+            .spawn(move || {
+                let mut sessions = Sessions::new(sender);
+                let mut reported = HashMap::new();
+                while !stopped.load(Ordering::Relaxed) {
+                    if let Some(event) = browse.recv_timeout(EVENT_WAIT) {
+                        let now = local_now_ns();
+                        for event in session_events(event, &mut reported) {
+                            sessions.take(event, now);
+                        }
+                    }
+                    sessions.describe_due(local_now_ns());
+                }
+                // The driver stops (and its thread is joined) here, with
+                // the last handle.
+                drop(browse);
+                drop(mdns);
+            })?;
+        Ok(RavennaBrowser { events, stop })
+    }
+
     /// Sends the browser's questions to `to` and feeds it what comes back.
     fn run(socket: UdpSocket, to: SocketAddrV4, mut browser: Browser) -> io::Result<Self> {
         let (sender, events) = mpsc::channel();
@@ -573,10 +631,7 @@ impl RavennaBrowser {
         std::thread::Builder::new()
             .name("ravenna-browse".into())
             .spawn(move || {
-                // Sessions whose description is still to be fetched: the
-                // session, when to try, and tries so far.
-                let mut pending: Vec<(FoundSession, i64, u32)> = Vec::new();
-                let mut announced: Vec<(String, Ipv4Addr)> = Vec::new();
+                let mut sessions = Sessions::new(sender);
                 let mut sent: Vec<Vec<u8>> = Vec::new();
                 let mut buf = [0u8; 9000];
 
@@ -622,64 +677,10 @@ impl RavennaBrowser {
                         }
                     };
                     events.extend(browser.expire(now));
-
                     for event in events {
-                        match event {
-                            BrowseEvent::Found(session) => {
-                                pending.retain(|(held, ..)| {
-                                    !(held.name == session.name && held.address == session.address)
-                                });
-                                pending.push((session, now, 0));
-                            }
-                            BrowseEvent::Lost { name, address } => {
-                                pending.retain(|(held, ..)| {
-                                    !(held.name == name && held.address == address)
-                                });
-                                let key = (name, address);
-                                if let Some(index) = announced.iter().position(|n| *n == key) {
-                                    announced.remove(index);
-                                    let (name, address) = key;
-                                    let _ = sender.send(RavennaEvent::Removed { name, address });
-                                }
-                            }
-                        }
+                        sessions.take(event, now);
                     }
-
-                    let Some(index) = pending.iter().position(|(_, due, _)| *due <= now) else {
-                        continue;
-                    };
-                    let (session, _, tries) = pending.remove(index);
-                    let fetched = describe(
-                        session.address,
-                        session.port,
-                        &session.name,
-                        DESCRIBE_TIMEOUT,
-                    )
-                    .ok()
-                    .and_then(|sdp| {
-                        let streams = Sdp::parse(&sdp).ok()?.streams();
-                        (!streams.is_empty()).then_some((sdp, streams))
-                    });
-                    match fetched {
-                        Some((sdp, streams)) => {
-                            let key = (session.name.clone(), session.address);
-                            if !announced.contains(&key) {
-                                announced.push(key);
-                            }
-                            let _ = sender.send(RavennaEvent::Added(RavennaSession {
-                                name: session.name,
-                                address: session.address,
-                                port: session.port,
-                                sdp,
-                                streams,
-                            }));
-                        }
-                        None if tries + 1 < DESCRIBE_TRIES => {
-                            let wait = SECOND_NS << tries;
-                            pending.push((session, local_now_ns() + wait, tries + 1));
-                        }
-                        None => {}
-                    }
+                    sessions.describe_due(now);
                 }
             })?;
         Ok(RavennaBrowser { events, stop })
@@ -694,6 +695,146 @@ impl RavennaBrowser {
 impl Drop for RavennaBrowser {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The DNS-SD type RAVENNA sessions are listed under: `_rtsp._tcp`
+/// narrowed to the `_ravenna_session` subtype, in `local`.
+fn ravenna_sessions() -> ServiceType {
+    ServiceType::new("_rtsp._tcp", "local")
+        .and_then(|t| t.with_subtype("_ravenna_session"))
+        .expect("a valid service type")
+}
+
+/// What was last reported found of each instance, per interface: its
+/// address and port.
+type Reported = HashMap<(IfIndex, paradiso_dns::Name), (Ipv4Addr, u16)>;
+
+/// A DNS-SD browser's event as the sessions found and lost that
+/// [`Browser`] reports: a session is found at the first of its host's
+/// addresses, found again when its port changes, and lost at its old
+/// address (and found at the new) when that changes.
+fn session_events(event: DnsSdEvent, reported: &mut Reported) -> Vec<BrowseEvent> {
+    match event {
+        DnsSdEvent::Found(info) | DnsSdEvent::Updated(info) => {
+            let Some(address) = info.addresses.iter().find_map(|a| match a {
+                IpAddr::V4(v4) => Some(*v4),
+                IpAddr::V6(_) => None,
+            }) else {
+                return Vec::new();
+            };
+            let now = (address, info.port);
+            let found = BrowseEvent::Found(FoundSession {
+                name: info.instance.clone(),
+                address,
+                port: info.port,
+            });
+            match reported.insert((info.interface, info.name), now) {
+                Some(before) if before == now => Vec::new(),
+                Some((old, _)) if old != address => vec![
+                    BrowseEvent::Lost {
+                        name: info.instance,
+                        address: old,
+                    },
+                    found,
+                ],
+                _ => vec![found],
+            }
+        }
+        DnsSdEvent::Lost {
+            name,
+            instance,
+            interface,
+            ..
+        } => reported
+            .remove(&(interface, name))
+            .map(|(address, _)| BrowseEvent::Lost {
+                name: instance,
+                address,
+            })
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The sessions found, whose descriptions are fetched and reported.
+struct Sessions {
+    sender: mpsc::Sender<RavennaEvent>,
+    /// Sessions whose description is still to be fetched: the session,
+    /// when to try, and tries so far.
+    pending: Vec<(FoundSession, i64, u32)>,
+    announced: Vec<(String, Ipv4Addr)>,
+}
+
+impl Sessions {
+    fn new(sender: mpsc::Sender<RavennaEvent>) -> Self {
+        Sessions {
+            sender,
+            pending: Vec::new(),
+            announced: Vec::new(),
+        }
+    }
+
+    fn take(&mut self, event: BrowseEvent, now: i64) {
+        match event {
+            BrowseEvent::Found(session) => {
+                self.pending.retain(|(held, ..)| {
+                    !(held.name == session.name && held.address == session.address)
+                });
+                self.pending.push((session, now, 0));
+            }
+            BrowseEvent::Lost { name, address } => {
+                self.pending
+                    .retain(|(held, ..)| !(held.name == name && held.address == address));
+                let key = (name, address);
+                if let Some(index) = self.announced.iter().position(|n| *n == key) {
+                    self.announced.remove(index);
+                    let (name, address) = key;
+                    let _ = self.sender.send(RavennaEvent::Removed { name, address });
+                }
+            }
+        }
+    }
+
+    /// Fetches one description that is due, if any.
+    fn describe_due(&mut self, now: i64) {
+        let Some(index) = self.pending.iter().position(|(_, due, _)| *due <= now) else {
+            return;
+        };
+        let (session, _, tries) = self.pending.remove(index);
+        let fetched = describe(
+            session.address,
+            session.port,
+            &session.name,
+            DESCRIBE_TIMEOUT,
+        )
+        .ok()
+        .and_then(|sdp| {
+            let streams = Sdp::parse(&sdp).ok()?.streams();
+            (!streams.is_empty()).then_some((sdp, streams))
+        });
+        match fetched {
+            Some((sdp, streams)) => {
+                let key = (session.name.clone(), session.address);
+                if !self.announced.contains(&key) {
+                    self.announced.push(key);
+                }
+                let _ = self.sender.send(RavennaEvent::Added(RavennaSession {
+                    name: session.name,
+                    address: session.address,
+                    port: session.port,
+                    sdp,
+                    streams,
+                }));
+            }
+            None if tries + 1 < DESCRIBE_TRIES => {
+                let wait = SECOND_NS << tries;
+                self.pending
+                    .push((session, local_now_ns() + wait, tries + 1));
+            }
+            None => {}
+        }
     }
 }
 
@@ -1163,6 +1304,47 @@ mod tests {
             assert_eq!(*port, 993);
             assert!(target.to_string().ends_with("gmail.com"), "{target}");
         }
+    }
+
+    /// What `paradiso_dns`'s browser reports, as the sessions found that
+    /// RavennaBrowser has always reported.
+    #[test]
+    fn dns_sd_events_become_sessions_found() {
+        let kind = ravenna_sessions();
+        let name = paradiso_dns::Name::instance("Mix", kind.instance_parent()).unwrap();
+        let host = paradiso_dns::Name::new("desk.local").unwrap();
+        let mut info = paradiso_dns::browser::ServiceInfo::new(name, kind, IfIndex(2), host, 8554);
+        info.addresses = vec![IpAddr::V4(DEVICE), IpAddr::V4(Ipv4Addr::new(192, 0, 2, 30))];
+        let mut reported = HashMap::new();
+        assert_eq!(
+            session_events(DnsSdEvent::Found(info.clone()), &mut reported),
+            [found("Mix", 8554)]
+        );
+        // The TXT record changed: nothing a session shows.
+        assert_eq!(
+            session_events(DnsSdEvent::Updated(info.clone()), &mut reported),
+            []
+        );
+        // A new port is found again.
+        info.port = 554;
+        assert_eq!(
+            session_events(DnsSdEvent::Updated(info.clone()), &mut reported),
+            [found("Mix", 554)]
+        );
+        // A new address: lost at the old one, found at the new.
+        let moved = Ipv4Addr::new(192, 0, 2, 21);
+        info.addresses = vec![IpAddr::V4(moved)];
+        assert_eq!(
+            session_events(DnsSdEvent::Updated(info), &mut reported),
+            [
+                lost("Mix"),
+                BrowseEvent::Found(FoundSession {
+                    name: "Mix".into(),
+                    address: moved,
+                    port: 554,
+                })
+            ]
+        );
     }
 
     #[test]

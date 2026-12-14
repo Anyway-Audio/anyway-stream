@@ -5,7 +5,9 @@ RFC 1035 as multicast DNS (RFC 6762) and DNS-SD (RFC 6763) use it.
 Part of [Paradiso](https://github.com/TheChaseFiore/paradiso), shared by
 its RAVENNA discovery and by AES70 device discovery.
 
-- No I/O, no dependencies, no `unsafe`; `no_std` with `alloc`.
+- By default no I/O, no dependencies, no `unsafe`; `no_std` with
+  `alloc`. The `std` feature adds the socket driver (below), with
+  `socket2`, `if-addrs` and `libc`, and `unsafe` only in its socket code.
 - Its own version line, released only when it changes. Paradiso's crates
   require it at an exact version (`=0.1.0-alpha.1`).
 
@@ -36,8 +38,8 @@ What it holds now:
 - `sd`: what the browser and the responder share: `ServiceType`,
   `IfIndex`, `Transmit`, `MDNS_PORT` and `MDNS_GROUP_V4`.
 
-Planned in the same crate: a thread that drives the browser and the
-responder over sockets, behind a `std` feature.
+- `driver` (feature `std`): the browser and the responder on real
+  IPv4 UDP sockets, run by one thread (below).
 
 ## Browser
 
@@ -79,7 +81,46 @@ up only if the probes are contested, so that one forged packet a
 second cannot silence a host. The module documentation gives the rule
 and its bound.
 
-Not met a real network yet, and nothing in Paradiso uses it yet.
+Not met a real network yet. Nothing in Paradiso registers a service
+yet; RAVENNA browsing uses the browser through the driver.
+
+## Driver
+
+`driver::Mdns` (feature `std`): one thread and one socket that run the
+responder and any number of browses, with a small handle API:
+`Mdns::start(MdnsConfig)`, `browse(types) -> BrowseHandle` (events with
+`next_event`, `recv_timeout`; dropped, it stops), `register(spec) ->
+Registration` (`update`, `unregister`, `instance`, `is_live`, events;
+dropped, its goodbye goes out), `stats`, `shutdown`. Cloning an `Mdns`
+shares it; it stops with the last handle.
+
+- The socket: port 5353 with `SO_REUSEADDR` and `SO_REUSEPORT`, to share
+  it with the system's responder; bound to 224.0.0.251 on Linux, so that
+  no unicast to port 5353 meant for the system's responder is taken
+  (RFC 6762 §15), to 0.0.0.0 on macOS; `IP_MULTICAST_ALL` off (Linux);
+  the group joined on each interface used; `IP_PKTINFO` for the
+  interface each packet came in on; `IP_MULTICAST_IF` for the one each
+  goes out on; time to live 255 (§11); multicast loopback on.
+- Received packets are taken only from an interface in use and from the
+  local link (§11: sent to the group, or from a subnet of the
+  interface).
+- Interfaces: every IPv4 interface that is up and can multicast, without
+  loopback, by default; or a list (names, addresses or indexes). Listed
+  again every 5 s (`RESCAN_INTERVAL`): new ones are joined, lost ones
+  reported down to the state machines.
+- The responder claims the host name only once a service is registered.
+- No consumer can stall the thread: event channels are bounded; a full
+  browse channel leaves its events waiting, coalesced, in the bounded
+  browser; a full registration channel drops events, counted, while
+  `instance` and `is_live` stay current.
+- Shutdown sends the responder's goodbyes (250 ms), leaves the groups
+  and joins the thread: about 300 ms measured.
+- IPv4 only; no registration through the system's daemon yet.
+
+Run so far on Linux loopback only, with a test hook (`test-hooks`
+feature: a group and port of a test's own, time to live 0); never beside
+a real system responder, never on a real network. The macOS socket code
+is compiled, not run.
 
 Alpha: expect the interface to change.
 
