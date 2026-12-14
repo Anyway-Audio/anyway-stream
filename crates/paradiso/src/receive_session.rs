@@ -402,6 +402,21 @@ impl ReceiveSession {
     }
 
     fn refuse_wide(stream: &StreamInfo) -> io::Result<()> {
+        use paradiso_proto::sdp::{ring_bytes, MAX_RING_BYTES, MAX_SAMPLE_RATE};
+        if stream.sample_rate > MAX_SAMPLE_RATE
+            || ring_bytes(stream.sample_rate, stream.channels) > MAX_RING_BYTES
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "the stream is over the limit: {} Hz and {} channels (at most \
+                     {MAX_SAMPLE_RATE} Hz, and {} MiB of receive buffer)",
+                    stream.sample_rate,
+                    stream.channels,
+                    MAX_RING_BYTES >> 20
+                ),
+            ));
+        }
         if stream.channels > MAX_CHANNELS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -998,6 +1013,25 @@ mod tests {
             ref_clock: RefClock::Local,
             media_clock_offset: Some(0),
             source: None,
+        }
+    }
+
+    #[test]
+    fn a_stream_over_the_sdp_limits_is_refused_before_anything_is_set_aside() {
+        // A StreamInfo made by hand, not read from a description, is held
+        // to the same limits: the rate, and the bytes its ring would take.
+        for (rate, channels) in [(384_001, 2), (384_000, 64), (192_000, 256)] {
+            let mut stream = wide_stream(channels);
+            stream.sample_rate = rate;
+            let refused = ReceiveSession::start(
+                Ipv4Addr::LOCALHOST,
+                &stream,
+                None,
+                ReceiveOptions::default(),
+            );
+            let error = refused.err().expect("refused");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+            assert!(error.to_string().contains("over the limit"), "{error}");
         }
     }
 

@@ -196,6 +196,42 @@ pub enum PtpEvent {
     Locked { grandmaster: ClockIdentity },
     /// The master followed went quiet for the receipt time-out.
     MasterLost { grandmaster: ClockIdentity },
+    /// The master followed went on announcing itself, but its Syncs (or
+    /// the Follow_Ups that give their times) did not come for 8 of its Sync
+    /// intervals: its stated one (held to 62.5 ms to 2 s), or the longest
+    /// of its last four gaps if longer, 1 s before its first Sync, and at
+    /// least 2 s (2 s for the media profile's 8 a second, 8 s for a master
+    /// that never sends one), after which an Announce of it came, and still
+    /// none for two Sync intervals (at least 1 s) after that Announce. So
+    /// 3 to 4 s after its last Sync at the profile's rates with Announces
+    /// once a second, and 9 to 11 s after it was followed for a master that
+    /// never sends one. A master whose Announces stop with its Syncs has
+    /// gone, and is [`PtpEvent::MasterLost`] at its receipt time-out as
+    /// before; one back from such an outage sends its Sync soon after its
+    /// first Announce and is kept. This clock gives no time from it, and
+    /// does not count it locked, from then until a Sync is measured.
+    ///
+    /// With `barred_ns` `None`, no other qualified master was known: it is
+    /// still followed, its last fit held, and nothing else changes (a clock
+    /// that could serve does not, while it announces). The first Sync
+    /// measured locks again with no fresh start if it came within 16 s of
+    /// the last (the fit's window), and is then joined to the time given
+    /// before by the usual rule ([`PtpEvent::Slewing`] for a difference up
+    /// to [`SLEW_LIMIT_NS`]); after a longer gap it is measured afresh,
+    /// eight Syncs before it locks.
+    ///
+    /// With `barred_ns` `Some`, another qualified master was there, and is
+    /// followed instead (a [`PtpEvent::Following`] comes with it). This one
+    /// is barred so long: 10 s, doubling each time it is barred again
+    /// within 10 minutes of its last bar ending, up to 60 s. Its Announces
+    /// are not heard meanwhile, nor hold back a clock that could serve;
+    /// then it is heard afresh, and must qualify again before it is
+    /// followed. [`ClockStatus::no_sync`] counts both kinds. No
+    /// [`PtpEvent::MasterLost`] comes with it.
+    NoSync {
+        grandmaster: ClockIdentity,
+        barred_ns: Option<i64>,
+    },
     /// The new master's time differs from the time given before by `by_ns`
     /// (new minus old), at most [`SLEW_LIMIT_NS`]. The time given starts
     /// where it was and moves to the master's at [`SLEW_RATE`], arriving
@@ -545,9 +581,10 @@ pub struct ClockStatus {
     /// Syncs sent with no Follow_Up, because the send took too long for
     /// its departure to be known (see `PtpService`). Counted by
     /// `PtpService`; 0 from an [`OrdinaryClock`] itself. A serving host
-    /// should watch it: while it climbs, followers get no new time from
-    /// this clock but keep it as their master, holding their last fit and
-    /// drifting by their rate error, and say nothing of it.
+    /// should watch it: while it climbs, followers get fewer Syncs from
+    /// this clock. Never more than three in a row are withheld (the fourth
+    /// is stamped however slow its send), so followers still measure one
+    /// Sync in four and do not say [`PtpEvent::NoSync`] of it.
     pub follow_ups_withheld: u64,
     /// Sleeps of the machine this clock was told of
     /// ([`PtpEvent::Resumed`]); starts at 0. From `PtpService::status`
@@ -559,6 +596,9 @@ pub struct ClockStatus {
     /// queued on its sockets from before it, and any that arrived with
     /// it. Counted by `PtpService`; 0 from an [`OrdinaryClock`] itself.
     pub stale_discarded: u64,
+    /// Masters this clock stopped following because they announced but
+    /// their Syncs did not come ([`PtpEvent::NoSync`]); starts at 0.
+    pub no_sync: u64,
 }
 
 impl ClockStatus {
@@ -618,6 +658,8 @@ pub struct OrdinaryClock {
     announced: VecDeque<(u16, u64)>,
     /// Announces sent since this clock was made.
     announces_sent: u64,
+    /// See [`ClockStatus::no_sync`].
+    no_sync: u64,
     /// When Announces with this clock's identity that it did not send
     /// arrived, within [`CLASH_WINDOW_NS`].
     twin_heard: VecDeque<i64>,
@@ -697,6 +739,7 @@ impl OrdinaryClock {
             event_sequence: 0,
             announced: VecDeque::new(),
             announces_sent: 0,
+            no_sync: 0,
             twin_heard: VecDeque::new(),
             clash: false,
             guard: ServeGuard::default(),
@@ -734,10 +777,15 @@ impl OrdinaryClock {
             }
         }
         self.twin_heard.push_back(now_ns);
-        while self
-            .twin_heard
-            .front()
-            .is_some_and(|&t| now_ns.saturating_sub(t) > CLASH_WINDOW_NS)
+        // Only whether CLASH_EVIDENCE arrived within the window, and when
+        // the last did, is ever asked: the newest CLASH_EVIDENCE say both.
+        // Keeping more would let a flood of forged Announces grow this
+        // without bound (as many as arrive in 4 s).
+        while self.twin_heard.len() > CLASH_EVIDENCE
+            || self
+                .twin_heard
+                .front()
+                .is_some_and(|&t| now_ns.saturating_sub(t) > CLASH_WINDOW_NS)
         {
             self.twin_heard.pop_front();
         }
@@ -820,7 +868,9 @@ impl OrdinaryClock {
                 // A clock no better than this one is not worth following;
                 // it will hear this clock's announcements and yield.
                 let worse = announce.rank() >= self.own_announce().rank();
-                if self.config.master_capable && !worse {
+                // A master barred for sending no Sync is not waited for.
+                let barred = self.follower.barred(header.source, rx_local_ns);
+                if self.config.master_capable && !worse && !barred {
                     self.guard
                         .heard(header.source, &announce, header.log_interval, rx_local_ns);
                 }
@@ -933,6 +983,19 @@ impl OrdinaryClock {
         if let Some(grandmaster) = self.follower.take_lost() {
             self.push(now_ns, PtpEvent::MasterLost { grandmaster });
         }
+        if let Some(no_sync) = self.follower.take_no_sync() {
+            if no_sync.barred_ns.is_some() {
+                self.guard.forget_port(no_sync.port);
+            }
+            self.no_sync += 1;
+            self.push(
+                now_ns,
+                PtpEvent::NoSync {
+                    grandmaster: no_sync.grandmaster,
+                    barred_ns: no_sync.barred_ns,
+                },
+            );
+        }
         if master != self.seen_master {
             if let Some((_, grandmaster)) = master {
                 self.push(now_ns, PtpEvent::Following { grandmaster });
@@ -1027,7 +1090,7 @@ impl OrdinaryClock {
     /// Called again before it has a time again (a second sleep), it does
     /// all this again: its time moves on by both sleeps.
     pub fn resumed(&mut self, now_ns: i64, slept_ns: i64) {
-        self.follower.resumed();
+        self.follower.resumed(now_ns);
         self.own_time = moved_on(self.own_time, slept_ns);
         self.followed_time = self.followed_time.map(|time| moved_on(time, slept_ns));
         self.slew = None;
@@ -1198,6 +1261,7 @@ impl OrdinaryClock {
             follow_ups_withheld: 0,
             resumes: self.resumes,
             stale_discarded: 0,
+            no_sync: self.no_sync,
             not_serving: if self.clash {
                 Some(NotServing::IdentityClash)
             } else if !self.config.master_capable {
@@ -1271,6 +1335,9 @@ mod tests {
         together: bool,
         /// Messages from `.0` never reach `.1`.
         blocked: Vec<(usize, usize)>,
+        /// Clocks whose Syncs and Follow_Ups reach no one; their other
+        /// messages go as usual.
+        no_sync: Vec<usize>,
     }
 
     impl Network {
@@ -1288,6 +1355,7 @@ mod tests {
                 next_delivered: 1,
                 together: false,
                 blocked: Vec::new(),
+                no_sync: Vec::new(),
             }
         }
 
@@ -1315,6 +1383,13 @@ mod tests {
                         header.log_interval = log_interval;
                         transmit.bytes = ptp::write(&header, &message).unwrap();
                     }
+                }
+                if self.no_sync.contains(&from)
+                    && ptp::parse(&transmit.bytes).is_ok_and(|(header, _)| {
+                        matches!(header.message_type, ptp::SYNC | ptp::FOLLOW_UP)
+                    })
+                {
+                    continue;
                 }
                 if let Some(report) = transmit.report {
                     for follow in self.clocks[from].sent(report, self.now) {
@@ -1381,6 +1456,27 @@ mod tests {
     /// sent once a second (log interval 0).
     fn foreign_announce(last: u8, priority1: u8, sequence: u16) -> Vec<u8> {
         foreign_announce_stating(last, priority1, sequence, 0)
+    }
+
+    /// A one-step Sync from the clock [`foreign_announce`] makes, stating
+    /// log interval 0, sent at local time `now` with PTP time `now` + 1000 s.
+    fn foreign_sync(last: u8, sequence: u16, now: i64) -> Vec<u8> {
+        let header = Header {
+            message_type: ptp::SYNC,
+            domain: 0,
+            flags: 0,
+            correction: 0,
+            source: PortIdentity {
+                clock: ClockIdentity([0x02, 0x11, 0x22, 0xff, 0xfe, 0, 0, last]),
+                port: 1,
+            },
+            sequence_id: sequence,
+            log_interval: 0,
+        };
+        let message = Message::Sync {
+            origin_ns: now + 1_000 * S,
+        };
+        ptp::write(&header, &message).unwrap()
     }
 
     /// The same, stating log interval `log`.
@@ -1661,12 +1757,18 @@ mod tests {
             }
         }
 
+        /// Each scripted Announce is followed at once by a one-step Sync
+        /// from the same clock: these tests are of Announce timing, and a
+        /// master that announces but sends no Sync is dropped for that
+        /// ([`PtpEvent::NoSync`]), which is tested on its own.
         fn step(&mut self) {
             while self.next < self.script.len() && self.script[self.next].0 <= self.now {
                 let (_, last, priority1, log) = self.script[self.next];
                 self.sequence = self.sequence.wrapping_add(1);
                 let bytes = foreign_announce_stating(last, priority1, self.sequence, log);
                 self.clock.handle_message(&bytes, self.now);
+                let sync = foreign_sync(last, self.sequence, self.now);
+                self.clock.handle_message(&sync, self.now);
                 self.next += 1;
             }
             for transmit in self.clock.poll(self.now) {
@@ -2731,6 +2833,21 @@ mod tests {
     }
 
     #[test]
+    fn a_flood_of_forged_announces_with_our_identity_is_held_in_a_few_words() {
+        let (mut master, mut now, announced) = serve_hearing_itself(1, 13);
+        let first = announced.last().unwrap().wrapping_add(1_000);
+        // 100,000 in a second, each a number it never sent.
+        for k in 0..100_000u32 {
+            let sequence = first.wrapping_add((k % 30_000) as u16);
+            master.handle_message(&announce_as(identity(1), sequence), now);
+            now += 10_000;
+            assert!(master.twin_heard.len() <= CLASH_EVIDENCE);
+        }
+        // A clash, as two would make.
+        assert_eq!(master.status().not_serving, Some(NotServing::IdentityClash));
+    }
+
+    #[test]
     fn an_announce_with_our_identity_we_did_not_send_stops_serving() {
         let (mut master, mut now, announced) = serve_hearing_itself(1, 13);
         assert!(master.status().serving());
@@ -3016,6 +3133,109 @@ mod tests {
     }
 
     #[test]
+    fn the_only_grandmaster_with_a_5_s_sync_gap_is_not_barred_nor_replaced_and_resumes() {
+        // Clock 0 serves at priority 100; clock 1 is of last resort (255,
+        // 255) and clock 2 only follows. Both follow clock 0, and no other
+        // master announces.
+        let mut network = Network::new(vec![
+            clock(1, true, 100, 1_000),
+            OrdinaryClock::new(
+                ClockConfig::last_resort(0, identity(2), true),
+                ClockModel::fixed(0, 5_000_000_000_000),
+            ),
+            clock(3, false, 128, 9_000),
+        ]);
+        network.run(20.0);
+        let leader = identity(1).clock;
+        for index in [1, 2] {
+            assert!(network.clocks[index].status().locked());
+            assert_eq!(network.clocks[index].status().grandmaster(), Some(leader));
+        }
+        let generations = [1, 2].map(|i| network.clocks[i].status().generation);
+        let mut cursors = [0u64; 3];
+        for (index, cursor) in cursors.iter_mut().enumerate() {
+            network.clocks[index].events(cursor);
+        }
+
+        // Its Syncs stop for 5 s; its Announces go on.
+        network.no_sync.push(0);
+        let stopped = network.now;
+        let mut seen: Vec<Vec<(i64, PtpEvent)>> = vec![Vec::new(); 3];
+        let mut unlocked_at = [None::<i64>; 3];
+        while network.now < stopped + 5 * S {
+            network.run(TICK_NS as f64 / 1e9);
+            for index in [1, 2] {
+                for timed in network.clocks[index].events(&mut cursors[index]) {
+                    seen[index].push((timed.at_local_ns, timed.event));
+                }
+                let status = network.clocks[index].status();
+                if !status.locked() && unlocked_at[index].is_none() {
+                    unlocked_at[index] = Some(network.now);
+                }
+                // Neither serves nor follows another, nor gives a time.
+                assert_eq!(status.role, Role::Follower, "clock {index}");
+                assert_eq!(status.grandmaster(), Some(leader), "clock {index}");
+            }
+        }
+        for index in [1, 2] {
+            let events = &seen[index];
+            let said = events
+                .iter()
+                .find(|(_, e)| {
+                    *e == PtpEvent::NoSync {
+                        grandmaster: leader,
+                        barred_ns: None,
+                    }
+                })
+                .unwrap_or_else(|| panic!("clock {index}: {events:?}"));
+            // 2 s overdue, the next Announce, a second more.
+            let after = said.0 - stopped;
+            assert!((3 * S..=4_200_000_000).contains(&after), "{after}");
+            assert!(unlocked_at[index].is_some_and(|at| at - said.0 <= TICK_NS));
+            assert!(network.clocks[index].clock().is_none(), "clock {index}");
+            assert!(!events
+                .iter()
+                .any(|(_, e)| matches!(e, PtpEvent::MasterLost { .. } | PtpEvent::Serving { .. })));
+            assert_eq!(network.clocks[index].status().no_sync, 1);
+        }
+
+        // Its Syncs come back: both lock again within a few Syncs, on
+        // the fit they held: no step, no new generation, no bar.
+        network.no_sync.clear();
+        let back = network.now;
+        for second in 0..10 {
+            network.run(1.0);
+            for index in [1, 2] {
+                for timed in network.clocks[index].events(&mut cursors[index]) {
+                    seen[index].push((timed.at_local_ns, timed.event));
+                }
+            }
+            if second == 0 {
+                for index in [1, 2] {
+                    assert!(network.clocks[index].status().locked(), "clock {index}");
+                }
+            }
+        }
+        for index in [1, 2] {
+            let relocked = seen[index]
+                .iter()
+                .find(|(at, e)| *at >= back && matches!(e, PtpEvent::Locked { .. }))
+                .unwrap_or_else(|| panic!("clock {index}: {:?}", seen[index]))
+                .0;
+            assert!(relocked - back <= S, "{} ns", relocked - back);
+            assert!(!seen[index]
+                .iter()
+                .any(|(_, e)| matches!(e, PtpEvent::TimeStepped { .. })));
+            let status = network.clocks[index].status();
+            assert_eq!(status.generation, generations[index - 1]);
+            assert_eq!(status.grandmaster(), Some(leader));
+            assert_eq!(status.no_sync, 1);
+            assert!((network.time(index) - network.time(0)).abs() < 1_000);
+        }
+        assert_eq!(network.role(0), Role::Master);
+    }
+
+    #[test]
     fn a_follower_takes_over_without_a_jump_when_the_master_dies() {
         let mut network =
             Network::new(vec![clock(1, true, 100, 1_000), clock(2, true, 200, 5_000)]);
@@ -3196,9 +3416,11 @@ mod tests {
         }
 
         #[test]
-        fn a_better_master_is_followed_on_its_first_announce() {
-            // alpha.4: A stops as B (better) appears; B is followed on its
-            // first Announce.
+        fn a_better_master_is_followed_once_it_qualifies() {
+            // alpha.4: A stops as B (better) appears; B was followed on its
+            // first Announce. Now B must qualify first (two Announces in
+            // its window), so that a better identity heard once unseats
+            // nobody: it is followed on its second.
             let mut network = Network::new(vec![
                 clock(1, true, 120, 1_000),
                 clock(2, false, 128, 5_000),
@@ -3212,6 +3434,15 @@ mod tests {
                 network.run(TICK_NS as f64 / 1e9);
             }
             network.running[0] = false;
+            network.run(2.0 * TICK_NS as f64 / 1e9);
+            assert_eq!(
+                network.clocks[1].status().follower.grandmaster,
+                Some(identity(1).clock)
+            );
+            while network.clocks[2].announces_sent < 2 {
+                network.run(TICK_NS as f64 / 1e9);
+            }
+            network.run(2.0 * TICK_NS as f64 / 1e9);
             assert_eq!(
                 network.clocks[1].status().follower.grandmaster,
                 Some(identity(3).clock)

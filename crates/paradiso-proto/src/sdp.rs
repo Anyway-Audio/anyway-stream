@@ -14,17 +14,98 @@ use std::net::Ipv4Addr;
 
 use crate::pcm::Encoding;
 use crate::ptp::ClockIdentity;
+use crate::text::shown;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SdpError(pub String);
 
 impl fmt::Display for SdpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SDP: {}", self.0)
+        // It may quote what it read: shown escaped.
+        write!(f, "SDP: {}", shown(&self.0))
     }
 }
 
 impl std::error::Error for SdpError {}
+
+/// The most media sections a description may have. AES67 sessions have
+/// one, or two for a redundant pair (ST 2022-7); RAVENNA allows a few
+/// more. Each becomes a [`StreamInfo`] holding a copy of the session's
+/// name, so this, with [`MAX_NAME_LEN`], bounds what one description from
+/// the network can make: a description with more is refused.
+pub const MAX_MEDIA: usize = 16;
+/// The longest session name (`s=`) taken, in bytes. Names devices give
+/// are tens of bytes (Dante's at most 31); a description with a longer one
+/// is refused.
+pub const MAX_NAME_LEN: usize = 1024;
+/// The highest sample rate a stream may state: RAVENNA's DXD rate (it also
+/// uses 352.8 kHz). AES67 uses 44.1, 48 and 96 kHz. A stream stating more
+/// is not offered: [`Sdp::streams`] leaves it out, and [`Sdp::left_out`]
+/// says so.
+pub const MAX_SAMPLE_RATE: u32 = 384_000;
+/// The most a receiver's buffer for one stream may take, as
+/// [`ring_bytes`] reckons it: 64 MiB. Receivers hold up to a second of a
+/// stream, so its memory grows with rate times channels, both stated by
+/// the network: 256 channels at 48 kHz, 128 at 96 kHz, 64 at 192 kHz, 32
+/// at 352.8 or 384 kHz. A stream that would take more is left out as
+/// [`MAX_SAMPLE_RATE`]'s are.
+pub const MAX_RING_BYTES: u64 = 64 << 20;
+
+/// The bytes of samples a receive buffer holding one second of a stream
+/// takes: the rate rounded up to a power of two frames (at least 64), a
+/// 32-bit word per channel each. (Each frame also has a flag byte, a
+/// quarter more at most, for one channel.)
+pub fn ring_bytes(sample_rate: u32, channels: u16) -> u64 {
+    u64::from(sample_rate.max(64)).next_power_of_two() * 4 * u64::from(channels)
+}
+
+/// Which limit a stream left out passed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Limit {
+    /// [`MAX_SAMPLE_RATE`].
+    SampleRate,
+    /// [`MAX_RING_BYTES`].
+    RingBytes,
+}
+
+/// An audio stream a description offers that is not taken because it is
+/// over a limit ([`Sdp::left_out`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOut {
+    /// The session's name, as it came.
+    pub name: String,
+    /// The session id of the description's origin.
+    pub session_id: u64,
+    /// The media section's port.
+    pub port: u16,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub limit: Limit,
+}
+
+impl fmt::Display for LeftOut {
+    /// `"name" (port P) left out: over the limit: ...`, the name shown
+    /// escaped.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "\"{}\" (port {}) left out: over the limit: ",
+            shown(&self.name),
+            self.port
+        )?;
+        match self.limit {
+            Limit::SampleRate => write!(f, "{} Hz, over {MAX_SAMPLE_RATE} Hz", self.sample_rate),
+            Limit::RingBytes => write!(
+                f,
+                "{} Hz and {} channels need a {:.1} MiB receive buffer, over {} MiB",
+                self.sample_rate,
+                self.channels,
+                ring_bytes(self.sample_rate, self.channels) as f64 / (1 << 20) as f64,
+                MAX_RING_BYTES >> 20
+            ),
+        }
+    }
+}
 
 fn err<T>(message: impl Into<String>) -> Result<T, SdpError> {
     Err(SdpError(message.into()))
@@ -131,7 +212,15 @@ impl Sdp {
                         address: f[5].to_string(),
                     });
                 }
-                "s" => name = value.to_string(),
+                "s" => {
+                    if value.len() > MAX_NAME_LEN {
+                        return err(format!(
+                            "session name of {} bytes, more than {MAX_NAME_LEN}",
+                            value.len()
+                        ));
+                    }
+                    name = value.to_string()
+                }
                 "i" => match media.last_mut() {
                     Some(m) => m.info = Some(value.to_string()),
                     None => info = Some(value.to_string()),
@@ -144,6 +233,9 @@ impl Sdp {
                     }
                 }
                 "m" => {
+                    if media.len() >= MAX_MEDIA {
+                        return err(format!("more than {MAX_MEDIA} media sections"));
+                    }
                     let f: Vec<&str> = value.split_whitespace().collect();
                     if f.len() < 4 {
                         return err(format!("media line too short: `{value}`"));
@@ -198,12 +290,28 @@ impl Sdp {
     }
 
     /// The audio streams this description offers that use an encoding this
-    /// crate handles. Other media sections are skipped.
+    /// crate handles. Other media sections are skipped, as are streams of
+    /// no channels or of a rate of 0, and those over a limit
+    /// ([`MAX_SAMPLE_RATE`], [`MAX_RING_BYTES`]), which [`Sdp::left_out`]
+    /// gives.
     pub fn streams(&self) -> Vec<StreamInfo> {
-        self.media.iter().filter_map(|m| self.stream(m)).collect()
+        self.media
+            .iter()
+            .filter_map(|m| self.stream(m)?.ok())
+            .collect()
     }
 
-    fn stream(&self, media: &Media) -> Option<StreamInfo> {
+    /// The audio streams this description offers that are left out of
+    /// [`Sdp::streams`] for being over a limit, to be said rather than
+    /// dropped without a word.
+    pub fn left_out(&self) -> Vec<LeftOut> {
+        self.media
+            .iter()
+            .filter_map(|m| self.stream(m)?.err())
+            .collect()
+    }
+
+    fn stream(&self, media: &Media) -> Option<Result<StreamInfo, LeftOut>> {
         if media.kind != "audio" {
             return None;
         }
@@ -230,12 +338,31 @@ impl Sdp {
         if sample_rate == 0 || channels == 0 {
             return None;
         }
+        let limit = if sample_rate > MAX_SAMPLE_RATE {
+            Some(Limit::SampleRate)
+        } else if ring_bytes(sample_rate, channels) > MAX_RING_BYTES {
+            Some(Limit::RingBytes)
+        } else {
+            None
+        };
+        if let Some(limit) = limit {
+            return Some(Err(LeftOut {
+                name: self.name.clone(),
+                session_id: self.origin.session_id,
+                port: media.port,
+                sample_rate,
+                channels,
+                limit,
+            }));
+        }
 
+        // A packet time of no frames, or of more than a second, is not
+        // believed: 1 ms is taken instead.
         let frames_per_packet = attribute("ptime")
             .and_then(|p| p.trim().parse::<f64>().ok())
             .map(|ms| (ms * sample_rate as f64 / 1000.0).round() as u32)
-            .filter(|&frames| frames > 0)
-            .unwrap_or(sample_rate / 1000);
+            .filter(|&frames| frames > 0 && frames <= sample_rate)
+            .unwrap_or((sample_rate / 1000).max(1));
 
         let connection = media.connection.or(self.connection)?;
         let ref_clock = attribute("ts-refclk")
@@ -253,7 +380,7 @@ impl Sdp {
             .and_then(|v| v.split_whitespace().last())
             .and_then(|s| s.parse().ok());
 
-        Some(StreamInfo {
+        Some(Ok(StreamInfo {
             name: self.name.clone(),
             origin: self.origin.address.parse().unwrap_or(Ipv4Addr::UNSPECIFIED),
             session_id: self.origin.session_id,
@@ -269,7 +396,7 @@ impl Sdp {
             ref_clock,
             media_clock_offset,
             source,
-        })
+        }))
     }
 }
 
@@ -330,7 +457,7 @@ impl fmt::Display for RefClock {
             }
             RefClock::PtpTraceable => write!(f, "ptp=IEEE1588-2008:traceable"),
             RefClock::Local => write!(f, "local"),
-            RefClock::Other(text) => write!(f, "{text}"),
+            RefClock::Other(text) => write!(f, "{}", shown(text)),
             RefClock::Unknown => Ok(()),
         }
     }
@@ -471,13 +598,16 @@ impl StreamInfo {
     }
 }
 
+/// The stream in one line for a terminal or a log: its name (shown escaped,
+/// see [`crate::text`]; `name` itself is kept as it came), where it is sent,
+/// its format and packet time, and its clock.
 impl fmt::Display for StreamInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let us = self.packet_time_us();
         write!(
             f,
             "\"{}\"  {}:{}  {}/{}/{}  {}.{:03} ms",
-            self.name,
+            shown(&self.name),
             self.destination,
             self.port,
             self.encoding.name(),
@@ -495,7 +625,7 @@ impl fmt::Display for StreamInfo {
             }
             RefClock::PtpTraceable => write!(f, "  PTP traceable"),
             RefClock::Local => write!(f, "  local clock"),
-            RefClock::Other(text) => write!(f, "  clock {text}"),
+            RefClock::Other(text) => write!(f, "  clock {}", shown(text)),
             RefClock::Unknown => write!(f, "  clock not stated"),
         }
     }
@@ -635,6 +765,80 @@ mod tests {
             let back = Sdp::parse(&s.to_sdp()).unwrap().streams().remove(0);
             assert_eq!(back.frames_per_packet, frames);
         }
+    }
+
+    #[test]
+    fn streams_over_a_limit_are_left_out_and_said() {
+        let text = "v=0\no=- 7 1 IN IP4 192.0.2.1\ns=Big\u{1b}[2J\nc=IN IP4 239.69.0.1\n\
+                    m=audio 5004 RTP/AVP 96\na=rtpmap:96 L24/384000/8\n\
+                    m=audio 5006 RTP/AVP 96\na=rtpmap:96 L24/768000/2\n\
+                    m=audio 5008 RTP/AVP 96\na=rtpmap:96 L24/48000/1024\n\
+                    m=audio 5010 RTP/AVP 96\na=rtpmap:96 L24/48000/0\n";
+        let sdp = Sdp::parse(text).unwrap();
+        let streams = sdp.streams();
+        assert_eq!(streams.len(), 1);
+        assert_eq!((streams[0].sample_rate, streams[0].channels), (384_000, 8));
+        let left_out = sdp.left_out();
+        assert_eq!(left_out.len(), 2, "{left_out:?}");
+        assert_eq!(
+            (
+                left_out[0].sample_rate,
+                left_out[0].channels,
+                left_out[0].limit
+            ),
+            (768_000, 2, Limit::SampleRate)
+        );
+        assert_eq!(
+            (
+                left_out[1].sample_rate,
+                left_out[1].channels,
+                left_out[1].limit
+            ),
+            (48_000, 1024, Limit::RingBytes)
+        );
+        assert_eq!(left_out[0].name, "Big\u{1b}[2J");
+        assert_eq!(left_out[0].session_id, 7);
+        assert_eq!(left_out[0].port, 5006);
+        let said = left_out[1].to_string();
+        assert_eq!(
+            said,
+            "\"Big\\u{1b}[2J\" (port 5008) left out: over the limit: 48000 Hz \
+             and 1024 channels need a 256.0 MiB receive buffer, over 64 MiB"
+        );
+        assert!(left_out[0]
+            .to_string()
+            .ends_with("over the limit: 768000 Hz, over 384000 Hz"));
+        assert_eq!(ring_bytes(48_000, 2), 65_536 * 8);
+    }
+
+    #[test]
+    fn names_and_clocks_from_the_network_are_shown_escaped_and_kept_raw() {
+        use crate::text::is_hidden;
+        let name = "Stage\u{1b}[2J\u{9b}31m\u{1b}]52;c;ZXZpbA==\u{7}\rfake\u{202e}kcab\u{2066}";
+        let text = format!(
+            "v=0\no=- 1 1 IN IP4 192.0.2.1\ns={name}\nc=IN IP4 239.69.0.1\n\
+             m=audio 5004 RTP/AVP 96\na=rtpmap:96 L24/48000/2\n\
+             a=ts-refclk:odd\u{1b}[31m\u{202e}\n"
+        );
+        let s = Sdp::parse(&text).unwrap().streams().remove(0);
+        // Kept as it came, for matching.
+        assert_eq!(s.name, name);
+        let shown = s.to_string();
+        assert!(!shown.chars().any(is_hidden), "{shown:?}");
+        assert!(
+            shown.starts_with(
+                "\"Stage\\u{1b}[2J\\u{9b}31m\\u{1b}]52;c;ZXZpbA==\\u{7}\\u{d}fake\\u{202e}kcab\\u{2066}\""
+            ),
+            "{shown}"
+        );
+        assert!(shown.ends_with("clock odd\\u{1b}[31m\\u{202e}"), "{shown}");
+        let clock = s.ref_clock.to_string();
+        assert!(!clock.chars().any(is_hidden), "{clock:?}");
+        // An error quoting what it read.
+        let bad = "v=0\no=- 1 1 IN IP4 192.0.2.1\ns=x\nc=IN IP4 \u{1b}]52;c;eA==\u{7}\n";
+        let error = Sdp::parse(bad).unwrap_err().to_string();
+        assert!(!error.chars().any(is_hidden), "{error:?}");
+        assert!(error.contains("\\u{1b}]52"), "{error}");
     }
 
     #[test]

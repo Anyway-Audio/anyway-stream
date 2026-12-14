@@ -12,9 +12,10 @@ use std::time::Duration;
 
 use paradiso_proto::rtsp;
 use paradiso_proto::sap;
-use paradiso_proto::sdp::StreamInfo;
+use paradiso_proto::sdp::{LeftOut, StreamInfo};
+use paradiso_proto::text::shown;
 
-use crate::discovery::{Directory, Event, Session};
+use crate::discovery::{named_like, Directory, Event, Session};
 use crate::link::Membership;
 use crate::net::{self, local_now_ns};
 use crate::ravenna::{RavennaBrowser, RavennaEvent, RavennaSession};
@@ -61,7 +62,9 @@ impl fmt::Display for SessionKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SessionKey::Sap { origin, session_id } => write!(f, "sap {origin} {session_id}"),
-            SessionKey::Ravenna { session, address } => write!(f, "ravenna {address} {session}"),
+            SessionKey::Ravenna { session, address } => {
+                write!(f, "ravenna {address} {}", shown(session))
+            }
         }
     }
 }
@@ -90,13 +93,26 @@ pub enum StreamEvent {
         /// The announcement that went: the key its streams were found under.
         key: SessionKey,
     },
+    /// A stream a session offers that is over a limit
+    /// ([`paradiso_proto::sdp::MAX_SAMPLE_RATE`],
+    /// [`paradiso_proto::sdp::MAX_RING_BYTES`]): not offered, and said
+    /// once per session or version, with the session's [`SessionKey`].
+    /// [`Browser::left_out`] counts them.
+    LeftOut {
+        left_out: LeftOut,
+        from: IpAddr,
+        via: Via,
+        key: SessionKey,
+    },
 }
 
 impl StreamEvent {
     /// The announcement the event is about.
     pub fn key(&self) -> &SessionKey {
         match self {
-            StreamEvent::Found { key, .. } | StreamEvent::Lost { key, .. } => key,
+            StreamEvent::Found { key, .. }
+            | StreamEvent::Lost { key, .. }
+            | StreamEvent::LeftOut { key, .. } => key,
         }
     }
 
@@ -107,7 +123,7 @@ impl StreamEvent {
         match event {
             Event::Added(session) => {
                 let key = sap_key(&session);
-                session
+                let found = session
                     .streams
                     .into_iter()
                     .map(|stream| StreamEvent::Found {
@@ -115,8 +131,17 @@ impl StreamEvent {
                         from: session.origin,
                         via: Via::Sap,
                         key: key.clone(),
-                    })
-                    .collect()
+                    });
+                let left_out = session
+                    .left_out
+                    .into_iter()
+                    .map(|left_out| StreamEvent::LeftOut {
+                        left_out,
+                        from: session.origin,
+                        via: Via::Sap,
+                        key: key.clone(),
+                    });
+                found.chain(left_out).collect()
             }
             Event::Removed(session) => vec![sap_lost(&session)],
         }
@@ -128,18 +153,25 @@ impl StreamEvent {
             session: session.name.clone(),
             address: session.address,
         };
-        session
-            .streams
+        let via = Via::Ravenna {
+            session: session.name.clone(),
+        };
+        let found = session.streams.iter().map(|stream| StreamEvent::Found {
+            stream: stream.clone(),
+            from: IpAddr::V4(session.address),
+            via: via.clone(),
+            key: key.clone(),
+        });
+        let left_out = session
+            .left_out
             .iter()
-            .map(|stream| StreamEvent::Found {
-                stream: stream.clone(),
+            .map(|left_out| StreamEvent::LeftOut {
+                left_out: left_out.clone(),
                 from: IpAddr::V4(session.address),
-                via: Via::Ravenna {
-                    session: session.name.clone(),
-                },
+                via: via.clone(),
                 key: key.clone(),
-            })
-            .collect()
+            });
+        found.chain(left_out).collect()
     }
 
     /// The event a RAVENNA session no longer listed makes.
@@ -161,7 +193,7 @@ impl StreamEvent {
 fn sap_key(session: &Session) -> SessionKey {
     SessionKey::Sap {
         origin: session.origin,
-        session_id: session.streams.first().map_or(0, |s| s.session_id),
+        session_id: session.session_id(),
     }
 }
 
@@ -184,6 +216,8 @@ pub struct Browser {
     directory: Directory,
     /// The RAVENNA sessions on offer.
     sessions: Vec<RavennaSession>,
+    /// Streams over a limit in the RAVENNA sessions listed.
+    ravenna_left_out: u64,
 }
 
 impl Browser {
@@ -211,6 +245,7 @@ impl Browser {
             ravenna_unavailable,
             directory: Directory::new(),
             sessions: Vec::new(),
+            ravenna_left_out: 0,
         })
     }
 
@@ -261,6 +296,7 @@ impl Browser {
     fn take_ravenna(&mut self, event: RavennaEvent, events: &mut Vec<StreamEvent>) {
         match event {
             RavennaEvent::Added(session) => {
+                self.ravenna_left_out += session.left_out.len() as u64;
                 events.extend(StreamEvent::from_ravenna(&session));
                 // One device lists a name once; two devices may list one name.
                 self.sessions
@@ -288,6 +324,24 @@ impl Browser {
         self.directory.dropped()
     }
 
+    /// How many streams were left out for being over a limit
+    /// ([`StreamEvent::LeftOut`]), SAP and RAVENNA, counted once per
+    /// session or version heard.
+    pub fn left_out(&self) -> u64 {
+        self.directory.left_out() + self.ravenna_left_out
+    }
+
+    /// A stream left out for being over a limit whose session is named
+    /// like `text` (as [`Browser::find`] matches), to say why it is not
+    /// found.
+    pub fn left_out_named(&self, text: &str) -> Option<&LeftOut> {
+        let wanted = text.to_lowercase();
+        let sap = self.directory.sessions().iter().flat_map(|s| &s.left_out);
+        let ravenna = self.sessions.iter().flat_map(|s| &s.left_out);
+        sap.chain(ravenna)
+            .find(|left_out| named_like(&left_out.name, &wanted))
+    }
+
     /// How many sessions are announced over SAP.
     pub fn sap_sessions(&self) -> usize {
         self.directory.sessions().len()
@@ -309,7 +363,7 @@ impl Browser {
             if let Some(stream) = session
                 .streams
                 .iter()
-                .find(|s| s.name.to_lowercase().contains(&wanted))
+                .find(|s| named_like(&s.name, &wanted))
             {
                 let source = DescriptionSource::Sap {
                     origin: session.origin,
@@ -319,11 +373,11 @@ impl Browser {
             }
         }
         self.sessions.iter().find_map(|session| {
-            let by_session = session.name.to_lowercase().contains(&wanted);
+            let by_session = named_like(&session.name, &wanted);
             let stream = session
                 .streams
                 .iter()
-                .find(|s| by_session || s.name.to_lowercase().contains(&wanted))?;
+                .find(|s| by_session || named_like(&s.name, &wanted))?;
             let url = rtsp::session_url(&session.address.to_string(), session.port, &session.name);
             Some((stream.clone(), DescriptionSource::Rtsp { url }))
         })
@@ -339,11 +393,11 @@ impl Browser {
         }
         let wanted = text.to_lowercase();
         self.sessions.iter().find_map(|session| {
-            let by_session = session.name.to_lowercase().contains(&wanted);
+            let by_session = named_like(&session.name, &wanted);
             session
                 .streams
                 .iter()
-                .find(|s| by_session || s.name.to_lowercase().contains(&wanted))
+                .find(|s| by_session || named_like(&s.name, &wanted))
                 .cloned()
         })
     }
@@ -353,7 +407,7 @@ impl Browser {
 mod tests {
     use super::*;
     use paradiso_proto::pcm::Encoding;
-    use paradiso_proto::sdp::RefClock;
+    use paradiso_proto::sdp::{RefClock, Sdp};
 
     use crate::discovery::EXPIRY_NS;
 
@@ -364,6 +418,7 @@ mod tests {
             ravenna_unavailable: Some("no multicast".to_string()),
             directory: Directory::new(),
             sessions: Vec::new(),
+            ravenna_left_out: 0,
         }
     }
 
@@ -394,6 +449,7 @@ mod tests {
             port: 554,
             sdp: String::new(),
             streams: vec![stream(stream_name)],
+            left_out: Vec::new(),
         }
     }
 
@@ -407,6 +463,77 @@ mod tests {
     fn announce(name: &str, origin: Ipv4Addr) -> Vec<u8> {
         let text = sdp(name, origin);
         sap::write(false, sap::id_hash(&text), origin, &text)
+    }
+
+    #[test]
+    fn streams_over_a_limit_are_said_and_counted_not_offered() {
+        let origin = Ipv4Addr::new(192, 0, 2, 5);
+        let mut browser = browser();
+        let mut events = Vec::new();
+        let big = sdp("Dxd", origin).replace("L24/48000/2", "L24/384000/64");
+        browser.take_sap(Some(&sap::write(false, 1, origin, &big)), 0, &mut events);
+        let [StreamEvent::LeftOut {
+            left_out,
+            via: Via::Sap,
+            ..
+        }] = events.as_slice()
+        else {
+            panic!("{events:?}")
+        };
+        assert_eq!((left_out.sample_rate, left_out.channels), (384_000, 64));
+        assert_eq!(left_out.limit, paradiso_proto::sdp::Limit::RingBytes);
+        events.clear();
+        let mut listed = session("Rack", "Out");
+        listed.left_out = Sdp::parse(&big).unwrap().left_out();
+        browser.take_ravenna(RavennaEvent::Added(listed), &mut events);
+        assert!(matches!(
+            events.as_slice(),
+            [
+                StreamEvent::Found { .. },
+                StreamEvent::LeftOut {
+                    via: Via::Ravenna { .. },
+                    ..
+                }
+            ]
+        ));
+        assert_eq!(browser.left_out(), 2);
+        assert!(browser.find("dxd").is_none());
+        assert_eq!(browser.left_out_named("DXD").map(|l| l.channels), Some(64));
+        assert!(browser.left_out_named("stage").is_none());
+    }
+
+    #[test]
+    fn a_name_with_escapes_is_found_by_its_text_or_as_it_is_shown() {
+        let origin = Ipv4Addr::new(192, 0, 2, 5);
+        let mut browser = browser();
+        let mut events = Vec::new();
+        let raw = "Desk\u{1b}[2J\u{202e}A";
+        browser.take_sap(Some(&announce(raw, origin)), 0, &mut events);
+        browser
+            .sessions
+            .push(session("Rack\u{1b}]52;c;eA==\u{7}", "Out\u{9b}1m"));
+        // By the plain part of the name, by the raw name, and by the form
+        // printed (which a user can copy from `discover`).
+        for text in ["desk", raw, "desk\\u{1b}[2j\\u{202e}a", r"DESK\u{1B}"] {
+            let found = browser.find_described(text).map(|(s, _)| s.name);
+            assert_eq!(found.as_deref(), Some(raw), "{text:?}");
+            assert_eq!(browser.find(text).map(|s| s.name).as_deref(), Some(raw));
+        }
+        for text in ["rack\\u{1b}]52", "out\\u{9b}1m"] {
+            let found = browser.find(text).map(|s| s.name);
+            assert_eq!(found.as_deref(), Some("Out\u{9b}1m"), "{text:?}");
+        }
+        // What `heard` gives is the raw names; the command shows them escaped.
+        assert!(browser.heard().iter().any(|n| n == raw));
+        let key = SessionKey::Ravenna {
+            session: "Rack\u{1b}]52;c;eA==\u{7}".into(),
+            address: Ipv4Addr::new(192, 0, 2, 9),
+        };
+        let shown = key.to_string();
+        assert!(
+            !shown.chars().any(paradiso_proto::text::is_hidden),
+            "{shown:?}"
+        );
     }
 
     #[test]

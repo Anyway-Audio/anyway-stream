@@ -73,7 +73,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -648,22 +648,34 @@ fn reply_to(message: &[u8], addressing: net::Addressing) -> Option<Ipv4Addr> {
 /// its step limit (50 ms), so it is withheld here instead.
 const LATE_SEND_NS: i64 = 200_000;
 
+/// Follow_Ups withheld in a row at most: the next Sync gets its Follow_Up
+/// however slow its send.
+const MAX_WITHHELD_IN_A_ROW: u32 = 3;
+
 /// Whether to report the departure of a message that took `took_ns` to
-/// send. A Sync sent too slowly ([`LATE_SEND_NS`]) gets no Follow_Up, and a
-/// two-step follower then discards the Sync.
+/// send, `withheld` Follow_Ups having been withheld in a row before it. A
+/// Sync sent too slowly ([`LATE_SEND_NS`]) gets no Follow_Up, and a
+/// two-step follower then discards the Sync, unless
+/// [`MAX_WITHHELD_IN_A_ROW`] were withheld just before it.
 ///
-/// Through a long run of withheld Follow_Ups (a loaded machine), followers
-/// still keep this master, as they judge its loss by Announce alone, and
-/// hold their last fit, saying nothing and drifting by their rate error
-/// (0.1 ppm is 360 µs an hour). Only this clock's
-/// [`ClockStatus::follow_ups_withheld`] shows it: a host should watch it.
+/// Why not withhold them all: a follower that measures no Sync for 8 of
+/// its intervals while this master announces says so
+/// ([`crate::ordinary_clock::PtpEvent::NoSync`]): it claims no lock, and,
+/// if another qualified master is there, leaves this one for it and bars
+/// it 10 s or more. A loaded machine withholding every Follow_Up would
+/// bring that on. So at least one Sync in four is stamped, its departure
+/// up to half the call off (under load, possibly more than 100 µs): a
+/// follower's fit takes it, or, past twice the scatter of the others,
+/// leaves it out (and past 50 ms, its step limit, counts it as a strike
+/// towards measuring afresh). Each withheld one is counted in
+/// [`ClockStatus::follow_ups_withheld`], which a host should watch.
 ///
 /// A Delay_Req's departure is always reported, however slow its send:
 /// without it the follower's exchange is left open. So up to half of a
 /// stall in that send enters the follower's delay measurement.
-fn follow_up_due(report: Sent, took_ns: i64) -> bool {
+fn follow_up_due(report: Sent, took_ns: i64, withheld: u32) -> bool {
     match report {
-        Sent::Sync(_) => took_ns <= LATE_SEND_NS,
+        Sent::Sync(_) => took_ns <= LATE_SEND_NS || withheld >= MAX_WITHHELD_IN_A_ROW,
         Sent::DelayReq(_) => true,
     }
 }
@@ -684,6 +696,8 @@ struct Sockets {
     network: Network,
     /// See [`ClockStatus::follow_ups_withheld`].
     follow_ups_withheld: Arc<AtomicU64>,
+    /// Follow_Ups withheld since the last one sent ([`follow_up_due`]).
+    withheld_in_a_row: AtomicU32,
 }
 
 impl Sockets {
@@ -708,11 +722,17 @@ impl Sockets {
                 let sent = socket.send_to(&transmit.bytes, SocketAddrV4::new(to, port));
                 let after = local_now_ns();
                 if let (Ok(_), Some(report)) = (sent, transmit.report) {
-                    if follow_up_due(report, after - before) {
+                    let withheld = self.withheld_in_a_row.load(Ordering::Relaxed);
+                    if follow_up_due(report, after - before, withheld) {
+                        if matches!(report, Sent::Sync(_)) {
+                            self.withheld_in_a_row.store(0, Ordering::Relaxed);
+                        }
                         // The packet left somewhere inside the call.
                         let departure = (before + after) / 2;
                         next.extend(clock.with(|clock| clock.sent(report, departure)));
                     } else {
+                        self.withheld_in_a_row
+                            .store(withheld.saturating_add(1), Ordering::Relaxed);
                         self.follow_ups_withheld.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -876,6 +896,7 @@ impl PtpService {
             general: general.try_clone()?,
             network,
             follow_ups_withheld: follow_ups_withheld.clone(),
+            withheld_in_a_row: AtomicU32::new(0),
         });
 
         spawn_receiver("ptp-event", Port::Event, event, &clock, &sockets, &stop)?;
@@ -1548,12 +1569,32 @@ mod tests {
 
     #[test]
     fn a_sync_whose_send_was_slow_gets_no_follow_up() {
-        assert!(follow_up_due(Sent::Sync(1), 0));
-        assert!(follow_up_due(Sent::Sync(1), LATE_SEND_NS));
-        assert!(!follow_up_due(Sent::Sync(1), LATE_SEND_NS + 1));
-        assert!(!follow_up_due(Sent::Sync(1), 10_000_000));
+        assert!(follow_up_due(Sent::Sync(1), 0, 0));
+        assert!(follow_up_due(Sent::Sync(1), LATE_SEND_NS, 0));
+        assert!(!follow_up_due(Sent::Sync(1), LATE_SEND_NS + 1, 0));
+        assert!(!follow_up_due(Sent::Sync(1), 10_000_000, 0));
         // A Delay_Req's departure is always reported.
-        assert!(follow_up_due(Sent::DelayReq(1), 10_000_000));
+        assert!(follow_up_due(Sent::DelayReq(1), 10_000_000, 0));
+    }
+
+    #[test]
+    fn follow_ups_are_never_withheld_long_enough_for_followers_to_say_no_sync() {
+        // A loaded machine whose every Sync send is slow: of each run of
+        // MAX_WITHHELD_IN_A_ROW + 1 Syncs, the last gets its Follow_Up.
+        let mut run = 0;
+        let mut sent = Vec::new();
+        for _ in 0..12 {
+            let due = follow_up_due(Sent::Sync(1), 10_000_000, run);
+            run = if due { 0 } else { run + 1 };
+            sent.push(due);
+        }
+        let every = MAX_WITHHELD_IN_A_ROW as usize + 1;
+        for (index, due) in sent.iter().enumerate() {
+            assert_eq!(*due, index % every == every - 1, "Sync {index}");
+        }
+        // So a follower measures a Sync at least every 4 intervals, half
+        // its time-out of 8 (follower::SYNC_RECEIPT_TIMEOUT).
+        assert!(2 * every as i64 <= crate::follower::SYNC_RECEIPT_TIMEOUT);
     }
 
     #[test]
@@ -1653,8 +1694,11 @@ mod tests {
         };
         let one = announce(&follower, 0x10, 100, 1);
         assert_eq!(one.grandmaster, Some(ClockIdentity([0x10; 8])));
-        // A better clock is followed on its first Announce.
-        let two = announce(&follower, 0x20, 50, 1);
+        // A better clock is followed once it qualifies: on its second
+        // Announce.
+        let held = announce(&follower, 0x20, 50, 1);
+        assert_eq!(held.grandmaster, Some(ClockIdentity([0x10; 8])));
+        let two = announce(&follower, 0x20, 50, 2);
         assert_eq!(two.grandmaster, Some(ClockIdentity([0x20; 8])));
         // The pass that loses the master (nothing heard for 10 s) says so.
         let mut at = now;

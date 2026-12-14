@@ -216,8 +216,25 @@ impl PartialEq for Name {
 impl Eq for Name {}
 
 impl fmt::Display for Name {
+    /// The labels joined by dots, with characters unsafe to show
+    /// ([`crate::text::is_hidden`]) written as `\ddd`, one per byte.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0.join("."))
+        for (index, label) in self.0.iter().enumerate() {
+            if index > 0 {
+                f.write_str(".")?;
+            }
+            for ch in label.chars() {
+                if crate::text::is_hidden(ch) {
+                    let mut buf = [0; 4];
+                    for byte in ch.encode_utf8(&mut buf).bytes() {
+                        write!(f, "\\{byte:03}")?;
+                    }
+                } else {
+                    write!(f, "{ch}")?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -486,6 +503,16 @@ impl Message {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_show_escapes_and_bidi_overrides_escaped() {
+        let name = Name(vec![
+            "Mix\u{1b}]52;c;eA==\u{7}\u{202e}".to_string(),
+            "_rtsp".to_string(),
+        ]);
+        assert_eq!(name.to_string(), r"Mix\027]52;c;eA==\007\226\128\174._rtsp");
+        assert_eq!(Name::new("_rtsp._tcp").to_string(), "_rtsp._tcp");
+    }
 
     fn record(name: Name, data: RecordData) -> Record {
         Record {

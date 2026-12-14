@@ -35,6 +35,7 @@ use paradiso::playout::LinkOffset;
 use paradiso::proto::dns;
 use paradiso::proto::ptp::ClockIdentity;
 use paradiso::proto::sdp::{RefClock, Sdp, StreamInfo};
+use paradiso::proto::text::shown;
 use paradiso::ptp_service::{PtpConfig, PtpOptions, PtpService};
 use paradiso::receive_session::{
     Health, ReadCursor, ReceiveOptions, ReceiveSession, Timing, Why, NETWORK_ALLOWANCE_MS,
@@ -618,36 +619,19 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
     while running(until) {
         browser.poll(&mut events)?;
         for event in events.drain(..) {
+            println!("{}", discovery_line(&event));
             match event {
                 StreamEvent::Found {
-                    stream,
-                    from,
-                    via: Via::Sap,
-                    ..
-                } => println!("+ {stream}  from {from}"),
-                StreamEvent::Found {
-                    stream,
-                    from,
-                    via: Via::Ravenna { session },
-                    key,
-                } => {
-                    println!("+ {stream}  from {from} (RAVENNA session \"{session}\")");
-                    count_ravenna(&mut ravenna_sessions, key, true);
-                }
-                StreamEvent::Lost {
-                    name,
-                    via: Via::Sap,
-                    ..
-                } => println!("- \"{name}\" withdrawn"),
-                StreamEvent::Lost {
-                    name,
                     via: Via::Ravenna { .. },
                     key,
                     ..
-                } => {
-                    println!("- \"{name}\" withdrawn (RAVENNA session)");
-                    count_ravenna(&mut ravenna_sessions, key, false);
-                }
+                } => count_ravenna(&mut ravenna_sessions, key, true),
+                StreamEvent::Lost {
+                    via: Via::Ravenna { .. },
+                    key,
+                    ..
+                } => count_ravenna(&mut ravenna_sessions, key, false),
+                _ => {}
             }
         }
     }
@@ -656,6 +640,12 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
         browser.sap_sessions(),
         ravenna_sessions.len()
     );
+    if browser.left_out() > 0 {
+        eprintln!(
+            "{} stream(s) left out: over the limit (marked !), not offered.",
+            browser.left_out()
+        );
+    }
     Ok(())
 }
 
@@ -689,6 +679,41 @@ fn start_browser(interface: Ipv4Addr, lookup: &Lookup) -> Result<Browser> {
 
 /// Looks for streams until one is named like `text`; with where its
 /// description can be read again.
+/// What `discover` prints for an event. Names from the network are shown
+/// escaped ([`paradiso::proto::text::shown`]): a stream whose name holds
+/// escapes is still selected with `--receive` by a plain part of its name,
+/// or by the escaped form printed here.
+fn discovery_line(event: &StreamEvent) -> String {
+    match event {
+        StreamEvent::Found {
+            stream,
+            from,
+            via: Via::Sap,
+            ..
+        } => format!("+ {stream}  from {from}"),
+        StreamEvent::Found {
+            stream,
+            from,
+            via: Via::Ravenna { session },
+            ..
+        } => format!(
+            "+ {stream}  from {from} (RAVENNA session \"{}\")",
+            shown(session)
+        ),
+        StreamEvent::Lost {
+            name,
+            via: Via::Sap,
+            ..
+        } => format!("- \"{}\" withdrawn", shown(name)),
+        StreamEvent::Lost {
+            name,
+            via: Via::Ravenna { .. },
+            ..
+        } => format!("- \"{}\" withdrawn (RAVENNA session)", shown(name)),
+        StreamEvent::LeftOut { left_out, from, .. } => format!("! {left_out}  from {from}"),
+    }
+}
+
 fn find_stream(
     interface: Ipv4Addr,
     text: &str,
@@ -696,7 +721,10 @@ fn find_stream(
 ) -> Result<(StreamInfo, DescriptionSource)> {
     let mut browser = start_browser(interface, lookup)?;
     let mut events = Vec::new();
-    eprintln!("Looking for a stream named like \"{text}\" (up to 35 s)...");
+    eprintln!(
+        "Looking for a stream named like \"{}\" (up to 35 s)...",
+        shown(text)
+    );
     let until = deadline(Some(35));
     while !stopped() && local_now_ns() < until {
         browser.poll(&mut events)?;
@@ -705,9 +733,18 @@ fn find_stream(
             return Ok(found);
         }
     }
+    if let Some(left_out) = browser.left_out_named(text) {
+        return Err(format!("the stream {left_out}").into());
+    }
+    let heard: Vec<String> = browser
+        .heard()
+        .iter()
+        .map(|name| format!("\"{}\"", shown(name)))
+        .collect();
     Err(format!(
-        "no stream named like \"{text}\" was found; heard: {:?}",
-        browser.heard()
+        "no stream named like \"{}\" was found; heard: [{}]",
+        shown(text),
+        heard.join(", ")
     )
     .into())
 }
@@ -948,6 +985,21 @@ impl PtpNarration {
             PtpEvent::Following { grandmaster } => format!("PTP: following {grandmaster}"),
             PtpEvent::Locked { grandmaster } => format!("PTP: locked to {grandmaster}"),
             PtpEvent::MasterLost { grandmaster } => format!("PTP: lost grandmaster {grandmaster}"),
+            PtpEvent::NoSync {
+                grandmaster,
+                barred_ns: None,
+            } => format!(
+                "PTP: grandmaster {grandmaster} announces but sends no Sync; still followed, no \
+                 lock, until its Syncs return"
+            ),
+            PtpEvent::NoSync {
+                grandmaster,
+                barred_ns: Some(barred_ns),
+            } => format!(
+                "PTP: grandmaster {grandmaster} announces but sends no Sync; another master is \
+                 followed, and it is not for {} s",
+                barred_ns / 1_000_000_000
+            ),
             PtpEvent::Slewing { by_ns, duration_ns } => format!(
                 "PTP: slewing from offset {} over {}",
                 signed_time(by_ns),
@@ -1972,6 +2024,85 @@ mod tests {
     use super::*;
     use paradiso::ptp_service::Serve;
 
+    #[test]
+    fn discovery_lines_show_names_from_the_network_escaped() {
+        use paradiso::proto::text::is_hidden;
+        let hostile = "Mix\u{1b}[2J\u{9b}31m\u{1b}]52;c;ZXZpbA==\u{7}\r\nfake\u{202e}x";
+        let sdp = format!(
+            "v=0\no=- 1 1 IN IP4 192.0.2.1\ns={}\nc=IN IP4 239.69.0.1\n\
+             m=audio 5004 RTP/AVP 96\na=rtpmap:96 L24/48000/2\n",
+            hostile.replace("\r\n", "")
+        );
+        let stream = Sdp::parse(&sdp).unwrap().streams().remove(0);
+        let from = std::net::IpAddr::from(Ipv4Addr::new(192, 0, 2, 1));
+        let ravenna = SessionKey::Ravenna {
+            session: hostile.into(),
+            address: Ipv4Addr::new(192, 0, 2, 1),
+        };
+        let sap = SessionKey::Sap {
+            origin: from,
+            session_id: 1,
+        };
+        let events = [
+            StreamEvent::Found {
+                stream: stream.clone(),
+                from,
+                via: Via::Sap,
+                key: sap.clone(),
+            },
+            StreamEvent::Found {
+                stream,
+                from,
+                via: Via::Ravenna {
+                    session: hostile.into(),
+                },
+                key: ravenna.clone(),
+            },
+            StreamEvent::Lost {
+                name: hostile.into(),
+                from,
+                via: Via::Sap,
+                key: sap,
+            },
+            StreamEvent::Lost {
+                name: hostile.into(),
+                from,
+                via: Via::Ravenna {
+                    session: hostile.into(),
+                },
+                key: ravenna,
+            },
+        ];
+        for event in &events {
+            let line = discovery_line(event);
+            assert!(!line.chars().any(is_hidden), "{line:?}");
+            assert!(line.contains(r"Mix\u{1b}[2J\u{9b}31m\u{1b}]52"), "{line}");
+        }
+        assert!(discovery_line(&events[3]).contains(r"\u{d}\u{a}fake\u{202e}x"));
+
+        // A stream over a limit is said, not dropped.
+        let big = sdp.replace("L24/48000/2", "L24/384000/64");
+        let left_out = Sdp::parse(&big).unwrap().left_out().remove(0);
+        let line = discovery_line(&StreamEvent::LeftOut {
+            left_out,
+            from,
+            via: Via::Sap,
+            key: SessionKey::Sap {
+                origin: from,
+                session_id: 1,
+            },
+        });
+        assert!(!line.chars().any(is_hidden), "{line:?}");
+        assert!(line.starts_with("! \"Mix\\u{1b}[2J"), "{line}");
+        assert!(
+            line.ends_with(
+                "left out: over the limit: 384000 Hz and 64 channels need a 128.0 MiB \
+                 receive buffer, over 64 MiB  from 192.0.2.1"
+            ),
+            "{line}"
+        );
+    }
+
     /// A sender that stopped 3 s before the end of a 600 s run: the audio
     /// received is what its packets carried, the run is said apart.
     #[test]
@@ -2069,6 +2200,20 @@ mod tests {
         );
         say(&mut said, PtpEvent::Locked { grandmaster: gm });
         say(&mut said, PtpEvent::MasterLost { grandmaster: gm });
+        say(
+            &mut said,
+            PtpEvent::NoSync {
+                grandmaster: gm,
+                barred_ns: None,
+            },
+        );
+        say(
+            &mut said,
+            PtpEvent::NoSync {
+                grandmaster: gm,
+                barred_ns: Some(20_000_000_000),
+            },
+        );
         say(&mut said, PtpEvent::Serving { carried_on: true });
         say(
             &mut said,
@@ -2091,6 +2236,10 @@ mod tests {
                 "PTP: slewing from offset -3.5 µs over 35.400 ms",
                 "PTP: locked to 10-10-10-10-10-10-10-10",
                 "PTP: lost grandmaster 10-10-10-10-10-10-10-10",
+                "PTP: grandmaster 10-10-10-10-10-10-10-10 announces but sends no Sync; \
+                 still followed, no lock, until its Syncs return",
+                "PTP: grandmaster 10-10-10-10-10-10-10-10 announces but sends no Sync; \
+                 another master is followed, and it is not for 20 s",
                 "PTP: took over as grandmaster, carrying on the time it followed",
                 "PTP: resumed after sleeping 276.000 s; stopped serving, listening again",
                 "PTP: time stepped by +276.000 s",

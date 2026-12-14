@@ -34,7 +34,6 @@ use std::time::Instant;
 
 use paradiso::net::LinkKind;
 use paradiso::ptp_service::TestNetwork;
-use std::sync::Mutex;
 
 use paradiso_bench::clock;
 use paradiso_bench::heard::SapListener;
@@ -67,12 +66,11 @@ enum Interrupt {
     Listener,
 }
 
-/// What a run came to: the report, the listener's end, what was said,
-/// and the groups the runner heard announced.
+/// What a run came to: the report, the listener's end, and the groups the
+/// runner heard announced.
 struct Ran {
     report: Report,
     end: SessionEnd,
-    said: Vec<String>,
     heard: Vec<Ipv4Addr>,
 }
 
@@ -138,13 +136,10 @@ fn bench_with(
         Interrupt::Runner => Some(runner_stop.clone()),
         Interrupt::Listener => Some(listener_stop.clone()),
     };
-    let said = Arc::new(Mutex::new(Vec::<String>::new()));
     let fired = Arc::new(AtomicBool::new(false));
     let say = Arc::new({
-        let said = said.clone();
         move |line: &str| {
             eprintln!("{line}");
-            said.lock().unwrap().push(line.to_string());
             let first = line.contains("under way") && !fired.swap(true, Ordering::Relaxed);
             if let (Some(stop), true) = (&target, first) {
                 let stop = stop.clone();
@@ -215,11 +210,9 @@ fn bench_with(
         .unwrap()
         .expect("the listener ran")
         .expect("a session ended");
-    let said = said.lock().unwrap().clone();
     Ran {
         report,
         end,
-        said,
         heard: runner_sap.heard.groups(),
     }
 }
@@ -253,12 +246,7 @@ fn a_quick_plan_on_loopback_passes_with_every_sample_exact() {
     if !enabled() {
         return;
     }
-    let Ran {
-        report,
-        end,
-        said,
-        heard,
-    } = bench_with(
+    let Ran { report, end, heard } = bench_with(
         42_110,
         47_167,
         Faults::default(),
@@ -266,13 +254,17 @@ fn a_quick_plan_on_loopback_passes_with_every_sample_exact() {
         Interrupt::None,
     );
     assert_eq!(report.outcome(), Outcome::Pass, "{}", report.text());
-    // The first stream waited for SAP, and SAP was heard: at least the
-    // streams of this run, announced on loopback.
-    assert!(
-        said.iter()
-            .any(|l| l.contains("Waiting") && l.contains("SAP")),
-        "{said:?}"
-    );
+    // Each stream's group was picked only after both sides had listened to
+    // SAP for the whole wait (whether or not a "Waiting" line was printed:
+    // it is not when the listeners had already listened long enough), and
+    // SAP was heard: at least the streams of this run, announced on
+    // loopback.
+    for key in ["stream_a_to_b_2ch", "stream_b_to_a_2ch"] {
+        let listened: f64 = figure(step(&report, key), "sap_listened_s")
+            .parse()
+            .expect("sap_listened_s is a number");
+        assert!(listened >= SAP_WAIT.as_secs_f64(), "{key}: {listened}");
+    }
     assert!(heard.iter().any(|g| is_send_group(*g)), "{heard:?}");
     for key in ["stream_a_to_b_2ch", "stream_b_to_a_2ch"] {
         let s = step(&report, key);
