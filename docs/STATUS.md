@@ -476,7 +476,8 @@ Planned, not yet supported, and in flight. Tracked in issue #25; the
 research behind the route is not in the repository.
 
 - **CI.** The job "Windows (build and lint)" on `windows-latest`, not a
-  required check: `cargo clippy --all-targets -D warnings` and `cargo
+  required check, every step in bash (`-e -o pipefail`) and one command
+  per step (its first run, in PowerShell, passed with a test failing): `cargo clippy --all-targets -D warnings` and `cargo
   build` of `paradiso-proto`, `paradiso-dns` (with `std`, and on its own
   without), `paradiso`, `paradiso-audio`, `paradiso-card-bridge`,
   `paradiso-cli` (no `pipewire` feature; the Mac card is a macOS-only
@@ -491,14 +492,19 @@ research behind the route is not in the repository.
   "Pro Audio" task; `net::local_now_ns` is unbiased interrupt time
   (`QueryUnbiasedInterruptTimePrecise`), which stops in sleep, where it
   was `Instant` (QueryPerformanceCounter, which counts sleep); `sleep`
-  reads interrupt time beside it (`QueryInterruptTimePrecise`). All in
+  reads interrupt time beside it (`QueryInterruptTimePrecise`); PTP
+  sockets are drained after a sleep (`ioctlsocket(FIONREAD)`, then
+  reads that cannot wait); `link::is_gone` takes Winsock's codes. All in
   `crates/paradiso/src/windows/`. Unknown: whether Modern Standby counts
   as sleep for the unbiased count.
+- **Open.** On the runner's first run every send of a
+  `SendSession` on loopback failed (time to live 32; the tests at 0
+  passed): a test now names the error.
 - **Not done.** The command has never run on Windows. Arrival times are
   read by the program (no `SIO_TIMESTAMPING`), no destination address
   (`IP_PKTINFO`), no hardware address or link kind (so, by the code, a
-  Windows machine only follows PTP, never serves it), no drain of PTP
-  sockets after a sleep, DSCP marking unchecked, `sleep_until` on
+  Windows machine only follows PTP, never serves it), DSCP marking
+  unchecked, `sleep_until` on
   `std::thread::sleep`. No sound card: an
   ASIO driver, then a kernel driver, are planned and not started.
 
