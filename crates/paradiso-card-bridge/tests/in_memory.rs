@@ -26,7 +26,7 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
 
 fn config() -> BridgeConfig {
     let interface = Ipv4Addr::new(192, 0, 2, 1);
-    BridgeConfig::new(interface, ClockPolicy::Mac, Capacity::new(2, 2))
+    BridgeConfig::new(interface, ClockPolicy::Mac, Capacity::new(2, 2).unwrap())
 }
 
 #[test]

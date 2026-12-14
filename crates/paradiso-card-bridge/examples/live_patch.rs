@@ -654,7 +654,11 @@ mod mac {
             stamp(start)
         );
         let policy = ClockPolicy::ptp_or_mac(Some(1));
-        let mut config = BridgeConfig::new(args.interface, policy, Capacity::new(8, 8));
+        let mut config = BridgeConfig::new(
+            args.interface,
+            policy,
+            Capacity::new(8, 8).map_err(|e| e.to_string())?,
+        );
         config.domain = args.domain;
         let bridge = owned.start(config).map_err(|e| e.to_string())?;
         let mut run = Run {

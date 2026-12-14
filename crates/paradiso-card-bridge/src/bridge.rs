@@ -38,9 +38,9 @@ use crate::rt::{
 };
 use crate::rules::{settle_why, CardClock, SettleTimer, Stopped};
 use crate::state::{
-    clock_state, grow_for_feed, grow_for_send, holds_needs, send_outputs, BridgeConfig,
-    BridgeError, BridgeState, BridgeThread, ClockPolicy, Event, FeedId, FeedSpec, FeedState,
-    SendId, SendSpec, SendState,
+    check_config, clock_state, grow_for_feed, grow_for_send, holds_needs, send_outputs,
+    BridgeConfig, BridgeError, BridgeState, BridgeThread, ClockPolicy, Event, FeedId, FeedSpec,
+    FeedState, SendId, SendSpec, SendState,
 };
 use paradiso::clock::{ClockModel, ClockSource};
 use paradiso::net::{self, local_now_ns};
@@ -382,7 +382,11 @@ impl<H: CardHost> Owned<H> {
     /// up meanwhile) and
     /// starts the bridge's threads, with room for `config.capacity`. No
     /// feed or send yet. [`Owned::start_watching`] with a wait never given
-    /// up.
+    /// up. Refused first ([`BridgeError::Spec`], the card untouched) for a
+    /// configuration out of range: a capacity past [`Capacity::MOST_EACH`],
+    /// a link offset that is not 0 to
+    /// [`BridgeConfig::MOST_LINK_OFFSET_MS`], or an interface address that
+    /// is not this machine's.
     pub fn start(self, config: BridgeConfig) -> Result<Bridge<H>, BridgeError> {
         self.start_watching(config, || true)
     }
@@ -399,6 +403,7 @@ impl<H: CardHost> Owned<H> {
         watch: impl FnMut() -> bool,
     ) -> Result<Bridge<H>, BridgeError> {
         let (interface, domain) = (config.interface, config.domain);
+        on_this_machine(interface)?;
         self.start_on(config, watch, |ptp, most_channels| HostNet {
             interface,
             domain,
@@ -422,6 +427,7 @@ impl<H: CardHost> Owned<H> {
         N::Session: Send,
         N::Send: Sending + Send + 'static,
     {
+        check_config(&config)?;
         let mut host = self.host;
         host.beat();
         let (ptp, ptp_error) = start_ptp(&config)?;
@@ -557,6 +563,22 @@ impl<H: CardHost> Owned<H> {
             ));
         }
         self.start_on(config, || true, |_, _| net)
+    }
+}
+
+/// [`BridgeError::Spec`] for an interface address that is not this
+/// machine's: neither loopback nor one of the interfaces that are up
+/// (`paradiso::net::interfaces`).
+fn on_this_machine(interface: Ipv4Addr) -> Result<(), BridgeError> {
+    let ours = interface.is_loopback()
+        || net::interfaces()
+            .iter()
+            .any(|(_, address)| *address == interface);
+    match ours {
+        true => Ok(()),
+        false => Err(BridgeError::Spec(format!(
+            "interface {interface} is not an address of this machine"
+        ))),
     }
 }
 
@@ -1810,8 +1832,80 @@ mod tests {
     /// sends, and the resizes waited for as long as a real bridge waits.
     fn started(owned: Owned<FakeHost>, net: FakeNet) -> Bridge<FakeHost> {
         let interface = Ipv4Addr::new(192, 0, 2, 1);
-        let config = BridgeConfig::new(interface, ClockPolicy::Mac, Capacity::new(2, 2));
+        let config = BridgeConfig::new(interface, ClockPolicy::Mac, Capacity::new(2, 2).unwrap());
         owned.start_in_memory(config, net).unwrap()
+    }
+
+    #[test]
+    fn a_start_with_a_configuration_out_of_range_is_refused_before_the_card_is_used() {
+        let config = |set: &dyn Fn(&mut BridgeConfig)| {
+            let interface = Ipv4Addr::new(192, 0, 2, 1);
+            let mut config =
+                BridgeConfig::new(interface, ClockPolicy::Mac, Capacity::new(2, 2).unwrap());
+            set(&mut config);
+            config
+        };
+        let refusals = [
+            (
+                config(&|c| c.link_offset_ms = Some(f64::NAN)),
+                "a link offset of NaN ms: it must be 0 to 500 ms",
+            ),
+            (
+                config(&|c| c.link_offset_ms = Some(-0.5)),
+                "a link offset of -0.5 ms: it must be 0 to 500 ms",
+            ),
+            (
+                config(&|c| c.link_offset_ms = Some(750.0)),
+                "a link offset of 750 ms: it must be 0 to 500 ms",
+            ),
+            (
+                config(&|c| c.capacity.sends = 257),
+                "room for 257 sends asked: the bridge has room for at most 256",
+            ),
+        ];
+        for (config, words) in refusals {
+            let (host, card) = FakeHost::new();
+            let refused = Owned::new(host).start_in_memory(config, FakeNet::new(&card));
+            assert_eq!(refused.err(), Some(BridgeError::Spec(words.into())));
+            // The card's real-time side was never taken; its owner side is let go.
+            assert_eq!(card.dropped(), (true, false), "{words}");
+        }
+        // The ceiling itself is taken.
+        let (host, card) = FakeHost::new();
+        let bridge = Owned::new(host)
+            .start_in_memory(
+                config(&|c| c.link_offset_ms = Some(500.0)),
+                FakeNet::new(&card),
+            )
+            .unwrap();
+        assert_eq!(bridge.stop(), Ok(()));
+    }
+
+    #[test]
+    fn a_start_on_an_interface_address_not_on_this_machine_is_refused() {
+        // A documentation address: on no machine.
+        let away = Ipv4Addr::new(192, 0, 2, 123);
+        let config = |interface| {
+            BridgeConfig::new(interface, ClockPolicy::Mac, Capacity::new(1, 1).unwrap())
+        };
+        let (host, card) = FakeHost::new();
+        assert_eq!(
+            Owned::new(host).start(config(away)).err(),
+            Some(BridgeError::Spec(
+                "interface 192.0.2.123 is not an address of this machine".into()
+            ))
+        );
+        assert_eq!(card.dropped(), (true, false));
+        // Loopback is this machine's, on every system.
+        let (host, _card) = FakeHost::new();
+        let bridge = Owned::new(host).start(config(Ipv4Addr::LOCALHOST)).unwrap();
+        assert_eq!(bridge.stop(), Ok(()));
+        // In memory the interface is only a name: no address is looked for.
+        let (host, card) = FakeHost::new();
+        let bridge = Owned::new(host)
+            .start_in_memory(config(away), FakeNet::new(&card))
+            .unwrap();
+        assert_eq!(bridge.stop(), Ok(()));
     }
 
     /// From now on `bridge` waits only 0.5 s for a resize to land: for a

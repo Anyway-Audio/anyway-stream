@@ -43,7 +43,7 @@
 //! let mut owned = MacBridge::own()?;
 //! owned.set_channels(8, 8)?;
 //! let policy = ClockPolicy::ptp_or_mac(None);
-//! let bridge = owned.start(BridgeConfig::new(interface, policy, Capacity::new(4, 4)))?;
+//! let bridge = owned.start(BridgeConfig::new(interface, policy, Capacity::new(4, 4)?))?;
 //!
 //! // Card outputs 1-2 as the stream "Desk"; the stream "Stage" onto inputs 1-2,
 //! // described as the browser finds it.

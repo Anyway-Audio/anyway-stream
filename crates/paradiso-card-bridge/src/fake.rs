@@ -28,7 +28,7 @@
 //! assert_eq!(card.channels(), (4, 6));
 //!
 //! let net = FakeNet::new(&card);
-//! let config = BridgeConfig::new(Ipv4Addr::new(192, 0, 2, 1), ClockPolicy::Mac, Capacity::new(1, 1));
+//! let config = BridgeConfig::new(Ipv4Addr::new(192, 0, 2, 1), ClockPolicy::Mac, Capacity::new(1, 1).unwrap());
 //! let bridge = owned.start_in_memory(config, net.clone()).unwrap();
 //! bridge.add_send(SendSpec::new("Desk", vec![0, 1])).unwrap();
 //! bridge.stop().unwrap();

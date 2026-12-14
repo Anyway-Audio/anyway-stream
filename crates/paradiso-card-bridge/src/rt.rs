@@ -60,6 +60,7 @@ use crate::line::{
 };
 use crate::main_thread::{Prime, Session, Superseded};
 use crate::rules::{after_reattach, AfterStale, Stopped};
+use crate::state::BridgeError;
 
 #[cfg(target_os = "macos")]
 use crate::mac::leave_real_time;
@@ -99,9 +100,32 @@ pub struct Capacity {
 }
 
 impl Capacity {
-    /// Room for `feeds` feeds and `sends` sends at once.
-    pub fn new(feeds: usize, sends: usize) -> Capacity {
-        Capacity { feeds, sends }
+    /// The most feeds, and the most sends, a bridge has room for. Nothing
+    /// in the bridge's queues or tables is bound lower (each is sized from
+    /// the capacity, before the real-time thread starts); the bound keeps
+    /// what a host's numbers allocate within reason: a card has at most
+    /// 256 inputs a side today, and each feed heard takes one of them.
+    pub const MOST_EACH: usize = 256;
+
+    /// Room for `feeds` feeds and `sends` sends at once:
+    /// [`BridgeError::Spec`] for more than [`Capacity::MOST_EACH`] of
+    /// either. (A capacity whose fields are set past it afterwards is
+    /// refused at start, the same way.)
+    pub fn new(feeds: usize, sends: usize) -> Result<Capacity, BridgeError> {
+        Capacity { feeds, sends }.checked()
+    }
+
+    /// Itself, if neither side is past [`Capacity::MOST_EACH`].
+    pub(crate) fn checked(self) -> Result<Capacity, BridgeError> {
+        for (asked, what) in [(self.feeds, "feeds"), (self.sends, "sends")] {
+            if asked > Capacity::MOST_EACH {
+                return Err(BridgeError::Spec(format!(
+                    "room for {asked} {what} asked: the bridge has room for at most {}",
+                    Capacity::MOST_EACH
+                )));
+            }
+        }
+        Ok(self)
     }
 }
 
@@ -2737,7 +2761,7 @@ mod tests {
 
     #[test]
     fn the_run_loop_shows_the_cards_health_and_channels_each_pass() {
-        let capacity = Capacity::new(1, 1);
+        let capacity = Capacity::new(1, 1).unwrap();
         let shared = Arc::new(Shared::new(capacity));
         let card = FakeCard::new(6, 4);
         card.set_health(CardHealth::new(17, true));

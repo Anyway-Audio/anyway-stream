@@ -143,8 +143,11 @@ fn checked_mapping(text: Option<&str>, args: &CardArgs) -> crate::Result<Mapping
         feed_spec(receive).check().map_err(bridge_words)?;
     }
     if let Some(ms) = args.link_offset_ms {
-        if !(ms.is_finite() && (0.0..=1000.0).contains(&ms)) {
-            return Err("--link-offset-ms takes 0 to 1000".into());
+        // The bridge refuses any other at start (its
+        // `BridgeConfig::MOST_LINK_OFFSET_MS`): refused here first, before
+        // the card is owned.
+        if !(0.0..=BridgeConfig::MOST_LINK_OFFSET_MS).contains(&ms) {
+            return Err("--link-offset-ms takes 0 to 500".into());
         }
         if let Some(note) = link_offset_raised(ms) {
             eprintln!("{note}");
@@ -187,7 +190,8 @@ pub fn run(
         !mapping.sends.is_empty(),
         options.grandmaster.then_some(options.priority1),
     );
-    let capacity = Capacity::new(mapping.receives.len(), mapping.sends.len());
+    let capacity =
+        Capacity::new(mapping.receives.len(), mapping.sends.len()).map_err(bridge_words)?;
     let mut config = BridgeConfig::new(interface, clocked.policy, capacity);
     config.domain = options.domain;
     config.clock_id = options.identity.map(|identity| identity.0);
