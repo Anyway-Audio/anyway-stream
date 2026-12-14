@@ -35,12 +35,13 @@ use paradiso::receive_session::{ReceiveOptions, ReceiveSession};
 use paradiso::send_session::{SendConfig, SendSession};
 use paradiso_card::{control, AttachError, Card};
 
+use crate::mac::{self, timebase, RtCard};
 use crate::main_thread::{
     lock_wait, ptp_to_start, start_clock, wait_for_lock, Main, Network, Session, Waited,
 };
 use crate::rt::{
-    queue_sizes, run_engine, send_behind, take_peak, timebase, Clock, Engine, HandBack, Returned,
-    RtCard, SendSlot, Shared,
+    queue_sizes, run_engine, send_behind, take_peak, Clock, Engine, HandBack, Returned, SendSlot,
+    Shared,
 };
 use crate::rules::{settle_why, CardClock, SettleTimer, Stopped};
 use crate::state::{
@@ -385,7 +386,13 @@ impl Owned {
         let channels = Card::channels(&card);
         let shared = Arc::new(Shared::new(capacity));
         shared.set_channels(channels);
-        let engine = Engine::new(RtCard::new(card), engine_clock, capacity, shared.clone());
+        let engine = Engine::new(
+            RtCard::new(card),
+            engine_clock,
+            capacity,
+            shared.clone(),
+            mac::MOST_CHANNELS,
+        );
         let (commands_room, back_room) = queue_sizes(capacity);
         let (to_engine, commands) = sync_channel(commands_room);
         let (back, returned) = sync_channel(back_room);

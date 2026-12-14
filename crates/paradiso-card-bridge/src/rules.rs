@@ -11,6 +11,8 @@
 use paradiso::proto::sdp::RefClock;
 use paradiso::receive_session::{choose_timing, Timing, Why};
 
+use crate::line::Reattached;
+
 /// The only rate the card runs at.
 pub const CARD_RATE: u32 = 48_000;
 
@@ -302,17 +304,6 @@ pub enum Silence {
     Failed(String),
 }
 
-/// What reattaching to a card that changed under the command gave.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Reattached {
-    /// Attached again, with these (inputs, outputs).
-    Counts(usize, usize),
-    /// Another program owns the card now.
-    Busy(u32),
-    /// Not reachable for now (Core Audio restarting, say).
-    Unavailable,
-}
-
 /// What the command does after the card changed under it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AfterStale {
@@ -355,7 +346,8 @@ pub(crate) fn after_reattach(reattached: Reattached, needs: (u32, u32)) -> After
             now: (inputs, outputs),
             needs,
         }),
-        Reattached::Busy(pid) => AfterStale::Stop(Stopped::Busy(pid)),
+        // A card that cannot name the process says 0, which no program is.
+        Reattached::Busy(pid) => AfterStale::Stop(Stopped::Busy(pid.unwrap_or(0))),
         Reattached::Unavailable => AfterStale::TryAgain,
     }
 }
@@ -659,8 +651,11 @@ mod tests {
 
     #[test]
     fn a_card_taken_by_another_program_stops_the_bridge_and_one_away_is_tried_again() {
-        let after = after_reattach(Reattached::Busy(4242), (2, 2));
+        let after = after_reattach(Reattached::Busy(Some(4242)), (2, 2));
         assert_eq!(after, AfterStale::Stop(Stopped::Busy(4242)));
+        // A card that cannot name the process stops the bridge all the same.
+        let after = after_reattach(Reattached::Busy(None), (2, 2));
+        assert_eq!(after, AfterStale::Stop(Stopped::Busy(0)));
         assert_eq!(
             after_reattach(Reattached::Unavailable, (2, 2)),
             AfterStale::TryAgain

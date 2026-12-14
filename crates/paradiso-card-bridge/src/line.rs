@@ -59,6 +59,57 @@ pub trait CardIo {
     /// interleaved, as many channels wide as the card has outputs; gives
     /// how many frames were real (the rest silence).
     fn read_output(&self, frame: u64, out: &mut [f32]) -> Result<usize, Stale>;
+    /// Read by the engine once a pass, on the real-time thread (so: no
+    /// allocation, lock or blocking call): input frames the card missed so
+    /// far, and whether no program is using the card. By default neither.
+    fn health(&self) -> CardHealth {
+        CardHealth::default()
+    }
+}
+
+/// What a card says of itself once a pass ([`CardIo::health`]).
+#[non_exhaustive]
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub struct CardHealth {
+    /// Input frames the card missed so far (it read them before they were
+    /// written).
+    pub input_missing: u64,
+    /// No program is using the card: its clock is not moving.
+    pub idle: bool,
+}
+
+impl CardHealth {
+    /// `input_missing` frames missed so far; `idle` when no program is
+    /// using the card.
+    pub fn new(input_missing: u64, idle: bool) -> CardHealth {
+        CardHealth {
+            input_missing,
+            idle,
+        }
+    }
+}
+
+/// A card that can be attached again after it changed ([`Stale`]): the
+/// one method of a card's real-time side that is called off real-time
+/// scheduling, by the engine's thread, and may block.
+pub trait Reattach {
+    /// Attaches again; gives the counts, or why not. Tried again every
+    /// 100 ms while it answers [`Reattached::Unavailable`].
+    fn reattach(&mut self) -> Reattached;
+}
+
+/// What attaching again to a card that changed gave.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reattached {
+    /// Attached again, with these (inputs, outputs).
+    Counts(usize, usize),
+    /// Another program owns the card now: this process, if the card knows
+    /// it. A card with no single owner never answers this.
+    Busy(Option<u32>),
+    /// Not reachable for now (the sound server restarting, say): tried
+    /// again shortly.
+    Unavailable,
 }
 
 /// The card changed under its owner (its channels, a Core Audio restart,

@@ -101,15 +101,17 @@
 
 #[cfg(target_os = "macos")]
 mod bridge;
-// Everything below is built on every system, for the cards of other systems
-// to come; until then only the macOS bridge uses most of it, so elsewhere
-// what it alone uses is not warned of as unused. These allows must go when a
-// card of another system uses these modules: from then on, dead code there
-// is dead.
+// Everything below but `mac` is built on every system, for the cards of
+// other systems to come; until then only the macOS bridge uses most of it,
+// so elsewhere what it alone uses is not warned of as unused. These allows
+// must go when a card of another system uses these modules (the bridge made
+// generic over the card): from then on, dead code there is dead.
 #[cfg(any(test, feature = "test-support"))]
 mod for_tests;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub mod line;
+#[cfg(target_os = "macos")]
+mod mac;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod main_thread;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
