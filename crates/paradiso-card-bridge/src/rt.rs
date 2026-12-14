@@ -331,6 +331,12 @@ pub(crate) struct Shared {
     /// The card's clock is not moving: on a plug-in without the idle ticker,
     /// no program is using it ([`CardHealth::idle`](crate::line::CardHealth::idle)).
     pub(crate) card_idle: AtomicBool,
+    /// Something runs the card's cycles
+    /// ([`CardHealth::driven`](crate::line::CardHealth::driven)).
+    pub(crate) card_driven: AtomicBool,
+    /// The card's cycles unfinished so far
+    /// ([`CardHealth::unfinished`](crate::line::CardHealth::unfinished)).
+    pub(crate) card_unfinished: AtomicU64,
     /// Each receive slot's loudest sample put on the card, as f32 bits.
     pub(crate) receive_peaks: Vec<AtomicU32>,
     /// Each send slot's counters.
@@ -386,6 +392,8 @@ impl Shared {
             too_wide: AtomicU64::new(0),
             waiting_for_card: AtomicBool::new(false),
             card_idle: AtomicBool::new(false),
+            card_driven: AtomicBool::new(true),
+            card_unfinished: AtomicU64::new(0),
             receive_peaks: (0..capacity.feeds).map(|_| AtomicU32::new(0)).collect(),
             sends: (0..capacity.sends)
                 .map(|_| SendCounters::default())
@@ -533,10 +541,13 @@ pub(crate) struct Engine<C: CardIo, S = SendSlot> {
     /// The next card output frame to read.
     next_out: Option<u64>,
     /// The card's input lead and output lag ([`CardIo::input_lead`],
-    /// [`CardIo::output_lag`]), read when the engine is built and again
-    /// after the card is attached again: never on a tick.
+    /// [`CardIo::output_lag`]), read when the engine is built, after the
+    /// card is attached again, and in a pass that finds a new
+    /// [`CardIo::timing_epoch`].
     input_lead: u32,
     output_lag: u32,
+    /// The card's timing epoch they were read at.
+    timing_epoch: u32,
     /// The most channels a side of the card has: what the buffers below
     /// are sized for, and the most written or read.
     most_channels: usize,
@@ -579,6 +590,7 @@ impl<C: CardIo, S> Engine<C, S> {
             });
         }
         let (input_lead, output_lag) = (card.input_lead(), card.output_lag());
+        let timing_epoch = card.timing_epoch();
         shared.output_lag.store(output_lag, Ordering::Relaxed);
         Ok(Engine {
             card,
@@ -598,6 +610,7 @@ impl<C: CardIo, S> Engine<C, S> {
             next_out: None,
             input_lead,
             output_lag,
+            timing_epoch,
             most_channels,
             block: vec![0.0; MAX_BLOCK * most_channels],
             scratch: vec![0.0; MAX_BLOCK * most_channels],
@@ -817,6 +830,11 @@ impl<C: CardIo, S> Engine<C, S> {
     /// outputs.
     pub(crate) fn tick(&mut self, now: i64) -> Result<(), Stale> {
         self.card.tick(now.max(0) as u64);
+        let epoch = self.card.timing_epoch();
+        if epoch != self.timing_epoch {
+            self.timing_epoch = epoch;
+            self.take_timing();
+        }
         if let Some(slept) = self.slept() {
             self.resumed(slept);
         }
@@ -937,6 +955,16 @@ impl<C: CardIo, S> Engine<C, S> {
         self.line.unlock();
         self.next_in = None;
         self.next_out = None;
+        self.timing_epoch = self.card.timing_epoch();
+        self.take_timing();
+    }
+
+    /// Reads the card's lead and lag afresh. On a pass (a new timing
+    /// epoch) nothing else changes: the line stays as it is, the input is
+    /// written on from where it was, up to the new lead, and the output
+    /// read from the new lag, back where a longer one puts it
+    /// ([`CardIo::timing_epoch`]).
+    fn take_timing(&mut self) {
         self.input_lead = self.card.input_lead();
         self.output_lag = self.card.output_lag();
         self.shared
@@ -1257,6 +1285,10 @@ fn run_engine_on<C: CardIo + Reattach, S: Sending>(
             .store(health.input_missing, Ordering::Relaxed);
         shared.set_channels(engine.card.channels());
         shared.card_idle.store(health.idle, Ordering::Relaxed);
+        shared.card_driven.store(health.driven, Ordering::Relaxed);
+        shared
+            .card_unfinished
+            .store(health.unfinished, Ordering::Relaxed);
     }
     leave_real_time();
     for send in &mut engine.sends {
@@ -1438,6 +1470,8 @@ mod tests {
         read_samples: Vec<usize>,
         /// What it says of its health.
         health: CardHealth,
+        /// Its timing epoch ([`CardIo::timing_epoch`]).
+        epoch: u32,
     }
 
     /// The Mac card's input lead and output lag, the fake card's by default
@@ -1468,6 +1502,7 @@ mod tests {
                     tick_times: Vec::new(),
                     read_samples: Vec::new(),
                     health: CardHealth::default(),
+                    epoch: 0,
                 }),
             }
         }
@@ -1490,6 +1525,14 @@ mod tests {
 
         fn set_health(&self, health: CardHealth) {
             self.state.borrow_mut().health = health;
+        }
+
+        /// The card's timing changes while it runs: a new input lead and
+        /// output lag, and a new timing epoch.
+        fn retime(&self, lead: u32, lag: u32) {
+            let mut state = self.state.borrow_mut();
+            state.delays = (lead, lag);
+            state.epoch = state.epoch.wrapping_add(1);
         }
 
         /// The card takes new counts: it is stale until attached again.
@@ -1537,6 +1580,9 @@ mod tests {
         }
         fn health(&self) -> CardHealth {
             self.state.borrow().health
+        }
+        fn timing_epoch(&self) -> u32 {
+            self.state.borrow().epoch
         }
         fn write_input(&self, frame: u64, samples: &[f32]) -> Result<(), Stale> {
             if self.state.borrow().resized.is_some() {
@@ -3030,6 +3076,156 @@ mod tests {
         assert_eq!(engine.card.ticks(), 10);
         assert_eq!(shared.input_missing.load(Ordering::Relaxed), 0);
         assert!(!shared.card_idle.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn the_run_loop_shows_whether_the_card_is_driven_and_its_unfinished_cycles() {
+        let capacity = Capacity::new(1, 1).unwrap();
+        let shared = Arc::new(Shared::new(capacity));
+        // Nothing has been read yet: driven, nothing unfinished.
+        assert!(shared.card_driven.load(Ordering::Relaxed));
+        assert_eq!(shared.card_unfinished.load(Ordering::Relaxed), 0);
+        let card = FakeCard::new(6, 4);
+        card.set_health(
+            CardHealth::new(5, false)
+                .with_driven(false)
+                .with_unfinished(9),
+        );
+        let engine: Engine<_, SendSlot> =
+            Engine::new(card, Clock::None, capacity, shared.clone(), MAC_MOST).unwrap();
+        let (_to_engine, commands) = sync_channel(4);
+        let (back, _returned) = sync_channel(16);
+        let back = HandBack::new(back, capacity);
+        let time = StopAfter {
+            clock: Cell::new(START),
+            waits: Cell::new(0),
+            passes: 3,
+            shared: shared.clone(),
+        };
+        let engine = run_engine_on(engine, Vec::new(), commands, back, &time);
+        assert!(!shared.card_driven.load(Ordering::Relaxed));
+        assert_eq!(shared.card_unfinished.load(Ordering::Relaxed), 9);
+        assert_eq!(shared.input_missing.load(Ordering::Relaxed), 5);
+        // Driven again.
+        engine
+            .card
+            .set_health(CardHealth::new(5, false).with_unfinished(9));
+        shared.stop.store(false, Ordering::Relaxed);
+        time.waits.set(0);
+        let (_to_engine, commands) = sync_channel(4);
+        let (back, _returned) = sync_channel(16);
+        let back = HandBack::new(back, capacity);
+        run_engine_on(engine, Vec::new(), commands, back, &time);
+        assert!(shared.card_driven.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_new_timing_epoch_takes_the_lead_and_lag_afresh_without_a_resync_or_a_reattach() {
+        let model = model(10e-6);
+        let capacity = Capacity { feeds: 1, sends: 1 };
+        let mut bench: Bench = Bench::on(FakeCard::new(6, 4), Clock::Fixed(model), capacity);
+        let (writer, reader) = ring(2, 48_000);
+        let mut sender = Sender::new(writer, MEDIA);
+        // A feed that asks to be read nearer than the card allows: it is
+        // read at the card's least delay, its lead and two packets.
+        bench.command(ToEngine::Feed {
+            slot: 0,
+            feed: InputFeed::span(0, 2, reader, MEDIA, 0),
+        });
+        bench.settle(Some((&mut sender, &model)));
+        bench.run(50, Some((&mut sender, &model)));
+        // The input written up to, and the output read up to, from the
+        // card's present, after one pass.
+        let edges = |bench: &mut Bench, sender: &mut Sender| {
+            bench.engine.card.take_writes();
+            bench.engine.card.take_reads();
+            bench.run(1, Some((sender, &model)));
+            let present = bench.engine.card.frame_at(bench.now).floor() as u64;
+            let (first, samples) = bench.engine.card.take_writes().pop().unwrap();
+            let (read, frames) = bench.engine.card.take_reads().pop().unwrap();
+            (
+                first + (samples.len() / 6) as u64 - present,
+                present - (read + frames as u64),
+            )
+        };
+        assert_eq!(edges(&mut bench, &mut sender), (144, 48));
+        // Lead and lag that change with no new epoch are not read on a tick.
+        bench.engine.card.state.borrow_mut().delays = (480, 240);
+        assert_eq!(edges(&mut bench, &mut sender), (144, 48));
+        bench.engine.card.state.borrow_mut().delays = (144, 48);
+
+        // A longer cycle: a new epoch, read in the next pass. The line
+        // stays locked, the card is not attached again, and no frame is
+        // written twice.
+        bench.run(1, Some((&mut sender, &model)));
+        let written = assert_forward(&bench.engine.card.take_writes(), 6, None);
+        bench.engine.card.retime(480, 240);
+        bench.run(1, Some((&mut sender, &model)));
+        assert_eq!(bench.shared.line_state.load(Ordering::Relaxed), 2);
+        assert_eq!(bench.shared.resyncs.load(Ordering::Relaxed), 0);
+        assert_eq!(bench.shared.reattaches.load(Ordering::Relaxed), 0);
+        assert_eq!(bench.shared.output_lag.load(Ordering::Relaxed), 240);
+        let writes = bench.engine.card.take_writes();
+        assert_forward(&writes, 6, Some(written));
+        assert_eq!(edges(&mut bench, &mut sender), (480, 240));
+        // Heard at the new least delay, 480 + 96 frames behind.
+        bench.run(20, Some((&mut sender, &model)));
+        for (first, samples) in &bench.engine.card.take_writes() {
+            for (i, row) in samples.as_chunks::<6>().0.iter().enumerate() {
+                let card_frame = *first + i as u64;
+                let media_frame = bench.engine.line.media_frame(card_frame as i64).unwrap();
+                let ts = MEDIA.timestamp(media_frame).wrapping_sub(576);
+                let want = [value(ts, 0), value(ts, 1), 0.0, 0.0, 0.0, 0.0];
+                assert_eq!(*row, want, "card frame {card_frame}");
+            }
+        }
+        // A packet carries the card's output from the new lag and two
+        // packets before its timestamp, exactly.
+        let frame = MEDIA.frame(model.ptp_ns(bench.now)) - 48;
+        let mut samples = vec![9.0f32; FRAMES_PER_PACKET as usize * 2];
+        let silent = bench.shared.sends[0].silent.load(Ordering::Relaxed);
+        let mut cut = bench.engine.cut(&[1, 2], &bench.shared.sends[0]);
+        let taken = cut.fill(frame, &model, &MEDIA, &mut samples);
+        assert_eq!(taken, frame - 336);
+        let card_frame = bench.engine.line.card_frame(taken).unwrap() as u64;
+        for (i, row) in samples.as_chunks::<2>().0.iter().enumerate() {
+            let f = card_frame + i as u64;
+            assert_eq!(*row, [output(f, 1), output(f, 2)], "card frame {f}");
+        }
+        assert_eq!(bench.shared.sends[0].silent.load(Ordering::Relaxed), silent);
+
+        // Back to the shorter cycle: taken in the next pass, nothing
+        // written twice, still locked.
+        bench.run(1, Some((&mut sender, &model)));
+        let written = assert_forward(&bench.engine.card.take_writes(), 6, None);
+        bench.engine.card.retime(144, 48);
+        bench.run(1, Some((&mut sender, &model)));
+        assert_forward(&bench.engine.card.take_writes(), 6, Some(written));
+        bench.run(10, Some((&mut sender, &model)));
+        assert_eq!(edges(&mut bench, &mut sender), (144, 48));
+        assert_eq!(bench.shared.line_state.load(Ordering::Relaxed), 2);
+        assert_eq!(bench.shared.resyncs.load(Ordering::Relaxed), 0);
+        assert_eq!(bench.shared.reattaches.load(Ordering::Relaxed), 0);
+        assert_eq!(bench.shared.output_lag.load(Ordering::Relaxed), 48);
+    }
+
+    #[test]
+    fn a_card_attached_again_has_its_timing_epoch_taken_with_its_lead_and_lag() {
+        // An epoch that changed with a reattach is not a second change.
+        let model = model(0.0);
+        let capacity = Capacity { feeds: 0, sends: 1 };
+        let mut bench: Bench<FakeSend> =
+            Bench::on(FakeCard::new(6, 4), Clock::Fixed(model), capacity);
+        settle_reattaching(&mut bench, &mut [], &model);
+        bench.engine.card.retime(480, 240);
+        bench.engine.card.resize(6, 4);
+        assert_eq!(run_reattaching(&mut bench, 1, &mut [], &model), None);
+        assert_eq!(bench.shared.reattaches.load(Ordering::Relaxed), 1);
+        assert_eq!(bench.engine.timing_epoch, 1);
+        assert_eq!(
+            (bench.engine.input_lead, bench.engine.output_lag),
+            (480, 240)
+        );
     }
 
     /// A test's clock: sleeping moves it on.

@@ -348,6 +348,11 @@ pub enum Told {
         /// The feed's name.
         name: String,
     },
+    /// The card says this is wrong with it, in its words
+    /// ([`CardHost::trouble`](crate::CardHost::trouble)): told when it says
+    /// something other than what was shown, not again while it says the
+    /// same. The bridge runs on.
+    CardTrouble(String),
 }
 
 /// Where the sends are in being reopened under PTP.
@@ -649,6 +654,7 @@ impl<N: Network> Main<N> {
                 drop(send);
                 if let Some(at) = self.withdrawing.iter().position(|(was, _)| *was == slot) {
                     self.withdrawing.remove(at);
+                    self.relabel_withdrawn();
                 }
             }
             Returned::Sends(old) => {
@@ -657,6 +663,21 @@ impl<N: Network> Main<N> {
                 }
             }
             Returned::Feed(_) | Returned::Clock(_) => {}
+        }
+    }
+
+    /// A send held for a withdrawal that has ended waits for nothing but
+    /// the clock from now on (it opens at the next look if there is one).
+    fn relabel_withdrawn(&mut self) {
+        for slot in 0..self.sends.len() {
+            let Some(host) = &self.sends[slot] else {
+                continue;
+            };
+            let ended = matches!(host.waiting, Some(Waiting::Withdrawal { .. }))
+                && self.held_by(&host.spec).is_none();
+            if let (true, Some(host)) = (ended, &mut self.sends[slot]) {
+                host.waiting = Some(Waiting::Clock);
+            }
         }
     }
 
@@ -2489,6 +2510,52 @@ mod tests {
         assert!(a.description.is_some() && a.waiting.is_none());
         assert_eq!(b.main.reopen, Reopen::No);
         assert_eq!(b.main.take_told(), [Told::SendsReopened]);
+    }
+
+    #[test]
+    fn a_send_held_for_a_withdrawal_that_ends_with_no_clock_says_it_waits_for_the_clock() {
+        let net = FakeNet {
+            ptp: ptp(true, 1_000.0),
+            ..FakeNet::default()
+        };
+        let capacity = Capacity { feeds: 0, sends: 2 };
+        let mut b = host_bench(net, CardClock::Ptp, capacity);
+        let first = b.main.add_send(send_of("A", &[0, 1])).unwrap();
+        b.main.remove_send(first).unwrap();
+        // A of the same stream again: held until the first is withdrawn.
+        b.main.add_send(send_of("A", &[0, 1])).unwrap();
+        let waiting = |b: &Bench| {
+            b.main
+                .sends
+                .iter()
+                .flatten()
+                .next()
+                .unwrap()
+                .waiting
+                .clone()
+        };
+        assert_eq!(waiting(&b), Some(Waiting::Withdrawal { of: "A".into() }));
+        // The lock is lost; then the first send comes back and is withdrawn.
+        b.main.net.ptp = ptp(false, 0.0);
+        b.pass(T0);
+        assert_eq!(waiting(&b), Some(Waiting::Withdrawal { of: "A".into() }));
+        let handed_back = Returned::Send {
+            slot: 0,
+            send: FakeSend {
+                left_announced: Rc::default(),
+                withdrawn: Rc::default(),
+                primed: false,
+            },
+            why: LetGo::Removed,
+        };
+        b.back.send(handed_back).unwrap();
+        b.pass(T0 + S);
+        // Nothing holds it now but the clock.
+        assert_eq!(waiting(&b), Some(Waiting::Clock));
+        // Locked again: it opens.
+        b.main.net.ptp = ptp(true, 1_000.0);
+        b.pass(T0 + 2 * S);
+        assert_eq!(waiting(&b), None);
     }
 
     #[test]

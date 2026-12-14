@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use paradiso::net::local_now_ns;
 
 use crate::host::{CardError, CardHost, OwnError};
-use crate::line::{CardIo, Reattach, Reattached, Stale};
+use crate::line::{CardHealth, CardIo, Reattach, Reattached, Stale};
 
 /// The most input writes [`FakeCardHandle::written_inputs`] keeps (the
 /// latest); about a second of the engine's.
@@ -52,6 +52,11 @@ struct State {
     origin: i64,
     /// The line it follows once one is published: (local ns, frame, ratio).
     line: Option<(i64, f64, f64)>,
+    /// (input lead, output lag), and the timing epoch they came with.
+    timing: (u32, u32),
+    epoch: u32,
+    health: CardHealth,
+    trouble: Option<CardError>,
 }
 
 struct Shared {
@@ -178,6 +183,10 @@ impl FakeCardHandle {
                 play: None,
                 origin: local_now_ns(),
                 line: None,
+                timing: (144, 48),
+                epoch: 0,
+                health: CardHealth::default(),
+                trouble: None,
             }),
             host_dropped: AtomicBool::new(false),
             io_dropped: AtomicBool::new(false),
@@ -261,6 +270,11 @@ impl CardHost for FakeHost {
         Ok(())
     }
 
+    /// What [`FakeCardHandle::set_trouble`] set last.
+    fn trouble(&mut self) -> Option<CardError> {
+        self.shared.state().trouble.clone()
+    }
+
     /// Once; a second call is refused.
     fn io(&mut self) -> Result<FakeIo, CardError> {
         let mut state = self.shared.state();
@@ -297,12 +311,25 @@ impl CardIo for FakeIo {
         self.shared.state().attached
     }
 
+    /// 144 frames, until [`FakeCardHandle::set_timing`].
     fn input_lead(&self) -> u32 {
-        144
+        self.shared.state().timing.0
     }
 
+    /// 48 frames, until [`FakeCardHandle::set_timing`].
     fn output_lag(&self) -> u32 {
-        48
+        self.shared.state().timing.1
+    }
+
+    /// 0, and one more at each [`FakeCardHandle::set_timing`].
+    fn timing_epoch(&self) -> u32 {
+        self.shared.state().epoch
+    }
+
+    /// What [`FakeCardHandle::set_health`] set last (by default
+    /// [`CardHealth::default`]).
+    fn health(&self) -> CardHealth {
+        self.shared.state().health
     }
 
     fn frame_at(&self, local_ns: i64) -> f64 {
@@ -437,6 +464,28 @@ impl FakeCardHandle {
     /// again). Each is still recorded ([`FakeCardHandle::resizes_asked`]).
     pub fn refuse_resizes(&self, refusal: Option<CardError>) {
         self.state().refuse_resizes = refusal;
+    }
+
+    /// The card's timing changes while it runs (as a cycle the system
+    /// lengthens or shortens): its real-time side has input lead `lead`
+    /// and output lag `lag` from now on, and a new timing epoch
+    /// ([`CardIo::timing_epoch`]).
+    pub fn set_timing(&self, lead: u32, lag: u32) {
+        let mut state = self.state();
+        state.timing = (lead, lag);
+        state.epoch = state.epoch.wrapping_add(1);
+    }
+
+    /// What the card says is wrong with it from now on
+    /// ([`CardHost::trouble`]); none: nothing.
+    pub fn set_trouble(&self, trouble: Option<CardError>) {
+        self.state().trouble = trouble;
+    }
+
+    /// What its real-time side says of its health from now on
+    /// ([`CardIo::health`]).
+    pub fn set_health(&self, health: CardHealth) {
+        self.state().health = health;
     }
 
     /// [`FakeHost::own`] gives `refusal` while the card is prepared.

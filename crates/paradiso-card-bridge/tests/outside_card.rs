@@ -150,3 +150,36 @@ fn a_card_outside_the_crate_can_give_every_answer_a_card_must() {
     let _ = Bridge::<OutsideCard>::own;
     assert!(Bridge::<OutsideCard>::own().is_err());
 }
+
+#[test]
+fn a_card_outside_says_how_it_is_driven_and_keeps_the_defaults_it_does_not_change() {
+    // What a card that drives another system's graph says of itself.
+    let health = CardHealth::new(3, false)
+        .with_driven(false)
+        .with_unfinished(2);
+    assert_eq!(
+        (
+            health.input_missing,
+            health.idle,
+            health.driven,
+            health.unfinished
+        ),
+        (3, false, false, 2)
+    );
+    // A card that says nothing of it is driven and finishes its cycles.
+    let plain = CardHealth::new(3, true);
+    assert!(plain.driven);
+    assert_eq!(plain.unfinished, 0);
+    assert_eq!(CardHealth::default(), CardHealth::new(0, false));
+    // The defaults of the methods a card need not write.
+    let io = OutsideIo {
+        channels: (2, 2),
+        reattached: Reattached::Unavailable,
+    };
+    assert_eq!(io.timing_epoch(), 0);
+    let mut card = OutsideCard {
+        channels: (2, 2),
+        answer: Ok(()),
+    };
+    assert_eq!(card.trouble(), None);
+}

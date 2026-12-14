@@ -240,8 +240,9 @@ pub struct SendSpec {
     /// the name of another send of the bridge.
     pub name: String,
     /// The multicast address (IPv4 multicast only, for now); by default
-    /// one settled by the sender's address and the name. With the port, not the group and port of
-    /// another send of the bridge (as asked, or by default).
+    /// one settled by the sender's address and the name. With the port,
+    /// not the group and port of another send of the bridge (as asked, or
+    /// by default).
     pub destination: Option<Ipv4Addr>,
     /// The UDP port: not 0.
     pub port: u16,
@@ -389,6 +390,16 @@ pub struct BridgeState {
     /// Input frames the card found unwritten when it read them, since the
     /// start (the card's own count).
     pub input_missing: u64,
+    /// Something runs the card's cycles: false when the card knows nothing
+    /// does ([`CardHealth::driven`](crate::line::CardHealth::driven)).
+    pub card_driven: bool,
+    /// The card's cycles that had not finished when the next began, since
+    /// the start ([`CardHealth::unfinished`](crate::line::CardHealth::unfinished)).
+    pub card_unfinished: u64,
+    /// What the card says is wrong with it now, in its words
+    /// ([`CardHost::trouble`](crate::CardHost::trouble)); none once it says
+    /// nothing is.
+    pub card_trouble: Option<String>,
     /// The least input lead, in frames, since the state was last taken.
     pub lead_frames: Option<i64>,
     /// Each feed.
@@ -415,6 +426,9 @@ impl Default for BridgeState {
             clock: ClockState::None,
             resyncs: 0,
             input_missing: 0,
+            card_driven: true,
+            card_unfinished: 0,
+            card_trouble: None,
             lead_frames: None,
             feeds: Vec::new(),
             sends: Vec::new(),

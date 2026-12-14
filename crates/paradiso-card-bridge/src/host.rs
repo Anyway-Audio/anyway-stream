@@ -71,8 +71,23 @@ pub trait CardHost: Sized + Send + 'static {
     /// start (every 100 ms today), for cards whose claim can go stale. Once
     /// started, the real-time side keeps the claim alive. By default nothing.
     fn beat(&self) {}
-    /// Hands the real-time side to the engine's thread. Called once, at start.
+    /// Hands the real-time side to the engine's thread. Called once, at
+    /// start. (A card whose system objects can be made again while it runs
+    /// hands it no raw handle to them without a fence: see [`CardIo`].)
     fn io(&mut self) -> Result<Self::Io, CardError>;
+    /// What is wrong with the card now, if anything, in its words: a
+    /// trouble the real-time side cannot say (its server gone, a format
+    /// refused, its node removed by a user). Called by the bridge's main
+    /// thread once a pass of its own after start (every 50 ms), so it must
+    /// return at once. A trouble is shown in the state
+    /// ([`BridgeState::card_trouble`](crate::BridgeState::card_trouble),
+    /// cleared when this next gives `None`) and told as an event
+    /// ([`Told::CardTrouble`](crate::Told::CardTrouble)) when it is not
+    /// what was shown already, never once a pass; the bridge runs on. By
+    /// default none.
+    fn trouble(&mut self) -> Option<CardError> {
+        None
+    }
 }
 
 /// Why [`CardHost::own`] could not take the card.

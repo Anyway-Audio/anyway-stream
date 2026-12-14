@@ -85,6 +85,7 @@ pub fn told_words(told: &Told) -> String {
         ),
         Told::PacketsAgain { name, .. } => format!("\"{name}\": packets are arriving again."),
         Told::FollowsStream { name, .. } => format!("The card follows the clock of \"{name}\"."),
+        Told::CardTrouble(words) => format!("The card reports trouble: {words}."),
         other => format!("The bridge told: {other:?}."),
     }
 }
@@ -271,6 +272,12 @@ pub struct CardLine {
     pub feeds_too_wide: u64,
     /// The card changed and is not reachable yet.
     pub waiting_for_card: bool,
+    /// Something runs the card's cycles (false only for a card that knows
+    /// nothing does: never the Mac's).
+    pub driven: bool,
+    /// The card's cycles that had not finished when the next began, since
+    /// it started (0 on the Mac's card).
+    pub unfinished: u64,
 }
 
 /// One stream's part.
@@ -331,6 +338,17 @@ pub fn status_line(card: &CardLine, streams: &[StreamLine]) -> String {
         line.push_str(&format!(
             ", {} feed reads too wide to make",
             card.feeds_too_wide
+        ));
+    }
+    // Only for a card that says so (never the Mac's): its line is as it was.
+    if !card.driven {
+        line.push_str(", not driven (nothing runs its cycles)");
+    }
+    if card.unfinished > 0 {
+        line.push_str(&format!(
+            ", {} cycle{} unfinished",
+            card.unfinished,
+            if card.unfinished == 1 { "" } else { "s" }
         ));
     }
     for stream in streams {
@@ -500,6 +518,8 @@ impl Streams {
             lead_frames: state.lead_frames,
             feeds_too_wide: state.feeds_too_wide,
             waiting_for_card: state.waiting_for_card,
+            driven: state.card_driven,
+            unfinished: state.card_unfinished,
         };
         let mut streams = Vec::new();
         for feed in &mut self.feeds {
@@ -587,6 +607,8 @@ mod tests {
             lead_frames: None,
             feeds_too_wide: 0,
             waiting_for_card: false,
+            driven: true,
+            unfinished: 0,
         };
         let streams = [StreamLine {
             name: "A".into(),
@@ -772,7 +794,46 @@ mod tests {
             lead_frames: Some(144),
             feeds_too_wide: 0,
             waiting_for_card: false,
+            driven: true,
+            unfinished: 0,
         }
+    }
+
+    #[test]
+    fn the_status_line_says_a_card_not_driven_or_with_cycles_unfinished_and_else_nothing() {
+        let mut line = card(ClockLine::FreeRunning);
+        let plain = status_line(&line, &[]);
+        assert!(!plain.contains("driven"), "{plain}");
+        assert!(!plain.contains("unfinished"), "{plain}");
+        line.driven = false;
+        assert_eq!(
+            status_line(&line, &[]),
+            "free-running | resyncs 0 | card: input frames missing 12, lead 144 frames, \
+             not driven (nothing runs its cycles)"
+        );
+        line.driven = true;
+        line.unfinished = 7;
+        let text = status_line(&line, &[]);
+        assert!(
+            text.ends_with("lead 144 frames, 7 cycles unfinished"),
+            "{text}"
+        );
+        line.unfinished = 1;
+        let text = status_line(&line, &[]);
+        assert!(text.ends_with(", 1 cycle unfinished"), "{text}");
+        // Said while the card is away too.
+        line.waiting_for_card = true;
+        line.driven = false;
+        let text = status_line(&line, &[]);
+        assert!(text.contains("not driven"), "{text}");
+    }
+
+    #[test]
+    fn a_cards_trouble_is_said_in_its_words() {
+        assert_eq!(
+            told_words(&Told::CardTrouble("the sound server is gone".into())),
+            "The card reports trouble: the sound server is gone."
+        );
     }
 
     #[test]

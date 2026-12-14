@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use crate::host::CardHost;
 use crate::line::CardIo;
 use crate::main_thread::{
-    lock_wait, ptp_to_start, start_clock, wait_for_lock, Main, Network, Session, Waited,
+    lock_wait, ptp_to_start, start_clock, wait_for_lock, Main, Network, Session, Told, Waited,
 };
 use crate::rt::{
     queue_sizes, run_engine, send_behind, take_peak, Clock, Engine, HandBack, Returned, SendSlot,
@@ -511,6 +511,7 @@ impl<H: CardHost> Owned<H> {
             settle: SettleTimer::default(),
             stale_told: false,
             reattaches: 0,
+            card_trouble: None,
             engine: engine.clone(),
         };
         // Handed over once the thread is there, so that a thread that could
@@ -960,6 +961,8 @@ struct MainThread<H: CardHost, N: Network = HostNet> {
     stale_told: bool,
     /// The reattaches told.
     reattaches: u64,
+    /// What the card said last was wrong with it ([`CardHost::trouble`]).
+    card_trouble: Option<String>,
     engine: EngineThread,
 }
 
@@ -1009,6 +1012,7 @@ impl<H: CardHost, N: Network> MainThread<H, N> {
     /// itself, told once).
     fn pass(&mut self, now: i64) -> bool {
         self.read_card();
+        self.ask_trouble();
         self.main.housekeeping(&self.returned, now);
         for slot in 0..self.main.receives.len() {
             self.main.look_after(slot, now);
@@ -1025,6 +1029,18 @@ impl<H: CardHost, N: Network> MainThread<H, N> {
         lock_engine(&self.engine)
             .as_ref()
             .is_none_or(|engine| engine.is_finished())
+    }
+
+    /// Asks the card what is wrong with it: shown until it says nothing is,
+    /// and told when it is not what was shown already.
+    fn ask_trouble(&mut self) {
+        let trouble = self.host.trouble().map(|trouble| trouble.to_string());
+        if trouble != self.card_trouble {
+            if let Some(words) = &trouble {
+                self.main.to_tell.push(Told::CardTrouble(words.clone()));
+            }
+            self.card_trouble = trouble;
+        }
     }
 
     /// Asks the card for `to` (inputs, outputs), if given, and waits (up
@@ -1247,7 +1263,10 @@ impl<H: CardHost, N: Network> MainThread<H, N> {
                 continue;
             };
             let open = host.description.is_some();
-            debug_assert_eq!(open, host.waiting.is_none(), "{:?}", host.waiting);
+            // In the crate's own tests only: a host's debug build must not
+            // stop the bridge over a label.
+            #[cfg(test)]
+            assert_eq!(open, host.waiting.is_none(), "{:?}", host.waiting);
             let count = |read: fn(&crate::rt::SendCounters) -> u64| match counters {
                 Some(counters) if open => read(counters),
                 _ => 0,
@@ -1306,6 +1325,9 @@ impl<H: CardHost, N: Network> MainThread<H, N> {
             clock,
             resyncs: shared.resyncs.load(Ordering::Relaxed),
             input_missing: shared.input_missing.load(Ordering::Relaxed),
+            card_driven: shared.card_driven.load(Ordering::Relaxed),
+            card_unfinished: shared.card_unfinished.load(Ordering::Relaxed),
+            card_trouble: self.card_trouble.clone(),
             lead_frames,
             feeds,
             sends,
@@ -1353,9 +1375,9 @@ mod tests {
 
     use crate::fake::{stream, FakeCardHandle, FakeHost, FakeNet, FakeSend};
     use crate::host::{CardError, OwnError};
-    use crate::line::Reattached;
+    use crate::line::{CardHealth, Reattached};
     use crate::rt::{Capacity, ToEngine};
-    use crate::state::Waiting;
+    use crate::state::{ClockState, Waiting};
 
     /// A fake card of `channels`, at most `most` a side, and the handle on
     /// it. (Its size is set as another program would set it: no resize is
@@ -1470,6 +1492,7 @@ mod tests {
             settle: SettleTimer::default(),
             stale_told: false,
             reattaches: 0,
+            card_trouble: None,
             engine: Arc::new(Mutex::new(None)),
         };
         (thread, requests)
@@ -1954,6 +1977,30 @@ mod tests {
     }
 
     #[test]
+    fn a_config_whose_capacity_was_set_past_the_bound_is_refused_by_its_check() {
+        let interface = Ipv4Addr::new(192, 0, 2, 1);
+        let mut config =
+            BridgeConfig::new(interface, ClockPolicy::Mac, Capacity::new(2, 2).unwrap());
+        config.capacity.feeds = Capacity::MOST_EACH + 1;
+        assert_eq!(
+            config.check(),
+            Err(BridgeError::Spec(
+                "room for 257 feeds asked: the bridge has room for at most 256".into()
+            ))
+        );
+        config.capacity.feeds = Capacity::MOST_EACH;
+        config.capacity.sends = Capacity::MOST_EACH + 1;
+        assert_eq!(
+            config.check(),
+            Err(BridgeError::Spec(
+                "room for 257 sends asked: the bridge has room for at most 256".into()
+            ))
+        );
+        config.capacity.sends = Capacity::MOST_EACH;
+        assert_eq!(config.check(), Ok(()));
+    }
+
+    #[test]
     fn a_start_on_an_interface_address_not_on_this_machine_is_refused() {
         // A documentation address: on no machine.
         let away = Ipv4Addr::new(192, 0, 2, 123);
@@ -2115,6 +2162,107 @@ mod tests {
         let id = bridge.add_send(SendSpec::new("Desk", vec![0, 1])).unwrap();
         let described = bridge.send_description(id).expect("opened at once");
         assert_eq!(described.origin, interface);
+        assert_eq!(bridge.stop(), Ok(()));
+    }
+
+    /// The card troubles told among `events`, in order.
+    fn troubles(events: &[Event]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Told(Told::CardTrouble(words)) => Some(words.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_cards_trouble_is_shown_told_once_cleared_and_the_bridge_runs_on() {
+        let (host, card) = FakeHost::new();
+        let bridge = started(Owned::new(host), FakeNet::new(&card));
+        let mut events = Vec::new();
+        assert_eq!(bridge.state().card_trouble, None);
+        card.set_trouble(Some(CardError::other("the sound server is gone")));
+        wait_until("the trouble shown", || {
+            bridge.state().card_trouble.as_deref() == Some("the sound server is gone")
+        });
+        // The main thread passes every 50 ms: a dozen passes see it, and
+        // it is told once.
+        std::thread::sleep(Duration::from_millis(600));
+        events.extend(bridge.events());
+        assert_eq!(troubles(&events), ["the sound server is gone"]);
+        // Another: told too.
+        card.set_trouble(Some(CardError::refused("no format the server takes")));
+        wait_until("the new trouble shown", || {
+            bridge.state().card_trouble.as_deref() == Some("no format the server takes")
+        });
+        // Gone: cleared, and nothing told for it.
+        card.set_trouble(None);
+        wait_until("the trouble cleared", || {
+            bridge.state().card_trouble.is_none()
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        events.extend(bridge.events());
+        assert_eq!(
+            troubles(&events),
+            ["the sound server is gone", "no format the server takes"]
+        );
+        // Back after a clear: a trouble again, told again.
+        card.set_trouble(Some(CardError::other("the sound server is gone")));
+        wait_until("the trouble shown again", || {
+            bridge.state().card_trouble.is_some()
+        });
+        events.extend(bridge.events());
+        assert_eq!(troubles(&events).len(), 3);
+        assert_eq!(bridge.state().stopped, None);
+        assert_eq!(bridge.stop(), Ok(()));
+    }
+
+    #[test]
+    fn a_cards_new_timing_reaches_the_engine_with_no_resync_and_no_reattach() {
+        let (host, card) = FakeHost::new();
+        let bridge = started(Owned::new(host), FakeNet::new(&card));
+        let locked = |bridge: &Bridge<FakeHost>| matches!(bridge.state().clock, ClockState::Mac);
+        wait_until("the card locked", || locked(&bridge));
+        let resyncs = bridge.state().resyncs;
+        bridge.events();
+        card.set_timing(480, 240);
+        // Read in the next pass of the real-time thread, every millisecond.
+        std::thread::sleep(Duration::from_millis(300));
+        let state = bridge.state();
+        assert!(locked(&bridge), "{:?}", state.clock);
+        assert_eq!(state.resyncs, resyncs);
+        assert!(!state.waiting_for_card);
+        let events = bridge.events();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::CardStale | Event::Reattached)),
+            "{events:?}"
+        );
+        // A send primed from now on is stamped by the new lag.
+        assert_eq!(bridge.shared.output_lag.load(Ordering::Relaxed), 240);
+        assert_eq!(bridge.stop(), Ok(()));
+    }
+
+    #[test]
+    fn a_cards_health_reaches_the_state() {
+        let (host, card) = FakeHost::new();
+        let bridge = started(Owned::new(host), FakeNet::new(&card));
+        let state = bridge.state();
+        assert!(state.card_driven);
+        assert_eq!(state.card_unfinished, 0);
+        card.set_health(
+            CardHealth::new(12, false)
+                .with_driven(false)
+                .with_unfinished(4),
+        );
+        wait_until("the health shown", || {
+            let state = bridge.state();
+            !state.card_driven && state.card_unfinished == 4 && state.input_missing == 12
+        });
+        card.set_health(CardHealth::default());
+        wait_until("driven again", || bridge.state().card_driven);
         assert_eq!(bridge.stop(), Ok(()));
     }
 
