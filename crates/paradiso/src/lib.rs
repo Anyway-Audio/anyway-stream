@@ -25,7 +25,8 @@
 //!
 //! [`net`] and [`ptp_service`] connect those to real sockets and threads, and
 //! [`receive_session`] and [`send_session`] run a whole stream on them;
-//! [`realtime`] gets those threads scheduled on time.
+//! [`realtime`] gets those threads scheduled on time, and [`sleep`] notices
+//! that the machine slept, which the local clock cannot.
 
 pub mod browse;
 pub mod capture;
@@ -45,6 +46,7 @@ pub mod resample;
 pub mod ring;
 pub mod send_session;
 pub mod sender;
+pub mod sleep;
 pub mod stream_clock;
 
 pub use paradiso_proto as proto;

@@ -6,7 +6,11 @@
 //! once the first packet has gone, `send_next` neither allocates nor
 //! frees, and neither does reading the service's status with
 //! `PtpService::try_status_snapshot`, which `send_next` does on every
-//! packet. And opening a session starts no thread of its own.
+//! packet. And opening a session starts no thread of its own. After a
+//! sleep (faked, during the wait for a packet, in the record of sleeps
+//! the service and the session read) the session sends nothing, that packet included, until the
+//! service serves again one generation on, holding without allocating,
+//! then sends on.
 //!
 //! Built only with the `test-hooks` feature, ignored by default, and does
 //! nothing unless `PARADISO_PTP_TESTS=1`, as `ptp_master.rs`:
@@ -25,6 +29,7 @@
 //! was skipped.
 
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use paradiso::net::LinkKind;
@@ -135,4 +140,62 @@ fn sending_a_stream_with_a_clock_service_allocates_nothing_and_starts_no_thread(
     assert!(packets >= 1_400, "{packets} packets");
     assert!(announcements >= 25, "{announcements} announcements");
     assert_eq!((allocations, frees), (0, 0));
+
+    // The machine sleeps during the wait for a packet (faked in the
+    // record of sleeps the service and the session both read): that packet is not sent, nor any other until the service has
+    // acted on the sleep and serves again, one generation on; then the
+    // session sends on from the present. Holding allocates nothing.
+    let generation = service.try_status_snapshot().unwrap().generation;
+    let _ = SERVICE.set(service.clone());
+    session.set_wait_for_test(waiting_and_sleeping);
+    SLEEP_IN_NEXT_WAIT.store(true, Ordering::SeqCst);
+    let (mut sent_while_held, mut resumed_after) = (0u64, 0u64);
+    let started = Instant::now();
+    let (allocations, frees) = counted(|| {
+        while started.elapsed() < Duration::from_secs(15) {
+            let before = session.sent();
+            let sent = session.send_next(&mut tone);
+            if session.resumes() == 0 {
+                continue;
+            }
+            if sent.resynced {
+                // Held, or timed afresh: nothing went out.
+                sent_while_held += session.sent() - before;
+            } else {
+                assert!(!sent.failed);
+                resumed_after += 1;
+                if resumed_after >= 500 {
+                    break;
+                }
+            }
+        }
+    });
+    let held = session.held();
+    let status = service.try_status_snapshot().unwrap();
+    eprintln!(
+        "after a sleep faked during a wait: held {held} packet times, sent {sent_while_held} \
+         meanwhile, then {resumed_after} packets; {allocations} allocations, {frees} frees"
+    );
+    assert_eq!(session.resumes(), 1);
+    assert_eq!(sent_while_held, 0);
+    // A serving clock listens 6 s again: some holds, however slow the runner.
+    assert!(held >= 10, "held only {held} packet times");
+    assert_eq!(resumed_after, 500);
+    assert!(status.serving && status.generation == generation + 1);
+    assert_eq!((allocations, frees), (0, 0));
+}
+
+static SLEEP_IN_NEXT_WAIT: AtomicBool = AtomicBool::new(false);
+/// The test's clock service, for the wait to fake a sleep in its record.
+static SERVICE: std::sync::OnceLock<std::sync::Arc<PtpService>> = std::sync::OnceLock::new();
+
+/// A packet's wait that "sleeps" once when asked: the record of sleeps the
+/// service and the session read finds a second's sleep.
+fn waiting_and_sleeping(until: i64) {
+    paradiso::net::sleep_until(until);
+    if SLEEP_IN_NEXT_WAIT.swap(false, Ordering::SeqCst) {
+        if let Some(service) = SERVICE.get() {
+            service.fake_sleep_for_test(1_000_000_000);
+        }
+    }
 }
