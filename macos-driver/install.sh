@@ -120,7 +120,10 @@
 # root, given SUDO_UID), PARADISO_TEST_ONLY=check-saved (run only the
 # put-back command's test of the saved copy and exit with its verdict) or
 # PARADISO_TEST_ONLY=put-back (run the put-back command, its chown and
-# killall replaced by ':'). Without --sandbox none of this changes anything.
+# killall replaced by ':'), PARADISO_TEST_ONLY=tree-clean (run the copy's
+# verify on PARADISO_TEST_DIR, the owner expected being
+# PARADISO_TEST_EXPECT_UID) or PARADISO_TEST_ONLY=early-output (judge
+# PARADISO_TEST_EARLY_OUTPUT as the early checks' output). Without --sandbox none of this changes anything.
 #
 # install.sh --early-checks BUNDLE runs only the early checks of BUNDLE and
 # prints its SHA-256s; it refuses to run as root. It is how a run as root
@@ -168,6 +171,9 @@ if [ "${1:-}" = "--sandbox" ]; then
     WAIT_AT="${PARADISO_TEST_WAIT:-}"
     TEST_ONLY="${PARADISO_TEST_ONLY:-}"
     CLOSE_AT_STOP="${PARADISO_TEST_CLOSE_OUTPUT:-}"
+    TEST_DIR="${PARADISO_TEST_DIR:-}"
+    TEST_EXPECT_UID="${PARADISO_TEST_EXPECT_UID:-}"
+    TEST_EARLY_OUTPUT="${PARADISO_TEST_EARLY_OUTPUT:-}"
     SRC="$SANDBOX/build/Paradiso.driver"
     PLUGINS="$SANDBOX/Plug-Ins"
     PAUSE=0
@@ -324,6 +330,13 @@ restart_core_audio() {
 
 if [ "$TEST_ONLY" = check-saved ]; then
     if /bin/sh -c "$SAVED_OK"; then
+        exit 0
+    fi
+    exit 1
+fi
+if [ "$TEST_ONLY" = tree-clean ]; then
+    OWNER_UID="${TEST_EXPECT_UID:-$OWNER_UID}"
+    if tree_clean "$TEST_DIR"; then
         exit 0
     fi
     exit 1
@@ -501,6 +514,16 @@ early_how() {
     fi
 }
 
+# Succeeds if $1, what the early checks printed, is their SHA-256s.
+early_output_ok() {
+    printf '%s\n' "$1" | /usr/bin/grep -E '^[0-9a-f]{64} [0-9a-f]{64}$' >/dev/null
+}
+if [ "$TEST_ONLY" = early-output ]; then
+    if early_output_ok "$TEST_EARLY_OUTPUT"; then
+        exit 0
+    fi
+    exit 1
+fi
 if [ "$TEST_ONLY" = early-how ]; then
     early_how 0 "${SUDO_UID:-}"
     exit $?
@@ -525,7 +548,7 @@ case "$HOW" in
         TREE_SUM="$(early_checks "$SRC")" || exit 1
         ;;
 esac
-if ! printf '%s\n' "$TREE_SUM" | /usr/bin/grep -E '^[0-9a-f]{64} [0-9a-f]{64}$' >/dev/null; then
+if ! early_output_ok "$TREE_SUM"; then
     echo "the checks of $SRC gave no SHA-256: refusing to install; nothing changed" >&2
     exit 1
 fi

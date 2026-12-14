@@ -500,6 +500,82 @@ check "h5 put-back: the driver is A" is "$P/HAL/Paradiso.driver" A
 check "h5 put-back: no leftovers" sh -c '[ ! -e "$1/.Paradiso.driver.putback" ] && [ ! -e "$1/.Paradiso.driver.old" ]' - "$P"
 check "h5 put-back: check-saved still accepts a whole copy" sh -c 'PARADISO_TEST_ONLY=check-saved /bin/sh "$1" --sandbox "$2" >/dev/null 2>&1' - "$INSTALL" "$S"
 
+echo "== hardening, fix round 1"
+# 1. An access list on the plug-in folder or on HAL refuses, however its
+# mode bits read.
+for LEVEL in Plug-Ins Plug-Ins/HAL; do
+    NAME="k1-acl-$(echo "$LEVEL" | /usr/bin/tr / -)"
+    new_sandbox "$NAME" A B C
+    /bin/chmod +a "everyone allow add_file,add_subdirectory,delete_child" "$S/$LEVEL"
+    run_install
+    /bin/chmod -N "$S/$LEVEL"
+    check "k1 an ACL on $LEVEL: refused" failed
+    check "k1 an ACL on $LEVEL: says it will not install into a folder with an access list" said "access list"
+    check "k1 an ACL on $LEVEL: says how to look at it" said "ls -led $S/$LEVEL"
+    check "k1 an ACL on $LEVEL: installed is still B" is "$P/HAL/Paradiso.driver" B
+done
+# 2. The verify step refuses files of another owner than the expected one
+# (the seam cannot make a file of another owner, so the expected owner is
+# set instead: root, against the test user's own files).
+new_sandbox k2 - - -
+RC=0
+/usr/bin/env PARADISO_TEST_ONLY=tree-clean PARADISO_TEST_DIR="$FIX/C.driver" PARADISO_TEST_EXPECT_UID=0 /bin/sh "$INSTALL" --sandbox "$S" >"$S/out" 2>&1 || RC=$?
+check "k2 files not owned by the expected owner: refused" failed
+RC=0
+/usr/bin/env PARADISO_TEST_ONLY=tree-clean PARADISO_TEST_DIR="$FIX/C.driver" PARADISO_TEST_EXPECT_UID="$(/usr/bin/id -u)" /bin/sh "$INSTALL" --sandbox "$S" >"$S/out" 2>&1 || RC=$?
+check "k2 files owned by the expected owner: accepted" ok
+PB_LINE="$(/usr/bin/grep -E '^PUT_BACK_BODY=' "$INSTALL" || true)"
+check "k2 the put-back command checks its copy for ACLs and owner" sh -c 'case "$1" in *"-acl"*"! -user"*) exit 0 ;; esac; exit 1' - "$PB_LINE"
+# 3. The put-back command says what it found when it refuses or fails.
+new_sandbox k3-twice A B -
+run_install PARADISO_TEST_ONLY=put-back
+check "k3 put-back once: succeeds" ok
+run_install PARADISO_TEST_ONLY=put-back
+check "k3 put-back twice: succeeds" ok
+check "k3 put-back twice: the driver is A" is "$P/HAL/Paradiso.driver" A
+new_sandbox k3-between A B -
+/bin/mv "$P/HAL/Paradiso.driver" "$P/.Paradiso.driver.old"
+/bin/cp -R "$P/Paradiso.driver.previous" "$P/.Paradiso.driver.putback"
+run_install PARADISO_TEST_ONLY=put-back
+check "k3 stopped between its renames, run again: refused" failed
+check "k3 stopped between its renames, run again: gives the command that puts the old one back" said "sudo /bin/mv $P/.Paradiso.driver.old $P/HAL/Paradiso.driver"
+new_sandbox k3-old-and-driver A B -
+/bin/cp -R "$P/HAL/Paradiso.driver" "$P/.Paradiso.driver.old"
+run_install PARADISO_TEST_ONLY=put-back
+check "k3 .old beside a driver: refused" failed
+check "k3 .old beside a driver: says how to remove the leftover" said "sudo /bin/rm -rf $P/.Paradiso.driver.old"
+check "k3 .old beside a driver: the driver is still B" is "$P/HAL/Paradiso.driver" B
+new_sandbox k3-rm-fails A B -
+/bin/chmod 555 "$P/HAL/Paradiso.driver/Contents"
+run_install PARADISO_TEST_ONLY=put-back
+/bin/chmod -R u+rwx "$P/.Paradiso.driver.old" 2>/dev/null || true
+check "k3 the set-aside driver cannot be removed: the driver is A" is "$P/HAL/Paradiso.driver" A
+check "k3 the set-aside driver cannot be removed: says so and how" said "sudo /bin/rm -rf $P/.Paradiso.driver.old"
+new_sandbox k3-not-whole A B -
+/bin/rm "$P/Paradiso.driver.previous/Contents/Info.plist"
+run_install PARADISO_TEST_ONLY=put-back
+check "k3 a saved copy that is not whole: refused" failed
+check "k3 a saved copy that is not whole: says so" said "is not a whole bundle"
+check "k3 a saved copy that is not whole: the driver is still B" is "$P/HAL/Paradiso.driver" B
+# 4. The early checks' output must be exactly the one line.
+new_sandbox k4 - - -
+GOOD="$(/usr/bin/printf '%064d %064d' 0 0 | /usr/bin/tr 0 a)"
+RC=0
+/usr/bin/env PARADISO_TEST_ONLY=early-output PARADISO_TEST_EARLY_OUTPUT="$GOOD" /bin/sh "$INSTALL" --sandbox "$S" >"$S/out" 2>&1 || RC=$?
+check "k4 the one line: accepted" ok
+RC=0
+/usr/bin/env PARADISO_TEST_ONLY=early-output PARADISO_TEST_EARLY_OUTPUT="something else
+$GOOD" /bin/sh "$INSTALL" --sandbox "$S" >"$S/out" 2>&1 || RC=$?
+check "k4 another line beside it: refused" failed
+check "k4 another line beside it: says the early checks printed something unexpected" said "printed something unexpected"
+# 5. Static: the exit handler and every signal trap begin by ignoring the
+# signals.
+FIRST="$(/usr/bin/sed -n '/^finish() {$/{n;p;q;}' "$INSTALL" | /usr/bin/sed 's/^ *//')"
+check "k5 finish begins by ignoring INT, TERM, HUP and PIPE" [ "$FIRST" = "trap '' INT TERM HUP PIPE" ]
+SIGTRAPS="$(/usr/bin/grep -E "^trap '[^']+' (INT|TERM|HUP|PIPE)\$" "$INSTALL" || true)"
+check "k5 there are signal traps for INT, TERM, HUP and PIPE" sh -c '[ "$(printf "%s\n" "$1" | /usr/bin/wc -l | /usr/bin/tr -d " ")" -eq 4 ]' - "$SIGTRAPS"
+check "k5 every signal trap begins by ignoring the signals" sh -c '! printf "%s\n" "$1" | /usr/bin/grep -v "^trap .trap \"\" INT TERM HUP PIPE; exit [0-9]*. [A-Z]*\$" >/dev/null' - "$SIGTRAPS"
+
 echo
 if [ "$FAILS" -ne 0 ]; then
     echo "$FAILS check(s) FAILED"
