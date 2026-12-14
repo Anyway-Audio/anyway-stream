@@ -1119,7 +1119,7 @@ mod tests {
         assert!(asked(&next).contains(&("desk.local".to_string(), dns::TYPE_A)));
         // The host has two addresses; the one it speaks from is used.
         let addresses = response(vec![
-            device.address(Ipv4Addr::new(10, 9, 9, 9)),
+            device.address(Ipv4Addr::new(198, 51, 100, 9)),
             device.address(DEVICE),
         ]);
         assert_eq!(
@@ -1292,7 +1292,7 @@ mod tests {
             .all(|m| Message::parse(m).unwrap().questions.len() == 1));
         let address = answer(&next, &host, vec![record(&host, 60, RecordData::A(DEVICE))]);
         assert_eq!(
-            browser.handle_packet(&address, Ipv4Addr::new(10, 0, 0, 53), SECOND_NS),
+            browser.handle_packet(&address, Ipv4Addr::new(203, 0, 113, 53), SECOND_NS),
             [found("Mix", 8554)]
         );
 

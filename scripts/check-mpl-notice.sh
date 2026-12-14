@@ -3,7 +3,7 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-# Fails if a tracked source file (Rust, shell, C, Objective-C, Swift, or a
+# Fails if a tracked source file (Rust, shell, Python, C, Objective-C, Swift, or a
 # workflow) does not carry the MPL-2.0 notice in its first ten lines, as
 # CONTRIBUTING.md asks. Manifests, lock files, text and documentation are
 # not source files here.
@@ -16,7 +16,7 @@ while IFS= read -r f; do
     echo "check-mpl-notice: no MPL notice in the first ten lines: $f"
     missing=1
   fi
-done < <(git ls-files -- '*.rs' '*.sh' '*.c' '*.h' '*.m' '*.swift' '.github/workflows/*.yml')
+done < <(git ls-files -- '*.rs' '*.sh' '*.py' '*.c' '*.h' '*.m' '*.swift' '.github/workflows/*.yml')
 if [ "$missing" = 1 ]; then
   echo "check-mpl-notice: add the notice (see CONTRIBUTING.md, \"Licence of contributions\")"
   exit 1

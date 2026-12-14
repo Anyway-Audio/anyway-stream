@@ -12,3 +12,8 @@ Placeholder homes: /home/user/paradiso /Users/you/paradiso /home/runner/work
 Mail: 12345+someone@users.noreply.github.com noreply@example.org a@b.example
 x@y.test git@github.com
 Not addresses: paradiso-cli@0.1.0-alpha.4, 2026-12-14, 12:30:45
+IPv6 ranges and documentation: fc00::/7 fd00::/8 fe80::/10 2001:db8::1 ff02::fb
+Not IPv6: fd: i32, std::os::fd::OwnedFd, fe80 alone, 0xfe80
+Protocol names: _ravenna_session._sub._rtsp._tcp.local _services._dns-sd._udp.local
+Not host names: self.local, sim.local(1), localhost
+Placeholder Windows home: C:\Users\Public\Documents C:\Users\you\paradiso
