@@ -36,7 +36,7 @@ use crate::rt::{
     queue_sizes, run_engine, send_behind, take_peak, Clock, Engine, HandBack, Returned, SendSlot,
     Sending, Shared,
 };
-use crate::rules::{settle_why, CardClock, SettleTimer, Stopped};
+use crate::rules::{noisy_jitter, settle_why, CardClock, SettleTimer, Stopped};
 use crate::state::{
     check_config, clock_state, grow_for_feed, grow_for_send, holds_needs, send_outputs,
     BridgeConfig, BridgeError, BridgeState, BridgeThread, ClockPolicy, Event, FeedId, FeedSpec,
@@ -237,7 +237,7 @@ fn record_failure(published: &mut Published, thread: BridgeThread) {
 }
 
 /// The bridge between a sound card (`H`: on macOS the Paradiso sound card,
-/// [`MacBridge`](crate::MacBridge)) and the network, driven by a host.
+/// `MacBridge`) and the network, driven by a host.
 /// Dropping it stops it, as [`Bridge::stop`] does. Once it has stopped by
 /// itself, or a thread of it failed, every request returns
 /// [`BridgeError::Stopped`] with what stopped it.
@@ -381,8 +381,8 @@ impl<H: CardHost> Owned<H> {
     /// starts the bridge's threads, with room for `config.capacity`. No
     /// feed or send yet. [`Owned::start_watching`] with a wait never given
     /// up. Refused first ([`BridgeError::Spec`], the card untouched) for a
-    /// configuration out of range: a capacity past [`Capacity::MOST_EACH`],
-    /// a link offset that is not 0 to
+    /// configuration out of range: a capacity past
+    /// [`Capacity::MOST_EACH`](crate::Capacity::MOST_EACH), a link offset that is not 0 to
     /// [`BridgeConfig::MOST_LINK_OFFSET_MS`], or an interface address that
     /// is not this machine's.
     pub fn start(self, config: BridgeConfig) -> Result<Bridge<H>, BridgeError> {
@@ -643,6 +643,15 @@ impl<H: CardHost> Bridge<H> {
         self.ptp.as_ref().map(|ptp| ptp.status())
     }
 
+    /// The PTP service's jitter now, in nanoseconds, when it is over the
+    /// 1 ms receivers accept (the threshold the library times receives
+    /// by): sends timed by it may be timed by their packets instead. None
+    /// with no service, or with a steadier lock.
+    pub fn noisy_ptp_jitter_ns(&self) -> Option<f64> {
+        self.ptp_status()
+            .and_then(|status| noisy_jitter(status.follower.jitter_ns))
+    }
+
     /// The clock the card started on: PTP when locked at the start, this
     /// Mac's, or none yet (waiting for a stream's own clock).
     pub fn started_on(&self) -> CardClock {
@@ -742,8 +751,8 @@ impl<H: CardHost> Bridge<H> {
     ///
     /// A removed send's stream is free again at once, but a send of the
     /// same stream added before the removed one's withdrawal has gone out
-    /// is kept, not opened, until it has (its [`SendState::error`] says
-    /// so): receivers would take that withdrawal for the new one's.
+    /// is kept, not opened, until it has (its [`SendState::waiting`] says
+    /// so, [`Waiting::Withdrawal`](crate::Waiting::Withdrawal)): receivers would take that withdrawal for the new one's.
     ///
     /// All of that but [`BridgeError::Send`] is refused before the card is
     /// grown. The card never shrinks by itself, so an open that fails after
@@ -2032,6 +2041,14 @@ mod tests {
     fn a_request_waits_as_long_under_test_as_elsewhere_unless_a_test_shortens_it() {
         let shared = Shared::new(Capacity::default());
         assert_eq!(shared.ask_wait_ns.load(Ordering::Relaxed), 5_000_000_000);
+    }
+
+    #[test]
+    fn a_bridge_with_no_ptp_service_has_no_noisy_lock() {
+        let (host, card) = FakeHost::new();
+        let bridge = started(Owned::new(host), FakeNet::new(&card));
+        assert_eq!(bridge.noisy_ptp_jitter_ns(), None);
+        assert_eq!(bridge.stop(), Ok(()));
     }
 
     #[test]

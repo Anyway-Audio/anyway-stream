@@ -18,9 +18,9 @@ use crate::main_thread::Told;
 use crate::rt::Capacity;
 use crate::rules::{CardClock, SettleWhy, Silence, Stopped};
 
-/// The card settling longer than this is worth saying why
+/// The card settling longer than this (10 s) is worth saying why
 /// ([`ClockState::Settling`]).
-pub const LONG_SETTLE_NS: i64 = 10_000_000_000;
+pub(crate) const LONG_SETTLE_NS: i64 = 10_000_000_000;
 
 /// What the card's clock may be. In each with PTP,
 /// `grandmaster_priority1` serves the clock from this machine, with this
@@ -268,7 +268,7 @@ pub enum ClockState {
     /// silent.
     None,
     /// The card is settling on `clock`, for `for_ns` so far; `why`, once
-    /// that is longer than [`LONG_SETTLE_NS`].
+    /// that is longer than 10 s.
     #[non_exhaustive]
     Settling {
         /// The clock it settles on.
@@ -409,6 +409,7 @@ impl Default for BridgeState {
 #[non_exhaustive]
 pub enum Event {
     /// What the main thread told (see [`Told`]).
+    #[non_exhaustive]
     Told(Told),
     /// The card changed under the bridge: it waits to attach again.
     CardStale,
@@ -433,6 +434,7 @@ pub enum BridgeError {
     },
     /// The card refused (a size, a name, an attach; on the Mac, Core
     /// Audio): in its words.
+    #[non_exhaustive]
     Card(String),
     /// A size with `asked` channels on a side, more than the card can have
     /// (`most`, its [`CardHost::most_channels`](crate::CardHost::most_channels)):

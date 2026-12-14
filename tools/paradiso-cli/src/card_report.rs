@@ -9,8 +9,8 @@
 use std::fmt;
 
 use paradiso_card_bridge::{
-    noisy, BridgeState, CardClock, ClockPolicy, ClockState, FeedId, FeedState, SendId, SettleWhy,
-    Silence, Stopped, Told, CARD_RATE,
+    BridgeState, CardClock, ClockPolicy, ClockState, FeedId, FeedState, SendId, SettleWhy, Silence,
+    Stopped, Told, CARD_RATE,
 };
 
 use crate::mapping::Range;
@@ -90,9 +90,10 @@ pub fn told_words(told: &Told) -> String {
 }
 
 /// What to say when the sends are timed by a PTP lock noisier than
-/// receives accept.
-pub fn noisy_sends_note(jitter_ns: f64) -> Option<String> {
-    noisy(jitter_ns).then(|| noisy_sends_words(jitter_ns))
+/// receives accept (`jitter_ns`, as `Bridge::noisy_ptp_jitter_ns` gives
+/// it).
+pub fn noisy_sends_note(jitter_ns: f64) -> String {
+    noisy_sends_words(jitter_ns)
 }
 
 fn noisy_sends_words(jitter_ns: f64) -> String {
@@ -121,7 +122,7 @@ pub fn silence_words(silence: &Silence) -> String {
             "the stream has {stream} channel{}, its range {range}; it is not squeezed in or cut",
             if *stream == 1 { "" } else { "s" }
         ),
-        Silence::Rate(rate) => format!("the stream runs at {rate} Hz; the card at {CARD_RATE} Hz"),
+        Silence::Rate { 0: rate, .. } => format!("the stream runs at {rate} Hz; the card at {CARD_RATE} Hz"),
         Silence::OtherDomain { stream, ours, .. } => format!(
             "the stream names PTP domain {stream}; the card follows domain {ours}"
         ),
@@ -141,10 +142,12 @@ pub fn silence_words(silence: &Silence) -> String {
 /// Why the command stopped while running, in words for the terminal.
 pub fn stopped_words(stopped: &Stopped) -> String {
     match stopped {
-        Stopped::Busy(Some(pid)) => {
+        Stopped::Busy { 0: Some(pid), .. } => {
             format!("Another program (process {pid}) took the Paradiso sound card; stopped.")
         }
-        Stopped::Busy(None) => "Another program took the Paradiso sound card; stopped.".into(),
+        Stopped::Busy { 0: None, .. } => {
+            "Another program took the Paradiso sound card; stopped.".into()
+        }
         Stopped::Resized { now, needs, .. } => format!(
             "The Paradiso sound card was resized under this command to {} in, {} out; \
              the mapping needs at least {} in, {} out. Stopped.",
@@ -217,7 +220,7 @@ impl fmt::Display for ClockLine {
                     SettleWhy::Unsteady {
                         jitter_ns: Some(jitter),
                         ..
-                    } if noisy(*jitter) => write!(
+                    } if why.too_noisy() => write!(
                         f,
                         "the clock is too unsteady to follow (PTP jitter {:.1} ms; a wired \
                          network gives well under 1 ms)",
@@ -702,12 +705,13 @@ mod tests {
         for (told, want) in cases {
             assert_eq!(told_words(&told), want, "{told:?}");
         }
-        // The note at the start is the same words, for a noisy lock only.
+        // The note at the start is the same words. (Only for a noisy lock:
+        // the bridge's `Bridge::noisy_ptp_jitter_ns` judges that, tested
+        // in its rules.rs.)
         assert_eq!(
             noisy_sends_note(1_500_000.0),
-            Some(told_words(&Told::sends_on_noisy_lock(1_500_000.0)))
+            told_words(&Told::sends_on_noisy_lock(1_500_000.0))
         );
-        assert_eq!(noisy_sends_note(1_000_000.0), None);
     }
 
     // The decisions behind these words (which stream is heard, what a
@@ -752,10 +756,10 @@ mod tests {
 
     #[test]
     fn a_card_taken_by_another_program_stops_the_command_and_one_away_is_tried_again() {
-        assert!(stopped_words(&Stopped::Busy(Some(4242))).contains("4242"));
+        assert!(stopped_words(&Stopped::busy(Some(4242))).contains("4242"));
         // A card that cannot name the process: none named.
         assert_eq!(
-            stopped_words(&Stopped::Busy(None)),
+            stopped_words(&Stopped::busy(None)),
             "Another program took the Paradiso sound card; stopped."
         );
     }
@@ -1130,7 +1134,7 @@ mod tests {
     fn every_reason_for_silence_has_words() {
         for silence in [
             Silence::NotFound,
-            Silence::Rate(44_100),
+            Silence::rate(44_100),
             Silence::other_domain(1, 0),
             Silence::off_clock(Why::NoisyLock { jitter_ns: 2e6 }),
             Silence::MacClock,
@@ -1141,7 +1145,7 @@ mod tests {
         ] {
             assert!(!silence_words(&silence).is_empty());
         }
-        assert!(silence_words(&Silence::Rate(44_100)).contains("44100"));
+        assert!(silence_words(&Silence::rate(44_100)).contains("44100"));
         assert!(silence_words(&Silence::Failed("address in use".into())).contains("address in use"));
     }
 }

@@ -15,7 +15,9 @@ use paradiso::receive_session::Why;
 
 use crate::main_thread::Told;
 use crate::rules::{CardClock, SettleWhy, Silence, Stopped};
-use crate::state::{BridgeError, BridgeThread, ClockState, FeedId, FeedState, SendId};
+use crate::state::{
+    BridgeError, BridgeThread, ClockState, Event, FeedId, FeedState, SendId, Waiting,
+};
 use crate::Span;
 
 impl Told {
@@ -103,6 +105,22 @@ impl Told {
     }
 }
 
+impl Event {
+    /// [`Event::Told`]: feature `test-support`,
+    /// outside the crate's stability promise.
+    pub fn told(told: Told) -> Event {
+        Event::Told(told)
+    }
+}
+
+impl Waiting {
+    /// [`Waiting::Withdrawal`]: feature `test-support`,
+    /// outside the crate's stability promise.
+    pub fn withdrawal(of: impl Into<String>) -> Waiting {
+        Waiting::Withdrawal { of: of.into() }
+    }
+}
+
 impl ClockState {
     /// [`ClockState::Settling`]: feature `test-support`,
     /// outside the crate's stability promise.
@@ -149,6 +167,12 @@ impl SettleWhy {
 }
 
 impl Silence {
+    /// [`Silence::Rate`]: feature `test-support`,
+    /// outside the crate's stability promise.
+    pub fn rate(rate: u32) -> Silence {
+        Silence::Rate(rate)
+    }
+
     /// [`Silence::Channels`]: feature `test-support`,
     /// outside the crate's stability promise.
     pub fn channels(stream: u16, range: u32) -> Silence {
@@ -169,6 +193,12 @@ impl Silence {
 }
 
 impl Stopped {
+    /// [`Stopped::Busy`]: feature `test-support`,
+    /// outside the crate's stability promise.
+    pub fn busy(pid: Option<u32>) -> Stopped {
+        Stopped::Busy(pid)
+    }
+
     /// [`Stopped::Resized`]: feature `test-support`,
     /// outside the crate's stability promise.
     pub fn resized(now: (usize, usize), needs: (u32, u32)) -> Stopped {
@@ -183,6 +213,12 @@ impl Stopped {
 }
 
 impl BridgeError {
+    /// [`BridgeError::Card`]: feature `test-support`,
+    /// outside the crate's stability promise.
+    pub fn card(words: impl Into<String>) -> BridgeError {
+        BridgeError::Card(words.into())
+    }
+
     /// [`BridgeError::Owned`]: feature `test-support`,
     /// outside the crate's stability promise.
     pub fn owned(pid: Option<u32>) -> BridgeError {

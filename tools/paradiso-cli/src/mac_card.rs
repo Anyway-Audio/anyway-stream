@@ -25,8 +25,8 @@ use paradiso_card::{AttachError, DEFAULT_INPUT_LEAD};
 use crate::card_report::{clocking, noisy_sends_note, stopped_words, told_words, Named, Streams};
 use crate::mapping::{self, Mapping, ReceiveMap, SendMap};
 use paradiso_card_bridge::{
-    least_delay, BridgeConfig, BridgeError, Capacity, CardClock, Event, FeedSpec, MacBridge,
-    SendId, SendSpec, Told,
+    BridgeConfig, BridgeError, Capacity, CardClock, Event, FeedSpec, MacBridge, SendId, SendSpec,
+    Told,
 };
 
 /// What the command was given.
@@ -59,10 +59,13 @@ fn ptp_unless_free_run(error: Option<&str>, free_run: bool) -> Result<Option<Str
 }
 
 /// What to say when `--link-offset-ms` asks for less than the Mac card's
-/// least delay ([`least_delay`] of its input lead: 240 frames, 5 ms), which
+/// least delay (its input lead and two packets: 240 frames, 5 ms), which
 /// receives are then read at.
 fn link_offset_raised(ms: f64) -> Option<String> {
-    let least = least_delay(DEFAULT_INPUT_LEAD as u32);
+    // A copy of the bridge's own least delay (`least_delay` in
+    // paradiso-card-bridge's rt.rs, not public): the card's input lead,
+    // which only the card's real-time side knows, plus two packets.
+    let least = (DEFAULT_INPUT_LEAD as u32).saturating_add(96);
     let frames = (ms * 48.0).round() as u32;
     (frames < least).then(|| {
         format!(
@@ -102,7 +105,7 @@ fn bridge_words(error: BridgeError) -> String {
         BridgeError::Owned { pid: None, .. } => {
             "Another program is using the Paradiso sound card.".to_string()
         }
-        BridgeError::Card(text)
+        BridgeError::Card { 0: text, .. }
         | BridgeError::Ptp(text)
         | BridgeError::Send(text)
         | BridgeError::Spawn(text) => text,
@@ -302,9 +305,8 @@ fn bridge_run(
             .push(Named::new(id, map.name.clone(), map.channels));
     }
     if bridge.started_on() == CardClock::Ptp && !mapping.sends.is_empty() {
-        let jitter = bridge.ptp_status().map(|s| s.follower.jitter_ns);
-        if let Some(note) = jitter.and_then(noisy_sends_note) {
-            eprintln!("{note}");
+        if let Some(jitter) = bridge.noisy_ptp_jitter_ns() {
+            eprintln!("{}", noisy_sends_note(jitter));
         }
     }
     let mut browser = match mapping.receives.is_empty() {
@@ -331,7 +333,7 @@ fn bridge_run(
 fn say_events(bridge: &MacBridge, streams: &Streams, said: &mut HashSet<SendId>) -> Option<String> {
     for event in bridge.events() {
         let told = match event {
-            Event::Told(told) => told,
+            Event::Told { 0: told, .. } => told,
             Event::Stopped(stopped) => return Some(stopped_words(&stopped)),
             // The card going stale and coming back, and anything else.
             _ => continue,
@@ -502,7 +504,7 @@ mod tests {
         use paradiso_card_bridge::{BridgeThread, Stopped};
         // In the system's or the card's own words.
         for text in ["no route to host", "kAudioHardwareIllegalOperationError"] {
-            assert_eq!(bridge_words(BridgeError::Card(text.into())), text);
+            assert_eq!(bridge_words(BridgeError::card(text)), text);
             assert_eq!(bridge_words(BridgeError::Ptp(text.into())), text);
             assert_eq!(bridge_words(BridgeError::Send(text.into())), text);
             assert_eq!(bridge_words(BridgeError::Spawn(text.into())), text);
@@ -510,7 +512,7 @@ mod tests {
         let stopped = |why, failed| bridge_words(BridgeError::stopped(why, failed));
         assert_eq!(stopped(None, None), "the bridge has stopped");
         assert_eq!(
-            stopped(Some(Stopped::Busy(Some(4242))), None),
+            stopped(Some(Stopped::busy(Some(4242))), None),
             "the bridge has stopped"
         );
         assert_eq!(

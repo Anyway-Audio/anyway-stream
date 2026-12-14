@@ -18,12 +18,18 @@ pub const CARD_RATE: u32 = 48_000;
 
 /// A PTP lock with more jitter than this is too noisy to time a received
 /// stream by: the threshold the library's `choose_timing` applies (a test
-/// holds the two together).
-pub const NOISY_JITTER_NS: f64 = 1_000_000.0;
+/// holds the two together). A host asks [`SettleWhy::too_noisy`] and
+/// `Bridge::noisy_ptp_jitter_ns`.
+pub(crate) const NOISY_JITTER_NS: f64 = 1_000_000.0;
 
 /// Whether a PTP lock with this jitter is too noisy, as the library judges.
-pub fn noisy(jitter_ns: f64) -> bool {
+pub(crate) fn noisy(jitter_ns: f64) -> bool {
     jitter_ns > NOISY_JITTER_NS
+}
+
+/// The jitter, if a PTP lock with it is too noisy ([`noisy`]).
+pub(crate) fn noisy_jitter(jitter_ns: f64) -> Option<f64> {
+    noisy(jitter_ns).then_some(jitter_ns)
 }
 
 /// How long a PTP lock heard after the start must stay locked and steady
@@ -102,6 +108,15 @@ pub enum SettleWhy {
         /// The PTP jitter, in nanoseconds, when the clock is PTP.
         jitter_ns: Option<f64>,
     },
+}
+
+impl SettleWhy {
+    /// Whether the clock is PTP with a jitter reading over the 1 ms
+    /// receivers accept (the threshold the library times receives by): the
+    /// clock is too unsteady to follow, rather than not settled yet.
+    pub fn too_noisy(&self) -> bool {
+        matches!(self, SettleWhy::Unsteady { jitter_ns: Some(jitter), .. } if noisy(*jitter))
+    }
 }
 
 /// The reason, from what the command can tell: whether the card is idle,
@@ -279,6 +294,7 @@ pub enum Silence {
         range: u32,
     },
     /// Not at the card's rate.
+    #[non_exhaustive]
     Rate(u32),
     /// It names PTP in another domain than the one followed.
     #[non_exhaustive]
@@ -321,6 +337,7 @@ pub(crate) enum AfterStale {
 #[non_exhaustive]
 pub enum Stopped {
     /// Another program took the card: this process, where the card knew it.
+    #[non_exhaustive]
     Busy(Option<u32>),
     /// The card was resized below what the feeds and sends need.
     #[non_exhaustive]
@@ -384,6 +401,19 @@ mod tests {
 
     fn stream_timed(why: Why) -> Timing {
         Timing::Stream { why }
+    }
+
+    #[test]
+    fn a_settle_is_too_noisy_and_a_ptp_jitter_noisy_only_past_the_threshold() {
+        let unsteady = |jitter_ns| SettleWhy::Unsteady { jitter_ns };
+        assert!(unsteady(Some(NOISY_JITTER_NS + 1.0)).too_noisy());
+        assert!(!unsteady(Some(NOISY_JITTER_NS)).too_noisy());
+        assert!(!unsteady(Some(0.0)).too_noisy());
+        assert!(!unsteady(None).too_noisy());
+        assert!(!SettleWhy::NoProgram.too_noisy());
+        assert_eq!(noisy_jitter(1_500_000.0), Some(1_500_000.0));
+        assert_eq!(noisy_jitter(NOISY_JITTER_NS), None);
+        assert_eq!(noisy_jitter(0.0), None);
     }
 
     #[test]

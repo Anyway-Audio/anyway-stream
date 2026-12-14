@@ -7,7 +7,10 @@
 //! against [`CardHost`].
 
 use paradiso_card_bridge::line::{CardHealth, CardIo, Reattach, Reattached, Stale};
-use paradiso_card_bridge::{Bridge, CardError, CardHost, OwnError, Owned};
+use paradiso_card_bridge::{
+    Bridge, Browser, CardError, CardHost, ClockStatus, Lookup, OwnError, Owned, StreamInfo,
+    Waiting, Why,
+};
 
 /// A card that answers what it is told to.
 struct OutsideCard {
@@ -85,6 +88,23 @@ impl Reattach for OutsideIo {
     fn reattach(&mut self) -> Reattached {
         self.reattached
     }
+}
+
+#[test]
+fn the_root_carries_the_library_types_the_bridge_gives_and_the_browser_to_find_a_stream() {
+    // What the bridge's own types carry, and what the crate's example
+    // needs to find a stream by name, without depending on `paradiso`.
+    fn _carried(_: Option<StreamInfo>, _: Option<ClockStatus>, _: Option<Why>) {}
+    let _: fn(std::net::Ipv4Addr, &Lookup) -> _ = Browser::start;
+    let _ = Lookup::Multicast;
+    // A send's wait is matched, never compared with text.
+    let words = |waiting: &Waiting| match waiting {
+        Waiting::NoClock => "no clock".to_string(),
+        Waiting::Withdrawal { of, .. } => format!("held for {of}"),
+        Waiting::Failed(error) => error.clone(),
+        _ => "newer".to_string(),
+    };
+    assert_eq!(words(&Waiting::NoClock), "no clock");
 }
 
 #[test]

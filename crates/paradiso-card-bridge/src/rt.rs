@@ -78,7 +78,7 @@ pub(crate) const fn send_behind(output_lag: u32) -> i64 {
 /// `input_lead` ([`crate::line::CardIo::input_lead`]):
 /// the input lead and two packets.
 /// 240 on the Mac's card.
-pub const fn least_delay(input_lead: u32) -> u32 {
+pub(crate) const fn least_delay(input_lead: u32) -> u32 {
     input_lead.saturating_add(96)
 }
 /// How often the real-time thread runs when no send times it.
