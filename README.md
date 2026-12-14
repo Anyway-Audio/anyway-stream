@@ -389,8 +389,11 @@ For a user of the library, against hostile input (see
   `Directory::find`) no longer takes the first stream that contains the
   text: an exact name (raw or escaped, ignoring case) wins, and if more
   than one contains it the command refuses and lists them with their
-  addresses (`Browser::choose`, new, gives `Ambiguous`); `NAME@ADDRESS`
-  picks the sender. Card channel names made from a stream's name blank
+  addresses (`Browser::choose`, new, gives `Ambiguous`, its candidates
+  read by `Ambiguous::candidates`); `NAME@ADDRESS` picks the sender when
+  no stream is named exactly the whole text; one stream found by SAP and
+  as a RAVENNA session is one choice, from SAP; `paradiso card` says
+  when a receive's name is ambiguous. Card channel names made from a stream's name blank
   the same characters as controls, and a given name holding one is
   refused.
 - Behaviour: the SAP directory also holds at most

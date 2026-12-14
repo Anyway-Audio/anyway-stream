@@ -590,7 +590,13 @@ pub struct ClockStatus {
     /// Of [`ClockStatus::follow_ups_withheld`], those withheld after three
     /// in a row already were (their send took over 1 ms): each one is one
     /// more interval in which followers measure no Sync from this clock.
-    /// Eight in a row (at least 2 s) and they say [`PtpEvent::NoSync`].
+    /// If every send takes over 1 ms, no Follow_Up is stamped at all:
+    /// after 8 intervals (at least 2 s) followers report no Sync
+    /// ([`PtpEvent::NoSync`]) and, where another qualified master is known,
+    /// leave this clock and bar it. The margin of 4 intervals holds only
+    /// while the fourth send takes 1 ms or less. Standard two-step
+    /// followers drop a Sync without its Follow_Up; what Dante devices do
+    /// with one is not verified.
     /// Counted by `PtpService`; 0 from an [`OrdinaryClock`] itself.
     pub follow_ups_withheld_beyond_run: u64,
     /// Sleeps of the machine this clock was told of

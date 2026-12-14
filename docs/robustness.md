@@ -91,9 +91,13 @@ matches a plain part of the name, the raw name, or the escaped form
 copying what was printed. A name that is exactly the text (raw or
 escaped, ignoring case) wins; otherwise, if more than one stream
 contains the text, `--receive` refuses and lists them, escaped, each
-with the address it came from; `NAME@ADDRESS` picks the sender. Never
-the first of several (`Browser::choose`; `Browser::find` gives `None`
-then). It chooses among what has been heard when one first matches: a
+with the address it came from; `NAME@ADDRESS` picks the sender, read so
+only when no stream is named exactly the whole text (a stream named
+`Desk@192.0.2.1` is chosen by that name). One stream found both by SAP
+and as a RAVENNA session (same sender, group, port and format) is one
+choice, described from SAP. Never the first of different streams
+(`Browser::choose`; `Browser::find` gives `None` then, and `paradiso
+card` says so once for the receive). It chooses among what has been heard when one first matches: a
 second sender of the name not heard yet is not known. Card channel
 names made from a stream's name turn these characters into spaces, and
 a channel name given in a mapping with one is refused.
@@ -214,9 +218,13 @@ of their error, at most 125 µs, under AES67's shortest link offset
 (1 ms). With sends of 200 µs to 1 ms followers measure at least one Sync
 in four intervals, half their time-out of 8 (at least 2 s): a margin of
 4 intervals (500 ms at 8 a second, at least 1.5 s where the 2 s floor
-applies), then an Announce and a window more. With sends over 1 ms for
-8 Syncs in a row nothing is stamped and followers say `NoSync`, rightly:
-the server cannot give its time. `ClockStatus::follow_ups_withheld`
+applies), then an Announce and a window more. That margin holds only
+while the fourth send takes 1 ms or less. In plain words: if every send
+takes over 1 ms, no Follow_Up is stamped at all; followers report no
+Sync from this clock after 8 intervals (at least 2 s) and, where another
+qualified master is known, leave it and bar it (10 s, up to 60 s). A
+standard two-step follower drops a Sync without its Follow_Up; what
+Dante devices do with one is not verified. `ClockStatus::follow_ups_withheld`
 counts each withheld; `follow_ups_withheld_beyond_run` those after a
 run of three, each one more interval with no Sync measured from it.
 

@@ -22,7 +22,9 @@ use paradiso::proto::sdp::StreamInfo;
 use paradiso::ptp_service::PtpOptions;
 use paradiso_card::{AttachError, DEFAULT_INPUT_LEAD};
 
-use crate::card_report::{clocking, noisy_sends_note, stopped_words, told_words, Named, Streams};
+use crate::card_report::{
+    chosen_feed, clocking, noisy_sends_note, stopped_words, told_words, Named, Streams,
+};
 use crate::mapping::{self, Mapping, ReceiveMap, SendMap};
 use paradiso_card_bridge::{
     least_delay, Bridge, BridgeConfig, BridgeError, Capacity, CardClock, Event, FeedSpec, SendId,
@@ -362,6 +364,8 @@ fn main_loop(
     let mut said: HashSet<SendId> = streams.sends.iter().map(|send| send.id).collect();
     // The description given each receive, as found by the browser.
     let mut given: Vec<Option<StreamInfo>> = vec![None; streams.feeds.len()];
+    // Whether each receive's name was said to name more than one stream.
+    let mut told_ambiguous = vec![false; streams.feeds.len()];
     let mut told_refused = false;
     while !crate::stopped() && local_now_ns() < until {
         if let Some(stopped) = say_events(bridge, streams, &mut said) {
@@ -371,8 +375,18 @@ fn main_loop(
             Some(browser) => {
                 browser.poll(&mut events)?;
                 events.clear();
-                for (feed, given) in streams.feeds.iter().zip(&mut given) {
-                    let found = browser.find(&feed.name);
+                let each = streams
+                    .feeds
+                    .iter()
+                    .zip(&mut given)
+                    .zip(&mut told_ambiguous);
+                for ((feed, given), told) in each {
+                    // Never the first of several streams named so.
+                    let choice = browser.choose(&feed.name).map(|c| c.map(|(s, _)| s));
+                    let (found, said) = chosen_feed(&feed.name, choice, told);
+                    if let Some(said) = said {
+                        eprintln!("{said}");
+                    }
                     // Remembered, not acted on: as before the bridge, a
                     // running stream ends only when its packets stop.
                     if found != *given {
