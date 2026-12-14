@@ -15,7 +15,7 @@ use paradiso_proto::sap;
 use paradiso_proto::sdp::{LeftOut, StreamInfo};
 use paradiso_proto::text::shown;
 
-use crate::discovery::{named_like, Directory, Event, Session};
+use crate::discovery::{named_exactly, named_like, Directory, Event, Session};
 use crate::link::Membership;
 use crate::net::{self, local_now_ns};
 use crate::ravenna::{RavennaBrowser, RavennaEvent, RavennaSession};
@@ -354,54 +354,127 @@ impl Browser {
         sap.chain(ravenna).map(str::to_string).collect()
     }
 
-    /// [`Browser::find`], with where the stream's description can be read
-    /// again: its SAP session, or the RTSP URL of the RAVENNA session it
-    /// was listed in (see [`crate::redescribe`]).
-    pub fn find_described(&self, text: &str) -> Option<(StreamInfo, DescriptionSource)> {
+    /// The streams on offer that `text` names, one a session (its first
+    /// stream named so; for RAVENNA, its first stream if the session's own
+    /// name matches), each with whether the name is exactly `text`.
+    fn named(&self, text: &str) -> Vec<Named> {
+        let (text, from) = match text.rsplit_once('@') {
+            Some((name, address)) if address.parse::<IpAddr>().is_ok() => {
+                (name, address.parse::<IpAddr>().ok())
+            }
+            _ => (text, None),
+        };
         let wanted = text.to_lowercase();
+        let mut found = Vec::new();
         for session in self.directory.sessions() {
-            if let Some(stream) = session
+            let named = session
                 .streams
                 .iter()
-                .find(|s| named_like(&s.name, &wanted))
-            {
-                let source = DescriptionSource::Sap {
-                    origin: session.origin,
-                    session_id: stream.session_id,
-                };
-                return Some((stream.clone(), source));
+                .find(|s| named_like(&s.name, &wanted));
+            if let Some(stream) = named {
+                found.push(Named {
+                    exact: named_exactly(&stream.name, &wanted),
+                    from: session.origin,
+                    stream: stream.clone(),
+                    source: DescriptionSource::Sap {
+                        origin: session.origin,
+                        session_id: stream.session_id,
+                    },
+                });
             }
         }
-        self.sessions.iter().find_map(|session| {
+        for session in &self.sessions {
             let by_session = named_like(&session.name, &wanted);
-            let stream = session
+            let named = session
                 .streams
                 .iter()
-                .find(|s| by_session || named_like(&s.name, &wanted))?;
-            let url = rtsp::session_url(&session.address.to_string(), session.port, &session.name);
-            Some((stream.clone(), DescriptionSource::Rtsp { url }))
-        })
+                .find(|s| by_session || named_like(&s.name, &wanted));
+            if let Some(stream) = named {
+                let url =
+                    rtsp::session_url(&session.address.to_string(), session.port, &session.name);
+                found.push(Named {
+                    exact: named_exactly(&session.name, &wanted)
+                        || named_exactly(&stream.name, &wanted),
+                    from: IpAddr::V4(session.address),
+                    stream: stream.clone(),
+                    source: DescriptionSource::Rtsp { url },
+                });
+            }
+        }
+        found.retain(|n| from.is_none_or(|from| n.from == from));
+        found
     }
 
-    /// The first stream named like `text`, ignoring case: from SAP, else
-    /// from a RAVENNA session whose own name or whose stream's name
-    /// contains it (a device may list a session under one name and
-    /// describe its stream under another; either will do).
-    pub fn find(&self, text: &str) -> Option<StreamInfo> {
-        if let Some(stream) = self.directory.find(text) {
-            return Some(stream.clone());
+    /// The one stream `text` names, ignoring case: one whose name is
+    /// exactly `text` (as it came, or as it is shown escaped) wins;
+    /// otherwise one whose name contains it. A RAVENNA session is named by
+    /// its own name too (a device may list a session under one name and
+    /// describe its stream under another). `NAME@ADDRESS` takes only the
+    /// sender at that address. Never the first of several: more than one,
+    /// and it is [`Ambiguous`], listing them. With where the stream's
+    /// description can be read again: its SAP session, or the RTSP URL of
+    /// the RAVENNA session it was listed in (see [`crate::redescribe`]).
+    ///
+    /// What is chosen from is what has been heard so far: a second sender
+    /// of the name not heard yet (SAP repeats about every 30 s) is not
+    /// known.
+    pub fn choose(&self, text: &str) -> Result<Option<(StreamInfo, DescriptionSource)>, Ambiguous> {
+        let mut named = self.named(text);
+        if named.iter().any(|n| n.exact) {
+            named.retain(|n| n.exact);
         }
-        let wanted = text.to_lowercase();
-        self.sessions.iter().find_map(|session| {
-            let by_session = named_like(&session.name, &wanted);
-            session
-                .streams
-                .iter()
-                .find(|s| by_session || named_like(&s.name, &wanted))
-                .cloned()
-        })
+        match named.len() {
+            0 => Ok(None),
+            1 => {
+                let one = named.remove(0);
+                Ok(Some((one.stream, one.source)))
+            }
+            _ => Err(Ambiguous(
+                named.into_iter().map(|n| (n.stream.name, n.from)).collect(),
+            )),
+        }
+    }
+
+    /// [`Browser::choose`], `None` when it is ambiguous too.
+    pub fn find_described(&self, text: &str) -> Option<(StreamInfo, DescriptionSource)> {
+        self.choose(text).ok().flatten()
+    }
+
+    /// The stream of [`Browser::choose`], `None` when none or more than one
+    /// is named so.
+    pub fn find(&self, text: &str) -> Option<StreamInfo> {
+        self.find_described(text).map(|(stream, _)| stream)
     }
 }
+
+/// A stream a text names, as [`Browser::choose`] weighs it.
+struct Named {
+    exact: bool,
+    from: IpAddr,
+    stream: StreamInfo,
+    source: DescriptionSource,
+}
+
+/// More than one stream is named so: each one's name (as it came) and the
+/// address it was found from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ambiguous(pub Vec<(String, IpAddr)>);
+
+impl fmt::Display for Ambiguous {
+    /// Lists them, names shown escaped, and says how to choose one.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("more than one stream is named like that: ")?;
+        for (index, (name, from)) in self.0.iter().enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "\"{}\" from {from}", shown(name))?;
+        }
+        f.write_str("; give a name exactly (as printed), or NAME@ADDRESS")
+    }
+}
+
+impl std::error::Error for Ambiguous {}
 
 #[cfg(test)]
 mod tests {
@@ -463,6 +536,50 @@ mod tests {
     fn announce(name: &str, origin: Ipv4Addr) -> Vec<u8> {
         let text = sdp(name, origin);
         sap::write(false, sap::id_hash(&text), origin, &text)
+    }
+
+    #[test]
+    fn a_name_two_streams_match_is_refused_and_an_exact_one_wins() {
+        let (first, second) = (Ipv4Addr::new(192, 0, 2, 5), Ipv4Addr::new(192, 0, 2, 6));
+        let mut browser = browser();
+        let mut events = Vec::new();
+        browser.take_sap(Some(&announce("Stage", first)), 0, &mut events);
+        browser.take_sap(Some(&announce("Stage Left", second)), 0, &mut events);
+        // Exact (ignoring case) wins over a longer name containing it.
+        let found = browser.choose("stage").unwrap().unwrap();
+        assert_eq!((found.0.name.as_str(), found.0.origin), ("Stage", first));
+        assert_eq!(browser.find("STAGE").map(|s| s.origin), Some(first));
+        // Two that merely contain it: refused, both listed, escaped.
+        let error = browser.choose("tag").unwrap_err();
+        assert_eq!(error.0.len(), 2);
+        let said = error.to_string();
+        assert!(said.contains("\"Stage\" from 192.0.2.5"), "{said}");
+        assert!(said.contains("\"Stage Left\" from 192.0.2.6"), "{said}");
+        assert!(browser.find("tag").is_none());
+        assert!(browser.find_described("tag").is_none());
+        // Two of one name from two senders: refused, unless the sender is
+        // given.
+        browser.take_sap(Some(&announce("Stage", second)), 0, &mut events);
+        assert_eq!(browser.choose("Stage").unwrap_err().0.len(), 2);
+        let found = browser.choose("Stage@192.0.2.6").unwrap().unwrap();
+        assert_eq!((found.0.name.as_str(), found.0.origin), ("Stage", second));
+        assert_eq!(browser.choose("Stage@198.51.100.1"), Ok(None));
+        // Names that print alike are told apart, escaped.
+        browser.take_sap(
+            Some(&announce("Mix\u{200b}", Ipv4Addr::new(192, 0, 2, 7))),
+            0,
+            &mut events,
+        );
+        browser.take_sap(
+            Some(&announce("Mix", Ipv4Addr::new(192, 0, 2, 8))),
+            0,
+            &mut events,
+        );
+        assert_eq!(browser.choose("mix").unwrap().unwrap().0.name, "Mix");
+        assert_eq!(
+            browser.choose("mix\\u{200b}").unwrap().unwrap().0.name,
+            "Mix\u{200b}"
+        );
     }
 
     #[test]

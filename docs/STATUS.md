@@ -328,6 +328,9 @@ new crate, `crates/paradiso-dns`, with its own version line
   out as the whole list, so nothing is lost for it. `wire` is not safe
   to read and write back (AAAA, NSEC and other types are kept only as
   their type), as it never was. No known sender is affected.
+- `paradiso-dns` changes again on `ptp-handover` (`text::is_hidden` takes
+  invisible characters and bidirectional marks): to go out in its
+  0.1.0-alpha.3 with the rest.
 - `paradiso-proto`'s sources now differ from its published 0.1.0-alpha.3
   (one module became a re-export and it gained a dependency). Its next
   publication needs a new version, and `paradiso`'s pin on it must

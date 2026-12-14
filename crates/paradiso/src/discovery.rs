@@ -197,14 +197,31 @@ impl Directory {
         gone
     }
 
-    /// The first stream whose name contains `text`, ignoring case.
+    /// The one stream named like `text`, ignoring case: exactly, else
+    /// containing it; `None` if none, or more than one session's stream
+    /// is (as `Browser::choose` judges, which says which).
     pub fn find(&self, text: &str) -> Option<&StreamInfo> {
         let text = text.to_lowercase();
-        self.sessions
+        let mut named: Vec<&StreamInfo> = self
+            .sessions
             .iter()
-            .flat_map(|s| s.streams.iter())
-            .find(|s| named_like(&s.name, &text))
+            .filter_map(|s| s.streams.iter().find(|s| named_like(&s.name, &text)))
+            .collect();
+        if named.iter().any(|s| named_exactly(&s.name, &text)) {
+            named.retain(|s| named_exactly(&s.name, &text));
+        }
+        match named.as_slice() {
+            [one] => Some(one),
+            _ => None,
+        }
     }
+}
+
+/// Whether `name` is `wanted` (already lower case), ignoring case: as it
+/// came, or as it is shown ([`paradiso_proto::text::shown`]).
+pub(crate) fn named_exactly(name: &str, wanted: &str) -> bool {
+    name.to_lowercase() == wanted
+        || paradiso_proto::text::shown(name).to_string().to_lowercase() == wanted
 }
 
 /// Whether `name` contains `wanted` (already lower case), ignoring case:

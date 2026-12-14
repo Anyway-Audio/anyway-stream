@@ -75,12 +75,28 @@ session names, RTSP reasons, DNS names, and errors that quote what they
 read) are shown escaped by every `Display` of the library and every line
 the command prints: `paradiso_proto::text::shown` writes C0, DEL and C1
 characters (the 8-bit CSI, U+009B, among them), the bidirectional
-embeddings, overrides and isolates (U+202A to U+202E, U+2066 to U+2069)
-and the line and paragraph separators as `\u{..}`, and a backslash as
-`\\`. DNS names use their own escaping (`\DDD`) for the same characters.
-The text is kept as it came: `--receive NAME` matches a plain part of
-the name, the raw name, or the escaped form `discover` printed, so a
-stream whose name holds an escape is chosen by copying what was printed.
+embeddings, overrides, isolates and marks (U+202A to U+202E, U+2066 to
+U+2069, U+200E, U+200F, U+061C), the line and paragraph separators, and
+the characters that print as nothing, so that two different names do
+not print alike (the soft hyphen U+00AD, U+180E, zero-width space,
+non-joiner and joiner U+200B to U+200D, U+2060 to U+2064, the byte order
+mark U+FEFF, the tags U+E0000 to U+E007F, the variation selectors U+FE00
+to U+FE0F and U+E0100 to U+E01EF, so an emoji's presentation selector
+too) as `\u{..}`, and a backslash as `\\`. DNS names use their own
+escaping (`\DDD`) for the same characters. Other look-alikes (Latin a
+and Cyrillic a) are not told apart: the origin address is printed with
+each name for that. The text is kept as it came: `--receive NAME`
+matches a plain part of the name, the raw name, or the escaped form
+`discover` printed, so a stream whose name holds an escape is chosen by
+copying what was printed. A name that is exactly the text (raw or
+escaped, ignoring case) wins; otherwise, if more than one stream
+contains the text, `--receive` refuses and lists them, escaped, each
+with the address it came from; `NAME@ADDRESS` picks the sender. Never
+the first of several (`Browser::choose`; `Browser::find` gives `None`
+then). It chooses among what has been heard when one first matches: a
+second sender of the name not heard yet is not known. Card channel
+names made from a stream's name turn these characters into spaces, and
+a channel name given in a mapping with one is refused.
 The bench tool's control lines carry printable ASCII only. Text that is
 not from the network, and numbers (PTP identities, addresses), are shown
 as they are.

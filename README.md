@@ -375,6 +375,20 @@ For a user of the library, against hostile input (see
   types, and in every line the command prints (control characters, the
   8-bit CSI, bidirectional overrides; see docs/robustness.md). Fields
   keep the raw text; `--receive` matches it, or the escaped form printed.
+- Behaviour, `paradiso-dns` (its next release, 0.1.0-alpha.3) and so
+  `paradiso_proto::text`: `text::is_hidden` also takes the characters
+  that print as nothing (zero-width, soft hyphen, byte order mark,
+  invisible operators, tags, variation selectors) and the bidirectional
+  marks, so two different names never print alike; DNS names escape
+  them too (see docs/robustness.md).
+- Behaviour: `--receive NAME` (and `Browser::find`, `find_described`,
+  `Directory::find`) no longer takes the first stream that contains the
+  text: an exact name (raw or escaped, ignoring case) wins, and if more
+  than one contains it the command refuses and lists them with their
+  addresses (`Browser::choose`, new, gives `Ambiguous`); `NAME@ADDRESS`
+  picks the sender. Card channel names made from a stream's name blank
+  the same characters as controls, and a given name holding one is
+  refused.
 - Behaviour: the SAP directory also holds at most
   `discovery::MAX_DIRECTORY_BYTES` (4 MiB) of descriptions (a new
   version of a held session that does not fit removes the old one); the
