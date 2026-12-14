@@ -157,6 +157,11 @@ impl Stopped {
     pub fn resized(now: (usize, usize), needs: (u32, u32)) -> Stopped {
         Stopped::Resized { now, needs }
     }
+
+    /// [`Stopped::TooWide`].
+    pub fn too_wide(now: (usize, usize), most: usize) -> Stopped {
+        Stopped::TooWide { now, most }
+    }
 }
 
 impl BridgeError {

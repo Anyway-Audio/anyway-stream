@@ -475,6 +475,12 @@ pub(crate) struct OutputHistory {
 }
 
 impl OutputHistory {
+    /// The most channels it holds.
+    #[cfg(test)]
+    pub(crate) fn max_channels(&self) -> usize {
+        self.max_channels
+    }
+
     pub(crate) fn new(max_channels: usize) -> OutputHistory {
         OutputHistory {
             samples: vec![0.0; HISTORY_FRAMES * max_channels],

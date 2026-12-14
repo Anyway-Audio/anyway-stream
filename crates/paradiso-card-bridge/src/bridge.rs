@@ -392,7 +392,15 @@ impl Owned {
             capacity,
             shared.clone(),
             mac::MOST_CHANNELS,
-        );
+        )
+        .map_err(|_| {
+            BridgeError::Card(format!(
+                "the card has {} in, {} out, more than the {} a side the bridge handles",
+                channels.0,
+                channels.1,
+                mac::MOST_CHANNELS
+            ))
+        })?;
         let (commands_room, back_room) = queue_sizes(capacity);
         let (to_engine, commands) = sync_channel(commands_room);
         let (back, returned) = sync_channel(back_room);

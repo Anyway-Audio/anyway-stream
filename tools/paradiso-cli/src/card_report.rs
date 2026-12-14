@@ -150,6 +150,11 @@ pub fn stopped_words(stopped: &Stopped) -> String {
             now.0, now.1, needs.0, needs.1
         ),
         Stopped::Failed => "A thread of the card's bridge failed; the card is released.".into(),
+        Stopped::TooWide { now, most, .. } => format!(
+            "The Paradiso sound card came back with {} in, {} out, more than the {most} a side \
+             this command handles. Stopped.",
+            now.0, now.1
+        ),
         other => format!("The card's bridge stopped: {other:?}."),
     }
 }
@@ -730,6 +735,17 @@ mod tests {
         assert!(
             text.contains("resized") && text.contains("16 in, 8 out"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn a_card_come_back_wider_than_the_bridge_handles_stops_the_command() {
+        let stopped = Stopped::too_wide((300, 2), 256);
+        let text = stopped_words(&stopped);
+        assert_eq!(
+            text,
+            "The Paradiso sound card came back with 300 in, 2 out, more than the 256 a side \
+             this command handles. Stopped."
         );
     }
 

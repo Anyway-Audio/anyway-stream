@@ -349,7 +349,8 @@ mod tests {
                 Capacity::default(),
                 shared.clone(),
                 MOST_CHANNELS,
-            );
+            )
+            .unwrap();
             let mut now = START;
             let mut locked_at = None;
             for ms in 0..20_000 {

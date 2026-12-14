@@ -313,11 +313,15 @@ pub(crate) struct Shared {
     /// Set by the main thread: stop.
     pub(crate) stop: AtomicBool,
     /// Why the real-time thread stopped by itself: 0 it did not, 1 busy,
-    /// 2 resized.
+    /// 2 resized, 3 failed, 4 too wide.
     pub(crate) stopped: AtomicU8,
     pub(crate) stopped_pid: AtomicU32,
-    /// (inputs << 32 | outputs) of a card resized under the command.
+    /// (inputs << 32 | outputs) of a card resized under the command, or
+    /// attached again too wide.
     pub(crate) stopped_counts: AtomicU64,
+    /// The most channels a side the engine handles, when the card was
+    /// attached again with more.
+    pub(crate) stopped_most: AtomicU64,
     /// (inputs << 32 | outputs): what the feeds and sends needed when the
     /// card was resized below it.
     pub(crate) stopped_needs: AtomicU64,
@@ -355,6 +359,7 @@ impl Shared {
             stopped_pid: AtomicU32::new(0),
             stopped_counts: AtomicU64::new(0),
             stopped_needs: AtomicU64::new(0),
+            stopped_most: AtomicU64::new(0),
             needs_inputs: AtomicU32::new(0),
             needs_outputs: AtomicU32::new(0),
             channels: AtomicU64::new(0),
@@ -403,6 +408,13 @@ impl Shared {
                 })
             }
             3 => Some(Stopped::Failed),
+            4 => {
+                let counts = self.stopped_counts.load(Ordering::Relaxed);
+                Some(Stopped::TooWide {
+                    now: ((counts >> 32) as usize, (counts & 0xffff_ffff) as usize),
+                    most: self.stopped_most.load(Ordering::Relaxed) as usize,
+                })
+            }
             _ => None,
         }
     }
@@ -421,6 +433,12 @@ impl Shared {
                 self.stopped.store(2, Ordering::Release);
             }
             Stopped::Failed => self.stopped.store(3, Ordering::Release),
+            Stopped::TooWide { now, most } => {
+                let counts = ((now.0 as u64) << 32) | now.1 as u64;
+                self.stopped_counts.store(counts, Ordering::Relaxed);
+                self.stopped_most.store(most as u64, Ordering::Relaxed);
+                self.stopped.store(4, Ordering::Release);
+            }
         }
     }
 }
@@ -476,17 +494,26 @@ pub(crate) struct Engine<C: CardIo, S = SendSlot> {
 
 impl<C: CardIo, S> Engine<C, S> {
     /// The engine of `card`, a side of which has at most `most_channels`
-    /// channels: its buffers are sized for that many.
+    /// channels: its buffers are sized for that many. A card with more on
+    /// a side now is refused ([`Stopped::TooWide`]): the engine never
+    /// writes or reads narrower than the card.
     pub(crate) fn new(
         card: C,
         clock: Clock,
         capacity: Capacity,
         shared: Arc<Shared>,
         most_channels: usize,
-    ) -> Engine<C, S> {
+    ) -> Result<Engine<C, S>, Stopped> {
+        let (inputs, outputs) = card.channels();
+        if inputs > most_channels || outputs > most_channels {
+            return Err(Stopped::TooWide {
+                now: (inputs, outputs),
+                most: most_channels,
+            });
+        }
         let (input_lead, output_lag) = (card.input_lead(), card.output_lag());
         shared.output_lag.store(output_lag, Ordering::Relaxed);
-        Engine {
+        Ok(Engine {
             card,
             line: Line::new(),
             clock,
@@ -505,7 +532,7 @@ impl<C: CardIo, S> Engine<C, S> {
             scratch: vec![0.0; MAX_BLOCK * most_channels],
             out: vec![0.0; MAX_BLOCK * most_channels],
             shared,
-        }
+        })
     }
 
     /// Carries out one command from the main thread. It hands back at most
@@ -715,7 +742,13 @@ impl<C: CardIo, S> Engine<C, S> {
                 .lead_min
                 .fetch_min(from as i64 - present as i64, Ordering::Relaxed);
         }
-        let inputs = self.card.channels().0.min(self.most_channels);
+        let inputs = self.card.channels().0;
+        if inputs > self.most_channels {
+            // Wider than the buffers, without having said Stale: taken as
+            // Stale, so it is attached again (and stops the bridge if it
+            // still is).
+            return Err(Stale);
+        }
         while from < to && inputs > 0 {
             let n = ((to - from) as usize).min(MAX_BLOCK);
             let block = &mut self.block[..n * inputs];
@@ -755,7 +788,11 @@ impl<C: CardIo, S> Engine<C, S> {
         if from > to || to - from > SKIP_GAP {
             from = to;
         }
-        let outputs = self.card.channels().1.min(self.most_channels);
+        let outputs = self.card.channels().1;
+        if outputs > self.most_channels {
+            // As in write_inputs.
+            return Err(Stale);
+        }
         while from < to && outputs > 0 {
             let n = ((to - from) as usize).min(MAX_BLOCK);
             let out = &mut self.out[..n * outputs];
@@ -1141,7 +1178,7 @@ fn reattach_card<C: CardIo + Reattach, S>(
     shared.waiting_for_card.store(true, Ordering::Relaxed);
     let stopped = loop {
         let reattached = engine.card.reattach();
-        match after_reattach(reattached, shared.needs()) {
+        match after_reattach(reattached, shared.needs(), engine.most_channels) {
             AfterStale::CarryOn => {
                 engine.reattached();
                 shared.reattaches.fetch_add(1, Ordering::Relaxed);
@@ -1494,7 +1531,7 @@ mod tests {
         /// On an engine built for at most `most` channels each way.
         fn on_most(card: FakeCard, clock: Clock, capacity: Capacity, most: usize) -> Bench<S> {
             let shared = Arc::new(Shared::new(capacity));
-            let engine = Engine::new(card, clock, capacity, shared.clone(), most);
+            let engine = Engine::new(card, clock, capacity, shared.clone(), most).unwrap();
             let (back, returned) = sync_channel(16);
             let back = HandBack::new(back, capacity);
             Bench {
@@ -1831,7 +1868,8 @@ mod tests {
     fn what_cannot_be_handed_back_is_kept_and_no_command_taken_until_it_is() {
         let capacity = Capacity { feeds: 3, sends: 3 };
         let shared = Arc::new(Shared::new(capacity));
-        let mut engine = Engine::new(FakeCard::new(6, 4), Clock::None, capacity, shared, MAC_MOST);
+        let mut engine =
+            Engine::new(FakeCard::new(6, 4), Clock::None, capacity, shared, MAC_MOST).unwrap();
         // A main thread that stalled: the queue back has room for one.
         let (back, returned) = sync_channel(1);
         let mut back: HandBack<u8> = HandBack::new(back, capacity);
@@ -1894,7 +1932,8 @@ mod tests {
             capacity,
             shared.clone(),
             MAC_MOST,
-        );
+        )
+        .unwrap();
         let (back, returned) = sync_channel(8);
         let mut back: HandBack<u8> = HandBack::new(back, capacity);
         let (to, commands) = sync_channel(4);
@@ -2543,12 +2582,12 @@ mod tests {
         }
     }
 
-    /// The engine writes and reads as many channels as the card has, up to
-    /// the most it was built for, and no more: what the Mac's engine does
-    /// at its 256 an engine built for 8 does at 8.
+    /// The engine writes and reads as wide as the card, at any count up to
+    /// the most it was built for, and its buffers are sized for that most:
+    /// what the Mac's engine does at its 256 an engine built for 8 does at 8.
     #[test]
-    fn the_engine_writes_and_reads_at_most_the_channels_it_was_built_for() {
-        for (most, card) in [(MAC_MOST, MAC_MOST + 2), (8, 10), (8, 6)] {
+    fn the_engine_writes_and_reads_as_wide_as_the_card_up_to_the_most_it_was_built_for() {
+        for (most, card) in [(MAC_MOST, MAC_MOST), (8, 8), (8, 6)] {
             let model = model(0.0);
             let mut bench: Bench = Bench::on_most(
                 FakeCard::new(card, card),
@@ -2556,19 +2595,26 @@ mod tests {
                 Capacity::default(),
                 most,
             );
+            for buffer in [
+                &bench.engine.block,
+                &bench.engine.scratch,
+                &bench.engine.out,
+            ] {
+                assert_eq!(buffer.len(), MAX_BLOCK * most, "{most} {card}");
+            }
+            assert_eq!(bench.engine.history.max_channels(), most);
             bench.settle(None);
             bench.engine.card.take_writes();
             bench.engine.card.take_reads();
             bench.engine.card.take_read_samples();
             bench.run(20, None);
-            let width = card.min(most);
             let writes = bench.engine.card.take_writes();
             assert!(!writes.is_empty(), "{most} {card}");
             for pair in writes.windows(2) {
                 let ((first, samples), (next, _)) = (&pair[0], &pair[1]);
-                assert_eq!(samples.len() % width, 0, "{most} {card}");
+                assert_eq!(samples.len() % card, 0, "{most} {card}");
                 assert_eq!(
-                    first + (samples.len() / width) as u64,
+                    first + (samples.len() / card) as u64,
                     *next,
                     "{most} {card}"
                 );
@@ -2577,10 +2623,71 @@ mod tests {
             let samples = bench.engine.card.take_read_samples();
             assert!(reads.len() > 1, "{most} {card}");
             for (pair, &len) in reads.windows(2).zip(&samples) {
-                assert_eq!(len % width, 0, "{most} {card}");
-                assert_eq!(pair[0].0 + (len / width) as u64, pair[1].0, "{most} {card}");
+                assert_eq!(len % card, 0, "{most} {card}");
+                assert_eq!(pair[0].0 + (len / card) as u64, pair[1].0, "{most} {card}");
             }
         }
+    }
+
+    #[test]
+    fn an_engine_is_not_built_on_a_card_wider_than_it_handles() {
+        for (most, (inputs, outputs)) in [(MAC_MOST, (MAC_MOST + 2, 2)), (8, (10, 8)), (8, (8, 10))]
+        {
+            let shared = Arc::new(Shared::new(Capacity::default()));
+            let built: Result<Engine<FakeCard>, Stopped> = Engine::new(
+                FakeCard::new(inputs, outputs),
+                Clock::None,
+                Capacity::default(),
+                shared,
+                most,
+            );
+            let now = (inputs, outputs);
+            assert_eq!(built.err(), Some(Stopped::TooWide { now, most }));
+        }
+    }
+
+    #[test]
+    fn a_card_attached_again_wider_than_the_engine_handles_stops_the_bridge() {
+        let model = model(0.0);
+        let capacity = Capacity { feeds: 1, sends: 1 };
+        let mut bench: Bench<FakeSend> =
+            Bench::on_most(FakeCard::new(8, 8), Clock::Fixed(model), capacity, 8);
+        bench.shared.set_needs((2, 2));
+        bench.engine.card.resize(8, 10);
+        let stopped = run_reattaching(&mut bench, 10, &mut [], &model);
+        let too_wide = Stopped::TooWide {
+            now: (8, 10),
+            most: 8,
+        };
+        assert_eq!(stopped, Some(too_wide));
+        assert_eq!(bench.shared.reattaches.load(Ordering::Relaxed), 0);
+        assert!(!bench.shared.waiting_for_card.load(Ordering::Relaxed));
+        bench.shared.note_stopped(too_wide);
+        assert_eq!(bench.shared.stopped(), Some(too_wide));
+    }
+
+    #[test]
+    fn a_card_wider_than_the_engine_that_never_went_stale_is_taken_as_stale() {
+        // Its counts grew without a Stale: the engine writes and reads
+        // nothing it has no room for, and attaches again instead.
+        let model = model(0.0);
+        let mut bench: Bench = Bench::on_most(
+            FakeCard::new(8, 8),
+            Clock::Fixed(model),
+            Capacity::default(),
+            8,
+        );
+        bench.settle(None);
+        bench.engine.card.take_writes();
+        bench.engine.card.take_reads();
+        bench.engine.card.state.borrow_mut().channels = (10, 8);
+        bench.now += MS;
+        assert_eq!(bench.engine.tick(bench.now), Err(Stale));
+        assert!(bench.engine.card.take_writes().is_empty());
+        bench.engine.card.state.borrow_mut().channels = (8, 10);
+        bench.now += MS;
+        assert_eq!(bench.engine.tick(bench.now), Err(Stale));
+        assert!(bench.engine.card.take_reads().is_empty());
     }
 
     /// A test's clock that tells the run loop to stop at its `passes`th wait.
@@ -2610,7 +2717,7 @@ mod tests {
         let shared = Arc::new(Shared::new(capacity));
         let card = FakeCard::new(6, 4);
         card.set_health(CardHealth::new(17, true));
-        let engine = Engine::new(card, Clock::None, capacity, shared.clone(), MAC_MOST);
+        let engine = Engine::new(card, Clock::None, capacity, shared.clone(), MAC_MOST).unwrap();
         let (_to_engine, commands) = sync_channel(4);
         let (back, _returned) = sync_channel(16);
         let back = HandBack::new(back, capacity);

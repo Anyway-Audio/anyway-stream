@@ -331,12 +331,28 @@ pub enum Stopped {
     /// A thread of the program failed (the bridge's: its main thread or
     /// its real-time thread panicked); the card is released.
     Failed,
+    /// The card was attached again with more channels on a side than the
+    /// bridge was started for.
+    #[non_exhaustive]
+    TooWide {
+        /// The card's (inputs, outputs) now.
+        now: (usize, usize),
+        /// The most channels a side the bridge handles.
+        most: usize,
+    },
 }
 
 /// The decision after a reattach, given the highest (input, output)
-/// channel the mapping names (0 for a side it does not use).
-pub(crate) fn after_reattach(reattached: Reattached, needs: (u32, u32)) -> AfterStale {
+/// channel the mapping names (0 for a side it does not use) and the most
+/// channels a side the engine was built for.
+pub(crate) fn after_reattach(reattached: Reattached, needs: (u32, u32), most: usize) -> AfterStale {
     match reattached {
+        Reattached::Counts(inputs, outputs) if inputs > most || outputs > most => {
+            AfterStale::Stop(Stopped::TooWide {
+                now: (inputs, outputs),
+                most,
+            })
+        }
         Reattached::Counts(inputs, outputs)
             if inputs >= needs.0 as usize && outputs >= needs.1 as usize =>
         {
@@ -445,11 +461,11 @@ mod tests {
     #[test]
     fn a_card_that_changed_but_still_holds_the_mapping_carries_on() {
         assert_eq!(
-            after_reattach(Reattached::Counts(16, 8), (16, 8)),
+            after_reattach(Reattached::Counts(16, 8), (16, 8), 256),
             AfterStale::CarryOn
         );
         assert_eq!(
-            after_reattach(Reattached::Counts(64, 64), (16, 0)),
+            after_reattach(Reattached::Counts(64, 64), (16, 0), 256),
             AfterStale::CarryOn
         );
     }
@@ -634,7 +650,7 @@ mod tests {
 
     #[test]
     fn a_card_resized_under_the_mapping_stops_the_bridge() {
-        let after = after_reattach(Reattached::Counts(2, 2), (16, 8));
+        let after = after_reattach(Reattached::Counts(2, 2), (16, 8), 256);
         assert_eq!(
             after,
             AfterStale::Stop(Stopped::Resized {
@@ -644,20 +660,47 @@ mod tests {
         );
         // One side short is enough.
         assert!(matches!(
-            after_reattach(Reattached::Counts(16, 4), (16, 8)),
+            after_reattach(Reattached::Counts(16, 4), (16, 8), 256),
             AfterStale::Stop(Stopped::Resized { .. })
         ));
     }
 
     #[test]
+    fn a_card_attached_again_wider_than_the_bridge_handles_stops_it() {
+        let after = after_reattach(Reattached::Counts(10, 8), (2, 2), 8);
+        let too_wide = Stopped::TooWide {
+            now: (10, 8),
+            most: 8,
+        };
+        assert_eq!(after, AfterStale::Stop(too_wide));
+        assert_eq!(
+            after_reattach(Reattached::Counts(8, 10), (2, 2), 8),
+            AfterStale::Stop(Stopped::TooWide {
+                now: (8, 10),
+                most: 8
+            })
+        );
+        // Wide enough for the needs is not enough: too wide wins.
+        assert_eq!(
+            after_reattach(Reattached::Counts(10, 8), (10, 8), 8),
+            AfterStale::Stop(too_wide)
+        );
+        // At the most, it carries on.
+        assert_eq!(
+            after_reattach(Reattached::Counts(8, 8), (2, 2), 8),
+            AfterStale::CarryOn
+        );
+    }
+
+    #[test]
     fn a_card_taken_by_another_program_stops_the_bridge_and_one_away_is_tried_again() {
-        let after = after_reattach(Reattached::Busy(Some(4242)), (2, 2));
+        let after = after_reattach(Reattached::Busy(Some(4242)), (2, 2), 256);
         assert_eq!(after, AfterStale::Stop(Stopped::Busy(4242)));
         // A card that cannot name the process stops the bridge all the same.
-        let after = after_reattach(Reattached::Busy(None), (2, 2));
+        let after = after_reattach(Reattached::Busy(None), (2, 2), 256);
         assert_eq!(after, AfterStale::Stop(Stopped::Busy(0)));
         assert_eq!(
-            after_reattach(Reattached::Unavailable, (2, 2)),
+            after_reattach(Reattached::Unavailable, (2, 2), 256),
             AfterStale::TryAgain
         );
     }
