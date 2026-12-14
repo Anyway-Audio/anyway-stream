@@ -92,6 +92,10 @@ pub fn sleep_until(deadline_ns: i64) {
     static LONGEST_NAP: OnceLock<Option<i64>> = OnceLock::new();
     let longest = *LONGEST_NAP.get_or_init(|| longest_nap_ns(sleep_states()));
     sleep_in_naps(deadline_ns, longest, local_now_ns, |ns| {
+        // Windows: a high-resolution waitable timer, not `Sleep`'s 15.6 ms.
+        #[cfg(windows)]
+        crate::windows::timer::sleep_ns(ns as u64);
+        #[cfg(not(windows))]
         std::thread::sleep(Duration::from_nanos(ns as u64))
     });
 }

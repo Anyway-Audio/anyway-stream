@@ -10,3 +10,4 @@
 pub(crate) mod clock;
 pub(crate) mod mmcss;
 pub(crate) mod socket;
+pub(crate) mod timer;
