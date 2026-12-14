@@ -213,3 +213,48 @@ jobs:
         run: scripts/test-privacy-scan.sh
       - name: Tracked files and packaged crates
         run: scripts/privacy-scan.sh
+
+  # Each published crate builds on the rust-version it declares: 1.88 for
+  # the workspace (`rust-version` in Cargo.toml's [workspace.package]),
+  # 1.85 for paradiso-dns (its own, so that crates held to 1.85 can use
+  # it). Every feature and every target, the PipeWire card included. Not
+  # covered here: the macos-driver/ workspace, whose crates declare no
+  # rust-version (paradiso-card-layout and paradiso-card are checked on
+  # 1.88 in the macOS MSRV job only as dependencies of paradiso-cli).
+  msrv-linux:
+    name: MSRV, Linux (1.88; paradiso-dns 1.85)
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    steps:
+      - name: Packages
+        run: dnf install -y --setopt=install_weak_deps=False git curl gcc pkgconf-pkg-config alsa-lib-devel pipewire-devel clang-devel
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: "1.88"
+      - name: Toolchain 1.85, with a target with no standard library
+        run: rustup toolchain install 1.85 --profile minimal --target thumbv7em-none-eabihf
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # `+` overrides rust-toolchain.toml's `stable`.
+      - name: The workspace on 1.88, every feature and target
+        run: cargo +1.88 check --workspace --all-targets --all-features
+      - name: paradiso-dns on 1.85, with and without the standard library
+        run: |
+          cargo +1.85 check -p paradiso-dns --all-targets --all-features
+          cargo +1.85 check -p paradiso-dns --all-targets
+          cargo +1.85 check -p paradiso-dns --target thumbv7em-none-eabihf
+
+  # The same workspace on 1.88 on macOS, where paradiso-card-bridge and
+  # paradiso-cli build against the Mac card (paradiso-card and
+  # paradiso-card-layout, which state no rust-version of their own).
+  msrv-macos:
+    name: MSRV, macOS (1.88, with the Mac card)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: "1.88"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: The workspace on 1.88, every target
+        run: cargo +1.88 check --workspace --all-targets
