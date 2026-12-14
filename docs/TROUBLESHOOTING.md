@@ -282,9 +282,30 @@ receiving: {reason}`. A `send` whose every packet failed ends with
 `error: no packet could be sent. Check that the interface is up and has
 a route to the destination`.
 
-So far this is tested with a faked loss on loopback, and with the
-device's cable pulled on Linux (the sender kept sending and relocked);
-pulling the machine's own adapter is not yet checked.
+A `send`'s sockets are bound to the interface's address and send
+multicast out of it. On a Mac, the plain `send` recovered by itself on
+its old sockets after a 49 s adapter pull; a `card` send once stayed at
+0 packets a second after a 15 s pull (why is not known). So, as a
+fallback only: while the interface is away, `send` looks for the address
+at most once a second, and if its sends still fail a second after the
+address is back, opens its sockets again, as they were opened at the
+start. An open that fails (the
+address not usable yet: `os error 49` on macOS, 99 on Linux, 10049 on
+Windows) is not final: `send` stays held and tries again after 1 s,
+then 2, 4, up to every 30 s, until it works or the command is stopped.
+The stream keeps its time throughout: the packets held are numbered and
+stamped as if sent, as before. A send whose every packet fails for
+another reason for a second opens its sockets again the same way. A PTP
+clock sets its sockets' sending interface again once its groups are
+joined again, with the same retries, and counts as away until that
+works.
+
+So far this is tested with a faked loss on loopback (including sockets
+that stay broken until opened again, and opens that fail three times),
+and with the device's cable pulled on Linux (the sender kept sending and
+relocked); pulling the machine's own adapter is not yet checked. **That
+opening the sockets again makes a Mac's send recover after an adapter
+pull is not verified on a Mac**: the pull has not been repeated since.
 
 ## The machine slept
 
