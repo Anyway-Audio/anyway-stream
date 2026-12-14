@@ -138,7 +138,51 @@ meaning):
   that restarted meanwhile on a new offset, impossible: held and the
   description asked for, as on a restart. Events `ReceiveEvent::Slept`
   and `CheckedAfterSleep`. Tested with a faked sleep on loopback only; no
-  real suspend has been tried.
+  real suspend has been tried. The gap counted as slept is the first one
+  after the sleep was noticed (packets queued before it, read after it
+  and stamped with the read's time, do not end it), or none if the stream
+  continues without one for more than a second after it was noticed (a
+  short sleep the socket's buffer absorbed), or a restart.
+- The network interface going away and coming back (`paradiso::link`):
+  whatever keeps a multicast membership (a receive's stream group, the
+  SAP group of its description watch and of `Browser`, a `PtpService`'s
+  two ports) looks at most once a second whether the interface's address
+  is still the machine's (`link::interface_present`, the system's address
+  list); it is said gone only when two looks in a row miss it, the second
+  a quarter second after the first (`link::CONFIRM_NS`), and nothing is
+  left then (the system left with the interface; a look that was wrong
+  leaves the stream playing); back, the group is left and joined again
+  (`link::Membership`, `LinkWatch`). A join again that fails makes the
+  receive's health `Failing` with why (`Membership::join_failure`), and
+  is tried again a second later. A receive meanwhile holds playback
+  with silence of its own cause (`SilenceCause::InterfaceAway`,
+  `OpenSilence::away`, `Playout::deliver_away`, `MediaAnchor::away`,
+  `AnchorWriter::set_away`), counts the gap as `ReceiveCounts::away`
+  (`Receiver::note_away`; not lost, not slept), and says
+  `ReceiveEvent::InterfaceGone` and `InterfaceBack`. A send learns of it
+  from its sends failing as from a vanished interface, two in a row at
+  least (`link::is_gone`: `ENETDOWN`, `ENETUNREACH`, `EADDRNOTAVAIL`,
+  `ENODEV`, `ENXIO`, `EHOSTUNREACH`; one alone is a failed packet): it
+  keeps its time, holds its packets
+  (`SendSession::interface_away`, `away_packets`, `away_times`) and,
+  once a send goes out again, announces the stream again from the start
+  of its schedule. `PtpService::interface_away` and `interface_rejoins`.
+  Tested on loopback with a hook that makes the address read as gone and
+  its sends fail (`link::set_away_for_test`, behind `test-hooks`). Not
+  proved without hardware: that a real adapter pulled and put back
+  drops the memberships, which of those errors its sends give, and that
+  the address list changes. Not seen: a cable pulled with the address
+  kept (the memberships stay, the stream comes back by itself, its gap
+  counted lost), an interface back with another address (start the
+  session again), a loss and return within a second.
+- `ReceiveSession::realtime`: whether the receiving thread was given
+  real-time scheduling, as a send's thread asks for it (time-constraint
+  on macOS, `SCHED_FIFO` on Linux); `paradiso receive` says a refusal.
+- `net::local_now_ns` on Linux is now `CLOCK_MONOTONIC` as the system
+  reads it (it was counted from the process's first use), so that another
+  program or a card's driver reading that clock shares Paradiso's; macOS
+  already gave `CLOCK_UPTIME_RAW`. Elsewhere it is still counted from
+  first use. Only differences ever meant anything.
 - Behaviour change, `LinkOffset`: late audio no longer raises the offset
   when the run was later than its ceiling (no offset could cover it; it
   plays as late silence, and `take_beyond_ceiling` says how late), when
@@ -408,7 +452,9 @@ For a user of the `paradiso` command:
   the figures of the lines and the last line add up to the totals, the
   packets missed while the machine slept (`slept N (X s)`, said only when
   there were any, and a run of silence still under way at exit after a
-  sleep, counted as `the machine slept`) included. The
+  sleep, counted as `the machine slept`) included, and likewise those
+  missed while the network interface was away (`missed away N (X s)`,
+  and `the network interface was away`). The
   playing part is left out when nothing is played (no `--play`); the
   packet part is always there. On standard error, each dropout gets a
   line as soon as it ends (the log of runs is read on every pass of the
@@ -416,7 +462,8 @@ For a user of the `paradiso` command:
   packets missing.`, the time in seconds since the loop that reports
   began, not since playing began (the cause is one of `not started`,
   `packets missing`, `packets late`, `playout jumped`, `sender
-  restarted`, `stopped`, `waiting for the stream's description`), and `N runs of silence were not listed: ...` if
+  restarted`, `stopped`, `waiting for the stream's description`, `the
+  machine slept`, `the network interface was away`), and `N runs of silence were not listed: ...` if
   the log was overwritten before it was read (the counts still include
   them). At exit, a last line for the part of an interval since the last
   status line (`Last 0.4 s | played audio ...`), on standard output, then
@@ -452,7 +499,12 @@ For a user of the `paradiso` command:
   way` (with that cause in brackets), the dropout lines and the exit
   totals, which still add up; a WAV file or recording card gets silence
   then, not audio read at the old offset, and the `Done:` line says how
-  much (`(N s of it silence, waiting for the stream's description)`). A
+  much (`(N s of it silence, waiting for the stream's description)`).
+  The `Done:` line gives the audio received (the packets times the packet
+  time) and, apart from it, the run's length: `Done: 597000 packets, 0
+  lost, 0 too late, 0 reordered; 597.0 s of audio received, in a run of
+  600.0 s.` for a sender that stopped 3 s before the end (it said 600.0 s
+  of audio before). A
   description that changed in format ends the command with the change
   named and exit status 1. It also says what the PTP clock does, in the
   `ptp` command's words (`PTP: locked to ...`, `PTP: lost grandmaster ...`,
@@ -683,6 +735,24 @@ All of this is
 tested in simulation and with a faked sleep on loopback; no machine has
 been suspended with it, on Linux or on a Mac, and the macOS reading has
 never run.
+
+**When the network interface goes away** (an adapter unplugged and put
+back), a receive holds its playout (silence counted as `the network
+interface was away`, the packets missed as `missed away`, not lost) and
+joins the stream's group again once the interface's address is back,
+within about a second; PTP and SAP rejoin their groups the same way. A
+send holds its packets, keeping the stream's time, says so, and
+announces the stream again once it can send. Tested on loopback with a
+faked loss only (see `paradiso::link` for what that cannot prove).
+Until the interface is seen gone (two looks, up to about 1.25 s), the
+silence is counted missing. Needs hardware, not seen: on Linux, the
+memberships of an unplugged adapter may outlive it (the leave by address
+before a rejoin cannot remove a socket's entry for the old interface
+index), so over many plug cycles a long-running socket could reach the
+system's limit (`igmp_max_memberships`) and a join fail with `ENOBUFS`;
+the receive's health then says so, with that cause. PTP is unchanged by
+an outage: a follower carries its fit through it until it loses the
+master (6 s), then starts again as after any loss.
 
 Known limits of reading a stream's description again. One forged RTP
 packet with the stream's SSRC and a far timestamp, followed by a forged

@@ -32,8 +32,29 @@ pub fn local_now_ns() -> i64 {
     time.tv_sec * 1_000_000_000 + time.tv_nsec
 }
 
-/// This machine's monotonic clock, in nanoseconds since first use.
-#[cfg(not(any(target_os = "macos", windows)))]
+/// This machine's monotonic clock, in nanoseconds. Only differences mean
+/// anything. On Linux it is `CLOCK_MONOTONIC` as the system reads it, so
+/// that another program, or a sound card's driver, that reads that clock
+/// shares Paradiso's: it stops while the machine sleeps (see
+/// [`crate::sleep`]) and is slewed by NTP as `CLOCK_MONOTONIC` is. The
+/// kernel's receive stamps (`SO_TIMESTAMPNS`) are on the wall clock and
+/// are brought to it by their age (see [`recv_timestamped`]).
+#[cfg(target_os = "linux")]
+// The fields are 32 bits wide on some targets (32-bit Linux).
+#[allow(clippy::unnecessary_cast)]
+pub fn local_now_ns() -> i64 {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: writes one timespec; this clock always exists on Linux.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) };
+    (time.tv_sec as i64) * 1_000_000_000 + time.tv_nsec as i64
+}
+
+/// This machine's monotonic clock, in nanoseconds since first use: on
+/// systems other than Linux, macOS and Windows (`std::time::Instant`).
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn local_now_ns() -> i64 {
     use std::sync::OnceLock;
     use std::time::Instant;
@@ -1068,6 +1089,30 @@ mod stamps {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, SocketAddrV4};
+
+    /// On Linux the local clock is CLOCK_MONOTONIC as the system reads it
+    /// (a ruling for the card bridge, whose card shares it), not a clock
+    /// counted from the process's first use of it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_local_clock_on_linux_is_the_raw_monotonic_reading() {
+        let raw = || {
+            let mut time = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: writes one timespec.
+            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) };
+            time.tv_sec * 1_000_000_000 + time.tv_nsec
+        };
+        let before = raw();
+        let local = local_now_ns();
+        let after = raw();
+        assert!(
+            before <= local && local <= after,
+            "{before} {local} {after}"
+        );
+    }
 
     /// Runs a wait against a clock that only moves when the wait sleeps.
     fn naps(wait_ns: i64, longest_ns: Option<i64>) -> Vec<i64> {

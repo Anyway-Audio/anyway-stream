@@ -122,9 +122,15 @@ pub enum SilenceCause {
     /// [`crate::sleep`]). The audio sent meanwhile was never received; it
     /// is not counted as lost.
     Sleep,
+    /// The network interface the stream is received on went away (its
+    /// address no longer the machine's: an adapter unplugged, say), and
+    /// playback was held, not reading the stream, until it came back and
+    /// the stream's group was joined again (see [`crate::link`]). The
+    /// audio sent meanwhile was never received; it is not counted as lost.
+    InterfaceAway,
 }
 
-const CAUSES: usize = 8;
+const CAUSES: usize = 9;
 
 impl SilenceCause {
     /// Every cause, in the order of their numbers in the log.
@@ -137,6 +143,7 @@ impl SilenceCause {
         SilenceCause::Stopped,
         SilenceCause::AwaitingDescription,
         SilenceCause::Sleep,
+        SilenceCause::InterfaceAway,
     ];
 
     fn index(self) -> usize {
@@ -149,6 +156,7 @@ impl SilenceCause {
             SilenceCause::Stopped => 5,
             SilenceCause::AwaitingDescription => 6,
             SilenceCause::Sleep => 7,
+            SilenceCause::InterfaceAway => 8,
         }
     }
 
@@ -171,6 +179,7 @@ impl fmt::Display for SilenceCause {
             SilenceCause::Stopped => "stopped",
             SilenceCause::AwaitingDescription => "waiting for the stream's description",
             SilenceCause::Sleep => "the machine slept",
+            SilenceCause::InterfaceAway => "the network interface was away",
         })
     }
 }
@@ -230,6 +239,9 @@ pub struct OpenSilence {
     /// Whether it is [`SilenceCause::Sleep`]: playback held after the
     /// machine slept.
     pub asleep: bool,
+    /// Whether it is [`SilenceCause::InterfaceAway`]: playback held while
+    /// the network interface was away.
+    pub away: bool,
 }
 
 /// Everything a playout has handed to the card, counted once per device
@@ -426,6 +438,7 @@ impl DeliveryLog {
             media_start: media_from(words[6]),
             waiting: words[11 + CAUSES] == Held::Waiting as u64,
             asleep: words[11 + CAUSES] == Held::Asleep as u64,
+            away: words[11 + CAUSES] == Held::Away as u64,
         });
         let mut by_cause = [0; CAUSES];
         by_cause.copy_from_slice(&words[11..11 + CAUSES]);
@@ -549,6 +562,7 @@ enum Held {
     No = 0,
     Waiting = 1,
     Asleep = 2,
+    Away = 3,
 }
 
 /// The counting a playout does, frame by frame. Lives on the audio
@@ -639,6 +653,12 @@ impl Accountant {
     /// ([`SilenceCause::Sleep`]).
     pub(crate) fn asleep(&mut self, frames: u64, local_ns: Option<i64>) {
         self.silence(frames, None, local_ns, Held::Asleep);
+    }
+
+    /// As [`Accountant::waiting`], held while the network interface was
+    /// away ([`SilenceCause::InterfaceAway`]).
+    pub(crate) fn away(&mut self, frames: u64, local_ns: Option<i64>) {
+        self.silence(frames, None, local_ns, Held::Away);
     }
 
     fn silence(&mut self, frames: u64, media: Option<u32>, local_ns: Option<i64>, held: Held) {
@@ -737,6 +757,8 @@ impl Accountant {
             SilenceCause::AwaitingDescription
         } else if open.held == Held::Asleep {
             SilenceCause::Sleep
+        } else if open.held == Held::Away {
+            SilenceCause::InterfaceAway
         } else if restarted {
             SilenceCause::SenderRestart
         } else if !open.after_audio {
@@ -960,6 +982,37 @@ mod tests {
         assert_eq!(
             SilenceCause::AwaitingDescription.to_string(),
             "waiting for the stream's description"
+        );
+    }
+
+    #[test]
+    fn silence_held_while_the_interface_was_away_is_a_run_of_its_own() {
+        let mut a = Accountant::new(10);
+        let log = a.log();
+        for _ in 0..20 {
+            a.audio(0, None);
+        }
+        a.away(30, Some(5));
+        a.publish();
+        let open = log.counts().open.unwrap();
+        assert!(open.away && !open.asleep && !open.waiting);
+        a.asleep(5, None);
+        a.audio(100, None);
+        a.publish();
+        let counts = log.counts();
+        let mut cursor = log.cursor();
+        let causes: Vec<_> = std::iter::from_fn(|| cursor.next_run())
+            .map(|run| (run.cause, run.frames))
+            .collect();
+        assert_eq!(
+            causes,
+            [(SilenceCause::InterfaceAway, 30), (SilenceCause::Sleep, 5)]
+        );
+        assert_eq!(counts.silent_frames_for(SilenceCause::InterfaceAway), 30);
+        assert_eq!(counts.silent_frames_for(SilenceCause::Missing), 0);
+        assert_eq!(
+            SilenceCause::InterfaceAway.to_string(),
+            "the network interface was away"
         );
     }
 

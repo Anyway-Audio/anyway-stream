@@ -471,6 +471,10 @@ fn time_arrivals(
         sample_rate: SAMPLE_RATE,
         offset: 0,
     };
+    // As the session's own receiving thread asks: where the kernel does
+    // not stamp arrivals, the stamp is the read's, and a thread woken late
+    // would add its lateness to the transit measured.
+    paradiso::realtime::promote_current_thread(1_000_000, 100_000);
     let mut buf = [0u8; 2048];
     while !stop.load(Ordering::Relaxed) {
         let Ok((received, source)) = net::recv_timestamped_from(socket, &mut buf) else {
@@ -667,7 +671,9 @@ impl Checking {
             long_lengths: long_lengths.to_vec(),
             arrived_late: delivery.arrived_late_frames,
             packets: counts.packets,
-            lost: counts.lost,
+            // Missed while this side's interface was away: for a bench
+            // of the network, that is the network's loss.
+            lost: counts.lost + counts.away,
             slept: counts.slept,
             late: counts.late,
             duplicates: counts.duplicates,
