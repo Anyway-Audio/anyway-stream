@@ -9,7 +9,7 @@ its RAVENNA discovery and by AES70 device discovery.
   `alloc`. The `std` feature adds the socket driver (below), with
   `socket2`, `if-addrs` and `libc`, and `unsafe` only in its socket code.
 - Its own version line, released only when it changes. Paradiso's crates
-  require it at an exact version (`=0.1.0-alpha.1`).
+  require it at an exact version (`=0.1.0-alpha.2`).
 
 What it holds now:
 
@@ -52,7 +52,10 @@ them at 80-95 % of their TTL, follows goodbyes and cache flushes
 interface. Everything it holds is bounded (`BrowseLimits`, which states
 the worst case in bytes: 3.46 MB at the defaults, 54 KB with
 `BrowseLimits::small()`), and a packet it refuses costs no more than
-reading it.
+reading it. It reports one SRV record per instance, the one received
+last, without weighing priority and weight (RFC 6763 §5): where several
+persist (sent without the cache-flush bit, by a proxy or during a name
+conflict), the one reported may alternate as they are refreshed.
 
 ## Responder
 
@@ -168,5 +171,12 @@ a real system responder, never on a real network. The macOS socket code
 is compiled, not run.
 
 Alpha: expect the interface to change.
+
+## Releases
+
+- 0.1.0-alpha.2: a browser could report a service's old port for up to
+  about 96 s after an update (two SRV records held in the same
+  millisecond); fixed. Description corrected.
+- 0.1.0-alpha.1: the first release.
 
 Licensed under the [Mozilla Public License 2.0](LICENSE).

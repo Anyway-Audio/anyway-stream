@@ -173,11 +173,11 @@ the release after 0.1.0-alpha.4; nothing published or pinned changes:
 
 The DNS code shared by RAVENNA discovery and AES70 discovery lives in a
 new crate, `crates/paradiso-dns`, with its own version line
-(0.1.0-alpha.1), MSRV 1.85, `no_std` with `alloc`, no dependencies.
+(0.1.0-alpha.2), MSRV 1.85, `no_std` with `alloc`, no dependencies.
 
 - `paradiso_proto::dns` is now `paradiso_dns::wire`, re-exported: the
   same items under the same path, so nothing that uses it changes.
-  `paradiso-proto` pins `paradiso-dns` at `=0.1.0-alpha.1`.
+  `paradiso-proto` pins `paradiso-dns` at `=0.1.0-alpha.2`.
 - New at the crate's root (not breaking: nothing used it before):
   `Message`, `Question`, `Record` and `Edns`, non-exhaustive with public
   fields (made by `new`, `query`, `response` or `default`, then set field

@@ -2050,10 +2050,14 @@ impl Browser {
 /// address, and the TXT record, each by one rule: one not in its last
 /// second first, then the one received last, by arrival order (so two
 /// received in the same millisecond are told apart); and all that host's
-/// addresses (a set, not a choice: a host may have several). An
-/// instance's SRV is unique (RFC 6763 §5), so a newer one supersedes an
-/// older one still held in the second RFC 6762 §10.2 spares, whatever
-/// its priority.
+/// addresses (a set, not a choice: a host may have several). This
+/// browser reports ONE SRV per instance. RFC 6763 §5 lets an instance
+/// have several (exactly one is by far the common case), and a client
+/// given several must weigh their priority and weight; over multicast
+/// DNS several persist only when sent without the cache-flush bit (a
+/// proxy, or a name conflict in progress). Here the latest arrival is
+/// chosen and priority and weight are not used, so in that rare case
+/// the SRV reported may alternate as the records are refreshed.
 struct Resolved<'a> {
     instance: &'a Instance,
     srv: &'a Rec<Srv>,
