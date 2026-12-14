@@ -22,7 +22,8 @@
 # is kept. When the script runs as root through sudo, these reads are made
 # as the user who ran sudo (SUDO_UID, through /usr/bin/sudo -u, running
 # this script with --early-checks), so root reads nothing in the user's
-# folder before step 1 but this script itself. When it runs as root with
+# folder before step 1 but this script itself (install.sh is read from
+# there by whoever runs it). When it runs as root with
 # no SUDO_UID (a root shell), they are made as root. Either way root reads the bundle once in
 # step 1, to copy it (cp -RX copies a symbolic link or a special file as
 # such, without following or reading it), and what counts is the checks of
@@ -39,9 +40,9 @@
 #     extended attributes, and only then checked again on those root-owned
 #     bytes: the SHA-256 of the whole copy is the one taken of the bundle
 #     checked (no file added, removed or changed, nothing but folders and
-#     regular files), nothing in it has an ACL, a special mode bit or group
-#     or other write, and codesign --verify and the check of the binary
-#     pass. An extended attribute still there (macOS adds some of its own,
+#     regular files), nothing in it has an ACL, a special mode bit, group
+#     or other write or another owner than root, and codesign --verify and
+#     the check of the binary pass. An extended attribute still there (macOS adds some of its own,
 #     which root cannot always remove) does not let another user change the
 #     file: it is named in a note and the install goes on. A refusal here
 #     leaves the installed driver and the saved copy as they were.
@@ -93,8 +94,9 @@
 #                                                          first and removed last)
 # It refuses, and changes nothing, if any of them, or /Library/Audio/Plug-Ins,
 # is a symbolic link, if /Library/Audio/Plug-Ins or its HAL folder is not
-# owned by root or is writable by group or other (another user could then
-# swap the checked copy before it is renamed in), or if a
+# owned by root, is writable by group or other, or has an access list
+# (another user could then swap the checked copy before it is renamed in),
+# or if a
 # .Paradiso.driver.old exists (in Plug-Ins, or in HAL from an earlier
 # version of this script) or a .Paradiso.driver.previous.old: an install
 # stopped part-way.
@@ -205,14 +207,20 @@ SAVED_OK="[ -d $SAVED ] && [ ! -L $SAVED ] && [ -f $SAVED/Contents/Info.plist ] 
 if [ -n "$SANDBOX" ]; then
     PB_OWN=:
     PB_RESTART=:
+    PB_UID="$OWNER_UID"
+    PB_OWNER_NAME="$OWNER_NAME"
 else
     PB_OWN="/usr/sbin/chown -R root:wheel"
     PB_RESTART="/usr/bin/killall coreaudiod"
+    PB_UID=0
+    PB_OWNER_NAME=root
 fi
-# The saved copy is copied beside HAL under a temporary name and cleaned
-# first; only then is the installed driver renamed aside and the copy
-# renamed in, so a failure never leaves neither.
-PUT_BACK_BODY="$SAVED_OK && [ ! -e $OLD ] && [ ! -L $OLD ] && /bin/rm -rf $PUTBACK && /bin/cp -RX $SAVED $PUTBACK && $PB_OWN $PUTBACK && /bin/chmod -R -N $PUTBACK && /bin/chmod -R go-w,a-st $PUTBACK && { [ ! -e $DRIVER ] || /bin/mv $DRIVER $OLD; } && /bin/mv $PUTBACK $DRIVER && /bin/rm -rf $OLD && $PB_RESTART"
+# The saved copy is copied beside HAL under a temporary name, cleaned and
+# checked first (no ACL, special mode bit, group or other write, or other
+# owner); only then is the installed driver renamed aside and the copy
+# renamed in, so a failure never leaves neither. Every refusal and failure
+# says what it found and what to run.
+PUT_BACK_BODY="if ! { $SAVED_OK; }; then echo \"put-back refused: $SAVED is not a whole bundle (it needs Contents/Info.plist, Contents/MacOS/Paradiso and Contents/_CodeSignature/CodeResources, and must pass codesign --verify); nothing changed\" >&2; exit 1; fi; if [ -e $OLD ] || [ -L $OLD ]; then if [ -e $DRIVER ]; then echo \"put-back refused: $OLD is there (left by an install or a put-back that stopped part-way) beside the driver in place; once that driver works, remove the leftover with sudo /bin/rm -rf $OLD and run this again; nothing changed\" >&2; else echo \"put-back refused: no driver is in place and $OLD is there (left by an install or a put-back that stopped between its renames); to put that one back: sudo /bin/mv $OLD $DRIVER && sudo /usr/bin/killall coreaudiod; or remove it with sudo /bin/rm -rf $OLD and run this again\" >&2; fi; exit 1; fi; if ! { /bin/rm -rf $PUTBACK && /bin/cp -RX $SAVED $PUTBACK && $PB_OWN $PUTBACK && /bin/chmod -R -N $PUTBACK && /bin/chmod -R go-w,a-st $PUTBACK; }; then echo \"put-back failed: could not copy $SAVED to $PUTBACK and clean it; the installed driver is untouched; run this again, or remove the half-made copy with sudo /bin/rm -rf $PUTBACK\" >&2; exit 1; fi; PB_BAD=\"\$(/usr/bin/find $PUTBACK \( -acl -o -perm -4000 -o -perm -2000 -o -perm -1000 -o -perm -0020 -o -perm -0002 -o ! -user $PB_UID \) -print)\" || PB_BAD=unreadable; if [ -n \"\$PB_BAD\" ]; then echo \"put-back refused: the copy $PUTBACK still has an ACL, a special mode bit, group or other write or another owner than $PB_OWNER_NAME (\$PB_BAD); the installed driver is untouched\" >&2; exit 1; fi; if [ -e $DRIVER ] && ! /bin/mv $DRIVER $OLD; then echo \"put-back failed: could not rename $DRIVER aside; it is untouched\" >&2; exit 1; fi; if ! /bin/mv $PUTBACK $DRIVER; then if [ -e $OLD ] && /bin/mv $OLD $DRIVER; then echo \"put-back failed: could not rename $PUTBACK into place; the driver it was to replace is back in place\" >&2; else echo \"put-back failed: could not rename $PUTBACK into place, and no driver is in place; the driver it was to replace, if there was one, is $OLD: put it back with sudo /bin/mv $OLD $DRIVER\" >&2; fi; exit 1; fi; /bin/rm -rf $OLD || echo \"put-back: the saved copy is in place as $DRIVER, but $OLD (the driver it replaced) could not be removed; remove it with sudo /bin/rm -rf $OLD\" >&2; $PB_RESTART || echo \"put-back: the saved copy is in place as $DRIVER, but Core Audio was not restarted; run sudo /usr/bin/killall coreaudiod\" >&2; echo \"put-back: $SAVED is in place as $DRIVER\""
 PUT_BACK="sudo /bin/sh -c '$PUT_BACK_BODY'"
 
 # A named point of the run, for the test seam only (see the top); without
@@ -262,6 +270,17 @@ safe_folder() {
         echo "$1 is owned by $F_USER with mode $F_MODE: the installer will not install into a folder other users can change (it must be owned by $OWNER_NAME and not writable by group or other); refusing to install" >&2
         exit 1
     fi
+    # An access list can let other users add or remove what is in the
+    # folder whatever its mode bits say. find -maxdepth 0 -acl (macOS's
+    # find) tests the folder itself.
+    if ! F_ACL="$(/usr/bin/find "$1" -maxdepth 0 -acl -print)"; then
+        echo "could not read the access list of $1: refusing to install" >&2
+        exit 1
+    fi
+    if [ -n "$F_ACL" ]; then
+        echo "$1 has an access list (ACL; see it with: ls -led $1): the installer will not install into a folder with an access list, which can let other users change what is in it; refusing to install" >&2
+        exit 1
+    fi
 }
 
 # Clears what a copy can carry beyond its bytes, on the tree at $1: ACLs
@@ -276,16 +295,17 @@ scrub() {
 }
 
 # Fails, and says what on stderr, if anything in the tree at $1 has an ACL,
-# a setuid, setgid or sticky bit, or group or other write: any of these
+# a setuid, setgid or sticky bit, group or other write, or another owner
+# than $OWNER_UID (root; the test seam's user in a sandbox): any of these
 # would let another user change the installed files. macOS's find has
 # -acl, which tests it directly, so nothing is read from ls's output.
 tree_clean() {
-    if ! BAD="$(/usr/bin/find "$1" \( -acl -o -perm -4000 -o -perm -2000 -o -perm -1000 -o -perm -0020 -o -perm -0002 \) -print)"; then
+    if ! BAD="$(/usr/bin/find "$1" \( -acl -o -perm -4000 -o -perm -2000 -o -perm -1000 -o -perm -0020 -o -perm -0002 -o ! -user "$OWNER_UID" \) -print)"; then
         echo "could not look through $1" >&2
         return 1
     fi
     if [ -n "$BAD" ]; then
-        echo "these still have an ACL, a special mode bit or group or other write:" >&2
+        echo "these still have an ACL, a special mode bit, group or other write, or another owner than $OWNER_NAME:" >&2
         printf '%s\n' "$BAD" >&2
         return 1
     fi
@@ -514,9 +534,20 @@ early_how() {
     fi
 }
 
-# Succeeds if $1, what the early checks printed, is their SHA-256s.
+# Succeeds if $1, what the early checks printed, is exactly their one line
+# (the SHA-256s); otherwise says so on stderr and fails.
 early_output_ok() {
-    printf '%s\n' "$1" | /usr/bin/grep -E '^[0-9a-f]{64} [0-9a-f]{64}$' >/dev/null
+    case "$1" in
+        *'
+'*) ;;
+        *)
+            if printf '%s\n' "$1" | /usr/bin/grep -E '^[0-9a-f]{64} [0-9a-f]{64}$' >/dev/null; then
+                return 0
+            fi
+            ;;
+    esac
+    echo "the early checks printed something unexpected (not exactly one line with the SHA-256s)" >&2
+    return 1
 }
 if [ "$TEST_ONLY" = early-output ]; then
     if early_output_ok "$TEST_EARLY_OUTPUT"; then
@@ -549,7 +580,7 @@ case "$HOW" in
         ;;
 esac
 if ! early_output_ok "$TREE_SUM"; then
-    echo "the checks of $SRC gave no SHA-256: refusing to install; nothing changed" >&2
+    echo "the checks of $SRC: refusing to install; nothing changed" >&2
     exit 1
 fi
 SUM="${TREE_SUM#* }"

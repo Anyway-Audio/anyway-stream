@@ -808,19 +808,24 @@ SHA-256 and date, so you can stop and move it elsewhere. At the end it
 prints the saved copy's path and SHA-256 and the one command that puts it
 back:
 
-    sudo /bin/sh -c '[ -d /Library/Audio/Plug-Ins/Paradiso.driver.previous ] && [ ! -L /Library/Audio/Plug-Ins/Paradiso.driver.previous ] && [ -f /Library/Audio/Plug-Ins/Paradiso.driver.previous/Contents/Info.plist ] && [ -f /Library/Audio/Plug-Ins/Paradiso.driver.previous/Contents/MacOS/Paradiso ] && [ -f /Library/Audio/Plug-Ins/Paradiso.driver.previous/Contents/_CodeSignature/CodeResources ] && /usr/bin/codesign --verify /Library/Audio/Plug-Ins/Paradiso.driver.previous && [ ! -e /Library/Audio/Plug-Ins/.Paradiso.driver.old ] && [ ! -L /Library/Audio/Plug-Ins/.Paradiso.driver.old ] && /bin/rm -rf /Library/Audio/Plug-Ins/.Paradiso.driver.putback && /bin/cp -RX /Library/Audio/Plug-Ins/Paradiso.driver.previous /Library/Audio/Plug-Ins/.Paradiso.driver.putback && /usr/sbin/chown -R root:wheel /Library/Audio/Plug-Ins/.Paradiso.driver.putback && /bin/chmod -R -N /Library/Audio/Plug-Ins/.Paradiso.driver.putback && /bin/chmod -R go-w,a-st /Library/Audio/Plug-Ins/.Paradiso.driver.putback && { [ ! -e /Library/Audio/Plug-Ins/HAL/Paradiso.driver ] || /bin/mv /Library/Audio/Plug-Ins/HAL/Paradiso.driver /Library/Audio/Plug-Ins/.Paradiso.driver.old; } && /bin/mv /Library/Audio/Plug-Ins/.Paradiso.driver.putback /Library/Audio/Plug-Ins/HAL/Paradiso.driver && /bin/rm -rf /Library/Audio/Plug-Ins/.Paradiso.driver.old && /usr/bin/killall coreaudiod'
+    sudo /bin/sh -c 'if ! { [ -d /Library/Audio/Plug-Ins/Paradiso.driver.previous ] && [ ! -L /Library/Audio/Plug-Ins/Paradiso.driver.previous ] && [ -f /Library/Audio/Plug-Ins/Paradiso.driver.previous/Contents/Info.plist ] && [ -f /Library/Audio/Plug-Ins/Paradiso.driver.previous/Contents/MacOS/Paradiso ] && [ -f /Library/Audio/Plug-Ins/Paradiso.driver.previous/Contents/_CodeSignature/CodeResources ] && /usr/bin/codesign --verify /Library/Audio/Plug-Ins/Paradiso.driver.previous; }; then echo "put-back refused: /Library/Audio/Plug-Ins/Paradiso.driver.previous is not a whole bundle (it needs Contents/Info.plist, Contents/MacOS/Paradiso and Contents/_CodeSignature/CodeResources, and must pass codesign --verify); nothing changed" >&2; exit 1; fi; if [ -e /Library/Audio/Plug-Ins/.Paradiso.driver.old ] || [ -L /Library/Audio/Plug-Ins/.Paradiso.driver.old ]; then if [ -e /Library/Audio/Plug-Ins/HAL/Paradiso.driver ]; then echo "put-back refused: /Library/Audio/Plug-Ins/.Paradiso.driver.old is there (left by an install or a put-back that stopped part-way) beside the driver in place; once that driver works, remove the leftover with sudo /bin/rm -rf /Library/Audio/Plug-Ins/.Paradiso.driver.old and run this again; nothing changed" >&2; else echo "put-back refused: no driver is in place and /Library/Audio/Plug-Ins/.Paradiso.driver.old is there (left by an install or a put-back that stopped between its renames); to put that one back: sudo /bin/mv /Library/Audio/Plug-Ins/.Paradiso.driver.old /Library/Audio/Plug-Ins/HAL/Paradiso.driver && sudo /usr/bin/killall coreaudiod; or remove it with sudo /bin/rm -rf /Library/Audio/Plug-Ins/.Paradiso.driver.old and run this again" >&2; fi; exit 1; fi; if ! { /bin/rm -rf /Library/Audio/Plug-Ins/.Paradiso.driver.putback && /bin/cp -RX /Library/Audio/Plug-Ins/Paradiso.driver.previous /Library/Audio/Plug-Ins/.Paradiso.driver.putback && /usr/sbin/chown -R root:wheel /Library/Audio/Plug-Ins/.Paradiso.driver.putback && /bin/chmod -R -N /Library/Audio/Plug-Ins/.Paradiso.driver.putback && /bin/chmod -R go-w,a-st /Library/Audio/Plug-Ins/.Paradiso.driver.putback; }; then echo "put-back failed: could not copy /Library/Audio/Plug-Ins/Paradiso.driver.previous to /Library/Audio/Plug-Ins/.Paradiso.driver.putback and clean it; the installed driver is untouched; run this again, or remove the half-made copy with sudo /bin/rm -rf /Library/Audio/Plug-Ins/.Paradiso.driver.putback" >&2; exit 1; fi; PB_BAD="$(/usr/bin/find /Library/Audio/Plug-Ins/.Paradiso.driver.putback \( -acl -o -perm -4000 -o -perm -2000 -o -perm -1000 -o -perm -0020 -o -perm -0002 -o ! -user 0 \) -print)" || PB_BAD=unreadable; if [ -n "$PB_BAD" ]; then echo "put-back refused: the copy /Library/Audio/Plug-Ins/.Paradiso.driver.putback still has an ACL, a special mode bit, group or other write or another owner than root ($PB_BAD); the installed driver is untouched" >&2; exit 1; fi; if [ -e /Library/Audio/Plug-Ins/HAL/Paradiso.driver ] && ! /bin/mv /Library/Audio/Plug-Ins/HAL/Paradiso.driver /Library/Audio/Plug-Ins/.Paradiso.driver.old; then echo "put-back failed: could not rename /Library/Audio/Plug-Ins/HAL/Paradiso.driver aside; it is untouched" >&2; exit 1; fi; if ! /bin/mv /Library/Audio/Plug-Ins/.Paradiso.driver.putback /Library/Audio/Plug-Ins/HAL/Paradiso.driver; then if [ -e /Library/Audio/Plug-Ins/.Paradiso.driver.old ] && /bin/mv /Library/Audio/Plug-Ins/.Paradiso.driver.old /Library/Audio/Plug-Ins/HAL/Paradiso.driver; then echo "put-back failed: could not rename /Library/Audio/Plug-Ins/.Paradiso.driver.putback into place; the driver it was to replace is back in place" >&2; else echo "put-back failed: could not rename /Library/Audio/Plug-Ins/.Paradiso.driver.putback into place, and no driver is in place; the driver it was to replace, if there was one, is /Library/Audio/Plug-Ins/.Paradiso.driver.old: put it back with sudo /bin/mv /Library/Audio/Plug-Ins/.Paradiso.driver.old /Library/Audio/Plug-Ins/HAL/Paradiso.driver" >&2; fi; exit 1; fi; /bin/rm -rf /Library/Audio/Plug-Ins/.Paradiso.driver.old || echo "put-back: the saved copy is in place as /Library/Audio/Plug-Ins/HAL/Paradiso.driver, but /Library/Audio/Plug-Ins/.Paradiso.driver.old (the driver it replaced) could not be removed; remove it with sudo /bin/rm -rf /Library/Audio/Plug-Ins/.Paradiso.driver.old" >&2; /usr/bin/killall coreaudiod || echo "put-back: the saved copy is in place as /Library/Audio/Plug-Ins/HAL/Paradiso.driver, but Core Audio was not restarted; run sudo /usr/bin/killall coreaudiod" >&2; echo "put-back: /Library/Audio/Plug-Ins/Paradiso.driver.previous is in place as /Library/Audio/Plug-Ins/HAL/Paradiso.driver"'
 
 It checks first that the saved copy is a whole bundle: a folder, not a
 symbolic link, holding `Contents/Info.plist`, the binary and
 `Contents/_CodeSignature/CodeResources`, and passing `codesign --verify`;
-and that no `.Paradiso.driver.old` is there. It then copies the saved copy
-to `/Library/Audio/Plug-Ins/.Paradiso.driver.putback` (with `cp -RX`,
-owned by root, cleared of ACLs and of special and group or other write
-bits), and only then renames the installed driver aside to
-`.Paradiso.driver.old`, the copy into place, and removes the one set aside:
-a copy that fails leaves the installed driver where it is, and a stop
-between the two renames leaves it whole as `.Paradiso.driver.old` (the next
-`install.sh` refuses and prints the command that puts it back).
+and that no `.Paradiso.driver.old` is there (if one is, it says whether a
+driver is in place and gives the command for each case). It then copies the
+saved copy to `/Library/Audio/Plug-Ins/.Paradiso.driver.putback` (with
+`cp -RX`, owned by root, cleared of ACLs and of special and group or other
+write bits) and checks that nothing in it has an ACL, a special mode bit,
+group or other write or another owner than root, and only then renames the
+installed driver aside to `.Paradiso.driver.old`, the copy into place,
+removes the one set aside and restarts Core Audio. Every refusal and every
+failure prints what it found and what to run: a copy that fails leaves the
+installed driver where it is; a stop between the two renames leaves it
+whole as `.Paradiso.driver.old`, and running the command again then says
+so and prints the command that puts it back; a set-aside driver that cannot
+be removed, or a restart that fails, is reported with the command to run.
 
 Why there: Core Audio loads drivers from the bundles in
 `/Library/Audio/Plug-Ins/HAL`; the folder above it is root-owned like HAL, on the
@@ -876,12 +881,14 @@ SHA-256 and keeps the SHA-256 of the whole bundle (every folder's path,
 every file's path and contents). When it runs as root through `sudo`,
 these reads are made as the user who ran `sudo` (`SUDO_UID`, through
 `/usr/bin/sudo -u`, which runs `install.sh --early-checks`), so that root
-reads nothing in your folder before its own copy; in a root shell with no
+reads nothing in your folder before its own copy but `install.sh` itself; in a root shell with no
 `SUDO_UID` they are made as root. As root it refuses if any path below, or
 `/Library/Audio/Plug-Ins` itself, is a symbolic link; if `/Library/Audio/Plug-Ins`
-or its `HAL` folder is not owned by root or is writable by group or other
-(it prints the owner and mode found: another user could otherwise swap the
-checked copy before it is renamed in); or if a `.Paradiso.driver.old` or a
+or its `HAL` folder is not owned by root, is writable by group or other, or
+has an access list (an ACL, which can let other users add or remove what
+is in it whatever the mode bits say; it prints the owner and mode found, or
+says to look at the list with `ls -led`: another user could otherwise swap
+the checked copy before it is renamed in); or if a `.Paradiso.driver.old` or a
 `/Library/Audio/Plug-Ins/.Paradiso.driver.previous.old` exists (an install
 stopped part-way: it says whether the driver, or the saved copy, is in
 place and gives the one command for each case). The bundle is then copied into
@@ -890,9 +897,10 @@ attribute), owned by root, cleared of ACLs (`chmod -R -N`), of setuid,
 setgid and sticky bits and of group and other write, and every check that
 matters is made again on those bytes, which are the ones installed: the
 same SHA-256 of the whole tree (so no file added, removed or changed, and
-no symbolic link); nothing with an ACL, a special mode bit or group or other
-write (found with `find -acl` and `find -perm`), any of which would let
-another user change the installed files. Extended attributes are removed as
+no symbolic link); nothing with an ACL, a special mode bit, group or other
+write, or another owner than root (found with `find -acl`, `find -perm`
+and `find -user`), any of which would let another user change the
+installed files. Extended attributes are removed as
 far as possible (`xattr -rc`); one still there, such as one macOS adds and
 will not let root remove, does not let another user change a file, so it
 is named in one `note:` line and the install goes on; `codesign --verify`; and the check of the
