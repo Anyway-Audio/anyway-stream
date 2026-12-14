@@ -8,7 +8,7 @@
 use std::fmt;
 use std::io;
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -193,6 +193,8 @@ pub struct ReceiveSession {
     stop: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<String>>>,
     last_packet: Arc<AtomicI64>,
+    /// Packets left out for their source (see [`ReceiveSession::start_from`]).
+    foreign: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -209,6 +211,33 @@ impl ReceiveSession {
         stream: &StreamInfo,
         ptp: Option<Arc<PtpService>>,
         options: ReceiveOptions,
+    ) -> io::Result<ReceiveSession> {
+        Self::start_filtered(interface, stream, ptp, options, None)
+    }
+
+    /// As [`ReceiveSession::start`], taking only packets whose source
+    /// address is `only_from`: any other packet sent to the stream's group
+    /// and port is left out before the receiver sees it (it is not counted
+    /// in [`ReceiveSession::counts`], not even as another sender), and
+    /// counted in [`ReceiveSession::foreign_packets`]. The port it came
+    /// from is not looked at. A packet whose source the system does not
+    /// give is left out too.
+    pub fn start_from(
+        interface: Ipv4Addr,
+        stream: &StreamInfo,
+        ptp: Option<Arc<PtpService>>,
+        options: ReceiveOptions,
+        only_from: Ipv4Addr,
+    ) -> io::Result<ReceiveSession> {
+        Self::start_filtered(interface, stream, ptp, options, Some(only_from))
+    }
+
+    fn start_filtered(
+        interface: Ipv4Addr,
+        stream: &StreamInfo,
+        ptp: Option<Arc<PtpService>>,
+        options: ReceiveOptions,
+        only_from: Option<Ipv4Addr>,
     ) -> io::Result<ReceiveSession> {
         if stream.channels > MAX_CHANNELS {
             return Err(io::Error::new(
@@ -292,7 +321,9 @@ impl ReceiveSession {
         let stop = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
         let last_packet = Arc::new(AtomicI64::new(NO_PACKET));
+        let foreign = Arc::new(AtomicU64::new(0));
         let thread = {
+            let foreign = foreign.clone();
             let failure = failure.clone();
             let last_packet = last_packet.clone();
             let receiver = receiver.clone();
@@ -312,7 +343,20 @@ impl ReceiveSession {
                     // taken only when that changes, not for every packet.
                     let mut failing = false;
                     while !stop.load(Ordering::Relaxed) {
-                        let result = net::recv_timestamped(&socket, &mut buf);
+                        // Ok(None): a packet left out for its source.
+                        let result = match only_from {
+                            None => net::recv_timestamped(&socket, &mut buf).map(Some),
+                            Some(wanted) => net::recv_timestamped_from(&socket, &mut buf).map(
+                                |(received, source)| {
+                                    if source.is_some_and(|source| *source.ip() == wanted) {
+                                        Some(received)
+                                    } else {
+                                        foreign.fetch_add(1, Ordering::Relaxed);
+                                        None
+                                    }
+                                },
+                            ),
+                        };
                         // A read that timed out did not fail: the socket
                         // works, and the stream is only silent.
                         let failed = match &result {
@@ -324,7 +368,8 @@ impl ReceiveSession {
                             *recover(&failure) = failed;
                         }
                         let received = match result {
-                            Ok(received) => received,
+                            Ok(Some(received)) => received,
+                            Ok(None) => continue,
                             Err(error) if net::is_timeout(&error) => continue,
                             Err(_) => {
                                 // Not a spin: a socket that stays broken is
@@ -367,6 +412,7 @@ impl ReceiveSession {
             stop,
             failure,
             last_packet,
+            foreign,
             thread: Some(thread),
         })
     }
@@ -459,6 +505,13 @@ impl ReceiveSession {
     /// clock; none before the first.
     pub fn last_packet_ns(&self) -> Option<i64> {
         Some(self.last_packet.load(Ordering::Relaxed)).filter(|ns| *ns != NO_PACKET)
+    }
+
+    /// Packets left out because they came from another address than the
+    /// one [`ReceiveSession::start_from`] was given; 0 for a session made
+    /// with [`ReceiveSession::start`].
+    pub fn foreign_packets(&self) -> u64 {
+        self.foreign.load(Ordering::Relaxed)
     }
 
     /// Stops receiving. Done on drop as well.
@@ -566,6 +619,77 @@ mod tests {
         assert_eq!(counts.packets, 0);
         drop(held);
         assert_eq!(session.counts(), counts);
+    }
+
+    /// An RTP packet of 48 frames of L24 silence at 2 channels.
+    #[cfg(feature = "test-hooks")]
+    fn packet(ssrc: u32, sequence: u16) -> Vec<u8> {
+        let mut packet = vec![0x80, 97];
+        packet.extend_from_slice(&sequence.to_be_bytes());
+        packet.extend_from_slice(&(u32::from(sequence) * 48).to_be_bytes());
+        packet.extend_from_slice(&ssrc.to_be_bytes());
+        packet.resize(12 + 48 * 2 * 3, 0);
+        packet
+    }
+
+    /// Sends on loopback from two addresses: run with the loopback PTP
+    /// tests (CI's step for them), as the other tests that send there.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_session_started_from_one_source_ignores_every_other_and_counts_them() {
+        // Loopback only: two senders on one group, from 127.0.0.1 and
+        // 127.0.0.2, each with the loopback interface as its way out.
+        let interface = Ipv4Addr::LOCALHOST;
+        let mut stream = wide_stream(2);
+        stream.destination = Ipv4Addr::new(239, 69, 250, 12);
+        let session = match ReceiveSession::start_from(
+            interface,
+            &stream,
+            None,
+            ReceiveOptions::default(),
+            Ipv4Addr::LOCALHOST,
+        ) {
+            Ok(session) => session,
+            Err(error) => {
+                eprintln!("no multicast here ({error}): skipped");
+                return;
+            }
+        };
+        let sender = |from: Ipv4Addr| -> Option<std::net::UdpSocket> {
+            let socket = std::net::UdpSocket::bind((from, 0)).ok()?;
+            let options = socket2::SockRef::from(&socket);
+            options.set_multicast_if_v4(&interface).ok()?;
+            // A time to live of 0: it cannot leave this machine.
+            options.set_multicast_ttl_v4(0).ok()?;
+            Some(socket)
+        };
+        let (Some(ours), Some(foreign)) = (
+            sender(Ipv4Addr::LOCALHOST),
+            sender(Ipv4Addr::new(127, 0, 0, 2)),
+        ) else {
+            eprintln!("no second loopback address here: skipped");
+            return;
+        };
+        let to = (stream.destination, stream.port);
+        for sequence in 0..20u16 {
+            ours.send_to(&packet(1, sequence), to).unwrap();
+            foreign.send_to(&packet(2, sequence), to).unwrap();
+            foreign.send_to(&packet(1, sequence + 100), to).unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while session.counts().packets < 20 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let counts = session.counts();
+        assert_eq!(counts.packets, 20, "{counts:?}");
+        assert_eq!(counts.other_senders, 0, "{counts:?}");
+        assert_eq!(counts.duplicates, 0, "{counts:?}");
+        assert_eq!(session.foreign_packets(), 40);
+        // A session started without a source counts none.
+        let open =
+            ReceiveSession::start(interface, &stream, None, ReceiveOptions::default()).unwrap();
+        assert_eq!(open.foreign_packets(), 0);
     }
 
     #[test]

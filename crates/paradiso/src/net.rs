@@ -662,6 +662,16 @@ pub fn recv_timestamped(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<Receiv
     stamps::recv(socket, buf)
 }
 
+/// Receives one datagram with its arrival time, as [`recv_timestamped`],
+/// and the address and port it came from, when the system says (it does
+/// for IPv4 on Linux and macOS).
+pub fn recv_timestamped_from(
+    socket: &UdpSocket,
+    buf: &mut [u8],
+) -> io::Result<(Received, Option<SocketAddrV4>)> {
+    recv_addressed(socket, buf).map(|(received, addressing)| (received, addressing.source))
+}
+
 /// Who sent a datagram, and the address it was sent to (a multicast
 /// group, or this machine's own address for one sent to it alone), when
 /// the system says.
@@ -1325,6 +1335,28 @@ mod tests {
                 assert_eq!(addressing.destination, Some(to));
             }
         }
+    }
+
+    #[test]
+    fn a_timestamped_receive_can_say_who_sent_it() {
+        // Loopback only, multicast with a time to live of 0.
+        let group = Ipv4Addr::new(239, 255, 77, 79);
+        let receiver = open_receiver(group, 0, Ipv4Addr::LOCALHOST, false).unwrap();
+        let port = receiver.local_addr().unwrap().port();
+        enable_rx_timestamps(&receiver);
+        let sender = open_sender(Ipv4Addr::LOCALHOST, 0, DSCP_MEDIA).unwrap();
+        let from = match sender.local_addr().unwrap() {
+            std::net::SocketAddr::V4(address) => address,
+            other => panic!("{other}"),
+        };
+        sender
+            .send_to(b"rtp", SocketAddrV4::new(group, port))
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let (received, source) = recv_timestamped_from(&receiver, &mut buf).unwrap();
+        assert_eq!(&buf[..received.length], b"rtp");
+        assert_eq!(source, Some(from));
+        assert!(received.arrival_ns > 0);
     }
 
     #[test]
