@@ -786,8 +786,10 @@ What exists today:
   while the machine sleeps (unbiased interrupt time, as on Linux and
   macOS; Rust's `Instant` counts sleep on Windows), noticing a sleep
   (interrupt time against it), discarding the PTP messages queued before
-  one, and telling that the interface went away and came back (from the
-  system's list of adapter addresses, and the errors a send gets). All
+  one, telling that the interface went away and came back (from the
+  system's list of adapter addresses, and the errors a send gets), and
+  waits between packets on a high-resolution timer (`Sleep` keeps to the
+  system timer's 15.6 ms). All
   are untested on a real machine: only CI's build, lints and unit tests
   have run them; no Windows machine has slept or lost an adapter under
   them.
@@ -795,8 +797,8 @@ What exists today:
 What does not exist yet:
 
 - The command has not been run on Windows: no stream has been sent,
-  received or timed there. On CI's runner a stream's sends on loopback
-  failed (being looked into). Arrival times are read by the program, not
+  received or timed there. On CI's runner a stream's sends on loopback to
+  a group no socket had joined failed (being looked into). Arrival times are read by the program, not
   stamped by the system, and only one interface at a time is supported
   for multicast DNS.
 - No sound card. An ASIO driver (for programs that use ASIO), then a

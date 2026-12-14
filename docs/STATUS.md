@@ -494,19 +494,20 @@ research behind the route is not in the repository.
   was `Instant` (QueryPerformanceCounter, which counts sleep); `sleep`
   reads interrupt time beside it (`QueryInterruptTimePrecise`); PTP
   sockets are drained after a sleep (`ioctlsocket(FIONREAD)`, then
-  reads that cannot wait); `link::is_gone` takes Winsock's codes. All in
+  reads that cannot wait); `link::is_gone` takes Winsock's codes;
+  `sleep_until`'s naps wait on a high-resolution waitable timer. All in
   `crates/paradiso/src/windows/`. Unknown: whether Modern Standby counts
   as sleep for the unbiased count.
-- **Open.** On the runner's first run every send of a
-  `SendSession` on loopback failed (time to live 32; the tests at 0
-  passed): a test now names the error.
+- **Open.** On the runner every send of a `SendSession` on loopback
+  failed while a send to a group a local socket had joined passed: the
+  session tests now hold a member, and a printed test says whether
+  Windows refuses a send to an unheard group on loopback.
 - **Not done.** The command has never run on Windows. Arrival times are
   read by the program (no `SIO_TIMESTAMPING`), no destination address
   (`IP_PKTINFO`), no hardware address or link kind (so, by the code, a
   Windows machine only follows PTP, never serves it), DSCP marking
-  unchecked, `sleep_until` on
-  `std::thread::sleep`. No sound card: an
-  ASIO driver, then a kernel driver, are planned and not started.
+  unchecked. No sound card: an ASIO driver, then a kernel driver, are
+  planned and not started.
 
 ## Next, in order
 
