@@ -1,0 +1,550 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! A sound card in memory, for tests (feature `test-support`):
+//! [`FakeHost`], its real-time side [`FakeIo`], and the test's
+//! [`FakeCardHandle`] on both. It runs on every system, so that a host's
+//! lifecycle tests (own, size, name, start, add, remove, stop) run where
+//! its real card does not.
+//!
+//! Like the rest of `test-support`, this is outside the crate's stability
+//! promise. It is not real-time safe (its real-time side takes a lock):
+//! a test's card, not a model for one.
+//!
+//! ```
+//! use paradiso_card_bridge::{Bridge, FakeHost};
+//!
+//! let card = FakeHost::prepare();
+//! card.set_most_channels(8);
+//! let mut owned = Bridge::<FakeHost>::own().unwrap();
+//! owned.set_channels(4, 6).unwrap();
+//! assert_eq!(card.channels(), (4, 6));
+//! drop(owned);
+//! assert_eq!(card.dropped(), (true, false));
+//! ```
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use paradiso::net::local_now_ns;
+
+use crate::host::{CardError, CardHost, OwnError};
+use crate::line::{CardIo, Reattach, Reattached, Stale};
+
+/// The most input writes [`FakeCardHandle::written_inputs`] keeps (the
+/// latest); about a second of the engine's.
+const KEPT_WRITES: usize = 1_000;
+
+/// What a fake card's outputs play: the sample at (card frame, output from 0).
+type Play = Box<dyn Fn(u64, usize) -> f32 + Send>;
+
+/// The fake card, as both its halves and the test see it.
+struct State {
+    channels: (usize, usize),
+    most: usize,
+    /// The real-time side was handed over ([`CardHost::io`]): a resize is
+    /// then asked, and lands when that side attaches again.
+    started: bool,
+    /// The real-time side's writes and reads answer [`Stale`] until it
+    /// attaches again.
+    stale: bool,
+    /// A size asked after start, taken when the real-time side attaches again.
+    pending: Option<(usize, usize)>,
+    answers: VecDeque<Reattached>,
+    ignore_resizes: bool,
+    refuse_resizes: Option<CardError>,
+    refuse_own: Option<OwnError>,
+    resizes: Vec<(usize, usize)>,
+    /// (side: 'i' or 'o', channel from 1) to name.
+    names: BTreeMap<(char, u32), String>,
+    writes: VecDeque<(u64, Vec<f32>)>,
+    play: Option<Play>,
+    /// The local time its frame count starts from, until a line is published.
+    origin: i64,
+    /// The line it follows once one is published: (local ns, frame, ratio).
+    line: Option<(i64, f64, f64)>,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    host_dropped: AtomicBool,
+    io_dropped: AtomicBool,
+}
+
+impl Shared {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+thread_local! {
+    /// The card [`FakeHost::own`] on this thread takes.
+    static PREPARED: RefCell<Option<FakeCardHandle>> = const { RefCell::new(None) };
+}
+
+/// A sound card in memory: [`CardHost`] for tests, its real-time side a
+/// [`FakeIo`]. Made with 2 inputs and 2 outputs, at most 256 a side (as
+/// the Mac's card), with the Mac card's input lead (144 frames) and output
+/// lag (48 frames); a size asked before start lands at once, one asked
+/// after start lands when the real-time side has seen the card go stale
+/// and attached again, as the contract of [`CardHost`] says. Each fake is
+/// steered and watched through its [`FakeCardHandle`].
+///
+/// [`FakeHost::own`] (so [`Bridge::own`](crate::Bridge::own)) takes the
+/// card [`FakeHost::prepare`] made **on the same thread**, once: one fake
+/// per test, and tests running in parallel (each on its own thread) never
+/// see each other's.
+pub struct FakeHost {
+    shared: Arc<Shared>,
+}
+
+/// The real-time side of a [`FakeHost`]. Its frame count runs at 48 kHz
+/// on the library's local clock, and follows each line published to it at
+/// once and exactly. It records what is written to its inputs and plays
+/// what [`FakeCardHandle::play_outputs`] says (silence by default).
+pub struct FakeIo {
+    shared: Arc<Shared>,
+}
+
+/// A test's hold on a fake card: what it does and has been asked. Cloned
+/// freely; every clone is the same card.
+#[derive(Clone)]
+pub struct FakeCardHandle {
+    shared: Arc<Shared>,
+}
+
+impl fmt::Debug for FakeHost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FakeHost").finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for FakeIo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FakeIo").finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for FakeCardHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FakeCardHandle").finish_non_exhaustive()
+    }
+}
+
+impl FakeHost {
+    /// A new fake card and the handle on it, for [`Owned::new`](crate::Owned::new).
+    pub fn new() -> (FakeHost, FakeCardHandle) {
+        let handle = FakeCardHandle::new();
+        let host = FakeHost {
+            shared: handle.shared.clone(),
+        };
+        (host, handle)
+    }
+
+    /// Makes a new fake card the next [`FakeHost::own`] on this thread
+    /// takes (replacing one prepared before and not taken), and gives the
+    /// handle on it.
+    pub fn prepare() -> FakeCardHandle {
+        let handle = FakeCardHandle::new();
+        PREPARED.with(|next| *next.borrow_mut() = Some(handle.clone()));
+        handle
+    }
+}
+
+impl FakeCardHandle {
+    /// A new fake card, no half of it made yet.
+    fn new() -> FakeCardHandle {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                channels: (2, 2),
+                most: 256,
+                started: false,
+                stale: false,
+                pending: None,
+                answers: VecDeque::new(),
+                ignore_resizes: false,
+                refuse_resizes: None,
+                refuse_own: None,
+                resizes: Vec::new(),
+                names: BTreeMap::new(),
+                writes: VecDeque::new(),
+                play: None,
+                origin: local_now_ns(),
+                line: None,
+            }),
+            host_dropped: AtomicBool::new(false),
+            io_dropped: AtomicBool::new(false),
+        });
+        FakeCardHandle { shared }
+    }
+}
+
+impl CardHost for FakeHost {
+    type Io = FakeIo;
+
+    /// The card [`FakeHost::prepare`] made on this thread, once:
+    /// [`OwnError::Missing`] when there is none, the refusal
+    /// [`FakeCardHandle::refuse_own`] set while it is set (the card is
+    /// still there to take after).
+    fn own() -> Result<FakeHost, OwnError> {
+        PREPARED.with(|next| {
+            let mut next = next.borrow_mut();
+            let refused = match next.as_ref() {
+                None => return Err(OwnError::Missing),
+                Some(card) => card.shared.state().refuse_own.clone(),
+            };
+            match refused {
+                Some(refused) => Err(refused),
+                None => Ok(FakeHost {
+                    shared: next.take().expect("looked at above").shared,
+                }),
+            }
+        })
+    }
+
+    fn channels(&self) -> (usize, usize) {
+        self.shared.state().channels
+    }
+
+    fn most_channels(&self) -> usize {
+        self.shared.state().most
+    }
+
+    /// Before start it lands at once (an ignored resize: [`CardError::TimedOut`]);
+    /// after start the card goes stale, and the size lands when the
+    /// real-time side attaches again (an ignored resize: nothing happens).
+    fn set_channels(&mut self, inputs: usize, outputs: usize) -> Result<(), CardError> {
+        let mut state = self.shared.state();
+        state.resizes.push((inputs, outputs));
+        if let Some(refused) = state.refuse_resizes.clone() {
+            return Err(refused);
+        }
+        match (state.started, state.ignore_resizes) {
+            (false, true) => return Err(CardError::timed_out()),
+            (true, true) => {}
+            (false, false) => state.channels = (inputs, outputs),
+            (true, false) => {
+                state.pending = Some((inputs, outputs));
+                state.stale = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn set_names(
+        &mut self,
+        inputs: &[(u32, String)],
+        outputs: &[(u32, String)],
+    ) -> Result<(), CardError> {
+        let mut state = self.shared.state();
+        for (side, named) in [('i', inputs), ('o', outputs)] {
+            for (channel, name) in named {
+                match name.is_empty() {
+                    true => state.names.remove(&(side, *channel)),
+                    false => state.names.insert((side, *channel), name.clone()),
+                };
+            }
+        }
+        Ok(())
+    }
+
+    fn clear_names(&mut self) -> Result<(), CardError> {
+        self.shared.state().names.clear();
+        Ok(())
+    }
+
+    /// Once; a second call is refused.
+    fn io(&mut self) -> Result<FakeIo, CardError> {
+        let mut state = self.shared.state();
+        if state.started {
+            return Err(CardError::refused(
+                "the fake card's real-time side was handed over already",
+            ));
+        }
+        state.started = true;
+        Ok(FakeIo {
+            shared: self.shared.clone(),
+        })
+    }
+}
+
+impl Drop for FakeHost {
+    fn drop(&mut self) {
+        self.shared.host_dropped.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for FakeIo {
+    fn drop(&mut self) {
+        self.shared.io_dropped.store(true, Ordering::Relaxed);
+    }
+}
+
+impl CardIo for FakeIo {
+    fn channels(&self) -> (usize, usize) {
+        self.shared.state().channels
+    }
+
+    fn input_lead(&self) -> u32 {
+        144
+    }
+
+    fn output_lag(&self) -> u32 {
+        48
+    }
+
+    fn frame_at(&self, local_ns: i64) -> f64 {
+        let state = self.shared.state();
+        match state.line {
+            Some((at, frame, ratio)) => frame + (local_ns - at) as f64 * 48e-6 * ratio,
+            None => 1_000_000.0 + (local_ns - state.origin) as f64 * 48e-6,
+        }
+    }
+
+    fn publish_line(&self, local_ns: i64, frame: f64, ratio: f64) {
+        self.shared.state().line = Some((local_ns, frame, ratio));
+    }
+
+    fn write_input(&self, frame: u64, samples: &[f32]) -> Result<(), Stale> {
+        let mut state = self.shared.state();
+        if state.stale {
+            return Err(Stale);
+        }
+        if state.writes.len() == KEPT_WRITES {
+            state.writes.pop_front();
+        }
+        state.writes.push_back((frame, samples.to_vec()));
+        Ok(())
+    }
+
+    fn read_output(&self, frame: u64, out: &mut [f32]) -> Result<usize, Stale> {
+        let state = self.shared.state();
+        if state.stale {
+            return Err(Stale);
+        }
+        let outputs = state.channels.1;
+        if outputs == 0 {
+            return Ok(0);
+        }
+        for (i, row) in out.chunks_exact_mut(outputs).enumerate() {
+            for (output, sample) in row.iter_mut().enumerate() {
+                *sample = match &state.play {
+                    Some(play) => play(frame + i as u64, output),
+                    None => 0.0,
+                };
+            }
+        }
+        Ok(out.len() / outputs)
+    }
+}
+
+impl Reattach for FakeIo {
+    /// The next answer [`FakeCardHandle::reattach_answers`] gave, if any
+    /// (counts become the card's); else the size asked since, or the
+    /// card's own counts.
+    fn reattach(&mut self) -> Reattached {
+        let mut state = self.shared.state();
+        let answer = match state.answers.front().copied() {
+            // The last answer, unreachable or taken, holds until others come.
+            Some(Reattached::Unavailable | Reattached::Busy(_)) if state.answers.len() == 1 => {
+                return state.answers[0];
+            }
+            Some(_) => state.answers.pop_front().expect("looked at above"),
+            None => {
+                let channels = state.pending.unwrap_or(state.channels);
+                Reattached::Counts(channels.0, channels.1)
+            }
+        };
+        if let Reattached::Counts(inputs, outputs) = answer {
+            state.channels = (inputs, outputs);
+            state.pending = None;
+            state.stale = false;
+        }
+        answer
+    }
+}
+
+impl FakeCardHandle {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.shared.state()
+    }
+
+    /// The card's (inputs, outputs) now.
+    pub fn channels(&self) -> (usize, usize) {
+        self.state().channels
+    }
+
+    /// Another program (or the system) resizes the card: it has `inputs`
+    /// and `outputs` from now on, and once started its real-time side sees
+    /// it go stale and attaches again with them. No resize is recorded
+    /// ([`FakeCardHandle::resizes_asked`]).
+    pub fn resize_from_outside(&self, inputs: usize, outputs: usize) {
+        let mut state = self.state();
+        state.channels = (inputs, outputs);
+        state.pending = None;
+        state.stale = state.started;
+    }
+
+    /// The most channels a side can have from now on ([`CardHost::most_channels`]).
+    pub fn set_most_channels(&self, most: usize) {
+        self.state().most = most;
+    }
+
+    /// The card changed under its owner (another program, the sound server
+    /// restarting): the real-time side's writes and reads answer [`Stale`]
+    /// until it attaches again.
+    pub fn make_stale(&self) {
+        self.state().stale = true;
+    }
+
+    /// What the real-time side's next attaches give, in order, replacing
+    /// any left: [`Reattached::Counts`] become the card's channels (another
+    /// program resized it); an [`Reattached::Unavailable`] or
+    /// [`Reattached::Busy`] last in the list is given again until new
+    /// answers are given. With none left an attach gives the size asked
+    /// since, else the card's counts.
+    pub fn reattach_answers(&self, answers: Vec<Reattached>) {
+        self.state().answers = answers.into();
+    }
+
+    /// Resizes asked of the card are accepted but never land (true) or land
+    /// again (false): after start the card never goes stale for them;
+    /// before start they give [`CardError::TimedOut`].
+    pub fn ignore_resizes(&self, ignore: bool) {
+        self.state().ignore_resizes = ignore;
+    }
+
+    /// Resizes asked of the card are refused with `refusal` (none: taken
+    /// again). Each is still recorded ([`FakeCardHandle::resizes_asked`]).
+    pub fn refuse_resizes(&self, refusal: Option<CardError>) {
+        self.state().refuse_resizes = refusal;
+    }
+
+    /// [`FakeHost::own`] gives `refusal` while the card is prepared.
+    pub fn refuse_own(&self, refusal: OwnError) {
+        self.state().refuse_own = Some(refusal);
+    }
+
+    /// Each resize asked of the card, (inputs, outputs), in order.
+    pub fn resizes_asked(&self) -> Vec<(usize, usize)> {
+        self.state().resizes.clone()
+    }
+
+    /// The names the card's inputs hold now, (channel from 1, name), by channel.
+    pub fn input_names(&self) -> Vec<(u32, String)> {
+        self.names('i')
+    }
+
+    /// The names the card's outputs hold now, (channel from 1, name), by channel.
+    pub fn output_names(&self) -> Vec<(u32, String)> {
+        self.names('o')
+    }
+
+    fn names(&self, which: char) -> Vec<(u32, String)> {
+        let state = self.state();
+        state
+            .names
+            .iter()
+            .filter(|((side, _), _)| *side == which)
+            .map(|((_, channel), name)| (*channel, name.clone()))
+            .collect()
+    }
+
+    /// What was written to the card's inputs since this was last called
+    /// (the latest thousand writes at most): each write's first card frame
+    /// and its samples, interleaved as wide as the card's inputs then.
+    pub fn written_inputs(&self) -> Vec<(u64, Vec<f32>)> {
+        self.state().writes.drain(..).collect()
+    }
+
+    /// The card's outputs play `play(card frame, output from 0)` from now
+    /// on (silence until this is called).
+    pub fn play_outputs(&self, play: impl Fn(u64, usize) -> f32 + Send + 'static) {
+        self.state().play = Some(Box::new(play));
+    }
+
+    /// Whether each half of the card has been dropped: (the owner side,
+    /// [`FakeHost`]; the real-time side, [`FakeIo`], false if it was never
+    /// made). Both true: the card is released.
+    pub fn dropped(&self) -> (bool, bool) {
+        (
+            self.shared.host_dropped.load(Ordering::Relaxed),
+            self.shared.io_dropped.load(Ordering::Relaxed),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fakes_real_time_side_records_its_inputs_and_plays_its_outputs() {
+        let (mut host, card) = FakeHost::new();
+        let io = host.io().unwrap();
+        assert!(host.io().is_err());
+        assert_eq!(io.write_input(10, &[1.0, 2.0, 3.0, 4.0]), Ok(()));
+        assert_eq!(io.write_input(12, &[5.0, 6.0]), Ok(()));
+        assert_eq!(
+            card.written_inputs(),
+            [(10, vec![1.0, 2.0, 3.0, 4.0]), (12, vec![5.0, 6.0])]
+        );
+        assert_eq!(card.written_inputs(), []);
+        let mut out = [9.0; 4];
+        assert_eq!(io.read_output(100, &mut out), Ok(2));
+        assert_eq!(out, [0.0; 4]);
+        card.play_outputs(|frame, output| frame as f32 + output as f32 / 10.0);
+        assert_eq!(io.read_output(100, &mut out), Ok(2));
+        assert_eq!(out, [100.0, 100.1, 101.0, 101.1]);
+        // Its frame count follows the line published, at once.
+        io.publish_line(1_000_000_000, 5_000.0, 1.0);
+        assert_eq!(io.frame_at(1_001_000_000), 5_048.0);
+        assert_eq!(card.dropped(), (false, false));
+        drop(io);
+        assert_eq!(card.dropped(), (false, true));
+        drop(host);
+        assert_eq!(card.dropped(), (true, true));
+    }
+
+    #[test]
+    fn the_fake_goes_stale_and_attaches_again_as_it_is_told() {
+        let (mut host, card) = FakeHost::new();
+        let mut io = host.io().unwrap();
+        // A resize after start: stale until attached again with the size.
+        host.set_channels(4, 6).unwrap();
+        assert_eq!(io.write_input(0, &[]), Err(Stale));
+        assert_eq!(io.read_output(0, &mut []), Err(Stale));
+        assert_eq!(io.reattach(), Reattached::Counts(4, 6));
+        assert_eq!((io.channels(), card.channels()), ((4, 6), (4, 6)));
+        assert_eq!(io.write_input(0, &[]), Ok(()));
+        // Told answers, in order; the last unreachable one held.
+        card.reattach_answers(vec![
+            Reattached::Busy(Some(7)),
+            Reattached::Counts(1, 1),
+            Reattached::Unavailable,
+        ]);
+        card.make_stale();
+        assert_eq!(io.reattach(), Reattached::Busy(Some(7)));
+        assert_eq!(io.reattach(), Reattached::Counts(1, 1));
+        assert_eq!(io.channels(), (1, 1));
+        card.make_stale();
+        assert_eq!(io.reattach(), Reattached::Unavailable);
+        assert_eq!(io.reattach(), Reattached::Unavailable);
+        assert_eq!(io.read_output(0, &mut []), Err(Stale));
+        card.reattach_answers(Vec::new());
+        assert_eq!(io.reattach(), Reattached::Counts(1, 1));
+        // From outside, and ignored.
+        card.resize_from_outside(3, 3);
+        assert_eq!(io.write_input(0, &[]), Err(Stale));
+        assert_eq!(io.reattach(), Reattached::Counts(3, 3));
+        card.ignore_resizes(true);
+        assert_eq!(host.set_channels(8, 8), Ok(()));
+        assert_eq!(io.write_input(0, &[0.0; 3]), Ok(()));
+        assert_eq!(card.channels(), (3, 3));
+        assert_eq!(card.resizes_asked(), [(4, 6), (8, 8)]);
+    }
+}

@@ -1102,25 +1102,25 @@ pub(crate) fn pace_and_tick<C: CardIo, S: Sending>(
 /// starts. Sends are dropped here, after it leaves real-time scheduling, so
 /// their announcements are withdrawn; the engine, holding the card and the
 /// feeds, is handed back to be dropped by the caller.
-pub(crate) fn run_engine<C: CardIo + Reattach>(
-    engine: Engine<C>,
-    sends: Vec<SendSlot>,
-    commands: Receiver<ToEngine>,
-    back: HandBack,
-) -> Engine<C> {
+pub(crate) fn run_engine<C: CardIo + Reattach, S: Sending>(
+    engine: Engine<C, S>,
+    sends: Vec<S>,
+    commands: Receiver<ToEngine<S>>,
+    back: HandBack<S>,
+) -> Engine<C, S> {
     run_engine_on(engine, sends, commands, back, &HostTime)
 }
 
 /// [`run_engine`], paced by `time` (the host's clock, or a test's).
 /// Each pass it shows the card's channels and health ([`CardIo::health`])
 /// in [`Shared`].
-fn run_engine_on<C: CardIo + Reattach>(
-    mut engine: Engine<C>,
-    sends: Vec<SendSlot>,
-    commands: Receiver<ToEngine>,
-    mut back: HandBack,
+fn run_engine_on<C: CardIo + Reattach, S: Sending>(
+    mut engine: Engine<C, S>,
+    sends: Vec<S>,
+    commands: Receiver<ToEngine<S>>,
+    mut back: HandBack<S>,
     time: &impl Pace,
-) -> Engine<C> {
+) -> Engine<C, S> {
     let shared = engine.shared.clone();
     engine.command(ToEngine::Sends(sends), &mut back);
     enter_real_time(&shared);
@@ -2725,7 +2725,8 @@ mod tests {
         let shared = Arc::new(Shared::new(capacity));
         let card = FakeCard::new(6, 4);
         card.set_health(CardHealth::new(17, true));
-        let engine = Engine::new(card, Clock::None, capacity, shared.clone(), MAC_MOST).unwrap();
+        let engine: Engine<_, SendSlot> =
+            Engine::new(card, Clock::None, capacity, shared.clone(), MAC_MOST).unwrap();
         let (_to_engine, commands) = sync_channel(4);
         let (back, _returned) = sync_channel(16);
         let back = HandBack::new(back, capacity);
