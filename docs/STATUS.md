@@ -2,7 +2,8 @@
 
 Kept by the project manager session (the Linux laptop). Every session
 working on any of the three repositories reads this first and says here,
-through a pull request, what it has in flight. Last updated 2026-12-14.
+through a pull request, what it has in flight. Last updated 2026-12-14
+(at main e5ae822).
 
 ## Who owns what
 
@@ -13,7 +14,7 @@ through a pull request, what it has in flight. Last updated 2026-12-14.
 | Everything else in Paradiso | the project manager session |
 | Primo Mobile | the project manager session (handed over 2026-12-13) |
 | Cielo | the project manager session |
-| The bench (one Dante AVIO, one switch, one wired adapter until a second arrives) | one test at a time; say here before a long run |
+| The bench (a Linux laptop and a Mac on a wired network through one managed switch, with one Dante device in AES67 mode) | one test at a time; say here before a long run |
 
 ## Rules every session follows
 
@@ -34,23 +35,38 @@ through a pull request, what it has in flight. Last updated 2026-12-14.
 
 ## In flight
 
-What git shows at `60b1387` (main after pull request #27), with the
-open pull requests and issues. The repository was recreated; its pull
+What git shows at `e5ae822` (main after pull request #32), with the open
+pull requests and issues. The repository was recreated; its pull
 requests are numbered from #1 again, and the numbers #38 to #46 in older
 notes are those of the repository before. Every branch on the remote but
-the ones below is merged into main.
+`card-host` is merged into main.
 
 | Repository | Branch or pull request | What | State |
 |---|---|---|---|
-| Paradiso | #20 `card-host` (draft) | `paradiso-card-bridge`: the card through a trait (`CardHost`), for a Linux card | open; 17 commits not in main |
+| Paradiso | #20 `card-host` (draft) | `paradiso-card-bridge`: the card through a trait (`CardHost`), for a Linux card | open; 20 commits not in main; waits on runs on the Mac |
+| Paradiso | issue #25 | Windows support (tracking) | open; planned, not yet supported |
 | Paradiso | issue #26 | card bridge: the first pass after a clock relock is slow with many sends | open |
-| Paradiso | `release-machinery` | release machinery: `scripts/privacy-scan.sh` (in CI), MSRV jobs (1.88; `paradiso-dns` 1.85), a semver report (not blocking in alpha), `cargo deny` with `deny.toml`, `SECURITY.md`, `docs/RELEASING.md` | pushed; no pull request yet |
-| Paradiso | `linux-card` (local worktree) | `paradiso card` on Linux | unknown: not on the remote |
-| Paradiso | the bench | an 8-hour receive of the hardware sender on Linux, started 2026-12-14 | running: the wired network is in use |
+| Paradiso | `linux-card` (local worktree) | `paradiso card` on Linux | not on the remote; 2 commits (the pure parts) |
+| Paradiso | `docs-beta` | the beta's documentation gates: this file, the README's platforms and sound-card track, `docs/HELP-WANTED.md`, `docs/TROUBLESHOOTING.md`, issue forms | pushed; no pull request yet |
 | Cielo | unknown | | not read from this repository |
 | Primo Mobile | unknown | | not read from this repository |
-| Paradiso | `hostile-input` | beta gates for hostile input (P-B-21, P-B-33, P-B-34, part of P-B-32): readers' hostile-input tests, SDP and table bounds, a master that announces but sends no Sync gives no time (held if alone, left and barred 10 to 60 s if another is there), qualifying before displacing, names from the network shown escaped, DXD rates and a receive-buffer bound, streams left out said, `docs/robustness.md`, README "Trust and the network" | PR #31, review round 1 answered |
-| Paradiso | `windows-groundwork` (#25, draft #28) | Windows, first steps: a CI job that builds, lints and unit-tests for Windows (not required); the library and `paradiso-bench` clean there; MMCSS real-time threads, a local clock that stops in sleep, sleeps noticed, PTP sockets drained after a sleep, on Windows | built, linted and unit-tested on a Windows runner; never run on a Windows machine |
+
+Merged since the last update of this table: release machinery (#29),
+Windows groundwork (#28: a CI job that builds, lints and unit-tests for
+Windows, not required; never run on a Windows machine), a bench test
+flake (#30), hostile input (#31, with `docs/robustness.md`), and PTP make
+before break with unambiguous stream names (#32). The 8-hour receive of
+the hardware sender on Linux has finished: 0 lost, 0 late, PTP locked
+throughout (`docs/hardware-testing.md`, check 2.5).
+
+## The sound cards' own track
+
+The virtual sound cards, the macOS Core Audio card (`macos-driver/`,
+`paradiso card`) and the Linux PipeWire card (`send --card`,
+`receive --card`, and `paradiso card` on Linux when it lands), with
+`paradiso-card-bridge`, are on their own track, ruled by the maintainer:
+they are not part of the first beta of the library and the command, and
+stay alpha. Their build and use are documented as before.
 
 ## `paradiso card` on Linux
 
@@ -522,16 +538,18 @@ research behind the route is not in the repository.
 
 ## Next, in order
 
-1. Merge the pull requests above as their CI passes.
-2. `paradiso card` on Linux: the pure parts, then the PipeWire nodes, then
-   the laptop checks, then the bench.
-3. Bench, when the network is free: the one-hour run of the Linux card
-   into the AVIO; Cielo's engine on Linux against the AVIO.
-4. Cielo: the engine's send side; the three parked decisions in
-   `docs/engine-receive-open-items.md` of that repository.
-5. Primo Mobile: finish `aes70-net`; network announcement (mDNS/DNS-SD),
-   which Cielo's controller app needs.
-6. The controller app's design.
+1. The beta's documentation gates (`docs-beta`): review and merge.
+2. Linux on the bench with the Dante device: suspend while receiving
+   and sending, the device's power cycled, cable pulls, the device
+   playing our stream for 10 minutes. 0.1.0-alpha.5 waits for these.
+3. Version bumps (`paradiso-dns`, `paradiso-proto`, the workspace to
+   0.1.0-alpha.5) and publishing the alpha.5 libraries.
+4. The Mac's checks (sleep, adapter out and back, the device playing a
+   stream sent from the Mac, the runs #20 waits on), and the two
+   machines against each other with `paradiso-bench`.
+5. `paradiso card` on Linux: the PipeWire nodes, then the laptop checks,
+   then the bench (on the sound cards' own track).
+6. Cielo and Primo Mobile, as in their own repositories.
 
 ## Known and open
 
@@ -607,7 +625,7 @@ research behind the route is not in the repository.
   its record. Bound 64 s.
 - PTP: a stray better Announce every 7 s (no Sync) kept a follower
   unlocked almost all the time (570 s of 600; alpha.4 560 s; 136 s in
-  0.1.0 with qualifying). Now (branch `ptp-handover`, make before
+  0.1.0 with qualifying). Now (`ptp-handover`, merged in #32; make before
   break) the stray qualifies (its third Announce), waits for its first
   Sync with the master's lock kept, and is barred 10, 20, 40, then 60 s
   when its Syncs are found missing: unlocked 0 s of 600 on the sans-IO
@@ -654,7 +672,7 @@ research behind the route is not in the repository.
   with the random seed `PtpService` gives each, equal first Announce
   numbers are about 1 in 65,536.
 - PTP serve-when-alone, wired into `PtpService::start_with` and the
-  command (branch `ptp-service`). Measured between two processes on one
+  command (`ptp-service`, merged). Measured between two processes on one
   Linux machine, over loopback on high ports and a group of their own
   (time to live 0, unprivileged; `crates/paradiso/tests/ptp_master.rs`,
   `--features test-hooks`, `PARADISO_PTP_TESTS=1`, three runs; CI's Linux
@@ -694,7 +712,7 @@ research behind the route is not in the repository.
   three in a row the next is stamped if its send took at most 1 ms (at
   most 500 µs off; a quarter of the fit's points so off move it 125 µs
   at most), never if slower (`follow_ups_withheld_beyond_run` counts
-  those; branch `ptp-handover`). So followers measure at least one Sync
+  those; `ptp-handover`, merged in #32). So followers measure at least one Sync
   in four (margin 4 intervals before their time-out of 8) while sends
   take up to 1 ms, and say `NoSync` only when sends take over 1 ms for 8
   Syncs in a row: then the server cannot give its time. Not measured
@@ -722,7 +740,7 @@ research behind the route is not in the repository.
   for a twin). This is the same class as any forged PTP message, which
   PTP without its security extensions cannot tell from a real one; known,
   not planned.
-- Hostile input (branch `hostile-input`; `docs/robustness.md` has the
+- Hostile input (`hostile-input`, merged in #31; `docs/robustness.md` has the
   readers and the limits): every reader of network bytes in
   `paradiso-proto` (RTP, SAP, SDP, PTP, RTSP), the receiver, and the
   bench's control lines are fed cuts at every byte, lying lengths and
