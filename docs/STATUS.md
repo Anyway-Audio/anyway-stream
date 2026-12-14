@@ -501,10 +501,14 @@ research behind the route is not in the repository.
   `sleep_until`'s naps wait on a high-resolution waitable timer. All in
   `crates/paradiso/src/windows/`. Unknown: whether Modern Standby counts
   as sleep for the unbiased count.
-- **Open.** On the runner every send of a `SendSession` on loopback
-  failed while a send to a group a local socket had joined passed: the
-  session tests now hold a member, and a printed test says whether
-  Windows refuses a send to an unheard group on loopback.
+- **Found.** On loopback, Windows refuses a send to a group that no
+  socket of the machine has joined: `WSAENETUNREACH` (10051), which
+  `link::is_gone` takes for a gone interface. A send to a joined group
+  passes (run 49231406983, `a_session_sends_on_loopback_to_a_heard_and_an_unheard_group`,
+  which now asserts both). The session tests hold a member. **Open:**
+  a real sender's groups are joined only by other machines. Loopback-only,
+  the rule changes nothing for it; unproven until a real Windows machine
+  sends on a real interface.
 - **Not done.** The command has never run on Windows. Arrival times are
   read by the program (no `SIO_TIMESTAMPING`), no destination address
   (`IP_PKTINFO`), no hardware address or link kind (so, by the code, a

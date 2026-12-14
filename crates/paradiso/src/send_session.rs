@@ -1372,18 +1372,18 @@ mod tests {
     }
 
     /// A member of `group` on `interface`, port 5004, for as long as it is
-    /// held, so that a session's packets there have somewhere to go. On
-    /// CI's Windows runner a session's sends on loopback failed with no
-    /// member while a send with one succeeded; whether the member is why is
-    /// what the test below prints.
+    /// held, so that a session's packets there have somewhere to go: on
+    /// Windows a send on loopback to a group no socket of the machine has
+    /// joined fails (see the test below).
     fn member_on(interface: Ipv4Addr, group: Ipv4Addr) -> std::net::UdpSocket {
         net::open_receiver(group, 5004, interface, true).expect("a member on loopback")
     }
 
-    /// A session's own socket sends to a group a socket of this machine
-    /// has joined on loopback, and (except on Windows, where it is only
-    /// printed) to one nobody joined. Its Windows answer is printed by
-    /// CI with --nocapture.
+    /// A session's own socket sends on loopback to a group a socket of
+    /// this machine has joined, and, except on Windows, to one nobody
+    /// joined. Windows refuses that one with `WSAENETUNREACH` (10051), seen
+    /// on CI's runner (run 49231406983); only on loopback is that known.
+    /// CI prints both answers with --nocapture.
     #[test]
     fn a_session_sends_on_loopback_to_a_heard_and_an_unheard_group() {
         let (heard, unheard) = (
@@ -1402,7 +1402,10 @@ mod tests {
             .send_to(&packet, SocketAddrV4::new(unheard, session.to.port()));
         eprintln!("to a heard group: {to_heard:?}; to an unheard group: {to_unheard:?}");
         to_heard.expect("a send to a heard group on loopback");
-        if !cfg!(windows) {
+        if cfg!(windows) {
+            let error = to_unheard.expect_err("Windows sent to an unheard group on loopback");
+            assert_eq!(error.raw_os_error(), Some(10051), "{error:?}");
+        } else {
             to_unheard.expect("a send to an unheard group on loopback");
         }
     }

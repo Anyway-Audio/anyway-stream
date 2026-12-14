@@ -797,10 +797,16 @@ What exists today:
 What does not exist yet:
 
 - The command has not been run on Windows: no stream has been sent,
-  received or timed there. On CI's runner a stream's sends on loopback to
-  a group no socket had joined failed (being looked into). Arrival times are read by the program, not
-  stamped by the system, and only one interface at a time is supported
-  for multicast DNS.
+  received or timed there. On loopback, Windows refuses a send to a
+  multicast group that no socket of the machine has joined: the send
+  fails with `WSAENETUNREACH` (10051), which Paradiso reads as a gone
+  interface. CI's runner shows this, and the tests join the group first.
+  A real sender on a real interface sends to groups that only other
+  machines have joined. If the refusal happens only on loopback, it
+  changes nothing for that sender. That is not proven until a real
+  Windows machine sends on a real network. Arrival times are read by
+  the program, not stamped by the system, and only one interface at a
+  time is supported for multicast DNS.
 - No sound card. An ASIO driver (for programs that use ASIO), then a
   kernel driver (a card every program sees), are planned and not started.
 
