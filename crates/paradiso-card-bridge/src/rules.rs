@@ -27,12 +27,12 @@ pub fn noisy(jitter_ns: f64) -> bool {
 /// How long a PTP lock heard after the start must stay locked and steady
 /// (not [`noisy`]) before it takes the card's clock, so a lock flickering
 /// round the threshold does not take it and lose it again.
-pub const STEADY_HOLD_NS: i64 = 3_000_000_000;
+pub(crate) const STEADY_HOLD_NS: i64 = 3_000_000_000;
 
 /// What to do about a PTP lock heard after the start, while the card is on
 /// another clock.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum LateLock {
+pub(crate) enum LateLock {
     /// Keep the clock the card has (no lock, or not steady for long enough).
     Wait,
     /// Keep the clock the card has, and say once that a master was heard
@@ -44,14 +44,14 @@ pub enum LateLock {
 
 /// Judges a late PTP lock, reading by reading (the main loop's 50 ms).
 #[derive(Debug, Default)]
-pub struct LatePtp {
+pub(crate) struct LatePtp {
     steady_since: Option<i64>,
     told_noisy: bool,
 }
 
 impl LatePtp {
     /// `locked`: the service gives a model; `jitter_ns`: its jitter now.
-    pub fn judge(&mut self, locked: bool, jitter_ns: f64, now_ns: i64) -> LateLock {
+    pub(crate) fn judge(&mut self, locked: bool, jitter_ns: f64, now_ns: i64) -> LateLock {
         if !locked || noisy(jitter_ns) {
             self.steady_since = None;
             if locked && !self.told_noisy {
@@ -79,24 +79,34 @@ impl LatePtp {
 /// program has IO started and about 2.25 periods (0.77 s) while one has IO
 /// started but Core Audio is not asking: this is never true of it while it
 /// runs.
-pub fn card_idle(zero_ticks: u64, now_ticks: u64, ticks_per_second: f64) -> bool {
+pub(crate) fn card_idle(zero_ticks: u64, now_ticks: u64, ticks_per_second: f64) -> bool {
     zero_ticks == 0 || now_ticks.saturating_sub(zero_ticks) as f64 > ticks_per_second
 }
 
 /// Why the card has been settling for long.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum SettleWhy {
     /// The card's clock is not moving: on a plug-in without the idle
-    /// ticker, no program is using it (see [`card_idle`]).
+    /// ticker, no program is using it (its latest zero timestamp is more
+    /// than a second old).
     NoProgram,
     /// The clock it follows moves about too much to settle on; the PTP
     /// jitter when that clock is PTP.
-    Unsteady { jitter_ns: Option<f64> },
+    #[non_exhaustive]
+    Unsteady {
+        /// The PTP jitter, in nanoseconds, when the clock is PTP.
+        jitter_ns: Option<f64>,
+    },
 }
 
 /// The reason, from what the command can tell: whether the card is idle,
 /// what it follows, and the PTP jitter if there is a service.
-pub fn settle_why(card_idle: bool, clock: CardClock, ptp_jitter_ns: Option<f64>) -> SettleWhy {
+pub(crate) fn settle_why(
+    card_idle: bool,
+    clock: CardClock,
+    ptp_jitter_ns: Option<f64>,
+) -> SettleWhy {
     if card_idle {
         SettleWhy::NoProgram
     } else {
@@ -110,14 +120,19 @@ pub fn settle_why(card_idle: bool, clock: CardClock, ptp_jitter_ns: Option<f64>)
 /// change of clock (PTP taking over from a stream's own clock) starts the
 /// count again, so a long-settle reason is about the clock named.
 #[derive(Debug, Default)]
-pub struct SettleTimer {
+pub(crate) struct SettleTimer {
     since: Option<(i64, CardClock)>,
 }
 
 impl SettleTimer {
     /// Nanoseconds the card has been settling on clock at now (local
     /// nanoseconds), or None when it is not settling.
-    pub fn settling_for(&mut self, settling: bool, clock: CardClock, now: i64) -> Option<i64> {
+    pub(crate) fn settling_for(
+        &mut self,
+        settling: bool,
+        clock: CardClock,
+        now: i64,
+    ) -> Option<i64> {
         if !settling {
             self.since = None;
             return None;
@@ -134,13 +149,14 @@ impl SettleTimer {
 
 /// What the card's clock follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CardClock {
     /// Nothing yet (no PTP lock and no sends): the card runs on this Mac's
     /// clock until the first receive's own clock has settled.
     Waiting,
     /// The PTP service, locked.
     Ptp,
-    /// This Mac's own clock (`--free-run` with sends).
+    /// This Mac's own clock.
     Mac,
     /// A received stream's own clock.
     Stream,
@@ -148,15 +164,15 @@ pub enum CardClock {
 
 /// What a stream on the network offers, as far as hearing it goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Offer {
-    pub channels: u16,
-    pub sample_rate: u32,
+pub(crate) struct Offer {
+    pub(crate) channels: u16,
+    pub(crate) sample_rate: u32,
     /// The PTP domain the stream names, when it names one.
-    pub ptp_domain: Option<u8>,
+    pub(crate) ptp_domain: Option<u8>,
 }
 
 impl Offer {
-    pub fn new(channels: u16, sample_rate: u32, ref_clock: &RefClock) -> Offer {
+    pub(crate) fn new(channels: u16, sample_rate: u32, ref_clock: &RefClock) -> Offer {
         let ptp_domain = match ref_clock {
             RefClock::Ptp { domain, .. } => Some(*domain),
             _ => None,
@@ -172,7 +188,7 @@ impl Offer {
 /// Whether a stream names the PTP clock this command follows: PTP in its
 /// domain, or any traceable PTP clock. Only then is the PTP service handed
 /// to its receive session.
-pub fn names_our_ptp(ref_clock: &RefClock, domain: u8) -> bool {
+pub(crate) fn names_our_ptp(ref_clock: &RefClock, domain: u8) -> bool {
     match ref_clock {
         RefClock::Ptp { domain: named, .. } => *named == domain,
         RefClock::PtpTraceable => true,
@@ -182,7 +198,7 @@ pub fn names_our_ptp(ref_clock: &RefClock, domain: u8) -> bool {
 
 /// What the library will time a stream by if it is started now: its own
 /// decision ([`choose_timing`]) on what the session will be given.
-pub fn predict_timing(
+pub(crate) fn predict_timing(
     stream_clock: bool,
     ref_clock: &RefClock,
     domain: u8,
@@ -195,7 +211,7 @@ pub fn predict_timing(
 
 /// What to do with a stream that has been found.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Hearing {
+pub(crate) enum Hearing {
     /// Start it and put it on the card.
     Yes,
     /// Start it; once its own clock has settled the card follows it.
@@ -210,7 +226,7 @@ pub enum Hearing {
 /// many channels as its range, runs at the card's rate, and the library
 /// would time it by the clock the card follows: anything else would need
 /// squeezing, truncating or resampling.
-pub fn may_hear(
+pub(crate) fn may_hear(
     range_size: u32,
     offer: Offer,
     domain: u8,
@@ -246,17 +262,34 @@ pub fn may_hear(
 
 /// Why a receive's channels are silent.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Silence {
     /// Not on the network (yet).
     NotFound,
     /// The stream has another channel count than its range.
-    Channels { stream: u16, range: u32 },
+    #[non_exhaustive]
+    Channels {
+        /// The stream's channels.
+        stream: u16,
+        /// The channels of its range.
+        range: u32,
+    },
     /// Not at the card's rate.
     Rate(u32),
     /// It names PTP in another domain than the one followed.
-    OtherDomain { stream: u8, ours: u8 },
+    #[non_exhaustive]
+    OtherDomain {
+        /// The domain the stream names.
+        stream: u8,
+        /// The domain followed.
+        ours: u8,
+    },
     /// The library would time it by its own packets while the card follows PTP.
-    OffClock { why: Why },
+    #[non_exhaustive]
+    OffClock {
+        /// Why the library would time it so.
+        why: Why,
+    },
     /// The card runs on this Mac's clock, which no received stream is timed by.
     MacClock,
     /// Another stream's own clock already times the card.
@@ -271,7 +304,7 @@ pub enum Silence {
 
 /// What reattaching to a card that changed under the command gave.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reattached {
+pub(crate) enum Reattached {
     /// Attached again, with these (inputs, outputs).
     Counts(usize, usize),
     /// Another program owns the card now.
@@ -282,7 +315,7 @@ pub enum Reattached {
 
 /// What the command does after the card changed under it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AfterStale {
+pub(crate) enum AfterStale {
     /// Settle again and carry on.
     CarryOn,
     /// Try again shortly.
@@ -290,13 +323,18 @@ pub enum AfterStale {
     Stop(Stopped),
 }
 
-/// Why the command stopped while running.
+/// Why the bridge stopped by itself while running.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Stopped {
+    /// Another program (this pid) took the card.
     Busy(u32),
-    /// The card's counts no longer hold the mapping.
+    /// The card was resized below what the feeds and sends need.
+    #[non_exhaustive]
     Resized {
+        /// The card's (inputs, outputs) now.
         now: (usize, usize),
+        /// The (inputs, outputs) the feeds and sends need.
         needs: (u32, u32),
     },
     /// A thread of the program failed (the bridge's: its main thread or
@@ -306,7 +344,7 @@ pub enum Stopped {
 
 /// The decision after a reattach, given the highest (input, output)
 /// channel the mapping names (0 for a side it does not use).
-pub fn after_reattach(reattached: Reattached, needs: (u32, u32)) -> AfterStale {
+pub(crate) fn after_reattach(reattached: Reattached, needs: (u32, u32)) -> AfterStale {
     match reattached {
         Reattached::Counts(inputs, outputs)
             if inputs >= needs.0 as usize && outputs >= needs.1 as usize =>
@@ -543,5 +581,107 @@ mod tests {
             }
         ));
         assert!(noisy(NOISY_JITTER_NS + 1.0));
+    }
+
+    // Moved from the command's tests (card_report.rs), whose words for
+    // these stay there.
+
+    #[test]
+    fn a_stream_with_another_channel_count_is_silent_whatever_the_clock() {
+        for card in [CardClock::Ptp, CardClock::Waiting, CardClock::Mac] {
+            let hearing = may_hear(2, PTP_HERE, 0, card, &Timing::Ptp);
+            assert_eq!(
+                hearing,
+                Hearing::No(Silence::Channels {
+                    stream: 8,
+                    range: 2
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn a_stream_the_library_would_time_otherwise_is_silent_with_the_reason() {
+        let offer = Offer {
+            ptp_domain: None,
+            ..PTP_HERE
+        };
+        let hearing = may_hear(8, offer, 0, CardClock::Ptp, &stream_timed(Why::NoPtpNamed));
+        assert_eq!(
+            hearing,
+            Hearing::No(Silence::OffClock {
+                why: Why::NoPtpNamed
+            })
+        );
+        // PTP in another domain.
+        let offer = Offer {
+            ptp_domain: Some(3),
+            ..PTP_HERE
+        };
+        assert_eq!(
+            may_hear(8, offer, 0, CardClock::Ptp, &stream_timed(Why::NoPtpNamed)),
+            Hearing::No(Silence::OtherDomain { stream: 3, ours: 0 })
+        );
+        // On this Mac's clock nothing received is heard.
+        assert_eq!(
+            may_hear(8, PTP_HERE, 0, CardClock::Mac, &stream_timed(Why::NoLock)),
+            Hearing::No(Silence::MacClock)
+        );
+        // A second stream-timed stream.
+        assert_eq!(
+            may_hear(
+                8,
+                PTP_HERE,
+                0,
+                CardClock::Stream,
+                &stream_timed(Why::NoLock)
+            ),
+            Hearing::No(Silence::SecondStreamClock)
+        );
+    }
+
+    #[test]
+    fn a_card_resized_under_the_mapping_stops_the_bridge() {
+        let after = after_reattach(Reattached::Counts(2, 2), (16, 8));
+        assert_eq!(
+            after,
+            AfterStale::Stop(Stopped::Resized {
+                now: (2, 2),
+                needs: (16, 8)
+            })
+        );
+        // One side short is enough.
+        assert!(matches!(
+            after_reattach(Reattached::Counts(16, 4), (16, 8)),
+            AfterStale::Stop(Stopped::Resized { .. })
+        ));
+    }
+
+    #[test]
+    fn a_card_taken_by_another_program_stops_the_bridge_and_one_away_is_tried_again() {
+        let after = after_reattach(Reattached::Busy(4242), (2, 2));
+        assert_eq!(after, AfterStale::Stop(Stopped::Busy(4242)));
+        assert_eq!(
+            after_reattach(Reattached::Unavailable, (2, 2)),
+            AfterStale::TryAgain
+        );
+    }
+
+    #[test]
+    fn a_long_settle_says_why() {
+        assert_eq!(
+            settle_why(true, CardClock::Ptp, Some(17e6)),
+            SettleWhy::NoProgram
+        );
+        assert_eq!(
+            settle_why(false, CardClock::Ptp, Some(17e6)),
+            SettleWhy::Unsteady {
+                jitter_ns: Some(17e6)
+            }
+        );
+        assert_eq!(
+            settle_why(false, CardClock::Stream, Some(17e6)),
+            SettleWhy::Unsteady { jitter_ns: None }
+        );
     }
 }

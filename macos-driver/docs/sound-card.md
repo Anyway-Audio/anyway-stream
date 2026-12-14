@@ -1111,7 +1111,7 @@ survived would be a second writer of the card time.
 
 **What moved.** The bridge between the card and the network left the
 `paradiso card` command and became a library, `crates/paradiso-card-bridge`
-(`paradiso_card_bridge::bridge::Bridge`). It holds the real-time thread (one
+(`paradiso_card_bridge::Bridge`). It holds the real-time thread (one
 pass a millisecond: the line that keeps the network's media clock a whole
 number of frames from the card's frame count, the card's inputs written, its
 outputs read, the sends cut), the main thread (each receive looked after, the
@@ -1133,7 +1133,23 @@ names, the browser that finds the streams, the words and the status line.
   description at once or later (`describe_feed`, `remember_description`);
   `remove_feed` takes it off. `add_send(SendSpec)` sends chosen card
   outputs, in any order, as a stream; `remove_send` withdraws it. A card too
-  small for what is added grows first.
+  small for what is added grows first. A send is checked before the card
+  grows for it: its outputs, its name (not empty, at most 255 bytes, no
+  control characters), port (not 0), session id (1 to 2^32 - 1) and
+  destination (multicast), and that it is not the same stream as a send the
+  bridge has (the same name, group and port, or session id, as asked or by
+  default); `SendSpec::check` and `FeedSpec::check` make the checks that
+  need no bridge, so a host can refuse a bad mapping before it owns the
+  card. The card never shrinks by itself: a send whose open fails after
+  the card grew for it leaves the card grown, and with those checks made
+  first only the network or a PTP lock lost meanwhile can refuse such an
+  open. A removed send's stream is free again at once, but a send of the
+  same stream is not opened until the removed one's withdrawal has gone
+  out (its state's error says it waits), so receivers do not take that
+  withdrawal for the new stream's.
+- `set_channels` on a running bridge is carried out by its main thread, one
+  request after another with the adds, so it cannot slip between an add's
+  check and its grow.
 - `state()` is the bridge now (`BridgeState`: the clock, resyncs, each
   feed's packets, lost, late or why it is silent, each send's packets);
   `events()` is what happened since last asked, in order.
