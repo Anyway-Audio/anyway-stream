@@ -4,9 +4,9 @@ What a user of each crate will notice, release by release. The README's
 "Changes" section has the long form, item by item. Versions are alphas:
 any release may break the API, and each break is marked **Breaking**.
 
-## `paradiso` 0.1.0-alpha.5 and the crates released with it
+## Unreleased: `paradiso` 0.1.0-alpha.5 and the crates released with it
 
-Pull requests merged since 0.1.0-alpha.4:
+Prepared, not yet published. Pull requests merged since 0.1.0-alpha.4:
 #1, #3 to #19, #21 to #24 and #27 to #33. Among them: sleep handling (#21,
 #24), the bench tool (#22), `paradiso-dns` fixes (#23), interface loss
 (#27), Windows groundwork (#28), release machinery (#29), late-packet
