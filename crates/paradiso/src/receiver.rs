@@ -1345,6 +1345,67 @@ mod tests {
         assert_eq!(r.counts().late, 2);
     }
 
+    /// A ring read by a playout, into which a packet arrives while the
+    /// playout is reading it: after the frames it needs were read, before
+    /// its block is done (a render takes about 0.6 ms in a debug build).
+    struct ArrivesDuringRead<'a> {
+        reader: crate::ring::RingReader,
+        receiver: &'a mut Receiver,
+        arriving: Option<(u16, u32)>,
+    }
+
+    impl crate::playout::FrameSource for ArrivesDuringRead<'_> {
+        fn read_frames(&mut self, position: u32, out: &mut [f32]) {
+            self.reader.read(position, out);
+        }
+
+        fn read_frames_marked(
+            &mut self,
+            position: u32,
+            out: &mut [f32],
+            marks: &mut [crate::delivery::FrameState],
+        ) {
+            self.reader.read_marked(position, out, marks);
+            if let Some(arriving) = self.arriving.take() {
+                push_all(self.receiver, &[arriving]);
+            }
+        }
+
+        fn played_to(&mut self, end: u32) {
+            self.reader.mark_played(end);
+        }
+
+        fn arrivals(&mut self, position: u32, frames: u32) -> Option<(u32, u32)> {
+            Some(self.reader.arrivals(position, frames))
+        }
+
+        fn arrived_late_frames(&mut self) -> u64 {
+            self.reader.arrived_late_frames()
+        }
+    }
+
+    /// The CI case of the bench's clean direction: a packet stored while
+    /// the block that needed it was being rendered played as silence and
+    /// was not counted as having come after its time.
+    #[test]
+    fn a_packet_stored_while_its_block_is_rendered_is_counted_late() {
+        let mut r = receiver();
+        let reader = r.reader();
+        let packets = in_order(1, 1000, 6);
+        // Frames 1000 to 1192 held; the block reads 1000 to 1240.
+        push_all(&mut r, &packets[..4]);
+        let mut playout = crate::playout::Playout::new(CHANNELS, 48_000, 48_000);
+        let mut out = vec![0f32; 240 * CHANNELS];
+        let mut source = ArrivesDuringRead {
+            reader,
+            receiver: &mut r,
+            arriving: Some(packets[4]),
+        };
+        playout.render(&mut source, (1000, 0.0), &mut out);
+        // Frames 1192 to 1239 were played as silence, then stored.
+        assert_eq!((r.counts().late, r.counts().late_frames), (1, 48));
+    }
+
     #[test]
     fn measures_jitter_and_transit() {
         let all = packets(1000, 40);
