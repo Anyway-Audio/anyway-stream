@@ -30,7 +30,7 @@ body:
     attributes:
       label: System
       description: Operating system and version; on Linux the distribution, the kernel (`uname -r`) and the PipeWire version if sound is involved; the machine's kind (Apple silicon or Intel, x86-64 or ARM).
-      placeholder: Fedora 44, kernel 7.3, PipeWire 1.6, x86-64 laptop
+      placeholder: Fedora 45, kernel 7.3, PipeWire 1.6, x86-64 laptop
     validations:
       required: true
   - type: dropdown

@@ -18,12 +18,12 @@ most useful thing you can send. Use the
 | **PTP-aware switches and boundary clocks** | Paradiso has only followed a device's clock through an ordinary switch | 1, for ten minutes |
 | **Other grandmasters**: a dedicated PTP grandmaster, `ptp4l`, another vendor's device as master | Only one real master has been followed | 1 |
 | **Sample rates other than 48 kHz** (44.1, 96 kHz and up) and more than 2 channels from hardware | All hardware streams so far were 48 kHz, 2 channels | 2, 3 |
-| **Linux distributions** other than Fedora 44, other kernels and PipeWire versions, ARM machines | One distribution and kernel tried | 1, 3, and the PipeWire sound card if built |
+| **Linux distributions** other than Fedora 44 and 45, other kernels and PipeWire versions, ARM machines | One distribution and kernel tried | 1, 3, and the PipeWire sound card if built |
 | **macOS** versions other than 27.2.1, **Intel Macs** (never run) | One Mac, Apple silicon | 1, 2, 3 |
 | **Windows machines** | Windows is planned, not yet supported: CI builds and unit-tests it, and it has never run on a real machine (#25) | 1 and 2, as a first sign of life; expect problems |
 | **Two machines running Paradiso**, Linux and macOS, through a switch | The bench tool has run only on loopback | 4 |
 | **Take-over and hand-back between two Paradiso clocks** on a network with no other master | Shown on loopback only, never on a wire | `paradiso ptp --seconds 600` on both, stop one after a minute, start it again |
-| **Long runs**: an hour and more each way between two machines, a device's stream for hours on macOS | One 8-hour receive of a device's stream on Linux; nothing longer than ten minutes between two machines | 3 with `--seconds 3600` or more; 4 with `--plan soak` |
+| **Long runs**: an hour and more each way between two machines, a device's stream for hours on macOS | One 8-hour receive of a device's stream on Linux; nothing longer than ten minutes between two machines | 3 with `--seconds 3600` or more; 4 with the soak plan, as shown under 4 |
 | **Wi-Fi**, any access point, 5 and 6 GHz | One network tried; receive only, timed from the stream | 3 with `--stream-clock` |
 | **IPv6, unicast streams, unicast PTP** | Not built. A report that your device needs one of them helps us choose | Say what the device offers |
 
@@ -33,11 +33,33 @@ run (the lines the command printed) is welcome too.
 
 ## What to run
 
-Build the command (`cargo install paradiso-cli`, or `cargo build
---release -p paradiso-cli` in a checkout; on Linux read
-[TROUBLESHOOTING.md](TROUBLESHOOTING.md) first for `setcap` and the
-firewall). Find your interface's address with `paradiso interfaces` and
-give it to every command as `--interface ADDRESS`.
+**Build from a checkout of main.** The published `paradiso-cli`
+0.1.0-alpha.4 (what `cargo install paradiso-cli` gives) does not have
+`--no-serve` and prints no `Counted:` line, so the commands below would
+be refused. Until 0.1.0-alpha.5 is published:
+
+    git clone https://github.com/TheChaseFiore/paradiso && cd paradiso
+    cargo build --release -p paradiso-cli -p paradiso-bench
+
+The programs are `target/release/paradiso` and
+`target/release/paradiso-bench` (written as `paradiso` and
+`paradiso-bench` below). You need Rust 1.88 or later and, on Linux, a C
+compiler and the ALSA development files: on Fedora
+`sudo dnf install gcc alsa-lib-devel git` (other distributions: their
+names for these; not tried). On macOS, Xcode's command line tools.
+
+On Linux, give both programs leave to use PTP's ports (319 and 320, below
+1024) and real-time scheduling, again after every build (a rebuild
+removes it):
+
+    sudo setcap cap_net_bind_service,cap_sys_nice+ep target/release/paradiso
+    sudo setcap cap_net_bind_service,cap_sys_nice+ep target/release/paradiso-bench
+
+and open the firewall as [TROUBLESHOOTING.md](TROUBLESHOOTING.md) says
+(PTP, SAP, the audio, IGMP). macOS asks for neither.
+
+Find your interface's address with `paradiso interfaces` and give it to
+every command as `--interface ADDRESS`.
 
 **Do not let Paradiso serve time on a network with other gear unless you
 mean to.** Add `--no-serve` to every command below: it then only follows
@@ -87,6 +109,22 @@ the network's clock. Without it, on a wired link with no master heard, a
    report it prints (each step's PASS, FAIL, INVALID, STOPPED or NOT
    RUN, the reasons and the figures). `run` exits 0 only if every step
    passed.
+
+   For the soak plan (the standard plan, then 60 minutes each way; set
+   another length with `--soak-minutes`), both sides need the same
+   `--token`, because a listener without one takes no stream over 15
+   minutes. Choose your own token; `CHOOSE-A-SECRET` is a placeholder.
+   On B:
+
+       paradiso-bench listen --interface ADDRESS_B --token CHOOSE-A-SECRET
+
+   On A:
+
+       paradiso-bench run --interface ADDRESS_A --peer ADDRESS_B --plan soak --token CHOOSE-A-SECRET
+
+   The token is sent in the clear: it keeps out a mistaken connection,
+   not an attacker. Keep both machines awake for the whole run (see
+   TROUBLESHOOTING.md, "The machine slept").
 
 5. **A device playing our stream**, ten minutes:
 

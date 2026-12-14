@@ -39,7 +39,7 @@ What git shows at `e5ae822` (main after pull request #32), with the open
 pull requests and issues. The repository was recreated; its pull
 requests are numbered from #1 again, and the numbers #38 to #46 in older
 notes are those of the repository before. Every branch on the remote but
-`card-host` is merged into main.
+`card-host` (#20) and `docs-beta` (#33) is merged into main.
 
 | Repository | Branch or pull request | What | State |
 |---|---|---|---|
@@ -47,7 +47,7 @@ notes are those of the repository before. Every branch on the remote but
 | Paradiso | issue #25 | Windows support (tracking) | open; planned, not yet supported |
 | Paradiso | issue #26 | card bridge: the first pass after a clock relock is slow with many sends | open |
 | Paradiso | `linux-card` (local worktree) | `paradiso card` on Linux | not on the remote; 2 commits (the pure parts) |
-| Paradiso | `docs-beta` | the beta's documentation gates: this file, the README's platforms and sound-card track, `docs/HELP-WANTED.md`, `docs/TROUBLESHOOTING.md`, issue forms | pushed; no pull request yet |
+| Paradiso | #33 `docs-beta` | the beta's documentation gates: this file, the README's platforms and sound-card track, `docs/HELP-WANTED.md`, `docs/TROUBLESHOOTING.md`, issue forms | open, in review |
 | Cielo | unknown | | not read from this repository |
 | Primo Mobile | unknown | | not read from this repository |
 

@@ -8,6 +8,13 @@ laptop, one Mac, one Dante device in AES67 mode, one managed switch); a
 fix marked "not tried" is reasoning only. If none of this helps, open an
 issue with the bug report form, and say which section you tried.
 
+This page describes the command built from main. The published 0.1.0-alpha.4
+lacks `--no-serve`, serving as a clock of last resort by default, the
+`Counted:` and `Played:` lines, the `!` lines, `NAME@ADDRESS`, and the
+messages about sleep and about a master sending no Sync; until
+0.1.0-alpha.5 is published, build from a checkout of main (see
+[HELP-WANTED.md](HELP-WANTED.md), "What to run").
+
 Before anything else: which interface is in use? Without `--interface`
 the command takes the first interface with an IPv4 address and says
 
@@ -110,8 +117,11 @@ own, to compare.
 
 **The lock comes and goes.** `PTP: lost grandmaster {grandmaster}`,
 `PTP: lock lost`, `PTP: lock regained`, `PTP: time stepped by {t}`. A
-master is taken as lost about 6 s after its last Announce (longer if it
-was seen to pause before). Check cabling and the switch. Over Wi-Fi the
+master is taken as lost four of its announce intervals after its last
+Announce, and never sooner than 6 s: 6 s at one Announce a second, 8 s at
+one every 2 s, and longer if its Announces were seen to come further
+apart (the largest of its last four gaps counts; the interval is held to
+AES67's 1 to 16 s). Check cabling and the switch. Over Wi-Fi the
 lock is not dependable at all; see "Wi-Fi" below.
 
 **The stream names another clock.** At the start of a `receive`:
@@ -209,7 +219,7 @@ device, one laptop, five minutes each; docs/hardware-testing.md, section
 | Wi-Fi | Packets lost | Delay settled at |
 |---|---|---|
 | 2.4 GHz, multicast sent as multicast | 94 % | never |
-| 2.4 GHz, multicast sent to each client separately | 4.3 %, in bursts | 500 ms (the most allowed) |
+| 2.4 GHz, multicast sent to each client separately | 4.3 %, in bursts | 500 ms (the most the receive then allowed) |
 | 6 GHz, 160 MHz, multicast sent to each client separately | none of 300,201 | 118 ms, 232 ms after one stall |
 
 So: use the 5 or 6 GHz band, and set the access point to send multicast

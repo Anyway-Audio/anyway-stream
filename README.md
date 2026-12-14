@@ -15,14 +15,20 @@ the interfaces to change. The library: `paradiso = "0.1.0-alpha.4"`
 
 The command: `cargo install paradiso-cli@0.1.0-alpha.4`, or build it from
 this repository with `cargo build --release -p paradiso-cli` (the program
-is `target/release/paradiso`). The project's own crates are held to exact
+is `target/release/paradiso`). This README, `docs/HELP-WANTED.md` and
+`docs/TROUBLESHOOTING.md` describe main, which has changed since
+alpha.4: `--no-serve`, serving as a clock of last resort by default, the
+`Counted:` and `Played:` closing lines, the `!` lines of streams left out,
+`NAME@ADDRESS`, and the messages about sleep and Syncs that do not come
+are on main only, until 0.1.0-alpha.5 is published. To follow them,
+build from a checkout of main. The project's own crates are held to exact
 versions, so a later library cannot break an earlier command.
 
 ## Platforms
 
 | | The library (`paradiso`, `paradiso-audio`, `paradiso-proto`, `paradiso-dns`) | The command (`paradiso`) | The sound card |
 |---|---|---|---|
-| Linux | In alpha. Run on real hardware on one machine: Fedora 44, kernel 7.3, PipeWire 1.6, an x86-64 laptop with a USB network adapter. CI: a Fedora container on x86-64. | In alpha, as the library. | The PipeWire card (`send --card`, `receive --card`, build feature `pipewire`): on its own track, first version, tried on that one machine. |
+| Linux | In alpha. Run on real hardware on one machine, an x86-64 laptop with a USB network adapter, kernel 7.3, PipeWire 1.6: on Fedora 44 for the checks of 2026-12-12, on Fedora 45 from 2026-12-13 (the 8-hour receive included). CI: the container image `fedora:latest`, on x86-64. | In alpha, as the library. | The PipeWire card (`send --card`, `receive --card`, build feature `pipewire`): on its own track, first version, tried on that one machine. |
 | macOS | In alpha. Run on real hardware on one Mac: macOS 27.2.1, Apple silicon. Intel Macs never run. CI: GitHub's macOS runner. | In alpha, as the library. | The Core Audio card (`paradiso card`, plug-in in `macos-driver/`): on its own track, single-user Macs only for now. |
 | Windows | Planned, not yet supported. CI builds, lints and unit-tests it; it has never run on a real Windows machine (#25). | Planned, not yet supported. Builds in CI; never run. | Planned, not started. |
 
@@ -682,6 +688,11 @@ Use a wired interface on the same switch as the devices (`paradiso interfaces`
 lists addresses; pass one with `--interface`). Dante devices need AES67 mode
 switched on in Dante Controller.
 
+Every command and flag below exists in the published 0.1.0-alpha.4 and on
+main. One difference: on main, `ptp`, `receive` and `send` serve PTP as a
+clock of last resort on a wired link when no master is heard, unless
+given `--no-serve` (main only); alpha.4 serves only with `--grandmaster`.
+
 ```
 cargo build --release
 target/release/paradiso discover                      # streams announced over SAP or listed by RAVENNA devices
@@ -784,7 +795,8 @@ network the adapter also played a stream Paradiso sent (five minutes,
 a clean tone with no breaks), and followed Paradiso as grandmaster when
 given a better priority. On Linux its stream was received for eight
 hours on 2026-12-14 with no packet lost or late and the clock locked
-throughout (a build of main at ea01724; the adapter sent silence, so the
+throughout (a build of main at ea01724, Fedora 45, the laptop busy with
+builds and test runs the whole time; the adapter sent silence, so the
 audio itself was not checked). Not yet: an hour of the adapter playing
 our stream, any other device, a
 RAVENNA device, a stream sent from macOS played by the adapter. A stream
