@@ -32,16 +32,19 @@ through a pull request, what it has in flight. Last updated 2026-12-14.
 
 ## In flight
 
-What git shows at `ea01724` (main after pull request #24). The
-repository was recreated; its pull requests are numbered from #1 again,
-and the numbers #38 to #46 in older notes are those of the repository
-before. Every branch on the remote but one is merged into main.
+What git shows at `60b1387` (main after pull request #27), with the
+open pull requests and issues. The repository was recreated; its pull
+requests are numbered from #1 again, and the numbers #38 to #46 in older
+notes are those of the repository before. Every branch on the remote but
+the ones below is merged into main.
 
 | Repository | Branch or pull request | What | State |
 |---|---|---|---|
-| Paradiso | #20 `card-host` | `paradiso-card-bridge`: the card through a trait (`CardHost`), for a Linux card | open; 13 commits not in main |
-| Paradiso | `follow-up` (local, on top of `ea01724`) | a sleep's gap bounded to a second; a sleep said under way before its count is written; rejoining multicast groups when the interface comes back (`paradiso::link`, `SilenceCause::InterfaceAway`); the Linux local clock as raw `CLOCK_MONOTONIC`; the receive's closing line; `ReceiveSession::realtime` | written and tested on loopback; not pushed |
+| Paradiso | #20 `card-host` (draft) | `paradiso-card-bridge`: the card through a trait (`CardHost`), for a Linux card | open; 17 commits not in main |
+| Paradiso | issue #26 | card bridge: the first pass after a clock relock is slow with many sends | open |
+| Paradiso | `release-machinery` | release machinery: `scripts/privacy-scan.sh` (in CI), MSRV jobs (1.88; `paradiso-dns` 1.85), a semver report (not blocking in alpha), `cargo deny` with `deny.toml`, `SECURITY.md`, `docs/RELEASING.md` | pushed; no pull request yet |
 | Paradiso | `linux-card` (local worktree) | `paradiso card` on Linux | unknown: not on the remote |
+| Paradiso | the bench | an 8-hour receive of the hardware sender on Linux, started 2026-12-14 | running: the wired network is in use |
 | Cielo | unknown | | not read from this repository |
 | Primo Mobile | unknown | | not read from this repository |
 

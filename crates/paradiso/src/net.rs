@@ -1548,7 +1548,7 @@ mod tests {
                 ("en7", link_local(20, 7)),
                 ("en0", Ipv4Addr::new(192, 0, 2, 68)),
                 ("en8", link_local(1, 1)),
-                ("en5", Ipv4Addr::new(10, 0, 0, 5)),
+                ("en5", Ipv4Addr::new(198, 51, 100, 5)),
             ]
             .into_iter()
             .map(|(name, address)| (name.to_string(), address)),
@@ -1560,8 +1560,8 @@ mod tests {
     #[test]
     fn reads_the_dns_server_from_the_system_list() {
         let text = "# comment\nsearch example.com\nnameserver fe80::1%en0\n\
-                    nameserver 10.0.0.53\nnameserver 10.0.0.54\n";
-        assert_eq!(dns_server_in(text), Some(Ipv4Addr::new(10, 0, 0, 53)));
+                    nameserver 203.0.113.53\nnameserver 203.0.113.54\n";
+        assert_eq!(dns_server_in(text), Some(Ipv4Addr::new(203, 0, 113, 53)));
         assert_eq!(dns_server_in("search example.com\n"), None);
     }
 

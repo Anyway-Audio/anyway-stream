@@ -198,3 +198,120 @@ jobs:
             echo "Sign commits off with 'git commit -s' (see CONTRIBUTING.md)."
             exit 1
           fi
+
+  # No private network detail (private addresses, MACs and clock
+  # identities that are not synthetic, home folders, mail addresses) in the
+  # tracked files or in any crate `cargo publish` would upload. Generic
+  # patterns only here: the private deny-list is never in CI (see
+  # docs/RELEASING.md).
+  privacy:
+    name: Privacy scan and licence notices
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+      # The scan is Python 3.11 or later (the runner's python3), standard
+      # library only; cargo lists the packaged crates' files.
+      - name: The scan's own tests
+        run: scripts/test-privacy-scan.sh
+      - name: Tracked files and packaged crates
+        run: scripts/privacy-scan.sh
+      - name: Every source file carries the MPL notice
+        run: scripts/check-mpl-notice.sh
+      - name: Every packaged crate holds LICENSE and README.md
+        run: scripts/check-packages.sh
+
+  # Each published crate builds on the rust-version it declares: 1.88 for
+  # the workspace (`rust-version` in Cargo.toml's [workspace.package]),
+  # 1.85 for paradiso-dns (its own, so that crates held to 1.85 can use
+  # it). Every feature and every target, the PipeWire card included. Not
+  # covered here: the macos-driver/ workspace, whose crates declare no
+  # rust-version (paradiso-card-layout and paradiso-card are checked on
+  # 1.88 in the macOS MSRV job only as dependencies of paradiso-cli).
+  msrv-linux:
+    name: MSRV, Linux (1.88; paradiso-dns 1.85)
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    steps:
+      - name: Packages
+        run: dnf install -y --setopt=install_weak_deps=False git curl gcc pkgconf-pkg-config alsa-lib-devel pipewire-devel clang-devel
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: "1.88"
+      - name: Toolchain 1.85, with a target with no standard library
+        run: rustup toolchain install 1.85 --profile minimal --target thumbv7em-none-eabihf
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # `+` overrides rust-toolchain.toml's `stable`.
+      - name: The workspace on 1.88, every feature and target
+        run: cargo +1.88 check --workspace --all-targets --all-features
+      - name: paradiso-dns on 1.85, with and without the standard library
+        run: |
+          cargo +1.85 check -p paradiso-dns --all-targets --all-features
+          cargo +1.85 check -p paradiso-dns --all-targets
+          cargo +1.85 check -p paradiso-dns --target thumbv7em-none-eabihf
+
+  # The same workspace on 1.88 on macOS, where paradiso-card-bridge and
+  # paradiso-cli build against the Mac card (paradiso-card and
+  # paradiso-card-layout, which state no rust-version of their own).
+  msrv-macos:
+    name: MSRV, macOS (1.88, with the Mac card)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: "1.88"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: The workspace on 1.88, every target
+        run: cargo +1.88 check --workspace --all-targets
+
+  # cargo-deny against deny.toml, for both workspaces: advisories
+  # (RustSec: a vulnerability, an unmaintained or unsound crate, a yanked
+  # version), licences (deny.toml's list, read against every crate in
+  # Cargo.lock), bans (duplicate versions warn) and sources (crates.io
+  # only). Blocking. A new advisory can turn it red with no change here.
+  deny:
+    name: Dependency audit (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: cargo-deny 0.22.3
+        run: cargo install --locked cargo-deny@0.22.3
+      - name: This workspace
+        run: cargo deny --locked check
+      # macos-driver/ uses only libc and its own crates, so most licences of
+      # the list are not met there; that is not a warning worth reading.
+      - name: macos-driver's workspace
+        run: cargo deny --manifest-path macos-driver/Cargo.toml --config deny.toml --locked check -A license-not-encountered
+
+  # cargo-semver-checks against the last version of each published library
+  # crate on crates.io (scripts/semver-report.sh says which and why).
+  # NOT BLOCKING while the crates are alpha: a breaking change found is a
+  # warning in the run's summary and the job passes. A check that could
+  # not run (the tool, a build, crates.io) fails the job, so a broken tool
+  # is never read as "nothing found". At beta it runs with --blocking for
+  # the frozen crates (see CONTRIBUTING.md, "Semver checks").
+  semver:
+    name: Semver report (not blocking in alpha)
+    runs-on: ubuntu-latest
+    # Fedora, for the ALSA headers paradiso-audio's cpal builds against.
+    container: fedora:latest
+    steps:
+      - name: Packages
+        run: dnf install -y --setopt=install_weak_deps=False git curl gcc pkgconf-pkg-config alsa-lib-devel
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: cargo-semver-checks 0.52.0
+        run: cargo install --locked cargo-semver-checks@0.52.0
+      - name: Breaking changes against crates.io (a report)
+        run: scripts/semver-report.sh
