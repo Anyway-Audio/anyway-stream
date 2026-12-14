@@ -27,7 +27,12 @@ jobs:
     name: Linux (with the PipeWire card)
     runs-on: ubuntu-latest
     # Fedora, as on the bench: its PipeWire is new enough for the bindings.
-    container: fedora:latest
+    # Allowed real-time scheduling, as a bench machine is: without it the
+    # loopback bench's sending thread was refused it, stalled 4.3 ms once,
+    # and its stream played a frame or two of silence (run 49223517526).
+    container:
+      image: fedora:latest
+      options: --cap-add=SYS_NICE --ulimit rtprio=99
     steps:
       - name: Packages
         run: dnf install -y --setopt=install_weak_deps=False git curl gcc pkgconf-pkg-config alsa-lib-devel pipewire-devel clang-devel
@@ -87,6 +92,9 @@ jobs:
         env:
           PARADISO_PTP_TESTS: "1"
           PARADISO_MDNS_TESTS: "1"
+          # The container may schedule in real time (see `container`):
+          # the bench's tests fail if a sending thread is refused it.
+          PARADISO_EXPECT_REALTIME: "1"
         run: |
           cargo test -p paradiso --features test-hooks --lib a_test_clock_refuses_an_interface_other_than_loopback
           cargo test -p paradiso --features test-hooks --lib a_packet_dropped_for_a_test_is_counted_as_sent_and_never_arrives

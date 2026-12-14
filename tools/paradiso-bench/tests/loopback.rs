@@ -182,6 +182,22 @@ fn bench_with(
     };
     let report = run::run(&runner);
     println!("{}", report.text());
+    // Where real-time scheduling is given (CI sets this), a stream sent
+    // without it is a broken setup, not a result: a sending thread
+    // refused it stalled 4.3 ms once and its stream played silence.
+    if std::env::var("PARADISO_EXPECT_REALTIME").is_ok_and(|v| v == "1") {
+        for step in &report.steps {
+            assert!(
+                !step
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("refused real-time")),
+                "{}: {:?}",
+                step.key,
+                step.warnings
+            );
+        }
+    }
     let end = listening
         .join()
         .unwrap()
