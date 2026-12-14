@@ -25,6 +25,7 @@ use paradiso::proto::sdp::StreamInfo;
 use paradiso::receive_session::{ReceiveOptions, Timing};
 use paradiso::receiver::ReceiverStats;
 use paradiso::send_session::{default_group, session_id};
+use paradiso::sleep::{self, SleepCursor};
 
 use crate::line::{InputFeed, NO_INPUT};
 use crate::rt::{Capacity, Clock, LetGo, Outbox, Returned, ToEngine};
@@ -519,8 +520,15 @@ pub(crate) struct Main<N: Network> {
     /// must fit.
     pub(crate) card_channels: (usize, usize),
     /// The model of this Mac's clock, while the card follows it
-    /// ([`CardClock::Mac`]): the host's sends are opened on it.
+    /// ([`CardClock::Mac`]): the host's sends are opened on it. It moves on
+    /// by each sleep of the machine, as the real-time thread's does.
     pub(crate) mac_model: Option<ClockModel>,
+    /// The process's record of the machine's sleeps, as this thread has
+    /// read it ([`paradiso::sleep`]).
+    sleeps: SleepCursor,
+    /// A sleep a test makes the next look find.
+    #[cfg(test)]
+    slept_for_test: Option<i64>,
     /// How far, in frames, a send's packets carry the card's output behind
     /// their frames on the card now ([`send_behind`](crate::rt::send_behind)
     /// of its output lag): what a send's primed packet is stamped by.
@@ -570,6 +578,9 @@ impl<N: Network> Main<N> {
             capacity,
             card_channels: (0, 0),
             mac_model: None,
+            sleeps: sleep::monitor().cursor(),
+            #[cfg(test)]
+            slept_for_test: None,
             send_behind: crate::rt::send_behind(0),
             sends: Vec::new(),
             withdrawing: Vec::new(),
@@ -816,12 +827,33 @@ impl<N: Network> Main<N> {
     /// The clock a send opened now goes on: PTP's model while the card
     /// follows a locked PTP (and under it), this Mac's while it follows
     /// that; none while it waits for a clock or follows a stream's own.
-    fn send_clock(&self) -> Option<(bool, ClockModel)> {
+    fn send_clock(&mut self) -> Option<(bool, ClockModel)> {
+        self.follow_sleeps();
         match self.clock {
             CardClock::Ptp => self.net.ptp_model().map(|model| (true, model)),
             CardClock::Mac => self.mac_model.map(|model| (false, model)),
             CardClock::Waiting | CardClock::Stream => None,
         }
+    }
+
+    /// Moves this Mac's model on by any sleep of the machine not yet acted
+    /// on, as the real-time thread moves its own and the library's
+    /// free-running sends move theirs: a send opened after a sleep is cut
+    /// from the card as those opened before it are.
+    fn follow_sleeps(&mut self) {
+        #[cfg(test)]
+        let slept = self.slept_for_test.take().or_else(|| self.sleeps.check());
+        #[cfg(not(test))]
+        let slept = self.sleeps.check();
+        if let (Some(slept), Some(model)) = (slept, &mut self.mac_model) {
+            model.ptp_ref = model.ptp_ref.saturating_add(slept);
+        }
+    }
+
+    /// The next look at the clock finds that the machine slept `slept_ns`.
+    #[cfg(test)]
+    pub(crate) fn sleep_for_test(&mut self, slept_ns: i64) {
+        self.slept_for_test = Some(slept_ns);
     }
 
     /// Opens the host's sends that wait for a clock, once there is one (not
@@ -2210,6 +2242,31 @@ mod tests {
         );
         assert!(b.main.sends[1].is_none());
         assert!(b.sent().is_empty());
+    }
+
+    #[test]
+    fn after_a_sleep_a_send_is_opened_on_this_macs_clock_moved_on_by_it() {
+        let mac = ClockModel::fixed(5, 7);
+        let capacity = Capacity { feeds: 0, sends: 2 };
+        let mut b = host_bench(FakeNet::default(), CardClock::Mac, capacity);
+        b.main.mac_model = Some(mac);
+        b.main.add_send(send_of("Before", &[0, 1])).unwrap();
+        // The machine slept 3 s; the real-time thread's clock, and the
+        // free-running sends open, move on by it.
+        b.main.sleep_for_test(3_000_000_000);
+        b.main.add_send(send_of("After", &[2, 3])).unwrap();
+        let moved = ClockModel::fixed(5, 7 + 3_000_000_000);
+        assert_eq!(
+            b.main.net.send_opens,
+            [
+                ("Before".to_string(), false, mac),
+                ("After".to_string(), false, moved)
+            ]
+        );
+        assert_eq!(b.main.mac_model, Some(moved));
+        // Awake since: no more moves.
+        b.pass(T0);
+        assert_eq!(b.main.mac_model, Some(moved));
     }
 
     #[test]

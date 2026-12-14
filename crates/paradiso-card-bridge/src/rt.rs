@@ -54,6 +54,7 @@ use paradiso::net::{self, local_now_ns};
 use paradiso::receive_session::{Health, ReceiveSession, Timing};
 use paradiso::receiver::ReceiverStats;
 use paradiso::send_session::{PacketSource, SendSession};
+use paradiso::sleep::{self, SleepCursor};
 
 use crate::line::{
     assemble_inputs, CardIo, InputFeed, Line, LineState, OutputHistory, Reattach, Stale, NO_INPUT,
@@ -187,10 +188,11 @@ impl<S> Outbox<S> {
 pub(crate) enum Clock {
     /// No clock: the card is left on this Mac's clock and inputs are silent.
     None,
-    /// A model that never changes: this Mac's own clock.
+    /// This machine's own clock: a model that changes only when the
+    /// machine sleeps, moved on by the sleep ([`Engine::resumed`]).
     Fixed(ClockModel),
     /// The PTP service or a stream's own clock. A lock that is lost holds
-    /// the last model.
+    /// the last model, but not across a sleep of the machine.
     Source(Arc<dyn ClockSource>),
     /// The last model of a clock that went away, held.
     Held,
@@ -508,6 +510,15 @@ pub(crate) struct Engine<C: CardIo, S = SendSlot> {
     clock: Clock,
     /// The latest model the clock gave.
     held: Option<ClockModel>,
+    /// The process's record of the machine's sleeps, as this engine has
+    /// read it ([`paradiso::sleep`]): the one the library's sessions read.
+    sleeps: SleepCursor,
+    /// After the machine slept: the model a clock source gave last before
+    /// the sleep, which is not taken again (it is behind by the sleep).
+    stale: Option<ClockModel>,
+    /// A sleep a test makes the next tick find.
+    #[cfg(test)]
+    slept_for_test: Option<i64>,
     capacity: Capacity,
     /// The feeds on the card, and the receive slot of each: at most one a
     /// slot, so never more than `capacity.feeds`.
@@ -574,6 +585,10 @@ impl<C: CardIo, S> Engine<C, S> {
             line: Line::new(),
             clock,
             held: None,
+            sleeps: sleep::monitor().cursor(),
+            stale: None,
+            #[cfg(test)]
+            slept_for_test: None,
             capacity,
             feeds: Vec::with_capacity(capacity.feeds),
             feed_slots: Vec::with_capacity(capacity.feeds),
@@ -630,6 +645,7 @@ impl<C: CardIo, S> Engine<C, S> {
             }
             ToEngine::Clock(Clock::Held) => {
                 // Keep running on the last model; let go of its source.
+                self.stale = None;
                 let old = std::mem::replace(&mut self.clock, Clock::Held);
                 back.give(Returned::Clock(old));
             }
@@ -639,6 +655,7 @@ impl<C: CardIo, S> Engine<C, S> {
                     self.line.unlock();
                 }
                 self.held = None;
+                self.stale = None;
                 let old = std::mem::replace(&mut self.clock, clock);
                 back.give(Returned::Clock(old));
                 while let Some(feed) = self.feeds.pop() {
@@ -729,14 +746,22 @@ impl<C: CardIo, S> Engine<C, S> {
         }
     }
 
-    /// The model to follow now.
+    /// The model to follow now. A source's lost lock holds its last model,
+    /// but not across a sleep of the machine (see [`Engine::resumed`]).
     fn model(&mut self) -> Option<ClockModel> {
         match &self.clock {
             Clock::None => None,
             Clock::Fixed(model) => Some(*model),
             Clock::Source(source) => {
-                if let Some(Some(model)) = source.try_clock() {
-                    self.held = Some(model);
+                match source.try_clock() {
+                    Some(Some(model)) if self.stale != Some(model) => {
+                        self.held = Some(model);
+                        self.stale = None;
+                    }
+                    // No time: any it gives from now on is from after the
+                    // sleep.
+                    Some(None) => self.stale = None,
+                    _ => {}
                 }
                 self.held
             }
@@ -744,12 +769,57 @@ impl<C: CardIo, S> Engine<C, S> {
         }
     }
 
+    /// The machine slept for `slept_ns` (the library's local clock stopped
+    /// meanwhile, and the network's time ran on), as the process's record
+    /// of sleeps says: the model followed until then is behind by the
+    /// sleep, so the line settles again. This machine's own clock
+    /// ([`Clock::Fixed`]) moves on by the sleep, as a free-running send of
+    /// the library's does (`SendSession::send_next`), so the sends opened
+    /// on it are still cut from the card. A clock source's last model is
+    /// dropped and not taken again: the card runs on its own, inputs
+    /// silent, until the source gives a time after the sleep (a PTP
+    /// service gives none from the pass that sees the sleep until it is
+    /// locked again; a model it gives before that pass is the one from
+    /// before the sleep, which is not taken). A model held for a clock that
+    /// went away ([`Clock::Held`]) is dropped too.
+    fn resumed(&mut self, slept_ns: i64) {
+        match &mut self.clock {
+            Clock::None => return,
+            Clock::Fixed(model) => model.ptp_ref = model.ptp_ref.saturating_add(slept_ns),
+            Clock::Source(_) => self.stale = self.held.take(),
+            Clock::Held => self.held = None,
+        }
+        self.line.unlock();
+    }
+
+    /// A sleep of the machine the record of sleeps has and this engine has
+    /// not acted on yet, if any: how long it slept.
+    fn slept(&mut self) -> Option<i64> {
+        #[cfg(test)]
+        if let Some(slept) = self.slept_for_test.take() {
+            return Some(slept);
+        }
+        self.sleeps.check()
+    }
+
+    /// The next tick finds that the machine slept `slept_ns`.
+    #[cfg(test)]
+    pub(crate) fn sleep_for_test(&mut self, slept_ns: i64) {
+        self.slept_for_test = Some(slept_ns);
+    }
+
     /// One pass at local time `now` (read just before): calls the card's
-    /// own tick ([`CardIo::tick`]) first, whatever the clock, then publishes
+    /// own tick ([`CardIo::tick`]) first, whatever the clock, acts on a
+    /// sleep of the machine if the record of sleeps has a new one
+    /// ([`Engine::resumed`]: a few clock reads and atomic operations, no
+    /// lock or allocation), then publishes
     /// the card's clock, writes its inputs (once locked) and reads its
     /// outputs.
     pub(crate) fn tick(&mut self, now: i64) -> Result<(), Stale> {
         self.card.tick(now.max(0) as u64);
+        if let Some(slept) = self.slept() {
+            self.resumed(slept);
+        }
         let state = match self.model() {
             None => {
                 // No clock: the card stays on this Mac's own clock, and the
@@ -2056,6 +2126,165 @@ mod tests {
         let writes = bench.engine.card.take_writes();
         assert!(writes.iter().any(|(_, s)| s.iter().any(|&v| v != 0.0)));
     }
+    /// A clock source whose answer a test sets.
+    struct Settable(std::sync::Mutex<Option<Option<ClockModel>>>);
+
+    impl Settable {
+        fn new(model: ClockModel) -> Arc<Settable> {
+            Arc::new(Settable(std::sync::Mutex::new(Some(Some(model)))))
+        }
+
+        fn gives(&self, answer: Option<ClockModel>) {
+            *self.0.lock().unwrap() = Some(answer);
+        }
+    }
+
+    impl ClockSource for Settable {
+        fn clock(&self) -> Option<ClockModel> {
+            self.0.lock().unwrap().flatten()
+        }
+        fn try_clock(&self) -> Option<Option<ClockModel>> {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    const SLEPT: i64 = 3_000_000_000;
+
+    #[test]
+    fn after_a_sleep_this_machines_clock_moves_on_by_it_and_the_sends_are_cut_again() {
+        let model = model(0.0);
+        let mut bench = Bench::new(Clock::Fixed(model), 0, 1);
+        bench.settle(None);
+        bench.run(50, None);
+        assert_eq!(bench.shared.resyncs.load(Ordering::Relaxed), 0);
+        // The machine slept 3 s: the local clock stopped, the network's
+        // time ran on.
+        bench.engine.sleep_for_test(SLEPT);
+        bench.run(1, None);
+        assert_eq!(bench.shared.line_state.load(Ordering::Relaxed), 1);
+        assert_eq!(bench.shared.resyncs.load(Ordering::Relaxed), 1);
+        let moved = ClockModel {
+            ptp_ref: model.ptp_ref + SLEPT,
+            ..model
+        };
+        assert_eq!(bench.engine.model(), Some(moved));
+        // Settled again on the moved clock: a packet a free-running send
+        // of the library cuts after the sleep (its time moved on by it
+        // too) carries the card's output.
+        bench.settle(None);
+        bench.run(20, None);
+        let frame = MEDIA.frame(moved.ptp_ns(bench.now)) - 48;
+        let mut samples = vec![9.0f32; FRAMES_PER_PACKET as usize * 2];
+        let mut cut = bench.engine.cut(&[1, 2], &bench.shared.sends[0]);
+        let taken = cut.fill(frame, &moved, &MEDIA, &mut samples);
+        let card_frame = bench.engine.line.card_frame(taken).unwrap() as u64;
+        for (i, row) in samples.as_chunks::<2>().0.iter().enumerate() {
+            let f = card_frame + i as u64;
+            assert_eq!(*row, [output(f, 1), output(f, 2)], "card frame {f}");
+        }
+        assert_eq!(bench.shared.resyncs.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn after_a_sleep_a_clocks_time_from_before_it_is_neither_held_nor_taken_again() {
+        let before = model(15e-6);
+        let source = Settable::new(before);
+        let mut bench = Bench::new(Clock::Source(source.clone()), 1, 0);
+        let (writer, reader) = ring(2, 48_000);
+        let mut sender = Sender::new(writer, MEDIA);
+        bench.command(ToEngine::Feed {
+            slot: 0,
+            feed: feed(0, reader, MEDIA),
+        });
+        bench.settle(Some((&mut sender, &before)));
+        bench.run(50, Some((&mut sender, &before)));
+        assert!(!bench.engine.card.take_writes().is_empty());
+        // Asleep, then awake: the source still gives its time from before
+        // (a PTP service before its first pass after the wake). It is not
+        // taken: the card runs on its own, and nothing is written.
+        bench.engine.sleep_for_test(SLEPT);
+        bench.run(100, None);
+        assert_eq!(bench.shared.line_state.load(Ordering::Relaxed), 0);
+        assert_eq!(bench.shared.resyncs.load(Ordering::Relaxed), 1);
+        assert!(bench.engine.card.take_writes().is_empty());
+        // The source has no time (the service saw the sleep): still nothing.
+        source.gives(None);
+        bench.run(100, None);
+        assert_eq!(bench.shared.line_state.load(Ordering::Relaxed), 0);
+        // A time after the sleep: taken, the card settles on it, and the
+        // feed is heard again by it.
+        let after = ClockModel {
+            local_ref: bench.now,
+            ptp_ref: before.ptp_ns(bench.now) + SLEPT,
+            drift: before.drift,
+        };
+        source.gives(Some(after));
+        let mut sender = Sender::new(sender.writer, MEDIA);
+        bench.settle(Some((&mut sender, &after)));
+        bench.engine.card.take_writes();
+        bench.run(50, Some((&mut sender, &after)));
+        let writes = bench.engine.card.take_writes();
+        assert!(!writes.is_empty());
+        for (first, samples) in &writes {
+            for (i, row) in samples.as_chunks::<6>().0.iter().enumerate() {
+                let ts = bench.heard(*first + i as u64, MEDIA);
+                assert_eq!(*row, [value(ts, 0), value(ts, 1), 0.0, 0.0, 0.0, 0.0]);
+            }
+        }
+        // A lock lost after that holds the new time, as before.
+        source.gives(None);
+        bench.run(10, None);
+        assert_eq!(bench.shared.line_state.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn after_a_sleep_a_new_time_is_taken_at_once_and_a_held_or_no_clock_holds_nothing() {
+        // A source that gives a new time without first giving none (a
+        // stream's own clock): taken at once.
+        let before = model(0.0);
+        let source = Settable::new(before);
+        let mut bench = Bench::new(Clock::Source(source.clone()), 0, 0);
+        bench.settle(None);
+        bench.engine.sleep_for_test(SLEPT);
+        bench.run(1, None);
+        assert_eq!(bench.shared.line_state.load(Ordering::Relaxed), 0);
+        let after = ClockModel {
+            ptp_ref: before.ptp_ref + SLEPT,
+            ..before
+        };
+        source.gives(Some(after));
+        bench.run(1, None);
+        assert_eq!(bench.engine.model(), Some(after));
+        assert_eq!(bench.shared.line_state.load(Ordering::Relaxed), 1);
+        // A held clock's model, from before a sleep, is dropped.
+        bench.settle(None);
+        bench.command(ToEngine::Clock(Clock::Held));
+        bench.run(10, None);
+        assert_eq!(bench.shared.line_state.load(Ordering::Relaxed), 2);
+        bench.engine.sleep_for_test(SLEPT);
+        bench.run(1, None);
+        assert_eq!(bench.shared.line_state.load(Ordering::Relaxed), 0);
+        assert_eq!(bench.engine.model(), None);
+        // With no clock there is nothing to drop: no resync.
+        let mut bench = Bench::new(Clock::None, 0, 0);
+        bench.run(10, None);
+        bench.engine.sleep_for_test(SLEPT);
+        bench.run(10, None);
+        assert_eq!(bench.shared.resyncs.load(Ordering::Relaxed), 0);
+        assert_eq!(bench.shared.line_state.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn an_engine_reads_the_processs_record_of_sleeps_and_finds_none_on_a_machine_awake() {
+        let mut bench = Bench::new(Clock::Fixed(model(0.0)), 0, 0);
+        bench.run(100, None);
+        assert_eq!(bench.engine.slept(), None);
+        assert_eq!(
+            bench.engine.sleeps.seen(),
+            paradiso::sleep::monitor().sleeps()
+        );
+    }
+
     #[test]
     fn a_feed_lands_on_the_inputs_its_map_names() {
         let model = model(10e-6);
