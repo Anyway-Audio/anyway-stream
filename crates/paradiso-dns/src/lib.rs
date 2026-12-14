@@ -4,13 +4,18 @@
 
 //! DNS messages for service discovery: the wire format of RFC 1035 as
 //! multicast DNS (RFC 6762) and DNS-SD (RFC 6763) use it. No I/O and no
-//! dependencies; `no_std` with `alloc`.
+//! dependencies by default; `no_std` with `alloc`. The `std` feature adds
+//! the socket driver.
 //!
 //! * At the root: [`Message`], with its four sections kept apart, and
 //!   records of type A, AAAA, PTR, SRV, TXT (as bytes) and NSEC, any
 //!   other kept as its bytes ([`RecordData::Other`]); names compressed on
 //!   writing; [`Record::canonical_cmp`] and [`tiebreak`], the order
 //!   simultaneous probes are settled by (RFC 6762 §8.2).
+//! * [`browser`] and [`responder`]: DNS-SD browsing and multicast DNS
+//!   responding, as state machines with no I/O; [`sd`], what they share.
+//! * `driver` (feature `std`): both on real IPv4 UDP sockets, run by
+//!   one thread.
 //! * [`wire`], legacy: questions and the pointer, service, text and
 //!   address records, as `paradiso-proto` has always offered them (it
 //!   re-exports this module as `paradiso_proto::dns`).
@@ -22,12 +27,18 @@
 //! see [`Message::parse`]).
 
 #![cfg_attr(not(test), no_std)]
-#![forbid(unsafe_code)]
+// No `unsafe` but in the driver's socket code (feature `std`), each block
+// there for a socket option or call the `socket2` crate does not offer.
+#![deny(unsafe_code)]
 #![warn(missing_docs)]
 
 extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
 
 pub mod browser;
+#[cfg(feature = "std")]
+pub mod driver;
 mod message;
 mod name;
 pub mod responder;

@@ -2798,3 +2798,27 @@ fn lossy_heal_is_measured() {
     );
     assert_eq!(never, 0);
 }
+
+/// RFC 6762 §5.5: a query that came to this host's own address (direct
+/// unicast) is answered as a QU query is: by unicast to the asker, here
+/// where the record was multicast lately (the announcements). The same
+/// query sent to the group is answered to the group.
+#[test]
+fn direct_unicast_query_answered_like_qu() {
+    let asked = query(vec![Question::new(instance(), TYPE_SRV)]);
+    let (mut r, now) = live(500);
+    r.handle(IF, asker(5353), &asked, now);
+    let to_group = run(&mut r, now, now + 1000);
+    assert!(!to_group.is_empty());
+    assert!(
+        to_group.iter().all(|(_, t)| t.to == group()),
+        "{to_group:?}"
+    );
+
+    let (mut r, now) = live(500);
+    r.handle_direct(IF, asker(5353), &asked, now);
+    let sent = run(&mut r, now, now + 1000);
+    let direct: Vec<_> = sent.iter().filter(|(_, t)| t.to == asker(5353)).collect();
+    assert_eq!(direct.len(), 1, "{sent:?}");
+    assert!(has_answer(&parse(&direct[0].1), &instance(), TYPE_SRV));
+}
