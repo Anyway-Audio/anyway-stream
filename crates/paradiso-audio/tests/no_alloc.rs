@@ -321,3 +321,69 @@ fn a_resync_and_what_moved_with_it_allocate_nothing() {
     assert_eq!(detail.ahead_ms, 5.0);
     assert_eq!(stats.read().2, 2, "one resync for each move");
 }
+
+/// A feed played by an anchor that watches a record of sleeps: the
+/// machine "sleeps" inside the counted blocks, the feed holds as the
+/// sleep's silence, and plays again once checked, without asking for
+/// memory (the record is polled on the audio thread).
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_feed_held_after_a_sleep_and_checked_again_allocates_nothing() {
+    use paradiso::anchor::AnchorWriter;
+    use paradiso::sleep::SleepMonitor;
+    static RECORD: SleepMonitor = SleepMonitor::new();
+    RECORD.poll();
+    let sleeps = RECORD.cursor();
+    let clock = Arc::new(SharedStreamClock::new());
+    clock.publish(Some(ClockModel::fixed(0, 0)));
+    let (mut writer, reader) = ring(1, 48_000);
+    let config = FeedConfig {
+        reader,
+        clock,
+        running_late: Arc::new(AtomicU32::new(0)),
+        media: MediaClock {
+            sample_rate: 48_000,
+            offset: 0,
+        },
+        link_offset: LinkOffset::fixed(48_000, 2400),
+        stream_channels: 1,
+        map: vec![Some(0), Some(0)],
+    };
+    let mut anchor = AnchorWriter::watching(0, &sleeps);
+    let (commands, command_rx) = sync_channel(128);
+    let (retired_tx, _retired) = sync_channel(128);
+    let mut mixer = Mixer::new(2, 48_000, command_rx, retired_tx);
+    let mut state = feed_state(config, 48_000, 2).unwrap();
+    state.anchor_to(anchor.reader());
+    let stats = state.stats();
+    commands
+        .try_send(MixerCommand::Add(FeedId(0), state))
+        .unwrap();
+    let mut data = vec![0.0f32; 480 * 2];
+    let tone = vec![0.25f32; 480];
+    let mut made = (0, 0);
+    for block in 0..500i64 {
+        writer.put(block as u32 * 480, &tone);
+        match block {
+            200 => RECORD.fake_sleep_for_test(2_000_000_000),
+            300 => {
+                anchor.checked(RECORD.sleeps());
+                anchor.reanchor(0);
+            }
+            _ => {}
+        }
+        let local = block * 10_000_000;
+        let more = counted(|| mixer.render(&mut data, local + 5_000_000, 5_000_000));
+        made = (made.0 + more.0, made.1 + more.1);
+    }
+    assert_eq!(made, (0, 0), "render allocated or freed memory");
+    let counts = stats.delivery();
+    let asleep = counts.silent_frames_for(SilenceCause::Sleep);
+    // From the sleep to the check, and the link offset and card after it.
+    assert!(
+        (100 * 480..=110 * 480).contains(&asleep),
+        "{asleep} frames asleep"
+    );
+    assert_eq!(stats.read().2, 1, "one resync, at the check");
+    assert_eq!(counts.silent_frames_for(SilenceCause::Missing), 0);
+}

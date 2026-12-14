@@ -125,6 +125,9 @@ pub struct FeedState {
     /// The previous block's local time and device frames, to tell how the
     /// callback's time moved against the frames it played.
     last_block: Option<(i64, usize)>,
+    /// After a sleep, the stream frames held since the stream was checked
+    /// again (see [`FeedState::play`]); `None` when not waking.
+    waking: Option<u32>,
 }
 
 impl FeedState {
@@ -141,8 +144,10 @@ impl FeedState {
     /// Plays the stream by `anchor` from now on: its offset in place of
     /// the one in [`FeedConfig::media`], silence while it holds playback
     /// (counted as [`paradiso::delivery::SilenceCause::AwaitingDescription`],
-    /// and nothing read or steered meanwhile), and one jump, counted as a
-    /// resync, each time it re-anchors. Call before sending the feed to a
+    /// or [`paradiso::delivery::SilenceCause::Sleep`] after the machine
+    /// slept until the stream is checked again, and nothing read or
+    /// steered meanwhile), and one jump, counted as a resync, each time it
+    /// re-anchors. Call before sending the feed to a
     /// mixer; the callback reads it without a lock.
     pub fn anchor_to(&mut self, anchor: MediaAnchor) {
         let now = anchor.read();
@@ -187,10 +192,38 @@ impl FeedState {
             }
             *last = now;
             self.media.offset = now.offset;
+            // The machine slept and the stream has not been checked since:
+            // the clock's time may be from before the sleep, so nothing is
+            // read by it.
+            if anchor.asleep(&now) {
+                self.waking = Some(0);
+                self.held_frames = self.held_frames.saturating_add(stream_block);
+                self.playout.deliver_asleep(frames, Some(play_local));
+                return false;
+            }
             if !now.playing {
+                // Held for the stream's description: that is the cause
+                // from here.
+                self.waking = None;
                 self.held_frames = self.held_frames.saturating_add(stream_block);
                 self.playout.deliver_held(frames, Some(play_local));
                 return false;
+            }
+            // Checked after a sleep, the stream holds only the few packets
+            // that checked it: what the playout would read for a link
+            // offset and the card's delay more was sent while asleep, and
+            // its silence is the sleep's too.
+            if let Some(waited) = self.waking {
+                let delay = (ahead as f64 * self.media.sample_rate as f64 / 1e9).ceil() as u32;
+                let reach = self.link_offset.frames() + delay + 2 * stream_block;
+                if waited < reach {
+                    self.waking = Some(waited.saturating_add(stream_block));
+                    self.held_frames = self.held_frames.saturating_add(stream_block);
+                    self.playout.deliver_asleep(frames, Some(play_local));
+                    return false;
+                }
+                self.waking = None;
+                self.held_frames = 0;
             }
         }
         let media = self.media;
@@ -444,6 +477,7 @@ pub fn feed_state(
         quiet_frames: 0,
         held_frames: 0,
         last_block: None,
+        waking: None,
     }))
 }
 

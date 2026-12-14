@@ -24,6 +24,7 @@ use crate::ptp_service::PtpService;
 use crate::receiver::{CountsReader, ReceiveCounts, Receiver, ReceiverConfig, ReceiverStats};
 use crate::redescribe::{DescriptionSource, DescriptionWatch};
 use crate::ring::RingReader;
+use crate::sleep;
 use crate::stream_clock::{SharedStreamClock, StreamClock};
 
 /// What a link offset leaves for the audio's trip across the network, on
@@ -431,7 +432,19 @@ impl ReceiveSession {
         let stop = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
         let last_packet = Arc::new(AtomicI64::new(NO_PACKET));
-        let mut writer = AnchorWriter::new(media.offset);
+        // A stream timed by PTP watches the record of sleeps its clock
+        // reads: after one, its playout holds until it has been checked
+        // against the clock again.
+        let mut sleeps = (!stream_timed).then(|| {
+            status
+                .as_ref()
+                .map_or_else(sleep::monitor, |ptp| ptp.sleep_monitor())
+                .cursor()
+        });
+        let mut writer = match &sleeps {
+            Some(cursor) => AnchorWriter::watching(media.offset, cursor),
+            None => AnchorWriter::new(media.offset),
+        };
         let anchor = writer.reader();
         let events = Arc::new(Mutex::new(EventLog::default()));
         let ended = Arc::new(Mutex::new(None));
@@ -500,6 +513,7 @@ impl ReceiveSession {
                                     *recover(&ended) = Some(reason);
                                     return true;
                                 }
+                                Action::Checked(sleeps) => writer.checked(sleeps),
                             }
                         }
                         false
@@ -529,6 +543,21 @@ impl ReceiveSession {
                         // With where it came from: an announcement of the
                         // stream is acted on only from its sender's address.
                         let result = net::recv_addressed(&socket, &mut buf);
+                        // The machine slept: told before the first packet
+                        // after it is counted (the gap is the sleep's, not
+                        // loss), and the stream checked again once the
+                        // clock has a time after it.
+                        if let (Some(cursor), Some(reanchoring)) = (&mut sleeps, &mut reanchoring) {
+                            if let Some(slept_ns) = cursor.check() {
+                                recover(&receiver).note_sleep();
+                                reanchoring.resumed(
+                                    net::local_now_ns(),
+                                    cursor.seen(),
+                                    slept_ns,
+                                    &mut noticed,
+                                );
+                            }
+                        }
                         // A read that timed out did not fail: the socket
                         // works, and the stream is only silent.
                         let failed = match &result {
@@ -550,8 +579,22 @@ impl ReceiveSession {
                             }
                         };
                         let (length, arrival) = (received.length, received.arrival_ns);
+                        // After a sleep, no transit until the PTP service
+                        // has acted on it and is locked again: its time
+                        // before that is from before the sleep.
+                        let clocked = reanchoring
+                            .as_ref()
+                            .and_then(Reanchoring::resuming)
+                            .is_none_or(|sleeps| {
+                                status.as_ref().is_none_or(|ptp| {
+                                    ptp.try_status_snapshot().is_some_and(|snapshot| {
+                                        snapshot.locked && snapshot.resumes >= sleeps
+                                    })
+                                })
+                            });
                         let arrival_timestamp = clock
                             .clock()
+                            .filter(|_| clocked)
                             .map(|model| media.timestamp_at(model.ptp_ns(arrival)));
                         let (taken, restarted, rejected) = {
                             let mut receiver = recover(&receiver);
@@ -572,9 +615,8 @@ impl ReceiveSession {
                                 actions.extend(reanchoring.restarted(arrival, kind, &mut noticed));
                             }
                             if let Ok(Some(timestamp)) = taken {
-                                // HOOK (fix-sleep): when the PTP service says
-                                // the machine has just woken, treat it here as
-                                // a step (a new generation) and a restart.
+                                // A sleep is told above, from the record the
+                                // PTP service reads too.
                                 if let Some(snapshot) =
                                     status.as_ref().and_then(|ptp| ptp.try_status_snapshot())
                                 {

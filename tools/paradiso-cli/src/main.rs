@@ -788,38 +788,6 @@ fn health_change(told: &mut Health, now: Health) -> Option<String> {
     Some(line)
 }
 
-/// A line for what the PTP clock did that bears on a stream timed by it,
-/// given the grandmaster it followed last (updated): the grandmaster
-/// changing, its time stepping or being slewed, and the lock lost and
-/// regained. `None` for the rest.
-fn ptp_event_line(event: &PtpEvent, grandmaster: &mut Option<ClockIdentity>) -> Option<String> {
-    match *event {
-        PtpEvent::Following { grandmaster: now } => match grandmaster.replace(now) {
-            Some(was) if was != now => Some(format!(
-                "PTP: the grandmaster changed: {was} → {now}; following it."
-            )),
-            _ => None,
-        },
-        PtpEvent::Locked { grandmaster: now } => {
-            *grandmaster = Some(now);
-            Some(format!("PTP: locked to grandmaster {now}."))
-        }
-        PtpEvent::MasterLost { grandmaster: was } => Some(format!(
-            "PTP: lost grandmaster {was}: lock lost; carrying on from its last time."
-        )),
-        PtpEvent::TimeStepped { by_ns } => Some(format!(
-            "PTP: the time stepped by {:+.3} ms.",
-            by_ns as f64 / 1e6
-        )),
-        PtpEvent::Slewing { by_ns, duration_ns } => Some(format!(
-            "PTP: the new grandmaster's time is {:+.3} ms from the last; moving to it over {:.1} s.",
-            by_ns as f64 / 1e6,
-            duration_ns as f64 / 1e9
-        )),
-        _ => None,
-    }
-}
-
 /// Lateness beyond any delay is said at most this often.
 const LATE_SAID_GAP_NS: i64 = 10_000_000_000;
 
@@ -1144,7 +1112,8 @@ fn receive(
     let mut media = session.media();
     let mut session_events = 0u64;
     let mut ptp_events = 0u64;
-    let mut grandmaster = ptp.as_ref().and_then(|ptp| ptp.status().grandmaster());
+    // Said as the `ptp` command says it (one formatter for both).
+    let mut narration = PtpNarration::default();
     if let Some(ptp) = &ptp {
         // What it did while locking was said, or not needed.
         ptp.events(&mut ptp_events);
@@ -1273,7 +1242,7 @@ fn receive(
         }
         if let Some(ptp) = &ptp {
             for timed in ptp.events(&mut ptp_events) {
-                if let Some(line) = ptp_event_line(&timed.event, &mut grandmaster) {
+                if let Some(line) = narration.event(&timed.event, ptp.link()) {
                     eprintln!("{line}");
                 }
             }
@@ -2296,39 +2265,6 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("No packets have arrived"), "{}", lines[0]);
         assert!(!lines[0].contains("after"), "{}", lines[0]);
-    }
-
-    #[test]
-    fn what_ptp_did_is_said_in_plain_words() {
-        let (one, two) = (ClockIdentity([1; 8]), ClockIdentity([2; 8]));
-        let mut followed = Some(one);
-        assert_eq!(
-            ptp_event_line(&PtpEvent::Following { grandmaster: one }, &mut followed),
-            None,
-            "the same grandmaster again is no change"
-        );
-        let line =
-            ptp_event_line(&PtpEvent::Following { grandmaster: two }, &mut followed).unwrap();
-        assert!(line.contains("grandmaster changed") && line.contains(&two.to_string()));
-        assert_eq!(followed, Some(two));
-        let line = ptp_event_line(&PtpEvent::MasterLost { grandmaster: two }, &mut followed);
-        assert!(line.unwrap().contains("lock lost"));
-        let line = ptp_event_line(&PtpEvent::Locked { grandmaster: two }, &mut followed);
-        assert!(line.unwrap().starts_with("PTP: locked to grandmaster"));
-        let line = ptp_event_line(&PtpEvent::TimeStepped { by_ns: -2_500_000 }, &mut followed);
-        assert_eq!(line.unwrap(), "PTP: the time stepped by -2.500 ms.");
-        let line = ptp_event_line(
-            &PtpEvent::Slewing {
-                by_ns: 400_000,
-                duration_ns: 4_000_000_000,
-            },
-            &mut followed,
-        );
-        assert!(line.unwrap().contains("+0.400 ms"));
-        assert_eq!(
-            ptp_event_line(&PtpEvent::Serving { carried_on: true }, &mut followed),
-            None
-        );
     }
 
     #[test]

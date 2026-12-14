@@ -123,6 +123,19 @@ meaning):
   `net::is_interrupted`, `SilenceCause::AwaitingDescription` (silence
   while held, a run of its own) and `OpenSilence::waiting`.
   `ReceiveSession::media` now gives the offset in use.
+- Receiving after the machine slept (with `paradiso::sleep`): a session
+  timed by PTP reads the record of sleeps its PTP service reads. On a
+  sleep the gap in the stream is the sleep's (`ReceiveCounts::slept`,
+  `Receiver::note_sleep`; not lost, not jitter, not a restart by itself),
+  playback is held (`SilenceCause::Sleep`, `OpenSilence::asleep`,
+  `Playout::deliver_asleep`, `MediaAnchor::asleep`,
+  `AnchorWriter::watching` and `checked`) until the PTP service has acted
+  on the sleep and is locked again, and then 8 packets in a row settle it
+  at once: their timestamps agreeing, playing again (one resync); a sender
+  that restarted meanwhile on a new offset, impossible: held and the
+  description asked for, as on a restart. Events `ReceiveEvent::Slept`
+  and `CheckedAfterSleep`. Tested with a faked sleep on loopback only; no
+  real suspend has been tried.
 - Behaviour change, `LinkOffset`: late audio no longer raises the offset
   when the run was later than its ceiling (no offset could cover it; it
   plays as late silence, and `take_beyond_ceiling` says how late), when
@@ -435,10 +448,13 @@ For a user of the `paradiso` command:
   then, not audio read at the old offset, and the `Done:` line says how
   much (`(N s of it silence, waiting for the stream's description)`). A
   description that changed in format ends the command with the change
-  named and exit status 1. It also says what the PTP clock does: `PTP:
-  locked to grandmaster ...`, `PTP: lost grandmaster ...: lock lost`, `PTP:
-  the grandmaster changed: A → B`, `PTP: the time stepped by +2.500 ms.`
-  and the slews of a new grandmaster; each counted resync of the player,
+  named and exit status 1. It also says what the PTP clock does, in the
+  `ptp` command's words (`PTP: locked to ...`, `PTP: lost grandmaster ...`,
+  `PTP: following ...`, `PTP: time stepped by ...`, the slews of a new
+  grandmaster, and `PTP: resumed after sleeping ...`); after a sleep the
+  stream is held (silence counted as "the machine slept", the packets
+  missed meanwhile as `slept`, not lost) until its timestamps are checked
+  against the clock again; each counted resync of the player,
   at most a line a second, with the rule that made it (`Playback
   resynced: the last because the read position was +2.500 ms from where
   the clock says, beyond 2 ms for 3 blocks in a row (ahead 10.667 ms;

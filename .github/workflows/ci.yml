@@ -51,12 +51,20 @@ jobs:
         run: |
           cargo clippy -p paradiso --all-targets --features test-hooks -- -D warnings
           cargo clippy -p paradiso-dns --all-targets --features test-hooks -- -D warnings
+          cargo clippy -p paradiso-audio --all-targets --features test-hooks -- -D warnings
       # The tests that send multicast (crates/paradiso/tests/sessions.rs)
       # are told to use the loopback interface: with the variable unset they
       # probe it and, if multicast does not work there, skip themselves and
       # pass, so that a broken loopback would go unnoticed. Set, they fail.
       - name: Tests, with the PipeWire card
         run: cargo test --workspace --features paradiso-cli/pipewire
+        env:
+          PARADISO_TEST_INTERFACE: 127.0.0.1
+      # A sleep of the machine faked in paradiso's record of sleeps: a
+      # stream received on loopback through it, and the feed that plays it
+      # allocating nothing meanwhile.
+      - name: Tests, with a faked sleep
+        run: cargo test -p paradiso-audio --features test-hooks --test restart --test no_alloc
         env:
           PARADISO_TEST_INTERFACE: 127.0.0.1
       # Two processes serving and following PTP on loopback only (high

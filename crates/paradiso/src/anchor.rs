@@ -33,6 +33,7 @@ use paradiso_proto::ptp::ClockIdentity;
 use paradiso_proto::sdp::{RefClock, StreamInfo};
 
 use crate::ring::Snapshot;
+use crate::sleep::{SleepCursor, SleepMonitor};
 
 /// The least |transit| (arrival less timestamp) that is no network's: the
 /// stream's timestamps do not agree with the offset they are read with.
@@ -73,16 +74,34 @@ pub struct Anchor {
     /// again after being held. A playout jumps to its new target once each
     /// time this changes.
     pub epoch: u64,
+    /// The machine's sleeps, in the record the anchor watches (if it
+    /// watches one: see [`AnchorWriter::watching`]), after which the
+    /// stream has been checked against the clock, in [`SLEEPS_MASK`] bits.
+    checked: u32,
 }
 
 const PLAYING: u64 = 1 << 32;
+
+/// Where in the first word the count of sleeps checked starts.
+const SLEEPS_SHIFT: u32 = 33;
+
+/// The bits of a count of sleeps an anchor keeps: compared wrapping.
+const SLEEPS_MASK: u32 = (1 << (64 - SLEEPS_SHIFT)) - 1;
 
 fn decode([word, epoch]: [u64; 2]) -> Anchor {
     Anchor {
         offset: word as u32,
         playing: word & PLAYING != 0,
         epoch,
+        checked: (word >> SLEEPS_SHIFT) as u32 & SLEEPS_MASK,
     }
+}
+
+/// Whether `seen` sleeps are more than `checked`, both in [`SLEEPS_MASK`]
+/// bits.
+fn unchecked(seen: u64, checked: u32) -> bool {
+    let ahead = (seen as u32 & SLEEPS_MASK).wrapping_sub(checked) & SLEEPS_MASK;
+    ahead != 0 && ahead <= SLEEPS_MASK / 2
 }
 
 /// A stream's media clock offset, read without a lock: by any number of
@@ -92,6 +111,7 @@ fn decode([word, epoch]: [u64; 2]) -> Anchor {
 #[derive(Clone)]
 pub struct MediaAnchor {
     shared: Arc<Snapshot<2>>,
+    monitor: Option<&'static SleepMonitor>,
 }
 
 impl fmt::Debug for MediaAnchor {
@@ -112,6 +132,18 @@ impl MediaAnchor {
     pub fn try_read(&self) -> Option<Anchor> {
         self.shared.try_read().map(decode)
     }
+
+    /// Whether the machine slept after what `anchor` (read from this) was
+    /// checked against: then a playout plays silence and does not read
+    /// the stream (see [`crate::delivery::SilenceCause::Sleep`]) until its
+    /// writer has checked the stream again. Polls the record of sleeps the
+    /// anchor watches (a few clock reads and atomic operations: never
+    /// waits, allocates or locks); always false for an anchor that watches
+    /// none ([`AnchorWriter::new`]).
+    pub fn asleep(&self, anchor: &Anchor) -> bool {
+        self.monitor
+            .is_some_and(|monitor| unchecked(monitor.poll(), anchor.checked))
+    }
 }
 
 /// The one writer of a [`MediaAnchor`]. It cannot be cloned, and it
@@ -120,6 +152,9 @@ impl MediaAnchor {
 /// here only by a host that times a stream itself (or a test).
 pub struct AnchorWriter {
     shared: Arc<Snapshot<2>>,
+    monitor: Option<&'static SleepMonitor>,
+    /// The sleeps checked after, written with the next write.
+    checked: u32,
 }
 
 impl fmt::Debug for AnchorWriter {
@@ -133,13 +168,39 @@ impl AnchorWriter {
     pub fn new(offset: u32) -> Self {
         AnchorWriter {
             shared: Arc::new(Snapshot::new([offset as u64 | PLAYING, 0])),
+            monitor: None,
+            checked: 0,
         }
+    }
+
+    /// As [`AnchorWriter::new`], watching the record of sleeps `sleeps`
+    /// reads, from where it is: once the machine sleeps after that, its
+    /// readers hold playback ([`MediaAnchor::asleep`]) until
+    /// [`AnchorWriter::checked`] says the stream was checked after it.
+    pub fn watching(offset: u32, sleeps: &SleepCursor) -> Self {
+        let checked = sleeps.seen() as u32 & SLEEPS_MASK;
+        AnchorWriter {
+            shared: Arc::new(Snapshot::new([
+                offset as u64 | PLAYING | (checked as u64) << SLEEPS_SHIFT,
+                0,
+            ])),
+            monitor: Some(sleeps.monitor()),
+            checked,
+        }
+    }
+
+    /// The stream was checked against the clock after the first `sleeps`
+    /// sleeps of the record watched ([`crate::sleep::SleepCursor::seen`]):
+    /// said by the next [`AnchorWriter::reanchor`] or [`AnchorWriter::hold`].
+    pub fn checked(&mut self, sleeps: u64) {
+        self.checked = sleeps as u32 & SLEEPS_MASK;
     }
 
     /// A read-only handle on it, for the threads that play the stream.
     pub fn reader(&self) -> MediaAnchor {
         MediaAnchor {
             shared: self.shared.clone(),
+            monitor: self.monitor,
         }
     }
 
@@ -149,8 +210,9 @@ impl AnchorWriter {
 
     fn write(&mut self, anchor: Anchor) {
         let playing = if anchor.playing { PLAYING } else { 0 };
+        let checked = (self.checked as u64) << SLEEPS_SHIFT;
         self.shared
-            .write([anchor.offset as u64 | playing, anchor.epoch]);
+            .write([anchor.offset as u64 | playing | checked, anchor.epoch]);
     }
 
     /// Plays the stream at `offset` from now: a new epoch.
@@ -160,6 +222,7 @@ impl AnchorWriter {
             offset,
             playing: true,
             epoch,
+            checked: self.checked,
         });
     }
 
@@ -171,6 +234,7 @@ impl AnchorWriter {
             offset,
             playing: false,
             epoch,
+            checked: self.checked,
         });
     }
 }
@@ -247,6 +311,12 @@ impl TransitWatch {
 
     /// Takes the timestamps to be impossible from now, with nothing
     /// counted: for a stream held, read with an offset that does not fit.
+    /// Starts the count of a run again, as a step does: after a sleep,
+    /// packets read by the clock from before it say nothing.
+    pub(crate) fn forget_run(&mut self) {
+        self.run = None;
+    }
+
     pub(crate) fn disarm(&mut self) {
         self.impossible = true;
         self.run = None;
@@ -261,10 +331,7 @@ impl TransitWatch {
         transit_frames: Option<i32>,
         generation: u64,
     ) -> Option<TransitVerdict> {
-        // HOOK (fix-sleep): a machine that has just woken (a `Resumed`
-        // event from the PTP service, or the sleep detector) should start
-        // the count again here as a step does, and the session should
-        // re-read the description as it does on a sender restart.
+        // A sleep starts the count again too (see `forget_run`).
         if self.generation.replace(generation) != Some(generation) {
             self.run = None;
         }
@@ -514,6 +581,14 @@ pub enum ReceiveEvent {
     Reanchored { offset: u32, held_ns: i64 },
     /// The timestamps agree with the offset again by themselves.
     TimestampsAgreeAgain { held_ns: i64 },
+    /// The machine slept this long: playback is held until the stream's
+    /// timestamps are checked against the clock again, once it has a time
+    /// again after the sleep.
+    Slept { slept_ns: i64 },
+    /// After the sleep, the stream's timestamps agree with the clock (the
+    /// sender carried on as it was), or no packet came to check them by:
+    /// playing again after `held_ns`.
+    CheckedAfterSleep { held_ns: i64 },
     /// The fresh description cannot be played as the stream was: the
     /// session has ended.
     DescriptionRefused { reason: String },
@@ -630,6 +705,18 @@ impl fmt::Display for ReceiveEvent {
                 seconds(*held_ns)
             ),
             ReceiveEvent::DescriptionRefused { reason } => write!(f, "{reason}."),
+            ReceiveEvent::Slept { slept_ns } => write!(
+                f,
+                "The machine slept for {:.1} s: playback held until the stream's timestamps \
+                 are checked against the clock again.",
+                seconds(*slept_ns)
+            ),
+            ReceiveEvent::CheckedAfterSleep { held_ns } => write!(
+                f,
+                "After the sleep the stream's timestamps agree with the clock: playing again \
+                 after {:.1} s.",
+                seconds(*held_ns)
+            ),
         }
     }
 }
@@ -675,6 +762,31 @@ pub(crate) enum Action {
     Reanchor(u32),
     /// End the session, for this reason.
     End(String),
+    /// The stream has been checked against the clock after the first this
+    /// many sleeps (said with the next hold or re-anchor).
+    Checked(u64),
+}
+
+/// Packets in a row, after a sleep and with a clock again, on one side of
+/// the limit that settle whether the timestamps agree: a few, as the clock
+/// is known to be new (no step or relock can be under way) and the
+/// question is only whether the sender carried on as it was.
+const RESUME_PACKETS: u32 = 8;
+
+/// The longest playback is held after a sleep for packets to check: past
+/// it, playing again, the packets judged as ever.
+const RESUME_WAIT_NS: i64 = 10_000_000_000;
+
+/// The check of a stream after the machine slept.
+#[derive(Debug, Clone, Copy)]
+struct Resume {
+    /// The sleeps it is for (see [`crate::sleep::SleepCursor::seen`]).
+    sleeps: u64,
+    since_ns: i64,
+    /// Packets in a row, with a clock, whose transit was possible, and
+    /// impossible.
+    possible: u32,
+    impossible: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -737,6 +849,8 @@ pub(crate) struct Reanchoring {
     rejected_total: u64,
     rejected_run: u64,
     last_rejected_ns: Option<i64>,
+    /// The check under way after a sleep, if one is.
+    resume: Option<Resume>,
     ignored: Throttled,
     elsewhere: Throttled,
     sample_rate: u32,
@@ -761,6 +875,7 @@ impl Reanchoring {
             rejected_total: 0,
             rejected_run: 0,
             last_rejected_ns: None,
+            resume: None,
             ignored: Throttled::default(),
             elsewhere: Throttled::default(),
             sample_rate: stream.sample_rate,
@@ -859,6 +974,133 @@ impl Reanchoring {
             .is_some_and(|at| now_ns - at <= RESTART_WINDOW_NS)
     }
 
+    /// The timestamps were judged impossible: a kept offset that fits is
+    /// taken; otherwise playback is held and the description asked for.
+    fn impossible(
+        &mut self,
+        now_ns: i64,
+        transit_frames: i32,
+        actions: &mut Vec<Action>,
+        events: &mut Vec<ReceiveEvent>,
+    ) {
+        events.push(ReceiveEvent::TimestampsImpossible {
+            transit_ns: self.frames_ns(transit_frames as i64),
+        });
+        // A changed offset heard lately that fits: taken at once.
+        let kept = self
+            .pending
+            .filter(|(_, until)| now_ns <= *until)
+            .map(|(offset, _)| offset);
+        if let Some(offset) = kept.filter(|o| self.possible(self.transit_at(*o))) {
+            let from = self.offset();
+            self.current.media_clock_offset = Some(offset);
+            events.push(ReceiveEvent::DescriptionChanged { from, to: offset });
+            let held_ns = self.reanchor(offset, now_ns, actions);
+            events.push(ReceiveEvent::Reanchored { offset, held_ns });
+            return;
+        }
+        self.pending = None;
+        self.state = State::Holding {
+            since_ns: now_ns,
+            told: false,
+            reported_ns: now_ns,
+            gave_up: false,
+        };
+        actions.push(Action::Hold(self.offset()));
+        match self.source {
+            SourceKind::Fixed => events.push(ReceiveEvent::NoFreshDescription),
+            from => {
+                events.push(ReceiveEvent::WaitingForDescription { from });
+                self.request(now_ns, true, actions);
+            }
+        }
+    }
+
+    /// Whether a check after a sleep is under way, and for how many
+    /// sleeps: the session gives no transit until the clock has acted on
+    /// that many and is locked again.
+    pub(crate) fn resuming(&self) -> Option<u64> {
+        self.resume.map(|resume| resume.sleeps)
+    }
+
+    /// The machine slept for `slept_ns`, the record's count of sleeps now
+    /// `sleeps`. Not a sender restart by itself: what the newest packet
+    /// said, and any run of packets towards a verdict, are forgotten (they
+    /// were read by the clock from before the sleep), and from the next
+    /// packets with a clock again the timestamps are checked at once
+    /// ([`RESUME_PACKETS`] in a row, not a second): agreeing, playing
+    /// again; impossible, held and the description asked for, as on a
+    /// verdict. Playback is held meanwhile by the anchor (see
+    /// [`MediaAnchor::asleep`]).
+    pub(crate) fn resumed(
+        &mut self,
+        now_ns: i64,
+        sleeps: u64,
+        slept_ns: i64,
+        events: &mut Vec<ReceiveEvent>,
+    ) {
+        events.push(ReceiveEvent::Slept { slept_ns });
+        self.last_transit = None;
+        self.watch.forget_run();
+        let since_ns = self.resume.map_or(now_ns, |resume| resume.since_ns);
+        self.resume = Some(Resume {
+            sleeps,
+            since_ns,
+            possible: 0,
+            impossible: 0,
+        });
+    }
+
+    /// The check after a sleep is over: the anchor says so with what is
+    /// done next.
+    fn checked(&mut self, now_ns: i64, actions: &mut Vec<Action>) -> Option<i64> {
+        let resume = self.resume.take()?;
+        actions.push(Action::Checked(resume.sleeps));
+        Some(now_ns - resume.since_ns)
+    }
+
+    /// One packet while a check after a sleep is under way.
+    fn resume_packet(
+        &mut self,
+        now_ns: i64,
+        transit_frames: Option<i32>,
+        actions: &mut Vec<Action>,
+        events: &mut Vec<ReceiveEvent>,
+    ) {
+        let Some(resume) = &mut self.resume else {
+            return;
+        };
+        let Some(transit) = transit_frames else {
+            resume.possible = 0;
+            resume.impossible = 0;
+            return;
+        };
+        if self.watch.possible(transit) {
+            resume.possible += 1;
+            resume.impossible = 0;
+        } else {
+            resume.impossible += 1;
+            resume.possible = 0;
+        }
+        let (possible, impossible) = (resume.possible, resume.impossible);
+        if possible >= RESUME_PACKETS {
+            let held_ns = self.checked(now_ns, actions).unwrap_or(0);
+            match self.state {
+                // Held before the sleep: still held, the watch as it was.
+                State::Holding { .. } => actions.push(Action::Hold(self.offset())),
+                State::Playing => {
+                    let offset = self.offset();
+                    self.reanchor(offset, now_ns, actions);
+                    events.push(ReceiveEvent::CheckedAfterSleep { held_ns });
+                }
+            }
+        } else if impossible >= RESUME_PACKETS {
+            self.checked(now_ns, actions);
+            self.watch.disarm();
+            self.impossible(now_ns, transit, actions, events);
+        }
+    }
+
     /// One packet: when it arrived, its transit at the current offset if
     /// there is a clock, the clock's generation, and where it came from.
     pub(crate) fn packet(
@@ -878,39 +1120,13 @@ impl Reanchoring {
         if transit_frames.is_some() {
             self.last_transit = transit_frames;
         }
+        if self.resume.is_some() {
+            self.resume_packet(now_ns, transit_frames, &mut actions, events);
+            return actions;
+        }
         match self.watch.packet(now_ns, transit_frames, generation) {
             Some(TransitVerdict::Impossible { transit_frames }) => {
-                events.push(ReceiveEvent::TimestampsImpossible {
-                    transit_ns: self.frames_ns(transit_frames as i64),
-                });
-                // A changed offset heard lately that fits: taken at once.
-                let kept = self
-                    .pending
-                    .filter(|(_, until)| now_ns <= *until)
-                    .map(|(offset, _)| offset);
-                if let Some(offset) = kept.filter(|o| self.possible(self.transit_at(*o))) {
-                    let from = self.offset();
-                    self.current.media_clock_offset = Some(offset);
-                    events.push(ReceiveEvent::DescriptionChanged { from, to: offset });
-                    let held_ns = self.reanchor(offset, now_ns, &mut actions);
-                    events.push(ReceiveEvent::Reanchored { offset, held_ns });
-                    return actions;
-                }
-                self.pending = None;
-                self.state = State::Holding {
-                    since_ns: now_ns,
-                    told: false,
-                    reported_ns: now_ns,
-                    gave_up: false,
-                };
-                actions.push(Action::Hold(self.offset()));
-                match self.source {
-                    SourceKind::Fixed => events.push(ReceiveEvent::NoFreshDescription),
-                    from => {
-                        events.push(ReceiveEvent::WaitingForDescription { from });
-                        self.request(now_ns, true, &mut actions);
-                    }
-                }
+                self.impossible(now_ns, transit_frames, &mut actions, events);
             }
             Some(TransitVerdict::Agrees) => {
                 let offset = self.offset();
@@ -949,6 +1165,22 @@ impl Reanchoring {
         let mut actions = Vec::new();
         if self.pending.is_some_and(|(_, until)| now_ns > until) {
             self.pending = None;
+        }
+        // No packet to check by after a sleep: playing again (or held, as
+        // before it), the packets judged as ever from here.
+        if self
+            .resume
+            .is_some_and(|resume| now_ns - resume.since_ns >= RESUME_WAIT_NS)
+        {
+            let held_ns = self.checked(now_ns, &mut actions).unwrap_or(0);
+            match self.state {
+                State::Holding { .. } => actions.push(Action::Hold(self.offset())),
+                State::Playing => {
+                    let offset = self.offset();
+                    self.reanchor(offset, now_ns, &mut actions);
+                    events.push(ReceiveEvent::CheckedAfterSleep { held_ns });
+                }
+            }
         }
         let State::Holding {
             since_ns,
@@ -1179,7 +1411,8 @@ mod tests {
             Anchor {
                 offset: 99,
                 playing: false,
-                epoch: 0
+                epoch: 0,
+                checked: 0
             }
         );
         writer.reanchor(u32::MAX);
@@ -1188,7 +1421,8 @@ mod tests {
             Anchor {
                 offset: u32::MAX,
                 playing: true,
-                epoch: 1
+                epoch: 1,
+                checked: 0
             }
         );
         assert_eq!(anchor.clone().read().epoch, 1);
@@ -1802,6 +2036,91 @@ mod tests {
         r.tick(62_000 * MS, &mut events);
         let actions = run(&mut r, 62_000, 2_000, Some(53 - 480_000), 0, &mut events);
         assert_eq!(actions, [Action::Hold(1000), Action::Request]);
+    }
+
+    #[test]
+    fn after_a_sleep_a_sender_that_carried_on_plays_again_at_once() {
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        let mut events = Vec::new();
+        run(&mut r, 0, 2_000, Some(53), 0, &mut events);
+        events.clear();
+        r.resumed(2_000 * MS, 1, 30_000 * MS, &mut events);
+        assert_eq!(r.resuming(), Some(1));
+        // No clock yet after it (the session gives no transit until the
+        // PTP service has acted on the sleep): nothing.
+        assert!(run(&mut r, 2_000, 900, None, 0, &mut events).is_empty());
+        // A clock again: 8 packets that agree settle it.
+        let actions = run(&mut r, 2_900, 20, Some(53), 1, &mut events);
+        assert_eq!(actions, [Action::Checked(1), Action::Reanchor(1000)]);
+        assert_eq!(r.resuming(), None);
+        assert_eq!(
+            events,
+            [
+                ReceiveEvent::Slept {
+                    slept_ns: 30_000 * MS
+                },
+                ReceiveEvent::CheckedAfterSleep { held_ns: 907 * MS },
+            ]
+        );
+        assert!(events[1].to_string().contains("playing again after 0.9 s"));
+        // Then judged as ever: nothing more.
+        assert!(run(&mut r, 2_920, 3_000, Some(53), 1, &mut events).is_empty());
+    }
+
+    #[test]
+    fn after_a_sleep_a_sender_restarted_on_a_new_offset_is_held_and_asked_for_at_once() {
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        let mut events = Vec::new();
+        run(&mut r, 0, 2_000, Some(53), 0, &mut events);
+        r.resumed(2_000 * MS, 1, 30_000 * MS, &mut events);
+        events.clear();
+        // Not a restart by itself: nothing asked yet.
+        assert!(run(&mut r, 2_000, 500, None, 0, &mut events).is_empty());
+        let actions = run(&mut r, 2_500, 8, Some(HALF_DAY), 1, &mut events);
+        assert_eq!(
+            actions,
+            [Action::Checked(1), Action::Hold(1000), Action::Request],
+            "held and asked within 8 packets, not a second"
+        );
+        assert!(r.holding());
+        // Its new offset, announced: taken, as on a restart.
+        let new = 1000u32.wrapping_sub(HALF_DAY as u32);
+        let actions = described(&mut r, 3_000, sap(new), &mut events);
+        assert_eq!(actions, [Action::Reanchor(new)]);
+        // No packet at all to check by: playing again after 10 s.
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        run(&mut r, 0, 1_000, Some(53), 0, &mut events);
+        r.resumed(1_000 * MS, 4, 5 * MS, &mut events);
+        assert!(r.tick(10_000 * MS, &mut events).is_empty());
+        assert_eq!(
+            r.tick(11_000 * MS, &mut events),
+            [Action::Checked(4), Action::Reanchor(1000)]
+        );
+    }
+
+    #[test]
+    fn an_anchor_watching_sleeps_holds_its_readers_until_checked_after_one() {
+        static RECORD: SleepMonitor = SleepMonitor::new();
+        RECORD.poll();
+        let cursor = RECORD.cursor();
+        let mut writer = AnchorWriter::watching(7, &cursor);
+        let anchor = writer.reader();
+        assert!(!anchor.asleep(&anchor.read()));
+        RECORD.fake_sleep_for_test(5_000 * MS);
+        assert!(anchor.asleep(&anchor.read()), "asleep from the sleep on");
+        writer.checked(cursor.seen());
+        writer.reanchor(7);
+        assert!(anchor.asleep(&anchor.read()), "checked before the sleep");
+        writer.checked(RECORD.sleeps());
+        writer.reanchor(7);
+        assert!(!anchor.asleep(&anchor.read()));
+        assert_eq!(anchor.read().epoch, 2);
+        // One watching nothing never is.
+        let plain = AnchorWriter::new(7).reader();
+        assert!(!plain.asleep(&plain.read()));
+        // The count compares wrapping.
+        assert!(unchecked(SLEEPS_MASK as u64 + 1, SLEEPS_MASK));
+        assert!(!unchecked(3, 3));
     }
 
     #[test]

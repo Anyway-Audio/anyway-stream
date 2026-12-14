@@ -11,7 +11,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::sync_channel;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -99,6 +99,9 @@ struct Sending {
     sequence: u16,
     /// Sends nothing before this local time: a device rebooting.
     quiet_until: i64,
+    /// Before this local time its packets are made, numbered and stamped
+    /// as ever, but not heard: the receiving machine asleep.
+    unheard_until: i64,
     /// What it announces, if anything.
     announced: Option<StreamInfo>,
     /// The format it sends in.
@@ -121,6 +124,7 @@ impl Sender {
             ssrc: 0x1234_5678,
             sequence: 100,
             quiet_until: 0,
+            unheard_until: 0,
             announced: Some(info.clone()),
             encoding: Encoding::L24,
             payload_type: 97,
@@ -161,7 +165,9 @@ impl Sender {
                         let encoding = sending.encoding;
                         let length = 12 + 48 * encoding.bytes_per_sample();
                         pcm::encode_f32(encoding, &samples, &mut packet[12..length]);
-                        let _ = socket.send_to(&packet[..length], to);
+                        if now >= sending.unheard_until {
+                            let _ = socket.send_to(&packet[..length], to);
+                        }
                         sending.sequence = sending.sequence.wrapping_add(1);
                         next += 48;
                     }
@@ -208,6 +214,13 @@ impl Sender {
         let mut sending = self.state.lock().unwrap();
         sending.encoding = encoding;
         sending.payload_type = payload_type;
+    }
+
+    /// Goes unheard for `ms`, carrying on meanwhile, as a sender does
+    /// while the receiving machine sleeps.
+    #[cfg(feature = "test-hooks")]
+    fn unheard_for(&self, ms: i64) {
+        self.state.lock().unwrap().unheard_until = local_now_ns() + ms * MS;
     }
 
     fn announce(&self, info: StreamInfo) {
@@ -318,6 +331,10 @@ impl Card {
     }
 }
 
+/// A sleep faked in the process's record of sleeps is seen by every
+/// session in the process: the tests that fake one run alone.
+static SLEEPS: RwLock<()> = RwLock::new(());
+
 fn events(session: &ReceiveSession, cursor: &mut u64) -> Vec<ReceiveEvent> {
     session.events(cursor)
 }
@@ -325,6 +342,7 @@ fn events(session: &ReceiveSession, cursor: &mut u64) -> Vec<ReceiveEvent> {
 /// (a) The sender restarts on a new offset and announces it 1.5 s later.
 #[test]
 fn a_sender_restarted_on_a_new_offset_is_waited_for_and_played_again() {
+    let _alone = SLEEPS.read().unwrap_or_else(|e| e.into_inner());
     if !loopback_multicast() {
         return;
     }
@@ -414,6 +432,7 @@ fn a_sender_restarted_on_a_new_offset_is_waited_for_and_played_again() {
 /// (b) The sender restarts on a new offset and keeps announcing the old.
 #[test]
 fn a_sender_restarted_with_no_new_description_is_held_quietly() {
+    let _alone = SLEEPS.read().unwrap_or_else(|e| e.into_inner());
     if !loopback_multicast() {
         return;
     }
@@ -462,6 +481,7 @@ fn a_sender_restarted_with_no_new_description_is_held_quietly() {
 /// packets refused as not of the format played by, it ends the session.
 #[test]
 fn a_sender_restarted_in_another_format_ends_the_session() {
+    let _alone = SLEEPS.read().unwrap_or_else(|e| e.into_inner());
     if !loopback_multicast() {
         return;
     }
@@ -498,4 +518,108 @@ fn a_sender_restarted_in_another_format_ends_the_session() {
         .iter()
         .any(|e| matches!(e, ReceiveEvent::DescriptionRefused { .. })));
     assert_eq!(card.resyncs(), 0);
+}
+
+/// (d) The receiving machine sleeps 1.5 s while the sender carries on as
+/// it was: the gap is the sleep's (no packet lost, no restart), the
+/// silence is counted as the sleep's, and the tone plays again once the
+/// timestamps are checked, with one resync.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_sleep_with_the_sender_unchanged_plays_again_with_nothing_lost() {
+    let _alone = SLEEPS.write().unwrap_or_else(|e| e.into_inner());
+    if !loopback_multicast() {
+        return;
+    }
+    let info = stream(4, 25_010, 9_100_004, 4_242);
+    let sender = Sender::start(&info);
+    let session = receive(&info);
+    let mut card = Card::new(&session);
+    card.play_for(800);
+    assert!(card.level(100) > 0.3, "the tone plays before the sleep");
+    let delay = card.offset();
+    sender.unheard_for(1_500);
+    paradiso::sleep::monitor().fake_sleep_for_test(1_500 * MS);
+    card.play_for(1_500);
+    card.play_for(800);
+
+    let mut cursor = 0;
+    let seen = events(&session, &mut cursor);
+    let sentences: Vec<String> = seen.iter().map(|e| e.to_string()).collect();
+    assert!(
+        matches!(seen.first(), Some(ReceiveEvent::Slept { .. })),
+        "{sentences:#?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, ReceiveEvent::CheckedAfterSleep { .. })),
+        "{sentences:#?}"
+    );
+    assert!(
+        !seen.iter().any(|e| matches!(
+            e,
+            ReceiveEvent::SenderRestarted { .. } | ReceiveEvent::TimestampsImpossible { .. }
+        )),
+        "{sentences:#?}"
+    );
+    let counts = session.counts();
+    assert_eq!((counts.lost, counts.restarts()), (0, 0), "{counts:?}");
+    assert!(
+        (1_300..=1_600).contains(&counts.slept),
+        "{} packets slept",
+        counts.slept
+    );
+    assert!(card.level(300) > 0.3, "the tone plays again");
+    assert_eq!(card.resyncs(), 1, "one resync, at the check");
+    assert_eq!(card.offset(), delay, "the delay is as it was");
+    let delivered = card.stats.delivery();
+    let asleep = delivered.silent_frames_for(SilenceCause::Sleep);
+    assert!(asleep >= 48 * 1_400, "{asleep} frames asleep");
+    assert_eq!(delivered.silent_frames_for(SilenceCause::Missing), 0);
+    assert_eq!(session.ended(), None);
+}
+
+/// (e) The receiving machine sleeps while the sender restarts on a new
+/// offset: once checked, its timestamps are impossible, so it is held and
+/// its description asked for at once, and the new offset is played.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_sleep_during_which_the_sender_restarted_recovers_through_the_restart_path() {
+    let _alone = SLEEPS.write().unwrap_or_else(|e| e.into_inner());
+    if !loopback_multicast() {
+        return;
+    }
+    let info = stream(5, 25_012, 9_100_005, 31_337);
+    let sender = Sender::start(&info);
+    let session = receive(&info);
+    let mut card = Card::new(&session);
+    card.play_for(800);
+    assert!(card.level(100) > 0.3, "the tone plays before the sleep");
+    let new_offset = 31_337u32.wrapping_add(SKEW);
+    sender.unheard_for(1_500);
+    paradiso::sleep::monitor().fake_sleep_for_test(1_500 * MS);
+    sender.restart(new_offset);
+    let mut fresh = info.clone();
+    fresh.session_version = 2;
+    fresh.media_clock_offset = Some(new_offset);
+    sender.announce(fresh);
+    card.play_for(1_500);
+    card.play_for(1_000);
+
+    let mut cursor = 0;
+    let seen = events(&session, &mut cursor);
+    let sentences: Vec<String> = seen.iter().map(|e| e.to_string()).collect();
+    assert!(
+        matches!(seen.first(), Some(ReceiveEvent::Slept { .. })),
+        "{sentences:#?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, ReceiveEvent::Reanchored { offset, .. } if *offset == new_offset)),
+        "{sentences:#?}"
+    );
+    assert_eq!(session.media().offset, new_offset);
+    assert!(card.level(300) > 0.3, "the tone plays again");
+    assert_eq!(session.counts().lost, 0);
+    assert_eq!(session.ended(), None);
 }

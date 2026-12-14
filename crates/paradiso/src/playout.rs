@@ -291,6 +291,14 @@ impl Playout {
         self.accountant.publish();
     }
 
+    /// As [`Playout::deliver_held`], held because the machine slept and
+    /// the stream has not been checked against the clock since
+    /// ([`crate::delivery::SilenceCause::Sleep`]).
+    pub fn deliver_asleep(&mut self, frames: usize, play_local_ns: Option<i64>) {
+        self.accountant.asleep(frames as u64, play_local_ns);
+        self.accountant.publish();
+    }
+
     /// Ends the run of silence under way, if one is, as
     /// [`crate::delivery::SilenceCause::Stopped`]: for a playout that is
     /// about to stop for good.
