@@ -18,6 +18,11 @@ pub enum Outcome {
     Stopped,
     /// An earlier step's result meant this one was not run.
     NotRun,
+    /// A machine slept during it (the library's `PtpEvent::Resumed`, or a
+    /// sending session's own count of sleeps): its figures measure the
+    /// sleep, not the network, so it neither passes nor fails. Run it
+    /// again with sleep prevented.
+    Invalid,
 }
 
 impl Outcome {
@@ -27,6 +32,7 @@ impl Outcome {
             Outcome::Fail => "FAIL",
             Outcome::Stopped => "STOPPED",
             Outcome::NotRun => "NOT RUN",
+            Outcome::Invalid => "INVALID",
         }
     }
 
@@ -36,6 +42,7 @@ impl Outcome {
             Outcome::Fail => "fail",
             Outcome::Stopped => "stopped",
             Outcome::NotRun => "not-run",
+            Outcome::Invalid => "invalid",
         }
     }
 }
@@ -113,6 +120,8 @@ impl Report {
         }
         if self.steps.iter().any(|s| s.outcome == Outcome::Fail) {
             Outcome::Fail
+        } else if self.steps.iter().any(|s| s.outcome == Outcome::Invalid) {
+            Outcome::Invalid
         } else if self.steps.iter().all(|s| s.outcome == Outcome::Pass) {
             Outcome::Pass
         } else {
@@ -313,6 +322,13 @@ mod tests {
         assert_eq!(report(&[Pass, Stopped, NotRun]).outcome(), Stopped);
         assert_eq!(report(&[Pass, NotRun]).outcome(), Stopped);
         assert_eq!(report(&[]).outcome(), Stopped);
+        // A step a sleep made invalid: the whole is INVALID, unless
+        // something else failed.
+        assert_eq!(report(&[Pass, Invalid, Pass]).outcome(), Invalid);
+        assert_eq!(report(&[Pass, Invalid, Stopped]).outcome(), Invalid);
+        assert_eq!(report(&[Fail, Invalid]).outcome(), Fail);
+        assert_eq!(Invalid.word(), "INVALID");
+        assert_eq!(Invalid.key(), "invalid");
     }
 
     #[test]

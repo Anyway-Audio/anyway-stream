@@ -257,6 +257,10 @@ pub struct EventFigures {
     /// The largest step and slew, by size, signed (new time less old).
     pub largest_step_ns: Option<i64>,
     pub largest_slew_ns: Option<i64>,
+    /// The machine slept, and the clock resumed after it
+    /// (`PtpEvent::Resumed`); the longest sleep.
+    pub resumed: u64,
+    pub longest_sleep_ns: Option<i64>,
 }
 
 fn larger(held: Option<i64>, by: i64) -> Option<i64> {
@@ -289,6 +293,10 @@ impl EventFigures {
                     self.largest_step_ns = larger(self.largest_step_ns, by_ns);
                 }
                 PtpEvent::NotServing(_) => self.stopped_serving += 1,
+                PtpEvent::Resumed { slept_ns } => {
+                    self.resumed += 1;
+                    self.longest_sleep_ns = larger(self.longest_sleep_ns, slept_ns);
+                }
                 // An event this version does not name.
                 #[allow(unreachable_patterns)]
                 _ => {}
@@ -308,6 +316,7 @@ impl EventFigures {
             (self.stepped, "stepped"),
             (self.stopped_serving, "stopped serving"),
             (self.missed, "not read in time"),
+            (self.resumed, "resumed after a sleep"),
         ];
         let said: Vec<String> = counts
             .iter()
@@ -333,6 +342,8 @@ impl EventFigures {
             ("missed", self.missed.to_string()),
             ("largest_step_ns", wire::opt(self.largest_step_ns)),
             ("largest_slew_ns", wire::opt(self.largest_slew_ns)),
+            ("resumed", self.resumed.to_string()),
+            ("longest_sleep_ns", wire::opt(self.longest_sleep_ns)),
         ]
     }
 
@@ -348,6 +359,8 @@ impl EventFigures {
             missed: f.u64("missed")?,
             largest_step_ns: f.opt_i64("largest_step_ns")?,
             largest_slew_ns: f.opt_i64("largest_slew_ns")?,
+            resumed: f.u64("resumed")?,
+            longest_sleep_ns: f.opt_i64("longest_sleep_ns")?,
         })
     }
 
@@ -364,6 +377,8 @@ impl EventFigures {
             missed: 0,
             largest_step_ns: Some(-2_500_000),
             largest_slew_ns: Some(40_000),
+            resumed: 1,
+            longest_sleep_ns: Some(42_000_000_000),
         }
     }
 }
@@ -388,6 +403,11 @@ pub struct SendFigures {
     /// Whether real-time scheduling was granted to the sending thread.
     pub realtime: bool,
     pub grandmaster_changes: u64,
+    /// Sleeps of this machine the sending session acted on
+    /// (`SendSession::resumes`), and the packets it held back for them
+    /// (`SendSession::held`).
+    pub resumes: u64,
+    pub held: u64,
 }
 
 impl SendFigures {
@@ -402,6 +422,8 @@ impl SendFigures {
             ("late_over_1ms", self.late_over_1ms.to_string()),
             ("realtime", (self.realtime as u8).to_string()),
             ("gm_changes", self.grandmaster_changes.to_string()),
+            ("resumes", self.resumes.to_string()),
+            ("held", self.held.to_string()),
         ]
     }
 
@@ -416,6 +438,8 @@ impl SendFigures {
             late_over_1ms: f.u64("late_over_1ms")?,
             realtime: f.flag("realtime")?,
             grandmaster_changes: f.u64("gm_changes")?,
+            resumes: f.u64("resumes")?,
+            held: f.u64("held")?,
         })
     }
 
@@ -436,6 +460,8 @@ impl SendFigures {
             late_over_1ms: 2,
             realtime: true,
             grandmaster_changes: 0,
+            resumes: 1,
+            held: 40,
         }
     }
 }
@@ -694,6 +720,44 @@ pub const LONG_KEPT: usize = 8;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_resume_after_a_sleep_is_counted_with_the_longest_sleep() {
+        let at = |sequence, event| Timed {
+            at_local_ns: 0,
+            sequence,
+            event,
+        };
+        let mut figures = EventFigures::default();
+        let mut last = 0;
+        figures.take(
+            &[
+                at(
+                    1,
+                    PtpEvent::Resumed {
+                        slept_ns: 2_000_000_000,
+                    },
+                ),
+                at(
+                    2,
+                    PtpEvent::TimeStepped {
+                        by_ns: 2_000_000_000,
+                    },
+                ),
+                at(
+                    3,
+                    PtpEvent::Resumed {
+                        slept_ns: 61_500_000_000,
+                    },
+                ),
+            ],
+            &mut last,
+        );
+        assert_eq!(figures.resumed, 2);
+        assert_eq!(figures.longest_sleep_ns, Some(61_500_000_000));
+        assert_eq!(figures.stepped, 1);
+        assert_eq!(figures.words(), "1 stepped, 2 resumed after a sleep");
+    }
 
     #[test]
     fn events_are_counted_with_the_largest_step_and_what_was_missed() {

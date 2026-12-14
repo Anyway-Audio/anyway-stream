@@ -59,6 +59,9 @@ pub struct Clock {
     /// Where the events were last read to: the library's cursor, and the
     /// last sequence number seen.
     events: Mutex<(u64, u64)>,
+    /// The library's count of sleeps acted on when this clock started
+    /// (it counts the process's record, so sleeps before it may show).
+    resumes_at_start: u64,
 }
 
 impl Clock {
@@ -69,12 +72,21 @@ impl Clock {
     ) -> io::Result<Clock> {
         let started_ns = local_now_ns();
         let service = starter(interface, allow_serve)?;
+        let resumes_at_start = service.status().resumes;
         Ok(Clock {
             service: Arc::new(service),
             started_ns,
             locked_ns: Mutex::new(None),
             events: Mutex::new((0, 0)),
+            resumes_at_start,
         })
+    }
+
+    /// Whether the machine slept since this clock started, by the
+    /// library's own count (`ClockStatus::resumes`), whoever reads the
+    /// events.
+    pub fn slept(&self) -> bool {
+        self.service.status().resumes > self.resumes_at_start
     }
 
     /// Whether the clock has a time to give; the first time it is seen

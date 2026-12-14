@@ -459,7 +459,7 @@ fn received_well(state: JobState, f: &RecvFigures) -> bool {
 
 /// Whether a stream sent ran to its end without a failure or a stall.
 fn sent_well(state: JobState, f: &SendFigures) -> bool {
-    state == JobState::Done && f.sent > 0 && f.failed == 0 && f.resyncs == 0
+    state == JobState::Done && f.sent > 0 && f.failed == 0 && f.resyncs == 0 && f.resumes == 0
 }
 
 /// One session's state: what has been asked, and the jobs running.
@@ -605,7 +605,17 @@ impl Session {
 
     /// This side's own verdict: see [`SessionEnd::own_pass`].
     pub fn own_pass(&self) -> bool {
-        self.locked_once && self.seen.received > 0 && self.seen.sent > 0 && self.seen.bad == 0
+        self.locked_once
+            && self.seen.received > 0
+            && self.seen.sent > 0
+            && self.seen.bad == 0
+            && !self.slept()
+    }
+
+    /// Whether this machine slept while its clock ran (the library's own
+    /// count, whatever the peer asked): nothing measured then counts.
+    fn slept(&self) -> bool {
+        matches!(&self.clock, Some(Ok(clock)) if clock.slept())
     }
 
     /// Answers one line.
@@ -911,7 +921,7 @@ mod tests {
         }
     }
 
-    const HELLO: &[u8] = b"HELLO version=2 os=linux crate=0.1.0 link=wired serve=0";
+    const HELLO: &[u8] = b"HELLO version=3 os=linux crate=0.1.0 link=wired serve=0";
 
     /// A free TCP port on loopback, for a listener of a test.
     fn free_port() -> u16 {
@@ -1034,7 +1044,7 @@ mod tests {
         match handled.reply {
             Reply::Refused { reason } => {
                 assert!(
-                    reason.contains("protocol version 1 and this one 2"),
+                    reason.contains("protocol version 1 and this one 3"),
                     "{reason}"
                 )
             }

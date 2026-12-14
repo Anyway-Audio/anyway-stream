@@ -308,6 +308,8 @@ impl PreparedSend {
 
     fn note(&self, figures: &mut SendFigures, late: &Histogram) {
         figures.sent = self.session.sent();
+        figures.resumes = self.session.resumes();
+        figures.held = self.session.held();
         figures.first = self.source.first;
         figures.end = self.source.end;
         figures.late_us = late.spread();

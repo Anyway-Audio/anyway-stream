@@ -31,7 +31,8 @@ On machine A (192.0.2.10):
 
     paradiso-bench run --interface 192.0.2.10 --peer 192.0.2.20 --plan quick --report
 
-`run` exits with status 0 only when every step passed (1 otherwise, 2 if
+`run` exits with status 0 only when every step passed (1 otherwise,
+INVALID included; 2 if
 the report file could not be written or an option is refused). `listen`
 serves one peer at a time until Ctrl-C, waiting 5 s after each session
 before it takes the next; with `--once` it ends after one session, with
@@ -70,9 +71,9 @@ sides (and, beyond 25 h in all, a listener `--max-session` long enough):
 `run` says so before it starts anything, and again after HELLO if the
 listener's own limits (it states them in its WELCOME) are shorter than
 the plan, rather than failing midway. A stream of a minute or more prints a
-progress line each minute. A failed stream does not stop the plan; a
-hello or ptp step that does not pass, or any step that stops, does: the
-steps after it are reported NOT RUN.
+progress line each minute. A failed or INVALID stream does not stop the
+plan; a hello or ptp step that does not pass, or any step that stops,
+does: the steps after it are reported NOT RUN.
 
 ## The steps and their figures
 
@@ -125,6 +126,21 @@ slewed, stepped (with the largest step, in us), or stopped serving, and
 any events it could not read in time. During a stream, a lost master, a
 step, a slew, or a change of who serves is also a warning. In the ptp
 step, following and locking are what is expected.
+
+**A machine that slept.** Each step also gives, on a line of its own,
+how many times each side's clock resumed after the machine slept (the
+library's `PtpEvent::Resumed`, with the longest sleep), and a stream the
+sender's own count (`SendSession::resumes`, and the packets it held back,
+`SendSession::held`). Any of them above 0 makes the step **INVALID**,
+not FAIL: what it measured is the sleep, not the network. The reason
+says which side slept and for how long; run the step again with sleep
+prevented (see "Before a run"). The whole report is then INVALID unless
+another step failed. A listener's own verdict (`--once`) is not a pass
+if its machine slept while its clock ran, by the library's count, whether
+or not the peer asked. Stream lengths and the listener's session limits
+are counted in this machine's awake time (Paradiso's local clock, and
+Rust's `Instant`, stop during a sleep); a sleep is reported as above
+rather than counted.
 
 ### stream A->B and stream B->A
 
@@ -229,8 +245,8 @@ measured until then; wrong audio is still said.
 
 ### Reading the result
 
-The text report gives each step's result first (PASS, FAIL, STOPPED or
-NOT RUN), then why, then warnings, then the figures with their units.
+The text report gives each step's result first (PASS, FAIL, INVALID,
+STOPPED or NOT RUN), then why, then warnings, then the figures with their units.
 With `--report [FILE]` the same goes to FILE (default
 `paradiso-bench-report.txt`) as `key=value` lines: `format`, `result`,
 `plan`, `a`, `b`, then `step.N.key`, `step.N.name`, `step.N.result`,

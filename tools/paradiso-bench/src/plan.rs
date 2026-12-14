@@ -233,7 +233,7 @@ pub fn limits_problem(steps: &[StepSpec], limits: &Limits) -> Option<String> {
 pub fn go_on(step: &StepSpec, outcome: Outcome) -> bool {
     match outcome {
         Outcome::Pass => true,
-        Outcome::Fail => matches!(step, StepSpec::Stream(_)),
+        Outcome::Fail | Outcome::Invalid => matches!(step, StepSpec::Stream(_)),
         Outcome::Stopped | Outcome::NotRun => false,
     }
 }
@@ -343,6 +343,23 @@ pub fn add_events(step: &mut StepReport, a: &EventFigures, b: &EventFigures, str
             events.words(),
             "",
         ));
+        step.figures.push(Figure::new(
+            &format!("{key}_resumed"),
+            &format!("{who} resumed after a sleep"),
+            events.resumed,
+            "",
+        ));
+        if events.resumed > 0 {
+            invalid(
+                step,
+                format!(
+                    "{who} slept during this step ({} time(s), the longest {}): what it measured \
+                     is the sleep, not the network; run the step again with sleep prevented",
+                    events.resumed,
+                    events.longest_sleep_ns.map_or("?".into(), slept_text)
+                ),
+            );
+        }
         if let Some(by) = events.largest_step_ns {
             step.figures.push(Figure::new(
                 &format!("{key}_ptp_largest_step_us"),
@@ -388,6 +405,20 @@ pub fn add_events(step: &mut StepReport, a: &EventFigures, b: &EventFigures, str
             ));
         }
     }
+}
+
+/// Marks a step INVALID, with why, unless it stopped or did not run.
+fn invalid(step: &mut StepReport, why: String) {
+    if matches!(step.outcome, Outcome::Stopped | Outcome::NotRun) {
+        return;
+    }
+    step.outcome = Outcome::Invalid;
+    step.reasons.push(why);
+}
+
+/// A length of time in seconds, to 0.1 s.
+fn slept_text(ns: i64) -> String {
+    format!("{:.1} s", ns as f64 / 1e9)
 }
 
 /// The ptp step: PASS when both are locked to the same grandmaster;
@@ -707,6 +738,17 @@ pub fn stream_step(
         fail(
             &mut step,
             format!("{} packets could not be handed to the network", send.failed),
+        );
+    }
+    if send.resumes > 0 {
+        invalid(
+            &mut step,
+            format!(
+                "the sender's machine slept {} time(s) during the stream (it held {} packets \
+                 back after it): what was measured is the sleep, not the network; run the step \
+                 again with sleep prevented",
+                send.resumes, send.held
+            ),
         );
     }
     if send.resyncs > 0 {
@@ -1340,6 +1382,62 @@ mod tests {
         };
         add_events(&mut step, &start, &start, false);
         assert!(step.warnings.is_empty());
+    }
+
+    #[test]
+    fn a_machine_that_slept_makes_the_step_invalid_not_failed() {
+        let slept = EventFigures {
+            resumed: 1,
+            stepped: 1,
+            longest_sleep_ns: Some(42_000_000_000),
+            ..EventFigures::default()
+        };
+        let quiet = EventFigures::default();
+        // A stream that passed: INVALID, with the sleep as its own line.
+        let (send, recv) = clean();
+        let mut step = stream_step(&spec(), &send, &recv, None);
+        add_events(&mut step, &slept, &quiet, true);
+        assert_eq!(step.outcome, Outcome::Invalid);
+        assert!(
+            step.reasons
+                .iter()
+                .any(|r| r.contains("A slept during this step") && r.contains("42.0 s")),
+            "{:?}",
+            step.reasons
+        );
+        assert!(step.text_has("A resumed after a sleep: 1"));
+        assert!(step.text_has("B resumed after a sleep: 0"));
+        // One that failed too: still INVALID (what failed may be the sleep).
+        let (mut send, recv) = clean();
+        send.failed = 3;
+        let mut step = stream_step(&spec(), &send, &recv, None);
+        add_events(&mut step, &quiet, &slept, true);
+        assert_eq!(step.outcome, Outcome::Invalid);
+        assert!(step.reasons.iter().any(|r| r.contains("B slept")));
+        // The ptp step likewise.
+        let mut step = StepReport::new("ptp", "ptp");
+        step.outcome = Outcome::Pass;
+        add_events(&mut step, &slept, &quiet, false);
+        assert_eq!(step.outcome, Outcome::Invalid);
+        // The sender's own count of sleeps it acted on, even with no event
+        // read: INVALID.
+        let (mut send, recv) = clean();
+        send.resumes = 1;
+        send.held = 40;
+        let step = stream_step(&spec(), &send, &recv, None);
+        assert_eq!(step.outcome, Outcome::Invalid);
+        assert!(step
+            .reasons
+            .iter()
+            .any(|r| r.contains("the sender's machine slept")));
+        // A stopped step stays stopped.
+        let (send, recv) = clean();
+        let mut step = stream_step(&spec(), &send, &recv, Some("interrupted".into()));
+        add_events(&mut step, &slept, &quiet, true);
+        assert_eq!(step.outcome, Outcome::Stopped);
+        // An invalid stream does not stop the plan; an invalid ptp step does.
+        assert!(go_on(&spec(), Outcome::Invalid));
+        assert!(!go_on(&StepSpec::Ptp, Outcome::Invalid));
     }
 
     #[test]
