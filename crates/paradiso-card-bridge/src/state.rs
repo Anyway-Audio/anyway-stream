@@ -10,6 +10,7 @@
 use std::fmt;
 use std::net::Ipv4Addr;
 
+use paradiso::playout::MAX_TOLD_OFFSET_MS;
 use paradiso::proto::sdp::StreamInfo;
 use paradiso::send_session::check_channels;
 
@@ -18,16 +19,9 @@ use crate::main_thread::Told;
 use crate::rt::Capacity;
 use crate::rules::{CardClock, SettleWhy, Silence, Stopped};
 
-/// A host's send's [`SendState::error`] when the bridge has no clock it
-/// could ever open on: no PTP service and not on this Mac's clock
-/// ([`ClockPolicy::StreamClock`]). Public because that error is text: a
-/// host tells this case (it will never open) from an open that failed and
-/// is tried again by comparing with it.
-pub const NO_CLOCK_FOR_SENDS: &str = "no clock for sends: the bridge is on the stream clock";
-
-/// The card settling longer than this is worth saying why
+/// The card settling longer than this (10 s) is worth saying why
 /// ([`ClockState::Settling`]).
-pub const LONG_SETTLE_NS: i64 = 10_000_000_000;
+pub(crate) const LONG_SETTLE_NS: i64 = 10_000_000_000;
 
 /// What the card's clock may be. In each with PTP,
 /// `grandmaster_priority1` serves the clock from this machine, with this
@@ -106,8 +100,10 @@ pub struct BridgeConfig {
     pub clock_id: Option<[u8; 8]>,
     /// The feeds and sends there is room for, fixed for the run.
     pub capacity: Capacity,
-    /// How far behind their timestamps receives are read, in milliseconds;
-    /// by default as far as each stream's description asks.
+    /// How far behind their timestamps receives are read, in milliseconds,
+    /// 0 to [`BridgeConfig::MOST_LINK_OFFSET_MS`] (anything else is
+    /// refused at start, never clamped); by default as far as each
+    /// stream's description asks.
     pub link_offset_ms: Option<f64>,
     /// Keep each receive's delay as it was first set.
     pub hold_delay: bool,
@@ -143,6 +139,24 @@ impl BridgeConfig {
 
     /// The wait for a PTP lock [`BridgeConfig::new`] sets: 15 s.
     pub const LOCK_WAIT_SECS: u64 = 15;
+
+    /// The furthest behind their timestamps receives may be read
+    /// ([`BridgeConfig::link_offset_ms`]): 500 ms, the furthest the
+    /// `paradiso` library raises a playout offset it is told
+    /// (`paradiso::playout::MAX_TOLD_OFFSET_MS`), which it follows.
+    pub const MOST_LINK_OFFSET_MS: f64 = MAX_TOLD_OFFSET_MS as f64;
+
+    /// What can be known wrong with this configuration with no card and
+    /// no network, as [`Owned::start`](crate::Owned::start) would refuse
+    /// it ([`BridgeError::Spec`]): a capacity past
+    /// [`Capacity::MOST_EACH`] (its fields set past it after
+    /// [`Capacity::new`]), or a link offset that is not a number of
+    /// milliseconds from 0 to [`BridgeConfig::MOST_LINK_OFFSET_MS`]. Not
+    /// known here: whether the interface is this machine's (looked for at
+    /// start).
+    pub fn check(&self) -> Result<(), BridgeError> {
+        check_config(self)
+    }
 }
 
 /// A feed, as the bridge names it to the host: never used again for
@@ -156,8 +170,9 @@ impl FeedId {
         self.0
     }
 
-    /// Feed id `number`, for a host's tests (feature `test-support`): a
-    /// host's own code takes ids from the bridge.
+    /// Feed id `number`, for a host's tests (feature `test-support`, outside
+    /// the crate's stability promise): a host's own code takes ids from
+    /// the bridge.
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_tests(number: u32) -> FeedId {
         FeedId(number)
@@ -175,8 +190,9 @@ impl SendId {
         self.0
     }
 
-    /// Send id `number`, for a host's tests (feature `test-support`): a
-    /// host's own code takes ids from the bridge.
+    /// Send id `number`, for a host's tests (feature `test-support`, outside
+    /// the crate's stability promise): a host's own code takes ids from
+    /// the bridge.
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_tests(number: u32) -> SendId {
         SendId(number)
@@ -199,6 +215,11 @@ pub struct FeedSpec {
 }
 
 impl FeedSpec {
+    /// The most channels a received stream may have here, and so the
+    /// longest a map may be. (A send has its own bound, 8 channels, the
+    /// library's: [`SendSpec::outputs`].)
+    pub const MOST_CHANNELS: usize = 64;
+
     /// Feed `name`, its stream's channel k onto card input `map[k]` (from
     /// 0; `None`: not heard), not yet described.
     pub fn new(name: impl Into<String>, map: Vec<Option<u16>>) -> FeedSpec {
@@ -218,15 +239,17 @@ pub struct SendSpec {
     /// [`SendSpec::MOST_NAME_BYTES`] bytes, no control characters, and not
     /// the name of another send of the bridge.
     pub name: String,
-    /// The multicast address; by default one settled by the sender's
-    /// address and the name. With the port, not the group and port of
-    /// another send of the bridge (as asked, or by default).
+    /// The multicast address (IPv4 multicast only, for now); by default
+    /// one settled by the sender's address and the name. With the port,
+    /// not the group and port of another send of the bridge (as asked, or
+    /// by default).
     pub destination: Option<Ipv4Addr>,
     /// The UDP port: not 0.
     pub port: u16,
     /// The card outputs it sends (from 0), in order: stream channel k
     /// carries card output `outputs[k]`. At least one, each once, and no
-    /// more than a stream has channels.
+    /// more than a stream has channels (8, the library's bound for a send;
+    /// a received stream may have up to [`FeedSpec::MOST_CHANNELS`]).
     pub outputs: Vec<u16>,
     /// The number that identifies the stream's session (the `o=` line),
     /// 1 to `u32::MAX`, kept by the host so that a send opened again is the
@@ -263,7 +286,7 @@ pub enum ClockState {
     /// silent.
     None,
     /// The card is settling on `clock`, for `for_ns` so far; `why`, once
-    /// that is longer than [`LONG_SETTLE_NS`].
+    /// that is longer than 10 s.
     #[non_exhaustive]
     Settling {
         /// The clock it settles on.
@@ -324,10 +347,43 @@ pub struct SendState {
     pub peak: f32,
     /// Packets sent without (all of) the card's audio.
     pub without_audio: u64,
-    /// Opened and on the real-time thread; not while waiting for a clock.
+    /// Opened and on the real-time thread; not while it waits
+    /// ([`SendState::waiting`]).
     pub open: bool,
-    /// Why its latest open failed, while it waits to try again.
-    pub error: Option<String>,
+    /// Why it is not open: `open` is false exactly when this is `Some`,
+    /// for every send ([`Waiting`]).
+    pub waiting: Option<Waiting>,
+    /// The interface it sends from is away (its packets fail as the
+    /// network gone): it stays open, goes on trying a packet at a time,
+    /// and is back at the first that leaves.
+    pub interface_away: bool,
+    /// Packets not sent because the interface was away, since it was
+    /// (last) opened.
+    pub away_packets: u64,
+}
+
+/// Why a send is not open yet ([`SendState::waiting`]).
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Waiting {
+    /// Waiting for the network's clock to lock (PTP not locked yet), or
+    /// while PTP takes over the card's clock and the sends are opened
+    /// again under it; opened once it has.
+    Clock,
+    /// No clock for sends will ever come on this policy: no PTP service
+    /// and not on this machine's clock ([`ClockPolicy::StreamClock`]). It
+    /// is never opened.
+    NoClock,
+    /// Held until the removed send `of` (by name), the same stream to a
+    /// receiver, is withdrawn; then it is opened.
+    #[non_exhaustive]
+    Withdrawal {
+        /// The name of the removed send it waits for.
+        of: String,
+    },
+    /// Its latest open failed, in these words; it is tried again (and
+    /// says so until the next try, even if the clock is lost meanwhile).
+    Failed(String),
 }
 
 /// The bridge now.
@@ -341,6 +397,20 @@ pub struct BridgeState {
     /// Input frames the card found unwritten when it read them, since the
     /// start (the card's own count).
     pub input_missing: u64,
+    /// Something runs the card's cycles: false when the card knows nothing
+    /// does ([`CardHealth::driven`](crate::line::CardHealth::driven)).
+    pub card_driven: bool,
+    /// The card's cycles that had not finished when the next began, since
+    /// the start ([`CardHealth::unfinished`](crate::line::CardHealth::unfinished)).
+    pub card_unfinished: u64,
+    /// What the card says is wrong with it now, in its words
+    /// ([`CardHost::trouble`](crate::CardHost::trouble)); none once it says
+    /// nothing is.
+    pub card_trouble: Option<String>,
+    /// Events dropped, since the start, because the host had not taken
+    /// them and more than the bound were waiting
+    /// ([`Bridge::events`](crate::Bridge::events)): the oldest go first.
+    pub events_dropped: u64,
     /// The least input lead, in frames, since the state was last taken.
     pub lead_frames: Option<i64>,
     /// Each feed.
@@ -367,6 +437,10 @@ impl Default for BridgeState {
             clock: ClockState::None,
             resyncs: 0,
             input_missing: 0,
+            card_driven: true,
+            card_unfinished: 0,
+            card_trouble: None,
+            events_dropped: 0,
             lead_frames: None,
             feeds: Vec::new(),
             sends: Vec::new(),
@@ -397,17 +471,28 @@ pub enum Event {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BridgeError {
-    /// The Paradiso sound card is not installed.
+    /// There is no such card here (the Paradiso sound card is not
+    /// installed).
     NotInstalled,
     /// Another program owns the card.
     #[non_exhaustive]
     Owned {
-        /// The process that owns it.
-        pid: u32,
+        /// The process that owns it, where the card knows it.
+        pid: Option<u32>,
     },
-    /// Core Audio or the card refused (a size, a name, an attach): in its
-    /// words.
+    /// The card refused (a size, a name, an attach; on the Mac, Core
+    /// Audio): in its words.
     Card(String),
+    /// A size with `asked` channels on a side, more than the card can have
+    /// (`most`, its [`CardHost::most_channels`](crate::CardHost::most_channels)):
+    /// the card was not asked.
+    #[non_exhaustive]
+    TooManyChannels {
+        /// The larger side asked for.
+        asked: usize,
+        /// The most channels a side the card can have.
+        most: usize,
+    },
     /// The card did not take the size asked for, (inputs, outputs)
     /// `asked`, within 5 s: asked by the host, or (`grow`) by the bridge
     /// itself, to fit a feed or a send.
@@ -457,7 +542,10 @@ pub enum BridgeError {
     Send(String),
     /// A send was refused as given, before anything was done for it: a part
     /// of its [`SendSpec`] out of range, or the same stream as a send the
-    /// bridge has. What is wrong, in words, naming the send (and the other).
+    /// bridge has; or a start was refused for its [`BridgeConfig`] (a
+    /// capacity past [`Capacity::MOST_EACH`], a link offset out of range,
+    /// an interface address not on this machine), or a [`Capacity`] for
+    /// its size. What is wrong, in words, naming the send (and the other).
     Spec(String),
     /// The card was asked for (inputs, outputs) `asked`, fewer than the
     /// feeds and sends need on one side or both.
@@ -484,8 +572,15 @@ impl fmt::Display for BridgeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             BridgeError::NotInstalled => write!(f, "the Paradiso sound card is not installed"),
-            BridgeError::Owned { pid } => write!(f, "another program (pid {pid}) owns the card"),
+            BridgeError::Owned { pid: Some(pid) } => {
+                write!(f, "another program (pid {pid}) owns the card")
+            }
+            BridgeError::Owned { pid: None } => write!(f, "another program owns the card"),
             BridgeError::Card(error) => write!(f, "the card: {error}"),
+            BridgeError::TooManyChannels { asked, most } => write!(
+                f,
+                "{asked} channels a side asked: the card has at most {most}"
+            ),
             BridgeError::ResizeTimedOut {
                 asked: (inputs, outputs),
                 grow: false,
@@ -529,10 +624,18 @@ impl fmt::Display for BridgeError {
 impl std::error::Error for BridgeError {}
 
 /// A feed's map as the real-time thread takes it (a channel not heard is
-/// [`NO_INPUT`]), if every input it names is on a card of `inputs`.
+/// [`NO_INPUT`]), if it is no longer than [`FeedSpec::MOST_CHANNELS`]
+/// and every input it names is on a card of `inputs`.
 /// A feed's map naming one input for two stream channels is refused,
 /// naming the input and both channels (all from 1).
 pub(crate) fn feed_map(map: &[Option<u16>], inputs: usize) -> Result<Box<[u16]>, BridgeError> {
+    if map.len() > FeedSpec::MOST_CHANNELS {
+        return Err(BridgeError::Map(format!(
+            "the map has {} stream channels, more than a stream has ({})",
+            map.len(),
+            FeedSpec::MOST_CHANNELS
+        )));
+    }
     map.iter()
         .enumerate()
         .map(|(channel, input)| match *input {
@@ -563,7 +666,9 @@ pub(crate) fn feed_map(map: &[Option<u16>], inputs: usize) -> Result<Box<[u16]>,
 /// clock: [`BridgeError::Spec`] for a name that is empty, longer than
 /// [`SendSpec::MOST_NAME_BYTES`] or holds a control character (it is a
 /// line of the stream's description), a port of 0, a session id of 0 or
-/// past 32 bits, or a destination that is not an IPv4 multicast address.
+/// past 32 bits, a destination that is not an IPv4 multicast address, or a
+/// group or port the network keeps for itself ([`kept_group`],
+/// [`kept_port`]).
 /// Its outputs are [`send_outputs`]'s.
 pub(crate) fn check_send(spec: &SendSpec) -> Result<(), BridgeError> {
     let refused = |what: String| Err(BridgeError::Spec(what));
@@ -587,6 +692,12 @@ pub(crate) fn check_send(spec: &SendSpec) -> Result<(), BridgeError> {
     if spec.port == 0 {
         return refused(format!("send \"{name}\" has port 0"));
     }
+    if let Some(kept) = kept_port(spec.port) {
+        return refused(format!(
+            "send \"{name}\" has port {}, which is kept for {kept}",
+            spec.port
+        ));
+    }
     if let Some(id) = spec.session_id {
         if id == 0 || id > u32::MAX as u64 {
             return refused(format!(
@@ -600,6 +711,53 @@ pub(crate) fn check_send(spec: &SendSpec) -> Result<(), BridgeError> {
             return refused(format!(
                 "send \"{name}\" has destination {destination}, not an IPv4 multicast address"
             ));
+        }
+        if let Some(kept) = kept_group(destination) {
+            return refused(format!(
+                "send \"{name}\" has destination {destination}, which is kept for {kept}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// What a multicast group is kept for, if a send may not use it: the
+/// local network's own protocols (224.0.0.0/24, PTP's peer delay group
+/// 224.0.0.107 among them), PTP (224.0.1.129 to 224.0.1.132) and the
+/// announcements (SAP: 239.255.255.255, and 224.2.127.254 of SAPv1).
+fn kept_group(group: Ipv4Addr) -> Option<&'static str> {
+    let [a, b, c, d] = group.octets();
+    match (a, b, c, d) {
+        (224, 0, 0, _) => Some("the local network's own protocols (224.0.0.0/24)"),
+        (224, 0, 1, 129..=132) => Some("PTP"),
+        (239, 255, 255, 255) | (224, 2, 127, 254) => Some("announcements (SAP)"),
+        _ => None,
+    }
+}
+
+/// What a UDP port is kept for, if a send may not use it: PTP's event and
+/// general messages (319, 320) and the announcements (SAP, 9875).
+fn kept_port(port: u16) -> Option<&'static str> {
+    match port {
+        319 | 320 => Some("PTP"),
+        9875 => Some("announcements (SAP)"),
+        _ => None,
+    }
+}
+
+/// What is wrong with a bridge's configuration, as its start refuses it
+/// ([`BridgeError::Spec`]): a capacity past [`Capacity::MOST_EACH`], or
+/// a link offset that is not a number of milliseconds from 0 to
+/// [`BridgeConfig::MOST_LINK_OFFSET_MS`]. (The interface is checked
+/// where the bridge starts on a real network.)
+pub(crate) fn check_config(config: &BridgeConfig) -> Result<(), BridgeError> {
+    config.capacity.checked()?;
+    if let Some(ms) = config.link_offset_ms {
+        if !(0.0..=BridgeConfig::MOST_LINK_OFFSET_MS).contains(&ms) {
+            return Err(BridgeError::Spec(format!(
+                "a link offset of {ms} ms: it must be 0 to {} ms",
+                BridgeConfig::MOST_LINK_OFFSET_MS
+            )));
         }
     }
     Ok(())
@@ -640,75 +798,88 @@ pub(crate) fn send_outputs(
     Ok(chosen.into())
 }
 
-/// The most channels the card has each way.
-pub const MOST_CHANNELS: usize = 256;
+/// The bound a feed's or a send's channels are checked against with no
+/// card ([`SendSpec::check`], [`FeedSpec::check`]): no card has more than
+/// 256 a side today. With a card, its own most is what counts
+/// ([`CardHost::most_channels`](crate::CardHost::most_channels)).
+const MOST_ANY_CARD: usize = 256;
 
 impl SendSpec {
     /// What can be known wrong with this send alone, with no bridge and no
     /// card, as `Bridge::add_send` would refuse it: [`BridgeError::Spec`]
     /// for a name that is empty, longer than [`SendSpec::MOST_NAME_BYTES`]
     /// or holds a control character, a port of 0, a session id of 0 or past
-    /// 32 bits, or a destination that is not IPv4 multicast;
+    /// 32 bits, a destination that is not IPv4 multicast, or a group or port
+    /// the network keeps for itself (224.0.0.0/24, PTP's groups
+    /// 224.0.1.129 to 224.0.1.132, SAP's 239.255.255.255 and
+    /// 224.2.127.254; ports 319 and 320 of PTP, 9875 of SAP);
     /// [`BridgeError::Map`] for outputs that are none, more than a stream
-    /// has channels, one twice, or one past [`MOST_CHANNELS`]. Not known
-    /// here: whether it is the same stream as another send of the bridge.
+    /// has channels, one twice, or one past 256 (no card has more a side
+    /// today). Not known here: whether it is the same stream as another
+    /// send of the bridge, or whether the outputs are past the card's own
+    /// most.
     pub fn check(&self) -> Result<(), BridgeError> {
         check_send(self)?;
-        send_outputs(&self.name, &self.outputs, MOST_CHANNELS).map(drop)
+        send_outputs(&self.name, &self.outputs, MOST_ANY_CARD).map(drop)
     }
 }
 
 impl FeedSpec {
     /// What can be known wrong with this feed alone, with no bridge and no
     /// card, as `Bridge::add_feed` would refuse it: [`BridgeError::Map`]
-    /// for a map naming an input past [`MOST_CHANNELS`] or one input for
-    /// two stream channels. Not known here: the inputs another feed takes.
+    /// for a map longer than [`FeedSpec::MOST_CHANNELS`], one naming an
+    /// input past 256 (no card has more a side today)
+    /// or one input for two stream channels. Not known here: the inputs
+    /// another feed takes, or whether an input is past the card's own most.
     pub fn check(&self) -> Result<(), BridgeError> {
-        feed_map(&self.map, MOST_CHANNELS).map(drop)
+        feed_map(&self.map, MOST_ANY_CARD).map(drop)
     }
 }
 
 /// The card's (inputs, outputs) to ask for so that a feed's `map` fits a
 /// card of `card` now: none when it fits already. The inputs grow to the
 /// highest the map names, the outputs are kept; nothing shrinks. An input
-/// past the most the card can have is [`BridgeError::Map`], with
-/// [`MOST_CHANNELS`].
+/// past the most a side the card can have, `most`, is
+/// [`BridgeError::Map`].
 pub(crate) fn grow_for_feed(
     card: (usize, usize),
     map: &[Option<u16>],
+    most: usize,
 ) -> Result<Option<(u32, u32)>, BridgeError> {
-    let map = feed_map(map, MOST_CHANNELS)?;
+    let map = feed_map(map, most)?;
     let wants = map
         .iter()
         .filter(|&&input| input != NO_INPUT)
         .map(|&input| input as usize + 1)
         .max()
         .unwrap_or(0);
-    Ok(grown(card, (wants, 0)))
+    Ok(grown(card, (wants, 0), most))
 }
 
 /// The card's (inputs, outputs) to ask for so that send `name` of
 /// `outputs` fits a card of `card` now: none when it fits already. The
 /// outputs grow to the highest it names, plus one; the inputs are kept;
 /// nothing shrinks. Outputs [`send_outputs`] refuses on a card of the
-/// most channels ([`MOST_CHANNELS`]) are [`BridgeError::Map`].
+/// most channels a side it can have, `most`, are [`BridgeError::Map`].
 pub(crate) fn grow_for_send(
     card: (usize, usize),
     name: &str,
     outputs: &[u16],
+    most: usize,
 ) -> Result<Option<(u32, u32)>, BridgeError> {
-    let outputs = send_outputs(name, outputs, MOST_CHANNELS)?;
+    let outputs = send_outputs(name, outputs, most)?;
     let wants = outputs.iter().map(|&output| output as usize + 1).max();
-    Ok(grown(card, (0, wants.unwrap_or(0))))
+    Ok(grown(card, (0, wants.unwrap_or(0)), most))
 }
 
-/// The counts a card of `card` takes to hold `wants`, if it does not.
-fn grown(card: (usize, usize), wants: (usize, usize)) -> Option<(u32, u32)> {
+/// The counts a card of `card`, at most `most` a side, takes to hold
+/// `wants`, if it does not.
+fn grown(card: (usize, usize), wants: (usize, usize), most: usize) -> Option<(u32, u32)> {
     if wants.0 <= card.0 && wants.1 <= card.1 {
         return None;
     }
     // The card has at least 2 each way.
-    let side = |now: usize, wants: usize| now.max(wants).clamp(2, MOST_CHANNELS) as u32;
+    let side = |now: usize, wants: usize| now.max(wants).max(2).min(most) as u32;
     Some((side(card.0, wants.0), side(card.1, wants.1)))
 }
 
@@ -778,7 +949,7 @@ mod tests {
             send.check(),
             Err(BridgeError::Spec("send \"Desk\" has port 0".into()))
         );
-        let past = SendSpec::new("Desk", vec![0, MOST_CHANNELS as u16]);
+        let past = SendSpec::new("Desk", vec![0, MOST_ANY_CARD as u16]);
         assert_eq!(
             past.check(),
             Err(BridgeError::Map(
@@ -793,7 +964,7 @@ mod tests {
                 "the map puts stream channels 1 and 2 both on input 4".into()
             ))
         );
-        let past = FeedSpec::new("Stage", vec![Some(MOST_CHANNELS as u16)]);
+        let past = FeedSpec::new("Stage", vec![Some(MOST_ANY_CARD as u16)]);
         assert_eq!(
             past.check(),
             Err(BridgeError::Map(
@@ -822,7 +993,7 @@ mod tests {
             ))
         );
         assert!(matches!(
-            grow_for_feed((2, 2), &[Some(30), Some(30)]),
+            grow_for_feed((2, 2), &[Some(30), Some(30)], 256),
             Err(BridgeError::Map(_))
         ));
         assert_eq!(
@@ -836,33 +1007,84 @@ mod tests {
     #[test]
     fn the_card_grows_for_what_is_added_never_shrinks_and_not_past_256() {
         // A feed: the inputs up to the highest it names, the outputs kept.
-        assert_eq!(grow_for_feed((16, 8), &[Some(3), None]), Ok(None));
-        assert_eq!(grow_for_feed((16, 8), &[Some(15)]), Ok(None));
-        assert_eq!(grow_for_feed((16, 8), &[None, Some(16)]), Ok(Some((17, 8))));
-        assert_eq!(grow_for_feed((2, 2), &[Some(255)]), Ok(Some((256, 2))));
-        assert_eq!(grow_for_feed((16, 8), &[None, None]), Ok(None));
+        assert_eq!(grow_for_feed((16, 8), &[Some(3), None], 256), Ok(None));
+        assert_eq!(grow_for_feed((16, 8), &[Some(15)], 256), Ok(None));
         assert_eq!(
-            grow_for_feed((16, 8), &[Some(0), Some(256)]),
+            grow_for_feed((16, 8), &[None, Some(16)], 256),
+            Ok(Some((17, 8)))
+        );
+        assert_eq!(grow_for_feed((2, 2), &[Some(255)], 256), Ok(Some((256, 2))));
+        assert_eq!(grow_for_feed((16, 8), &[None, None], 256), Ok(None));
+        assert_eq!(
+            grow_for_feed((16, 8), &[Some(0), Some(256)], 256),
             Err(BridgeError::Map(
                 "the map names input 257 of a card with 256".into()
             ))
         );
         // A send: the outputs up to the highest it names, the inputs kept.
-        assert_eq!(grow_for_send((16, 8), "S", &[6, 7]), Ok(None));
-        assert_eq!(grow_for_send((16, 8), "S", &[8, 9]), Ok(Some((16, 10))));
-        assert_eq!(grow_for_send((4, 2), "S", &[254, 255]), Ok(Some((4, 256))));
-        // Any outputs, in any order: the highest counts.
-        assert_eq!(grow_for_send((16, 8), "S", &[0, 9]), Ok(Some((16, 10))));
-        assert_eq!(grow_for_send((16, 8), "S", &[9, 8]), Ok(Some((16, 10))));
+        assert_eq!(grow_for_send((16, 8), "S", &[6, 7], 256), Ok(None));
         assert_eq!(
-            grow_for_send((16, 8), "S", &[255, 256]),
+            grow_for_send((16, 8), "S", &[8, 9], 256),
+            Ok(Some((16, 10)))
+        );
+        assert_eq!(
+            grow_for_send((4, 2), "S", &[254, 255], 256),
+            Ok(Some((4, 256)))
+        );
+        // Any outputs, in any order: the highest counts.
+        assert_eq!(
+            grow_for_send((16, 8), "S", &[0, 9], 256),
+            Ok(Some((16, 10)))
+        );
+        assert_eq!(
+            grow_for_send((16, 8), "S", &[9, 8], 256),
+            Ok(Some((16, 10)))
+        );
+        assert_eq!(
+            grow_for_send((16, 8), "S", &[255, 256], 256),
             Err(BridgeError::Map(
                 "send \"S\" names card output 257 of a card with 256".into()
             ))
         );
         assert_eq!(
-            grow_for_send((16, 8), "S", &[]),
+            grow_for_send((16, 8), "S", &[], 256),
             Err(BridgeError::Map("send \"S\" names no card outputs".into()))
+        );
+    }
+
+    #[test]
+    fn the_card_grows_no_further_than_its_own_most() {
+        assert_eq!(grow_for_feed((2, 2), &[Some(7)], 8), Ok(Some((8, 2))));
+        assert_eq!(
+            grow_for_feed((2, 2), &[Some(8)], 8),
+            Err(BridgeError::Map(
+                "the map names input 9 of a card with 8".into()
+            ))
+        );
+        assert_eq!(grow_for_send((2, 2), "S", &[7], 8), Ok(Some((2, 8))));
+        assert_eq!(
+            grow_for_send((2, 2), "S", &[8], 8),
+            Err(BridgeError::Map(
+                "send \"S\" names card output 9 of a card with 8".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn an_owner_or_a_size_refused_is_said_in_words() {
+        let owned = |pid| BridgeError::Owned { pid }.to_string();
+        assert_eq!(
+            owned(Some(4242)),
+            "another program (pid 4242) owns the card"
+        );
+        assert_eq!(owned(None), "another program owns the card");
+        assert_eq!(
+            BridgeError::TooManyChannels {
+                asked: 300,
+                most: 256
+            }
+            .to_string(),
+            "300 channels a side asked: the card has at most 256"
         );
     }
 
@@ -921,6 +1143,172 @@ mod tests {
                 Err(BridgeError::Map(_))
             ));
         }
+    }
+
+    #[test]
+    fn a_send_to_a_group_or_port_the_network_keeps_for_itself_is_refused() {
+        let to = |group: [u8; 4]| {
+            let mut send = SendSpec::new("Desk", vec![0, 1]);
+            send.destination = Some(Ipv4Addr::from(group));
+            send.check()
+        };
+        assert_eq!(
+            to([224, 0, 0, 1]),
+            Err(BridgeError::Spec(
+                "send \"Desk\" has destination 224.0.0.1, which is kept for the local network's own protocols (224.0.0.0/24)".into()
+            ))
+        );
+        assert_eq!(
+            to([224, 0, 1, 129]),
+            Err(BridgeError::Spec(
+                "send \"Desk\" has destination 224.0.1.129, which is kept for PTP".into()
+            ))
+        );
+        assert_eq!(
+            to([239, 255, 255, 255]),
+            Err(BridgeError::Spec(
+                "send \"Desk\" has destination 239.255.255.255, which is kept for announcements (SAP)".into()
+            ))
+        );
+        for group in [
+            [224, 0, 0, 0],
+            [224, 0, 0, 107],
+            [224, 0, 0, 255],
+            [224, 0, 1, 130],
+            [224, 0, 1, 131],
+            [224, 0, 1, 132],
+            [224, 2, 127, 254],
+        ] {
+            assert!(matches!(to(group), Err(BridgeError::Spec(_))), "{group:?}");
+        }
+        for group in [
+            [239, 69, 0, 1],
+            [224, 0, 1, 128],
+            [224, 0, 1, 133],
+            [239, 255, 255, 254],
+        ] {
+            assert_eq!(to(group), Ok(()), "{group:?}");
+        }
+        let on = |port: u16| {
+            let mut send = SendSpec::new("Desk", vec![0, 1]);
+            send.port = port;
+            send.check()
+        };
+        assert_eq!(
+            on(319),
+            Err(BridgeError::Spec(
+                "send \"Desk\" has port 319, which is kept for PTP".into()
+            ))
+        );
+        assert_eq!(
+            on(320),
+            Err(BridgeError::Spec(
+                "send \"Desk\" has port 320, which is kept for PTP".into()
+            ))
+        );
+        assert_eq!(
+            on(9875),
+            Err(BridgeError::Spec(
+                "send \"Desk\" has port 9875, which is kept for announcements (SAP)".into()
+            ))
+        );
+        for port in [5004, 5006, 318, 321, 9874, 9876] {
+            assert_eq!(on(port), Ok(()), "{port}");
+        }
+    }
+
+    #[test]
+    fn a_map_longer_than_a_stream_can_be_is_refused_before_it_is_read() {
+        let most: Vec<Option<u16>> = (0..64).map(Some).collect();
+        assert_eq!(FeedSpec::new("Stage", most).check(), Ok(()));
+        // Every channel on one input: the length is what is refused.
+        let long = FeedSpec::new("Stage", vec![Some(0); 65]);
+        assert_eq!(
+            long.check(),
+            Err(BridgeError::Map(
+                "the map has 65 stream channels, more than a stream has (64)".into()
+            ))
+        );
+        assert_eq!(
+            feed_map(&vec![None; 100_000], 256),
+            Err(BridgeError::Map(
+                "the map has 100000 stream channels, more than a stream has (64)".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_capacity_past_the_most_the_bridge_has_room_for_is_refused() {
+        assert_eq!(
+            Capacity::new(256, 256),
+            Ok(Capacity {
+                feeds: 256,
+                sends: 256
+            })
+        );
+        assert_eq!(Capacity::new(0, 0), Ok(Capacity { feeds: 0, sends: 0 }));
+        assert_eq!(
+            Capacity::new(257, 1),
+            Err(BridgeError::Spec(
+                "room for 257 feeds asked: the bridge has room for at most 256".into()
+            ))
+        );
+        assert_eq!(
+            Capacity::new(1, usize::MAX),
+            Err(BridgeError::Spec(format!(
+                "room for {} sends asked: the bridge has room for at most 256",
+                usize::MAX
+            )))
+        );
+    }
+
+    #[test]
+    fn a_link_offset_that_is_no_number_of_milliseconds_or_past_the_ceiling_is_refused() {
+        let with = |ms: Option<f64>| {
+            let capacity = Capacity { feeds: 1, sends: 1 };
+            let mut config =
+                BridgeConfig::new(Ipv4Addr::new(192, 0, 2, 1), ClockPolicy::Mac, capacity);
+            config.link_offset_ms = ms;
+            check_config(&config)
+        };
+        for fine in [None, Some(0.0), Some(5.0), Some(500.0)] {
+            assert_eq!(with(fine), Ok(()), "{fine:?}");
+        }
+        assert_eq!(
+            with(Some(f64::NAN)),
+            Err(BridgeError::Spec(
+                "a link offset of NaN ms: it must be 0 to 500 ms".into()
+            ))
+        );
+        assert_eq!(
+            with(Some(-1.0)),
+            Err(BridgeError::Spec(
+                "a link offset of -1 ms: it must be 0 to 500 ms".into()
+            ))
+        );
+        assert_eq!(
+            with(Some(500.5)),
+            Err(BridgeError::Spec(
+                "a link offset of 500.5 ms: it must be 0 to 500 ms".into()
+            ))
+        );
+        assert!(matches!(
+            with(Some(f64::INFINITY)),
+            Err(BridgeError::Spec(_))
+        ));
+        // A capacity set past the most after it was made.
+        let mut config = BridgeConfig::new(
+            Ipv4Addr::new(192, 0, 2, 1),
+            ClockPolicy::Mac,
+            Capacity { feeds: 1, sends: 1 },
+        );
+        config.capacity.feeds = 1_000;
+        assert_eq!(
+            check_config(&config),
+            Err(BridgeError::Spec(
+                "room for 1000 feeds asked: the bridge has room for at most 256".into()
+            ))
+        );
     }
 
     #[test]

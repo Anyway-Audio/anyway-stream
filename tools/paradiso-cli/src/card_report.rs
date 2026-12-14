@@ -9,8 +9,8 @@
 use std::fmt;
 
 use paradiso_card_bridge::{
-    noisy, BridgeState, CardClock, ClockPolicy, ClockState, FeedId, FeedState, SendId, SettleWhy,
-    Silence, Stopped, Told, CARD_RATE,
+    BridgeState, CardClock, ClockPolicy, ClockState, FeedId, FeedState, SendId, SettleWhy, Silence,
+    Stopped, Told, CARD_RATE,
 };
 
 use crate::mapping::Range;
@@ -27,7 +27,8 @@ pub fn told_words(told: &Told) -> String {
             silence,
             ..
         } => format!(
-            "\"{name}\" (found {stream}) is silent on inputs {}: {}.",
+            "\"{}\" (found {stream}) is silent on inputs {}: {}.",
+            shown(name),
             Range::from(*range),
             silence_words(silence)
         ),
@@ -38,7 +39,8 @@ pub fn told_words(told: &Told) -> String {
             silence,
             ..
         } => format!(
-            "\"{name}\" is silent on inputs {}: {}.",
+            "\"{}\" is silent on inputs {}: {}.",
+            shown(name),
             Range::from(*range),
             silence_words(silence)
         ),
@@ -91,14 +93,16 @@ pub fn told_words(told: &Told) -> String {
         Told::FollowsStream { name, .. } => {
             format!("The card follows the clock of \"{}\".", shown(name))
         }
+        Told::CardTrouble(words) => format!("The card reports trouble: {words}."),
         other => format!("The bridge told: {other:?}."),
     }
 }
 
 /// What to say when the sends are timed by a PTP lock noisier than
-/// receives accept.
-pub fn noisy_sends_note(jitter_ns: f64) -> Option<String> {
-    noisy(jitter_ns).then(|| noisy_sends_words(jitter_ns))
+/// receives accept (`jitter_ns`, as `Bridge::noisy_ptp_jitter_ns` gives
+/// it).
+pub fn noisy_sends_note(jitter_ns: f64) -> String {
+    noisy_sends_words(jitter_ns)
 }
 
 fn noisy_sends_words(jitter_ns: f64) -> String {
@@ -127,7 +131,7 @@ pub fn silence_words(silence: &Silence) -> String {
             "the stream has {stream} channel{}, its range {range}; it is not squeezed in or cut",
             if *stream == 1 { "" } else { "s" }
         ),
-        Silence::Rate(rate) => format!("the stream runs at {rate} Hz; the card at {CARD_RATE} Hz"),
+        Silence::Rate { rate, .. } => format!("the stream runs at {rate} Hz; the card at {CARD_RATE} Hz"),
         Silence::OtherDomain { stream, ours, .. } => format!(
             "the stream names PTP domain {stream}; the card follows domain {ours}"
         ),
@@ -147,8 +151,11 @@ pub fn silence_words(silence: &Silence) -> String {
 /// Why the command stopped while running, in words for the terminal.
 pub fn stopped_words(stopped: &Stopped) -> String {
     match stopped {
-        Stopped::Busy(pid) => {
+        Stopped::Busy { pid: Some(pid), .. } => {
             format!("Another program (process {pid}) took the Paradiso sound card; stopped.")
+        }
+        Stopped::Busy { pid: None, .. } => {
+            "Another program took the Paradiso sound card; stopped.".into()
         }
         Stopped::Resized { now, needs, .. } => format!(
             "The Paradiso sound card was resized under this command to {} in, {} out; \
@@ -156,6 +163,11 @@ pub fn stopped_words(stopped: &Stopped) -> String {
             now.0, now.1, needs.0, needs.1
         ),
         Stopped::Failed => "A thread of the card's bridge failed; the card is released.".into(),
+        Stopped::TooWide { now, most, .. } => format!(
+            "The Paradiso sound card came back with {} in, {} out, more than the {most} a side \
+             this command handles. Stopped.",
+            now.0, now.1
+        ),
         other => format!("The card's bridge stopped: {other:?}."),
     }
 }
@@ -217,7 +229,7 @@ impl fmt::Display for ClockLine {
                     SettleWhy::Unsteady {
                         jitter_ns: Some(jitter),
                         ..
-                    } if noisy(*jitter) => write!(
+                    } if why.too_noisy() => write!(
                         f,
                         "the clock is too unsteady to follow (PTP jitter {:.1} ms; a wired \
                          network gives well under 1 ms)",
@@ -246,7 +258,7 @@ impl fmt::Display for ClockLine {
                 }
             }
             ClockLine::Ptp(text) => f.write_str(text),
-            ClockLine::StreamTimed(name) => write!(f, "stream-timed by \"{name}\""),
+            ClockLine::StreamTimed(name) => write!(f, "stream-timed by \"{}\"", shown(name)),
             ClockLine::FreeRunning => f.write_str("free-running"),
             ClockLine::Held => f.write_str("holding the last stream clock (its stream stopped)"),
             ClockLine::Unknown(text) => write!(f, "an unknown state ({text})"),
@@ -268,6 +280,12 @@ pub struct CardLine {
     pub feeds_too_wide: u64,
     /// The card changed and is not reachable yet.
     pub waiting_for_card: bool,
+    /// Something runs the card's cycles (false only for a card that knows
+    /// nothing does: never the Mac's).
+    pub driven: bool,
+    /// The card's cycles that had not finished when the next began, since
+    /// it started (0 on the Mac's card).
+    pub unfinished: u64,
 }
 
 /// One stream's part.
@@ -328,6 +346,17 @@ pub fn status_line(card: &CardLine, streams: &[StreamLine]) -> String {
         line.push_str(&format!(
             ", {} feed reads too wide to make",
             card.feeds_too_wide
+        ));
+    }
+    // Only for a card that says so (never the Mac's): its line is as it was.
+    if !card.driven {
+        line.push_str(", not driven (nothing runs its cycles)");
+    }
+    if card.unfinished > 0 {
+        line.push_str(&format!(
+            ", {} cycle{} unfinished",
+            card.unfinished,
+            if card.unfinished == 1 { "" } else { "s" }
         ));
     }
     for stream in streams {
@@ -497,6 +526,8 @@ impl Streams {
             lead_frames: state.lead_frames,
             feeds_too_wide: state.feeds_too_wide,
             waiting_for_card: state.waiting_for_card,
+            driven: state.card_driven,
+            unfinished: state.card_unfinished,
         };
         let mut streams = Vec::new();
         for feed in &mut self.feeds {
@@ -633,6 +664,8 @@ mod tests {
             lead_frames: None,
             feeds_too_wide: 0,
             waiting_for_card: false,
+            driven: true,
+            unfinished: 0,
         };
         let streams = [StreamLine {
             name: "A".into(),
@@ -751,12 +784,13 @@ mod tests {
         for (told, want) in cases {
             assert_eq!(told_words(&told), want, "{told:?}");
         }
-        // The note at the start is the same words, for a noisy lock only.
+        // The note at the start is the same words. (Only for a noisy lock:
+        // the bridge's `Bridge::noisy_ptp_jitter_ns` judges that, tested
+        // in its rules.rs.)
         assert_eq!(
             noisy_sends_note(1_500_000.0),
-            Some(told_words(&Told::sends_on_noisy_lock(1_500_000.0)))
+            told_words(&Told::sends_on_noisy_lock(1_500_000.0))
         );
-        assert_eq!(noisy_sends_note(1_000_000.0), None);
     }
 
     // The decisions behind these words (which stream is heard, what a
@@ -789,8 +823,24 @@ mod tests {
     }
 
     #[test]
+    fn a_card_come_back_wider_than_the_bridge_handles_stops_the_command() {
+        let stopped = Stopped::too_wide((300, 2), 256);
+        let text = stopped_words(&stopped);
+        assert_eq!(
+            text,
+            "The Paradiso sound card came back with 300 in, 2 out, more than the 256 a side \
+             this command handles. Stopped."
+        );
+    }
+
+    #[test]
     fn a_card_taken_by_another_program_stops_the_command_and_one_away_is_tried_again() {
-        assert!(stopped_words(&Stopped::Busy(4242)).contains("4242"));
+        assert!(stopped_words(&Stopped::busy(Some(4242))).contains("4242"));
+        // A card that cannot name the process: none named.
+        assert_eq!(
+            stopped_words(&Stopped::busy(None)),
+            "Another program took the Paradiso sound card; stopped."
+        );
     }
 
     fn card(clock: ClockLine) -> CardLine {
@@ -801,7 +851,46 @@ mod tests {
             lead_frames: Some(144),
             feeds_too_wide: 0,
             waiting_for_card: false,
+            driven: true,
+            unfinished: 0,
         }
+    }
+
+    #[test]
+    fn the_status_line_says_a_card_not_driven_or_with_cycles_unfinished_and_else_nothing() {
+        let mut line = card(ClockLine::FreeRunning);
+        let plain = status_line(&line, &[]);
+        assert!(!plain.contains("driven"), "{plain}");
+        assert!(!plain.contains("unfinished"), "{plain}");
+        line.driven = false;
+        assert_eq!(
+            status_line(&line, &[]),
+            "free-running | resyncs 0 | card: input frames missing 12, lead 144 frames, \
+             not driven (nothing runs its cycles)"
+        );
+        line.driven = true;
+        line.unfinished = 7;
+        let text = status_line(&line, &[]);
+        assert!(
+            text.ends_with("lead 144 frames, 7 cycles unfinished"),
+            "{text}"
+        );
+        line.unfinished = 1;
+        let text = status_line(&line, &[]);
+        assert!(text.ends_with(", 1 cycle unfinished"), "{text}");
+        // Said while the card is away too.
+        line.waiting_for_card = true;
+        line.driven = false;
+        let text = status_line(&line, &[]);
+        assert!(text.contains("not driven"), "{text}");
+    }
+
+    #[test]
+    fn a_cards_trouble_is_said_in_its_words() {
+        assert_eq!(
+            told_words(&Told::CardTrouble("the sound server is gone".into())),
+            "The card reports trouble: the sound server is gone."
+        );
     }
 
     #[test]
@@ -1163,7 +1252,7 @@ mod tests {
     fn every_reason_for_silence_has_words() {
         for silence in [
             Silence::NotFound,
-            Silence::Rate(44_100),
+            Silence::rate(44_100),
             Silence::other_domain(1, 0),
             Silence::off_clock(Why::NoisyLock { jitter_ns: 2e6 }),
             Silence::MacClock,
@@ -1174,7 +1263,7 @@ mod tests {
         ] {
             assert!(!silence_words(&silence).is_empty());
         }
-        assert!(silence_words(&Silence::Rate(44_100)).contains("44100"));
+        assert!(silence_words(&Silence::rate(44_100)).contains("44100"));
         assert!(silence_words(&Silence::Failed("address in use".into())).contains("address in use"));
     }
 }

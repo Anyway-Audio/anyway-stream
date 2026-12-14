@@ -1,13 +1,13 @@
 [package]
 name = "paradiso-card-bridge"
-description = "Bridge between the Paradiso sound card for macOS and AES67 streams"
+description = "Bridge between a sound card and AES67 streams: any card through its traits, and the Paradiso sound card on macOS"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 keywords.workspace = true
-readme = "../../README.md"
+readme = "README.md"
 
 # docs.rs builds on Linux by default; the card is macOS only.
 [package.metadata.docs.rs]
@@ -18,6 +18,10 @@ targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
 # Constructors of the values the bridge gives a host, for a host's tests.
 # Not covered by the crate's stability promise (see src/for_tests.rs).
 test-support = []
+
+[[test]]
+name = "in_memory"
+required-features = ["test-support"]
 
 [dependencies]
 paradiso = { path = "../paradiso", version = "=0.1.0-alpha.4" }

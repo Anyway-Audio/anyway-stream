@@ -2,9 +2,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The real-time thread of a program that owns the Paradiso sound card on
-//! macOS and runs AES67 receives onto its inputs and sends from its outputs at
-//! once, with the card following the network's clock (`paradiso card` is one).
+//! The real-time thread of a program that owns a sound card (the Paradiso
+//! sound card on macOS, through `mac::RtCard`) and runs AES67 receives onto
+//! its inputs and sends from its outputs at once, with the card following the
+//! network's clock (`paradiso card` is one).
 //!
 //! Two threads. A real-time thread owns the card, the [`Line`], the input
 //! feeds, the output history and the send sessions: each millisecond it
@@ -27,9 +28,10 @@
 //! the real-time thread lets go of are sent back to be dropped there.
 //! Counters go the other way through atomics ([`Shared`]).
 //!
-//! The engine's own work allocates nothing and takes no lock, and reads the
-//! card's time with the layout's real-time read, which gives up after a few
-//! tries rather than spin ([`RtCard`]). The exception, on this thread: the
+//! The engine's own work allocates nothing and takes no lock, and asks no
+//! more of the card than its [`CardIo`] methods, which are real-time safe
+//! (the Mac's card reads its time with the layout's real-time read, which
+//! gives up after a few tries rather than spin). The exception, on this thread: the
 //! send sessions it drives are the library's, used as `paradiso send` uses
 //! them, and are not so strict: [`SendSession::send_next`] takes the PTP
 //! service's lock about once a second (to follow a change of grandmaster),
@@ -37,52 +39,32 @@
 //! each session, and when a change of grandmaster rebuilds the stream's
 //! description.
 //!
-//! What needs the card or the Mach host clock is built on macOS only; the
-//! commands and counters the two threads share are built everywhere, so that
-//! [`main_thread`](crate::main_thread) is too.
+//! Nothing here names a card: the engine and its run loop take any
+//! [`CardIo`] that can [`Reattach`], and are built and tested on every
+//! system. What needs the Mac's card or the Mach host clock is in `mac`.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
-
-use paradiso::clock::{ClockModel, ClockSource};
-use paradiso::send_session::SendSession;
-
-use crate::line::InputFeed;
-use crate::main_thread::{Prime, Superseded};
-use crate::rules::Stopped;
-
-#[cfg(target_os = "macos")]
-use std::cell::Cell;
-#[cfg(target_os = "macos")]
-use std::sync::mpsc::Receiver;
-#[cfg(target_os = "macos")]
-use std::sync::OnceLock;
-#[cfg(target_os = "macos")]
 use std::time::Duration;
 
-#[cfg(target_os = "macos")]
-use paradiso::clock::MediaClock;
-#[cfg(target_os = "macos")]
+use paradiso::clock::{ClockModel, ClockSource, MediaClock};
 use paradiso::net::{self, local_now_ns};
-#[cfg(target_os = "macos")]
 use paradiso::receive_session::{Health, ReceiveSession, Timing};
-#[cfg(target_os = "macos")]
 use paradiso::receiver::ReceiverStats;
-#[cfg(target_os = "macos")]
-use paradiso::send_session::PacketSource;
-#[cfg(target_os = "macos")]
-use paradiso_card::{
-    AttachError, Card, CardTime, ClockTarget, Reconfigured, DEFAULT_INPUT_LEAD, DEFAULT_OUTPUT_LAG,
+use paradiso::send_session::{PacketSource, SendSession};
+use paradiso::sleep::{self, SleepCursor};
+
+use crate::line::{
+    assemble_inputs, CardIo, InputFeed, Line, LineState, OutputHistory, Reattach, Stale, NO_INPUT,
 };
+use crate::main_thread::{Prime, Session, Superseded};
+use crate::rules::{after_reattach, AfterStale, Stopped};
+use crate::state::BridgeError;
 
 #[cfg(target_os = "macos")]
-use crate::line::{assemble_inputs, CardIo, Line, LineState, OutputHistory, Stale, NO_INPUT};
-#[cfg(target_os = "macos")]
-use crate::main_thread::Session;
-#[cfg(target_os = "macos")]
-use crate::rules::{after_reattach, card_idle, AfterStale, Reattached};
+use crate::mac::leave_real_time;
 
 /// How far, in frames, a packet carries card output behind the card frame
 /// of its timestamp, on a card of `output_lag`
@@ -97,21 +79,15 @@ pub(crate) const fn send_behind(output_lag: u32) -> i64 {
 /// `input_lead` ([`crate::line::CardIo::input_lead`]):
 /// the input lead and two packets.
 /// 240 on the Mac's card.
-pub const fn least_delay(input_lead: u32) -> u32 {
+pub(crate) const fn least_delay(input_lead: u32) -> u32 {
     input_lead.saturating_add(96)
 }
-#[cfg(target_os = "macos")]
 /// How often the real-time thread runs when no send times it.
 const TICK_NS: i64 = 1_000_000;
-#[cfg(target_os = "macos")]
 /// Most frames one write to or read from the card covers.
 const MAX_BLOCK: usize = 960;
-#[cfg(target_os = "macos")]
 /// A stretch longer than this (a second) is skipped, not caught up.
 const SKIP_GAP: u64 = 48_000;
-#[cfg(target_os = "macos")]
-/// The most channels the card has, each way.
-const MAX_CHANNELS: usize = 256;
 
 /// The slots the real-time thread has room for, fixed at start: `feeds`
 /// receive slots (a feed each) and `sends` send slots.
@@ -125,9 +101,32 @@ pub struct Capacity {
 }
 
 impl Capacity {
-    /// Room for `feeds` feeds and `sends` sends at once.
-    pub fn new(feeds: usize, sends: usize) -> Capacity {
-        Capacity { feeds, sends }
+    /// The most feeds, and the most sends, a bridge has room for. Nothing
+    /// in the bridge's queues or tables is bound lower (each is sized from
+    /// the capacity, before the real-time thread starts); the bound keeps
+    /// what a host's numbers allocate within reason: a card has at most
+    /// 256 inputs a side today, and each feed heard takes one of them.
+    pub const MOST_EACH: usize = 256;
+
+    /// Room for `feeds` feeds and `sends` sends at once:
+    /// [`BridgeError::Spec`] for more than [`Capacity::MOST_EACH`] of
+    /// either. (A capacity whose fields are set past it afterwards is
+    /// refused at start, the same way.)
+    pub fn new(feeds: usize, sends: usize) -> Result<Capacity, BridgeError> {
+        Capacity { feeds, sends }.checked()
+    }
+
+    /// Itself, if neither side is past [`Capacity::MOST_EACH`].
+    pub(crate) fn checked(self) -> Result<Capacity, BridgeError> {
+        for (asked, what) in [(self.feeds, "feeds"), (self.sends, "sends")] {
+            if asked > Capacity::MOST_EACH {
+                return Err(BridgeError::Spec(format!(
+                    "room for {asked} {what} asked: the bridge has room for at most {}",
+                    Capacity::MOST_EACH
+                )));
+            }
+        }
+        Ok(self)
     }
 }
 
@@ -183,170 +182,17 @@ impl<S> Outbox<S> {
     }
 }
 
-// ------------------------------------------------------------ the host clock
-
-#[cfg(target_os = "macos")]
-/// The Mach timebase (numerator, denominator: ns = ticks * numer / denom),
-/// read once on the main thread before the real-time thread starts.
-static TIMEBASE: OnceLock<(u32, u32)> = OnceLock::new();
-
-#[cfg(target_os = "macos")]
-#[repr(C)]
-struct Timebase {
-    numer: u32,
-    denom: u32,
-}
-
-#[cfg(target_os = "macos")]
-extern "C" {
-    fn mach_timebase_info(info: *mut Timebase) -> i32;
-    fn mach_absolute_time() -> u64;
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn timebase() -> (u32, u32) {
-    *TIMEBASE.get_or_init(|| {
-        let mut tb = Timebase { numer: 0, denom: 0 };
-        // SAFETY: writes one Timebase.
-        let status = unsafe { mach_timebase_info(&mut tb) };
-        if status != 0 || tb.numer == 0 || tb.denom == 0 {
-            (1, 1)
-        } else {
-            (tb.numer, tb.denom)
-        }
-    })
-}
-
-#[cfg(target_os = "macos")]
-/// Host ticks (`mach_absolute_time`) for a time of [`net::local_now_ns`].
-///
-/// On macOS that clock is `CLOCK_UPTIME_RAW`, which the system documents as
-/// `mach_absolute_time` converted by the timebase: one counter, stopping in sleep
-/// alike, so the conversion is exact (to a tick) with no offset to sample.
-fn ns_to_ticks(ns: i64, (numer, denom): (u32, u32)) -> u64 {
-    let ticks = (ns.max(0) as i128 * denom as i128 + numer as i128 / 2) / numer as i128;
-    ticks as u64
-}
-
-#[cfg(target_os = "macos")]
-/// The card on the real-time thread. Its time is read with the layout's
-/// real-time read, which gives up after a few tries while the plug-in is
-/// writing it rather than spin; a read that gave up is taken as the last
-/// good one, whose line the card runs on until the next. (A give-up read
-/// as all zeros would put the card at frame 0 and unlock the line.)
-pub(crate) struct RtCard {
-    card: Card,
-    last: Cell<CardTime>,
-}
-
-#[cfg(target_os = "macos")]
-impl RtCard {
-    /// Off the real-time thread: reads the card's time the patient way.
-    pub(crate) fn new(card: Card) -> RtCard {
-        let last = Cell::new(card.time());
-        RtCard { card, last }
-    }
-
-    /// The card's latest zero timestamp, or the last good one.
-    fn time(&self) -> CardTime {
-        latest_time(self.card.time_rt(), &self.last)
-    }
-
-    /// After a reattach, off the real-time thread: the time afresh.
-    fn reread(&self) {
-        self.last.set(self.card.time());
-    }
-}
-
-#[cfg(target_os = "macos")]
-/// A card that can be attached again after it changed.
-pub(crate) trait Reattach {
-    /// Attaches again; gives the counts, or why not.
-    fn reattach(&mut self) -> Reattached;
-}
-
-#[cfg(target_os = "macos")]
-impl Reattach for RtCard {
-    fn reattach(&mut self) -> Reattached {
-        match self.card.reattach() {
-            Ok(()) => {
-                self.reread();
-                let (inputs, outputs) = Card::channels(&self.card);
-                Reattached::Counts(inputs, outputs)
-            }
-            Err(AttachError::Busy { pid }) => Reattached::Busy(pid),
-            Err(_) => Reattached::Unavailable,
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-/// The time read if it was, else the last good one; keeps the latest good.
-fn latest_time(read: Option<CardTime>, last: &Cell<CardTime>) -> CardTime {
-    if let Some(time) = read {
-        last.set(time);
-    }
-    last.get()
-}
-
-#[cfg(target_os = "macos")]
-/// The card's frame at a local time on the line of zero timestamp `time`,
-/// at the host ticks of that time.
-fn frame_on(time: CardTime, local_ns: i64) -> f64 {
-    if time.ticks_per_frame.is_finite() && time.ticks_per_frame > 0.0 {
-        time.frame_at(ns_to_ticks(local_ns, timebase()))
-    } else {
-        // No zero timestamp yet: the card stands at its frame.
-        time.frame as f64
-    }
-}
-
-#[cfg(target_os = "macos")]
-/// The card, as the bridge sees it.
-impl CardIo for RtCard {
-    fn channels(&self) -> (usize, usize) {
-        Card::channels(&self.card)
-    }
-
-    fn input_lead(&self) -> u32 {
-        DEFAULT_INPUT_LEAD as u32
-    }
-
-    fn output_lag(&self) -> u32 {
-        DEFAULT_OUTPUT_LAG as u32
-    }
-
-    fn frame_at(&self, local_ns: i64) -> f64 {
-        frame_on(self.time(), local_ns)
-    }
-
-    fn publish_line(&self, local_ns: i64, frame: f64, ratio: f64) {
-        self.card.publish_target(ClockTarget {
-            host_ticks: ns_to_ticks(local_ns, timebase()),
-            frame,
-            ratio,
-        });
-    }
-
-    fn write_input(&self, frame: u64, samples: &[f32]) -> Result<(), Stale> {
-        Card::write_input(&self.card, frame, samples).map_err(|Reconfigured| Stale)
-    }
-
-    fn read_output(&self, frame: u64, out: &mut [f32]) -> Result<usize, Stale> {
-        Card::read_output(&self.card, frame, out).map_err(|Reconfigured| Stale)
-    }
-}
-
 // ------------------------------------------------------- the real-time side
 
 /// What times the card, on the real-time thread.
 pub(crate) enum Clock {
     /// No clock: the card is left on this Mac's clock and inputs are silent.
     None,
-    /// A model that never changes: this Mac's own clock.
+    /// This machine's own clock: a model that changes only when the
+    /// machine sleeps, moved on by the sleep ([`Engine::resumed`]).
     Fixed(ClockModel),
     /// The PTP service or a stream's own clock. A lock that is lost holds
-    /// the last model.
+    /// the last model, but not across a sleep of the machine.
     Source(Arc<dyn ClockSource>),
     /// The last model of a clock that went away, held.
     Held,
@@ -469,6 +315,10 @@ pub(crate) struct SendCounters {
     /// The media frame of the latest packet cut (on the real-time thread):
     /// how far a send that catches up may go ([`Engine::send_all`]).
     pub(crate) last_cut: AtomicI64,
+    /// Its interface is away, and the packets not sent for that, in all
+    /// ([`Sending::interface_away`]).
+    pub(crate) away: AtomicBool,
+    pub(crate) away_packets: AtomicU64,
 }
 
 /// What the real-time thread tells the main thread.
@@ -483,8 +333,14 @@ pub(crate) struct Shared {
     pub(crate) too_wide: AtomicU64,
     pub(crate) waiting_for_card: AtomicBool,
     /// The card's clock is not moving: on a plug-in without the idle ticker,
-    /// no program is using it (see [`card_idle`]).
+    /// no program is using it ([`CardHealth::idle`](crate::line::CardHealth::idle)).
     pub(crate) card_idle: AtomicBool,
+    /// Something runs the card's cycles
+    /// ([`CardHealth::driven`](crate::line::CardHealth::driven)).
+    pub(crate) card_driven: AtomicBool,
+    /// The card's cycles unfinished so far
+    /// ([`CardHealth::unfinished`](crate::line::CardHealth::unfinished)).
+    pub(crate) card_unfinished: AtomicU64,
     /// Each receive slot's loudest sample put on the card, as f32 bits.
     pub(crate) receive_peaks: Vec<AtomicU32>,
     /// Each send slot's counters.
@@ -493,11 +349,17 @@ pub(crate) struct Shared {
     /// Set by the main thread: stop.
     pub(crate) stop: AtomicBool,
     /// Why the real-time thread stopped by itself: 0 it did not, 1 busy,
-    /// 2 resized.
+    /// 2 resized, 3 failed, 4 too wide.
     pub(crate) stopped: AtomicU8,
-    pub(crate) stopped_pid: AtomicU32,
-    /// (inputs << 32 | outputs) of a card resized under the command.
+    /// The pid of the program that took the card, plus one; 0 when the
+    /// card did not know it.
+    pub(crate) stopped_pid: AtomicU64,
+    /// (inputs << 32 | outputs) of a card resized under the command, or
+    /// attached again too wide.
     pub(crate) stopped_counts: AtomicU64,
+    /// The most channels a side the engine handles, when the card was
+    /// attached again with more.
+    pub(crate) stopped_most: AtomicU64,
     /// (inputs << 32 | outputs): what the feeds and sends needed when the
     /// card was resized below it.
     pub(crate) stopped_needs: AtomicU64,
@@ -513,6 +375,15 @@ pub(crate) struct Shared {
     /// The card's output lag ([`crate::line::CardIo::output_lag`]) as the
     /// real-time thread last read it: for the main thread's primes.
     pub(crate) output_lag: AtomicU32,
+    /// Not the real-time thread's: how long the main thread waits for a
+    /// resize to land, in nanoseconds (the bridge's `RESIZE_NS`; only a
+    /// test that wants the time-out sets it shorter).
+    pub(crate) resize_wait_ns: AtomicI64,
+    /// Not the real-time thread's: how long a host's request whose answer
+    /// never came waits for the main thread to end or to publish what
+    /// stopped it, in nanoseconds (the bridge's `ASK_WAIT_NS`; only a test
+    /// that wants the time-out sets it shorter).
+    pub(crate) ask_wait_ns: AtomicI64,
 }
 
 impl Shared {
@@ -525,6 +396,8 @@ impl Shared {
             too_wide: AtomicU64::new(0),
             waiting_for_card: AtomicBool::new(false),
             card_idle: AtomicBool::new(false),
+            card_driven: AtomicBool::new(true),
+            card_unfinished: AtomicU64::new(0),
             receive_peaks: (0..capacity.feeds).map(|_| AtomicU32::new(0)).collect(),
             sends: (0..capacity.sends)
                 .map(|_| SendCounters::default())
@@ -532,14 +405,17 @@ impl Shared {
             realtime_refused: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             stopped: AtomicU8::new(0),
-            stopped_pid: AtomicU32::new(0),
+            stopped_pid: AtomicU64::new(0),
             stopped_counts: AtomicU64::new(0),
             stopped_needs: AtomicU64::new(0),
+            stopped_most: AtomicU64::new(0),
             needs_inputs: AtomicU32::new(0),
             needs_outputs: AtomicU32::new(0),
             channels: AtomicU64::new(0),
             reattaches: AtomicU64::new(0),
             output_lag: AtomicU32::new(0),
+            resize_wait_ns: AtomicI64::new(crate::bridge::RESIZE_NS),
+            ask_wait_ns: AtomicI64::new(crate::bridge::ASK_WAIT_NS),
         }
     }
 
@@ -573,7 +449,12 @@ impl Shared {
     /// Why the real-time thread stopped by itself, if it did.
     pub(crate) fn stopped(&self) -> Option<Stopped> {
         match self.stopped.load(Ordering::Acquire) {
-            1 => Some(Stopped::Busy(self.stopped_pid.load(Ordering::Relaxed))),
+            1 => {
+                let pid = self.stopped_pid.load(Ordering::Relaxed);
+                Some(Stopped::Busy {
+                    pid: pid.checked_sub(1).map(|pid| pid as u32),
+                })
+            }
             2 => {
                 let counts = self.stopped_counts.load(Ordering::Relaxed);
                 let needs = self.stopped_needs.load(Ordering::Relaxed);
@@ -583,14 +464,21 @@ impl Shared {
                 })
             }
             3 => Some(Stopped::Failed),
+            4 => {
+                let counts = self.stopped_counts.load(Ordering::Relaxed);
+                Some(Stopped::TooWide {
+                    now: ((counts >> 32) as usize, (counts & 0xffff_ffff) as usize),
+                    most: self.stopped_most.load(Ordering::Relaxed) as usize,
+                })
+            }
             _ => None,
         }
     }
 
-    #[cfg(target_os = "macos")]
     pub(crate) fn note_stopped(&self, stopped: Stopped) {
         match stopped {
-            Stopped::Busy(pid) => {
+            Stopped::Busy { pid } => {
+                let pid = pid.map_or(0, |pid| pid as u64 + 1);
                 self.stopped_pid.store(pid, Ordering::Relaxed);
                 self.stopped.store(1, Ordering::Release);
             }
@@ -602,11 +490,16 @@ impl Shared {
                 self.stopped.store(2, Ordering::Release);
             }
             Stopped::Failed => self.stopped.store(3, Ordering::Release),
+            Stopped::TooWide { now, most } => {
+                let counts = ((now.0 as u64) << 32) | now.1 as u64;
+                self.stopped_counts.store(counts, Ordering::Relaxed);
+                self.stopped_most.store(most as u64, Ordering::Relaxed);
+                self.stopped.store(4, Ordering::Release);
+            }
         }
     }
 }
 
-#[cfg(target_os = "macos")]
 /// Raises an atomic peak (f32 bits; for samples' magnitudes, which are not
 /// negative, the bits order as the values do).
 fn raise_peak(peak: &AtomicU32, value: f32) {
@@ -619,7 +512,6 @@ pub(crate) fn take_peak(peak: &AtomicU32) -> f32 {
     f32::from_bits(peak.swap(0, Ordering::Relaxed))
 }
 
-#[cfg(target_os = "macos")]
 /// Everything the real-time thread does to the card. Its memory is
 /// allocated in [`Engine::new`]; after that nothing it does allocates, locks,
 /// formats or prints. (The send sessions it drives are the library's: see
@@ -630,6 +522,15 @@ pub(crate) struct Engine<C: CardIo, S = SendSlot> {
     clock: Clock,
     /// The latest model the clock gave.
     held: Option<ClockModel>,
+    /// The process's record of the machine's sleeps, as this engine has
+    /// read it ([`paradiso::sleep`]): the one the library's sessions read.
+    sleeps: SleepCursor,
+    /// After the machine slept: the model a clock source gave last before
+    /// the sleep, which is not taken again (it is behind by the sleep).
+    stale: Option<ClockModel>,
+    /// A sleep a test makes the next tick find.
+    #[cfg(test)]
+    slept_for_test: Option<i64>,
     capacity: Capacity,
     /// The feeds on the card, and the receive slot of each: at most one a
     /// slot, so never more than `capacity.feeds`.
@@ -644,45 +545,86 @@ pub(crate) struct Engine<C: CardIo, S = SendSlot> {
     /// The next card output frame to read.
     next_out: Option<u64>,
     /// The card's input lead and output lag ([`CardIo::input_lead`],
-    /// [`CardIo::output_lag`]), read when the engine is built and again
-    /// after the card is attached again: never on a tick.
+    /// [`CardIo::output_lag`]), read when the engine is built, after the
+    /// card is attached again, and in a pass that finds a new
+    /// [`CardIo::timing_epoch`].
     input_lead: u32,
     output_lag: u32,
+    /// The card's timing epoch they were read at.
+    timing_epoch: u32,
+    /// The most channels a side of the card has: what the buffers below
+    /// are sized for, and the most written or read.
+    most_channels: usize,
+    /// The send slot a pass begins at: 0, but for the pass after one in
+    /// which a send held (then the slot after it; see [`Engine::send_all`]).
+    first_send: usize,
     block: Vec<f32>,
     scratch: Vec<f32>,
     out: Vec<f32>,
     shared: Arc<Shared>,
 }
 
-#[cfg(target_os = "macos")]
+/// Its sends go before its card, also when the real-time thread unwinds:
+/// a send is withdrawn while the card's real-time side is still held, as
+/// on a stop ([`run_engine`]).
+impl<C: CardIo, S> Drop for Engine<C, S> {
+    fn drop(&mut self) {
+        for send in &mut self.sends {
+            drop(send.take());
+        }
+    }
+}
+
 impl<C: CardIo, S> Engine<C, S> {
+    /// The engine of `card`, a side of which has at most `most_channels`
+    /// channels (the card's [`CardHost::most_channels`](crate::CardHost::most_channels)):
+    /// its buffers are sized for that many. A card with more on a side is
+    /// refused here, at start ([`Stopped::TooWide`]), as it is when it is
+    /// attached again that wide later: the engine never writes or reads
+    /// narrower than the card.
     pub(crate) fn new(
         card: C,
         clock: Clock,
         capacity: Capacity,
         shared: Arc<Shared>,
-    ) -> Engine<C, S> {
+        most_channels: usize,
+    ) -> Result<Engine<C, S>, Stopped> {
+        let (inputs, outputs) = card.channels();
+        if inputs > most_channels || outputs > most_channels {
+            return Err(Stopped::TooWide {
+                now: (inputs, outputs),
+                most: most_channels,
+            });
+        }
         let (input_lead, output_lag) = (card.input_lead(), card.output_lag());
+        let timing_epoch = card.timing_epoch();
         shared.output_lag.store(output_lag, Ordering::Relaxed);
-        Engine {
+        Ok(Engine {
             card,
             line: Line::new(),
             clock,
             held: None,
+            sleeps: sleep::monitor().cursor(),
+            stale: None,
+            #[cfg(test)]
+            slept_for_test: None,
             capacity,
             feeds: Vec::with_capacity(capacity.feeds),
             feed_slots: Vec::with_capacity(capacity.feeds),
             sends: (0..capacity.sends).map(|_| None).collect(),
-            history: OutputHistory::new(MAX_CHANNELS),
+            history: OutputHistory::new(most_channels),
             next_in: None,
             next_out: None,
             input_lead,
             output_lag,
-            block: vec![0.0; MAX_BLOCK * MAX_CHANNELS],
-            scratch: vec![0.0; MAX_BLOCK * MAX_CHANNELS],
-            out: vec![0.0; MAX_BLOCK * MAX_CHANNELS],
+            timing_epoch,
+            most_channels,
+            first_send: 0,
+            block: vec![0.0; MAX_BLOCK * most_channels],
+            scratch: vec![0.0; MAX_BLOCK * most_channels],
+            out: vec![0.0; MAX_BLOCK * most_channels],
             shared,
-        }
+        })
     }
 
     /// Carries out one command from the main thread. It hands back at most
@@ -705,6 +647,8 @@ impl<C: CardIo, S> Engine<C, S> {
                     if let Some(counters) = self.shared.sends.get(slot) {
                         counters.sent.store(0, Ordering::Relaxed);
                         counters.silent.store(0, Ordering::Relaxed);
+                        counters.away.store(false, Ordering::Relaxed);
+                        counters.away_packets.store(0, Ordering::Relaxed);
                     }
                 }
                 None => back.give(Returned::Send {
@@ -724,6 +668,7 @@ impl<C: CardIo, S> Engine<C, S> {
             }
             ToEngine::Clock(Clock::Held) => {
                 // Keep running on the last model; let go of its source.
+                self.stale = None;
                 let old = std::mem::replace(&mut self.clock, Clock::Held);
                 back.give(Returned::Clock(old));
             }
@@ -733,6 +678,7 @@ impl<C: CardIo, S> Engine<C, S> {
                     self.line.unlock();
                 }
                 self.held = None;
+                self.stale = None;
                 let old = std::mem::replace(&mut self.clock, clock);
                 back.give(Returned::Clock(old));
                 while let Some(feed) = self.feeds.pop() {
@@ -811,6 +757,8 @@ impl<C: CardIo, S> Engine<C, S> {
         drop(incoming);
         for counters in &self.shared.sends {
             counters.sent.store(0, Ordering::Relaxed);
+            counters.away.store(false, Ordering::Relaxed);
+            counters.away_packets.store(0, Ordering::Relaxed);
         }
         back.give(Returned::Sends(new));
     }
@@ -823,14 +771,22 @@ impl<C: CardIo, S> Engine<C, S> {
         }
     }
 
-    /// The model to follow now.
+    /// The model to follow now. A source's lost lock holds its last model,
+    /// but not across a sleep of the machine (see [`Engine::resumed`]).
     fn model(&mut self) -> Option<ClockModel> {
         match &self.clock {
             Clock::None => None,
             Clock::Fixed(model) => Some(*model),
             Clock::Source(source) => {
-                if let Some(Some(model)) = source.try_clock() {
-                    self.held = Some(model);
+                match source.try_clock() {
+                    Some(Some(model)) if self.stale != Some(model) => {
+                        self.held = Some(model);
+                        self.stale = None;
+                    }
+                    // No time: any it gives from now on is from after the
+                    // sleep.
+                    Some(None) => self.stale = None,
+                    _ => {}
                 }
                 self.held
             }
@@ -838,12 +794,62 @@ impl<C: CardIo, S> Engine<C, S> {
         }
     }
 
+    /// The machine slept for `slept_ns` (the library's local clock stopped
+    /// meanwhile, and the network's time ran on), as the process's record
+    /// of sleeps says: the model followed until then is behind by the
+    /// sleep, so the line settles again. This machine's own clock
+    /// ([`Clock::Fixed`]) moves on by the sleep, as a free-running send of
+    /// the library's does (`SendSession::send_next`), so the sends opened
+    /// on it are still cut from the card. A clock source's last model is
+    /// dropped and not taken again: the card runs on its own, inputs
+    /// silent, until the source gives a time after the sleep (a PTP
+    /// service gives none from the pass that sees the sleep until it is
+    /// locked again; a model it gives before that pass is the one from
+    /// before the sleep, which is not taken). A model held for a clock that
+    /// went away ([`Clock::Held`]) is dropped too.
+    fn resumed(&mut self, slept_ns: i64) {
+        match &mut self.clock {
+            Clock::None => return,
+            Clock::Fixed(model) => model.ptp_ref = model.ptp_ref.saturating_add(slept_ns),
+            Clock::Source(_) => self.stale = self.held.take(),
+            Clock::Held => self.held = None,
+        }
+        self.line.unlock();
+    }
+
+    /// A sleep of the machine the record of sleeps has and this engine has
+    /// not acted on yet, if any: how long it slept.
+    fn slept(&mut self) -> Option<i64> {
+        #[cfg(test)]
+        if let Some(slept) = self.slept_for_test.take() {
+            return Some(slept);
+        }
+        self.sleeps.check()
+    }
+
+    /// The next tick finds that the machine slept `slept_ns`.
+    #[cfg(test)]
+    pub(crate) fn sleep_for_test(&mut self, slept_ns: i64) {
+        self.slept_for_test = Some(slept_ns);
+    }
+
     /// One pass at local time `now` (read just before): calls the card's
-    /// own tick ([`CardIo::tick`]) first, whatever the clock, then publishes
+    /// own tick ([`CardIo::tick`]) first, whatever the clock, acts on a
+    /// sleep of the machine if the record of sleeps has a new one
+    /// ([`Engine::resumed`]: a few clock reads and atomic operations, no
+    /// lock or allocation), then publishes
     /// the card's clock, writes its inputs (once locked) and reads its
     /// outputs.
     pub(crate) fn tick(&mut self, now: i64) -> Result<(), Stale> {
         self.card.tick(now.max(0) as u64);
+        let epoch = self.card.timing_epoch();
+        if epoch != self.timing_epoch {
+            self.timing_epoch = epoch;
+            self.take_timing();
+        }
+        if let Some(slept) = self.slept() {
+            self.resumed(slept);
+        }
         let state = match self.model() {
             None => {
                 // No clock: the card stays on this Mac's own clock, and the
@@ -892,7 +898,13 @@ impl<C: CardIo, S> Engine<C, S> {
                 .lead_min
                 .fetch_min(from as i64 - present as i64, Ordering::Relaxed);
         }
-        let inputs = self.card.channels().0.min(MAX_CHANNELS);
+        let inputs = self.card.channels().0;
+        if inputs > self.most_channels {
+            // Wider than the buffers, without having said Stale: taken as
+            // Stale, so it is attached again (and stops the bridge if it
+            // still is).
+            return Err(Stale);
+        }
         while from < to && inputs > 0 {
             let n = ((to - from) as usize).min(MAX_BLOCK);
             let block = &mut self.block[..n * inputs];
@@ -932,7 +944,11 @@ impl<C: CardIo, S> Engine<C, S> {
         if from > to || to - from > SKIP_GAP {
             from = to;
         }
-        let outputs = self.card.channels().1.min(MAX_CHANNELS);
+        let outputs = self.card.channels().1;
+        if outputs > self.most_channels {
+            // As in write_inputs.
+            return Err(Stale);
+        }
         while from < to && outputs > 0 {
             let n = ((to - from) as usize).min(MAX_BLOCK);
             let out = &mut self.out[..n * outputs];
@@ -951,6 +967,16 @@ impl<C: CardIo, S> Engine<C, S> {
         self.line.unlock();
         self.next_in = None;
         self.next_out = None;
+        self.timing_epoch = self.card.timing_epoch();
+        self.take_timing();
+    }
+
+    /// Reads the card's lead and lag afresh. On a pass (a new timing
+    /// epoch) nothing else changes: the line stays as it is, the input is
+    /// written on from where it was, up to the new lead, and the output
+    /// read from the new lag, back where a longer one puts it
+    /// ([`CardIo::timing_epoch`]).
+    fn take_timing(&mut self) {
         self.input_lead = self.card.input_lead();
         self.output_lag = self.card.output_lag();
         self.shared
@@ -977,7 +1003,6 @@ impl<C: CardIo, S> Engine<C, S> {
     }
 }
 
-#[cfg(target_os = "macos")]
 /// The card's output history as one send's packets are cut from it, with
 /// that send's counters; [`Cutter::cut`] names the outputs.
 pub(crate) struct Cutter<'a> {
@@ -988,7 +1013,6 @@ pub(crate) struct Cutter<'a> {
     counters: &'a SendCounters,
 }
 
-#[cfg(target_os = "macos")]
 impl<'a> Cutter<'a> {
     /// The source of the packets of a send of the card outputs `outputs`
     /// names (from 0), in its order: allocates nothing.
@@ -1006,7 +1030,6 @@ impl<'a> Cutter<'a> {
     }
 }
 
-#[cfg(target_os = "macos")]
 /// Cuts a send's packets from the card's output history.
 pub(crate) struct Cut<'a> {
     line: &'a Line,
@@ -1017,7 +1040,6 @@ pub(crate) struct Cut<'a> {
     counters: &'a SendCounters,
 }
 
-#[cfg(target_os = "macos")]
 impl PacketSource for Cut<'_> {
     /// The packet for media frame `frame` carries the card's output from
     /// [`send_behind`] the card's output lag frames before it, stamped with
@@ -1046,13 +1068,10 @@ impl PacketSource for Cut<'_> {
     }
 }
 
-#[cfg(target_os = "macos")]
 /// A packet's frames.
 const PACKET: i64 = paradiso::send_session::FRAMES_PER_PACKET as i64;
-#[cfg(target_os = "macos")]
 /// A packet's time (1 ms).
 const PACKET_NS: i64 = PACKET * 1_000_000_000 / paradiso::send_session::SAMPLE_RATE as i64;
-#[cfg(target_os = "macos")]
 /// The most packets a send a whole packet or more behind sends in one pass
 /// beyond its own: it catches up a few at a time, each one already due and
 /// within the output the last tick read. Four: a send handed over up to
@@ -1061,7 +1080,6 @@ const PACKET_NS: i64 = PACKET * 1_000_000_000 / paradiso::send_session::SAMPLE_R
 /// cost stays a few sends' worth.
 pub(crate) const MOST_CATCH_UP: usize = 4;
 
-#[cfg(target_os = "macos")]
 /// Whether the card's output history (read up to card frame `next_out`,
 /// exclusive, by the last tick) holds the whole packet from media frame
 /// `frame`, whose output was taken `send_behind` frames before it.
@@ -1072,7 +1090,6 @@ fn history_holds(line: &Line, next_out: Option<u64>, frame: i64, send_behind: i6
     }
 }
 
-#[cfg(target_os = "macos")]
 /// What one call of [`Sending::send_next`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SendProgress {
@@ -1082,7 +1099,6 @@ pub(crate) struct SendProgress {
     pub(crate) late_ns: i64,
 }
 
-#[cfg(target_os = "macos")]
 /// A send as the real-time loop drives it.
 pub(crate) trait Sending {
     /// Sends its next packet once it is due, cut by `cutter` from the card
@@ -1090,9 +1106,23 @@ pub(crate) trait Sending {
     /// for its packet's time); gives how many it has sent, and how late
     /// that packet left.
     fn send_next(&mut self, cutter: &Cutter<'_>) -> SendProgress;
+    /// How many of its calls held so far: sent nothing and waited a
+    /// packet's time (the library's `SendSession::held`, after a sleep of
+    /// the machine). By default none.
+    fn held(&self) -> u64 {
+        0
+    }
+    /// Whether its interface is away now (its packets fail as the network
+    /// gone, two or more in a row; it goes on pacing and trying, and is
+    /// back at the first packet that leaves), and how many packets were
+    /// not sent for that so far: the library's
+    /// `SendSession::interface_away` and `away_packets`. By default
+    /// neither.
+    fn interface_away(&self) -> (bool, u64) {
+        (false, 0)
+    }
 }
 
-#[cfg(target_os = "macos")]
 impl<C: CardIo, S: Sending> Engine<C, S> {
     /// Whether any slot holds a send.
     pub(crate) fn sending(&self) -> bool {
@@ -1109,11 +1139,32 @@ impl<C: CardIo, S: Sending> Engine<C, S> {
     /// sends a packet before its time, and a loop that ran late as a whole
     /// (a stall, when even the history is behind) sends one packet a send
     /// a pass as before, never silence it would not have sent.
+    ///
+    /// **A send that holds** (timed by PTP after a sleep of the machine,
+    /// until the service is locked again: [`Sending::held`]) waits a
+    /// packet's time in its call and sends nothing. So that a pass costs
+    /// one such wait, not one a send (256 sends: 256 ms a pass, for as
+    /// long as no master is back), the pass ends its sends at the first
+    /// call that held: the sends after it are not called in that pass, and
+    /// the next pass begins at the slot after it. While every send holds,
+    /// each pass makes one call, whose wait paces it a packet's time as a
+    /// send's own wait does, and the sends are asked in turn; once the
+    /// clock is back, the send asked is timed afresh at once (the library's
+    /// re-anchor, which waits for nothing), the sends after it in that pass
+    /// too, and the pass after begins at slot 0 again. A send that does
+    /// not hold, behind one that does in a pass (only a send on another
+    /// clock: the bridge's sends share one), is called a pass later, and
+    /// catches up as above.
     pub(crate) fn send_all(&mut self) {
-        for (send, counters) in self.sends.iter_mut().zip(&self.shared.sends) {
-            let Some(send) = send else {
+        let count = self.sends.len();
+        let start = self.first_send % count.max(1);
+        let mut held = None;
+        for k in 0..count {
+            let slot = (start + k) % count;
+            let (Some(send), counters) = (&mut self.sends[slot], &self.shared.sends[slot]) else {
                 continue;
             };
+            let held_before = send.held();
             let cutter = Cutter {
                 line: &self.line,
                 history: &self.history,
@@ -1121,6 +1172,12 @@ impl<C: CardIo, S: Sending> Engine<C, S> {
                 counters,
             };
             let mut progress = send.send_next(&cutter);
+            if send.held() != held_before {
+                held = Some(slot);
+                counters.sent.store(progress.sent, Ordering::Relaxed);
+                show_away(send, counters);
+                break;
+            }
             let mut more = 0;
             let behind = send_behind(self.output_lag);
             let next = || counters.last_cut.load(Ordering::Relaxed) + PACKET;
@@ -1132,11 +1189,20 @@ impl<C: CardIo, S: Sending> Engine<C, S> {
                 more += 1;
             }
             counters.sent.store(progress.sent, Ordering::Relaxed);
+            show_away(send, counters);
         }
+        self.first_send = held.map_or(0, |slot| slot + 1);
     }
 }
 
-#[cfg(target_os = "macos")]
+/// Shows whether a send's interface is away, and its packets not sent for
+/// that, to the main thread.
+fn show_away(send: &impl Sending, counters: &SendCounters) {
+    let (away, packets) = send.interface_away();
+    counters.away.store(away, Ordering::Relaxed);
+    counters.away_packets.store(packets, Ordering::Relaxed);
+}
+
 impl Sending for SendSlot {
     fn send_next(&mut self, cutter: &Cutter<'_>) -> SendProgress {
         let sent = self.session.send_next(&mut cutter.cut(&self.outputs));
@@ -1145,11 +1211,17 @@ impl Sending for SendSlot {
             late_ns: sent.late_ns,
         }
     }
+
+    fn held(&self) -> u64 {
+        self.session.held()
+    }
+
+    fn interface_away(&self) -> (bool, u64) {
+        (self.session.interface_away(), self.session.away_packets())
+    }
 }
 
 /// One send on the real-time thread.
-// Its outputs are read by the real-time loop, which is macOS only.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) struct SendSlot {
     session: SendSession,
     /// Stream channel k carries card output `outputs[k]` (from 0).
@@ -1167,31 +1239,8 @@ impl SendSlot {
 }
 
 /// Puts the calling thread back on the ordinary policy, for work that may
-/// block or allocate. Mach's standard policy takes no settings.
-#[cfg(target_os = "macos")]
-fn leave_real_time() {
-    const THREAD_STANDARD_POLICY: u32 = 1;
-    extern "C" {
-        fn mach_thread_self() -> u32;
-        fn mach_port_deallocate(task: u32, name: u32) -> i32;
-        static mach_task_self_: u32;
-        fn thread_policy_set(thread: u32, flavor: u32, info: *mut u32, count: u32) -> i32;
-    }
-    let mut none = 0u32;
-    // SAFETY: sets the policy of the calling thread and frees the port
-    // name mach_thread_self gave.
-    unsafe {
-        let thread = mach_thread_self();
-        thread_policy_set(thread, THREAD_STANDARD_POLICY, &mut none, 0);
-        mach_port_deallocate(mach_task_self_, thread);
-    }
-}
-
-/// Puts the calling thread back on the ordinary policy, for work that may
 /// block or allocate: Linux's `SCHED_OTHER`, which takes priority 0.
-// Its callers are macOS only for now.
 #[cfg(target_os = "linux")]
-#[allow(dead_code)]
 fn leave_real_time() {
     let param = libc::sched_param { sched_priority: 0 };
     // SAFETY: sets the scheduling class of the calling thread only.
@@ -1203,7 +1252,6 @@ fn leave_real_time() {
 /// Elsewhere the thread was never raised ([`enter_real_time`] is refused):
 /// nothing to do.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-#[allow(dead_code)]
 fn leave_real_time() {}
 
 /// Raises the calling thread to real-time scheduling for a period of 1 ms
@@ -1213,14 +1261,12 @@ fn leave_real_time() {}
 /// `SCHED_FIFO` on Linux (with `CAP_SYS_NICE` or an rtprio limit), and a
 /// refusal elsewhere. A refusal is noted in [`Shared::realtime_refused`],
 /// and the thread runs on, unraised.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn enter_real_time(shared: &Shared) {
     if !paradiso::realtime::promote_current_thread(1_000_000, 300_000) {
         shared.realtime_refused.store(true, Ordering::Relaxed);
     }
 }
 
-#[cfg(target_os = "macos")]
 /// The time the real-time loop is paced by: the host's clock, or a test's.
 pub(crate) trait Pace {
     /// Local nanoseconds now.
@@ -1229,11 +1275,9 @@ pub(crate) trait Pace {
     fn sleep_until(&self, at: i64);
 }
 
-#[cfg(target_os = "macos")]
 /// The host's clock.
 struct HostTime;
 
-#[cfg(target_os = "macos")]
 impl Pace for HostTime {
     fn now(&self) -> i64 {
         local_now_ns()
@@ -1244,7 +1288,6 @@ impl Pace for HostTime {
     }
 }
 
-#[cfg(target_os = "macos")]
 /// One pass of the real-time loop, then the engine's tick. With no send it
 /// waits for the next millisecond of its own (`next_tick`). With sends, each
 /// sends what is due: the first waits for its packet's time, and the rest
@@ -1272,40 +1315,52 @@ pub(crate) fn pace_and_tick<C: CardIo, S: Sending>(
     engine.tick(time.now())
 }
 
-#[cfg(target_os = "macos")]
 /// The real-time thread: runs the engine each millisecond until told to
 /// stop or the card is lost. `sends` take the first send slots before it
 /// starts. Sends are dropped here, after it leaves real-time scheduling, so
 /// their announcements are withdrawn; the engine, holding the card and the
 /// feeds, is handed back to be dropped by the caller.
-pub(crate) fn run_engine(
-    mut engine: Engine<RtCard>,
-    sends: Vec<SendSlot>,
-    commands: Receiver<ToEngine>,
-    mut back: HandBack,
-) -> Engine<RtCard> {
+pub(crate) fn run_engine<C: CardIo + Reattach, S: Sending>(
+    engine: Engine<C, S>,
+    sends: Vec<S>,
+    commands: Receiver<ToEngine<S>>,
+    back: HandBack<S>,
+) -> Engine<C, S> {
+    run_engine_on(engine, sends, commands, back, &HostTime)
+}
+
+/// [`run_engine`], paced by `time` (the host's clock, or a test's).
+/// Each pass it shows the card's channels and health ([`CardIo::health`])
+/// in [`Shared`].
+fn run_engine_on<C: CardIo + Reattach, S: Sending>(
+    mut engine: Engine<C, S>,
+    sends: Vec<S>,
+    commands: Receiver<ToEngine<S>>,
+    mut back: HandBack<S>,
+    time: &impl Pace,
+) -> Engine<C, S> {
     let shared = engine.shared.clone();
-    let (numer, denom) = timebase();
-    let ticks_per_second = 1e9 * denom as f64 / numer as f64;
     engine.command(ToEngine::Sends(sends), &mut back);
     enter_real_time(&shared);
-    let mut next_tick = local_now_ns() + TICK_NS;
+    let mut next_tick = time.now() + TICK_NS;
     while !shared.stop.load(Ordering::Relaxed) {
         take_commands(&mut engine, &commands, &mut back);
-        if pace_and_tick(&mut engine, &HostTime, &mut next_tick).is_err() {
+        if pace_and_tick(&mut engine, time, &mut next_tick).is_err() {
             if let Some(stopped) = reattach(&mut engine, &shared) {
                 shared.note_stopped(stopped);
                 break;
             }
         }
+        let health = engine.card.health();
         shared
             .input_missing
-            .store(engine.card.card.input_missing(), Ordering::Relaxed);
-        shared.set_channels(Card::channels(&engine.card.card));
-        // SAFETY: reads the host clock.
-        let now_ticks = unsafe { mach_absolute_time() };
-        let idle = card_idle(engine.card.time().host_ticks, now_ticks, ticks_per_second);
-        shared.card_idle.store(idle, Ordering::Relaxed);
+            .store(health.input_missing, Ordering::Relaxed);
+        shared.set_channels(engine.card.channels());
+        shared.card_idle.store(health.idle, Ordering::Relaxed);
+        shared.card_driven.store(health.driven, Ordering::Relaxed);
+        shared
+            .card_unfinished
+            .store(health.unfinished, Ordering::Relaxed);
     }
     leave_real_time();
     for send in &mut engine.sends {
@@ -1315,7 +1370,6 @@ pub(crate) fn run_engine(
     engine
 }
 
-#[cfg(target_os = "macos")]
 /// Carries out the main thread's commands, as long as everything handed
 /// back has gone (see [`HandBack`]). New sends count their packets from 0.
 fn take_commands<C: CardIo, S>(
@@ -1331,10 +1385,12 @@ fn take_commands<C: CardIo, S>(
     }
 }
 
-#[cfg(target_os = "macos")]
 /// The card changed under the command: attach again, off real-time
 /// scheduling. Gives why the command must stop, if it must.
-fn reattach(engine: &mut Engine<RtCard>, shared: &Shared) -> Option<Stopped> {
+fn reattach<C: CardIo + Reattach, S>(
+    engine: &mut Engine<C, S>,
+    shared: &Shared,
+) -> Option<Stopped> {
     leave_real_time();
     let stopped = reattach_card(engine, shared);
     if stopped.is_none() {
@@ -1343,7 +1399,6 @@ fn reattach(engine: &mut Engine<RtCard>, shared: &Shared) -> Option<Stopped> {
     stopped
 }
 
-#[cfg(target_os = "macos")]
 /// Attaches the card again until it is (and carries on if it holds what
 /// the feeds and sends need now, [`Shared::needs`]), or must stop.
 fn reattach_card<C: CardIo + Reattach, S>(
@@ -1353,7 +1408,7 @@ fn reattach_card<C: CardIo + Reattach, S>(
     shared.waiting_for_card.store(true, Ordering::Relaxed);
     let stopped = loop {
         let reattached = engine.card.reattach();
-        match after_reattach(reattached, shared.needs()) {
+        match after_reattach(reattached, shared.needs(), engine.most_channels) {
             AfterStale::CarryOn => {
                 engine.reattached();
                 shared.reattaches.fetch_add(1, Ordering::Relaxed);
@@ -1368,7 +1423,6 @@ fn reattach_card<C: CardIo + Reattach, S>(
     stopped
 }
 
-#[cfg(target_os = "macos")]
 impl Session for ReceiveSession {
     fn timing_is_ptp(&self) -> bool {
         matches!(ReceiveSession::timing(self), Timing::Ptp)
@@ -1441,12 +1495,13 @@ impl Superseded for SendSlot {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::line::{CardHealth, Reattached};
     use paradiso::ring::{ring, RingWriter};
     use paradiso::send_session::FRAMES_PER_PACKET;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use std::sync::mpsc::sync_channel;
 
@@ -1457,37 +1512,6 @@ mod tests {
         sample_rate: 48_000,
         offset: 0,
     };
-
-    #[test]
-    fn local_time_becomes_host_ticks_exactly() {
-        // Apple silicon: 125/3 ns a tick.
-        assert_eq!(ns_to_ticks(0, (125, 3)), 0);
-        assert_eq!(ns_to_ticks(1_000_000_000, (125, 3)), 24_000_000);
-        assert_eq!(ns_to_ticks(125, (125, 3)), 3);
-        assert_eq!(ns_to_ticks(41, (125, 3)), 1);
-        // Intel: a tick is a nanosecond.
-        assert_eq!(ns_to_ticks(123_456_789, (1, 1)), 123_456_789);
-        // Large times keep their precision.
-        let day = 86_400 * 1_000_000_000i64;
-        assert_eq!(ns_to_ticks(day * 365, (125, 3)), 24_000_000 * 86_400 * 365);
-        assert_eq!(ns_to_ticks(-5, (125, 3)), 0);
-    }
-
-    #[test]
-    fn the_local_clock_is_the_host_clock() {
-        // Read in close order, the two agree within the reads' spacing.
-        for _ in 0..10 {
-            // SAFETY: reads the host clock.
-            let before = unsafe { mach_absolute_time() };
-            let ticks = ns_to_ticks(local_now_ns(), timebase());
-            let after = unsafe { mach_absolute_time() };
-            let slack = 2 * 24_000; // 2 ms, at most, in ticks of 1/24 MHz
-            assert!(
-                ticks + slack >= before && ticks <= after + slack,
-                "{before} {ticks} {after}"
-            );
-        }
-    }
 
     /// A card that follows the published line at once and exactly; before
     /// one it runs at 48 kHz on the local clock.
@@ -1514,11 +1538,21 @@ mod tests {
         ticks: u64,
         /// The local time of each call of its tick.
         tick_times: Vec<u64>,
+        /// The samples of every output read, in order.
+        read_samples: Vec<usize>,
+        /// What it says of its health.
+        health: CardHealth,
+        /// Its timing epoch ([`CardIo::timing_epoch`]).
+        epoch: u32,
     }
 
-    /// The Mac card's input lead and output lag, the fake card's by default.
-    const MAC_LEAD: u32 = DEFAULT_INPUT_LEAD as u32;
-    const MAC_LAG: u32 = DEFAULT_OUTPUT_LAG as u32;
+    /// The Mac card's input lead and output lag, the fake card's by default
+    /// (checked against the Mac card's own in `mac`'s tests).
+    const MAC_LEAD: u32 = 144;
+    const MAC_LAG: u32 = 48;
+    /// The most channels the Mac card has, each way: what the engines of
+    /// these tests are built for unless a test says otherwise.
+    const MAC_MOST: usize = 256;
 
     impl FakeCard {
         /// With the Mac card's lead and lag.
@@ -1538,6 +1572,9 @@ mod tests {
                     delays_after: None,
                     ticks: 0,
                     tick_times: Vec::new(),
+                    read_samples: Vec::new(),
+                    health: CardHealth::default(),
+                    epoch: 0,
                 }),
             }
         }
@@ -1552,6 +1589,22 @@ mod tests {
 
         fn ticks(&self) -> u64 {
             self.state.borrow().ticks
+        }
+
+        fn take_read_samples(&self) -> Vec<usize> {
+            std::mem::take(&mut self.state.borrow_mut().read_samples)
+        }
+
+        fn set_health(&self, health: CardHealth) {
+            self.state.borrow_mut().health = health;
+        }
+
+        /// The card's timing changes while it runs: a new input lead and
+        /// output lag, and a new timing epoch.
+        fn retime(&self, lead: u32, lag: u32) {
+            let mut state = self.state.borrow_mut();
+            state.delays = (lead, lag);
+            state.epoch = state.epoch.wrapping_add(1);
         }
 
         /// The card takes new counts: it is stale until attached again.
@@ -1597,6 +1650,12 @@ mod tests {
         fn publish_line(&self, local_ns: i64, frame: f64, ratio: f64) {
             self.state.borrow_mut().line = Some((local_ns, frame, ratio));
         }
+        fn health(&self) -> CardHealth {
+            self.state.borrow().health
+        }
+        fn timing_epoch(&self) -> u32 {
+            self.state.borrow().epoch
+        }
         fn write_input(&self, frame: u64, samples: &[f32]) -> Result<(), Stale> {
             if self.state.borrow().resized.is_some() {
                 return Err(Stale);
@@ -1616,6 +1675,7 @@ mod tests {
                 .borrow_mut()
                 .reads
                 .push((frame, out.len() / outputs));
+            self.state.borrow_mut().read_samples.push(out.len());
             for (i, row) in out.chunks_exact_mut(outputs).enumerate() {
                 for (c, sample) in row.iter_mut().enumerate() {
                     *sample = output(frame + i as u64, c);
@@ -1709,8 +1769,13 @@ mod tests {
 
     impl<S> Bench<S> {
         fn on(card: FakeCard, clock: Clock, capacity: Capacity) -> Bench<S> {
+            Bench::on_most(card, clock, capacity, MAC_MOST)
+        }
+
+        /// On an engine built for at most `most` channels each way.
+        fn on_most(card: FakeCard, clock: Clock, capacity: Capacity, most: usize) -> Bench<S> {
             let shared = Arc::new(Shared::new(capacity));
-            let engine = Engine::new(card, clock, capacity, shared.clone());
+            let engine = Engine::new(card, clock, capacity, shared.clone(), most).unwrap();
             let (back, returned) = sync_channel(16);
             let back = HandBack::new(back, capacity);
             Bench {
@@ -2047,7 +2112,8 @@ mod tests {
     fn what_cannot_be_handed_back_is_kept_and_no_command_taken_until_it_is() {
         let capacity = Capacity { feeds: 3, sends: 3 };
         let shared = Arc::new(Shared::new(capacity));
-        let mut engine = Engine::new(FakeCard::new(6, 4), Clock::None, capacity, shared);
+        let mut engine =
+            Engine::new(FakeCard::new(6, 4), Clock::None, capacity, shared, MAC_MOST).unwrap();
         // A main thread that stalled: the queue back has room for one.
         let (back, returned) = sync_channel(1);
         let mut back: HandBack<u8> = HandBack::new(back, capacity);
@@ -2104,7 +2170,14 @@ mod tests {
     fn new_sends_count_from_zero() {
         let capacity = Capacity { feeds: 0, sends: 2 };
         let shared = Arc::new(Shared::new(capacity));
-        let mut engine = Engine::new(FakeCard::new(6, 4), Clock::None, capacity, shared.clone());
+        let mut engine = Engine::new(
+            FakeCard::new(6, 4),
+            Clock::None,
+            capacity,
+            shared.clone(),
+            MAC_MOST,
+        )
+        .unwrap();
         let (back, returned) = sync_channel(8);
         let mut back: HandBack<u8> = HandBack::new(back, capacity);
         let (to, commands) = sync_channel(4);
@@ -2142,129 +2215,6 @@ mod tests {
     }
 
     #[test]
-    fn a_card_time_read_that_gave_up_is_the_last_good_one() {
-        let good = CardTime {
-            host_ticks: 24_000_000,
-            frame: 48_000,
-            ticks_per_frame: 500.0,
-        };
-        let last = Cell::new(CardTime {
-            host_ticks: 0,
-            frame: 0,
-            ticks_per_frame: 0.0,
-        });
-        assert_eq!(latest_time(Some(good), &last), good);
-        assert_eq!(latest_time(None, &last), good);
-        let at = 2_000_000_000;
-        let frame = frame_on(latest_time(None, &last), at);
-        assert!(frame.is_finite());
-        assert_eq!(frame, good.frame_at(ns_to_ticks(at, timebase())));
-    }
-
-    /// A card running on this Mac's clock at exactly 48 kHz, as a card with
-    /// no owner does (it takes no published line), whose time reads give up
-    /// on every third try.
-    struct FlakyCard {
-        card: FakeCard,
-        tries: Cell<u64>,
-        last: Cell<CardTime>,
-        /// A give-up read as all zeros, as Card::time gives after its tries.
-        as_zeros: bool,
-    }
-
-    impl FlakyCard {
-        /// Its zero timestamp: frame 2,000,000 at START.
-        fn card_time(&self) -> CardTime {
-            let (numer, denom) = timebase();
-            CardTime {
-                host_ticks: ns_to_ticks(START, (numer, denom)),
-                frame: 2_000_000,
-                ticks_per_frame: 1e9 * denom as f64 / numer as f64 / 48_000.0,
-            }
-        }
-    }
-
-    impl CardIo for FlakyCard {
-        fn channels(&self) -> (usize, usize) {
-            self.card.channels()
-        }
-        fn input_lead(&self) -> u32 {
-            self.card.input_lead()
-        }
-        fn output_lag(&self) -> u32 {
-            self.card.output_lag()
-        }
-        fn frame_at(&self, local_ns: i64) -> f64 {
-            let tries = self.tries.get() + 1;
-            self.tries.set(tries);
-            let read = (!tries.is_multiple_of(3)).then(|| self.card_time());
-            let time = match (read, self.as_zeros) {
-                (None, true) => CardTime {
-                    host_ticks: 0,
-                    frame: 0,
-                    ticks_per_frame: 0.0,
-                },
-                (read, _) => latest_time(read, &self.last),
-            };
-            frame_on(time, local_ns)
-        }
-        fn publish_line(&self, _: i64, _: f64, _: f64) {}
-        fn write_input(&self, frame: u64, samples: &[f32]) -> Result<(), Stale> {
-            self.card.write_input(frame, samples)
-        }
-        fn read_output(&self, frame: u64, out: &mut [f32]) -> Result<usize, Stale> {
-            self.card.read_output(frame, out)
-        }
-    }
-
-    #[test]
-    fn card_time_reads_that_give_up_neither_resync_nor_unlock_the_line() {
-        let resyncs = |as_zeros: bool| {
-            let shared = Arc::new(Shared::new(Capacity::default()));
-            let card = FlakyCard {
-                card: FakeCard::new(6, 4),
-                tries: Cell::new(0),
-                last: Cell::new(CardTime {
-                    host_ticks: 0,
-                    frame: 0,
-                    ticks_per_frame: 0.0,
-                }),
-                as_zeros,
-            };
-            card.last.set(card.card_time());
-            let mut engine: Engine<FlakyCard> = Engine::new(
-                card,
-                Clock::Fixed(model(0.0)),
-                Capacity::default(),
-                shared.clone(),
-            );
-            let mut now = START;
-            let mut locked_at = None;
-            for ms in 0..20_000 {
-                now += MS;
-                engine.tick(now).unwrap();
-                if locked_at.is_none() && shared.line_state.load(Ordering::Relaxed) == 2 {
-                    locked_at = Some(ms);
-                }
-            }
-            (
-                locked_at,
-                shared.resyncs.load(Ordering::Relaxed),
-                shared.line_state.load(Ordering::Relaxed),
-            )
-        };
-        let (locked_at, resyncs_kept, state) = resyncs(false);
-        assert!(locked_at.is_some());
-        assert_eq!((resyncs_kept, state), (0, 2));
-        // Read as zeros instead, the give-ups keep it from locking at all.
-        let (locked_at, resyncs, _) = resyncs(true);
-        assert!(
-            locked_at.is_none() || resyncs > 0,
-            "{locked_at:?} {resyncs}"
-        );
-    }
-
-    #[test]
     fn a_held_clock_keeps_the_line_and_the_feeds() {
         struct Source(ClockModel);
         impl ClockSource for Source {
@@ -2294,6 +2244,165 @@ mod tests {
         let writes = bench.engine.card.take_writes();
         assert!(writes.iter().any(|(_, s)| s.iter().any(|&v| v != 0.0)));
     }
+    /// A clock source whose answer a test sets.
+    struct Settable(std::sync::Mutex<Option<Option<ClockModel>>>);
+
+    impl Settable {
+        fn new(model: ClockModel) -> Arc<Settable> {
+            Arc::new(Settable(std::sync::Mutex::new(Some(Some(model)))))
+        }
+
+        fn gives(&self, answer: Option<ClockModel>) {
+            *self.0.lock().unwrap() = Some(answer);
+        }
+    }
+
+    impl ClockSource for Settable {
+        fn clock(&self) -> Option<ClockModel> {
+            self.0.lock().unwrap().flatten()
+        }
+        fn try_clock(&self) -> Option<Option<ClockModel>> {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    const SLEPT: i64 = 3_000_000_000;
+
+    #[test]
+    fn after_a_sleep_this_machines_clock_moves_on_by_it_and_the_sends_are_cut_again() {
+        let model = model(0.0);
+        let mut bench = Bench::new(Clock::Fixed(model), 0, 1);
+        bench.settle(None);
+        bench.run(50, None);
+        assert_eq!(bench.shared.resyncs.load(Ordering::Relaxed), 0);
+        // The machine slept 3 s: the local clock stopped, the network's
+        // time ran on.
+        bench.engine.sleep_for_test(SLEPT);
+        bench.run(1, None);
+        assert_eq!(bench.shared.line_state.load(Ordering::Relaxed), 1);
+        assert_eq!(bench.shared.resyncs.load(Ordering::Relaxed), 1);
+        let moved = ClockModel {
+            ptp_ref: model.ptp_ref + SLEPT,
+            ..model
+        };
+        assert_eq!(bench.engine.model(), Some(moved));
+        // Settled again on the moved clock: a packet a free-running send
+        // of the library cuts after the sleep (its time moved on by it
+        // too) carries the card's output.
+        bench.settle(None);
+        bench.run(20, None);
+        let frame = MEDIA.frame(moved.ptp_ns(bench.now)) - 48;
+        let mut samples = vec![9.0f32; FRAMES_PER_PACKET as usize * 2];
+        let mut cut = bench.engine.cut(&[1, 2], &bench.shared.sends[0]);
+        let taken = cut.fill(frame, &moved, &MEDIA, &mut samples);
+        let card_frame = bench.engine.line.card_frame(taken).unwrap() as u64;
+        for (i, row) in samples.as_chunks::<2>().0.iter().enumerate() {
+            let f = card_frame + i as u64;
+            assert_eq!(*row, [output(f, 1), output(f, 2)], "card frame {f}");
+        }
+        assert_eq!(bench.shared.resyncs.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn after_a_sleep_a_clocks_time_from_before_it_is_neither_held_nor_taken_again() {
+        let before = model(15e-6);
+        let source = Settable::new(before);
+        let mut bench = Bench::new(Clock::Source(source.clone()), 1, 0);
+        let (writer, reader) = ring(2, 48_000);
+        let mut sender = Sender::new(writer, MEDIA);
+        bench.command(ToEngine::Feed {
+            slot: 0,
+            feed: feed(0, reader, MEDIA),
+        });
+        bench.settle(Some((&mut sender, &before)));
+        bench.run(50, Some((&mut sender, &before)));
+        assert!(!bench.engine.card.take_writes().is_empty());
+        // Asleep, then awake: the source still gives its time from before
+        // (a PTP service before its first pass after the wake). It is not
+        // taken: the card runs on its own, and nothing is written.
+        bench.engine.sleep_for_test(SLEPT);
+        bench.run(100, None);
+        assert_eq!(bench.shared.line_state.load(Ordering::Relaxed), 0);
+        assert_eq!(bench.shared.resyncs.load(Ordering::Relaxed), 1);
+        assert!(bench.engine.card.take_writes().is_empty());
+        // The source has no time (the service saw the sleep): still nothing.
+        source.gives(None);
+        bench.run(100, None);
+        assert_eq!(bench.shared.line_state.load(Ordering::Relaxed), 0);
+        // A time after the sleep: taken, the card settles on it, and the
+        // feed is heard again by it.
+        let after = ClockModel {
+            local_ref: bench.now,
+            ptp_ref: before.ptp_ns(bench.now) + SLEPT,
+            drift: before.drift,
+        };
+        source.gives(Some(after));
+        let mut sender = Sender::new(sender.writer, MEDIA);
+        bench.settle(Some((&mut sender, &after)));
+        bench.engine.card.take_writes();
+        bench.run(50, Some((&mut sender, &after)));
+        let writes = bench.engine.card.take_writes();
+        assert!(!writes.is_empty());
+        for (first, samples) in &writes {
+            for (i, row) in samples.as_chunks::<6>().0.iter().enumerate() {
+                let ts = bench.heard(*first + i as u64, MEDIA);
+                assert_eq!(*row, [value(ts, 0), value(ts, 1), 0.0, 0.0, 0.0, 0.0]);
+            }
+        }
+        // A lock lost after that holds the new time, as before.
+        source.gives(None);
+        bench.run(10, None);
+        assert_eq!(bench.shared.line_state.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn after_a_sleep_a_new_time_is_taken_at_once_and_a_held_or_no_clock_holds_nothing() {
+        // A source that gives a new time without first giving none (a
+        // stream's own clock): taken at once.
+        let before = model(0.0);
+        let source = Settable::new(before);
+        let mut bench = Bench::new(Clock::Source(source.clone()), 0, 0);
+        bench.settle(None);
+        bench.engine.sleep_for_test(SLEPT);
+        bench.run(1, None);
+        assert_eq!(bench.shared.line_state.load(Ordering::Relaxed), 0);
+        let after = ClockModel {
+            ptp_ref: before.ptp_ref + SLEPT,
+            ..before
+        };
+        source.gives(Some(after));
+        bench.run(1, None);
+        assert_eq!(bench.engine.model(), Some(after));
+        assert_eq!(bench.shared.line_state.load(Ordering::Relaxed), 1);
+        // A held clock's model, from before a sleep, is dropped.
+        bench.settle(None);
+        bench.command(ToEngine::Clock(Clock::Held));
+        bench.run(10, None);
+        assert_eq!(bench.shared.line_state.load(Ordering::Relaxed), 2);
+        bench.engine.sleep_for_test(SLEPT);
+        bench.run(1, None);
+        assert_eq!(bench.shared.line_state.load(Ordering::Relaxed), 0);
+        assert_eq!(bench.engine.model(), None);
+        // With no clock there is nothing to drop: no resync.
+        let mut bench = Bench::new(Clock::None, 0, 0);
+        bench.run(10, None);
+        bench.engine.sleep_for_test(SLEPT);
+        bench.run(10, None);
+        assert_eq!(bench.shared.resyncs.load(Ordering::Relaxed), 0);
+        assert_eq!(bench.shared.line_state.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn an_engine_reads_the_processs_record_of_sleeps_and_finds_none_on_a_machine_awake() {
+        let mut bench = Bench::new(Clock::Fixed(model(0.0)), 0, 0);
+        bench.run(100, None);
+        assert_eq!(bench.engine.slept(), None);
+        assert_eq!(
+            bench.engine.sleeps.seen(),
+            paradiso::sleep::monitor().sleeps()
+        );
+    }
+
     #[test]
     fn a_feed_lands_on_the_inputs_its_map_names() {
         let model = model(10e-6);
@@ -2644,7 +2753,7 @@ mod tests {
         // A feed onto inputs 7 and 8 needs a card of 8 inputs: the card
         // grows (its outputs kept), and goes stale under the thread.
         let map = [Some(6), Some(7)];
-        let grown = crate::state::grow_for_feed((6, 4), &map);
+        let grown = crate::state::grow_for_feed((6, 4), &map, 256);
         assert_eq!(grown, Ok(Some((8, 4))));
         bench.engine.card.resize(8, 4);
         assert_eq!(run_reattaching(&mut bench, 1, &mut [&mut a], &model), None);
@@ -2876,6 +2985,321 @@ mod tests {
         }
     }
 
+    /// The engine writes and reads as wide as the card, at any count up to
+    /// the most it was built for, and its buffers are sized for that most:
+    /// what the Mac's engine does at its 256 an engine built for 8 does at 8.
+    #[test]
+    fn the_engine_writes_and_reads_as_wide_as_the_card_up_to_the_most_it_was_built_for() {
+        for (most, card) in [(MAC_MOST, MAC_MOST), (8, 8), (8, 6)] {
+            let model = model(0.0);
+            let mut bench: Bench = Bench::on_most(
+                FakeCard::new(card, card),
+                Clock::Fixed(model),
+                Capacity::default(),
+                most,
+            );
+            for buffer in [
+                &bench.engine.block,
+                &bench.engine.scratch,
+                &bench.engine.out,
+            ] {
+                assert_eq!(buffer.len(), MAX_BLOCK * most, "{most} {card}");
+            }
+            assert_eq!(bench.engine.history.max_channels(), most);
+            bench.settle(None);
+            bench.engine.card.take_writes();
+            bench.engine.card.take_reads();
+            bench.engine.card.take_read_samples();
+            bench.run(20, None);
+            let writes = bench.engine.card.take_writes();
+            assert!(!writes.is_empty(), "{most} {card}");
+            for pair in writes.windows(2) {
+                let ((first, samples), (next, _)) = (&pair[0], &pair[1]);
+                assert_eq!(samples.len() % card, 0, "{most} {card}");
+                assert_eq!(
+                    first + (samples.len() / card) as u64,
+                    *next,
+                    "{most} {card}"
+                );
+            }
+            let reads = bench.engine.card.take_reads();
+            let samples = bench.engine.card.take_read_samples();
+            assert!(reads.len() > 1, "{most} {card}");
+            for (pair, &len) in reads.windows(2).zip(&samples) {
+                assert_eq!(len % card, 0, "{most} {card}");
+                assert_eq!(pair[0].0 + (len / card) as u64, pair[1].0, "{most} {card}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_engine_is_not_built_on_a_card_wider_than_it_handles() {
+        for (most, (inputs, outputs)) in [(MAC_MOST, (MAC_MOST + 2, 2)), (8, (10, 8)), (8, (8, 10))]
+        {
+            let shared = Arc::new(Shared::new(Capacity::default()));
+            let built: Result<Engine<FakeCard>, Stopped> = Engine::new(
+                FakeCard::new(inputs, outputs),
+                Clock::None,
+                Capacity::default(),
+                shared,
+                most,
+            );
+            let now = (inputs, outputs);
+            assert_eq!(built.err(), Some(Stopped::TooWide { now, most }));
+        }
+    }
+
+    #[test]
+    fn a_card_attached_again_wider_than_the_engine_handles_stops_the_bridge() {
+        let model = model(0.0);
+        let capacity = Capacity { feeds: 1, sends: 1 };
+        let mut bench: Bench<FakeSend> =
+            Bench::on_most(FakeCard::new(8, 8), Clock::Fixed(model), capacity, 8);
+        bench.shared.set_needs((2, 2));
+        bench.engine.card.resize(8, 10);
+        let stopped = run_reattaching(&mut bench, 10, &mut [], &model);
+        let too_wide = Stopped::TooWide {
+            now: (8, 10),
+            most: 8,
+        };
+        assert_eq!(stopped, Some(too_wide));
+        assert_eq!(bench.shared.reattaches.load(Ordering::Relaxed), 0);
+        assert!(!bench.shared.waiting_for_card.load(Ordering::Relaxed));
+        bench.shared.note_stopped(too_wide);
+        assert_eq!(bench.shared.stopped(), Some(too_wide));
+    }
+
+    #[test]
+    fn a_card_wider_than_the_engine_that_never_went_stale_is_taken_as_stale() {
+        // Its counts grew without a Stale: the engine writes and reads
+        // nothing it has no room for, and attaches again instead.
+        let model = model(0.0);
+        let mut bench: Bench = Bench::on_most(
+            FakeCard::new(8, 8),
+            Clock::Fixed(model),
+            Capacity::default(),
+            8,
+        );
+        bench.settle(None);
+        bench.engine.card.take_writes();
+        bench.engine.card.take_reads();
+        bench.engine.card.state.borrow_mut().channels = (10, 8);
+        bench.now += MS;
+        assert_eq!(bench.engine.tick(bench.now), Err(Stale));
+        assert!(bench.engine.card.take_writes().is_empty());
+        bench.engine.card.state.borrow_mut().channels = (8, 10);
+        bench.now += MS;
+        assert_eq!(bench.engine.tick(bench.now), Err(Stale));
+        assert!(bench.engine.card.take_reads().is_empty());
+    }
+
+    /// A test's clock that tells the run loop to stop at its `passes`th wait.
+    struct StopAfter {
+        clock: Cell<i64>,
+        waits: Cell<u32>,
+        passes: u32,
+        shared: Arc<Shared>,
+    }
+
+    impl Pace for StopAfter {
+        fn now(&self) -> i64 {
+            self.clock.get()
+        }
+        fn sleep_until(&self, at: i64) {
+            self.clock.set(self.clock.get().max(at));
+            self.waits.set(self.waits.get() + 1);
+            if self.waits.get() >= self.passes {
+                self.shared.stop.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[test]
+    fn the_run_loop_shows_the_cards_health_and_channels_each_pass() {
+        let capacity = Capacity::new(1, 1).unwrap();
+        let shared = Arc::new(Shared::new(capacity));
+        let card = FakeCard::new(6, 4);
+        card.set_health(CardHealth::new(17, true));
+        let engine: Engine<_, SendSlot> =
+            Engine::new(card, Clock::None, capacity, shared.clone(), MAC_MOST).unwrap();
+        let (_to_engine, commands) = sync_channel(4);
+        let (back, _returned) = sync_channel(16);
+        let back = HandBack::new(back, capacity);
+        let time = StopAfter {
+            clock: Cell::new(START),
+            waits: Cell::new(0),
+            passes: 5,
+            shared: shared.clone(),
+        };
+        let engine = run_engine_on(engine, Vec::new(), commands, back, &time);
+        assert_eq!(engine.card.ticks(), 5);
+        assert_eq!(shared.input_missing.load(Ordering::Relaxed), 17);
+        assert!(shared.card_idle.load(Ordering::Relaxed));
+        assert_eq!(shared.channels(), (6, 4));
+        assert_eq!(shared.stopped(), None);
+        // A healthy card, on the next run, is shown so.
+        engine.card.set_health(CardHealth::new(0, false));
+        shared.stop.store(false, Ordering::Relaxed);
+        time.waits.set(0);
+        let (_to_engine, commands) = sync_channel(4);
+        let (back, _returned) = sync_channel(16);
+        let back = HandBack::new(back, capacity);
+        let engine = run_engine_on(engine, Vec::new(), commands, back, &time);
+        assert_eq!(engine.card.ticks(), 10);
+        assert_eq!(shared.input_missing.load(Ordering::Relaxed), 0);
+        assert!(!shared.card_idle.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn the_run_loop_shows_whether_the_card_is_driven_and_its_unfinished_cycles() {
+        let capacity = Capacity::new(1, 1).unwrap();
+        let shared = Arc::new(Shared::new(capacity));
+        // Nothing has been read yet: driven, nothing unfinished.
+        assert!(shared.card_driven.load(Ordering::Relaxed));
+        assert_eq!(shared.card_unfinished.load(Ordering::Relaxed), 0);
+        let card = FakeCard::new(6, 4);
+        card.set_health(
+            CardHealth::new(5, false)
+                .with_driven(false)
+                .with_unfinished(9),
+        );
+        let engine: Engine<_, SendSlot> =
+            Engine::new(card, Clock::None, capacity, shared.clone(), MAC_MOST).unwrap();
+        let (_to_engine, commands) = sync_channel(4);
+        let (back, _returned) = sync_channel(16);
+        let back = HandBack::new(back, capacity);
+        let time = StopAfter {
+            clock: Cell::new(START),
+            waits: Cell::new(0),
+            passes: 3,
+            shared: shared.clone(),
+        };
+        let engine = run_engine_on(engine, Vec::new(), commands, back, &time);
+        assert!(!shared.card_driven.load(Ordering::Relaxed));
+        assert_eq!(shared.card_unfinished.load(Ordering::Relaxed), 9);
+        assert_eq!(shared.input_missing.load(Ordering::Relaxed), 5);
+        // Driven again.
+        engine
+            .card
+            .set_health(CardHealth::new(5, false).with_unfinished(9));
+        shared.stop.store(false, Ordering::Relaxed);
+        time.waits.set(0);
+        let (_to_engine, commands) = sync_channel(4);
+        let (back, _returned) = sync_channel(16);
+        let back = HandBack::new(back, capacity);
+        run_engine_on(engine, Vec::new(), commands, back, &time);
+        assert!(shared.card_driven.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_new_timing_epoch_takes_the_lead_and_lag_afresh_without_a_resync_or_a_reattach() {
+        let model = model(10e-6);
+        let capacity = Capacity { feeds: 1, sends: 1 };
+        let mut bench: Bench = Bench::on(FakeCard::new(6, 4), Clock::Fixed(model), capacity);
+        let (writer, reader) = ring(2, 48_000);
+        let mut sender = Sender::new(writer, MEDIA);
+        // A feed that asks to be read nearer than the card allows: it is
+        // read at the card's least delay, its lead and two packets.
+        bench.command(ToEngine::Feed {
+            slot: 0,
+            feed: InputFeed::span(0, 2, reader, MEDIA, 0),
+        });
+        bench.settle(Some((&mut sender, &model)));
+        bench.run(50, Some((&mut sender, &model)));
+        // The input written up to, and the output read up to, from the
+        // card's present, after one pass.
+        let edges = |bench: &mut Bench, sender: &mut Sender| {
+            bench.engine.card.take_writes();
+            bench.engine.card.take_reads();
+            bench.run(1, Some((sender, &model)));
+            let present = bench.engine.card.frame_at(bench.now).floor() as u64;
+            let (first, samples) = bench.engine.card.take_writes().pop().unwrap();
+            let (read, frames) = bench.engine.card.take_reads().pop().unwrap();
+            (
+                first + (samples.len() / 6) as u64 - present,
+                present - (read + frames as u64),
+            )
+        };
+        assert_eq!(edges(&mut bench, &mut sender), (144, 48));
+        // Lead and lag that change with no new epoch are not read on a tick.
+        bench.engine.card.state.borrow_mut().delays = (480, 240);
+        assert_eq!(edges(&mut bench, &mut sender), (144, 48));
+        bench.engine.card.state.borrow_mut().delays = (144, 48);
+
+        // A longer cycle: a new epoch, read in the next pass. The line
+        // stays locked, the card is not attached again, and no frame is
+        // written twice.
+        bench.run(1, Some((&mut sender, &model)));
+        let written = assert_forward(&bench.engine.card.take_writes(), 6, None);
+        bench.engine.card.retime(480, 240);
+        bench.run(1, Some((&mut sender, &model)));
+        assert_eq!(bench.shared.line_state.load(Ordering::Relaxed), 2);
+        assert_eq!(bench.shared.resyncs.load(Ordering::Relaxed), 0);
+        assert_eq!(bench.shared.reattaches.load(Ordering::Relaxed), 0);
+        assert_eq!(bench.shared.output_lag.load(Ordering::Relaxed), 240);
+        let writes = bench.engine.card.take_writes();
+        assert_forward(&writes, 6, Some(written));
+        assert_eq!(edges(&mut bench, &mut sender), (480, 240));
+        // Heard at the new least delay, 480 + 96 frames behind.
+        bench.run(20, Some((&mut sender, &model)));
+        for (first, samples) in &bench.engine.card.take_writes() {
+            for (i, row) in samples.as_chunks::<6>().0.iter().enumerate() {
+                let card_frame = *first + i as u64;
+                let media_frame = bench.engine.line.media_frame(card_frame as i64).unwrap();
+                let ts = MEDIA.timestamp(media_frame).wrapping_sub(576);
+                let want = [value(ts, 0), value(ts, 1), 0.0, 0.0, 0.0, 0.0];
+                assert_eq!(*row, want, "card frame {card_frame}");
+            }
+        }
+        // A packet carries the card's output from the new lag and two
+        // packets before its timestamp, exactly.
+        let frame = MEDIA.frame(model.ptp_ns(bench.now)) - 48;
+        let mut samples = vec![9.0f32; FRAMES_PER_PACKET as usize * 2];
+        let silent = bench.shared.sends[0].silent.load(Ordering::Relaxed);
+        let mut cut = bench.engine.cut(&[1, 2], &bench.shared.sends[0]);
+        let taken = cut.fill(frame, &model, &MEDIA, &mut samples);
+        assert_eq!(taken, frame - 336);
+        let card_frame = bench.engine.line.card_frame(taken).unwrap() as u64;
+        for (i, row) in samples.as_chunks::<2>().0.iter().enumerate() {
+            let f = card_frame + i as u64;
+            assert_eq!(*row, [output(f, 1), output(f, 2)], "card frame {f}");
+        }
+        assert_eq!(bench.shared.sends[0].silent.load(Ordering::Relaxed), silent);
+
+        // Back to the shorter cycle: taken in the next pass, nothing
+        // written twice, still locked.
+        bench.run(1, Some((&mut sender, &model)));
+        let written = assert_forward(&bench.engine.card.take_writes(), 6, None);
+        bench.engine.card.retime(144, 48);
+        bench.run(1, Some((&mut sender, &model)));
+        assert_forward(&bench.engine.card.take_writes(), 6, Some(written));
+        bench.run(10, Some((&mut sender, &model)));
+        assert_eq!(edges(&mut bench, &mut sender), (144, 48));
+        assert_eq!(bench.shared.line_state.load(Ordering::Relaxed), 2);
+        assert_eq!(bench.shared.resyncs.load(Ordering::Relaxed), 0);
+        assert_eq!(bench.shared.reattaches.load(Ordering::Relaxed), 0);
+        assert_eq!(bench.shared.output_lag.load(Ordering::Relaxed), 48);
+    }
+
+    #[test]
+    fn a_card_attached_again_has_its_timing_epoch_taken_with_its_lead_and_lag() {
+        // An epoch that changed with a reattach is not a second change.
+        let model = model(0.0);
+        let capacity = Capacity { feeds: 0, sends: 1 };
+        let mut bench: Bench<FakeSend> =
+            Bench::on(FakeCard::new(6, 4), Clock::Fixed(model), capacity);
+        settle_reattaching(&mut bench, &mut [], &model);
+        bench.engine.card.retime(480, 240);
+        bench.engine.card.resize(6, 4);
+        assert_eq!(run_reattaching(&mut bench, 1, &mut [], &model), None);
+        assert_eq!(bench.shared.reattaches.load(Ordering::Relaxed), 1);
+        assert_eq!(bench.engine.timing_epoch, 1);
+        assert_eq!(
+            (bench.engine.input_lead, bench.engine.output_lag),
+            (480, 240)
+        );
+    }
+
     /// A test's clock: sleeping moves it on.
     struct FakeTime(Rc<Cell<i64>>);
 
@@ -2980,6 +3404,226 @@ mod tests {
             self.packets
                 .push((self.due(first), first, first - send_behind));
         }
+    }
+
+    /// A send whose interface is away (or not) as the test says.
+    struct AwaySend {
+        away: Rc<Cell<(bool, u64)>>,
+        sent: u64,
+    }
+
+    impl Sending for AwaySend {
+        fn send_next(&mut self, _: &Cutter<'_>) -> SendProgress {
+            self.sent += 1;
+            SendProgress {
+                sent: self.sent,
+                late_ns: 0,
+            }
+        }
+
+        fn interface_away(&self) -> (bool, u64) {
+            self.away.get()
+        }
+    }
+
+    #[test]
+    fn a_sends_interface_away_and_its_packets_not_sent_meanwhile_are_shown_each_pass() {
+        let capacity = Capacity { feeds: 0, sends: 2 };
+        let mut bench: Bench<AwaySend> =
+            Bench::on(FakeCard::new(6, 4), Clock::Fixed(model(0.0)), capacity);
+        let away = Rc::new(Cell::new((false, 0)));
+        let send = AwaySend {
+            away: away.clone(),
+            sent: 0,
+        };
+        bench.command(ToEngine::Send { slot: 1, send });
+        let shown = |bench: &Bench<AwaySend>| {
+            let counters = &bench.shared.sends[1];
+            (
+                counters.away.load(Ordering::Relaxed),
+                counters.away_packets.load(Ordering::Relaxed),
+            )
+        };
+        bench.engine.send_all();
+        assert_eq!(shown(&bench), (false, 0));
+        away.set((true, 2));
+        bench.engine.send_all();
+        assert_eq!(shown(&bench), (true, 2));
+        away.set((false, 5));
+        bench.engine.send_all();
+        assert_eq!(shown(&bench), (false, 5));
+    }
+
+    /// A send timed by PTP as the library's `SendSession` is after a sleep
+    /// of the machine, on a test's clock: a call after a sleep it has not
+    /// yet acted on holds while the clock is not back (waits a packet's
+    /// time, sends nothing), and once it is back is timed afresh (a
+    /// re-anchor: no wait, no packet); otherwise each call sends a packet
+    /// on 1 ms boundaries, waiting until it is due. A first packet (at the
+    /// start, after a re-anchor) is the one from the boundary after the
+    /// time it is asked for, due a packet after that boundary, as the
+    /// library times it: so sends timed afresh one after another in a pass
+    /// each wait up to 2 ms.
+    struct HoldingSend {
+        clock: Rc<Cell<i64>>,
+        /// The process's record of sleeps, and whether the clock is back.
+        sleeps: Rc<Cell<u64>>,
+        back: Rc<Cell<bool>>,
+        seen: u64,
+        acting: bool,
+        held: u64,
+        reanchors: u64,
+        due: Option<i64>,
+        sent: u64,
+    }
+
+    impl HoldingSend {
+        fn new(clock: &Rc<Cell<i64>>, sleeps: &Rc<Cell<u64>>, back: &Rc<Cell<bool>>) -> Self {
+            HoldingSend {
+                clock: clock.clone(),
+                sleeps: sleeps.clone(),
+                back: back.clone(),
+                seen: sleeps.get(),
+                acting: false,
+                held: 0,
+                reanchors: 0,
+                due: None,
+                sent: 0,
+            }
+        }
+    }
+
+    impl Sending for HoldingSend {
+        fn send_next(&mut self, _: &Cutter<'_>) -> SendProgress {
+            let nothing = |sent| SendProgress { sent, late_ns: 0 };
+            if self.sleeps.get() > self.seen {
+                self.seen = self.sleeps.get();
+                self.acting = true;
+            }
+            if self.acting {
+                if !self.back.get() {
+                    self.clock.set(self.clock.get() + PACKET_NS);
+                    self.held += 1;
+                    return nothing(self.sent);
+                }
+                self.acting = false;
+                self.reanchors += 1;
+                self.due = None;
+                return nothing(self.sent);
+            }
+            let now = self.clock.get();
+            let due = self
+                .due
+                .unwrap_or(now - now.rem_euclid(PACKET_NS) + 2 * PACKET_NS);
+            self.clock.set(now.max(due));
+            self.due = Some(due + PACKET_NS);
+            self.sent += 1;
+            SendProgress {
+                sent: self.sent,
+                late_ns: self.clock.get() - due,
+            }
+        }
+
+        fn held(&self) -> u64 {
+            self.held
+        }
+    }
+
+    #[test]
+    fn sends_that_hold_after_a_sleep_cost_a_pass_one_wait_and_resume_once_the_clock_is_back() {
+        const SENDS: usize = 8;
+        let before = model(0.0);
+        let source = Settable::new(before);
+        let capacity = Capacity {
+            feeds: 0,
+            sends: SENDS,
+        };
+        let mut bench: Bench<HoldingSend> =
+            Bench::on(FakeCard::new(6, 4), Clock::Source(source.clone()), capacity);
+        bench.settle(None);
+        let clock = Rc::new(Cell::new(bench.now));
+        let sleeps = Rc::new(Cell::new(0));
+        let back = Rc::new(Cell::new(true));
+        for slot in 0..SENDS {
+            let send = HoldingSend::new(&clock, &sleeps, &back);
+            bench.command(ToEngine::Send { slot, send });
+        }
+        let time = FakeTime(clock.clone());
+        let mut next_tick = clock.get() + TICK_NS;
+        let mut passes = |bench: &mut Bench<HoldingSend>, n: usize| {
+            bench.engine.card.state.borrow_mut().tick_times.clear();
+            for _ in 0..n {
+                pace_and_tick(&mut bench.engine, &time, &mut next_tick).unwrap();
+            }
+            let times = std::mem::take(&mut bench.engine.card.state.borrow_mut().tick_times);
+            let gaps: Vec<i64> = times.windows(2).map(|w| (w[1] - w[0]) as i64).collect();
+            gaps.into_iter().max().unwrap()
+        };
+        let sent = |bench: &Bench<HoldingSend>| -> Vec<u64> {
+            bench
+                .engine
+                .sends
+                .iter()
+                .flatten()
+                .map(|s| s.sent)
+                .collect()
+        };
+        // Running (once the sends' first packets, timed one after another,
+        // are behind): a pass a millisecond, every send a packet each.
+        passes(&mut bench, 50);
+        let from = sent(&bench);
+        assert_eq!(passes(&mut bench, 50), TICK_NS);
+        for (now, then) in sent(&bench).iter().zip(&from) {
+            assert_eq!(*now, then + 50);
+        }
+        let resyncs = bench.shared.resyncs.load(Ordering::Relaxed);
+        // The machine slept; the PTP service has no time yet; every send
+        // holds. Each pass still takes a millisecond, not eight.
+        sleeps.set(1);
+        back.set(false);
+        bench.engine.sleep_for_test(SLEPT);
+        source.gives(None);
+        let held_from = sent(&bench);
+        assert_eq!(passes(&mut bench, 400), TICK_NS);
+        assert_eq!(sent(&bench), held_from);
+        // Asked in turn: each send held about as often as the others.
+        let held: Vec<u64> = bench
+            .engine
+            .sends
+            .iter()
+            .flatten()
+            .map(|s| s.held)
+            .collect();
+        assert!(held.iter().all(|&n| n == 50), "{held:?}");
+        // The clock is back: every send is timed afresh, once, and sends
+        // again; the engine takes the new time with the one resync the
+        // sleep cost. Timed afresh, the sends' first packets are waited for
+        // one after another, in one pass (up to 2 ms a send, the library's
+        // first packet), as after a stall; then a pass a millisecond.
+        back.set(true);
+        let after = ClockModel {
+            local_ref: clock.get(),
+            ptp_ref: before.ptp_ns(clock.get()) + SLEPT,
+            drift: before.drift,
+        };
+        source.gives(Some(after));
+        assert!(passes(&mut bench, 3) <= 2 * PACKET_NS * SENDS as i64);
+        assert_eq!(passes(&mut bench, 100), TICK_NS);
+        for send in bench.engine.sends.iter().flatten() {
+            assert_eq!(send.reanchors, 1);
+        }
+        let resumed = sent(&bench);
+        for (now, then) in resumed.iter().zip(&held_from) {
+            assert!(*now >= then + 100, "{resumed:?} from {held_from:?}");
+        }
+        for _ in 0..100 {
+            if bench.shared.line_state.load(Ordering::Relaxed) == 2 {
+                break;
+            }
+            assert_eq!(passes(&mut bench, 100), TICK_NS);
+        }
+        assert_eq!(bench.shared.line_state.load(Ordering::Relaxed), 2);
+        assert_eq!(bench.shared.resyncs.load(Ordering::Relaxed), resyncs + 1);
     }
 
     /// The card, a feed on inputs 1-2 and a test's clock, paced as the
@@ -3289,7 +3933,14 @@ mod tests {
         use paradiso::send_session::SendConfig;
         use std::io::ErrorKind;
         use std::net::{Ipv4Addr, UdpSocket};
-        let lo = Ipv4Addr::LOCALHOST;
+        // The interface `PARADISO_TEST_INTERFACE` names, as the library's
+        // own socket tests take it; else loopback.
+        let lo = match std::env::var("PARADISO_TEST_INTERFACE") {
+            Ok(text) => text.parse::<Ipv4Addr>().unwrap_or_else(|_| {
+                panic!("PARADISO_TEST_INTERFACE must be an IPv4 address, not {text:?}")
+            }),
+            Err(_) => Ipv4Addr::LOCALHOST,
+        };
         let group = Ipv4Addr::new(239, 69, 0, 1);
         let receiver = net::open_receiver(group, 0, lo, true).unwrap();
         let port = receiver.local_addr().unwrap().port();
@@ -3327,7 +3978,7 @@ mod tests {
         assert_eq!(read(&receiver), None, "one packet only");
         // The next, as the real-time thread sends it: cut from the card's
         // history (silence, the line not locked), stamped send_behind back.
-        let (line, history) = (Line::new(), OutputHistory::new(MAX_CHANNELS));
+        let (line, history) = (Line::new(), OutputHistory::new(MAC_MOST));
         let counters = SendCounters::default();
         let cutter = Cutter {
             line: &line,
@@ -3403,6 +4054,15 @@ mod tests {
             }
             let gaps = p.tick_gaps();
             assert!(!gaps.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_card_taken_is_told_with_its_owner_where_the_card_knew_it() {
+        for pid in [Some(4242), Some(0), None] {
+            let shared = Shared::new(Capacity::default());
+            shared.note_stopped(Stopped::Busy { pid });
+            assert_eq!(shared.stopped(), Some(Stopped::Busy { pid }));
         }
     }
 }

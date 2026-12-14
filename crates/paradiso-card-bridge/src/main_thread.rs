@@ -25,6 +25,7 @@ use paradiso::proto::sdp::StreamInfo;
 use paradiso::receive_session::{ReceiveOptions, Timing};
 use paradiso::receiver::ReceiverStats;
 use paradiso::send_session::{default_group, session_id};
+use paradiso::sleep::{self, SleepCursor};
 
 use crate::line::{InputFeed, NO_INPUT};
 use crate::rt::{Capacity, Clock, LetGo, Outbox, Returned, ToEngine};
@@ -34,7 +35,7 @@ use crate::rules::{
 };
 use crate::state::{
     check_send, feed_map, send_outputs, BridgeError, ClockPolicy, FeedId, FeedSpec, SendId,
-    SendSpec, NO_CLOCK_FOR_SENDS,
+    SendSpec, Waiting,
 };
 use crate::Span;
 
@@ -347,6 +348,11 @@ pub enum Told {
         /// The feed's name.
         name: String,
     },
+    /// The card says this is wrong with it, in its words
+    /// ([`CardHost::trouble`](crate::CardHost::trouble)): told when it says
+    /// something other than what was shown, not again while it says the
+    /// same. The bridge runs on.
+    CardTrouble(String),
 }
 
 /// Where the sends are in being reopened under PTP.
@@ -486,8 +492,8 @@ pub(crate) struct HostSend {
     /// Its description while it is open (on the real-time thread, or on
     /// its way there); none while it waits for a clock.
     pub(crate) description: Option<StreamInfo>,
-    /// Why its latest open failed.
-    pub(crate) error: Option<String>,
+    /// Why it is not open, while it waits.
+    pub(crate) waiting: Option<Waiting>,
     /// After a failed open, not tried again before this local time.
     pub(crate) retry_ns: i64,
 }
@@ -519,8 +525,15 @@ pub(crate) struct Main<N: Network> {
     /// must fit.
     pub(crate) card_channels: (usize, usize),
     /// The model of this Mac's clock, while the card follows it
-    /// ([`CardClock::Mac`]): the host's sends are opened on it.
+    /// ([`CardClock::Mac`]): the host's sends are opened on it. It moves on
+    /// by each sleep of the machine, as the real-time thread's does.
     pub(crate) mac_model: Option<ClockModel>,
+    /// The process's record of the machine's sleeps, as this thread has
+    /// read it ([`paradiso::sleep`]).
+    sleeps: SleepCursor,
+    /// A sleep a test makes the next look find.
+    #[cfg(test)]
+    slept_for_test: Option<i64>,
     /// How far, in frames, a send's packets carry the card's output behind
     /// their frames on the card now ([`send_behind`](crate::rt::send_behind)
     /// of its output lag): what a send's primed packet is stamped by.
@@ -570,6 +583,9 @@ impl<N: Network> Main<N> {
             capacity,
             card_channels: (0, 0),
             mac_model: None,
+            sleeps: sleep::monitor().cursor(),
+            #[cfg(test)]
+            slept_for_test: None,
             send_behind: crate::rt::send_behind(0),
             sends: Vec::new(),
             withdrawing: Vec::new(),
@@ -638,6 +654,7 @@ impl<N: Network> Main<N> {
                 drop(send);
                 if let Some(at) = self.withdrawing.iter().position(|(was, _)| *was == slot) {
                     self.withdrawing.remove(at);
+                    self.relabel_withdrawn();
                 }
             }
             Returned::Sends(old) => {
@@ -646,6 +663,21 @@ impl<N: Network> Main<N> {
                 }
             }
             Returned::Feed(_) | Returned::Clock(_) => {}
+        }
+    }
+
+    /// A send held for a withdrawal that has ended waits for nothing but
+    /// the clock from now on (it opens at the next look if there is one).
+    fn relabel_withdrawn(&mut self) {
+        for slot in 0..self.sends.len() {
+            let Some(host) = &self.sends[slot] else {
+                continue;
+            };
+            let ended = matches!(host.waiting, Some(Waiting::Withdrawal { .. }))
+                && self.held_by(&host.spec).is_none();
+            if let (true, Some(host)) = (ended, &mut self.sends[slot]) {
+                host.waiting = Some(Waiting::Clock);
+            }
         }
     }
 
@@ -709,6 +741,10 @@ impl<N: Network> Main<N> {
         }
         for send in self.sends.iter_mut().flatten() {
             send.description = None;
+            // Each waits for PTP now, but one held for a withdrawal stays held.
+            if !matches!(send.waiting, Some(Waiting::Withdrawal { .. })) {
+                send.waiting = Some(Waiting::Clock);
+            }
         }
         self.clock = CardClock::Ptp;
         self.clock_owner = None;
@@ -796,12 +832,12 @@ impl<N: Network> Main<N> {
             match opened {
                 Ok((send, description)) => {
                     host.description = Some(description);
-                    host.error = None;
+                    host.waiting = None;
                     any = true;
                     self.hand_send(slot, send);
                 }
                 Err(error) => {
-                    host.error = Some(error.clone());
+                    host.waiting = Some(Waiting::Failed(error.clone()));
                     failed.push((host.id, host.spec.name.clone(), error));
                 }
             }
@@ -812,12 +848,33 @@ impl<N: Network> Main<N> {
     /// The clock a send opened now goes on: PTP's model while the card
     /// follows a locked PTP (and under it), this Mac's while it follows
     /// that; none while it waits for a clock or follows a stream's own.
-    fn send_clock(&self) -> Option<(bool, ClockModel)> {
+    fn send_clock(&mut self) -> Option<(bool, ClockModel)> {
+        self.follow_sleeps();
         match self.clock {
             CardClock::Ptp => self.net.ptp_model().map(|model| (true, model)),
             CardClock::Mac => self.mac_model.map(|model| (false, model)),
             CardClock::Waiting | CardClock::Stream => None,
         }
+    }
+
+    /// Moves this Mac's model on by any sleep of the machine not yet acted
+    /// on, as the real-time thread moves its own and the library's
+    /// free-running sends move theirs: a send opened after a sleep is cut
+    /// from the card as those opened before it are.
+    fn follow_sleeps(&mut self) {
+        #[cfg(test)]
+        let slept = self.slept_for_test.take().or_else(|| self.sleeps.check());
+        #[cfg(not(test))]
+        let slept = self.sleeps.check();
+        if let (Some(slept), Some(model)) = (slept, &mut self.mac_model) {
+            model.ptp_ref = model.ptp_ref.saturating_add(slept);
+        }
+    }
+
+    /// The next look at the clock finds that the machine slept `slept_ns`.
+    #[cfg(test)]
+    pub(crate) fn sleep_for_test(&mut self, slept_ns: i64) {
+        self.slept_for_test = Some(slept_ns);
     }
 
     /// Opens the host's sends that wait for a clock, once there is one (not
@@ -839,7 +896,7 @@ impl<N: Network> Main<N> {
             }
             if let Some(held) = self.held_by(&host.spec) {
                 if let Some(host) = &mut self.sends[slot] {
-                    host.error = Some(held);
+                    host.waiting = Some(held);
                 }
                 continue;
             }
@@ -850,11 +907,11 @@ impl<N: Network> Main<N> {
             match opened {
                 Ok((send, description)) => {
                     host.description = Some(description);
-                    host.error = None;
+                    host.waiting = None;
                     self.hand_send(slot, send);
                 }
                 Err(error) => {
-                    host.error = Some(error);
+                    host.waiting = Some(Waiting::Failed(error));
                     host.retry_ns = now + REOPEN_FIRST_WAIT_NS;
                 }
             }
@@ -1052,15 +1109,12 @@ impl<N: Network> Main<N> {
 
     /// The removed send not withdrawn yet that `spec` is the same stream
     /// as, if there is one: `spec` is not opened before it is withdrawn.
-    fn held_by(&self, spec: &SendSpec) -> Option<String> {
+    fn held_by(&self, spec: &SendSpec) -> Option<Waiting> {
         self.withdrawing
             .iter()
             .find(|(_, old)| self.same_stream(old, spec).is_some())
-            .map(|(_, old)| {
-                format!(
-                    "waiting for the removed send \"{}\" to be withdrawn",
-                    old.name
-                )
+            .map(|(_, old)| Waiting::Withdrawal {
+                of: old.name.clone(),
             })
     }
 
@@ -1087,15 +1141,15 @@ impl<N: Network> Main<N> {
             id: SendId(self.next_send),
             spec,
             description: None,
-            error: None,
+            waiting: None,
             retry_ns: i64::MIN,
         };
         if !self.net.has_ptp() && self.mac_model.is_none() {
             // No clock will come: kept, and said why.
-            host.error = Some(NO_CLOCK_FOR_SENDS.into());
+            host.waiting = Some(Waiting::NoClock);
         } else if let Some(held) = self.held_by(&host.spec) {
             // Opened by `Main::open_waiting_sends` once the other is withdrawn.
-            host.error = Some(held);
+            host.waiting = Some(held);
         } else if self.reopen == Reopen::No {
             if let Some((with_ptp, model)) = self.send_clock() {
                 let (send, description) = self
@@ -1105,6 +1159,10 @@ impl<N: Network> Main<N> {
                 host.description = Some(description);
                 self.hand_send(slot, send);
             }
+        }
+        if host.description.is_none() {
+            // Kept for a clock to come (none yet, or a takeover going on).
+            host.waiting.get_or_insert(Waiting::Clock);
         }
         self.next_send += 1;
         let id = host.id;
@@ -2208,6 +2266,31 @@ mod tests {
     }
 
     #[test]
+    fn after_a_sleep_a_send_is_opened_on_this_macs_clock_moved_on_by_it() {
+        let mac = ClockModel::fixed(5, 7);
+        let capacity = Capacity { feeds: 0, sends: 2 };
+        let mut b = host_bench(FakeNet::default(), CardClock::Mac, capacity);
+        b.main.mac_model = Some(mac);
+        b.main.add_send(send_of("Before", &[0, 1])).unwrap();
+        // The machine slept 3 s; the real-time thread's clock, and the
+        // free-running sends open, move on by it.
+        b.main.sleep_for_test(3_000_000_000);
+        b.main.add_send(send_of("After", &[2, 3])).unwrap();
+        let moved = ClockModel::fixed(5, 7 + 3_000_000_000);
+        assert_eq!(
+            b.main.net.send_opens,
+            [
+                ("Before".to_string(), false, mac),
+                ("After".to_string(), false, moved)
+            ]
+        );
+        assert_eq!(b.main.mac_model, Some(moved));
+        // Awake since: no more moves.
+        b.pass(T0);
+        assert_eq!(b.main.mac_model, Some(moved));
+    }
+
+    #[test]
     fn a_send_added_while_waiting_for_a_clock_opens_when_there_is_one() {
         let net = FakeNet {
             ptp: ptp(false, 0.0),
@@ -2407,9 +2490,12 @@ mod tests {
         );
         let a = b.main.sends[0].as_ref().unwrap();
         assert!(a.description.is_none());
-        assert_eq!(a.error.as_deref(), Some("no route to the group"));
+        assert_eq!(
+            a.waiting,
+            Some(Waiting::Failed("no route to the group".into()))
+        );
         let b_send = b.main.sends[1].as_ref().unwrap();
-        assert!(b_send.description.is_some() && b_send.error.is_none());
+        assert!(b_send.description.is_some() && b_send.waiting.is_none());
         // A alone is tried again, after the first wait, under PTP.
         let opens = b.main.net.send_opens.len();
         b.pass(T0 + SENDS_BACK_NS + REOPEN_FIRST_WAIT_NS - 1);
@@ -2421,9 +2507,129 @@ mod tests {
             [("A".to_string(), true, model())]
         );
         let a = b.main.sends[0].as_ref().unwrap();
-        assert!(a.description.is_some() && a.error.is_none());
+        assert!(a.description.is_some() && a.waiting.is_none());
         assert_eq!(b.main.reopen, Reopen::No);
         assert_eq!(b.main.take_told(), [Told::SendsReopened]);
+    }
+
+    #[test]
+    fn a_send_held_for_a_withdrawal_that_ends_with_no_clock_says_it_waits_for_the_clock() {
+        let net = FakeNet {
+            ptp: ptp(true, 1_000.0),
+            ..FakeNet::default()
+        };
+        let capacity = Capacity { feeds: 0, sends: 2 };
+        let mut b = host_bench(net, CardClock::Ptp, capacity);
+        let first = b.main.add_send(send_of("A", &[0, 1])).unwrap();
+        b.main.remove_send(first).unwrap();
+        // A of the same stream again: held until the first is withdrawn.
+        b.main.add_send(send_of("A", &[0, 1])).unwrap();
+        let waiting = |b: &Bench| {
+            b.main
+                .sends
+                .iter()
+                .flatten()
+                .next()
+                .unwrap()
+                .waiting
+                .clone()
+        };
+        assert_eq!(waiting(&b), Some(Waiting::Withdrawal { of: "A".into() }));
+        // The lock is lost; then the first send comes back and is withdrawn.
+        b.main.net.ptp = ptp(false, 0.0);
+        b.pass(T0);
+        assert_eq!(waiting(&b), Some(Waiting::Withdrawal { of: "A".into() }));
+        let handed_back = Returned::Send {
+            slot: 0,
+            send: FakeSend {
+                left_announced: Rc::default(),
+                withdrawn: Rc::default(),
+                primed: false,
+            },
+            why: LetGo::Removed,
+        };
+        b.back.send(handed_back).unwrap();
+        b.pass(T0 + S);
+        // Nothing holds it now but the clock.
+        assert_eq!(waiting(&b), Some(Waiting::Clock));
+        // Locked again: it opens.
+        b.main.net.ptp = ptp(true, 1_000.0);
+        b.pass(T0 + 2 * S);
+        assert_eq!(waiting(&b), None);
+    }
+
+    #[test]
+    fn a_send_not_open_always_says_why_through_a_lock_a_loss_and_a_relock() {
+        // Every send: open exactly when it says no reason to wait.
+        let said = |b: &Bench| {
+            for send in b.main.sends.iter().flatten() {
+                assert_eq!(
+                    send.description.is_some(),
+                    send.waiting.is_none(),
+                    "{:?}",
+                    send.waiting
+                );
+            }
+            b.main.sends[0].as_ref().unwrap().waiting.clone()
+        };
+        // No clock yet (PTP not locked): A waits for it.
+        let net = FakeNet {
+            ptp: ptp(false, 0.0),
+            ..FakeNet::default()
+        };
+        let capacity = Capacity { feeds: 0, sends: 1 };
+        let mut b = host_bench(net, CardClock::Waiting, capacity);
+        b.main.add_send(send_of("A", &[0, 1])).unwrap();
+        assert_eq!(said(&b), Some(Waiting::Clock));
+        b.pass(T0);
+        assert_eq!(said(&b), Some(Waiting::Clock));
+        // PTP locks steadily and takes the card: A opens under it.
+        b.main.net.ptp = ptp(true, 1_000.0);
+        for s in 1..=5 {
+            b.pass(T0 + s * S);
+            said(&b);
+        }
+        assert_eq!(said(&b), None);
+        // The lock is lost: the card holds its model, A stays open.
+        b.main.net.ptp = ptp(false, 0.0);
+        for s in 6..=8 {
+            b.pass(T0 + s * S);
+            said(&b);
+        }
+        assert_eq!(said(&b), None);
+        // And locks again: nothing to take over, A still open.
+        b.main.net.ptp = ptp(true, 1_000.0);
+        for s in 9..=13 {
+            b.pass(T0 + s * S);
+            said(&b);
+        }
+        assert_eq!(said(&b), None);
+
+        // On this Mac's clock first: A open; PTP takes over and A waits for
+        // it while the old send is withdrawn, then opens under it.
+        let net = FakeNet {
+            ptp: ptp(false, 0.0),
+            ..FakeNet::default()
+        };
+        let mut b = host_bench(net, CardClock::Mac, capacity);
+        b.main.mac_model = Some(ClockModel::fixed(5, 7));
+        b.main.add_send(send_of("A", &[0, 1])).unwrap();
+        assert_eq!(said(&b), None);
+        b.main.net.ptp = ptp(true, 1_000.0);
+        for s in 1..=5 {
+            b.pass(T0 + s * S);
+        }
+        assert!(matches!(b.main.reopen, Reopen::Withdrawing { .. }));
+        assert_eq!(said(&b), Some(Waiting::Clock));
+        let withdrawn = Rc::new(Cell::new(false));
+        b.back
+            .try_send(superseded(old_send(&withdrawn)))
+            .ok()
+            .unwrap();
+        b.back.try_send(Returned::Sends(Vec::new())).ok().unwrap();
+        b.pass(T0 + 6 * S);
+        assert!(withdrawn.get());
+        assert_eq!(said(&b), None);
     }
 
     #[test]
@@ -2434,15 +2640,15 @@ mod tests {
         let id = b.main.add_send(send_of("A", &[0, 1])).unwrap();
         let send = b.main.sends[0].as_ref().unwrap();
         assert_eq!(send.id, id);
-        assert_eq!(send.error.as_deref(), Some(NO_CLOCK_FOR_SENDS));
+        assert_eq!(send.waiting, Some(Waiting::NoClock));
         for s in 0..3 {
             b.pass(T0 + s * S);
         }
         assert!(b.sent().is_empty());
         assert!(b.main.net.send_opens.is_empty());
         assert_eq!(
-            b.main.sends[0].as_ref().unwrap().error.as_deref(),
-            Some(NO_CLOCK_FOR_SENDS)
+            b.main.sends[0].as_ref().unwrap().waiting,
+            Some(Waiting::NoClock)
         );
     }
 
@@ -3016,15 +3222,12 @@ mod tests {
                 .iter()
                 .flatten()
                 .find(|send| send.id == id)
-                .map(|send| (send.description.is_some(), send.error.clone()))
+                .map(|send| (send.description.is_some(), send.waiting.clone()))
                 .unwrap()
         };
         assert_eq!(
             host(&b, again),
-            (
-                false,
-                Some("waiting for the removed send \"A\" to be withdrawn".into())
-            )
+            (false, Some(Waiting::Withdrawal { of: "A".into() }))
         );
         // Another stream opens at once meanwhile.
         let other = b.main.add_send(send_of("B", &[2, 3])).unwrap();

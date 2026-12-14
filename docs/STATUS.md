@@ -3,7 +3,7 @@
 Kept by the project manager session (the Linux laptop). Every session
 working on any of the three repositories reads this first and says here,
 through a pull request, what it has in flight. Last updated 2026-12-14
-(at main e5ae822).
+(at main b712b3c).
 
 ## Who owns what
 
@@ -35,19 +35,18 @@ through a pull request, what it has in flight. Last updated 2026-12-14
 
 ## In flight
 
-What git shows at `e5ae822` (main after pull request #32), with the open
+What git shows at `b712b3c` (main after pull request #33), with the open
 pull requests and issues. The repository was recreated; its pull
 requests are numbered from #1 again, and the numbers #38 to #46 in older
 notes are those of the repository before. Every branch on the remote but
-`card-host` (#20) and `docs-beta` (#33) is merged into main.
+`card-host` (#20) is merged into main.
 
 | Repository | Branch or pull request | What | State |
 |---|---|---|---|
-| Paradiso | #20 `card-host` (draft) | `paradiso-card-bridge`: the card through a trait (`CardHost`), for a Linux card | open; 20 commits not in main; waits on runs on the Mac |
+| Paradiso | #20 `card-host` (draft) | `paradiso-card-bridge`: the card through a trait (`CardHost`), for a Linux card | open (draft); reviewed and run on a Mac at 0166e44, then main (b712b3c) merged into it; 21 commits not in main |
 | Paradiso | issue #25 | Windows support (tracking) | open; planned, not yet supported |
 | Paradiso | issue #26 | card bridge: the first pass after a clock relock is slow with many sends | open |
 | Paradiso | `linux-card` (local worktree) | `paradiso card` on Linux | not on the remote; 2 commits (the pure parts) |
-| Paradiso | #33 `docs-beta` | the beta's documentation gates: this file, the README's platforms and sound-card track, `docs/HELP-WANTED.md`, `docs/TROUBLESHOOTING.md`, issue forms | open, in review |
 | Cielo | unknown | | not read from this repository |
 | Primo Mobile | unknown | | not read from this repository |
 
@@ -55,7 +54,10 @@ Merged since the last update of this table: release machinery (#29),
 Windows groundwork (#28: a CI job that builds, lints and unit-tests for
 Windows, not required; never run on a Windows machine), a bench test
 flake (#30), hostile input (#31, with `docs/robustness.md`), and PTP make
-before break with unambiguous stream names (#32). The 8-hour receive of
+before break with unambiguous stream names (#32), and the beta's
+documentation gates (#33: this file, the README's platforms and
+sound-card track, `docs/HELP-WANTED.md`, `docs/TROUBLESHOOTING.md`,
+issue forms). The 8-hour receive of
 the hardware sender on Linux has finished: 0 lost, 0 late, PTP locked
 throughout (`docs/hardware-testing.md`, check 2.5).
 

@@ -7,7 +7,7 @@
 //! card following the network's clock.
 //!
 //! The bridge between the card and the network is the library's
-//! (`paradiso_card_bridge::Bridge`); this is the command around it:
+//! (`paradiso_card_bridge::MacBridge`); this is the command around it:
 //! the mapping, the card's size, the browser that finds the streams, the
 //! words, and the status line each second.
 
@@ -27,8 +27,8 @@ use crate::card_report::{
 };
 use crate::mapping::{self, Mapping, ReceiveMap, SendMap};
 use paradiso_card_bridge::{
-    least_delay, Bridge, BridgeConfig, BridgeError, Capacity, CardClock, Event, FeedSpec, SendId,
-    SendSpec, Told,
+    BridgeConfig, BridgeError, Capacity, CardClock, ClockPolicy, Event, FeedSpec, MacBridge,
+    SendId, SendSpec, Told,
 };
 
 /// What the command was given.
@@ -61,10 +61,15 @@ fn ptp_unless_free_run(error: Option<&str>, free_run: bool) -> Result<Option<Str
 }
 
 /// What to say when `--link-offset-ms` asks for less than the Mac card's
-/// least delay ([`least_delay`] of its input lead: 240 frames, 5 ms), which
+/// least delay (its input lead and two packets: 240 frames, 5 ms), which
 /// receives are then read at.
 fn link_offset_raised(ms: f64) -> Option<String> {
-    let least = least_delay(DEFAULT_INPUT_LEAD as u32);
+    // A copy of the bridge's own least delay (`least_delay` in
+    // paradiso-card-bridge's rt.rs, not public): the card's input lead,
+    // which only the card's real-time side knows, plus two packets. The
+    // bridge's test `the_macs_card_reads_receives_at_least_240_frames_behind`
+    // (its mac.rs) pins the same 240 frames as this file's test.
+    let least = (DEFAULT_INPUT_LEAD as u32).saturating_add(96);
     let frames = (ms * 48.0).round() as u32;
     (frames < least).then(|| {
         format!(
@@ -100,7 +105,10 @@ fn owned_words(pid: u32, name: Option<&str>) -> String {
 fn bridge_words(error: BridgeError) -> String {
     match error {
         BridgeError::NotInstalled => AttachError::NotInstalled.to_string(),
-        BridgeError::Owned { pid, .. } => owned_words(pid, process_name(pid).as_deref()),
+        BridgeError::Owned { pid: Some(pid), .. } => owned_words(pid, process_name(pid).as_deref()),
+        BridgeError::Owned { pid: None, .. } => {
+            "Another program is using the Paradiso sound card.".to_string()
+        }
         BridgeError::Card(text)
         | BridgeError::Ptp(text)
         | BridgeError::Send(text)
@@ -142,8 +150,17 @@ fn checked_mapping(text: Option<&str>, args: &CardArgs) -> crate::Result<Mapping
         feed_spec(receive).check().map_err(bridge_words)?;
     }
     if let Some(ms) = args.link_offset_ms {
-        if !(ms.is_finite() && (0.0..=1000.0).contains(&ms)) {
-            return Err("--link-offset-ms takes 0 to 1000".into());
+        // As the bridge will check it (`BridgeConfig::check`), before the
+        // card is owned.
+        let mut offset =
+            BridgeConfig::new(Ipv4Addr::UNSPECIFIED, ClockPolicy::Mac, Capacity::default());
+        offset.link_offset_ms = Some(ms);
+        if offset.check().is_err() {
+            return Err(format!(
+                "--link-offset-ms takes 0 to {}",
+                BridgeConfig::MOST_LINK_OFFSET_MS
+            )
+            .into());
         }
         if let Some(note) = link_offset_raised(ms) {
             eprintln!("{note}");
@@ -159,7 +176,7 @@ pub fn run(
     args: CardArgs,
 ) -> crate::Result<()> {
     let mapping = read_mapping(&args)?;
-    let mut owned = Bridge::own().map_err(bridge_words)?;
+    let mut owned = MacBridge::own().map_err(bridge_words)?;
     // Sized as the mapping asks; the heartbeat is kept up by each call.
     let (inputs, outputs) = owned.channels();
     let want = mapping.card_size((inputs as u32, outputs as u32));
@@ -186,7 +203,8 @@ pub fn run(
         !mapping.sends.is_empty(),
         options.grandmaster.then_some(options.priority1),
     );
-    let capacity = Capacity::new(mapping.receives.len(), mapping.sends.len());
+    let capacity =
+        Capacity::new(mapping.receives.len(), mapping.sends.len()).map_err(bridge_words)?;
     let mut config = BridgeConfig::new(interface, clocked.policy, capacity);
     config.domain = options.domain;
     config.clock_id = options.identity.map(|identity| identity.0);
@@ -277,7 +295,7 @@ fn feed_spec(receive: &ReceiveMap) -> FeedSpec {
 /// Adds the mapping's sends and receives to the bridge, then prints what
 /// it tells and the status line each second until stopped.
 fn bridge_run(
-    bridge: &Bridge,
+    bridge: &MacBridge,
     interface: Ipv4Addr,
     lookup: &Lookup,
     mapping: &Mapping,
@@ -297,9 +315,8 @@ fn bridge_run(
             .push(Named::new(id, map.name.clone(), map.channels));
     }
     if bridge.started_on() == CardClock::Ptp && !mapping.sends.is_empty() {
-        let jitter = bridge.ptp_status().map(|s| s.follower.jitter_ns);
-        if let Some(note) = jitter.and_then(noisy_sends_note) {
-            eprintln!("{note}");
+        if let Some(jitter) = bridge.noisy_ptp_jitter_ns() {
+            eprintln!("{}", noisy_sends_note(jitter));
         }
     }
     let mut browser = match mapping.receives.is_empty() {
@@ -323,7 +340,7 @@ fn bridge_run(
 /// Prints what the bridge told since last asked, in order; the stream it
 /// stopped for, if it did. A send opened again under PTP is printed just
 /// before the reopen is told of (reopened, or failed), where it came.
-fn say_events(bridge: &Bridge, streams: &Streams, said: &mut HashSet<SendId>) -> Option<String> {
+fn say_events(bridge: &MacBridge, streams: &Streams, said: &mut HashSet<SendId>) -> Option<String> {
     for event in bridge.events() {
         let told = match event {
             Event::Told(told) => told,
@@ -352,7 +369,7 @@ fn say_events(bridge: &Bridge, streams: &Streams, said: &mut HashSet<SendId>) ->
 }
 
 fn main_loop(
-    bridge: &Bridge,
+    bridge: &MacBridge,
     mut browser: Option<&mut paradiso::browse::Browser>,
     streams: &mut Streams,
     args: &CardArgs,
@@ -444,7 +461,7 @@ mod tests {
             )
         };
         // The bridge's own checks of a send, with nothing but the mapping
-        // (read before `Bridge::own`, so the card is not touched).
+        // (read before `MacBridge::own`, so the card is not touched).
         let refused = checked_mapping(Some(&mapping("port = 0")), &args).unwrap_err();
         assert_eq!(refused.to_string(), "send \"Program\" has port 0");
         let refused =
@@ -454,6 +471,33 @@ mod tests {
             "send \"Program\" has destination 192.0.2.7, not an IPv4 multicast address"
         );
         assert!(checked_mapping(Some(&mapping("port = 5004")), &args).is_ok());
+    }
+
+    #[test]
+    fn a_link_offset_the_bridge_would_refuse_is_refused_in_the_commands_words() {
+        let args = |ms: f64| CardArgs {
+            file: None,
+            receives: vec!["Stage@1-2".into()],
+            sends: Vec::new(),
+            inputs: None,
+            outputs: None,
+            free_run: false,
+            stream_clock: false,
+            hold_delay: false,
+            link_offset_ms: Some(ms),
+            seconds: None,
+        };
+        for ms in [500.5, 1000.0, -1.0, f64::NAN] {
+            let refused = checked_mapping(None, &args(ms)).unwrap_err();
+            assert_eq!(
+                refused.to_string(),
+                "--link-offset-ms takes 0 to 500",
+                "{ms}"
+            );
+        }
+        for ms in [5.0, 500.0] {
+            assert!(checked_mapping(None, &args(ms)).is_ok(), "{ms}");
+        }
     }
 
     #[test]
@@ -517,7 +561,7 @@ mod tests {
         let stopped = |why, failed| bridge_words(BridgeError::stopped(why, failed));
         assert_eq!(stopped(None, None), "the bridge has stopped");
         assert_eq!(
-            stopped(Some(Stopped::Busy(4242)), None),
+            stopped(Some(Stopped::busy(Some(4242))), None),
             "the bridge has stopped"
         );
         assert_eq!(
@@ -552,6 +596,19 @@ mod tests {
             "Another program (process 4242) is using the Paradiso sound card."
         );
         assert_eq!(owned_words(4242, None), other);
+        // A card taken (also during a resize before start: the bridge gives
+        // it as Owned) is told with the owner, and the hint where it is the
+        // Cielo engine (above); this test's own process is not.
+        let me = std::process::id();
+        assert_eq!(
+            bridge_words(BridgeError::owned(Some(me))),
+            format!("Another program (process {me}) is using the Paradiso sound card.")
+        );
+        // A card that cannot name the process: none named.
+        assert_eq!(
+            bridge_words(BridgeError::owned(None)),
+            "Another program is using the Paradiso sound card."
+        );
         let cielo = owned_words(4242, Some("cielo"));
         assert!(cielo.starts_with(&other), "{cielo}");
         assert!(
