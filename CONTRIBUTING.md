@@ -30,6 +30,35 @@ Do not copy code from other AES67, RAVENNA or Dante implementations, and do
 not paste text from the standards. Describe behaviour in your own words and
 say where you learned it.
 
+## Security
+
+Report a vulnerability privately, as [SECURITY.md](SECURITY.md) says, not
+in a public issue or pull request.
+
+## No private network detail
+
+Nothing tracked may hold your network's addresses, host names, MAC
+addresses or PTP clock identities, your home folder's path or a mail
+address. In examples and tests use the documentation ranges
+(192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24), the protocol's own
+multicast groups, and obviously synthetic MACs and clock identities
+(`00-11-22-33-44-55`, `02-00-00-FF-FE-00-00-01`). `scripts/privacy-scan.sh`
+checks the tracked files and every packaged crate, in CI too; what it
+finds that is not private goes in `scripts/privacy-allowlist.txt` with a
+reason.
+
+## Semver checks
+
+`scripts/semver-report.sh` runs `cargo semver-checks` on each published
+library crate against its latest version on crates.io. While the crates
+are alpha, any release may break their API, so the CI job "Semver report
+(not blocking in alpha)" only reports: its findings are warnings, and a
+break it finds must be marked "Breaking" in the README's change list.
+At the first beta, the job runs the script with `--blocking`, limited to
+the crates frozen at beta, is renamed, and becomes a required check: a
+breaking change to it then needs a new major (or, before 1.0, minor)
+version. How releases are made: [docs/RELEASING.md](docs/RELEASING.md).
+
 ## Before you open a pull request
 
     cargo fmt --check -p paradiso-dns -p paradiso-proto -p paradiso -p paradiso-audio -p paradiso-cli -p paradiso-card-bridge -p paradiso-bench
@@ -47,6 +76,51 @@ On macOS, also the sound card's own workspace:
     cd macos-driver
     cargo clippy --workspace --all-targets -- -D warnings
     cargo test --workspace
+
+The lints and tests behind the test hooks, as the Linux job runs them:
+
+    cargo clippy -p paradiso --all-targets --features test-hooks -- -D warnings
+    cargo clippy -p paradiso-dns --all-targets --features test-hooks -- -D warnings
+    cargo clippy -p paradiso-audio --all-targets --features test-hooks -- -D warnings
+    cargo clippy -p paradiso-bench --all-targets --features test-hooks -- -D warnings
+    PARADISO_TEST_INTERFACE=127.0.0.1 cargo test -p paradiso-audio --features test-hooks --test restart --test no_alloc
+    PARADISO_TEST_INTERFACE=127.0.0.1 cargo test -p paradiso --features test-hooks --test interface_away
+
+Then PTP and multicast DNS between processes, on loopback only (high
+ports, groups of the tests' own, multicast time to live 0), about three
+minutes: the commands of the Linux job's step "PTP between two processes,
+on loopback" in `.github/workflows/ci.yml`, with `PARADISO_PTP_TESTS=1` and
+`PARADISO_MDNS_TESTS=1` set so that they fail, not skip, where loopback
+multicast does not work. And `paradiso-dns` with no standard library:
+
+    rustup target add thumbv7em-none-eabihf
+    cargo build -p paradiso-dns --target thumbv7em-none-eabihf
+
+The docs, with warnings as errors:
+
+    RUSTDOCFLAGS="-D warnings" cargo doc -p paradiso --no-deps
+    RUSTDOCFLAGS="-D warnings" cargo doc -p paradiso-dns --no-deps --features std
+
+The release checks, each a job of its own in CI:
+
+    scripts/test-privacy-scan.sh     # the scan's own tests
+    scripts/privacy-scan.sh          # tracked files and packaged crates
+    scripts/check-mpl-notice.sh      # the MPL notice in every source file
+    cargo +1.88 check --workspace --all-targets --all-features      # MSRV (on a Mac, without --all-features)
+    cargo +1.85 check -p paradiso-dns --all-targets --all-features  # paradiso-dns's MSRV
+    cargo deny check                 # advisories, licences, bans, sources
+    cargo deny --manifest-path macos-driver/Cargo.toml check --config deny.toml
+    scripts/semver-report.sh         # breaking changes against crates.io (a report)
+
+The MSRV is `rust-version` in the workspace's `Cargo.toml` (1.88), and
+paradiso-dns's own (1.85); `rustup toolchain install 1.88 1.85` first.
+CI installs `cargo-deny` and `cargo-semver-checks` at pinned versions;
+the same versions locally:
+
+    cargo install --locked cargo-deny@0.22.3 cargo-semver-checks@0.52.0
+
+A new dependency must be under a licence in `deny.toml`'s list; a new
+licence is added there only after it is read, and never a GPL.
 
 The tests that send multicast run on the loopback interface; to run them on
 a real one, set `PARADISO_TEST_INTERFACE` to its IPv4 address (see
