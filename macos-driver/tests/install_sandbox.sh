@@ -576,6 +576,125 @@ SIGTRAPS="$(/usr/bin/grep -E "^trap '[^']+' (INT|TERM|HUP|PIPE)\$" "$INSTALL" ||
 check "k5 there are signal traps for INT, TERM, HUP and PIPE" sh -c '[ "$(printf "%s\n" "$1" | /usr/bin/wc -l | /usr/bin/tr -d " ")" -eq 4 ]' - "$SIGTRAPS"
 check "k5 every signal trap begins by ignoring the signals" sh -c '! printf "%s\n" "$1" | /usr/bin/grep -v "^trap .trap \"\" INT TERM HUP PIPE; exit [0-9]*. [A-Z]*\$" >/dev/null' - "$SIGTRAPS"
 
+echo "== m: the put-back file, the put-back command's signals, the checkout's owner"
+PBF=Paradiso.driver.put-back.sh
+# 1. An install that leaves a saved copy writes the put-back command to a
+# file beside it and prints the short command that runs it.
+new_sandbox m1 - B C
+run_install
+check "m1 install over B: exit 0" ok
+check "m1 the put-back file is written" [ -f "$P/$PBF" ]
+check "m1 the put-back file has mode 644" sh -c '[ "$(/usr/bin/stat -f %Lp "$1")" = 644 ]' - "$P/$PBF"
+check "m1 prints the short command" said "  sudo /bin/sh $P/$PBF"
+check "m1 does not print the long command" sh -c '! /usr/bin/grep -F -e "/bin/sh -c" "$1" >/dev/null' - "$S/out"
+check "m1 no staging file is left" absent "$P/.$PBF.new"
+RC=0
+/bin/sh "$P/$PBF" >"$S/out" 2>&1 || RC=$?
+check "m1 running the file: succeeds" ok
+check "m1 running the file: the driver is B again" is "$P/HAL/Paradiso.driver" B
+check "m1 running the file: no leftovers" sh -c '[ ! -e "$1/.Paradiso.driver.putback" ] && [ ! -e "$1/.Paradiso.driver.old" ]' - "$P"
+# 2. No saved copy: no file, no command.
+new_sandbox m2 - - C
+run_install
+check "m2 clean install: exit 0" ok
+check "m2 clean install: no put-back file" absent "$P/$PBF"
+check "m2 clean install: no put-back command printed" sh -c '! /usr/bin/grep -F -e "put it back" "$1" >/dev/null' - "$S/out"
+# 3. A symbolic link where the file goes: refused, nothing changed.
+new_sandbox m3 A B C
+/bin/ln -s /tmp/elsewhere "$P/$PBF"
+run_install
+check "m3 a symbolic link at the put-back file: refused" failed
+check "m3 a symbolic link at the put-back file: says so" said "$P/$PBF is a symbolic link"
+check "m3 a symbolic link at the put-back file: installed is still B" is "$P/HAL/Paradiso.driver" B
+check "m3 a symbolic link at the put-back file: saved is still A" is "$P/Paradiso.driver.previous" A
+new_sandbox m3-staging A B C
+/bin/ln -s /tmp/elsewhere "$P/.$PBF.new"
+run_install
+check "m3 a symbolic link at the file's staging name: refused" failed
+check "m3 a symbolic link at the file's staging name: installed is still B" is "$P/HAL/Paradiso.driver" B
+# 4. A file an earlier install left is replaced whole.
+new_sandbox m4 - B C
+printf 'echo stale\n' >"$P/$PBF"
+run_install
+check "m4 a stale put-back file: exit 0" ok
+check "m4 a stale put-back file: replaced by the command" sh -c '/usr/bin/grep -F -e "put-back refused" "$1" >/dev/null && ! /usr/bin/grep -F -e "echo stale" "$1" >/dev/null' - "$P/$PBF"
+# 5. A folder where the file goes: the long command is printed instead.
+new_sandbox m5 - B C
+/bin/mkdir "$P/$PBF"
+run_install
+check "m5 a folder at the put-back file: the install still succeeds" ok
+check "m5 a folder at the put-back file: prints the long command" said "sudo /bin/sh -c '"
+check "m5 a folder at the put-back file: the folder is left alone" [ -d "$P/$PBF" ]
+check "m5 a folder at the put-back file: no staging file is left" absent "$P/.$PBF.new"
+# 6. Stopped after the swap: the trap writes the file and gives the short
+# command.
+new_sandbox m6 A B C
+run_install PARADISO_TEST_STOP=swapped
+check "m6 stopped after the swap: gives the short command" said "  sudo /bin/sh $P/$PBF"
+check "m6 stopped after the swap: the file is there" [ -f "$P/$PBF" ]
+# 7. Static: the put-back command ignores the signals before its two
+# renames, so none can stop it between them.
+check "m7 the put-back command ignores INT, TERM, HUP and PIPE before its renames" sh -c '/usr/bin/grep -F -e "trap \\\"\\\" INT TERM HUP PIPE; if [ -e \$DRIVER ] && ! /bin/mv \$DRIVER \$OLD" "$1" >/dev/null' - "$INSTALL"
+# 8. A run as root through sudo installs only from a checkout owned by the
+# user who ran sudo, or by root (PARADISO_TEST_ONLY=owner-ok; the seam
+# cannot be root, so this is the judging function only).
+owner_ok() { # OWNER-UID SUDO-UID EXPECTED
+    new_sandbox "m8-owner-$1-$2" - - -
+    run_install PARADISO_TEST_ONLY=owner-ok PARADISO_TEST_OWNERS="$1 $2"
+    if [ "$3" = refuse ]; then
+        check "m8 checkout owned by uid $1, sudo by uid $2: refused" failed
+        check "m8 checkout owned by uid $1, sudo by uid $2: says who owns it" said "is owned by uid $1, not by the user who ran sudo (uid $2) or by root"
+    else
+        check "m8 checkout owned by uid $1, sudo by uid $2: accepted" ok
+    fi
+}
+owner_ok 501 501 accept
+owner_ok 0 501 accept
+owner_ok 502 501 refuse
+owner_ok 501 502 refuse
+owner_ok x 501 refuse
+
+# The same judgement on real folders (PARADISO_TEST_ONLY=checkout-ok on
+# PARADISO_TEST_DIR, the user who ran sudo being PARADISO_TEST_EXPECT_UID):
+# owner, group and other write, and access list.
+ME="$(/usr/bin/id -u)"
+checkout_ok() { # DIR SUDO-UID
+    run_install PARADISO_TEST_ONLY=checkout-ok PARADISO_TEST_DIR="$1" PARADISO_TEST_EXPECT_UID="$2"
+}
+new_sandbox m9 - - -
+/bin/mkdir "$S/co"
+checkout_ok "$S/co" "$ME"
+check "m9 a folder of the user who ran sudo, mode 755: accepted" ok
+checkout_ok "$S/co" $((ME + 1))
+check "m9 a folder of another user: refused" failed
+check "m9 a folder of another user: says who owns it" said "is owned by uid $ME, not by the user who ran sudo (uid $((ME + 1))) or by root"
+/bin/chmod 775 "$S/co"
+checkout_ok "$S/co" "$ME"
+check "m9 a folder its group can write: refused" failed
+check "m9 a folder its group can write: says so" said "can be written by its group or by everyone"
+/bin/chmod 757 "$S/co"
+checkout_ok "$S/co" "$ME"
+check "m9 a folder everyone can write: refused" failed
+/bin/chmod 755 "$S/co"
+/bin/chmod +a "everyone allow add_file,delete_child" "$S/co"
+checkout_ok "$S/co" "$ME"
+check "m9 a folder with an access list: refused" failed
+check "m9 a folder with an access list: says so" said "has an access list"
+/bin/chmod -N "$S/co"
+checkout_ok "$S/co" "$ME"
+check "m9 the access list removed: accepted" ok
+checkout_ok "$S/missing" "$ME"
+check "m9 a path that is not there: refused" failed
+check "m9 a path that is not there: says it could not be read" said "could not read the owner and mode of $S/missing"
+# The script's own folder is the real one, not a symbolic link to it.
+/bin/ln -s "$D" "$S/linked"
+RC=0
+/usr/bin/env PARADISO_TEST_ONLY=here /bin/sh "$S/linked/install.sh" --sandbox "$S" >"$S/out" 2>&1 || RC=$?
+check "m9 run through a symbolic link: the script's folder is the real one" sh -c '[ "$(/bin/cat "$1")" = "$(cd "$2" && pwd -P)" ]' - "$S/out" "$D"
+# The file m1 wrote holds the trap before the renames (the real body).
+check "m7 the written put-back file ignores the signals before its renames" sh -c '/usr/bin/grep -F -e "trap \"\" INT TERM HUP PIPE; if [ -e " "$1" >/dev/null' - "$BASE/m1/Plug-Ins/$PBF"
+check "m7 the written put-back file's last message cannot fail it" sh -c '/usr/bin/tail -n 1 "$1" | /usr/bin/grep -e "\" || true\$" >/dev/null' - "$BASE/m1/Plug-Ins/$PBF"
+
 echo
 if [ "$FAILS" -ne 0 ]; then
     echo "$FAILS check(s) FAILED"
