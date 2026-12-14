@@ -278,3 +278,26 @@ jobs:
       # the list are not met there; that is not a warning worth reading.
       - name: macos-driver's workspace
         run: cargo deny --manifest-path macos-driver/Cargo.toml --config deny.toml --locked check -A license-not-encountered
+
+  # cargo-semver-checks against the last version of each published library
+  # crate on crates.io (scripts/semver-report.sh says which and why).
+  # NOT BLOCKING while the crates are alpha: its findings are warnings in
+  # the run's summary and the job passes. At beta it runs with --blocking
+  # for the frozen crates (see CONTRIBUTING.md, "Semver checks").
+  semver:
+    name: Semver report (not blocking in alpha)
+    runs-on: ubuntu-latest
+    # Fedora, for the ALSA headers paradiso-audio's cpal builds against.
+    container: fedora:latest
+    steps:
+      - name: Packages
+        run: dnf install -y --setopt=install_weak_deps=False git curl gcc pkgconf-pkg-config alsa-lib-devel
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: cargo-semver-checks 0.52.0
+        run: cargo install --locked cargo-semver-checks@0.52.0
+      - name: Breaking changes against crates.io (a report)
+        run: scripts/semver-report.sh
