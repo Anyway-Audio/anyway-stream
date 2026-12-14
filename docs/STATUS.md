@@ -261,9 +261,20 @@ a second). macOS: nothing of `paradiso::sleep` has run on a Mac.
   after the sleep was noticed if none came; a sleep being recorded holds
   a send's packet and a PTP message for that call; `paradiso receive`'s
   `Done:` line gives audio received and the run apart.
+- Review round: gone only after two looks in a row miss the address
+  (`link::CONFIRM_NS`, `MISSES_FOR_GONE`), nothing left on gone; a send
+  away only after two sends in a row fail as gone; `LinkChange` is
+  `non_exhaustive`; `Membership::join_failed`, `join_failure` and
+  `link::join_error_text` (`ENOBUFS` named with its likely cause); the
+  receive's wait for a sleep being recorded is bounded (64 yields), the
+  packet then not timed.
 - Needs hardware: an adapter pulled and put back on Linux and on a Mac
   (memberships dropped, the errors sends give, the address list); a cable
-  pulled with the address kept is not seen as the interface going away.
+  pulled with the address kept is not seen as the interface going away;
+  memberships a Linux socket may keep for an unplugged adapter's old
+  interface index, which over many plug cycles could reach
+  `igmp_max_memberships` (a join then fails with `ENOBUFS`); PTP carries
+  its fit through an outage until the master is lost (6 s).
 - `paradiso-bench` counts packets missed while its interface was away as
   lost (for a bench of the network that is the network's loss); its
   protocol is unchanged.

@@ -148,16 +148,22 @@ meaning):
   SAP group of its description watch and of `Browser`, a `PtpService`'s
   two ports) looks at most once a second whether the interface's address
   is still the machine's (`link::interface_present`, the system's address
-  list); gone, the group is left, and back, joined again
-  (`link::Membership`, `LinkWatch`). A receive meanwhile holds playback
+  list); it is said gone only when two looks in a row miss it, the second
+  a quarter second after the first (`link::CONFIRM_NS`), and nothing is
+  left then (the system left with the interface; a look that was wrong
+  leaves the stream playing); back, the group is left and joined again
+  (`link::Membership`, `LinkWatch`). A join again that fails makes the
+  receive's health `Failing` with why (`Membership::join_failure`), and
+  is tried again a second later. A receive meanwhile holds playback
   with silence of its own cause (`SilenceCause::InterfaceAway`,
   `OpenSilence::away`, `Playout::deliver_away`, `MediaAnchor::away`,
   `AnchorWriter::set_away`), counts the gap as `ReceiveCounts::away`
   (`Receiver::note_away`; not lost, not slept), and says
   `ReceiveEvent::InterfaceGone` and `InterfaceBack`. A send learns of it
-  from its sends failing as from a vanished interface (`link::is_gone`:
-  `ENETDOWN`, `ENETUNREACH`, `EADDRNOTAVAIL`, `ENODEV`, `ENXIO`,
-  `EHOSTUNREACH`): it keeps its time, holds its packets
+  from its sends failing as from a vanished interface, two in a row at
+  least (`link::is_gone`: `ENETDOWN`, `ENETUNREACH`, `EADDRNOTAVAIL`,
+  `ENODEV`, `ENXIO`, `EHOSTUNREACH`; one alone is a failed packet): it
+  keeps its time, holds its packets
   (`SendSession::interface_away`, `away_packets`, `away_times`) and,
   once a send goes out again, announces the stream again from the start
   of its schedule. `PtpService::interface_away` and `interface_rejoins`.
@@ -737,6 +743,15 @@ within about a second; PTP and SAP rejoin their groups the same way. A
 send holds its packets, keeping the stream's time, says so, and
 announces the stream again once it can send. Tested on loopback with a
 faked loss only (see `paradiso::link` for what that cannot prove).
+Until the interface is seen gone (two looks, up to about 1.25 s), the
+silence is counted missing. Needs hardware, not seen: on Linux, the
+memberships of an unplugged adapter may outlive it (the leave by address
+before a rejoin cannot remove a socket's entry for the old interface
+index), so over many plug cycles a long-running socket could reach the
+system's limit (`igmp_max_memberships`) and a join fail with `ENOBUFS`;
+the receive's health then says so, with that cause. PTP is unchanged by
+an outage: a follower carries its fit through it until it loses the
+master (6 s), then starts again as after any loss.
 
 Known limits of reading a stream's description again. One forged RTP
 packet with the stream's SSRC and a far timestamp, followed by a forged
