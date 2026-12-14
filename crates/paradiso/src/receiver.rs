@@ -514,6 +514,12 @@ impl Receiver {
         // Sequence accounting.
         match self.next_sequence {
             None => self.next_sequence = Some(packet.header.sequence.wrapping_add(1)),
+            // After a sleep or the interface away, the gap may be past half
+            // the sequence numbers: the first packet after it is the new
+            // reference, not a reordered one (nor is its gap loss).
+            Some(_) if self.asleep.is_some() => {
+                self.next_sequence = Some(packet.header.sequence.wrapping_add(1));
+            }
             Some(expected) => {
                 let ahead = packet.header.sequence.wrapping_sub(expected) as i16;
                 if ahead >= 0 {
@@ -1094,6 +1100,35 @@ mod tests {
         );
         assert_eq!((r.counts().lost, r.counts().slept), (5, 0));
         assert_eq!(r.stats().lost, 5);
+    }
+
+    /// Away 49 s (a Mac's adapter pull): 49,000 packets sent meanwhile,
+    /// more than half the sequence numbers, so the old count would take
+    /// every packet after the return as reordered until the numbers came
+    /// round (16,483 so counted on a Mac). The return starts it afresh.
+    #[test]
+    fn a_long_away_does_not_count_the_packets_after_it_reordered() {
+        let mut r = receiver();
+        push_all(&mut r, &in_order(10, 1000, 5));
+        r.note_away(0);
+        r.note_away(0);
+        let back = 15u16.wrapping_add(49_000);
+        push_all(
+            &mut r,
+            &in_order(back, 1000 + (5 + 49_000) * FRAMES as u32, 100),
+        );
+        let stats = r.stats();
+        assert_eq!((stats.reordered, stats.lost), (0, 0), "{stats:?}");
+        // A later gap is loss again.
+        push_all(
+            &mut r,
+            &in_order(
+                back.wrapping_add(107),
+                1000 + (5 + 49_107) * FRAMES as u32,
+                1,
+            ),
+        );
+        assert_eq!(r.stats().lost, 7);
     }
 
     #[test]

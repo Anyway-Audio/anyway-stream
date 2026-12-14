@@ -81,7 +81,7 @@ use paradiso_proto::ptp::{self, ClockIdentity, PortIdentity};
 use socket2::SockRef;
 
 use crate::clock::{ClockModel, ClockSource};
-use crate::link::{LinkChange, Membership};
+use crate::link::{LinkChange, Membership, Retry};
 use crate::net::{self, local_now_ns, LinkKind};
 use crate::ordinary_clock::{
     ClockConfig, ClockStatus, NotServing, OrdinaryClock, Port, Sent, Timed, Transmit,
@@ -596,6 +596,8 @@ pub struct PtpService {
     /// again after it came back (see [`crate::link`]).
     away: Arc<AtomicBool>,
     rejoins: Arc<AtomicU64>,
+    /// Its sockets' sending interface set again after it came back.
+    resets: Arc<Resets>,
 }
 
 /// This clock's identity on the network: the one `given`, else, when
@@ -743,6 +745,59 @@ fn configure_socket(socket: &UdpSocket, interface: Ipv4Addr, network: Network) -
     let socket = SockRef::from(socket);
     net::configure_sending(&socket, interface, network.ttl, net::DSCP_CLOCK)?;
     socket.set_ttl(1)
+}
+
+/// Sets up both PTP sockets to send on `interface` ([`configure_socket`]):
+/// the one way it is done, when the service starts and again when its
+/// interface comes back.
+fn configure_sockets(
+    sockets: [&UdpSocket; 2],
+    interface: Ipv4Addr,
+    network: Network,
+) -> io::Result<()> {
+    for socket in sockets {
+        configure_socket(socket, interface, network)?;
+    }
+    Ok(())
+}
+
+/// Setting the sockets' sending interface again after the interface came
+/// back: the tries and those that failed, and, for a test, how many more
+/// are to fail and how much faster the waits run.
+#[derive(Debug, Default)]
+struct Resets {
+    attempts: AtomicU64,
+    failures: AtomicU64,
+    fail_for_test: AtomicU32,
+    scale_for_test: AtomicU32,
+}
+
+impl Resets {
+    /// Sets `sockets`' sending interface again, unless a test says this
+    /// try fails.
+    fn set_again(&self, sockets: &Sockets, interface: Ipv4Addr) -> io::Result<()> {
+        let mut left = self.fail_for_test.load(Ordering::SeqCst);
+        while left > 0 {
+            match self.fail_for_test.compare_exchange_weak(
+                left,
+                left - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    return Err(io::Error::from_raw_os_error(
+                        crate::link::ADDRESS_NOT_AVAILABLE,
+                    ))
+                }
+                Err(now) => left = now,
+            }
+        }
+        configure_sockets(
+            [&sockets.event, &sockets.general],
+            interface,
+            sockets.network,
+        )
+    }
 }
 
 struct Sockets {
@@ -914,8 +969,8 @@ impl PtpService {
         // Messages leave from the sockets bound to the PTP ports, so they
         // carry those ports as their source. Loopback stays on so that
         // other programs on this machine hear them.
+        configure_sockets([&event, &general], interface, network)?;
         for socket in [&event, &general] {
-            configure_socket(socket, interface, network)?;
             // To tell a request sent to this machine alone from one sent
             // to the group; without it, every reply goes to the group.
             net::enable_destination_address(socket);
@@ -953,9 +1008,10 @@ impl PtpService {
         )?;
         let away = Arc::new(AtomicBool::new(false));
         let rejoins = Arc::new(AtomicU64::new(0));
+        let resets = Arc::new(Resets::default());
         {
             let (clock, sockets, stop) = (clock.clone(), sockets.clone(), stop.clone());
-            let (away, rejoins) = (away.clone(), rejoins.clone());
+            let (away, rejoins, resets) = (away.clone(), rejoins.clone(), resets.clone());
             std::thread::Builder::new()
                 .name("ptp-timer".into())
                 .spawn(move || {
@@ -971,21 +1027,45 @@ impl PtpService {
                             &sockets.general,
                         ),
                     ];
+                    // Back, the sockets' sending interface is set again
+                    // (`IP_MULTICAST_IF` names the address, and a system
+                    // may have let go of the interface it stood for): at
+                    // once, then after 1, 2, 4 s, up to every 30 s, until
+                    // it works. Away until then.
+                    let mut reset_due = false;
+                    let mut retry = Retry::new();
                     while !stop.load(Ordering::Relaxed) {
                         let due = clock.with(|clock| clock.poll(local_now_ns()));
                         sockets.send(&clock, due, None);
                         let now = local_now_ns();
                         for (membership, socket) in &mut groups {
                             match membership.poll(socket, now) {
-                                Some(LinkChange::Gone) => away.store(true, Ordering::Relaxed),
+                                Some(LinkChange::Gone) => away.store(true, Ordering::SeqCst),
                                 Some(LinkChange::Back) => {
                                     rejoins.fetch_add(1, Ordering::Relaxed);
+                                    reset_due = true;
+                                    retry.reset();
                                 }
                                 None => {}
                             }
                         }
-                        if groups.iter().all(|(membership, _)| membership.present()) {
-                            away.store(false, Ordering::Relaxed);
+                        let present = groups.iter().all(|(membership, _)| membership.present());
+                        if present && reset_due && retry.due(now) {
+                            retry.set_scale(resets.scale_for_test.load(Ordering::Relaxed));
+                            resets.attempts.fetch_add(1, Ordering::SeqCst);
+                            match resets.set_again(&sockets, interface) {
+                                Ok(()) => {
+                                    reset_due = false;
+                                    retry.reset();
+                                }
+                                Err(_) => {
+                                    resets.failures.fetch_add(1, Ordering::SeqCst);
+                                    retry.tried(now);
+                                }
+                            }
+                        }
+                        if present && !reset_due {
+                            away.store(false, Ordering::SeqCst);
                         }
                         std::thread::sleep(POLL_INTERVAL);
                     }
@@ -1001,6 +1081,7 @@ impl PtpService {
             withholding,
             away,
             rejoins,
+            resets,
         })
     }
 
@@ -1008,8 +1089,50 @@ impl PtpService {
     /// the machine's): its groups are joined again once it is back (see
     /// [`crate::link`]). Meanwhile it hears nothing, and a follower loses
     /// its master as it would on a quiet network.
+    ///
+    /// Back, its groups joined again, its sockets' sending interface is set
+    /// again too ([`PtpService::interface_resets`]); it is away until that
+    /// has worked.
     pub fn interface_away(&self) -> bool {
-        self.away.load(Ordering::Relaxed)
+        self.away.load(Ordering::SeqCst)
+    }
+
+    /// Tries at setting its sockets' sending interface again
+    /// (`IP_MULTICAST_IF`, with the time to live, loop and marking set at
+    /// start) after its interface came back. The sockets are bound to the
+    /// PTP ports on any address, not to the interface's, so they are kept;
+    /// but the sending interface names the address, and a system may have
+    /// let go of the interface it stood for while it was away (thought to
+    /// be so on macOS: not verified on a Mac). The first try is as soon as
+    /// both groups are joined again; one that fails (the address not yet
+    /// usable, "address not available") is tried again after 1 s, then 2,
+    /// 4, up to every 30 s, until it works or the service is dropped. It
+    /// is never given up.
+    pub fn interface_resets(&self) -> u64 {
+        self.resets.attempts.load(Ordering::SeqCst)
+    }
+
+    /// Tries at setting the sending interface again that failed.
+    pub fn interface_reset_failures(&self) -> u64 {
+        self.resets.failures.load(Ordering::SeqCst)
+    }
+
+    /// For tests only, behind the `test-hooks` feature, not a stable
+    /// interface: the next `n` tries at setting the sending interface
+    /// again fail with "address not available".
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn fail_next_interface_resets_for_test(&self, n: u32) {
+        self.resets.fail_for_test.store(n, Ordering::SeqCst);
+    }
+
+    /// For tests only, behind the `test-hooks` feature, not a stable
+    /// interface: the waits between tries at setting the sending interface
+    /// again run `scale` times as fast (1 to 1,000).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn set_reset_time_scale_for_test(&self, scale: u32) {
+        self.resets.scale_for_test.store(scale, Ordering::Relaxed);
     }
 
     /// Times its groups were joined again after its interface came back
@@ -1146,6 +1269,7 @@ impl PtpService {
             withholding: Arc::default(),
             away: Arc::default(),
             rejoins: Arc::default(),
+            resets: Arc::default(),
         }
     }
 }
@@ -1243,6 +1367,7 @@ mod tests {
             withholding: Arc::default(),
             away: Arc::default(),
             rejoins: Arc::default(),
+            resets: Arc::default(),
         };
         let _ = service.status();
         // Updates through the lock carry on too.
@@ -1385,6 +1510,7 @@ mod tests {
             withholding: Arc::default(),
             away: Arc::default(),
             rejoins: Arc::default(),
+            resets: Arc::default(),
         }
     }
 

@@ -302,6 +302,37 @@ a second). macOS: nothing of `paradiso::sleep` has run on a Mac.
   lost (for a bench of the network that is the network's loss); its
   protocol is unchanged.
 
+## Additive: a send opens its sockets again after its interface is back (`send-reopen`)
+
+- `SendSession::reopen_attempts`, `reopen_failures` and
+  `reopen_failure`; `PtpService::interface_resets` and
+  `interface_reset_failures`; `link::RETRY_FIRST_NS` (1 s) and
+  `RETRY_LONGEST_NS` (30 s). Test hooks behind `test-hooks`:
+  `SendSession::keep_sockets_broken_after_away_for_test`,
+  `fail_next_reopens_for_test`, `set_reopen_time_scale_for_test`,
+  `PtpService::fail_next_interface_resets_for_test`,
+  `set_reset_time_scale_for_test`. No signature changed.
+- Behaviour: a send away looks for its address at most once a second (by
+  binding a socket to it: no allocation on the sending thread), and if
+  its sends on the old sockets still fail a second after the address is
+  there (a fallback: a Mac's plain send recovered on its old sockets),
+  opens both its sockets again through the one function that
+  opened them; a send failing for a second with any error does the same.
+  A try that fails, or sockets that still fail, are tried again after
+  1, 2, 4 s, up to every 30 s, for ever; the send stays away until a
+  packet leaves. A PTP service sets its sockets' sending interface again
+  once its groups are joined again, with the same retries, and is away
+  until that works. A receive's old sequence count (`ReceiverStats`)
+  takes the first packet after a sleep or an away as its new reference,
+  so a gap past half the sequence numbers no longer counts every packet
+  after it reordered. A `SendSession` opened while
+  `link::set_away_for_test` has its address away now fails with "address
+  not available".
+- Needs hardware: the adapter pull on a Mac, repeated (why its send
+  stayed broken is not known: a socket bound to the address, or
+  `IP_MULTICAST_IF` set by address, kept across the unplug is the
+  guess); the errors a Mac's sends give meanwhile.
+
 ## `paradiso-dns` (plan 5b: discovery)
 
 The DNS code shared by RAVENNA discovery and AES70 discovery lives in a

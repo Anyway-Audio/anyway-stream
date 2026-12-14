@@ -605,6 +605,23 @@ impl Announcement {
 /// its announcements again.
 const GONE_SENDS_FOR_AWAY: u32 = 2;
 
+/// Opens a session's two sockets on `interface`: the announcements' and
+/// the stream's, each bound to the address, sending multicast out of it
+/// ([`net::open_sender`]: the interface, the time to live `ttl`, looped
+/// back), the stream's marked as media. The one way they are opened, when
+/// the session opens and again after the interface was away, so the two
+/// cannot differ.
+fn open_sockets(interface: Ipv4Addr, ttl: u32) -> io::Result<(UdpSocket, UdpSocket)> {
+    if crate::link::away_for_test(interface) {
+        return Err(io::Error::from_raw_os_error(
+            crate::link::ADDRESS_NOT_AVAILABLE,
+        ));
+    }
+    let sap_socket = net::open_sender(interface, ttl, 0)?;
+    let socket = net::open_sender(interface, ttl, net::DSCP_MEDIA)?;
+    Ok((sap_socket, socket))
+}
+
 /// The error a send from an interface that is gone gives, for a test.
 #[cfg(unix)]
 const NETWORK_DOWN: i32 = libc::ENETDOWN;
@@ -654,6 +671,22 @@ pub struct SendSession {
     away_times: u64,
     /// Sends in a row that failed as from a gone interface.
     gone_in_a_row: u32,
+    /// When the sends began failing (whatever the error), while they
+    /// fail.
+    failing_since: Option<i64>,
+    /// While away: when the address is looked for next, and when it was
+    /// found back (the old sockets then have a second to work).
+    next_look_ns: i64,
+    back_seen: Option<i64>,
+    /// When the sockets are opened again next, once that has been tried.
+    retry: crate::link::Retry,
+    /// Tries at opening the sockets again, those that failed, and why the
+    /// last failed while none has worked since.
+    reopen_attempts: u64,
+    reopen_failures: u64,
+    reopen_error: Option<(io::ErrorKind, Option<i32>)>,
+    /// Tries at opening again still to fail, for a test.
+    fail_reopens_for_test: u32,
     /// Sends still to fail as from a gone interface, for a unit test.
     #[cfg(test)]
     fail_for_tests: u32,
@@ -661,6 +694,11 @@ pub struct SendSession {
     /// [`SendSession::drop_next_packet_for_tests`]).
     #[cfg(feature = "test-hooks")]
     drop_for_tests: u32,
+    /// For a test: whether sockets opened before the interface was last
+    /// taken away by [`crate::link::set_away_for_test`] stay broken until
+    /// reopened, and the count of aways when these were opened.
+    stale_for_test: bool,
+    sockets_generation: u64,
 }
 
 impl SendSession {
@@ -724,8 +762,7 @@ impl SendSession {
             media_clock_offset: Some(0),
             source: None,
         };
-        let sap_socket = net::open_sender(interface, stream.ttl as u32, 0)?;
-        let socket = net::open_sender(interface, stream.ttl as u32, net::DSCP_MEDIA)?;
+        let (sap_socket, socket) = open_sockets(interface, stream.ttl as u32)?;
         let seed = local_now_ns() as u64 ^ stream.session_version;
         let packetizer = Packetizer::new(
             stream.payload_type,
@@ -771,10 +808,20 @@ impl SendSession {
             away_packets: 0,
             away_times: 0,
             gone_in_a_row: 0,
+            failing_since: None,
+            next_look_ns: 0,
+            back_seen: None,
+            retry: crate::link::Retry::new(),
+            reopen_attempts: 0,
+            reopen_failures: 0,
+            reopen_error: None,
+            fail_reopens_for_test: 0,
             #[cfg(test)]
             fail_for_tests: 0,
             #[cfg(feature = "test-hooks")]
             drop_for_tests: 0,
+            stale_for_test: false,
+            sockets_generation: crate::link::away_generation(),
         })
     }
 
@@ -839,7 +886,9 @@ impl SendSession {
     /// sent ([`SendSession::away_packets`]; each is a [`Sent::failed`]).
     /// The first packet sent once it is back has the stream announced
     /// again from the start of its schedule, so that receivers that lost
-    /// the announcement meanwhile hear it at once.
+    /// the announcement meanwhile hear it at once. Its sockets are opened
+    /// again once the address is back ([`SendSession::reopen_attempts`]),
+    /// and it stays away until a send works.
     pub fn interface_away(&self) -> bool {
         self.away
     }
@@ -852,6 +901,46 @@ impl SendSession {
     /// Times the interface went away.
     pub fn away_times(&self) -> u64 {
         self.away_times
+    }
+
+    /// Tries at opening the session's sockets again. A socket is bound to
+    /// the interface's address and sends multicast out of it, and one
+    /// open across an unplugged adapter's return may stay broken (thought
+    /// to be so on macOS: not verified on a Mac). So while the sends fail
+    /// the sockets are opened again, as they were first:
+    ///
+    /// * away ([`SendSession::interface_away`]), when the sends on the old
+    ///   sockets still fail a second after the address is the machine's
+    ///   again (looked for at most once a second, by binding a socket to
+    ///   it: no allocation). A fallback: on a Mac the old sockets did work
+    ///   again by themselves after a 49 s adapter pull;
+    /// * not away, but every send failing, whatever the error, for a
+    ///   second ([`crate::link::CHECK_NS`]).
+    ///
+    /// The first try is then; while the sends still fail (the open
+    /// failing, with "address not available" say, or the sends failing on
+    /// the new sockets) it is tried again after 1 s, then 2, 4, up to
+    /// every 30 s, until a send works or the session is dropped. It is
+    /// never given up. The session stays away meanwhile, and the stream
+    /// keeps its time: its sequence numbers and timestamps go on as if
+    /// its packets had been sent. Each try is on the sending thread, and
+    /// allocates nothing (`socket`, `bind`, `setsockopt` and `close`).
+    pub fn reopen_attempts(&self) -> u64 {
+        self.reopen_attempts
+    }
+
+    /// Tries at opening the sockets again that failed.
+    pub fn reopen_failures(&self) -> u64 {
+        self.reopen_failures
+    }
+
+    /// Why the last try at opening the sockets again failed, while none
+    /// has worked since.
+    pub fn reopen_failure(&self) -> Option<String> {
+        self.reopen_error.map(|(kind, code)| {
+            let error = code.map_or_else(|| io::Error::from(kind), io::Error::from_raw_os_error);
+            format!("opening the stream's sockets again failed: {error}")
+        })
     }
 
     /// For tests: makes the announcement schedule (1, 2, 4, 8, 16 s, then
@@ -874,6 +963,38 @@ impl SendSession {
     #[doc(hidden)]
     pub fn drop_next_packet_for_tests(&mut self) {
         self.drop_for_tests = self.drop_for_tests.saturating_add(1);
+    }
+
+    /// For tests only, behind the `test-hooks` feature, not a stable
+    /// interface: from now on, once [`crate::link::set_away_for_test`]
+    /// has taken an address away, this session's sockets opened before
+    /// that stay broken, their sends failing with "address not
+    /// available", even after the address is back, until the session
+    /// opens them again. What a socket bound to an unplugged adapter's
+    /// address may do on macOS (not verified on a Mac).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn keep_sockets_broken_after_away_for_test(&mut self) {
+        self.stale_for_test = true;
+    }
+
+    /// For tests only, behind the `test-hooks` feature, not a stable
+    /// interface: the next `n` tries at opening the sockets again fail
+    /// with "address not available", as while an address is not back yet.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn fail_next_reopens_for_test(&mut self, n: u32) {
+        self.fail_reopens_for_test = n;
+    }
+
+    /// For tests only, behind the `test-hooks` feature, not a stable
+    /// interface: the waits between tries at opening the sockets again,
+    /// and between looks for the address, run `scale` times as fast (1 to
+    /// 1,000).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn set_reopen_time_scale_for_test(&mut self, scale: u32) {
+        self.retry.set_scale(scale);
     }
 
     /// Whether to drop this packet for a test: never without `test-hooks`.
@@ -960,6 +1081,11 @@ impl SendSession {
     ///   clock and, to notice a sleep, of `CLOCK_BOOTTIME` on Linux or
     ///   `CLOCK_MONOTONIC_RAW` on macOS: see [`crate::sleep::slept_ns`])
     ///   goes through the vDSO on Linux, without entering the kernel.
+    ///   While its sends fail, it also opens its sockets again
+    ///   ([`SendSession::reopen_attempts`]): `socket`, `bind`,
+    ///   `setsockopt` and `close`, at a look for the address (at most
+    ///   once a second while away) and at each try (at once, then 1, 2,
+    ///   4 s, up to every 30 s). These allocate nothing either.
     ///
     /// **After the machine sleeps** the local clock has stopped while the
     /// network's time ran on, so the model held is behind by the sleep.
@@ -1082,6 +1208,10 @@ impl SendSession {
             Ok(0)
         } else if crate::link::away_for_test(self.interface) || self.failed_for_tests() {
             Err(io::Error::from_raw_os_error(NETWORK_DOWN))
+        } else if self.stale_for_test && self.sockets_generation != crate::link::away_generation() {
+            Err(io::Error::from_raw_os_error(
+                crate::link::ADDRESS_NOT_AVAILABLE,
+            ))
         } else {
             self.socket.send_to(&self.packet, self.to)
         };
@@ -1089,6 +1219,12 @@ impl SendSession {
             Ok(_) => {
                 self.sent += 1;
                 self.gone_in_a_row = 0;
+                if self.failing_since.is_some() {
+                    self.failing_since = None;
+                    self.retry.reset();
+                    self.next_look_ns = 0;
+                    self.back_seen = None;
+                }
                 if self.away {
                     // Back: announced again from the start of its schedule.
                     self.away = false;
@@ -1111,6 +1247,7 @@ impl SendSession {
                 } else {
                     self.gone_in_a_row = 0;
                 }
+                self.recover(local_now_ns());
                 true
             }
         };
@@ -1178,6 +1315,68 @@ impl SendSession {
                 let _ = socket.send_to(withdrawal, to);
             }
         });
+    }
+}
+
+impl SendSession {
+    /// After a send that failed at local time `now`: opens the sockets
+    /// again if that is due (see [`SendSession::reopen_attempts`]).
+    fn recover(&mut self, now: i64) {
+        let since = *self.failing_since.get_or_insert(now);
+        let due = if self.retry.waiting() {
+            self.retry.due(now)
+        } else if self.away {
+            if let Some(seen) = self.back_seen {
+                // A fallback only: the old sockets usually work again by
+                // themselves (seen on a Mac); a second of sends on them
+                // first.
+                now - seen >= self.retry.scaled(crate::link::CHECK_NS)
+            } else {
+                // Is it back? Looked at once a second at most, by a bind.
+                if now < self.next_look_ns {
+                    return;
+                }
+                self.next_look_ns = now + self.retry.scaled(crate::link::CHECK_NS);
+                if crate::link::address_assigned(self.interface) {
+                    self.back_seen = Some(now);
+                }
+                false
+            }
+        } else {
+            now - since >= self.retry.scaled(crate::link::CHECK_NS)
+        };
+        if due {
+            self.reopen(now);
+        }
+    }
+
+    /// Opens the sockets again, as they were opened ([`open_sockets`]).
+    /// Whether or not it works, the next try waits (sends that still fail
+    /// after a reopen that worked try again later, too).
+    fn reopen(&mut self, now: i64) {
+        self.reopen_attempts += 1;
+        self.retry.tried(now);
+        let opened = if self.fail_reopens_for_test > 0 {
+            self.fail_reopens_for_test -= 1;
+            Err(io::Error::from_raw_os_error(
+                crate::link::ADDRESS_NOT_AVAILABLE,
+            ))
+        } else {
+            open_sockets(self.interface, self.announcement.stream.ttl as u32)
+        };
+        match opened {
+            Ok((sap_socket, socket)) => {
+                // The old ones are closed here.
+                self.sap_socket = sap_socket;
+                self.socket = socket;
+                self.reopen_error = None;
+                self.sockets_generation = crate::link::away_generation();
+            }
+            Err(error) => {
+                self.reopen_failures += 1;
+                self.reopen_error = Some((error.kind(), error.raw_os_error()));
+            }
+        }
     }
 }
 
@@ -1509,6 +1708,54 @@ mod tests {
         assert!(!session.send_next(&mut tone).failed);
         assert!(!session.interface_away());
         assert_eq!(session.away_times(), 1);
+    }
+
+    /// Sends that fail, whatever the error, for a second have the sockets
+    /// opened again even when not away, and again after 1, 2, 4 s while
+    /// they still fail; away, at the first look that finds the address. A
+    /// send that works starts it all afresh. On a made-up clock.
+    #[test]
+    fn failing_sends_open_the_sockets_again_at_once_then_after_one_two_four_seconds() {
+        const S: i64 = 1_000_000_000;
+        let mut config = SendConfig::new("failing sends", 2);
+        config.destination = Some(Ipv4Addr::new(239, 69, 250, 86));
+        let _member = member_on(Ipv4Addr::LOCALHOST, Ipv4Addr::new(239, 69, 250, 86));
+        let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
+        let mut session = SendSession::open(Ipv4Addr::LOCALHOST, config, None, model).unwrap();
+        let t = 100 * S;
+        session.recover(t);
+        session.recover(t + S - 1);
+        assert_eq!(session.reopen_attempts(), 0, "not before a second");
+        session.recover(t + S);
+        assert_eq!(session.reopen_attempts(), 1, "after a second");
+        assert_eq!(session.reopen_failures(), 0, "loopback opens");
+        let mut tried_at = vec![t + S];
+        let mut now = t + S;
+        while tried_at.len() < 4 {
+            now += S / 10;
+            let attempts = session.reopen_attempts();
+            session.recover(now);
+            if session.reopen_attempts() > attempts {
+                tried_at.push(now);
+            }
+        }
+        let gaps: Vec<i64> = tried_at
+            .windows(2)
+            .map(|w| (w[1] - w[0]) / (S / 10))
+            .collect();
+        assert_eq!(gaps, [10, 20, 40]);
+
+        // A send works: afresh. Away now: the address found at the first
+        // look, then the old sockets have a second before a reopen.
+        let mut tone = Tone::new(1000.0, -20.0, SAMPLE_RATE, 2);
+        while session.send_next(&mut tone).resynced {}
+        assert!(session.failing_since.is_none() && !session.retry.waiting());
+        session.away = true;
+        session.recover(now);
+        session.recover(now + S - 1);
+        assert_eq!(session.reopen_attempts(), 4, "the old sockets first");
+        session.recover(now + S);
+        assert_eq!(session.reopen_attempts(), 5, "then opened again");
     }
 
     static RECORDING_IN_WAIT: sleep::SleepMonitor = sleep::SleepMonitor::new();
