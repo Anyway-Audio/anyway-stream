@@ -514,10 +514,11 @@ fn a_follower_told_it_slept_gives_no_time_then_relocks_one_generation_on() {
     std::thread::sleep(Duration::from_secs(1));
     let events = events_of(&follower, &mut cursor);
     let (mean, largest) = offsets(&follower, &server, delta, 2);
+    let discarded = follower.status().stale_discarded;
     println!(
         "measured: a faked sleep was noticed in {noticed} ms; relocked {relocked} ms \
-         after that; events {events:?}; offset after, mean {mean:+.1} µs, largest \
-         {largest:.1} µs"
+         after that; {discarded} messages discarded unread; events {events:?}; offset \
+         after, mean {mean:+.1} µs, largest {largest:.1} µs"
     );
     assert!(
         matches!(events[0], PtpEvent::Resumed { slept_ns } if (slept_ns - 2 * SECOND).abs() < 1_000_000),

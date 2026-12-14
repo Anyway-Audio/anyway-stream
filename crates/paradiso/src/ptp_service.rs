@@ -38,18 +38,25 @@
 //! **When the machine sleeps.** The local clock stops while the machine
 //! sleeps, so the time given before is behind by the sleep after it. At
 //! the start of every pass, whichever of the three threads wakes first,
-//! the service asks a [`SleepWatch`] whether the machine slept
+//! the service asks the process's record of sleeps ([`sleep::monitor`],
+//! which every send session reads too) whether the machine slept
 //! ([`crate::sleep`]: Linux and macOS; elsewhere nothing is noticed), and
 //! if so tells the clock ([`OrdinaryClock::resumed`]) before handing it
-//! anything. From the end of that pass [`PtpService::try_clock`] gives no
-//! time and the snapshot says not locked, until the clock has a time again
-//! (a follower relocks, about a second; a serving clock listens again for
-//! 6 s and then serves, its time moved on by the sleep, or follows a
-//! better clock heard meanwhile); then the generation is one up.
+//! anything, and both receiving threads discard what is queued on their
+//! sockets, unread ([`ClockStatus::stale_discarded`]). From the end of
+//! that pass [`PtpService::try_clock`] gives no time and the snapshot
+//! says not locked, until the clock has a time again (a follower relocks,
+//! about a second; a serving clock listens again for 6 s, follows any
+//! master it hears and takes the role back from a worse one carrying its
+//! time on, or, hearing none, serves its time moved on by the sleep);
+//! then the generation is one up. A false report of a sleep costs a
+//! serving clock those 6 s of silence: its followers lose it after their
+//! receipt time-out, and one that may serve takes over meanwhile (see
+//! [`sleep::SLEEP_THRESHOLD_NS`] for why it is unlikely).
 //! [`PtpService::events`] says [`crate::ordinary_clock::PtpEvent::Resumed`]
 //! first. Between the wake and that first pass (at most the timer's 2 ms
 //! and the time the threads take to be scheduled) a reader can still read
-//! the old time: a send session watches for the sleep itself
+//! the old time: a send session reads the same record itself, and holds
 //! ([`crate::send_session::SendSession::send_next`]). Verified in
 //! simulation and with a faked sleep on loopback; no real suspend has been
 //! tried.
@@ -66,7 +73,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -79,7 +86,7 @@ use crate::ordinary_clock::{
     ClockConfig, ClockStatus, NotServing, OrdinaryClock, Port, Sent, Timed, Transmit,
 };
 use crate::ring::Snapshot;
-use crate::sleep::{self, SleepWatch};
+use crate::sleep::{self, SleepCursor, SleepMonitor};
 
 /// How often the sending thread looks for work.
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
@@ -316,12 +323,51 @@ struct Shared {
     /// The [`StatusSnapshot`], as words.
     status: Snapshot<4>,
     domain: u8,
-    /// Says when the machine slept; looked at, under the clock's lock, at
-    /// the start of every pass of the service's threads.
-    watch: Mutex<SleepWatch>,
-    /// Sleep added to the system's reading by
-    /// [`PtpService::fake_sleep_for_test`]; 0 otherwise.
-    fake_slept: AtomicI64,
+    /// This service's place in the process's record of sleeps; looked at,
+    /// under the clock's lock, at the start of every pass of its threads.
+    sleeps: Mutex<SleepCursor>,
+    /// The record's count of sleeps this service has acted on: what
+    /// [`StatusSnapshot::resumes`] says.
+    acked: AtomicU64,
+    /// Set by a pass that acted on a sleep: the receiving thread of each
+    /// port ([`Port::Event`], [`Port::General`]) discards what is queued
+    /// on its socket before it reads again.
+    drain: [AtomicBool; 2],
+    /// Messages discarded so: [`ClockStatus::stale_discarded`].
+    discarded: AtomicU64,
+}
+
+/// Messages a receiving thread discards, at most, when it drains its
+/// socket after a sleep: more than a socket holds of PTP at its rates.
+const DRAIN_LIMIT: u64 = 256;
+
+/// Discards what is queued on `socket` without waiting, up to
+/// [`DRAIN_LIMIT`]; gives how many.
+fn drain_queued(socket: &UdpSocket) -> u64 {
+    #[cfg(unix)]
+    {
+        let socket = SockRef::from(socket);
+        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 1500];
+        let mut discarded = 0;
+        while discarded < DRAIN_LIMIT
+            && socket.recv_with_flags(&mut buf, libc::MSG_DONTWAIT).is_ok()
+        {
+            discarded += 1;
+        }
+        discarded
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = socket;
+        0
+    }
+}
+
+fn port_index(port: Port) -> usize {
+    match port {
+        Port::Event => 0,
+        Port::General => 1,
+    }
 }
 
 /// What a real-time thread can read of a [`PtpService`] without waiting,
@@ -351,8 +397,11 @@ pub struct StatusSnapshot {
     /// As [`ClockStatus::generation`]: goes up when the time steps, and
     /// when the time is first given again after the machine slept.
     pub generation: u64,
-    /// As [`ClockStatus::resumes`]: how many times the service noticed
-    /// that the machine had slept ([`crate::ordinary_clock::PtpEvent::Resumed`]).
+    /// As [`ClockStatus::resumes`] of [`PtpService::status`]: the count of
+    /// the process's record of sleeps ([`sleep::monitor`]) up to which the
+    /// service has acted on them ([`crate::ordinary_clock::PtpEvent::Resumed`]),
+    /// so a stream can tell whether the service has acted on the sleep it
+    /// saw itself.
     /// From such a sleep until the clock has a time again, `locked` is
     /// false, `generation` is unchanged, and `grandmaster` is the master a
     /// follower keeps (or `None` for a clock that was serving, which
@@ -416,26 +465,32 @@ fn recover<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
+    #[cfg(test)]
     fn new(clock: OrdinaryClock, domain: u8) -> Shared {
-        let status = StatusSnapshot::of(&clock.status(), domain).to_words();
+        Shared::new_on(clock, domain, sleep::monitor())
+    }
+
+    /// With `monitor` for its record of sleeps (tests give their own).
+    fn new_on(clock: OrdinaryClock, domain: u8, monitor: &'static SleepMonitor) -> Shared {
+        let sleeps = monitor.cursor();
+        let acked = sleeps.seen();
+        let mut status = clock.status();
+        status.resumes = acked;
+        let status = StatusSnapshot::of(&status, domain).to_words();
         Shared {
             clock: Mutex::new(clock),
             model: Snapshot::new([0; 4]),
             status: Snapshot::new(status),
             domain,
-            watch: Mutex::new(SleepWatch::new()),
-            fake_slept: AtomicI64::new(0),
+            sleeps: Mutex::new(sleeps),
+            acked: AtomicU64::new(acked),
+            drain: [AtomicBool::new(false), AtomicBool::new(false)],
+            discarded: AtomicU64::new(0),
         }
     }
 
-    /// How long the machine has slept, as [`sleep::slept_ns`] says, plus
-    /// any sleep a test faked.
-    fn slept_ns(&self) -> Option<i64> {
-        let fake = self.fake_slept.load(Ordering::Relaxed);
-        match sleep::slept_ns() {
-            Some(slept) => Some(slept.saturating_add(fake)),
-            None => (fake != 0).then_some(fake),
-        }
+    fn monitor(&self) -> &'static SleepMonitor {
+        recover(&self.sleeps).monitor()
     }
 
     /// Runs `f` on the clock, then publishes the time it now gives and
@@ -450,16 +505,42 @@ impl Shared {
     /// hands the clock anything, and the stale time is withdrawn from the
     /// snapshots by the end of that pass.
     fn with_at<R>(&self, now: impl FnOnce() -> i64, f: impl FnOnce(&mut OrdinaryClock) -> R) -> R {
+        self.pass(now, None, f)
+            .expect("a pass not for a message always runs")
+    }
+
+    /// As [`Shared::with`], for a message that arrived on `port`: `None`,
+    /// and the message not handed to the clock, if the machine slept since
+    /// it was queued as far as can be told (this pass noticed the sleep, or
+    /// an earlier one did and the port's socket has not been drained yet).
+    fn with_message<R>(&self, port: Port, f: impl FnOnce(&mut OrdinaryClock) -> R) -> Option<R> {
+        self.pass(local_now_ns, Some(port), f)
+    }
+
+    fn pass<R>(
+        &self,
+        now: impl FnOnce() -> i64,
+        port: Option<Port>,
+        f: impl FnOnce(&mut OrdinaryClock) -> R,
+    ) -> Option<R> {
         let mut clock = recover(&self.clock);
-        if let Some(reading) = self.slept_ns() {
-            if let Some(slept) = recover(&self.watch).observe(reading) {
+        {
+            let mut sleeps = recover(&self.sleeps);
+            if let Some(slept) = sleeps.check() {
                 clock.resumed(now(), slept);
+                for drain in &self.drain {
+                    drain.store(true, Ordering::SeqCst);
+                }
             }
+            self.acked.store(sleeps.seen(), Ordering::SeqCst);
         }
-        let result = f(&mut clock);
+        let stale = port.is_some_and(|port| self.drain[port_index(port)].load(Ordering::SeqCst));
+        let result = (!stale).then(|| f(&mut clock));
         // Still under the lock, so writes to the snapshots take turns.
         self.model.write(ClockModel::to_words(clock.clock()));
-        let status = StatusSnapshot::of(&clock.status(), self.domain).to_words();
+        let mut status = clock.status();
+        status.resumes = self.acked.load(Ordering::SeqCst);
+        let status = StatusSnapshot::of(&status, self.domain).to_words();
         // Written only when it changes, so that a reader finds it being
         // written as seldom as can be. Nothing else writes it, and the
         // lock is held, so a read here finds no write under way.
@@ -467,6 +548,15 @@ impl Shared {
             self.status.write(status);
         }
         result
+    }
+
+    /// For a receiving thread before it reads: discards what is queued on
+    /// `socket` if a sleep asked for it.
+    fn drain_if_asked(&self, port: Port, socket: &UdpSocket) {
+        if self.drain[port_index(port)].swap(false, Ordering::SeqCst) {
+            self.discarded
+                .fetch_add(drain_queued(socket), Ordering::Relaxed);
+        }
     }
 }
 
@@ -654,7 +744,7 @@ impl PtpService {
         });
         let mut plan = Plan::legacy(&options, identity);
         plan.link = net::link_kind(interface);
-        Self::launch(interface, plan, PTP_NETWORK)
+        Self::launch(interface, plan, PTP_NETWORK, sleep::monitor())
     }
 
     /// Starts a clock as `config` says. Whether it may serve is decided
@@ -664,7 +754,13 @@ impl PtpService {
     /// says why in [`ClockStatus::not_serving`]. Fails as
     /// [`PtpService::start`] does, when the PTP ports cannot be opened.
     pub fn start_with(interface: Ipv4Addr, config: PtpConfig) -> io::Result<Self> {
-        Self::start_on(interface, config, PTP_NETWORK, net::link_kind(interface))
+        Self::start_on(
+            interface,
+            config,
+            PTP_NETWORK,
+            net::link_kind(interface),
+            sleep::monitor(),
+        )
     }
 
     /// For tests only, behind the `test-hooks` feature, not a stable
@@ -700,7 +796,11 @@ impl PtpService {
             general_port: network.general_port,
             ttl: if interface.is_loopback() { 0 } else { 1 },
         };
-        Self::start_on(interface, config, network, link)
+        // A record of sleeps of its own (real sleeps still show in it), so
+        // that a sleep one test fakes reaches only its own service and the
+        // sessions timed by it, not other tests' in the same process.
+        let monitor = Box::leak(Box::new(SleepMonitor::new()));
+        Self::start_on(interface, config, network, link, monitor)
     }
 
     fn start_on(
@@ -708,6 +808,7 @@ impl PtpService {
         config: PtpConfig,
         network: Network,
         link: LinkKind,
+        monitor: &'static SleepMonitor,
     ) -> io::Result<Self> {
         let may_serve = refusal(config.serve, link).is_none();
         let from_card = may_serve && matches!(config.serve, Serve::Prefer { .. });
@@ -715,10 +816,15 @@ impl PtpService {
             net::hardware_address(interface)
         });
         let plan = Plan::new(&config, link, identity, net::system_clock_synchronised());
-        Self::launch(interface, plan, network)
+        Self::launch(interface, plan, network, monitor)
     }
 
-    fn launch(interface: Ipv4Addr, plan: Plan, network: Network) -> io::Result<Self> {
+    fn launch(
+        interface: Ipv4Addr,
+        plan: Plan,
+        network: Network,
+        monitor: &'static SleepMonitor,
+    ) -> io::Result<Self> {
         let open = |port| {
             net::open_receiver(network.group, port, interface, false)
                 .map_err(|error| port_error(error, port))
@@ -742,9 +848,10 @@ impl PtpService {
         // Two processes on one card that start in the same instant still
         // number their Announces apart.
         config.sequence_seed = RandomState::new().build_hasher().finish();
-        let clock = Arc::new(Shared::new(
+        let clock = Arc::new(Shared::new_on(
             OrdinaryClock::new(config, plan.own_time),
             config.domain,
+            monitor,
         ));
         let stop = Arc::new(AtomicBool::new(false));
         let follow_ups_withheld = Arc::new(AtomicU64::new(0));
@@ -755,8 +862,15 @@ impl PtpService {
             follow_ups_withheld: follow_ups_withheld.clone(),
         });
 
-        spawn_receiver("ptp-event", event, &clock, &sockets, &stop)?;
-        spawn_receiver("ptp-general", general, &clock, &sockets, &stop)?;
+        spawn_receiver("ptp-event", Port::Event, event, &clock, &sockets, &stop)?;
+        spawn_receiver(
+            "ptp-general",
+            Port::General,
+            general,
+            &clock,
+            &sockets,
+            &stop,
+        )?;
         {
             let (clock, sockets, stop) = (clock.clone(), sockets.clone(), stop.clone());
             std::thread::Builder::new()
@@ -831,7 +945,15 @@ impl PtpService {
             status.not_serving = self.refused;
         }
         status.follow_ups_withheld = self.follow_ups_withheld.load(Ordering::Relaxed);
+        status.resumes = self.clock.acked.load(Ordering::SeqCst);
+        status.stale_discarded = self.clock.discarded.load(Ordering::Relaxed);
         status
+    }
+
+    /// The record of sleeps this service reads, for a send session timed
+    /// by it to read the same one.
+    pub(crate) fn sleep_monitor(&self) -> &'static SleepMonitor {
+        self.clock.monitor()
     }
 
     /// What happened to the clock since `*cursor` (serving, following,
@@ -847,16 +969,21 @@ impl PtpService {
     }
 
     /// For tests only, behind the `test-hooks` feature, not a stable
-    /// interface: makes the service's next pass find that the machine
-    /// slept for `slept_ns` (over [`sleep::SLEEP_THRESHOLD_NS`] to count),
-    /// as if it had. Only the sleep watch is fooled: the local clock did
-    /// not stop, so a follower relocks to the same time it had (and still
-    /// reports the step, of about 0), and a serving clock serves on with
-    /// its time moved on by `slept_ns`.
+    /// interface: makes the record of sleeps this service reads find that
+    /// the machine slept for `slept_ns` (over [`sleep::SLEEP_THRESHOLD_NS`]
+    /// to count), as if it had, so this service and every send session
+    /// timed by it see it. A service from
+    /// [`PtpService::start_for_test`] has a record of its own (real sleeps
+    /// still show in it), so other tests' services do not; any other reads
+    /// the process's ([`sleep::monitor`]). Only
+    /// the record is fooled: the local clock did not stop, so a follower
+    /// relocks to the same time it had (and still reports the step, of
+    /// about 0), and a serving clock serves on with its time moved on by
+    /// `slept_ns`.
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn fake_sleep_for_test(&self, slept_ns: i64) {
-        self.clock.fake_slept.fetch_add(slept_ns, Ordering::Relaxed);
+        self.clock.monitor().fake_sleep_for_test(slept_ns);
     }
 
     /// The kind of link [`net::link_kind`] read for the interface when the
@@ -906,6 +1033,7 @@ impl Drop for PtpService {
 
 fn spawn_receiver(
     name: &str,
+    port: Port,
     socket: UdpSocket,
     clock: &Arc<Shared>,
     sockets: &Arc<Sockets>,
@@ -919,12 +1047,22 @@ fn spawn_receiver(
             crate::realtime::promote_current_thread(125_000_000, 100_000);
             let mut buf = [0u8; 1500];
             while !stop.load(Ordering::Relaxed) {
+                // After a sleep, what was queued before it is old: Syncs
+                // and Delay_Resps that would feed the new fit.
+                clock.drain_if_asked(port, &socket);
                 match net::recv_addressed(&socket, &mut buf) {
                     Ok((received, addressing)) => {
                         let message = &buf[..received.length];
-                        let replies =
-                            clock.with(|clock| clock.handle_message(message, received.arrival_ns));
-                        sockets.send(&clock, replies, reply_to(message, addressing));
+                        match clock.with_message(port, |clock| {
+                            clock.handle_message(message, received.arrival_ns)
+                        }) {
+                            Some(replies) => {
+                                sockets.send(&clock, replies, reply_to(message, addressing))
+                            }
+                            None => {
+                                clock.discarded.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                     }
                     Err(error) if net::is_timeout(&error) => {}
                     Err(_) => std::thread::sleep(Duration::from_millis(50)),
@@ -1100,11 +1238,17 @@ mod tests {
     }
 
     /// A service with no sockets and no threads, run by hand.
+    /// A record of sleeps of a test's own, which only it fakes.
+    fn private_monitor() -> &'static SleepMonitor {
+        Box::leak(Box::new(SleepMonitor::new()))
+    }
+
     fn by_hand(plan: Plan) -> PtpService {
         PtpService {
-            clock: Arc::new(Shared::new(
+            clock: Arc::new(Shared::new_on(
                 OrdinaryClock::new(plan.clock, plan.own_time),
                 plan.clock.domain,
+                private_monitor(),
             )),
             stop: Arc::new(AtomicBool::new(true)),
             kernel_timestamps: false,
@@ -1125,6 +1269,48 @@ mod tests {
     }
 
     #[test]
+    fn after_a_sleep_a_queued_message_is_discarded_and_the_socket_drained() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = socket.local_addr().unwrap();
+        for _ in 0..5 {
+            socket.send_to(b"stale", to).unwrap();
+        }
+        let plan = Plan::new(
+            &PtpConfig::follow(0),
+            LinkKind::Wired,
+            port_identity(5),
+            false,
+        );
+        let service = by_hand(plan);
+        let handed = std::cell::Cell::new(0);
+        let hand = || {
+            service
+                .clock
+                .with_message(Port::Event, |_| handed.set(handed.get() + 1))
+        };
+        assert!(hand().is_some());
+        service.clock.monitor().fake_sleep_for_test(276_000_000_000);
+        // The pass that notices: the message it came with is not handed on,
+        // nor any other on either port until its socket is drained.
+        assert!(hand().is_none());
+        assert!(hand().is_none());
+        assert!(service.clock.with_message(Port::General, |_| ()).is_none());
+        std::thread::sleep(Duration::from_millis(20));
+        service.clock.drain_if_asked(Port::Event, &socket);
+        assert_eq!(service.clock.discarded.load(Ordering::Relaxed), 5);
+        assert!(hand().is_some());
+        assert_eq!(handed.get(), 2);
+        // Drained to the last: the next read waits.
+        socket
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        assert!(socket.recv_from(&mut [0; 16]).is_err());
+        // Asked once: a second look drains nothing more.
+        service.clock.drain_if_asked(Port::Event, &socket);
+        assert_eq!(service.status().stale_discarded, 5);
+    }
+
+    #[test]
     fn a_sleep_is_noticed_on_the_next_pass_and_shown_in_the_snapshot() {
         let plan = Plan::new(
             &PtpConfig::serve_if_alone(0),
@@ -1141,10 +1327,7 @@ mod tests {
         let mut cursor = 0;
         let _ = service.events(&mut cursor);
 
-        service
-            .clock
-            .fake_slept
-            .fetch_add(276_000_000_000, Ordering::Relaxed);
+        service.clock.monitor().fake_sleep_for_test(276_000_000_000);
         run(&service, &mut now, 1);
         let asleep = service.try_status_snapshot().unwrap();
         assert!(!asleep.serving && !asleep.locked);

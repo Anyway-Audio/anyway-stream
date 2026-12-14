@@ -22,7 +22,7 @@ use crate::proto::sap;
 use crate::proto::sdp::{RefClock, StreamInfo};
 use crate::ptp_service::{PtpService, StatusSnapshot};
 use crate::sender::Packetizer;
-use crate::sleep::SleepWatch;
+use crate::sleep::{self, SleepCursor};
 
 /// The rate streams are sent at.
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -41,89 +41,102 @@ const PACKET_NS: i64 = FRAMES * 1_000_000_000 / SAMPLE_RATE as i64;
 enum Gate {
     /// Nothing to do: send as usual.
     Send,
-    /// The machine slept and the clock has not given a newer time yet:
-    /// send nothing.
+    /// The machine slept and the clock service has not acted on it and
+    /// relocked yet: send nothing.
     Hold,
-    /// The clock has a time again, newer than the one held at the sleep:
-    /// take it and time the stream afresh from it.
+    /// The service has a time again, given after the sleep: take it and
+    /// time the stream afresh from it.
     Reanchor,
     /// Free-running: the machine slept this long; move the model on by it.
     Reseed(i64),
 }
 
-/// Decides [`Gate`] from what the session's own sleep watch says and what
-/// the clock service's snapshot says, call by call. Pure.
+/// How long a session holds, with the service locked, waiting for the
+/// service to act on a sleep the session saw: 250 ms. Both read one record
+/// of sleeps and the service looks at it every 2 ms, so they cannot
+/// disagree on whether there was one; this bound is for anything else
+/// (a service whose threads are stuck), so that nothing holds for ever.
+const SIGN_LIMIT_NS: i64 = 250_000_000;
+
+/// A sleep a session timed by PTP is holding for.
+#[derive(Debug, Clone, Copy)]
+struct Hold {
+    /// The record's count of sleeps the service must have acted on.
+    sleeps: u64,
+    /// When the session saw it (local time).
+    since_ns: i64,
+}
+
+/// Decides [`Gate`] from what the session saw of the process's record of
+/// sleeps and what the clock service's snapshot says, call by call. Pure.
 ///
-/// A session timed by PTP holds from the first sign of a sleep (its own
-/// watch, or the service's count of resumes going up, whichever comes
-/// first) until the service is locked at a generation above the one seen
-/// before the sign. The service always raises the generation when it
-/// gives a time again after a sleep, so that is the first time that is
-/// not from before the sleep. Either order works: if the service has
-/// already relocked when the session first looks, the generation is
-/// already above and the session takes the new time at once.
+/// A session timed by PTP holds from the sleep it saw until the service
+/// has acted on that same sleep ([`StatusSnapshot::resumes`] has reached
+/// the record's count) and is locked again, so at a time given after it
+/// (the service gives none from the pass that acts on a sleep until it has
+/// a new one). If the service is locked but has not acted on it within
+/// [`SIGN_LIMIT_NS`], the sign is taken for false: the session goes on,
+/// and counts it.
 #[derive(Debug, Clone, Copy, Default)]
 struct ResumeGate {
-    /// The generation of the time held at the sleep, while holding.
-    holding: Option<u64>,
-    /// The generation and resumes of the last snapshot read.
-    seen: Option<(u64, u64)>,
+    holding: Option<Hold>,
     /// Calls that held, each a packet's time.
     held: u64,
     /// Sleeps acted on.
     resumes: u64,
+    /// Holds ended by [`SIGN_LIMIT_NS`].
+    false_signs: u64,
 }
 
 impl ResumeGate {
-    /// `slept`: what the session's watch said this call. `timed`: whether
-    /// a PTP service times the stream. `status`: its snapshot, `None` if a
+    /// `now_ns`: local time. `sign`: a sleep the session saw this call, as
+    /// the record's count up to it and how long it was. `timed`: whether a
+    /// PTP service times the stream. `status`: its snapshot, `None` if a
     /// write was under way or there is no service. `has_time`: whether its
     /// time, read after the snapshot, was there to take.
     fn step(
         &mut self,
-        slept: Option<i64>,
+        now_ns: i64,
+        sign: Option<(u64, i64)>,
         timed: bool,
         status: Option<StatusSnapshot>,
         has_time: bool,
     ) -> Gate {
         if !timed {
-            return match slept {
-                Some(slept) => {
+            return match sign {
+                Some((_, slept)) => {
                     self.resumes += 1;
                     Gate::Reseed(slept)
                 }
                 None => Gate::Send,
             };
         }
-        let service_resumed = matches!(
-            (self.seen, status),
-            (Some((_, resumes)), Some(status)) if status.resumes > resumes
-        );
-        if (slept.is_some() || service_resumed) && self.holding.is_none() {
-            self.resumes += 1;
-            let before = self.seen.map(|(generation, _)| generation);
-            self.holding = before.or(status.map(|status| status.generation));
+        if let Some((sleeps, _)) = sign {
             if self.holding.is_none() {
-                // Nothing known yet: wait for any generation above the first.
-                self.holding = Some(0);
+                self.resumes += 1;
+            }
+            // Another sleep while holding: wait for that one too.
+            self.holding = Some(Hold {
+                sleeps,
+                since_ns: now_ns,
+            });
+        }
+        let Some(hold) = self.holding else {
+            return Gate::Send;
+        };
+        if let Some(status) = status.filter(|status| status.locked && has_time) {
+            if status.resumes >= hold.sleeps {
+                self.holding = None;
+                return Gate::Reanchor;
+            }
+            if now_ns.saturating_sub(hold.since_ns) >= SIGN_LIMIT_NS {
+                self.holding = None;
+                self.false_signs += 1;
+                return Gate::Reanchor;
             }
         }
-        if let Some(status) = status {
-            self.seen = Some((status.generation, status.resumes));
-        }
-        match self.holding {
-            Some(at_sleep) => {
-                let newer = status.is_some_and(|s| s.locked && s.generation > at_sleep);
-                if newer && has_time {
-                    self.holding = None;
-                    Gate::Reanchor
-                } else {
-                    self.held += 1;
-                    Gate::Hold
-                }
-            }
-            None => Gate::Send,
-        }
+        self.held += 1;
+        Gate::Hold
     }
 }
 
@@ -357,10 +370,12 @@ fn chosen_session_id(
 pub struct Sent {
     /// How long after it was due the packet left.
     pub late_ns: i64,
-    /// This machine stalled, or the clock stepped, or the machine slept
-    /// and the session is holding until the clock has a time again (see
-    /// [SendSession::held]): nothing was sent, and the next packet sent
-    /// rejoins the present.
+    /// Nothing was sent, and the next packet sent rejoins the present:
+    /// this machine stalled, or the clock stepped, or the machine slept
+    /// (the packet timed before it was kept back), or the session is
+    /// holding after a sleep until its clock has a time again. Each call
+    /// that holds also adds one to [SendSession::held], which tells holds
+    /// apart from resyncs.
     pub resynced: bool,
     /// The clock service follows another grandmaster now; the stream's
     /// description names it and has been announced again.
@@ -626,8 +641,11 @@ pub struct SendSession {
     samples: Vec<f32>,
     packet: Vec<u8>,
     withdrawn: bool,
-    /// Notices that the machine slept.
-    watch: SleepWatch,
+    /// Its place in the record of sleeps its clock service reads (the
+    /// process's), so the two agree on whether the machine slept.
+    sleeps: SleepCursor,
+    /// Waits until a local time: [`net::sleep_until`], but in tests.
+    wait: fn(i64),
     /// What to do about it.
     gate: ResumeGate,
     /// The announcement intervals are divided by this:
@@ -709,6 +727,10 @@ impl SendSession {
         );
         let packet_bytes = RTP_HEADER_LEN
             + FRAMES as usize * config.channels as usize * stream.encoding.bytes_per_sample();
+        let sleeps = ptp
+            .as_ref()
+            .map_or_else(sleep::monitor, |ptp| ptp.sleep_monitor())
+            .cursor();
         Ok(SendSession {
             announcement: Announcement::new(interface, stream),
             announced_version,
@@ -730,7 +752,8 @@ impl SendSession {
             samples: vec![0f32; FRAMES as usize * config.channels as usize],
             packet: Vec::with_capacity(packet_bytes),
             withdrawn: false,
-            watch: SleepWatch::new(),
+            sleeps,
+            wait: net::sleep_until,
             gate: ResumeGate::default(),
             time_scale: 1,
             announced: 0,
@@ -762,6 +785,28 @@ impl SendSession {
         self.gate.held
     }
 
+    /// How many holds after a sleep ended because the clock service was
+    /// locked and had not acted on the sleep within 250 ms: signs of a
+    /// sleep the service did not share. 0 unless something is wrong.
+    pub fn false_sleep_signs(&self) -> u64 {
+        self.gate.false_signs
+    }
+
+    /// For tests only, behind the `test-hooks` feature, not a stable
+    /// interface: `send_next` waits for a packet's time with `wait`
+    /// instead of [`net::sleep_until`] (which `wait` should call), so a
+    /// test can make the machine "sleep" during that wait.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn set_wait_for_test(&mut self, wait: fn(i64)) {
+        self.wait = wait;
+    }
+
+    #[cfg(test)]
+    fn set_monitor_for_test(&mut self, monitor: &'static sleep::SleepMonitor) {
+        self.sleeps = monitor.cursor();
+    }
+
     /// How many sleeps of the machine the session has acted on: held
     /// until the clock had a time again (timed by PTP), or moved its
     /// time on by the sleep (free-running).
@@ -783,6 +828,20 @@ impl SendSession {
     #[doc(hidden)]
     pub fn set_time_scale_for_tests(&mut self, scale: u32) {
         self.time_scale = scale.clamp(1, 1_000) as i64;
+    }
+
+    /// A sleep the session has not seen yet: the record's count up to it,
+    /// and how long.
+    fn sleep_sign(&mut self) -> Option<(u64, i64)> {
+        let slept = self.sleeps.check()?;
+        Some((self.sleeps.seen(), slept))
+    }
+
+    /// Free-running after a sleep: the time carries on as if its clock had
+    /// run through it, and the stream is timed afresh.
+    fn reseed(&mut self, slept: i64) {
+        self.model.ptp_ref = self.model.ptp_ref.saturating_add(slept);
+        self.frame = None;
     }
 
     fn next_packet(&self, now: i64) -> i64 {
@@ -831,17 +890,22 @@ impl SendSession {
     ///
     /// **After the machine sleeps** the local clock has stopped while the
     /// network's time ran on, so the model held is behind by the sleep.
-    /// The session notices on its first call after waking (its own
-    /// [`SleepWatch`], or the service's [`StatusSnapshot::resumes`] going
-    /// up), before it sends anything:
-    /// * timed by PTP, it sends nothing until the service is locked at a
-    ///   generation above the one before the sleep (the service raises it
-    ///   when it has a time again: [`crate::ordinary_clock::PtpEvent::Resumed`]),
+    /// The session reads the same record of sleeps as its clock service
+    /// ([`crate::sleep::monitor`]), at the start of each call and again as
+    /// the last thing before the packet leaves (a sleep almost always
+    /// falls in the wait for the packet's time, whose clock stopped), so
+    /// no packet timed before a sleep leaves after it:
+    /// * timed by PTP, it sends nothing until the service has acted on that
+    ///   sleep ([`StatusSnapshot::resumes`]) and is locked again, so at a
+    ///   time given after it ([`crate::ordinary_clock::PtpEvent::Resumed`]),
     ///   then times the stream afresh from that time, as after a step. Each
     ///   call meanwhile waits one packet's time and returns `resynced`; they
-    ///   are counted by [SendSession::held]. If the service never has a
-    ///   time again (its master is gone and it may not serve), it holds
-    ///   for good: better than sending a stream stamped minutes off;
+    ///   are counted by [SendSession::held]. If the service is locked but
+    ///   has not acted on the sleep within 250 ms, the sign is taken for
+    ///   false and the session goes on ([SendSession::false_sleep_signs]).
+    ///   If the service never has a time again (its master is gone and it
+    ///   may not serve), it holds for good: better than sending a stream
+    ///   stamped minutes off;
     /// * free-running, its time moves on by the sleep and the stream is
     ///   timed afresh from it, so it stays on the system clock's time
     ///   it started on (to the accuracy of the sleep's measure). The
@@ -866,20 +930,23 @@ impl SendSession {
         };
         // The status before the time: a time read after a status is from
         // that pass or a later one.
-        let slept = self.watch.check();
+        let sign = self.sleep_sign();
         let status = self.ptp.as_ref().and_then(|ptp| ptp.try_status_snapshot());
         let locked = self.ptp.as_ref().and_then(|ptp| ptp.try_clock()).flatten();
-        match self
-            .gate
-            .step(slept, self.ptp.is_some(), status, locked.is_some())
-        {
+        match self.gate.step(
+            local_now_ns(),
+            sign,
+            self.ptp.is_some(),
+            status,
+            locked.is_some(),
+        ) {
             Gate::Send => {
                 if let Some(locked) = locked {
                     self.model = locked; // otherwise hold the last model
                 }
             }
             Gate::Hold => {
-                net::sleep_until(local_now_ns() + PACKET_NS);
+                (self.wait)(local_now_ns() + PACKET_NS);
                 return resynced;
             }
             Gate::Reanchor => {
@@ -891,10 +958,7 @@ impl SendSession {
                 return resynced;
             }
             Gate::Reseed(slept) => {
-                // The free-running time carries on as if its clock had run
-                // through the sleep.
-                self.model.ptp_ref = self.model.ptp_ref.saturating_add(slept);
-                self.frame = None;
+                self.reseed(slept);
                 return resynced;
             }
         }
@@ -915,7 +979,7 @@ impl SendSession {
                 failed: false,
             };
         }
-        net::sleep_until(due);
+        (self.wait)(due);
         let late_ns = local_now_ns() - due;
 
         let first_frame = source.fill(frame, &self.model, &self.media, &mut self.samples);
@@ -924,6 +988,19 @@ impl SendSession {
             &self.samples,
             &mut self.packet,
         );
+        // The last thing before the packet leaves: a sleep almost always
+        // falls in the wait above (its clock stopped), or in the source's
+        // fill, and then this packet is stamped from before it.
+        if let Some(sign) = self.sleep_sign() {
+            match self
+                .gate
+                .step(local_now_ns(), Some(sign), self.ptp.is_some(), None, false)
+            {
+                Gate::Reseed(slept) => self.reseed(slept),
+                _ => self.frame = None,
+            }
+            return resynced;
+        }
         let failed = self.socket.send_to(&self.packet, self.to).is_err();
         if !failed {
             self.sent += 1;
@@ -1032,84 +1109,141 @@ mod tests {
         })
     }
 
+    const MS: i64 = 1_000_000;
+
     #[test]
-    fn a_sleep_seen_first_by_the_session_holds_through_the_stale_window_until_a_newer_time() {
+    fn a_sleep_holds_through_the_stale_window_until_the_service_acted_and_relocked() {
         let mut gate = ResumeGate::default();
+        let mut now = 0;
+        let mut step = |gate: &mut ResumeGate, sign, status, has_time| {
+            now += MS;
+            gate.step(now, sign, true, status, has_time)
+        };
         for _ in 0..10 {
             assert_eq!(
-                gate.step(None, true, snapshot(true, 3, 0), true),
+                step(&mut gate, None, snapshot(true, 3, 0), true),
                 Gate::Send
             );
         }
-        // Woken: the service has not noticed yet and still says locked.
+        // Woken: the session saw sleep 1 first; the service still says
+        // locked, with the old time, and has not acted.
+        let sign = Some((1, 276_000 * MS));
         assert_eq!(
-            gate.step(Some(276_000_000_000), true, snapshot(true, 3, 0), true),
+            step(&mut gate, sign, snapshot(true, 3, 0), true),
             Gate::Hold
         );
         assert_eq!(
-            gate.step(None, true, snapshot(true, 3, 0), true),
+            step(&mut gate, None, snapshot(true, 3, 0), true),
             Gate::Hold
         );
-        // It noticed: not locked.
+        // It acted: not locked.
         for _ in 0..900 {
             assert_eq!(
-                gate.step(None, true, snapshot(false, 3, 1), false),
+                step(&mut gate, None, snapshot(false, 3, 1), false),
                 Gate::Hold
             );
         }
         // A write under way, or a time not there to take: still holding.
-        assert_eq!(gate.step(None, true, None, true), Gate::Hold);
+        assert_eq!(step(&mut gate, None, None, true), Gate::Hold);
         assert_eq!(
-            gate.step(None, true, snapshot(true, 4, 1), false),
+            step(&mut gate, None, snapshot(true, 4, 1), false),
             Gate::Hold
         );
-        // Relocked, one generation on.
+        // Relocked after acting on that sleep.
         assert_eq!(
-            gate.step(None, true, snapshot(true, 4, 1), true),
+            step(&mut gate, None, snapshot(true, 4, 1), true),
             Gate::Reanchor
         );
         assert_eq!(
-            gate.step(None, true, snapshot(true, 4, 1), true),
+            step(&mut gate, None, snapshot(true, 4, 1), true),
             Gate::Send
         );
-        assert_eq!((gate.held, gate.resumes), (904, 1));
+        assert_eq!((gate.held, gate.resumes, gate.false_signs), (904, 1, 0));
     }
 
     #[test]
-    fn a_sleep_seen_first_by_the_service_holds_too() {
+    fn a_service_that_already_acted_and_relocked_is_taken_at_once() {
         let mut gate = ResumeGate::default();
         assert_eq!(
-            gate.step(None, true, snapshot(true, 0, 0), true),
+            gate.step(0, None, true, snapshot(true, 2, 4), true),
             Gate::Send
         );
         assert_eq!(
-            gate.step(None, true, snapshot(false, 0, 1), false),
-            Gate::Hold
-        );
-        // The session's own watch fires a little later: the same sleep.
-        assert_eq!(
-            gate.step(Some(60_000_000), true, snapshot(false, 0, 1), false),
-            Gate::Hold
-        );
-        assert_eq!(
-            gate.step(None, true, snapshot(true, 1, 1), true),
-            Gate::Reanchor
-        );
-        assert_eq!((gate.held, gate.resumes), (2, 1));
-    }
-
-    #[test]
-    fn a_service_already_relocked_when_the_session_looks_is_taken_at_once() {
-        let mut gate = ResumeGate::default();
-        assert_eq!(
-            gate.step(None, true, snapshot(true, 2, 0), true),
-            Gate::Send
-        );
-        assert_eq!(
-            gate.step(Some(5_000_000_000), true, snapshot(true, 3, 1), true),
+            gate.step(MS, Some((5, 5_000 * MS)), true, snapshot(true, 3, 5), true),
             Gate::Reanchor
         );
         assert_eq!(gate.held, 0);
+    }
+
+    #[test]
+    fn a_higher_generation_alone_does_not_release() {
+        // Locked at a newer generation, but from a step before the service
+        // acted on this sleep: still the old time.
+        let mut gate = ResumeGate::default();
+        assert_eq!(
+            gate.step(0, Some((2, 60 * MS)), true, snapshot(true, 9, 1), true),
+            Gate::Hold
+        );
+        assert_eq!(
+            gate.step(MS, None, true, snapshot(true, 10, 1), true),
+            Gate::Hold
+        );
+        assert_eq!(
+            gate.step(2 * MS, None, true, snapshot(true, 11, 2), true),
+            Gate::Reanchor
+        );
+    }
+
+    #[test]
+    fn a_sign_the_service_never_acts_on_holds_no_longer_than_the_limit() {
+        // What a review found with two watches of their own: the session's
+        // fired and the service's never did, and the session held for
+        // ever. Now the service reads the same record, and should it still
+        // not act, a locked service releases the session after 250 ms.
+        let mut gate = ResumeGate::default();
+        let mut now = 0;
+        let mut calls = 0;
+        assert_eq!(
+            gate.step(now, Some((3, 60 * MS)), true, snapshot(true, 0, 2), true),
+            Gate::Hold
+        );
+        loop {
+            now += MS;
+            calls += 1;
+            match gate.step(now, None, true, snapshot(true, 0, 2), true) {
+                Gate::Hold => assert!(calls < 100_000),
+                Gate::Reanchor => break,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(now, SIGN_LIMIT_NS);
+        assert_eq!((gate.false_signs, gate.resumes), (1, 1));
+        assert_eq!(
+            gate.step(now + MS, None, true, snapshot(true, 0, 2), true),
+            Gate::Send
+        );
+        // Not locked, it waits on: a service relocking is not a false sign.
+        let mut gate = ResumeGate::default();
+        gate.step(0, Some((3, 60 * MS)), true, snapshot(false, 0, 2), false);
+        assert_eq!(
+            gate.step(10 * SIGN_LIMIT_NS, None, true, snapshot(false, 0, 2), false),
+            Gate::Hold
+        );
+    }
+
+    #[test]
+    fn a_second_sleep_while_holding_is_waited_for_too() {
+        let mut gate = ResumeGate::default();
+        gate.step(0, Some((1, 60 * MS)), true, snapshot(false, 0, 1), false);
+        assert_eq!(
+            gate.step(MS, Some((2, 3_000 * MS)), true, snapshot(true, 1, 1), true),
+            Gate::Hold
+        );
+        assert_eq!(
+            gate.step(2 * MS, None, true, snapshot(true, 2, 2), true),
+            Gate::Reanchor
+        );
+        assert_eq!(gate.resumes, 1);
     }
 
     #[test]
@@ -1117,15 +1251,15 @@ mod tests {
         // As before: the last model is kept and sending goes on.
         let mut gate = ResumeGate::default();
         assert_eq!(
-            gate.step(None, true, snapshot(true, 0, 0), true),
+            gate.step(0, None, true, snapshot(true, 0, 0), true),
             Gate::Send
         );
         assert_eq!(
-            gate.step(None, true, snapshot(false, 0, 0), false),
+            gate.step(MS, None, true, snapshot(false, 0, 0), false),
             Gate::Send
         );
         assert_eq!(
-            gate.step(None, true, snapshot(true, 1, 0), true),
+            gate.step(2 * MS, None, true, snapshot(true, 1, 0), true),
             Gate::Send
         );
     }
@@ -1133,18 +1267,64 @@ mod tests {
     #[test]
     fn a_free_running_session_moves_its_time_on_once_per_sleep() {
         let mut gate = ResumeGate::default();
-        assert_eq!(gate.step(None, false, None, false), Gate::Send);
+        assert_eq!(gate.step(0, None, false, None, false), Gate::Send);
         assert_eq!(
-            gate.step(Some(276_000_000_000), false, None, false),
-            Gate::Reseed(276_000_000_000)
+            gate.step(MS, Some((1, 276_000 * MS)), false, None, false),
+            Gate::Reseed(276_000 * MS)
         );
-        assert_eq!(gate.step(None, false, None, false), Gate::Send);
+        assert_eq!(gate.step(2 * MS, None, false, None, false), Gate::Send);
         assert_eq!((gate.held, gate.resumes), (0, 1));
     }
+
+    /// The record of sleeps of the test below, and whether its next wait
+    /// "sleeps".
+    static SLEEPS_IN_WAIT: sleep::SleepMonitor = sleep::SleepMonitor::new();
+    static SLEEP_IN_NEXT_WAIT: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    fn waiting_and_sleeping(until: i64) {
+        net::sleep_until(until);
+        if SLEEP_IN_NEXT_WAIT.swap(false, Ordering::SeqCst) {
+            SLEEPS_IN_WAIT.fake_sleep_for_test(276_000 * MS);
+        }
+    }
+
+    #[test]
+    fn a_sleep_during_the_wait_for_a_packet_keeps_that_packet_and_moves_the_time_on() {
+        let interface = std::env::var("PARADISO_TEST_INTERFACE")
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(Ipv4Addr::LOCALHOST);
+        let mut config = SendConfig::new("sleep in the wait", 2);
+        config.destination = Some(Ipv4Addr::new(239, 69, 250, 79));
+        let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
+        let mut session = SendSession::open(interface, config, None, model).unwrap();
+        session.set_monitor_for_test(&SLEEPS_IN_WAIT);
+        session.set_wait_for_test(waiting_and_sleeping);
+        let mut tone = Tone::new(1000.0, -20.0, SAMPLE_RATE, 2);
+        for _ in 0..5 {
+            assert!(!session.send_next(&mut tone).resynced);
+        }
+        let (sent, frame) = (session.sent(), session.frame.unwrap());
+        SLEEP_IN_NEXT_WAIT.store(true, Ordering::SeqCst);
+        let during = session.send_next(&mut tone);
+        // The packet waited for is not sent: it was timed before the sleep.
+        assert!(during.resynced);
+        assert_eq!(session.sent(), sent);
+        assert_eq!(session.resumes(), 1);
+        let moved = session.model.ptp_ref - model.ptp_ref;
+        assert!((moved - 276_000 * MS).abs() < MS, "{moved}");
+        // Timed afresh: the next packet's frames are the sleep further on.
+        assert!(!session.send_next(&mut tone).resynced);
+        assert_eq!(session.sent(), sent + 1);
+        let jumped = session.frame.unwrap() - frame;
+        // Give or take the few milliseconds the calls took.
+        assert!((jumped - 276 * SAMPLE_RATE as i64).abs() < 480, "{jumped}");
+    }
+
     use std::cell::Cell;
     use std::sync::atomic::AtomicBool;
 
-    // What an announcement gives, to compare with the allocating way.
     fn ptp_stream(grandmaster: u8, version: u64) -> StreamInfo {
         StreamInfo {
             name: "Announcement test".to_string(),

@@ -15,7 +15,10 @@
 //! So a second clock that runs on through sleep is read beside it, and
 //! only to notice sleeps, never to time anything: [`slept_ns`] is how far
 //! that clock has run ahead of the local one since boot, and
-//! [`SleepWatch`] says when that grew.
+//! [`SleepWatch`] says when that grew. [`monitor`] is the process's one
+//! record of the sleeps, which everything in Paradiso reads through a
+//! [`SleepCursor`] of its own, so that a PTP service and every stream timed
+//! by it agree on whether, and how often, the machine slept.
 //!
 //! - **Linux**: `CLOCK_BOOTTIME` less `CLOCK_MONOTONIC`. clock_gettime(2):
 //!   `CLOCK_MONOTONIC` "does not count time that the system is
@@ -39,6 +42,8 @@
 //! stopped (`SIGSTOP`, a debugger), where neither clock of the pair moves
 //! apart. That is no worse than before.
 
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+
 /// A growth of [`slept_ns`] larger than this is a sleep: 50 ms.
 ///
 /// Why 50 ms. Nothing but a sleep moves the difference: both clocks of
@@ -55,7 +60,15 @@
 /// And 50 ms is the step a PTP follower already takes as a jump
 /// (`crate::follower`): a sleep shorter than that leaves an error the
 /// follower's own fit absorbs, so missing one costs little, while a false
-/// report costs a relock (about a second without a time).
+/// report costs a following clock a relock (about a second without a
+/// time, and a send holds that long). It costs a *serving* clock more: it
+/// goes silent for its 6 s listening period, so its followers, after their
+/// own receipt time-out (6 s and more), lose it as master, and those that
+/// may serve take over meanwhile; it then follows whoever serves and takes
+/// the role back without a step (see `OrdinaryClock::resumed`). So a false
+/// report is worth avoiding, and it is unlikely: it needs the preemptions
+/// above, or a system that moves the pair apart while awake, which neither
+/// documentation allows.
 pub const SLEEP_THRESHOLD_NS: i64 = 50_000_000;
 
 /// A bracket of the local clock tighter than this is taken at once.
@@ -144,6 +157,11 @@ fn read_pair() -> Option<(i64, i64, i64)> {
 /// once they pass it. A reading below the last (which the system clocks
 /// never give, but a reading torn by preemption can) moves the start down
 /// and reports nothing.
+///
+/// A watch of its own sees growth from its own last report: two watches
+/// read at different times can disagree on whether a sleep happened (one
+/// sees 30 ms and 30 ms, the other 25 ms after). What must agree reads
+/// [`monitor`] instead.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SleepWatch {
     last: Option<i64>,
@@ -159,19 +177,16 @@ impl SleepWatch {
     /// since the last report, in nanoseconds, when that passes
     /// [`SLEEP_THRESHOLD_NS`].
     pub fn observe(&mut self, slept_ns: i64) -> Option<i64> {
-        let Some(last) = self.last else {
-            self.last = Some(slept_ns);
-            return None;
-        };
-        let grown = slept_ns.saturating_sub(last);
-        if grown > SLEEP_THRESHOLD_NS {
-            self.last = Some(slept_ns);
-            Some(grown)
-        } else {
-            if grown < 0 {
+        match judge(self.last, slept_ns) {
+            Judged::Start => {
                 self.last = Some(slept_ns);
+                None
             }
-            None
+            Judged::Slept(grown) => {
+                self.last = Some(slept_ns);
+                Some(grown)
+            }
+            Judged::Nothing => None,
         }
     }
 
@@ -179,6 +194,173 @@ impl SleepWatch {
     /// that cannot be read. Safe on a real-time thread (see [`slept_ns`]).
     pub fn check(&mut self) -> Option<i64> {
         self.observe(slept_ns()?)
+    }
+}
+
+/// What a reading says, against the last reported one.
+enum Judged {
+    /// Where counting starts: the first reading, or one below the last.
+    Start,
+    /// A sleep of this long.
+    Slept(i64),
+    Nothing,
+}
+
+fn judge(last: Option<i64>, reading: i64) -> Judged {
+    let Some(last) = last else {
+        return Judged::Start;
+    };
+    let grown = reading.saturating_sub(last);
+    if grown > SLEEP_THRESHOLD_NS {
+        Judged::Slept(grown)
+    } else if grown < 0 {
+        Judged::Start
+    } else {
+        Judged::Nothing
+    }
+}
+
+/// No reading taken yet.
+const NO_BASELINE: i64 = i64::MIN;
+
+/// A record of the machine's sleeps that any number of threads share:
+/// whichever reads [`slept_ns`] first after a sleep records it, against
+/// one baseline, so that all its readers agree on how many sleeps there
+/// were. The process has one, [`monitor`]; tests make their own. The rule
+/// is [`SleepWatch`]'s. Lock-free: a few atomic operations; no allocation.
+#[derive(Debug)]
+pub struct SleepMonitor {
+    /// The reading at the last sleep recorded (or the first reading).
+    baseline: AtomicI64,
+    /// The sleeps recorded, and their total length.
+    count: AtomicU64,
+    total: AtomicI64,
+    /// Sleep added to every reading by a test.
+    fake: AtomicI64,
+}
+
+static PROCESS: SleepMonitor = SleepMonitor::new();
+
+/// This process's record of the machine's sleeps.
+pub fn monitor() -> &'static SleepMonitor {
+    &PROCESS
+}
+
+impl Default for SleepMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SleepMonitor {
+    /// A record with nothing in it.
+    pub const fn new() -> Self {
+        SleepMonitor {
+            baseline: AtomicI64::new(NO_BASELINE),
+            count: AtomicU64::new(0),
+            total: AtomicI64::new(0),
+            fake: AtomicI64::new(0),
+        }
+    }
+
+    fn reading(&self) -> Option<i64> {
+        let fake = self.fake.load(Ordering::SeqCst);
+        match slept_ns() {
+            Some(slept) => Some(slept.saturating_add(fake)),
+            None => (fake != 0).then_some(fake),
+        }
+    }
+
+    /// Reads [`slept_ns`] and records a sleep if there was one; gives the
+    /// number of sleeps recorded. Safe on a real-time thread.
+    pub fn poll(&self) -> u64 {
+        if let Some(reading) = self.reading() {
+            loop {
+                let base = self.baseline.load(Ordering::SeqCst);
+                let last = (base != NO_BASELINE).then_some(base);
+                let grown = match judge(last, reading) {
+                    Judged::Nothing => break,
+                    Judged::Start => None,
+                    Judged::Slept(grown) => Some(grown),
+                };
+                // Only one reader moves the baseline from where it was;
+                // the others look again.
+                if self
+                    .baseline
+                    .compare_exchange(base, reading, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    if let Some(grown) = grown {
+                        // The total first: a reader that sees the count
+                        // sees at least its total.
+                        self.total.fetch_add(grown, Ordering::SeqCst);
+                        self.count.fetch_add(1, Ordering::SeqCst);
+                    }
+                    break;
+                }
+            }
+        }
+        self.count.load(Ordering::SeqCst)
+    }
+
+    /// The sleeps recorded so far.
+    pub fn sleeps(&self) -> u64 {
+        self.count.load(Ordering::SeqCst)
+    }
+
+    /// A reader that will report the sleeps recorded from now on.
+    pub fn cursor(&'static self) -> SleepCursor {
+        let count = self.count.load(Ordering::SeqCst);
+        let total = self.total.load(Ordering::SeqCst);
+        SleepCursor {
+            monitor: self,
+            count,
+            total,
+        }
+    }
+
+    /// For tests only, not a stable interface: every reading from now on
+    /// is `slept_ns` higher, as if the machine had slept that long.
+    #[doc(hidden)]
+    pub fn fake_sleep_for_test(&self, slept_ns: i64) {
+        self.fake.fetch_add(slept_ns, Ordering::SeqCst);
+    }
+}
+
+/// One reader's place in a [`SleepMonitor`].
+#[derive(Debug, Clone, Copy)]
+pub struct SleepCursor {
+    monitor: &'static SleepMonitor,
+    count: u64,
+    total: i64,
+}
+
+impl SleepCursor {
+    /// Polls the monitor; when it has recorded sleeps this cursor has not
+    /// reported, says how long they were together. Safe on a real-time
+    /// thread.
+    pub fn check(&mut self) -> Option<i64> {
+        let count = self.monitor.poll();
+        if count == self.count {
+            return None;
+        }
+        let total = self.monitor.total.load(Ordering::SeqCst);
+        let slept = total.saturating_sub(self.total);
+        self.count = count;
+        self.total = total;
+        // A total read ahead of its count was reported with the sleep
+        // before.
+        (slept > 0).then_some(slept)
+    }
+
+    /// The monitor's count of sleeps up to which this cursor has reported.
+    pub fn seen(&self) -> u64 {
+        self.count
+    }
+
+    /// The monitor this cursor reads.
+    pub fn monitor(&self) -> &'static SleepMonitor {
+        self.monitor
     }
 }
 
@@ -273,8 +455,61 @@ mod tests {
             assert_eq!(watch.check(), None);
         }
         let last = slept_ns().unwrap();
-        assert!((last - first).abs() < MS, "{first} then {last}");
+        // 10 ms: the first run on a Mac will be on a shared CI runner.
+        assert!((last - first).abs() < 10 * MS, "{first} then {last}");
         let (a, b) = (through_sleep_ns(), through_sleep_ns());
-        assert!(b >= a - MS);
+        assert!(b >= a - 10 * MS);
+    }
+
+    fn private_monitor() -> &'static SleepMonitor {
+        Box::leak(Box::new(SleepMonitor::new()))
+    }
+
+    #[test]
+    fn readers_of_one_monitor_agree_however_their_reads_fall() {
+        // The sequence a review found two watches disagreeing on: a service
+        // reads first, a stream starts after a 30 ms sleep, a second 30 ms
+        // sleep is seen by the service only, then a 25 ms one.
+        let monitor = private_monitor();
+        let mut service = monitor.cursor();
+        assert_eq!(service.check(), None);
+        monitor.fake_sleep_for_test(30 * MS);
+        let mut stream = monitor.cursor();
+        monitor.fake_sleep_for_test(30 * MS);
+        let by_service = service.check().expect("60 ms since the start");
+        assert!((by_service - 60 * MS).abs() < MS, "{by_service}");
+        monitor.fake_sleep_for_test(25 * MS);
+        // The stream sees the same sleep, once, and nothing for the 25 ms.
+        let by_stream = stream.check().expect("the same sleep");
+        assert!((by_stream - 60 * MS).abs() < MS, "{by_stream}");
+        assert_eq!((service.check(), stream.check()), (None, None));
+        assert_eq!((service.seen(), stream.seen(), monitor.sleeps()), (1, 1, 1));
+    }
+
+    #[test]
+    fn many_threads_record_one_sleep_once() {
+        let monitor = private_monitor();
+        monitor.poll();
+        monitor.fake_sleep_for_test(276 * S);
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let mut cursor = SleepCursor {
+                        monitor,
+                        count: 0,
+                        total: 0,
+                    };
+                    (0..1_000)
+                        .filter_map(|_| cursor.check())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for thread in threads {
+            let seen = thread.join().unwrap();
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            assert!((seen[0] - 276 * S).abs() < MS);
+        }
+        assert_eq!(monitor.sleeps(), 1);
     }
 }
