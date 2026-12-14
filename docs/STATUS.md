@@ -315,6 +315,40 @@ new crate, `crates/paradiso-dns`, with its own version line
     aarch64-apple-darwin, not run. Windows compiles without
     `IP_PKTINFO` (packets taken only while one interface is in use),
     not run.
+  - Fix round 1: `RavennaBrowser` tries a session's description at its
+    host's addresses in order, those on a subnet of the interface first
+    and link-local (169.254/16) last unless the interface is itself
+    link-local, the next on a refusal before the session waits (the
+    browser lists addresses ascending, and its events carry no source
+    address, which the old browser used). A rescan rejoins an interface
+    by its new address when the one it was joined by is gone (chosen
+    over `IP_MULTICAST_IFINDEX`, which libc 0.2.191 does not have for
+    Apple targets), as a pure function tested on fake lists. Loopback is
+    `IFF_LOOPBACK` (sysfs on Linux, `getifaddrs` on macOS), 127/8 only
+    where flags cannot be read; the test hook takes only an interface
+    that is loopback and holds a 127/8 address. A query to one of our
+    own addresses (direct unicast, RFC 6762 §5.5, only possible on
+    macOS) goes to the new `Responder::handle_direct`, answered as QU;
+    browsers take only packets sent to the group. The macOS CI job runs
+    `driver_loopback` too (expected to tell whether XNU's loopback
+    multicast works on GitHub's runners; it fails the job if not).
+  - macOS, unverified: the socket binds 0.0.0.0:5353 and may take
+    unicast meant for the system responder. A Mac must check who
+    receives unicast on a shared port 5353; that `ipi_addr` is the
+    destination; that join and send by address work; that the driver
+    rejoins after an address change or a detach.
+  - A device that publishes no TXT record is never reported by
+    `RavennaBrowser` (the browser waits for SRV and TXT; RFC 6763 §6
+    requires a TXT record; not checked against real devices).
+  - Default host name: Linux `<first label of the kernel host
+    name>-mdns.local`; elsewhere `mdns-host.local`.
+  - Idle cost: about 20 wakeups a second per driver (the 50 ms command
+    poll).
+  - The plain workspace test `a_sent_stream_is_found_and_lost`
+    (`crates/paradiso/tests/sessions.rs`, run with
+    `PARADISO_TEST_INTERFACE=127.0.0.1`) starts a production driver on
+    port 5353 on loopback, through `Browser::start`: as before this
+    branch (the old browser bound 5353 too), but now bound to the group.
   - Not done: IPv6; registration through the system's daemon; a link
     that goes down and up between two rescans is not seen as such;
     unicast replies go where the routing table sends them, not forced

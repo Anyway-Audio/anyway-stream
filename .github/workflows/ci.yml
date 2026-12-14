@@ -122,6 +122,21 @@ jobs:
           --skip a_stream_is_withdrawn_once_however_it_ends
           --skip a_sent_stream_is_found_and_lost
           --skip a_given_session_id_is_announced
+      # paradiso-dns's driver on loopback, as the Linux job runs it: XNU's
+      # IP_PKTINFO, joins and IP_MULTICAST_IF by address, on lo0 only, a
+      # group 239.255.83.x and ports 47300 and up of the tests' own
+      # (never 224.0.0.251 or 5353), multicast time to live 0. Not yet
+      # known to work on GitHub's macOS runners (they refuse to send
+      # multicast on a real interface; loopback is untried there): if it
+      # fails, the job fails, and says so.
+      - name: mDNS drivers on loopback
+        continue-on-error: false
+        env:
+          PARADISO_MDNS_TESTS: "1"
+        run: >
+          cargo test -p paradiso-dns --features test-hooks --test driver_loopback --
+          --include-ignored --nocapture
+          || { echo "::error::paradiso-dns driver_loopback failed on macOS loopback (lo0, TTL 0): see the output above"; exit 1; }
       - name: Lints, the sound card's workspace
         working-directory: macos-driver
         run: cargo clippy --workspace --all-targets -- -D warnings

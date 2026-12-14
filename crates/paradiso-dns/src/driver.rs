@@ -66,7 +66,12 @@
 //!    came in on. Sent to another group: dropped. The IP time to live is
 //!    not checked, as §11 allows (only drafts before it checked for 255).
 //!
-//! Then it goes to the responder and to every browse. The state machines
+//! Then it goes to the responder and, if it was sent to the group, to
+//! every browse (they never ask for unicast answers). A query sent to one
+//! of the interface's own addresses is a direct unicast query (RFC 6762
+//! §5.5), and goes to `Responder::handle_direct`, which answers it as a
+//! QU query. That can happen only on macOS: on Linux the socket is bound
+//! to the group, so no unicast packet is ever delivered to it. The state machines
 //! check the rest themselves (source port 5353 for responses, opcode,
 //! response code; see their documentation).
 //!
@@ -648,6 +653,7 @@ impl Drop for Registration {
 }
 
 /// An interface in use.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Active {
     /// Its addresses and netmasks.
     addresses: Vec<(Ipv4Addr, Ipv4Addr)>,
@@ -849,64 +855,77 @@ impl Driver {
             self.config.include_loopback,
             self.plan.loopback_only,
         );
-        let gone: Vec<IfIndex> = self
-            .interfaces
-            .keys()
-            .filter(|index| !chosen.iter().any(|c| c.index == **index))
-            .copied()
-            .collect();
-        for index in gone {
-            if let Some(active) = self.interfaces.remove(&index) {
-                let _ = socket::leave(&self.socket, self.plan.group, index, active.joined_by);
-            }
-            for browse in &mut self.browses {
-                browse.browser.interface_down(index, now);
-            }
-            if self.responding {
-                self.responder.interface_down(index);
-            }
-            if self.sending_on == Some(index) {
-                self.sending_on = None;
-            }
-        }
-        for interface in chosen {
-            let addresses = interface.ipv4();
-            match self.interfaces.get_mut(&interface.index) {
-                Some(active) => {
-                    if active.addresses != interface.addresses {
-                        active.addresses = interface.addresses.clone();
-                        if self.responding {
-                            self.responder
-                                .interface_up(interface.index, &addresses, now);
+        for change in plan_changes(&self.interfaces, &chosen) {
+            match change {
+                Change::Gone { index, joined_by } => {
+                    let _ = socket::leave(&self.socket, self.plan.group, index, joined_by);
+                    self.interfaces.remove(&index);
+                    self.bring_down(index, now);
+                }
+                Change::Readdressed {
+                    index,
+                    addresses,
+                    rejoin,
+                } => {
+                    if let Some((left, joined)) = rejoin {
+                        let _ = socket::leave(&self.socket, self.plan.group, index, left);
+                        if socket::join(&self.socket, self.plan.group, index, joined).is_err() {
+                            // Down until a rescan joins it again as new.
+                            self.stats.join_errors += 1;
+                            self.interfaces.remove(&index);
+                            self.bring_down(index, now);
+                            continue;
+                        }
+                        // IP_MULTICAST_IF named the old address (macOS).
+                        if self.sending_on == Some(index) {
+                            self.sending_on = None;
                         }
                     }
+                    if let Some(active) = self.interfaces.get_mut(&index) {
+                        active.addresses = addresses.clone();
+                        if let Some((_, joined)) = rejoin {
+                            active.joined_by = joined;
+                        }
+                    }
+                    if self.responding {
+                        self.responder.interface_up(index, &ipv4(&addresses), now);
+                    }
                 }
-                None => {
-                    let joined_by = addresses[0];
-                    if socket::join(&self.socket, self.plan.group, interface.index, joined_by)
-                        .is_err()
-                    {
+                Change::New { index, addresses } => {
+                    let joined_by = addresses[0].0;
+                    if socket::join(&self.socket, self.plan.group, index, joined_by).is_err() {
                         self.stats.join_errors += 1;
                         continue;
                     }
+                    let plain = ipv4(&addresses);
                     self.interfaces.insert(
-                        interface.index,
+                        index,
                         Active {
-                            addresses: interface.addresses.clone(),
+                            addresses,
                             joined_by,
                         },
                     );
                     for browse in &mut self.browses {
-                        browse
-                            .browser
-                            .interface_up(interface.index, &addresses, now);
+                        browse.browser.interface_up(index, &plain, now);
                     }
                     if self.responding {
-                        self.responder
-                            .interface_up(interface.index, &addresses, now);
+                        self.responder.interface_up(index, &plain, now);
                     }
                 }
             }
+        }
+    }
+
+    /// An interface no longer used: the state machines forget it.
+    fn bring_down(&mut self, index: IfIndex, now: u64) {
+        for browse in &mut self.browses {
+            browse.browser.interface_down(index, now);
+        }
+        if self.responding {
+            self.responder.interface_down(index);
+        }
+        if self.sending_on == Some(index) {
+            self.sending_on = None;
         }
     }
 
@@ -940,13 +959,29 @@ impl Driver {
             self.stats.off_link += 1;
             return;
         }
+        // Sent to one of this interface's own addresses: direct unicast
+        // (RFC 6762 §5.5). Only where the socket is not bound to the
+        // group (macOS): on Linux it is, and no unicast reaches it.
+        let direct = received
+            .destination
+            .is_some_and(|to| !to.is_multicast() && active.addresses.iter().any(|(a, _)| *a == to));
+        // The browsers take only what was sent to the group (they never
+        // ask for unicast answers, §6), or packets whose destination the
+        // system does not say.
+        let to_group = received.destination.is_none_or(|to| to == self.plan.group);
         self.stats.accepted += 1;
         let from = self.plan.source(received.from);
-        for browse in &mut self.browses {
-            browse.browser.handle(index, from, bytes, now);
+        if to_group {
+            for browse in &mut self.browses {
+                browse.browser.handle(index, from, bytes, now);
+            }
         }
         if self.responding {
-            self.responder.handle(index, from, bytes, now);
+            if direct {
+                self.responder.handle_direct(index, from, bytes, now);
+            } else {
+                self.responder.handle(index, from, bytes, now);
+            }
         }
         self.pump(now);
     }
@@ -1056,6 +1091,65 @@ impl Driver {
     }
 }
 
+/// What a rescan changes for one interface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Change {
+    /// No longer chosen, or no longer there: leave it.
+    Gone { index: IfIndex, joined_by: Ipv4Addr },
+    /// Its addresses changed. `rejoin`: the address it was joined by is
+    /// gone, so leave by that one and join by this one (macOS joins, and
+    /// sets `IP_MULTICAST_IF`, by address; on Linux, by index, this is
+    /// harmless).
+    Readdressed {
+        index: IfIndex,
+        addresses: Vec<(Ipv4Addr, Ipv4Addr)>,
+        rejoin: Option<(Ipv4Addr, Ipv4Addr)>,
+    },
+    /// Newly chosen: join it by its first address.
+    New {
+        index: IfIndex,
+        addresses: Vec<(Ipv4Addr, Ipv4Addr)>,
+    },
+}
+
+/// What a rescan must do to go from the interfaces in use to those
+/// `chosen` (each of which has an address): those gone first, then, in
+/// the order chosen, those readdressed or new.
+fn plan_changes(current: &BTreeMap<IfIndex, Active>, chosen: &[InterfaceInfo]) -> Vec<Change> {
+    let mut changes: Vec<Change> = current
+        .iter()
+        .filter(|(index, _)| !chosen.iter().any(|c| c.index == **index))
+        .map(|(index, active)| Change::Gone {
+            index: *index,
+            joined_by: active.joined_by,
+        })
+        .collect();
+    for interface in chosen {
+        let Some(&(first, _)) = interface.addresses.first() else {
+            continue;
+        };
+        match current.get(&interface.index) {
+            Some(active) if active.addresses == interface.addresses => {}
+            Some(active) => {
+                let kept = interface
+                    .addresses
+                    .iter()
+                    .any(|(a, _)| *a == active.joined_by);
+                changes.push(Change::Readdressed {
+                    index: interface.index,
+                    addresses: interface.addresses.clone(),
+                    rejoin: (!kept).then_some((active.joined_by, first)),
+                });
+            }
+            None => changes.push(Change::New {
+                index: interface.index,
+                addresses: interface.addresses.clone(),
+            }),
+        }
+    }
+    changes
+}
+
 /// Hands a browse's events to its channel while there is room.
 fn deliver(browse: &mut Browse) {
     loop {
@@ -1139,6 +1233,76 @@ mod tests {
         assert_eq!(host_from(Some("my_box")).to_string(), "my-box-mdns.local");
         assert_eq!(host_from(Some("")).to_string(), "mdns-host.local");
         assert_eq!(host_from(None).to_string(), "mdns-host.local");
+    }
+
+    fn info(index: u32, addresses: &[[u8; 4]]) -> InterfaceInfo {
+        InterfaceInfo {
+            index: IfIndex(index),
+            name: std::format!("if{index}"),
+            addresses: addresses
+                .iter()
+                .map(|a| (Ipv4Addr::from(*a), Ipv4Addr::new(255, 255, 255, 0)))
+                .collect(),
+            loopback: false,
+            up: true,
+            multicast: true,
+        }
+    }
+
+    fn active(addresses: &[[u8; 4]], joined_by: [u8; 4]) -> Active {
+        Active {
+            addresses: info(0, addresses).addresses,
+            joined_by: Ipv4Addr::from(joined_by),
+        }
+    }
+
+    #[test]
+    fn a_rescan_joins_leaves_and_rejoins_when_the_joined_address_goes() {
+        let mut current = BTreeMap::new();
+        current.insert(IfIndex(2), active(&[[192, 0, 2, 1]], [192, 0, 2, 1]));
+        current.insert(IfIndex(3), active(&[[198, 51, 100, 1]], [198, 51, 100, 1]));
+        current.insert(
+            IfIndex(4),
+            active(&[[203, 0, 113, 1], [203, 0, 113, 2]], [203, 0, 113, 1]),
+        );
+        let chosen = [
+            // Its only address replaced (a new DHCP lease, say): the
+            // address it was joined by (and is sent from, on macOS) is
+            // gone, so it is left and joined again by the new one.
+            info(2, &[[192, 0, 2, 7]]),
+            // 3 is gone. 4 lost an address, but not the one it was
+            // joined by: nothing to rejoin.
+            info(4, &[[203, 0, 113, 1]]),
+            info(5, &[[192, 0, 2, 200]]),
+        ];
+        let changes = plan_changes(&current, &chosen);
+        assert_eq!(
+            changes,
+            [
+                Change::Gone {
+                    index: IfIndex(3),
+                    joined_by: Ipv4Addr::new(198, 51, 100, 1),
+                },
+                Change::Readdressed {
+                    index: IfIndex(2),
+                    addresses: chosen[0].addresses.clone(),
+                    rejoin: Some((Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 7))),
+                },
+                Change::Readdressed {
+                    index: IfIndex(4),
+                    addresses: chosen[1].addresses.clone(),
+                    rejoin: None,
+                },
+                Change::New {
+                    index: IfIndex(5),
+                    addresses: chosen[2].addresses.clone(),
+                },
+            ]
+        );
+        // The same set again: nothing.
+        let mut same = BTreeMap::new();
+        same.insert(IfIndex(5), active(&[[192, 0, 2, 200]], [192, 0, 2, 200]));
+        assert_eq!(plan_changes(&same, &chosen[2..]), []);
     }
 
     #[test]

@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 use std::string::String;
 use std::vec::Vec;
 
@@ -57,36 +57,50 @@ pub enum InterfaceChoice {
 
 /// Lists this machine's interfaces that have an IPv4 address and an
 /// index, one entry per interface with all its addresses, in index order.
-/// Up and multicast are read from `/sys/class/net/<name>/flags` on
-/// Linux and from `getifaddrs` on macOS; elsewhere they are assumed.
+/// Up, multicast and loopback are read from `/sys/class/net/<name>/flags`
+/// on Linux and from `getifaddrs` on macOS (`IFF_UP`, `IFF_MULTICAST`,
+/// `IFF_LOOPBACK`); elsewhere up and multicast are assumed and loopback
+/// is judged by a 127/8 address.
 pub fn list_interfaces() -> io::Result<Vec<InterfaceInfo>> {
     let mut by_index: BTreeMap<IfIndex, InterfaceInfo> = BTreeMap::new();
+    let mut flagged: BTreeMap<IfIndex, Option<bool>> = BTreeMap::new();
     for interface in if_addrs::get_if_addrs()? {
         let (Some(index), if_addrs::IfAddr::V4(v4)) = (interface.index, &interface.addr) else {
             continue;
         };
         let index = IfIndex(index);
         let entry = by_index.entry(index).or_insert_with(|| {
-            let (up, multicast) = flags(&interface.name);
+            let read = flags(&interface.name);
+            flagged.insert(index, read.loopback);
             InterfaceInfo {
                 index,
                 name: interface.name.clone(),
                 addresses: Vec::new(),
                 loopback: false,
-                up,
-                multicast,
+                up: read.up,
+                multicast: read.multicast,
             }
         });
         if !entry.addresses.iter().any(|(a, _)| *a == v4.ip) {
             entry.addresses.push((v4.ip, v4.netmask));
         }
-        entry.loopback |= matches!(interface.ip(), IpAddr::V4(a) if a.is_loopback());
+    }
+    for (index, entry) in &mut by_index {
+        let flag = flagged.get(index).copied().flatten();
+        entry.loopback = is_loopback(flag, &entry.addresses);
     }
     Ok(by_index.into_values().collect())
 }
 
+/// Loopback by the system's `IFF_LOOPBACK` flag where it was read, else
+/// by holding an address in 127/8.
+pub(crate) fn is_loopback(flag: Option<bool>, addresses: &[(Ipv4Addr, Ipv4Addr)]) -> bool {
+    flag.unwrap_or_else(|| addresses.iter().any(|(a, _)| a.is_loopback()))
+}
+
 /// The interfaces of `all` that `choice` takes, with loopback as asked.
-/// With `loopback_only`, nothing else is taken, whatever was chosen.
+/// With `loopback_only` (the test hook), only an interface that is both
+/// loopback and holds a 127/8 address is taken, whatever was chosen.
 pub(crate) fn select(
     all: &[InterfaceInfo],
     choice: &InterfaceChoice,
@@ -95,7 +109,9 @@ pub(crate) fn select(
 ) -> Vec<InterfaceInfo> {
     all.iter()
         .filter(|i| i.up && !i.addresses.is_empty())
-        .filter(|i| !loopback_only || i.loopback)
+        .filter(|i| {
+            !loopback_only || (i.loopback && i.addresses.iter().any(|(a, _)| a.is_loopback()))
+        })
         .filter(|i| match choice {
             InterfaceChoice::AllMulticast => {
                 if i.loopback {
@@ -123,11 +139,27 @@ pub(crate) fn on_subnet(addresses: &[(Ipv4Addr, Ipv4Addr)], source: Ipv4Addr) ->
     })
 }
 
-/// (up, multicast) for the interface called `name`.
+/// An interface's flags, as far as they could be read.
+struct Flags {
+    up: bool,
+    multicast: bool,
+    /// `None`: not read.
+    loopback: Option<bool>,
+}
+
+/// Flags not read: up and multicast assumed.
+const UNREAD: Flags = Flags {
+    up: true,
+    multicast: true,
+    loopback: None,
+};
+
+/// The flags of the interface called `name`.
 #[cfg(target_os = "linux")]
-fn flags(name: &str) -> (bool, bool) {
+fn flags(name: &str) -> Flags {
     // linux/if.h.
     const IFF_UP: u32 = 0x1;
+    const IFF_LOOPBACK: u32 = 0x8;
     const IFF_MULTICAST: u32 = 0x1000;
     // An alias label ("eth0:1") has no directory: its device's flags.
     let device = name.split(':').next().unwrap_or(name);
@@ -137,14 +169,18 @@ fn flags(name: &str) -> (bool, bool) {
         u32::from_str_radix(text.strip_prefix("0x").unwrap_or(text), 16).ok()
     });
     match read {
-        Some(flags) => (flags & IFF_UP != 0, flags & IFF_MULTICAST != 0),
-        None => (true, true),
+        Some(flags) => Flags {
+            up: flags & IFF_UP != 0,
+            multicast: flags & IFF_MULTICAST != 0,
+            loopback: Some(flags & IFF_LOOPBACK != 0),
+        },
+        None => UNREAD,
     }
 }
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn flags(name: &str) -> (bool, bool) {
+fn flags(name: &str) -> Flags {
     struct List(*mut libc::ifaddrs);
     impl Drop for List {
         fn drop(&mut self) {
@@ -158,7 +194,7 @@ fn flags(name: &str) -> (bool, bool) {
     // SAFETY: getifaddrs writes a pointer to a list it allocates, freed
     // by `List`'s drop.
     if unsafe { libc::getifaddrs(&mut list.0) } != 0 {
-        return (true, true);
+        return UNREAD;
     }
     let mut entry = list.0;
     while !entry.is_null() {
@@ -172,16 +208,20 @@ fn flags(name: &str) -> (bool, bool) {
         };
         if found {
             let flag = |bit: libc::c_int| flags & bit as libc::c_uint != 0;
-            return (flag(libc::IFF_UP), flag(libc::IFF_MULTICAST));
+            return Flags {
+                up: flag(libc::IFF_UP),
+                multicast: flag(libc::IFF_MULTICAST),
+                loopback: Some(flag(libc::IFF_LOOPBACK)),
+            };
         }
         entry = next;
     }
-    (true, true)
+    UNREAD
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn flags(_name: &str) -> (bool, bool) {
-    (true, true)
+fn flags(_name: &str) -> Flags {
+    UNREAD
 }
 
 #[cfg(test)]
@@ -239,6 +279,33 @@ mod tests {
         assert_eq!(indexes(&select(&all, &by_name, false, false)), [3]);
         let by_index = InterfaceChoice::Indexes(vec![IfIndex(2), IfIndex(9)]);
         assert_eq!(indexes(&select(&all, &by_index, false, false)), [2]);
+    }
+
+    #[test]
+    fn loopback_is_the_flag_where_the_system_gives_it() {
+        let local = [(Ipv4Addr::LOCALHOST, Ipv4Addr::new(255, 0, 0, 0))];
+        let other = [(Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(255, 255, 255, 0))];
+        assert!(is_loopback(Some(true), &other));
+        assert!(!is_loopback(Some(false), &local));
+        // No flag known: by the address.
+        assert!(is_loopback(None, &local));
+        assert!(!is_loopback(None, &other));
+    }
+
+    #[test]
+    fn the_test_plan_takes_only_a_flagged_loopback_holding_127() {
+        // Flagged loopback but no 127/8 address, and a 127/8 address on
+        // an interface not flagged loopback: neither, for the test plan.
+        let mut flagged = interface(7, "odd0", [192, 0, 2, 7], true);
+        flagged.loopback = true;
+        let unflagged = InterfaceInfo {
+            loopback: false,
+            ..interface(8, "dummy0", [127, 0, 0, 9], true)
+        };
+        let lo = interface(1, "lo", [127, 0, 0, 1], false);
+        let all = [lo, flagged, unflagged];
+        let choice = InterfaceChoice::AllMulticast;
+        assert_eq!(indexes(&select(&all, &choice, false, true)), [1]);
     }
 
     #[test]
