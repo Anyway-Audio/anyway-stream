@@ -1371,6 +1371,45 @@ mod tests {
         assert_eq!((gate.held, gate.resumes), (0, 1));
     }
 
+    /// A member of `group` on `interface`, port 5004, for as long as it is
+    /// held, so that a session's packets there have somewhere to go: on
+    /// Windows a send on loopback to a group no socket of the machine has
+    /// joined fails (see the test below).
+    fn member_on(interface: Ipv4Addr, group: Ipv4Addr) -> std::net::UdpSocket {
+        net::open_receiver(group, 5004, interface, true).expect("a member on loopback")
+    }
+
+    /// A session's own socket sends on loopback to a group a socket of
+    /// this machine has joined, and, except on Windows, to one nobody
+    /// joined. Windows refuses that one with `WSAENETUNREACH` (10051), seen
+    /// on CI's runner (run 49231406983); only on loopback is that known.
+    /// CI prints both answers with --nocapture.
+    #[test]
+    fn a_session_sends_on_loopback_to_a_heard_and_an_unheard_group() {
+        let (heard, unheard) = (
+            Ipv4Addr::new(239, 69, 250, 84),
+            Ipv4Addr::new(239, 69, 250, 85),
+        );
+        let _member = member_on(Ipv4Addr::LOCALHOST, heard);
+        let mut config = SendConfig::new("heard and unheard", 2);
+        config.destination = Some(heard);
+        let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
+        let session = SendSession::open(Ipv4Addr::LOCALHOST, config, None, model).unwrap();
+        let packet = [0u8; 300];
+        let to_heard = session.socket.send_to(&packet, session.to);
+        let to_unheard = session
+            .socket
+            .send_to(&packet, SocketAddrV4::new(unheard, session.to.port()));
+        eprintln!("to a heard group: {to_heard:?}; to an unheard group: {to_unheard:?}");
+        to_heard.expect("a send to a heard group on loopback");
+        if cfg!(windows) {
+            let error = to_unheard.expect_err("Windows sent to an unheard group on loopback");
+            assert_eq!(error.raw_os_error(), Some(10051), "{error:?}");
+        } else {
+            to_unheard.expect("a send to an unheard group on loopback");
+        }
+    }
+
     /// The record of sleeps of the test below, and whether its next wait
     /// "sleeps".
     static SLEEPS_IN_WAIT: sleep::SleepMonitor = sleep::SleepMonitor::new();
@@ -1392,13 +1431,21 @@ mod tests {
             .unwrap_or(Ipv4Addr::LOCALHOST);
         let mut config = SendConfig::new("sleep in the wait", 2);
         config.destination = Some(Ipv4Addr::new(239, 69, 250, 79));
+        let _member = member_on(interface, Ipv4Addr::new(239, 69, 250, 79));
         let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
         let mut session = SendSession::open(interface, config, None, model).unwrap();
         session.set_monitor_for_test(&SLEEPS_IN_WAIT);
         session.set_wait_for_test(waiting_and_sleeping);
         let mut tone = Tone::new(1000.0, -20.0, SAMPLE_RATE, 2);
-        for _ in 0..5 {
-            assert!(!session.send_next(&mut tone).resynced);
+        // When the last packet before the sleep was asked for, and how
+        // late it left: the bounds below are from these, not from how
+        // promptly a runner schedules the test.
+        let (mut asked, mut late) = (0, 0);
+        for n in 0..5 {
+            asked = local_now_ns();
+            let packet = session.send_next(&mut tone);
+            assert!(!packet.resynced && !packet.failed, "packet {n}: {packet:?}");
+            late = packet.late_ns;
         }
         let (sent, frame) = (session.sent(), session.frame.unwrap());
         SLEEP_IN_NEXT_WAIT.store(true, Ordering::SeqCst);
@@ -1410,11 +1457,23 @@ mod tests {
         let moved = session.model.ptp_ref - model.ptp_ref;
         assert!((moved - 276_000 * MS).abs() < MS, "{moved}");
         // Timed afresh: the next packet's frames are the sleep further on.
-        assert!(!session.send_next(&mut tone).resynced);
+        let after = session.send_next(&mut tone);
+        let done = local_now_ns();
+        assert!(!after.resynced && !after.failed, "{after:?}");
         assert_eq!(session.sent(), sent + 1);
         let jumped = session.frame.unwrap() - frame;
-        // Give or take the few milliseconds the calls took.
-        assert!((jumped - 276 * SAMPLE_RATE as i64).abs() < 480, "{jumped}");
+        // The frames moved on by the sleep, plus the time that passed
+        // between the old next packet's due time and the new one's timing:
+        // at least the sleep, less a packet of rounding each way; at most
+        // the sleep plus the time measured here since the last packet
+        // before it was asked for (its due time is no earlier than that,
+        // less how late it left), plus the same rounding.
+        let slept = 276 * SAMPLE_RATE as i64;
+        let passed = (done - asked + late.max(0)) * SAMPLE_RATE as i64 / 1_000_000_000;
+        assert!(
+            jumped >= slept - 2 * FRAMES && jumped <= slept + passed + 2 * FRAMES,
+            "jumped {jumped} frames: the sleep is {slept}, {passed} passed meanwhile"
+        );
     }
 
     /// One send that fails as from a gone interface (`ENETUNREACH` from a
@@ -1425,6 +1484,7 @@ mod tests {
     fn one_send_failing_as_gone_is_not_away_and_two_in_a_row_are() {
         let mut config = SendConfig::new("gone sends", 2);
         config.destination = Some(Ipv4Addr::new(239, 69, 250, 82));
+        let _member = member_on(Ipv4Addr::LOCALHOST, Ipv4Addr::new(239, 69, 250, 82));
         let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
         let mut session = SendSession::open(Ipv4Addr::LOCALHOST, config, None, model).unwrap();
         let mut tone = Tone::new(1000.0, -20.0, SAMPLE_RATE, 2);
@@ -1473,6 +1533,7 @@ mod tests {
             .unwrap_or(Ipv4Addr::LOCALHOST);
         let mut config = SendConfig::new("sleep being recorded", 2);
         config.destination = Some(Ipv4Addr::new(239, 69, 250, 80));
+        let _member = member_on(interface, Ipv4Addr::new(239, 69, 250, 80));
         let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
         let mut session = SendSession::open(interface, config, None, model).unwrap();
         session.set_monitor_for_test(&RECORDING_IN_WAIT);

@@ -173,11 +173,11 @@ pub fn id_hash_of_bytes(sdp: &[u8]) -> u16 {
 mod tests {
     use super::*;
 
-    const SDP: &str = "v=0\r\no=- 1 1 IN IP4 10.0.0.5\r\ns=Test\r\n";
+    const SDP: &str = "v=0\r\no=- 1 1 IN IP4 192.0.2.5\r\ns=Test\r\n";
 
     #[test]
     fn round_trip() {
-        let origin = Ipv4Addr::new(10, 0, 0, 5);
+        let origin = Ipv4Addr::new(192, 0, 2, 5);
         let bytes = write(false, 0xabcd, origin, SDP);
         let p = SapPacket::parse(&bytes).unwrap();
         assert!(!p.deletion);
@@ -186,13 +186,13 @@ mod tests {
         assert_eq!(p.payload_type, Some("application/sdp"));
         assert_eq!(p.payload, SDP);
 
-        let bytes = write(true, 0xabcd, origin, "o=- 1 1 IN IP4 10.0.0.5\r\n");
+        let bytes = write(true, 0xabcd, origin, "o=- 1 1 IN IP4 192.0.2.5\r\n");
         assert!(SapPacket::parse(&bytes).unwrap().deletion);
     }
 
     #[test]
     fn payload_type_is_optional() {
-        let mut bytes = vec![0x20, 0, 0, 1, 10, 0, 0, 5];
+        let mut bytes = vec![0x20, 0, 0, 1, 192, 0, 2, 5];
         bytes.extend_from_slice(SDP.as_bytes());
         let p = SapPacket::parse(&bytes).unwrap();
         assert_eq!(p.payload_type, None);
@@ -201,7 +201,7 @@ mod tests {
 
     #[test]
     fn skips_authentication_data() {
-        let mut bytes = vec![0x20, 1, 0, 1, 10, 0, 0, 5, 0xaa, 0xbb, 0xcc, 0xdd];
+        let mut bytes = vec![0x20, 1, 0, 1, 192, 0, 2, 5, 0xaa, 0xbb, 0xcc, 0xdd];
         bytes.extend_from_slice(SDP.as_bytes());
         assert_eq!(SapPacket::parse(&bytes).unwrap().payload, SDP);
     }
@@ -228,7 +228,7 @@ mod tests {
         assert_ne!(id_hash(SDP), 0);
         assert_ne!(
             id_hash(SDP),
-            id_hash("v=0\r\no=- 1 2 IN IP4 10.0.0.5\r\ns=Test\r\n")
+            id_hash("v=0\r\no=- 1 2 IN IP4 192.0.2.5\r\ns=Test\r\n")
         );
     }
 }

@@ -786,6 +786,7 @@ dependencies = [
  "paradiso-dns",
  "paradiso-proto",
  "socket2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -802,6 +803,7 @@ version = "0.1.0-alpha.4"
 dependencies = [
  "clap",
  "ctrlc",
+ "if-addrs",
  "libc",
  "paradiso",
  "socket2",
