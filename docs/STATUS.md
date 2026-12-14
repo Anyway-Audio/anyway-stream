@@ -690,12 +690,15 @@ research behind the route is not in the repository.
   Bridge), `awdl`, `llw`, `ap`, `utun`, an iPhone tether and a
   Thunderbolt Ethernet port up.
 - PTP serving under load: a Sync whose send takes over 200 µs gets no
-  Follow_Up (`ClockStatus::follow_ups_withheld` counts them), but never
-  more than three in a row: the fourth is stamped however slow its send,
-  its departure up to half the call off (under load possibly more than
-  100 µs; a follower's fit leaves out a point past twice the scatter).
-  So followers measure at least one Sync in four and never say `NoSync`
-  of a loaded server; a host should still watch the counter. A slow
+  Follow_Up (`ClockStatus::follow_ups_withheld` counts them). After
+  three in a row the next is stamped if its send took at most 1 ms (at
+  most 500 µs off; a quarter of the fit's points so off move it 125 µs
+  at most), never if slower (`follow_ups_withheld_beyond_run` counts
+  those; branch `ptp-handover`). So followers measure at least one Sync
+  in four (margin 4 intervals before their time-out of 8) while sends
+  take up to 1 ms, and say `NoSync` only when sends take over 1 ms for 8
+  Syncs in a row: then the server cannot give its time. Not measured
+  under real load. A host should watch both counters. A slow
   Delay_Req send is still reported, so up to half of its stall enters
   the delay measurement.
 - `net::link_kind` limits on Linux: a bridge holding a real card and a

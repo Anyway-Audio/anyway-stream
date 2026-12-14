@@ -51,7 +51,7 @@ allocator), and is stated per message in `paradiso-dns`'s README for DNS.
 | PTP records kept | 64 s after the last Announce | forgotten | four of the profile's longest intervals |
 | PTP clocks waited for before serving | 16 | the one heard fewest times goes | as foreign masters |
 | PTP masters barred for sending no Sync | 16, remembered 10 min after a bar ends; 10 s, doubling on a repeat, at most 60 s | the bar ending (or ended) soonest gives way | rarely more than one |
-| Follow_Ups withheld for a slow Sync send | 3 in a row (`MAX_WITHHELD_IN_A_ROW`) | the next is sent however slow | followers say `NoSync` after 8 intervals with none |
+| Follow_Ups withheld for a slow Sync send | 3 in a row (`MAX_WITHHELD_IN_A_ROW`) | the next is stamped if its send took at most 1 ms (`FORCED_LATE_SEND_NS`), never beyond; counted in `follow_ups_withheld_beyond_run` | followers say `NoSync` after 8 intervals with none |
 | PTP signs of an identity twin | 2 (`CLASH_EVIDENCE`) | oldest dropped | only "two within 4 s" is asked |
 | PTP Sync samples, delays, gaps | 256 (and 16 s), 16, 4 | oldest dropped | the fit's window |
 | PTP events kept | 64 | oldest dropped, gap shown in the sequence | readers poll often |
@@ -204,9 +204,21 @@ kept.
 A serving Paradiso withholds the Follow_Up of a Sync whose send took
 over 200 µs (its departure would be off by up to half of that). A
 loaded machine withholding every one would make its followers say
-`NoSync`; so no more than three in a row are withheld, and the fourth is
-stamped however slow its send: followers measure at least one Sync in
-four, half their time-out.
+`NoSync`; so after three in a row are withheld, the next is stamped if
+its send took at most 1 ms (its departure at most 500 µs off). A slower
+send is never stamped: a missing pair is better than a wrong stamp.
+Why 1 ms: the follower's fit leaves out a point past twice its scatter
+only while such points are under a quarter of its window, and forced
+stamps can be a quarter, so it may keep them all and move by a quarter
+of their error, at most 125 µs, under AES67's shortest link offset
+(1 ms). With sends of 200 µs to 1 ms followers measure at least one Sync
+in four intervals, half their time-out of 8 (at least 2 s): a margin of
+4 intervals (500 ms at 8 a second, at least 1.5 s where the 2 s floor
+applies), then an Announce and a window more. With sends over 1 ms for
+8 Syncs in a row nothing is stamped and followers say `NoSync`, rightly:
+the server cannot give its time. `ClockStatus::follow_ups_withheld`
+counts each withheld; `follow_ups_withheld_beyond_run` those after a
+run of three, each one more interval with no Sync measured from it.
 
 The numbers (8 intervals; 10 s to 60 s; 10 minutes; three) are for the
 owner to confirm (release gate P-B-21).

@@ -353,9 +353,13 @@ For a user of the library, against hostile input (see
   stays the parent and keeps the lock. One whose Syncs never come is
   barred with no loss of lock; one that syncs is locked about 1 s after
   its first Sync at 8 a second.
-- Behaviour, PTP serving: at most three Follow_Ups in a row are withheld
-  for slow Sync sends; the fourth is sent however slow, so followers do
-  not take a loaded server for one that sends no Sync.
+- Behaviour, PTP serving: after three Follow_Ups in a row withheld for
+  slow Sync sends, the next is stamped if its send took at most 1 ms
+  (500 µs off at most), never if slower: so followers do not take a
+  server whose sends take up to 1 ms for one that sends no Sync, and no
+  stamp is off by more than 500 µs. New:
+  `ClockStatus::follow_ups_withheld_beyond_run`, those withheld past the
+  run of three.
 - Behaviour, PTP: a full table of foreign masters (16) pushes out one
   that has not qualified before one that has, so a flood of new
   identities cannot push out a backup master; at most two signs of an

@@ -582,10 +582,17 @@ pub struct ClockStatus {
     /// its departure to be known (see `PtpService`). Counted by
     /// `PtpService`; 0 from an [`OrdinaryClock`] itself. A serving host
     /// should watch it: while it climbs, followers get fewer Syncs from
-    /// this clock. Never more than three in a row are withheld (the fourth
-    /// is stamped however slow its send), so followers still measure one
-    /// Sync in four and do not say [`PtpEvent::NoSync`] of it.
+    /// this clock. After three in a row withheld, the next is stamped if
+    /// its send took at most 1 ms (at most 500 µs off), so followers still
+    /// measure one Sync in four and do not say [`PtpEvent::NoSync`] of it;
+    /// a slower send is never stamped.
     pub follow_ups_withheld: u64,
+    /// Of [`ClockStatus::follow_ups_withheld`], those withheld after three
+    /// in a row already were (their send took over 1 ms): each one is one
+    /// more interval in which followers measure no Sync from this clock.
+    /// Eight in a row (at least 2 s) and they say [`PtpEvent::NoSync`].
+    /// Counted by `PtpService`; 0 from an [`OrdinaryClock`] itself.
+    pub follow_ups_withheld_beyond_run: u64,
     /// Sleeps of the machine this clock was told of
     /// ([`PtpEvent::Resumed`]); starts at 0. From `PtpService::status`
     /// instead: the count of the process's record of sleeps
@@ -1259,6 +1266,7 @@ impl OrdinaryClock {
             follower: self.follower.status(),
             generation: self.generation,
             follow_ups_withheld: 0,
+            follow_ups_withheld_beyond_run: 0,
             resumes: self.resumes,
             stale_discarded: 0,
             no_sync: self.no_sync,
