@@ -33,13 +33,17 @@ pub fn local_now_ns() -> i64 {
 }
 
 /// This machine's monotonic clock, in nanoseconds since first use.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn local_now_ns() -> i64 {
     use std::sync::OnceLock;
     use std::time::Instant;
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_nanos() as i64
 }
+
+// Windows: unbiased interrupt time, which stops while the machine sleeps.
+#[cfg(windows)]
+pub use crate::windows::clock::local_now_ns;
 
 /// The system clock expressed on the PTP timescale. Only as good as the
 /// system clock; for use when no PTP master is present.

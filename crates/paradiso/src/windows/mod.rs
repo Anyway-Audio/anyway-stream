@@ -7,4 +7,5 @@
 //! that use them change by a line. UNTESTED ON A REAL MACHINE: built,
 //! linted and unit-tested on CI's Windows runner only.
 
+pub(crate) mod clock;
 pub(crate) mod mmcss;

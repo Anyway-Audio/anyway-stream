@@ -344,7 +344,7 @@ struct Shared {
 const DRAIN_LIMIT: u64 = 256;
 
 /// Discards what is queued on `socket` without waiting, up to
-/// [`DRAIN_LIMIT`]; gives how many.
+/// `DRAIN_LIMIT` (on Unix); gives how many.
 fn drain_queued(socket: &UdpSocket) -> u64 {
     #[cfg(unix)]
     {

@@ -35,6 +35,11 @@
 //!   equivalent being `CLOCK_UPTIME_RAW`, which is the local clock there.
 //!   Neither is adjusted by NTP. **UNVERIFIED on a Mac**: it builds and
 //!   passes clippy for macOS, but has not been run there, asleep or awake.
+//! - **Windows**: interrupt time less unbiased interrupt time, which
+//!   "does not include time the system spends in sleep or hibernation"
+//!   (see `windows/clock.rs` for the sources). **UNTESTED ON A REAL
+//!   MACHINE**: built and linted for Windows, and unit-tested on CI's
+//!   runner, which does not sleep.
 //! - **Elsewhere**: no reading ([`slept_ns`] gives `None`), so no sleep is
 //!   ever reported, and Paradiso behaves there as it did before.
 //!
@@ -77,7 +82,7 @@ const TIGHT_BRACKET_NS: i64 = 1_000_000;
 /// How long this machine has slept since it booted, in nanoseconds, as
 /// far as it can be told: the through-sleep clock less the local one (see
 /// the module's notes). Only its growth means anything. `None` where it
-/// cannot be read (any system but Linux and macOS).
+/// cannot be read (any system but Linux, macOS and Windows).
 ///
 /// Cost: six clock reads at most (three normally), each through the vDSO
 /// on Linux and the commpage on macOS, without entering the kernel; no
@@ -141,7 +146,12 @@ fn read_pair() -> Option<(i64, i64, i64)> {
     Some((before, through, after))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+// Windows: unbiased interrupt time, interrupt time, unbiased again.
+// UNTESTED ON A REAL MACHINE.
+#[cfg(windows)]
+use crate::windows::clock::read_pair;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn read_pair() -> Option<(i64, i64, i64)> {
     None
 }
