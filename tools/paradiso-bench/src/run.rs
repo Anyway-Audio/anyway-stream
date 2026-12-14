@@ -19,7 +19,7 @@ use crate::heard::{self, Heard, PeerHeard};
 use crate::plan::{
     self, Agreement, Direction, PlanKind, PlanOptions, StepSpec, StreamSpec, PROGRESS_S,
 };
-use crate::report::{Outcome, Report, StepReport};
+use crate::report::{Figure, Outcome, Report, StepReport};
 use crate::stream::{self, RecvJob};
 use crate::subnet::PeerRule;
 use crate::wire::{JobState, Reply, Request, Side, HEARD_PER_LINE, MAX_HEARD, PROTOCOL_VERSION};
@@ -86,6 +86,9 @@ struct Runner<'a> {
     told: BTreeSet<std::net::Ipv4Addr>,
     /// Whether SAP has been listened to long enough on both sides.
     sap_ready: bool,
+    /// How long both sides had listened to SAP (the shorter of the two)
+    /// when the last stream's group was picked.
+    sap_listened: Duration,
 }
 
 /// How often the runner speaks to B while it waits for SAP: well inside
@@ -158,6 +161,7 @@ pub fn run(config: &RunConfig) -> Report {
         peer_heard: PeerHeard::default(),
         told: BTreeSet::new(),
         sap_ready: false,
+        sap_listened: Duration::ZERO,
     };
     let mut going = true;
     let mut interrupted = false;
@@ -399,6 +403,12 @@ impl Runner<'_> {
             Direction::BToA => self.b_to_a(&ptp, spec, stream),
         };
         let mut step = plan::stream_step(spec, &send, &recv, stopped);
+        step.figures.push(Figure::new(
+            "sap_listened_s",
+            "SAP listened to before the group was picked (both sides)",
+            format!("{:.1}", self.sap_listened.as_secs_f64()),
+            "s",
+        ));
         if step.outcome != Outcome::Stopped && peer_before.is_ok() {
             let own = self.own_events();
             if let Ok(Reply::Events(peer)) = self.ask(&Request::Events, &quiet) {
@@ -444,6 +454,7 @@ impl Runner<'_> {
             }
             self.sap_ready = true;
         }
+        self.sap_listened = self.config.heard.listening_for().min(peer_listening);
         Ok(())
     }
 
