@@ -128,6 +128,9 @@ pub struct FeedState {
     /// After a sleep, the stream frames held since the stream was checked
     /// again (see [`FeedState::play`]); `None` when not waking.
     waking: Option<u32>,
+    /// Whether the hold under way in `waking` is for the interface having
+    /// been away rather than a sleep: its silence is that cause.
+    waking_from_away: bool,
 }
 
 impl FeedState {
@@ -195,8 +198,20 @@ impl FeedState {
             // The machine slept and the stream has not been checked since:
             // the clock's time may be from before the sleep, so nothing is
             // read by it.
+            // The interface the stream comes in on is away: nothing comes,
+            // and its silence is that, not loss.
+            if anchor.away() {
+                // As after a sleep, the few packets after it is back are
+                // waited for too (below).
+                self.waking = Some(0);
+                self.waking_from_away = true;
+                self.held_frames = self.held_frames.saturating_add(stream_block);
+                self.playout.deliver_away(frames, Some(play_local));
+                return false;
+            }
             if anchor.asleep(&now) {
                 self.waking = Some(0);
+                self.waking_from_away = false;
                 self.held_frames = self.held_frames.saturating_add(stream_block);
                 self.playout.deliver_asleep(frames, Some(play_local));
                 return false;
@@ -219,7 +234,11 @@ impl FeedState {
                 if waited < reach {
                     self.waking = Some(waited.saturating_add(stream_block));
                     self.held_frames = self.held_frames.saturating_add(stream_block);
-                    self.playout.deliver_asleep(frames, Some(play_local));
+                    if self.waking_from_away {
+                        self.playout.deliver_away(frames, Some(play_local));
+                    } else {
+                        self.playout.deliver_asleep(frames, Some(play_local));
+                    }
                     return false;
                 }
                 self.waking = None;
@@ -478,6 +497,7 @@ pub fn feed_state(
         held_frames: 0,
         last_block: None,
         waking: None,
+        waking_from_away: false,
     }))
 }
 

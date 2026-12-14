@@ -18,6 +18,7 @@ use crate::anchor::{
     Action, AnchorWriter, MediaAnchor, Reanchoring, ReceiveEvent, RestartKind, SourceKind,
 };
 use crate::clock::{ClockSource, MediaClock};
+use crate::link::{LinkChange, Membership};
 use crate::net;
 use crate::proto::sdp::{RefClock, StreamInfo};
 use crate::ptp_service::PtpService;
@@ -150,6 +151,15 @@ fn recover<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
 /// since the ring and each feed that plays it are sized by the channel count.
 pub const MAX_CHANNELS: u16 = 256;
 
+/// [`ReceiveSession::realtime`] before the thread has asked.
+const REALTIME_UNKNOWN: u32 = 2;
+
+/// Yields the receiving thread gives a sleep being recorded by another
+/// thread before it reads on without timing the packet: 64, about 64 µs
+/// on an idle machine (not measured), where a record takes a few atomic
+/// operations.
+const RECORDING_WAITS: u32 = 64;
+
 /// Nothing received yet, in [`ReceiveSession::last_packet_ns`]'s store.
 const NO_PACKET: i64 = i64::MIN;
 
@@ -265,6 +275,9 @@ pub struct ReceiveSession {
     last_packet: Arc<AtomicI64>,
     /// Packets left out for their source (see [`ReceiveSession::start_from`]).
     foreign: Arc<AtomicU64>,
+    /// Whether the receiving thread got real-time scheduling: unknown
+    /// until it has asked (see [`ReceiveSession::realtime`]).
+    realtime: Arc<AtomicU32>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -475,6 +488,7 @@ impl ReceiveSession {
         let failure = Arc::new(Mutex::new(None));
         let last_packet = Arc::new(AtomicI64::new(NO_PACKET));
         let foreign = Arc::new(AtomicU64::new(0));
+        let realtime = Arc::new(AtomicU32::new(REALTIME_UNKNOWN));
         // A stream timed by PTP watches the record of sleeps its clock
         // reads: after one, its playout holds until it has been checked
         // against the clock again.
@@ -512,6 +526,7 @@ impl ReceiveSession {
         };
         let thread = {
             let foreign = foreign.clone();
+            let realtime = realtime.clone();
             let events = events.clone();
             let ended = ended.clone();
             let failure = failure.clone();
@@ -522,12 +537,14 @@ impl ReceiveSession {
             let running_late = running_late.clone();
             let stop = stop.clone();
             let mut recovering = stream_timed.then(|| StreamClock::new(rate, options.hold_delay));
+            let destination = stream.destination;
             std::thread::Builder::new()
                 .name("rtp-receive".into())
                 .spawn(move || {
                     // Woken promptly, so a packet is in the ring well
                     // before the sound card needs it.
-                    crate::realtime::promote_current_thread(1_000_000, 100_000);
+                    let promoted = crate::realtime::promote_current_thread(1_000_000, 100_000);
+                    realtime.store(promoted as u32, Ordering::Relaxed);
                     let mut buf = [0u8; 2048];
                     let mut media = media;
                     // Whether the failure is set, so that its lock is
@@ -535,6 +552,13 @@ impl ReceiveSession {
                     let mut failing = false;
                     let mut generation = 0;
                     let mut noticed = Vec::new();
+                    // The stream's group, joined again when the interface
+                    // comes back after going away (see `crate::link`).
+                    let mut membership = Membership::joined(destination, interface);
+                    let mut away_since: Option<i64> = None;
+                    // Whether a join again failed, told as the session's
+                    // failure while it does.
+                    let mut join_failing = false;
                     // What the session's anchor is told to do; whether to
                     // end the session.
                     let mut act = |actions: Vec<Action>, media: &mut MediaClock| -> bool {
@@ -558,6 +582,7 @@ impl ReceiveSession {
                                     return true;
                                 }
                                 Action::Checked(sleeps) => writer.checked(sleeps),
+                                Action::Away(away) => writer.set_away(away),
                             }
                         }
                         false
@@ -584,6 +609,28 @@ impl ReceiveSession {
                                 }
                             }
                         }
+                        // At most once a second: is the interface still
+                        // there? Gone, the playout holds and the gap is
+                        // not loss; back, the group is joined again.
+                        let now = net::local_now_ns();
+                        if let Some(change) = membership.poll(&socket, now) {
+                            let away = change == LinkChange::Gone;
+                            recover(&receiver).note_away(now);
+                            recover(&events).push(match change {
+                                LinkChange::Gone => ReceiveEvent::InterfaceGone,
+                                LinkChange::Back => ReceiveEvent::InterfaceBack {
+                                    away_ns: away_since.map_or(0, |since| now - since),
+                                },
+                            });
+                            away_since = away.then_some(now);
+                            act(vec![Action::Away(away)], &mut media);
+                        }
+                        if membership.join_failed() != join_failing {
+                            join_failing = membership.join_failed();
+                            if join_failing || !failing {
+                                *recover(&failure) = membership.join_failure();
+                            }
+                        }
                         // With where it came from: an announcement of the
                         // stream is acted on only from its sender's address.
                         let result = net::recv_addressed(&socket, &mut buf);
@@ -591,8 +638,30 @@ impl ReceiveSession {
                         // after it is counted (the gap is the sleep's, not
                         // loss), and the stream checked again once the
                         // clock has a time after it.
+                        // Whether a sleep was still being recorded after
+                        // the wait for it: this packet is then not timed.
+                        let mut doubtful = false;
                         if let (Some(cursor), Some(reanchoring)) = (&mut sleeps, &mut reanchoring) {
-                            if let Some(slept_ns) = cursor.check() {
+                            let mut told = cursor.check();
+                            // One being recorded by another thread this
+                            // moment (a few atomic operations): waited
+                            // for, so that no packet read after the sleep
+                            // goes by as if before it. A bounded wait: a
+                            // recorder descheduled mid-record does not
+                            // stall the stream; this packet's transit is
+                            // left out instead, as the PTP service leaves
+                            // out its message.
+                            let mut waits = 0;
+                            while told.is_none() && cursor.recording() {
+                                if waits == RECORDING_WAITS {
+                                    doubtful = true;
+                                    break;
+                                }
+                                waits += 1;
+                                std::thread::yield_now();
+                                told = cursor.check();
+                            }
+                            if let Some(slept_ns) = told {
                                 let woke = net::local_now_ns();
                                 recover(&receiver).note_sleep(woke);
                                 reanchoring.resumed(woke, cursor.seen(), slept_ns, &mut noticed);
@@ -606,7 +675,9 @@ impl ReceiveSession {
                         };
                         if failed.is_some() || failing {
                             failing = failed.is_some();
-                            *recover(&failure) = failed;
+                            *recover(&failure) = failed.or_else(|| {
+                                join_failing.then(|| membership.join_failure()).flatten()
+                            });
                         }
                         let (received, addressing) = match result {
                             // Left out for its source (see `start_from`).
@@ -645,7 +716,7 @@ impl ReceiveSession {
                             });
                         let arrival_timestamp = clock
                             .clock()
-                            .filter(|_| clocked)
+                            .filter(|_| clocked && !doubtful)
                             .map(|model| media.timestamp_at(model.ptp_ns(arrival)));
                         let (taken, restarted) = {
                             let mut receiver = recover(&receiver);
@@ -717,6 +788,7 @@ impl ReceiveSession {
             failure,
             last_packet,
             foreign,
+            realtime,
             thread: Some(thread),
         })
     }
@@ -821,7 +893,9 @@ impl ReceiveSession {
 
     /// How the session is doing: stopped once its thread has ended, for
     /// any reason (a panic in it included), failing while the last read
-    /// from the network failed other than by timing out.
+    /// from the network failed other than by timing out, or while joining
+    /// the stream's group again after the interface came back fails (see
+    /// [`crate::link::Membership::join_failure`]).
     pub fn health(&self) -> Health {
         if self
             .thread
@@ -833,6 +907,22 @@ impl ReceiveSession {
         match recover(&self.failure).clone() {
             Some(error) => Health::Failing { error },
             None => Health::Running,
+        }
+    }
+
+    /// Whether the thread that receives the stream was given real-time
+    /// scheduling, as a sender's thread asks for it
+    /// ([`crate::realtime::promote_current_thread`]: time-constraint
+    /// scheduling on macOS, `SCHED_FIFO` on Linux): `None` until it has
+    /// asked, just after the session starts. Refused, it runs at ordinary
+    /// priority, and a busy machine wakes it late: its packets are stamped
+    /// by the kernel all the same where the system stamps them (see
+    /// [`crate::net::enable_rx_timestamps`]), but they reach the ring
+    /// later.
+    pub fn realtime(&self) -> Option<bool> {
+        match self.realtime.load(Ordering::Relaxed) {
+            REALTIME_UNKNOWN => None,
+            given => Some(given == 1),
         }
     }
 
@@ -1025,6 +1115,26 @@ mod tests {
         let open =
             ReceiveSession::start(interface, &stream, None, ReceiveOptions::default()).unwrap();
         assert_eq!(open.foreign_packets(), 0);
+    }
+
+    #[test]
+    fn the_receiving_thread_says_whether_it_got_real_time_scheduling() {
+        let stream = wide_stream(2);
+        let Ok(session) = ReceiveSession::start(
+            Ipv4Addr::LOCALHOST,
+            &stream,
+            None,
+            ReceiveOptions::default(),
+        ) else {
+            eprintln!("no multicast here: skipped");
+            return;
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while session.realtime().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Given or refused, depending on this machine's limits: said.
+        assert!(session.realtime().is_some());
     }
 
     #[test]

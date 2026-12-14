@@ -149,6 +149,9 @@ pub struct ReceiveCounts {
     /// packet after the machine slept ([`Receiver::note_sleep`]): sent while
     /// it was asleep, never received, and not counted in `lost`.
     pub slept: u64,
+    /// As `slept`, by the first packet after the network interface came
+    /// back ([`Receiver::note_away`]): sent while it was away.
+    pub away: u64,
 }
 
 impl ReceiveCounts {
@@ -178,6 +181,7 @@ impl ReceiveCounts {
             self.old_stream,
             self.resets,
             self.slept,
+            self.away,
         ]
     }
 
@@ -199,11 +203,12 @@ impl ReceiveCounts {
             old_stream: w[13],
             resets: w[14],
             slept: w[15],
+            away: w[16],
         }
     }
 }
 
-const COUNT_WORDS: usize = 16;
+const COUNT_WORDS: usize = 17;
 
 /// Reads a receiver's [`ReceiveCounts`] from any thread, without the
 /// receiver and without a lock: the receiver publishes them after each
@@ -304,7 +309,7 @@ impl Tracker {
         timestamp: u32,
         frames: u32,
         held: bool,
-        asleep: bool,
+        unheard: Option<Unheard>,
         counts: &mut ReceiveCounts,
     ) -> Arrival {
         let Some((newest, newest_timestamp, newest_frames)) = self.newest else {
@@ -345,10 +350,10 @@ impl Tracker {
                 let at = newest.wrapping_add(skipped as u16);
                 self.seen[at as usize % SEEN] = NOT_SEEN;
             }
-            if asleep {
-                counts.slept += (packets - 1) as u64;
-            } else {
-                counts.lost += (packets - 1) as u64;
+            match unheard {
+                Some(Unheard::Slept) => counts.slept += (packets - 1) as u64,
+                Some(Unheard::Away) => counts.away += (packets - 1) as u64,
+                None => counts.lost += (packets - 1) as u64,
             }
             self.newest = Some((sequence, timestamp, frames));
             self.mark(sequence);
@@ -370,6 +375,17 @@ impl Tracker {
     }
 }
 
+/// How long after a sleep was noticed its gap may still come: past this,
+/// a packet that continues the stream ends it.
+const SLEEP_GAP_WITHIN_NS: i64 = 1_000_000_000;
+
+/// Why packets were not heard: their gap is not loss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unheard {
+    Slept,
+    Away,
+}
+
 pub struct Receiver {
     config: ReceiverConfig,
     ring: RingWriter,
@@ -383,7 +399,7 @@ pub struct Receiver {
     restart_unstored: bool,
     /// The machine slept, noticed at this local time, and no packet of the
     /// sender has skipped or started the stream again since.
-    asleep: Option<i64>,
+    asleep: Option<(Unheard, i64)>,
     last_arrival: Option<(i64, u32)>,
     stats: ReceiverStats,
     scratch: Vec<f32>,
@@ -513,13 +529,13 @@ impl Receiver {
         }
 
         let held = self.ring.holds(timestamp, frames as u32);
-        let slept_before = self.counts.slept;
+        let slept_before = self.counts.slept + self.counts.away;
         let arrival = self.tracker.take(
             packet.header.sequence,
             timestamp,
             frames as u32,
             held,
-            self.asleep.is_some(),
+            self.asleep.map(|(why, _)| why),
             &mut self.counts,
         );
         // Packets queued before the sleep continue the stream with no gap,
@@ -528,10 +544,14 @@ impl Receiver {
         // the stream again. Not by arrival time: after a real suspend the
         // queued packets' stamps are those of the read (see
         // `net::recv_timestamped`), as fresh as the first after the sleep.
-        if self.asleep.is_some()
-            && (self.counts.slept != slept_before
-                || matches!(arrival, Arrival::Restart | Arrival::First))
-        {
+        // Nor kept for ever: a sleep the socket's buffer absorbed leaves no
+        // gap, and the stream continuing for more than a second after it
+        // was noticed (the queued packets are read in far less) ends it.
+        if self.asleep.is_some_and(|(_, noticed)| {
+            self.counts.slept + self.counts.away != slept_before
+                || matches!(arrival, Arrival::Restart | Arrival::First)
+                || (arrival == Arrival::InOrder && arrival_local_ns - noticed > SLEEP_GAP_WITHIN_NS)
+        }) {
             self.asleep = None;
         }
         if arrival == Arrival::Restart {
@@ -603,10 +623,21 @@ impl Receiver {
     /// sleep continue it with no gap and leave the gap after them to the
     /// sleep, whatever their arrival times say. One that does not continue
     /// it is a restart as ever (the sender may have restarted meanwhile),
-    /// and ends the sleep too: a gap after either is loss again. Nor does
-    /// the gap count as jitter.
+    /// and ends the sleep too: a gap after either is loss again. So does a
+    /// packet that continues it with no gap, arriving more than a second
+    /// after `noticed_ns` (the sleep's packets were all in the socket's
+    /// buffer). Nor does the gap count as jitter.
     pub fn note_sleep(&mut self, noticed_ns: i64) {
-        self.asleep = Some(noticed_ns);
+        self.asleep = Some((Unheard::Slept, noticed_ns));
+        self.last_arrival = None;
+    }
+
+    /// The network interface the stream comes in on went away, or came
+    /// back, as noticed at local time `noticed_ns` (see [`crate::link`]):
+    /// the packets sent meanwhile were never received. As
+    /// [`Receiver::note_sleep`], counting the gap in [`ReceiveCounts::away`].
+    pub fn note_away(&mut self, noticed_ns: i64) {
+        self.asleep = Some((Unheard::Away, noticed_ns));
         self.last_arrival = None;
     }
 
@@ -990,6 +1021,62 @@ mod tests {
         at(&mut r, (40_003, 77 + 3 * FRAMES as u32), 32_000_000);
         assert_eq!(r.counts().sequence_restarts, 1);
         assert_eq!((r.counts().lost, r.counts().slept), (6, 2000));
+    }
+
+    /// A sleep short enough for the socket's buffer to hold every packet
+    /// sent during it leaves no gap: the stream continuing for more than a
+    /// second after it was noticed ends it, so that a loss much later is
+    /// loss, not the sleep's.
+    #[test]
+    fn a_sleep_with_no_gap_is_over_once_the_stream_has_continued_a_second() {
+        let mut r = receiver();
+        let at = |r: &mut Receiver, (sequence, timestamp): (u16, u32), arrival: i64| {
+            r.push(&packet(0x1234, sequence, timestamp), arrival, None)
+                .unwrap()
+        };
+        for (k, p) in in_order(10, 1000, 5).into_iter().enumerate() {
+            at(&mut r, p, k as i64 * 1_000_000);
+        }
+        r.note_sleep(10_000_000);
+        // 2 s of packets continuing it, 1 ms apart, then 5 lost.
+        for (k, p) in in_order(15, 1000 + 5 * FRAMES as u32, 2000)
+            .into_iter()
+            .enumerate()
+        {
+            at(&mut r, p, 10_000_000 + k as i64 * 1_000_000);
+        }
+        at(
+            &mut r,
+            (15 + 2000 + 5, 1000 + (5 + 2000 + 5) * FRAMES as u32),
+            2_020_000_000,
+        );
+        assert_eq!((r.counts().lost, r.counts().slept), (5, 0));
+        assert_eq!(r.stats().lost, 5);
+    }
+
+    #[test]
+    fn packets_missed_while_the_interface_was_away_are_counted_apart() {
+        let mut r = receiver();
+        push_all(&mut r, &in_order(10, 1000, 5));
+        r.note_away(0);
+        // Back 3 s later: 3000 packets sent meanwhile.
+        r.note_away(0);
+        push_all(
+            &mut r,
+            &in_order(15 + 3000, 1000 + (5 + 3000) * FRAMES as u32, 5),
+        );
+        let counts = r.counts();
+        assert_eq!(
+            (counts.lost, counts.slept, counts.away, counts.restarts()),
+            (0, 0, 3000, 0)
+        );
+        assert_eq!(r.stats().lost, 0);
+        // A later gap is loss.
+        push_all(
+            &mut r,
+            &in_order(15 + 3000 + 7, 1000 + (5 + 3007) * FRAMES as u32, 1),
+        );
+        assert_eq!((r.counts().lost, r.counts().away), (2, 3000));
     }
 
     #[test]

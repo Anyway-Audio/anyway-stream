@@ -27,6 +27,7 @@
 
 use std::fmt;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use paradiso_proto::ptp::ClockIdentity;
@@ -112,6 +113,7 @@ fn unchecked(seen: u64, checked: u32) -> bool {
 pub struct MediaAnchor {
     shared: Arc<Snapshot<2>>,
     monitor: Option<&'static SleepMonitor>,
+    away: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for MediaAnchor {
@@ -144,6 +146,14 @@ impl MediaAnchor {
         self.monitor
             .is_some_and(|monitor| unchecked(monitor.poll(), anchor.checked))
     }
+
+    /// Whether the network interface the stream is received on is away
+    /// ([`AnchorWriter::set_away`]): then a playout plays silence and does
+    /// not read the stream (see
+    /// [`crate::delivery::SilenceCause::InterfaceAway`]). One atomic load.
+    pub fn away(&self) -> bool {
+        self.away.load(Ordering::Relaxed)
+    }
 }
 
 /// The one writer of a [`MediaAnchor`]. It cannot be cloned, and it
@@ -153,6 +163,7 @@ impl MediaAnchor {
 pub struct AnchorWriter {
     shared: Arc<Snapshot<2>>,
     monitor: Option<&'static SleepMonitor>,
+    away: Arc<AtomicBool>,
     /// The sleeps checked after, written with the next write.
     checked: u32,
 }
@@ -169,6 +180,7 @@ impl AnchorWriter {
         AnchorWriter {
             shared: Arc::new(Snapshot::new([offset as u64 | PLAYING, 0])),
             monitor: None,
+            away: Arc::new(AtomicBool::new(false)),
             checked: 0,
         }
     }
@@ -185,6 +197,7 @@ impl AnchorWriter {
                 0,
             ])),
             monitor: Some(sleeps.monitor()),
+            away: Arc::new(AtomicBool::new(false)),
             checked,
         }
     }
@@ -196,11 +209,19 @@ impl AnchorWriter {
         self.checked = sleeps as u32 & SLEEPS_MASK;
     }
 
+    /// Whether the network interface the stream is received on is away:
+    /// its readers hold playback meanwhile ([`MediaAnchor::away`]). Takes
+    /// effect at once, apart from the offset and epoch.
+    pub fn set_away(&mut self, away: bool) {
+        self.away.store(away, Ordering::Relaxed);
+    }
+
     /// A read-only handle on it, for the threads that play the stream.
     pub fn reader(&self) -> MediaAnchor {
         MediaAnchor {
             shared: self.shared.clone(),
             monitor: self.monitor,
+            away: self.away.clone(),
         }
     }
 
@@ -592,6 +613,12 @@ pub enum ReceiveEvent {
     /// The fresh description cannot be played as the stream was: the
     /// session has ended.
     DescriptionRefused { reason: String },
+    /// The network interface the stream is received on went away (its
+    /// address is no longer the machine's): playback is held until it is
+    /// back (see [`crate::link`]).
+    InterfaceGone,
+    /// It is back, and the stream's group joined again after `away_ns`.
+    InterfaceBack { away_ns: i64 },
 }
 
 fn seconds(ns: i64) -> f64 {
@@ -717,6 +744,16 @@ impl fmt::Display for ReceiveEvent {
                  after {:.1} s.",
                 seconds(*held_ns)
             ),
+            ReceiveEvent::InterfaceGone => f.write_str(
+                "The network interface went away: playback held until it is back and the \
+                 stream's group is joined again.",
+            ),
+            ReceiveEvent::InterfaceBack { away_ns } => write!(
+                f,
+                "The network interface is back after {:.1} s: the stream's group is joined \
+                 again.",
+                seconds(*away_ns)
+            ),
         }
     }
 }
@@ -759,6 +796,8 @@ pub(crate) enum Action {
     /// The stream has been checked against the clock after the first this
     /// many sleeps (said with the next hold or re-anchor).
     Checked(u64),
+    /// The network interface is away (true) or back (false).
+    Away(bool),
 }
 
 /// Packets in a row, after a sleep and with a clock again, on one side of

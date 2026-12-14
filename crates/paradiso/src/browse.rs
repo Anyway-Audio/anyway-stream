@@ -15,6 +15,7 @@ use paradiso_proto::sap;
 use paradiso_proto::sdp::StreamInfo;
 
 use crate::discovery::{Directory, Event, Session};
+use crate::link::Membership;
 use crate::net::{self, local_now_ns};
 use crate::ravenna::{RavennaBrowser, RavennaEvent, RavennaSession};
 use crate::redescribe::DescriptionSource;
@@ -175,7 +176,9 @@ fn sap_lost(session: &Session) -> StreamEvent {
 
 /// The ways streams are being looked for.
 pub struct Browser {
-    sap: Option<UdpSocket>,
+    /// The SAP socket, and its group kept joined through the interface
+    /// going away and coming back (see [`crate::link`]).
+    sap: Option<(UdpSocket, Membership)>,
     ravenna: Option<RavennaBrowser>,
     ravenna_unavailable: Option<String>,
     directory: Directory,
@@ -190,9 +193,10 @@ impl Browser {
         let (sap, ravenna, ravenna_unavailable) = match lookup {
             Lookup::Multicast => {
                 let sap = net::open_receiver(sap::MULTICAST, sap::PORT, interface, true)?;
+                let membership = Membership::joined(sap::MULTICAST, interface);
                 match RavennaBrowser::start(interface) {
-                    Ok(browser) => (Some(sap), Some(browser), None),
-                    Err(error) => (Some(sap), None, Some(error.to_string())),
+                    Ok(browser) => (Some((sap, membership)), Some(browser), None),
+                    Err(error) => (Some((sap, membership)), None, Some(error.to_string())),
                 }
             }
             Lookup::Dns { server, domain } => (
@@ -219,9 +223,10 @@ impl Browser {
     /// new from both sources, including SAP sessions not heard for
     /// [`EXPIRY_NS`](crate::discovery::EXPIRY_NS).
     pub fn poll(&mut self, events: &mut Vec<StreamEvent>) -> io::Result<()> {
-        match &self.sap {
+        match &mut self.sap {
             None => std::thread::sleep(Duration::from_millis(50)),
-            Some(socket) => {
+            Some((socket, membership)) => {
+                membership.poll(socket, local_now_ns());
                 let mut buf = [0u8; 4096];
                 let packet = match socket.recv_from(&mut buf) {
                     Ok((length, _)) => Some(length),

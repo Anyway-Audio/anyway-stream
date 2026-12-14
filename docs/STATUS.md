@@ -2,14 +2,14 @@
 
 Kept by the project manager session (the Linux laptop). Every session
 working on any of the three repositories reads this first and says here,
-through a pull request, what it has in flight. Last updated 2026-12-13.
+through a pull request, what it has in flight. Last updated 2026-12-14.
 
 ## Who owns what
 
 | Area | Owner |
 |---|---|
 | `macos-driver/` in Paradiso (the Core Audio plug-in, its layout, card library and bench tool) | the Mac driver session |
-| `crates/paradiso-card-bridge` and `tools/paradiso-cli/src/mac_card.rs` in Paradiso, until #45 merges (proposed by the Mac driver session; then shared, API changes written here first) | the Mac driver session |
+| `crates/paradiso-card-bridge` and `tools/paradiso-cli/src/mac_card.rs` in Paradiso (proposed by the Mac driver session as #45 of the old repository, merged as #1 of the recreated one; shared, API changes written here first) | the Mac driver session |
 | Everything else in Paradiso | the project manager session |
 | Primo Mobile | the project manager session (handed over 2026-12-13) |
 | Cielo | the project manager session |
@@ -32,20 +32,18 @@ through a pull request, what it has in flight. Last updated 2026-12-13.
 
 ## In flight
 
+What git shows at `ea01724` (main after pull request #24). The
+repository was recreated; its pull requests are numbered from #1 again,
+and the numbers #38 to #46 in older notes are those of the repository
+before. Every branch on the remote but one is merged into main.
+
 | Repository | Branch or pull request | What | State |
 |---|---|---|---|
-| Paradiso | #42 `docs-and-pins` | exact pins; README and hardware notes brought up to date | CI running |
-| Paradiso | #44 `card-overnight` | Mac card: its clock runs with no program open (installed and measured on the bench Mac), command hardening, safer `install.sh` | open, ready for review |
-| Paradiso | #45 `card-bridge` (draft, on top of #44) | new crate `paradiso-card-bridge`: the card command's bridge as a library a host drives, feeds and sends added and removed while running; the plug-in's version property | 6 of 8 tasks done; the command moves onto it next |
-| Paradiso | `receive-silence` (local) | exact receive reporting for Cielo: what each feed played, runs of silence with start and cause, loss told from restarts, read without the receiver's lock; additive, for the release after 0.1.0-alpha.4 | written, reviewed, fixed and tested; not pushed |
-| Paradiso | `ptp-service` (local) | PTP serve-when-alone, tasks 5-7: the link's kind decides whether to serve, `PtpService::start_with` and events, unicast Delay_Resp, `--no-serve`, a two-process test | reviewed and approved; pushed, no pull request yet |
-| Paradiso | `linux-card` (local) | `paradiso card` on Linux, tasks 1 and 4 of the plan below | being written |
-| Cielo | #8 `ci-and-pins` | CI, sign-off check, exact pins; first build on Linux passed | CI running |
-| Primo Mobile | #9 `ci` | CI running `scripts/check.sh`, sign-off check | CI running |
-| Paradiso | `dns-crate` (local, on top of `send-identity`) | new crate `paradiso-dns` (plan 5b, tasks 1-2): the DNS code moved out of `paradiso-proto`, which re-exports it unchanged; then the codec's gaps | being written |
-| Paradiso | `dns-driver` (local) | plan 5b, task 5: `paradiso_dns::driver::Mdns`, the browser and responder on sockets; `RavennaBrowser` moved onto it | written and tested on loopback; not pushed |
-| Primo Mobile | `plan-5a-net` | new crate `aes70-net` (device server and controller client over any byte stream); 8 commits, none signed off | handed over; its plan has not reached this session |
-| Paradiso | `bench-tool` | new tool `paradiso-bench`: two machines test each other (PTP agreement, a sample-exact stream each way, one report); additive library API `ReceiveSession::start_from` and `foreign_packets`, `net::recv_timestamped_from`, and the test hook `SendSession::drop_next_packet_for_tests` behind `test-hooks`; review fix round 1 (time limits, source filter, SAP-heard groups, subnet check); a step during which a machine slept is INVALID | written and tested; run only on loopback so far (both roles in one process, PTP through the test hook); on macOS only type-checked; not yet between two machines or against a real grandmaster |
+| Paradiso | #20 `card-host` | `paradiso-card-bridge`: the card through a trait (`CardHost`), for a Linux card | open; 13 commits not in main |
+| Paradiso | `follow-up` (local, on top of `ea01724`) | a sleep's gap bounded to a second; a sleep said under way before its count is written; rejoining multicast groups when the interface comes back (`paradiso::link`, `SilenceCause::InterfaceAway`); the Linux local clock as raw `CLOCK_MONOTONIC`; the receive's closing line; `ReceiveSession::realtime` | written and tested on loopback; not pushed |
+| Paradiso | `linux-card` (local worktree) | `paradiso card` on Linux | unknown: not on the remote |
+| Cielo | unknown | | not read from this repository |
+| Primo Mobile | unknown | | not read from this repository |
 
 ## `paradiso card` on Linux
 
@@ -243,6 +241,44 @@ IGMP rejoin, whether `CLOCK_BOOTTIME` is read through the vDSO here, how
 exact the kernel's measure of a suspend is (it can come from the RTC, to
 a second). macOS: nothing of `paradiso::sleep` has run on a Mac.
 
+## Additive: the interface going away, and follow-ups (`follow-up`)
+
+- `paradiso::link` (new): `interface_present`, `LinkWatch`,
+  `Membership`, `LinkChange`, `is_gone`, `CHECK_NS`, and the test hook
+  `set_away_for_test` behind `test-hooks`.
+- `SilenceCause::InterfaceAway` (so `SilenceCause::ALL` has 9 entries:
+  code that sized an array by hand at 8 must follow), `OpenSilence::away`,
+  `Playout::deliver_away`, `MediaAnchor::away`, `AnchorWriter::set_away`,
+  `ReceiveCounts::away`, `Receiver::note_away`,
+  `ReceiveEvent::InterfaceGone` and `InterfaceBack`,
+  `SendSession::interface_away`, `away_packets` and `away_times`,
+  `PtpService::interface_away` and `interface_rejoins`,
+  `ReceiveSession::realtime`, `SleepCursor::recording` (and the hook
+  `SleepMonitor::recording_for_test`). All the types they extend are
+  `non_exhaustive`.
+- Behaviour: `net::local_now_ns` on Linux is `CLOCK_MONOTONIC` as read
+  (was counted from first use); a receive's sleep gap ends a second
+  after the sleep was noticed if none came; a sleep being recorded holds
+  a send's packet and a PTP message for that call; `paradiso receive`'s
+  `Done:` line gives audio received and the run apart.
+- Review round: gone only after two looks in a row miss the address
+  (`link::CONFIRM_NS`, `MISSES_FOR_GONE`), nothing left on gone; a send
+  away only after two sends in a row fail as gone; `LinkChange` is
+  `non_exhaustive`; `Membership::join_failed`, `join_failure` and
+  `link::join_error_text` (`ENOBUFS` named with its likely cause); the
+  receive's wait for a sleep being recorded is bounded (64 yields), the
+  packet then not timed.
+- Needs hardware: an adapter pulled and put back on Linux and on a Mac
+  (memberships dropped, the errors sends give, the address list); a cable
+  pulled with the address kept is not seen as the interface going away;
+  memberships a Linux socket may keep for an unplugged adapter's old
+  interface index, which over many plug cycles could reach
+  `igmp_max_memberships` (a join then fails with `ENOBUFS`); PTP carries
+  its fit through an outage until the master is lost (6 s).
+- `paradiso-bench` counts packets missed while its interface was away as
+  lost (for a bench of the network that is the network's loss); its
+  protocol is unchanged.
+
 ## `paradiso-dns` (plan 5b: discovery)
 
 The DNS code shared by RAVENNA discovery and AES70 discovery lives in a
@@ -386,9 +422,11 @@ new crate, `crates/paradiso-dns`, with its own version line
     `PARADISO_MDNS_SYSTEM_TESTS=1`) is for a person to run. The macOS
     socket code (`IP_PKTINFO`, join and `IP_MULTICAST_IF` by address,
     bound to 0.0.0.0, flags from `getifaddrs`) is compiled for
-    aarch64-apple-darwin, not run. Windows compiles without
-    `IP_PKTINFO` (packets taken only while one interface is in use),
-    not run.
+    aarch64-apple-darwin, not run. Windows: no CI job builds or checks
+    any Windows target. Type-checked by hand (`cargo check --target
+    x86_64-pc-windows-msvc`, `paradiso-dns` and `paradiso`, at the
+    `follow-up` branch), never linked, never run; its path has no
+    `IP_PKTINFO` (packets taken only while one interface is in use).
   - Fix round 1: `RavennaBrowser` tries a session's description at its
     host's addresses in order, those on a subnet of the interface first
     and link-local (169.254/16) last unless the interface is itself

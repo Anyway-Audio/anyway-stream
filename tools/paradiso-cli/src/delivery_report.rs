@@ -38,6 +38,9 @@ pub struct Played {
     /// Whether it is playback held after the machine slept
     /// ([`SilenceCause::Sleep`]).
     pub open_asleep: bool,
+    /// Whether it is playback held while the network interface was away
+    /// ([`SilenceCause::InterfaceAway`]).
+    pub open_away: bool,
     /// From this many device frames a run is a dropout.
     pub threshold_frames: u64,
 }
@@ -53,6 +56,7 @@ impl Played {
             open_startup: counts.open.is_some() && counts.audio_frames == 0,
             open_waiting: counts.open.is_some_and(|open| open.waiting),
             open_asleep: counts.open.is_some_and(|open| open.asleep),
+            open_away: counts.open.is_some_and(|open| open.away),
             threshold_frames: counts.long_run_threshold,
         }
     }
@@ -68,12 +72,17 @@ impl Played {
         if self.open_frames == 0 {
             return (ended, 0);
         }
-        let held = self.open_waiting || self.open_asleep;
-        let cause = match (self.open_waiting, self.open_asleep, self.open_startup) {
-            (true, _, _) => SilenceCause::AwaitingDescription,
-            (_, true, _) => SilenceCause::Sleep,
-            (false, false, true) => SilenceCause::NotStarted,
-            (false, false, false) => SilenceCause::Stopped,
+        let held = self.open_waiting || self.open_asleep || self.open_away;
+        let cause = if self.open_waiting {
+            SilenceCause::AwaitingDescription
+        } else if self.open_asleep {
+            SilenceCause::Sleep
+        } else if self.open_away {
+            SilenceCause::InterfaceAway
+        } else if self.open_startup {
+            SilenceCause::NotStarted
+        } else {
+            SilenceCause::Stopped
         };
         let index = SilenceCause::ALL.iter().position(|c| *c == cause);
         if let Some(index) = index {
@@ -106,6 +115,10 @@ pub struct Packets {
     /// and how long they were.
     pub slept: u64,
     pub slept_ns: i64,
+    /// Packets missed while the network interface was away
+    /// ([`ReceiveCounts::away`]), and how long they were.
+    pub away: u64,
+    pub away_ns: i64,
 }
 
 impl Packets {
@@ -118,6 +131,8 @@ impl Packets {
             restarts: counts.restarts(),
             slept: counts.slept,
             slept_ns: counts.slept as i64 * packet_ns,
+            away: counts.away,
+            away_ns: counts.away as i64 * packet_ns,
         }
     }
 
@@ -188,6 +203,8 @@ pub fn interval_text(before: &Totals, after: &Totals, rate: u32) -> String {
                 text += &format!(" ({})", SilenceCause::AwaitingDescription);
             } else if after.open_asleep {
                 text += &format!(" ({})", SilenceCause::Sleep);
+            } else if after.open_away {
+                text += &format!(" ({})", SilenceCause::InterfaceAway);
             }
         }
         text += &format!(
@@ -211,8 +228,15 @@ pub fn interval_text(before: &Totals, after: &Totals, rate: u32) -> String {
             Packets::slept_text(n, a.slept_ns.saturating_sub(b.slept_ns))
         ),
     };
+    let away = match a.away.saturating_sub(b.away) {
+        0 => String::new(),
+        n => format!(
+            " missed away {}",
+            Packets::slept_text(n, a.away_ns.saturating_sub(b.away_ns))
+        ),
+    };
     text += &format!(
-        " | packets lost {} late {} duplicate {}{slept} | sender restarts {}",
+        " | packets lost {} late {} duplicate {}{slept}{away} | sender restarts {}",
         a.lost as i64 - b.lost as i64,
         a.late.saturating_sub(b.late),
         a.duplicates.saturating_sub(b.duplicates),
@@ -337,8 +361,12 @@ pub fn summary_text(totals: &Totals, rate: u32) -> String {
         0 => String::new(),
         n => format!(", {n} slept ({:.1} s)", p.slept_ns as f64 / 1e9),
     };
+    let away = match p.away {
+        0 => String::new(),
+        n => format!(", {n} missed away ({:.1} s)", p.away_ns as f64 / 1e9),
+    };
     let packets = format!(
-        "packets {} lost, {} late, {} duplicate{slept}; sender {}",
+        "packets {} lost, {} late, {} duplicate{slept}{away}; sender {}",
         p.lost,
         p.late,
         p.duplicates,
@@ -675,6 +703,43 @@ mod tests {
         );
     }
 
+    /// The interface went away: the packets missed are said beside the
+    /// lost ones, and the silence under way by its cause.
+    #[test]
+    fn an_interface_away_is_said_in_the_line_and_the_totals() {
+        let before = Totals {
+            played: Some(played(5_000, &[], (0, 0))),
+            packets: Packets::default(),
+        };
+        let mut after = Totals {
+            played: Some(played(5_000, &[], (0, 0))),
+            packets: Packets {
+                away: 3_000,
+                away_ns: 3_000_000_000,
+                ..Packets::default()
+            },
+        };
+        {
+            let held = after.played.as_mut().unwrap();
+            held.open_frames = 1_200;
+            held.open_away = true;
+        }
+        assert_eq!(
+            interval_text(&before, &after, RATE),
+            " | played audio 0.0 ms, silence 0.0 ms, silence under way 1200.0 ms \
+             (the network interface was away) | dropouts of 20 ms or more 0 (0.0 ms) \
+             | packets lost 0 late 0 duplicate 0 missed away 3000 (3.0 s) | sender restarts 0"
+        );
+        assert_eq!(
+            summary_text(&after, RATE),
+            "Played: 5.0 s of audio and 1.2 s of silence (the network interface was away \
+             1200.0 ms); 1 dropout of 20 ms or more, 1200.0 ms in all (1 still under way at \
+             exit); packets 0 lost, 0 late, 0 duplicate, 3000 missed away (3.0 s); sender 0 \
+             restarts."
+        );
+        assert!(!interval_text(&before, &before, RATE).contains("away"));
+    }
+
     #[test]
     #[allow(clippy::field_reassign_with_default)]
     fn counts_from_the_library_are_read_as_they_are() {
@@ -695,6 +760,7 @@ mod tests {
                 restarts: 2,
                 slept: 4,
                 slept_ns: 4_000_000,
+                ..Packets::default()
             }
         );
         let mut delivered = DeliveryCounts::default();

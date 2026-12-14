@@ -299,6 +299,14 @@ impl Playout {
         self.accountant.publish();
     }
 
+    /// As [`Playout::deliver_held`], held because the network interface
+    /// the stream is received on is away
+    /// ([`crate::delivery::SilenceCause::InterfaceAway`]).
+    pub fn deliver_away(&mut self, frames: usize, play_local_ns: Option<i64>) {
+        self.accountant.away(frames as u64, play_local_ns);
+        self.accountant.publish();
+    }
+
     /// Ends the run of silence under way, if one is, as
     /// [`crate::delivery::SilenceCause::Stopped`]: for a playout that is
     /// about to stop for good.
