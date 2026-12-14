@@ -389,7 +389,7 @@ mod mac {
         fn say_events(&self) {
             for event in self.bridge.events() {
                 let text = match event {
-                    Event::Told { 0: told, .. } => told_text(&told),
+                    Event::Told(told) => told_text(&told),
                     Event::CardStale => "the card changed: waiting to attach again".into(),
                     Event::Reattached => {
                         let (i, o) = self.bridge.channels();

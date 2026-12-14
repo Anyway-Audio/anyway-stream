@@ -329,17 +329,22 @@ pub struct SendState {
     pub peak: f32,
     /// Packets sent without (all of) the card's audio.
     pub without_audio: u64,
-    /// Opened and on the real-time thread; not while waiting for a clock.
+    /// Opened and on the real-time thread; not while it waits
+    /// ([`SendState::waiting`]).
     pub open: bool,
-    /// Why it is not open, while it waits ([`Waiting`]); none once open,
-    /// or while it waits only for the clock to come.
+    /// Why it is not open: `open` is false exactly when this is `Some`,
+    /// for every send ([`Waiting`]).
     pub waiting: Option<Waiting>,
 }
 
 /// Why a send is not open yet ([`SendState::waiting`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Waiting {
+    /// Waiting for the network's clock to lock (PTP not locked yet), or
+    /// while PTP takes over the card's clock and the sends are opened
+    /// again under it; opened once it has.
+    Clock,
     /// No clock for sends will ever come on this policy: no PTP service
     /// and not on this machine's clock ([`ClockPolicy::StreamClock`]). It
     /// is never opened.
@@ -351,7 +356,8 @@ pub enum Waiting {
         /// The name of the removed send it waits for.
         of: String,
     },
-    /// Its latest open failed, in these words; it is tried again.
+    /// Its latest open failed, in these words; it is tried again (and
+    /// says so until the next try, even if the clock is lost meanwhile).
     Failed(String),
 }
 
@@ -409,7 +415,6 @@ impl Default for BridgeState {
 #[non_exhaustive]
 pub enum Event {
     /// What the main thread told (see [`Told`]).
-    #[non_exhaustive]
     Told(Told),
     /// The card changed under the bridge: it waits to attach again.
     CardStale,
@@ -434,7 +439,6 @@ pub enum BridgeError {
     },
     /// The card refused (a size, a name, an attach; on the Mac, Core
     /// Audio): in its words.
-    #[non_exhaustive]
     Card(String),
     /// A size with `asked` channels on a side, more than the card can have
     /// (`most`, its [`CardHost::most_channels`](crate::CardHost::most_channels)):

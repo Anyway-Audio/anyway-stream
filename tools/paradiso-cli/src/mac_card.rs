@@ -105,7 +105,7 @@ fn bridge_words(error: BridgeError) -> String {
         BridgeError::Owned { pid: None, .. } => {
             "Another program is using the Paradiso sound card.".to_string()
         }
-        BridgeError::Card { 0: text, .. }
+        BridgeError::Card(text)
         | BridgeError::Ptp(text)
         | BridgeError::Send(text)
         | BridgeError::Spawn(text) => text,
@@ -333,7 +333,7 @@ fn bridge_run(
 fn say_events(bridge: &MacBridge, streams: &Streams, said: &mut HashSet<SendId>) -> Option<String> {
     for event in bridge.events() {
         let told = match event {
-            Event::Told { 0: told, .. } => told,
+            Event::Told(told) => told,
             Event::Stopped(stopped) => return Some(stopped_words(&stopped)),
             // The card going stale and coming back, and anything else.
             _ => continue,
@@ -504,7 +504,7 @@ mod tests {
         use paradiso_card_bridge::{BridgeThread, Stopped};
         // In the system's or the card's own words.
         for text in ["no route to host", "kAudioHardwareIllegalOperationError"] {
-            assert_eq!(bridge_words(BridgeError::card(text)), text);
+            assert_eq!(bridge_words(BridgeError::Card(text.into())), text);
             assert_eq!(bridge_words(BridgeError::Ptp(text.into())), text);
             assert_eq!(bridge_words(BridgeError::Send(text.into())), text);
             assert_eq!(bridge_words(BridgeError::Spawn(text.into())), text);

@@ -122,7 +122,7 @@ pub fn silence_words(silence: &Silence) -> String {
             "the stream has {stream} channel{}, its range {range}; it is not squeezed in or cut",
             if *stream == 1 { "" } else { "s" }
         ),
-        Silence::Rate { 0: rate, .. } => format!("the stream runs at {rate} Hz; the card at {CARD_RATE} Hz"),
+        Silence::Rate { rate, .. } => format!("the stream runs at {rate} Hz; the card at {CARD_RATE} Hz"),
         Silence::OtherDomain { stream, ours, .. } => format!(
             "the stream names PTP domain {stream}; the card follows domain {ours}"
         ),
@@ -142,10 +142,10 @@ pub fn silence_words(silence: &Silence) -> String {
 /// Why the command stopped while running, in words for the terminal.
 pub fn stopped_words(stopped: &Stopped) -> String {
     match stopped {
-        Stopped::Busy { 0: Some(pid), .. } => {
+        Stopped::Busy { pid: Some(pid), .. } => {
             format!("Another program (process {pid}) took the Paradiso sound card; stopped.")
         }
-        Stopped::Busy { 0: None, .. } => {
+        Stopped::Busy { pid: None, .. } => {
             "Another program took the Paradiso sound card; stopped.".into()
         }
         Stopped::Resized { now, needs, .. } => format!(

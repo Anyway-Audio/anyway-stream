@@ -1236,6 +1236,7 @@ impl<H: CardHost, N: Network> MainThread<H, N> {
                 continue;
             };
             let open = host.description.is_some();
+            debug_assert_eq!(open, host.waiting.is_none(), "{:?}", host.waiting);
             let count = |read: fn(&crate::rt::SendCounters) -> u64| match counters {
                 Some(counters) if open => read(counters),
                 _ => 0,
@@ -1467,9 +1468,11 @@ mod tests {
     fn a_resize_asked_once_the_card_stopped_the_bridge_is_refused_without_the_card() {
         let (host, card) = fake_card((16, 16), 256);
         let (mut thread, _requests) = main_thread_on(FakeNet::new(&card), host);
-        thread.shared.note_stopped(Stopped::Busy(Some(4242)));
+        thread
+            .shared
+            .note_stopped(Stopped::Busy { pid: Some(4242) });
         let stopped = Err(BridgeError::Stopped {
-            why: Some(Stopped::Busy(Some(4242))),
+            why: Some(Stopped::Busy { pid: Some(4242) }),
             failed: None,
         });
         assert_eq!(thread.set_channels((8, 8)), stopped);
@@ -1553,7 +1556,7 @@ mod tests {
     fn calls_on_a_bridge_whose_main_thread_has_ended_say_it_stopped_and_why() {
         // A self-stop: the state says why, and later calls carry it.
         let (bridge, _card) = bridge_on(quiet);
-        lock(&bridge.published).state.stopped = Some(Stopped::Busy(Some(4242)));
+        lock(&bridge.published).state.stopped = Some(Stopped::Busy { pid: Some(4242) });
         // With no real-time thread the main thread ends after its first
         // pass, as it does once the real-time thread has stopped by itself.
         wait_until("the main thread ended", || {
@@ -1562,7 +1565,7 @@ mod tests {
         assert_eq!(
             bridge.remove_feed(FeedId(0)),
             Err(BridgeError::Stopped {
-                why: Some(Stopped::Busy(Some(4242))),
+                why: Some(Stopped::Busy { pid: Some(4242) }),
                 failed: None,
             })
         );
@@ -1573,9 +1576,9 @@ mod tests {
         // After a self-stop another program may own the card: the host's
         // calls that would ask the card are refused before any is asked.
         let (bridge, card) = bridge_on(quiet);
-        lock(&bridge.published).state.stopped = Some(Stopped::Busy(Some(4242)));
+        lock(&bridge.published).state.stopped = Some(Stopped::Busy { pid: Some(4242) });
         let stopped = Err(BridgeError::Stopped {
-            why: Some(Stopped::Busy(Some(4242))),
+            why: Some(Stopped::Busy { pid: Some(4242) }),
             failed: None,
         });
         assert_eq!(bridge.set_channels(8, 8), stopped);
@@ -1940,6 +1943,9 @@ mod tests {
         let mut found = None;
         wait_until(what, || {
             let state = bridge.state();
+            for (_, send) in &state.sends {
+                assert_eq!(send.open, send.waiting.is_none(), "{:?}", send.waiting);
+            }
             found = state.sends.into_iter().find(|(other, _)| *other == id);
             found.as_ref().is_some_and(|(_, send)| done(send))
         });

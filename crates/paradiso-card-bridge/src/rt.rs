@@ -437,7 +437,9 @@ impl Shared {
         match self.stopped.load(Ordering::Acquire) {
             1 => {
                 let pid = self.stopped_pid.load(Ordering::Relaxed);
-                Some(Stopped::Busy(pid.checked_sub(1).map(|pid| pid as u32)))
+                Some(Stopped::Busy {
+                    pid: pid.checked_sub(1).map(|pid| pid as u32),
+                })
             }
             2 => {
                 let counts = self.stopped_counts.load(Ordering::Relaxed);
@@ -461,7 +463,7 @@ impl Shared {
 
     pub(crate) fn note_stopped(&self, stopped: Stopped) {
         match stopped {
-            Stopped::Busy(pid) => {
+            Stopped::Busy { pid } => {
                 let pid = pid.map_or(0, |pid| pid as u64 + 1);
                 self.stopped_pid.store(pid, Ordering::Relaxed);
                 self.stopped.store(1, Ordering::Release);
@@ -3342,8 +3344,8 @@ mod tests {
     fn a_card_taken_is_told_with_its_owner_where_the_card_knew_it() {
         for pid in [Some(4242), Some(0), None] {
             let shared = Shared::new(Capacity::default());
-            shared.note_stopped(Stopped::Busy(pid));
-            assert_eq!(shared.stopped(), Some(Stopped::Busy(pid)));
+            shared.note_stopped(Stopped::Busy { pid });
+            assert_eq!(shared.stopped(), Some(Stopped::Busy { pid }));
         }
     }
 }

@@ -259,7 +259,9 @@ pub(crate) fn may_hear(
         });
     }
     if offer.sample_rate != CARD_RATE {
-        return Hearing::No(Silence::Rate(offer.sample_rate));
+        return Hearing::No(Silence::Rate {
+            rate: offer.sample_rate,
+        });
     }
     match (card, timing) {
         (CardClock::Ptp, _) if offer.ptp_domain.is_some_and(|d| d != domain) => {
@@ -295,7 +297,10 @@ pub enum Silence {
     },
     /// Not at the card's rate.
     #[non_exhaustive]
-    Rate(u32),
+    Rate {
+        /// The stream's rate, in Hz.
+        rate: u32,
+    },
     /// It names PTP in another domain than the one followed.
     #[non_exhaustive]
     OtherDomain {
@@ -338,7 +343,10 @@ pub(crate) enum AfterStale {
 pub enum Stopped {
     /// Another program took the card: this process, where the card knew it.
     #[non_exhaustive]
-    Busy(Option<u32>),
+    Busy {
+        /// The process that took it, where the card knew it.
+        pid: Option<u32>,
+    },
     /// The card was resized below what the feeds and sends need.
     #[non_exhaustive]
     Resized {
@@ -383,7 +391,7 @@ pub(crate) fn after_reattach(reattached: Reattached, needs: (u32, u32), most: us
             now: (inputs, outputs),
             needs,
         }),
-        Reattached::Busy(pid) => AfterStale::Stop(Stopped::Busy(pid)),
+        Reattached::Busy(pid) => AfterStale::Stop(Stopped::Busy { pid }),
         Reattached::Unavailable => AfterStale::TryAgain,
     }
 }
@@ -432,7 +440,7 @@ mod tests {
         };
         assert_eq!(
             may_hear(8, offer, 0, CardClock::Ptp, &Timing::Ptp),
-            Hearing::No(Silence::Rate(96_000))
+            Hearing::No(Silence::Rate { rate: 96_000 })
         );
     }
 
@@ -728,11 +736,11 @@ mod tests {
     #[test]
     fn a_card_taken_by_another_program_stops_the_bridge_and_one_away_is_tried_again() {
         let after = after_reattach(Reattached::Busy(Some(4242)), (2, 2), 256);
-        assert_eq!(after, AfterStale::Stop(Stopped::Busy(Some(4242))));
+        assert_eq!(after, AfterStale::Stop(Stopped::Busy { pid: Some(4242) }));
         // A card that cannot name the process stops the bridge all the same,
         // naming none.
         let after = after_reattach(Reattached::Busy(None), (2, 2), 256);
-        assert_eq!(after, AfterStale::Stop(Stopped::Busy(None)));
+        assert_eq!(after, AfterStale::Stop(Stopped::Busy { pid: None }));
         assert_eq!(
             after_reattach(Reattached::Unavailable, (2, 2), 256),
             AfterStale::TryAgain

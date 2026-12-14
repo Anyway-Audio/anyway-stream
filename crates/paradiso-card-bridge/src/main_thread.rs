@@ -709,6 +709,10 @@ impl<N: Network> Main<N> {
         }
         for send in self.sends.iter_mut().flatten() {
             send.description = None;
+            // Each waits for PTP now, but one held for a withdrawal stays held.
+            if !matches!(send.waiting, Some(Waiting::Withdrawal { .. })) {
+                send.waiting = Some(Waiting::Clock);
+            }
         }
         self.clock = CardClock::Ptp;
         self.clock_owner = None;
@@ -1102,6 +1106,10 @@ impl<N: Network> Main<N> {
                 host.description = Some(description);
                 self.hand_send(slot, send);
             }
+        }
+        if host.description.is_none() {
+            // Kept for a clock to come (none yet, or a takeover going on).
+            host.waiting.get_or_insert(Waiting::Clock);
         }
         self.next_send += 1;
         let id = host.id;
@@ -2424,6 +2432,80 @@ mod tests {
         assert!(a.description.is_some() && a.waiting.is_none());
         assert_eq!(b.main.reopen, Reopen::No);
         assert_eq!(b.main.take_told(), [Told::SendsReopened]);
+    }
+
+    #[test]
+    fn a_send_not_open_always_says_why_through_a_lock_a_loss_and_a_relock() {
+        // Every send: open exactly when it says no reason to wait.
+        let said = |b: &Bench| {
+            for send in b.main.sends.iter().flatten() {
+                assert_eq!(
+                    send.description.is_some(),
+                    send.waiting.is_none(),
+                    "{:?}",
+                    send.waiting
+                );
+            }
+            b.main.sends[0].as_ref().unwrap().waiting.clone()
+        };
+        // No clock yet (PTP not locked): A waits for it.
+        let net = FakeNet {
+            ptp: ptp(false, 0.0),
+            ..FakeNet::default()
+        };
+        let capacity = Capacity { feeds: 0, sends: 1 };
+        let mut b = host_bench(net, CardClock::Waiting, capacity);
+        b.main.add_send(send_of("A", &[0, 1])).unwrap();
+        assert_eq!(said(&b), Some(Waiting::Clock));
+        b.pass(T0);
+        assert_eq!(said(&b), Some(Waiting::Clock));
+        // PTP locks steadily and takes the card: A opens under it.
+        b.main.net.ptp = ptp(true, 1_000.0);
+        for s in 1..=5 {
+            b.pass(T0 + s * S);
+            said(&b);
+        }
+        assert_eq!(said(&b), None);
+        // The lock is lost: the card holds its model, A stays open.
+        b.main.net.ptp = ptp(false, 0.0);
+        for s in 6..=8 {
+            b.pass(T0 + s * S);
+            said(&b);
+        }
+        assert_eq!(said(&b), None);
+        // And locks again: nothing to take over, A still open.
+        b.main.net.ptp = ptp(true, 1_000.0);
+        for s in 9..=13 {
+            b.pass(T0 + s * S);
+            said(&b);
+        }
+        assert_eq!(said(&b), None);
+
+        // On this Mac's clock first: A open; PTP takes over and A waits for
+        // it while the old send is withdrawn, then opens under it.
+        let net = FakeNet {
+            ptp: ptp(false, 0.0),
+            ..FakeNet::default()
+        };
+        let mut b = host_bench(net, CardClock::Mac, capacity);
+        b.main.mac_model = Some(ClockModel::fixed(5, 7));
+        b.main.add_send(send_of("A", &[0, 1])).unwrap();
+        assert_eq!(said(&b), None);
+        b.main.net.ptp = ptp(true, 1_000.0);
+        for s in 1..=5 {
+            b.pass(T0 + s * S);
+        }
+        assert!(matches!(b.main.reopen, Reopen::Withdrawing { .. }));
+        assert_eq!(said(&b), Some(Waiting::Clock));
+        let withdrawn = Rc::new(Cell::new(false));
+        b.back
+            .try_send(superseded(old_send(&withdrawn)))
+            .ok()
+            .unwrap();
+        b.back.try_send(Returned::Sends(Vec::new())).ok().unwrap();
+        b.pass(T0 + 6 * S);
+        assert!(withdrawn.get());
+        assert_eq!(said(&b), None);
     }
 
     #[test]
