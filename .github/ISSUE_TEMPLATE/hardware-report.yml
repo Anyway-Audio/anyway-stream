@@ -1,0 +1,71 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+name: Hardware report
+description: Paradiso tried with gear or a setup we have not tested (see docs/HELP-WANTED.md), whether it worked or not.
+labels: ["help wanted"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you: a report that it worked is as useful as one that it did not.
+        [docs/HELP-WANTED.md](https://github.com/TheChaseFiore/paradiso/blob/main/docs/HELP-WANTED.md)
+        lists the commands to run. Their output holds network addresses,
+        host names, stream names and PTP clock identities: replace what you
+        do not want public (for example with 192.0.2.x and
+        `xx-xx-xx-FF-FE-xx-xx-xx`), the same way each time. The bench tool's
+        report file (`paradiso-bench-report.txt`) holds them too.
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      placeholder: paradiso 0.1.0-alpha.4, or commit 1a2b3c4
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System running Paradiso
+      description: Operating system and version, kernel and PipeWire on Linux, machine kind (Apple silicon or Intel, x86-64 or ARM), network adapter.
+    validations:
+      required: true
+  - type: textarea
+    id: gear
+    attributes:
+      label: The gear
+      description: Each device (maker, model, firmware, and its AES67 or RAVENNA mode), which one is the PTP grandmaster, the sample rate and channel count of its streams, and the switch (maker, model, IGMP snooping, querier, PTP-aware or boundary clock).
+    validations:
+      required: true
+  - type: dropdown
+    id: network
+    attributes:
+      label: Network link of the machine running Paradiso
+      options:
+        - Wired
+        - Wi-Fi
+        - Other (say in "The gear")
+    validations:
+      required: true
+  - type: textarea
+    id: commands
+    attributes:
+      label: Commands run, and their output
+      description: Each command from docs/HELP-WANTED.md you ran, then its output (for timed runs, the first lines and the closing `Done:` line and the `Counted:` or `Played:` line after it), redacted.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What worked and what did not
+      description: Found or not, locked or not, audio clean or not (by ear or recorded), and anything the device's own software showed.
+    validations:
+      required: true
+  - type: checkboxes
+    id: redacted
+    attributes:
+      label: Private detail
+      options:
+        - label: I have removed or replaced the addresses, host names and clock identities I do not want public.
+          required: true
