@@ -225,6 +225,24 @@ pub enum PtpEvent {
     /// ends with the [`PtpEvent::Following`] or [`PtpEvent::Serving`] that
     /// comes next.
     NotServing(NotServing),
+    /// The machine slept for `slept_ns` (as [`crate::sleep`] tells it),
+    /// and the local clock stopped meanwhile, so every map from local time
+    /// to PTP time made before, the one this clock gave included, is
+    /// behind by about that much. Sent by [`OrdinaryClock::resumed`], which
+    /// `PtpService` calls when its sleep watch fires.
+    ///
+    /// From then on the clock gives no time ([`OrdinaryClock::clock`] gives
+    /// `None`, [`ClockStatus::locked`] is false) until it has a time again:
+    /// a follower once relocked (it keeps its master and measures afresh,
+    /// about a second), a serving clock after listening again for 6 s as at
+    /// start, then serving (or following a better clock heard meanwhile).
+    /// A follower shows [`Role::Follower`] with its master, not locked; a
+    /// serving clock shows [`Role::Listening`]. The first time given after
+    /// is always a [`PtpEvent::TimeStepped`], and
+    /// [`ClockStatus::generation`] goes up by one then, however small the
+    /// step: whatever was timed from the old map must be timed again.
+    /// [`ClockStatus::resumes`] counts these events.
+    Resumed { slept_ns: i64 },
 }
 
 /// An event, when it happened, and its number.
@@ -509,9 +527,11 @@ pub struct ClockStatus {
     /// State of the following side; meaningful when `role` is `Follower`.
     pub follower: Status,
     /// Goes up by one each time the time given steps by more than
-    /// [`SLEW_LIMIT_NS`] ([`PtpEvent::TimeStepped`]), and at no other time:
-    /// not on a slew, not on a change of grandmaster that carries the time
-    /// on. Starts at 0. A change says the time jumped, not by how much, and
+    /// [`SLEW_LIMIT_NS`] ([`PtpEvent::TimeStepped`]), and when a time is
+    /// first given again after a sleep ([`PtpEvent::Resumed`]), which is
+    /// also a [`PtpEvent::TimeStepped`] whatever its size; at no other
+    /// time: not on a slew, not on a change of grandmaster that carries the
+    /// time on, not at the sleep itself. Starts at 0. A change says the time jumped, not by how much, and
     /// most jumps it counts are small enough for streams to ride through:
     /// hosts decide by the size in the event (see
     /// [`PtpEvent::TimeStepped`] for the thresholds Paradiso uses), not by
@@ -526,6 +546,9 @@ pub struct ClockStatus {
     /// this clock but keep it as their master, holding their last fit and
     /// drifting by their rate error, and say nothing of it.
     pub follow_ups_withheld: u64,
+    /// Sleeps of the machine this clock was told of
+    /// ([`PtpEvent::Resumed`]); starts at 0.
+    pub resumes: u64,
 }
 
 impl ClockStatus {
@@ -568,6 +591,10 @@ pub struct OrdinaryClock {
     giving: bool,
     slew: Option<Slew>,
     generation: u64,
+    /// See [`ClockStatus::resumes`].
+    resumes: u64,
+    /// Set by a sleep: the next time given is a step, whatever its size.
+    step_on_lock: bool,
     /// The master and grandmaster followed when last looked at.
     seen_master: Option<(PortIdentity, ClockIdentity)>,
     events: VecDeque<Timed>,
@@ -617,6 +644,14 @@ fn announce_hash(buf: &[u8]) -> u64 {
         })
 }
 
+/// `model` with its PTP time `by_ns` later at every local time.
+fn moved_on(model: ClockModel, by_ns: i64) -> ClockModel {
+    ClockModel {
+        ptp_ref: model.ptp_ref.saturating_add(by_ns),
+        ..model
+    }
+}
+
 /// A well-mixed 64-bit value from `x` (splitmix64's finaliser).
 fn mix(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -640,6 +675,8 @@ impl OrdinaryClock {
             giving: false,
             slew: None,
             generation: 0,
+            resumes: 0,
+            step_on_lock: false,
             seen_master: None,
             events: VecDeque::new(),
             event_sequence: 0,
@@ -892,7 +929,7 @@ impl OrdinaryClock {
         if let (false, Some(model), Some(given)) = (self.giving, now_giving, self.given) {
             let by_ns = model.ptp_ns(now_ns).saturating_sub(given.ptp_ns(now_ns));
             let following = self.role == Role::Follower;
-            if by_ns.unsigned_abs() > SLEW_LIMIT_NS as u64 {
+            if self.step_on_lock || by_ns.unsigned_abs() > SLEW_LIMIT_NS as u64 {
                 self.generation += 1;
                 self.push(now_ns, PtpEvent::TimeStepped { by_ns });
             } else if following && by_ns != 0 {
@@ -914,6 +951,7 @@ impl OrdinaryClock {
         let now_giving = self.clock();
         if now_giving.is_some() {
             self.given = now_giving;
+            self.step_on_lock = false;
         }
         self.giving = now_giving.is_some();
     }
@@ -937,6 +975,43 @@ impl OrdinaryClock {
             *cursor = last.sequence;
         }
         out
+    }
+
+    /// Tells the clock that the machine slept for `slept_ns` and has just
+    /// woken, at local time `now_ns`: a [`crate::sleep::SleepWatch`] said
+    /// so. The local clock stopped while it slept, so the time given and
+    /// the measurements behind it are wrong by about `slept_ns`.
+    ///
+    /// The clock then:
+    /// - drops its follower's measurements and keeps its master, so it
+    ///   gives no time until relocked;
+    /// - if serving, stops at once (no Announce, Sync or Follow_Up leaves
+    ///   with the old time) and listens again for the full listening
+    ///   period, as at start, since another master may have taken over;
+    /// - moves its own time, and the followed time it would carry on from,
+    ///   on by `slept_ns`, so that what it serves next continues the time
+    ///   it served before as if its clock had run through the sleep (the
+    ///   network's time ran on meanwhile; how far the result is off is the
+    ///   error in `slept_ns` and the clock's drift over the sleep);
+    /// - says [`PtpEvent::Resumed`], and treats the next time it gives as
+    ///   a step ([`PtpEvent::TimeStepped`], generation up by one).
+    ///
+    /// Called again before it has a time again (a second sleep), it does
+    /// all this again: its time moves on by both sleeps.
+    pub fn resumed(&mut self, now_ns: i64, slept_ns: i64) {
+        self.follower.resumed();
+        self.own_time = moved_on(self.own_time, slept_ns);
+        self.followed_time = self.followed_time.map(|time| moved_on(time, slept_ns));
+        self.slew = None;
+        if self.role == Role::Master {
+            self.role = Role::Listening;
+        }
+        self.listen_until = Some(now_ns.saturating_add(LISTEN_NS));
+        self.step_on_lock = true;
+        self.resumes += 1;
+        self.push(now_ns, PtpEvent::Resumed { slept_ns });
+        // Notices that no time is given now, so the next one is compared.
+        self.update_role(now_ns);
     }
 
     /// Returns what is due to be sent. Call every few milliseconds.
@@ -1019,6 +1094,9 @@ impl OrdinaryClock {
                 self.follower.delay_req_sent(sequence, tx_local_ns);
                 Vec::new()
             }
+            // A Sync that left before the clock stopped serving (it slept
+            // in between, say) gets no Follow_Up: its time is not known.
+            Sent::Sync(_) if self.role != Role::Master => Vec::new(),
             Sent::Sync(sequence) => {
                 let header = self.header(ptp::FOLLOW_UP, 0, sequence, SYNC_LOG_INTERVAL);
                 let message = Message::FollowUp {
@@ -1060,6 +1138,7 @@ impl OrdinaryClock {
             follower: self.follower.status(),
             generation: self.generation,
             follow_ups_withheld: 0,
+            resumes: self.resumes,
             not_serving: if self.clash {
                 Some(NotServing::IdentityClash)
             } else if !self.config.master_capable {
@@ -3079,5 +3158,477 @@ mod tests {
                 Some(identity(3).clock)
             );
         }
+    }
+}
+
+/// Clocks whose machines sleep: the local clock of a sleeping clock stops
+/// while the others' run on, as on a real network.
+#[cfg(test)]
+mod sleep_tests {
+    use super::*;
+
+    const TICK_NS: i64 = 5_000_000;
+    const PATH_NS: i64 = 80_000;
+    const S: i64 = 1_000_000_000;
+    const MS: i64 = 1_000_000;
+    /// The leader's time at the start; PTP time is this plus the time run.
+    const EPOCH: i64 = 1_797_000_000 * S;
+    const SLEPT: i64 = 276 * S;
+
+    fn identity(last: u8) -> PortIdentity {
+        PortIdentity {
+            clock: ClockIdentity([0xaa, 0, 0, 0xff, 0xfe, 0, 0, last]),
+            port: 1,
+        }
+    }
+
+    fn preferred(last: u8) -> OrdinaryClock {
+        let config = ClockConfig::preferred(0, identity(last), 100, 128);
+        OrdinaryClock::new(config, ClockModel::fixed(0, EPOCH))
+    }
+
+    fn last_resort(last: u8) -> OrdinaryClock {
+        let config = ClockConfig::last_resort(0, identity(last), true);
+        OrdinaryClock::new(config, ClockModel::fixed(0, EPOCH))
+    }
+
+    fn follow_only(last: u8) -> OrdinaryClock {
+        // Its own time is far off, to show when it is ever used.
+        OrdinaryClock::new(
+            ClockConfig::follow_only(0, identity(last)),
+            ClockModel::fixed(0, 0),
+        )
+    }
+
+    /// A message a clock sent: who, when (true time), what.
+    struct Sent {
+        from: usize,
+        at: i64,
+        bytes: Vec<u8>,
+    }
+
+    /// Clocks on one segment. True time `t` runs for all; clock `i` reads
+    /// `t - lag[i]` locally, and its lag grows while it sleeps.
+    struct Sim {
+        clocks: Vec<OrdinaryClock>,
+        lag: Vec<i64>,
+        asleep: Vec<bool>,
+        t: i64,
+        log: Vec<Sent>,
+    }
+
+    impl Sim {
+        fn new(clocks: Vec<OrdinaryClock>) -> Sim {
+            let n = clocks.len();
+            Sim {
+                clocks,
+                lag: vec![0; n],
+                asleep: vec![false; n],
+                t: 0,
+                log: Vec::new(),
+            }
+        }
+
+        fn local(&self, index: usize) -> i64 {
+            self.t - self.lag[index]
+        }
+
+        fn deliver(&mut self, from: usize, transmits: Vec<Transmit>) {
+            let mut queue: Vec<(usize, Transmit)> =
+                transmits.into_iter().map(|t| (from, t)).collect();
+            while !queue.is_empty() {
+                let (from, transmit) = queue.remove(0);
+                if let Some(report) = transmit.report {
+                    let local = self.local(from);
+                    for follow in self.clocks[from].sent(report, local) {
+                        queue.push((from, follow));
+                    }
+                }
+                for to in 0..self.clocks.len() {
+                    if to != from && !self.asleep[to] {
+                        let arrival = self.local(to) + PATH_NS;
+                        let replies = self.clocks[to].handle_message(&transmit.bytes, arrival);
+                        queue.extend(replies.into_iter().map(|t| (to, t)));
+                    }
+                }
+                self.log.push(Sent {
+                    from,
+                    at: self.t,
+                    bytes: transmit.bytes,
+                });
+            }
+        }
+
+        fn tick(&mut self) {
+            for index in 0..self.clocks.len() {
+                if !self.asleep[index] {
+                    let local = self.local(index);
+                    let due = self.clocks[index].poll(local);
+                    self.deliver(index, due);
+                }
+            }
+            for index in 0..self.clocks.len() {
+                if self.asleep[index] {
+                    self.lag[index] += TICK_NS;
+                }
+            }
+            self.t += TICK_NS;
+        }
+
+        fn run(&mut self, ns: i64) {
+            let until = self.t + ns;
+            while self.t < until {
+                self.tick();
+            }
+        }
+
+        /// Clock `index` sleeps for `ns` while the rest run on, then wakes;
+        /// told of it with `reported` (as its sleep watch would say), or
+        /// not at all.
+        fn sleep(&mut self, index: usize, ns: i64, reported: Option<i64>) {
+            self.asleep[index] = true;
+            self.run(ns);
+            self.asleep[index] = false;
+            if let Some(slept) = reported {
+                let local = self.local(index);
+                self.clocks[index].resumed(local, slept);
+            }
+        }
+
+        /// The time clock `index` gives less true PTP time, if it gives one.
+        fn error(&self, index: usize) -> Option<i64> {
+            let model = self.clocks[index].clock()?;
+            Some(model.ptp_ns(self.local(index)) - (EPOCH + self.t))
+        }
+
+        fn events_since(&self, index: usize, cursor: &mut u64) -> Vec<PtpEvent> {
+            self.clocks[index]
+                .events(cursor)
+                .into_iter()
+                .map(|timed| timed.event)
+                .collect()
+        }
+
+        /// Runs until `until` holds, at most `limit_ns`, checking `each`
+        /// after every tick; gives how long it took.
+        fn run_until(
+            &mut self,
+            limit_ns: i64,
+            mut each: impl FnMut(&Sim),
+            until: impl Fn(&Sim) -> bool,
+        ) -> Option<i64> {
+            let started = self.t;
+            while self.t - started < limit_ns {
+                self.tick();
+                each(self);
+                if until(self) {
+                    return Some(self.t - started);
+                }
+            }
+            None
+        }
+    }
+
+    fn steps(events: &[PtpEvent]) -> Vec<i64> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                PtpEvent::TimeStepped { by_ns } => Some(*by_ns),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The PTP times a message from a serving clock carries: a
+    /// Follow_Up's departure, a Delay_Resp's arrival.
+    fn stamp(bytes: &[u8]) -> Option<i64> {
+        match ptp::parse(bytes).ok()?.1 {
+            Message::FollowUp { precise_origin_ns } => Some(precise_origin_ns),
+            Message::DelayResp { receive_ns, .. } => Some(receive_ns),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn untold_a_follower_gives_the_old_time_after_a_sleep() {
+        // What the fix is for: with nothing said, the follower goes on
+        // giving its old fit as locked, the whole sleep behind.
+        let mut sim = Sim::new(vec![preferred(1), follow_only(2)]);
+        sim.run(30 * S);
+        assert!(sim.error(1).unwrap().abs() < MS);
+        sim.sleep(1, SLEPT, None);
+        sim.tick();
+        assert!(sim.clocks[1].status().locked());
+        let error = sim.error(1).unwrap();
+        assert!((error + SLEPT).abs() < MS, "{error}");
+    }
+
+    #[test]
+    fn a_resumed_follower_gives_no_time_until_relocked_then_steps_once() {
+        let mut sim = Sim::new(vec![preferred(1), follow_only(2)]);
+        sim.run(30 * S);
+        let mut cursor = 0;
+        let _ = sim.events_since(1, &mut cursor);
+        let generation = sim.clocks[1].status().generation;
+        sim.sleep(1, SLEPT, Some(SLEPT));
+
+        // At once: not locked, no time, master kept, generation unchanged.
+        let status = sim.clocks[1].status();
+        assert_eq!(sim.clocks[1].clock(), None);
+        assert!(!status.locked());
+        assert_eq!(status.role, Role::Follower);
+        assert_eq!(status.follower.state, LockState::Locking);
+        assert_eq!(status.grandmaster(), Some(identity(1).clock));
+        assert_eq!((status.generation, status.resumes), (generation, 1));
+
+        // It never gives a time more than 1 ms off, and relocks soon.
+        let took = sim
+            .run_until(
+                10 * S,
+                |sim| {
+                    if let Some(error) = sim.error(1) {
+                        assert!(error.abs() < MS, "gave a time {error} ns off");
+                    }
+                },
+                |sim| sim.clocks[1].status().locked(),
+            )
+            .expect("relocked");
+        assert!(took <= 3 * S, "relocked after {took} ns");
+        let status = sim.clocks[1].status();
+        assert_eq!(status.generation, generation + 1);
+        sim.run(10 * S);
+        assert!(sim.error(1).unwrap().abs() < MS);
+        let events = sim.events_since(1, &mut cursor);
+        assert_eq!(
+            events[0],
+            PtpEvent::Resumed { slept_ns: SLEPT },
+            "{events:?}"
+        );
+        let stepped = steps(&events);
+        assert_eq!(stepped.len(), 1, "{events:?}");
+        assert!((stepped[0] - SLEPT).abs() < MS, "{events:?}");
+        assert!(events.contains(&PtpEvent::Locked {
+            grandmaster: identity(1).clock
+        }));
+        assert_eq!(sim.clocks[1].status().generation, generation + 1);
+        eprintln!("follower relocked {took} ns after resuming: {events:?}");
+    }
+
+    #[test]
+    fn a_sleep_while_relocking_from_a_sleep_is_one_more_resume_and_one_step() {
+        let mut sim = Sim::new(vec![preferred(1), follow_only(2)]);
+        sim.run(30 * S);
+        let mut cursor = 0;
+        let _ = sim.events_since(1, &mut cursor);
+        sim.sleep(1, SLEPT, Some(SLEPT));
+        sim.run(300 * MS);
+        assert!(!sim.clocks[1].status().locked());
+        sim.sleep(1, 3 * S, Some(3 * S));
+        sim.run_until(10 * S, |_| {}, |sim| sim.clocks[1].status().locked())
+            .expect("relocked");
+        sim.run(5 * S);
+        let events = sim.events_since(1, &mut cursor);
+        let resumed = events
+            .iter()
+            .filter(|event| matches!(event, PtpEvent::Resumed { .. }))
+            .count();
+        assert_eq!(resumed, 2, "{events:?}");
+        let stepped = steps(&events);
+        assert_eq!(stepped.len(), 1, "{events:?}");
+        assert!((stepped[0] - SLEPT - 3 * S).abs() < MS, "{events:?}");
+        let status = sim.clocks[1].status();
+        assert_eq!((status.generation, status.resumes), (1, 2));
+        assert!(sim.error(1).unwrap().abs() < MS);
+    }
+
+    #[test]
+    fn a_short_sleep_with_a_tiny_step_still_counts_as_a_step() {
+        // Told of a sleep it did not really have (a false report, or the
+        // test hook): the time it relocks to is the same, but the step is
+        // still said, so hosts time afresh.
+        let mut sim = Sim::new(vec![preferred(1), follow_only(2)]);
+        sim.run(30 * S);
+        let local = sim.local(1);
+        sim.clocks[1].resumed(local, 60 * MS);
+        sim.run_until(10 * S, |_| {}, |sim| sim.clocks[1].status().locked())
+            .expect("relocked");
+        let events = all_events(&sim.clocks[1]);
+        let stepped = steps(&events);
+        assert_eq!(stepped.len(), 1, "{events:?}");
+        assert!(stepped[0].abs() < MS, "{events:?}");
+        assert_eq!(sim.clocks[1].status().generation, 1);
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, PtpEvent::Slewing { .. })));
+    }
+
+    fn all_events(clock: &OrdinaryClock) -> Vec<PtpEvent> {
+        let mut cursor = 0;
+        clock
+            .events(&mut cursor)
+            .into_iter()
+            .map(|t| t.event)
+            .collect()
+    }
+
+    /// A serving clock (0) sleeps and wakes, told or not; a follow-only
+    /// clock (1) follows it throughout.
+    fn serving_sleeps(reported: Option<i64>) -> Sim {
+        let mut sim = Sim::new(vec![last_resort(1), follow_only(2)]);
+        sim.run(30 * S);
+        assert!(sim.clocks[0].status().serving());
+        assert!(sim.error(1).unwrap().abs() < MS);
+        sim.sleep(0, SLEPT, reported);
+        sim
+    }
+
+    #[test]
+    fn untold_a_serving_clock_announces_the_old_time_at_once() {
+        let mut sim = serving_sleeps(None);
+        let woke = sim.t;
+        sim.run(30 * S);
+        let stale = sim
+            .log
+            .iter()
+            .filter(|sent| sent.from == 0 && sent.at >= woke)
+            .filter_map(|sent| Some((sent.at, stamp(&sent.bytes)?)))
+            .filter(|(at, stamp)| (stamp - (EPOCH + at) + SLEPT).abs() < MS)
+            .count();
+        assert!(stale > 0);
+        // And its follower steps back by the whole sleep.
+        let stepped = steps(&all_events(&sim.clocks[1]));
+        assert!(
+            stepped.iter().any(|by| (by + SLEPT).abs() < MS),
+            "{stepped:?}"
+        );
+    }
+
+    #[test]
+    fn a_resumed_serving_clock_is_silent_listens_then_serves_on_without_a_stale_stamp() {
+        let mut sim = serving_sleeps(Some(SLEPT));
+        let woke = sim.t;
+        let mut cursor = 0;
+        let before = sim.events_since(0, &mut cursor);
+        assert_eq!(before.last(), Some(&PtpEvent::Resumed { slept_ns: SLEPT }));
+        let status = sim.clocks[0].status();
+        assert!(!status.serving() && !status.locked());
+        assert_eq!(status.role, Role::Listening);
+        assert_eq!(status.grandmaster(), None);
+        assert_eq!(sim.clocks[0].clock(), None);
+
+        let served = sim
+            .run_until(20 * S, |_| {}, |sim| sim.clocks[0].status().serving())
+            .expect("serves again");
+        // The full listening period, as at start.
+        assert!(served >= LISTEN_NS, "served again after {served} ns");
+        assert!(served <= LISTEN_NS + 2 * TICK_NS, "{served}");
+        // Nothing at all while listening.
+        let quiet = sim
+            .log
+            .iter()
+            .filter(|sent| sent.from == 0 && sent.at >= woke && sent.at < woke + LISTEN_NS)
+            .count();
+        assert_eq!(quiet, 0);
+        sim.run(30 * S);
+        // Every stamp it sends after the sleep is the true time.
+        let stamps: Vec<i64> = sim
+            .log
+            .iter()
+            .filter(|sent| sent.from == 0 && sent.at >= woke)
+            .filter_map(|sent| Some(stamp(&sent.bytes)? - (EPOCH + sent.at)))
+            .collect();
+        assert!(stamps.len() > 100, "{}", stamps.len());
+        assert!(
+            stamps.iter().all(|off| off.abs() <= PATH_NS),
+            "{:?}",
+            stamps.iter().max_by_key(|o| o.abs())
+        );
+        // On itself: one step of the sleep, generation up by one.
+        let events = sim.events_since(0, &mut cursor);
+        assert_eq!(events[0], PtpEvent::Serving { carried_on: false });
+        let stepped = steps(&events);
+        assert_eq!(stepped.len(), 1, "{events:?}");
+        assert!((stepped[0] - SLEPT).abs() < MS, "{events:?}");
+        assert_eq!(sim.clocks[0].status().generation, 1);
+        // Its follower lost it during the sleep and found it again at the
+        // time it had kept: no step.
+        let followed = all_events(&sim.clocks[1]);
+        assert!(steps(&followed).is_empty(), "{followed:?}");
+        assert!(sim.error(1).unwrap().abs() < MS);
+        eprintln!("serving clock served again {served} ns after resuming; follower: {followed:?}");
+    }
+
+    #[test]
+    fn a_leader_that_sleeps_finds_its_follower_serving_and_takes_back_without_minutes_off() {
+        // Two clocks of last resort; the better (lower identity) leads.
+        // While it sleeps the other takes over, carrying on the time.
+        for error in [0, -100 * MS] {
+            let mut sim = Sim::new(vec![last_resort(1), last_resort(2)]);
+            sim.run(30 * S);
+            assert!(sim.clocks[0].status().serving());
+            sim.sleep(0, SLEPT, Some(SLEPT + error));
+            assert!(sim.clocks[1].status().serving(), "took over meanwhile");
+            assert!(sim.error(1).unwrap().abs() < MS);
+            let mut cursor = 0;
+            let _ = sim.events_since(1, &mut cursor);
+            sim.run_until(
+                30 * S,
+                |sim| {
+                    // The follower's time is never further off than the
+                    // error in the sleep reported.
+                    if let Some(off) = sim.error(1) {
+                        assert!(off.abs() <= error.abs() + MS, "{off}");
+                    }
+                },
+                |sim| sim.clocks[0].status().serving() && sim.clocks[1].status().locked(),
+            )
+            .expect("the leader serves again and the other follows it");
+            sim.run(10 * S);
+            let events = sim.events_since(1, &mut cursor);
+            let stepped = steps(&events);
+            if error == 0 {
+                // Met to the nanosecond in a simulation: no step at all.
+                assert!(stepped.is_empty(), "{events:?}");
+            } else {
+                // A clear step of the error, which hosts see.
+                assert_eq!(stepped.len(), 1, "{events:?}");
+                assert!((stepped[0] - error).abs() < MS, "{events:?}");
+            }
+            assert!(sim.error(1).unwrap().abs() <= error.abs() + MS);
+            eprintln!("sleep reported {error} ns off: the other clock said {events:?}");
+        }
+    }
+
+    #[test]
+    fn a_worse_clock_that_sleeps_follows_the_one_that_took_over() {
+        // The worse clock serves alone; a better one starts while it sleeps.
+        let mut sim = Sim::new(vec![last_resort(2), last_resort(1)]);
+        sim.asleep[1] = true;
+        sim.run(30 * S);
+        assert!(sim.clocks[0].status().serving());
+        sim.asleep[1] = false;
+        sim.lag[1] = sim.t; // started now
+        sim.sleep(0, SLEPT, Some(SLEPT));
+        let mut cursor = 0;
+        sim.run_until(20 * S, |_| {}, |sim| sim.clocks[0].status().locked())
+            .expect("locked to the better clock");
+        assert_eq!(sim.clocks[0].status().role, Role::Follower);
+        let events = sim.events_since(0, &mut cursor);
+        let stepped = steps(&events);
+        assert_eq!(stepped.len(), 1, "{events:?}");
+        assert_eq!(sim.clocks[0].status().generation, 1);
+    }
+
+    #[test]
+    fn no_follow_up_leaves_for_a_sync_sent_before_serving_stopped() {
+        let mut clock = last_resort(1);
+        let mut now = 0;
+        let mut sync = None;
+        while sync.is_none() {
+            sync = clock.poll(now).into_iter().find_map(|t| t.report);
+            now += TICK_NS;
+        }
+        clock.resumed(now, SLEPT);
+        assert!(clock.sent(sync.unwrap(), now).is_empty());
     }
 }

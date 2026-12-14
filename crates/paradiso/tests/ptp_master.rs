@@ -460,3 +460,125 @@ fn a_second_server_at_higher_identity_yields_once() {
         Some(ClockIdentity([SERVER; 8]))
     );
 }
+
+/// Waits until `until` holds of the service's snapshot, at most
+/// `limit_ms`; gives how long it took in ms, sampling every millisecond.
+fn snapshot_until(
+    service: &PtpService,
+    limit_ms: i64,
+    until: impl Fn(&paradiso::ptp_service::StatusSnapshot) -> bool,
+) -> Option<i64> {
+    let started = mono_ns();
+    while mono_ns() - started < limit_ms * 1_000_000 {
+        if service.try_status_snapshot().is_some_and(|s| until(&s)) {
+            return Some((mono_ns() - started) / 1_000_000);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    None
+}
+
+fn events_of(service: &PtpService, cursor: &mut u64) -> Vec<PtpEvent> {
+    service.events(cursor).iter().map(|t| t.event).collect()
+}
+
+#[test]
+#[ignore = "two processes serving PTP on loopback; set PARADISO_PTP_TESTS=1 and pass --ignored"]
+fn a_follower_told_it_slept_gives_no_time_then_relocks_one_generation_on() {
+    if !enabled() {
+        return;
+    }
+    let base = 41950;
+    let delta = local_to_mono();
+    let server = Server::spawn(SERVER, base, 60);
+    server.wait_serving(15);
+    let follower = start(base, PtpConfig::follow(0), FOLLOWER);
+    wait_locked(&follower, 10).expect("locked within 10 s");
+    std::thread::sleep(Duration::from_secs(2));
+    let before = follower.try_status_snapshot().unwrap();
+    assert!(before.locked);
+    let mut cursor = 0;
+    let _ = events_of(&follower, &mut cursor);
+
+    follower.fake_sleep_for_test(2 * SECOND);
+    // The timer's next pass (every 2 ms) notices.
+    let noticed = snapshot_until(&follower, 500, |s| s.resumes == 1).expect("noticed");
+    let asleep = follower.try_status_snapshot().unwrap();
+    assert!(!asleep.locked, "{asleep:?}");
+    assert_eq!(asleep.generation, before.generation);
+    assert_eq!(asleep.grandmaster, Some(ClockIdentity([SERVER; 8])));
+    assert_eq!(follower.try_clock(), Some(None));
+    let relocked = snapshot_until(&follower, 10_000, |s| s.locked).expect("relocked in 10 s");
+    let after = follower.try_status_snapshot().unwrap();
+    assert_eq!(after.generation, before.generation + 1);
+    std::thread::sleep(Duration::from_secs(1));
+    let events = events_of(&follower, &mut cursor);
+    let (mean, largest) = offsets(&follower, &server, delta, 2);
+    println!(
+        "measured: a faked sleep was noticed in {noticed} ms; relocked {relocked} ms \
+         after that; events {events:?}; offset after, mean {mean:+.1} µs, largest \
+         {largest:.1} µs"
+    );
+    assert!(
+        matches!(events[0], PtpEvent::Resumed { slept_ns } if (slept_ns - 2 * SECOND).abs() < 1_000_000),
+        "{events:?}"
+    );
+    let stepped: Vec<i64> = events
+        .iter()
+        .filter_map(|e| match e {
+            PtpEvent::TimeStepped { by_ns } => Some(*by_ns),
+            _ => None,
+        })
+        .collect();
+    // Faked, so the time is the same: a step of about nothing, said.
+    assert_eq!(stepped.len(), 1, "{events:?}");
+    assert!(stepped[0].abs() < 1_000_000, "{events:?}");
+    assert!(largest < 500.0, "{largest} µs");
+}
+
+#[test]
+#[ignore = "a PTP clock serving on loopback; set PARADISO_PTP_TESTS=1 and pass --ignored"]
+fn a_serving_clock_told_it_slept_stops_listens_and_serves_on() {
+    if !enabled() {
+        return;
+    }
+    let base = 41960;
+    let clock = start(base, PtpConfig::serve_if_alone(0), FOLLOWER);
+    wait_locked(&clock, 10).expect("served within 10 s");
+    let served = clock.clock().unwrap();
+    let before = clock.try_status_snapshot().unwrap();
+    assert!(before.serving);
+    let mut cursor = 0;
+    let _ = events_of(&clock, &mut cursor);
+
+    let slept = SECOND / 2;
+    clock.fake_sleep_for_test(slept);
+    let noticed = snapshot_until(&clock, 500, |s| s.resumes == 1).expect("noticed");
+    let asleep = clock.try_status_snapshot().unwrap();
+    assert!(!asleep.serving && !asleep.locked, "{asleep:?}");
+    assert_eq!(asleep.grandmaster, None);
+    let again = snapshot_until(&clock, 10_000, |s| s.serving).expect("serves again in 10 s");
+    // The full listening period, 6 s.
+    assert!(again >= 5_900, "served again after {again} ms");
+    let after = clock.try_status_snapshot().unwrap();
+    assert_eq!(after.generation, before.generation + 1);
+    let now = local_now_ns();
+    let moved = clock.clock().unwrap().ptp_ns(now) - served.ptp_ns(now);
+    let events = events_of(&clock, &mut cursor);
+    println!(
+        "measured: noticed in {noticed} ms; served again {again} ms later, its time \
+         moved on by {moved} ns; events {events:?}"
+    );
+    assert!((moved - slept).abs() < 1_000_000, "{moved}");
+    assert!(
+        matches!(
+            events[..],
+            [
+                PtpEvent::Resumed { .. },
+                PtpEvent::Serving { carried_on: false },
+                PtpEvent::TimeStepped { by_ns }
+            ] if (by_ns - slept).abs() < 1_000_000
+        ),
+        "{events:?}"
+    );
+}

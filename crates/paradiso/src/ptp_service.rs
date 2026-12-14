@@ -35,6 +35,25 @@
 //! microseconds, inside the 1 to 2 ms link offsets AES67 receivers use;
 //! not yet measured.
 //!
+//! **When the machine sleeps.** The local clock stops while the machine
+//! sleeps, so the time given before is behind by the sleep after it. At
+//! the start of every pass, whichever of the three threads wakes first,
+//! the service asks a [`SleepWatch`] whether the machine slept
+//! ([`crate::sleep`]: Linux and macOS; elsewhere nothing is noticed), and
+//! if so tells the clock ([`OrdinaryClock::resumed`]) before handing it
+//! anything. From the end of that pass [`PtpService::try_clock`] gives no
+//! time and the snapshot says not locked, until the clock has a time again
+//! (a follower relocks, about a second; a serving clock listens again for
+//! 6 s and then serves, its time moved on by the sleep, or follows a
+//! better clock heard meanwhile); then the generation is one up.
+//! [`PtpService::events`] says [`crate::ordinary_clock::PtpEvent::Resumed`]
+//! first. Between the wake and that first pass (at most the timer's 2 ms
+//! and the time the threads take to be scheduled) a reader can still read
+//! the old time: a send session watches for the sleep itself
+//! ([`crate::send_session::SendSession::send_next`]). Verified in
+//! simulation and with a faked sleep on loopback; no real suspend has been
+//! tried.
+//!
 //! **Threads and memory.** Nothing here runs on an audio thread; hosts
 //! read the time with [`PtpService::try_clock`] and the grandmaster, lock
 //! and role with [`PtpService::try_status_snapshot`], which never wait. The
@@ -47,7 +66,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -60,6 +79,7 @@ use crate::ordinary_clock::{
     ClockConfig, ClockStatus, NotServing, OrdinaryClock, Port, Sent, Timed, Transmit,
 };
 use crate::ring::Snapshot;
+use crate::sleep::{self, SleepWatch};
 
 /// How often the sending thread looks for work.
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
@@ -294,8 +314,14 @@ struct Shared {
     /// [`ClockModel`].
     model: Snapshot<4>,
     /// The [`StatusSnapshot`], as words.
-    status: Snapshot<3>,
+    status: Snapshot<4>,
     domain: u8,
+    /// Says when the machine slept; looked at, under the clock's lock, at
+    /// the start of every pass of the service's threads.
+    watch: Mutex<SleepWatch>,
+    /// Sleep added to the system's reading by
+    /// [`PtpService::fake_sleep_for_test`]; 0 otherwise.
+    fake_slept: AtomicI64,
 }
 
 /// What a real-time thread can read of a [`PtpService`] without waiting,
@@ -322,8 +348,16 @@ pub struct StatusSnapshot {
     /// Whether this clock is the grandmaster, serving time
     /// ([`ClockStatus::serving`]).
     pub serving: bool,
-    /// As [`ClockStatus::generation`]: goes up when the time steps.
+    /// As [`ClockStatus::generation`]: goes up when the time steps, and
+    /// when the time is first given again after the machine slept.
     pub generation: u64,
+    /// As [`ClockStatus::resumes`]: how many times the service noticed
+    /// that the machine had slept ([`crate::ordinary_clock::PtpEvent::Resumed`]).
+    /// From such a sleep until the clock has a time again, `locked` is
+    /// false, `generation` is unchanged, and `grandmaster` is the master a
+    /// follower keeps (or `None` for a clock that was serving, which
+    /// listens again); then `locked` comes back with `generation` one up.
+    pub resumes: u64,
 }
 
 impl StatusSnapshot {
@@ -338,11 +372,13 @@ impl StatusSnapshot {
             locked: status.locked(),
             serving: status.serving(),
             generation: status.generation,
+            resumes: status.resumes,
         }
     }
 
-    /// Flags and domain, the grandmaster's identity, the generation.
-    fn to_words(self) -> [u64; 3] {
+    /// Flags and domain, the grandmaster's identity, the generation, the
+    /// resumes.
+    fn to_words(self) -> [u64; 4] {
         let flags = [
             (self.grandmaster.is_some(), Self::HAS_GRANDMASTER),
             (self.locked, Self::LOCKED),
@@ -352,10 +388,15 @@ impl StatusSnapshot {
         .filter(|(on, _)| *on)
         .fold(0, |all, (_, bit)| all | bit);
         let identity = self.grandmaster.map_or(0, |id| u64::from_be_bytes(id.0));
-        [flags | (self.domain as u64) << 8, identity, self.generation]
+        [
+            flags | (self.domain as u64) << 8,
+            identity,
+            self.generation,
+            self.resumes,
+        ]
     }
 
-    fn from_words([flags, identity, generation]: [u64; 3]) -> Self {
+    fn from_words([flags, identity, generation, resumes]: [u64; 4]) -> Self {
         StatusSnapshot {
             grandmaster: (flags & Self::HAS_GRANDMASTER != 0)
                 .then(|| ClockIdentity(identity.to_be_bytes())),
@@ -363,6 +404,7 @@ impl StatusSnapshot {
             locked: flags & Self::LOCKED != 0,
             serving: flags & Self::SERVING != 0,
             generation,
+            resumes,
         }
     }
 }
@@ -381,13 +423,39 @@ impl Shared {
             model: Snapshot::new([0; 4]),
             status: Snapshot::new(status),
             domain,
+            watch: Mutex::new(SleepWatch::new()),
+            fake_slept: AtomicI64::new(0),
+        }
+    }
+
+    /// How long the machine has slept, as [`sleep::slept_ns`] says, plus
+    /// any sleep a test faked.
+    fn slept_ns(&self) -> Option<i64> {
+        let fake = self.fake_slept.load(Ordering::Relaxed);
+        match sleep::slept_ns() {
+            Some(slept) => Some(slept.saturating_add(fake)),
+            None => (fake != 0).then_some(fake),
         }
     }
 
     /// Runs `f` on the clock, then publishes the time it now gives and
     /// its status.
     fn with<R>(&self, f: impl FnOnce(&mut OrdinaryClock) -> R) -> R {
+        self.with_at(local_now_ns, f)
+    }
+
+    /// As [`Shared::with`], but first, if the machine slept since the last
+    /// pass, tells the clock so ([`OrdinaryClock::resumed`]) at local time
+    /// `now()`. Whichever thread runs first after a wake notices, before it
+    /// hands the clock anything, and the stale time is withdrawn from the
+    /// snapshots by the end of that pass.
+    fn with_at<R>(&self, now: impl FnOnce() -> i64, f: impl FnOnce(&mut OrdinaryClock) -> R) -> R {
         let mut clock = recover(&self.clock);
+        if let Some(reading) = self.slept_ns() {
+            if let Some(slept) = recover(&self.watch).observe(reading) {
+                clock.resumed(now(), slept);
+            }
+        }
         let result = f(&mut clock);
         // Still under the lock, so writes to the snapshots take turns.
         self.model.write(ClockModel::to_words(clock.clock()));
@@ -778,6 +846,19 @@ impl PtpService {
         recover(&self.clock.clock).events(cursor)
     }
 
+    /// For tests only, behind the `test-hooks` feature, not a stable
+    /// interface: makes the service's next pass find that the machine
+    /// slept for `slept_ns` (over [`sleep::SLEEP_THRESHOLD_NS`] to count),
+    /// as if it had. Only the sleep watch is fooled: the local clock did
+    /// not stop, so a follower relocks to the same time it had (and still
+    /// reports the step, of about 0), and a serving clock serves on with
+    /// its time moved on by `slept_ns`.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn fake_sleep_for_test(&self, slept_ns: i64) {
+        self.clock.fake_slept.fetch_add(slept_ns, Ordering::Relaxed);
+    }
+
     /// The kind of link [`net::link_kind`] read for the interface when the
     /// service started, which decided whether it may serve
     /// ([`PtpService::start_with`]); for [`PtpService::start`], only
@@ -1039,8 +1120,70 @@ mod tests {
         for _ in 0..seconds * 10 {
             *now += 100_000_000;
             let at = *now;
-            let _ = service.clock.with(|clock| clock.poll(at));
+            let _ = service.clock.with_at(|| at, |clock| clock.poll(at));
         }
+    }
+
+    #[test]
+    fn a_sleep_is_noticed_on_the_next_pass_and_shown_in_the_snapshot() {
+        let plan = Plan::new(
+            &PtpConfig::serve_if_alone(0),
+            LinkKind::Wired,
+            port_identity(5),
+            false,
+        );
+        let service = by_hand(plan);
+        let mut now = 0;
+        run(&service, &mut now, 10);
+        let before = service.try_status_snapshot().unwrap();
+        assert!(before.serving && before.locked);
+        assert_eq!((before.generation, before.resumes), (0, 0));
+        let mut cursor = 0;
+        let _ = service.events(&mut cursor);
+
+        service
+            .clock
+            .fake_slept
+            .fetch_add(276_000_000_000, Ordering::Relaxed);
+        run(&service, &mut now, 1);
+        let asleep = service.try_status_snapshot().unwrap();
+        assert!(!asleep.serving && !asleep.locked);
+        assert_eq!(asleep.grandmaster, None);
+        assert_eq!((asleep.generation, asleep.resumes), (0, 1));
+        assert_eq!(service.try_clock(), Some(None));
+        assert_eq!(asleep, said_by(&service.status(), 0));
+        let events: Vec<PtpEvent> = service
+            .events(&mut cursor)
+            .iter()
+            .map(|t| t.event)
+            .collect();
+        // The system's own reading moves by a few nanoseconds between reads.
+        let near = |ns: i64| (ns - 276_000_000_000).abs() < 1_000_000;
+        assert!(
+            matches!(events[..], [PtpEvent::Resumed { slept_ns }] if near(slept_ns)),
+            "{events:?}"
+        );
+
+        // Listens as at start, then serves again, one generation on.
+        run(&service, &mut now, 7);
+        let after = service.try_status_snapshot().unwrap();
+        assert!(after.serving && after.locked);
+        assert_eq!((after.generation, after.resumes), (1, 1));
+        let events: Vec<PtpEvent> = service
+            .events(&mut cursor)
+            .iter()
+            .map(|t| t.event)
+            .collect();
+        assert!(
+            matches!(
+                events[..],
+                [
+                    PtpEvent::Serving { carried_on: false },
+                    PtpEvent::TimeStepped { by_ns }
+                ] if near(by_ns)
+            ),
+            "{events:?}"
+        );
     }
 
     #[test]
@@ -1231,6 +1374,7 @@ mod tests {
             locked: status.locked(),
             serving: status.serving(),
             generation: status.generation,
+            resumes: status.resumes,
         }
     }
 
@@ -1324,6 +1468,7 @@ mod tests {
                             locked: n.is_multiple_of(2),
                             serving: n.is_multiple_of(3),
                             generation: u64::from_be_bytes([byte; 8]),
+                            resumes: u64::from_le_bytes([byte; 8]),
                         }
                         .to_words(),
                     );
@@ -1347,6 +1492,7 @@ mod tests {
                     let byte = snapshot.domain;
                     assert_eq!(snapshot.grandmaster, Some(ClockIdentity([byte; 8])));
                     assert_eq!(snapshot.generation, u64::from_be_bytes([byte; 8]));
+                    assert_eq!(snapshot.resumes, u64::from_le_bytes([byte; 8]));
                 }
                 None => busy += 1,
             }

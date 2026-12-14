@@ -540,6 +540,12 @@ impl Follower {
         master.last_seen_ns = now_ns;
     }
 
+    /// After the machine slept: everything measured is on a local clock
+    /// that stopped, so it goes; the master is kept, and measured afresh.
+    pub(crate) fn resumed(&mut self) {
+        self.reset_measurements();
+    }
+
     fn reset_measurements(&mut self) {
         self.pending_sync = None;
         self.pending_delay = None;
