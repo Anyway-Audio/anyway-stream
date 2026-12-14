@@ -168,6 +168,53 @@ the release after 0.1.0-alpha.4; nothing published or pinned changes:
   across a restart, as documented), `underrun_frames` (frames read early,
   not played as silence), `gaps` (runs, not time).
 
+## Mostly additive: when the machine sleeps (`fix-sleep`)
+
+Fix steps 1, 2, 6 and 7 of the suspend findings, for the release after
+0.1.0-alpha.4. What happens now when a machine running Paradiso sleeps
+and wakes:
+
+- **Noticed**: `paradiso::sleep` reads a clock that runs through sleep
+  beside the local one (Linux `CLOCK_BOOTTIME` less `CLOCK_MONOTONIC`;
+  macOS `CLOCK_MONOTONIC_RAW` less `CLOCK_UPTIME_RAW`; elsewhere
+  nothing). A growth of over 50 ms is a sleep (`SLEEP_THRESHOLD_NS`).
+- **PTP following**: at the first pass after waking the fit is dropped and
+  the master kept; no time is given (`try_clock` gives `Some(None)`, the
+  snapshot says not locked, the grandmaster is still named) until
+  relocked, about a second; then `TimeStepped` by about the sleep and
+  `generation` one up, always, however small the step. `PtpEvent::Resumed`
+  comes first; `ClockStatus::resumes` and `StatusSnapshot::resumes` count.
+- **PTP serving**: stops at once (no Announce, Sync, Follow_Up or
+  Delay_Resp with the old time), listens 6 s as at start, then serves its
+  own time moved on by the sleep (continuous with real time, to the
+  accuracy of the kernel's measure of the sleep) or follows a better
+  clock heard meanwhile. A follower that took over meanwhile then yields
+  with a slew or a step of that error, which it reports.
+- **Send**: holds (nothing sent) from the first sign of a sleep until
+  PTP is locked at a newer generation, then re-anchors;
+  `SendSession::held()` and `resumes()` count. Free-run moves its time on
+  by the sleep. A follow-only send whose master never comes back holds
+  for good.
+- **CLI**: `paradiso ptp` prints the clock's events as they happen;
+  `--seconds` of `discover`, `ptp`, `receive` and `send` count real time,
+  sleep included. `paradiso card` (macOS) still counts awake time.
+
+Not done here: receive and play (`receive_session.rs`, the player) do
+not act on a sleep yet (the restart work on `fix-restart` comes first);
+the card bridge's free-run model is not moved on. API: additive except
+that `PtpEvent::Resumed`, `ClockStatus::resumes` and
+`StatusSnapshot::resumes` are new (all `#[non_exhaustive]`), the new
+module `sleep`, `SendSession::held`/`resumes`, and a hidden
+`PtpService::fake_sleep_for_test` behind `test-hooks`. Two meanings
+widen: `ClockStatus::generation` also goes up once on the first time
+after a sleep, and `Sent::resynced` is also set on each call that holds.
+
+**Unverified**: everything above on a real suspend. Linux: what the
+kernel stamps and the socket backlog look like after resume, link-up and
+IGMP rejoin, whether `CLOCK_BOOTTIME` is read through the vDSO here, how
+exact the kernel's measure of a suspend is (it can come from the RTC, to
+a second). macOS: nothing of `paradiso::sleep` has run on a Mac.
+
 ## `paradiso-dns` (plan 5b: discovery)
 
 The DNS code shared by RAVENNA discovery and AES70 discovery lives in a

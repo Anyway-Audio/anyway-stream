@@ -30,7 +30,7 @@ use paradiso::capture::{CaptureSource, DEFAULT_CAPTURE_DELAY_MS};
 use paradiso::clock::{ClockModel, MediaClock};
 use paradiso::follower::LockState;
 use paradiso::net::{self, local_now_ns, LinkKind};
-use paradiso::ordinary_clock::{ClockStatus, NotServing, Role};
+use paradiso::ordinary_clock::{ClockStatus, NotServing, PtpEvent, Role};
 use paradiso::playout::LinkOffset;
 use paradiso::proto::dns;
 use paradiso::proto::ptp::ClockIdentity;
@@ -43,6 +43,7 @@ use paradiso::receive_session::{
 use paradiso::send_session::{
     self, PacketSource, SendConfig, SendSession, Tone, FRAMES_PER_PACKET, SAMPLE_RATE,
 };
+use paradiso::sleep::through_sleep_ns;
 use paradiso_audio as audio;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -109,13 +110,16 @@ enum Command {
     Devices,
     /// List the streams announced on the network
     Discover {
-        /// How long to listen; devices repeat announcements about every 30 s
+        /// How long to listen, in seconds of real time (any time the
+        /// machine sleeps counts); devices repeat announcements about every
+        /// 30 s
         #[arg(long, default_value_t = 35)]
         seconds: u64,
     },
     /// Follow the PTP grandmaster and report how well
     Ptp {
-        /// Stop after this long (default: until Ctrl-C)
+        /// Stop after this many seconds of real time, any time the machine
+        /// sleeps included (default: until Ctrl-C)
         #[arg(long)]
         seconds: Option<u64>,
     },
@@ -133,7 +137,8 @@ enum Command {
         /// Record to this 24-bit WAV file
         #[arg(long)]
         wav: Option<PathBuf>,
-        /// Stop after this long (default: until Ctrl-C)
+        /// Stop after this many seconds of real time, any time the machine
+        /// sleeps included (default: until Ctrl-C)
         #[arg(long)]
         seconds: Option<u64>,
         /// Delay from a sample's timestamp to its playout (default: 10; when
@@ -205,7 +210,8 @@ enum Command {
         /// added to it. 1 leaves a program no room to wake late
         #[arg(long, value_name = "MS", default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..=20))]
         card_cycle_ms: u32,
-        /// Stop after this long (default: until Ctrl-C)
+        /// Stop after this many seconds of real time, any time the machine
+        /// sleeps included (default: until Ctrl-C)
         #[arg(long)]
         seconds: Option<u64>,
     },
@@ -443,8 +449,27 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
+/// When `seconds` of the local clock, which stops while the machine
+/// sleeps, have passed: awake time. Kept for the Mac card command; the
+/// others count real time with [`until`].
 fn deadline(seconds: Option<u64>) -> i64 {
     seconds.map_or(i64::MAX, |s| local_now_ns() + s as i64 * 1_000_000_000)
+}
+
+/// When `--seconds` runs out, on a clock that runs on while the machine
+/// sleeps ([`through_sleep_ns`]): `--seconds 600` ends 600 s of real time
+/// after the start, however much of it the machine slept, and at once on
+/// waking if the time ran out meanwhile. (On a system where a sleep cannot
+/// be told, it is the local clock.) Compare with [`running`].
+fn until(seconds: Option<u64>) -> i64 {
+    seconds.map_or(i64::MAX, |s| {
+        through_sleep_ns().saturating_add(s as i64 * 1_000_000_000)
+    })
+}
+
+/// Whether to carry on: not stopped, and [`until`] not reached.
+fn running(until: i64) -> bool {
+    !stopped() && through_sleep_ns() < until
 }
 
 fn ptp_line(status: &ClockStatus) -> String {
@@ -587,8 +612,8 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
     }
     let mut ravenna_sessions: Vec<SessionKey> = Vec::new();
     let mut events = Vec::new();
-    let until = deadline(Some(seconds));
-    while !stopped() && local_now_ns() < until {
+    let until = until(Some(seconds));
+    while running(until) {
         browser.poll(&mut events)?;
         for event in events.drain(..) {
             match event {
@@ -779,10 +804,25 @@ fn ptp(interface: Ipv4Addr, options: PtpOptions, seconds: Option<u64>) -> Result
             "this program"
         }
     );
-    let until = deadline(seconds);
-    while !stopped() && local_now_ns() < until {
-        std::thread::sleep(Duration::from_secs(1));
+    let until = until(seconds);
+    let (mut cursor, mut said) = (0, PtpNarration::default());
+    let mut next_status = local_now_ns() + 1_000_000_000;
+    while running(until) {
+        std::thread::sleep(Duration::from_millis(50));
+        // What happened, as it happens, then the lock it left.
+        for timed in service.events(&mut cursor) {
+            if let Some(line) = said.event(&timed.event, service.link()) {
+                println!("{line}");
+            }
+        }
         let status = service.status();
+        if let Some(line) = said.lock(status.locked()) {
+            println!("{line}");
+        }
+        if local_now_ns() < next_status {
+            continue;
+        }
+        next_status = local_now_ns() + 1_000_000_000;
         println!("{}", ptp_serve_line(&status, service.link()));
         if let (LockState::Locking, Some(a)) = (status.follower.state, status.follower.announce) {
             println!(
@@ -792,6 +832,99 @@ fn ptp(interface: Ipv4Addr, options: PtpOptions, seconds: Option<u64>) -> Result
         }
     }
     Ok(())
+}
+
+/// A signed time, in the unit that suits it: "+276.000 s", "-3.5 µs".
+fn signed_time(ns: i64) -> String {
+    let sign = if ns < 0 { "-" } else { "+" };
+    format!("{sign}{}", time_words(ns.unsigned_abs()))
+}
+
+/// A length of time, in the unit that suits it.
+fn time_words(ns: u64) -> String {
+    let ns_f = ns as f64;
+    match ns {
+        0..1_000 => format!("{ns} ns"),
+        1_000..1_000_000 => format!("{:.1} µs", ns_f / 1e3),
+        1_000_000..1_000_000_000 => format!("{:.3} ms", ns_f / 1e6),
+        _ => format!("{:.3} s", ns_f / 1e9),
+    }
+}
+
+/// What the `ptp` command says of the clock's events and lock as they
+/// happen, in lines with no time of day in them.
+#[derive(Default)]
+struct PtpNarration {
+    /// Whether this machine was serving, after the last event.
+    serving: bool,
+    /// Whether it had a time to give at the last look; `None` before the
+    /// first.
+    locked: Option<bool>,
+    /// Whether it lost its lock at some point after having one.
+    lost: bool,
+}
+
+impl PtpNarration {
+    /// The line for one event, if it gets one.
+    fn event(&mut self, event: &PtpEvent, link: LinkKind) -> Option<String> {
+        let line = match *event {
+            PtpEvent::Serving { carried_on } => {
+                self.serving = true;
+                if carried_on {
+                    "PTP: took over as grandmaster, carrying on the time it followed".to_string()
+                } else {
+                    "PTP: took over as grandmaster, serving its own time".to_string()
+                }
+            }
+            PtpEvent::Following { grandmaster } if self.serving => {
+                self.serving = false;
+                format!("PTP: yielded to {grandmaster}")
+            }
+            PtpEvent::Following { grandmaster } => format!("PTP: following {grandmaster}"),
+            PtpEvent::Locked { grandmaster } => format!("PTP: locked to {grandmaster}"),
+            PtpEvent::MasterLost { grandmaster } => format!("PTP: lost grandmaster {grandmaster}"),
+            PtpEvent::Slewing { by_ns, duration_ns } => format!(
+                "PTP: slewing from offset {} over {}",
+                signed_time(by_ns),
+                time_words(duration_ns.unsigned_abs())
+            ),
+            PtpEvent::TimeStepped { by_ns } => {
+                format!("PTP: time stepped by {}", signed_time(by_ns))
+            }
+            PtpEvent::NotServing(why) => {
+                self.serving = false;
+                format!("PTP: not serving: {}", why_not_serving(why, link))
+            }
+            PtpEvent::Resumed { slept_ns } => {
+                let then = if self.serving {
+                    "stopped serving, listening again"
+                } else {
+                    "no time until relocked"
+                };
+                self.serving = false;
+                format!(
+                    "PTP: resumed after sleeping {}; {then}",
+                    time_words(slept_ns.unsigned_abs())
+                )
+            }
+            _ => return None,
+        };
+        Some(line)
+    }
+
+    /// A line when the clock loses its time, or has one again after losing
+    /// it.
+    fn lock(&mut self, locked: bool) -> Option<String> {
+        let before = self.locked.replace(locked);
+        match (before, locked) {
+            (Some(true), false) => {
+                self.lost = true;
+                Some("PTP: lock lost".to_string())
+            }
+            (Some(false), true) if self.lost => Some("PTP: lock regained".to_string()),
+            _ => None,
+        }
+    }
 }
 
 // ----------------------------------------------------------------- receive
@@ -947,7 +1080,7 @@ fn receive(
         None => None,
     };
 
-    let until = deadline(seconds);
+    let until = until(seconds);
     let mut reading = ReadCursor::default();
     let mut audio = Vec::new();
     let mut peak = 0f32;
@@ -1007,7 +1140,7 @@ fn receive(
     let mut card_delay = link_offset;
     let card_delay_grows = stream_timed && link_offset_ms.is_none();
 
-    while !stopped() && local_now_ns() < until {
+    while running(until) {
         // Every pass (at most a few ms apart), not once a second: the log
         // of runs holds 64.
         if let Some(watch) = &mut dropouts {
@@ -1398,7 +1531,7 @@ fn send(
         }
     };
 
-    let until = deadline(seconds);
+    let until = until(seconds);
     if !paradiso::realtime::promote_current_thread(1_000_000, 100_000) {
         eprintln!("Real-time scheduling was refused; packet timing will be looser.");
     }
@@ -1407,7 +1540,7 @@ fn send(
     let (mut late_sum, mut late_count, mut over_quarter) = (0i64, 0u32, 0u32);
     let mut failed = 0u64;
 
-    while !stopped() && local_now_ns() < until {
+    while running(until) {
         let source: &mut dyn PacketSource = match &mut feeding {
             Feeding::Tone(tone) => tone,
             Feeding::Input(input) => &mut input.source,
@@ -1542,6 +1675,87 @@ mod tests {
             session: name.to_string(),
             address: Ipv4Addr::new(192, 0, 2, last),
         }
+    }
+
+    #[test]
+    fn times_are_said_in_a_unit_that_suits_them() {
+        assert_eq!(signed_time(0), "+0 ns");
+        assert_eq!(signed_time(-3_540), "-3.5 µs");
+        assert_eq!(signed_time(2_751), "+2.8 µs");
+        assert_eq!(signed_time(-100_000_000), "-100.000 ms");
+        assert_eq!(signed_time(276_000_000_000), "+276.000 s");
+        assert_eq!(time_words(35_400_000), "35.400 ms");
+        assert_eq!(signed_time(i64::MIN), "-9223372036.855 s");
+    }
+
+    #[test]
+    fn the_ptp_command_says_each_event_as_it_happens() {
+        let gm = ClockIdentity([0x10; 8]);
+        let link = LinkKind::Wired;
+        let mut said = PtpNarration::default();
+        let mut lines = Vec::new();
+        let mut say = |said: &mut PtpNarration, event: PtpEvent| {
+            lines.extend(said.event(&event, link));
+        };
+        say(&mut said, PtpEvent::Serving { carried_on: false });
+        say(&mut said, PtpEvent::Following { grandmaster: gm });
+        say(
+            &mut said,
+            PtpEvent::Slewing {
+                by_ns: -3_540,
+                duration_ns: 35_400_000,
+            },
+        );
+        say(&mut said, PtpEvent::Locked { grandmaster: gm });
+        say(&mut said, PtpEvent::MasterLost { grandmaster: gm });
+        say(&mut said, PtpEvent::Serving { carried_on: true });
+        say(
+            &mut said,
+            PtpEvent::Resumed {
+                slept_ns: 276_000_000_000,
+            },
+        );
+        say(
+            &mut said,
+            PtpEvent::TimeStepped {
+                by_ns: 276_000_000_000,
+            },
+        );
+        say(&mut said, PtpEvent::Following { grandmaster: gm });
+        assert_eq!(
+            lines,
+            [
+                "PTP: took over as grandmaster, serving its own time",
+                "PTP: yielded to 10-10-10-10-10-10-10-10",
+                "PTP: slewing from offset -3.5 µs over 35.400 ms",
+                "PTP: locked to 10-10-10-10-10-10-10-10",
+                "PTP: lost grandmaster 10-10-10-10-10-10-10-10",
+                "PTP: took over as grandmaster, carrying on the time it followed",
+                "PTP: resumed after sleeping 276.000 s; stopped serving, listening again",
+                "PTP: time stepped by +276.000 s",
+                "PTP: following 10-10-10-10-10-10-10-10",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lost_lock_is_said_and_so_is_its_return() {
+        let mut said = PtpNarration::default();
+        // Not locked at first is no loss.
+        assert_eq!(said.lock(false), None);
+        assert_eq!(said.lock(true), None);
+        assert_eq!(said.lock(true), None);
+        assert_eq!(said.lock(false).as_deref(), Some("PTP: lock lost"));
+        assert_eq!(said.lock(false), None);
+        assert_eq!(said.lock(true).as_deref(), Some("PTP: lock regained"));
+    }
+
+    #[test]
+    fn seconds_count_real_time() {
+        let end = until(Some(2));
+        let left = end - through_sleep_ns();
+        assert!(left > 1_900_000_000 && left <= 2_000_000_000, "{left}");
+        assert_eq!(until(None), i64::MAX);
     }
 
     #[test]

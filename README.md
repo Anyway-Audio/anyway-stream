@@ -474,6 +474,26 @@ looped stream stayed bit-exact through every add and remove). Not yet tried with
 the AVIO playing a stream from the card. See
 [macos-driver/docs/sound-card.md](macos-driver/docs/sound-card.md).
 
+**When the machine sleeps** (a laptop's lid closed, suspend, macOS
+sleep), the clock Paradiso times everything by stops, while the network's
+time runs on. Paradiso notices on waking (Linux: `CLOCK_BOOTTIME` against
+`CLOCK_MONOTONIC`; macOS: `CLOCK_MONOTONIC_RAW` against
+`CLOCK_UPTIME_RAW`; elsewhere nothing is noticed) and stops trusting what
+it measured before. Following PTP, it gives no time until it has relocked
+(about a second), then says the time stepped; serving PTP, it stops at
+once, listens again for 6 s as at start, and serves on with its time
+moved on by the sleep, so followers see a small correction or a step they
+are told of, never a time minutes behind. A send holds, sending nothing,
+until PTP has a time again, then times the stream afresh; free-running,
+it carries on with its time moved on by the sleep. `paradiso ptp` prints
+each such event as it happens (took over, yielded, stepped or slewed,
+resumed after sleeping, lock lost and regained), and `--seconds` counts
+real time, the time asleep included (except `paradiso card`, which still
+counts awake time). A receive does not yet act on a sleep. All of this is
+tested in simulation and with a faked sleep on loopback; no machine has
+been suspended with it, on Linux or on a Mac, and the macOS reading has
+never run.
+
 Not built yet: listing its own streams the RAVENNA way, unicast stream
 setup and unicast PTP, following PTP over Wi-Fi, kernel or hardware
 transmit timestamps, redundant streams (ST 2022-7), control (AES70, NMOS).
