@@ -37,7 +37,7 @@ use paradiso_dns::driver::{self, InterfaceChoice, Mdns, MdnsConfig};
 use paradiso_dns::sd::{IfIndex, ServiceType};
 use paradiso_proto::dns::{self, Message, Name, RecordData};
 use paradiso_proto::rtsp;
-use paradiso_proto::sdp::{Sdp, StreamInfo};
+use paradiso_proto::sdp::{LeftOut, Sdp, StreamInfo};
 
 use crate::net::{self, local_now_ns};
 
@@ -629,6 +629,8 @@ pub struct RavennaSession {
     pub port: u16,
     pub sdp: String,
     pub streams: Vec<StreamInfo>,
+    /// Its streams over a limit ([`Sdp::left_out`]): not offered, but said.
+    pub left_out: Vec<LeftOut>,
 }
 
 #[derive(Debug, Clone)]
@@ -954,8 +956,11 @@ impl Sessions {
             sender,
             Box::new(|address, port, name| {
                 let sdp = describe(address, port, name, DESCRIBE_TIMEOUT).ok()?;
-                let streams = Sdp::parse(&sdp).ok()?.streams();
-                (!streams.is_empty()).then_some((sdp, streams))
+                let parsed = Sdp::parse(&sdp).ok()?;
+                let streams = parsed.streams();
+                // One whose streams are all over a limit is still reported,
+                // so that it is said.
+                (!streams.is_empty() || !parsed.left_out().is_empty()).then_some((sdp, streams))
             }),
         )
     }
@@ -1026,12 +1031,14 @@ impl Sessions {
                     .retain(|(n, found, _)| !(*n == session.name && *found == session.address));
                 self.announced
                     .push((session.name.clone(), session.address, described));
+                let left_out = Sdp::parse(&sdp).map_or_else(|_| Vec::new(), |s| s.left_out());
                 let _ = self.sender.send(RavennaEvent::Added(RavennaSession {
                     name: session.name,
                     address: described,
                     port: session.port,
                     sdp,
                     streams,
+                    left_out,
                 }));
             }
             None if pending.tries + 1 < DESCRIBE_TRIES => {

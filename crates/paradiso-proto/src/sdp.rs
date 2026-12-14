@@ -38,12 +38,74 @@ pub const MAX_MEDIA: usize = 16;
 /// are tens of bytes (Dante's at most 31); a description with a longer one
 /// is refused.
 pub const MAX_NAME_LEN: usize = 1024;
-/// The highest sample rate a stream may state. Receivers size their
-/// buffers by the rate (a second or half a second of audio), so an absurd
-/// rate from the network must not reach them: a stream stating more is not
-/// offered ([`Sdp::streams`] leaves it out). AES67 uses 44.1, 48 and
-/// 96 kHz; 192 kHz is the highest rate in common use.
-pub const MAX_SAMPLE_RATE: u32 = 192_000;
+/// The highest sample rate a stream may state: RAVENNA's DXD rate (it also
+/// uses 352.8 kHz). AES67 uses 44.1, 48 and 96 kHz. A stream stating more
+/// is not offered: [`Sdp::streams`] leaves it out, and [`Sdp::left_out`]
+/// says so.
+pub const MAX_SAMPLE_RATE: u32 = 384_000;
+/// The most a receiver's buffer for one stream may take, as
+/// [`ring_bytes`] reckons it: 64 MiB. Receivers hold up to a second of a
+/// stream, so its memory grows with rate times channels, both stated by
+/// the network: 256 channels at 48 kHz, 128 at 96 kHz, 64 at 192 kHz, 32
+/// at 352.8 or 384 kHz. A stream that would take more is left out as
+/// [`MAX_SAMPLE_RATE`]'s are.
+pub const MAX_RING_BYTES: u64 = 64 << 20;
+
+/// The bytes of samples a receive buffer holding one second of a stream
+/// takes: the rate rounded up to a power of two frames (at least 64), a
+/// 32-bit word per channel each. (Each frame also has a flag byte, a
+/// quarter more at most, for one channel.)
+pub fn ring_bytes(sample_rate: u32, channels: u16) -> u64 {
+    u64::from(sample_rate.max(64)).next_power_of_two() * 4 * u64::from(channels)
+}
+
+/// Which limit a stream left out passed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Limit {
+    /// [`MAX_SAMPLE_RATE`].
+    SampleRate,
+    /// [`MAX_RING_BYTES`].
+    RingBytes,
+}
+
+/// An audio stream a description offers that is not taken because it is
+/// over a limit ([`Sdp::left_out`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOut {
+    /// The session's name, as it came.
+    pub name: String,
+    /// The session id of the description's origin.
+    pub session_id: u64,
+    /// The media section's port.
+    pub port: u16,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub limit: Limit,
+}
+
+impl fmt::Display for LeftOut {
+    /// `"name" (port P) left out: over the limit: ...`, the name shown
+    /// escaped.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "\"{}\" (port {}) left out: over the limit: ",
+            shown(&self.name),
+            self.port
+        )?;
+        match self.limit {
+            Limit::SampleRate => write!(f, "{} Hz, over {MAX_SAMPLE_RATE} Hz", self.sample_rate),
+            Limit::RingBytes => write!(
+                f,
+                "{} Hz and {} channels need a {:.1} MiB receive buffer, over {} MiB",
+                self.sample_rate,
+                self.channels,
+                ring_bytes(self.sample_rate, self.channels) as f64 / (1 << 20) as f64,
+                MAX_RING_BYTES >> 20
+            ),
+        }
+    }
+}
 
 fn err<T>(message: impl Into<String>) -> Result<T, SdpError> {
     Err(SdpError(message.into()))
@@ -229,12 +291,27 @@ impl Sdp {
 
     /// The audio streams this description offers that use an encoding this
     /// crate handles. Other media sections are skipped, as are streams of
-    /// no channels or of a rate of 0 or above [`MAX_SAMPLE_RATE`].
+    /// no channels or of a rate of 0, and those over a limit
+    /// ([`MAX_SAMPLE_RATE`], [`MAX_RING_BYTES`]), which [`Sdp::left_out`]
+    /// gives.
     pub fn streams(&self) -> Vec<StreamInfo> {
-        self.media.iter().filter_map(|m| self.stream(m)).collect()
+        self.media
+            .iter()
+            .filter_map(|m| self.stream(m)?.ok())
+            .collect()
     }
 
-    fn stream(&self, media: &Media) -> Option<StreamInfo> {
+    /// The audio streams this description offers that are left out of
+    /// [`Sdp::streams`] for being over a limit, to be said rather than
+    /// dropped without a word.
+    pub fn left_out(&self) -> Vec<LeftOut> {
+        self.media
+            .iter()
+            .filter_map(|m| self.stream(m)?.err())
+            .collect()
+    }
+
+    fn stream(&self, media: &Media) -> Option<Result<StreamInfo, LeftOut>> {
         if media.kind != "audio" {
             return None;
         }
@@ -258,8 +335,25 @@ impl Sdp {
             Some(c) => c.parse().ok()?,
             None => 1,
         };
-        if sample_rate == 0 || sample_rate > MAX_SAMPLE_RATE || channels == 0 {
+        if sample_rate == 0 || channels == 0 {
             return None;
+        }
+        let limit = if sample_rate > MAX_SAMPLE_RATE {
+            Some(Limit::SampleRate)
+        } else if ring_bytes(sample_rate, channels) > MAX_RING_BYTES {
+            Some(Limit::RingBytes)
+        } else {
+            None
+        };
+        if let Some(limit) = limit {
+            return Some(Err(LeftOut {
+                name: self.name.clone(),
+                session_id: self.origin.session_id,
+                port: media.port,
+                sample_rate,
+                channels,
+                limit,
+            }));
         }
 
         // A packet time of no frames, or of more than a second, is not
@@ -286,7 +380,7 @@ impl Sdp {
             .and_then(|v| v.split_whitespace().last())
             .and_then(|s| s.parse().ok());
 
-        Some(StreamInfo {
+        Some(Ok(StreamInfo {
             name: self.name.clone(),
             origin: self.origin.address.parse().unwrap_or(Ipv4Addr::UNSPECIFIED),
             session_id: self.origin.session_id,
@@ -302,7 +396,7 @@ impl Sdp {
             ref_clock,
             media_clock_offset,
             source,
-        })
+        }))
     }
 }
 
@@ -671,6 +765,50 @@ mod tests {
             let back = Sdp::parse(&s.to_sdp()).unwrap().streams().remove(0);
             assert_eq!(back.frames_per_packet, frames);
         }
+    }
+
+    #[test]
+    fn streams_over_a_limit_are_left_out_and_said() {
+        let text = "v=0\no=- 7 1 IN IP4 192.0.2.1\ns=Big\u{1b}[2J\nc=IN IP4 239.69.0.1\n\
+                    m=audio 5004 RTP/AVP 96\na=rtpmap:96 L24/384000/8\n\
+                    m=audio 5006 RTP/AVP 96\na=rtpmap:96 L24/768000/2\n\
+                    m=audio 5008 RTP/AVP 96\na=rtpmap:96 L24/48000/1024\n\
+                    m=audio 5010 RTP/AVP 96\na=rtpmap:96 L24/48000/0\n";
+        let sdp = Sdp::parse(text).unwrap();
+        let streams = sdp.streams();
+        assert_eq!(streams.len(), 1);
+        assert_eq!((streams[0].sample_rate, streams[0].channels), (384_000, 8));
+        let left_out = sdp.left_out();
+        assert_eq!(left_out.len(), 2, "{left_out:?}");
+        assert_eq!(
+            (
+                left_out[0].sample_rate,
+                left_out[0].channels,
+                left_out[0].limit
+            ),
+            (768_000, 2, Limit::SampleRate)
+        );
+        assert_eq!(
+            (
+                left_out[1].sample_rate,
+                left_out[1].channels,
+                left_out[1].limit
+            ),
+            (48_000, 1024, Limit::RingBytes)
+        );
+        assert_eq!(left_out[0].name, "Big\u{1b}[2J");
+        assert_eq!(left_out[0].session_id, 7);
+        assert_eq!(left_out[0].port, 5006);
+        let said = left_out[1].to_string();
+        assert_eq!(
+            said,
+            "\"Big\\u{1b}[2J\" (port 5008) left out: over the limit: 48000 Hz \
+             and 1024 channels need a 256.0 MiB receive buffer, over 64 MiB"
+        );
+        assert!(left_out[0]
+            .to_string()
+            .ends_with("over the limit: 768000 Hz, over 384000 Hz"));
+        assert_eq!(ring_bytes(48_000, 2), 65_536 * 8);
     }
 
     #[test]

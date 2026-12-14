@@ -640,6 +640,12 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
         browser.sap_sessions(),
         ravenna_sessions.len()
     );
+    if browser.left_out() > 0 {
+        eprintln!(
+            "{} stream(s) left out: over the limit (marked !), not offered.",
+            browser.left_out()
+        );
+    }
     Ok(())
 }
 
@@ -704,6 +710,7 @@ fn discovery_line(event: &StreamEvent) -> String {
             via: Via::Ravenna { .. },
             ..
         } => format!("- \"{}\" withdrawn (RAVENNA session)", shown(name)),
+        StreamEvent::LeftOut { left_out, from, .. } => format!("! {left_out}  from {from}"),
     }
 }
 
@@ -725,6 +732,9 @@ fn find_stream(
         if let Some(found) = browser.find_described(text) {
             return Ok(found);
         }
+    }
+    if let Some(left_out) = browser.left_out_named(text) {
+        return Err(format!("the stream {left_out}").into());
     }
     let heard: Vec<String> = browser
         .heard()
@@ -2069,6 +2079,28 @@ mod tests {
             assert!(line.contains(r"Mix\u{1b}[2J\u{9b}31m\u{1b}]52"), "{line}");
         }
         assert!(discovery_line(&events[3]).contains(r"\u{d}\u{a}fake\u{202e}x"));
+
+        // A stream over a limit is said, not dropped.
+        let big = sdp.replace("L24/48000/2", "L24/384000/64");
+        let left_out = Sdp::parse(&big).unwrap().left_out().remove(0);
+        let line = discovery_line(&StreamEvent::LeftOut {
+            left_out,
+            from,
+            via: Via::Sap,
+            key: SessionKey::Sap {
+                origin: from,
+                session_id: 1,
+            },
+        });
+        assert!(!line.chars().any(is_hidden), "{line:?}");
+        assert!(line.starts_with("! \"Mix\\u{1b}[2J"), "{line}");
+        assert!(
+            line.ends_with(
+                "left out: over the limit: 384000 Hz and 64 channels need a 128.0 MiB \
+                 receive buffer, over 64 MiB  from 192.0.2.1"
+            ),
+            "{line}"
+        );
     }
 
     /// A sender that stopped 3 s before the end of a 600 s run: the audio

@@ -253,6 +253,9 @@ fn sdp_never_panics_and_holds_no_more_than_its_length() {
                 assert!(stream.sample_rate >= 1 && stream.sample_rate <= sdp::MAX_SAMPLE_RATE);
                 assert!(stream.channels >= 1);
                 assert!(
+                    sdp::ring_bytes(stream.sample_rate, stream.channels) <= sdp::MAX_RING_BYTES
+                );
+                assert!(
                     stream.frames_per_packet >= 1 && stream.frames_per_packet <= stream.sample_rate
                 );
                 let _ = stream.packet_time_us();
@@ -288,7 +291,15 @@ fn sdp_values_at_and_past_their_limits() {
     assert_eq!(rate("L24/4294967296/2"), None);
     assert_eq!(rate("L24/0/2"), None);
     assert_eq!(rate("L24/48000/0"), None);
-    assert_eq!(rate("L24/48000/65535"), Some((48_000, 65_535, 48)));
+    // What a receiver's buffer would take is bounded: a second of the
+    // stream, MAX_RING_BYTES (64 MiB) at most. So 256 channels at 48 kHz,
+    // 32 at 384 kHz (RAVENNA's DXD rates, 352.8 and 384 kHz, are taken).
+    assert_eq!(rate("L24/48000/256"), Some((48_000, 256, 48)));
+    assert_eq!(rate("L24/48000/257"), None);
+    assert_eq!(rate("L24/48000/65535"), None);
+    assert_eq!(rate("L24/352800/2"), Some((352_800, 2, 352)));
+    assert_eq!(rate("L24/384000/32"), Some((384_000, 32, 384)));
+    assert_eq!(rate("L24/384000/33"), None);
     assert_eq!(rate("L24/48000/65536"), None);
     assert_eq!(rate("L24"), None);
     assert_eq!(rate("L24//"), None);
