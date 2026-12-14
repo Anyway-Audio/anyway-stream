@@ -599,6 +599,12 @@ impl Announcement {
     }
 }
 
+/// Sends in a row that must fail as from a gone interface before the
+/// interface is taken to be away: 2, so that one `ENETUNREACH` or
+/// `EHOSTUNREACH` from a routing blip does not hold the stream and start
+/// its announcements again.
+const GONE_SENDS_FOR_AWAY: u32 = 2;
+
 /// The error a send from an interface that is gone gives, for a test.
 #[cfg(unix)]
 const NETWORK_DOWN: i32 = libc::ENETDOWN;
@@ -646,6 +652,11 @@ pub struct SendSession {
     away: bool,
     away_packets: u64,
     away_times: u64,
+    /// Sends in a row that failed as from a gone interface.
+    gone_in_a_row: u32,
+    /// Sends still to fail as from a gone interface, for a unit test.
+    #[cfg(test)]
+    fail_for_tests: u32,
     /// Packets still to be dropped for a test (see
     /// [`SendSession::drop_next_packet_for_tests`]).
     #[cfg(feature = "test-hooks")]
@@ -759,6 +770,9 @@ impl SendSession {
             away: false,
             away_packets: 0,
             away_times: 0,
+            gone_in_a_row: 0,
+            #[cfg(test)]
+            fail_for_tests: 0,
             #[cfg(feature = "test-hooks")]
             drop_for_tests: 0,
         })
@@ -818,7 +832,9 @@ impl SendSession {
     }
 
     /// Whether the interface it sends from is away now: its sends fail as
-    /// from an interface that is gone (see [`crate::link::is_gone`]). The
+    /// from an interface that is gone (see [`crate::link::is_gone`]), two
+    /// in a row at least (one alone, from a routing blip say, is only a
+    /// failed packet). The
     /// stream holds meanwhile: it keeps its time, and its packets are not
     /// sent ([`SendSession::away_packets`]; each is a [`Sent::failed`]).
     /// The first packet sent once it is back has the stream announced
@@ -870,6 +886,20 @@ impl SendSession {
 
     #[cfg(not(feature = "test-hooks"))]
     fn dropped_for_tests(&mut self) -> bool {
+        false
+    }
+
+    /// Whether this send is to fail as from a gone interface, for a unit
+    /// test: never outside one.
+    #[cfg(test)]
+    fn failed_for_tests(&mut self) -> bool {
+        let fail = self.fail_for_tests > 0;
+        self.fail_for_tests = self.fail_for_tests.saturating_sub(1);
+        fail
+    }
+
+    #[cfg(not(test))]
+    fn failed_for_tests(&mut self) -> bool {
         false
     }
 
@@ -1050,7 +1080,7 @@ impl SendSession {
         }
         let result = if self.dropped_for_tests() {
             Ok(0)
-        } else if crate::link::away_for_test(self.interface) {
+        } else if crate::link::away_for_test(self.interface) || self.failed_for_tests() {
             Err(io::Error::from_raw_os_error(NETWORK_DOWN))
         } else {
             self.socket.send_to(&self.packet, self.to)
@@ -1058,6 +1088,7 @@ impl SendSession {
         let failed = match result {
             Ok(_) => {
                 self.sent += 1;
+                self.gone_in_a_row = 0;
                 if self.away {
                     // Back: announced again from the start of its schedule.
                     self.away = false;
@@ -1067,9 +1098,18 @@ impl SendSession {
             }
             Err(error) => {
                 if crate::link::is_gone(&error) {
-                    self.away_times += !self.away as u64;
-                    self.away = true;
-                    self.away_packets += 1;
+                    self.gone_in_a_row = self.gone_in_a_row.saturating_add(1);
+                    if self.away {
+                        self.away_packets += 1;
+                    } else if self.gone_in_a_row >= GONE_SENDS_FOR_AWAY {
+                        // Confirmed: the packets that failed in the run
+                        // count as not sent while away.
+                        self.away = true;
+                        self.away_times += 1;
+                        self.away_packets += u64::from(self.gone_in_a_row);
+                    }
+                } else {
+                    self.gone_in_a_row = 0;
                 }
                 true
             }
@@ -1375,6 +1415,40 @@ mod tests {
         let jumped = session.frame.unwrap() - frame;
         // Give or take the few milliseconds the calls took.
         assert!((jumped - 276 * SAMPLE_RATE as i64).abs() < 480, "{jumped}");
+    }
+
+    /// One send that fails as from a gone interface (`ENETUNREACH` from a
+    /// routing blip, say) is a failed packet only: the stream is not taken
+    /// to be away and its announcements do not start again. Two in a row
+    /// are.
+    #[test]
+    fn one_send_failing_as_gone_is_not_away_and_two_in_a_row_are() {
+        let mut config = SendConfig::new("gone sends", 2);
+        config.destination = Some(Ipv4Addr::new(239, 69, 250, 82));
+        let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
+        let mut session = SendSession::open(Ipv4Addr::LOCALHOST, config, None, model).unwrap();
+        let mut tone = Tone::new(1000.0, -20.0, SAMPLE_RATE, 2);
+        for _ in 0..3 {
+            assert!(!session.send_next(&mut tone).failed);
+        }
+        let next_sap = session.next_sap;
+        session.fail_for_tests = 1;
+        assert!(session.send_next(&mut tone).failed);
+        assert!(!session.interface_away());
+        assert!(!session.send_next(&mut tone).failed);
+        assert_eq!((session.away_times(), session.away_packets()), (0, 0));
+        assert_eq!(session.next_sap, next_sap, "the schedule is kept");
+
+        session.fail_for_tests = 3;
+        assert!(session.send_next(&mut tone).failed);
+        assert!(!session.interface_away());
+        assert!(session.send_next(&mut tone).failed);
+        assert!(session.interface_away(), "two in a row");
+        assert!(session.send_next(&mut tone).failed);
+        assert_eq!((session.away_times(), session.away_packets()), (1, 3));
+        assert!(!session.send_next(&mut tone).failed);
+        assert!(!session.interface_away());
+        assert_eq!(session.away_times(), 1);
     }
 
     static RECORDING_IN_WAIT: sleep::SleepMonitor = sleep::SleepMonitor::new();
