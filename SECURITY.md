@@ -2,15 +2,13 @@
 
 ## Reporting a vulnerability
 
-Report it privately, through GitHub's private vulnerability reporting:
-the **Report a vulnerability** button on this repository's **Security**
-tab (https://github.com/TheChaseFiore/paradiso/security/advisories/new).
-Please do not open a public issue, pull request or discussion for it.
-
-Private reporting must be enabled in the repository's settings by the
-maintainer; if the button is missing, open a public issue that says only
-that you have something to report privately, with no detail, and you
-will be answered there.
+Report it privately, through GitHub's private vulnerability reporting,
+where the repository has it enabled: the **Report a vulnerability**
+button on this repository's **Security** tab
+(https://github.com/TheChaseFiore/paradiso/security/advisories/new).
+Please do not open a public issue, pull request or discussion for it. If
+the button is missing, open a public issue that says only that you have
+something to report privately, with no detail.
 
 Say what you found, the version or commit, how to reproduce it (a packet
 capture or a few bytes is ideal), and what it lets an attacker do. Remove
@@ -42,8 +40,8 @@ Paradiso is alpha. Only the latest published version of each crate, and
 
 ## What to expect
 
-The maintainer aims to acknowledge a report within seven days. The fix
-is made in the advisory's private fork, released as a new version of
+Reports are read. This is a small volunteer project, with no guarantee
+of a response time. A fix is made in the advisory's private fork, released as a new version of
 each affected crate, and the advisory is published with it, crediting
 you unless you ask not to be named. A published version with a security
 fault may be yanked.

@@ -87,6 +87,10 @@ On the release commit, on `main` with CI green:
    The deny-list is a file of fixed strings, one per line (the bench's
    addresses, host names, clock identities, user names, serial numbers):
    never committed, never given to CI. CI runs the generic patterns only.
+   The generic patterns cannot know a real machine's name (outside the
+   .local, .lan, .home and .internal forms), a Wi-Fi network's SSID, a
+   device's serial number or a public address: those are found by the
+   deny-list only, so each must be on it.
 3. The dry run, crate by crate in the order above, each after the one
    before is on crates.io:
 
@@ -126,5 +130,12 @@ recreated and have no tag here. New tags are annotated.
 
 A pushed tag never moves and is never deleted: crates.io keeps what was
 published, and the tag is the record of where it came from. A mistake is
-fixed by a new version and a new tag. The repository's ruleset protects
-`v*`; whether it also covers `paradiso-dns-v*` is not yet checked.
+fixed by a new version and a new tag.
+
+What enforces it, read from the repository's rulesets on 2026-12-14
+(`gh api repos/TheChaseFiore/paradiso/rulesets`): the tag ruleset
+"release tags: no move, no deletion" is active, has no bypass actors,
+and forbids deletion, update and non-fast-forward of tags matching
+`refs/tags/v*` only. **`paradiso-dns-v*` tags are not covered**: they
+are kept in place by practice alone, until the ruleset also includes
+`refs/tags/*-v*` (a settings change for the maintainer).

@@ -40,20 +40,23 @@ in a public issue or pull request.
 Nothing tracked may hold your network's addresses, host names, MAC
 addresses or PTP clock identities, your home folder's path or a mail
 address. In examples and tests use the documentation ranges
-(192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24), the protocol's own
-multicast groups, and obviously synthetic MACs and clock identities
-(`00-11-22-33-44-55`, `02-00-00-FF-FE-00-00-01`). `scripts/privacy-scan.sh`
-checks the tracked files and every packaged crate, in CI too; what it
-finds that is not private goes in `scripts/privacy-allowlist.txt` with a
-reason.
+(192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24, 2001:db8::/32), the
+protocol's own multicast groups, `example.com` names, and obviously
+synthetic MACs and clock identities (`00-11-22-33-44-55`,
+`02-00-00-FF-FE-00-00-01`). `scripts/privacy-scan.sh` (Python 3.11 or
+later) checks the tracked files and every packaged crate, in CI too, and
+fails on a file it cannot read. What it finds that is not private goes in
+`scripts/privacy-allowlist.txt` with its exact count and a reason; a new
+occurrence then fails until the count is raised.
 
 ## Semver checks
 
 `scripts/semver-report.sh` runs `cargo semver-checks` on each published
 library crate against its latest version on crates.io. While the crates
 are alpha, any release may break their API, so the CI job "Semver report
-(not blocking in alpha)" only reports: its findings are warnings, and a
-break it finds must be marked "Breaking" in the README's change list.
+(not blocking in alpha)" only reports: a break it finds is a warning, and
+must be marked "Breaking" in the README's change list. A check that could
+not run fails the job.
 At the first beta, the job runs the script with `--blocking`, limited to
 the crates frozen at beta, is renamed, and becomes a required check: a
 breaking change to it then needs a new major (or, before 1.0, minor)
@@ -106,6 +109,7 @@ The release checks, each a job of its own in CI:
     scripts/test-privacy-scan.sh     # the scan's own tests
     scripts/privacy-scan.sh          # tracked files and packaged crates
     scripts/check-mpl-notice.sh      # the MPL notice in every source file
+    scripts/check-packages.sh        # LICENSE and README.md in every packaged crate
     cargo +1.88 check --workspace --all-targets --all-features      # MSRV (on a Mac, without --all-features)
     cargo +1.85 check -p paradiso-dns --all-targets --all-features  # paradiso-dns's MSRV
     cargo deny check                 # advisories, licences, bans, sources
