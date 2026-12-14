@@ -777,8 +777,9 @@ impl<H: CardHost> Bridge<H> {
     /// [`Bridge::add_feed`]. [`BridgeError::Full`] past the capacity,
     /// [`BridgeError::Map`] for outputs that are none, more than a stream
     /// has channels, one named twice or past the most the card can have
-    /// ([`CardHost::most_channels`]), [`BridgeError::Spec`] for a send refused as given (a name
-    /// that is empty, too long or holds a control character, a port of 0, a
+    /// ([`CardHost::most_channels`]), [`BridgeError::Spec`] for a send
+    /// refused as given (a name that is empty, too long or holds a control
+    /// character, a port of 0, a
     /// session id of 0 or past 32 bits, a destination that is not multicast,
     /// or the same stream as a send the bridge has: the same name, group and
     /// port, or session id, as asked or by default), and
@@ -789,7 +790,8 @@ impl<H: CardHost> Bridge<H> {
     /// A removed send's stream is free again at once, but a send of the
     /// same stream added before the removed one's withdrawal has gone out
     /// is kept, not opened, until it has (its [`SendState::waiting`] says
-    /// so, [`Waiting::Withdrawal`](crate::Waiting::Withdrawal)): receivers would take that withdrawal for the new one's.
+    /// so, [`Waiting::Withdrawal`](crate::Waiting::Withdrawal)): receivers
+    /// would take that withdrawal for the new one's.
     ///
     /// All of that but [`BridgeError::Send`] is refused before the card is
     /// grown. The card never shrinks by itself, so an open that fails after
@@ -798,6 +800,18 @@ impl<H: CardHost> Bridge<H> {
     /// lost while the card grew (`SendError::NoLock` in the library's
     /// words). With no clock yet the send is kept and opened once there is
     /// one.
+    ///
+    /// **Limits.** After a sleep of the machine, sends timed by PTP hold
+    /// until the clock is locked again, and the real-time thread asks them
+    /// one at a time, a pass each, so a pass stays a millisecond. Once the
+    /// clock is back, each send is timed afresh, and its first packet is
+    /// waited for after the one before it: the first pass after the relock
+    /// can take up to 2 ms a send, once (issue #26). A send that holds also
+    /// delays, by a pass, a send beside it that does not; that cannot last
+    /// in this bridge, whose sends share one clock and one record of
+    /// sleeps, so they hold together. A send whose interface is away stays
+    /// open and goes on trying a packet at a time
+    /// ([`SendState::interface_away`]).
     pub fn add_send(&self, spec: SendSpec) -> Result<SendId, BridgeError> {
         self.ask(|answer| Request::AddSend(spec, answer))
     }
@@ -1311,6 +1325,9 @@ impl<H: CardHost, N: Network> MainThread<H, N> {
                     without_audio: count(|c| c.silent.load(Ordering::Relaxed)),
                     open,
                     waiting: host.waiting.clone(),
+                    interface_away: open
+                        && counters.is_some_and(|c| c.away.load(Ordering::Relaxed)),
+                    away_packets: count(|c| c.away_packets.load(Ordering::Relaxed)),
                 },
             ));
             if let Some(description) = &host.description {

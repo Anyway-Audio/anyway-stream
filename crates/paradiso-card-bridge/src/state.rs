@@ -353,6 +353,13 @@ pub struct SendState {
     /// Why it is not open: `open` is false exactly when this is `Some`,
     /// for every send ([`Waiting`]).
     pub waiting: Option<Waiting>,
+    /// The interface it sends from is away (its packets fail as the
+    /// network gone): it stays open, goes on trying a packet at a time,
+    /// and is back at the first that leaves.
+    pub interface_away: bool,
+    /// Packets not sent because the interface was away, since it was
+    /// (last) opened.
+    pub away_packets: u64,
 }
 
 /// Why a send is not open yet ([`SendState::waiting`]).

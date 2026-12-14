@@ -34,16 +34,14 @@ use paradiso::ring::RingReader;
 ///
 /// **Local time.** Every time given to or asked of a card is on the
 /// library's local clock, [`paradiso::net::local_now_ns`] (the one
-/// `paradiso` item a card implementer needs), in nanoseconds. A card takes
-/// its timestamps from that function, and does not assume it is any one
-/// system clock: what it reads is the library's to document, and it may
-/// count from a point of its own. On macOS it is Mach's uptime clock
+/// `paradiso` item a card implementer needs), in nanoseconds: the clock
+/// that stops while the machine sleeps. On macOS it is Mach's uptime clock
 /// (`CLOCK_UPTIME_RAW`, `mach_absolute_time` in nanoseconds), the clock
-/// the Mac's card is on. From the release in which the library documents
-/// it as the raw `CLOCK_MONOTONIC` reading on Linux, a card there may read
-/// `CLOCK_MONOTONIC` itself, or hand the library's time to an interface on
-/// that clock (a PipeWire driver's `spa_io_clock.nsec`) as it is; until
-/// then it converts, as a card on any other clock does.
+/// the Mac's card is on. On Linux it is `CLOCK_MONOTONIC` as the system
+/// reads it, with no offset, so a card there may read that clock itself,
+/// or hand the library's time to an interface on it (a PipeWire driver's
+/// `spa_io_clock.nsec`) as it is. On any other system it counts from its
+/// first use, and a card takes its times from it.
 ///
 /// **Passes.** The engine makes one pass a millisecond, each calling
 /// [`CardIo::tick`] first: on the packet times of the first send when

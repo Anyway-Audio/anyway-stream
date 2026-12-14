@@ -315,6 +315,10 @@ pub(crate) struct SendCounters {
     /// The media frame of the latest packet cut (on the real-time thread):
     /// how far a send that catches up may go ([`Engine::send_all`]).
     pub(crate) last_cut: AtomicI64,
+    /// Its interface is away, and the packets not sent for that, in all
+    /// ([`Sending::interface_away`]).
+    pub(crate) away: AtomicBool,
+    pub(crate) away_packets: AtomicU64,
 }
 
 /// What the real-time thread tells the main thread.
@@ -643,6 +647,8 @@ impl<C: CardIo, S> Engine<C, S> {
                     if let Some(counters) = self.shared.sends.get(slot) {
                         counters.sent.store(0, Ordering::Relaxed);
                         counters.silent.store(0, Ordering::Relaxed);
+                        counters.away.store(false, Ordering::Relaxed);
+                        counters.away_packets.store(0, Ordering::Relaxed);
                     }
                 }
                 None => back.give(Returned::Send {
@@ -751,6 +757,8 @@ impl<C: CardIo, S> Engine<C, S> {
         drop(incoming);
         for counters in &self.shared.sends {
             counters.sent.store(0, Ordering::Relaxed);
+            counters.away.store(false, Ordering::Relaxed);
+            counters.away_packets.store(0, Ordering::Relaxed);
         }
         back.give(Returned::Sends(new));
     }
@@ -1104,6 +1112,15 @@ pub(crate) trait Sending {
     fn held(&self) -> u64 {
         0
     }
+    /// Whether its interface is away now (its packets fail as the network
+    /// gone, two or more in a row; it goes on pacing and trying, and is
+    /// back at the first packet that leaves), and how many packets were
+    /// not sent for that so far: the library's
+    /// `SendSession::interface_away` and `away_packets`. By default
+    /// neither.
+    fn interface_away(&self) -> (bool, u64) {
+        (false, 0)
+    }
 }
 
 impl<C: CardIo, S: Sending> Engine<C, S> {
@@ -1158,6 +1175,7 @@ impl<C: CardIo, S: Sending> Engine<C, S> {
             if send.held() != held_before {
                 held = Some(slot);
                 counters.sent.store(progress.sent, Ordering::Relaxed);
+                show_away(send, counters);
                 break;
             }
             let mut more = 0;
@@ -1171,9 +1189,18 @@ impl<C: CardIo, S: Sending> Engine<C, S> {
                 more += 1;
             }
             counters.sent.store(progress.sent, Ordering::Relaxed);
+            show_away(send, counters);
         }
         self.first_send = held.map_or(0, |slot| slot + 1);
     }
+}
+
+/// Shows whether a send's interface is away, and its packets not sent for
+/// that, to the main thread.
+fn show_away(send: &impl Sending, counters: &SendCounters) {
+    let (away, packets) = send.interface_away();
+    counters.away.store(away, Ordering::Relaxed);
+    counters.away_packets.store(packets, Ordering::Relaxed);
 }
 
 impl Sending for SendSlot {
@@ -1187,6 +1214,10 @@ impl Sending for SendSlot {
 
     fn held(&self) -> u64 {
         self.session.held()
+    }
+
+    fn interface_away(&self) -> (bool, u64) {
+        (self.session.interface_away(), self.session.away_packets())
     }
 }
 
@@ -3373,6 +3404,54 @@ mod tests {
             self.packets
                 .push((self.due(first), first, first - send_behind));
         }
+    }
+
+    /// A send whose interface is away (or not) as the test says.
+    struct AwaySend {
+        away: Rc<Cell<(bool, u64)>>,
+        sent: u64,
+    }
+
+    impl Sending for AwaySend {
+        fn send_next(&mut self, _: &Cutter<'_>) -> SendProgress {
+            self.sent += 1;
+            SendProgress {
+                sent: self.sent,
+                late_ns: 0,
+            }
+        }
+
+        fn interface_away(&self) -> (bool, u64) {
+            self.away.get()
+        }
+    }
+
+    #[test]
+    fn a_sends_interface_away_and_its_packets_not_sent_meanwhile_are_shown_each_pass() {
+        let capacity = Capacity { feeds: 0, sends: 2 };
+        let mut bench: Bench<AwaySend> =
+            Bench::on(FakeCard::new(6, 4), Clock::Fixed(model(0.0)), capacity);
+        let away = Rc::new(Cell::new((false, 0)));
+        let send = AwaySend {
+            away: away.clone(),
+            sent: 0,
+        };
+        bench.command(ToEngine::Send { slot: 1, send });
+        let shown = |bench: &Bench<AwaySend>| {
+            let counters = &bench.shared.sends[1];
+            (
+                counters.away.load(Ordering::Relaxed),
+                counters.away_packets.load(Ordering::Relaxed),
+            )
+        };
+        bench.engine.send_all();
+        assert_eq!(shown(&bench), (false, 0));
+        away.set((true, 2));
+        bench.engine.send_all();
+        assert_eq!(shown(&bench), (true, 2));
+        away.set((false, 5));
+        bench.engine.send_all();
+        assert_eq!(shown(&bench), (false, 5));
     }
 
     /// A send timed by PTP as the library's `SendSession` is after a sleep
