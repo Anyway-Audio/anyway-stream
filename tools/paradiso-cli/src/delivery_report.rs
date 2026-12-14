@@ -32,6 +32,12 @@ pub struct Played {
     /// silence (nothing has been played yet).
     pub open_frames: u64,
     pub open_startup: bool,
+    /// Whether the silence under way is playback held while the stream's
+    /// description is read again ([`SilenceCause::AwaitingDescription`]).
+    pub open_waiting: bool,
+    /// Whether it is playback held after the machine slept
+    /// ([`SilenceCause::Sleep`]).
+    pub open_asleep: bool,
     /// From this many device frames a run is a dropout.
     pub threshold_frames: u64,
 }
@@ -45,29 +51,36 @@ impl Played {
             long_run_frames: counts.long_run_frames,
             open_frames: counts.open.map_or(0, |open| open.frames),
             open_startup: counts.open.is_some() && counts.audio_frames == 0,
+            open_waiting: counts.open.is_some_and(|open| open.waiting),
+            open_asleep: counts.open.is_some_and(|open| open.asleep),
             threshold_frames: counts.long_run_threshold,
         }
     }
 
     /// These totals as they stand if the playout stopped now: the run
     /// under way ended, as [`SilenceCause::Stopped`] (or start-up silence
-    /// if nothing was played yet), counted as a dropout when it is one.
+    /// if nothing was played yet, or [`SilenceCause::AwaitingDescription`]
+    /// or [`SilenceCause::Sleep`] if playback was held), counted as a
+    /// dropout when it is one.
     /// Gives the totals and how many dropouts of them are that run (0 or 1).
     fn ended_now(&self) -> (Played, u64) {
         let mut ended = *self;
         if self.open_frames == 0 {
             return (ended, 0);
         }
-        let cause = match self.open_startup {
-            true => SilenceCause::NotStarted,
-            false => SilenceCause::Stopped,
+        let held = self.open_waiting || self.open_asleep;
+        let cause = match (self.open_waiting, self.open_asleep, self.open_startup) {
+            (true, _, _) => SilenceCause::AwaitingDescription,
+            (_, true, _) => SilenceCause::Sleep,
+            (false, false, true) => SilenceCause::NotStarted,
+            (false, false, false) => SilenceCause::Stopped,
         };
         let index = SilenceCause::ALL.iter().position(|c| *c == cause);
         if let Some(index) = index {
             ended.silence_frames[index] += self.open_frames;
         }
         ended.open_frames = 0;
-        let dropout = !self.open_startup && self.open_frames >= self.threshold_frames;
+        let dropout = (held || !self.open_startup) && self.open_frames >= self.threshold_frames;
         if dropout {
             ended.long_runs += 1;
             ended.long_run_frames += self.open_frames;
@@ -89,16 +102,27 @@ pub struct Packets {
     pub duplicates: u64,
     /// Every kind of sender restart ([`ReceiveCounts::restarts`]).
     pub restarts: u64,
+    /// Packets missed while the machine slept ([`ReceiveCounts::slept`]),
+    /// and how long they were.
+    pub slept: u64,
+    pub slept_ns: i64,
 }
 
 impl Packets {
-    pub fn of(counts: &ReceiveCounts) -> Packets {
+    /// From the receiver's counts, its packets `packet_ns` long.
+    pub fn of(counts: &ReceiveCounts, packet_ns: i64) -> Packets {
         Packets {
             lost: counts.lost,
             late: counts.late,
             duplicates: counts.duplicates,
             restarts: counts.restarts(),
+            slept: counts.slept,
+            slept_ns: counts.slept as i64 * packet_ns,
         }
+    }
+
+    fn slept_text(slept: u64, slept_ns: i64) -> String {
+        format!("{slept} ({:.1} s)", slept_ns as f64 / 1e9)
     }
 }
 
@@ -160,6 +184,11 @@ pub fn interval_text(before: &Totals, after: &Totals, rate: u32) -> String {
         );
         if after.open_frames > 0 {
             text += &format!(", silence under way {:.1} ms", ms(after.open_frames, rate));
+            if after.open_waiting {
+                text += &format!(" ({})", SilenceCause::AwaitingDescription);
+            } else if after.open_asleep {
+                text += &format!(" ({})", SilenceCause::Sleep);
+            }
         }
         text += &format!(
             " | dropouts of {:.0} ms or more {} ({:.1} ms)",
@@ -174,8 +203,16 @@ pub fn interval_text(before: &Totals, after: &Totals, rate: u32) -> String {
     let (b, a) = (before.packets, after.packets);
     // `lost` can go down (a packet counted lost turns up late), so its
     // change is signed, and the lines add up to the total.
+    // Packets missed asleep, said only when some were.
+    let slept = match a.slept.saturating_sub(b.slept) {
+        0 => String::new(),
+        n => format!(
+            " slept {}",
+            Packets::slept_text(n, a.slept_ns.saturating_sub(b.slept_ns))
+        ),
+    };
     text += &format!(
-        " | packets lost {} late {} duplicate {} | sender restarts {}",
+        " | packets lost {} late {} duplicate {}{slept} | sender restarts {}",
         a.lost as i64 - b.lost as i64,
         a.late.saturating_sub(b.late),
         a.duplicates.saturating_sub(b.duplicates),
@@ -290,12 +327,18 @@ pub fn last_interval_text(before: &Totals, after: &Totals, rate: u32, seconds: f
 
 /// The line printed at exit: the totals since the start, from `Totals`
 /// read when it ended. A run of silence still under way is counted as if
-/// it ended then (as `stopped`, or `not started` if nothing was played),
-/// and as a dropout if it is one, said so.
+/// it ended then (as `stopped`, `not started` if nothing was played, or
+/// `waiting for the stream's description` or `the machine slept` if
+/// playback was held), and as a dropout if it is one, said so. Packets
+/// missed while asleep are said beside the lost ones when there were any.
 pub fn summary_text(totals: &Totals, rate: u32) -> String {
     let p = totals.packets;
+    let slept = match p.slept {
+        0 => String::new(),
+        n => format!(", {n} slept ({:.1} s)", p.slept_ns as f64 / 1e9),
+    };
     let packets = format!(
-        "packets {} lost, {} late, {} duplicate; sender {}",
+        "packets {} lost, {} late, {} duplicate{slept}; sender {}",
         p.lost,
         p.late,
         p.duplicates,
@@ -379,8 +422,7 @@ mod tests {
             packets: Packets {
                 lost: 3,
                 late: 1,
-                duplicates: 0,
-                restarts: 0,
+                ..Packets::default()
             },
         };
         let mut after = Totals {
@@ -398,6 +440,7 @@ mod tests {
                 late: 2,
                 duplicates: 4,
                 restarts: 1,
+                ..Packets::default()
             },
         };
         after.played.as_mut().unwrap().open_frames = 7;
@@ -482,6 +525,108 @@ mod tests {
         );
     }
 
+    /// A sender restarted on a new offset: missing audio, then held while
+    /// its description is read again (silence of its own kind, said as it
+    /// goes), then played again; or still held at exit.
+    #[test]
+    fn silence_held_for_the_description_is_its_own_kind_and_adds_up() {
+        let before = Totals {
+            played: Some(played(5_000, &[(SilenceCause::NotStarted, 100)], (0, 0))),
+            packets: Packets::default(),
+        };
+        let mut during = Totals {
+            played: Some(played(
+                5_000,
+                &[
+                    (SilenceCause::NotStarted, 100),
+                    (SilenceCause::Missing, 1_200),
+                ],
+                (1, 1_200),
+            )),
+            packets: Packets {
+                restarts: 1,
+                ..Packets::default()
+            },
+        };
+        {
+            let held = during.played.as_mut().unwrap();
+            held.open_frames = 300;
+            held.open_waiting = true;
+        }
+        assert_eq!(
+            interval_text(&before, &during, RATE),
+            " | played audio 0.0 ms, silence 1200.0 ms (packets missing 1200.0 ms), \
+             silence under way 300.0 ms (waiting for the stream's description) \
+             | dropouts of 20 ms or more 1 (1200.0 ms) \
+             | packets lost 0 late 0 duplicate 0 | sender restarts 1"
+        );
+        let text = summary_text(&during, RATE);
+        assert_eq!(
+            text,
+            "Played: 5.0 s of audio and 1.6 s of silence (not started 100.0 ms, \
+             packets missing 1200.0 ms, waiting for the stream's description 300.0 ms); \
+             2 dropouts of 20 ms or more, 1500.0 ms in all (1 still under way at exit); \
+             packets 0 lost, 0 late, 0 duplicate; sender 1 restart."
+        );
+        // Ended: counted under its cause like any other.
+        let after = Totals {
+            played: Some(played(
+                5_500,
+                &[
+                    (SilenceCause::NotStarted, 100),
+                    (SilenceCause::Missing, 1_200),
+                    (SilenceCause::AwaitingDescription, 400),
+                ],
+                (2, 1_600),
+            )),
+            packets: during.packets,
+        };
+        let text = interval_text(&during, &after, RATE);
+        assert!(
+            text.contains("silence 400.0 ms (waiting for the stream's description 400.0 ms)"),
+            "{text}"
+        );
+    }
+
+    /// The machine slept: the packets it missed are said beside the lost
+    /// ones (count and time), in the line and at exit, and its silence
+    /// still under way at exit is the sleep's, not "stopped".
+    #[test]
+    fn a_sleep_is_said_in_the_line_and_the_totals() {
+        let before = Totals {
+            played: Some(played(5_000, &[], (0, 0))),
+            packets: Packets::default(),
+        };
+        let mut after = Totals {
+            played: Some(played(5_000, &[], (0, 0))),
+            packets: Packets {
+                slept: 1_500,
+                slept_ns: 1_500_000_000,
+                ..Packets::default()
+            },
+        };
+        {
+            let held = after.played.as_mut().unwrap();
+            held.open_frames = 900;
+            held.open_asleep = true;
+        }
+        assert_eq!(
+            interval_text(&before, &after, RATE),
+            " | played audio 0.0 ms, silence 0.0 ms, silence under way 900.0 ms \
+             (the machine slept) | dropouts of 20 ms or more 0 (0.0 ms) \
+             | packets lost 0 late 0 duplicate 0 slept 1500 (1.5 s) | sender restarts 0"
+        );
+        assert_eq!(
+            summary_text(&after, RATE),
+            "Played: 5.0 s of audio and 0.9 s of silence (the machine slept 900.0 ms); \
+             1 dropout of 20 ms or more, 900.0 ms in all (1 still under way at exit); \
+             packets 0 lost, 0 late, 0 duplicate, 1500 slept (1.5 s); sender 0 restarts."
+        );
+        // None slept: nothing said of it.
+        assert!(!interval_text(&before, &before, RATE).contains("slept"));
+        assert!(!summary_text(&before, RATE).contains("slept"));
+    }
+
     #[test]
     fn a_run_under_way_at_exit_is_in_the_summary() {
         // The sender stopped; 10 s later the command ends.
@@ -540,13 +685,16 @@ mod tests {
         received.duplicates = 3;
         received.ssrc_changes = 1;
         received.timestamp_jumps = 1;
+        received.slept = 4;
         assert_eq!(
-            Packets::of(&received),
+            Packets::of(&received, 1_000_000),
             Packets {
                 lost: 7,
                 late: 2,
                 duplicates: 3,
-                restarts: 2
+                restarts: 2,
+                slept: 4,
+                slept_ns: 4_000_000,
             }
         );
         let mut delivered = DeliveryCounts::default();
@@ -624,8 +772,8 @@ mod tests {
             packets: Packets {
                 lost: 9,
                 late: 3,
-                duplicates: 0,
                 restarts: 1,
+                ..Packets::default()
             },
         };
         assert_eq!(

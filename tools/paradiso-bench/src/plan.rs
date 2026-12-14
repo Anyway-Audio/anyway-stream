@@ -672,12 +672,13 @@ pub fn stream_step(
             format!(
                 "a player would have played {} ms of silence after the stream began: {} ms \
                  packets missing, {} ms packets late, {} ms playout jumped, {} ms sender \
-                 restarted",
+                 restarted, {} ms held for the stream's description",
                 ms(recv.silence_after_startup()),
                 ms(recv.silent_missing),
                 ms(recv.silent_late),
                 ms(recv.silent_resync),
-                ms(recv.silent_restart)
+                ms(recv.silent_restart),
+                ms(recv.silent_held)
             ),
         );
     }
@@ -711,18 +712,34 @@ pub fn stream_step(
             ),
         );
     }
+    // Packets that fell in a gap while the receiver slept are its own
+    // line: not lost, but the step measured the sleep.
+    if recv.slept > 0 || recv.silent_sleep > 0 {
+        invalid(
+            &mut step,
+            format!(
+                "this side's machine slept during the stream: {} packets fell in the sleep \
+                 (counted as slept, not lost) and a player held {} ms of silence until it \
+                 checked the stream again; what was measured is the sleep, not the network: \
+                 run the step again with sleep prevented",
+                recv.slept,
+                ms(recv.silent_sleep)
+            ),
+        );
+    }
     let received = recv.packets.saturating_sub(recv.duplicates);
-    let accounted = received + recv.lost;
+    let accounted = received + recv.lost + recv.slept;
     if send.sent != accounted {
         fail(
             &mut step,
             format!(
                 "the two ends' packet counts do not agree: {} sent; {} received ({} \
-                 duplicates left out) + {} counted lost = {}, so {} {}",
+                 duplicates left out) + {} counted lost + {} slept = {}, so {} {}",
                 send.sent,
                 received,
                 recv.duplicates,
                 recv.lost,
+                recv.slept,
                 accounted,
                 send.sent.abs_diff(accounted),
                 if send.sent > accounted {
@@ -938,6 +955,18 @@ fn stream_figures(send: &SendFigures, r: &RecvFigures) -> Vec<Figure> {
             "ms",
         ),
         Figure::new(
+            "played_silence_held_ms",
+            "  held for the stream's description",
+            ms(r.silent_held),
+            "ms",
+        ),
+        Figure::new(
+            "played_silence_sleep_ms",
+            "a player's silence after this side slept (not counted above)",
+            ms(r.silent_sleep),
+            "ms",
+        ),
+        Figure::new(
             "dropouts",
             &format!("dropouts of {} ms or more", ms(r.long_threshold)),
             r.long_runs,
@@ -958,6 +987,12 @@ fn stream_figures(send: &SendFigures, r: &RecvFigures) -> Vec<Figure> {
         Figure::new("packets_sent", "packets sent", send.sent, ""),
         Figure::new("packets_received", "packets received", r.packets, ""),
         Figure::new("packets_lost", "packets lost", r.lost, ""),
+        Figure::new(
+            "packets_slept",
+            "packets missed while this side slept (not lost)",
+            r.slept,
+            "",
+        ),
         Figure::new("packets_late", "packets late (kept)", r.late, ""),
         Figure::new(
             "packets_too_late",
@@ -1236,6 +1271,63 @@ mod tests {
         assert_eq!(
             stream_step(&spec(), &send, &recv, None).outcome,
             Outcome::Pass
+        );
+    }
+
+    #[test]
+    fn packets_missed_while_the_receiver_slept_make_the_step_invalid_not_lost() {
+        // 2 s asleep: 1000 packets the receiver counted as slept, and the
+        // silence a player held until checked again.
+        let (mut send, mut recv) = clean();
+        send.sent = 30_000;
+        recv.packets = 29_000;
+        recv.slept = 1_000;
+        recv.missing = 48_000;
+        recv.correct -= 48_000;
+        recv.missing_runs = 1;
+        recv.silent_sleep = 52_800;
+        let step = stream_step(&spec(), &send, &recv, None);
+        assert_eq!(step.outcome, Outcome::Invalid, "{:?}", step.reasons);
+        assert!(
+            step.reasons
+                .iter()
+                .any(|r| r.contains("this side's machine slept")
+                    && r.contains("1000 packets")
+                    && r.contains("1100.0 ms")),
+            "{:?}",
+            step.reasons
+        );
+        // The slept packets close the count: no disagreement, no loss.
+        assert!(
+            !step.reasons.iter().any(|r| r.contains("do not agree")),
+            "{:?}",
+            step.reasons
+        );
+        assert!(
+            !step.reasons.iter().any(|r| r.contains("would have played")),
+            "{:?}",
+            step.reasons
+        );
+        let figure = |key: &str| {
+            step.figures
+                .iter()
+                .find(|f| f.key == key)
+                .map(|f| f.value.clone())
+        };
+        assert_eq!(figure("packets_lost").as_deref(), Some("0"));
+        assert_eq!(figure("packets_slept").as_deref(), Some("1000"));
+        assert_eq!(figure("played_silence_sleep_ms").as_deref(), Some("1100.0"));
+        // Silence held for the description is the stream's fault: a FAIL.
+        let (send, mut recv) = clean();
+        recv.silent_held = 4_800;
+        let step = stream_step(&spec(), &send, &recv, None);
+        assert_eq!(step.outcome, Outcome::Fail);
+        assert!(
+            step.reasons
+                .iter()
+                .any(|r| r.contains("100.0 ms held for the stream's description")),
+            "{:?}",
+            step.reasons
         );
     }
 

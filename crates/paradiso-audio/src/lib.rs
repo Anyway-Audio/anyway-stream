@@ -6,17 +6,18 @@
 
 use std::error::Error;
 use std::fmt::Display;
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, InputCallbackInfo, OutputCallbackInfo, SampleFormat, SizedSample, I24};
+use paradiso::anchor::MediaAnchor;
 use paradiso::capture::{self, CaptureReader};
 use paradiso::clock::{ClockSource, MediaClock};
 use paradiso::delivery::{DeliveryCounts, DeliveryLog, RunCursor};
 use paradiso::net::local_now_ns;
-use paradiso::playout::LinkOffset;
+use paradiso::playout::{LinkOffset, ResyncRule};
 use paradiso::ring::RingReader;
 
 pub mod mixer;
@@ -153,6 +154,50 @@ pub fn list_devices() -> Result<()> {
     Ok(())
 }
 
+/// In [`PlayerStats`]' resync figures: there was nothing to measure.
+pub(crate) const NOT_KNOWN: i64 = i64::MIN;
+
+/// A counted resync, with what the card's callback and the clock did in
+/// the block it was made in, to tell the PTP model moving from the card's
+/// callback timing moving (see [`PlayerStats::last_resync_detail`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct ResyncDetail {
+    /// Which rule made the playout jump.
+    pub rule: ResyncRule,
+    /// How far off the read position was, in ms.
+    pub error_ms: f64,
+    /// How far ahead of the converter the callback said the block was, in
+    /// ms.
+    pub ahead_ms: f64,
+    /// How far the block's local time moved since the block before, less
+    /// the time of the frames that block played, in ms: nought for a
+    /// callback that keeps time with its frames. `None` with no block
+    /// before.
+    pub callback_moved_ms: Option<f64>,
+    /// How far the clock model, republished since the block before, moved
+    /// PTP time at this block's local time, in ms. `None` when it was not
+    /// republished.
+    pub model_moved_ms: Option<f64>,
+    /// The rate correction at that moment, in ppm.
+    pub correction_ppm: f64,
+}
+
+impl Display for ResyncDetail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ahead {:.3} ms; callback ", self.ahead_ms)?;
+        match self.callback_moved_ms {
+            Some(ms) => write!(f, "{ms:+.3} ms against its frames")?,
+            None => write!(f, "first block")?,
+        }
+        match self.model_moved_ms {
+            Some(ms) => write!(f, "; clock model republished, PTP time {ms:+.3} ms")?,
+            None => write!(f, "; clock model unchanged")?,
+        }
+        write!(f, "; correction {:+.1} ppm", self.correction_ppm)
+    }
+}
+
 /// What the playout loop is doing, readable from another thread.
 #[derive(Default)]
 pub struct PlayerStats {
@@ -173,6 +218,23 @@ pub struct PlayerStats {
     pub(crate) offset_raises: AtomicU64,
     /// Runs of lost audio played, faded at their edges.
     pub(crate) gaps: AtomicU64,
+    /// The worst lateness beyond what any delay covers, in microseconds,
+    /// since last taken; 0 for none (see [`PlayerStats::take_late_beyond_ms`]).
+    pub(crate) late_beyond_us: AtomicI64,
+    /// The last counted resync: its rule's code ([`ResyncRule::code`]; 0
+    /// for none yet) and how far off the read position was.
+    pub(crate) last_resync_rule: AtomicU8,
+    pub(crate) last_resync_error_us: AtomicI64,
+    /// With it, what the callback and the clock did (see
+    /// [`ResyncDetail`]): its `ahead`; how far its local time moved beyond
+    /// the frames played since the block before ([`NOT_KNOWN`] for no block
+    /// before); how far the clock model's PTP time moved, if it was
+    /// republished since ([`NOT_KNOWN`] if not); the rate correction, in
+    /// parts per billion. Written before the rule, which is released.
+    pub(crate) resync_ahead_us: AtomicI64,
+    pub(crate) resync_callback_ns: AtomicI64,
+    pub(crate) resync_model_ns: AtomicI64,
+    pub(crate) resync_ppb: AtomicI64,
     /// What the feed's playout handed to the card.
     pub(crate) delivery: Arc<DeliveryLog>,
 }
@@ -185,6 +247,39 @@ impl PlayerStats {
             self.error_us.load(Ordering::Relaxed) as f64 / 1e3,
             self.resyncs.load(Ordering::Relaxed),
         )
+    }
+
+    /// How late audio has been arriving, in ms, at worst, since last asked,
+    /// when it was later than any delay can cover (250 ms): it plays as
+    /// silence, counted as packets late. `None` when it has not been.
+    pub fn take_late_beyond_ms(&self) -> Option<f64> {
+        let us = self.late_beyond_us.swap(0, Ordering::Relaxed);
+        (us > 0).then(|| us as f64 / 1e3)
+    }
+
+    /// The last counted resync of [`PlayerStats::read`]: which rule made
+    /// the playout jump, and how far off its read position was, in ms.
+    pub fn last_resync(&self) -> Option<(ResyncRule, f64)> {
+        let rule = ResyncRule::from_code(self.last_resync_rule.load(Ordering::Acquire))?;
+        Some((
+            rule,
+            self.last_resync_error_us.load(Ordering::Relaxed) as f64 / 1e3,
+        ))
+    }
+
+    /// The last counted resync as [`PlayerStats::last_resync`], with what
+    /// the callback and the clock did in its block.
+    pub fn last_resync_detail(&self) -> Option<ResyncDetail> {
+        let rule = ResyncRule::from_code(self.last_resync_rule.load(Ordering::Acquire))?;
+        let ms = |ns: i64| (ns != NOT_KNOWN).then(|| ns as f64 / 1e6);
+        Some(ResyncDetail {
+            rule,
+            error_ms: self.last_resync_error_us.load(Ordering::Relaxed) as f64 / 1e3,
+            ahead_ms: self.resync_ahead_us.load(Ordering::Relaxed) as f64 / 1e3,
+            callback_moved_ms: ms(self.resync_callback_ns.load(Ordering::Relaxed)),
+            model_moved_ms: ms(self.resync_model_ns.load(Ordering::Relaxed)),
+            correction_ppm: self.resync_ppb.load(Ordering::Relaxed) as f64 / 1e3,
+        })
     }
 
     /// (link offset in ms, times raised), once the card has been learned.
@@ -593,11 +688,22 @@ impl Control {
         &mut self,
         config: FeedConfig,
     ) -> std::result::Result<(FeedId, Arc<PlayerStats>), AddError> {
+        self.add_with(config, None)
+    }
+
+    fn add_with(
+        &mut self,
+        config: FeedConfig,
+        anchor: Option<MediaAnchor>,
+    ) -> std::result::Result<(FeedId, Arc<PlayerStats>), AddError> {
         self.collect();
         if self.held.len() >= MAX_FEEDS {
             return Err(AddError::Full);
         }
-        let state = feed_state(config, self.rate, self.channels).map_err(AddError::Map)?;
+        let mut state = feed_state(config, self.rate, self.channels).map_err(AddError::Map)?;
+        if let Some(anchor) = anchor {
+            state.anchor_to(anchor);
+        }
         let stats = state.stats();
         let id = FeedId(self.next_id);
         self.next_id = self.next_id.checked_add(1).ok_or(AddError::Full)?;
@@ -742,6 +848,18 @@ impl Output {
         self.control.add(config)
     }
 
+    /// [`Output::add`], the stream played by `anchor` (see
+    /// [`FeedState::anchor_to`]): the media clock offset a receiving
+    /// session re-anchors on after its sender restarts, and silence while
+    /// it holds playback.
+    pub fn add_anchored(
+        &mut self,
+        config: FeedConfig,
+        anchor: MediaAnchor,
+    ) -> std::result::Result<(FeedId, Arc<PlayerStats>), AddError> {
+        self.control.add_with(config, Some(anchor))
+    }
+
     /// Drops every feed the mixer has retired, and sends the removals that
     /// had to wait. Never blocks. `add` and `remove` do this too; call it
     /// when neither is coming and retired feeds should not linger.
@@ -796,8 +914,58 @@ pub fn start_playback(
     link_offset: LinkOffset,
     stream_channels: usize,
 ) -> Result<Player> {
+    start(
+        device_name_part,
+        receiver,
+        clock,
+        running_late,
+        media,
+        link_offset,
+        stream_channels,
+        None,
+    )
+}
+
+/// [`start_playback`], with the stream's media clock offset, and whether
+/// it may be played, taken from `anchor` (see
+/// [`paradiso::receive_session::ReceiveSession::anchor`]) block by block:
+/// silence while it holds playback, one jump each time it re-anchors.
+#[allow(clippy::too_many_arguments)]
+pub fn start_playback_anchored(
+    device_name_part: Option<&str>,
+    receiver: RingReader,
+    clock: Arc<dyn ClockSource>,
+    running_late: Arc<AtomicU32>,
+    media: MediaClock,
+    link_offset: LinkOffset,
+    stream_channels: usize,
+    anchor: MediaAnchor,
+) -> Result<Player> {
+    start(
+        device_name_part,
+        receiver,
+        clock,
+        running_late,
+        media,
+        link_offset,
+        stream_channels,
+        Some(anchor),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start(
+    device_name_part: Option<&str>,
+    receiver: RingReader,
+    clock: Arc<dyn ClockSource>,
+    running_late: Arc<AtomicU32>,
+    media: MediaClock,
+    link_offset: LinkOffset,
+    stream_channels: usize,
+    anchor: Option<MediaAnchor>,
+) -> Result<Player> {
     let mut output = Output::open(device_name_part)?;
-    let (_, stats) = output.add(FeedConfig {
+    let config = FeedConfig {
         reader: receiver,
         clock,
         running_late,
@@ -805,7 +973,8 @@ pub fn start_playback(
         link_offset,
         stream_channels,
         map: single_feed_map(stream_channels, output.channels()),
-    })?;
+    };
+    let (_, stats) = output.control.add_with(config, anchor)?;
     Ok(Player {
         stats,
         description: output.description.clone(),
@@ -995,6 +1164,37 @@ impl Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_resync_says_what_the_callback_and_the_clock_did() {
+        let stats = PlayerStats::default();
+        assert_eq!(stats.last_resync_detail(), None);
+        stats.last_resync_error_us.store(-81_250, Ordering::Relaxed);
+        stats.resync_ahead_us.store(10_667, Ordering::Relaxed);
+        stats
+            .resync_callback_ns
+            .store(-1_250_000, Ordering::Relaxed);
+        stats.resync_model_ns.store(NOT_KNOWN, Ordering::Relaxed);
+        stats.resync_ppb.store(-12_340, Ordering::Relaxed);
+        stats
+            .last_resync_rule
+            .store(ResyncRule::Jump.code(), Ordering::Release);
+        let detail = stats.last_resync_detail().unwrap();
+        assert_eq!(detail.rule, ResyncRule::Jump);
+        assert_eq!(detail.error_ms, -81.25);
+        assert_eq!(
+            detail.to_string(),
+            "ahead 10.667 ms; callback -1.250 ms against its frames; clock model unchanged; \
+             correction -12.3 ppm"
+        );
+        stats.resync_callback_ns.store(NOT_KNOWN, Ordering::Relaxed);
+        stats.resync_model_ns.store(80_000_000, Ordering::Relaxed);
+        assert_eq!(
+            stats.last_resync_detail().unwrap().to_string(),
+            "ahead 10.667 ms; callback first block; clock model republished, PTP time \
+             +80.000 ms; correction -12.3 ppm"
+        );
+    }
 
     fn linux() -> Vec<Candidate> {
         [

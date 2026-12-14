@@ -502,6 +502,13 @@ pub struct RecvFigures {
     pub silent_late: u64,
     pub silent_resync: u64,
     pub silent_restart: u64,
+    /// Held while the stream's timestamps did not agree with its
+    /// description (the library's `SilenceCause::AwaitingDescription`).
+    pub silent_held: u64,
+    /// Held after this machine slept, until the stream was checked
+    /// against its clock again (`SilenceCause::Sleep`): the sleep's, not
+    /// the network's, so not in [`RecvFigures::silence_after_startup`].
+    pub silent_sleep: u64,
     /// The silence still under way when the check stopped (after the end
     /// of the stream, normally).
     pub open_silence: u64,
@@ -514,6 +521,9 @@ pub struct RecvFigures {
     // The packets, as the library counted them.
     pub packets: u64,
     pub lost: u64,
+    /// Packets that fell in a gap while this machine slept
+    /// (`ReceiveCounts::slept`): not counted lost.
+    pub slept: u64,
     pub late: u64,
     pub duplicates: u64,
     pub reordered: u64,
@@ -576,6 +586,8 @@ impl RecvFigures {
             ("silent_late", self.silent_late.to_string()),
             ("silent_resync", self.silent_resync.to_string()),
             ("silent_restart", self.silent_restart.to_string()),
+            ("silent_held", self.silent_held.to_string()),
+            ("silent_sleep", self.silent_sleep.to_string()),
             ("open_silence", self.open_silence.to_string()),
             ("long_runs", self.long_runs.to_string()),
             ("long_threshold", self.long_threshold.to_string()),
@@ -586,6 +598,7 @@ impl RecvFigures {
             ("arrived_late", self.arrived_late.to_string()),
             ("packets", self.packets.to_string()),
             ("lost", self.lost.to_string()),
+            ("slept", self.slept.to_string()),
             ("late", self.late.to_string()),
             ("duplicates", self.duplicates.to_string()),
             ("reordered", self.reordered.to_string()),
@@ -633,6 +646,8 @@ impl RecvFigures {
         r.silent_late = f.u64("silent_late")?;
         r.silent_resync = f.u64("silent_resync")?;
         r.silent_restart = f.u64("silent_restart")?;
+        r.silent_held = f.u64("silent_held")?;
+        r.silent_sleep = f.u64("silent_sleep")?;
         r.open_silence = f.u64("open_silence")?;
         r.long_runs = f.u64("long_runs")?;
         r.long_threshold = f.u64("long_threshold")?;
@@ -640,6 +655,7 @@ impl RecvFigures {
         r.arrived_late = f.u64("arrived_late")?;
         r.packets = f.u64("packets")?;
         r.lost = f.u64("lost")?;
+        r.slept = f.u64("slept")?;
         r.late = f.u64("late")?;
         r.duplicates = f.u64("duplicates")?;
         r.reordered = f.u64("reordered")?;
@@ -656,9 +672,13 @@ impl RecvFigures {
     }
 
     /// Silence a player would have played after the stream began, of
-    /// every cause.
+    /// every cause but this machine's sleep.
     pub fn silence_after_startup(&self) -> u64 {
-        self.silent_missing + self.silent_late + self.silent_resync + self.silent_restart
+        self.silent_missing
+            + self.silent_late
+            + self.silent_resync
+            + self.silent_restart
+            + self.silent_held
     }
 
     #[cfg(test)]
@@ -687,6 +707,8 @@ impl RecvFigures {
             silent_late: 0,
             silent_resync: 0,
             silent_restart: 0,
+            silent_held: 96,
+            silent_sleep: 144,
             open_silence: 240,
             long_runs: 0,
             long_threshold: 960,
@@ -694,6 +716,7 @@ impl RecvFigures {
             arrived_late: 0,
             packets: 29_999,
             lost: 1,
+            slept: 3,
             late: 0,
             duplicates: 0,
             reordered: 0,

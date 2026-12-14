@@ -52,7 +52,8 @@ meaning):
   (device frame, local time, stream timestamp), its length in device
   frames, how many of its stream frames had come (late) and how many were
   missing when it ended, and a cause: not started, packets missing,
-  packets late, playout jumped, sender restarted, stopped. The totals
+  packets late, playout jumped, sender restarted, stopped, waiting for
+  the stream's description (see the next item). The totals
   count the runs of at least 20 ms (or a threshold the host sets), and
   the stream frames that came after they were played as silence. The
   audio thread writes it without a lock or an allocation; the last 64
@@ -80,6 +81,78 @@ meaning):
   `arrivals`, `arrived_late_frames`, `mark_played` and `restarts`, and
   `RingWriter::note_restart`, `note_late` and `played`.
   `Receiver::reset` now counts as a restart.
+- A sender that restarts on a new media clock offset (a device whose port
+  was reset comes back with timestamps up to half a day from the old
+  offset's) is played again, where it was played as silence for good.
+  The new `anchor` module holds the rule: every packet's transit beyond
+  1 s (or the read-behind and 1 s, for a stream read further behind),
+  either way, for 1 s of arrivals and at least 32 packets, with the PTP
+  clock locked and its generation unchanged, makes the timestamps
+  impossible; the session then holds playback, reads the description
+  again from where it came from (new module `redescribe`: the next SAP
+  announcement, or RTSP DESCRIBE again within 3 s in all; one given
+  once, as a file, is not read again and playback stays held until the
+  timestamps agree with it), and re-anchors on the new offset
+  (`ReceiveSession::anchor`, a read-only `MediaAnchor` read without a
+  lock by the sound card's callback; its one `AnchorWriter` stays with
+  the session). An announcement is acted on only from the address the
+  stream's packets come from. A changed offset is taken only while
+  playback is held, or in the minute after a sender restart when the
+  newest packet is impossible at the old offset and possible at the new;
+  a description that changed in format, channels, rate, packet time,
+  payload type, address or PTP domain ends the session
+  (`ReceiveSession::ended`) rather than play the stream as something it
+  is not, but only when the stream is seen to fail the old one: held, or
+  stopped for a second (as when every packet is refused, another payload
+  type or size, or goes to another address; refused packets alone are no
+  sign, as anyone can send them); a stream seen to stop has its
+  description asked for again, at most once in 5 s however often it
+  stops. Otherwise a change is said, at most once a minute, and ignored,
+  so that no forged announcement, even after a forged restart, can stop
+  or shift a stream that plays well. One that names another kind of
+  reference clock (a device not yet locked after a reboot) is waited
+  out. What it noticed is in
+  `ReceiveSession::events` (`ReceiveEvent`, each a plain sentence),
+  including a line a minute while held and a plain one after 5 minutes.
+  New: `ReceiveSession::start_described` and `start_timed_by` (`start` is
+  `start_described` with a description given once), `Browser::find_described`,
+  `anchor::{MediaAnchor, AnchorWriter, Anchor, ReceiveEvent, RestartKind,
+  SourceKind}`, `redescribe::DescriptionSource`, `FeedState::anchor_to`,
+  `Output::add_anchored`, `start_playback_anchored`,
+  `PlayerStats::take_late_beyond_ms`, `last_resync` and
+  `last_resync_detail` (`ResyncDetail`) in `paradiso-audio`, `Playout::resync`, `deliver_held` and `last_resync`
+  (`playout::{Resync, ResyncRule}`: which rule made a resync),
+  `LinkOffset::discontinuity` and `take_beyond_ceiling`,
+  `net::is_interrupted`, `SilenceCause::AwaitingDescription` (silence
+  while held, a run of its own) and `OpenSilence::waiting`.
+  `ReceiveSession::media` now gives the offset in use.
+- Receiving after the machine slept (with `paradiso::sleep`): a session
+  timed by PTP reads the record of sleeps its PTP service reads. On a
+  sleep the gap in the stream is the sleep's (`ReceiveCounts::slept`,
+  `Receiver::note_sleep`; not lost, not jitter, not a restart by itself),
+  playback is held (`SilenceCause::Sleep`, `OpenSilence::asleep`,
+  `Playout::deliver_asleep`, `MediaAnchor::asleep`,
+  `AnchorWriter::watching` and `checked`) until the PTP service has acted
+  on the sleep and is locked again, and then 8 packets in a row settle it
+  at once: their timestamps agreeing, playing again (one resync); a sender
+  that restarted meanwhile on a new offset, impossible: held and the
+  description asked for, as on a restart. Events `ReceiveEvent::Slept`
+  and `CheckedAfterSleep`. Tested with a faked sleep on loopback only; no
+  real suspend has been tried.
+- Behaviour change, `LinkOffset`: late audio no longer raises the offset
+  when the run was later than its ceiling (no offset could cover it; it
+  plays as late silence, and `take_beyond_ceiling` says how late), when
+  more than twice the audio played arrived during it (a backlog read at
+  once after a stall), or in the 500 ms after `discontinuity` (a feed
+  calls it when the stream restarts or is re-anchored, which also undoes
+  a raise from late audio whose run ended within the stall or the hold).
+  Steady lateness raises it as before.
+- Behaviour change: a socket read cut short by a signal (`EINTR`) is made
+  again by `net::recv_timestamped` (and so by the receiving session and
+  the PTP service), within what is left of the socket's read timeout, and
+  the SAP and multicast DNS listeners treat it as a timeout; it was
+  reported as a failure of the network. `ravenna::describe_url`'s
+  timeout now bounds the whole exchange, not each read.
 
 Behaviour change, `net::link_kind`: it now says `Wired` only on evidence,
 and `Unknown` where it said `Wired` before for every interface on Linux
@@ -332,7 +405,10 @@ For a user of the `paradiso` command:
   interval is long (a 3 s dropout ending in a 1 s interval shows 3000
   ms). The lost figure is signed: the receiver's `lost` goes down when a
   packet counted lost turns up late, so an interval can say `lost -2`;
-  the figures of the lines and the last line add up to the totals. The
+  the figures of the lines and the last line add up to the totals, the
+  packets missed while the machine slept (`slept N (X s)`, said only when
+  there were any, and a run of silence still under way at exit after a
+  sleep, counted as `the machine slept`) included. The
   playing part is left out when nothing is played (no `--play`); the
   packet part is always there. On standard error, each dropout gets a
   line as soon as it ends (the log of runs is read on every pass of the
@@ -340,7 +416,7 @@ For a user of the `paradiso` command:
   packets missing.`, the time in seconds since the loop that reports
   began, not since playing began (the cause is one of `not started`,
   `packets missing`, `packets late`, `playout jumped`, `sender
-  restarted`, `stopped`), and `N runs of silence were not listed: ...` if
+  restarted`, `stopped`, `waiting for the stream's description`), and `N runs of silence were not listed: ...` if
   the log was overwritten before it was read (the counts still include
   them). At exit, a last line for the part of an interval since the last
   status line (`Last 0.4 s | played audio ...`), on standard output, then
@@ -353,6 +429,49 @@ For a user of the `paradiso` command:
   sound card the line is `Counted: packets ...`. The status line has no
   documented format in this README before this; there is no
   machine-readable mode. New: `Player::device_rate` in `paradiso-audio`.
+- `paradiso receive` follows a sender that restarts on a new media clock
+  offset (see the library's `anchor` above). On standard error it says
+  each restart and how it was told (`The sender restarted: a new
+  SSRC.`), `warning: the stream's timestamps no longer agree with its
+  description: packets arrive -40000.000 s from their time with PTP
+  locked. Playing silence instead of reading them.` (figures here are
+  illustrative), where it waits for the description (`Waiting for the
+  stream's new description: its next SAP announcement (they repeat about
+  every 30 s; ...). Silent meanwhile.`, or the device asked again over
+  RTSP; for `--sdp`, that the description cannot be read again and what
+  to do), `Still silent after 60 s, waiting for ...` once a minute, after
+  5 minutes that the announcements no longer match the stream it started
+  from and to receive it again, `The stream's description changed: media
+  clock offset A → B.`, and `Re-anchored on media clock offset B after
+  1.3 s: playing again.`. Announcements it ignores are said, at most once
+  a minute (`A description of the stream with encoding L24 → L16 was
+  heard while it plays well, with no sender restart: ignored.`, `N
+  announcements of the stream came from ..., not from its sender ...:
+  ignored.`). The silence held meanwhile is counted as `waiting for the
+  stream's description`, in the status line's silence, its `silence under
+  way` (with that cause in brackets), the dropout lines and the exit
+  totals, which still add up; a WAV file or recording card gets silence
+  then, not audio read at the old offset, and the `Done:` line says how
+  much (`(N s of it silence, waiting for the stream's description)`). A
+  description that changed in format ends the command with the change
+  named and exit status 1. It also says what the PTP clock does, in the
+  `ptp` command's words (`PTP: locked to ...`, `PTP: lost grandmaster ...`,
+  `PTP: following ...`, `PTP: time stepped by ...`, the slews of a new
+  grandmaster, and `PTP: resumed after sleeping ...`); after a sleep the
+  stream is held (silence counted as "the machine slept", the packets
+  missed meanwhile as `slept`, not lost) until its timestamps are checked
+  against the clock again; each counted resync of the player,
+  at most a line a second, with the rule that made it (`Playback
+  resynced: the last because the read position was +2.500 ms from where
+  the clock says, beyond 2 ms for 3 blocks in a row (ahead 10.667 ms;
+  callback +0.000 ms against its frames; clock model unchanged; correction
+  -12.3 ppm).`: how far the callback's time moved against the frames it
+  played since the block before, and whether the PTP clock model was
+  republished since and how far it moved PTP time, to tell one from the
+  other); and, at most every
+  10 s, `warning: audio is arriving N ms late, beyond the 250 ms the delay
+  can cover: ...`. `--link-offset-ms` takes 0 to 2000. The status line is
+  otherwise unchanged.
 - Documentation: `net::link_kind` on macOS has now been run with Wi-Fi
   alone and with the wired adapter alone (see `docs/STATUS.md`); tethers,
   tunnels, bridges and built-in Ethernet are still untried.
@@ -554,10 +673,25 @@ lose it. `paradiso ptp` prints
 each such event as it happens (took over, yielded, stepped or slewed,
 resumed after sleeping, lock lost and regained), and `--seconds` counts
 real time, the time asleep included (except `paradiso card`, which still
-counts awake time). A receive does not yet act on a sleep. All of this is
+counts awake time). A receive holds its playout from the sleep (silence
+counted as the sleep's, and the packets missed then as `slept`, not
+lost), and once PTP has a time after it checks the stream's timestamps
+against it: a sender that carried on plays again at once, one that
+restarted meanwhile on a new offset is re-anchored as after any restart.
+All of this is
 tested in simulation and with a faked sleep on loopback; no machine has
 been suspended with it, on Linux or on a Mac, and the macOS reading has
 never run.
+
+Known limits of reading a stream's description again. One forged RTP
+packet with the stream's SSRC and a far timestamp, followed by a forged
+announcement of another offset, can move a stream that plays well onto
+that offset for as long as it takes the sender's next real announcement
+to come (up to about 30 s), after which it is re-anchored on the real one.
+A sender that changes format but keeps its payload type and a packet size
+the receiver accepts (L24 to L16 on one channel, 48 frames, for example)
+and its offset is neither refused nor impossible, so it plays as wrong
+audio until the session is restarted.
 
 Not built yet: listing its own streams the RAVENNA way, unicast stream
 setup and unicast PTP, following PTP over Wi-Fi, kernel or hardware

@@ -428,6 +428,32 @@ pub fn describe(address: Ipv4Addr, port: u16, name: &str, timeout: Duration) -> 
     )
 }
 
+/// The addresses `lookup` gives, if it gives them within `timeout`. A name
+/// is looked up on a thread of its own, since the system's lookup takes no
+/// time limit: one that takes too long is left to finish there, and its
+/// answer dropped. An address written as one is taken at once.
+fn resolve_within<L>(
+    timeout: Duration,
+    lookup: impl FnOnce() -> io::Result<L> + Send + 'static,
+) -> io::Result<Vec<SocketAddr>>
+where
+    L: Iterator<Item = SocketAddr>,
+{
+    let (answer, answered) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("rtsp-lookup".into())
+        .spawn(move || {
+            let _ = answer.send(lookup().map(Iterator::collect::<Vec<_>>));
+        })?;
+    match answered.recv_timeout(timeout) {
+        Ok(addresses) => addresses,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "looking up the RTSP server's name took too long",
+        )),
+    }
+}
+
 /// The port an RTSP URL means when it names none.
 const RTSP_PORT: u16 = 554;
 
@@ -435,7 +461,18 @@ const RTSP_PORT: u16 = 554;
 /// `rtsp://192.0.2.20/by-name/Stage%20Left` or `rtsp://desk:8554/by-id/1`.
 /// This is all it takes to receive from a device whose address is known:
 /// one TCP connection to that device, and nothing sent to anyone else.
+///
+/// `timeout` bounds the whole exchange, looking up the host's name
+/// included: connecting, sending and reading the answer together, not each
+/// read.
 pub fn describe_url(url: &str, timeout: Duration) -> io::Result<String> {
+    let deadline = std::time::Instant::now() + timeout;
+    let left = || {
+        deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "the RTSP server took too long"))
+    };
     let bad_url = || io::Error::new(io::ErrorKind::InvalidInput, "not an rtsp:// URL");
     let scheme = url.get(..7).filter(|s| s.eq_ignore_ascii_case("rtsp://"));
     let rest = &url[scheme.ok_or_else(bad_url)?.len()..];
@@ -449,8 +486,15 @@ pub fn describe_url(url: &str, timeout: Duration) -> io::Result<String> {
     }
     let mut last_error = io::Error::new(io::ErrorKind::NotFound, "the host has no IPv4 address");
     let mut connected = None;
-    for address in (host, port).to_socket_addrs()?.filter(SocketAddr::is_ipv4) {
-        match TcpStream::connect_timeout(&address, timeout) {
+    let addresses = match host.parse::<std::net::Ipv4Addr>() {
+        Ok(ip) => vec![SocketAddr::from((ip, port))],
+        Err(_) => {
+            let host_port = (host.to_string(), port);
+            resolve_within(left()?, move || host_port.to_socket_addrs())?
+        }
+    };
+    for address in addresses.into_iter().filter(SocketAddr::is_ipv4) {
+        match TcpStream::connect_timeout(&address, left()?) {
             Ok(stream) => {
                 connected = Some(stream);
                 break;
@@ -461,8 +505,7 @@ pub fn describe_url(url: &str, timeout: Duration) -> io::Result<String> {
     let Some(mut stream) = connected else {
         return Err(last_error);
     };
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(left()?))?;
     stream.write_all(rtsp::describe_request(url, 1).as_bytes())?;
 
     let mut received = Vec::new();
@@ -473,7 +516,11 @@ pub fn describe_url(url: &str, timeout: Duration) -> io::Result<String> {
             Ok(None) => {}
             Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
         }
-        let count = stream.read(&mut chunk)?;
+        stream.set_read_timeout(Some(left()?))?;
+        let count = match stream.read(&mut chunk) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            other => other?,
+        };
         if count == 0 || received.len() + count > MAX_RESPONSE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -664,7 +711,9 @@ impl RavennaBrowser {
                             }
                         }
                         Ok(_) => Vec::new(),
-                        Err(error) if net::is_timeout(&error) => Vec::new(),
+                        Err(error) if net::is_timeout(&error) || net::is_interrupted(&error) => {
+                            Vec::new()
+                        }
                         Err(_) => {
                             std::thread::sleep(Duration::from_millis(50));
                             Vec::new()
@@ -1602,5 +1651,50 @@ mod tests {
         let error =
             describe(Ipv4Addr::LOCALHOST, port, "x", Duration::from_millis(100)).unwrap_err();
         assert!(net::is_timeout(&error), "{error}");
+    }
+
+    /// A name lookup that hangs is given up at the timeout; one that
+    /// answers in time is taken.
+    #[test]
+    fn a_name_lookup_is_kept_to_the_timeout() {
+        let started = std::time::Instant::now();
+        let error = resolve_within(Duration::from_millis(100), || {
+            std::thread::sleep(Duration::from_millis(600));
+            Ok(std::iter::empty())
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_millis(500));
+        let here = SocketAddr::from(([127, 0, 0, 1], 554));
+        let found = resolve_within(Duration::from_secs(1), move || Ok(std::iter::once(here)));
+        assert_eq!(found.unwrap(), [here]);
+        let failed = resolve_within(Duration::from_secs(1), || {
+            Err::<std::iter::Empty<SocketAddr>, _>(io::Error::other("no such name"))
+        });
+        assert!(failed.unwrap_err().to_string().contains("no such name"));
+    }
+
+    /// A server that answers a byte at a time, slowly: the timeout bounds
+    /// the whole answer, not each read.
+    #[test]
+    fn a_description_dribbled_out_is_cut_off_at_the_timeout() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            for byte in b"RTSP/1.0 200 OK\r\nCSeq: 1\r\n" {
+                std::thread::sleep(Duration::from_millis(100));
+                if client.write_all(&[*byte]).is_err() {
+                    return;
+                }
+            }
+        });
+        let began = std::time::Instant::now();
+        let error =
+            describe(Ipv4Addr::LOCALHOST, port, "x", Duration::from_millis(500)).unwrap_err();
+        let took = began.elapsed();
+        assert!(took < Duration::from_millis(800), "took {took:?}: {error}");
+        assert!(net::is_timeout(&error), "{error}");
+        server.join().unwrap();
     }
 }

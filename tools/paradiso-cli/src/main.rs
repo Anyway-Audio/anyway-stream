@@ -40,6 +40,7 @@ use paradiso::receive_session::{
     Health, ReadCursor, ReceiveOptions, ReceiveSession, Timing, Why, NETWORK_ALLOWANCE_MS,
     STREAM_ALLOWANCE_MS,
 };
+use paradiso::redescribe::DescriptionSource;
 use paradiso::send_session::{
     self, PacketSource, SendConfig, SendSession, Tone, FRAMES_PER_PACKET, SAMPLE_RATE,
 };
@@ -143,8 +144,8 @@ enum Command {
         seconds: Option<u64>,
         /// Delay from a sample's timestamp to its playout (default: 10; when
         /// playing, the sound card's own delay, measured, plus 10). Raised
-        /// when playing if the card cannot meet it
-        #[arg(long)]
+        /// when playing if the card cannot meet it. At most 2000
+        #[arg(long, value_parser = link_offset_ms)]
         link_offset_ms: Option<f64>,
         /// Play the stream on the default sound card output
         #[arg(long)]
@@ -685,8 +686,13 @@ fn start_browser(interface: Ipv4Addr, lookup: &Lookup) -> Result<Browser> {
     Ok(browser)
 }
 
-/// Looks for streams until one is named like `text`.
-fn find_stream(interface: Ipv4Addr, text: &str, lookup: &Lookup) -> Result<StreamInfo> {
+/// Looks for streams until one is named like `text`; with where its
+/// description can be read again.
+fn find_stream(
+    interface: Ipv4Addr,
+    text: &str,
+    lookup: &Lookup,
+) -> Result<(StreamInfo, DescriptionSource)> {
     let mut browser = start_browser(interface, lookup)?;
     let mut events = Vec::new();
     eprintln!("Looking for a stream named like \"{text}\" (up to 35 s)...");
@@ -694,8 +700,8 @@ fn find_stream(interface: Ipv4Addr, text: &str, lookup: &Lookup) -> Result<Strea
     while !stopped() && local_now_ns() < until {
         browser.poll(&mut events)?;
         events.clear();
-        if let Some(stream) = browser.find(text) {
-            return Ok(stream);
+        if let Some(found) = browser.find_described(text) {
+            return Ok(found);
         }
     }
     Err(format!(
@@ -780,6 +786,64 @@ fn health_change(told: &mut Health, now: Health) -> Option<String> {
     };
     *told = now;
     Some(line)
+}
+
+/// Lateness beyond any delay is said at most this often.
+const LATE_SAID_GAP_NS: i64 = 10_000_000_000;
+
+/// A line for `count` counted resyncs of the player since the last line,
+/// naming the rule that made the last of them and how far off the read
+/// position was, so that a run on hardware says why it jumped.
+/// One line, said with the once-a-second figures: how many resyncs since
+/// the last line, which rule made the last, and what the card's callback
+/// and the clock did in its block (`detail`, from
+/// [`paradiso_audio::ResyncDetail`]'s words).
+fn resync_line(
+    count: u64,
+    last: Option<(paradiso::playout::ResyncRule, f64)>,
+    detail: Option<&str>,
+) -> Option<String> {
+    let (rule, error_ms) = last?;
+    let why = match rule {
+        paradiso::playout::ResyncRule::Step => format!(
+            "the read position was {error_ms:+.3} ms from where the clock says, beyond 2 ms \
+             for 3 blocks in a row"
+        ),
+        paradiso::playout::ResyncRule::Jump => format!(
+            "the read position was {error_ms:+.3} ms from where the clock says, beyond 50 ms \
+             at once"
+        ),
+        paradiso::playout::ResyncRule::Asked => "the stream was re-anchored".to_string(),
+        _ => format!("{error_ms:+.3} ms off"),
+    };
+    Some(format!(
+        "Playback resynced{}: the last because {why}{}.",
+        match count {
+            1 => String::new(),
+            n => format!(" {n} times since the last line"),
+        },
+        match detail {
+            Some(detail) => format!(" ({detail})"),
+            None => String::new(),
+        }
+    ))
+}
+
+/// The most `paradiso receive --link-offset-ms` takes: three times the
+/// latest a packet was seen to run anywhere (Wi-Fi stalls of up to 640
+/// ms), and the receiver's buffer holds twice it.
+const MAX_LINK_OFFSET_MS: f64 = 2000.0;
+
+fn link_offset_ms(text: &str) -> std::result::Result<f64, String> {
+    let ms: f64 = text
+        .parse()
+        .map_err(|_| format!("{text:?} is not a number"))?;
+    if !(0.0..=MAX_LINK_OFFSET_MS).contains(&ms) {
+        return Err(format!(
+            "{ms} ms is out of range: 0 to {MAX_LINK_OFFSET_MS:.0}"
+        ));
+    }
+    Ok(ms)
 }
 
 /// The delay a recording card should move to, when packets have been
@@ -965,12 +1029,17 @@ fn receive(
             .next()
             .ok_or("the description holds no L16 or L24 audio stream")?)
     };
-    let stream = match source {
-        StreamSource::SdpFile(path) => first_stream(&std::fs::read_to_string(&path)?)?,
+    // Where its description came from is where it is read again, should
+    // the sender restart on a new media clock offset.
+    let (stream, described) = match source {
+        StreamSource::SdpFile(path) => (
+            first_stream(&std::fs::read_to_string(&path)?)?,
+            DescriptionSource::Fixed,
+        ),
         StreamSource::Rtsp(url) => {
             let sdp = paradiso::ravenna::describe_url(&url, Duration::from_secs(3))
                 .map_err(|error| format!("could not fetch {url}: {error}"))?;
-            first_stream(&sdp)?
+            (first_stream(&sdp)?, DescriptionSource::Rtsp { url })
         }
         StreamSource::Named(name, lookup) => find_stream(interface, &name, &lookup)?,
     };
@@ -1001,7 +1070,7 @@ fn receive(
     let locked = ptp
         .as_ref()
         .is_some_and(|ptp| wait_for_lock(ptp, 15).is_some());
-    let session = ReceiveSession::start(
+    let session = ReceiveSession::start_described(
         interface,
         &stream,
         ptp.clone(),
@@ -1010,6 +1079,7 @@ fn receive(
             hold_delay,
             read_behind_frames: link_offset_ms.map(ms_to_frames),
         },
+        described,
     )?;
     let stream_timed = session.stream_timed();
     match session.timing() {
@@ -1036,7 +1106,18 @@ fn receive(
     // A lock that comes after all is worth a word.
     let mut awaiting_lock = stream_timed && ptp.is_some() && !locked;
 
-    let (clock, media) = (session.clock(), session.media());
+    let clock = session.clock();
+    // Read again each pass: a sender that restarts may be re-anchored on
+    // a new offset (see paradiso::anchor).
+    let mut media = session.media();
+    let mut session_events = 0u64;
+    let mut ptp_events = 0u64;
+    // Said as the `ptp` command says it (one formatter for both).
+    let mut narration = PtpNarration::default();
+    if let Some(ptp) = &ptp {
+        // What it did while locking was said, or not needed.
+        ptp.events(&mut ptp_events);
+    }
     let running_late = session.running_late();
     // The offset this loop reads the stream at, for the file and the
     // level; the sound card keeps its own (see audio::start_playback).
@@ -1065,7 +1146,7 @@ fn receive(
                 None if stream_timed => LinkOffset::told(rate, ms_to_frames(STREAM_ALLOWANCE_MS)),
                 None => LinkOffset::automatic(rate, ms_to_frames(NETWORK_ALLOWANCE_MS)),
             };
-            let player = audio::start_playback(
+            let player = audio::start_playback_anchored(
                 name,
                 reader.clone(),
                 clock.clone(),
@@ -1073,6 +1154,7 @@ fn receive(
                 media,
                 offset,
                 channels,
+                session.anchor(),
             )?;
             eprintln!("Playing on {}", player.description);
             Some(player)
@@ -1097,7 +1179,10 @@ fn receive(
         played: player
             .as_ref()
             .map(|p| delivery_report::Played::of(&p.stats.delivery())),
-        packets: delivery_report::Packets::of(&session.counts()),
+        packets: delivery_report::Packets::of(
+            &session.counts(),
+            stream.frames_per_packet as i64 * 1_000_000_000 / stream.sample_rate.max(1) as i64,
+        ),
     };
     let mut last_totals = totals(&player);
     let mut last_gaps = 0u64;
@@ -1110,6 +1195,15 @@ fn receive(
     // A clock that goes away is carried on from the last it gave.
     let mut held: Option<ClockModel> = None;
     let mut next_report = local_now_ns() + 1_000_000_000;
+    // Whether the stream may be read (see paradiso::anchor), and the frames
+    // written as silence because it could not.
+    let anchor = session.anchor();
+    let mut held_frames = 0u64;
+    // When lateness beyond any delay was last said, and the resyncs then.
+    let mut late_said: Option<i64> = None;
+    let mut resyncs_said = 0u64;
+    // Why the session ended by itself, if it did.
+    let mut ended = None;
 
     // A card in the sound server that programs record from. It runs when
     // this loop says so: one cycle each time a cycle's worth of the
@@ -1145,6 +1239,26 @@ fn receive(
         // of runs holds 64.
         if let Some(watch) = &mut dropouts {
             watch.drain(|line| eprintln!("{line}"));
+        }
+        for event in session.events(&mut session_events) {
+            eprintln!("{event}");
+        }
+        if let Some(ptp) = &ptp {
+            for timed in ptp.events(&mut ptp_events) {
+                if let Some(line) = narration.event(&timed.event, ptp.link()) {
+                    eprintln!("{line}");
+                }
+            }
+        }
+        if let Some(reason) = session.ended() {
+            ended = Some(reason);
+            break;
+        }
+        let now_media = session.media();
+        if now_media.offset != media.offset {
+            // Re-anchored: the card's cycles are timed afresh.
+            media = now_media;
+            cycle_due = None;
         }
         let current = clock.clock();
         held = current.or(held);
@@ -1200,7 +1314,14 @@ fn receive(
         let now = local_now_ns();
         if let Some((from, frames)) = block {
             audio.resize(frames * channels, 0.0);
-            reader.read(from, &mut audio);
+            if anchor.read().playing {
+                reader.read(from, &mut audio);
+            } else {
+                // Held: the timestamps cannot be read with the offset in
+                // use, so nothing is read with it.
+                audio.fill(0.0);
+                held_frames += frames as u64;
+            }
             peak = audio.iter().fold(peak, |p, s| p.max(s.abs()));
             if let Some(card) = &mut card {
                 card.put(&audio);
@@ -1271,6 +1392,29 @@ fn receive(
             let card = match &player {
                 Some(player) => {
                     let (ppm, error_ms, resyncs) = player.stats.read();
+                    if resyncs > resyncs_said {
+                        let detail = player.stats.last_resync_detail();
+                        let words = detail.map(|d| d.to_string());
+                        if let Some(line) = resync_line(
+                            resyncs - resyncs_said,
+                            detail.map(|d| (d.rule, d.error_ms)),
+                            words.as_deref(),
+                        ) {
+                            eprintln!("{line}");
+                        }
+                        resyncs_said = resyncs;
+                    }
+                    if let Some(ms) = player.stats.take_late_beyond_ms() {
+                        if late_said.is_none_or(|at| now - at >= LATE_SAID_GAP_NS) {
+                            late_said = Some(now);
+                            eprintln!(
+                                "warning: audio is arriving {ms:.0} ms late, beyond the {} ms \
+                                 the delay can cover: it plays as silence (counted as packets \
+                                 late).",
+                                paradiso::playout::MAX_OFFSET_MS
+                            );
+                        }
+                    }
                     let margin = match player.stats.take_margin_ms() {
                         Some(ms) if ms < 0.0 => format!("{ms:+.1} ms (audio arrived late)"),
                         Some(ms) => format!("{ms:+.1} ms"),
@@ -1338,12 +1482,19 @@ fn receive(
 
     let stats = session.stats();
     eprintln!(
-        "Done: {} packets, {} lost, {} too late, {} reordered; {:.1} s of audio{}.",
+        "Done: {} packets, {} lost, {} too late, {} reordered; {:.1} s of audio{}{}.",
         stats.packets,
         stats.lost,
         stats.too_late,
         stats.reordered,
         frames_written as f64 / rate as f64,
+        match held_frames {
+            0 => String::new(),
+            held => format!(
+                " ({:.1} s of it silence, waiting for the stream's description)",
+                held as f64 / rate as f64
+            ),
+        },
         match &wav_path {
             Some(path) => format!(" written to {}", path.display()),
             None => String::new(),
@@ -1374,7 +1525,10 @@ fn receive(
     if let Some(wav) = wav {
         wav.finish()?;
     }
-    Ok(())
+    match ended {
+        Some(reason) => Err(format!("stopped receiving: {reason}").into()),
+        None => Ok(()),
+    }
 }
 
 // -------------------------------------------------------------------- send
@@ -2114,6 +2268,52 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("No packets have arrived"), "{}", lines[0]);
         assert!(!lines[0].contains("after"), "{}", lines[0]);
+    }
+
+    #[test]
+    fn a_resync_says_which_rule_made_it() {
+        use paradiso::playout::ResyncRule;
+        assert_eq!(resync_line(1, None, None), None);
+        let line = resync_line(1, Some((ResyncRule::Step, 2.5)), None).unwrap();
+        assert_eq!(
+            line,
+            "Playback resynced: the last because the read position was +2.500 ms from where \
+             the clock says, beyond 2 ms for 3 blocks in a row."
+        );
+        let line = resync_line(3, Some((ResyncRule::Jump, -80.0)), None).unwrap();
+        assert!(line.starts_with("Playback resynced 3 times since the last line"));
+        assert!(line.contains("-80.000 ms") && line.contains("beyond 50 ms at once"));
+        let line = resync_line(1, Some((ResyncRule::Asked, 0.0)), None).unwrap();
+        assert!(line.contains("re-anchored"));
+        // With what the callback and the clock did.
+        let line = resync_line(
+            1,
+            Some((ResyncRule::Jump, 80.0)),
+            Some("ahead 10.667 ms; callback +0.000 ms against its frames; clock model unchanged"),
+        )
+        .unwrap();
+        assert!(
+            line.ends_with(
+                "beyond 50 ms at once (ahead 10.667 ms; callback +0.000 ms against its frames; \
+                 clock model unchanged)."
+            ),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn the_link_offset_given_to_receive_is_bounded() {
+        assert_eq!(link_offset_ms("1500"), Ok(1500.0));
+        assert_eq!(link_offset_ms("0"), Ok(0.0));
+        assert!(link_offset_ms("2001").unwrap_err().contains("0 to 2000"));
+        assert!(link_offset_ms("-1").is_err());
+        assert!(link_offset_ms("soon").is_err());
+        assert!(
+            Cli::try_parse_from(["paradiso", "receive", "x", "--link-offset-ms", "5000"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["paradiso", "receive", "x", "--link-offset-ms", "1500"]).is_ok()
+        );
     }
 
     #[test]

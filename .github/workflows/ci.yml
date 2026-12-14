@@ -51,6 +51,7 @@ jobs:
         run: |
           cargo clippy -p paradiso --all-targets --features test-hooks -- -D warnings
           cargo clippy -p paradiso-dns --all-targets --features test-hooks -- -D warnings
+          cargo clippy -p paradiso-audio --all-targets --features test-hooks -- -D warnings
           cargo clippy -p paradiso-bench --all-targets --features test-hooks -- -D warnings
       # The tests that send multicast (crates/paradiso/tests/sessions.rs)
       # are told to use the loopback interface: with the variable unset they
@@ -58,6 +59,13 @@ jobs:
       # pass, so that a broken loopback would go unnoticed. Set, they fail.
       - name: Tests, with the PipeWire card
         run: cargo test --workspace --features paradiso-cli/pipewire
+        env:
+          PARADISO_TEST_INTERFACE: 127.0.0.1
+      # A sleep of the machine faked in paradiso's record of sleeps: a
+      # stream received on loopback through it, and the feed that plays it
+      # allocating nothing meanwhile.
+      - name: Tests, with a faked sleep
+        run: cargo test -p paradiso-audio --features test-hooks --test restart --test no_alloc
         env:
           PARADISO_TEST_INTERFACE: 127.0.0.1
       # Two processes serving and following PTP on loopback only (high
@@ -109,7 +117,8 @@ jobs:
             macos-driver
       - name: Lints
         run: cargo clippy --workspace --all-targets -- -D warnings
-      # Six tests in crates/paradiso/tests/sessions.rs send a stream to a
+      # Six tests in crates/paradiso/tests/sessions.rs, and the three of
+      # crates/paradiso-audio/tests/restart.rs, send a stream to a
       # multicast group and expect to hear it on the same interface. GitHub's
       # macOS runners do not deliver that, so they are left out here; the
       # Linux job runs them, and so does a Mac on a real network.
@@ -129,6 +138,9 @@ jobs:
           --skip a_stream_is_withdrawn_once_however_it_ends
           --skip a_sent_stream_is_found_and_lost
           --skip a_given_session_id_is_announced
+          --skip a_sender_restarted_on_a_new_offset_is_waited_for_and_played_again
+          --skip a_sender_restarted_with_no_new_description_is_held_quietly
+          --skip a_sender_restarted_in_another_format_ends_the_session
       # paradiso-dns's driver on loopback, as the Linux job runs it: XNU's
       # IP_PKTINFO, joins and IP_MULTICAST_IF by address, on lo0 only, a
       # group 239.255.83.x and ports 47300 and up of the tests' own
