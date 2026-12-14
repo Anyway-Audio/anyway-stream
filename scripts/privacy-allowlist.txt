@@ -1,0 +1,31 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# What scripts/privacy-scan.sh may find and pass. One entry per line:
+#   path GLOB -- reason            skip every file the pattern matches
+#   match TOKEN GLOB -- reason     pass TOKEN in the files GLOB matches
+# GLOB is a shell pattern on the path from the repository's top (`*`
+# crosses `/`). TOKEN is written as the scan reports it. Each entry needs
+# its reason. Prefer a documentation address (192.0.2.0/24, 198.51.100.0/24,
+# 203.0.113.0/24) in new text over a new entry here.
+
+# The scan's own files.
+path scripts/privacy-allowlist.txt -- this list: its tokens are the ones allowed
+path scripts/privacy-scan-fixtures/* -- cases planted for the scan's own test (scripts/test-privacy-scan.sh)
+
+# Unit tests whose input is an address in a private range. Synthetic, from
+# no network; kept as written to leave the tested sources alone.
+match 10.0.0.5 crates/paradiso-proto/src/sap.rs -- origin of a synthetic SDP in the SAP unit tests
+match 10.0.0.9 crates/paradiso-proto/src/sdp.rs -- origin and source filter of a synthetic SDP in the unit tests
+match 10.0.0.1 crates/paradiso-proto/src/sdp.rs -- origin of synthetic SDPs in the parser's refusal tests
+match 10.0.0.2 crates/paradiso-proto/src/sdp.rs -- connection address of a synthetic SDP in the unit tests
+match 10.0.0.5 crates/paradiso/src/discovery.rs -- origin of synthetic SAP announcements in the unit tests
+match 10.0.0.5 crates/paradiso/src/net.rs -- a synthetic address in the unit tests
+match 10.0.0.53 crates/paradiso/src/net.rs -- synthetic nameserver in a resolv.conf parsed by a unit test
+match 10.0.0.54 crates/paradiso/src/net.rs -- second synthetic nameserver in the same resolv.conf test
+match 10.0.0.9 crates/paradiso-dns/src/wire.rs -- A record of a synthetic host in the codec's unit tests
+match 10.9.9.9 crates/paradiso/src/ravenna.rs -- a synthetic host's second address in the RAVENNA browser's unit tests
+match 10.0.0.53 crates/paradiso/src/ravenna.rs -- synthetic DNS server in the RAVENNA browser's unit tests
+match 169.254.1.5 crates/paradiso/src/ravenna.rs -- link-local address in the test of link-local ordering (RFC 3927 range)
+match 169.254.9.9 crates/paradiso/src/ravenna.rs -- link-local interface in the same test
