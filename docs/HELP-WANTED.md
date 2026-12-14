@@ -1,0 +1,121 @@
+# Help wanted: hardware and setups we could not test
+
+Paradiso has been tested on one small bench: a Linux laptop, a Mac, one
+Dante device in AES67 mode (Audinate's), and one managed switch. So far
+it is **tested with Audinate's stack only**. Everything below is untested
+or barely tested, and a report from any of it, working or not, is the
+most useful thing you can send. Use the
+[hardware report form](https://github.com/TheChaseFiore/paradiso/issues/new?template=hardware-report.yml).
+
+## What we would most like reports for
+
+| Hardware or setup | Why | What to run (see below) |
+|---|---|---|
+| **RAVENNA devices**, any maker | Never tried: RAVENNA discovery (multicast DNS and RTSP) has run against stand-ins only (a system's DNS responder, a test RTSP server, Paradiso's own responder) | 1, 2, 3; and `discover` must list it with `(RAVENNA session "...")` |
+| **Other AES67 implementations**: devices from any maker other than Audinate, other software senders and receivers | Every check so far is against one device | 1, 2, 3, and 5 if it can play a stream |
+| **A hardware receiver playing our stream**, from macOS in particular | Done from Linux only (five minutes); never from a Mac | 5, recorded at the device's output |
+| **Managed switches with IGMP snooping**, with and without a querier | Streams that stop after a minute are the commonest failure | 3 for at least five minutes |
+| **PTP-aware switches and boundary clocks** | Paradiso has only followed a device's clock through an ordinary switch | 1, for ten minutes |
+| **Other grandmasters**: a dedicated PTP grandmaster, `ptp4l`, another vendor's device as master | Only one real master has been followed | 1 |
+| **Sample rates other than 48 kHz** (44.1, 96 kHz and up) and more than 2 channels from hardware | All hardware streams so far were 48 kHz, 2 channels | 2, 3 |
+| **Linux distributions** other than Fedora 44, other kernels and PipeWire versions, ARM machines | One distribution and kernel tried | 1, 3, and the PipeWire sound card if built |
+| **macOS** versions other than 27.2.1, **Intel Macs** (never run) | One Mac, Apple silicon | 1, 2, 3 |
+| **Windows machines** | Windows is planned, not yet supported: CI builds and unit-tests it, and it has never run on a real machine (#25) | 1 and 2, as a first sign of life; expect problems |
+| **Two machines running Paradiso**, Linux and macOS, through a switch | The bench tool has run only on loopback | 4 |
+| **Take-over and hand-back between two Paradiso clocks** on a network with no other master | Shown on loopback only, never on a wire | `paradiso ptp --seconds 600` on both, stop one after a minute, start it again |
+| **Long runs**: an hour and more each way between two machines, a device's stream for hours on macOS | One 8-hour receive of a device's stream on Linux; nothing longer than ten minutes between two machines | 3 with `--seconds 3600` or more; 4 with `--plan soak` |
+| **Wi-Fi**, any access point, 5 and 6 GHz | One network tried; receive only, timed from the stream | 3 with `--stream-clock` |
+| **IPv6, unicast streams, unicast PTP** | Not built. A report that your device needs one of them helps us choose | Say what the device offers |
+
+Machine sleep and an unplugged network adapter are handled in the code
+and tested by simulation only; a report of either happening during a
+run (the lines the command printed) is welcome too.
+
+## What to run
+
+Build the command (`cargo install paradiso-cli`, or `cargo build
+--release -p paradiso-cli` in a checkout; on Linux read
+[TROUBLESHOOTING.md](TROUBLESHOOTING.md) first for `setcap` and the
+firewall). Find your interface's address with `paradiso interfaces` and
+give it to every command as `--interface ADDRESS`.
+
+**Do not let Paradiso serve time on a network with other gear unless you
+mean to.** Add `--no-serve` to every command below: it then only follows
+the network's clock. Without it, on a wired link with no master heard, a
+`paradiso` command serves time as a clock of last resort.
+
+1. **The clock**, two minutes:
+
+       paradiso ptp --interface ADDRESS --no-serve --seconds 120
+
+   Send the first lines (until `PTP locked ...`), any line starting with
+   `PTP:`, and the last few status lines.
+
+2. **Finding streams**, 35 s:
+
+       paradiso discover --interface ADDRESS
+
+   Send every line. It shows each stream's name, format and the address
+   it came from.
+
+3. **Receiving a stream**, ten minutes (part of its name in quotes):
+
+       paradiso receive "NAME" --interface ADDRESS --no-serve --seconds 600
+
+   Send the first lines (up to the first status line), any `warning:` or
+   `error:` line, the last status line, and the two closing lines: one
+   starting `Done:`, then one starting `Counted:` (or `Played:` when the
+   audio is played). With `--wav out.wav` it also records a 24-bit file;
+   with `--play` it plays to the default output. A recording of a known tone lets us
+   check the audio itself: say what was played into the device.
+
+4. **Two machines testing each other**, with the bench tool
+   (`cargo build --release -p paradiso-bench`; see
+   [its README](../tools/paradiso-bench/README.md), which also lists the
+   firewall ports it needs, TCP 47067 among them). On machine B:
+
+       paradiso-bench listen --interface ADDRESS_B
+
+   On machine A, on the same subnet:
+
+       paradiso-bench run --interface ADDRESS_A --peer ADDRESS_B --plan quick
+
+   The quick plan checks that both follow the same clock, then sends 30 s
+   each way at 2 channels and checks every sample. The bench tool only
+   follows the clock unless given `--allow-serve`, so on a network with
+   no master it stops at its PTP step and says so. Send the whole text
+   report it prints (each step's PASS, FAIL, INVALID, STOPPED or NOT
+   RUN, the reasons and the figures). `run` exits 0 only if every step
+   passed.
+
+5. **A device playing our stream**, ten minutes:
+
+       paradiso send --interface ADDRESS --no-serve --seconds 600
+
+   It sends a test tone as an announced stream (L24, 48 kHz, 1 ms
+   packets; `--name` names it). Subscribe the device to it in its own
+   software, record the device's output if you can, and send the
+   command's first lines and its closing lines (the line starting
+   `Stopped after`), what the device's software showed (latency, clock
+   warnings), and whether the tone played without breaks.
+
+With each report, say: the version (`paradiso --version`) or commit; the
+system and its version, the machine (Apple silicon or Intel, x86-64 or
+ARM) and its network adapter; the devices (maker, model, firmware, mode),
+which one is the PTP master, and the switch (maker, model, IGMP
+snooping, querier, PTP-aware); wired or Wi-Fi.
+
+## What not to paste
+
+The tools' output holds **network addresses** (yours and your devices'),
+**multicast groups**, **stream and device names** (which often carry a
+room or a person's name), **interface names**, and **PTP clock
+identities** (eight hex bytes such as `00-00-5E-FF-FE-00-00-01`, often
+derived from a device's hardware address). The bench tool's report
+file (`paradiso-bench-report.txt`) holds the machines' addresses and the
+clock identities too. None of that is needed as it is. Before pasting,
+replace what you do not want public, the same way each time so the lines
+still make sense: addresses with `192.0.2.x`, clock identities with
+`xx-xx-xx-FF-FE-xx-xx-xx`, names with `Device A`, `Stream 1`. Say that
+you did. Security problems go through
+[private reporting](../SECURITY.md), not an issue.

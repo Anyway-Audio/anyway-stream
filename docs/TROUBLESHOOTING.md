@@ -1,0 +1,327 @@
+# Troubleshooting
+
+What the `paradiso` command prints when something is wrong, and what to
+do. Every quoted line is the command's own text (from
+`tools/paradiso-cli/src/` and the library); `{...}` stands for what it
+fills in. The fixes are what was found on the test bench (one Linux
+laptop, one Mac, one Dante device in AES67 mode, one managed switch); a
+fix marked "not tried" is reasoning only. If none of this helps, open an
+issue with the bug report form, and say which section you tried.
+
+Before anything else: which interface is in use? Without `--interface`
+the command takes the first interface with an IPv4 address and says
+
+    Using interface {name} ({address}); choose another with --interface
+
+If that is not the interface on the audio network (a laptop with Wi-Fi
+and a wired adapter, a VPN, a container bridge), nothing below will
+work. `paradiso interfaces` lists the choices, one `{name}  {address}`
+line each; give the address: `--interface 192.0.2.10`.
+
+## Linux: permission for PTP's ports
+
+    error: PTP needs UDP ports 319 and 320, and this system refused port 319: ports below 1024 are reserved. Give this program leave to use them, again after each rebuild: sudo setcap cap_net_bind_service+ep <path to this program> (add ,cap_sys_nice before +ep to keep real-time scheduling).
+
+Anything that follows or serves PTP (`ptp`, and `receive` or `send` of
+a PTP stream) needs these ports. Give the binary both permissions at
+once:
+
+    sudo setcap cap_net_bind_service,cap_sys_nice+ep target/release/paradiso
+
+**A rebuild removes them**, and a second `setcap` replaces the first
+rather than adding to it: build, then run `setcap` once with both. After
+`cargo install`, the binary is `~/.cargo/bin/paradiso`. macOS does not
+ask for this.
+
+## Real-time scheduling refused
+
+One of these, near the start:
+
+    Real-time scheduling was refused; packet timing will be looser.
+    Real-time scheduling was refused for the receive thread; on a busy machine packets will reach the player later.
+    Real-time scheduling was refused; the card's timing will be looser.
+
+The first is `send`, the second `receive`, the third the Linux PipeWire
+card. The command carries on; what suffers is timing under load. On
+Linux the fix is `cap_sys_nice`, given with the `setcap` line above. What
+it changes, measured on the bench laptop sending on the wire with
+real-time permission: in five minutes, six packets left 0.26 to 0.46 ms
+late and the rest within 0.25 ms (docs/hardware-testing.md, check 3.2).
+The same laptop without it was not measured for this page. A Dante
+receiver allows 2 ms by default (the bench's device did) and drops
+packets later than that.
+Other ways to grant real-time scheduling on Linux (a real-time limit for
+the user) are not tried. On macOS the Mac card prints its own line,
+`Real-time scheduling was refused; the card may miss frames when the Mac
+is busy.`
+
+## PTP does not lock
+
+The once-a-second line says where the clock is:
+
+| Line | Means |
+|---|---|
+| `PTP no master` | No master heard on this domain. |
+| `PTP locking to {grandmaster} ({n} syncs)` | A master is heard; not yet enough measurements. Locking takes a few seconds. |
+| `PTP locked {grandmaster}  delay {d} µs  jitter {j} µs  drift {p} ppm` | Locked. |
+| `PTP grandmaster (this machine) {id}` | This machine is serving time. |
+
+Each line ends with whether this machine serves, and why not, such as
+`(following; not serving: --no-serve given)` or `(not serving: the
+interface is on Wi-Fi)`.
+
+**No master heard.** In order:
+
+1. **The domain.** PTP has numbered domains and the command listens on
+   domain 0 unless given `--domain`. A device on another domain is never
+   heard. Check the device's own settings (the bench's Dante device was
+   on domain 0) and pass the same number.
+2. **The firewall** drops PTP. See "Nothing is found" below for the
+   firewalld lines (UDP 319 and 320).
+3. **Another network.** The device and this machine must be on the same
+   network (VLAN): PTP here is multicast and is not routed.
+
+**This machine took over when you expected it to follow.** On a wired
+link the command serves time when it hears no master at all, as a clock
+of last resort (priority 255, which every configured device outranks),
+and says so:
+
+    PTP: took over as grandmaster, serving its own time
+
+If a device should have been the master, it was not heard (see the list
+above). Add `--no-serve` to only follow: then it never serves. When a
+real master appears it is followed and this machine yields:
+`PTP: yielded to {grandmaster}`.
+
+**A master is heard but sends no Sync.** A master that announces itself
+and sends no time:
+
+    PTP: grandmaster {grandmaster} announces but sends no Sync; still followed, no lock, until its Syncs return
+    PTP: grandmaster {grandmaster} announces but sends no Sync; another master is followed, and it is not for {s} s
+
+The first when it is the only master: no time is given and no lock
+claimed until its Sync messages come back. The second when another
+master is there: that one is followed, and the silent one is left out
+for the seconds given (10, doubling on each repeat, at most 60). Look at
+the device named: a misconfigured device, one starting up, or a switch
+dropping part of its traffic. The identities printed are PTP clock
+identities, eight hex bytes; the device's controller software shows its
+own, to compare.
+
+**The lock comes and goes.** `PTP: lost grandmaster {grandmaster}`,
+`PTP: lock lost`, `PTP: lock regained`, `PTP: time stepped by {t}`. A
+master is taken as lost about 6 s after its last Announce (longer if it
+was seen to pause before). Check cabling and the switch. Over Wi-Fi the
+lock is not dependable at all; see "Wi-Fi" below.
+
+**The stream names another clock.** At the start of a `receive`:
+
+    warning: the stream is timed by grandmaster {grandmaster}, but this network's grandmaster is {other}
+
+The stream's description says which clock its sender follows. If the
+two differ, sender and receiver are not on one clock: there are two
+masters, or the sender was started before the master changed and has
+not announced again. Find out which device is the master (`paradiso ptp
+--no-serve --seconds 30`).
+
+**No lock in time for a receive.** `receive` waits up to 15 s, then
+times the stream from its own packets and says so:
+
+    Timing from the stream's own packets: no PTP lock in 15 s.
+
+The audio plays at a steady delay, not in step with other devices. If
+the lock comes later: `PTP lock is now available; restart to use it.`
+
+## Nothing is found
+
+`paradiso discover` listens for 35 s (`--seconds` to change it) and
+prints one line per stream:
+
+    + {stream}  from {address}
+    - "{name}" withdrawn
+    ! {stream left out}  from {address}
+
+then a count, `{n} session(s) announced over SAP, {m} listed by RAVENNA
+devices.` Devices repeat announcements about every 30 s, so give it the
+whole 35 s. `receive "name"` looks for up to 35 s and then stops with
+`error: no stream named like "{name}" was found; heard: [{names}]`.
+
+If nothing is heard:
+
+1. **The interface** (see the top of this page).
+2. **The firewall.** On Fedora Workstation the default zone opens UDP
+   1025 and up, so only PTP needs opening; stricter zones need the rest.
+   For a test session, on the wired interface's zone:
+
+       sudo firewall-cmd --add-port=319-320/udp     # PTP
+       sudo firewall-cmd --add-port=9875/udp        # SAP
+       sudo firewall-cmd --add-port=5004/udp        # the audio
+       sudo firewall-cmd --add-port=5353/udp        # multicast DNS (RAVENNA browsing)
+       sudo firewall-cmd --add-protocol=igmp        # or a stream stops after about a minute
+
+   Without `--permanent` these last until the firewall reloads or the
+   machine restarts. Other firewalls: the same ports and IGMP.
+3. **The device is not in AES67 mode.** A Dante device announces AES67
+   streams over SAP only when AES67 mode is on for it in Dante
+   Controller, and only for the streams made as AES67 (multicast; the
+   bench's device used a 239.69.x.x group and 1 ms packets).
+4. **RAVENNA devices** are found over multicast DNS, which needs UDP
+   5353. If the command prints `Not looking for RAVENNA sessions:
+   {error}`, that part could not start (often another program holds the
+   port without sharing it); SAP streams are still found. Without
+   multicast at all: `--dns-domain` asks an ordinary DNS server for the
+   sessions, and `receive --rtsp rtsp://{device}/by-name/{session}` or
+   `--sdp {file}` skips finding altogether. Note: no RAVENNA device has
+   been tried yet.
+5. **The switch.** See the next section.
+
+## A stream starts, then stops after about a minute
+
+The status line shows `0 pkt/s`, PTP stays locked, nothing is counted
+lost. This is multicast being cut off by the network, not Paradiso:
+
+- **The machine's firewall drops IGMP.** The switch or router asks every
+  so often who still wants each multicast group; if the question is
+  dropped, the machine never answers and the network stops sending.
+  Seen on the bench three times out of three, 64 to 71 s after the
+  receive joined, with UDP 5004 open. Fix:
+  `sudo firewall-cmd --add-protocol=igmp`.
+- **IGMP snooping with no querier.** A switch that snoops IGMP sends a
+  group only to ports that asked for it, and it learns that from the
+  answers to a querier's questions. With snooping on and no querier on
+  the network (a router or a switch set to be one), memberships lapse
+  and streams stop. Turn on a querier on the switch, or turn snooping
+  off. Not seen on the bench, and the fix not tried there: this is how
+  IGMP snooping is meant to work.
+
+## Late or lost packets on Wi-Fi
+
+Receiving over Wi-Fi works only for listening or measuring, and only
+with the stream timed from its own packets:
+
+    paradiso receive "name" --interface {wifi address} --stream-clock --play
+
+It says `Timing from the stream's own packets: --stream-clock.`, and the
+status line reads `stream-timed`. What was measured on one network (one
+device, one laptop, five minutes each; docs/hardware-testing.md, section
+5):
+
+| Wi-Fi | Packets lost | Delay settled at |
+|---|---|---|
+| 2.4 GHz, multicast sent as multicast | 94 % | never |
+| 2.4 GHz, multicast sent to each client separately | 4.3 %, in bursts | 500 ms (the most allowed) |
+| 6 GHz, 160 MHz, multicast sent to each client separately | none of 300,201 | 118 ms, 232 ms after one stall |
+
+So: use the 5 or 6 GHz band, and set the access point to send multicast
+to each client separately (UniFi calls it Multicast Enhancement). The
+delay rises when packets run late and says so:
+`Delay raised to {ms} ms: packets were running late, or the sound card
+needed longer.` Lost audio is faded at its edges and counted
+(`{n} gaps faded`), not clicked.
+
+Over Wi-Fi this machine never serves PTP (`not serving: the interface
+is on Wi-Fi`), following PTP is not dependable, and **a stream sent over
+Wi-Fi reaches a Dante receiver in pieces** (measured: packets took 19.8
+ms on average and 174 ms at worst, against the receiver's 2 ms). Send
+from a wired interface.
+
+Late audio on a wired link that the delay cannot cover is said, at most
+every 10 s:
+
+    warning: audio is arriving {ms} ms late, beyond the {max} ms the delay can cover: it plays as silence (counted as packets late).
+
+## A stream marked "!" in discover
+
+    ! "{name}" (port {port}) left out: over the limit: {rate} Hz, over 384000 Hz
+    ! "{name}" (port {port}) left out: over the limit: {rate} Hz and {channels} channels need a {n} MiB receive buffer, over 64 MiB
+
+Paradiso does not take streams beyond its limits: sample rates above
+384 kHz, and streams whose receive buffer would pass 64 MiB (more than
+256 channels at 48 kHz, 128 at 96 kHz, 64 at 192 kHz, 32 at 352.8 or
+384 kHz). The stream is listed so you know it is there, and
+`discover` ends with `{n} stream(s) left out: over the limit (marked
+!), not offered.` A `receive` of it stops with `error: the stream`
+and the same words as the `!` line. These limits are fixed in this version
+(see docs/robustness.md); if a real device needs more, open an issue.
+
+## More than one stream with that name
+
+    error: more than one stream is named like that: "{name}" from {address}, "{name}" from {address}; give a name exactly (as printed), or NAME@ADDRESS
+
+`receive` matches part of a name, and never picks the first of several.
+Give the whole name as `discover` prints it, or the name and the
+sender's address: `paradiso receive "Mix@192.0.2.20"`. Names from the
+network are printed escaped, so a name with control characters shows
+them as escapes; either form matches.
+
+## The network interface went away
+
+A cable pulled, an adapter unplugged, Wi-Fi dropped. `send` says
+
+    The network interface went away: sending held (the stream keeps its time) until it is back.
+    The network interface is back: sending again, and announcing the stream again ({n} packets held).
+
+`receive` holds its playout, counts the silence as `the network
+interface was away` and the packets missed as `missed away` (not lost),
+and joins the stream again within about a second once the address is
+back. If reading fails for another reason: `Reading from the network is
+failing: {error}.` then `Reading from the network works again.` If the
+receiving thread ends for good: `The receiving thread has stopped; no
+more packets will arrive.` and the command ends with `error: stopped
+receiving: {reason}`. A `send` whose every packet failed ends with
+`error: no packet could be sent. Check that the interface is up and has
+a route to the destination`.
+
+So far this is tested with a faked loss on loopback, and with the
+device's cable pulled on Linux (the sender kept sending and relocked);
+pulling the machine's own adapter is not yet checked.
+
+## The machine slept
+
+A laptop's lid closed, suspend, macOS sleep. The command notices on
+waking and says so:
+
+    PTP: resumed after sleeping {t}; no time until relocked
+    PTP: resumed after sleeping {t}; stopped serving, listening again
+
+`send` holds until PTP has a time again:
+
+    Holding after the machine slept: waiting for PTP.
+    Sending again: PTP has a time after the sleep (held {n} packets, {t} s).
+
+and if it waits long, `Still holding after {t} s: no PTP master heard
+since the machine slept, and this machine does not serve ({why}).`
+`receive` counts the silence as `the machine slept` and the packets
+missed as `slept`, not lost. This is tested in simulation and with a
+faked sleep; no machine has yet been suspended with it.
+
+For a long run, keep the machine awake, and on mains power if you can:
+waking also restarts what the machine powers over USB (a USB network
+adapter, or a device powered from it).
+
+    systemd-inhibit --what=sleep:idle paradiso receive "name" --seconds 3600     # Linux
+    caffeinate -i paradiso receive "name" --seconds 3600                          # macOS
+
+`--seconds` counts real time, any time asleep included.
+
+## Dante specifics
+
+- **Dante Controller does not list Paradiso's stream (Mac).** On a Mac
+  with both Wi-Fi and a wired adapter up, Dante Controller was seen to
+  join the announcement group (SAP, 239.255.255.255 port 9875) on Wi-Fi
+  only, so it never heard announcements on the wired network. Put Dante
+  Controller on the wired interface. Not confirmed as the whole cause;
+  with that, it listed the stream.
+- **A USB-powered Dante adapter powered over PoE does not appear as a
+  sound card on a Mac.** Seen with a Dante AVIO USB-C adapter: powered
+  over PoE it powers its USB-C cable instead and the Mac charges from
+  it. Turn PoE off on its switch port so the computer powers it.
+- **AES67 mode is multicast only** on Dante devices, so unicast cannot
+  be tried with them.
+
+## Still stuck
+
+Open an issue with the bug report form. It asks for the version, the
+system, the network, the command and its closing lines. Replace the
+addresses, host names and clock identities you do not want public
+before you paste.

@@ -18,6 +18,41 @@ this repository with `cargo build --release -p paradiso-cli` (the program
 is `target/release/paradiso`). The project's own crates are held to exact
 versions, so a later library cannot break an earlier command.
 
+## Platforms
+
+| | The library (`paradiso`, `paradiso-audio`, `paradiso-proto`, `paradiso-dns`) | The command (`paradiso`) | The sound card |
+|---|---|---|---|
+| Linux | In alpha. Run on real hardware on one machine: Fedora 44, kernel 7.3, PipeWire 1.6, an x86-64 laptop with a USB network adapter. CI: a Fedora container on x86-64. | In alpha, as the library. | The PipeWire card (`send --card`, `receive --card`, build feature `pipewire`): on its own track, first version, tried on that one machine. |
+| macOS | In alpha. Run on real hardware on one Mac: macOS 27.2.1, Apple silicon. Intel Macs never run. CI: GitHub's macOS runner. | In alpha, as the library. | The Core Audio card (`paradiso card`, plug-in in `macos-driver/`): on its own track, single-user Macs only for now. |
+| Windows | Planned, not yet supported. CI builds, lints and unit-tests it; it has never run on a real Windows machine (#25). | Planned, not yet supported. Builds in CI; never run. | Planned, not started. |
+
+Tested with Audinate's stack only: every hardware check so far is against
+one Dante device in AES67 mode. No RAVENNA device and no other maker's
+gear has been tried; the maintainer has waived those for the first beta
+(they are wanted for 1.0). The minimum versions are not known: nothing
+older than the versions above has been tried. What has been checked, on
+what, is in [docs/hardware-testing.md](docs/hardware-testing.md).
+
+**The sound cards are on their own track.** The macOS Core Audio card and
+the Linux PipeWire card are not part of the first beta of the library and
+the command: they stay alpha, and change on their own schedule. How to
+build and use them is unchanged: [macos-driver/docs/sound-card.md](macos-driver/docs/sound-card.md)
+and [docs/linux-sound-card.md](docs/linux-sound-card.md).
+
+## Help wanted: hardware and setups we could not test
+
+If you have gear or a setup we could not test (RAVENNA
+devices, other makers' AES67 devices, IGMP-snooping or PTP-aware
+switches, boundary clocks, 96 kHz and up, other Linux distributions and
+macOS versions, Intel Macs, Windows machines), a report helps more than
+anything: [docs/HELP-WANTED.md](docs/HELP-WANTED.md) says what to run and
+what to send. When something does not work:
+[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md). Bugs and hardware
+reports go through the issue forms; security reports privately (see
+[SECURITY.md](SECURITY.md)).
+
+## Changes
+
 What changed in 0.1.0-alpha.4, for a user of the library:
 
 - Breaking: `SendConfig` is non-exhaustive and is made with
@@ -747,7 +782,11 @@ mode, from macOS and from Linux: following its PTP clock, finding its
 stream, and receiving it with nothing lost. From Linux on a wired
 network the adapter also played a stream Paradiso sent (five minutes,
 a clean tone with no breaks), and followed Paradiso as grandmaster when
-given a better priority. Not yet: runs of an hour, any other device, a
+given a better priority. On Linux its stream was received for eight
+hours on 2026-12-14 with no packet lost or late and the clock locked
+throughout (a build of main at ea01724; the adapter sent silence, so the
+audio itself was not checked). Not yet: an hour of the adapter playing
+our stream, any other device, a
 RAVENNA device, a stream sent from macOS played by the adapter. A stream
 sent over Wi-Fi reaches a Dante receiver in pieces. The record is in
 [docs/hardware-testing.md](docs/hardware-testing.md).

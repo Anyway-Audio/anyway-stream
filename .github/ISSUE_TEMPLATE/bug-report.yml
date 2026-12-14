@@ -1,0 +1,82 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+name: Bug report
+description: Something in the library or the `paradiso` command does not work as its docs say.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you. Before pasting anything: the tools' output holds network
+        addresses, host names, stream names and PTP clock identities
+        (eight hex bytes, `XX-XX-XX-FF-FE-XX-XX-XX`). Replace what you do not want public, for
+        example with 192.0.2.x and `xx-xx-xx-FF-FE-xx-xx-xx`; say that you
+        did, and keep it consistent (the same address replaced the same way).
+        Security problems: report them privately instead (see SECURITY.md).
+        [docs/TROUBLESHOOTING.md](https://github.com/TheChaseFiore/paradiso/blob/main/docs/TROUBLESHOOTING.md)
+        may already answer it.
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: "`paradiso --version`, the crate version from Cargo.lock, or `git rev-parse --short HEAD` if built from this repository."
+      placeholder: paradiso 0.1.0-alpha.4, or commit 1a2b3c4
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: Operating system and version; on Linux the distribution, the kernel (`uname -r`) and the PipeWire version if sound is involved; the machine's kind (Apple silicon or Intel, x86-64 or ARM).
+      placeholder: Fedora 44, kernel 7.3, PipeWire 1.6, x86-64 laptop
+    validations:
+      required: true
+  - type: dropdown
+    id: network
+    attributes:
+      label: Network link
+      options:
+        - Wired
+        - Wi-Fi
+        - Loopback only
+        - Other (say below)
+    validations:
+      required: true
+  - type: textarea
+    id: gear
+    attributes:
+      label: Senders, receivers and clock
+      description: The other devices or programs in play (maker, model, firmware; for Dante, that AES67 mode is on), which one is the PTP grandmaster, and the switch (maker, model, IGMP snooping on or off, a querier, PTP-aware or not).
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: The command
+      description: The exact command line (or, for the library, the smallest code that shows it).
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Its output
+      description: The first lines and the closing lines (`Done:`, then `Counted:` or `Played:`; any `error:` or `warning:`), redacted as above. For a long run, the lines around where it went wrong.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected, and what happened
+    validations:
+      required: true
+  - type: checkboxes
+    id: redacted
+    attributes:
+      label: Private detail
+      options:
+        - label: I have removed or replaced the addresses, host names and clock identities I do not want public.
+          required: true
