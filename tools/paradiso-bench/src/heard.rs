@@ -58,7 +58,7 @@ pub fn pick_group(
     }
     let count = 63 * 254;
     (0..count)
-        .map(|n| group((word + n) % count))
+        .map(|n| group((word % count + n) % count))
         .find(|candidate| !heard(*candidate))
 }
 
@@ -243,6 +243,10 @@ mod tests {
         assert!(!heard.contains(&group));
         // Every group heard: none is picked.
         assert_eq!(pick_group(&mut || 5, |_| true), None);
+        // A random word near the top of u64 does not overflow the scan.
+        assert_eq!(pick_group(&mut || u64::MAX, |_| true), None);
+        let after_max = pick_group(&mut || u64::MAX, |g| g != Ipv4Addr::new(239, 69, 192, 1));
+        assert_eq!(after_max, Some(Ipv4Addr::new(239, 69, 192, 1)));
         for _ in 0..1_000 {
             let g = pick_group(&mut crate::stream::random_u64, |_| false).unwrap();
             assert!(is_send_group(g), "{g}");

@@ -24,13 +24,35 @@ impl PeerRule {
         if allow_any {
             return Ok(PeerRule::Any);
         }
-        match netmask(interface) {
+        Self::from_mask(interface, netmask(interface), false)
+    }
+
+    /// The rule for `interface` with the mask read for it (`None` when it
+    /// could not be read). A mask of 0.0.0.0 (/0) takes every address, so
+    /// it is not a subnet: refused, as an unread mask is, unless any peer
+    /// is allowed.
+    pub fn from_mask(
+        interface: Ipv4Addr,
+        mask: Option<Ipv4Addr>,
+        allow_any: bool,
+    ) -> Result<PeerRule, String> {
+        if allow_any {
+            return Ok(PeerRule::Any);
+        }
+        match mask {
+            Some(mask) if mask.is_unspecified() => Err(format!(
+                "the subnet mask of {interface} is 0.0.0.0 (/0), which takes every address, so \
+                 peers cannot be checked to be on its subnet: give --allow-any-peer to take a \
+                 peer from anywhere"
+            )),
             Some(mask) => Ok(PeerRule::Subnet {
                 address: interface,
                 mask,
             }),
             None => Err(format!(
-                "the subnet mask of {interface} could not be read (does an interface of this                  machine hold it?), so peers cannot be checked to be on its subnet: give                  --allow-any-peer to take a peer from anywhere"
+                "the subnet mask of {interface} could not be read (does an interface of this \
+                 machine hold it?), so peers cannot be checked to be on its subnet: give \
+                 --allow-any-peer to take a peer from anywhere"
             )),
         }
     }
@@ -139,5 +161,23 @@ mod tests {
             PeerRule::for_interface(nowhere, true).unwrap(),
             PeerRule::Any
         );
+        assert!(!error.contains("  "), "{error}");
+    }
+
+    #[test]
+    fn a_mask_of_nothing_is_not_a_subnet() {
+        let address = Ipv4Addr::new(192, 0, 2, 10);
+        let error = PeerRule::from_mask(address, Some(Ipv4Addr::UNSPECIFIED), false).unwrap_err();
+        assert!(
+            error.contains("/0") && error.contains("--allow-any-peer"),
+            "{error}"
+        );
+        assert_eq!(
+            PeerRule::from_mask(address, Some(Ipv4Addr::UNSPECIFIED), true).unwrap(),
+            PeerRule::Any
+        );
+        assert!(PeerRule::from_mask(address, None, false).is_err());
+        let rule = PeerRule::from_mask(address, Some(Ipv4Addr::new(255, 255, 255, 0)), false);
+        assert_eq!(rule.unwrap().to_string(), "192.0.2.0/24");
     }
 }

@@ -280,6 +280,10 @@ a report written under another name is not ignored.
   limit the session ends with a stated reason (ABORT), its streams
   stopped and withdrawn. After each session the listener waits 5 s
   before it takes the next (a peer that connects meanwhile is told so).
+  Without a token, a peer can simply connect again after each pause: the
+  caps bound each session, not the total time a peer can keep the
+  listener busy. Give the listener a `--token` (or stop it) when that
+  matters.
 - **One peer at a time, from this subnet**, on the given address only
   (never 0.0.0.0): a peer whose address is not on the `--interface`
   address's subnet is refused (unless `--allow-any-peer`), and another
@@ -339,7 +343,13 @@ Without it the ptp step stops with the library's error naming the ports.
 **On macOS** no privilege is asked for these ports, as for `paradiso`
 (per docs/hardware-testing.md; UNVERIFIED with this tool).
 
-## Before a long run
+## Before a run
+
+Do not share either machine with heavy work while it runs. The PASS
+rule is strict (any frame late or missing fails a stream), and a sender
+without real-time scheduling is at the mercy of the rest of the machine:
+on loopback, a busy sender once left a packet 7.5 ms late and failed a
+stream that had nothing wrong with the network.
 
 Keep both machines from sleeping for the whole run. A machine that
 sleeps stalls every clock on it, and on waking it restarts what it powers

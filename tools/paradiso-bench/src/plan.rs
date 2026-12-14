@@ -197,7 +197,9 @@ pub fn open_limits_problem(steps: &[StepSpec]) -> Option<String> {
     )
     .map(|why| {
         format!(
-            "{why}. A listener without a token allows streams of at most {} min and a session              of at most {OPEN_SESSION_MINUTES} min: give the same --token on both sides (and the              listener a --max-session long enough)",
+            "{why}. A listener without a token allows streams of at most {} min and a session of \
+             at most {OPEN_SESSION_MINUTES} min: give the same --token on both sides (and the \
+             listener a --max-session long enough)",
             OPEN_STREAM_SECONDS / 60
         )
     })
@@ -216,7 +218,8 @@ pub fn limits_problem(steps: &[StepSpec], limits: &Limits) -> Option<String> {
     let estimate = estimated_seconds(steps);
     if estimate > limits.session_s {
         return Some(format!(
-            "the plan may take up to {} min, and the listener ends a session after {} min              (its --max-session)",
+            "the plan may take up to {} min, and the listener ends a session after {} min (its \
+             --max-session)",
             estimate.div_ceil(60),
             limits.session_s / 60
         ));
@@ -436,7 +439,8 @@ pub fn ptp_step(a: &PtpFigures, b: &PtpFigures, agreement: Option<Agreement>) ->
         if apart > AGREEMENT_LIMIT_NS {
             step.outcome = Outcome::Fail;
             step.reasons.push(format!(
-                "A's and B's PTP times are at least {:.2} ms apart (measured {:.3} ms, give or                  take {:.3} ms): they do not keep one time",
+                "A's and B's PTP times are at least {:.2} ms apart (measured {:.3} ms, give or \
+                 take {:.3} ms): they do not keep one time",
                 apart as f64 / 1e6,
                 agreement.offset_ns as f64 / 1e6,
                 agreement.bound_ns as f64 / 1e6
@@ -444,7 +448,8 @@ pub fn ptp_step(a: &PtpFigures, b: &PtpFigures, agreement: Option<Agreement>) ->
         }
         if agreement.bound_ns > AGREEMENT_LIMIT_NS {
             step.warnings.push(format!(
-                "the time comparison over the control channel is too coarse to check the clocks                  to 1 ms (give or take {:.3} ms: the TCP round trip was long)",
+                "the time comparison over the control channel is too coarse to check the clocks \
+                 to 1 ms (give or take {:.3} ms: the TCP round trip was long)",
                 agreement.bound_ns as f64 / 1e6
             ));
         }
@@ -646,7 +651,25 @@ pub fn stream_step(
         );
     }
     if recv.expected > 0 && recv.correct == 0 {
-        fail(&mut step, "no frame of the stream was received".into());
+        let why = if recv.foreign > 0 {
+            let (sender, receiver) = match spec {
+                StepSpec::Stream(StreamSpec {
+                    direction: Direction::BToA,
+                    ..
+                }) => ("B", "A"),
+                _ => ("A", "B"),
+            };
+            format!(
+                "no frame of the stream was received, but {} packets arrived on its group from \
+                 another source address than {sender}'s: check that {sender} was given the \
+                 --interface of the network {receiver} is on (its packets may leave by another \
+                 interface or address)",
+                recv.foreign
+            )
+        } else {
+            "no frame of the stream was received".to_string()
+        };
+        fail(&mut step, why);
     }
     if recv.unaccounted != 0 {
         fail(
@@ -1105,6 +1128,46 @@ mod tests {
                 step.reasons.iter().any(|r| r.contains(words)),
                 "{words}: {:?}",
                 step.reasons
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_received_but_foreign_packets_says_what_to_check() {
+        let (send, mut recv) = clean();
+        recv.correct = 0;
+        recv.missing = recv.expected;
+        recv.packets = 0;
+        recv.foreign = 2_990;
+        let step = stream_step(&spec(), &send, &recv, None);
+        assert_eq!(step.outcome, Outcome::Fail);
+        let why = step
+            .reasons
+            .iter()
+            .find(|r| r.contains("no frame"))
+            .expect("no frame named");
+        assert!(why.contains("2990 packets"), "{why}");
+        assert!(why.contains("another source address"), "{why}");
+        assert!(why.contains("--interface") && why.contains("A"), "{why}");
+        // Without foreign packets, the plain reason.
+        recv.foreign = 0;
+        let step = stream_step(&spec(), &send, &recv, None);
+        assert!(step
+            .reasons
+            .iter()
+            .any(|r| r == "no frame of the stream was received"));
+    }
+
+    #[test]
+    fn no_message_has_a_run_of_spaces() {
+        // A string broken over lines without its `\` keeps the next
+        // line's indent: a run of spaces after the first word.
+        let run = " ".repeat(3);
+        for (n, line) in include_str!("plan.rs").lines().enumerate() {
+            assert!(
+                !line.trim_start().contains(&run),
+                "plan.rs line {}: {line}",
+                n + 1
             );
         }
     }

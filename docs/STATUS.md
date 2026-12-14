@@ -298,7 +298,12 @@ new crate, `crates/paradiso-dns`, with its own version line
   side that served first and then yielded to the other followed it (path
   delay measured) but did not lock again within 30 s. Seen in two serial
   runs; not seen when the machine was quiet, nor when only one side may
-  serve (what the tests now do). Not investigated further.
+  serve (what the tests now do). The review found no defect by reading
+  the code; the likely cause is starvation: under load no Announce
+  arrives for 6 s, so the master is taken as lost, its measurements are
+  cleared, and the cycle repeats before 8 samples gather. Unverified;
+  if it happens on a real network, the report's PTP events (master lost,
+  followed, locked, counted per step) should show it.
 - PTP serve-when-alone (branch `ptp-serve`): a better clock that sends
   Announce but never Sync is followed with no time, and an endpoint never
   serves while it keeps announcing; streams that need a clock wait. The
