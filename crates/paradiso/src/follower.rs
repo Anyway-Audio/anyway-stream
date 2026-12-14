@@ -1043,7 +1043,8 @@ impl Follower {
 
     /// Whether a master is followed whose Syncs are coming, with enough
     /// measured to give its time: not while its Syncs are said not to come
-    /// ([`NoSync`]), though its last fit is held for when they do.
+    /// ([`crate::ordinary_clock::PtpEvent::NoSync`]), though its last fit
+    /// is held for when they do.
     pub fn locked(&self) -> bool {
         self.master.as_ref().is_some_and(|m| !m.sync.silent)
             && self.samples.len() >= LOCK_SAMPLES
