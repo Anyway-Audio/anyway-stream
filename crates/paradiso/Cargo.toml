@@ -13,7 +13,7 @@ readme = "../../README.md"
 [dependencies]
 paradiso-proto = { path = "../paradiso-proto", version = "=0.1.0-alpha.3" }
 # Its socket driver, for RAVENNA browsing over multicast DNS.
-paradiso-dns = { path = "../paradiso-dns", version = "=0.1.0-alpha.1", features = ["std"] }
+paradiso-dns = { path = "../paradiso-dns", version = "=0.1.0-alpha.2", features = ["std"] }
 socket2 = { version = "0.5", features = ["all"] }
 if-addrs = "0.13"
 

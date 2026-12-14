@@ -474,15 +474,38 @@ For a user of the `paradiso` command:
   alone and with the wired adapter alone (see `docs/STATUS.md`); tethers,
   tunnels, bridges and built-in Ethernet are still untried.
 
+New tool, not published (`publish = false`): `paradiso-bench`
+([tools/paradiso-bench/README.md](tools/paradiso-bench/README.md)). Two
+machines on one network test each other: one runs `paradiso-bench listen
+--interface <addr>`, the other `paradiso-bench run --interface <addr>
+--peer <addr>`, which drives a plan (`quick`, `standard`, `soak`) over
+one TCP control channel and prints one report: both PTP clocks on the
+same grandmaster and how closely they agree, then a stream each way of a
+test signal checked sample for sample (wrong, shifted, swapped and missing
+frames told apart), what a player would have played as silence, the
+packet counts of both ends, arrival and send timing, and each clock's
+PTP events. PTP follows only unless `--allow-serve` (last resort,
+255/255); peers only from the interface's subnet; without a token,
+streams of at most 15 min and sessions of at most 60 min; a stream never
+sent to a group heard announced over SAP. Run only on loopback so far
+(on macOS only type-checked). For it, the library gains, additively:
+`ReceiveSession::start_from`, which takes a stream's packets from one
+source address only, and `ReceiveSession::foreign_packets`, which counts
+the rest it left out; `net::recv_timestamped_from`, a timestamped receive
+that also says who sent the datagram; and one test-only hook, behind the
+`test-hooks` feature, `SendSession::drop_next_packet_for_tests`, which
+counts a packet as sent and does not hand it to the network.
+
 | Crate | What it is |
 |---|---|
 | `crates/paradiso-proto` | Wire formats with no I/O: RTP, L16/L24 PCM, SDP (with the RFC 7273 clock attributes), SAP, PTPv2 messages, RTSP DESCRIBE, and multicast DNS (`dns`, re-exported from `paradiso-dns`) |
-| `crates/paradiso-dns` | DNS and multicast DNS messages for DNS-SD discovery (sections apart; A, AAAA, PTR, SRV, binary TXT, NSEC, other types kept as bytes; compression; the probe tiebreak), with no I/O, no dependencies, `no_std` with `alloc`; a DNS-SD browser and a multicast DNS responder as state machines; and, with the `std` feature, a thread that drives them on sockets; its own version line, 0.1.0-alpha.1. Shared by RAVENNA discovery here and AES70 discovery in Primo Mobile |
+| `crates/paradiso-dns` | DNS and multicast DNS messages for DNS-SD discovery (sections apart; A, AAAA, PTR, SRV, binary TXT, NSEC, other types kept as bytes; compression; the probe tiebreak), with no I/O, no dependencies, `no_std` with `alloc`; a DNS-SD browser and a multicast DNS responder as state machines; and, with the `std` feature, a thread that drives them on sockets; its own version line, 0.1.0-alpha.2. Shared by RAVENNA discovery here and AES70 discovery in Primo Mobile |
 | `crates/paradiso` | The engine: PTP ordinary clock (follower and grandmaster), clock model, receiver, packetizer, SAP directory, RAVENNA session browser, discovery of both as one library type (`browse`), clock-locked sound card playout and capture, plus sockets and real-time threads, and a session each for receiving and for sending a whole stream whose health can be read (`receive_session`, `send_session`) |
 | `crates/paradiso-audio` | Sound devices through the system's audio API (cpal): lists them, plays a received stream on one, captures one for sending. `Output` runs a `Mixer` on a device (several feeds, each on chosen channels; `start_playback` is one feed on one) |
 | `macos-driver/layout` (`paradiso-card-layout`) | The layout of the Mac sound card's shared memory, shared by the plug-in and the program that owns it |
 | `macos-driver/card` (`paradiso-card`) | The library of the program that owns the Mac sound card: puts streams on the card's inputs and outputs and follows the network's clock (see [macos-driver/docs/sound-card.md](macos-driver/docs/sound-card.md)) |
 | `tools/paradiso-cli` | The `paradiso` command: `interfaces`, `devices`, `discover`, `ptp`, `receive`, `send`, `card` |
+| `tools/paradiso-bench` | `paradiso-bench` (not published): two machines on one network test each other's PTP, sending and receiving, and print one report (see [its README](tools/paradiso-bench/README.md)) |
 
 ## Trying it against hardware
 

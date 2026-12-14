@@ -1,0 +1,32 @@
+[package]
+name = "paradiso-bench"
+description = "Two machines on one network test each other's AES67 sending, receiving and PTP, and write one report."
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories = ["multimedia::audio", "command-line-utilities"]
+publish = false
+
+[[bin]]
+name = "paradiso-bench"
+path = "src/main.rs"
+
+[dependencies]
+paradiso = { path = "../../crates/paradiso", version = "=0.1.0-alpha.4" }
+clap = { version = "4", features = ["derive"] }
+ctrlc = "3"
+libc = "0.2"
+socket2 = { version = "0.5", features = ["all"] }
+
+[features]
+# For this tool's own tests only (tests/loopback.rs): runs PTP through the
+# library's loopback test hook, and lets a test inject faults into what
+# this side sends. Not for use outside tests.
+test-hooks = ["paradiso/test-hooks"]
+
+[[test]]
+name = "loopback"
+required-features = ["test-hooks"]

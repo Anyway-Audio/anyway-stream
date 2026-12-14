@@ -32,7 +32,7 @@ say where you learned it.
 
 ## Before you open a pull request
 
-    cargo fmt --check -p paradiso-proto -p paradiso -p paradiso-audio -p paradiso-cli
+    cargo fmt --check -p paradiso-dns -p paradiso-proto -p paradiso -p paradiso-audio -p paradiso-cli -p paradiso-card-bridge -p paradiso-bench
     cargo clippy --workspace --all-targets -- -D warnings
     cargo test --workspace
 

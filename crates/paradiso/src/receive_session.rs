@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -263,6 +263,8 @@ pub struct ReceiveSession {
     stop: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<String>>>,
     last_packet: Arc<AtomicI64>,
+    /// Packets left out for their source (see [`ReceiveSession::start_from`]).
+    foreign: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -286,6 +288,32 @@ impl ReceiveSession {
         Self::start_described(interface, stream, ptp, options, DescriptionSource::Fixed)
     }
 
+    /// As [`ReceiveSession::start`], taking only packets whose source
+    /// address is `only_from`: any other packet sent to the stream's group
+    /// and port is left out before the receiver sees it (it is not counted
+    /// in [`ReceiveSession::counts`], not even as another sender), and
+    /// counted in [`ReceiveSession::foreign_packets`]. The port it came
+    /// from is not looked at. A packet whose source the system does not
+    /// give is left out too. The stream is judged as [`ReceiveSession::start`]
+    /// judges it (its description given once, not read again): held while
+    /// its timestamps are impossible, and after a sleep until checked.
+    pub fn start_from(
+        interface: Ipv4Addr,
+        stream: &StreamInfo,
+        ptp: Option<Arc<PtpService>>,
+        options: ReceiveOptions,
+        only_from: Ipv4Addr,
+    ) -> io::Result<ReceiveSession> {
+        Self::start_with(
+            interface,
+            stream,
+            ptp,
+            options,
+            DescriptionSource::Fixed,
+            Some(only_from),
+        )
+    }
+
     /// [`ReceiveSession::start`], told where the stream's description came
     /// from, so that it can be read again when the stream's timestamps stop
     /// agreeing with it: its SAP announcements are listened to on
@@ -300,6 +328,17 @@ impl ReceiveSession {
         ptp: Option<Arc<PtpService>>,
         options: ReceiveOptions,
         source: DescriptionSource,
+    ) -> io::Result<ReceiveSession> {
+        Self::start_with(interface, stream, ptp, options, source, None)
+    }
+
+    fn start_with(
+        interface: Ipv4Addr,
+        stream: &StreamInfo,
+        ptp: Option<Arc<PtpService>>,
+        options: ReceiveOptions,
+        source: DescriptionSource,
+        only_from: Option<Ipv4Addr>,
     ) -> io::Result<ReceiveSession> {
         Self::refuse_wide(stream)?;
         // The stream's timestamps mean something only against the clock it
@@ -321,7 +360,7 @@ impl ReceiveSession {
             }
             _ => None,
         };
-        Self::launch(interface, stream, timed_by, timing, options, source)
+        Self::launch(interface, stream, timed_by, timing, options, source, only_from)
     }
 
     /// Receives a stream timed by `clock`, taken to be the PTP clock the
@@ -344,7 +383,7 @@ impl ReceiveSession {
         } else {
             (Timing::Ptp, Some((clock, None)))
         };
-        Self::launch(interface, stream, timed_by, timing, options, source)
+        Self::launch(interface, stream, timed_by, timing, options, source, None)
     }
 
     fn refuse_wide(stream: &StreamInfo) -> io::Result<()> {
@@ -367,6 +406,7 @@ impl ReceiveSession {
         timing: Timing,
         options: ReceiveOptions,
         source: DescriptionSource,
+        only_from: Option<Ipv4Addr>,
     ) -> io::Result<ReceiveSession> {
         let rate = stream.sample_rate;
         let ms_to_frames = |ms: f64| (ms * rate as f64 / 1000.0).round() as u32;
@@ -432,6 +472,7 @@ impl ReceiveSession {
         let stop = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
         let last_packet = Arc::new(AtomicI64::new(NO_PACKET));
+        let foreign = Arc::new(AtomicU64::new(0));
         // A stream timed by PTP watches the record of sleeps its clock
         // reads: after one, its playout holds until it has been checked
         // against the clock again.
@@ -468,6 +509,7 @@ impl ReceiveSession {
             )
         };
         let thread = {
+            let foreign = foreign.clone();
             let events = events.clone();
             let ended = ended.clone();
             let failure = failure.clone();
@@ -565,6 +607,15 @@ impl ReceiveSession {
                             *recover(&failure) = failed;
                         }
                         let (received, addressing) = match result {
+                            // Left out for its source (see `start_from`).
+                            Ok((_, addressing))
+                                if only_from.is_some_and(|wanted| {
+                                    addressing.source.is_none_or(|source| *source.ip() != wanted)
+                                }) =>
+                            {
+                                foreign.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
                             Ok(received) => received,
                             Err(error) if net::is_timeout(&error) => continue,
                             Err(_) => {
@@ -664,6 +715,7 @@ impl ReceiveSession {
             stop,
             failure,
             last_packet,
+            foreign,
             thread: Some(thread),
         })
     }
@@ -783,6 +835,13 @@ impl ReceiveSession {
         }
     }
 
+    /// Packets left out because they came from another address than the
+    /// one [`ReceiveSession::start_from`] was given; 0 for a session made
+    /// any other way.
+    pub fn foreign_packets(&self) -> u64 {
+        self.foreign.load(Ordering::Relaxed)
+    }
+
     /// When the newest packet taken arrived, by [`net::local_now_ns`]'s
     /// clock; none before the first.
     pub fn last_packet_ns(&self) -> Option<i64> {
@@ -894,6 +953,77 @@ mod tests {
         assert_eq!(counts.packets, 0);
         drop(held);
         assert_eq!(session.counts(), counts);
+    }
+
+    /// An RTP packet of 48 frames of L24 silence at 2 channels.
+    #[cfg(feature = "test-hooks")]
+    fn packet(ssrc: u32, sequence: u16) -> Vec<u8> {
+        let mut packet = vec![0x80, 97];
+        packet.extend_from_slice(&sequence.to_be_bytes());
+        packet.extend_from_slice(&(u32::from(sequence) * 48).to_be_bytes());
+        packet.extend_from_slice(&ssrc.to_be_bytes());
+        packet.resize(12 + 48 * 2 * 3, 0);
+        packet
+    }
+
+    /// Sends on loopback from two addresses: run with the loopback PTP
+    /// tests (CI's step for them), as the other tests that send there.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_session_started_from_one_source_ignores_every_other_and_counts_them() {
+        // Loopback only: two senders on one group, from 127.0.0.1 and
+        // 127.0.0.2, each with the loopback interface as its way out.
+        let interface = Ipv4Addr::LOCALHOST;
+        let mut stream = wide_stream(2);
+        stream.destination = Ipv4Addr::new(239, 69, 250, 12);
+        let session = match ReceiveSession::start_from(
+            interface,
+            &stream,
+            None,
+            ReceiveOptions::default(),
+            Ipv4Addr::LOCALHOST,
+        ) {
+            Ok(session) => session,
+            Err(error) => {
+                eprintln!("no multicast here ({error}): skipped");
+                return;
+            }
+        };
+        let sender = |from: Ipv4Addr| -> Option<std::net::UdpSocket> {
+            let socket = std::net::UdpSocket::bind((from, 0)).ok()?;
+            let options = socket2::SockRef::from(&socket);
+            options.set_multicast_if_v4(&interface).ok()?;
+            // A time to live of 0: it cannot leave this machine.
+            options.set_multicast_ttl_v4(0).ok()?;
+            Some(socket)
+        };
+        let (Some(ours), Some(foreign)) = (
+            sender(Ipv4Addr::LOCALHOST),
+            sender(Ipv4Addr::new(127, 0, 0, 2)),
+        ) else {
+            eprintln!("no second loopback address here: skipped");
+            return;
+        };
+        let to = (stream.destination, stream.port);
+        for sequence in 0..20u16 {
+            ours.send_to(&packet(1, sequence), to).unwrap();
+            foreign.send_to(&packet(2, sequence), to).unwrap();
+            foreign.send_to(&packet(1, sequence + 100), to).unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while session.counts().packets < 20 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let counts = session.counts();
+        assert_eq!(counts.packets, 20, "{counts:?}");
+        assert_eq!(counts.other_senders, 0, "{counts:?}");
+        assert_eq!(counts.duplicates, 0, "{counts:?}");
+        assert_eq!(session.foreign_packets(), 40);
+        // A session started without a source counts none.
+        let open =
+            ReceiveSession::start(interface, &stream, None, ReceiveOptions::default()).unwrap();
+        assert_eq!(open.foreign_packets(), 0);
     }
 
     #[test]
