@@ -47,7 +47,7 @@ notes are those of the repository before. Every branch on the remote but
 | Paradiso | issue #25 | Windows support (tracking) | open; planned, not yet supported |
 | Paradiso | issue #26 | card bridge: the first pass after a clock relock is slow with many sends | open |
 | Paradiso | `linux-card` (local worktree) | `paradiso card` on Linux | not on the remote; 2 commits (the pure parts) |
-| Paradiso | `release-alpha5` | the next alpha prepared, not published: `paradiso-dns` 0.1.0-alpha.3, `paradiso-proto` 0.1.0-alpha.4, the workspace 0.1.0-alpha.5, `CHANGELOG.md` | pushed; waits for the hardware check with the maintainer; publishing the command also needs `paradiso-card` 0.1.0-alpha.4 on crates.io |
+| Paradiso | `release-alpha5` | `paradiso-dns` 0.1.0-alpha.3, `paradiso-proto` 0.1.0-alpha.4, the workspace 0.1.0-alpha.5, `CHANGELOG.md` | published, with `paradiso-card` 0.1.0-alpha.4 from the Mac; tags `paradiso-dns-v0.1.0-alpha.3`, `paradiso-proto-v0.1.0-alpha.4`, `paradiso-card-v0.1.0-alpha.4`, `v0.1.0-alpha.5` |
 | Cielo | unknown | | not read from this repository |
 | Primo Mobile | unknown | | not read from this repository |
 
@@ -540,16 +540,13 @@ research behind the route is not in the repository.
 
 1. Linux on the bench with the Dante device: suspend while receiving
    and sending, the device's power cycled, cable pulls, the device
-   playing our stream for 10 minutes. 0.1.0-alpha.5 waits for these.
-2. Publishing what `release-alpha5` prepares (`paradiso-dns`
-   0.1.0-alpha.3, `paradiso-proto` 0.1.0-alpha.4, the workspace
-   0.1.0-alpha.5), in the order of `docs/RELEASING.md`.
-3. The Mac's checks (sleep, adapter out and back, the device playing a
+   playing our stream for 10 minutes.
+2. The Mac's checks (sleep, adapter out and back, the device playing a
    stream sent from the Mac, the runs #20 waits on), and the two
    machines against each other with `paradiso-bench`.
-4. `paradiso card` on Linux: the PipeWire nodes, then the laptop checks,
+3. `paradiso card` on Linux: the PipeWire nodes, then the laptop checks,
    then the bench (on the sound cards' own track).
-5. Cielo and Primo Mobile, as in their own repositories.
+4. Cielo and Primo Mobile, as in their own repositories.
 
 ## Known and open
 
@@ -557,12 +554,6 @@ research behind the route is not in the repository.
   2026-12-13 and did not start: the AVIO was no longer playing the stream
   it had been subscribed to the night before, and re-making a Dante
   subscription needs Dante Controller on the wired adapter.
-- `paradiso-cli` and `paradiso-card-bridge` pin `paradiso-card`
-  `=0.1.0-alpha.4` (macOS only), which is not on crates.io (0.1.0-alpha.3
-  is). Cargo resolves the macOS-only dependency on every system, so
-  neither can be published, from Linux either, until `paradiso-card`
-  0.1.0-alpha.4 is (the sound cards' own track: the Mac session's and the
-  maintainer's call). The libraries do not depend on it.
 - The bench Mac has the 2026-12-13 plug-in installed; #45 builds a newer
   one (with the version property) that is not installed.
 - The files under `macos-driver/` are not rustfmt-clean in a fresh
