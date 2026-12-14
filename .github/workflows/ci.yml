@@ -209,12 +209,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+      # The scan is Python 3.11 or later (the runner's python3), standard
+      # library only; cargo lists the packaged crates' files.
       - name: The scan's own tests
         run: scripts/test-privacy-scan.sh
       - name: Tracked files and packaged crates
         run: scripts/privacy-scan.sh
       - name: Every source file carries the MPL notice
         run: scripts/check-mpl-notice.sh
+      - name: Every packaged crate holds LICENSE and README.md
+        run: scripts/check-packages.sh
 
   # Each published crate builds on the rust-version it declares: 1.88 for
   # the workspace (`rust-version` in Cargo.toml's [workspace.package]),
@@ -271,6 +278,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: cargo-deny 0.22.3
         run: cargo install --locked cargo-deny@0.22.3
@@ -283,9 +293,11 @@ jobs:
 
   # cargo-semver-checks against the last version of each published library
   # crate on crates.io (scripts/semver-report.sh says which and why).
-  # NOT BLOCKING while the crates are alpha: its findings are warnings in
-  # the run's summary and the job passes. At beta it runs with --blocking
-  # for the frozen crates (see CONTRIBUTING.md, "Semver checks").
+  # NOT BLOCKING while the crates are alpha: a breaking change found is a
+  # warning in the run's summary and the job passes. A check that could
+  # not run (the tool, a build, crates.io) fails the job, so a broken tool
+  # is never read as "nothing found". At beta it runs with --blocking for
+  # the frozen crates (see CONTRIBUTING.md, "Semver checks").
   semver:
     name: Semver report (not blocking in alpha)
     runs-on: ubuntu-latest

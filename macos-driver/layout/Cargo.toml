@@ -5,6 +5,7 @@ edition = "2021"
 license = "MPL-2.0"
 description = "Shared-memory layout of the Paradiso virtual sound card"
 repository = "https://github.com/TheChaseFiore/paradiso"
+readme = "../../README.md"
 
 # docs.rs builds on Linux by default; this crate is for macOS.
 [package.metadata.docs.rs]
