@@ -104,7 +104,8 @@ The docs, with warnings as errors:
     RUSTDOCFLAGS="-D warnings" cargo doc -p paradiso --no-deps
     RUSTDOCFLAGS="-D warnings" cargo doc -p paradiso-dns --no-deps --features std
 
-The release checks, each a job of its own in CI:
+The release checks, each a job of its own in CI (the privacy scan needs
+Python 3.11 or later as `python3`):
 
     scripts/test-privacy-scan.sh     # the scan's own tests
     scripts/privacy-scan.sh          # tracked files and packaged crates
