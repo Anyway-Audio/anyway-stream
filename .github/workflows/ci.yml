@@ -74,6 +74,15 @@ jobs:
         run: cargo doc -p paradiso --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
+      # The card bridge's documentation is written for macOS (docs.rs
+      # builds it there); built here too, so that no link to a macOS-only
+      # item breaks it elsewhere.
+      - name: Docs, the card bridge
+        run: |
+          cargo doc -p paradiso-card-bridge --no-deps
+          cargo doc -p paradiso-card-bridge --no-deps --features test-support
+        env:
+          RUSTDOCFLAGS: -D warnings
 
   macos:
     name: macOS (with the sound card)
@@ -111,6 +120,12 @@ jobs:
           --skip a_stream_is_withdrawn_once_however_it_ends
           --skip a_sent_stream_is_found_and_lost
           --skip a_given_session_id_is_announced
+      - name: Docs, the card bridge
+        run: |
+          cargo doc -p paradiso-card-bridge --no-deps
+          cargo doc -p paradiso-card-bridge --no-deps --features test-support
+        env:
+          RUSTDOCFLAGS: -D warnings
       - name: Lints, the sound card's workspace
         working-directory: macos-driver
         run: cargo clippy --workspace --all-targets -- -D warnings
