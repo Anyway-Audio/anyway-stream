@@ -15,6 +15,7 @@
 #   /Library/Audio/Plug-Ins/.Paradiso.driver.new          (install.sh's staging names)
 #   /Library/Audio/Plug-Ins/.Paradiso.driver.old
 #   /Library/Audio/Plug-Ins/.Paradiso.driver.previous.new
+#   /Library/Audio/Plug-Ins/.Paradiso.driver.putback      (the put-back command's staging name)
 # It leaves /Library/Audio/Plug-Ins/Paradiso.driver.previous, the copy of
 # the driver install.sh replaced, where it is, and says so; likewise
 # /Library/Audio/Plug-Ins/.Paradiso.driver.previous.old, a saved copy an
@@ -39,7 +40,7 @@ for P in /Library/Audio/Plug-Ins /Library/Audio/Plug-Ins/HAL; do
 done
 echo "This restarts Core Audio: all sound on this Mac stops for a moment."
 # rm -rf removes a symbolic link itself, never what it points at.
-/bin/rm -rf /Library/Audio/Plug-Ins/HAL/Paradiso.driver /Library/Audio/Plug-Ins/HAL/.Paradiso.driver.new /Library/Audio/Plug-Ins/HAL/.Paradiso.driver.old /Library/Audio/Plug-Ins/.Paradiso.driver.new /Library/Audio/Plug-Ins/.Paradiso.driver.old /Library/Audio/Plug-Ins/.Paradiso.driver.previous.new
+/bin/rm -rf /Library/Audio/Plug-Ins/HAL/Paradiso.driver /Library/Audio/Plug-Ins/HAL/.Paradiso.driver.new /Library/Audio/Plug-Ins/HAL/.Paradiso.driver.old /Library/Audio/Plug-Ins/.Paradiso.driver.new /Library/Audio/Plug-Ins/.Paradiso.driver.old /Library/Audio/Plug-Ins/.Paradiso.driver.previous.new /Library/Audio/Plug-Ins/.Paradiso.driver.putback
 echo "removed /Library/Audio/Plug-Ins/HAL/Paradiso.driver"
 if ! /usr/bin/killall coreaudiod; then
     echo "WARNING: Core Audio was not restarted (killall coreaudiod failed): the driver is removed but may still be loaded. Run: sudo /usr/bin/killall coreaudiod (if that does nothing: sudo /usr/bin/killall -9 coreaudiod)" >&2

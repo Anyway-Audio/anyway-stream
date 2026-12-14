@@ -242,6 +242,39 @@ and not yet run against a real network):
   update rate (the caller's), §17 fragmentation, several subtypes per
   service, IPv6/AAAA.
 
+For a user of `paradiso-dns` and of RAVENNA discovery, the socket driver
+(run on Linux loopback only, with a test hook; not beside a real system
+responder, not on a real network; the macOS code compiled, not run):
+
+- `driver::Mdns`, behind the new `std` feature (off by default; the
+  crate still builds with no standard library without it): the browser
+  and the responder on one IPv4 UDP socket on port 5353, shared with the
+  system's responder (`SO_REUSEADDR`, `SO_REUSEPORT`; bound to the group
+  on Linux, so that unicast to the port stays the system responder's),
+  driven by one thread. `IP_PKTINFO` says which interface each packet
+  came in on, `IP_MULTICAST_IF` which each leaves on, time to live 255;
+  packets are taken only from interfaces in use and from the local link
+  (RFC 6762 §11). Handles: `browse` (a `BrowseHandle` of events),
+  `register` (a `Registration`: `update`, `unregister`, the current
+  instance name, live or not), `stats`, `shutdown` (goodbyes, then the
+  thread is joined: about 300 ms). Interfaces are listed again every
+  5 s; loopback only when asked. Event channels are bounded and never
+  block the thread. New dependencies of `paradiso-dns`, with `std` only:
+  `socket2`, `if-addrs`, `libc`, pinned as `paradiso` already pins them.
+- Behaviour change, `ravenna::RavennaBrowser::start`: it now browses
+  with `paradiso_dns`'s RFC 6762 browser on that driver instead of its
+  own socket and question timing. Its interface (`start`,
+  `start_with_server`, `next_event`, the events) is unchanged; the DNS
+  server path (`start_with_server`) and `ravenna::Browser` are untouched.
+  What a user may see: the questions follow RFC 6762's schedule and
+  known-answer suppression; a session is reported only once its TXT
+  record is known too (RFC 6763 §6 says every instance has one); a host
+  with several addresses is reported at the lowest instead of the one it
+  spoke from; `start` fails at once (`AddrNotAvailable`) when no
+  interface holds the address; and two devices listing one session name
+  on one link (which RFC 6762 has them settle by renaming) are reported
+  as one.
+
 For a user of the `paradiso` command:
 
 - `paradiso ptp`, `receive` and `send` now serve PTP time when they hear
@@ -349,7 +382,7 @@ counts a packet as sent and does not hand it to the network.
 | Crate | What it is |
 |---|---|
 | `crates/paradiso-proto` | Wire formats with no I/O: RTP, L16/L24 PCM, SDP (with the RFC 7273 clock attributes), SAP, PTPv2 messages, RTSP DESCRIBE, and multicast DNS (`dns`, re-exported from `paradiso-dns`) |
-| `crates/paradiso-dns` | DNS and multicast DNS messages for DNS-SD discovery (sections apart; A, AAAA, PTR, SRV, binary TXT, NSEC, other types kept as bytes; compression; the probe tiebreak), with no I/O, no dependencies, `no_std` with `alloc`; its own version line, 0.1.0-alpha.1. Shared by RAVENNA discovery here and AES70 discovery in Primo Mobile |
+| `crates/paradiso-dns` | DNS and multicast DNS messages for DNS-SD discovery (sections apart; A, AAAA, PTR, SRV, binary TXT, NSEC, other types kept as bytes; compression; the probe tiebreak), with no I/O, no dependencies, `no_std` with `alloc`; a DNS-SD browser and a multicast DNS responder as state machines; and, with the `std` feature, a thread that drives them on sockets; its own version line, 0.1.0-alpha.1. Shared by RAVENNA discovery here and AES70 discovery in Primo Mobile |
 | `crates/paradiso` | The engine: PTP ordinary clock (follower and grandmaster), clock model, receiver, packetizer, SAP directory, RAVENNA session browser, discovery of both as one library type (`browse`), clock-locked sound card playout and capture, plus sockets and real-time threads, and a session each for receiving and for sending a whole stream whose health can be read (`receive_session`, `send_session`) |
 | `crates/paradiso-audio` | Sound devices through the system's audio API (cpal): lists them, plays a received stream on one, captures one for sending. `Output` runs a `Mixer` on a device (several feeds, each on chosen channels; `start_playback` is one feed on one) |
 | `macos-driver/layout` (`paradiso-card-layout`) | The layout of the Mac sound card's shared memory, shared by the plug-in and the program that owns it |
@@ -442,9 +475,11 @@ Runs of an hour, and measurement through it, are untried.
 
 RAVENNA sessions are found over multicast DNS and their descriptions
 fetched over RTSP, so `discover` and `receive` see devices that do not
-announce over SAP. This has been tried against macOS's own DNS responder
-and a stand-in RTSP server, not yet against a RAVENNA device. Paradiso's
-own streams are still announced over SAP only.
+announce over SAP. This was tried against macOS's own DNS responder
+and a stand-in RTSP server, not yet against a RAVENNA device, before the
+multicast DNS side moved onto `paradiso-dns`'s driver; since that move
+it has been run on Linux loopback only, against `paradiso-dns`'s own
+responder. Paradiso's own streams are still announced over SAP only.
 
 Finding streams does not need multicast. With `--dns-domain` the same
 session records are asked of an ordinary DNS server (wide-area DNS-SD),
