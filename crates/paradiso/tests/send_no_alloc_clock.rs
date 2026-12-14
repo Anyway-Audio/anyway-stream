@@ -6,7 +6,10 @@
 //! once the first packet has gone, `send_next` neither allocates nor
 //! frees, and neither does reading the service's status with
 //! `PtpService::try_status_snapshot`, which `send_next` does on every
-//! packet. And opening a session starts no thread of its own.
+//! packet. And opening a session starts no thread of its own. After a
+//! sleep (faked with `PtpService::fake_sleep_for_test`) the session sends
+//! nothing until the service serves again one generation on, holding
+//! without allocating, then sends on.
 //!
 //! Built only with the `test-hooks` feature, ignored by default, and does
 //! nothing unless `PARADISO_PTP_TESTS=1`, as `ptp_master.rs`:
@@ -134,5 +137,44 @@ fn sending_a_stream_with_a_clock_service_allocates_nothing_and_starts_no_thread(
     );
     assert!(packets >= 1_400, "{packets} packets");
     assert!(announcements >= 25, "{announcements} announcements");
+    assert_eq!((allocations, frees), (0, 0));
+
+    // The machine sleeps (faked: only the service is told): the session
+    // sends nothing until the service serves again, one generation on,
+    // then sends on from the present; and holding allocates nothing.
+    let generation = service.try_status_snapshot().unwrap().generation;
+    service.fake_sleep_for_test(1_000_000_000);
+    let (mut held_sent, mut resumed_after) = (None, 0u64);
+    let started = Instant::now();
+    let (allocations, frees) = counted(|| {
+        while started.elapsed() < Duration::from_secs(15) {
+            let before = session.sent();
+            let sent = session.send_next(&mut tone);
+            if session.resumes() == 0 {
+                continue;
+            }
+            if sent.resynced {
+                // Held, or timed afresh: nothing went out.
+                assert_eq!(session.sent(), before);
+                held_sent.get_or_insert(before);
+            } else {
+                assert!(!sent.failed);
+                resumed_after += 1;
+                if resumed_after >= 500 {
+                    break;
+                }
+            }
+        }
+    });
+    let held = session.held();
+    let status = service.try_status_snapshot().unwrap();
+    eprintln!(
+        "after a faked sleep: held {held} packet times, then {resumed_after} packets; \
+         {allocations} allocations, {frees} frees"
+    );
+    assert_eq!(session.resumes(), 1);
+    assert!(held >= 5_000, "held only {held} packet times");
+    assert_eq!(resumed_after, 500);
+    assert!(status.serving && status.generation == generation + 1);
     assert_eq!((allocations, frees), (0, 0));
 }
