@@ -42,6 +42,13 @@
 //!   limit (`igmp_max_memberships`) and a join fail with `ENOBUFS`
 //!   ([`join_error_text`] says so). Not measured on hardware.
 //!
+//! On Windows (in flight: #25) the same: the address list is
+//! `GetAdaptersAddresses`, through `if-addrs`, and a send's error says
+//! gone for Winsock's `WSAENETDOWN`, `WSAENETUNREACH`, `WSAEADDRNOTAVAIL`
+//! and `WSAEHOSTUNREACH`. UNTESTED ON A REAL MACHINE: no adapter has been
+//! unplugged under it there, so whether Windows drops the memberships, and
+//! which error a send then gives, are not known.
+//!
 //! Only the address lists are read here (`getifaddrs`, through
 //! `if-addrs`): no routing socket, no netlink. Not for a real-time thread
 //! (the list is allocated); [`crate::send_session::SendSession`] learns
@@ -125,7 +132,17 @@ pub fn is_gone(error: &io::Error) -> bool {
             )
         )
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Networking::WinSock::{
+            WSAEADDRNOTAVAIL, WSAEHOSTUNREACH, WSAENETDOWN, WSAENETUNREACH,
+        };
+        matches!(
+            error.raw_os_error(),
+            Some(WSAENETDOWN | WSAENETUNREACH | WSAEADDRNOTAVAIL | WSAEHOSTUNREACH)
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         matches!(
             error.kind(),
@@ -531,6 +548,17 @@ mod tests {
             assert!(is_gone(&io::Error::from_raw_os_error(libc::EADDRNOTAVAIL)));
             assert!(!is_gone(&io::Error::from_raw_os_error(libc::ENOBUFS)));
             assert!(!is_gone(&io::Error::from_raw_os_error(libc::EAGAIN)));
+        }
+        // Winsock's WSAENETDOWN, WSAEADDRNOTAVAIL, WSAENETUNREACH,
+        // WSAEHOSTUNREACH; not WSAENOBUFS or WSAEWOULDBLOCK.
+        #[cfg(windows)]
+        {
+            for gone in [10050, 10049, 10051, 10065] {
+                assert!(is_gone(&io::Error::from_raw_os_error(gone)), "{gone}");
+            }
+            for not in [10055, 10035] {
+                assert!(!is_gone(&io::Error::from_raw_os_error(not)), "{not}");
+            }
         }
     }
 }
