@@ -154,6 +154,12 @@ pub const MAX_CHANNELS: u16 = 256;
 /// [`ReceiveSession::realtime`] before the thread has asked.
 const REALTIME_UNKNOWN: u32 = 2;
 
+/// Yields the receiving thread gives a sleep being recorded by another
+/// thread before it reads on without timing the packet: 64, about 64 µs
+/// on an idle machine (not measured), where a record takes a few atomic
+/// operations.
+const RECORDING_WAITS: u32 = 64;
+
 /// Nothing received yet, in [`ReceiveSession::last_packet_ns`]'s store.
 const NO_PACKET: i64 = i64::MIN;
 
@@ -550,6 +556,9 @@ impl ReceiveSession {
                     // comes back after going away (see `crate::link`).
                     let mut membership = Membership::joined(destination, interface);
                     let mut away_since: Option<i64> = None;
+                    // Whether a join again failed, told as the session's
+                    // failure while it does.
+                    let mut join_failing = false;
                     // What the session's anchor is told to do; whether to
                     // end the session.
                     let mut act = |actions: Vec<Action>, media: &mut MediaClock| -> bool {
@@ -616,6 +625,12 @@ impl ReceiveSession {
                             away_since = away.then_some(now);
                             act(vec![Action::Away(away)], &mut media);
                         }
+                        if membership.join_failed() != join_failing {
+                            join_failing = membership.join_failed();
+                            if join_failing || !failing {
+                                *recover(&failure) = membership.join_failure();
+                            }
+                        }
                         // With where it came from: an announcement of the
                         // stream is acted on only from its sender's address.
                         let result = net::recv_addressed(&socket, &mut buf);
@@ -623,13 +638,26 @@ impl ReceiveSession {
                         // after it is counted (the gap is the sleep's, not
                         // loss), and the stream checked again once the
                         // clock has a time after it.
+                        // Whether a sleep was still being recorded after
+                        // the wait for it: this packet is then not timed.
+                        let mut doubtful = false;
                         if let (Some(cursor), Some(reanchoring)) = (&mut sleeps, &mut reanchoring) {
                             let mut told = cursor.check();
                             // One being recorded by another thread this
                             // moment (a few atomic operations): waited
                             // for, so that no packet read after the sleep
-                            // goes by as if before it.
+                            // goes by as if before it. A bounded wait: a
+                            // recorder descheduled mid-record does not
+                            // stall the stream; this packet's transit is
+                            // left out instead, as the PTP service leaves
+                            // out its message.
+                            let mut waits = 0;
                             while told.is_none() && cursor.recording() {
+                                if waits == RECORDING_WAITS {
+                                    doubtful = true;
+                                    break;
+                                }
+                                waits += 1;
                                 std::thread::yield_now();
                                 told = cursor.check();
                             }
@@ -647,7 +675,9 @@ impl ReceiveSession {
                         };
                         if failed.is_some() || failing {
                             failing = failed.is_some();
-                            *recover(&failure) = failed;
+                            *recover(&failure) = failed.or_else(|| {
+                                join_failing.then(|| membership.join_failure()).flatten()
+                            });
                         }
                         let (received, addressing) = match result {
                             // Left out for its source (see `start_from`).
@@ -686,7 +716,7 @@ impl ReceiveSession {
                             });
                         let arrival_timestamp = clock
                             .clock()
-                            .filter(|_| clocked)
+                            .filter(|_| clocked && !doubtful)
                             .map(|model| media.timestamp_at(model.ptp_ns(arrival)));
                         let (taken, restarted) = {
                             let mut receiver = recover(&receiver);
@@ -863,7 +893,9 @@ impl ReceiveSession {
 
     /// How the session is doing: stopped once its thread has ended, for
     /// any reason (a panic in it included), failing while the last read
-    /// from the network failed other than by timing out.
+    /// from the network failed other than by timing out, or while joining
+    /// the stream's group again after the interface came back fails (see
+    /// [`crate::link::Membership::join_failure`]).
     pub fn health(&self) -> Health {
         if self
             .thread

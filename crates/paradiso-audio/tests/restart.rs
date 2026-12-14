@@ -639,10 +639,11 @@ fn a_sleep_during_which_the_sender_restarted_recovers_through_the_restart_path()
 }
 
 /// (f) The interface the stream is received on goes away for 2.5 s and
-/// comes back (faked: its address reads as gone; the sender, on its own
-/// socket, carries on). The receive leaves the group, the playout holds
-/// with silence of its own cause, and when it is back the group is joined
-/// again and the tone plays: nothing counted lost, no restart.
+/// comes back (faked: its address reads as gone, and the stream goes
+/// unheard meanwhile, as when the system drops the membership with the
+/// interface; the sender carries on). The playout holds with silence of
+/// its own cause, and when it is back the group is left and joined again
+/// and the tone plays: nothing counted lost, no restart.
 #[cfg(feature = "test-hooks")]
 #[test]
 fn an_interface_that_goes_away_and_comes_back_plays_again_with_nothing_lost() {
@@ -657,6 +658,7 @@ fn an_interface_that_goes_away_and_comes_back_plays_again_with_nothing_lost() {
     card.play_for(800);
     assert!(card.level(100) > 0.3, "the tone plays before");
     paradiso::link::set_away_for_test(Ipv4Addr::LOCALHOST, true);
+    sender.unheard_for(2_500);
     card.play_for(2_500);
     paradiso::link::set_away_for_test(Ipv4Addr::LOCALHOST, false);
     card.play_for(2_000);
@@ -681,11 +683,99 @@ fn an_interface_that_goes_away_and_comes_back_plays_again_with_nothing_lost() {
     assert!(card.level(300) > 0.3, "the tone plays again");
     let delivered = card.stats.delivery();
     let away = delivered.silent_frames_for(SilenceCause::InterfaceAway);
-    assert!(away >= 48 * 1_400, "{away} frames away");
-    assert_eq!(
-        delivered.silent_frames_for(SilenceCause::Missing),
-        0,
-        "{delivered:?}"
+    assert!(away >= 48 * 1_000, "{away} frames away");
+    // Until it is seen gone (two looks, up to 1.25 s), the stream's
+    // silence is only missing: no more than that.
+    let missing = delivered.silent_frames_for(SilenceCause::Missing);
+    assert!(
+        missing <= 48 * 1_250,
+        "{missing} frames missing: {delivered:?}"
     );
     assert_eq!(session.ended(), None);
+}
+
+/// (g) Another thread stalls in the middle of recording a sleep (a
+/// recorder descheduled between its two steps): the receiving thread
+/// does not wait for it without end. Packets keep being taken, none
+/// lost, and none is timed while the record is open; once it closes,
+/// they are timed again.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_sleep_record_left_open_neither_stalls_receiving_nor_times_packets() {
+    let _alone = SLEEPS.write().unwrap_or_else(|e| e.into_inner());
+    if !loopback_multicast() {
+        return;
+    }
+    let info = stream(7, 25_016, 9_100_007, 4_711);
+    let _sender = Sender::start(&info);
+    let session = receive(&info);
+    let mut card = Card::new(&session);
+    card.play_for(800);
+    assert!(card.level(100) > 0.3, "the tone plays before");
+    assert!(session.take_transit().is_some(), "packets are timed before");
+    let before = session.counts().packets;
+    paradiso::sleep::monitor().recording_for_test(true);
+    // A packet already past the check when the record opened is let by.
+    card.play_for(20);
+    let _ = session.take_transit();
+    card.play_for(480);
+    let during = session.take_transit();
+    let taken = session.counts().packets - before;
+    paradiso::sleep::monitor().recording_for_test(false);
+    assert!(taken >= 400, "{taken} packets taken in 500 ms");
+    assert_eq!(during, None, "no packet timed while the record is open");
+    card.play_for(300);
+    assert!(session.take_transit().is_some(), "timed again after");
+    assert_eq!(session.counts().lost, 0);
+    assert_eq!(session.ended(), None);
+}
+
+/// (h) One look at the system's addresses misses the interface (an
+/// address taken off and put back in a reconfigure, under the quarter
+/// second before it is looked for again): nothing is said, nothing left,
+/// and the stream plays on with no silence of any cause.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn an_interface_missed_by_one_look_changes_nothing() {
+    let _alone = SLEEPS.write().unwrap_or_else(|e| e.into_inner());
+    if !loopback_multicast() {
+        return;
+    }
+    let info = stream(8, 25_018, 9_100_008, 8_118);
+    let _sender = Sender::start(&info);
+    let session = receive(&info);
+    let mut card = Card::new(&session);
+    card.play_for(800);
+    assert!(card.level(100) > 0.3, "the tone plays before");
+    let before = card.stats.delivery();
+    // Missing for 200 ms at a time, five times over 5 s: each window is
+    // seen by one look at most (looks while in doubt are 250 ms apart).
+    for _ in 0..5 {
+        paradiso::link::set_away_for_test(Ipv4Addr::LOCALHOST, true);
+        card.play_for(200);
+        paradiso::link::set_away_for_test(Ipv4Addr::LOCALHOST, false);
+        card.play_for(800);
+    }
+
+    let mut cursor = 0;
+    let seen = events(&session, &mut cursor);
+    let sentences: Vec<String> = seen.iter().map(|e| e.to_string()).collect();
+    assert!(
+        !seen.iter().any(|e| matches!(
+            e,
+            ReceiveEvent::InterfaceGone | ReceiveEvent::InterfaceBack { .. }
+        )),
+        "{sentences:#?}"
+    );
+    assert!(card.level(300) > 0.3, "the tone plays on");
+    let delivered = card.stats.delivery();
+    assert_eq!(delivered.silent_frames_for(SilenceCause::InterfaceAway), 0);
+    assert_eq!(delivered.long_runs, before.long_runs, "{delivered:?}");
+    assert_eq!(
+        delivered.silent_frames_for(SilenceCause::Missing),
+        before.silent_frames_for(SilenceCause::Missing),
+        "{delivered:?}"
+    );
+    let counts = session.counts();
+    assert_eq!((counts.lost, counts.away), (0, 0), "{counts:?}");
 }

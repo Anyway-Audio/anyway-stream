@@ -5,8 +5,10 @@
 //! A stream sent and received on loopback while the interface "goes away"
 //! and comes back, by the test hook `paradiso::link::set_away_for_test`:
 //! the hook makes the interface's address read as gone and its sends fail
-//! as from a vanished interface. The receive then leaves the stream's
-//! group, as the system would have, and must join it again by itself.
+//! as from a vanished interface. The receive, once two looks have missed
+//! the address, holds; back, it leaves and joins the stream's group again
+//! by itself. The hook does not stop delivery: the gap is the sender's,
+//! which holds while its sends fail.
 //!
 //! What only a real adapter pulled and put back can show: that the system
 //! drops the memberships, which errors its sends give, and that the

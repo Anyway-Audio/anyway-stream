@@ -14,10 +14,15 @@
 //!
 //! So whatever keeps a membership watches whether the interface's address
 //! is still among the system's ([`interface_present`]), at most once a
-//! second ([`CHECK_NS`]): when it is gone, the group is left (a no-op if
-//! the system already left it) and the owner told; when it is back, the
-//! group is joined again and the owner told. A join that fails is tried
-//! again at the next check.
+//! second ([`CHECK_NS`]). It is said gone only after two readings in a
+//! row miss it, the second [`CONFIRM_NS`] after the first, so that one
+//! list read during a reconfigure (an address taken off and put back)
+//! does not stop a stream that would have kept playing. Gone, the owner
+//! is told and nothing is left: the system left the groups already if the
+//! interface really went, and if it did not, the stream keeps coming.
+//! Back, the group is left and joined again (a membership the system kept
+//! makes the leave do the work) and the owner told. A join that fails is
+//! tried again at the next check.
 //!
 //! What this cannot see:
 //!
@@ -27,7 +32,15 @@
 //!   back by itself when the cable does. Its gap is then counted lost.
 //! - An interface that comes back with another address: the stream was
 //!   joined on the old one, which is still gone. Start the session again.
-//! - A loss and return between two checks (under a second).
+//! - A loss and return between two checks (under a second), or one seen
+//!   by a single look only (under a quarter second).
+//! - Until two looks have missed it (up to about 1.25 s), the gap is the
+//!   owner's ordinary silence.
+//! - On Linux, a socket may keep the membership of an unplugged adapter
+//!   (the leave by address cannot reach an interface index that is gone),
+//!   so over many plug cycles its memberships could reach the system's
+//!   limit (`igmp_max_memberships`) and a join fail with `ENOBUFS`
+//!   ([`join_error_text`] says so). Not measured on hardware.
 //!
 //! Only the address lists are read here (`getifaddrs`, through
 //! `if-addrs`): no routing socket, no netlink. Not for a real-time thread
@@ -40,6 +53,13 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Least time between two looks at the system's addresses: 1 s.
 pub const CHECK_NS: i64 = 1_000_000_000;
+
+/// After a look that missed the address, when it is looked for again
+/// before it is said gone: 250 ms.
+pub const CONFIRM_NS: i64 = 250_000_000;
+
+/// Readings in a row that must miss the address before it is said gone.
+pub const MISSES_FOR_GONE: u8 = 2;
 
 /// An interface address a test has taken away ([`set_away_for_test`]),
 /// as its bits; 0 for none.
@@ -118,6 +138,7 @@ pub fn is_gone(error: &io::Error) -> bool {
 
 /// What a [`LinkWatch`] saw change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LinkChange {
     /// The interface's address is no longer the machine's.
     Gone,
@@ -128,10 +149,14 @@ pub enum LinkChange {
 /// Watches whether one interface address is present, judging the
 /// readings it is given. Pure: [`LinkWatch::observe`] takes a reading
 /// (tests); [`LinkWatch::poll`] reads the system when a check is due.
+/// Gone takes [`MISSES_FOR_GONE`] readings in a row that miss it; back,
+/// one that finds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LinkWatch {
     interface: Ipv4Addr,
     present: bool,
+    /// Readings in a row that missed it while it was present.
+    misses: u8,
     next_check_ns: Option<i64>,
 }
 
@@ -141,6 +166,7 @@ impl LinkWatch {
         LinkWatch {
             interface,
             present: true,
+            misses: 0,
             next_check_ns: None,
         }
     }
@@ -155,15 +181,42 @@ impl LinkWatch {
         self.present
     }
 
-    /// A reading: whether the address is present now.
+    /// A reading: whether the address is present now. While it is taken
+    /// to be present, a reading that misses it says nothing until
+    /// [`MISSES_FOR_GONE`] have in a row.
     pub fn observe(&mut self, present: bool) -> Option<LinkChange> {
-        let change = match (self.present, present) {
-            (true, false) => Some(LinkChange::Gone),
-            (false, true) => Some(LinkChange::Back),
-            _ => None,
-        };
-        self.present = present;
-        change
+        match (self.present, present) {
+            (true, false) => {
+                self.misses = self.misses.saturating_add(1);
+                if self.misses < MISSES_FOR_GONE {
+                    return None;
+                }
+                self.present = false;
+                self.misses = 0;
+                Some(LinkChange::Gone)
+            }
+            (false, true) => {
+                self.present = true;
+                Some(LinkChange::Back)
+            }
+            (true, true) => {
+                self.misses = 0;
+                None
+            }
+            (false, false) => None,
+        }
+    }
+
+    /// Whether a reading missed it and another is due before it is said
+    /// gone.
+    pub fn doubting(&self) -> bool {
+        self.present && self.misses > 0
+    }
+
+    /// Taken to be gone at once (a join after it came back failed).
+    fn fall_back(&mut self) {
+        self.present = false;
+        self.misses = 0;
     }
 
     /// Looks at the system's addresses if a check is due at local time
@@ -172,8 +225,14 @@ impl LinkWatch {
         if self.next_check_ns.is_some_and(|due| now_ns < due) {
             return None;
         }
-        self.next_check_ns = Some(now_ns + CHECK_NS);
-        self.observe(interface_present(self.interface))
+        let change = self.observe(interface_present(self.interface));
+        let wait = if self.doubting() {
+            CONFIRM_NS
+        } else {
+            CHECK_NS
+        };
+        self.next_check_ns = Some(now_ns + wait);
+        change
     }
 
     /// Looks again at the next poll, whenever it is (after a join that
@@ -183,16 +242,18 @@ impl LinkWatch {
     }
 }
 
-/// A multicast membership kept on one interface: left when the interface
-/// goes away, joined again when it comes back.
+/// A multicast membership kept on one interface: joined again when the
+/// interface comes back after going away. Nothing is left when it goes:
+/// the system did that if it really went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Membership {
     group: Ipv4Addr,
     watch: LinkWatch,
-    /// Whether the group is joined as far as this knows.
-    joined: bool,
     /// Times it was joined again after the interface came back.
     rejoins: u64,
+    /// Why the last join again failed, while it has not succeeded since:
+    /// the error's kind and the system's code.
+    join_error: Option<(io::ErrorKind, Option<i32>)>,
 }
 
 impl Membership {
@@ -202,8 +263,8 @@ impl Membership {
         Membership {
             group,
             watch: LinkWatch::new(interface),
-            joined: true,
             rejoins: 0,
+            join_error: None,
         }
     }
 
@@ -215,6 +276,20 @@ impl Membership {
     /// Times the group was joined again.
     pub fn rejoins(&self) -> u64 {
         self.rejoins
+    }
+
+    /// Whether the last try at joining the group again failed (no
+    /// allocation, unlike [`Membership::join_failure`]).
+    pub fn join_failed(&self) -> bool {
+        self.join_error.is_some()
+    }
+
+    /// Why joining the group again failed, if the last try did: `None`
+    /// once a join succeeds. `ENOBUFS` names its likely cause (see
+    /// [`join_error_text`]).
+    pub fn join_failure(&self) -> Option<String> {
+        self.join_error
+            .map(|(kind, code)| join_error_text(self.group, kind, code))
     }
 
     /// Looks at the interface if a check is due, and keeps `socket`'s
@@ -239,33 +314,54 @@ impl Membership {
     fn follow(&mut self, socket: &UdpSocket, change: Option<LinkChange>) -> Option<LinkChange> {
         let interface = self.watch.interface();
         match change {
-            Some(LinkChange::Gone) => {
-                if self.joined {
-                    // Mostly gone already: the system leaves with it.
-                    let _ = socket.leave_multicast_v4(&self.group, &interface);
-                    self.joined = false;
-                }
-                Some(LinkChange::Gone)
-            }
+            // Nothing left: if the interface really went, the system
+            // left its groups with it; if a reading was wrong, the stream
+            // keeps coming. Back leaves first all the same.
+            Some(LinkChange::Gone) => Some(LinkChange::Gone),
             Some(LinkChange::Back) => {
                 // Left first: a membership the system kept would make the
                 // join fail with "address in use".
                 let _ = socket.leave_multicast_v4(&self.group, &interface);
                 match socket.join_multicast_v4(&self.group, &interface) {
                     Ok(()) => {
-                        self.joined = true;
                         self.rejoins += 1;
+                        self.join_error = None;
                         Some(LinkChange::Back)
                     }
-                    Err(_) => {
+                    Err(error) => {
                         // Not yet: still gone, looked at again next time.
-                        self.watch.observe(false);
+                        self.join_error = Some((error.kind(), error.raw_os_error()));
+                        self.watch.fall_back();
                         None
                     }
                 }
             }
             None => None,
         }
+    }
+}
+
+/// What a failed join of `group` again says, from the error's `kind` and
+/// the system's `code`. `ENOBUFS` is told with its likely cause: on Linux
+/// a leave by address cannot remove a membership kept for an unplugged
+/// adapter's old interface index, so over many plug cycles a socket's
+/// memberships can reach the system's limit (`igmp_max_memberships`).
+/// Not measured on hardware.
+pub fn join_error_text(group: Ipv4Addr, kind: io::ErrorKind, code: Option<i32>) -> String {
+    let error = code.map_or_else(|| io::Error::from(kind), io::Error::from_raw_os_error);
+    #[cfg(unix)]
+    let full = code == Some(libc::ENOBUFS);
+    #[cfg(not(unix))]
+    let full = false;
+    if full {
+        format!(
+            "joining {group} again failed: {error}: the socket's group memberships are \
+             likely at the system's limit (igmp_max_memberships on Linux), from \
+             memberships left behind by an adapter unplugged and plugged again; \
+             start the session again"
+        )
+    } else {
+        format!("joining {group} again failed: {error}")
     }
 }
 
@@ -277,30 +373,51 @@ mod tests {
     fn a_watch_says_each_change_once() {
         let mut watch = LinkWatch::new(Ipv4Addr::new(192, 0, 2, 1));
         assert_eq!(watch.observe(true), None);
+        assert_eq!(watch.observe(false), None, "one miss says nothing");
+        assert!(watch.doubting());
         assert_eq!(watch.observe(false), Some(LinkChange::Gone));
+        assert!(!watch.doubting());
         assert_eq!(watch.observe(false), None);
         assert_eq!(watch.observe(true), Some(LinkChange::Back));
         assert_eq!(watch.observe(true), None);
     }
 
     #[test]
-    fn the_system_is_looked_at_once_a_second_at_most() {
-        // An address no machine has: gone at the first look, and not
-        // looked at again before a second has passed.
-        let mut watch = LinkWatch::new(Ipv4Addr::new(192, 0, 2, 254));
-        assert_eq!(watch.poll(0), Some(LinkChange::Gone));
-        watch.present = true;
-        assert_eq!(watch.poll(CHECK_NS - 1), None);
-        assert_eq!(watch.poll(CHECK_NS), Some(LinkChange::Gone));
-        watch.present = true;
-        watch.check_soon();
-        assert_eq!(watch.poll(CHECK_NS + 1), Some(LinkChange::Gone));
+    fn one_missed_reading_is_forgotten_by_one_that_finds_it() {
+        let mut watch = LinkWatch::new(Ipv4Addr::new(192, 0, 2, 1));
+        assert_eq!(watch.observe(false), None);
+        assert_eq!(watch.observe(true), None);
+        assert!(watch.present() && !watch.doubting());
+        // Not two in a row: still present.
+        assert_eq!(watch.observe(false), None);
+        assert!(watch.present());
+        assert_eq!(watch.observe(false), Some(LinkChange::Gone));
     }
 
     #[test]
-    fn a_membership_is_left_while_away_and_joined_again_when_back() {
-        // Loopback only, a group of the test's own, a time to live of 0.
-        let group = Ipv4Addr::new(239, 255, 83, 201);
+    fn the_system_is_looked_at_once_a_second_at_most() {
+        // An address no machine has: missed at the first look, looked for
+        // again a quarter second later and said gone then; then not
+        // looked at again before a second has passed.
+        let mut watch = LinkWatch::new(Ipv4Addr::new(192, 0, 2, 254));
+        assert_eq!(watch.poll(0), None);
+        assert!(watch.doubting());
+        assert_eq!(watch.poll(CONFIRM_NS - 1), None);
+        assert_eq!(watch.poll(CONFIRM_NS), Some(LinkChange::Gone));
+        watch.present = true;
+        assert_eq!(watch.poll(CONFIRM_NS + CHECK_NS - 1), None);
+        assert_eq!(watch.poll(CONFIRM_NS + CHECK_NS), None);
+        watch.check_soon();
+        assert_eq!(
+            watch.poll(CONFIRM_NS + CHECK_NS + 1),
+            Some(LinkChange::Gone)
+        );
+    }
+
+    /// A receiver joined on loopback, a sender to it, and whether a byte
+    /// sent now is heard. Loopback only, a group of the test's own, a time
+    /// to live of 0. `None` where loopback has no multicast.
+    fn loopback_pair(group: Ipv4Addr) -> Option<(UdpSocket, UdpSocket, u16)> {
         let receiver = crate::net::open_receiver(group, 0, Ipv4Addr::LOCALHOST, false).unwrap();
         let port = receiver.local_addr().unwrap().port();
         let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -310,37 +427,98 @@ mod tests {
         receiver
             .set_read_timeout(Some(std::time::Duration::from_millis(200)))
             .unwrap();
-        let heard = |n: u8| {
-            sender.send_to(&[n], (group, port)).unwrap();
-            let mut buf = [0u8; 8];
-            // Anything still queued from before is read first.
-            loop {
-                match receiver.recv(&mut buf) {
-                    Ok(_) if buf[0] == n => return true,
-                    Ok(_) => continue,
-                    Err(_) => return false,
-                }
+        let pair = (receiver, sender, port);
+        if heard(&pair, group, 1) {
+            Some(pair)
+        } else {
+            eprintln!("no multicast on loopback here: skipped");
+            None
+        }
+    }
+
+    fn heard(pair: &(UdpSocket, UdpSocket, u16), group: Ipv4Addr, n: u8) -> bool {
+        let (receiver, sender, port) = pair;
+        sender.send_to(&[n], (group, *port)).unwrap();
+        let mut buf = [0u8; 8];
+        // Anything still queued from before is read first.
+        loop {
+            match receiver.recv(&mut buf) {
+                Ok(_) if buf[0] == n => return true,
+                Ok(_) => continue,
+                Err(_) => return false,
             }
+        }
+    }
+
+    #[test]
+    fn a_reading_that_misses_the_interface_once_leaves_nothing() {
+        let group = Ipv4Addr::new(239, 255, 83, 202);
+        let Some(pair) = loopback_pair(group) else {
+            return;
         };
         let mut membership = Membership::joined(group, Ipv4Addr::LOCALHOST);
-        if !heard(1) {
-            eprintln!("no multicast on loopback here: skipped");
+        assert_eq!(membership.observe(&pair.0, false), None);
+        assert!(membership.present());
+        assert!(heard(&pair, group, 2), "still joined after one miss");
+        assert_eq!(membership.observe(&pair.0, true), None);
+        assert!(heard(&pair, group, 3));
+        assert_eq!(membership.rejoins(), 0);
+    }
+
+    #[test]
+    fn a_membership_is_kept_while_away_and_joined_again_when_back() {
+        let group = Ipv4Addr::new(239, 255, 83, 201);
+        let Some(pair) = loopback_pair(group) else {
             return;
-        }
-        assert_eq!(membership.observe(&receiver, false), Some(LinkChange::Gone));
+        };
+        let mut membership = Membership::joined(group, Ipv4Addr::LOCALHOST);
+        assert_eq!(membership.observe(&pair.0, false), None);
+        assert_eq!(membership.observe(&pair.0, false), Some(LinkChange::Gone));
         assert!(!membership.present());
-        assert!(!heard(2), "left while away");
-        assert_eq!(membership.observe(&receiver, true), Some(LinkChange::Back));
-        assert!(heard(3), "joined again");
+        // Not left by this: had the interface really gone, the system
+        // would have left; it did not, so the stream keeps coming.
+        assert!(heard(&pair, group, 2), "nothing left while away");
+        // Back with the membership the system kept: left, then joined.
+        assert_eq!(membership.observe(&pair.0, true), Some(LinkChange::Back));
+        assert!(heard(&pair, group, 3), "joined again");
         assert_eq!(membership.rejoins(), 1);
-        // A membership the system kept (a cable pulled, the address kept)
-        // is joined again all the same.
-        membership.observe(&receiver, false);
-        receiver
-            .join_multicast_v4(&group, &Ipv4Addr::LOCALHOST)
+        assert_eq!(membership.join_failure(), None);
+        // Gone with the membership dropped (as the system does), then
+        // back: joined again.
+        membership.observe(&pair.0, false);
+        membership.observe(&pair.0, false);
+        pair.0
+            .leave_multicast_v4(&group, &Ipv4Addr::LOCALHOST)
             .unwrap();
-        assert_eq!(membership.observe(&receiver, true), Some(LinkChange::Back));
-        assert!(heard(4));
+        assert!(!heard(&pair, group, 4), "left by the system");
+        assert_eq!(membership.observe(&pair.0, true), Some(LinkChange::Back));
+        assert!(heard(&pair, group, 5));
+        assert_eq!(membership.rejoins(), 2);
+    }
+
+    #[test]
+    fn a_join_that_fails_says_why_and_enobufs_names_its_likely_cause() {
+        let group = Ipv4Addr::new(239, 255, 83, 203);
+        // 192.0.2.254 is no machine's address: the join fails.
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut membership = Membership::joined(group, Ipv4Addr::new(192, 0, 2, 254));
+        membership.observe(&socket, false);
+        membership.observe(&socket, false);
+        assert_eq!(membership.observe(&socket, true), None);
+        assert!(!membership.present(), "still gone until a join works");
+        let text = membership.join_failure().expect("the failure is kept");
+        assert!(
+            text.starts_with("joining 239.255.83.203 again failed: "),
+            "{text}"
+        );
+        #[cfg(unix)]
+        {
+            let full = join_error_text(group, io::ErrorKind::Other, Some(libc::ENOBUFS));
+            assert!(full.contains("igmp_max_memberships"), "{full}");
+            assert!(full.contains("unplugged"), "{full}");
+            let other = join_error_text(group, io::ErrorKind::Other, Some(libc::EADDRNOTAVAIL));
+            assert!(!other.contains("igmp_max_memberships"), "{other}");
+        }
     }
 
     #[test]
