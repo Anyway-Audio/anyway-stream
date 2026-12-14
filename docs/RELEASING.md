@@ -12,7 +12,7 @@ Each release has an issue that records the commands run and their output.
 | `paradiso` | `crates/paradiso` | the workspace's (`[workspace.package] version`) | 0.1.0-alpha.4 |
 | `paradiso-audio` | `crates/paradiso-audio` | the workspace's | 0.1.0-alpha.4 |
 | `paradiso-card-layout` | `macos-driver/layout` | its own (macos-driver/ is a workspace of its own) | 0.1.0-alpha.3 |
-| `paradiso-card` | `macos-driver/card` | its own, kept equal to the workspace's | 0.1.0-alpha.3 (main says 0.1.0-alpha.4, not published) |
+| `paradiso-card` | `macos-driver/card` | its own, kept equal to the workspace's when it is released (left at 0.1.0-alpha.4 while the workspace went to 0.1.0-alpha.5: the sound cards' own track decides its next version) | 0.1.0-alpha.3 (main says 0.1.0-alpha.4, not published) |
 | `paradiso-card-bridge` | `crates/paradiso-card-bridge` | the workspace's | never published |
 | `paradiso-cli` (the `paradiso` command) | `tools/paradiso-cli` | the workspace's | 0.1.0-alpha.4 |
 
