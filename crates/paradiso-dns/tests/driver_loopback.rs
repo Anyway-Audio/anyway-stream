@@ -209,12 +209,21 @@ fn a_txt_update_is_seen() {
     registration
         .update(Some(Txt::new([&b"mode=b"[..]]).unwrap()), Some(9001))
         .unwrap();
+    // The new TXT and port can be seen one after the other (an answer
+    // with the old SRV, sent just before the update, may arrive around
+    // its announcement), each an Updated of its own: wait for one with
+    // both, and count those before it.
+    let mut updates = 0;
     let (event, after) = wait_for(&browse, Duration::from_secs(3), |event| {
-        matches!(event, BrowseEvent::Updated(_))
+        let BrowseEvent::Updated(info) = event else {
+            return false;
+        };
+        updates += 1;
+        info.txt.get("mode") == Some(Some(&b"b"[..])) && info.port == 9001
     })
-    .expect("updated");
+    .expect("updated with the new TXT and port");
     println!(
-        "update seen after {} ms ({} ms from the call)",
+        "update seen after {} ms ({} ms from the call), in {updates} Updated event(s)",
         after.as_millis(),
         updated_at.elapsed().as_millis()
     );
