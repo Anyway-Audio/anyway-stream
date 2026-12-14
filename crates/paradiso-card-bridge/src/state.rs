@@ -397,17 +397,28 @@ pub enum Event {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BridgeError {
-    /// The Paradiso sound card is not installed.
+    /// There is no such card here (the Paradiso sound card is not
+    /// installed).
     NotInstalled,
     /// Another program owns the card.
     #[non_exhaustive]
     Owned {
-        /// The process that owns it.
-        pid: u32,
+        /// The process that owns it, where the card knows it.
+        pid: Option<u32>,
     },
-    /// Core Audio or the card refused (a size, a name, an attach): in its
-    /// words.
+    /// The card refused (a size, a name, an attach; on the Mac, Core
+    /// Audio): in its words.
     Card(String),
+    /// A size with `asked` channels on a side, more than the card can have
+    /// (`most`, its [`CardHost::most_channels`](crate::CardHost::most_channels)):
+    /// the card was not asked.
+    #[non_exhaustive]
+    TooManyChannels {
+        /// The larger side asked for.
+        asked: usize,
+        /// The most channels a side the card can have.
+        most: usize,
+    },
     /// The card did not take the size asked for, (inputs, outputs)
     /// `asked`, within 5 s: asked by the host, or (`grow`) by the bridge
     /// itself, to fit a feed or a send.
@@ -484,8 +495,15 @@ impl fmt::Display for BridgeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             BridgeError::NotInstalled => write!(f, "the Paradiso sound card is not installed"),
-            BridgeError::Owned { pid } => write!(f, "another program (pid {pid}) owns the card"),
+            BridgeError::Owned { pid: Some(pid) } => {
+                write!(f, "another program (pid {pid}) owns the card")
+            }
+            BridgeError::Owned { pid: None } => write!(f, "another program owns the card"),
             BridgeError::Card(error) => write!(f, "the card: {error}"),
+            BridgeError::TooManyChannels { asked, most } => write!(
+                f,
+                "{asked} channels a side asked: the card has at most {most}"
+            ),
             BridgeError::ResizeTimedOut {
                 asked: (inputs, outputs),
                 grow: false,
@@ -640,8 +658,11 @@ pub(crate) fn send_outputs(
     Ok(chosen.into())
 }
 
-/// The most channels the card has each way.
-pub const MOST_CHANNELS: usize = 256;
+/// The bound a feed's or a send's channels are checked against with no
+/// card ([`SendSpec::check`], [`FeedSpec::check`]): no card has more than
+/// 256 a side today. With a card, its own most is what counts
+/// ([`CardHost::most_channels`](crate::CardHost::most_channels)).
+const MOST_ANY_CARD: usize = 256;
 
 impl SendSpec {
     /// What can be known wrong with this send alone, with no bridge and no
@@ -650,65 +671,71 @@ impl SendSpec {
     /// or holds a control character, a port of 0, a session id of 0 or past
     /// 32 bits, or a destination that is not IPv4 multicast;
     /// [`BridgeError::Map`] for outputs that are none, more than a stream
-    /// has channels, one twice, or one past [`MOST_CHANNELS`]. Not known
-    /// here: whether it is the same stream as another send of the bridge.
+    /// has channels, one twice, or one past 256 (no card has more a side
+    /// today). Not known here: whether it is the same stream as another
+    /// send of the bridge, or whether the outputs are past the card's own
+    /// most.
     pub fn check(&self) -> Result<(), BridgeError> {
         check_send(self)?;
-        send_outputs(&self.name, &self.outputs, MOST_CHANNELS).map(drop)
+        send_outputs(&self.name, &self.outputs, MOST_ANY_CARD).map(drop)
     }
 }
 
 impl FeedSpec {
     /// What can be known wrong with this feed alone, with no bridge and no
     /// card, as `Bridge::add_feed` would refuse it: [`BridgeError::Map`]
-    /// for a map naming an input past [`MOST_CHANNELS`] or one input for
-    /// two stream channels. Not known here: the inputs another feed takes.
+    /// for a map naming an input past 256 (no card has more a side today)
+    /// or one input for two stream channels. Not known here: the inputs
+    /// another feed takes, or whether an input is past the card's own most.
     pub fn check(&self) -> Result<(), BridgeError> {
-        feed_map(&self.map, MOST_CHANNELS).map(drop)
+        feed_map(&self.map, MOST_ANY_CARD).map(drop)
     }
 }
 
 /// The card's (inputs, outputs) to ask for so that a feed's `map` fits a
 /// card of `card` now: none when it fits already. The inputs grow to the
 /// highest the map names, the outputs are kept; nothing shrinks. An input
-/// past the most the card can have is [`BridgeError::Map`], with
-/// [`MOST_CHANNELS`].
+/// past the most a side the card can have, `most`, is
+/// [`BridgeError::Map`].
 pub(crate) fn grow_for_feed(
     card: (usize, usize),
     map: &[Option<u16>],
+    most: usize,
 ) -> Result<Option<(u32, u32)>, BridgeError> {
-    let map = feed_map(map, MOST_CHANNELS)?;
+    let map = feed_map(map, most)?;
     let wants = map
         .iter()
         .filter(|&&input| input != NO_INPUT)
         .map(|&input| input as usize + 1)
         .max()
         .unwrap_or(0);
-    Ok(grown(card, (wants, 0)))
+    Ok(grown(card, (wants, 0), most))
 }
 
 /// The card's (inputs, outputs) to ask for so that send `name` of
 /// `outputs` fits a card of `card` now: none when it fits already. The
 /// outputs grow to the highest it names, plus one; the inputs are kept;
 /// nothing shrinks. Outputs [`send_outputs`] refuses on a card of the
-/// most channels ([`MOST_CHANNELS`]) are [`BridgeError::Map`].
+/// most channels a side it can have, `most`, are [`BridgeError::Map`].
 pub(crate) fn grow_for_send(
     card: (usize, usize),
     name: &str,
     outputs: &[u16],
+    most: usize,
 ) -> Result<Option<(u32, u32)>, BridgeError> {
-    let outputs = send_outputs(name, outputs, MOST_CHANNELS)?;
+    let outputs = send_outputs(name, outputs, most)?;
     let wants = outputs.iter().map(|&output| output as usize + 1).max();
-    Ok(grown(card, (0, wants.unwrap_or(0))))
+    Ok(grown(card, (0, wants.unwrap_or(0)), most))
 }
 
-/// The counts a card of `card` takes to hold `wants`, if it does not.
-fn grown(card: (usize, usize), wants: (usize, usize)) -> Option<(u32, u32)> {
+/// The counts a card of `card`, at most `most` a side, takes to hold
+/// `wants`, if it does not.
+fn grown(card: (usize, usize), wants: (usize, usize), most: usize) -> Option<(u32, u32)> {
     if wants.0 <= card.0 && wants.1 <= card.1 {
         return None;
     }
     // The card has at least 2 each way.
-    let side = |now: usize, wants: usize| now.max(wants).clamp(2, MOST_CHANNELS) as u32;
+    let side = |now: usize, wants: usize| now.max(wants).max(2).min(most) as u32;
     Some((side(card.0, wants.0), side(card.1, wants.1)))
 }
 
@@ -778,7 +805,7 @@ mod tests {
             send.check(),
             Err(BridgeError::Spec("send \"Desk\" has port 0".into()))
         );
-        let past = SendSpec::new("Desk", vec![0, MOST_CHANNELS as u16]);
+        let past = SendSpec::new("Desk", vec![0, MOST_ANY_CARD as u16]);
         assert_eq!(
             past.check(),
             Err(BridgeError::Map(
@@ -793,7 +820,7 @@ mod tests {
                 "the map puts stream channels 1 and 2 both on input 4".into()
             ))
         );
-        let past = FeedSpec::new("Stage", vec![Some(MOST_CHANNELS as u16)]);
+        let past = FeedSpec::new("Stage", vec![Some(MOST_ANY_CARD as u16)]);
         assert_eq!(
             past.check(),
             Err(BridgeError::Map(
@@ -822,7 +849,7 @@ mod tests {
             ))
         );
         assert!(matches!(
-            grow_for_feed((2, 2), &[Some(30), Some(30)]),
+            grow_for_feed((2, 2), &[Some(30), Some(30)], 256),
             Err(BridgeError::Map(_))
         ));
         assert_eq!(
@@ -836,33 +863,84 @@ mod tests {
     #[test]
     fn the_card_grows_for_what_is_added_never_shrinks_and_not_past_256() {
         // A feed: the inputs up to the highest it names, the outputs kept.
-        assert_eq!(grow_for_feed((16, 8), &[Some(3), None]), Ok(None));
-        assert_eq!(grow_for_feed((16, 8), &[Some(15)]), Ok(None));
-        assert_eq!(grow_for_feed((16, 8), &[None, Some(16)]), Ok(Some((17, 8))));
-        assert_eq!(grow_for_feed((2, 2), &[Some(255)]), Ok(Some((256, 2))));
-        assert_eq!(grow_for_feed((16, 8), &[None, None]), Ok(None));
+        assert_eq!(grow_for_feed((16, 8), &[Some(3), None], 256), Ok(None));
+        assert_eq!(grow_for_feed((16, 8), &[Some(15)], 256), Ok(None));
         assert_eq!(
-            grow_for_feed((16, 8), &[Some(0), Some(256)]),
+            grow_for_feed((16, 8), &[None, Some(16)], 256),
+            Ok(Some((17, 8)))
+        );
+        assert_eq!(grow_for_feed((2, 2), &[Some(255)], 256), Ok(Some((256, 2))));
+        assert_eq!(grow_for_feed((16, 8), &[None, None], 256), Ok(None));
+        assert_eq!(
+            grow_for_feed((16, 8), &[Some(0), Some(256)], 256),
             Err(BridgeError::Map(
                 "the map names input 257 of a card with 256".into()
             ))
         );
         // A send: the outputs up to the highest it names, the inputs kept.
-        assert_eq!(grow_for_send((16, 8), "S", &[6, 7]), Ok(None));
-        assert_eq!(grow_for_send((16, 8), "S", &[8, 9]), Ok(Some((16, 10))));
-        assert_eq!(grow_for_send((4, 2), "S", &[254, 255]), Ok(Some((4, 256))));
-        // Any outputs, in any order: the highest counts.
-        assert_eq!(grow_for_send((16, 8), "S", &[0, 9]), Ok(Some((16, 10))));
-        assert_eq!(grow_for_send((16, 8), "S", &[9, 8]), Ok(Some((16, 10))));
+        assert_eq!(grow_for_send((16, 8), "S", &[6, 7], 256), Ok(None));
         assert_eq!(
-            grow_for_send((16, 8), "S", &[255, 256]),
+            grow_for_send((16, 8), "S", &[8, 9], 256),
+            Ok(Some((16, 10)))
+        );
+        assert_eq!(
+            grow_for_send((4, 2), "S", &[254, 255], 256),
+            Ok(Some((4, 256)))
+        );
+        // Any outputs, in any order: the highest counts.
+        assert_eq!(
+            grow_for_send((16, 8), "S", &[0, 9], 256),
+            Ok(Some((16, 10)))
+        );
+        assert_eq!(
+            grow_for_send((16, 8), "S", &[9, 8], 256),
+            Ok(Some((16, 10)))
+        );
+        assert_eq!(
+            grow_for_send((16, 8), "S", &[255, 256], 256),
             Err(BridgeError::Map(
                 "send \"S\" names card output 257 of a card with 256".into()
             ))
         );
         assert_eq!(
-            grow_for_send((16, 8), "S", &[]),
+            grow_for_send((16, 8), "S", &[], 256),
             Err(BridgeError::Map("send \"S\" names no card outputs".into()))
+        );
+    }
+
+    #[test]
+    fn the_card_grows_no_further_than_its_own_most() {
+        assert_eq!(grow_for_feed((2, 2), &[Some(7)], 8), Ok(Some((8, 2))));
+        assert_eq!(
+            grow_for_feed((2, 2), &[Some(8)], 8),
+            Err(BridgeError::Map(
+                "the map names input 9 of a card with 8".into()
+            ))
+        );
+        assert_eq!(grow_for_send((2, 2), "S", &[7], 8), Ok(Some((2, 8))));
+        assert_eq!(
+            grow_for_send((2, 2), "S", &[8], 8),
+            Err(BridgeError::Map(
+                "send \"S\" names card output 9 of a card with 8".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn an_owner_or_a_size_refused_is_said_in_words() {
+        let owned = |pid| BridgeError::Owned { pid }.to_string();
+        assert_eq!(
+            owned(Some(4242)),
+            "another program (pid 4242) owns the card"
+        );
+        assert_eq!(owned(None), "another program owns the card");
+        assert_eq!(
+            BridgeError::TooManyChannels {
+                asked: 300,
+                most: 256
+            }
+            .to_string(),
+            "300 channels a side asked: the card has at most 256"
         );
     }
 

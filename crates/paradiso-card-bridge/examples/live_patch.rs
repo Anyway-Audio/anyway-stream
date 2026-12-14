@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Adds and removes streams on a running [`Bridge`] while audio runs.
+//! Adds and removes streams on a running [`MacBridge`] while audio runs.
 //!
 //!     live_patch --interface ADDR [--domain N] [--seconds N] [--grow-at N]
 //!
@@ -59,8 +59,8 @@ mod mac {
     use paradiso::proto::sdp::StreamInfo;
     use paradiso_card::Card;
     use paradiso_card_bridge::{
-        Bridge, BridgeConfig, BridgeState, Capacity, ClockPolicy, ClockState, Event, FeedId,
-        FeedSpec, FeedState, SendId, SendSpec, Told,
+        BridgeConfig, BridgeState, Capacity, ClockPolicy, ClockState, Event, FeedId, FeedSpec,
+        FeedState, MacBridge, SendId, SendSpec, Told,
     };
 
     struct Args {
@@ -136,7 +136,7 @@ mod mac {
     }
 
     struct Run {
-        bridge: Bridge,
+        bridge: MacBridge,
         start: Instant,
         sends: Vec<(&'static str, SendId)>,
         loops: Vec<Looped>,
@@ -544,7 +544,7 @@ mod mac {
         longest_gap: Duration,
     }
 
-    fn watch_grow(bridge: &Bridge, done: &AtomicBool, asked: Instant, pid: u32) -> Seen {
+    fn watch_grow(bridge: &MacBridge, done: &AtomicBool, asked: Instant, pid: u32) -> Seen {
         let mut seen = Seen::default();
         let mut last = Instant::now();
         while !done.load(Ordering::Relaxed) {
@@ -639,7 +639,7 @@ mod mac {
 
     pub fn run() -> Result<(), String> {
         let args = args()?;
-        let mut owned = Bridge::own().map_err(|e| e.to_string())?;
+        let mut owned = MacBridge::own().map_err(|e| e.to_string())?;
         let (inputs, outputs) = owned.channels();
         if inputs < 4 || outputs < 4 {
             let want = (inputs.max(4) as u32, outputs.max(4) as u32);

@@ -80,7 +80,9 @@ impl LatePtp {
 /// zero timestamp is at most about 1.25 periods (0.43 s) old while no
 /// program has IO started and about 2.25 periods (0.77 s) while one has IO
 /// started but Core Audio is not asking: this is never true of it while it
-/// runs.
+/// runs. (The Mac's card reads its health by it; other systems' cards say
+/// whether they are idle their own way.)
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn card_idle(zero_ticks: u64, now_ticks: u64, ticks_per_second: f64) -> bool {
     zero_ticks == 0 || now_ticks.saturating_sub(zero_ticks) as f64 > ticks_per_second
 }
@@ -318,8 +320,8 @@ pub(crate) enum AfterStale {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Stopped {
-    /// Another program (this pid) took the card.
-    Busy(u32),
+    /// Another program took the card: this process, where the card knew it.
+    Busy(Option<u32>),
     /// The card was resized below what the feeds and sends need.
     #[non_exhaustive]
     Resized {
@@ -332,7 +334,9 @@ pub enum Stopped {
     /// its real-time thread panicked); the card is released.
     Failed,
     /// The card was attached again with more channels on a side than the
-    /// bridge was started for.
+    /// bridge was started for. (A card already that wide when the bridge
+    /// starts is refused at start: `Owned::start` gives
+    /// [`BridgeError::Card`](crate::BridgeError::Card).)
     #[non_exhaustive]
     TooWide {
         /// The card's (inputs, outputs) now.
@@ -362,8 +366,7 @@ pub(crate) fn after_reattach(reattached: Reattached, needs: (u32, u32), most: us
             now: (inputs, outputs),
             needs,
         }),
-        // A card that cannot name the process says 0, which no program is.
-        Reattached::Busy(pid) => AfterStale::Stop(Stopped::Busy(pid.unwrap_or(0))),
+        Reattached::Busy(pid) => AfterStale::Stop(Stopped::Busy(pid)),
         Reattached::Unavailable => AfterStale::TryAgain,
     }
 }
@@ -695,10 +698,11 @@ mod tests {
     #[test]
     fn a_card_taken_by_another_program_stops_the_bridge_and_one_away_is_tried_again() {
         let after = after_reattach(Reattached::Busy(Some(4242)), (2, 2), 256);
-        assert_eq!(after, AfterStale::Stop(Stopped::Busy(4242)));
-        // A card that cannot name the process stops the bridge all the same.
+        assert_eq!(after, AfterStale::Stop(Stopped::Busy(Some(4242))));
+        // A card that cannot name the process stops the bridge all the same,
+        // naming none.
         let after = after_reattach(Reattached::Busy(None), (2, 2), 256);
-        assert_eq!(after, AfterStale::Stop(Stopped::Busy(0)));
+        assert_eq!(after, AfterStale::Stop(Stopped::Busy(None)));
         assert_eq!(
             after_reattach(Reattached::Unavailable, (2, 2), 256),
             AfterStale::TryAgain

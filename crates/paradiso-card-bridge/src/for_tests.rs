@@ -166,13 +166,18 @@ impl Stopped {
 
 impl BridgeError {
     /// [`BridgeError::Owned`].
-    pub fn owned(pid: u32) -> BridgeError {
+    pub fn owned(pid: Option<u32>) -> BridgeError {
         BridgeError::Owned { pid }
     }
 
     /// [`BridgeError::ResizeTimedOut`].
     pub fn resize_timed_out(asked: (u32, u32), grow: bool) -> BridgeError {
         BridgeError::ResizeTimedOut { asked, grow }
+    }
+
+    /// [`BridgeError::TooManyChannels`].
+    pub fn too_many_channels(asked: usize, most: usize) -> BridgeError {
+        BridgeError::TooManyChannels { asked, most }
     }
 
     /// [`BridgeError::Stopped`].

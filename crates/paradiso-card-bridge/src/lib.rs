@@ -2,14 +2,17 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The bridge between the Paradiso sound card for macOS and AES67 streams:
-//! a host program puts streams from the network on the card's inputs and
-//! sends the card's outputs as streams, with the card following the
-//! network's clock.
+//! The bridge between a sound card and AES67 streams: a host program puts
+//! streams from the network on the card's inputs and sends the card's
+//! outputs as streams, with the card following the network's clock. The
+//! card is a system's, through [`CardHost`] (its owner side) and
+//! [`line::CardIo`] (its real-time side); on macOS the crate has the
+//! Paradiso sound card, [`MacCard`], driven by [`MacBridge`].
 //!
 //! What a host does, in order:
 //!
-//! 1. Owns the card: [`Bridge::own`] gives an [`Owned`] card, which it may
+//! 1. Owns the card: [`Bridge::own`] (on macOS [`MacBridge::own`]) gives
+//!    an [`Owned`] card, which it may
 //!    size ([`Owned::set_channels`]) and name ([`Owned::set_names`]) first.
 //! 2. Starts the bridge with a [`BridgeConfig`] ([`Owned::start`]): the
 //!    interface, the [`ClockPolicy`], and the room ([`Capacity`]) for the
@@ -33,11 +36,11 @@
 //!
 //! use paradiso_card_bridge::paradiso::browse::{Browser, Lookup};
 //! use paradiso_card_bridge::{
-//!     Bridge, BridgeConfig, Capacity, ClockPolicy, Event, FeedSpec, SendSpec,
+//!     BridgeConfig, Capacity, ClockPolicy, Event, FeedSpec, MacBridge, SendSpec,
 //! };
 //!
 //! let interface = Ipv4Addr::new(192, 0, 2, 10);
-//! let mut owned = Bridge::own()?;
+//! let mut owned = MacBridge::own()?;
 //! owned.set_channels(8, 8)?;
 //! let policy = ClockPolicy::ptp_or_mac(None);
 //! let bridge = owned.start(BridgeConfig::new(interface, policy, Capacity::new(4, 4)))?;
@@ -74,9 +77,9 @@
 //! # fn main() {}
 //! ```
 //!
-//! The card is macOS only, and so are [`Bridge`] and [`Owned`]; the rest
-//! is built on every system. The trait a card is driven through,
-//! [`line::CardIo`], is public for the cards of other systems.
+//! [`Bridge`] and [`Owned`] are built on every system, for any card that
+//! implements [`CardHost`]; the Mac's card ([`MacCard`], and the names
+//! [`MacBridge`] and [`MacOwned`]) is macOS only.
 //!
 //! The types of the `paradiso` library this crate's own types carry are
 //! re-exported here ([`StreamInfo`], [`ClockStatus`], [`Why`]), and so is
@@ -99,38 +102,36 @@
 
 #![warn(missing_docs)]
 
-#[cfg(target_os = "macos")]
 mod bridge;
-// Everything below but `mac` is built on every system, for the cards of
-// other systems to come; until then only the macOS bridge uses most of it,
-// so elsewhere what it alone uses is not warned of as unused. These allows
-// must go when a card of another system uses these modules (the bridge made
-// generic over the card): from then on, dead code there is dead.
 #[cfg(any(test, feature = "test-support"))]
 mod for_tests;
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod host;
 pub mod line;
 #[cfg(target_os = "macos")]
 mod mac;
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod main_thread;
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod rt;
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod rules;
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod state;
 
-#[cfg(target_os = "macos")]
 pub use bridge::{Bridge, Owned};
+pub use host::{CardError, CardHost, OwnError};
+#[cfg(target_os = "macos")]
+pub use mac::MacCard;
 pub use main_thread::Told;
 pub use rt::{least_delay, Capacity};
 pub use rules::{noisy, CardClock, SettleWhy, Silence, Stopped, CARD_RATE, NOISY_JITTER_NS};
 pub use state::{
     BridgeConfig, BridgeError, BridgeState, BridgeThread, ClockPolicy, ClockState, Event, FeedId,
-    FeedSpec, FeedState, SendId, SendSpec, SendState, LONG_SETTLE_NS, MOST_CHANNELS,
-    NO_CLOCK_FOR_SENDS,
+    FeedSpec, FeedState, SendId, SendSpec, SendState, LONG_SETTLE_NS, NO_CLOCK_FOR_SENDS,
 };
+
+/// The bridge on the Paradiso sound card for macOS.
+#[cfg(target_os = "macos")]
+pub type MacBridge = Bridge<MacCard>;
+/// The Paradiso sound card for macOS, owned and not yet bridged.
+#[cfg(target_os = "macos")]
+pub type MacOwned = Owned<MacCard>;
 
 /// The `paradiso` library this crate is built on, at the version it pins:
 /// for the types inside the re-exported ones below, and for its browser.

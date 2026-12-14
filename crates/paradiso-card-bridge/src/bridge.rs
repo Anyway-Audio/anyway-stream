@@ -3,7 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! [`Bridge`]: the handle a long-lived host uses to drive the card's bridge
-//! to the network, with feeds and sends added and removed while audio runs.
+//! to the network, with feeds and sends added and removed while audio runs,
+//! on any system's card ([`CardHost`]).
 //!
 //! [`Bridge::own`] owns the card (an [`Owned`] card can be sized and
 //! named first); [`Owned::start`] starts the PTP service its
@@ -25,17 +26,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use paradiso::clock::{ClockModel, ClockSource};
-use paradiso::net::{self, local_now_ns};
-use paradiso::ordinary_clock::ClockStatus;
-use paradiso::proto::ptp::ClockIdentity;
-use paradiso::proto::sdp::StreamInfo;
-use paradiso::ptp_service::{PtpOptions, PtpService};
-use paradiso::receive_session::{ReceiveOptions, ReceiveSession};
-use paradiso::send_session::{SendConfig, SendSession};
-use paradiso_card::{control, AttachError, Card};
-
-use crate::mac::{self, timebase, RtCard};
+use crate::host::CardHost;
+use crate::line::CardIo;
 use crate::main_thread::{
     lock_wait, ptp_to_start, start_clock, wait_for_lock, Main, Network, Session, Waited,
 };
@@ -47,8 +39,16 @@ use crate::rules::{settle_why, CardClock, SettleTimer, Stopped};
 use crate::state::{
     clock_state, grow_for_feed, grow_for_send, holds_needs, send_outputs, BridgeConfig,
     BridgeError, BridgeState, BridgeThread, ClockPolicy, Event, FeedId, FeedSpec, FeedState,
-    SendId, SendSpec, SendState, MOST_CHANNELS,
+    SendId, SendSpec, SendState,
 };
+use paradiso::clock::{ClockModel, ClockSource};
+use paradiso::net::{self, local_now_ns};
+use paradiso::ordinary_clock::ClockStatus;
+use paradiso::proto::ptp::ClockIdentity;
+use paradiso::proto::sdp::StreamInfo;
+use paradiso::ptp_service::{PtpOptions, PtpService};
+use paradiso::receive_session::{ReceiveOptions, ReceiveSession};
+use paradiso::send_session::{SendConfig, SendSession};
 
 /// How often the main thread makes a pass.
 const PASS_NS: i64 = 50_000_000;
@@ -64,19 +64,21 @@ const ASK_WAIT: Duration = if cfg!(test) {
     Duration::from_secs(5)
 };
 
-/// Opens one send of the card's outputs (checked: [`send_outputs`]), in
-/// the order `spec.outputs` names them, on `model`, under `ptp` if given;
-/// gives it and its description. The list of outputs it carries is
-/// allocated here, off the real-time thread, and dropped off it.
+/// Opens one send of the card's outputs (checked: [`send_outputs`], on a
+/// card of `most` outputs), in the order `spec.outputs` names them, on
+/// `model`, under `ptp` if given; gives it and its description. The list
+/// of outputs it carries is allocated here, off the real-time thread, and
+/// dropped off it.
 pub(crate) fn open_send(
     interface: Ipv4Addr,
     domain: u8,
     ptp: Option<Arc<PtpService>>,
     spec: &SendSpec,
     model: ClockModel,
+    most: usize,
 ) -> Result<(SendSlot, StreamInfo), String> {
-    let outputs = send_outputs(&spec.name, &spec.outputs, MOST_CHANNELS)
-        .map_err(|error| error.to_string())?;
+    let outputs =
+        send_outputs(&spec.name, &spec.outputs, most).map_err(|error| error.to_string())?;
     let channels = outputs.len();
     let mut config = SendConfig::new(spec.name.clone(), channels as u16);
     config.destination = spec.destination;
@@ -90,12 +92,14 @@ pub(crate) fn open_send(
 }
 
 /// The network as the bridge's main thread uses it: the PTP service if
-/// there is one, and the descriptions the host gave.
+/// there is one, the descriptions the host gave, and the most outputs the
+/// card can have (its [`CardHost::most_channels`]).
 struct HostNet {
     interface: Ipv4Addr,
     domain: u8,
     ptp: Option<Arc<PtpService>>,
     described: Vec<Option<StreamInfo>>,
+    most_channels: usize,
 }
 
 impl Network for HostNet {
@@ -165,7 +169,14 @@ impl Network for HostNet {
         model: ClockModel,
     ) -> Result<(SendSlot, StreamInfo), String> {
         let ptp = self.ptp.clone().filter(|_| with_ptp);
-        open_send(self.interface, self.domain, ptp, spec, model)
+        open_send(
+            self.interface,
+            self.domain,
+            ptp,
+            spec,
+            model,
+            self.most_channels,
+        )
     }
 }
 
@@ -178,8 +189,12 @@ enum Request {
     AddSend(SendSpec, Sender<Result<SendId, BridgeError>>),
     RemoveSend(SendId, Sender<Result<(), BridgeError>>),
     SetChannels((u32, u32), Sender<Result<(), BridgeError>>),
+    SetNames(Names, Names, Sender<Result<(), BridgeError>>),
     Stop,
 }
+
+/// Channel names as a host gives them: (channel from 1, name).
+type Names = Vec<(u32, String)>;
 
 /// What the main thread publishes for the host.
 #[derive(Default)]
@@ -196,7 +211,9 @@ fn lock(published: &Mutex<Published>) -> MutexGuard<'_, Published> {
     published.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn lock_engine(engine: &EngineThread) -> MutexGuard<'_, Option<JoinHandle<Engine<RtCard>>>> {
+fn lock_engine<C: CardIo>(
+    engine: &EngineThread<C>,
+) -> MutexGuard<'_, Option<JoinHandle<Engine<C>>>> {
     engine.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -220,17 +237,24 @@ fn record_failure(published: &mut Published, thread: BridgeThread) {
     published.failed.get_or_insert(thread);
 }
 
-/// The bridge between the Paradiso sound card and the network, driven by a
-/// host. Dropping it stops it, as [`Bridge::stop`] does. Once it has
-/// stopped by itself, or a thread of it failed, every request
-/// returns [`BridgeError::Stopped`] with what stopped it.
-pub struct Bridge {
+/// The bridge between a sound card (`H`: on macOS the Paradiso sound card,
+/// [`MacBridge`](crate::MacBridge)) and the network, driven by a host.
+/// Dropping it stops it, as [`Bridge::stop`] does. Once it has stopped by
+/// itself, or a thread of it failed, every request returns
+/// [`BridgeError::Stopped`] with what stopped it.
+///
+/// Once started, the card's owner side (`H`) is held by the bridge's main
+/// thread, which answers resizes and renames, and its real-time side
+/// (`H::Io`) by the real-time thread. On stop (by the host, by itself, or
+/// on a panic of either thread) the sends are withdrawn and the real-time
+/// side dropped first, then `H`.
+pub struct Bridge<H: CardHost> {
     requests: Sender<Request>,
     published: Arc<Mutex<Published>>,
     shared: Arc<Shared>,
     /// The real-time thread, until the main thread (or, if that failed,
     /// [`Bridge::stop`]) has joined it.
-    engine: EngineThread,
+    engine: EngineThread<H::Io>,
     main: Option<JoinHandle<Result<(), BridgeError>>>,
     /// The PTP service, if there is one: for [`Bridge::ptp_status`].
     ptp: Option<Arc<PtpService>>,
@@ -238,13 +262,15 @@ pub struct Bridge {
 }
 
 /// The real-time thread's handle, where both the main thread and the
-/// host's [`Bridge`] can reach it.
-type EngineThread = Arc<Mutex<Option<JoinHandle<Engine<RtCard>>>>>;
+/// host's [`Bridge`] can reach it: it hands back the engine of card side
+/// `C`.
+type EngineThread<C> = Arc<Mutex<Option<JoinHandle<Engine<C>>>>>;
 
 /// Stops the real-time thread if it is still there and joins it: it drops
-/// the sends (withdrawing them) and hands back the engine, which releases
-/// the card as it drops. Whether there was a thread and it had failed.
-fn stop_engine(shared: &Shared, engine: &EngineThread) -> bool {
+/// the sends (withdrawing them) and hands back the engine, which drops the
+/// card's real-time side here. (A real-time thread that panicked dropped
+/// them as it unwound.) Whether there was a thread and it had failed.
+fn stop_engine<C: CardIo>(shared: &Shared, engine: &EngineThread<C>) -> bool {
     shared.stop.store(true, Ordering::Relaxed);
     let thread = lock_engine(engine).take();
     match thread.map(JoinHandle::join) {
@@ -257,72 +283,66 @@ fn stop_engine(shared: &Shared, engine: &EngineThread) -> bool {
     }
 }
 
-/// The Paradiso sound card, owned and not yet bridged: it can be sized
-/// and named before [`Owned::start`]. Its heartbeat is kept up by each of
-/// its calls; a holder that pauses between them for more than a second
-/// calls [`Owned::beat`] (another program may take a card whose owner is
-/// silent for 2 s). Dropping it releases the card.
-pub struct Owned {
-    card: Card,
+/// A sound card, owned and not yet bridged: it can be sized and named
+/// before [`Owned::start`]. Its heartbeat (for a card whose claim can go
+/// stale, [`CardHost::beat`]) is kept up by each of its calls; a holder
+/// that pauses between them for more than a second calls [`Owned::beat`]
+/// (another program may take the Mac's card when its owner is silent for
+/// 2 s). Dropping it releases the card.
+pub struct Owned<H: CardHost> {
+    host: H,
 }
 
-impl Owned {
+impl<H: CardHost> Owned<H> {
     /// Keeps the card's heartbeat up.
     pub fn beat(&self) {
-        self.card.publish_clock(1.0);
+        self.host.beat();
     }
 
     /// The card's (inputs, outputs).
     pub fn channels(&self) -> (usize, usize) {
         self.beat();
-        Card::channels(&self.card)
+        self.host.channels()
     }
 
-    /// Sizes the card, waiting (up to 5 s, the heartbeat kept up) for the
-    /// change to land: [`BridgeError::ResizeTimedOut`] if it did not,
-    /// [`BridgeError::Card`] if Core Audio refused it.
+    /// Sizes the card, waiting for the change to land (for as long as the
+    /// card allows: the Mac's card 5 s, the heartbeat kept up):
+    /// [`BridgeError::Card`] if the card refused it or did not take it in
+    /// time, in its words; [`BridgeError::TooManyChannels`] past the most
+    /// a side it can have, before it is asked.
     pub fn set_channels(&mut self, inputs: u32, outputs: u32) -> Result<(), BridgeError> {
+        within_most((inputs, outputs), self.host.most_channels())?;
         let want = (inputs as usize, outputs as usize);
         if self.channels() == want {
             return Ok(());
         }
-        control::set_channels(inputs, outputs).map_err(|e| BridgeError::Card(e.to_string()))?;
-        let give_up = local_now_ns() + RESIZE_NS;
-        while local_now_ns() < give_up {
-            // It does nothing until the card is ours again.
-            self.beat();
-            std::thread::sleep(Duration::from_millis(100));
-            match self.card.reattach() {
-                Ok(()) if Card::channels(&self.card) == want => return Ok(()),
-                Ok(()) => {}
-                Err(error @ AttachError::Busy { .. }) => return Err(attach_error(error)),
-                Err(_) => {}
-            }
-        }
-        Err(BridgeError::ResizeTimedOut {
-            asked: (inputs, outputs),
-            grow: false,
-        })
+        self.host.set_channels(want.0, want.1)?;
+        Ok(())
     }
 
-    /// Names the card's channels (from 1; an empty name clears one).
+    /// Names the card's channels (from 1; an empty name clears one). The
+    /// card is given the names from channel 1 to the highest named on each
+    /// side, so a channel below that one and not named here loses its
+    /// name. A channel of 0 or past the most a side the card can have is
+    /// [`BridgeError::Card`], before it is asked.
     pub fn set_names(
-        &self,
+        &mut self,
         inputs: &[(u32, String)],
         outputs: &[(u32, String)],
     ) -> Result<(), BridgeError> {
+        let (inputs, outputs) = name_lists(inputs, outputs, self.host.most_channels())?;
         self.beat();
-        let named = control::set_names(inputs, outputs);
+        let named = self.host.set_names(&inputs, &outputs);
         self.beat();
-        named.map_err(|e| BridgeError::Card(e.to_string()))
+        Ok(named?)
     }
 
     /// Clears every channel's name.
-    pub fn clear_names(&self) -> Result<(), BridgeError> {
+    pub fn clear_names(&mut self) -> Result<(), BridgeError> {
         self.beat();
-        let cleared = control::clear_names();
+        let cleared = self.host.clear_names();
         self.beat();
-        cleared.map_err(|e| BridgeError::Card(e.to_string()))
+        Ok(cleared?)
     }
 
     /// Settles the card's clock as `config.policy` says (waiting for a PTP
@@ -333,7 +353,7 @@ impl Owned {
     /// starts the bridge's threads, with room for `config.capacity`. No
     /// feed or send yet. [`Owned::start_watching`] with a wait never given
     /// up.
-    pub fn start(self, config: BridgeConfig) -> Result<Bridge, BridgeError> {
+    pub fn start(self, config: BridgeConfig) -> Result<Bridge<H>, BridgeError> {
         self.start_watching(config, || true)
     }
 
@@ -347,20 +367,22 @@ impl Owned {
         self,
         config: BridgeConfig,
         watch: impl FnMut() -> bool,
-    ) -> Result<Bridge, BridgeError> {
-        let card = self.card;
-        card.publish_clock(1.0);
+    ) -> Result<Bridge<H>, BridgeError> {
+        let mut host = self.host;
+        host.beat();
         let (ptp, ptp_error) = start_ptp(&config)?;
-        card.publish_clock(1.0);
+        host.beat();
+        let most = host.most_channels();
         let net = HostNet {
             interface: config.interface,
             domain: config.domain,
             ptp: ptp.clone(),
             described: Vec::new(),
+            most_channels: most,
         };
         let pause = || {
             std::thread::sleep(Duration::from_millis(100));
-            card.publish_clock(1.0);
+            host.beat();
         };
         let locked = match lock_wait(config.policy, config.lock_wait_secs) {
             Some(seconds) => match wait_for_lock(&net, seconds, local_now_ns, pause, watch) {
@@ -379,28 +401,20 @@ impl Owned {
             }
             _ => (Clock::None, None),
         };
-        card.publish_clock(1.0);
+        host.beat();
 
-        timebase();
+        let io = host.io()?;
         let capacity = config.capacity;
-        let channels = Card::channels(&card);
+        let channels = io.channels();
         let shared = Arc::new(Shared::new(capacity));
         shared.set_channels(channels);
-        let engine = Engine::new(
-            RtCard::new(card),
-            engine_clock,
-            capacity,
-            shared.clone(),
-            mac::MOST_CHANNELS,
-        )
-        .map_err(|_| {
-            BridgeError::Card(format!(
-                "the card has {} in, {} out, more than the {} a side the bridge handles",
-                channels.0,
-                channels.1,
-                mac::MOST_CHANNELS
-            ))
-        })?;
+        let engine =
+            Engine::new(io, engine_clock, capacity, shared.clone(), most).map_err(|_| {
+                BridgeError::Card(format!(
+                    "the card has {} in, {} out, more than the {most} a side the bridge handles",
+                    channels.0, channels.1
+                ))
+            })?;
         let (commands_room, back_room) = queue_sizes(capacity);
         let (to_engine, commands) = sync_channel(commands_room);
         let (back, returned) = sync_channel(back_room);
@@ -433,6 +447,7 @@ impl Owned {
         let (requests, from_host) = mpsc::channel();
         let thread = MainThread {
             main,
+            host,
             shared: shared.clone(),
             returned,
             requests: from_host,
@@ -442,44 +457,93 @@ impl Owned {
             reattaches: 0,
             engine: engine.clone(),
         };
+        // Handed over once the thread is there, so that a thread that could
+        // not start leaves it here, to be dropped after the real-time side.
+        let (hand_over, handed) = sync_channel::<MainThread<H>>(1);
         let main = std::thread::Builder::new()
             .name("paradiso-card-main".into())
-            .spawn(move || thread.run());
-        let main = match main {
-            Ok(main) => main,
-            Err(error) => {
-                stop_engine(&shared, &engine);
-                return Err(BridgeError::Spawn(error.to_string()));
-            }
+            .spawn(move || handed.recv().map_or(Ok(()), MainThread::run));
+        let refused = match main {
+            Ok(main) => match hand_over.send(thread) {
+                Ok(()) => {
+                    return Ok(Bridge {
+                        requests,
+                        published,
+                        shared,
+                        engine,
+                        main: Some(main),
+                        ptp,
+                        started_on: clock,
+                    })
+                }
+                Err(mpsc::SendError(thread)) => (thread, "it ended at once".to_string()),
+            },
+            Err(error) => (thread, error.to_string()),
         };
-        Ok(Bridge {
-            requests,
-            published,
-            shared,
-            engine,
-            main: Some(main),
-            ptp,
-            started_on: clock,
-        })
+        let (thread, error) = refused;
+        stop_engine(&shared, &engine);
+        drop(thread);
+        Err(BridgeError::Spawn(error))
     }
 }
 
-impl Bridge {
-    /// Owns the card, to size and name it before [`Owned::start`]:
-    /// [`BridgeError::NotInstalled`], or [`BridgeError::Owned`] with the
-    /// pid of the program that owns it.
-    pub fn own() -> Result<Owned, BridgeError> {
-        if !control::installed() {
-            return Err(BridgeError::NotInstalled);
+/// [`BridgeError::TooManyChannels`] for a size `asked` (inputs, outputs)
+/// with a side past `most`: `asked` the larger side.
+fn within_most(asked: (u32, u32), most: usize) -> Result<(), BridgeError> {
+    let larger = asked.0.max(asked.1) as usize;
+    if larger > most {
+        return Err(BridgeError::TooManyChannels {
+            asked: larger,
+            most,
+        });
+    }
+    Ok(())
+}
+
+/// Names as a host gives them, (channel from 1, name) on each side, as a
+/// card takes them ([`CardHost::set_names`]): a list from channel 1 to
+/// the highest named, a channel not named there given an empty name (the
+/// last name given a channel twice is its). A channel of 0 or past `most`
+/// is [`BridgeError::Card`].
+fn name_lists(
+    inputs: &[(u32, String)],
+    outputs: &[(u32, String)],
+    most: usize,
+) -> Result<(Vec<String>, Vec<String>), BridgeError> {
+    let list = |named: &[(u32, String)]| {
+        let mut list = Vec::new();
+        for (channel, name) in named {
+            let at = *channel as usize;
+            if at == 0 || at > most {
+                return Err(BridgeError::Card(format!(
+                    "channel {channel}: channels run from 1 to {most}"
+                )));
+            }
+            if list.len() < at {
+                list.resize(at, String::new());
+            }
+            list[at - 1] = name.clone();
         }
-        let card = Card::own().map_err(attach_error)?;
-        card.publish_clock(1.0);
-        Ok(Owned { card })
+        Ok(list)
+    };
+    Ok((list(inputs)?, list(outputs)?))
+}
+
+impl<H: CardHost> Bridge<H> {
+    /// Owns the card, to size and name it before [`Owned::start`]:
+    /// [`BridgeError::NotInstalled`] where there is no such card,
+    /// [`BridgeError::Owned`] with the pid of the program that owns it
+    /// (where the card knows it), or [`BridgeError::Card`] in the card's
+    /// words ([`OwnError`](crate::OwnError)).
+    pub fn own() -> Result<Owned<H>, BridgeError> {
+        let host = H::own()?;
+        host.beat();
+        Ok(Owned { host })
     }
 
     /// Owns the card and starts the bridge on it: [`Bridge::own`], then
     /// [`Owned::start`].
-    pub fn start(config: BridgeConfig) -> Result<Bridge, BridgeError> {
+    pub fn start(config: BridgeConfig) -> Result<Bridge<H>, BridgeError> {
         Bridge::own()?.start(config)
     }
 
@@ -529,7 +593,7 @@ impl Bridge {
     /// outputs kept), and the feeds and sends carry on once it is attached
     /// again. [`BridgeError::Full`] past the capacity, and
     /// [`BridgeError::Map`] for an input past the most the card can have
-    /// (256). One feed an input: a map naming a card input another feed
+    /// ([`CardHost::most_channels`]; the Mac's card: 256). One feed an input: a map naming a card input another feed
     /// (running or waiting for its stream) already names is refused with
     /// [`BridgeError::Map`], naming both feeds and the first input they
     /// share; remove that feed first. A channel not heard (`None`) clashes
@@ -576,7 +640,7 @@ impl Bridge {
     /// [`Bridge::add_feed`]. [`BridgeError::Full`] past the capacity,
     /// [`BridgeError::Map`] for outputs that are none, more than a stream
     /// has channels, one named twice or past the most the card can have
-    /// (256), [`BridgeError::Spec`] for a send refused as given (a name
+    /// ([`CardHost::most_channels`]), [`BridgeError::Spec`] for a send refused as given (a name
     /// that is empty, too long or holds a control character, a port of 0, a
     /// session id of 0 or past 32 bits, a destination that is not multicast,
     /// or the same stream as a send the bridge has: the same name, group and
@@ -642,7 +706,9 @@ impl Bridge {
 
     /// Sizes the card, waiting (up to 5 s) for the change to land
     /// ([`BridgeError::ResizeTimedOut`] if it did not, [`BridgeError::Card`]
-    /// if Core Audio refused it). [`BridgeError::TooSmall`] below what the
+    /// if the card refused it). [`BridgeError::TooManyChannels`] past the
+    /// most a side the card can have, before it is asked.
+    /// [`BridgeError::TooSmall`] below what the
     /// feeds and sends need, and the card is left as it is. (A card resized
     /// below them by another program stops the bridge:
     /// [`Stopped::Resized`].) [`BridgeError::Stopped`] once the bridge has
@@ -655,17 +721,19 @@ impl Bridge {
         self.ask(|answer| Request::SetChannels((inputs, outputs), answer))
     }
 
-    /// Names the card's channels (from 1; an empty name clears one).
-    /// [`BridgeError::Stopped`] once the bridge has stopped, before anything
-    /// is asked of the card.
+    /// Names the card's channels as [`Owned::set_names`] does (from 1; an
+    /// empty name clears one). [`BridgeError::Stopped`] once the bridge has
+    /// stopped, before anything is asked of the card. The main thread
+    /// carries it out; a card that a rename makes stale is attached again
+    /// as after a resize (a short break, told once: [`Event::CardStale`]).
     pub fn set_names(
         &self,
         inputs: &[(u32, String)],
         outputs: &[(u32, String)],
     ) -> Result<(), BridgeError> {
         self.running()?;
-        on_card(|| control::set_names(inputs, outputs))
-            .map_err(|e| BridgeError::Card(e.to_string()))
+        let (inputs, outputs) = (inputs.to_vec(), outputs.to_vec());
+        self.ask(|answer| Request::SetNames(inputs, outputs, answer))
     }
 
     /// [`BridgeError::Stopped`], with what stopped it where known, once
@@ -712,26 +780,9 @@ impl Bridge {
     }
 }
 
-impl Drop for Bridge {
+impl<H: CardHost> Drop for Bridge<H> {
     fn drop(&mut self) {
         let _ = self.end();
-    }
-}
-
-/// Asks Core Audio's controls of the card for `call`. (In this crate's
-/// tests no call reaches the card: one panics, on the thread that made it.)
-fn on_card<T>(call: impl FnOnce() -> T) -> T {
-    if cfg!(test) {
-        panic!("a test asked the card");
-    }
-    call()
-}
-
-fn attach_error(error: AttachError) -> BridgeError {
-    match error {
-        AttachError::NotInstalled => BridgeError::NotInstalled,
-        AttachError::Busy { pid } => BridgeError::Owned { pid },
-        error => BridgeError::Card(error.to_string()),
     }
 }
 
@@ -762,13 +813,13 @@ fn start_ptp(
 /// engine drops), and records [`Stopped::Failed`] with its event, so that
 /// a host polling the state or the events learns of it. The receives are
 /// left as the main thread's own state drops after it.
-struct Failsafe {
+struct Failsafe<C: CardIo> {
     shared: Arc<Shared>,
-    engine: EngineThread,
+    engine: EngineThread<C>,
     published: Arc<Mutex<Published>>,
 }
 
-impl Drop for Failsafe {
+impl<C: CardIo> Drop for Failsafe<C> {
     fn drop(&mut self) {
         if !std::thread::panicking() {
             return;
@@ -778,9 +829,12 @@ impl Drop for Failsafe {
     }
 }
 
-/// The bridge's main thread (on a network of the tests' own there).
-struct MainThread<N: Network = HostNet> {
+/// The bridge's main thread (on a network of the tests' own there), with
+/// the card's owner side, `host`: dropped with it, after the real-time
+/// side ([`MainThread::finish`], or [`Failsafe`] on a panic).
+struct MainThread<H: CardHost, N: Network = HostNet> {
     main: Main<N>,
+    host: H,
     shared: Arc<Shared>,
     returned: Receiver<Returned<N::Send>>,
     requests: Receiver<Request>,
@@ -790,14 +844,16 @@ struct MainThread<N: Network = HostNet> {
     stale_told: bool,
     /// The reattaches told.
     reattaches: u64,
-    engine: EngineThread,
+    engine: EngineThread<H::Io>,
 }
 
-impl<N: Network> MainThread<N> {
+impl<H: CardHost, N: Network> MainThread<H, N> {
     /// Passes every 50 ms, the host's requests between them, until told
     /// to stop (or the host is gone, or the real-time thread ended); then
     /// stops the real-time thread, lets go of the old sends, leaves the
-    /// streams and releases the card. A panic does the same ([`Failsafe`]).
+    /// streams and releases the card. A panic does the same ([`Failsafe`]:
+    /// a local, so it stops the real-time thread before `self`, holding
+    /// `host`, drops).
     fn run(mut self) -> Result<(), BridgeError> {
         let _failsafe = Failsafe {
             shared: self.shared.clone(),
@@ -862,8 +918,7 @@ impl<N: Network> MainThread<N> {
         let Some((inputs, outputs)) = to else {
             return Ok(());
         };
-        on_card(|| control::set_channels(inputs, outputs))
-            .map_err(|e| BridgeError::Card(e.to_string()))?;
+        self.host.set_channels(inputs as usize, outputs as usize)?;
         let give_up = local_now_ns() + RESIZE_NS;
         loop {
             let (now_in, now_out) = self.shared.channels();
@@ -890,21 +945,14 @@ impl<N: Network> MainThread<N> {
     /// 5 s, passes going on) until the real-time thread has attached it
     /// again with exactly those.
     fn set_channels(&mut self, asked: (u32, u32)) -> Result<(), BridgeError> {
-        // Stopped by the real-time thread (the card taken or resized), not
-        // yet seen by a pass: the card is not asked.
-        if let Some(why) = self.shared.stopped() {
-            return Err(BridgeError::Stopped {
-                why: Some(why),
-                failed: lock(&self.published).failed,
-            });
-        }
+        self.not_stopped()?;
+        within_most(asked, self.host.most_channels())?;
         let want = (asked.0 as usize, asked.1 as usize);
         if self.shared.channels() == want {
             return Ok(());
         }
         holds_needs(asked, self.main.needs())?;
-        on_card(|| control::set_channels(asked.0, asked.1))
-            .map_err(|e| BridgeError::Card(e.to_string()))?;
+        self.host.set_channels(want.0, want.1)?;
         let give_up = local_now_ns() + RESIZE_NS;
         loop {
             if self.shared.channels() == want {
@@ -921,11 +969,38 @@ impl<N: Network> MainThread<N> {
         }
     }
 
+    /// Stopped by the real-time thread (the card taken or resized), not
+    /// yet seen by a pass: [`BridgeError::Stopped`], and the card is not
+    /// asked.
+    fn not_stopped(&self) -> Result<(), BridgeError> {
+        match self.shared.stopped() {
+            Some(why) => Err(BridgeError::Stopped {
+                why: Some(why),
+                failed: lock(&self.published).failed,
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// A host's rename of the card's channels ([`Bridge::set_names`]). A
+    /// card it makes stale is attached again by the real-time thread, as
+    /// after any change, and the passes tell it once.
+    fn set_names(
+        &mut self,
+        inputs: &[(u32, String)],
+        outputs: &[(u32, String)],
+    ) -> Result<(), BridgeError> {
+        self.not_stopped()?;
+        let (inputs, outputs) = name_lists(inputs, outputs, self.host.most_channels())?;
+        Ok(self.host.set_names(&inputs, &outputs)?)
+    }
+
     /// A host's feed, the card grown for it first if it must.
     fn add_feed(&mut self, spec: FeedSpec) -> Result<FeedId, BridgeError> {
         self.main.room_for_feed()?;
         self.main.inputs_free(&spec.name, &spec.map)?;
-        let to = grow_for_feed(self.shared.channels(), &spec.map)?;
+        let most = self.host.most_channels();
+        let to = grow_for_feed(self.shared.channels(), &spec.map, most)?;
         self.grow(to)?;
         let result = self.main.add_feed(spec);
         self.shared.set_needs(self.main.needs());
@@ -937,7 +1012,8 @@ impl<N: Network> MainThread<N> {
         self.main.room_for_send()?;
         // Refused as given before the card is grown for it.
         self.main.send_acceptable(&spec)?;
-        let to = grow_for_send(self.shared.channels(), &spec.name, &spec.outputs)?;
+        let most = self.host.most_channels();
+        let to = grow_for_send(self.shared.channels(), &spec.name, &spec.outputs, most)?;
         self.grow(to)?;
         let result = self.main.add_send(spec);
         self.shared.set_needs(self.main.needs());
@@ -977,6 +1053,10 @@ impl<N: Network> MainThread<N> {
             }
             Request::SetChannels(asked, answer) => {
                 let result = self.set_channels(asked);
+                self.reply(answer, result);
+            }
+            Request::SetNames(inputs, outputs, answer) => {
+                let result = self.set_names(&inputs, &outputs);
                 self.reply(answer, result);
             }
             Request::Stop => {}
@@ -1119,8 +1199,9 @@ impl<N: Network> MainThread<N> {
 
     fn finish(mut self) -> Result<(), BridgeError> {
         // Stop the real-time thread (it drops the sends, withdrawing their
-        // announcements, and the card is released as its engine drops),
-        // then leave the streams.
+        // announcements, and the card's real-time side drops with its
+        // engine), then leave the streams; the owner side, `host`, drops
+        // last, with `self`.
         let failed = stop_engine(&self.shared, &self.engine);
         // A send that has sent a packet has announced itself; its count is
         // set to 0 when it takes over.
@@ -1153,9 +1234,130 @@ mod tests {
     use paradiso::proto::sdp::RefClock;
     use paradiso::receiver::ReceiverStats;
 
-    use crate::line::InputFeed;
+    use std::cell::RefCell;
+
+    use crate::host::{CardError, OwnError};
+    use crate::line::{InputFeed, Reattach, Reattached, Stale};
     use crate::main_thread::{Prime, Session, Superseded};
     use crate::rt::{Capacity, ToEngine};
+
+    /// What a test's card was asked, in order.
+    type Asked = Arc<Mutex<Vec<String>>>;
+
+    /// A card in memory (the public fake comes later): `most` channels a
+    /// side, a size that lands at once, and what it was asked; one that
+    /// `panics` takes no request (as the Mac's card in tests).
+    struct TestHost {
+        channels: (usize, usize),
+        most: usize,
+        panics: bool,
+        asked: Asked,
+    }
+
+    impl TestHost {
+        fn ask(&mut self, what: String) -> Result<(), CardError> {
+            assert!(!self.panics, "a test asked the card: {what}");
+            self.asked.lock().unwrap().push(what);
+            Ok(())
+        }
+    }
+
+    /// A card of `channels`, at most `most` a side, that takes requests;
+    /// and what it was asked.
+    fn test_host(channels: (usize, usize), most: usize) -> (TestHost, Asked) {
+        let asked = Asked::default();
+        let host = TestHost {
+            channels,
+            most,
+            panics: false,
+            asked: asked.clone(),
+        };
+        (host, asked)
+    }
+
+    /// A card of 16 in and 16 out that panics if it is asked anything.
+    fn panicking_host() -> TestHost {
+        let (mut host, _) = test_host((16, 16), 256);
+        host.panics = true;
+        host
+    }
+
+    thread_local! {
+        /// What the next `TestHost::own` on this thread gives.
+        static NEXT_OWN: RefCell<Option<Result<TestHost, OwnError>>> = const { RefCell::new(None) };
+    }
+
+    impl CardHost for TestHost {
+        type Io = TestIo;
+
+        fn own() -> Result<TestHost, OwnError> {
+            NEXT_OWN
+                .with(|next| next.borrow_mut().take())
+                .expect("the test says what owning gives")
+        }
+        fn channels(&self) -> (usize, usize) {
+            self.channels
+        }
+        fn most_channels(&self) -> usize {
+            self.most
+        }
+        fn set_channels(&mut self, inputs: usize, outputs: usize) -> Result<(), CardError> {
+            self.ask(format!("size {inputs} {outputs}"))?;
+            self.channels = (inputs, outputs);
+            Ok(())
+        }
+        fn set_names(&mut self, inputs: &[String], outputs: &[String]) -> Result<(), CardError> {
+            self.ask(format!("names {inputs:?} {outputs:?}"))
+        }
+        fn clear_names(&mut self) -> Result<(), CardError> {
+            self.ask("clear".into())
+        }
+        fn io(&mut self) -> Result<TestIo, CardError> {
+            Ok(TestIo {
+                channels: self.channels,
+            })
+        }
+    }
+
+    /// The real-time side of a [`TestHost`]: never driven in these tests.
+    struct TestIo {
+        channels: (usize, usize),
+    }
+
+    impl CardIo for TestIo {
+        fn channels(&self) -> (usize, usize) {
+            self.channels
+        }
+        fn input_lead(&self) -> u32 {
+            144
+        }
+        fn output_lag(&self) -> u32 {
+            48
+        }
+        fn frame_at(&self, _: i64) -> f64 {
+            0.0
+        }
+        fn publish_line(&self, _: i64, _: f64, _: f64) {}
+        fn write_input(&self, _: u64, _: &[f32]) -> Result<(), Stale> {
+            Ok(())
+        }
+        fn read_output(&self, _: u64, out: &mut [f32]) -> Result<usize, Stale> {
+            out.fill(0.0);
+            Ok(0)
+        }
+    }
+
+    impl Reattach for TestIo {
+        fn reattach(&mut self) -> Reattached {
+            Reattached::Counts(self.channels.0, self.channels.1)
+        }
+    }
+
+    /// The card the next `Bridge::own` on this thread owns, or why not.
+    fn owning(answer: Result<TestHost, OwnError>) -> Result<Owned<TestHost>, BridgeError> {
+        NEXT_OWN.with(|next| *next.borrow_mut() = Some(answer));
+        Bridge::<TestHost>::own()
+    }
 
     /// A send that is never opened.
     struct NoSend;
@@ -1280,8 +1482,8 @@ mod tests {
     /// (none is started: `shared.stop` shows it was told to stop). Its main
     /// thread ends after its first pass, as it does once the real-time
     /// thread has ended.
-    fn bridge_on(net: PanicNet) -> Bridge {
-        bridge_with(net, false)
+    fn bridge_on(net: PanicNet) -> Bridge<TestHost> {
+        bridge_with(net, panicking_host(), false)
     }
 
     /// A bridge whose main thread runs on `net` until stopped, with a
@@ -1289,17 +1491,17 @@ mod tests {
     /// has no engine to hand back, so it ends by unwinding, quietly (no
     /// panic message): the bridge takes that for a real-time thread that
     /// failed, so a test does not look at what `stop` returns.
-    fn running_bridge_on(net: PanicNet) -> Bridge {
-        bridge_with(net, true)
+    fn running_bridge_on(net: PanicNet) -> Bridge<TestHost> {
+        bridge_with(net, panicking_host(), true)
     }
 
-    fn bridge_with(net: PanicNet, live: bool) -> Bridge {
-        let (thread, requests) = main_thread_on(net);
+    fn bridge_with(net: PanicNet, host: TestHost, live: bool) -> Bridge<TestHost> {
+        let (thread, requests) = main_thread_on(net, host);
         let shared = thread.shared.clone();
         let published = thread.published.clone();
         let stand_in = live.then(|| {
             let shared = shared.clone();
-            std::thread::spawn(move || -> Engine<RtCard> {
+            std::thread::spawn(move || -> Engine<TestIo> {
                 while !shared.stop.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(1));
                 }
@@ -1320,13 +1522,16 @@ mod tests {
         }
     }
 
-    /// A main thread on `net`, not started, with no real-time thread, a
-    /// card of 16 in and 16 out and room for 2 feeds and 2 sends; and the
-    /// way to ask it.
-    fn main_thread_on(net: PanicNet) -> (MainThread<PanicNet>, Sender<Request>) {
+    /// A main thread on `net` and `host`, not started, with no real-time
+    /// thread, the card's channels as `host` has them and room for 2 feeds
+    /// and 2 sends; and the way to ask it.
+    fn main_thread_on(
+        net: PanicNet,
+        host: TestHost,
+    ) -> (MainThread<TestHost, PanicNet>, Sender<Request>) {
         let capacity = Capacity { feeds: 2, sends: 2 };
         let shared = Arc::new(Shared::new(capacity));
-        shared.set_channels((16, 16));
+        shared.set_channels(host.channels);
         let (to_engine, _commands) = sync_channel::<ToEngine<NoSend>>(8);
         let (_back, returned) = sync_channel(8);
         let mut main = Main::new(
@@ -1341,6 +1546,7 @@ mod tests {
         let (requests, from_host) = mpsc::channel();
         let thread = MainThread {
             main,
+            host,
             shared,
             returned,
             requests: from_host,
@@ -1355,15 +1561,14 @@ mod tests {
 
     #[test]
     fn a_resize_asked_once_the_card_stopped_the_bridge_is_refused_without_the_card() {
-        let (mut thread, _requests) = main_thread_on(quiet_net());
-        thread.shared.note_stopped(Stopped::Busy(4242));
-        assert_eq!(
-            thread.set_channels((8, 8)),
-            Err(BridgeError::Stopped {
-                why: Some(Stopped::Busy(4242)),
-                failed: None,
-            })
-        );
+        let (mut thread, _requests) = main_thread_on(quiet_net(), panicking_host());
+        thread.shared.note_stopped(Stopped::Busy(Some(4242)));
+        let stopped = Err(BridgeError::Stopped {
+            why: Some(Stopped::Busy(Some(4242))),
+            failed: None,
+        });
+        assert_eq!(thread.set_channels((8, 8)), stopped);
+        assert_eq!(thread.set_names(&[(1, "L".into())], &[]), stopped);
     }
 
     #[test]
@@ -1381,7 +1586,7 @@ mod tests {
         };
         let (requests, from_host) = mpsc::channel::<Request>();
         drop(from_host);
-        let bridge = Bridge {
+        let bridge = Bridge::<TestHost> {
             requests,
             published: Arc::new(Mutex::new(Published::default())),
             shared: Arc::new(Shared::new(Capacity::default())),
@@ -1448,7 +1653,7 @@ mod tests {
             describe_panics: false,
         };
         let bridge = bridge_on(net);
-        lock(&bridge.published).state.stopped = Some(Stopped::Busy(4242));
+        lock(&bridge.published).state.stopped = Some(Stopped::Busy(Some(4242)));
         // With no real-time thread the main thread ends after its first
         // pass, as it does once the real-time thread has stopped by itself.
         let give_up = local_now_ns() + 2_000_000_000;
@@ -1458,7 +1663,7 @@ mod tests {
         assert_eq!(
             bridge.remove_feed(FeedId(0)),
             Err(BridgeError::Stopped {
-                why: Some(Stopped::Busy(4242)),
+                why: Some(Stopped::Busy(Some(4242))),
                 failed: None,
             })
         );
@@ -1474,9 +1679,9 @@ mod tests {
             describe_panics: false,
         };
         let bridge = bridge_on(net);
-        lock(&bridge.published).state.stopped = Some(Stopped::Busy(4242));
+        lock(&bridge.published).state.stopped = Some(Stopped::Busy(Some(4242)));
         let stopped = Err(BridgeError::Stopped {
-            why: Some(Stopped::Busy(4242)),
+            why: Some(Stopped::Busy(Some(4242))),
             failed: None,
         });
         assert_eq!(bridge.set_channels(8, 8), stopped);
@@ -1565,5 +1770,79 @@ mod tests {
         assert_eq!(bridge.add_feed(feed), Err(failed.clone()));
         assert_eq!(bridge.remove_feed(FeedId(0)), Err(failed.clone()));
         assert_eq!(bridge.stop(), Err(failed));
+    }
+
+    #[test]
+    fn a_card_that_cannot_be_owned_says_why_in_the_bridges_words() {
+        let refused = |why| owning(Err(why)).err();
+        assert_eq!(refused(OwnError::Missing), Some(BridgeError::NotInstalled));
+        assert_eq!(
+            refused(OwnError::Owned { pid: None }),
+            Some(BridgeError::Owned { pid: None })
+        );
+        assert_eq!(
+            refused(OwnError::Owned { pid: Some(4242) }),
+            Some(BridgeError::Owned { pid: Some(4242) })
+        );
+        assert_eq!(
+            refused(OwnError::Other("no sound server".into())),
+            Some(BridgeError::Card("no sound server".into()))
+        );
+        let (host, asked) = test_host((4, 4), 8);
+        let owned = owning(Ok(host)).unwrap();
+        assert_eq!(owned.channels(), (4, 4));
+        assert!(asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_size_past_the_cards_most_is_refused_before_the_card_is_asked() {
+        let (host, asked) = test_host((4, 4), 8);
+        let mut owned = owning(Ok(host)).unwrap();
+        let too_many = |asked| Err(BridgeError::TooManyChannels { asked, most: 8 });
+        assert_eq!(owned.set_channels(9, 2), too_many(9));
+        assert_eq!(owned.set_channels(2, 300), too_many(300));
+        assert!(asked.lock().unwrap().is_empty());
+        assert_eq!(owned.set_channels(8, 8), Ok(()));
+        assert_eq!(*asked.lock().unwrap(), ["size 8 8"]);
+
+        // Once started, the main thread refuses it the same way.
+        let (host, asked) = test_host((4, 4), 8);
+        let bridge = bridge_with(quiet_net(), host, true);
+        assert_eq!(bridge.set_channels(16, 2), too_many(16));
+        assert_eq!(bridge.set_channels(2, 9), too_many(9));
+        assert!(asked.lock().unwrap().is_empty());
+        assert_eq!(bridge.state().stopped, None);
+    }
+
+    #[test]
+    fn names_reach_the_card_as_lists_from_channel_1() {
+        let (host, asked) = test_host((4, 4), 8);
+        let mut owned = owning(Ok(host)).unwrap();
+        let names = [(3, "R".to_string()), (1, "L".to_string())];
+        assert_eq!(owned.clear_names(), Ok(()));
+        assert_eq!(owned.set_names(&names, &[(2, "B".into())]), Ok(()));
+        assert_eq!(owned.set_names(&[], &[]), Ok(()));
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["clear", r#"names ["L", "", "R"] ["", "B"]"#, "names [] []"]
+        );
+        // A channel the card cannot have is refused before it is asked.
+        let past = Err(BridgeError::Card(
+            "channel 9: channels run from 1 to 8".into(),
+        ));
+        assert_eq!(owned.set_names(&[(9, "X".into())], &[]), past);
+        let none = Err(BridgeError::Card(
+            "channel 0: channels run from 1 to 8".into(),
+        ));
+        assert_eq!(owned.set_names(&[], &[(0, "X".into())]), none);
+        assert_eq!(asked.lock().unwrap().len(), 3);
+
+        // Once started, the main thread names them, the same way.
+        let (host, asked) = test_host((4, 4), 8);
+        let bridge = bridge_with(quiet_net(), host, true);
+        assert_eq!(bridge.set_names(&[], &[(2, "B".into())]), Ok(()));
+        assert_eq!(bridge.set_names(&[(9, "X".into())], &[]), past);
+        assert_eq!(*asked.lock().unwrap(), [r#"names [] ["", "B"]"#]);
+        assert_eq!(bridge.state().stopped, None);
     }
 }

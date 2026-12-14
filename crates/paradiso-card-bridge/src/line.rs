@@ -94,7 +94,11 @@ impl CardHealth {
 /// scheduling, by the engine's thread, and may block.
 pub trait Reattach {
     /// Attaches again; gives the counts, or why not. Tried again every
-    /// 100 ms while it answers [`Reattached::Unavailable`].
+    /// 100 ms while it answers [`Reattached::Unavailable`]. The counts a
+    /// reattach gives ([`Reattached::Counts`]) must be what
+    /// [`CardIo::channels`] gives from then on: the engine sizes what it
+    /// writes and reads by them, and the bridge waits for them after a
+    /// resize.
     fn reattach(&mut self) -> Reattached;
 }
 

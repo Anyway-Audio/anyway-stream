@@ -315,7 +315,9 @@ pub(crate) struct Shared {
     /// Why the real-time thread stopped by itself: 0 it did not, 1 busy,
     /// 2 resized, 3 failed, 4 too wide.
     pub(crate) stopped: AtomicU8,
-    pub(crate) stopped_pid: AtomicU32,
+    /// The pid of the program that took the card, plus one; 0 when the
+    /// card did not know it.
+    pub(crate) stopped_pid: AtomicU64,
     /// (inputs << 32 | outputs) of a card resized under the command, or
     /// attached again too wide.
     pub(crate) stopped_counts: AtomicU64,
@@ -356,7 +358,7 @@ impl Shared {
             realtime_refused: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             stopped: AtomicU8::new(0),
-            stopped_pid: AtomicU32::new(0),
+            stopped_pid: AtomicU64::new(0),
             stopped_counts: AtomicU64::new(0),
             stopped_needs: AtomicU64::new(0),
             stopped_most: AtomicU64::new(0),
@@ -398,7 +400,10 @@ impl Shared {
     /// Why the real-time thread stopped by itself, if it did.
     pub(crate) fn stopped(&self) -> Option<Stopped> {
         match self.stopped.load(Ordering::Acquire) {
-            1 => Some(Stopped::Busy(self.stopped_pid.load(Ordering::Relaxed))),
+            1 => {
+                let pid = self.stopped_pid.load(Ordering::Relaxed);
+                Some(Stopped::Busy(pid.checked_sub(1).map(|pid| pid as u32)))
+            }
             2 => {
                 let counts = self.stopped_counts.load(Ordering::Relaxed);
                 let needs = self.stopped_needs.load(Ordering::Relaxed);
@@ -422,6 +427,7 @@ impl Shared {
     pub(crate) fn note_stopped(&self, stopped: Stopped) {
         match stopped {
             Stopped::Busy(pid) => {
+                let pid = pid.map_or(0, |pid| pid as u64 + 1);
                 self.stopped_pid.store(pid, Ordering::Relaxed);
                 self.stopped.store(1, Ordering::Release);
             }
@@ -494,9 +500,11 @@ pub(crate) struct Engine<C: CardIo, S = SendSlot> {
 
 impl<C: CardIo, S> Engine<C, S> {
     /// The engine of `card`, a side of which has at most `most_channels`
-    /// channels: its buffers are sized for that many. A card with more on
-    /// a side now is refused ([`Stopped::TooWide`]): the engine never
-    /// writes or reads narrower than the card.
+    /// channels (the card's [`CardHost::most_channels`](crate::CardHost::most_channels)):
+    /// its buffers are sized for that many. A card with more on a side is
+    /// refused here, at start ([`Stopped::TooWide`]), as it is when it is
+    /// attached again that wide later: the engine never writes or reads
+    /// narrower than the card.
     pub(crate) fn new(
         card: C,
         clock: Clock,
@@ -2350,7 +2358,7 @@ mod tests {
         // A feed onto inputs 7 and 8 needs a card of 8 inputs: the card
         // grows (its outputs kept), and goes stale under the thread.
         let map = [Some(6), Some(7)];
-        let grown = crate::state::grow_for_feed((6, 4), &map);
+        let grown = crate::state::grow_for_feed((6, 4), &map, 256);
         assert_eq!(grown, Ok(Some((8, 4))));
         bench.engine.card.resize(8, 4);
         assert_eq!(run_reattaching(&mut bench, 1, &mut [&mut a], &model), None);
@@ -3273,6 +3281,15 @@ mod tests {
             }
             let gaps = p.tick_gaps();
             assert!(!gaps.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_card_taken_is_told_with_its_owner_where_the_card_knew_it() {
+        for pid in [Some(4242), Some(0), None] {
+            let shared = Shared::new(Capacity::default());
+            shared.note_stopped(Stopped::Busy(pid));
+            assert_eq!(shared.stopped(), Some(Stopped::Busy(pid)));
         }
     }
 }

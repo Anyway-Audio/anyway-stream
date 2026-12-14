@@ -141,9 +141,10 @@ pub fn silence_words(silence: &Silence) -> String {
 /// Why the command stopped while running, in words for the terminal.
 pub fn stopped_words(stopped: &Stopped) -> String {
     match stopped {
-        Stopped::Busy(pid) => {
+        Stopped::Busy(Some(pid)) => {
             format!("Another program (process {pid}) took the Paradiso sound card; stopped.")
         }
+        Stopped::Busy(None) => "Another program took the Paradiso sound card; stopped.".into(),
         Stopped::Resized { now, needs, .. } => format!(
             "The Paradiso sound card was resized under this command to {} in, {} out; \
              the mapping needs at least {} in, {} out. Stopped.",
@@ -751,7 +752,12 @@ mod tests {
 
     #[test]
     fn a_card_taken_by_another_program_stops_the_command_and_one_away_is_tried_again() {
-        assert!(stopped_words(&Stopped::Busy(4242)).contains("4242"));
+        assert!(stopped_words(&Stopped::Busy(Some(4242))).contains("4242"));
+        // A card that cannot name the process: none named.
+        assert_eq!(
+            stopped_words(&Stopped::Busy(None)),
+            "Another program took the Paradiso sound card; stopped."
+        );
     }
 
     fn card(clock: ClockLine) -> CardLine {

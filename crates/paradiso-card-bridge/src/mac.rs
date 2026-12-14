@@ -2,22 +2,156 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The Paradiso sound card on macOS as the engine drives it ([`RtCard`]),
-//! the Mach host clock it is timed in, and the Mach thread policy the
-//! real-time thread leaves real time by. macOS only.
+//! The Paradiso sound card on macOS: its owner side ([`MacCard`]), its
+//! real-time side as the engine drives it ([`RtCard`]), the Mach host clock
+//! it is timed in, and the Mach thread policy the real-time thread leaves
+//! real time by. macOS only.
 
 use std::cell::Cell;
 use std::sync::OnceLock;
+use std::time::Duration;
 
+use paradiso::net::local_now_ns;
 use paradiso_card::{
-    AttachError, Card, CardTime, ClockTarget, Reconfigured, DEFAULT_INPUT_LEAD, DEFAULT_OUTPUT_LAG,
+    control, AttachError, Card, CardTime, ClockTarget, Reconfigured, DEFAULT_INPUT_LEAD,
+    DEFAULT_OUTPUT_LAG,
 };
 
+use crate::host::{CardError, CardHost, OwnError};
 use crate::line::{CardHealth, CardIo, Reattach, Reattached, Stale};
 use crate::rules::card_idle;
 
-/// The most channels the Mac's card has, each way.
-pub(crate) const MOST_CHANNELS: usize = 256;
+/// The most channels the Mac's card has, each way (the driver's own
+/// limit, `paradiso_card_layout::MAX_CHANNELS`).
+const MOST_CHANNELS: usize = 256;
+
+/// How long the card may take to change its size before start.
+const RESIZE_NS: i64 = 5_000_000_000;
+
+/// The Paradiso sound card for macOS, owned by this process: the
+/// [`CardHost`] of [`MacBridge`](crate::MacBridge).
+///
+/// It holds the card (the shared memory, which is the claim) until
+/// [`CardHost::io`] hands it to the real-time side; from then on its
+/// resizes and renames go to Core Audio's controls of the card and return
+/// once Core Audio took them, and the real-time side keeps the claim alive.
+/// Its heartbeat ([`CardHost::beat`]) is the card's: another program may
+/// take a card whose owner is silent for 2 s.
+pub struct MacCard {
+    /// The card, until handed to the real-time side.
+    card: Option<Card>,
+    /// The card's (inputs, outputs) when it was handed over.
+    handed: (usize, usize),
+}
+
+/// Asks the card for `call`. (In this crate's tests no call reaches the
+/// card: one panics, on the thread that made it.)
+fn on_card<T>(call: impl FnOnce() -> T) -> T {
+    if cfg!(test) {
+        panic!("a test asked the card");
+    }
+    call()
+}
+
+fn card_error(error: impl std::fmt::Display) -> CardError {
+    CardError(error.to_string())
+}
+
+impl MacCard {
+    /// Waits (up to 5 s, the heartbeat kept up) for `card`, which was
+    /// asked for `want`, to be attached again with it.
+    fn wait_for_size(card: &mut Card, want: (usize, usize)) -> Result<(), CardError> {
+        let give_up = local_now_ns() + RESIZE_NS;
+        while local_now_ns() < give_up {
+            // It does nothing until the card is ours again.
+            card.publish_clock(1.0);
+            std::thread::sleep(Duration::from_millis(100));
+            match card.reattach() {
+                Ok(()) if Card::channels(card) == want => return Ok(()),
+                Ok(()) => {}
+                Err(error @ AttachError::Busy { .. }) => return Err(card_error(error)),
+                Err(_) => {}
+            }
+        }
+        Err(CardError(format!(
+            "the card did not take {} in, {} out within 5 s",
+            want.0, want.1
+        )))
+    }
+}
+
+impl CardHost for MacCard {
+    type Io = RtCard;
+
+    /// [`OwnError::Missing`] when the driver is not installed.
+    fn own() -> Result<MacCard, OwnError> {
+        on_card(|| {
+            if !control::installed() {
+                return Err(OwnError::Missing);
+            }
+            let card = Card::own().map_err(|error| match error {
+                AttachError::NotInstalled => OwnError::Missing,
+                AttachError::Busy { pid } => OwnError::Owned { pid: Some(pid) },
+                error => OwnError::Other(error.to_string()),
+            })?;
+            Ok(MacCard {
+                card: Some(card),
+                handed: (0, 0),
+            })
+        })
+    }
+
+    /// After [`CardHost::io`]: the channels it had then.
+    fn channels(&self) -> (usize, usize) {
+        self.card.as_ref().map_or(self.handed, Card::channels)
+    }
+
+    fn most_channels(&self) -> usize {
+        MOST_CHANNELS
+    }
+
+    /// Before start it waits up to 5 s for the card to come back with the
+    /// size; a card another program took meanwhile is refused in the
+    /// card's words.
+    fn set_channels(&mut self, inputs: usize, outputs: usize) -> Result<(), CardError> {
+        on_card(|| control::set_channels(inputs as u32, outputs as u32)).map_err(card_error)?;
+        match &mut self.card {
+            Some(card) => MacCard::wait_for_size(card, (inputs, outputs)),
+            None => Ok(()),
+        }
+    }
+
+    /// Names apply at once and leave the card as it is (not stale).
+    fn set_names(&mut self, inputs: &[String], outputs: &[String]) -> Result<(), CardError> {
+        let numbered =
+            |names: &[String]| -> Vec<(u32, String)> { (1..).zip(names.iter().cloned()).collect() };
+        let (inputs, outputs) = (numbered(inputs), numbered(outputs));
+        on_card(|| control::set_names(&inputs, &outputs)).map_err(card_error)
+    }
+
+    fn clear_names(&mut self) -> Result<(), CardError> {
+        on_card(control::clear_names).map_err(card_error)
+    }
+
+    /// Publishes the card's clock as its owner's heartbeat, while it holds
+    /// the card.
+    fn beat(&self) {
+        if let Some(card) = &self.card {
+            card.publish_clock(1.0);
+        }
+    }
+
+    fn io(&mut self) -> Result<RtCard, CardError> {
+        let card = self
+            .card
+            .take()
+            .ok_or_else(|| CardError("the card was handed over already".into()))?;
+        self.handed = Card::channels(&card);
+        // Read once, on this thread, before the real-time thread starts.
+        timebase();
+        Ok(RtCard::new(card))
+    }
+}
 
 /// The Mach timebase (numerator, denominator: ns = ticks * numer / denom),
 /// read once on the main thread before the real-time thread starts.
@@ -63,7 +197,7 @@ fn ns_to_ticks(ns: i64, (numer, denom): (u32, u32)) -> u64 {
 /// writing it rather than spin; a read that gave up is taken as the last
 /// good one, whose line the card runs on until the next. (A give-up read
 /// as all zeros would put the card at frame 0 and unlock the line.)
-pub(crate) struct RtCard {
+pub struct RtCard {
     card: Card,
     last: Cell<CardTime>,
     /// Host ticks a second, from the timebase.
