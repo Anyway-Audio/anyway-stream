@@ -53,14 +53,18 @@ pub fn local_now_ns() -> i64 {
 }
 
 /// This machine's monotonic clock, in nanoseconds since first use: on
-/// systems other than Linux and macOS (`std::time::Instant`).
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// systems other than Linux, macOS and Windows (`std::time::Instant`).
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn local_now_ns() -> i64 {
     use std::sync::OnceLock;
     use std::time::Instant;
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_nanos() as i64
 }
+
+// Windows: unbiased interrupt time, which stops while the machine sleeps.
+#[cfg(windows)]
+pub use crate::windows::clock::local_now_ns;
 
 /// The system clock expressed on the PTP timescale. Only as good as the
 /// system clock; for use when no PTP master is present.
@@ -88,6 +92,10 @@ pub fn sleep_until(deadline_ns: i64) {
     static LONGEST_NAP: OnceLock<Option<i64>> = OnceLock::new();
     let longest = *LONGEST_NAP.get_or_init(|| longest_nap_ns(sleep_states()));
     sleep_in_naps(deadline_ns, longest, local_now_ns, |ns| {
+        // Windows: one high-resolution waitable timer per thread.
+        #[cfg(windows)]
+        crate::windows::timer::sleep_ns(ns as u64);
+        #[cfg(not(windows))]
         std::thread::sleep(Duration::from_nanos(ns as u64))
     });
 }
@@ -1221,7 +1229,11 @@ mod tests {
             self.interface(name, entries);
             let device = self.0.join(name).join("device");
             std::fs::create_dir_all(&device).unwrap();
-            std::os::unix::fs::symlink(
+            #[cfg(unix)]
+            use std::os::unix::fs::symlink;
+            #[cfg(windows)]
+            use std::os::windows::fs::symlink_dir as symlink;
+            symlink(
                 format!("../../../../bus/drivers/{driver}"),
                 device.join("driver"),
             )
@@ -1251,6 +1263,7 @@ mod tests {
     /// `Wired` only on evidence: an Ethernet-type device on a bus, not a
     /// tether, or devices built only on such.
     #[test]
+    #[cfg_attr(not(unix), ignore = "a fake sysfs; Windows links need a privilege")]
     fn each_kind_of_device_reads_as_it_is() {
         use LinkKind::{Unknown, Wired, Wireless};
         let sysfs = FakeSysfs::new("kinds");
@@ -1379,6 +1392,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(unix), ignore = "a fake sysfs; Windows links need a privilege")]
     fn lower_devices_in_a_loop_or_too_deep_are_unknown() {
         let sysfs = FakeSysfs::new("deep");
         sysfs
@@ -1407,7 +1421,8 @@ mod tests {
         let group = Ipv4Addr::new(239, 255, 77, 78);
         let receiver = open_receiver(group, 0, Ipv4Addr::LOCALHOST, false).unwrap();
         let port = receiver.local_addr().unwrap().port();
-        assert!(enable_destination_address(&receiver));
+        // Not yet on Windows (no IP_PKTINFO there: #25).
+        assert_eq!(enable_destination_address(&receiver), cfg!(unix));
         enable_rx_timestamps(&receiver);
         let sender = open_sender(Ipv4Addr::LOCALHOST, 0, DSCP_CLOCK).unwrap();
         let from = match sender.local_addr().unwrap() {
@@ -1423,6 +1438,31 @@ mod tests {
             if cfg!(unix) {
                 assert_eq!(addressing.destination, Some(to));
             }
+        }
+    }
+
+    /// A stream's packets go with a time to live of 32 (`SendSession`),
+    /// the tests above with 0: both leave a socket bound to loopback, on
+    /// loopback only, and arrive. On Windows the first run of CI saw every
+    /// send of a session on loopback fail; this names the error.
+    #[test]
+    fn a_multicast_packet_with_a_time_to_live_leaves_a_loopback_socket() {
+        let group = Ipv4Addr::new(239, 255, 77, 80);
+        let receiver = open_receiver(group, 0, Ipv4Addr::LOCALHOST, false).unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let port = receiver.local_addr().unwrap().port();
+        let mut buf = [0u8; 16];
+        for ttl in [0, 1, 32] {
+            let sender = open_sender(Ipv4Addr::LOCALHOST, ttl, DSCP_MEDIA).unwrap();
+            sender
+                .send_to(b"ttl", SocketAddrV4::new(group, port))
+                .unwrap_or_else(|error| panic!("time to live {ttl}: {error:?}"));
+            let (length, _) = receiver
+                .recv_from(&mut buf)
+                .unwrap_or_else(|error| panic!("time to live {ttl}, nothing heard: {error}"));
+            assert_eq!(&buf[..length], b"ttl");
         }
     }
 
@@ -1493,6 +1533,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(unix), ignore = "a fake sysfs; Windows links need a privilege")]
     fn sysfs_names_that_are_not_interfaces_are_unknown() {
         let sysfs = FakeSysfs::new("names");
         sysfs.nic("wlan0", "iwlwifi", &["wireless/"]);

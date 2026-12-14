@@ -210,6 +210,7 @@ impl Report {
 /// FIFO cannot hold it up), and taken only if it is a regular file owned
 /// by this user: then it is emptied and set to 0600 before anything is
 /// written. Anything else is refused.
+#[cfg(unix)]
 pub fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -250,10 +251,14 @@ pub fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> 
     file.sync_all()
 }
 
+#[cfg(not(unix))]
+pub use crate::portable::write_private;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "benchtool-report-test-{}-{name}",
@@ -264,6 +269,7 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_report_file_is_private_and_never_follows_a_link() {
         use std::os::unix::fs::PermissionsExt;

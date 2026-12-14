@@ -73,7 +73,14 @@ pub fn promote_current_thread(_period_ns: u64, _busy_ns: u64) -> bool {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// Windows: the MMCSS "Pro Audio" task, left when the thread ends.
+/// UNTESTED ON A REAL MACHINE.
+#[cfg(windows)]
+pub fn promote_current_thread(_period_ns: u64, _busy_ns: u64) -> bool {
+    crate::windows::mmcss::join_pro_audio()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn promote_current_thread(_period_ns: u64, _busy_ns: u64) -> bool {
     false
 }
