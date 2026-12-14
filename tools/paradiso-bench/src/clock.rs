@@ -13,7 +13,7 @@ use paradiso::net::{local_now_ns, LinkKind};
 use paradiso::ordinary_clock::{NotServing, Role};
 use paradiso::ptp_service::{PtpConfig, PtpService};
 
-use crate::figures::PtpFigures;
+use crate::figures::{EventFigures, PtpFigures};
 
 /// The PTP domain both sides use: AES67's default, and Dante's.
 pub const DOMAIN: u8 = 0;
@@ -56,6 +56,9 @@ pub struct Clock {
     pub service: Arc<PtpService>,
     started_ns: i64,
     locked_ns: Mutex<Option<i64>>,
+    /// Where the events were last read to: the library's cursor, and the
+    /// last sequence number seen.
+    events: Mutex<(u64, u64)>,
 }
 
 impl Clock {
@@ -70,6 +73,7 @@ impl Clock {
             service: Arc::new(service),
             started_ns,
             locked_ns: Mutex::new(None),
+            events: Mutex::new((0, 0)),
         })
     }
 
@@ -89,6 +93,16 @@ impl Clock {
         self.service
             .clock()
             .map(|model| model.ptp_ns(local_now_ns()))
+    }
+
+    /// What the clock did since this was last asked (since it started,
+    /// the first time).
+    pub fn events(&self) -> EventFigures {
+        let mut at = self.events.lock().unwrap_or_else(|p| p.into_inner());
+        let (cursor, last) = &mut *at;
+        let mut figures = EventFigures::default();
+        figures.take(&self.service.events(cursor), last);
+        figures
     }
 
     pub fn figures(&self) -> PtpFigures {

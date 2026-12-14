@@ -73,19 +73,6 @@ pub fn random_u64() -> u64 {
     hasher.finish()
 }
 
-/// A group for a stream: 239.69.X.Y with X from 192 to 254 and Y from 1
-/// to 254, picked at random, so that two runs, or a run and a device's
-/// own streams, are unlikely to meet.
-pub fn pick_group() -> Ipv4Addr {
-    let word = random_u64();
-    Ipv4Addr::new(
-        239,
-        69,
-        192 + (word % 63) as u8,
-        1 + ((word >> 8) % 254) as u8,
-    )
-}
-
 /// Faults a test injects into what this side sends.
 #[cfg(feature = "test-hooks")]
 #[derive(Debug, Clone, Copy, Default)]
@@ -97,6 +84,75 @@ pub struct Faults {
     /// Flip the lowest bit of one sample (frame 7, the last channel) of
     /// this packet, counted from 0.
     pub flip_in_packet: Option<u64>,
+    /// On the receiving side: while a stream is received, another sender,
+    /// from this address (a second loopback address), sends packets of
+    /// the same format to the same group and port.
+    pub foreign_from: Option<Ipv4Addr>,
+}
+
+/// A second sender on a stream's group, for a test (see
+/// [`Faults::foreign_from`]); it stops when dropped.
+#[cfg(feature = "test-hooks")]
+pub struct Foreign {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// Starts a [`Foreign`] sender: from `from`, out of `interface` with a
+/// multicast time to live of 0 (it cannot leave the machine), a packet a
+/// millisecond of `channels` channels of noise, for `seconds`.
+#[cfg(feature = "test-hooks")]
+pub fn send_foreign(
+    from: Ipv4Addr,
+    interface: Ipv4Addr,
+    group: Ipv4Addr,
+    channels: u16,
+    seconds: u32,
+) -> io::Result<Foreign> {
+    let socket = std::net::UdpSocket::bind((from, 0))?;
+    let options = socket2::SockRef::from(&socket);
+    options.set_multicast_if_v4(&interface)?;
+    options.set_multicast_ttl_v4(0)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread = {
+        let stop = stop.clone();
+        std::thread::Builder::new()
+            .name("bench-foreign".into())
+            .spawn(move || {
+                let until = local_now_ns() + seconds as i64 * 1_000_000_000;
+                let mut packet = vec![0x80, 97];
+                packet.resize(
+                    12 + FRAMES_PER_PACKET as usize * channels as usize * 3,
+                    0x55,
+                );
+                packet[8..12].copy_from_slice(&0x0bad_f00du32.to_be_bytes());
+                let mut sequence = 0u16;
+                let mut due = local_now_ns();
+                while !stop.load(Ordering::Relaxed) && local_now_ns() < until {
+                    packet[2..4].copy_from_slice(&sequence.to_be_bytes());
+                    let timestamp = u32::from(sequence).wrapping_mul(FRAMES_PER_PACKET);
+                    packet[4..8].copy_from_slice(&timestamp.to_be_bytes());
+                    let _ = socket.send_to(&packet, (group, MEDIA_PORT));
+                    sequence = sequence.wrapping_add(1);
+                    due += 1_000_000;
+                    net::sleep_until(due);
+                }
+            })?
+    };
+    Ok(Foreign {
+        stop,
+        thread: Some(thread),
+    })
+}
+
+#[cfg(feature = "test-hooks")]
+impl Drop for Foreign {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 /// The signal as a library packet source; it notes the frames it sent.
@@ -313,27 +369,10 @@ pub fn start_recv(
     stop_all: Arc<AtomicBool>,
 ) -> io::Result<RecvJob> {
     let grandmaster = ptp.status().grandmaster().unwrap_or_default();
-    let stream = StreamInfo {
-        name: "paradiso-bench".into(),
-        origin,
-        session_id: 1,
-        session_version: 1,
-        destination: group,
-        port: MEDIA_PORT,
-        ttl: 32,
-        payload_type: 97,
-        encoding: Encoding::L24,
-        sample_rate: SAMPLE_RATE,
-        channels,
-        frames_per_packet: FRAMES_PER_PACKET,
-        ref_clock: RefClock::Ptp {
-            grandmaster,
-            domain: ptp.domain(),
-        },
-        media_clock_offset: Some(0),
-        source: None,
-    };
-    let session = ReceiveSession::start(
+    let stream = describe(origin, group, channels, grandmaster, ptp.domain());
+    // Only the peer's packets: any other sender's on the group is left
+    // out before it is checked or counted, and counted as foreign.
+    let session = ReceiveSession::start_from(
         interface,
         &stream,
         Some(ptp.clone()),
@@ -341,6 +380,7 @@ pub fn start_recv(
             read_behind_frames: Some(LINK_OFFSET_FRAMES),
             ..ReceiveOptions::default()
         },
+        origin,
     )?;
     let side = net::open_receiver(group, MEDIA_PORT, interface, true)?;
     let kernel_stamps = net::enable_rx_timestamps(&side);
@@ -354,7 +394,7 @@ pub fn start_recv(
         let (timing, arrivals, ptp) = (timing.clone(), arrivals.clone(), ptp.clone());
         std::thread::Builder::new()
             .name("bench-arrival".into())
-            .spawn(move || time_arrivals(&side, &ptp, &timing, &arrivals))?
+            .spawn(move || time_arrivals(&side, origin, &ptp, &timing, &arrivals))?
     };
     let reading = Arc::new(AtomicBool::new(false));
     let thread = {
@@ -385,10 +425,42 @@ pub fn start_recv(
     })
 }
 
+/// The stream as the control channel describes it (no SAP): the
+/// signal's format, from `origin` to `group` on the media port.
+fn describe(
+    origin: Ipv4Addr,
+    group: Ipv4Addr,
+    channels: u16,
+    grandmaster: paradiso::proto::ptp::ClockIdentity,
+    domain: u8,
+) -> StreamInfo {
+    StreamInfo {
+        name: "paradiso-bench".into(),
+        origin,
+        session_id: 1,
+        session_version: 1,
+        destination: group,
+        port: MEDIA_PORT,
+        ttl: 32,
+        payload_type: 97,
+        encoding: Encoding::L24,
+        sample_rate: SAMPLE_RATE,
+        channels,
+        frames_per_packet: FRAMES_PER_PACKET,
+        ref_clock: RefClock::Ptp {
+            grandmaster,
+            domain,
+        },
+        media_clock_offset: Some(0),
+        source: None,
+    }
+}
+
 /// Times each packet's arrival against its RTP timestamp, on this side's
 /// PTP clock, in microseconds.
 fn time_arrivals(
     socket: &std::net::UdpSocket,
+    origin: Ipv4Addr,
     ptp: &PtpService,
     stop: &AtomicBool,
     arrivals: &Mutex<Histogram>,
@@ -399,9 +471,13 @@ fn time_arrivals(
     };
     let mut buf = [0u8; 2048];
     while !stop.load(Ordering::Relaxed) {
-        let Ok(received) = net::recv_timestamped(socket, &mut buf) else {
+        let Ok((received, source)) = net::recv_timestamped_from(socket, &mut buf) else {
             continue; // a timeout every 50 ms, to look at the flag
         };
+        // Only the peer's packets are timed (the session counts the rest).
+        if source.is_none_or(|source| *source.ip() != origin) {
+            continue;
+        }
         let Ok(packet) = RtpPacket::parse(&buf[..received.length]) else {
             continue;
         };
@@ -594,6 +670,7 @@ impl Checking {
             too_late: counts.too_late,
             other_senders: counts.other_senders,
             restarts: counts.restarts(),
+            foreign: self.session.foreign_packets(),
             arrivals: arrivals.count(),
             arrival_us: arrivals.spread(),
             kernel_stamps: self.kernel_stamps,
@@ -666,17 +743,22 @@ pub fn wait_for(limit: Duration, stop: &AtomicBool, done: impl Fn() -> bool) -> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
+    /// A stream as the receiver describes one, for tests.
+    pub(crate) fn stream_info() -> StreamInfo {
+        describe(
+            Ipv4Addr::new(192, 0, 2, 10),
+            Ipv4Addr::new(239, 69, 200, 1),
+            2,
+            Default::default(),
+            0,
+        )
+    }
+
     #[test]
-    fn groups_are_picked_from_the_high_part_of_239_69() {
-        for _ in 0..1_000 {
-            let [a, b, c, d] = pick_group().octets();
-            assert_eq!((a, b), (239, 69));
-            assert!((192..=254).contains(&c), "{c}");
-            assert!((1..=254).contains(&d), "{d}");
-        }
+    fn random_numbers_differ() {
         assert_ne!(random_u64(), random_u64());
     }
 

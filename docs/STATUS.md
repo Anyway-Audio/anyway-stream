@@ -44,7 +44,7 @@ through a pull request, what it has in flight. Last updated 2026-12-13.
 | Primo Mobile | #9 `ci` | CI running `scripts/check.sh`, sign-off check | CI running |
 | Paradiso | `dns-crate` (local, on top of `send-identity`) | new crate `paradiso-dns` (plan 5b, tasks 1-2): the DNS code moved out of `paradiso-proto`, which re-exports it unchanged; then the codec's gaps | being written |
 | Primo Mobile | `plan-5a-net` | new crate `aes70-net` (device server and controller client over any byte stream); 8 commits, none signed off | handed over; its plan has not reached this session |
-| Paradiso | `bench-tool` (local) | new tool `paradiso-bench`: two machines test each other (PTP agreement, a sample-exact stream each way, one report); additive test hook `SendSession::drop_next_packet_for_tests` behind `test-hooks` | written and tested; run only on loopback so far (both roles in one process, PTP through the test hook); not yet between two machines or against a real grandmaster |
+| Paradiso | `bench-tool` (local) | new tool `paradiso-bench`: two machines test each other (PTP agreement, a sample-exact stream each way, one report); additive library API `ReceiveSession::start_from` and `foreign_packets`, `net::recv_timestamped_from`, and the test hook `SendSession::drop_next_packet_for_tests` behind `test-hooks`; review fix round 1 (time limits, source filter, SAP-heard groups, subnet check) | written and tested; run only on loopback so far (both roles in one process, PTP through the test hook); on macOS only type-checked; not yet between two machines or against a real grandmaster |
 
 ## `paradiso card` on Linux
 
@@ -293,6 +293,12 @@ new crate, `crates/paradiso-dns`, with its own version line
   one (with the version property) that is not installed.
 - The files under `macos-driver/` are not rustfmt-clean in a fresh
   checkout, so CI's format check leaves that workspace out.
+- PTP, seen in paradiso-bench's loopback tests under heavy load (other
+  test runs taking about six cores): with both sides allowed to serve, the
+  side that served first and then yielded to the other followed it (path
+  delay measured) but did not lock again within 30 s. Seen in two serial
+  runs; not seen when the machine was quiet, nor when only one side may
+  serve (what the tests now do). Not investigated further.
 - PTP serve-when-alone (branch `ptp-serve`): a better clock that sends
   Announce but never Sync is followed with no time, and an endpoint never
   serves while it keeps announcing; streams that need a clock wait. The

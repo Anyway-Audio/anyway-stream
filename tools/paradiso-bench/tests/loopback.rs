@@ -3,8 +3,9 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Both roles in one process, on loopback: a listener on a thread and a
-//! runner, running a shortened `quick` plan (3 s a stream), once clean and
-//! once with each fault injected into what the runner sends.
+//! runner, running a shortened `quick` plan (3 s a stream), once clean,
+//! once with each fault injected into what the runner sends, once with a
+//! second sender on the listener's group, and interrupted on each side.
 //!
 //! Built only with the `test-hooks` feature, ignored by default, and each
 //! test does nothing unless `PARADISO_PTP_TESTS=1`, as the library's
@@ -14,11 +15,16 @@
 //!
 //! PTP runs through the library's test hook: loopback only (it refuses
 //! any other interface), high ports and a group of the test's own, and a
-//! multicast time to live of 0. Both sides are allowed to serve, as on a
-//! LAN with no master, so one of the two becomes the clock of last resort
-//! and the other follows it. The streams are sent with the multicast
+//! multicast time to live of 0. The listener is allowed to serve, as on a
+//! LAN with no master, and becomes the clock of last resort; the runner
+//! follows only, and follows it. (With both allowed, the one that served
+//! first and then yielded was seen, under heavy load, not to lock again
+//! within 30 s: a matter for the library's PTP, not this tool.) The streams are sent with the multicast
 //! interface pinned to 127.0.0.1, so they stay on this machine; the
-//! control channel is TCP on 127.0.0.1. Nothing leaves the machine.
+//! control channel is TCP on 127.0.0.1, and SAP is listened to on
+//! 127.0.0.1 only. The second sender is bound to 127.0.0.2 with a
+//! multicast time to live of 0 (skipped where loopback has no second
+//! address). Nothing leaves the machine.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,12 +34,21 @@ use std::time::Instant;
 
 use paradiso::net::LinkKind;
 use paradiso::ptp_service::TestNetwork;
+use std::sync::Mutex;
+
 use paradiso_bench::clock;
+use paradiso_bench::heard::SapListener;
 use paradiso_bench::listen::{self, ListenConfig, SessionEnd};
 use paradiso_bench::plan::{PlanKind, PlanOptions};
 use paradiso_bench::report::{Outcome, Report, StepReport};
 use paradiso_bench::run::{self, RunConfig};
 use paradiso_bench::stream::Faults;
+use paradiso_bench::subnet::PeerRule;
+use paradiso_bench::wire::is_send_group;
+
+/// Long enough past the PTP step (about 9 s here) that the first stream
+/// waits for it, short enough for a test.
+const SAP_WAIT: Duration = Duration::from_secs(12);
 
 fn enabled() -> bool {
     let on = std::env::var("PARADISO_PTP_TESTS").is_ok_and(|v| v == "1");
@@ -44,7 +59,7 @@ fn enabled() -> bool {
 }
 
 /// Which side a test interrupts, as Ctrl-C would, 1.5 s into the first
-/// stream.
+/// stream's sending.
 #[derive(Clone, Copy, PartialEq)]
 enum Interrupt {
     None,
@@ -52,9 +67,25 @@ enum Interrupt {
     Listener,
 }
 
+/// What a run came to: the report, the listener's end, what was said,
+/// and the groups the runner heard announced.
+struct Ran {
+    report: Report,
+    end: SessionEnd,
+    said: Vec<String>,
+    heard: Vec<Ipv4Addr>,
+}
+
 /// Runs the plan with a listener on loopback; PTP on ports from `base`.
 fn bench(base: u16, control_port: u16, faults: Faults) -> (Report, SessionEnd) {
-    bench_interrupted(base, control_port, faults, Interrupt::None)
+    let ran = bench_with(
+        base,
+        control_port,
+        faults,
+        Faults::default(),
+        Interrupt::None,
+    );
+    (ran.report, ran.end)
 }
 
 fn bench_interrupted(
@@ -63,6 +94,17 @@ fn bench_interrupted(
     faults: Faults,
     interrupt: Interrupt,
 ) -> (Report, SessionEnd) {
+    let ran = bench_with(base, control_port, faults, Faults::default(), interrupt);
+    (ran.report, ran.end)
+}
+
+fn bench_with(
+    base: u16,
+    control_port: u16,
+    faults: Faults,
+    listener_faults: Faults,
+    interrupt: Interrupt,
+) -> Ran {
     let network = TestNetwork {
         group: Ipv4Addr::new(239, 255, 81, (base % 200) as u8),
         event_port: base,
@@ -81,16 +123,28 @@ fn bench_interrupted(
         Interrupt::Runner => Some(runner_stop.clone()),
         Interrupt::Listener => Some(listener_stop.clone()),
     };
-    let say = Arc::new(move |line: &str| {
-        eprintln!("{line}");
-        if let (Some(stop), true) = (&target, line.starts_with("Step: stream A->B")) {
-            let stop = stop.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(1_500));
-                stop.store(true, Ordering::Relaxed);
-            });
+    let said = Arc::new(Mutex::new(Vec::<String>::new()));
+    let fired = Arc::new(AtomicBool::new(false));
+    let say = Arc::new({
+        let said = said.clone();
+        move |line: &str| {
+            eprintln!("{line}");
+            said.lock().unwrap().push(line.to_string());
+            let first = line.contains("under way") && !fired.swap(true, Ordering::Relaxed);
+            if let (Some(stop), true) = (&target, first) {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(1_500));
+                    stop.store(true, Ordering::Relaxed);
+                });
+            }
         }
     });
+    let peers = PeerRule::for_interface(interface, false).unwrap();
+    let (listener_sap, runner_sap) = (
+        SapListener::start(interface).unwrap(),
+        SapListener::start(interface).unwrap(),
+    );
     let listener = ListenConfig {
         interface,
         port: control_port,
@@ -99,8 +153,12 @@ fn bench_interrupted(
         starter: clock::test_starter(network),
         stop: listener_stop,
         once: true,
+        max_session: listen::session_limit(None, true).unwrap(),
+        pause: listen::PAUSE,
+        peers,
+        heard: listener_sap.heard.clone(),
         say: say.clone(),
-        faults: Faults::default(),
+        faults: listener_faults,
     };
     let listening = std::thread::spawn(move || listen::listen(&listener));
     std::thread::sleep(Duration::from_millis(300));
@@ -113,9 +171,12 @@ fn bench_interrupted(
             ..PlanOptions::default()
         },
         token: Some("loopback-token".into()),
-        allow_serve: true,
+        allow_serve: false,
         starter: clock::test_starter(network),
         stop: runner_stop,
+        peers,
+        heard: runner_sap.heard.clone(),
+        sap_wait: SAP_WAIT,
         say,
         faults,
     };
@@ -126,7 +187,13 @@ fn bench_interrupted(
         .unwrap()
         .expect("the listener ran")
         .expect("a session ended");
-    (report, end)
+    let said = said.lock().unwrap().clone();
+    Ran {
+        report,
+        end,
+        said,
+        heard: runner_sap.heard.groups(),
+    }
 }
 
 fn step<'a>(report: &'a Report, key: &str) -> &'a StepReport {
@@ -158,8 +225,27 @@ fn a_quick_plan_on_loopback_passes_with_every_sample_exact() {
     if !enabled() {
         return;
     }
-    let (report, end) = bench(42_110, 47_167, Faults::default());
+    let Ran {
+        report,
+        end,
+        said,
+        heard,
+    } = bench_with(
+        42_110,
+        47_167,
+        Faults::default(),
+        Faults::default(),
+        Interrupt::None,
+    );
     assert_eq!(report.outcome(), Outcome::Pass, "{}", report.text());
+    // The first stream waited for SAP, and SAP was heard: at least the
+    // streams of this run, announced on loopback.
+    assert!(
+        said.iter()
+            .any(|l| l.contains("Waiting") && l.contains("SAP")),
+        "{said:?}"
+    );
+    assert!(heard.iter().any(|g| is_send_group(*g)), "{heard:?}");
     for key in ["stream_a_to_b_2ch", "stream_b_to_a_2ch"] {
         let s = step(&report, key);
         let expected = number(s, "frames_expected");
@@ -172,10 +258,18 @@ fn a_quick_plan_on_loopback_passes_with_every_sample_exact() {
         assert_eq!(number(s, "packets_received"), expected / 48, "{key}");
         assert_eq!(figure(s, "played_silence_ms"), "0.0", "{key}");
         assert_eq!(figure(s, "timing"), "ptp", "{key}");
+        assert_eq!(number(s, "foreign_packets"), 0, "{key}");
+        // Each side's PTP events during the stream are reported.
+        figure(s, "a_ptp_events");
+        figure(s, "b_ptp_events");
     }
     let ptp = step(&report, "ptp");
     assert_eq!(figure(ptp, "a_grandmaster"), figure(ptp, "b_grandmaster"));
-    // The listener printed the same report.
+    // B took over as the clock of last resort; A followed it.
+    assert!(figure(ptp, "b_ptp_events").contains("took over"));
+    assert!(figure(ptp, "a_ptp_events").contains("followed a master"));
+    assert!(figure(ptp, "a_ptp_events").contains("locked"));
+    // The listener printed the same report, and its own view passed.
     assert!(end.passed(), "{end:?}");
     assert_eq!(end.report.join("\n") + "\n", report.text());
 }
@@ -292,4 +386,47 @@ fn ctrl_c_on_either_side_stops_both_promptly_and_keeps_what_was_measured() {
     );
     assert!(number(s, "packets_sent") > 500, "{}", report.text());
     assert_eq!(end.error.as_deref(), Some("interrupted"));
+}
+
+#[test]
+#[ignore = "PTP and streams on loopback; set PARADISO_PTP_TESTS=1 and pass --ignored"]
+fn a_second_sender_on_the_group_is_left_out_and_only_counted() {
+    if !enabled() {
+        return;
+    }
+    let second = Ipv4Addr::new(127, 0, 0, 2);
+    if std::net::UdpSocket::bind((second, 0)).is_err() {
+        eprintln!("no second loopback address here: skipped");
+        return;
+    }
+    let listener_faults = Faults {
+        foreign_from: Some(second),
+        ..Faults::default()
+    };
+    let ran = bench_with(
+        42_160,
+        47_172,
+        Faults::default(),
+        listener_faults,
+        Interrupt::None,
+    );
+    let report = ran.report;
+    assert_eq!(report.outcome(), Outcome::Pass, "{}", report.text());
+    let s = step(&report, "stream_a_to_b_2ch");
+    // About 3,000 packets from 127.0.0.2 in 3 s: none checked, timed or
+    // counted as the stream's.
+    let foreign = number(s, "foreign_packets");
+    assert!(foreign > 1_000, "{foreign}: {}", report.text());
+    assert_eq!(number(s, "frames_wrong"), 0);
+    assert_eq!(number(s, "packets_received"), number(s, "packets_sent"));
+    assert_eq!(
+        number(s, "arrival_packets"),
+        number(s, "packets_received"),
+        "only the peer's packets are timed"
+    );
+    assert!(!s.warnings.iter().any(|w| w.contains("another sender")));
+    assert_eq!(
+        number(step(&report, "stream_b_to_a_2ch"), "foreign_packets"),
+        0
+    );
 }

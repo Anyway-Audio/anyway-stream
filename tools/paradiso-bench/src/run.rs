@@ -10,15 +10,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use std::collections::BTreeSet;
+
 use crate::clock::{self, Clock, PtpStarter};
 use crate::control::{Channel, ReadError, REPLY_TIMEOUT};
-use crate::figures::{PtpFigures, RecvFigures, SendFigures};
+use crate::figures::{EventFigures, PtpFigures, RecvFigures, SendFigures};
+use crate::heard::{self, Heard, PeerHeard};
 use crate::plan::{
     self, Agreement, Direction, PlanKind, PlanOptions, StepSpec, StreamSpec, PROGRESS_S,
 };
 use crate::report::{Outcome, Report, StepReport};
 use crate::stream::{self, RecvJob};
-use crate::wire::{self, JobState, Reply, Request, Side, PROTOCOL_VERSION};
+use crate::subnet::PeerRule;
+use crate::wire::{JobState, Reply, Request, Side, HEARD_PER_LINE, MAX_HEARD, PROTOCOL_VERSION};
 
 /// How `run` runs.
 #[derive(Clone)]
@@ -31,6 +35,13 @@ pub struct RunConfig {
     pub allow_serve: bool,
     pub starter: PtpStarter,
     pub stop: Arc<AtomicBool>,
+    /// Which peers this side talks to.
+    pub peers: PeerRule,
+    /// What this side has heard announced over SAP.
+    pub heard: Heard,
+    /// How long both sides listen to SAP before the first stream's group
+    /// is picked ([`heard::SAP_WAIT`]).
+    pub sap_wait: Duration,
     /// Where progress lines go.
     pub say: Arc<dyn Fn(&str) + Send + Sync>,
     #[cfg(feature = "test-hooks")]
@@ -65,10 +76,21 @@ impl Halt {
 
 struct Runner<'a> {
     config: &'a RunConfig,
+    specs: &'a [StepSpec],
     channel: Channel,
     clock: Option<Clock>,
     next_id: u32,
+    /// What B said it heard announced.
+    peer_heard: PeerHeard,
+    /// What this side told B it heard.
+    told: BTreeSet<std::net::Ipv4Addr>,
+    /// Whether SAP has been listened to long enough on both sides.
+    sap_ready: bool,
 }
+
+/// How often the runner speaks to B while it waits for SAP: well inside
+/// B's idle timeout.
+const KEEP_ALIVE: Duration = Duration::from_secs(5);
 
 /// Runs the plan against the listener at `config.peer`, and gives the
 /// report. Ctrl-C (`config.stop`) ends it at once: streams are stopped
@@ -82,31 +104,60 @@ pub fn run(config: &RunConfig) -> Report {
         steps: Vec::new(),
     };
     let not_run = |spec: &StepSpec| StepReport::new(spec.name(), spec.key());
+    let stop_before = |report: &mut Report, why: String| {
+        for (n, spec) in specs.iter().enumerate() {
+            let mut step = not_run(spec);
+            if n == 0 {
+                step.outcome = Outcome::Stopped;
+                step.reasons.push(why.clone());
+            }
+            report.steps.push(step);
+        }
+    };
+    // What can be known before connecting is said before connecting.
+    if !config.peers.allows(*config.peer.ip()) {
+        stop_before(
+            &mut report,
+            format!(
+                "the peer {} is not on this side's subnet ({}): give --allow-any-peer to reach \
+                 a peer elsewhere",
+                config.peer.ip(),
+                config.peers
+            ),
+        );
+        return report;
+    }
+    if config.token.is_none() {
+        if let Some(why) = plan::open_limits_problem(&specs) {
+            stop_before(&mut report, why);
+            return report;
+        }
+    }
     let channel = match Channel::connect(config.interface, config.peer) {
         Ok(channel) => channel,
         Err(error) => {
-            for (n, spec) in specs.iter().enumerate() {
-                let mut step = not_run(spec);
-                if n == 0 {
-                    step.outcome = Outcome::Stopped;
-                    step.reasons.push(format!(
-                        "could not connect to {} from {}: {error}. Is `paradiso-bench listen` \
-                         running there, and does its firewall let TCP port {} in?",
-                        config.peer,
-                        config.interface,
-                        config.peer.port()
-                    ));
-                }
-                report.steps.push(step);
-            }
+            stop_before(
+                &mut report,
+                format!(
+                    "could not connect to {} from {}: {error}. Is `paradiso-bench listen` \
+                     running there, and does its firewall let TCP port {} in?",
+                    config.peer,
+                    config.interface,
+                    config.peer.port()
+                ),
+            );
             return report;
         }
     };
     let mut runner = Runner {
         config,
+        specs: &specs,
         channel,
         clock: None,
         next_id: 1,
+        peer_heard: PeerHeard::default(),
+        told: BTreeSet::new(),
+        sap_ready: false,
     };
     let mut going = true;
     let mut interrupted = false;
@@ -189,7 +240,17 @@ impl Runner<'_> {
         let stop = self.config.stop.clone();
         let mut step = StepReport::new("hello", "hello");
         match self.ask(&request, &stop) {
-            Ok(Reply::Welcome { side, .. }) => plan::hello_step(&this, &side),
+            Ok(Reply::Welcome { side, limits, .. }) => {
+                let mut step = plan::hello_step(&this, &side);
+                if let Some(why) = plan::limits_problem(self.specs, &limits) {
+                    step.outcome = Outcome::Stopped;
+                    step.reasons.push(format!(
+                        "{why}: nothing was started (give B a longer --max-session, or a \
+                         shorter plan)"
+                    ));
+                }
+                step
+            }
             Ok(Reply::Refused { reason }) => {
                 step.outcome = Outcome::Fail;
                 step.reasons.push(format!("B refused this side: {reason}"));
@@ -289,7 +350,11 @@ impl Runner<'_> {
                 theirs = figures;
             }
         }
-        let step = plan::ptp_step(&clock.figures(), &theirs, agreement);
+        let mut step = plan::ptp_step(&clock.figures(), &theirs, agreement);
+        let own = clock.events();
+        if let Ok(Reply::Events(peer)) = self.ask(&Request::Events, &stop) {
+            plan::add_events(&mut step, &own, &peer, false);
+        }
         if step.outcome != Outcome::Pass {
             ours = None;
         }
@@ -310,11 +375,118 @@ impl Runner<'_> {
             step.reasons.push("this side has no PTP clock".into());
             return step;
         };
+        if let Err(halt) = self.groups_heard() {
+            let mut step = StepReport::new(spec.name(), spec.key());
+            step.outcome = Outcome::Stopped;
+            step.reasons.push(halt.words());
+            return step;
+        }
+        // Events from now on are this step's.
+        let quiet = AtomicBool::new(false);
+        let _ = self.own_events();
+        let peer_before = self.ask(&Request::Events, &quiet);
         let (send, recv, stopped) = match stream.direction {
             Direction::AToB => self.a_to_b(&ptp, spec, stream),
             Direction::BToA => self.b_to_a(&ptp, spec, stream),
         };
-        plan::stream_step(spec, &send, &recv, stopped)
+        let mut step = plan::stream_step(spec, &send, &recv, stopped);
+        if step.outcome != Outcome::Stopped && peer_before.is_ok() {
+            let own = self.own_events();
+            if let Ok(Reply::Events(peer)) = self.ask(&Request::Events, &quiet) {
+                plan::add_events(&mut step, &own, &peer, true);
+            }
+        }
+        step
+    }
+
+    fn own_events(&self) -> EventFigures {
+        self.clock.as_ref().map(Clock::events).unwrap_or_default()
+    }
+
+    /// Before a stream: tells B what this side heard announced and learns
+    /// what B heard, so that neither sends to a group either heard. Before
+    /// the first, waits until both have listened to SAP for
+    /// `config.sap_wait`, speaking to B meanwhile.
+    fn groups_heard(&mut self) -> Result<(), Halt> {
+        let stop = self.config.stop.clone();
+        let mut peer_listening = self.exchange_heard(&stop)?;
+        if !self.sap_ready {
+            let need = self.config.sap_wait;
+            let wait = move |own: Duration, peer: Duration| {
+                need.saturating_sub(own).max(need.saturating_sub(peer))
+            };
+            let left = wait(self.config.heard.listening_for(), peer_listening);
+            if !left.is_zero() {
+                (self.config.say)(&format!(
+                    "  Waiting {} s for SAP announcements before picking a stream group: they \
+                     can be 30 s apart, and no group heard announced is used.",
+                    left.as_secs_f64().ceil()
+                ));
+            }
+            loop {
+                let left = wait(self.config.heard.listening_for(), peer_listening);
+                if left.is_zero() {
+                    break;
+                }
+                if !sleep(left.min(KEEP_ALIVE), &stop) {
+                    return Err(Halt::Interrupted);
+                }
+                peer_listening = self.exchange_heard(&stop)?;
+            }
+            self.sap_ready = true;
+        }
+        Ok(())
+    }
+
+    /// Tells B the groups heard here it was not told yet (up to
+    /// [`MAX_HEARD`] in a session), and reads all B heard; gives how long
+    /// B has listened to SAP.
+    fn exchange_heard(&mut self, stop: &AtomicBool) -> Result<Duration, Halt> {
+        let fresh: Vec<_> = self
+            .config
+            .heard
+            .groups()
+            .into_iter()
+            .filter(|g| !self.told.contains(g))
+            .take(MAX_HEARD - self.told.len())
+            .collect();
+        for chunk in fresh.chunks(HEARD_PER_LINE) {
+            self.ask(
+                &Request::Heard {
+                    groups: chunk.to_vec(),
+                },
+                stop,
+            )?;
+            self.told.extend(chunk);
+        }
+        let mut from = 0;
+        loop {
+            match self.ask(&Request::HeardList { from }, stop)? {
+                Reply::Heard {
+                    groups,
+                    next,
+                    listening_ms,
+                } => {
+                    let listening = Duration::from_millis(listening_ms);
+                    self.peer_heard
+                        .add(&groups)
+                        .map_err(|why| Halt::Peer(format!("B said it heard {why}")))?;
+                    match next {
+                        Some(n) if n > from => from = n,
+                        Some(_) => {
+                            return Err(Halt::Peer("B listed its groups out of turn".into()))
+                        }
+                        None => return Ok(listening),
+                    }
+                }
+                other => {
+                    return Err(Halt::Peer(format!(
+                        "B answered HEARD_LIST with {}",
+                        other.to_line()
+                    )))
+                }
+            }
+        }
     }
 
     /// A progress line, once a minute, for streams that long.
@@ -354,8 +526,17 @@ impl Runner<'_> {
     ) -> (SendFigures, RecvFigures, Option<String>) {
         let stop = self.config.stop.clone();
         let id = self.take_id();
-        let (group, seed) = (stream::pick_group(), stream::random_u64());
         let mut recv = RecvFigures::default();
+        let Some(group) = heard::pick_group(&mut stream::random_u64, |g| {
+            self.config.heard.contains(g) || self.peer_heard.contains(g)
+        }) else {
+            return (
+                SendFigures::default(),
+                recv,
+                Some("every group A could send to has been heard announced".into()),
+            );
+        };
+        let seed = stream::random_u64();
         let request = Request::Recv {
             id,
             group,
@@ -405,6 +586,7 @@ impl Runner<'_> {
                 );
             }
         };
+        (self.config.say)(&format!("  {}: under way, to {group}", spec.name()));
         let began = Instant::now();
         let mut minutes = 0;
         // While A sends, ask B how its check goes, once a second.
@@ -502,7 +684,7 @@ impl Runner<'_> {
                 id: ready,
                 group,
                 seed,
-            }) if ready == id && wire::is_bench_group(group) => (group, seed),
+            }) if ready == id => (group, seed),
             Ok(other) => {
                 return (
                     send,
@@ -540,6 +722,7 @@ impl Runner<'_> {
         if let Err(halt) = self.ask(&Request::Go { id }, &stop) {
             return fail(&mut job, send, halt.words());
         }
+        (self.config.say)(&format!("  {}: under way, from {group}", spec.name()));
         let began = Instant::now();
         let limit = Duration::from_secs(stream.seconds as u64) + FINISH_WAIT;
         let mut minutes = 0;

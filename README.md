@@ -333,10 +333,17 @@ one TCP control channel and prints one report: both PTP clocks on the
 same grandmaster and how closely they agree, then a stream each way of a
 test signal checked sample for sample (wrong, shifted, swapped and missing
 frames told apart), what a player would have played as silence, the
-packet counts of both ends, and arrival and send timing. PTP follows only
-unless `--allow-serve` (last resort, 255/255). Run only on loopback so
-far. For it, the library gains one test-only hook, behind the
-`test-hooks` feature: `SendSession::drop_next_packet_for_tests`, which
+packet counts of both ends, arrival and send timing, and each clock's
+PTP events. PTP follows only unless `--allow-serve` (last resort,
+255/255); peers only from the interface's subnet; without a token,
+streams of at most 15 min and sessions of at most 60 min; a stream never
+sent to a group heard announced over SAP. Run only on loopback so far
+(on macOS only type-checked). For it, the library gains, additively:
+`ReceiveSession::start_from`, which takes a stream's packets from one
+source address only, and `ReceiveSession::foreign_packets`, which counts
+the rest it left out; `net::recv_timestamped_from`, a timestamped receive
+that also says who sent the datagram; and one test-only hook, behind the
+`test-hooks` feature, `SendSession::drop_next_packet_for_tests`, which
 counts a packet as sent and does not hand it to the network.
 
 | Crate | What it is |

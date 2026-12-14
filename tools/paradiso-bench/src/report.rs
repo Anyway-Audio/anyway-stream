@@ -188,9 +188,101 @@ impl Report {
     }
 }
 
+/// Writes the report file so that only its owner can read it, and never
+/// through a link: a new file is made with mode 0600 (`O_CREAT|O_EXCL`,
+/// so not over one made meanwhile); an existing one is opened without
+/// following a symbolic link (`O_NOFOLLOW`, and `O_NONBLOCK` so that a
+/// FIFO cannot hold it up), and taken only if it is a regular file owned
+/// by this user: then it is emptied and set to 0600 before anything is
+/// written. Anything else is refused.
+pub fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let created = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(flags)
+        .open(path);
+    let mut file = match created {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(flags)
+                .open(path)?;
+            let meta = file.metadata()?;
+            // SAFETY: geteuid only reads this process's user id.
+            let me = unsafe { libc::geteuid() };
+            if !meta.file_type().is_file() {
+                return Err(std::io::Error::other(
+                    "it exists and is not a regular file: give another --report name",
+                ));
+            }
+            if meta.uid() != me {
+                return Err(std::io::Error::other(
+                    "it exists and belongs to another user: give another --report name",
+                ));
+            }
+            file.set_len(0)?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            file
+        }
+        Err(error) => return Err(error),
+    };
+    file.write_all(text.as_bytes())?;
+    file.sync_all()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "benchtool-report-test-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_report_file_is_private_and_never_follows_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("private");
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        // A new file: made 0600.
+        let path = dir.join("report.txt");
+        write_private(&path, "one\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\n");
+        assert_eq!(mode(&path), 0o600);
+        // An existing regular file of this user: truncated, and 0600.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(&path, "a much longer old report\n").unwrap();
+        write_private(&path, "two\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two\n");
+        assert_eq!(mode(&path), 0o600);
+        // A symbolic link, even to a file of this user: refused, the
+        // target untouched.
+        let target = dir.join("target.txt");
+        std::fs::write(&target, "keep").unwrap();
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(write_private(&link, "three\n").is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        // A directory, and a FIFO: refused.
+        assert!(write_private(&dir, "x").is_err());
+        let fifo = dir.join("fifo");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: makes a FIFO at a path of this test's own directory.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let error = write_private(&fifo, "x").unwrap_err();
+        assert!(!error.to_string().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn step(name: &str, outcome: Outcome) -> StepReport {
         StepReport {

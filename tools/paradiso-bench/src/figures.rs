@@ -5,6 +5,7 @@
 //! What each side measures, as it crosses the control channel, and the
 //! histogram the timing figures are taken from.
 
+use paradiso::ordinary_clock::{PtpEvent, Timed};
 use paradiso::proto::ptp::ClockIdentity;
 
 use crate::wire::{self, Fields, WireError};
@@ -236,6 +237,137 @@ impl PtpFigures {
     }
 }
 
+/// What one side's PTP clock did over a while, from the library's
+/// events: how many of each, and the largest step and slew.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EventFigures {
+    /// It became the grandmaster (took over).
+    pub served: u64,
+    /// It began following a master (yielded to one, or found one).
+    pub followed: u64,
+    /// It locked to the master's time (a second time: lock regained).
+    pub locked: u64,
+    /// The master went quiet (lock lost).
+    pub master_lost: u64,
+    pub slewed: u64,
+    pub stepped: u64,
+    pub stopped_serving: u64,
+    /// Events the library no longer held when they were read.
+    pub missed: u64,
+    /// The largest step and slew, by size, signed (new time less old).
+    pub largest_step_ns: Option<i64>,
+    pub largest_slew_ns: Option<i64>,
+}
+
+fn larger(held: Option<i64>, by: i64) -> Option<i64> {
+    match held {
+        Some(h) if h.unsigned_abs() >= by.unsigned_abs() => Some(h),
+        _ => Some(by),
+    }
+}
+
+impl EventFigures {
+    /// Counts `events`; `last` is the sequence number of the last event
+    /// counted before (0 for none), and moves on.
+    pub fn take(&mut self, events: &[Timed], last: &mut u64) {
+        for timed in events {
+            if timed.sequence > *last + 1 {
+                self.missed += timed.sequence - *last - 1;
+            }
+            *last = (*last).max(timed.sequence);
+            match timed.event {
+                PtpEvent::Serving { .. } => self.served += 1,
+                PtpEvent::Following { .. } => self.followed += 1,
+                PtpEvent::Locked { .. } => self.locked += 1,
+                PtpEvent::MasterLost { .. } => self.master_lost += 1,
+                PtpEvent::Slewing { by_ns, .. } => {
+                    self.slewed += 1;
+                    self.largest_slew_ns = larger(self.largest_slew_ns, by_ns);
+                }
+                PtpEvent::TimeStepped { by_ns } => {
+                    self.stepped += 1;
+                    self.largest_step_ns = larger(self.largest_step_ns, by_ns);
+                }
+                PtpEvent::NotServing(_) => self.stopped_serving += 1,
+                // An event this version does not name.
+                #[allow(unreachable_patterns)]
+                _ => {}
+            }
+        }
+    }
+
+    /// The counts in words, those that are not 0: "1 took over, 2 locked";
+    /// "none" if all are.
+    pub fn words(&self) -> String {
+        let counts = [
+            (self.served, "took over (served)"),
+            (self.followed, "followed a master"),
+            (self.locked, "locked"),
+            (self.master_lost, "lost its master"),
+            (self.slewed, "slewed"),
+            (self.stepped, "stepped"),
+            (self.stopped_serving, "stopped serving"),
+            (self.missed, "not read in time"),
+        ];
+        let said: Vec<String> = counts
+            .iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, what)| format!("{n} {what}"))
+            .collect();
+        if said.is_empty() {
+            "none".into()
+        } else {
+            said.join(", ")
+        }
+    }
+
+    pub fn fields(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("served", self.served.to_string()),
+            ("followed", self.followed.to_string()),
+            ("locked", self.locked.to_string()),
+            ("master_lost", self.master_lost.to_string()),
+            ("slewed", self.slewed.to_string()),
+            ("stepped", self.stepped.to_string()),
+            ("stopped_serving", self.stopped_serving.to_string()),
+            ("missed", self.missed.to_string()),
+            ("largest_step_ns", wire::opt(self.largest_step_ns)),
+            ("largest_slew_ns", wire::opt(self.largest_slew_ns)),
+        ]
+    }
+
+    pub fn read(f: &mut Fields) -> Result<EventFigures> {
+        Ok(EventFigures {
+            served: f.u64("served")?,
+            followed: f.u64("followed")?,
+            locked: f.u64("locked")?,
+            master_lost: f.u64("master_lost")?,
+            slewed: f.u64("slewed")?,
+            stepped: f.u64("stepped")?,
+            stopped_serving: f.u64("stopped_serving")?,
+            missed: f.u64("missed")?,
+            largest_step_ns: f.opt_i64("largest_step_ns")?,
+            largest_slew_ns: f.opt_i64("largest_slew_ns")?,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn example() -> EventFigures {
+        EventFigures {
+            served: 1,
+            followed: 2,
+            locked: 2,
+            master_lost: 1,
+            slewed: 1,
+            stepped: 1,
+            stopped_serving: 1,
+            missed: 0,
+            largest_step_ns: Some(-2_500_000),
+            largest_slew_ns: Some(40_000),
+        }
+    }
+}
+
 /// What a sender measured of the stream it sent.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SendFigures {
@@ -362,6 +494,9 @@ pub struct RecvFigures {
     pub too_late: u64,
     pub other_senders: u64,
     pub restarts: u64,
+    /// Packets left out because they did not come from the peer's
+    /// address: never checked, timed or counted otherwise.
+    pub foreign: u64,
     /// Arrival against each packet's RTP timestamp on this side's PTP
     /// clock, microseconds, over `arrivals` packets.
     pub arrivals: u64,
@@ -431,6 +566,7 @@ impl RecvFigures {
             ("too_late", self.too_late.to_string()),
             ("other_senders", self.other_senders.to_string()),
             ("restarts", self.restarts.to_string()),
+            ("foreign", self.foreign.to_string()),
             ("arrivals", self.arrivals.to_string()),
             ("arrival_us", spread_text(self.arrival_us)),
             ("kernel_stamps", (self.kernel_stamps as u8).to_string()),
@@ -484,6 +620,7 @@ impl RecvFigures {
         r.too_late = f.u64("too_late")?;
         r.other_senders = f.u64("other_senders")?;
         r.restarts = f.u64("restarts")?;
+        r.foreign = f.u64("foreign")?;
         r.arrivals = f.u64("arrivals")?;
         r.arrival_us = read_spread(f, "arrival_us")?;
         r.kernel_stamps = f.flag("kernel_stamps")?;
@@ -537,6 +674,7 @@ impl RecvFigures {
             too_late: 0,
             other_senders: 0,
             restarts: 0,
+            foreign: 12,
             arrivals: 29_999,
             arrival_us: Some(Spread {
                 min: -40,
@@ -556,6 +694,58 @@ pub const LONG_KEPT: usize = 8;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn events_are_counted_with_the_largest_step_and_what_was_missed() {
+        use paradiso::ordinary_clock::NotServing;
+        let gm = ClockIdentity([2, 0, 0, 0xff, 0xfe, 0, 0, 1]);
+        let at = |sequence, event| Timed {
+            at_local_ns: 0,
+            sequence,
+            event,
+        };
+        let mut figures = EventFigures::default();
+        let mut last = 0;
+        figures.take(
+            &[
+                at(1, PtpEvent::Following { grandmaster: gm }),
+                at(2, PtpEvent::Locked { grandmaster: gm }),
+                at(3, PtpEvent::TimeStepped { by_ns: 3_000 }),
+                at(4, PtpEvent::TimeStepped { by_ns: -9_000 }),
+                at(5, PtpEvent::TimeStepped { by_ns: 5_000 }),
+            ],
+            &mut last,
+        );
+        figures.take(
+            &[
+                at(8, PtpEvent::MasterLost { grandmaster: gm }),
+                at(9, PtpEvent::Serving { carried_on: true }),
+                at(10, PtpEvent::NotServing(NotServing::HeardBetterClock)),
+            ],
+            &mut last,
+        );
+        assert_eq!(last, 10);
+        assert_eq!(
+            (
+                figures.followed,
+                figures.locked,
+                figures.stepped,
+                figures.master_lost
+            ),
+            (1, 1, 3, 1)
+        );
+        assert_eq!(
+            (figures.served, figures.stopped_serving, figures.missed),
+            (1, 1, 2)
+        );
+        assert_eq!(figures.largest_step_ns, Some(-9_000));
+        assert_eq!(
+            figures.words(),
+            "1 took over (served), 1 followed a master, 1 locked, 1 lost its master, \
+             3 stepped, 1 stopped serving, 2 not read in time"
+        );
+        assert_eq!(EventFigures::default().words(), "none");
+    }
 
     #[test]
     fn a_histogram_gives_its_quantiles_to_the_step() {

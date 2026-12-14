@@ -21,10 +21,10 @@
 use std::fmt;
 use std::net::Ipv4Addr;
 
-use crate::figures::{PtpFigures, RecvFigures, SendFigures};
+use crate::figures::{EventFigures, PtpFigures, RecvFigures, SendFigures};
 
 /// The version of these messages. A peer with another is refused.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 /// The longest line, newline included.
 pub const MAX_LINE: usize = 4096;
 /// The most fields a line may have.
@@ -33,8 +33,24 @@ pub const MAX_FIELDS: usize = 96;
 pub const MAX_TEXT: usize = 400;
 /// The longest a shared token may be.
 pub const MAX_TOKEN: usize = 64;
-/// The longest stream the listener takes part in: 24 hours.
+/// The longest stream the listener takes part in: 24 hours, and only
+/// when it has a token; without one, [`OPEN_STREAM_SECONDS`].
 pub const MAX_STREAM_SECONDS: u32 = 86_400;
+/// The longest stream a listener without a token takes part in: 15 min.
+pub const OPEN_STREAM_SECONDS: u32 = 900;
+/// The longest session of a listener without a token, and the most its
+/// `--max-session` may be: 60 min.
+pub const OPEN_SESSION_MINUTES: u32 = 60;
+/// A listener's longest session with a token, unless `--max-session`
+/// says otherwise: 25 h.
+pub const TOKEN_SESSION_MINUTES: u32 = 1_500;
+/// The most `--max-session` may be, with a token: 50 h, a 24 h soak each
+/// way and the rest of the plan.
+pub const MAX_SESSION_MINUTES: u32 = 3_000;
+/// The most groups a peer may say it heard, in a session.
+pub const MAX_HEARD: usize = 256;
+/// The most groups one HEARD line carries.
+pub const HEARD_PER_LINE: usize = 32;
 /// The most channels a stream has: what a 1 ms L24 packet interoperates
 /// with (as the library's `send_session::check_channels`).
 pub const MAX_CHANNELS: u16 = 8;
@@ -327,15 +343,28 @@ impl Fields {
         }
     }
 
-    /// An address in 239.69.0.0/16, the only groups this tool sends to or
-    /// joins.
+    /// A group a sender of this tool picks ([`is_send_group`]), the only
+    /// groups it sends to or joins.
     pub fn group(&mut self, key: &str) -> Result<Ipv4Addr> {
         let value = self.required(key)?;
         let address = parse_address(key, &value)?;
-        if !is_bench_group(address) {
-            return Err(bad(key, format!("{address} is not in 239.69.0.0/16")));
+        if !is_send_group(address) {
+            return Err(bad(
+                key,
+                format!("{address} is not in 239.69.192.1 to 239.69.254.254"),
+            ));
         }
         Ok(address)
+    }
+
+    /// Groups a side heard announced: up to [`HEARD_PER_LINE`], each in
+    /// 239.0.0.0/8.
+    pub fn heard(&mut self, key: &str) -> Result<Vec<Ipv4Addr>> {
+        let groups = self.list(key, HEARD_PER_LINE, |item| parse_address(key, item).ok())?;
+        if let Some(bad_group) = groups.iter().find(|g| !crate::heard::is_heard_group(**g)) {
+            return Err(bad(key, format!("{bad_group} is not in 239.0.0.0/8")));
+        }
+        Ok(groups)
     }
 
     pub fn seed(&mut self, key: &str) -> Result<u64> {
@@ -415,10 +444,11 @@ fn parse_address(key: &str, value: &str) -> Result<Ipv4Addr> {
     Ok(Ipv4Addr::from(octets))
 }
 
-/// Whether `address` is in 239.69.0.0/16.
-pub fn is_bench_group(address: Ipv4Addr) -> bool {
-    let [a, b, ..] = address.octets();
-    a == 239 && b == 69
+/// Whether `address` is a group this tool's senders pick: 239.69.X.Y,
+/// X from 192 to 254, Y from 1 to 254.
+pub fn is_send_group(address: Ipv4Addr) -> bool {
+    let [a, b, c, d] = address.octets();
+    a == 239 && b == 69 && (192..=254).contains(&c) && (1..=254).contains(&d)
 }
 
 /// Writes a line: the verb and the fields, which must already be valid
@@ -485,10 +515,21 @@ impl Side {
     }
 }
 
+/// What a listener allows a session, as it says in WELCOME: set on its
+/// own command line, never by the peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// The longest stream, in seconds.
+    pub stream_s: u32,
+    /// The longest session, from its connection, in seconds.
+    pub session_s: u64,
+}
+
 /// What the runner may ask of the listener: nothing else exists. Each
 /// stream request is bounded (channels 1 to [`MAX_CHANNELS`], seconds 1
-/// to [`MAX_STREAM_SECONDS`], an id 1 to [`MAX_STREAM_ID`], a group in
-/// 239.69.0.0/16; the port is fixed and not asked).
+/// to [`MAX_STREAM_SECONDS`], and the listener's own lower limits, an id
+/// 1 to [`MAX_STREAM_ID`], a group the runner picked in 239.69.192.1 to
+/// 239.69.254.254; the port is fixed and not asked).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Request {
     Hello {
@@ -541,6 +582,17 @@ pub enum Request {
     Bye {
         reason: String,
     },
+    /// Groups the runner heard announced, for the listener never to send
+    /// to: up to [`HEARD_PER_LINE`] a line, [`MAX_HEARD`] a session.
+    Heard {
+        groups: Vec<Ipv4Addr>,
+    },
+    /// The groups the listener heard, from the `from`th.
+    HeardList {
+        from: u32,
+    },
+    /// The PTP events of the listener's clock since last asked.
+    Events,
 }
 
 /// What the listener answers.
@@ -549,6 +601,7 @@ pub enum Reply {
     Welcome {
         version: u32,
         side: Side,
+        limits: Limits,
     },
     Refused {
         reason: String,
@@ -580,11 +633,21 @@ pub enum Reply {
     Error {
         reason: String,
     },
-    /// The listener stopped (Ctrl-C) and is ending the session.
+    /// The listener stopped (Ctrl-C, or its session limit) and is ending
+    /// the session.
     Abort {
         reason: String,
     },
     Bye,
+    /// Groups the listener heard, from where HEARD_LIST asked; `next` is
+    /// where the rest begin, if there are more; and how long it has
+    /// listened to SAP.
+    Heard {
+        groups: Vec<Ipv4Addr>,
+        next: Option<u32>,
+        listening_ms: u64,
+    },
+    Events(EventFigures),
 }
 
 /// Where a stream job is.
@@ -687,6 +750,13 @@ impl Request {
             "BYE" => Request::Bye {
                 reason: f.text("reason")?,
             },
+            "HEARD" => Request::Heard {
+                groups: f.heard("groups")?,
+            },
+            "HEARD_LIST" => Request::HeardList {
+                from: f.ranged("from", 0, MAX_HEARD as u64)? as u32,
+            },
+            "EVENTS" => Request::Events,
             other => return Err(WireError::UnknownVerb(other.to_string())),
         };
         f.done()?;
@@ -751,6 +821,11 @@ impl Request {
             Request::Report { line: text } => line("REPORT", &[("line", encode_text(text))]),
             Request::ReportEnd => line("REPORT_END", &[]),
             Request::Bye { reason } => line("BYE", &[("reason", encode_text(reason))]),
+            Request::Heard { groups } => {
+                line("HEARD", &[("groups", list(groups, |g| g.to_string()))])
+            }
+            Request::HeardList { from } => line("HEARD_LIST", &[("from", from.to_string())]),
+            Request::Events => line("EVENTS", &[]),
         }
     }
 }
@@ -762,6 +837,10 @@ impl Reply {
             "WELCOME" => Reply::Welcome {
                 version: version(&mut f)?,
                 side: Side::read(&mut f)?,
+                limits: Limits {
+                    stream_s: f.ranged("max_stream_s", 1, MAX_STREAM_SECONDS as u64)? as u32,
+                    session_s: f.ranged("max_session_s", 60, MAX_SESSION_MINUTES as u64 * 60)?,
+                },
             },
             "REFUSED" => Reply::Refused {
                 reason: f.text("reason")?,
@@ -795,6 +874,15 @@ impl Reply {
                 reason: f.text("reason")?,
             },
             "BYE" => Reply::Bye,
+            "HEARD" => Reply::Heard {
+                groups: f.heard("groups")?,
+                next: match f.opt_u64("next")? {
+                    Some(n) if n > MAX_HEARD as u64 => return Err(bad("next", "too large")),
+                    n => n.map(|n| n as u32),
+                },
+                listening_ms: f.u64("listening_ms")?,
+            },
+            "EVENTS" => Reply::Events(EventFigures::read(&mut f)?),
             other => return Err(WireError::UnknownVerb(other.to_string())),
         };
         f.done()?;
@@ -803,9 +891,15 @@ impl Reply {
 
     pub fn to_line(&self) -> String {
         match self {
-            Reply::Welcome { version, side } => {
+            Reply::Welcome {
+                version,
+                side,
+                limits,
+            } => {
                 let mut fields = vec![("version", version.to_string())];
                 fields.extend(side.fields());
+                fields.push(("max_stream_s", limits.stream_s.to_string()));
+                fields.push(("max_session_s", limits.session_s.to_string()));
                 line("WELCOME", &fields)
             }
             Reply::Refused { reason } => line("REFUSED", &[("reason", encode_text(reason))]),
@@ -834,6 +928,19 @@ impl Reply {
             Reply::Error { reason } => line("ERROR", &[("reason", encode_text(reason))]),
             Reply::Abort { reason } => line("ABORT", &[("reason", encode_text(reason))]),
             Reply::Bye => line("BYE", &[]),
+            Reply::Heard {
+                groups,
+                next,
+                listening_ms,
+            } => line(
+                "HEARD",
+                &[
+                    ("groups", list(groups, |g| g.to_string())),
+                    ("next", opt(*next)),
+                    ("listening_ms", listening_ms.to_string()),
+                ],
+            ),
+            Reply::Events(figures) => line("EVENTS", &figures.fields()),
         }
     }
 }
@@ -911,6 +1018,17 @@ pub(crate) mod tests {
             Request::Bye {
                 reason: "interrupted".into(),
             },
+            Request::Heard { groups: vec![] },
+            Request::Heard {
+                groups: (0..HEARD_PER_LINE as u32)
+                    .map(|n| Ipv4Addr::from(0xefff_ff00 | n))
+                    .collect(),
+            },
+            Request::HeardList { from: 0 },
+            Request::HeardList {
+                from: MAX_HEARD as u32,
+            },
+            Request::Events,
         ]
     }
 
@@ -929,6 +1047,10 @@ pub(crate) mod tests {
             Reply::Welcome {
                 version: PROTOCOL_VERSION,
                 side: side(),
+                limits: Limits {
+                    stream_s: 900,
+                    session_s: 3_600,
+                },
             },
             Reply::Refused {
                 reason: "a token is needed".into(),
@@ -943,9 +1065,21 @@ pub(crate) mod tests {
             Reply::Ready { id: 1 },
             Reply::SendReady {
                 id: 2,
-                group: Ipv4Addr::new(239, 69, 255, 254),
+                group: Ipv4Addr::new(239, 69, 254, 254),
                 seed: u64::MAX,
             },
+            Reply::Heard {
+                groups: vec![Ipv4Addr::new(239, 69, 1, 1), Ipv4Addr::new(239, 255, 0, 1)],
+                next: Some(2),
+                listening_ms: 35_000,
+            },
+            Reply::Heard {
+                groups: vec![],
+                next: None,
+                listening_ms: 0,
+            },
+            Reply::Events(EventFigures::example()),
+            Reply::Events(EventFigures::default()),
             Reply::Ok,
             Reply::RecvStatus {
                 id: 1,
@@ -997,8 +1131,8 @@ pub(crate) mod tests {
         let mut lines: Vec<Vec<u8>> = vec![
             vec![b'A'; MAX_LINE],
             vec![b'A'; MAX_LINE * 4],
-            b"HELLO version=1 os=\xff\xfe crate=x link=wired serve=0".to_vec(),
-            "HELLO version=1 os=caf\u{e9} crate=x link=wired serve=0"
+            b"HELLO version=2 os=\xff\xfe crate=x link=wired serve=0".to_vec(),
+            "HELLO version=2 os=caf\u{e9} crate=x link=wired serve=0"
                 .as_bytes()
                 .to_vec(),
             b"".to_vec(),
@@ -1039,23 +1173,48 @@ pub(crate) mod tests {
                 .to_vec(),
             b"SEND id=1 channels=2 seconds=5 group=239.69.1.1".to_vec(),
             b"SEND id=1 channels=2 seconds=5 dest=192.0.2.1".to_vec(),
-            b"HELLO version=2 os=x crate=x link=wired serve=0".to_vec(),
+            b"HELLO version=3 os=x crate=x link=wired serve=0".to_vec(),
             b"HELLO version=0 os=x crate=x link=wired serve=0".to_vec(),
             b"HELLO os=x crate=x link=wired serve=0".to_vec(),
-            b"HELLO version=1 os=x crate=x link=fibre serve=0".to_vec(),
-            b"HELLO version=1 os=x crate=x link=wired serve=2".to_vec(),
-            b"HELLO version=1 os=x%zz crate=x link=wired serve=0".to_vec(),
-            b"HELLO version=1 os=x%0A crate=x link=wired serve=0".to_vec(),
-            b"HELLO version=1 os=x crate=x link=wired serve=0 grandmaster=1".to_vec(),
+            b"HELLO version=2 os=x crate=x link=fibre serve=0".to_vec(),
+            b"HELLO version=2 os=x crate=x link=wired serve=2".to_vec(),
+            b"HELLO version=2 os=x%zz crate=x link=wired serve=0".to_vec(),
+            b"HELLO version=2 os=x%0A crate=x link=wired serve=0".to_vec(),
+            b"HELLO version=2 os=x crate=x link=wired serve=0 grandmaster=1".to_vec(),
             b"TIME t1=-0".to_vec(),
             b"TIME t1=9223372036854775808".to_vec(),
             b"TIME t1=1.5".to_vec(),
             b"RECV_END id=1 first=4294967296 end=1".to_vec(),
             b"REPORT line=a b".to_vec(),
             b"BYE reason=a=b".to_vec(),
+            // Groups outside what a sender picks, 239.69.192.1 to
+            // 239.69.254.254.
+            b"RECV id=1 group=239.69.1.1 channels=2 seed=0123456789abcdef seconds=5".to_vec(),
+            b"RECV id=1 group=239.69.191.200 channels=2 seed=0123456789abcdef seconds=5".to_vec(),
+            b"RECV id=1 group=239.69.255.1 channels=2 seed=0123456789abcdef seconds=5".to_vec(),
+            b"RECV id=1 group=239.69.200.0 channels=2 seed=0123456789abcdef seconds=5".to_vec(),
+            b"RECV id=1 group=239.69.200.255 channels=2 seed=0123456789abcdef seconds=5".to_vec(),
+            // What a peer says it heard: groups in 239.0.0.0/8 only, at most
+            // 32 a line.
+            b"HEARD groups=224.0.1.129".to_vec(),
+            b"HEARD groups=192.0.2.1".to_vec(),
+            b"HEARD groups=239.69.1.1,,239.69.1.2".to_vec(),
+            b"HEARD groups=239.69.1".to_vec(),
+            b"HEARD".to_vec(),
+            b"HEARD_LIST from=257".to_vec(),
+            b"HEARD_LIST from=-1".to_vec(),
+            b"EVENTS all=1".to_vec(),
         ];
+        let too_many = format!(
+            "HEARD groups={}",
+            (0..=HEARD_PER_LINE)
+                .map(|n| format!("239.1.1.{n}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        lines.push(too_many.into_bytes());
         let token = format!(
-            "HELLO version=1 os=x crate=x link=wired serve=0 token={}",
+            "HELLO version=2 os=x crate=x link=wired serve=0 token={}",
             "a".repeat(MAX_TOKEN + 1)
         );
         lines.push(token.into_bytes());
@@ -1083,9 +1242,8 @@ pub(crate) mod tests {
 
     #[test]
     fn another_version_is_named_as_such() {
-        let error =
-            Request::parse(b"HELLO version=2 os=x crate=x link=wired serve=0 new=1").unwrap_err();
-        assert_eq!(error, WireError::Version(2));
+        let error = Request::parse(b"HELLO version=1 os=x crate=x link=wired serve=0").unwrap_err();
+        assert_eq!(error, WireError::Version(1));
         assert!(error.to_string().contains("same version"), "{error}");
         let error = Reply::parse(b"WELCOME version=3").unwrap_err();
         assert_eq!(error, WireError::Version(3));
@@ -1102,10 +1260,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_bench_groups_are_taken() {
-        assert!(is_bench_group(Ipv4Addr::new(239, 69, 0, 0)));
-        assert!(is_bench_group(Ipv4Addr::new(239, 69, 255, 255)));
-        assert!(!is_bench_group(Ipv4Addr::new(239, 68, 1, 1)));
-        assert!(!is_bench_group(Ipv4Addr::new(192, 0, 2, 1)));
+    fn only_the_groups_a_sender_picks_are_taken() {
+        assert!(is_send_group(Ipv4Addr::new(239, 69, 192, 1)));
+        assert!(is_send_group(Ipv4Addr::new(239, 69, 254, 254)));
+        assert!(!is_send_group(Ipv4Addr::new(239, 69, 191, 1)));
+        assert!(!is_send_group(Ipv4Addr::new(239, 69, 255, 1)));
+        assert!(!is_send_group(Ipv4Addr::new(239, 69, 200, 0)));
+        assert!(!is_send_group(Ipv4Addr::new(239, 69, 200, 255)));
+        assert!(!is_send_group(Ipv4Addr::new(239, 68, 200, 1)));
+        assert!(!is_send_group(Ipv4Addr::new(192, 0, 2, 1)));
     }
 }

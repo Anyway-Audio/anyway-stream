@@ -67,6 +67,10 @@ pub struct Channel {
 
 impl Channel {
     pub fn new(stream: TcpStream) -> io::Result<Channel> {
+        // A socket accepted from a non-blocking listener is non-blocking
+        // itself on macOS (and the BSDs): reads would then return at once,
+        // and the timeouts below mean nothing.
+        stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(POLL))?;
         stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
         stream.set_nodelay(true)?;
@@ -206,6 +210,38 @@ mod tests {
                 .len(),
             MAX_LINE - 1
         );
+    }
+
+    #[test]
+    fn a_channel_made_from_a_non_blocking_socket_waits_with_its_timeout() {
+        // As macOS hands an accepted socket the listener's non-blocking
+        // flag: set it by hand here.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let mut channel = Channel::new(server).unwrap();
+        let stop = AtomicBool::new(false);
+        let began = Instant::now();
+        assert!(matches!(
+            channel.read_line(Duration::from_millis(300), &stop),
+            Err(ReadError::Timeout)
+        ));
+        // It waited, in reads of POLL each, rather than spinning: a
+        // non-blocking read would return at once, again and again.
+        assert!(began.elapsed() >= Duration::from_millis(300));
+        let mut probe = [0u8; 1];
+        let started = Instant::now();
+        let error = (&channel.stream).read(&mut probe).unwrap_err();
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+            "{error}"
+        );
+        assert!(started.elapsed() >= POLL / 2, "the read did not block");
+        drop(client);
     }
 
     #[test]

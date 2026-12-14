@@ -15,7 +15,8 @@ Linux and macOS.
 
 **State: run only on loopback so far** (both roles in one process, through
 the library's PTP test hook; see "Tests" below). Not yet run between two
-machines, nor against a network with a real PTP grandmaster.
+machines, nor against a network with a real PTP grandmaster. On macOS it
+has only been type-checked (built for `aarch64-apple-darwin`), never run.
 
 ## Running it
 
@@ -31,17 +32,27 @@ On machine A (192.0.2.10):
     paradiso-bench run --interface 192.0.2.10 --peer 192.0.2.20 --plan quick --report
 
 `run` exits with status 0 only when every step passed (1 otherwise, 2 if
-the report file could not be written). `listen` serves one peer at a time
-until Ctrl-C; with `--once` it ends after one session, with status 0 only
-if that session's report passed.
+the report file could not be written or an option is refused). `listen`
+serves one peer at a time until Ctrl-C, waiting 5 s after each session
+before it takes the next; with `--once` it ends after one session, with
+status 0 only if this side's own view of it passed: its clock locked, at
+least one stream received and checked to its end with every frame exact,
+at least one sent to its end without a failure, and no stream that did
+not. It never takes the peer's report for its verdict (it only prints
+it).
 
     paradiso-bench listen --interface <ADDR> [--port N] [--token T] [--allow-serve] [--once]
+                          [--max-session MINUTES] [--allow-any-peer]
     paradiso-bench run --interface <ADDR> --peer <ADDR[:PORT]> [--plan quick|standard|soak]
                        [--report [FILE]] [--token T] [--allow-serve]
-                       [--stream-seconds N] [--soak-minutes N]
+                       [--stream-seconds N] [--soak-minutes N] [--allow-any-peer]
 
 `--interface` is required on both sides: the address of the interface on
-the network to test. Nothing is guessed.
+the network to test. Nothing is guessed. Each side talks only to a peer on
+that address's own subnet (from the interface's mask): the listener
+refuses a connection from elsewhere, and `run` refuses a `--peer`
+elsewhere before connecting. If the mask cannot be read, each refuses to
+start unless given `--allow-any-peer`.
 
 ### Plans
 
@@ -52,7 +63,13 @@ the network to test. Nothing is guessed.
 | `soak` | `standard`, then 60 min each way at 2 channels (`--soak-minutes`, at most 1440) |
 
 `--stream-seconds N` runs each stream of `quick` and `standard` for N
-seconds instead (1 to 86,400). A stream of a minute or more prints a
+seconds instead (1 to 86,400). A listener without `--token` takes streams
+of at most 15 min and sessions of at most 60 min, so `soak`, and any plan
+with a longer stream or a longer whole, needs the same `--token` on both
+sides (and, beyond 25 h in all, a listener `--max-session` long enough):
+`run` says so before it starts anything, and again after HELLO if the
+listener's own limits (it states them in its WELCOME) are shorter than
+the plan, rather than failing midway. A stream of a minute or more prints a
 progress line each minute. A failed stream does not stop the plan; a
 hello or ptp step that does not pass, or any step that stops, does: the
 steps after it are reported NOT RUN.
@@ -95,7 +112,19 @@ agree within X us", X being the measured difference plus that bound.
 This is bounded by TCP's latency through both machines' stacks (tens of
 microseconds on loopback, more on a LAN), so it is a check that the two
 clocks agree, not a measure of PTP's precision: the library's own
-follower offset is far finer than this exchange can see.
+follower offset is far finer than this exchange can see. Hence a gross
+rule: the step FAILS when the two times are provably more than 1 ms apart
+(the measured difference less its bound exceeds 1 ms), and warns when the
+bound itself is over 1 ms (the exchange too coarse to tell).
+
+**PTP events.** Each step that runs with the clocks (ptp, and every
+stream) reports what each side's clock did meanwhile, from the library's
+`PtpService::events`: how many times it took over (served), followed a
+master, locked (more than once: the lock was regained), lost its master,
+slewed, stepped (with the largest step, in us), or stopped serving, and
+any events it could not read in time. During a stream, a lost master, a
+step, a slew, or a change of who serves is also a warning. In the ptp
+step, following and locking are what is expected.
 
 ### stream A->B and stream B->A
 
@@ -105,6 +134,27 @@ description (group, channel count, seed) over the control channel, so SAP
 is not needed to find it (the library still announces it over SAP, as
 `paradiso-bench A 3` or `paradiso-bench B 4`, and withdraws it when it
 ends).
+
+**The group.** The sender picks it, at random, in 239.69.192.1 to
+239.69.254.254, and tells the receiver; a receiver (either side) refuses
+any group outside that range. Both commands listen to SAP on their
+interface from the moment they start (listening only: nothing is sent
+but the streams' own announcements), and a sender never picks a group it
+has heard announced (on any port), nor one the other side says it heard:
+before each stream the two exchange the groups they heard (at most 256
+from a peer in a session, each checked to be in 239.0.0.0/8). The first
+stream does not start until both have listened for 35 s, as SAP
+announcements can be 30 s apart; `run` prints that it is waiting, and
+why. A stream that announces itself only by other means (RAVENNA's
+multicast DNS, or set by hand on a device and never announced) is not
+heard, and its group could still be picked: a collision with one remains
+possible, if unlikely.
+
+**Only the peer's packets.** The receiver takes packets from the peer's
+address only (the library's `ReceiveSession::start_from`, and the same
+filter on the arrival-timing socket): a packet from any other address on
+the group is left out before anything is checked, timed or counted, and
+shows only as **foreign packets ignored**.
 
 **The signal.** Each sample's value is a function of the stream's seed (a
 random 64-bit number the sender picks), the channel, and the sample's
@@ -151,7 +201,7 @@ Only the first 10,000 wrong frames are looked into; any more are counted
 
 **Packets**, as the library's `ReceiveCounts` counts them: received, lost,
 late (kept), too late to keep, duplicated, out of order, and sender
-restarts. And from the sender: packets sent, packets the network would
+restarts; and the foreign packets left out. And from the sender: packets sent, packets the network would
 not take, and stalls (the sender fell more than 100 ms behind, or its
 clock stepped, and skipped audio).
 
@@ -185,8 +235,16 @@ With `--report [FILE]` the same goes to FILE (default
 `paradiso-bench-report.txt`) as `key=value` lines: `format`, `result`,
 `plan`, `a`, `b`, then `step.N.key`, `step.N.name`, `step.N.result`,
 `step.N.why.M`, `step.N.warning.M`, and one `step.N.<figure>` line per
-figure (the figure's key names its unit: `_us`, `_ms`, `_s`, `_ppm`). It
-is written readable by its owner only.
+figure (the figure's key names its unit: `_us`, `_ms`, `_s`, `_ppm`).
+
+The file is written readable by its owner only, and never through a
+link: a new file is created exclusively (`O_CREAT|O_EXCL`) with mode
+0600; if the name exists, it is opened without following a symbolic link
+(`O_NOFOLLOW`, and non-blocking, so a FIFO cannot hold it up) and used
+only if it is a regular file owned by the user running `run`, which is
+then emptied and set to 0600 before the report is written. A link, a
+directory, a FIFO, a device or another user's file is refused (exit
+status 2), and nothing is written.
 
 **Do not commit or publish reports.** They hold the machines' addresses
 and the PTP clock identities of the network's devices, and this
@@ -205,19 +263,37 @@ a report written under another name is not ignored.
   step and says so.
 - **What a peer can make the listener do is fixed**: start its PTP clock
   (as its own flags say), stamp its PTP time, receive and check a stream,
-  or send the test signal. Streams are 1 to 8 channels, 1 s to 24 h, at
-  most one each way at a time and 64 a session, on port 5004 only; a
-  group to receive is accepted only in 239.69.0.0/16, and a group to send
-  to is never asked: the sender picks it, at random in 239.69.192.0 to
-  239.69.254.254. There is no way to make it run a command, read a file,
-  or send anywhere else. The runner holds the listener to the same groups.
-- **One peer at a time**, on the given address only (never 0.0.0.0);
-  another that connects while a session runs is refused at once.
+  send the test signal, and exchange the groups heard over SAP (at most
+  256 from a peer in a session). Streams are 1 to 8 channels, at most one
+  each way at a time and 64 a session, on port 5004 only. A group to
+  receive is accepted only in 239.69.192.1 to 239.69.254.254 (where the
+  sender picks), and a group to send to is never asked: the listener
+  picks it there itself. There is no way to make it run a command, read a
+  file, or send anywhere else. The runner holds the listener to the same
+  groups.
+- **Time is bounded on the listener's own clock.** Without `--token`, a
+  stream is at most 15 min and a session at most 60 min from its
+  connection (`--max-session` may only lower that). With a token, a
+  stream is at most 24 h and a session 25 h unless `--max-session`
+  (1 to 3,000 minutes) says otherwise. The peer cannot change these:
+  nothing it sends, keep-alives included, makes a session longer. At its
+  limit the session ends with a stated reason (ABORT), its streams
+  stopped and withdrawn. After each session the listener waits 5 s
+  before it takes the next (a peer that connects meanwhile is told so).
+- **One peer at a time, from this subnet**, on the given address only
+  (never 0.0.0.0): a peer whose address is not on the `--interface`
+  address's subnet is refused (unless `--allow-any-peer`), and another
+  that connects while a session runs is refused at once.
+- **Only the peer's packets are taken** by a receiver (see "Only the
+  peer's packets" above): a stream that someone else sends to the group
+  is counted and left out.
 - **Every line is parsed strictly** and capped at 4,096 bytes with its
-  newline (at most 96 fields, text at most 400 bytes, a token at most 64):
-  an unknown message or field, a field given twice, a value out of range,
-  bad UTF-8 or any byte that is not printable ASCII ends the session with
-  an error. Requests are answered at once.
+  newline (at most 96 fields, text at most 400 bytes, a token at most 64,
+  at most 32 groups heard): an unknown message or field, a field given
+  twice, a value out of range, bad UTF-8 or any byte that is not
+  printable ASCII ends the session with an error. Requests are answered
+  promptly: most at once, a RECV in up to 3 s (the receiver starts first,
+  so the sender cannot begin before it).
 - **Timeouts on every read**: the listener waits 5 s for a new peer's
   HELLO and 15 s for each request after it (the runner asks at least once
   a second while a step runs); the runner waits 5 s for each reply and
@@ -235,9 +311,10 @@ a report written under another name is not ignored.
 The control channel is **plain TCP, for a trusted LAN only**: it is not
 encrypted or authenticated beyond the token.
 
-A collision of the random group with a device's own stream is unlikely
-but possible; the receiver would then count packets from another sender
-(a warning) or wrong audio.
+A collision of the chosen group with a device's stream that is not
+announced over SAP is unlikely but possible (see "The group"); the
+receiver would then count that device's packets as foreign and leave
+them out, but both streams would share the group on the network.
 
 ## Firewalls and privileges
 
@@ -245,7 +322,8 @@ Open on both machines (inbound):
 
 - TCP 47067 (`--port`), on the listener only: the control channel;
 - UDP 5004: the streams (multicast to 239.69.x.y);
-- UDP 319 and 320: PTP.
+- UDP 319 and 320: PTP;
+- UDP 9875: SAP announcements, listened to (multicast 239.255.255.255).
 
 With firewalld also allow IGMP (`sudo firewall-cmd --add-protocol=igmp`),
 or the network may stop sending a stream a minute or so after it starts;
@@ -261,24 +339,48 @@ Without it the ptp step stops with the library's error naming the ports.
 **On macOS** no privilege is asked for these ports, as for `paradiso`
 (per docs/hardware-testing.md; UNVERIFIED with this tool).
 
+## Before a long run
+
+Keep both machines from sleeping for the whole run. A machine that
+sleeps stalls every clock on it, and on waking it restarts what it powers
+over USB (a USB network adapter, or a sender powered from it), so the
+run fails in ways that say nothing about the network. On Linux, run the
+command under `systemd-inhibit`:
+
+    systemd-inhibit --what=sleep:idle paradiso-bench listen --interface 192.0.2.20 --token ...
+
+On macOS, under `caffeinate -i`:
+
+    caffeinate -i paradiso-bench run --interface 192.0.2.10 --peer 192.0.2.20 --plan soak --token ...
+
 ## Tests
 
     cargo test -p paradiso-bench
-    PARADISO_PTP_TESTS=1 cargo test -p paradiso-bench --features test-hooks --test loopback -- --ignored --nocapture
+    PARADISO_PTP_TESTS=1 cargo test -p paradiso-bench --features test-hooks --test loopback -- --ignored --nocapture --test-threads=1
 
 The unit tests cover the signal and its check (a one-sample slip, swapped
 channels, a repeated packet, packets out of order, a lost packet and a
 flipped bit, each found and named), the control channel's messages (round
-trips, and 58 hostile lines, each refused without a panic and ending a
-session), the plans, the PASS rules, and the report's text and file.
+trips, and 72 hostile lines, each refused without a panic and ending a
+session), hostile peers on loopback TCP (one that keeps talking past the
+session limit, one off the subnet, one during the pause between
+sessions, streams too long without a token, too many groups heard), the
+choice of a group never heard, the plans, the PASS rules, the PTP events,
+the report's text, and the report file's rules (links, FIFOs, a
+directory refused).
 
 The loopback tests run both roles in one process: PTP through the
 library's test hook (loopback only, high ports, multicast time to live
-0, both sides allowed to serve so one becomes the clock of last resort),
-streams pinned to 127.0.0.1. A shortened `quick` plan (3 s a stream)
-passes with every frame exact; with one packet in 500 dropped on the
-sender's side (by the library's test-only `drop_next_packet_for_tests`,
-as if the network lost it) it fails, the loss counted and each lost
-millisecond named; with one bit of one sample flipped it fails with that
-frame named corrupt; and Ctrl-C on either side stops both with what was
-measured. CI runs them in its loopback PTP step.
+0; the listener allowed to serve, so it becomes the clock of last
+resort, and the runner following it), streams pinned to 127.0.0.1, SAP
+listened to on 127.0.0.1, the first stream waiting for it. A shortened
+`quick` plan (3 s a stream) passes with every frame exact; with one
+packet in 500 dropped on the sender's side (by the library's test-only
+`drop_next_packet_for_tests`, as if the network lost it) it fails, the
+loss counted and each lost millisecond named; with one bit of one sample
+flipped it fails with that frame named corrupt; with a second sender on
+the group from 127.0.0.2 it passes, its packets counted as foreign and
+left out; and Ctrl-C on either side stops both with what was measured.
+They are timed to the millisecond, so they run one at a time; on a busy
+machine they can fail for lateness that is the machine's. CI runs them
+in its loopback PTP step.

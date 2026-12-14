@@ -8,10 +8,12 @@
 pub mod clock;
 pub mod control;
 pub mod figures;
+pub mod heard;
 pub mod listen;
 pub mod pattern;
 pub mod plan;
 pub mod report;
 pub mod run;
 pub mod stream;
+pub mod subnet;
 pub mod wire;

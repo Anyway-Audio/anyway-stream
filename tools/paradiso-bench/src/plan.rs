@@ -5,9 +5,9 @@
 //! The plans, the steps they are made of, and the rule each step is
 //! judged by. No I/O: the runner measures, this decides.
 
-use crate::figures::{PtpFigures, RecvFigures, SendFigures, Spread};
+use crate::figures::{EventFigures, PtpFigures, RecvFigures, SendFigures, Spread};
 use crate::report::{Figure, Outcome, StepReport};
-use crate::wire::{Side, MAX_STREAM_SECONDS};
+use crate::wire::{Limits, Side, MAX_STREAM_SECONDS, OPEN_SESSION_MINUTES, OPEN_STREAM_SECONDS};
 
 /// How long each side waits for its PTP clock to lock.
 pub const PTP_LOCK_S: u64 = 30;
@@ -152,6 +152,78 @@ pub fn steps(kind: PlanKind, options: &PlanOptions) -> Vec<StepSpec> {
     plan
 }
 
+/// Time a plan spends apart from its streams, at most: SAP listened to
+/// before the first ([`crate::heard::SAP_WAIT`]) and the PTP step
+/// ([`PTP_LOCK_S`], its settling and exchanges).
+const OVERHEAD_S: u64 = 35 + PTP_LOCK_S + 5;
+/// Time each stream step spends around its stream, at most: getting
+/// ready, the receiver's finish, and reading the figures.
+const STREAM_OVERHEAD_S: u64 = 20;
+
+/// How long a plan's session lasts, at most, in seconds: what a listener's
+/// session limit is held against.
+pub fn estimated_seconds(steps: &[StepSpec]) -> u64 {
+    OVERHEAD_S
+        + steps
+            .iter()
+            .map(|step| match step {
+                StepSpec::Stream(s) => s.seconds as u64 + STREAM_OVERHEAD_S,
+                _ => 0,
+            })
+            .sum::<u64>()
+}
+
+fn longest_stream(steps: &[StepSpec]) -> u32 {
+    steps
+        .iter()
+        .filter_map(|step| match step {
+            StepSpec::Stream(s) => Some(s.seconds),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Why a plan cannot run against a listener without a token (streams of
+/// at most 15 min, a session of at most 60 min), if it cannot: said
+/// before anything starts.
+pub fn open_limits_problem(steps: &[StepSpec]) -> Option<String> {
+    limits_problem(
+        steps,
+        &Limits {
+            stream_s: OPEN_STREAM_SECONDS,
+            session_s: OPEN_SESSION_MINUTES as u64 * 60,
+        },
+    )
+    .map(|why| {
+        format!(
+            "{why}. A listener without a token allows streams of at most {} min and a session              of at most {OPEN_SESSION_MINUTES} min: give the same --token on both sides (and the              listener a --max-session long enough)",
+            OPEN_STREAM_SECONDS / 60
+        )
+    })
+}
+
+/// Why a plan cannot run within a listener's limits, if it cannot.
+pub fn limits_problem(steps: &[StepSpec], limits: &Limits) -> Option<String> {
+    let longest = longest_stream(steps);
+    if longest > limits.stream_s {
+        return Some(format!(
+            "the plan has a stream of {}, and the listener allows {} at most",
+            seconds_text(longest),
+            seconds_text(limits.stream_s)
+        ));
+    }
+    let estimate = estimated_seconds(steps);
+    if estimate > limits.session_s {
+        return Some(format!(
+            "the plan may take up to {} min, and the listener ends a session after {} min              (its --max-session)",
+            estimate.div_ceil(60),
+            limits.session_s / 60
+        ));
+    }
+    None
+}
+
 /// Whether the plan goes on after a step ended so. A failed stream does
 /// not stop the next (its figures are still worth having); anything
 /// else that did not pass does, since what follows depends on it.
@@ -253,6 +325,68 @@ fn opt_us(ns: Option<i64>) -> String {
     ns.map_or("n/a".into(), us)
 }
 
+/// Clocks shown to be further apart than this fail the ptp step: 1 ms.
+pub const AGREEMENT_LIMIT_NS: i64 = 1_000_000;
+
+/// Adds each side's PTP events over a step to its figures: the counts,
+/// and the largest step and slew if any. During a stream, a lost master,
+/// a step or a slew is also a warning (in the ptp step, finding a master
+/// and locking are what is expected).
+pub fn add_events(step: &mut StepReport, a: &EventFigures, b: &EventFigures, stream: bool) {
+    for (who, key, events) in [("A", "a", a), ("B", "b", b)] {
+        step.figures.push(Figure::new(
+            &format!("{key}_ptp_events"),
+            &format!("{who}'s PTP events"),
+            events.words(),
+            "",
+        ));
+        if let Some(by) = events.largest_step_ns {
+            step.figures.push(Figure::new(
+                &format!("{key}_ptp_largest_step_us"),
+                &format!("{who}'s largest step"),
+                us(by),
+                "us",
+            ));
+        }
+        if let Some(by) = events.largest_slew_ns {
+            step.figures.push(Figure::new(
+                &format!("{key}_ptp_largest_slew_us"),
+                &format!("{who}'s largest slew"),
+                us(by),
+                "us",
+            ));
+        }
+        if !stream {
+            continue;
+        }
+        if events.master_lost > 0 {
+            step.warnings.push(format!(
+                "{who}'s PTP clock lost its master {} time(s) during the stream",
+                events.master_lost
+            ));
+        }
+        if events.stepped > 0 {
+            step.warnings.push(format!(
+                "{who}'s PTP time stepped {} time(s) during the stream (largest {} us)",
+                events.stepped,
+                events.largest_step_ns.map_or("?".into(), us)
+            ));
+        }
+        if events.slewed > 0 {
+            step.warnings.push(format!(
+                "{who}'s PTP time slewed {} time(s) during the stream",
+                events.slewed
+            ));
+        }
+        if events.served > 0 || events.stopped_serving > 0 {
+            step.warnings.push(format!(
+                "{who}'s PTP clock took over or stopped serving during the stream ({})",
+                events.words()
+            ));
+        }
+    }
+}
+
 /// The ptp step: PASS when both are locked to the same grandmaster;
 /// STOPPED when either has no master (nothing after it can run).
 pub fn ptp_step(a: &PtpFigures, b: &PtpFigures, agreement: Option<Agreement>) -> StepReport {
@@ -293,6 +427,25 @@ pub fn ptp_step(a: &PtpFigures, b: &PtpFigures, agreement: Option<Agreement>) ->
             step.reasons.push(format!(
                 "the two are on different PTP domains ({} and {})",
                 a.domain, b.domain
+            ));
+        }
+    }
+    if let Some(agreement) = agreement.filter(|_| step.outcome == Outcome::Pass) {
+        // Apart by at least this much, however the round trip divided.
+        let apart = agreement.offset_ns.abs() - agreement.bound_ns;
+        if apart > AGREEMENT_LIMIT_NS {
+            step.outcome = Outcome::Fail;
+            step.reasons.push(format!(
+                "A's and B's PTP times are at least {:.2} ms apart (measured {:.3} ms, give or                  take {:.3} ms): they do not keep one time",
+                apart as f64 / 1e6,
+                agreement.offset_ns as f64 / 1e6,
+                agreement.bound_ns as f64 / 1e6
+            ));
+        }
+        if agreement.bound_ns > AGREEMENT_LIMIT_NS {
+            step.warnings.push(format!(
+                "the time comparison over the control channel is too coarse to check the clocks                  to 1 ms (give or take {:.3} ms: the TCP round trip was long)",
+                agreement.bound_ns as f64 / 1e6
             ));
         }
     }
@@ -427,7 +580,8 @@ pub fn stream_step(
         step.outcome = Outcome::Stopped;
         step.reasons.push(why);
         step.warnings.push(
-            "the stream did not run to its end: the figures are what was measured until then,              and its frames and packets are not all accounted for"
+            "the stream did not run to its end: the figures are what was measured until then, \
+             and its frames and packets are not all accounted for"
                 .into(),
         );
     }
@@ -750,6 +904,12 @@ fn stream_figures(send: &SendFigures, r: &RecvFigures) -> Vec<Figure> {
         Figure::new("packets_reordered", "packets out of order", r.reordered, ""),
         Figure::new("sender_restarts", "sender restarts seen", r.restarts, ""),
         Figure::new(
+            "foreign_packets",
+            "foreign packets ignored (not from the peer's address)",
+            r.foreign,
+            "",
+        ),
+        Figure::new(
             "send_failures",
             "packets the network would not take",
             send.failed,
@@ -1060,6 +1220,97 @@ mod tests {
     }
 
     #[test]
+    fn clocks_that_provably_disagree_by_over_1_ms_fail_and_a_coarse_bound_warns() {
+        let gm = |a: Agreement| ptp_step(&locked(1, "follower"), &locked(1, "master"), Some(a));
+        let agreement = |offset_ns, bound_ns| Agreement {
+            offset_ns,
+            bound_ns,
+            exchanges: 20,
+        };
+        // 1.5 ms off, give or take 0.2 ms: at least 1.3 ms apart.
+        let step = gm(agreement(-1_500_000, 200_000));
+        assert_eq!(step.outcome, Outcome::Fail);
+        assert!(
+            step.reasons[0].contains("at least 1.30 ms"),
+            "{:?}",
+            step.reasons
+        );
+        // 1.1 ms off, give or take 0.2 ms: maybe only 0.9 ms: no failure.
+        let step = gm(agreement(1_100_000, 200_000));
+        assert_eq!(step.outcome, Outcome::Pass, "{:?}", step.reasons);
+        // A bound over 1 ms: too coarse to say; a warning.
+        let step = gm(agreement(0, 1_200_000));
+        assert_eq!(step.outcome, Outcome::Pass);
+        assert!(
+            step.warnings.iter().any(|w| w.contains("too coarse")),
+            "{:?}",
+            step.warnings
+        );
+        let step = gm(agreement(0, 1_000_000));
+        assert!(!step.warnings.iter().any(|w| w.contains("too coarse")));
+    }
+
+    #[test]
+    fn each_sides_ptp_events_are_reported_and_trouble_warned_of() {
+        let mut step = StepReport::new("stream", "stream");
+        let quiet = EventFigures::default();
+        let troubled = EventFigures {
+            master_lost: 1,
+            locked: 1,
+            stepped: 1,
+            largest_step_ns: Some(-2_500_000),
+            ..EventFigures::default()
+        };
+        add_events(&mut step, &quiet, &troubled, true);
+        assert!(step.text_has("A's PTP events: none"));
+        assert!(step.text_has("B's PTP events: 1 locked, 1 lost its master, 1 stepped"));
+        assert!(step.text_has("B's largest step: -2500.0 us"));
+        assert_eq!(step.warnings.len(), 2, "{:?}", step.warnings);
+        assert!(step.warnings[0].contains("B's PTP clock lost its master 1 time(s)"));
+        assert!(step.warnings[1].contains("B's PTP time stepped 1 time(s)"));
+        // In the ptp step, following and locking are what is expected.
+        let mut step = StepReport::new("ptp", "ptp");
+        let start = EventFigures {
+            followed: 1,
+            locked: 1,
+            ..EventFigures::default()
+        };
+        add_events(&mut step, &start, &start, false);
+        assert!(step.warnings.is_empty());
+    }
+
+    #[test]
+    fn a_plan_longer_than_a_listener_without_a_token_allows_says_so_first() {
+        let quick = steps(PlanKind::Quick, &PlanOptions::default());
+        assert_eq!(open_limits_problem(&quick), None);
+        let standard = steps(PlanKind::Standard, &PlanOptions::default());
+        assert_eq!(open_limits_problem(&standard), None);
+        let soak = steps(PlanKind::Soak, &PlanOptions::default());
+        let why = open_limits_problem(&soak).unwrap();
+        assert!(why.contains("--token on both sides"), "{why}");
+        assert!(why.contains("60 min"), "{why}");
+        // A stream over 15 min, even in a short plan.
+        let long = steps(
+            PlanKind::Quick,
+            &PlanOptions {
+                stream_seconds: Some(901),
+                ..PlanOptions::default()
+            },
+        );
+        assert!(open_limits_problem(&long).unwrap().contains("15 min"));
+        // Against what a listener says it allows.
+        let tight = crate::wire::Limits {
+            stream_s: 900,
+            session_s: 600,
+        };
+        assert!(limits_problem(&quick, &tight).is_none());
+        assert!(limits_problem(&standard, &tight)
+            .unwrap()
+            .contains("--max-session"));
+        assert!(estimated_seconds(&standard) > estimated_seconds(&quick));
+    }
+
+    #[test]
     fn hello_warns_of_a_link_not_known_to_be_wired() {
         let side = |link: &str| Side {
             os: "linux".into(),
@@ -1078,7 +1329,7 @@ mod tests {
         fn text_has(&self, line: &str) -> bool {
             self.figures
                 .iter()
-                .any(|f| format!("{}: {} {}", f.label, f.value, f.unit) == line)
+                .any(|f| format!("{}: {} {}", f.label, f.value, f.unit).trim_end() == line)
         }
     }
 }
