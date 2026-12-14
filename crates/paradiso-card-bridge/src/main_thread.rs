@@ -34,7 +34,7 @@ use crate::rules::{
 };
 use crate::state::{
     check_send, feed_map, send_outputs, BridgeError, ClockPolicy, FeedId, FeedSpec, SendId,
-    SendSpec, NO_CLOCK_FOR_SENDS,
+    SendSpec, Waiting,
 };
 use crate::Span;
 
@@ -486,8 +486,8 @@ pub(crate) struct HostSend {
     /// Its description while it is open (on the real-time thread, or on
     /// its way there); none while it waits for a clock.
     pub(crate) description: Option<StreamInfo>,
-    /// Why its latest open failed.
-    pub(crate) error: Option<String>,
+    /// Why it is not open, while it waits.
+    pub(crate) waiting: Option<Waiting>,
     /// After a failed open, not tried again before this local time.
     pub(crate) retry_ns: i64,
 }
@@ -796,12 +796,12 @@ impl<N: Network> Main<N> {
             match opened {
                 Ok((send, description)) => {
                     host.description = Some(description);
-                    host.error = None;
+                    host.waiting = None;
                     any = true;
                     self.hand_send(slot, send);
                 }
                 Err(error) => {
-                    host.error = Some(error.clone());
+                    host.waiting = Some(Waiting::Failed(error.clone()));
                     failed.push((host.id, host.spec.name.clone(), error));
                 }
             }
@@ -839,7 +839,7 @@ impl<N: Network> Main<N> {
             }
             if let Some(held) = self.held_by(&host.spec) {
                 if let Some(host) = &mut self.sends[slot] {
-                    host.error = Some(held);
+                    host.waiting = Some(held);
                 }
                 continue;
             }
@@ -850,11 +850,11 @@ impl<N: Network> Main<N> {
             match opened {
                 Ok((send, description)) => {
                     host.description = Some(description);
-                    host.error = None;
+                    host.waiting = None;
                     self.hand_send(slot, send);
                 }
                 Err(error) => {
-                    host.error = Some(error);
+                    host.waiting = Some(Waiting::Failed(error));
                     host.retry_ns = now + REOPEN_FIRST_WAIT_NS;
                 }
             }
@@ -1052,15 +1052,12 @@ impl<N: Network> Main<N> {
 
     /// The removed send not withdrawn yet that `spec` is the same stream
     /// as, if there is one: `spec` is not opened before it is withdrawn.
-    fn held_by(&self, spec: &SendSpec) -> Option<String> {
+    fn held_by(&self, spec: &SendSpec) -> Option<Waiting> {
         self.withdrawing
             .iter()
             .find(|(_, old)| self.same_stream(old, spec).is_some())
-            .map(|(_, old)| {
-                format!(
-                    "waiting for the removed send \"{}\" to be withdrawn",
-                    old.name
-                )
+            .map(|(_, old)| Waiting::Withdrawal {
+                of: old.name.clone(),
             })
     }
 
@@ -1087,15 +1084,15 @@ impl<N: Network> Main<N> {
             id: SendId(self.next_send),
             spec,
             description: None,
-            error: None,
+            waiting: None,
             retry_ns: i64::MIN,
         };
         if !self.net.has_ptp() && self.mac_model.is_none() {
             // No clock will come: kept, and said why.
-            host.error = Some(NO_CLOCK_FOR_SENDS.into());
+            host.waiting = Some(Waiting::NoClock);
         } else if let Some(held) = self.held_by(&host.spec) {
             // Opened by `Main::open_waiting_sends` once the other is withdrawn.
-            host.error = Some(held);
+            host.waiting = Some(held);
         } else if self.reopen == Reopen::No {
             if let Some((with_ptp, model)) = self.send_clock() {
                 let (send, description) = self
@@ -2407,9 +2404,12 @@ mod tests {
         );
         let a = b.main.sends[0].as_ref().unwrap();
         assert!(a.description.is_none());
-        assert_eq!(a.error.as_deref(), Some("no route to the group"));
+        assert_eq!(
+            a.waiting,
+            Some(Waiting::Failed("no route to the group".into()))
+        );
         let b_send = b.main.sends[1].as_ref().unwrap();
-        assert!(b_send.description.is_some() && b_send.error.is_none());
+        assert!(b_send.description.is_some() && b_send.waiting.is_none());
         // A alone is tried again, after the first wait, under PTP.
         let opens = b.main.net.send_opens.len();
         b.pass(T0 + SENDS_BACK_NS + REOPEN_FIRST_WAIT_NS - 1);
@@ -2421,7 +2421,7 @@ mod tests {
             [("A".to_string(), true, model())]
         );
         let a = b.main.sends[0].as_ref().unwrap();
-        assert!(a.description.is_some() && a.error.is_none());
+        assert!(a.description.is_some() && a.waiting.is_none());
         assert_eq!(b.main.reopen, Reopen::No);
         assert_eq!(b.main.take_told(), [Told::SendsReopened]);
     }
@@ -2434,15 +2434,15 @@ mod tests {
         let id = b.main.add_send(send_of("A", &[0, 1])).unwrap();
         let send = b.main.sends[0].as_ref().unwrap();
         assert_eq!(send.id, id);
-        assert_eq!(send.error.as_deref(), Some(NO_CLOCK_FOR_SENDS));
+        assert_eq!(send.waiting, Some(Waiting::NoClock));
         for s in 0..3 {
             b.pass(T0 + s * S);
         }
         assert!(b.sent().is_empty());
         assert!(b.main.net.send_opens.is_empty());
         assert_eq!(
-            b.main.sends[0].as_ref().unwrap().error.as_deref(),
-            Some(NO_CLOCK_FOR_SENDS)
+            b.main.sends[0].as_ref().unwrap().waiting,
+            Some(Waiting::NoClock)
         );
     }
 
@@ -3016,15 +3016,12 @@ mod tests {
                 .iter()
                 .flatten()
                 .find(|send| send.id == id)
-                .map(|send| (send.description.is_some(), send.error.clone()))
+                .map(|send| (send.description.is_some(), send.waiting.clone()))
                 .unwrap()
         };
         assert_eq!(
             host(&b, again),
-            (
-                false,
-                Some("waiting for the removed send \"A\" to be withdrawn".into())
-            )
+            (false, Some(Waiting::Withdrawal { of: "A".into() }))
         );
         // Another stream opens at once meanwhile.
         let other = b.main.add_send(send_of("B", &[2, 3])).unwrap();

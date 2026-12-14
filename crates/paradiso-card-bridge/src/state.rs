@@ -18,13 +18,6 @@ use crate::main_thread::Told;
 use crate::rt::Capacity;
 use crate::rules::{CardClock, SettleWhy, Silence, Stopped};
 
-/// A host's send's [`SendState::error`] when the bridge has no clock it
-/// could ever open on: no PTP service and not on this Mac's clock
-/// ([`ClockPolicy::StreamClock`]). Public because that error is text: a
-/// host tells this case (it will never open) from an open that failed and
-/// is tried again by comparing with it.
-pub const NO_CLOCK_FOR_SENDS: &str = "no clock for sends: the bridge is on the stream clock";
-
 /// The card settling longer than this is worth saying why
 /// ([`ClockState::Settling`]).
 pub const LONG_SETTLE_NS: i64 = 10_000_000_000;
@@ -338,8 +331,28 @@ pub struct SendState {
     pub without_audio: u64,
     /// Opened and on the real-time thread; not while waiting for a clock.
     pub open: bool,
-    /// Why its latest open failed, while it waits to try again.
-    pub error: Option<String>,
+    /// Why it is not open, while it waits ([`Waiting`]); none once open,
+    /// or while it waits only for the clock to come.
+    pub waiting: Option<Waiting>,
+}
+
+/// Why a send is not open yet ([`SendState::waiting`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Waiting {
+    /// No clock for sends will ever come on this policy: no PTP service
+    /// and not on this machine's clock ([`ClockPolicy::StreamClock`]). It
+    /// is never opened.
+    NoClock,
+    /// Held until the removed send `of` (by name), the same stream to a
+    /// receiver, is withdrawn; then it is opened.
+    #[non_exhaustive]
+    Withdrawal {
+        /// The name of the removed send it waits for.
+        of: String,
+    },
+    /// Its latest open failed, in these words; it is tried again.
+    Failed(String),
 }
 
 /// The bridge now.

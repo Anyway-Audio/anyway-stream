@@ -63,6 +63,8 @@ struct NetShared {
     fail_passes: AtomicBool,
     fail_descriptions: AtomicBool,
     fail_sends: AtomicBool,
+    /// The bridge's tests' switch: each send opened fails, in these words.
+    fail_opens: Mutex<Option<String>>,
 }
 
 impl fmt::Debug for FakeNet {
@@ -82,6 +84,7 @@ impl FakeNet {
                 fail_passes: AtomicBool::new(false),
                 fail_descriptions: AtomicBool::new(false),
                 fail_sends: AtomicBool::new(false),
+                fail_opens: Mutex::new(None),
             }),
         }
     }
@@ -111,6 +114,16 @@ impl FakeNet {
     #[cfg(test)]
     pub(crate) fn fail_sends(&self) {
         self.shared.fail_sends.store(true, Ordering::Relaxed);
+    }
+
+    /// From now on each send opened fails with `error` (none: opens again).
+    #[cfg(test)]
+    pub(crate) fn fail_opens(&self, error: Option<&str>) {
+        *self
+            .shared
+            .fail_opens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = error.map(str::to_string);
     }
 
     fn log_lock(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
@@ -244,6 +257,15 @@ impl Network for FakeNet {
         _: bool,
         _: ClockModel,
     ) -> Result<(FakeSend, StreamInfo), String> {
+        let failing = self
+            .shared
+            .fail_opens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(error) = failing {
+            return Err(error);
+        }
         self.log_lock().push(format!("opened {}", spec.name));
         let send = FakeSend {
             name: spec.name.clone(),

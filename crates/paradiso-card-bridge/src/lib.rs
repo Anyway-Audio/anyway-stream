@@ -128,7 +128,7 @@ pub use rt::{least_delay, Capacity};
 pub use rules::{noisy, CardClock, SettleWhy, Silence, Stopped, CARD_RATE, NOISY_JITTER_NS};
 pub use state::{
     BridgeConfig, BridgeError, BridgeState, BridgeThread, ClockPolicy, ClockState, Event, FeedId,
-    FeedSpec, FeedState, SendId, SendSpec, SendState, LONG_SETTLE_NS, NO_CLOCK_FOR_SENDS,
+    FeedSpec, FeedState, SendId, SendSpec, SendState, Waiting, LONG_SETTLE_NS,
 };
 
 /// The bridge on the Paradiso sound card for macOS.

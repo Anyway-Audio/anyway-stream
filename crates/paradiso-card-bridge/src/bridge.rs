@@ -1229,7 +1229,7 @@ impl<H: CardHost, N: Network> MainThread<H, N> {
                     peak,
                     without_audio: count(|c| c.silent.load(Ordering::Relaxed)),
                     open,
-                    error: host.error.clone(),
+                    waiting: host.waiting.clone(),
                 },
             ));
             if let Some(description) = &host.description {
@@ -1325,6 +1325,7 @@ mod tests {
     use crate::host::{CardError, OwnError};
     use crate::line::Reattached;
     use crate::rt::{Capacity, ToEngine};
+    use crate::state::Waiting;
 
     /// A fake card of `channels`, at most `most` a side, and the handle on
     /// it. (Its size is set as another program would set it: no resize is
@@ -1905,6 +1906,83 @@ mod tests {
         let bridge = Owned::new(host)
             .start_in_memory(config(away), FakeNet::new(&card))
             .unwrap();
+        assert_eq!(bridge.stop(), Ok(()));
+    }
+
+    /// Send `id`'s state, as published, once `done` holds of it.
+    fn send_state_when(
+        bridge: &Bridge<FakeHost>,
+        id: SendId,
+        what: &str,
+        done: impl Fn(&SendState) -> bool,
+    ) -> SendState {
+        let mut found = None;
+        wait_until(what, || {
+            let state = bridge.state();
+            found = state.sends.into_iter().find(|(other, _)| *other == id);
+            found.as_ref().is_some_and(|(_, send)| done(send))
+        });
+        found.unwrap().1
+    }
+
+    #[test]
+    fn a_send_with_no_clock_ever_waits_and_says_so() {
+        let (host, card) = FakeHost::new();
+        let interface = Ipv4Addr::new(192, 0, 2, 1);
+        let config = BridgeConfig::new(
+            interface,
+            ClockPolicy::StreamClock,
+            Capacity::new(1, 1).unwrap(),
+        );
+        let bridge = Owned::new(host)
+            .start_in_memory(config, FakeNet::new(&card))
+            .unwrap();
+        let id = bridge.add_send(SendSpec::new("Desk", vec![0, 1])).unwrap();
+        let send = send_state_when(&bridge, id, "the send published", |_| true);
+        assert_eq!(send.waiting, Some(Waiting::NoClock));
+        assert!(!send.open);
+        assert_eq!(bridge.send_description(id), None);
+        assert_eq!(bridge.stop(), Ok(()));
+    }
+
+    #[test]
+    fn a_send_held_for_a_withdrawal_then_failing_to_open_says_each_and_opens_at_last() {
+        let (host, card) = FakeHost::new();
+        let net = FakeNet::new(&card);
+        let bridge = started(Owned::new(host), net.clone());
+        let first = bridge.add_send(SendSpec::new("Desk", vec![0, 1])).unwrap();
+        send_state_when(&bridge, first, "the first send open", |send| send.open);
+        // The real-time thread is kept from the queue: the card is gone and
+        // does not come back yet.
+        card.reattach_answers(vec![Reattached::Unavailable]);
+        card.make_stale();
+        wait_until("the bridge waiting for the card", || {
+            bridge.state().waiting_for_card
+        });
+        bridge.remove_send(first).unwrap();
+        let again = bridge.add_send(SendSpec::new("Desk", vec![0, 1])).unwrap();
+        let held = send_state_when(&bridge, again, "the new send published", |_| true);
+        assert_eq!(
+            held.waiting,
+            Some(Waiting::Withdrawal { of: "Desk".into() })
+        );
+        assert!(!held.open);
+        // The card back, the old send withdrawn; the new one's open fails.
+        net.fail_opens(Some("no route to the group"));
+        card.reattach_answers(Vec::new());
+        let failed = send_state_when(&bridge, again, "the open failing", |send| {
+            send.waiting
+                .as_ref()
+                .is_some_and(|w| matches!(w, Waiting::Failed(_)))
+        });
+        assert_eq!(
+            failed.waiting,
+            Some(Waiting::Failed("no route to the group".into()))
+        );
+        // Tried again, and opened.
+        net.fail_opens(None);
+        let open = send_state_when(&bridge, again, "the send opened", |send| send.open);
+        assert_eq!(open.waiting, None);
         assert_eq!(bridge.stop(), Ok(()));
     }
 

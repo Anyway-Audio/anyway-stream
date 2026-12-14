@@ -60,7 +60,7 @@ mod mac {
     use paradiso_card::Card;
     use paradiso_card_bridge::{
         BridgeConfig, BridgeState, Capacity, ClockPolicy, ClockState, Event, FeedId, FeedSpec,
-        FeedState, MacBridge, SendId, SendSpec, Told,
+        FeedState, MacBridge, SendId, SendSpec, Told, Waiting,
     };
 
     struct Args {
@@ -439,8 +439,14 @@ mod mac {
             }
             for (id, send) in &state.sends {
                 line += &format!(" | send {}: {} packets", send_name(*id), send.packets);
-                if let Some(error) = &send.error {
-                    line += &format!(" ({error})");
+                match &send.waiting {
+                    Some(Waiting::NoClock) => line += " (no clock for sends on this policy)",
+                    Some(Waiting::Withdrawal { of, .. }) => {
+                        line += &format!(" (waiting for the removed send \"{of}\" to be withdrawn)")
+                    }
+                    Some(Waiting::Failed(error)) => line += &format!(" ({error})"),
+                    Some(other) => line += &format!(" ({other:?})"),
+                    None => {}
                 }
             }
             if state.waiting_for_card {
