@@ -599,6 +599,12 @@ impl Announcement {
     }
 }
 
+/// The error a send from an interface that is gone gives, for a test.
+#[cfg(unix)]
+const NETWORK_DOWN: i32 = libc::ENETDOWN;
+#[cfg(not(unix))]
+const NETWORK_DOWN: i32 = 10050; // WSAENETDOWN
+
 /// One stream being sent. Its announcement is withdrawn when it is
 /// dropped.
 pub struct SendSession {
@@ -632,6 +638,14 @@ pub struct SendSession {
     /// 1 but in tests (see [SendSession::set_time_scale_for_tests]).
     time_scale: i64,
     announced: u64,
+    /// The address it sends from.
+    interface: Ipv4Addr,
+    /// Whether the interface is away (its sends fail as from an interface
+    /// that is gone: see [`crate::link::is_gone`]), the packets not sent
+    /// meanwhile, and the times it went.
+    away: bool,
+    away_packets: u64,
+    away_times: u64,
     /// Packets still to be dropped for a test (see
     /// [`SendSession::drop_next_packet_for_tests`]).
     #[cfg(feature = "test-hooks")]
@@ -741,6 +755,10 @@ impl SendSession {
             gate: ResumeGate::default(),
             time_scale: 1,
             announced: 0,
+            interface,
+            away: false,
+            away_packets: 0,
+            away_times: 0,
             #[cfg(feature = "test-hooks")]
             drop_for_tests: 0,
         })
@@ -797,6 +815,27 @@ impl SendSession {
     /// changes and repeats included; a withdrawal is not one.
     pub fn announced(&self) -> u64 {
         self.announced
+    }
+
+    /// Whether the interface it sends from is away now: its sends fail as
+    /// from an interface that is gone (see [`crate::link::is_gone`]). The
+    /// stream holds meanwhile: it keeps its time, and its packets are not
+    /// sent ([`SendSession::away_packets`]; each is a [`Sent::failed`]).
+    /// The first packet sent once it is back has the stream announced
+    /// again from the start of its schedule, so that receivers that lost
+    /// the announcement meanwhile hear it at once.
+    pub fn interface_away(&self) -> bool {
+        self.away
+    }
+
+    /// Packets not sent while the interface was away.
+    pub fn away_packets(&self) -> u64 {
+        self.away_packets
+    }
+
+    /// Times the interface went away.
+    pub fn away_times(&self) -> u64 {
+        self.away_times
     }
 
     /// For tests: makes the announcement schedule (1, 2, 4, 8, 16 s, then
@@ -1009,11 +1048,32 @@ impl SendSession {
             // As above: this packet waits for the sleep to be told.
             return resynced;
         }
-        let failed =
-            !self.dropped_for_tests() && self.socket.send_to(&self.packet, self.to).is_err();
-        if !failed {
-            self.sent += 1;
-        }
+        let result = if self.dropped_for_tests() {
+            Ok(0)
+        } else if crate::link::away_for_test(self.interface) {
+            Err(io::Error::from_raw_os_error(NETWORK_DOWN))
+        } else {
+            self.socket.send_to(&self.packet, self.to)
+        };
+        let failed = match result {
+            Ok(_) => {
+                self.sent += 1;
+                if self.away {
+                    // Back: announced again from the start of its schedule.
+                    self.away = false;
+                    (self.next_sap, self.announcements) = (0, 0);
+                }
+                false
+            }
+            Err(error) => {
+                if crate::link::is_gone(&error) {
+                    self.away_times += !self.away as u64;
+                    self.away = true;
+                    self.away_packets += 1;
+                }
+                true
+            }
+        };
         self.frame = Some(frame + FRAMES);
 
         let now = local_now_ns();

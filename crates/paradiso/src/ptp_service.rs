@@ -81,6 +81,7 @@ use paradiso_proto::ptp::{self, ClockIdentity, PortIdentity};
 use socket2::SockRef;
 
 use crate::clock::{ClockModel, ClockSource};
+use crate::link::{LinkChange, Membership};
 use crate::net::{self, local_now_ns, LinkKind};
 use crate::ordinary_clock::{
     ClockConfig, ClockStatus, NotServing, OrdinaryClock, Port, Sent, Timed, Transmit,
@@ -586,6 +587,10 @@ pub struct PtpService {
     refused: Option<NotServing>,
     link: LinkKind,
     follow_ups_withheld: Arc<AtomicU64>,
+    /// Whether its interface is away now, and times its groups were joined
+    /// again after it came back (see [`crate::link`]).
+    away: Arc<AtomicBool>,
+    rejoins: Arc<AtomicU64>,
 }
 
 /// This clock's identity on the network: the one `given`, else, when
@@ -877,16 +882,42 @@ impl PtpService {
             &sockets,
             &stop,
         )?;
+        let away = Arc::new(AtomicBool::new(false));
+        let rejoins = Arc::new(AtomicU64::new(0));
         {
             let (clock, sockets, stop) = (clock.clone(), sockets.clone(), stop.clone());
+            let (away, rejoins) = (away.clone(), rejoins.clone());
             std::thread::Builder::new()
                 .name("ptp-timer".into())
                 .spawn(move || {
                     // On time, so a Sync's departure is stamped close to when it left.
                     crate::realtime::promote_current_thread(125_000_000, 100_000);
+                    // Both ports' groups, joined again when the interface
+                    // comes back after going away. The clones share the
+                    // receiving threads' sockets, so their memberships.
+                    let mut groups = [
+                        (Membership::joined(network.group, interface), &sockets.event),
+                        (
+                            Membership::joined(network.group, interface),
+                            &sockets.general,
+                        ),
+                    ];
                     while !stop.load(Ordering::Relaxed) {
                         let due = clock.with(|clock| clock.poll(local_now_ns()));
                         sockets.send(&clock, due, None);
+                        let now = local_now_ns();
+                        for (membership, socket) in &mut groups {
+                            match membership.poll(socket, now) {
+                                Some(LinkChange::Gone) => away.store(true, Ordering::Relaxed),
+                                Some(LinkChange::Back) => {
+                                    rejoins.fetch_add(1, Ordering::Relaxed);
+                                }
+                                None => {}
+                            }
+                        }
+                        if groups.iter().all(|(membership, _)| membership.present()) {
+                            away.store(false, Ordering::Relaxed);
+                        }
                         std::thread::sleep(POLL_INTERVAL);
                     }
                 })?;
@@ -899,7 +930,23 @@ impl PtpService {
             refused: plan.refused,
             link: plan.link,
             follow_ups_withheld,
+            away,
+            rejoins,
         })
+    }
+
+    /// Whether the interface it runs on is away now (its address no longer
+    /// the machine's): its groups are joined again once it is back (see
+    /// [`crate::link`]). Meanwhile it hears nothing, and a follower loses
+    /// its master as it would on a quiet network.
+    pub fn interface_away(&self) -> bool {
+        self.away.load(Ordering::Relaxed)
+    }
+
+    /// Times its groups were joined again after its interface came back
+    /// (each of its two ports' counts).
+    pub fn interface_rejoins(&self) -> u64 {
+        self.rejoins.load(Ordering::Relaxed)
     }
 
     /// The current map from local time to PTP time: once locked to a
@@ -1027,6 +1074,8 @@ impl PtpService {
             refused: None,
             link: LinkKind::Unknown,
             follow_ups_withheld: Arc::default(),
+            away: Arc::default(),
+            rejoins: Arc::default(),
         }
     }
 }
@@ -1122,6 +1171,8 @@ mod tests {
             refused: None,
             link: LinkKind::Unknown,
             follow_ups_withheld: Arc::default(),
+            away: Arc::default(),
+            rejoins: Arc::default(),
         };
         let _ = service.status();
         // Updates through the lock carry on too.
@@ -1262,6 +1313,8 @@ mod tests {
             refused: plan.refused,
             link: plan.link,
             follow_ups_withheld: Arc::default(),
+            away: Arc::default(),
+            rejoins: Arc::default(),
         }
     }
 

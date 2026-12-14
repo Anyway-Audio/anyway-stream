@@ -1702,7 +1702,20 @@ fn send(
             Feeding::Card(card) => card,
         };
         let held_before = session.held();
+        let away_before = session.interface_away();
         let sent = session.send_next(source);
+        match (away_before, session.interface_away()) {
+            (false, true) => eprintln!(
+                "The network interface went away: sending held (the stream keeps its time) \
+                 until it is back."
+            ),
+            (true, false) => eprintln!(
+                "The network interface is back: sending again, and announcing the stream \
+                 again ({} packets held).",
+                session.away_packets()
+            ),
+            _ => {}
+        }
         // A call that held after a sleep is not a resync: counted apart.
         let holding = session.held() > held_before;
         let why_waiting = || ptp.as_ref().and_then(|ptp| still_waiting_why(ptp));

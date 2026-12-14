@@ -18,6 +18,7 @@ use crate::anchor::{
     Action, AnchorWriter, MediaAnchor, Reanchoring, ReceiveEvent, RestartKind, SourceKind,
 };
 use crate::clock::{ClockSource, MediaClock};
+use crate::link::{LinkChange, Membership};
 use crate::net;
 use crate::proto::sdp::{RefClock, StreamInfo};
 use crate::ptp_service::PtpService;
@@ -522,6 +523,7 @@ impl ReceiveSession {
             let running_late = running_late.clone();
             let stop = stop.clone();
             let mut recovering = stream_timed.then(|| StreamClock::new(rate, options.hold_delay));
+            let destination = stream.destination;
             std::thread::Builder::new()
                 .name("rtp-receive".into())
                 .spawn(move || {
@@ -535,6 +537,10 @@ impl ReceiveSession {
                     let mut failing = false;
                     let mut generation = 0;
                     let mut noticed = Vec::new();
+                    // The stream's group, joined again when the interface
+                    // comes back after going away (see `crate::link`).
+                    let mut membership = Membership::joined(destination, interface);
+                    let mut away_since: Option<i64> = None;
                     // What the session's anchor is told to do; whether to
                     // end the session.
                     let mut act = |actions: Vec<Action>, media: &mut MediaClock| -> bool {
@@ -558,6 +564,7 @@ impl ReceiveSession {
                                     return true;
                                 }
                                 Action::Checked(sleeps) => writer.checked(sleeps),
+                                Action::Away(away) => writer.set_away(away),
                             }
                         }
                         false
@@ -583,6 +590,22 @@ impl ReceiveSession {
                                     break 'receiving;
                                 }
                             }
+                        }
+                        // At most once a second: is the interface still
+                        // there? Gone, the playout holds and the gap is
+                        // not loss; back, the group is joined again.
+                        let now = net::local_now_ns();
+                        if let Some(change) = membership.poll(&socket, now) {
+                            let away = change == LinkChange::Gone;
+                            recover(&receiver).note_away(now);
+                            recover(&events).push(match change {
+                                LinkChange::Gone => ReceiveEvent::InterfaceGone,
+                                LinkChange::Back => ReceiveEvent::InterfaceBack {
+                                    away_ns: away_since.map_or(0, |since| now - since),
+                                },
+                            });
+                            away_since = away.then_some(now);
+                            act(vec![Action::Away(away)], &mut media);
                         }
                         // With where it came from: an announcement of the
                         // stream is acted on only from its sender's address.

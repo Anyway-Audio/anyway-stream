@@ -667,7 +667,9 @@ impl Checking {
             long_lengths: long_lengths.to_vec(),
             arrived_late: delivery.arrived_late_frames,
             packets: counts.packets,
-            lost: counts.lost,
+            // Missed while this side's interface was away: for a bench
+            // of the network, that is the network's loss.
+            lost: counts.lost + counts.away,
             slept: counts.slept,
             late: counts.late,
             duplicates: counts.duplicates,

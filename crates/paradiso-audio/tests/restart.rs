@@ -637,3 +637,55 @@ fn a_sleep_during_which_the_sender_restarted_recovers_through_the_restart_path()
     assert_eq!(session.counts().lost, 0);
     assert_eq!(session.ended(), None);
 }
+
+/// (f) The interface the stream is received on goes away for 2.5 s and
+/// comes back (faked: its address reads as gone; the sender, on its own
+/// socket, carries on). The receive leaves the group, the playout holds
+/// with silence of its own cause, and when it is back the group is joined
+/// again and the tone plays: nothing counted lost, no restart.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn an_interface_that_goes_away_and_comes_back_plays_again_with_nothing_lost() {
+    let _alone = SLEEPS.write().unwrap_or_else(|e| e.into_inner());
+    if !loopback_multicast() {
+        return;
+    }
+    let info = stream(5, 25_012, 9_100_005, 5_151);
+    let sender = Sender::start(&info);
+    let session = receive(&info);
+    let mut card = Card::new(&session);
+    card.play_for(800);
+    assert!(card.level(100) > 0.3, "the tone plays before");
+    paradiso::link::set_away_for_test(Ipv4Addr::LOCALHOST, true);
+    card.play_for(2_500);
+    paradiso::link::set_away_for_test(Ipv4Addr::LOCALHOST, false);
+    card.play_for(2_000);
+    drop(sender);
+
+    let mut cursor = 0;
+    let seen = events(&session, &mut cursor);
+    let sentences: Vec<String> = seen.iter().map(|e| e.to_string()).collect();
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, ReceiveEvent::InterfaceGone)),
+        "{sentences:#?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, ReceiveEvent::InterfaceBack { .. })),
+        "{sentences:#?}"
+    );
+    let counts = session.counts();
+    assert_eq!((counts.lost, counts.restarts()), (0, 0), "{counts:?}");
+    assert!(counts.away > 1_000, "{counts:?}");
+    assert!(card.level(300) > 0.3, "the tone plays again");
+    let delivered = card.stats.delivery();
+    let away = delivered.silent_frames_for(SilenceCause::InterfaceAway);
+    assert!(away >= 48 * 1_400, "{away} frames away");
+    assert_eq!(
+        delivered.silent_frames_for(SilenceCause::Missing),
+        0,
+        "{delivered:?}"
+    );
+    assert_eq!(session.ended(), None);
+}
