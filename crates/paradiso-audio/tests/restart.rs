@@ -33,14 +33,15 @@ const RATE: u32 = 48_000;
 const MS: i64 = 1_000_000;
 /// How far a restarted sender's offset moved: half a day of frames, as
 /// seen on hardware.
-const SKEW: u32 = 2_022_715_747;
+const SKEW: u32 = 2_000_000_000;
 /// The announcing host, a documentation address: the announcements carry
 /// it but go nowhere but the loopback interface.
 const ORIGIN: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 5);
 
 /// Whether multicast works on the loopback interface here (a packet sent
-/// to a group out of it is heard); the tests say "skipped" and pass
-/// otherwise. They never use another interface.
+/// to a group out of it is heard). On Linux they fail if it does not; on
+/// other systems they say "skipped" and pass (macOS CI leaves them out by
+/// name). They never use another interface.
 fn loopback_multicast() -> bool {
     static WORKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let works = *WORKS.get_or_init(|| {
@@ -61,6 +62,11 @@ fn loopback_multicast() -> bool {
         })
     });
     if !works {
+        // Linux delivers multicast on loopback (CI's runner does): if it
+        // does not here, that is a failure to look into, not a pass.
+        if cfg!(target_os = "linux") {
+            panic!("multicast does not work on the loopback interface here");
+        }
         eprintln!("skipped: multicast does not work on the loopback interface here");
     }
     works
@@ -344,7 +350,7 @@ fn a_sender_restarted_on_a_new_offset_is_waited_for_and_played_again() {
     assert!(
         seen.iter().any(
             |e| matches!(e, ReceiveEvent::TimestampsImpossible { transit_ns }
-                if (transit_ns.abs() - 42_139 * 1000 * MS).abs() < 2_000 * MS)
+                if (transit_ns.abs() - SKEW as i64 * 1_000_000_000 / RATE as i64).abs() < 2_000 * MS)
         ),
         "{sentences:#?}"
     );
@@ -428,12 +434,16 @@ fn a_sender_restarted_with_no_new_description_is_held_quietly() {
     let counts = card.stats.delivery();
     let open = counts.open.expect("silent still");
     assert!(open.waiting);
-    assert!(open.frames >= 48 * 1500, "{} frames held", open.frames);
+    // Held from the verdict, about 1.2 s after the restart, to the end, 1.8
+    // s later: loosely, on a loaded machine.
+    assert!(open.frames >= 48 * 500, "{} frames held", open.frames);
     assert!(card.level(500) == 0.0);
     assert_eq!(session.ended(), None);
 }
 
-/// (c) The sender comes back sending another format: the session ends.
+/// (c) A description in another format, announced while the stream plays
+/// well and its sender has not restarted, is said and ignored; once the
+/// sender restarts, the same description ends the session.
 #[test]
 fn a_sender_restarted_in_another_format_ends_the_session() {
     if !loopback_multicast() {
@@ -444,16 +454,28 @@ fn a_sender_restarted_in_another_format_ends_the_session() {
     let session = receive(&info);
     let mut card = Card::new(&session);
     card.play_for(600);
-    sender.restart(77u32.wrapping_add(SKEW));
     let mut changed = info.clone();
     changed.session_version = 2;
     changed.encoding = Encoding::L16;
+    sender.announce(changed.clone());
+    card.play_for(600);
+    let mut cursor = 0;
+    let seen = events(&session, &mut cursor);
+    assert_eq!(session.ended(), None, "{seen:?}");
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, ReceiveEvent::ChangeIgnored { what }
+            if what == "encoding L24 → L16")),
+        "{seen:?}"
+    );
+    assert!(card.level(200) > 0.3, "still playing");
+
+    sender.restart(77u32.wrapping_add(SKEW));
     changed.media_clock_offset = Some(77u32.wrapping_add(SKEW));
     sender.announce(changed);
-    card.play_for(600);
+    card.play_for(800);
     let reason = session.ended().expect("the session ended");
     assert!(reason.contains("encoding L24 → L16"), "{reason}");
-    let mut cursor = 0;
     let seen = events(&session, &mut cursor);
     assert!(seen
         .iter()

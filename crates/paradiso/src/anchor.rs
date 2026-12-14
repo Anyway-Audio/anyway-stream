@@ -14,20 +14,19 @@
 //! locked, and a playout reading them with the old offset reads where
 //! nothing is held: silence, for as long as the receiver runs.
 //!
-//! [`MediaAnchor`] is the offset in use, shared without a lock with the
+//! [`MediaAnchor`] is the offset in use, read without a lock by the
 //! threads that play the stream, with whether its timestamps may be
-//! played at all and a count of re-anchors. [`TransitWatch`] decides, from
-//! each packet's transit, when the timestamps have become impossible and
-//! when they agree again. [`compare`] says what of a fresh description can
-//! be taken while the stream plays. The receiving session
-//! ([`crate::receive_session::ReceiveSession`]) puts them together: it
-//! holds playback (silence, counted as
+//! played at all and a count of re-anchors; its one [`AnchorWriter`]
+//! changes it. The receiving session
+//! ([`crate::receive_session::ReceiveSession`]) judges each packet's
+//! transit, holds playback (silence, counted as
 //! [`crate::delivery::SilenceCause::AwaitingDescription`]) while the
 //! timestamps are impossible, reads the stream's description again from
 //! where it came from (see [`crate::redescribe`]), and re-anchors on what
-//! it finds.
+//! it finds. What it noticed is told as [`ReceiveEvent`]s.
 
 use std::fmt;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use paradiso_proto::ptp::ClockIdentity;
@@ -35,29 +34,30 @@ use paradiso_proto::sdp::{RefClock, StreamInfo};
 
 use crate::ring::Snapshot;
 
-/// A transit (arrival less timestamp) further from zero than this, either
-/// way, is no network's: the stream's timestamps do not agree with the
-/// offset they are read with. The furthest a playout can read from the
-/// clock is half a second (the ring holds twice the 250 ms ceiling of the
-/// link offset), the latest packets measured anywhere were Wi-Fi stalls of
-/// 300 to 640 ms (and a stream over Wi-Fi is timed from its own packets,
-/// which this does not judge), and senders that stamp audio with the time
-/// it was captured run tens of milliseconds behind. So 1 s is beyond
-/// anything real, and anything beyond it can never be played anyway.
-pub const IMPOSSIBLE_TRANSIT_NS: i64 = 1_000_000_000;
+/// The least |transit| (arrival less timestamp) that is no network's: the
+/// stream's timestamps do not agree with the offset they are read with.
+/// The limit is this, or the receiver's read-behind and this, whichever
+/// is more (see [`TransitWatch::new`]): a stream read that far behind
+/// plays packets that late. The latest packets measured anywhere were
+/// Wi-Fi stalls of 300 to 640 ms (and a stream over Wi-Fi is timed from
+/// its own packets, which this does not judge), and senders that stamp
+/// audio with the time it was captured run tens of milliseconds behind;
+/// so a second beyond what is read is beyond anything real, and could
+/// never be played anyway.
+pub(crate) const IMPOSSIBLE_TRANSIT_NS: i64 = 1_000_000_000;
 
 /// How long, in arrival time on this machine's clock, every packet's
-/// transit has to be on one side of [`IMPOSSIBLE_TRANSIT_NS`] before the
-/// timestamps are judged impossible, or possible again. A backlog read at
-/// once after a stall arrives within a few milliseconds (it is stamped
-/// when read), so it is never enough on its own; a PTP clock that steps
-/// starts the wait again (see [`TransitWatch::packet`]).
-pub const PERSIST_NS: i64 = 1_000_000_000;
+/// transit has to be on one side of the limit before the timestamps are
+/// judged impossible, or possible again. A backlog read at once after a
+/// stall arrives within a few milliseconds (it is stamped when read), so
+/// it is never enough on its own; a PTP clock that steps starts the wait
+/// again (see [`TransitWatch::packet`]).
+pub(crate) const PERSIST_NS: i64 = 1_000_000_000;
 
 /// The fewest packets over [`PERSIST_NS`] for a judgement: at the longest
 /// AES67 packet time (4 ms) a second holds 250, so this only guards against
 /// a judgement from a few strays.
-pub const PERSIST_PACKETS: u32 = 32;
+pub(crate) const PERSIST_PACKETS: u32 = 32;
 
 /// What a [`MediaAnchor`] says now.
 #[non_exhaustive]
@@ -75,9 +75,20 @@ pub struct Anchor {
     pub epoch: u64,
 }
 
-/// A stream's media clock offset, shared without a lock: written by the
-/// one thread that receives the stream, read by any number of others, a
-/// sound card's callback included (see [`MediaAnchor::try_read`]).
+const PLAYING: u64 = 1 << 32;
+
+fn decode([word, epoch]: [u64; 2]) -> Anchor {
+    Anchor {
+        offset: word as u32,
+        playing: word & PLAYING != 0,
+        epoch,
+    }
+}
+
+/// A stream's media clock offset, read without a lock: by any number of
+/// threads, a sound card's callback included (see
+/// [`MediaAnchor::try_read`]). Read-only: it is changed only through the
+/// one [`AnchorWriter`] it came from.
 #[derive(Clone)]
 pub struct MediaAnchor {
     shared: Arc<Snapshot<2>>,
@@ -89,71 +100,86 @@ impl fmt::Debug for MediaAnchor {
     }
 }
 
-const PLAYING: u64 = 1 << 32;
-
 impl MediaAnchor {
-    /// An anchor at `offset`, playing, at epoch 0.
-    pub fn new(offset: u32) -> Self {
-        MediaAnchor {
-            shared: Arc::new(Snapshot::new([offset as u64 | PLAYING, 0])),
-        }
-    }
-
-    fn decode([word, epoch]: [u64; 2]) -> Anchor {
-        Anchor {
-            offset: word as u32,
-            playing: word & PLAYING != 0,
-            epoch,
-        }
-    }
-
     /// What it says now, waiting out a write under way: not for a
     /// real-time thread (see [`MediaAnchor::try_read`]).
     pub fn read(&self) -> Anchor {
-        Self::decode(self.shared.read())
+        decode(self.shared.read())
     }
 
     /// What it says now, or `None` if it is being written this instant:
     /// carry on with the last answer. Never waits, allocates or locks.
     pub fn try_read(&self) -> Option<Anchor> {
-        self.shared.try_read().map(Self::decode)
+        self.shared.try_read().map(decode)
+    }
+}
+
+/// The one writer of a [`MediaAnchor`]. It cannot be cloned, and it
+/// writes through `&mut self`, so two writes can never overlap, which the
+/// lock-free sharing needs. A receiving session keeps its own; one is made
+/// here only by a host that times a stream itself (or a test).
+pub struct AnchorWriter {
+    shared: Arc<Snapshot<2>>,
+}
+
+impl fmt::Debug for AnchorWriter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("AnchorWriter").field(&self.now()).finish()
+    }
+}
+
+impl AnchorWriter {
+    /// An anchor at `offset`, playing, at epoch 0.
+    pub fn new(offset: u32) -> Self {
+        AnchorWriter {
+            shared: Arc::new(Snapshot::new([offset as u64 | PLAYING, 0])),
+        }
     }
 
-    fn write(&self, anchor: Anchor) {
+    /// A read-only handle on it, for the threads that play the stream.
+    pub fn reader(&self) -> MediaAnchor {
+        MediaAnchor {
+            shared: self.shared.clone(),
+        }
+    }
+
+    fn now(&self) -> Anchor {
+        decode(self.shared.read())
+    }
+
+    fn write(&mut self, anchor: Anchor) {
         let playing = if anchor.playing { PLAYING } else { 0 };
         self.shared
             .write([anchor.offset as u64 | playing, anchor.epoch]);
     }
 
-    /// Plays the stream at `offset` from now: a new epoch. Call from one
-    /// thread only, the one that owns the stream (writes must not overlap).
-    pub fn reanchor(&self, offset: u32) {
-        let now = self.read();
+    /// Plays the stream at `offset` from now: a new epoch.
+    pub fn reanchor(&mut self, offset: u32) {
+        let epoch = self.now().epoch + 1;
         self.write(Anchor {
             offset,
             playing: true,
-            epoch: now.epoch + 1,
+            epoch,
         });
     }
 
     /// Holds playback, reading the timestamps with `offset` meanwhile:
-    /// the epoch is unchanged. From one thread only, as
-    /// [`MediaAnchor::reanchor`].
-    pub fn hold(&self, offset: u32) {
-        let now = self.read();
+    /// the epoch is unchanged.
+    pub fn hold(&mut self, offset: u32) {
+        let epoch = self.now().epoch;
         self.write(Anchor {
             offset,
             playing: false,
-            epoch: now.epoch,
+            epoch,
         });
     }
 }
 
 /// What a [`TransitWatch`] has come to think.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransitVerdict {
-    /// Every packet's transit has been beyond [`IMPOSSIBLE_TRANSIT_NS`]
-    /// for [`PERSIST_NS`]: `transit_frames` is the last one's.
+pub(crate) enum TransitVerdict {
+    /// Every packet's transit has been beyond the limit for
+    /// [`PERSIST_NS`]: `transit_frames` is the last one's.
     Impossible { transit_frames: i32 },
     /// They are all within it again, for as long.
     Agrees,
@@ -172,15 +198,15 @@ struct Run {
 /// generation (see [`crate::ordinary_clock::ClockStatus::generation`]).
 ///
 /// The rule: the timestamps become impossible when every packet's
-/// |transit| is over [`IMPOSSIBLE_TRANSIT_NS`] (1 s) for [`PERSIST_NS`]
-/// (1 s of arrivals) and at least [`PERSIST_PACKETS`] (32) packets, and
-/// possible again by the same rule the other way. A packet with no clock
-/// to measure it by (PTP not locked: a relock is under way) and a change
-/// of the clock's generation (its time stepped) each start the count
-/// again, so neither a lock being sought nor the moment of a step is
-/// judged; ordinary lateness never reaches 1 s.
+/// |transit| is over the limit (1 s, or the read-behind and 1 s) for
+/// [`PERSIST_NS`] (1 s of arrivals) and at least [`PERSIST_PACKETS`] (32)
+/// packets, and possible again by the same rule the other way. A packet
+/// with no clock to measure it by (PTP not locked: a relock is under way)
+/// and a change of the clock's generation (its time stepped) each start
+/// the count again, so neither a lock being sought nor the moment of a
+/// step is judged; lateness that can be played never reaches the limit.
 #[derive(Debug, Clone)]
-pub struct TransitWatch {
+pub(crate) struct TransitWatch {
     limit_frames: i64,
     impossible: bool,
     run: Option<Run>,
@@ -188,11 +214,14 @@ pub struct TransitWatch {
 }
 
 impl TransitWatch {
-    /// A watch for a stream of `sample_rate`, taking its timestamps to be
-    /// possible.
-    pub fn new(sample_rate: u32) -> Self {
+    /// A watch for a stream of `sample_rate` read `read_behind_frames`
+    /// behind the clock, taking its timestamps to be possible. Its limit
+    /// is the larger of [`IMPOSSIBLE_TRANSIT_NS`] and the read-behind plus
+    /// [`IMPOSSIBLE_TRANSIT_NS`].
+    pub(crate) fn new(sample_rate: u32, read_behind_frames: u32) -> Self {
+        let second = IMPOSSIBLE_TRANSIT_NS * sample_rate as i64 / 1_000_000_000;
         TransitWatch {
-            limit_frames: IMPOSSIBLE_TRANSIT_NS * sample_rate as i64 / 1_000_000_000,
+            limit_frames: second.max(read_behind_frames as i64 + second),
             impossible: false,
             run: None,
             generation: None,
@@ -200,21 +229,33 @@ impl TransitWatch {
     }
 
     /// Whether it last judged the timestamps impossible.
-    pub fn impossible(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn impossible(&self) -> bool {
         self.impossible
+    }
+
+    fn possible(&self, transit_frames: i32) -> bool {
+        (transit_frames as i64).abs() <= self.limit_frames
     }
 
     /// Takes the timestamps to be possible from now, with nothing counted:
     /// for a stream just given a new offset.
-    pub fn rearm(&mut self) {
+    pub(crate) fn rearm(&mut self) {
         self.impossible = false;
+        self.run = None;
+    }
+
+    /// Takes the timestamps to be impossible from now, with nothing
+    /// counted: for a stream held, read with an offset that does not fit.
+    pub(crate) fn disarm(&mut self) {
+        self.impossible = true;
         self.run = None;
     }
 
     /// One packet, arrived at `arrival_ns` (local clock), with its transit
     /// in frames when there is a clock to measure it (`None` otherwise),
     /// and the clock's generation. Returns a verdict when it changes.
-    pub fn packet(
+    pub(crate) fn packet(
         &mut self,
         arrival_ns: i64,
         transit_frames: Option<i32>,
@@ -231,7 +272,7 @@ impl TransitWatch {
             self.run = None;
             return None;
         };
-        let beyond = (transit as i64).abs() > self.limit_frames;
+        let beyond = !self.possible(transit);
         if beyond != self.impossible {
             let run = self.run.get_or_insert(Run {
                 since_ns: arrival_ns,
@@ -259,27 +300,37 @@ impl TransitWatch {
 /// Why a fresh description cannot be taken while the stream plays: the
 /// session ends rather than play the stream as something it is not.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Refused(pub String);
+pub(crate) struct Refused(String);
 
-impl fmt::Display for Refused {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+impl Refused {
+    /// The reason, as a sentence without its full stop.
+    pub(crate) fn reason(&self) -> &str {
+        &self.0
     }
 }
 
-impl std::error::Error for Refused {}
-
 /// What of a fresh description a stream being played can take.
-#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Comparison {
+pub(crate) struct Comparison {
     /// The new media clock offset, if it differs (a description without
     /// one is offset 0, as at the start).
-    pub offset: Option<(u32, u32)>,
+    pub(crate) offset: Option<(u32, u32)>,
     /// The grandmaster the stream now names, if it names another PTP
     /// clock in the same domain: the PTP service follows whichever master
     /// the network has, so this is only said.
-    pub grandmaster: Option<ClockIdentity>,
+    pub(crate) grandmaster: Option<ClockIdentity>,
+    /// The reference clock it now names, if it is of another kind than
+    /// the one the stream was played by (a device just restarted may name
+    /// its own clock until it locks): nothing of it is taken until it
+    /// names that clock again.
+    pub(crate) clock: Option<RefClock>,
+}
+
+fn clock_words(clock: &RefClock) -> String {
+    match clock {
+        RefClock::Unknown => "none".to_string(),
+        clock => clock.to_string(),
+    }
 }
 
 /// Compares the description a stream is being played by with a fresh one
@@ -288,12 +339,13 @@ pub struct Comparison {
 /// Taken while playing: the media clock offset (the point of reading it
 /// again), the session's version and name, its time to live and source
 /// filter (which a receiver does not use), and the grandmaster it names
-/// within the same PTP domain. Refused, ending the session: the encoding,
-/// sample rate, channel count, packet time and payload type (the audio
-/// would be decoded as something it is not, or every packet refused), the
-/// address and port (the stream is now elsewhere), and the reference
-/// clock's kind or PTP domain (the clock it is timed by is gone).
-pub fn compare(old: &StreamInfo, new: &StreamInfo) -> Result<Comparison, Refused> {
+/// within the same PTP domain. Waited out: a reference clock of another
+/// kind ([`Comparison::clock`]). Refused, ending the session: the
+/// encoding, sample rate, channel count, packet time and payload type
+/// (the audio would be decoded as something it is not, or every packet
+/// refused), the address and port (the stream is now elsewhere), and
+/// another PTP domain (the clock it is timed by is not the one followed).
+pub(crate) fn compare(old: &StreamInfo, new: &StreamInfo) -> Result<Comparison, Refused> {
     let mut changed = Vec::new();
     if old.encoding != new.encoding {
         changed.push(format!(
@@ -333,6 +385,7 @@ pub fn compare(old: &StreamInfo, new: &StreamInfo) -> Result<Comparison, Refused
         ));
     }
     let mut grandmaster = None;
+    let mut clock = None;
     match (&old.ref_clock, &new.ref_clock) {
         (
             RefClock::Ptp {
@@ -350,17 +403,7 @@ pub fn compare(old: &StreamInfo, new: &StreamInfo) -> Result<Comparison, Refused
                 grandmaster = Some(*now);
             }
         }
-        (old_clock, new_clock) if old_clock != new_clock => {
-            let words = |clock: &RefClock| match clock {
-                RefClock::Unknown => "none".to_string(),
-                clock => clock.to_string(),
-            };
-            changed.push(format!(
-                "reference clock {} → {}",
-                words(old_clock),
-                words(new_clock)
-            ));
-        }
+        (old_clock, new_clock) if old_clock != new_clock => clock = Some(new_clock.clone()),
         _ => {}
     }
     if !changed.is_empty() {
@@ -377,6 +420,7 @@ pub fn compare(old: &StreamInfo, new: &StreamInfo) -> Result<Comparison, Refused
     Ok(Comparison {
         offset: (from != to).then_some((from, to)),
         grandmaster,
+        clock,
     })
 }
 
@@ -426,12 +470,17 @@ pub enum SourceKind {
 pub enum ReceiveEvent {
     /// The sender restarted, told this way.
     SenderRestarted { kind: RestartKind },
-    /// Every packet's transit has been beyond 1 s for 1 s with the clock
-    /// locked: the timestamps do not agree with the offset they are read
-    /// with. Playback is held from here.
+    /// Every packet's transit has been beyond the limit for 1 s with the
+    /// clock locked: the timestamps do not agree with the offset they are
+    /// read with. Playback is held from here.
     TimestampsImpossible { transit_ns: i64 },
     /// The description is being read again from where it came from.
     WaitingForDescription { from: SourceKind },
+    /// Still held after `waited_ns`: said once a minute.
+    StillWaiting { waited_ns: i64, from: SourceKind },
+    /// Held for 5 minutes (the longest RFC 2974 lets announcements be
+    /// apart) with no description that fits: said once. Still held.
+    GaveUpWaiting { from: SourceKind },
     /// It cannot be read again; playback stays held until the timestamps
     /// agree with it again by themselves.
     NoFreshDescription,
@@ -442,10 +491,25 @@ pub enum ReceiveEvent {
     /// Its media clock offset changed.
     DescriptionChanged { from: u32, to: u32 },
     /// The offset changed, but the stream's timestamps still follow the
-    /// old one: kept, to be taken if the timestamps move to it.
+    /// old one: kept, to be taken if the timestamps move to it soon.
     ChangeNotYetFollowed { to: u32 },
     /// It names another grandmaster in the same domain.
     GrandmasterNamed { grandmaster: ClockIdentity },
+    /// It names a reference clock of another kind than the one the stream
+    /// was played by: waited out.
+    ClockReferenceChanged { now: String },
+    /// A description that changed (`what`), heard while the stream plays
+    /// well and with no sender restart in the last minute: not acted on.
+    /// Said at most once a minute.
+    ChangeIgnored { what: String },
+    /// Announcements of the session came from another address than the
+    /// stream's packets (`count` of them since this was last said): not
+    /// acted on. Said at most once a minute.
+    AnnouncementFromElsewhere {
+        from: IpAddr,
+        sender: IpAddr,
+        count: u64,
+    },
     /// Playing again at this offset after `held_ns` held.
     Reanchored { offset: u32, held_ns: i64 },
     /// The timestamps agree with the offset again by themselves.
@@ -482,6 +546,32 @@ impl fmt::Display for ReceiveEvent {
                     "Asking the stream's device for its description again. Silent meanwhile.",
                 ),
             },
+            ReceiveEvent::StillWaiting { waited_ns, from } => write!(
+                f,
+                "Still silent after {:.0} s, waiting for {}.",
+                seconds(*waited_ns),
+                match from {
+                    SourceKind::Sap => "an announcement of the stream that fits its packets",
+                    SourceKind::Rtsp => "the device to describe the stream as it now sends it",
+                    SourceKind::Fixed => "the stream's timestamps to agree with its description",
+                }
+            ),
+            ReceiveEvent::GaveUpWaiting { from } => match from {
+                SourceKind::Sap => f.write_str(
+                    "In 5 minutes no announcement has matched the stream this session \
+                     started from: the device may have given the stream a new identity. \
+                     Receive the stream again. Still silent.",
+                ),
+                SourceKind::Rtsp => f.write_str(
+                    "In 5 minutes the device has not described the stream as it now sends \
+                     it. Receive the stream again. Still silent.",
+                ),
+                SourceKind::Fixed => f.write_str(
+                    "In 5 minutes the stream's timestamps have not agreed with its \
+                     description. Receive it again with its current description. Still \
+                     silent.",
+                ),
+            },
             ReceiveEvent::NoFreshDescription => f.write_str(
                 "The stream's description was given once and cannot be read again: it is \
                  not guessed. Silent until the timestamps agree with it again; to play the \
@@ -502,11 +592,31 @@ impl fmt::Display for ReceiveEvent {
             ReceiveEvent::ChangeNotYetFollowed { to } => write!(
                 f,
                 "The stream's timestamps still follow the old offset; offset {to} is kept \
-                 for when they move to it."
+                 for a minute, for if they move to it."
             ),
             ReceiveEvent::GrandmasterNamed { grandmaster } => write!(
                 f,
                 "The stream's description now names grandmaster {grandmaster}."
+            ),
+            ReceiveEvent::ClockReferenceChanged { now } => write!(
+                f,
+                "The stream's clock reference is now {now}: waiting for it to name our PTP \
+                 clock again."
+            ),
+            ReceiveEvent::ChangeIgnored { what } => write!(
+                f,
+                "A description of the stream with {what} was heard while it plays well, \
+                 with no sender restart: ignored."
+            ),
+            ReceiveEvent::AnnouncementFromElsewhere {
+                from,
+                sender,
+                count,
+            } => write!(
+                f,
+                "{count} announcement{} of the stream came from {from}, not from its sender \
+                 {sender}: ignored.",
+                if *count == 1 { "" } else { "s" }
             ),
             ReceiveEvent::Reanchored { offset, held_ns } => write!(
                 f,
@@ -529,6 +639,22 @@ impl fmt::Display for ReceiveEvent {
 /// over and over is not asked for it over and over.
 pub(crate) const REQUEST_GAP_NS: i64 = 5_000_000_000;
 
+/// How long after a sender's restart a description that changed is acted
+/// on while the stream still plays (and how long a changed offset it did
+/// not follow yet is kept). A device that restarts re-announces on its
+/// usual cycle, about every 30 s, so this hears it at least once; and a
+/// description from someone else can act only in the minute after a real
+/// restart, and only from the sender's own address.
+pub(crate) const RESTART_WINDOW_NS: i64 = 60_000_000_000;
+
+/// Least time between two reports of the same kind of ignored
+/// announcement, and between two "still waiting" lines.
+const REPORT_GAP_NS: i64 = 60_000_000_000;
+
+/// After this long held, it is said plainly that waiting may not help:
+/// RFC 2974's upper bound for the spacing of announcements.
+const GIVE_UP_NS: i64 = 300_000_000_000;
+
 /// What the session's thread is to do, as [`Reanchoring`] decides.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Action {
@@ -547,10 +673,32 @@ enum State {
     Playing,
     /// Held since then. `told`: the description has been read again and
     /// was no help, so no more is asked for but on a sender restart.
+    /// `reported`: the last "still waiting" line.
     Holding {
         since_ns: i64,
         told: bool,
+        reported_ns: i64,
+        gave_up: bool,
     },
+}
+
+/// A report said at most once a minute, with what was not said meanwhile.
+#[derive(Debug, Default)]
+struct Throttled {
+    last_ns: Option<i64>,
+    count: u64,
+}
+
+impl Throttled {
+    /// Counts one; whether to say it now, with how many it stands for.
+    fn due(&mut self, now_ns: i64) -> Option<u64> {
+        self.count += 1;
+        if self.last_ns.is_some_and(|at| now_ns - at < REPORT_GAP_NS) {
+            return None;
+        }
+        self.last_ns = Some(now_ns);
+        Some(std::mem::take(&mut self.count))
+    }
 }
 
 /// The decisions a receiving session takes about its anchor, from packet
@@ -560,25 +708,41 @@ pub(crate) struct Reanchoring {
     state: State,
     /// The description being played by, and its offset.
     current: StreamInfo,
-    /// A changed offset the timestamps did not follow yet.
-    pending: Option<u32>,
+    /// A changed offset the timestamps did not follow yet, and until when
+    /// it is kept.
+    pending: Option<(u32, i64)>,
     /// The newest packet's transit, as read with the current offset.
     last_transit: Option<i32>,
+    /// Where the stream's packets come from.
+    sender: Option<IpAddr>,
     source: SourceKind,
     last_request_ns: Option<i64>,
+    last_restart_ns: Option<i64>,
+    /// Whether the clock reference has been said to have changed, since
+    /// the last description that named the stream's own.
+    clock_said: bool,
+    ignored: Throttled,
+    elsewhere: Throttled,
     sample_rate: u32,
 }
 
 impl Reanchoring {
-    pub(crate) fn new(stream: &StreamInfo, source: SourceKind) -> Self {
+    /// For `stream`, whose description can be read again from `source`,
+    /// read `read_behind_frames` behind the clock.
+    pub(crate) fn new(stream: &StreamInfo, source: SourceKind, read_behind_frames: u32) -> Self {
         Reanchoring {
-            watch: TransitWatch::new(stream.sample_rate),
+            watch: TransitWatch::new(stream.sample_rate, read_behind_frames),
             state: State::Playing,
             current: stream.clone(),
             pending: None,
             last_transit: None,
+            sender: None,
             source,
             last_request_ns: None,
+            last_restart_ns: None,
+            clock_said: false,
+            ignored: Throttled::default(),
+            elsewhere: Throttled::default(),
             sample_rate: stream.sample_rate,
         }
     }
@@ -598,7 +762,7 @@ impl Reanchoring {
     }
 
     fn possible(&self, transit: Option<i32>) -> bool {
-        transit.is_some_and(|t| self.frames_ns(t as i64).abs() <= IMPOSSIBLE_TRANSIT_NS)
+        transit.is_some_and(|t| self.watch.possible(t))
     }
 
     fn request(&mut self, now_ns: i64, forced: bool, actions: &mut Vec<Action>) {
@@ -626,21 +790,37 @@ impl Reanchoring {
         held
     }
 
+    fn told(&mut self) {
+        if let State::Holding { told, .. } = &mut self.state {
+            *told = true;
+        }
+    }
+
     /// Whether playback is being held.
     pub(crate) fn holding(&self) -> bool {
         matches!(self.state, State::Holding { .. })
     }
 
+    /// Whether a sender restart was seen in the last minute.
+    fn just_restarted(&self, now_ns: i64) -> bool {
+        self.last_restart_ns
+            .is_some_and(|at| now_ns - at <= RESTART_WINDOW_NS)
+    }
+
     /// One packet: when it arrived, its transit at the current offset if
-    /// there is a clock, and the clock's generation.
+    /// there is a clock, the clock's generation, and where it came from.
     pub(crate) fn packet(
         &mut self,
         now_ns: i64,
         transit_frames: Option<i32>,
         generation: u64,
+        sender: Option<IpAddr>,
         events: &mut Vec<ReceiveEvent>,
     ) -> Vec<Action> {
         let mut actions = Vec::new();
+        if sender.is_some() {
+            self.sender = sender;
+        }
         if transit_frames.is_some() {
             self.last_transit = transit_frames;
         }
@@ -649,8 +829,12 @@ impl Reanchoring {
                 events.push(ReceiveEvent::TimestampsImpossible {
                     transit_ns: self.frames_ns(transit_frames as i64),
                 });
-                // A changed offset heard earlier that fits: taken at once.
-                if let Some(offset) = self.pending.filter(|o| self.possible(self.transit_at(*o))) {
+                // A changed offset heard lately that fits: taken at once.
+                let kept = self
+                    .pending
+                    .filter(|(_, until)| now_ns <= *until)
+                    .map(|(offset, _)| offset);
+                if let Some(offset) = kept.filter(|o| self.possible(self.transit_at(*o))) {
                     let from = self.offset();
                     self.current.media_clock_offset = Some(offset);
                     events.push(ReceiveEvent::DescriptionChanged { from, to: offset });
@@ -658,9 +842,12 @@ impl Reanchoring {
                     events.push(ReceiveEvent::Reanchored { offset, held_ns });
                     return actions;
                 }
+                self.pending = None;
                 self.state = State::Holding {
                     since_ns: now_ns,
                     told: false,
+                    reported_ns: now_ns,
+                    gave_up: false,
                 };
                 actions.push(Action::Hold(self.offset()));
                 match self.source {
@@ -689,28 +876,94 @@ impl Reanchoring {
         events: &mut Vec<ReceiveEvent>,
     ) -> Vec<Action> {
         events.push(ReceiveEvent::SenderRestarted { kind });
+        self.last_restart_ns = Some(now_ns);
         let mut actions = Vec::new();
         // Its description may have changed with it: looked at, at most
         // once in REQUEST_GAP_NS; while held for good reason, asked again.
         let forced = matches!(self.state, State::Holding { told: true, .. });
-        if let State::Holding { since_ns, .. } = self.state {
-            self.state = State::Holding {
-                since_ns,
-                told: false,
-            };
+        if let State::Holding { told, .. } = &mut self.state {
+            *told = false;
         }
         self.request(now_ns, forced, &mut actions);
         actions
     }
 
-    /// A description of the stream was read again (or reading it failed).
+    /// Time passing, called often: says how long playback has been held,
+    /// once a minute (asking for the description again with it), and
+    /// plainly after 5 minutes that waiting may not help.
+    pub(crate) fn tick(&mut self, now_ns: i64, events: &mut Vec<ReceiveEvent>) -> Vec<Action> {
+        let mut actions = Vec::new();
+        if self.pending.is_some_and(|(_, until)| now_ns > until) {
+            self.pending = None;
+        }
+        let State::Holding {
+            since_ns,
+            reported_ns,
+            gave_up,
+            ..
+        } = self.state
+        else {
+            return actions;
+        };
+        let from = self.source;
+        if !gave_up && now_ns - since_ns >= GIVE_UP_NS {
+            events.push(ReceiveEvent::GaveUpWaiting { from });
+            if let State::Holding {
+                gave_up,
+                reported_ns,
+                ..
+            } = &mut self.state
+            {
+                *gave_up = true;
+                *reported_ns = now_ns;
+            }
+        } else if now_ns - reported_ns >= REPORT_GAP_NS {
+            events.push(ReceiveEvent::StillWaiting {
+                waited_ns: now_ns - since_ns,
+                from,
+            });
+            if let State::Holding { reported_ns, .. } = &mut self.state {
+                *reported_ns = now_ns;
+            }
+            self.request(now_ns, true, &mut actions);
+        }
+        actions
+    }
+
+    /// A description of the stream was read again (or reading it failed):
+    /// from the address `from` it was announced from, when it was
+    /// announced (SAP; `None` when it was asked of the device itself).
+    ///
+    /// It is acted on only while playback is held, or in the minute after
+    /// a sender restart, and only when announced from the stream's own
+    /// sender; otherwise a change in it is said, at most once a minute,
+    /// and nothing more, so that an announcement from anyone else cannot
+    /// stop or shift a stream that plays well.
     pub(crate) fn described(
         &mut self,
         now_ns: i64,
+        from: Option<IpAddr>,
         fresh: Result<StreamInfo, String>,
         events: &mut Vec<ReceiveEvent>,
     ) -> Vec<Action> {
         let mut actions = Vec::new();
+        if let Some(from) = from {
+            // No packet yet means no restart and no verdict: nothing to
+            // act on.
+            let Some(sender) = self.sender else {
+                return actions;
+            };
+            if from != sender {
+                if let Some(count) = self.elsewhere.due(now_ns) {
+                    events.push(ReceiveEvent::AnnouncementFromElsewhere {
+                        from,
+                        sender,
+                        count,
+                    });
+                }
+                return actions;
+            }
+        }
         let fresh = match fresh {
             Ok(fresh) => fresh,
             Err(error) => {
@@ -720,9 +973,39 @@ impl Reanchoring {
                 return actions;
             }
         };
-        let comparison = match compare(&self.current, &fresh) {
+        let acting = self.holding() || self.just_restarted(now_ns);
+        let comparison = compare(&self.current, &fresh);
+        if !acting {
+            let what = match &comparison {
+                Err(refused) => Some(
+                    refused
+                        .reason()
+                        .trim_start_matches("the stream's description changed: ")
+                        .split(';')
+                        .next()
+                        .unwrap_or_default()
+                        .to_string(),
+                ),
+                Ok(Comparison {
+                    offset: Some((from, to)),
+                    ..
+                }) => Some(format!("media clock offset {from} → {to}")),
+                Ok(Comparison {
+                    clock: Some(clock), ..
+                }) => Some(format!("reference clock {}", clock_words(clock))),
+                Ok(_) => None,
+            };
+            if let Some(what) = what {
+                if self.ignored.due(now_ns).is_some() {
+                    events.push(ReceiveEvent::ChangeIgnored { what });
+                }
+            }
+            return actions;
+        }
+        let comparison = match comparison {
             Ok(comparison) => comparison,
-            Err(Refused(reason)) => {
+            Err(refused) => {
+                let reason = refused.reason().to_string();
                 events.push(ReceiveEvent::DescriptionRefused {
                     reason: reason.clone(),
                 });
@@ -730,13 +1013,23 @@ impl Reanchoring {
                 return actions;
             }
         };
+        if let Some(clock) = &comparison.clock {
+            // Not the clock the stream is played by: nothing of it is
+            // taken, and the next description is waited for.
+            if !self.clock_said {
+                self.clock_said = true;
+                events.push(ReceiveEvent::ClockReferenceChanged {
+                    now: clock_words(clock),
+                });
+            }
+            return actions;
+        }
+        self.clock_said = false;
         if let Some(grandmaster) = comparison.grandmaster {
             events.push(ReceiveEvent::GrandmasterNamed { grandmaster });
         }
         let old = self.offset();
         let offset = comparison.offset.map(|(_, to)| to);
-        // What the newest packet's transit would be at the new offset, and
-        // is at the old.
         let then = offset.and_then(|to| self.transit_at(to));
         let fits = self.possible(then) || self.last_transit.is_none();
         // The rest of it (version, name) is taken as it is.
@@ -756,28 +1049,16 @@ impl Reanchoring {
                 } else {
                     // Even the new offset does not make them possible:
                     // read with it, still held.
-                    self.watch = {
-                        let mut watch = TransitWatch::new(self.sample_rate);
-                        watch.impossible = true;
-                        watch
-                    };
-                    if let State::Holding { since_ns, .. } = self.state {
-                        self.state = State::Holding {
-                            since_ns,
-                            told: true,
-                        };
-                    }
+                    self.watch.disarm();
+                    self.told();
                     actions.push(Action::Hold(to));
                 }
             }
-            (State::Holding { since_ns, told }, None) => {
+            (State::Holding { told, .. }, None) => {
                 if !told {
                     events.push(ReceiveEvent::DescriptionUnchanged);
                 }
-                self.state = State::Holding {
-                    since_ns,
-                    told: true,
-                };
+                self.told();
             }
             (State::Playing, Some(to)) => {
                 // Taken while playing only if the timestamps already
@@ -795,7 +1076,7 @@ impl Reanchoring {
                         });
                     }
                     _ => {
-                        self.pending = Some(to);
+                        self.pending = Some((to, now_ns + RESTART_WINDOW_NS));
                         events.push(ReceiveEvent::ChangeNotYetFollowed { to });
                     }
                 }
@@ -814,15 +1095,20 @@ mod tests {
 
     const RATE: u32 = 48_000;
     const MS: i64 = 1_000_000;
-    /// A transit of half a day, in frames.
-    const HALF_DAY: i32 = -2_022_715_747;
+    /// An illustrative transit of about half a day, in frames.
+    const HALF_DAY: i32 = -2_000_000_000;
+    /// Read 10 ms behind, as by default.
+    const BEHIND: u32 = 480;
+    const SENDER: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 5));
+    const STRANGER: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 66));
 
     #[test]
     fn an_anchor_is_read_as_written_and_counts_its_epochs() {
-        let anchor = MediaAnchor::new(1234);
+        let mut writer = AnchorWriter::new(1234);
+        let anchor = writer.reader();
         let first = anchor.try_read().unwrap();
         assert_eq!((first.offset, first.playing, first.epoch), (1234, true, 0));
-        anchor.hold(99);
+        writer.hold(99);
         assert_eq!(
             anchor.read(),
             Anchor {
@@ -831,7 +1117,7 @@ mod tests {
                 epoch: 0
             }
         );
-        anchor.reanchor(u32::MAX);
+        writer.reanchor(u32::MAX);
         assert_eq!(
             anchor.read(),
             Anchor {
@@ -858,7 +1144,7 @@ mod tests {
 
     #[test]
     fn timestamps_half_a_day_off_for_a_second_are_impossible_and_then_agree_again() {
-        let mut watch = TransitWatch::new(RATE);
+        let mut watch = TransitWatch::new(RATE, BEHIND);
         assert!(feed(&mut watch, 0, 5_000, Some(53), 0).is_empty());
         let verdicts = feed(&mut watch, 5_000, 3_000, Some(HALF_DAY), 0);
         assert_eq!(
@@ -877,21 +1163,36 @@ mod tests {
 
     #[test]
     fn ordinary_lateness_and_a_burst_read_at_once_are_not_impossible() {
-        let mut watch = TransitWatch::new(RATE);
+        let mut watch = TransitWatch::new(RATE, BEHIND);
         // 900 ms late, steadily: a bad network, not a wrong offset.
         assert!(feed(&mut watch, 0, 10_000, Some(43_200), 0).is_empty());
-        // 55 packets of backlog 1.37 s old, read in the same instant,
+        // A backlog of 50 packets 1.4 s old, read in the same instant,
         // then the stream in time again.
-        for _ in 0..55 {
-            assert_eq!(watch.packet(10_000 * MS, Some(65_760), 0), None);
+        for _ in 0..50 {
+            assert_eq!(watch.packet(10_000 * MS, Some(67_200), 0), None);
         }
         assert!(feed(&mut watch, 10_001, 2_000, Some(53), 0).is_empty());
         assert!(!watch.impossible());
     }
 
+    /// A stream 1.2 s late, read 1.5 s behind (`--link-offset-ms 1500`),
+    /// plays: its transit is within the read-behind and a second.
+    #[test]
+    fn a_stream_read_far_behind_may_be_as_late_as_it_is_read() {
+        let mut watch = TransitWatch::new(RATE, 1500 * 48);
+        assert!(feed(&mut watch, 0, 10_000, Some(1200 * 48), 0).is_empty());
+        assert!(!watch.impossible());
+        // 2.4 s late is within it too; 2.6 s is not.
+        assert!(feed(&mut watch, 10_000, 3_000, Some(2400 * 48), 0).is_empty());
+        assert_eq!(feed(&mut watch, 13_000, 3_000, Some(2600 * 48), 0).len(), 1);
+        // Read 10 ms behind, the limit is 1 s.
+        let mut near = TransitWatch::new(RATE, BEHIND);
+        assert_eq!(feed(&mut near, 0, 3_000, Some(1200 * 48), 0).len(), 1);
+    }
+
     #[test]
     fn a_relock_or_a_step_starts_the_count_again() {
-        let mut watch = TransitWatch::new(RATE);
+        let mut watch = TransitWatch::new(RATE, BEHIND);
         // Impossible transits, but the clock relocks (no clock for a
         // moment) every 600 ms, and steps (a new generation) between.
         for cycle in 0..20i64 {
@@ -906,7 +1207,7 @@ mod tests {
 
     #[test]
     fn a_judgement_needs_enough_packets_as_well_as_time() {
-        let mut watch = TransitWatch::new(RATE);
+        let mut watch = TransitWatch::new(RATE, BEHIND);
         // 31 packets over 3 s: too few.
         for k in 0..31 {
             assert_eq!(watch.packet(k * 100 * MS, Some(HALF_DAY), 0), None);
@@ -953,16 +1254,21 @@ mod tests {
         let taken = compare(&old, &new).unwrap();
         assert_eq!(taken.offset, Some((1000, 5000)));
         assert_eq!(taken.grandmaster, Some(ClockIdentity([9; 8])));
+        assert_eq!(taken.clock, None);
         assert_eq!(compare(&old, &old).unwrap().offset, None);
         // No offset in a description is offset 0, as at the start.
         let mut none = stream(0);
         none.media_clock_offset = None;
         assert_eq!(compare(&stream(0), &none).unwrap().offset, None);
+        // Another kind of clock is waited out, not refused.
+        let mut local = stream(1000);
+        local.ref_clock = RefClock::Local;
+        assert_eq!(compare(&old, &local).unwrap().clock, Some(RefClock::Local));
 
         let refused = |change: fn(&mut StreamInfo)| {
             let mut new = stream(1000);
             change(&mut new);
-            compare(&old, &new).unwrap_err().0
+            compare(&old, &new).unwrap_err().reason().to_string()
         };
         assert!(refused(|s| s.channels = 8).contains("channels 2 → 8"));
         assert!(refused(|s| s.sample_rate = 96_000).contains("sample rate 48000 → 96000 Hz"));
@@ -975,12 +1281,11 @@ mod tests {
             domain: 1
         })
         .contains("PTP domain 0 → 1"));
-        assert!(refused(|s| s.ref_clock = RefClock::Local).contains("reference clock"));
         assert!(refused(|s| s.channels = 1).ends_with("start receiving it again"));
     }
 
-    /// Runs `ms` milliseconds of packets at `transit` through `r`, from
-    /// `from_ms`, gathering what it decides.
+    /// Runs `ms` milliseconds of packets from the sender at `transit`
+    /// through `r`, from `from_ms`, gathering what it decides.
     fn run(
         r: &mut Reanchoring,
         from_ms: i64,
@@ -990,13 +1295,26 @@ mod tests {
         events: &mut Vec<ReceiveEvent>,
     ) -> Vec<Action> {
         (from_ms..from_ms + ms)
-            .flat_map(|t| r.packet(t * MS, transit, gen, events))
+            .flat_map(|t| r.packet(t * MS, transit, gen, Some(SENDER), events))
             .collect()
+    }
+
+    fn sap(offset: u32) -> (Option<IpAddr>, Result<StreamInfo, String>) {
+        (Some(SENDER), Ok(stream(offset)))
+    }
+
+    fn described(
+        r: &mut Reanchoring,
+        at_ms: i64,
+        (from, fresh): (Option<IpAddr>, Result<StreamInfo, String>),
+        events: &mut Vec<ReceiveEvent>,
+    ) -> Vec<Action> {
+        r.described(at_ms * MS, from, fresh, events)
     }
 
     #[test]
     fn a_restart_with_a_new_offset_holds_asks_and_reanchors_once() {
-        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap);
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
         let mut events = Vec::new();
         assert!(run(&mut r, 0, 2_000, Some(53), 0, &mut events).is_empty());
         // The sender restarts with a new base: with the old offset its
@@ -1018,7 +1336,7 @@ mod tests {
         assert_eq!(actions, [Action::Hold(1000), Action::Request]);
         assert!(r.holding());
         // The next announcement carries the new offset: taken.
-        let actions = r.described(5_000 * MS, Ok(stream(new)), &mut events);
+        let actions = described(&mut r, 5_000, sap(new), &mut events);
         assert_eq!(actions, [Action::Reanchor(new)]);
         assert!(!r.holding());
         // At the new offset the transit is 53 frames again.
@@ -1049,19 +1367,19 @@ mod tests {
 
     #[test]
     fn with_no_new_description_it_holds_and_asks_no_more() {
-        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap);
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
         let mut events = Vec::new();
         run(&mut r, 0, 1_000, Some(53), 0, &mut events);
         r.restarted(1_000 * MS, RestartKind::NewSsrc, &mut events);
         let actions = run(&mut r, 1_000, 2_000, Some(HALF_DAY), 0, &mut events);
         assert_eq!(actions, [Action::Hold(1000), Action::Request]);
-        // An announcement that says the same: said once, then nothing for
-        // the next minute, however many repeats come.
+        // An announcement that says the same: said once, then nothing,
+        // however many repeats come.
         let mut later = Vec::new();
-        for s in 0..60 {
-            later.extend(r.described((3_000 + s * 1_000) * MS, Ok(stream(1000)), &mut events));
+        for s in 0..50 {
+            later.extend(described(&mut r, 3_000 + s * 1_000, sap(1000), &mut events));
         }
-        later.extend(run(&mut r, 63_000, 30_000, Some(HALF_DAY), 0, &mut events));
+        later.extend(run(&mut r, 53_000, 5_000, Some(HALF_DAY), 0, &mut events));
         assert!(later.is_empty(), "{later:?}");
         assert!(r.holding());
         assert_eq!(
@@ -1072,7 +1390,7 @@ mod tests {
             1
         );
         // A file cannot be read again: said, and nothing asked.
-        let mut fixed = Reanchoring::new(&stream(1000), SourceKind::Fixed);
+        let mut fixed = Reanchoring::new(&stream(1000), SourceKind::Fixed, BEHIND);
         let mut said = Vec::new();
         assert!(fixed
             .restarted(0, RestartKind::NewSsrc, &mut said)
@@ -1083,13 +1401,57 @@ mod tests {
     }
 
     #[test]
-    fn a_description_in_another_format_ends_the_session() {
-        let mut r = Reanchoring::new(&stream(1000), SourceKind::Rtsp);
+    fn a_long_wait_is_said_once_a_minute_and_plainly_after_five() {
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
         let mut events = Vec::new();
         run(&mut r, 0, 2_000, Some(HALF_DAY), 0, &mut events);
+        assert!(r.holding());
+        events.clear();
+        // Held from 1 s; ten minutes of ticks every 100 ms.
+        let mut asked = 0;
+        for t in (2_000..602_000).step_by(100) {
+            asked += r.tick(t * MS, &mut events).len();
+        }
+        let waits: Vec<i64> = events
+            .iter()
+            .filter_map(|e| match e {
+                ReceiveEvent::StillWaiting { waited_ns, .. } => Some(waited_ns / 1_000_000_000),
+                _ => None,
+            })
+            .collect();
+        // At 1, 2, 3 and 4 minutes; at 5 the plain word; then a minute
+        // apart again.
+        assert_eq!(waits, [60, 120, 180, 240, 360, 420, 480, 540, 600]);
+        let gave_up = events
+            .iter()
+            .position(|e| {
+                *e == ReceiveEvent::GaveUpWaiting {
+                    from: SourceKind::Sap,
+                }
+            })
+            .unwrap();
+        assert_eq!(gave_up, 4);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, ReceiveEvent::GaveUpWaiting { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(asked, 9, "asked again with each line");
+        assert!(r.holding(), "still held: nothing is picked up by name");
+        assert!(events[gave_up].to_string().contains("new identity"));
+    }
+
+    #[test]
+    fn a_description_in_another_format_ends_the_session_only_when_held_or_just_restarted() {
         let mut wider = stream(5000);
         wider.channels = 8;
-        let actions = r.described(2_000 * MS, Ok(wider), &mut events);
+        // Held: ends.
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Rtsp, BEHIND);
+        let mut events = Vec::new();
+        run(&mut r, 0, 2_000, Some(HALF_DAY), 0, &mut events);
+        let actions = r.described(2_000 * MS, None, Ok(wider.clone()), &mut events);
         assert!(
             matches!(actions.as_slice(), [Action::End(reason)] if reason.contains("channels 2 → 8")),
             "{actions:?}"
@@ -1098,11 +1460,142 @@ mod tests {
             events.last(),
             Some(ReceiveEvent::DescriptionRefused { .. })
         ));
+        // Just restarted, still playing: ends.
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        run(&mut r, 0, 1_000, Some(53), 0, &mut events);
+        r.restarted(1_000 * MS, RestartKind::NewSsrc, &mut events);
+        let actions = r.described(30_000 * MS, Some(SENDER), Ok(wider.clone()), &mut events);
+        assert!(
+            matches!(actions.as_slice(), [Action::End(_)]),
+            "{actions:?}"
+        );
+        // Over a minute after the restart, playing well: said, ignored.
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        run(&mut r, 0, 1_000, Some(53), 0, &mut events);
+        r.restarted(1_000 * MS, RestartKind::NewSsrc, &mut events);
+        events.clear();
+        let actions = r.described(62_000 * MS, Some(SENDER), Ok(wider), &mut events);
+        assert!(actions.is_empty());
+        assert_eq!(
+            events,
+            [ReceiveEvent::ChangeIgnored {
+                what: "channels 2 → 8".to_string()
+            }]
+        );
+    }
+
+    /// A forged announcement, from the sender's address or not, of a
+    /// stream that plays well and did not restart: said at most once a
+    /// minute, and otherwise ignored.
+    #[test]
+    fn a_forged_description_while_playing_is_said_and_ignored() {
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        let mut events = Vec::new();
+        run(&mut r, 0, 1_000, Some(53), 0, &mut events);
+        let mut l16 = stream(1000);
+        l16.encoding = Encoding::L16;
+        let mut actions = Vec::new();
+        for s in 0..30 {
+            actions.extend(r.described(
+                (1_000 + s * 1_000) * MS,
+                Some(SENDER),
+                Ok(l16.clone()),
+                &mut events,
+            ));
+            actions.extend(described(
+                &mut r,
+                1_500 + s * 1_000,
+                sap(999_999),
+                &mut events,
+            ));
+        }
+        assert!(actions.is_empty(), "{actions:?}");
+        assert_eq!(
+            events,
+            [ReceiveEvent::ChangeIgnored {
+                what: "encoding L24 → L16".to_string()
+            }],
+            "one line a minute"
+        );
+        // Nothing was kept: a restart and impossible timestamps later, the
+        // forged offset is not taken.
+        events.clear();
+        run(&mut r, 31_000, 1_000, Some(53), 0, &mut events);
+        r.restarted(32_000 * MS, RestartKind::NewSsrc, &mut events);
+        let actions = run(&mut r, 32_000, 2_000, Some(53 - 998_999), 0, &mut events);
+        assert_eq!(actions[0], Action::Hold(1000));
+        // And an announcement from another address is not acted on even
+        // while held.
+        events.clear();
+        let actions = r.described(
+            35_000 * MS,
+            Some(STRANGER),
+            Ok(stream(999_999)),
+            &mut events,
+        );
+        assert!(actions.is_empty());
+        assert_eq!(
+            events,
+            [ReceiveEvent::AnnouncementFromElsewhere {
+                from: STRANGER,
+                sender: SENDER,
+                count: 1
+            }]
+        );
+        assert!(r.holding());
+        // From the sender it is.
+        let actions = described(&mut r, 36_000, sap(999_999), &mut events);
+        assert_eq!(actions, [Action::Reanchor(999_999)]);
+    }
+
+    #[test]
+    fn a_clock_of_another_kind_is_waited_out_and_a_domain_change_ends() {
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        let mut events = Vec::new();
+        run(&mut r, 0, 1_000, Some(53), 0, &mut events);
+        r.restarted(1_000 * MS, RestartKind::NewSsrc, &mut events);
+        let new = 1000u32.wrapping_sub(HALF_DAY as u32);
+        run(&mut r, 1_000, 2_000, Some(HALF_DAY), 0, &mut events);
+        assert!(r.holding());
+        events.clear();
+        // Just rebooted, the device names its own clock, then PTP
+        // traceable, before it locks.
+        for (at, clock) in [(3_000, RefClock::Local), (4_000, RefClock::PtpTraceable)] {
+            let mut early = stream(new);
+            early.ref_clock = clock;
+            let actions = r.described(at * MS, Some(SENDER), Ok(early), &mut events);
+            assert!(actions.is_empty(), "{actions:?}");
+        }
+        assert_eq!(
+            events,
+            [ReceiveEvent::ClockReferenceChanged {
+                now: RefClock::Local.to_string()
+            }]
+        );
+        assert!(r.holding());
+        // Locked, it names our clock again: taken.
+        let actions = described(&mut r, 5_000, sap(new), &mut events);
+        assert_eq!(actions, [Action::Reanchor(new)]);
+        assert!(events[0]
+            .to_string()
+            .contains("waiting for it to name our PTP clock"));
+        // Another PTP domain ends it.
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        run(&mut r, 0, 2_000, Some(HALF_DAY), 0, &mut events);
+        let mut other = stream(new);
+        other.ref_clock = RefClock::Ptp {
+            grandmaster: ClockIdentity([1; 8]),
+            domain: 3,
+        };
+        let actions = r.described(3_000 * MS, Some(SENDER), Ok(other), &mut events);
+        assert!(
+            matches!(actions.as_slice(), [Action::End(reason)] if reason.contains("PTP domain 0 → 3"))
+        );
     }
 
     #[test]
     fn relocks_and_steps_alone_ask_for_nothing() {
-        let mut r = Reanchoring::new(&stream(1000), SourceKind::Rtsp);
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Rtsp, BEHIND);
         let mut events = Vec::new();
         let mut actions = Vec::new();
         // Ten seconds of a clock that relocks and steps every 700 ms, the
@@ -1125,6 +1618,7 @@ mod tests {
                 cycle as u64,
                 &mut events,
             ));
+            actions.extend(r.tick((cycle * 700 + 700) * MS, &mut events));
         }
         assert!(actions.is_empty(), "{actions:?}");
         assert!(events.is_empty(), "{events:?}");
@@ -1132,7 +1626,7 @@ mod tests {
 
     #[test]
     fn restarts_ask_at_most_once_in_five_seconds() {
-        let mut r = Reanchoring::new(&stream(1000), SourceKind::Rtsp);
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Rtsp, BEHIND);
         let mut events = Vec::new();
         let asked: usize = (0..100)
             .map(|k| {
@@ -1146,26 +1640,38 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_offset_heard_while_playing_waits_until_the_stream_follows_it() {
-        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap);
+    fn a_changed_offset_heard_after_a_restart_waits_until_the_stream_follows_it_for_a_minute() {
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
         let mut events = Vec::new();
         run(&mut r, 0, 1_000, Some(53), 0, &mut events);
-        // Announced before the stream restarts on it.
-        let actions = r.described(1_000 * MS, Ok(stream(1000 + 480_000)), &mut events);
+        r.restarted(1_000 * MS, RestartKind::NewSsrc, &mut events);
+        // Announced before the stream's timestamps move to it.
+        let actions = described(&mut r, 1_000, sap(1000 + 480_000), &mut events);
         assert!(actions.is_empty());
         assert_eq!(
             events.last(),
             Some(&ReceiveEvent::ChangeNotYetFollowed { to: 481_000 })
         );
-        // The stream restarts on it: its packets are 10 s early by the
-        // old offset, and the offset kept is taken without asking.
+        // They move to it: 10 s early by the old offset, and the offset
+        // kept is taken without asking.
         let actions = run(&mut r, 1_000, 2_000, Some(53 - 480_000), 0, &mut events);
         assert_eq!(actions, [Action::Reanchor(481_000)]);
         // A stream that already follows it takes it at once.
-        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap);
-        run(&mut r, 0, 100, Some(53 - 480_000), 0, &mut events);
-        let actions = r.described(1_000 * MS, Ok(stream(481_000)), &mut events);
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        run(&mut r, 0, 100, Some(53), 0, &mut events);
+        r.restarted(100 * MS, RestartKind::NewSsrc, &mut events);
+        run(&mut r, 100, 100, Some(53 - 480_000), 0, &mut events);
+        let actions = described(&mut r, 1_000, sap(481_000), &mut events);
         assert_eq!(actions, [Action::Reanchor(481_000)]);
+        // Kept no longer than a minute.
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        run(&mut r, 0, 1_000, Some(53), 0, &mut events);
+        r.restarted(1_000 * MS, RestartKind::NewSsrc, &mut events);
+        described(&mut r, 1_000, sap(481_000), &mut events);
+        run(&mut r, 1_000, 60_500, Some(53), 0, &mut events);
+        r.tick(62_000 * MS, &mut events);
+        let actions = run(&mut r, 62_000, 2_000, Some(53 - 480_000), 0, &mut events);
+        assert_eq!(actions, [Action::Hold(1000), Action::Request]);
     }
 
     #[test]
@@ -1182,9 +1688,28 @@ mod tests {
             "The sender restarted: a new SSRC."
         );
         assert!(ReceiveEvent::TimestampsImpossible {
-            transit_ns: -42_139_911_000_000
+            transit_ns: -42_000_000_000_000
         }
         .to_string()
-        .contains("-42139.911 s"));
+        .contains("-42000.000 s"));
+        assert_eq!(
+            ReceiveEvent::AnnouncementFromElsewhere {
+                from: STRANGER,
+                sender: SENDER,
+                count: 3
+            }
+            .to_string(),
+            "3 announcements of the stream came from 192.0.2.66, not from its sender \
+             192.0.2.5: ignored."
+        );
+        assert_eq!(
+            ReceiveEvent::StillWaiting {
+                waited_ns: 120 * 1_000_000_000,
+                from: SourceKind::Rtsp
+            }
+            .to_string(),
+            "Still silent after 120 s, waiting for the device to describe the stream as it \
+             now sends it."
+        );
     }
 }

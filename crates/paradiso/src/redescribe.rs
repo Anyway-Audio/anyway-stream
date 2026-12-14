@@ -6,10 +6,9 @@
 //! SAP announcements, or its device over RTSP. A description given once
 //! (a file) cannot be read again.
 //!
-//! A [`DescriptionWatch`] does the reading on a thread of its own, so that
-//! the thread receiving the stream never waits for the network: it asks
-//! with [`DescriptionWatch::request`] and takes what came with
-//! [`DescriptionWatch::take`], which never waits.
+//! The receiving session reads on a thread of its own, so that the thread
+//! receiving the stream never waits for the network: it asks, and takes
+//! what came without waiting. [`DescriptionSource`] says where to read.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
@@ -98,12 +97,18 @@ pub(crate) fn from_announcement(
     Some((packet.payload.to_string(), pick(streams, stream)))
 }
 
+/// A description read again: the address it was announced from (SAP; for
+/// RTSP, asked of the device itself, `None`), and it, or why it could not
+/// be read.
+pub(crate) type Described = (Option<IpAddr>, Result<StreamInfo, String>);
+
 /// Reads a stream's description again, on a thread of its own. Stops
-/// when dropped.
-pub struct DescriptionWatch {
+/// when dropped; dropping it never waits more than 50 ms (an RTSP request
+/// under way is left to finish on its own, its answer unread).
+pub(crate) struct DescriptionWatch {
     asked: Option<Sender<()>>,
     wanted: Arc<AtomicBool>,
-    found: Receiver<Result<StreamInfo, String>>,
+    found: Receiver<Described>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     kind: SourceKind,
@@ -115,7 +120,7 @@ impl DescriptionWatch {
     /// all along: an announcement that differs from the last one heard is
     /// given whether asked for or not, and a repeat only when asked for.
     /// For RTSP it waits to be asked. A fixed description starts nothing.
-    pub fn start(
+    pub(crate) fn start(
         interface: Ipv4Addr,
         source: &DescriptionSource,
         stream: &StreamInfo,
@@ -145,8 +150,8 @@ impl DescriptionWatch {
                             // was started is not news.
                             let mut last = Some(stream.to_sdp());
                             while !stop.load(Ordering::Relaxed) {
-                                let length = match socket.recv(&mut buf) {
-                                    Ok(length) => length,
+                                let (length, from) = match socket.recv_from(&mut buf) {
+                                    Ok((length, from)) => (length, from.ip()),
                                     Err(error)
                                         if net::is_timeout(&error)
                                             || net::is_interrupted(&error) =>
@@ -166,7 +171,7 @@ impl DescriptionWatch {
                                 let news = last.as_deref() != Some(text.as_str());
                                 if news || wanted.swap(false, Ordering::Relaxed) {
                                     last = Some(text);
-                                    if give.send(described).is_err() {
+                                    if give.send((Some(from), described)).is_err() {
                                         return;
                                     }
                                 }
@@ -177,7 +182,11 @@ impl DescriptionWatch {
             DescriptionSource::Rtsp { url } => {
                 let (ask, asked) = mpsc::channel::<()>();
                 watch.asked = Some(ask);
-                watch.thread = Some(
+                // Not joined when the watch is dropped: name resolution
+                // and the request can take up to their deadline, and the
+                // session's end should not wait for them. It ends by itself
+                // once the request is done (or at once if none is under way).
+                let _detached = Some(
                     std::thread::Builder::new()
                         .name("rtsp-redescribe".into())
                         .spawn(move || {
@@ -195,7 +204,9 @@ impl DescriptionWatch {
                                         Sdp::parse(&text).map_err(|error| format!("{url}: {error}"))
                                     })
                                     .and_then(|sdp| pick(sdp.streams(), &stream));
-                                if give.send(described).is_err() {
+                                if stop.load(Ordering::Relaxed)
+                                    || give.send((None, described)).is_err()
+                                {
                                     return;
                                 }
                             }
@@ -207,13 +218,13 @@ impl DescriptionWatch {
     }
 
     /// Where it reads from.
-    pub fn kind(&self) -> SourceKind {
+    pub(crate) fn kind(&self) -> SourceKind {
         self.kind
     }
 
     /// Asks for the description as it is now: over RTSP, fetched again;
     /// over SAP, the next announcement heard, even a repeat. Never waits.
-    pub fn request(&self) {
+    pub(crate) fn request(&self) {
         match &self.asked {
             Some(ask) => {
                 let _ = ask.send(());
@@ -224,7 +235,7 @@ impl DescriptionWatch {
 
     /// A description read since the last call, if one was (or why reading
     /// one failed). Never waits.
-    pub fn take(&self) -> Option<Result<StreamInfo, String>> {
+    pub(crate) fn take(&self) -> Option<Described> {
         self.found.try_recv().ok()
     }
 }
@@ -344,6 +355,29 @@ mod tests {
             assert!(began.elapsed() < Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(5));
         };
-        assert!(found.unwrap_err().contains(&port.to_string()));
+        assert_eq!(found.0, None, "asked of the device, not announced");
+        assert!(found.1.unwrap_err().contains(&port.to_string()));
+    }
+
+    /// A device that takes the connection and never answers: the request
+    /// runs to its deadline, and dropping the watch does not wait for it.
+    #[test]
+    fn dropping_the_watch_does_not_wait_for_a_request_under_way() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let source = DescriptionSource::Rtsp {
+            url: format!("rtsp://127.0.0.1:{port}/by-name/S"),
+        };
+        let watch =
+            DescriptionWatch::start(Ipv4Addr::LOCALHOST, &source, &stream("S", 5004)).unwrap();
+        watch.request();
+        let (_held, _) = listener.accept().unwrap();
+        let began = std::time::Instant::now();
+        drop(watch);
+        assert!(
+            began.elapsed() < Duration::from_millis(100),
+            "{:?}",
+            began.elapsed()
+        );
     }
 }

@@ -208,7 +208,7 @@ fn counting_what_was_played_allocates_nothing() {
 /// carries on, without asking for memory.
 #[test]
 fn an_anchored_feed_held_and_reanchored_allocates_nothing() {
-    use paradiso::anchor::MediaAnchor;
+    use paradiso::anchor::AnchorWriter;
     let clock = Arc::new(SharedStreamClock::new());
     clock.publish(Some(ClockModel::fixed(0, 0)));
     let (mut writer, reader) = ring(1, 48_000);
@@ -224,12 +224,12 @@ fn an_anchored_feed_held_and_reanchored_allocates_nothing() {
         stream_channels: 1,
         map: vec![Some(0), Some(0)],
     };
-    let anchor = MediaAnchor::new(0);
+    let mut anchor = AnchorWriter::new(0);
     let (commands, command_rx) = sync_channel(128);
     let (retired_tx, _retired) = sync_channel(128);
     let mut mixer = Mixer::new(2, 48_000, command_rx, retired_tx);
     let mut state = feed_state(config, 48_000, 2).unwrap();
-    state.anchor_to(anchor.clone());
+    state.anchor_to(anchor.reader());
     let stats = state.stats();
     commands
         .try_send(MixerCommand::Add(FeedId(0), state))

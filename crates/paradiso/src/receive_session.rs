@@ -8,13 +8,15 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::anchor::{Action, MediaAnchor, Reanchoring, ReceiveEvent, RestartKind, SourceKind};
+use crate::anchor::{
+    Action, AnchorWriter, MediaAnchor, Reanchoring, ReceiveEvent, RestartKind, SourceKind,
+};
 use crate::clock::{ClockSource, MediaClock};
 use crate::net;
 use crate::proto::sdp::{RefClock, StreamInfo};
@@ -325,7 +327,7 @@ impl ReceiveSession {
     /// stream names: for a host that follows PTP by other means than a
     /// [`PtpService`]. Whether it is locked, and its jitter, are the
     /// host's to judge; its steps are not known here (see
-    /// [`crate::anchor::TransitWatch`]). Otherwise as
+    /// [`crate::anchor`]). Otherwise as
     /// [`ReceiveSession::start_described`]; with `options.stream_clock` the
     /// stream is timed from its own packets instead, as there.
     pub fn start_timed_by(
@@ -429,7 +431,8 @@ impl ReceiveSession {
         let stop = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
         let last_packet = Arc::new(AtomicI64::new(NO_PACKET));
-        let anchor = MediaAnchor::new(media.offset);
+        let mut writer = AnchorWriter::new(media.offset);
+        let anchor = writer.reader();
         let events = Arc::new(Mutex::new(EventLog::default()));
         let ended = Arc::new(Mutex::new(None));
         // Only a stream timed by PTP has an offset to judge.
@@ -446,10 +449,12 @@ impl ReceiveSession {
                 }
             };
             let kind = watch.as_ref().map_or(SourceKind::Fixed, |w| w.kind());
-            (Some(Reanchoring::new(stream, kind)), watch)
+            (
+                Some(Reanchoring::new(stream, kind, read_behind_frames)),
+                watch,
+            )
         };
         let thread = {
-            let anchor = anchor.clone();
             let events = events.clone();
             let ended = ended.clone();
             let failure = failure.clone();
@@ -475,7 +480,7 @@ impl ReceiveSession {
                     let mut noticed = Vec::new();
                     // What the session's anchor is told to do; whether to
                     // end the session.
-                    let act = |actions: Vec<Action>, media: &mut MediaClock| -> bool {
+                    let mut act = |actions: Vec<Action>, media: &mut MediaClock| -> bool {
                         for action in actions {
                             match action {
                                 Action::Request => {
@@ -485,11 +490,11 @@ impl ReceiveSession {
                                 }
                                 Action::Hold(offset) => {
                                     media.offset = offset;
-                                    anchor.hold(offset);
+                                    writer.hold(offset);
                                 }
                                 Action::Reanchor(offset) => {
                                     media.offset = offset;
-                                    anchor.reanchor(offset);
+                                    writer.reanchor(offset);
                                 }
                                 Action::End(reason) => {
                                     *recover(&ended) = Some(reason);
@@ -500,10 +505,18 @@ impl ReceiveSession {
                         false
                     };
                     'receiving: while !stop.load(Ordering::Relaxed) {
-                        if let (Some(reanchoring), Some(watch)) = (&mut reanchoring, &watch) {
-                            while let Some(found) = watch.take() {
-                                let actions =
-                                    reanchoring.described(net::local_now_ns(), found, &mut noticed);
+                        if let Some(reanchoring) = &mut reanchoring {
+                            let now = net::local_now_ns();
+                            let mut actions = reanchoring.tick(now, &mut noticed);
+                            while let Some((from, found)) = watch.as_ref().and_then(|w| w.take()) {
+                                actions.extend(reanchoring.described(
+                                    now,
+                                    from,
+                                    found,
+                                    &mut noticed,
+                                ));
+                            }
+                            {
                                 let end = act(actions, &mut media);
                                 for event in noticed.drain(..) {
                                     recover(&events).push(event);
@@ -513,7 +526,9 @@ impl ReceiveSession {
                                 }
                             }
                         }
-                        let result = net::recv_timestamped(&socket, &mut buf);
+                        // With where it came from: an announcement of the
+                        // stream is acted on only from its sender's address.
+                        let result = net::recv_addressed(&socket, &mut buf);
                         // A read that timed out did not fail: the socket
                         // works, and the stream is only silent.
                         let failed = match &result {
@@ -524,7 +539,7 @@ impl ReceiveSession {
                             failing = failed.is_some();
                             *recover(&failure) = failed;
                         }
-                        let received = match result {
+                        let (received, addressing) = match result {
                             Ok(received) => received,
                             Err(error) if net::is_timeout(&error) => continue,
                             Err(_) => {
@@ -567,6 +582,7 @@ impl ReceiveSession {
                                     arrival,
                                     transit,
                                     generation,
+                                    addressing.source.map(|source| IpAddr::V4(*source.ip())),
                                     &mut noticed,
                                 ));
                             }

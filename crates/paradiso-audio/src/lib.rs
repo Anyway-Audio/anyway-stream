@@ -6,7 +6,7 @@
 
 use std::error::Error;
 use std::fmt::Display;
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 
@@ -17,7 +17,7 @@ use paradiso::capture::{self, CaptureReader};
 use paradiso::clock::{ClockSource, MediaClock};
 use paradiso::delivery::{DeliveryCounts, DeliveryLog, RunCursor};
 use paradiso::net::local_now_ns;
-use paradiso::playout::LinkOffset;
+use paradiso::playout::{LinkOffset, ResyncRule};
 use paradiso::ring::RingReader;
 
 pub mod mixer;
@@ -174,6 +174,13 @@ pub struct PlayerStats {
     pub(crate) offset_raises: AtomicU64,
     /// Runs of lost audio played, faded at their edges.
     pub(crate) gaps: AtomicU64,
+    /// The worst lateness beyond what any delay covers, in microseconds,
+    /// since last taken; 0 for none (see [`PlayerStats::take_late_beyond_ms`]).
+    pub(crate) late_beyond_us: AtomicI64,
+    /// The last counted resync: its rule's code ([`ResyncRule::code`]; 0
+    /// for none yet) and how far off the read position was.
+    pub(crate) last_resync_rule: AtomicU8,
+    pub(crate) last_resync_error_us: AtomicI64,
     /// What the feed's playout handed to the card.
     pub(crate) delivery: Arc<DeliveryLog>,
 }
@@ -186,6 +193,24 @@ impl PlayerStats {
             self.error_us.load(Ordering::Relaxed) as f64 / 1e3,
             self.resyncs.load(Ordering::Relaxed),
         )
+    }
+
+    /// How late audio has been arriving, in ms, at worst, since last asked,
+    /// when it was later than any delay can cover (250 ms): it plays as
+    /// silence, counted as packets late. `None` when it has not been.
+    pub fn take_late_beyond_ms(&self) -> Option<f64> {
+        let us = self.late_beyond_us.swap(0, Ordering::Relaxed);
+        (us > 0).then(|| us as f64 / 1e3)
+    }
+
+    /// The last counted resync of [`PlayerStats::read`]: which rule made
+    /// the playout jump, and how far off its read position was, in ms.
+    pub fn last_resync(&self) -> Option<(ResyncRule, f64)> {
+        let rule = ResyncRule::from_code(self.last_resync_rule.load(Ordering::Acquire))?;
+        Some((
+            rule,
+            self.last_resync_error_us.load(Ordering::Relaxed) as f64 / 1e3,
+        ))
     }
 
     /// (link offset in ms, times raised), once the card has been learned.

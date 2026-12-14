@@ -430,7 +430,17 @@ const RTSP_PORT: u16 = 554;
 /// `rtsp://192.0.2.20/by-name/Stage%20Left` or `rtsp://desk:8554/by-id/1`.
 /// This is all it takes to receive from a device whose address is known:
 /// one TCP connection to that device, and nothing sent to anyone else.
+///
+/// `timeout` bounds the whole exchange once the host's name is resolved:
+/// connecting, sending and reading the answer together, not each read.
 pub fn describe_url(url: &str, timeout: Duration) -> io::Result<String> {
+    let deadline = std::time::Instant::now() + timeout;
+    let left = || {
+        deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "the RTSP server took too long"))
+    };
     let bad_url = || io::Error::new(io::ErrorKind::InvalidInput, "not an rtsp:// URL");
     let scheme = url.get(..7).filter(|s| s.eq_ignore_ascii_case("rtsp://"));
     let rest = &url[scheme.ok_or_else(bad_url)?.len()..];
@@ -445,7 +455,7 @@ pub fn describe_url(url: &str, timeout: Duration) -> io::Result<String> {
     let mut last_error = io::Error::new(io::ErrorKind::NotFound, "the host has no IPv4 address");
     let mut connected = None;
     for address in (host, port).to_socket_addrs()?.filter(SocketAddr::is_ipv4) {
-        match TcpStream::connect_timeout(&address, timeout) {
+        match TcpStream::connect_timeout(&address, left()?) {
             Ok(stream) => {
                 connected = Some(stream);
                 break;
@@ -456,8 +466,7 @@ pub fn describe_url(url: &str, timeout: Duration) -> io::Result<String> {
     let Some(mut stream) = connected else {
         return Err(last_error);
     };
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(left()?))?;
     stream.write_all(rtsp::describe_request(url, 1).as_bytes())?;
 
     let mut received = Vec::new();
@@ -468,7 +477,11 @@ pub fn describe_url(url: &str, timeout: Duration) -> io::Result<String> {
             Ok(None) => {}
             Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
         }
-        let count = stream.read(&mut chunk)?;
+        stream.set_read_timeout(Some(left()?))?;
+        let count = match stream.read(&mut chunk) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            other => other?,
+        };
         if count == 0 || received.len() + count > MAX_RESPONSE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1252,5 +1265,29 @@ mod tests {
         let error =
             describe(Ipv4Addr::LOCALHOST, port, "x", Duration::from_millis(100)).unwrap_err();
         assert!(net::is_timeout(&error), "{error}");
+    }
+
+    /// A server that answers a byte at a time, slowly: the timeout bounds
+    /// the whole answer, not each read.
+    #[test]
+    fn a_description_dribbled_out_is_cut_off_at_the_timeout() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            for byte in b"RTSP/1.0 200 OK\r\nCSeq: 1\r\n" {
+                std::thread::sleep(Duration::from_millis(100));
+                if client.write_all(&[*byte]).is_err() {
+                    return;
+                }
+            }
+        });
+        let began = std::time::Instant::now();
+        let error =
+            describe(Ipv4Addr::LOCALHOST, port, "x", Duration::from_millis(500)).unwrap_err();
+        let took = began.elapsed();
+        assert!(took < Duration::from_millis(800), "took {took:?}: {error}");
+        assert!(net::is_timeout(&error), "{error}");
+        server.join().unwrap();
     }
 }
