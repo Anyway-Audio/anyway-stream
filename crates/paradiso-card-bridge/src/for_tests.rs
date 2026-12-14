@@ -144,6 +144,19 @@ impl FeedState {
             lost,
             late,
             peak,
+            interface_away: false,
+        }
+    }
+
+    /// [`FeedState::Receiving`] with its interface away: feature
+    /// `test-support`, outside the crate's stability promise.
+    pub fn receiving_away(packets: u64, lost: u64, late: u64, peak: f32) -> FeedState {
+        FeedState::Receiving {
+            packets,
+            lost,
+            late,
+            peak,
+            interface_away: true,
         }
     }
 }

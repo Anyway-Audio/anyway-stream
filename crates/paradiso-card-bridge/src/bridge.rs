@@ -33,8 +33,8 @@ use crate::main_thread::{
     lock_wait, ptp_to_start, start_clock, wait_for_lock, Main, Network, Session, Told, Waited,
 };
 use crate::rt::{
-    queue_sizes, run_engine, send_behind, take_peak, Clock, Engine, HandBack, Returned, SendSlot,
-    Sending, Shared,
+    queue_sizes, run_engine, send_behind, take_peak, Clock, Engine, HandBack, HostReceive,
+    Returned, SendSlot, Sending, Shared,
 };
 use crate::rules::{noisy_jitter, settle_why, CardClock, SettleTimer, Stopped};
 use crate::state::{
@@ -104,7 +104,7 @@ struct HostNet {
 }
 
 impl Network for HostNet {
-    type Session = ReceiveSession;
+    type Session = HostReceive;
     type Send = SendSlot;
 
     fn interface(&self) -> Ipv4Addr {
@@ -158,9 +158,11 @@ impl Network for HostNet {
         stream: &StreamInfo,
         with_ptp: bool,
         options: ReceiveOptions,
-    ) -> Result<ReceiveSession, String> {
+    ) -> Result<HostReceive, String> {
         let ptp = self.ptp.clone().filter(|_| with_ptp);
-        ReceiveSession::start(self.interface, stream, ptp, options).map_err(|e| e.to_string())
+        ReceiveSession::start(self.interface, stream, ptp, options)
+            .map(|session| HostReceive::new(session, self.interface))
+            .map_err(|e| e.to_string())
     }
 
     fn open_send(
@@ -1294,6 +1296,7 @@ impl<H: CardHost, N: Network> MainThread<H, N> {
                         lost: stats.lost,
                         late: stats.too_late,
                         peak,
+                        interface_away: running.interface_away,
                     }
                 }
                 _ => FeedState::Silent(receive.silence.clone()),

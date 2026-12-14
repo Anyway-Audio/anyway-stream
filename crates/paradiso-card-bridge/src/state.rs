@@ -332,6 +332,10 @@ pub enum FeedState {
         /// The loudest sample put on the card since the state was last
         /// taken.
         peak: f32,
+        /// The network interface it comes in on is away: the feed is kept
+        /// (silent meanwhile), and the stream's group is joined again when
+        /// the interface is back, a failed join tried again each second.
+        interface_away: bool,
     },
     /// Its inputs are silent, for this reason.
     Silent(Silence),

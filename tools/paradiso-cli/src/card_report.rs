@@ -143,7 +143,7 @@ pub fn silence_words(silence: &Silence) -> String {
         Silence::SecondStreamClock => "another stream's own clock times the card; a second one would need resampling".to_string(),
         Silence::ClockSettling => "its clock is settling; the card will follow it".to_string(),
         Silence::Stopped => "its packets stopped; it is joined again when it returns".to_string(),
-        Silence::Failed(error) => format!("could not join it: {error}"),
+        Silence::Failed(error) => format!("could not join it: {error}; tried again until it joins"),
         other => format!("{other:?}"),
     }
 }
@@ -305,6 +305,9 @@ pub enum StreamState {
         late: u64,
         /// The loudest sample put on its channels in the last second.
         peak: f32,
+        /// Its network interface is away: kept, and joined again when
+        /// the interface is back.
+        interface_away: bool,
     },
     Sending {
         /// Packets in the last second.
@@ -313,10 +316,24 @@ pub enum StreamState {
         /// Packets sent without (all of) the card's audio, in all: while
         /// the card settles, or before its output was read.
         silent: u64,
+        /// Its network interface is away: it goes on trying, and is back
+        /// at the first packet that leaves.
+        interface_away: bool,
+        /// Packets not sent because the interface was away, in all.
+        away_packets: u64,
     },
     Silent(Silence),
     /// A state of a newer bridge than this command knows: its Debug form.
     Unknown(String),
+}
+
+/// What a stream's part starts with while its interface is away.
+fn away_words(away: bool) -> &'static str {
+    if away {
+        "interface away  "
+    } else {
+        ""
+    }
 }
 
 fn level(peak: f32) -> String {
@@ -366,10 +383,12 @@ pub fn status_line(card: &CardLine, streams: &[StreamLine]) -> String {
                 lost,
                 late,
                 peak,
+                interface_away,
             } => (
                 "in",
                 format!(
-                    "{packets} pkt/s  lost {lost} late {late} in all  peak {}",
+                    "{}{packets} pkt/s  lost {lost} late {late} in all  peak {}",
+                    away_words(*interface_away && *packets == 0),
                     level(*peak)
                 ),
             ),
@@ -377,14 +396,27 @@ pub fn status_line(card: &CardLine, streams: &[StreamLine]) -> String {
                 packets,
                 peak,
                 silent,
+                interface_away,
+                away_packets,
             } => {
                 let silent = match silent {
                     0 => String::new(),
                     n => format!("  {n} sent without the card's audio"),
                 };
+                // Said only while nothing leaves: a send back at the
+                // first packet that leaves is not away.
+                let away = *interface_away && *packets == 0;
+                let not_sent = match (away, away_packets) {
+                    (false, _) | (true, 0) => String::new(),
+                    (true, n) => format!("  {n} not sent"),
+                };
                 (
                     "out",
-                    format!("{packets} pkt/s  peak {}{silent}", level(*peak)),
+                    format!(
+                        "{}{packets} pkt/s{not_sent}  peak {}{silent}",
+                        away_words(away),
+                        level(*peak)
+                    ),
                 )
             }
             StreamState::Silent(why) => ("in", format!("silent: {}", silence_words(why))),
@@ -392,7 +424,8 @@ pub fn status_line(card: &CardLine, streams: &[StreamLine]) -> String {
         };
         line.push_str(&format!(
             " | \"{}\" {side} {}: {what}",
-            stream.name, stream.range
+            shown(&stream.name),
+            stream.range
         ));
     }
     line
@@ -538,6 +571,7 @@ impl Streams {
                     lost,
                     late,
                     peak,
+                    interface_away,
                     ..
                 }) => {
                     let since = packets_since(*packets, feed.last);
@@ -547,6 +581,7 @@ impl Streams {
                         lost: *lost,
                         late: *late,
                         peak: *peak,
+                        interface_away: *interface_away,
                     }
                 }
                 Some(FeedState::Silent(silence)) => {
@@ -571,9 +606,16 @@ impl Streams {
         }
         for send in &mut self.sends {
             let found = state.sends.iter().find(|(id, _)| *id == send.id);
-            let (packets, peak, silent) = found.map_or((0, 0.0, 0), |(_, state)| {
-                (state.packets, state.peak, state.without_audio)
-            });
+            let (packets, peak, silent, interface_away, away_packets) =
+                found.map_or((0, 0.0, 0, false, 0), |(_, state)| {
+                    (
+                        state.packets,
+                        state.peak,
+                        state.without_audio,
+                        state.interface_away,
+                        state.away_packets,
+                    )
+                });
             let since = packets_since(packets, send.last);
             send.last = packets;
             streams.push(StreamLine {
@@ -583,6 +625,8 @@ impl Streams {
                     packets: since,
                     peak,
                     silent,
+                    interface_away,
+                    away_packets,
                 },
             });
         }
@@ -949,6 +993,7 @@ mod tests {
                     lost: 2,
                     late: 1,
                     peak: 0.1,
+                    interface_away: false,
                 },
             },
             StreamLine {
@@ -963,6 +1008,8 @@ mod tests {
                     packets: 1000,
                     peak: 0.0,
                     silent: 0,
+                    interface_away: false,
+                    away_packets: 0,
                 },
             },
             StreamLine {
@@ -972,6 +1019,8 @@ mod tests {
                     packets: 1000,
                     peak: 1.0,
                     silent: 2400,
+                    interface_away: false,
+                    away_packets: 0,
                 },
             },
         ];
@@ -1054,6 +1103,63 @@ mod tests {
         assert_eq!(
             clocking(false, false, true, None).policy,
             ClockPolicy::ptp(None)
+        );
+    }
+
+    #[test]
+    fn a_feed_and_a_send_whose_interface_is_away_say_so_with_their_names_escaped() {
+        use paradiso_card_bridge::SendState;
+        let mut streams = Streams {
+            feeds: vec![Named::new(
+                FeedId::for_tests(0),
+                "Pull\u{1b}[2J Loop".into(),
+                range(1, 2),
+            )],
+            sends: vec![Named::new(
+                SendId::for_tests(0),
+                "Pull\u{1b}[2J Loop".into(),
+                range(1, 2),
+            )],
+        };
+        streams.feeds[0].last = 5_000;
+        streams.sends[0].last = 5_000;
+        let mut send = SendState::default();
+        send.packets = 5_000;
+        send.open = true;
+        send.interface_away = true;
+        send.away_packets = 3_000;
+        let mut away = BridgeState::default();
+        away.clock = ClockState::ptp("xx-xx-xx-FF-FE-xx-xx-xx", 0.0);
+        away.lead_frames = Some(88);
+        away.feeds = vec![(
+            FeedId::for_tests(0),
+            FeedState::receiving_away(5_000, 0, 0, 0.0),
+        )];
+        away.sends = vec![(SendId::for_tests(0), send)];
+        let line = streams.status_line(&away, Some("PTP grandmaster (this machine)"));
+        assert_eq!(
+            line,
+            "PTP grandmaster (this machine) | resyncs 0 | card: input frames missing 0, lead 88 \
+             frames | \"Pull\\u{1b}[2J Loop\" in 1-2: interface away  0 pkt/s  lost 0 late 0 in \
+             all  peak silent | \"Pull\\u{1b}[2J Loop\" out 1-2: interface away  0 pkt/s  3000 \
+             not sent  peak silent"
+        );
+        // Packets flowing in the last second: not said, though the
+        // state still says away (it is read once a second).
+        streams.feeds[0].last = 4_000;
+        streams.sends[0].last = 4_000;
+        let line = streams.status_line(&away, Some("PTP grandmaster (this machine)"));
+        assert!(!line.contains("interface away"), "{line}");
+        assert!(line.contains("in 1-2: 1000 pkt/s"), "{line}");
+        assert!(line.contains("out 1-2: 1000 pkt/s  peak"), "{line}");
+        // A join that failed says it is tried again.
+        let failed = silence_words(&Silence::Failed(
+            "Can't assign requested address (os error 49)".into(),
+        ));
+        assert_eq!(
+            failed,
+            "could not join it: Can't assign requested address (os error 49); tried again \
+             until it joins"
         );
     }
 
