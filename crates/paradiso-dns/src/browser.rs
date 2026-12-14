@@ -430,6 +430,10 @@ struct Rec<T> {
     /// Tells records apart for events: each record taken with data not
     /// held before gets the next number; renewing keeps it.
     serial: u64,
+    /// The order it was last received in, among all records: taken or
+    /// renewed, it gets the next number. Breaks ties between records
+    /// received in the same millisecond.
+    arrival: u64,
 }
 
 fn ttl_ms(ttl: u32) -> u64 {
@@ -448,6 +452,7 @@ impl<T> Rec<T> {
             stage: 0,
             doomed: false,
             serial: rng.serial,
+            arrival: 0,
         };
         rec.renew(ttl, now, rng);
         rec
@@ -456,6 +461,8 @@ impl<T> Rec<T> {
     fn renew(&mut self, ttl: u32, now: u64, rng: &mut Rng) {
         self.ttl_ms = ttl_ms(ttl);
         self.received = now;
+        rng.arrival += 1;
+        self.arrival = rng.arrival;
         self.expires = now.saturating_add(self.ttl_ms);
         self.doomed = false;
         self.stage = 0;
@@ -721,6 +728,8 @@ struct Rng {
     /// The last record serial given (see `Rec::serial`); kept here
     /// because every record is made with the generator at hand.
     serial: u64,
+    /// The last arrival number given (see `Rec::arrival`).
+    arrival: u64,
 }
 
 impl Rng {
@@ -849,6 +858,7 @@ impl Browser {
             rng: Rng {
                 state: 0x853c_49e6_748f_ea9b,
                 serial: 0,
+                arrival: 0,
             },
             now: 0,
             wake: NEVER,
@@ -1993,10 +2003,7 @@ impl Browser {
     /// What the instance in `slot` resolves to now.
     fn resolve(&self, slot: usize) -> Option<Resolved<'_>> {
         let instance = self.slots.get(slot)?.as_ref()?;
-        let txt = instance
-            .txt
-            .iter()
-            .max_by_key(|r| (!r.doomed, r.received))?;
+        let txt = instance.txt.iter().max_by_key(|r| (!r.doomed, r.arrival))?;
         let (_, srv, addresses) = instance
             .srv
             .iter()
@@ -2010,7 +2017,7 @@ impl Browser {
                 }
                 addresses.sort_unstable();
                 addresses.dedup();
-                let rank = (rec.doomed, rec.data.priority, Reverse(rec.received));
+                let rank = (rec.doomed, Reverse(rec.arrival));
                 Some((rank, rec, addresses))
             })
             .min_by(|a, b| a.0.cmp(&b.0))?;
@@ -2040,9 +2047,17 @@ impl Browser {
 }
 
 /// What an instance resolves to: the SRV record whose host has an
-/// address (preferring one not in its last second, then the lowest
-/// priority, then the latest), the TXT record (preferring one not in its
-/// last second, then the latest), and that host's addresses.
+/// address, and the TXT record, each by one rule: one not in its last
+/// second first, then the one received last, by arrival order (so two
+/// received in the same millisecond are told apart); and all that host's
+/// addresses (a set, not a choice: a host may have several). This
+/// browser reports ONE SRV per instance. RFC 6763 §5 lets an instance
+/// have several (exactly one is by far the common case), and a client
+/// given several must weigh their priority and weight; over multicast
+/// DNS several persist only when sent without the cache-flush bit (a
+/// proxy, or a name conflict in progress). Here the latest arrival is
+/// chosen and priority and weight are not used, so in that rare case
+/// the SRV reported may alternate as the records are refreshed.
 struct Resolved<'a> {
     instance: &'a Instance,
     srv: &'a Rec<Srv>,

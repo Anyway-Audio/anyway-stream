@@ -14,4 +14,4 @@ categories.workspace = true
 readme = "../../README.md"
 
 [dependencies]
-paradiso-dns = { path = "../paradiso-dns", version = "=0.1.0-alpha.1" }
+paradiso-dns = { path = "../paradiso-dns", version = "=0.1.0-alpha.2" }
