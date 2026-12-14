@@ -583,6 +583,19 @@ fn ms(frames: u64) -> String {
     format!("{:.1}", frames as f64 * 1000.0 / RATE as f64)
 }
 
+/// `frames` for a sentence: in milliseconds with the unit, or in frames
+/// when there are some but too few to show in milliseconds (under
+/// 0.05 ms, which [`ms`] gives as 0.0).
+fn ms_text(frames: u64) -> String {
+    let shown = ms(frames);
+    if frames > 0 && shown == "0.0" {
+        let s = if frames == 1 { "" } else { "s" };
+        format!("{frames} frame{s}")
+    } else {
+        format!("{shown} ms")
+    }
+}
+
 /// Words for what a slip of `offset` frames means.
 fn slip_words(offset: i64) -> String {
     match offset {
@@ -670,16 +683,16 @@ pub fn stream_step(
         fail(
             &mut step,
             format!(
-                "a player would have played {} ms ({} frames) of silence after the stream \
-                 began: {} ms packets missing, {} ms packets late, {} ms playout jumped, {} ms \
-                 sender restarted, {} ms held for the stream's description",
-                ms(recv.silence_after_startup()),
+                "a player would have played {} ({} frames) of silence after the stream \
+                 began: {} packets missing, {} packets late, {} playout jumped, {} sender \
+                 restarted, {} held for the stream's description",
+                ms_text(recv.silence_after_startup()),
                 recv.silence_after_startup(),
-                ms(recv.silent_missing),
-                ms(recv.silent_late),
-                ms(recv.silent_resync),
-                ms(recv.silent_restart),
-                ms(recv.silent_held)
+                ms_text(recv.silent_missing),
+                ms_text(recv.silent_late),
+                ms_text(recv.silent_resync),
+                ms_text(recv.silent_restart),
+                ms_text(recv.silent_held)
             ),
         );
     }
@@ -720,11 +733,11 @@ pub fn stream_step(
             &mut step,
             format!(
                 "this side's machine slept during the stream: {} packets fell in the sleep \
-                 (counted as slept, not lost) and a player held {} ms of silence until it \
+                 (counted as slept, not lost) and a player held {} of silence until it \
                  checked the stream again; what was measured is the sleep, not the network: \
                  run the step again with sleep prevented",
                 recv.slept,
-                ms(recv.silent_sleep)
+                ms_text(recv.silent_sleep)
             ),
         );
     }
@@ -1062,6 +1075,16 @@ fn stream_figures(send: &SendFigures, r: &RecvFigures) -> Vec<Figure> {
 mod tests {
     use super::*;
     use paradiso::proto::ptp::ClockIdentity;
+
+    #[test]
+    fn a_silence_too_short_for_milliseconds_is_told_in_frames() {
+        assert_eq!(ms_text(0), "0.0 ms");
+        assert_eq!(ms_text(1), "1 frame");
+        assert_eq!(ms_text(2), "2 frames");
+        // 0.05 ms and up show in milliseconds.
+        assert_eq!(ms_text(3), "0.1 ms");
+        assert_eq!(ms_text(48), "1.0 ms");
+    }
 
     fn spec() -> StepSpec {
         StepSpec::Stream(StreamSpec {
