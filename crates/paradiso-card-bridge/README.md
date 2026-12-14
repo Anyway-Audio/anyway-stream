@@ -18,26 +18,29 @@ received stream's own clock, or this machine's). Part of
 ## Pin it, and `paradiso`, with `=`
 
 This crate is in alpha. Depend on it, and on `paradiso` if you use it
-too, at an exact version:
+too, at an exact version: for `paradiso`, the same exact version this
+crate's own Cargo.toml pins (its `paradiso = { ..., version = "=..." }`
+line):
 
 ```toml
 [dependencies]
-paradiso-card-bridge = "=0.1.0-alpha.4"
-paradiso = "=0.1.0-alpha.4"
+paradiso-card-bridge = "=VERSION"  # the release you build on
+paradiso = "=VERSION"              # the one that release pins
 ```
 
-Cargo reads a plain `"0.1.0-alpha.4"` as `^0.1.0-alpha.4`, which matches
-later alphas (`0.1.0-alpha.5` and on) as well, and an alpha may change
-anything. Each release of this crate is built on one release of
-`paradiso`, pinned exactly, and the two should move together.
+Cargo reads a plain `"0.1.0-alpha.N"` as `^0.1.0-alpha.N`, which matches
+later alphas as well, and an alpha may change anything. Each release of
+this crate is built on one release of `paradiso`, pinned exactly, and
+the two should move together.
 
 Only the types of `paradiso` that this crate's own types carry are
 re-exported at its root (`StreamInfo`, `ClockStatus`, `Why`), with the
 browser that finds a stream by name (`Browser`, `Lookup`). Anything else
 of `paradiso` you name yourself: then you depend on `paradiso` directly,
-at the version this crate pins. A card implementer always does, for the
-ring the audio goes through (`paradiso::ring`) and the local clock
-(`paradiso::net::local_now_ns`).
+at the version this crate pins. A card implementer needs `paradiso` only
+for the local clock its times are in (`paradiso::net::local_now_ns`): no
+`paradiso` type is in the signatures of `CardHost`, `line::CardIo` or
+`line::Reattach`.
 
 ## Licence
 

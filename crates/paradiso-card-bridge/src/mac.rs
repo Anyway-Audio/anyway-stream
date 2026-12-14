@@ -342,6 +342,17 @@ mod tests {
     const START: i64 = 6_000_000_000;
     const MS: i64 = 1_000_000;
 
+    #[test]
+    fn the_macs_card_reads_receives_at_least_240_frames_behind() {
+        // The command (`paradiso card`) keeps a copy of this rule for its
+        // --link-offset-ms note: the card's default input lead and two
+        // packets, 240 frames (5 ms).
+        assert_eq!(
+            crate::rt::least_delay(paradiso_card::DEFAULT_INPUT_LEAD as u32),
+            240
+        );
+    }
+
     fn model(drift: f64) -> ClockModel {
         ClockModel {
             local_ref: START,

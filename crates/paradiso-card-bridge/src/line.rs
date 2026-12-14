@@ -47,10 +47,12 @@ pub trait CardIo {
         let _ = now_local_ns;
     }
     /// The card's frame count at local time `local_ns` (the library's
-    /// local clock), on the card's latest line.
+    /// local clock, `paradiso::net::local_now_ns`: the one `paradiso`
+    /// item a card implementer needs), on the card's latest line.
     fn frame_at(&self, local_ns: i64) -> f64;
     /// Card frame `frame` should fall at host time `local_ns` (the
-    /// library's local clock), running at `ratio`.
+    /// library's local clock, `paradiso::net::local_now_ns`), running at
+    /// `ratio`.
     fn publish_line(&self, local_ns: i64, frame: f64, ratio: f64);
     /// Writes the card's inputs from card frame `frame` on: `samples`
     /// interleaved, as many channels wide as the card has inputs.

@@ -10,6 +10,7 @@
 use std::fmt;
 use std::net::Ipv4Addr;
 
+use paradiso::playout::MAX_TOLD_OFFSET_MS;
 use paradiso::proto::sdp::StreamInfo;
 use paradiso::send_session::check_channels;
 
@@ -140,9 +141,22 @@ impl BridgeConfig {
     pub const LOCK_WAIT_SECS: u64 = 15;
 
     /// The furthest behind their timestamps receives may be read
-    /// ([`BridgeConfig::link_offset_ms`]): 500 ms, the receive side's
-    /// ceiling.
-    pub const MOST_LINK_OFFSET_MS: f64 = 500.0;
+    /// ([`BridgeConfig::link_offset_ms`]): 500 ms, the furthest the
+    /// `paradiso` library raises a playout offset it is told
+    /// (`paradiso::playout::MAX_TOLD_OFFSET_MS`), which it follows.
+    pub const MOST_LINK_OFFSET_MS: f64 = MAX_TOLD_OFFSET_MS as f64;
+
+    /// What can be known wrong with this configuration with no card and
+    /// no network, as [`Owned::start`](crate::Owned::start) would refuse
+    /// it ([`BridgeError::Spec`]): a capacity past
+    /// [`Capacity::MOST_EACH`] (its fields set past it after
+    /// [`Capacity::new`]), or a link offset that is not a number of
+    /// milliseconds from 0 to [`BridgeConfig::MOST_LINK_OFFSET_MS`]. Not
+    /// known here: whether the interface is this machine's (looked for at
+    /// start).
+    pub fn check(&self) -> Result<(), BridgeError> {
+        check_config(self)
+    }
 }
 
 /// A feed, as the bridge names it to the host: never used again for
@@ -201,7 +215,9 @@ pub struct FeedSpec {
 }
 
 impl FeedSpec {
-    /// The most channels a stream can have, and so the longest a map may be.
+    /// The most channels a received stream may have here, and so the
+    /// longest a map may be. (A send has its own bound, 8 channels, the
+    /// library's: [`SendSpec::outputs`].)
     pub const MOST_CHANNELS: usize = 64;
 
     /// Feed `name`, its stream's channel k onto card input `map[k]` (from
@@ -223,15 +239,16 @@ pub struct SendSpec {
     /// [`SendSpec::MOST_NAME_BYTES`] bytes, no control characters, and not
     /// the name of another send of the bridge.
     pub name: String,
-    /// The multicast address; by default one settled by the sender's
-    /// address and the name. With the port, not the group and port of
+    /// The multicast address (IPv4 multicast only, for now); by default
+    /// one settled by the sender's address and the name. With the port, not the group and port of
     /// another send of the bridge (as asked, or by default).
     pub destination: Option<Ipv4Addr>,
     /// The UDP port: not 0.
     pub port: u16,
     /// The card outputs it sends (from 0), in order: stream channel k
     /// carries card output `outputs[k]`. At least one, each once, and no
-    /// more than a stream has channels.
+    /// more than a stream has channels (8, the library's bound for a send;
+    /// a received stream may have up to [`FeedSpec::MOST_CHANNELS`]).
     pub outputs: Vec<u16>,
     /// The number that identifies the stream's session (the `o=` line),
     /// 1 to `u32::MAX`, kept by the host so that a send opened again is the

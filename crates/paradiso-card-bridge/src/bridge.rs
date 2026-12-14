@@ -382,9 +382,13 @@ impl<H: CardHost> Owned<H> {
     /// feed or send yet. [`Owned::start_watching`] with a wait never given
     /// up. Refused first ([`BridgeError::Spec`], the card untouched) for a
     /// configuration out of range: a capacity past
-    /// [`Capacity::MOST_EACH`](crate::Capacity::MOST_EACH), a link offset that is not 0 to
-    /// [`BridgeConfig::MOST_LINK_OFFSET_MS`], or an interface address that
-    /// is not this machine's.
+    /// [`Capacity::MOST_EACH`](crate::Capacity::MOST_EACH), a link offset
+    /// that is not 0 to [`BridgeConfig::MOST_LINK_OFFSET_MS`] (both as
+    /// [`BridgeConfig::check`] finds them), or an interface address that is
+    /// not this machine's. The address must be up when this is called: an
+    /// interface that comes up later (after DHCP, say) needs the start
+    /// tried again then. When the system's list of interfaces cannot be
+    /// read, the address is not refused.
     pub fn start(self, config: BridgeConfig) -> Result<Bridge<H>, BridgeError> {
         self.start_watching(config, || true)
     }
@@ -573,13 +577,20 @@ impl<H: CardHost> Owned<H> {
 }
 
 /// [`BridgeError::Spec`] for an interface address that is not this
-/// machine's: neither loopback nor one of the interfaces that are up
+/// machine's: [`on_machine`] on the interfaces that are up now
 /// (`paradiso::net::interfaces`).
 fn on_this_machine(interface: Ipv4Addr) -> Result<(), BridgeError> {
+    on_machine(interface, &net::interfaces())
+}
+
+/// [`BridgeError::Spec`] for an interface address that is neither
+/// loopback nor among `listed` (name, address). An empty list (the
+/// system's listing failed, or nothing but loopback is up) proves
+/// nothing: not refused.
+fn on_machine(interface: Ipv4Addr, listed: &[(String, Ipv4Addr)]) -> Result<(), BridgeError> {
     let ours = interface.is_loopback()
-        || net::interfaces()
-            .iter()
-            .any(|(_, address)| *address == interface);
+        || listed.is_empty()
+        || listed.iter().any(|(_, address)| *address == interface);
     match ours {
         true => Ok(()),
         false => Err(BridgeError::Spec(format!(
@@ -1904,6 +1915,42 @@ mod tests {
             )
             .unwrap();
         assert_eq!(bridge.stop(), Ok(()));
+    }
+
+    #[test]
+    fn an_interface_is_refused_only_when_the_machine_listed_its_own_without_it() {
+        let here = Ipv4Addr::new(192, 0, 2, 10);
+        let listed = [("en0".to_string(), here)];
+        assert_eq!(on_machine(here, &listed), Ok(()));
+        assert_eq!(on_machine(Ipv4Addr::LOCALHOST, &listed), Ok(()));
+        assert_eq!(
+            on_machine(Ipv4Addr::new(192, 0, 2, 11), &listed),
+            Err(BridgeError::Spec(
+                "interface 192.0.2.11 is not an address of this machine".into()
+            ))
+        );
+        // The listing gave nothing (it failed, or the machine has no other
+        // interface up): the check cannot know, and does not refuse.
+        assert_eq!(on_machine(Ipv4Addr::new(192, 0, 2, 11), &[]), Ok(()));
+    }
+
+    #[test]
+    fn a_config_is_checked_alone_as_start_would_check_it() {
+        let interface = Ipv4Addr::new(192, 0, 2, 1);
+        let mut config =
+            BridgeConfig::new(interface, ClockPolicy::Mac, Capacity::new(2, 2).unwrap());
+        assert_eq!(config.check(), Ok(()));
+        config.link_offset_ms = Some(BridgeConfig::MOST_LINK_OFFSET_MS + 1.0);
+        assert_eq!(
+            config.check(),
+            Err(BridgeError::Spec(
+                "a link offset of 501 ms: it must be 0 to 500 ms".into()
+            ))
+        );
+        assert_eq!(
+            BridgeConfig::MOST_LINK_OFFSET_MS,
+            paradiso::playout::MAX_TOLD_OFFSET_MS as f64
+        );
     }
 
     #[test]

@@ -25,8 +25,8 @@ use paradiso_card::{AttachError, DEFAULT_INPUT_LEAD};
 use crate::card_report::{clocking, noisy_sends_note, stopped_words, told_words, Named, Streams};
 use crate::mapping::{self, Mapping, ReceiveMap, SendMap};
 use paradiso_card_bridge::{
-    BridgeConfig, BridgeError, Capacity, CardClock, Event, FeedSpec, MacBridge, SendId, SendSpec,
-    Told,
+    BridgeConfig, BridgeError, Capacity, CardClock, ClockPolicy, Event, FeedSpec, MacBridge,
+    SendId, SendSpec, Told,
 };
 
 /// What the command was given.
@@ -64,7 +64,9 @@ fn ptp_unless_free_run(error: Option<&str>, free_run: bool) -> Result<Option<Str
 fn link_offset_raised(ms: f64) -> Option<String> {
     // A copy of the bridge's own least delay (`least_delay` in
     // paradiso-card-bridge's rt.rs, not public): the card's input lead,
-    // which only the card's real-time side knows, plus two packets.
+    // which only the card's real-time side knows, plus two packets. The
+    // bridge's test `the_macs_card_reads_receives_at_least_240_frames_behind`
+    // (its mac.rs) pins the same 240 frames as this file's test.
     let least = (DEFAULT_INPUT_LEAD as u32).saturating_add(96);
     let frames = (ms * 48.0).round() as u32;
     (frames < least).then(|| {
@@ -146,11 +148,17 @@ fn checked_mapping(text: Option<&str>, args: &CardArgs) -> crate::Result<Mapping
         feed_spec(receive).check().map_err(bridge_words)?;
     }
     if let Some(ms) = args.link_offset_ms {
-        // The bridge refuses any other at start (its
-        // `BridgeConfig::MOST_LINK_OFFSET_MS`): refused here first, before
-        // the card is owned.
-        if !(0.0..=BridgeConfig::MOST_LINK_OFFSET_MS).contains(&ms) {
-            return Err("--link-offset-ms takes 0 to 500".into());
+        // As the bridge will check it (`BridgeConfig::check`), before the
+        // card is owned.
+        let mut offset =
+            BridgeConfig::new(Ipv4Addr::UNSPECIFIED, ClockPolicy::Mac, Capacity::default());
+        offset.link_offset_ms = Some(ms);
+        if offset.check().is_err() {
+            return Err(format!(
+                "--link-offset-ms takes 0 to {}",
+                BridgeConfig::MOST_LINK_OFFSET_MS
+            )
+            .into());
         }
         if let Some(note) = link_offset_raised(ms) {
             eprintln!("{note}");
@@ -449,6 +457,33 @@ mod tests {
             "send \"Program\" has destination 192.0.2.7, not an IPv4 multicast address"
         );
         assert!(checked_mapping(Some(&mapping("port = 5004")), &args).is_ok());
+    }
+
+    #[test]
+    fn a_link_offset_the_bridge_would_refuse_is_refused_in_the_commands_words() {
+        let args = |ms: f64| CardArgs {
+            file: None,
+            receives: vec!["Stage@1-2".into()],
+            sends: Vec::new(),
+            inputs: None,
+            outputs: None,
+            free_run: false,
+            stream_clock: false,
+            hold_delay: false,
+            link_offset_ms: Some(ms),
+            seconds: None,
+        };
+        for ms in [500.5, 1000.0, -1.0, f64::NAN] {
+            let refused = checked_mapping(None, &args(ms)).unwrap_err();
+            assert_eq!(
+                refused.to_string(),
+                "--link-offset-ms takes 0 to 500",
+                "{ms}"
+            );
+        }
+        for ms in [5.0, 500.0] {
+            assert!(checked_mapping(None, &args(ms)).is_ok(), "{ms}");
+        }
     }
 
     #[test]

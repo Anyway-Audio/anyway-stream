@@ -87,9 +87,14 @@
 //! re-exported here ([`StreamInfo`], [`ClockStatus`], [`Why`]), and so is
 //! its browser, to find a stream by name ([`Browser`], [`Lookup`]). Nothing
 //! else of `paradiso` is: a host that needs more of it (the types inside
-//! those, say), and a card implementer (for the ring and the local clock),
-//! depends on `paradiso` itself, pinned at the version this crate pins
-//! (see the README).
+//! those, say), and a card implementer (only for the local clock,
+//! `paradiso::net::local_now_ns`), depends on `paradiso` itself, pinned
+//! at the version this crate pins (see the README).
+//!
+//! Variants with one payload, of this crate's own non-exhaustive type or of
+//! words, are tuples (`Event::Told(told)`, `BridgeError::Card(words)`);
+//! anything that may grow is a struct variant with named fields, marked
+//! non-exhaustive (`Stopped::Busy { pid, .. }`).
 //!
 //! ```
 //! use paradiso_card_bridge::{Browser, ClockStatus, Lookup, StreamInfo, Why};
