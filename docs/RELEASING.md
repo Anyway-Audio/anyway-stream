@@ -115,6 +115,13 @@ A scratch project that uses the published versions builds, and
 `cargo install paradiso-cli@<version>` works, on Linux and on a Mac. The
 output goes in the release issue.
 
+## Yanking
+
+A published version is yanked only when it is harmful: it does not build
+from crates.io, it has a security fault, or it harms a network. Never for
+an API change: that is fixed by a new version. Each yank gets a line in
+[CHANGELOG.md](../CHANGELOG.md) with the reason.
+
 ## Tags
 
 One tag per release, on the commit published, pushed to the remote:
