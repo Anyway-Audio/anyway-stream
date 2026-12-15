@@ -119,7 +119,7 @@ pub struct Packets {
     /// ([`ReceiveCounts::away`]), and how long they were.
     pub away: u64,
     pub away_ns: i64,
-    /// Packets missed while the sender was away
+    /// Packets missed while the stream was away (sender or network)
     /// ([`ReceiveCounts::sender_away`]), and how long they were.
     pub sender_away: u64,
     pub sender_away_ns: i64,
@@ -244,7 +244,7 @@ pub fn interval_text(before: &Totals, after: &Totals, rate: u32) -> String {
     let gone = match a.sender_away.saturating_sub(b.sender_away) {
         0 => String::new(),
         n => format!(
-            " missed while the sender was away {}",
+            " missed while the stream was away {}",
             Packets::slept_text(n, a.sender_away_ns.saturating_sub(b.sender_away_ns))
         ),
     };
@@ -381,7 +381,7 @@ pub fn summary_text(totals: &Totals, rate: u32) -> String {
     let gone = match p.sender_away {
         0 => String::new(),
         n => format!(
-            ", {n} missed while the sender was away ({:.1} s)",
+            ", {n} missed while the stream was away ({:.1} s)",
             p.sender_away_ns as f64 / 1e9
         ),
     };
@@ -761,7 +761,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sender_that_was_away_is_said_apart_from_loss() {
+    fn a_stream_that_was_away_is_said_apart_from_loss() {
         let before = Totals::default();
         let after = Totals {
             played: None,
@@ -774,13 +774,13 @@ mod tests {
         let line = interval_text(&before, &after, RATE);
         assert!(
             line.contains(
-                "lost 0 late 0 duplicate 0 missed while the sender was away 22500 (22.5 s)"
+                "lost 0 late 0 duplicate 0 missed while the stream was away 22500 (22.5 s)"
             ),
             "{line}"
         );
         assert!(summary_text(&after, RATE)
-            .contains("0 duplicate, 22500 missed while the sender was away (22.5 s); sender"));
-        assert!(!interval_text(&before, &before, RATE).contains("sender was away"));
+            .contains("0 duplicate, 22500 missed while the stream was away (22.5 s); sender"));
+        assert!(!interval_text(&before, &before, RATE).contains("stream was away"));
     }
 
     #[test]
