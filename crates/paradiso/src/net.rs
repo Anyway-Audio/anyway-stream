@@ -301,7 +301,7 @@ fn in_order(found: impl Iterator<Item = (String, Ipv4Addr)>) -> Vec<(String, Ipv
 }
 
 /// A hardware address as macOS writes it: six bytes of two hex digits
-/// each, colons between (`02:1b:c5:0a:ff:9e`). `None` for anything else.
+/// each, colons between (`02:00:5e:12:34:56`). `None` for anything else.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn parse_hardware_text(text: &str) -> Option<[u8; 6]> {
     let mut mac = [0u8; 6];
@@ -2208,21 +2208,21 @@ mod tests {
     #[test]
     fn a_hardware_address_is_read_from_the_systems_text() {
         assert_eq!(
-            parse_hardware_text("02:1b:c5:0a:ff:9e"),
-            Some([0x02, 0x1b, 0xc5, 0x0a, 0xff, 0x9e])
+            parse_hardware_text("02:00:5e:12:34:56"),
+            Some([0x02, 0x00, 0x5e, 0x12, 0x34, 0x56])
         );
         assert_eq!(
-            parse_hardware_text("02:1B:C5:0A:FF:9E"),
-            Some([0x02, 0x1b, 0xc5, 0x0a, 0xff, 0x9e])
+            parse_hardware_text("02:00:5E:12:34:56"),
+            Some([0x02, 0x00, 0x5e, 0x12, 0x34, 0x56])
         );
         for bad in [
             "",
-            "02:1b:c5:0a:ff",
-            "02:1b:c5:0a:ff:9e:00",
-            "02:1b:c5:0a:ff:zz",
-            "021b:c5:0a:ff:9e:00",
-            "2:1b:c5:0a:ff:9e",
-            "02-1b-c5-0a-ff-9e",
+            "02:00:5e:12:34",
+            "02:00:5e:12:34:56:00",
+            "02:00:5e:12:34:zz",
+            "0200:5e:12:34:56:00",
+            "2:00:5e:12:34:56",
+            "02-00-5e-12-34-56",
         ] {
             assert_eq!(parse_hardware_text(bad), None, "{bad:?}");
         }
