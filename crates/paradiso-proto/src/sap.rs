@@ -15,9 +15,13 @@ pub const MULTICAST: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 255);
 
 const SDP_MIME: &str = "application/sdp";
 
+/// Why a SAP packet could not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SapError {
+    /// Shorter than its header, or than the lengths it declares.
     Truncated,
+    /// The version field is not 1.
     BadVersion(u8),
     /// Encrypted or compressed payloads are not supported.
     Unsupported,
@@ -38,19 +42,24 @@ impl fmt::Display for SapError {
 
 impl std::error::Error for SapError {}
 
+/// A SAP packet (RFC 2974).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SapPacket<'a> {
     /// True when this packet withdraws a session rather than announcing it.
     pub deletion: bool,
     /// With the origin, identifies one version of one announcement.
     pub id_hash: u16,
+    /// The address of the announcing host, as the packet states it.
     pub origin: IpAddr,
     /// MIME type if the packet carried one; absent means SDP.
     pub payload_type: Option<&'a str>,
+    /// The payload text (an SDP description, for the usual MIME type).
     pub payload: &'a str,
 }
 
 impl<'a> SapPacket<'a> {
+    /// Reads a SAP packet from a datagram.
     pub fn parse(buf: &'a [u8]) -> Result<Self, SapError> {
         if buf.len() < 4 {
             return Err(SapError::Truncated);

@@ -16,6 +16,7 @@ use crate::pcm::Encoding;
 use crate::ptp::ClockIdentity;
 use crate::text::shown;
 
+/// Why a session description could not be read; the text says what was wrong.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SdpError(pub String);
 
@@ -61,6 +62,7 @@ pub fn ring_bytes(sample_rate: u32, channels: u16) -> u64 {
 
 /// Which limit a stream left out passed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Limit {
     /// [`MAX_SAMPLE_RATE`].
     SampleRate,
@@ -71,6 +73,7 @@ pub enum Limit {
 /// An audio stream a description offers that is not taken because it is
 /// over a limit ([`Sdp::left_out`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct LeftOut {
     /// The session's name, as it came.
     pub name: String,
@@ -78,8 +81,11 @@ pub struct LeftOut {
     pub session_id: u64,
     /// The media section's port.
     pub port: u16,
+    /// The stream's sample rate, in hertz.
     pub sample_rate: u32,
+    /// The stream's channel count.
     pub channels: u16,
+    /// The limit it passed.
     pub limit: Limit,
 }
 
@@ -111,44 +117,75 @@ fn err<T>(message: impl Into<String>) -> Result<T, SdpError> {
     Err(SdpError(message.into()))
 }
 
+/// The `o=` line: who made the description, and which version of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Origin {
+    /// The username (`-` when there is none).
     pub username: String,
+    /// The session id.
     pub session_id: u64,
+    /// The session version, raised when the description changes.
     pub session_version: u64,
+    /// The address of the host that made it, as text.
     pub address: String,
 }
 
+/// A `c=` line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Connection {
+    /// The connection address.
     pub address: Ipv4Addr,
+    /// The multicast time to live, if the line gives one.
     pub ttl: Option<u8>,
 }
 
+/// An `a=` line.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Attribute {
+    /// The attribute's name.
     pub name: String,
+    /// The attribute's value, if it has one.
     pub value: Option<String>,
 }
 
+/// An `m=` section: one media stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Media {
+    /// The media type (`audio`).
     pub kind: String,
+    /// The port.
     pub port: u16,
+    /// The transport protocol (`RTP/AVP`).
     pub protocol: String,
+    /// The payload type numbers, as text.
     pub formats: Vec<String>,
+    /// The section's `i=` line.
     pub info: Option<String>,
+    /// The section's own `c=` line.
     pub connection: Option<Connection>,
+    /// The section's `a=` lines, in order.
     pub attributes: Vec<Attribute>,
 }
 
+/// A parsed session description (RFC 4566).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Sdp {
+    /// The `o=` line.
     pub origin: Origin,
+    /// The session name (`s=`).
     pub name: String,
+    /// The session's `i=` line.
     pub info: Option<String>,
+    /// The session-level `c=` line.
     pub connection: Option<Connection>,
+    /// The session-level `a=` lines, in order.
     pub attributes: Vec<Attribute>,
+    /// The `m=` sections, in order.
     pub media: Vec<Media>,
 }
 
@@ -172,6 +209,7 @@ fn parse_connection(value: &str) -> Result<Connection, SdpError> {
 }
 
 impl Sdp {
+    /// Reads a session description from text.
     pub fn parse(text: &str) -> Result<Sdp, SdpError> {
         let mut version_seen = false;
         let mut origin = None;
@@ -402,10 +440,13 @@ impl Sdp {
 
 /// The reference clock a stream's timestamps are taken from.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RefClock {
     /// A specific PTP grandmaster in a specific domain.
     Ptp {
+        /// The grandmaster's clock identity.
         grandmaster: ClockIdentity,
+        /// The PTP domain.
         domain: u8,
     },
     /// Any PTP clock traceable to a primary reference (such as GPS).
@@ -465,22 +506,35 @@ impl fmt::Display for RefClock {
 
 /// What a receiver needs to know about one audio stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
+// Not `#[non_exhaustive]`: a sender builds one by literal (see
+// `paradiso::send_session`), and a field added later is a breaking change
+// that a new version number then says.
 pub struct StreamInfo {
+    /// The session's name.
     pub name: String,
     /// The announcing device's address.
     pub origin: Ipv4Addr,
+    /// The session id of the description's origin.
     pub session_id: u64,
+    /// The session version of the description's origin.
     pub session_version: u64,
     /// Where the audio is sent: a multicast group, or a unicast address.
     pub destination: Ipv4Addr,
+    /// The destination port.
     pub port: u16,
+    /// The multicast time to live (1 when the description gives none).
     pub ttl: u8,
+    /// The RTP payload type.
     pub payload_type: u8,
+    /// The sample encoding.
     pub encoding: Encoding,
+    /// The sample rate, in hertz.
     pub sample_rate: u32,
+    /// The channel count.
     pub channels: u16,
     /// Audio frames in each packet: 48 for 1 ms at 48 kHz.
     pub frames_per_packet: u32,
+    /// The reference clock.
     pub ref_clock: RefClock,
     /// RTP timestamp at the reference clock's epoch (`mediaclk:direct=`).
     pub media_clock_offset: Option<u32>,

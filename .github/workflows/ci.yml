@@ -107,10 +107,17 @@ jobs:
           cargo test -p paradiso-bench --features test-hooks --test loopback -- --ignored --nocapture --test-threads=1
       - name: paradiso-dns builds without the standard library
         run: cargo build -p paradiso-dns --target thumbv7em-none-eabihf
+      # Every published crate that builds here, each with the features it
+      # documents (paradiso-dns with and without `std`; the command with
+      # the PipeWire card). The card bridge has its own step below.
       - name: Docs
         run: |
-          cargo doc -p paradiso --no-deps
+          cargo doc -p paradiso-proto --no-deps
+          cargo doc -p paradiso-dns --no-deps
           cargo doc -p paradiso-dns --no-deps --features std
+          cargo doc -p paradiso --no-deps
+          cargo doc -p paradiso-audio --no-deps
+          cargo doc -p paradiso-cli --no-deps --features pipewire
         env:
           RUSTDOCFLAGS: -D warnings
       # The card bridge's documentation is written for macOS (docs.rs
@@ -400,13 +407,15 @@ jobs:
 
   # cargo-semver-checks against the last version of each published library
   # crate on crates.io (scripts/semver-report.sh says which and why).
-  # NOT BLOCKING while the crates are alpha: a breaking change found is a
-  # warning in the run's summary and the job passes. A check that could
-  # not run (the tool, a build, crates.io) fails the job, so a broken tool
-  # is never read as "nothing found". At beta it runs with --blocking for
-  # the frozen crates (see CONTRIBUTING.md, "Semver checks").
+  # BLOCKING for paradiso-proto and paradiso-dns, the two crates whose API
+  # is frozen at beta 1, once the crate's version is a beta or later and so
+  # is its baseline's (the latest on crates.io): between alphas, and for
+  # the first beta (whose baseline is an alpha), any change is allowed, so
+  # a break found is a warning. The other crates only report. A check that
+  # could not run (the tool, a build, crates.io) fails the job, so a broken
+  # tool is never read as "nothing found".
   semver:
-    name: Semver report (not blocking in alpha)
+    name: Semver (blocking for paradiso-proto and paradiso-dns from beta)
     runs-on: ubuntu-latest
     # Fedora, for the ALSA headers paradiso-audio's cpal builds against.
     container: fedora:latest
@@ -420,5 +429,5 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: cargo-semver-checks 0.52.0
         run: cargo install --locked cargo-semver-checks@0.52.0
-      - name: Breaking changes against crates.io (a report)
+      - name: Breaking changes against crates.io
         run: scripts/semver-report.sh

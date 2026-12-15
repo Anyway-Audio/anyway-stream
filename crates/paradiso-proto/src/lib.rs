@@ -14,6 +14,8 @@
 //!   `paradiso_dns::wire`, re-exported
 //! * [`rtsp`]: fetching a session description over RTSP (RFC 2326)
 
+#![deny(missing_docs)]
+
 /// The module moved to the crate `paradiso-dns`; it is the same module,
 /// so its types are the same types.
 pub use paradiso_dns::wire as dns;

@@ -452,7 +452,7 @@ impl Mapping {
     }
 
     /// (channel from 1, name) for every mapped input channel: the given
-    /// names, else "<stream> <n>" (the stream's name shortened to fit).
+    /// names, else "`stream n`" (the stream's name shortened to fit).
     pub fn input_names(&self) -> Vec<(u32, String)> {
         self.receives
             .iter()

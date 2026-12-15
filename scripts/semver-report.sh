@@ -5,10 +5,15 @@
 
 # Runs `cargo semver-checks` on each published library crate that this
 # machine can build, against its latest version on crates.io, and says
-# what it finds. While the crates are alpha this is a report: it exits 0
-# whatever breaking change is found, unless --blocking is given (see
-# CONTRIBUTING.md, "Semver checks", for when that starts). It exits 1
-# whenever a check could not run (no tool, a failed build, no crates.io).
+# what it finds. It is a report (exit 0 whatever breaking change is
+# found) except for the crates frozen at beta, paradiso-proto and
+# paradiso-dns, which BLOCK (exit 1) when both the crate's version in this
+# tree and the baseline's (the latest on crates.io) are beta or later:
+# not an alpha, between which any change is allowed, so the first beta
+# (whose baseline is an alpha) is a report too. See CONTRIBUTING.md,
+# "Semver checks". It exits 1 whenever a check could not run (no tool, a
+# failed build, no crates.io), and for a frozen crate at beta whose
+# baseline version cannot be read from the tool's output.
 #
 # Checked, with the features a user gets:
 #   paradiso-dns          default features and `std` (the socket driver)
@@ -23,21 +28,46 @@
 # see .github/workflows/ci.yml) and network access to crates.io.
 
 set -uo pipefail
-blocking=0
-[ "${1:-}" = "--blocking" ] && blocking=1
+# The crates whose API is frozen at beta 1; the others only report.
+frozen=" paradiso-proto paradiso-dns "
 root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
 cd "$root"
 
 summary=${GITHUB_STEP_SUMMARY:-/dev/null}
 broken=()
 failed=()
+blocked=()
 
 # --release-type minor: the versions are pre-releases, between which
 # Cargo's rules allow any change, so left to itself the tool would skip
 # every lint. Declaring the release a minor one runs exactly the lints
 # whose change needs a new major version: the breaking ones.
+is_alpha() { case $1 in *-alpha*) return 0 ;; *) return 1 ;; esac; }
+
+# The version of $1 in this tree (the end of `cargo pkgid`'s answer:
+# ...#X.Y.Z, or ...#name@X.Y.Z).
+tree_version() {
+  local id
+  id=$(cargo pkgid -p "$1" 2>/dev/null) || return 1
+  id=${id##*#}
+  printf '%s\n' "${id##*@}"
+}
+
+# Whether a breaking change in crate $1, found against baseline version
+# $2 (empty if unknown), blocks. Prints nothing; returns 0 for yes.
+blocks() {
+  case $frozen in *" $1 "*) ;; *) return 1 ;; esac
+  local mine
+  mine=$(tree_version "$1") || mine=""
+  is_alpha "$mine" && return 1
+  # Cannot tell: block (fail closed) rather than wave a break through.
+  [ -z "$mine" ] || [ -z "$2" ] && return 0
+  is_alpha "$2" && return 1
+  return 0
+}
+
 check() { # $1 = crate, rest = arguments for cargo semver-checks
-  local crate=$1 out status
+  local crate=$1 out status baseline
   shift
   out=$(mktemp)
   echo "::group::$crate"
@@ -47,9 +77,18 @@ check() { # $1 = crate, rest = arguments for cargo semver-checks
   if [ "$status" = 0 ]; then
     echo "semver-report: $crate: no breaking change found"
   elif grep -q 'semver requires new major version' "$out"; then
+    # The baseline's version, from the tool's line "Parsing NAME vX.Y.Z
+    # (baseline, ...)". UNVERIFIED until CI has run it: if the line is not
+    # found, a frozen crate's break blocks (see blocks).
+    baseline=$(sed -n 's/^ *Parsing [^ ]* v\([^ ]*\) (baseline.*/\1/p' "$out" | head -n 1)
     broken+=("$crate")
+    if blocks "$crate" "$baseline"; then
+      blocked+=("$crate")
+      echo "::error title=semver-checks::$crate: breaking changes against its last published version, $baseline, which a beta crate may not make (see the log)"
+    fi
     grep -E '^--- failure ' "$out" | sed "s/^--- failure \(.*\) ---$/semver-report: $crate: \1/"
-    echo "::warning title=semver-checks::$crate: breaking changes against its last published version (see the log)"
+    [ ${#blocked[@]} -gt 0 ] && [ "${blocked[${#blocked[@]}-1]}" = "$crate" ] ||
+      echo "::warning title=semver-checks::$crate: breaking changes against its last published version (see the log)"
   else
     failed+=("$crate")
     echo "::warning title=semver-checks::$crate: the check could not run (see the log)"
@@ -78,19 +117,24 @@ check paradiso-card-layout --manifest-path macos-driver/Cargo.toml --default-fea
   if [ ${#failed[@]} -gt 0 ]; then
     echo "Could not run for: ${failed[*]} (see the log)."
   fi
-  if [ "$blocking" = 0 ]; then
+  if [ ${#blocked[@]} -gt 0 ]; then
     echo
-    echo "Not blocking while the crates are alpha."
+    echo "BLOCKING: ${blocked[*]} (frozen at beta, and beta or later on both sides)."
+  else
+    echo
+    echo "Not blocking: only paradiso-proto and paradiso-dns block, and only"
+    echo "when neither their version nor their baseline's is an alpha."
   fi
 } | tee -a "$summary"
 
-# A check that could not run fails, blocking or not: "could not run" must
+# A check that could not run fails, whatever the crate: "could not run" must
 # never look like "nothing found".
 if [ ${#failed[@]} -gt 0 ]; then
   echo "::error title=semver-checks::could not run for: ${failed[*]}"
   exit 1
 fi
-if [ "$blocking" = 1 ] && [ ${#broken[@]} -gt 0 ]; then
+if [ ${#blocked[@]} -gt 0 ]; then
+  echo "::error title=semver-checks::breaking changes in frozen crates: ${blocked[*]}"
   exit 1
 fi
 exit 0

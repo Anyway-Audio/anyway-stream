@@ -21,8 +21,9 @@ the command takes the first interface with an IPv4 address and says
 
 If that is not the interface on the audio network (a laptop with Wi-Fi
 and a wired adapter, a VPN, a container bridge), nothing below will
-work. `paradiso interfaces` lists the choices, one `{name}  {address}`
-line each; give the address: `--interface 192.0.2.10`.
+work. `paradiso interfaces` lists the choices, one `{name}  {address}  {link}`
+line each, the link being `wired`, `wifi` or `unknown`; give the
+address: `--interface 192.0.2.10`.
 
 ## Linux: permission for PTP's ports
 
