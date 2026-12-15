@@ -23,8 +23,15 @@
 # as the user who ran sudo (SUDO_UID, through /usr/bin/sudo -u, running
 # this script with --early-checks), so root reads nothing in the user's
 # folder before step 1 but this script itself (install.sh is read from
-# there by whoever runs it). When it runs as root with
-# no SUDO_UID (a root shell), they are made as root. Either way root reads the bundle once in
+# there by whoever runs it), and it refuses unless this script, its folder,
+# the build folder and the bundle are owned by that user or by root, are
+# not writable by group or other, have no access list and are not symbolic
+# links, and every folder above them is that user's or root's and cannot
+# be written by group or other (unless sticky): otherwise another user could change or swap them between those
+# checks and root's copy (checkout_checks; the early checks look through
+# the inside of the bundle the same way). When it runs as root with
+# no SUDO_UID (a root shell), they are made as root, and the same check is
+# made against the owner of this script's folder. Either way root reads the bundle once in
 # step 1, to copy it (cp -RX copies a symbolic link or a special file as
 # such, without following or reading it), and what counts is the checks of
 # that copy.
@@ -87,7 +94,13 @@
 #   /Library/Audio/Plug-Ins/Paradiso.driver.previous      (the saved copy of the old driver)
 #   /Library/Audio/Plug-Ins/.Paradiso.driver.previous.new (that copy, in the making)
 #   /Library/Audio/Plug-Ins/.Paradiso.driver.previous.old (the copy it replaces, for a moment)
-# and the put-back command it prints writes
+#   /Library/Audio/Plug-Ins/Paradiso.driver.put-back.sh   (the put-back command, as a file)
+#   /Library/Audio/Plug-Ins/.Paradiso.driver.put-back.sh.new (that file, in the making)
+# (the file is written whenever a saved copy is there at the end, and
+# removed when none is; the
+# command printed is then: sudo /bin/sh that-file; if it cannot be written
+# the whole command is printed as one line instead)
+# and the put-back command writes
 #   /Library/Audio/Plug-Ins/.Paradiso.driver.putback      (the saved copy, copied and cleaned there,
 #                                                          then renamed into HAL; the driver it
 #                                                          replaces is renamed to .Paradiso.driver.old
@@ -125,14 +138,22 @@
 # killall replaced by ':'), PARADISO_TEST_ONLY=tree-clean (run the copy's
 # verify on PARADISO_TEST_DIR, the owner expected being
 # PARADISO_TEST_EXPECT_UID) or PARADISO_TEST_ONLY=early-output (judge
-# PARADISO_TEST_EARLY_OUTPUT as the early checks' output). Without --sandbox none of this changes anything.
+# PARADISO_TEST_EARLY_OUTPUT as the early checks' output) or
+# PARADISO_TEST_ONLY=owner-ok (judge PARADISO_TEST_OWNERS, "OWNER-UID
+# SUDO-UID", as the owner of the checkout and the user who ran sudo),
+# PARADISO_TEST_ONLY=checkout-ok (judge PARADISO_TEST_DIR as a part of the
+# checkout, the user who ran sudo being PARADISO_TEST_EXPECT_UID),
+# PARADISO_TEST_ONLY=checkout-checks (run the whole check of the checkout,
+# the same way), PARADISO_TEST_ONLY=parent-ok (judge PARADISO_TEST_DIR as a
+# folder above the checkout, the same way) or PARADISO_TEST_ONLY=here (print this script's folder).
+# Without --sandbox none of this changes anything.
 #
 # install.sh --early-checks BUNDLE runs only the early checks of BUNDLE and
 # prints its SHA-256s; it refuses to run as root. It is how a run as root
 # through sudo makes those reads as the user who ran sudo.
 CDPATH=
 set -e
-HERE="$(cd "$(/usr/bin/dirname "$0")" && pwd)"
+HERE="$(cd "$(/usr/bin/dirname "$0")" && pwd -P)"
 SANDBOX=
 STOP_AT=
 WAIT_AT=
@@ -176,6 +197,7 @@ if [ "${1:-}" = "--sandbox" ]; then
     TEST_DIR="${PARADISO_TEST_DIR:-}"
     TEST_EXPECT_UID="${PARADISO_TEST_EXPECT_UID:-}"
     TEST_EARLY_OUTPUT="${PARADISO_TEST_EARLY_OUTPUT:-}"
+    TEST_OWNERS="${PARADISO_TEST_OWNERS:-}"
     SRC="$SANDBOX/build/Paradiso.driver"
     PLUGINS="$SANDBOX/Plug-Ins"
     PAUSE=0
@@ -200,6 +222,8 @@ SAVED="$PLUGINS/Paradiso.driver.previous"
 SAVING="$PLUGINS/.Paradiso.driver.previous.new"
 SAVED_OLD="$PLUGINS/.Paradiso.driver.previous.old"
 PUTBACK="$PLUGINS/.Paradiso.driver.putback"
+PUTBACK_SH="$PLUGINS/Paradiso.driver.put-back.sh"
+PUTBACK_SH_NEW="$PLUGINS/.Paradiso.driver.put-back.sh.new"
 # The put-back command's test that the saved copy is a whole bundle.
 SAVED_OK="[ -d $SAVED ] && [ ! -L $SAVED ] && [ -f $SAVED/Contents/Info.plist ] && [ -f $SAVED/Contents/MacOS/Paradiso ] && [ -f $SAVED/Contents/_CodeSignature/CodeResources ] && /usr/bin/codesign --verify $SAVED"
 # Its owning and restarting steps; the test seam stubs both with ':' to run
@@ -218,9 +242,13 @@ fi
 # The saved copy is copied beside HAL under a temporary name, cleaned and
 # checked first (no ACL, special mode bit, group or other write, or other
 # owner); only then is the installed driver renamed aside and the copy
-# renamed in, so a failure never leaves neither. Every refusal and failure
-# says what it found and what to run.
-PUT_BACK_BODY="if ! { $SAVED_OK; }; then echo \"put-back refused: $SAVED is not a whole bundle (it needs Contents/Info.plist, Contents/MacOS/Paradiso and Contents/_CodeSignature/CodeResources, and must pass codesign --verify); nothing changed\" >&2; exit 1; fi; if [ -e $OLD ] || [ -L $OLD ]; then if [ -e $DRIVER ]; then echo \"put-back refused: $OLD is there (left by an install or a put-back that stopped part-way) beside the driver in place; once that driver works, remove the leftover with sudo /bin/rm -rf $OLD and run this again; nothing changed\" >&2; else echo \"put-back refused: no driver is in place and $OLD is there (left by an install or a put-back that stopped between its renames); to put that one back: sudo /bin/mv $OLD $DRIVER && sudo /usr/bin/killall coreaudiod; or remove it with sudo /bin/rm -rf $OLD and run this again\" >&2; fi; exit 1; fi; if ! { /bin/rm -rf $PUTBACK && /bin/cp -RX $SAVED $PUTBACK && $PB_OWN $PUTBACK && /bin/chmod -R -N $PUTBACK && /bin/chmod -R go-w,a-st $PUTBACK; }; then echo \"put-back failed: could not copy $SAVED to $PUTBACK and clean it; the installed driver is untouched; run this again, or remove the half-made copy with sudo /bin/rm -rf $PUTBACK\" >&2; exit 1; fi; PB_BAD=\"\$(/usr/bin/find $PUTBACK \( -acl -o -perm -4000 -o -perm -2000 -o -perm -1000 -o -perm -0020 -o -perm -0002 -o ! -user $PB_UID \) -print)\" || PB_BAD=unreadable; if [ -n \"\$PB_BAD\" ]; then echo \"put-back refused: the copy $PUTBACK still has an ACL, a special mode bit, group or other write or another owner than $PB_OWNER_NAME (\$PB_BAD); the installed driver is untouched\" >&2; exit 1; fi; if [ -e $DRIVER ] && ! /bin/mv $DRIVER $OLD; then echo \"put-back failed: could not rename $DRIVER aside; it is untouched\" >&2; exit 1; fi; if ! /bin/mv $PUTBACK $DRIVER; then if [ -e $OLD ] && /bin/mv $OLD $DRIVER; then echo \"put-back failed: could not rename $PUTBACK into place; the driver it was to replace is back in place\" >&2; else echo \"put-back failed: could not rename $PUTBACK into place, and no driver is in place; the driver it was to replace, if there was one, is $OLD: put it back with sudo /bin/mv $OLD $DRIVER\" >&2; fi; exit 1; fi; /bin/rm -rf $OLD || echo \"put-back: the saved copy is in place as $DRIVER, but $OLD (the driver it replaced) could not be removed; remove it with sudo /bin/rm -rf $OLD\" >&2; $PB_RESTART || echo \"put-back: the saved copy is in place as $DRIVER, but Core Audio was not restarted; run sudo /usr/bin/killall coreaudiod\" >&2; echo \"put-back: $SAVED is in place as $DRIVER\""
+# renamed in, so a failure never leaves neither. From just before those two
+# renames the command ignores INT, TERM, HUP and PIPE, so that no Ctrl-C or
+# lost terminal can stop it between them (and its last message, which a
+# reader that has gone would then fail, cannot make a put-back that worked
+# exit non-zero). Every refusal and failure says
+# what it found and what to run.
+PUT_BACK_BODY="if ! { $SAVED_OK; }; then echo \"put-back refused: $SAVED is not a whole bundle (it needs Contents/Info.plist, Contents/MacOS/Paradiso and Contents/_CodeSignature/CodeResources, and must pass codesign --verify); nothing changed\" >&2; exit 1; fi; if [ -e $OLD ] || [ -L $OLD ]; then if [ -e $DRIVER ]; then echo \"put-back refused: $OLD is there (left by an install or a put-back that stopped part-way) beside the driver in place; once that driver works, remove the leftover with sudo /bin/rm -rf $OLD and run this again; nothing changed\" >&2; else echo \"put-back refused: no driver is in place and $OLD is there (left by an install or a put-back that stopped between its renames); to put that one back: sudo /bin/mv $OLD $DRIVER && sudo /usr/bin/killall coreaudiod; or remove it with sudo /bin/rm -rf $OLD and run this again\" >&2; fi; exit 1; fi; if ! { /bin/rm -rf $PUTBACK && /bin/cp -RX $SAVED $PUTBACK && $PB_OWN $PUTBACK && /bin/chmod -R -N $PUTBACK && /bin/chmod -R go-w,a-st $PUTBACK; }; then echo \"put-back failed: could not copy $SAVED to $PUTBACK and clean it; the installed driver is untouched; run this again, or remove the half-made copy with sudo /bin/rm -rf $PUTBACK\" >&2; exit 1; fi; PB_BAD=\"\$(/usr/bin/find $PUTBACK \( -acl -o -perm -4000 -o -perm -2000 -o -perm -1000 -o -perm -0020 -o -perm -0002 -o ! -user $PB_UID \) -print)\" || PB_BAD=unreadable; if [ -n \"\$PB_BAD\" ]; then echo \"put-back refused: the copy $PUTBACK still has an ACL, a special mode bit, group or other write or another owner than $PB_OWNER_NAME (\$PB_BAD); the installed driver is untouched\" >&2; exit 1; fi; trap \"\" INT TERM HUP PIPE; if [ -e $DRIVER ] && ! /bin/mv $DRIVER $OLD; then echo \"put-back failed: could not rename $DRIVER aside; it is untouched\" >&2; exit 1; fi; if ! /bin/mv $PUTBACK $DRIVER; then if [ -e $OLD ] && /bin/mv $OLD $DRIVER; then echo \"put-back failed: could not rename $PUTBACK into place; the driver it was to replace is back in place\" >&2; else echo \"put-back failed: could not rename $PUTBACK into place, and no driver is in place; the driver it was to replace, if there was one, is $OLD: put it back with sudo /bin/mv $OLD $DRIVER\" >&2; fi; exit 1; fi; /bin/rm -rf $OLD || echo \"put-back: the saved copy is in place as $DRIVER, but $OLD (the driver it replaced) could not be removed; remove it with sudo /bin/rm -rf $OLD\" >&2; $PB_RESTART || echo \"put-back: the saved copy is in place as $DRIVER, but Core Audio was not restarted; run sudo /usr/bin/killall coreaudiod\" >&2; echo \"put-back: $SAVED is in place as $DRIVER\" || true"
 PUT_BACK="sudo /bin/sh -c '$PUT_BACK_BODY'"
 
 # A named point of the run, for the test seam only (see the top); without
@@ -348,6 +376,186 @@ restart_core_audio() {
     /usr/bin/killall coreaudiod
 }
 
+# Writes the put-back command to $PUTBACK_SH, a file beside the saved copy
+# (made whole under a temporary name, owned by root, mode 644, then renamed
+# in: the folder is root's and no other user can write in it, see
+# safe_folder), and sets HOW_BACK to the command to print: the short one
+# that runs that file, or, if the file could not be written (or a folder
+# is in its place), the whole command as one line. Nothing here can fail
+# the install.
+write_put_back() {
+    HOW_BACK=$PUT_BACK
+    if [ -d "$PUTBACK_SH" ] || [ -L "$PUTBACK_SH" ] || [ -L "$PUTBACK_SH_NEW" ]; then
+        return 0
+    fi
+    /bin/rm -rf "$PUTBACK_SH_NEW" 2>/dev/null || return 0
+    if (
+        umask 022
+        printf '%s\n' '#!/bin/sh' \
+            '# Written by the installer of the Paradiso sound card (install.sh).' \
+            '# Puts the saved copy of the driver that install replaced back in place' \
+            '# and restarts Core Audio. Run as root: sudo /bin/sh THIS-FILE' \
+            "$PUT_BACK_BODY" >"$PUTBACK_SH_NEW"
+    ) 2>/dev/null &&
+        own_root "$PUTBACK_SH_NEW" 2>/dev/null &&
+        /bin/chmod -N "$PUTBACK_SH_NEW" 2>/dev/null &&
+        /bin/chmod 644 "$PUTBACK_SH_NEW" 2>/dev/null &&
+        /bin/mv -f "$PUTBACK_SH_NEW" "$PUTBACK_SH" 2>/dev/null; then
+        HOW_BACK="sudo /bin/sh $PUTBACK_SH"
+    else
+        /bin/rm -rf "$PUTBACK_SH_NEW" 2>/dev/null || true
+    fi
+}
+
+# Succeeds if a run as root through sudo by uid $2 may install from $3, a
+# folder owned by uid $1: only when that owner is the user who ran sudo, or
+# root. Another owner could change the bundle, or this script, between the
+# checks made as the user and root's copy. Says why on stderr and fails
+# otherwise (also when the owner could not be read as a number).
+owner_ok() {
+    case "$1" in
+        '' | *[!0-9]*) ;;
+        *)
+            if [ "$1" -eq 0 ] || [ "$1" -eq "$2" ]; then
+                return 0
+            fi
+            ;;
+    esac
+    echo "$3 is owned by uid $1, not by the user who ran sudo (uid $2) or by root: its owner could change what gets installed; refusing to install; nothing changed" >&2
+    return 1
+}
+
+# Succeeds if a run as root through sudo by uid $2 may trust $1, a folder
+# or file of the checkout: owned by that user or by root (owner_ok), not
+# writable by its group or by everyone, and with no access list. Otherwise
+# another user could change this script or the bundle between the checks
+# made as the user and root's copy. Says why on stderr and fails. These are
+# the owner, mode and access list as the system reports them: on a volume
+# mounted to ignore ownership they say little. The folders above are
+# parent_ok's.
+checkout_ok() {
+    if ! C_INFO="$(/usr/bin/stat -f '%u %Lp' "$1" 2>/dev/null)"; then
+        echo "could not read the owner and mode of $1: refusing to install; nothing changed" >&2
+        return 1
+    fi
+    C_MODE="${C_INFO##* }"
+    owner_ok "${C_INFO%% *}" "$2" "$1" || return 1
+    case "$C_MODE" in
+        '' | *[!0-7]*)
+            echo "could not read the owner and mode of $1: refusing to install; nothing changed" >&2
+            return 1
+            ;;
+    esac
+    if [ $((0$C_MODE & 022)) -ne 0 ]; then
+        echo "$1 can be written by its group or by everyone (mode $C_MODE): another user could change what gets installed; take that away (chmod go-w) and run this again; refusing to install; nothing changed" >&2
+        return 1
+    fi
+    if ! C_ACL="$(/usr/bin/find "$1" -maxdepth 0 -acl -print 2>/dev/null)"; then
+        echo "could not read the access list of $1: refusing to install; nothing changed" >&2
+        return 1
+    fi
+    if [ -n "$C_ACL" ]; then
+        echo "$1 has an access list, which can let another user change what gets installed; look at it with ls -led $1, remove it (chmod -N) and run this again; refusing to install; nothing changed" >&2
+        return 1
+    fi
+}
+
+# Succeeds if $1, a folder above the checkout, cannot be used by another
+# user to swap what is below it, $2 being the uid of the user who ran sudo:
+# owned by that user or by root (a folder's owner can rename what is in it
+# whatever its mode, and in a sticky folder too), and not writable by group
+# or other, or sticky (in a sticky folder only an entry's owner, and the
+# folder's, can rename or remove it).
+# Access lists are not looked at here: macOS puts one on the folders of a
+# home folder.
+parent_ok() {
+    if ! P_INFO="$(/usr/bin/stat -f '%u %p' "$1" 2>/dev/null)"; then
+        echo "could not read the owner and mode of $1, a folder above the checkout: refusing to install; nothing changed" >&2
+        return 1
+    fi
+    P_UID="${P_INFO%% *}"
+    P_MODE="${P_INFO##* }"
+    case "$P_UID" in
+        '' | *[!0-9]*) P_UID=unreadable ;;
+    esac
+    case "$2" in
+        '' | *[!0-9]*) P_UID=unreadable ;;
+    esac
+    if [ "$P_UID" = unreadable ] || { [ "$P_UID" -ne 0 ] && [ "$P_UID" -ne "$2" ]; }; then
+        echo "$1, a folder above the checkout, is owned by uid $P_UID, not by the user who ran sudo (uid $2) or by root: its owner could swap what gets installed; refusing to install; nothing changed" >&2
+        return 1
+    fi
+    case "$P_MODE" in
+        '' | *[!0-7]*)
+            echo "could not read the mode of $1, a folder above the checkout: refusing to install; nothing changed" >&2
+            return 1
+            ;;
+    esac
+    if [ $((0$P_MODE & 022)) -ne 0 ] && [ $((0$P_MODE & 01000)) -eq 0 ]; then
+        echo "$1, a folder above the checkout, can be written by its group or by everyone and is not sticky: another user could swap what gets installed; refusing to install; nothing changed" >&2
+        return 1
+    fi
+}
+
+# The whole check of the checkout for a run as root, $1 being the uid of
+# the user who ran sudo (or, in a root shell, the owner of this script's
+# folder): this script is not a symbolic link, nor are the build folder
+# and the bundle; this script, its folder, the build folder and the bundle
+# pass checkout_ok; and every folder above them, up to /, passes
+# parent_ok. (What is inside the bundle is looked through by the early
+# checks. With no bundle built, they say so.)
+checkout_checks() {
+    BUILD_DIR="$(/usr/bin/dirname "$SRC")"
+    for F in "$SELF" "$BUILD_DIR" "$SRC"; do
+        if [ -L "$F" ]; then
+            echo "$F is a symbolic link: refusing to install; nothing changed" >&2
+            return 1
+        fi
+    done
+    for F in "$HERE" "$SELF" "$BUILD_DIR" "$SRC"; do
+        if [ "$F" = "$HERE" ] || [ "$F" = "$SELF" ] || [ -e "$F" ]; then
+            checkout_ok "$F" "$1" || return 1
+        fi
+    done
+    for F in "$HERE" "$BUILD_DIR"; do
+        if [ ! -e "$F" ]; then
+            continue
+        fi
+        while [ "$F" != / ]; do
+            F="$(/usr/bin/dirname "$F")"
+            parent_ok "$F" "$1" || return 1
+        done
+    done
+}
+
+if [ "$TEST_ONLY" = parent-ok ]; then
+    if parent_ok "$TEST_DIR" "$TEST_EXPECT_UID"; then
+        exit 0
+    fi
+    exit 1
+fi
+if [ "$TEST_ONLY" = checkout-checks ]; then
+    if checkout_checks "$TEST_EXPECT_UID"; then
+        exit 0
+    fi
+    exit 1
+fi
+if [ "$TEST_ONLY" = here ]; then
+    echo "$HERE"
+    exit 0
+fi
+if [ "$TEST_ONLY" = checkout-ok ]; then
+    if checkout_ok "$TEST_DIR" "$TEST_EXPECT_UID"; then
+        exit 0
+    fi
+    exit 1
+fi
+if [ "$TEST_ONLY" = owner-ok ]; then
+    if owner_ok "${TEST_OWNERS%% *}" "${TEST_OWNERS##* }" "$HERE"; then
+        exit 0
+    fi
+    exit 1
+fi
 if [ "$TEST_ONLY" = check-saved ]; then
     if /bin/sh -c "$SAVED_OK"; then
         exit 0
@@ -474,6 +682,25 @@ early_checks() {
         echo "$LINKS" >&2
         exit 1
     fi
+    # Anything in the bundle that another user can write (group or other
+    # write, an access list, or an owner other than the bundle's own or
+    # root) could be swapped between these checks and root's copy.
+    SRC_UID="$(/usr/bin/stat -f '%u' "$SRC" 2>/dev/null)" || SRC_UID=
+    case "$SRC_UID" in
+        '' | *[!0-9]*)
+            echo "could not read the owner of $SRC: refusing to install it" >&2
+            exit 1
+            ;;
+    esac
+    if ! LOOSE="$(/usr/bin/find "$SRC" \( -acl -o -perm -0020 -o -perm -0002 -o ! \( -user "$SRC_UID" -o -user 0 \) \) -print)"; then
+        echo "could not look through all of $SRC for what other users can write: refusing to install it" >&2
+        exit 1
+    fi
+    if [ -n "$LOOSE" ]; then
+        echo "$SRC holds files or folders with an access list, group or other write, or another owner than the bundle's: another user could change what gets installed; refusing to install it; run $HERE/build.sh" >&2
+        echo "$LOOSE" >&2
+        exit 1
+    fi
     # A bundle build.sh refused, or one assembled some other way, must not
     # replace a working driver. (These checks on the source are for a clear
     # answer without root; what counts is the same checks on the root-owned
@@ -568,12 +795,23 @@ HOW="$(early_how "$(/usr/bin/id -u)" "${SUDO_UID:-}")" || exit 1
 case "$HOW" in
     "as uid "*)
         DROP_UID="${HOW#as uid }"
+        # This script, its folder, the build folder and the bundle are
+        # that user's or root's, and no one else can write to them or
+        # swap them.
+        checkout_checks "$DROP_UID" || exit 1
         echo "checking $SRC as the user who ran sudo (uid $DROP_UID)"
         # sudo resets the environment; every path here is absolute.
         if ! TREE_SUM="$(/usr/bin/sudo -n -u "#$DROP_UID" -- /bin/sh "$SELF" --early-checks "$SRC")"; then
             echo "the checks of $SRC, run as uid $DROP_UID, refused it or could not be run: refusing to install; nothing changed" >&2
             exit 1
         fi
+        ;;
+    "as root")
+        # A root shell, with no user to compare with: the same check,
+        # against the owner of this script's folder.
+        HERE_UID="$(/usr/bin/stat -f '%u' "$HERE" 2>/dev/null)" || HERE_UID=
+        checkout_checks "$HERE_UID" || exit 1
+        TREE_SUM="$(early_checks "$SRC")" || exit 1
         ;;
     *)
         TREE_SUM="$(early_checks "$SRC")" || exit 1
@@ -591,7 +829,7 @@ if [ -z "$SANDBOX" ] && [ "$(/usr/bin/id -u)" -ne 0 ]; then
     echo "install.sh must run as root: sudo $HERE/install.sh" >&2
     exit 1
 fi
-for P in "$PLUGINS" "$HAL" "$DRIVER" "$SPIKE" "$HAL_NEW" "$HAL_OLD" "$NEW" "$OLD" "$SAVED" "$SAVING" "$SAVED_OLD" "$PUTBACK"; do
+for P in "$PLUGINS" "$HAL" "$DRIVER" "$SPIKE" "$HAL_NEW" "$HAL_OLD" "$NEW" "$OLD" "$SAVED" "$SAVING" "$SAVED_OLD" "$PUTBACK" "$PUTBACK_SH" "$PUTBACK_SH_NEW"; do
     if [ -L "$P" ]; then
         echo "$P is a symbolic link: refusing to install; nothing changed" >&2
         exit 1
@@ -733,8 +971,9 @@ stopped_after_install() {
         note "$LEFT"
     fi
     if [ -d "$SAVED" ]; then
+        write_put_back
         note "the saved copy is $SAVED (binary SHA-256 $(sha "$SAVED/Contents/MacOS/Paradiso" || true)); to put it back:"
-        note "  $PUT_BACK"
+        note "  $HOW_BACK"
     fi
 }
 
@@ -855,6 +1094,11 @@ if ! restart_core_audio; then
 fi
 trap - EXIT INT TERM HUP PIPE
 if [ -d "$SAVED" ]; then
+    write_put_back
     echo "the saved copy is $SAVED (binary SHA-256 $(sha "$SAVED/Contents/MacOS/Paradiso")); to put it back:"
-    echo "  $PUT_BACK"
+    echo "  $HOW_BACK"
+elif [ -f "$PUTBACK_SH" ] && [ ! -L "$PUTBACK_SH" ]; then
+    # No saved copy: a put-back file left from before has nothing to put
+    # back.
+    /bin/rm -f "$PUTBACK_SH" || echo "WARNING: there is no saved copy, but $PUTBACK_SH (the command that put one back) could not be removed; remove it: sudo /bin/rm -f $PUTBACK_SH" >&2
 fi
