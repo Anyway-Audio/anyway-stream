@@ -21,7 +21,7 @@ most useful thing you can send. Use the
 | **Linux distributions** other than Fedora 44 and 45, other kernels and PipeWire versions, ARM machines | One distribution and kernel tried | 1, 3, and the PipeWire sound card if built |
 | **macOS** versions other than 27.2.1, **Intel Macs** (never run) | One Mac, Apple silicon | 1, 2, 3 |
 | **Windows machines** | Windows is planned, not yet supported: CI builds and unit-tests it, and it has never run on a real machine (#25) | 1 and 2, as a first sign of life; expect problems |
-| **Two machines running Paradiso**, Linux and macOS, through a switch | The bench tool has run only on loopback | 4 |
+| **Two machines running Paradiso**, other systems and switches | The bench tool's standard plan has passed between one Linux laptop and one Mac over a wired link; nowhere else | 4 |
 | **Take-over and hand-back between two Paradiso clocks** on a network with no other master | Shown on loopback only, never on a wire | `paradiso ptp --seconds 600` on both, stop one after a minute, start it again |
 | **Long runs**: an hour and more each way between two machines, a device's stream for hours on macOS | One 8-hour receive of a device's stream on Linux; nothing longer than ten minutes between two machines | 3 with `--seconds 3600` or more; 4 with the soak plan, as shown under 4 |
 | **Wi-Fi**, any access point, 5 and 6 GHz | One network tried; receive only, timed from the stream | 3 with `--stream-clock` |
@@ -33,10 +33,11 @@ run (the lines the command printed) is welcome too.
 
 ## What to run
 
-**Build from a checkout of main.** The published `paradiso-cli`
-0.1.0-alpha.4 (what `cargo install paradiso-cli` gives) does not have
+**Use 0.1.0-alpha.5 or later.** 0.1.0-alpha.4 does not have
 `--no-serve` and prints no `Counted:` line, so the commands below would
-be refused. Until 0.1.0-alpha.5 is published:
+be refused by it. Install the command with
+`cargo install paradiso-cli@0.1.0-alpha.5`; the bench tool is not
+published, so build it (and, if you like, the command) from a checkout:
 
     git clone https://github.com/TheChaseFiore/paradiso && cd paradiso
     cargo build --release -p paradiso-cli -p paradiso-bench

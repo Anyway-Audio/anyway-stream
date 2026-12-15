@@ -35,18 +35,19 @@ through a pull request, what it has in flight. Last updated 2026-12-14
 
 ## In flight
 
-What git shows at `b712b3c` (main after pull request #33), with the open
+What git shows at `73543a1` (main after pull request #37), with the open
 pull requests and issues. The repository was recreated; its pull
 requests are numbered from #1 again, and the numbers #38 to #46 in older
 notes are those of the repository before. Every branch on the remote but
-`card-host` (#20) is merged into main.
+`install-putback` (#35) and `release-alpha5` is merged into main.
 
 | Repository | Branch or pull request | What | State |
 |---|---|---|---|
-| Paradiso | #20 `card-host` (draft) | `paradiso-card-bridge`: the card through a trait (`CardHost`), for a Linux card | open (draft); reviewed and run on a Mac at 0166e44, then main (b712b3c) merged into it; 21 commits not in main |
+| Paradiso | #35 `install-putback` | `macos-driver`: put-back as a short command, and two installer follow-ups | open |
 | Paradiso | issue #25 | Windows support (tracking) | open; planned, not yet supported |
 | Paradiso | issue #26 | card bridge: the first pass after a clock relock is slow with many sends | open |
 | Paradiso | `linux-card` (local worktree) | `paradiso card` on Linux | not on the remote; 2 commits (the pure parts) |
+| Paradiso | `release-alpha5` | `paradiso-dns` 0.1.0-alpha.3, `paradiso-proto` 0.1.0-alpha.4, the workspace 0.1.0-alpha.5, `CHANGELOG.md` | published, with `paradiso-card` 0.1.0-alpha.4 from `macos-driver/`; tags `paradiso-dns-v0.1.0-alpha.3`, `paradiso-proto-v0.1.0-alpha.4`, `paradiso-card-v0.1.0-alpha.4`, `v0.1.0-alpha.5` |
 | Cielo | unknown | | not read from this repository |
 | Primo Mobile | unknown | | not read from this repository |
 
@@ -571,18 +572,15 @@ research behind the route is not in the repository.
 
 ## Next, in order
 
-1. The beta's documentation gates (`docs-beta`): review and merge.
-2. Linux on the bench with the Dante device: suspend while receiving
+1. Linux on the bench with the Dante device: suspend while receiving
    and sending, the device's power cycled, cable pulls, the device
-   playing our stream for 10 minutes. 0.1.0-alpha.5 waits for these.
-3. Version bumps (`paradiso-dns`, `paradiso-proto`, the workspace to
-   0.1.0-alpha.5) and publishing the alpha.5 libraries.
-4. The Mac's checks (sleep, adapter out and back, the device playing a
+   playing our stream for 10 minutes.
+2. The Mac's checks (sleep, adapter out and back, the device playing a
    stream sent from the Mac, the runs #20 waits on), and the two
    machines against each other with `paradiso-bench`.
-5. `paradiso card` on Linux: the PipeWire nodes, then the laptop checks,
+3. `paradiso card` on Linux: the PipeWire nodes, then the laptop checks,
    then the bench (on the sound cards' own track).
-6. Cielo and Primo Mobile, as in their own repositories.
+4. Cielo and Primo Mobile, as in their own repositories.
 
 ## Known and open
 
@@ -590,14 +588,6 @@ research behind the route is not in the repository.
   2026-12-13 and did not start: the AVIO was no longer playing the stream
   it had been subscribed to the night before, and re-making a Dante
   subscription needs Dante Controller on the wired adapter.
-- `paradiso-cli` needs `SendSession::leave_announced`, which is not in the
-  published `paradiso` 0.1.0-alpha.3: it is in 0.1.0-alpha.4. It also
-  uses `Card::time_rt` and `Card::input_missing`, which are not in the
-  published `paradiso-card` 0.1.0-alpha.2: before `paradiso-cli`
-  0.1.0-alpha.4 is published, `paradiso-card-layout` and `paradiso-card`
-  must be published at 0.1.0-alpha.3 and the command's pin on the card
-  moved to `=0.1.0-alpha.3`, or the command does not build on macOS from
-  crates.io.
 - The bench Mac has the 2026-12-13 plug-in installed; #45 builds a newer
   one (with the version property) that is not installed.
 - The files under `macos-driver/` are not rustfmt-clean in a fresh

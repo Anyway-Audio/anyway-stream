@@ -9,19 +9,14 @@ Licensed under the [Mozilla Public License 2.0](LICENSE) (releases up to
 `0.1.0-alpha.2` were MIT or Apache-2.0); see "Licence" at the end.
 
 On crates.io as alpha releases while it is tested against hardware; expect
-the interfaces to change. The library: `paradiso = "0.1.0-alpha.4"`
-(with `paradiso-audio` 0.1.0-alpha.4; `paradiso-proto` is unchanged at
-0.1.0-alpha.3).
+the interfaces to change. The library: `paradiso = "0.1.0-alpha.5"`
+(with `paradiso-audio` 0.1.0-alpha.5, `paradiso-proto` 0.1.0-alpha.4 and
+`paradiso-dns` 0.1.0-alpha.3). What changed, crate by crate:
+[CHANGELOG.md](CHANGELOG.md).
 
-The command: `cargo install paradiso-cli@0.1.0-alpha.4`, or build it from
+The command: `cargo install paradiso-cli@0.1.0-alpha.5`, or build it from
 this repository with `cargo build --release -p paradiso-cli` (the program
-is `target/release/paradiso`). This README, `docs/HELP-WANTED.md` and
-`docs/TROUBLESHOOTING.md` describe main, which has changed since
-alpha.4: `--no-serve`, serving as a clock of last resort by default, the
-`Counted:` and `Played:` closing lines, the `!` lines of streams left out,
-`NAME@ADDRESS`, and the messages about sleep and Syncs that do not come
-are on main only, until 0.1.0-alpha.5 is published. To follow them,
-build from a checkout of main. The project's own crates are held to exact
+is `target/release/paradiso`). The project's own crates are held to exact
 versions, so a later library cannot break an earlier command.
 
 ## Platforms
@@ -82,7 +77,9 @@ What changed in 0.1.0-alpha.4, for a user of the library:
   down to the device on Linux.
 - `PtpService::domain`; `CaptureReader` is `Clone`.
 
-Changes since 0.1.0-alpha.4, not yet published.
+What changed in 0.1.0-alpha.5 (with `paradiso-proto` 0.1.0-alpha.4 and
+`paradiso-dns` 0.1.0-alpha.3; crate by crate in
+[CHANGELOG.md](CHANGELOG.md)).
 
 For a user of the library, receiving (nothing is removed or changed in
 meaning):
@@ -662,8 +659,9 @@ packet counts of both ends, arrival and send timing, and each clock's
 PTP events. PTP follows only unless `--allow-serve` (last resort,
 255/255); peers only from the interface's subnet; without a token,
 streams of at most 15 min and sessions of at most 60 min; a stream never
-sent to a group heard announced over SAP. Run only on loopback so far
-(on macOS only type-checked). For it, the library gains, additively:
+sent to a group heard announced over SAP. Run on loopback, and its
+standard plan between Linux and macOS over a wired link, every step
+passing. For it, the library gains, additively:
 `ReceiveSession::start_from`, which takes a stream's packets from one
 source address only, and `ReceiveSession::foreign_packets`, which counts
 the rest it left out; `net::recv_timestamped_from`, a timestamped receive
@@ -688,10 +686,9 @@ Use a wired interface on the same switch as the devices (`paradiso interfaces`
 lists addresses; pass one with `--interface`). Dante devices need AES67 mode
 switched on in Dante Controller.
 
-Every command and flag below exists in the published 0.1.0-alpha.4 and on
-main. One difference: on main, `ptp`, `receive` and `send` serve PTP as a
-clock of last resort on a wired link when no master is heard, unless
-given `--no-serve` (main only); alpha.4 serves only with `--grandmaster`.
+Since 0.1.0-alpha.5, `ptp`, `receive` and `send` serve PTP as a clock of
+last resort on a wired link when no master is heard, unless given
+`--no-serve`; 0.1.0-alpha.4 served only with `--grandmaster`.
 
 ```
 cargo build --release

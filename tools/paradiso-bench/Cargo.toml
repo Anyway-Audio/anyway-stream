@@ -15,7 +15,7 @@ name = "paradiso-bench"
 path = "src/main.rs"
 
 [dependencies]
-paradiso = { path = "../../crates/paradiso", version = "=0.1.0-alpha.4" }
+paradiso = { path = "../../crates/paradiso", version = "=0.1.0-alpha.5" }
 clap = { version = "4", features = ["derive"] }
 ctrlc = "3"
 libc = "0.2"

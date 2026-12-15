@@ -8,12 +8,11 @@ laptop, one Mac, one Dante device in AES67 mode, one managed switch); a
 fix marked "not tried" is reasoning only. If none of this helps, open an
 issue with the bug report form, and say which section you tried.
 
-This page describes the command built from main. The published 0.1.0-alpha.4
-lacks `--no-serve`, serving as a clock of last resort by default, the
+This page describes 0.1.0-alpha.5 and later. 0.1.0-alpha.4 lacks
+`--no-serve`, serving as a clock of last resort by default, the
 `Counted:` and `Played:` lines, the `!` lines, `NAME@ADDRESS`, and the
-messages about sleep and about a master sending no Sync; until
-0.1.0-alpha.5 is published, build from a checkout of main (see
-[HELP-WANTED.md](HELP-WANTED.md), "What to run").
+messages about sleep and about a master sending no Sync: install
+0.1.0-alpha.5 (see [HELP-WANTED.md](HELP-WANTED.md), "What to run").
 
 Before anything else: which interface is in use? Without `--interface`
 the command takes the first interface with an IPv4 address and says
@@ -263,6 +262,18 @@ Give the whole name as `discover` prints it, or the name and the
 sender's address: `paradiso receive "Mix@192.0.2.20"`. Names from the
 network are printed escaped, so a name with control characters shows
 them as escapes; either form matches.
+
+## Crunchy or stuttering audio at a Dante device playing our stream
+
+The device plays the stream with crackles or breaks, and Dante
+Controller shows latency peaks of tens of milliseconds, while `paradiso
+send` reports its packets on time and PTP locked, but with a jitter
+above about 10 µs on a wired link (the `PTP locked ... jitter ... µs`
+line). The switch is interfering with PTP. If it has an AES67 or Pro AV
+profile (or a setting for PTP or audio-over-IP traffic), turn it on.
+Seen with one maker's switch: after the change the jitter fell to about
+2.5 µs and Dante Controller's peak latency to 1.3 ms, and the audio was
+clean. Other switches have not been tried.
 
 ## The network interface went away
 

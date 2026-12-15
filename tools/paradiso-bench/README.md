@@ -13,10 +13,10 @@ It uses the `paradiso` library directly: no sound card, no PipeWire, no
 Core Audio, so it does not need a screen unlocked or a card installed.
 Linux and macOS.
 
-**State: run only on loopback so far** (both roles in one process, through
-the library's PTP test hook; see "Tests" below). Not yet run between two
-machines, nor against a network with a real PTP grandmaster. On macOS it
-has only been type-checked (built for `aarch64-apple-darwin`), never run.
+**State:** run on loopback (both roles in one process, through the
+library's PTP test hook; see "Tests" below), and its standard plan
+between one Linux laptop and one Mac over a wired link, every step
+passing. Not yet run on other systems or networks.
 
 ## Running it
 
