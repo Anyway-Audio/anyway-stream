@@ -9,7 +9,9 @@ use core::fmt;
 /// Length of the fixed header, without CSRC entries or extensions.
 pub const HEADER_LEN: usize = 12;
 
+/// Why an RTP packet could not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RtpError {
     /// Shorter than the fixed header, or than the lengths the header declares.
     Truncated,
@@ -31,12 +33,18 @@ impl fmt::Display for RtpError {
 
 impl std::error::Error for RtpError {}
 
+/// The fixed fields of an RTP header (RFC 3550, 5.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RtpHeader {
+    /// The marker bit.
     pub marker: bool,
+    /// The payload type (7 bits).
     pub payload_type: u8,
+    /// The sequence number.
     pub sequence: u16,
+    /// The RTP timestamp, in sampling periods.
     pub timestamp: u32,
+    /// The synchronisation source identifier.
     pub ssrc: u32,
 }
 
@@ -55,8 +63,11 @@ impl RtpHeader {
 
 /// A parsed packet borrowing its payload from the receive buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RtpPacket<'a> {
+    /// The packet's fixed header.
     pub header: RtpHeader,
+    /// The payload, without any padding.
     pub payload: &'a [u8],
 }
 

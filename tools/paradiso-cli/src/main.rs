@@ -108,7 +108,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// List the network interfaces that can be used
+    /// List the network interfaces that can be used, each with its link (wired, wifi or unknown)
     Interfaces,
     /// List the sound card inputs and outputs
     Devices,
@@ -135,7 +135,7 @@ enum Command {
         #[arg(long)]
         sdp: Option<PathBuf>,
         /// Fetch the stream's description from its device instead, with
-        /// no searching: rtsp://<device>/by-name/<session>
+        /// no searching: `rtsp://DEVICE/by-name/SESSION`
         #[arg(long)]
         rtsp: Option<String>,
         /// Record to this 24-bit WAV file
@@ -273,10 +273,26 @@ fn main() {
     }
 }
 
+/// One line of `paradiso interfaces`: the name, the address, and the kind
+/// of link as one word (`wired`, `wifi` or `unknown`), two spaces apart.
+fn interface_line(name: &str, address: Ipv4Addr, kind: net::LinkKind) -> String {
+    let word = match kind {
+        net::LinkKind::Wired => "wired",
+        net::LinkKind::Wireless => "wifi",
+        // `Absent` (the address went away since it was listed) and any
+        // kind added later are not known to be either.
+        _ => "unknown",
+    };
+    format!("{name}  {address}  {word}")
+}
+
 fn run(cli: Cli) -> Result<()> {
     if let Command::Interfaces = cli.command {
         for (name, address) in net::interfaces() {
-            println!("{name}  {address}");
+            println!(
+                "{}",
+                interface_line(&name, address, net::link_kind(address))
+            );
         }
         return Ok(());
     }
@@ -2789,6 +2805,25 @@ mod tests {
             ),
             "{line}"
         );
+    }
+
+    #[test]
+    fn an_interface_line_names_its_link_in_one_word() {
+        let address = Ipv4Addr::new(192, 0, 2, 10);
+        let line = |kind| interface_line("eth0", address, kind);
+        assert_eq!(line(net::LinkKind::Wired), "eth0  192.0.2.10  wired");
+        assert_eq!(line(net::LinkKind::Wireless), "eth0  192.0.2.10  wifi");
+        assert_eq!(line(net::LinkKind::Unknown), "eth0  192.0.2.10  unknown");
+        assert_eq!(line(net::LinkKind::Absent), "eth0  192.0.2.10  unknown");
+    }
+
+    #[test]
+    fn the_interface_flag_is_taken_before_or_after_the_subcommand() {
+        let want = Some(Ipv4Addr::new(192, 0, 2, 10));
+        let before = Cli::try_parse_from(["paradiso", "--interface", "192.0.2.10", "discover"]);
+        let after = Cli::try_parse_from(["paradiso", "discover", "--interface", "192.0.2.10"]);
+        assert_eq!(before.expect("before the subcommand").interface, want);
+        assert_eq!(after.expect("after the subcommand").interface, want);
     }
 
     #[test]

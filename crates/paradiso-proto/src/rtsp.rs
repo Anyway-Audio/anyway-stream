@@ -7,7 +7,9 @@
 
 use core::fmt;
 
+/// Why an RTSP response could not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RtspError {
     /// Not an RTSP response.
     Malformed,
@@ -40,13 +42,17 @@ pub fn describe_request(url: &str, sequence: u32) -> String {
     format!("DESCRIBE {url} RTSP/1.0\r\nCSeq: {sequence}\r\nAccept: application/sdp\r\n\r\n")
 }
 
+/// An RTSP response.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Response {
     /// 200 for success.
     pub status: u16,
+    /// The reason phrase of the status line.
     pub reason: String,
     /// Header names and values, in order.
     pub headers: Vec<(String, String)>,
+    /// The message body.
     pub body: Vec<u8>,
 }
 

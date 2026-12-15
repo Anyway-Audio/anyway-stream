@@ -113,7 +113,7 @@ fn noisy_sends_words(jitter_ns: f64) -> String {
     )
 }
 
-/// What is printed, once, for [`LateLock::TooNoisy`].
+/// What is printed, once, for `LateLock::TooNoisy`.
 pub fn late_lock_too_noisy(jitter_ns: f64, kept: CardClock) -> String {
     format!(
         "A PTP master was heard, but its lock is too unsteady to follow (PTP jitter {:.1} ms; \

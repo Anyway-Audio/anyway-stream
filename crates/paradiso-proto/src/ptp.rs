@@ -19,19 +19,27 @@ pub const GENERAL_PORT: u16 = 320;
 /// The primary PTP multicast group.
 pub const MULTICAST: Ipv4Addr = Ipv4Addr::new(224, 0, 1, 129);
 
+/// Length of the PTP common header, in bytes.
 pub const HEADER_LEN: usize = 34;
 /// Flag: the Sync's precise time follows in a Follow_Up.
 pub const FLAG_TWO_STEP: u16 = 0x0200;
 
+/// `messageType` of a Sync message.
 pub const SYNC: u8 = 0x0;
+/// `messageType` of a Delay_Req message.
 pub const DELAY_REQ: u8 = 0x1;
+/// `messageType` of a Follow_Up message.
 pub const FOLLOW_UP: u8 = 0x8;
+/// `messageType` of a Delay_Resp message.
 pub const DELAY_RESP: u8 = 0x9;
+/// `messageType` of an Announce message.
 pub const ANNOUNCE: u8 = 0xb;
 
+/// Why a PTP message could not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PtpError {
+    /// Shorter than its header, or than the body its type needs.
     Truncated,
     /// Not PTP version 2. Dante's native clock is PTPv1 on the same group, so
     /// this is routine on mixed networks.
@@ -102,9 +110,12 @@ impl fmt::Debug for ClockIdentity {
     }
 }
 
+/// A PTP port: a clock and the port's number on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PortIdentity {
+    /// The clock the port belongs to.
     pub clock: ClockIdentity,
+    /// The port's number on that clock.
     pub port: u16,
 }
 
@@ -148,14 +159,20 @@ fn write_timestamp_ns(ns: i64, out: &mut [u8]) {
     out[6..10].copy_from_slice(&nanos.to_be_bytes());
 }
 
+/// The common header of a PTP message (IEEE 1588-2008, 13.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {
+    /// The `messageType` nibble: one of [`SYNC`], [`DELAY_REQ`], [`FOLLOW_UP`], [`DELAY_RESP`], [`ANNOUNCE`], or another.
     pub message_type: u8,
+    /// The PTP domain number.
     pub domain: u8,
+    /// The `flagField`, as sent.
     pub flags: u16,
     /// Correction field as sent: nanoseconds scaled by 2^16.
     pub correction: i64,
+    /// The port that sent the message.
     pub source: PortIdentity,
+    /// The `sequenceId` of the message.
     pub sequence_id: u16,
     /// Log2 of the message interval in seconds; 0x7f when not applicable.
     pub log_interval: i8,
@@ -167,6 +184,7 @@ impl Header {
         self.correction >> 16
     }
 
+    /// Whether the Sync's precise time follows in a Follow_Up ([`FLAG_TWO_STEP`] is set).
     pub fn two_step(&self) -> bool {
         self.flags & FLAG_TWO_STEP != 0
     }
@@ -175,15 +193,25 @@ impl Header {
 /// The grandmaster description carried in an Announce.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Announce {
+    /// The Announce's `originTimestamp`, in nanoseconds since the PTP epoch.
     pub origin_ns: i64,
+    /// `currentUtcOffset`, in seconds.
     pub utc_offset: i16,
+    /// `grandmasterPriority1`.
     pub priority1: u8,
+    /// `grandmasterClockClass`.
     pub clock_class: u8,
+    /// `grandmasterClockAccuracy`.
     pub clock_accuracy: u8,
+    /// `grandmasterClockVariance` (`offsetScaledLogVariance`).
     pub variance: u16,
+    /// `grandmasterPriority2`.
     pub priority2: u8,
+    /// The grandmaster's clock identity.
     pub grandmaster: ClockIdentity,
+    /// `stepsRemoved`: the hops between the sender and the grandmaster.
     pub steps_removed: u16,
+    /// `timeSource`.
     pub time_source: u8,
 }
 
@@ -209,22 +237,35 @@ impl Announce {
     }
 }
 
+/// A PTP message, read as far as Paradiso uses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Message {
+    /// A Sync.
     Sync {
+        /// The Sync's `originTimestamp` in nanoseconds (not to be used for a two-step Sync, whose precise time is in its Follow_Up).
         origin_ns: i64,
     },
+    /// A Delay_Req.
     DelayReq {
+        /// The Delay_Req's `originTimestamp` in nanoseconds.
         origin_ns: i64,
     },
+    /// A Follow_Up.
     FollowUp {
+        /// The precise origin time of the Sync it follows, in nanoseconds.
         precise_origin_ns: i64,
     },
+    /// A Delay_Resp.
     DelayResp {
+        /// When the master received the Delay_Req, in nanoseconds.
         receive_ns: i64,
+        /// The port whose Delay_Req this answers.
         requesting: PortIdentity,
     },
+    /// An Announce.
     Announce(Announce),
+    /// Any other message type, which is not read further.
     Other,
 }
 
