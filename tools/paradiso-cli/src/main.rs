@@ -2221,7 +2221,8 @@ fn away_status(away: u64) -> String {
 }
 
 /// The packets the socket refused: those that failed, less the ones that
-/// failed because the interface was away, which are held, not failed (see
+/// (every away packet was first a failed call, so `failed >= away_packets`;
+/// a resynced call never fails) failed because the interface was away, which are held, not failed (see
 /// [`SendSession::away_packets`]).
 fn refused(failed: u64, away_packets: u64) -> u64 {
     failed.saturating_sub(away_packets)
@@ -2610,6 +2611,9 @@ mod tests {
         assert_eq!(refused(5, 5), 0);
         assert_eq!(refused(7, 5), 2);
         assert_eq!(refused(0, 5), 0);
+        // Held calls (resynced) never count as failed, so a real failure
+        // stays: 2 refused beside 3 held while away.
+        assert_eq!(refused(2 + 3, 3), 2);
         assert_eq!(away_status(0), "");
         assert_eq!(
             away_status(3),

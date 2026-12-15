@@ -8,11 +8,11 @@ any release may break the API, and each break is marked **Breaking**.
 
 - PTP follower: after the master's time steps by less than 50 ms, the lock
   is withdrawn after one window of 8 Syncs that all lie beyond the bound on
-  the same side (it took two windows of mostly-far ones, up to 23 s at one
+  the same side and within the bound of each other (it took two windows of mostly-far ones, up to 23 s at one
   Sync a second); mixed windows still need two.
 - PTP follower: a lock's bound follows each window's scatter (4 x RMS, 1 to
   10 ms), by at most a factor of two a window, so a bound widened for a noisy
-  link narrows again once the link is quiet.
+  link narrows again after two quiet windows in a row.
 - `receive`: a transit beyond 10 s (a stream being re-anchored after its
   sender restarted) is not a transit: the status line says `transit n/a`
   for that second, and the link-offset advice ignores it.

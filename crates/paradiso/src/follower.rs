@@ -586,6 +586,8 @@ pub struct Follower {
     window_below: usize,
     /// The offsets from the fit in the current window, for the bound.
     window_offs: Vec<i64>,
+    /// Windows in a row whose scatter asked for a narrower bound.
+    narrow_windows: u32,
     far_windows: u32,
     /// How far off the fit the measurement was that showed a lock false
     /// (see [`LOCK_TRIAL_NS`]), until [`Follower::take_failed_lock`] reads it.
@@ -625,6 +627,7 @@ impl Follower {
             window_above: 0,
             window_below: 0,
             window_offs: Vec::new(),
+            narrow_windows: 0,
             far_windows: 0,
             failed_lock: None,
         }
@@ -1075,6 +1078,7 @@ impl Follower {
         self.window_above = 0;
         self.window_below = 0;
         self.window_offs.clear();
+        self.narrow_windows = 0;
         self.far_windows = 0;
     }
 
@@ -1133,9 +1137,13 @@ impl Follower {
         self.window_below += usize::from(far && signed_off_ns < 0);
         self.window_offs.push(signed_off_ns);
         if self.window_fill >= LOCK_SAMPLES {
-            // All beyond the bound on one side is a step of the master's
-            // time, not noise: one window is enough.
-            let stepped = self.window_above == LOCK_SAMPLES || self.window_below == LOCK_SAMPLES;
+            // All beyond the bound on one side, and agreeing with each other
+            // within it, is a step of the master's time, not noise (a burst
+            // of delay is one-sided too, but jittery): one window is enough.
+            let spread = self.window_offs.iter().max().copied().unwrap_or(0)
+                - self.window_offs.iter().min().copied().unwrap_or(0);
+            let stepped = (self.window_above == LOCK_SAMPLES || self.window_below == LOCK_SAMPLES)
+                && spread <= self.lock_bound_ns;
             let mostly_far = self.window_far * 2 > LOCK_SAMPLES;
             if mostly_far {
                 self.far_windows += 1;
@@ -1173,6 +1181,16 @@ impl Follower {
             / sorted.len() as f64;
         let wanted = ((WIDE_BOUND_SCATTERS * mean_square.sqrt()) as i64)
             .clamp(LOCK_BOUND_NS, MAX_LOCK_BOUND_NS);
+        // Widening is at once; narrowing waits for a second quiet window in
+        // a row, so one quiet window before a burst does not halve it.
+        self.narrow_windows = if wanted < self.lock_bound_ns {
+            self.narrow_windows + 1
+        } else {
+            0
+        };
+        if wanted < self.lock_bound_ns && self.narrow_windows < 2 {
+            return;
+        }
         self.lock_bound_ns = wanted
             .clamp(self.lock_bound_ns / 2, self.lock_bound_ns.saturating_mul(2))
             .clamp(LOCK_BOUND_NS, MAX_LOCK_BOUND_NS);
@@ -1231,6 +1249,7 @@ impl Follower {
         self.window_above = 0;
         self.window_below = 0;
         self.window_offs.clear();
+        self.narrow_windows = 0;
         self.far_windows = 0;
     }
 
@@ -2963,12 +2982,14 @@ pub(crate) mod tests {
 
     #[test]
     fn the_bound_follows_each_windows_scatter_by_at_most_a_factor_of_two() {
+        const WIDENED: i64 = 2_000_000;
         let mut network = Network::new(port(1));
         let mut follower = Follower::new(0, port(9));
         let mut now = locked_at_a_window_start(&mut network, &mut follower);
         follower.lock_bound_ns = 8_000_000;
-        // Quiet windows: halves each window, down to the 1 ms floor.
-        for expected in [4_000_000, 2_000_000, 1_000_000, 1_000_000] {
+        // Quiet windows: the first changes nothing, then it halves each
+        // window, down to the 1 ms floor.
+        for expected in [8_000_000, 4_000_000, 2_000_000, 1_000_000, 1_000_000] {
             for _ in 0..LOCK_SAMPLES {
                 step(&mut network, &mut follower, now, 0);
                 now += 125_000_000;
@@ -2976,16 +2997,35 @@ pub(crate) mod tests {
             assert_eq!(follower.lock_bound_ns, expected);
             assert!(follower.locked());
         }
-        // A window alternating 0 and 0.9 ms late (4 x RMS about 1.8 ms)
-        // widens it, but by no more than the factor of two.
+        // A window alternating 0 and 0.9 ms late widens it at once, by
+        // no more than the factor of two.
         for k in 0..LOCK_SAMPLES {
             let late = if k % 2 == 0 { 900_000 } else { 0 };
             step(&mut network, &mut follower, now, late);
             now += 125_000_000;
         }
-        assert!(follower.lock_bound_ns > LOCK_BOUND_NS);
-        assert!(follower.lock_bound_ns <= 2 * LOCK_BOUND_NS);
+        assert_eq!(follower.lock_bound_ns, WIDENED);
         assert!(follower.locked());
+    }
+
+    #[test]
+    fn a_one_sided_burst_of_delay_is_not_a_step() {
+        let mut network = Network::new(port(1));
+        let mut follower = Follower::new(0, port(9));
+        let mut now = locked_at_a_window_start(&mut network, &mut follower);
+        // 8 Syncs late by 1.2 to 6 ms: all beyond the bound on one side,
+        // but 4.8 ms apart, so not a step.
+        for k in 0..LOCK_SAMPLES as i64 {
+            step(&mut network, &mut follower, now, 1_200_000 + k * 685_000);
+            now += 125_000_000;
+        }
+        assert!(follower.locked(), "withdrawn after one burst");
+        // A second window of it is the two-window rule, as before.
+        for k in 0..LOCK_SAMPLES as i64 {
+            step(&mut network, &mut follower, now, 1_200_000 + k * 685_000);
+            now += 125_000_000;
+        }
+        assert!(!follower.locked());
     }
 
     #[test]

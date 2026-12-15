@@ -1055,6 +1055,7 @@ impl OrdinaryClock {
         }
         if master != self.seen_master {
             if let Some((_, grandmaster)) = master {
+                self.lesser_heard = None;
                 self.push(now_ns, PtpEvent::Following { grandmaster });
             }
             self.seen_master = master;
