@@ -90,8 +90,9 @@ struct Cli {
     /// This machine's PTP clock identity, as eight hex bytes
     /// (02-00-00-FF-FE-00-00-01). By default it comes from the network
     /// card when --grandmaster is given, so it is the same on every run
-    /// (on a Mac's Wi-Fi it is made from the card's address and is not
-    /// the address itself); set it to run two such clocks on one machine
+    /// (--grandmaster serves on a wired link only; elsewhere the identity
+    /// is made up for the run); set it to run two such clocks on one
+    /// machine
     #[arg(long, global = true)]
     clock_id: Option<String>,
     /// Find streams without multicast: ask a DNS server for the RAVENNA
@@ -540,10 +541,18 @@ fn ptp_config(options: PtpOptions, no_serve: bool) -> PtpConfig {
 
 /// Starts the PTP service the flags ask for (see [`ptp_config`]).
 fn start_ptp(interface: Ipv4Addr, options: PtpOptions) -> std::io::Result<PtpService> {
-    PtpService::start_with(
+    let ptp = PtpService::start_with(
         interface,
         ptp_config(options, NO_SERVE.load(Ordering::Relaxed)),
-    )
+    )?;
+    if ptp.identity_is_for_this_run_only() {
+        eprintln!(
+            "PTP: this clock's identity is made up for this run, as the system gave \
+             nothing lasting to make it from; other devices will see a new clock at \
+             each start (give one with --clock-id)"
+        );
+    }
+    Ok(ptp)
 }
 
 /// The tool's words for why this machine does not serve PTP time, on a

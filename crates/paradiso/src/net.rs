@@ -316,37 +316,79 @@ fn parse_hardware_text(text: &str) -> Option<[u8; 6]> {
     parts.next().is_none().then_some(mac)
 }
 
-/// Six bytes made from a card's hardware address `card`: the same for
-/// that card on every run and every build (64-bit FNV-1a over a fixed
-/// label and the address), marked locally administered and not a group
-/// address, so they cannot pass for a vendor's. For a clock identity on a
-/// link where the card's own address should not be shown.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn address_made_from(card: [u8; 6]) -> [u8; 6] {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in b"paradiso clock identity".iter().chain(&card) {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+/// Six bytes for a clock identity on interface `interface` of the
+/// machine whose hardware UUID is `machine`, where the card's own address
+/// is not to be shown: the first six bytes of SHA-256 over a fixed label,
+/// the UUID and the interface's name, marked locally administered and
+/// not a group address, so they cannot pass for a vendor's. The same on
+/// every run and after a restart, different on each Mac and each
+/// interface, and nothing someone on the network knows goes into it: the
+/// card's address is no part of it and cannot be had from it.
+#[cfg(target_os = "macos")]
+fn address_made_for(machine: &[u8; 16], interface: &str) -> [u8; 6] {
+    extern "C" {
+        // CommonCrypto, in the system library.
+        fn CC_SHA256(data: *const std::ffi::c_void, len: u32, md: *mut u8) -> *mut u8;
+    }
+    let mut input = b"paradiso clock identity 1\0".to_vec();
+    input.extend_from_slice(machine);
+    input.extend_from_slice(interface.as_bytes());
+    let mut digest = [0u8; 32];
+    // SAFETY: `input` is readable for the length given (an interface
+    // name and 42 bytes: far below u32::MAX), and `digest` holds the 32
+    // bytes SHA-256 writes.
+    unsafe {
+        CC_SHA256(
+            input.as_ptr().cast(),
+            input.len() as u32,
+            digest.as_mut_ptr(),
+        );
     }
     let mut made = [0u8; 6];
-    made.copy_from_slice(&hash.to_be_bytes()[..6]);
+    made.copy_from_slice(&digest[..6]);
     made[0] = (made[0] | 0x02) & !0x01;
     made
 }
 
+/// This Mac's hardware UUID (`gethostuuid`: the `IOPlatformUUID` of the
+/// I/O Registry's `IOPlatformExpertDevice`, the Hardware UUID that
+/// System Information shows); `None` if the system does not give it.
+#[cfg(target_os = "macos")]
+fn machine_uuid() -> Option<[u8; 16]> {
+    let mut id = [0u8; 16];
+    let wait = libc::timespec {
+        tv_sec: 1,
+        tv_nsec: 0,
+    };
+    // SAFETY: `id` is the 16 bytes of a uuid_t, and `wait` a live timespec.
+    let read = unsafe { libc::gethostuuid(id.as_mut_ptr(), &wait) } == 0;
+    (read && id != [0; 16]).then_some(id)
+}
+
 /// The six bytes a PTP clock identity is made from for the interface
-/// that has `address`, the same on every run: the card's hardware
-/// address ([`hardware_address`]). On a Mac's Wi-Fi it is not the card's
-/// address but one made from it ([`address_made_from`]): macOS shows
-/// each Wi-Fi network a private address, and the card's own is not put
-/// on the air here either.
+/// that has `address`, the same on every run; `None` when the system
+/// gives nothing lasting to make them from.
+///
+/// On macOS: the card's hardware address ([`hardware_address`]) only on
+/// a link that reads [`LinkKind::Wired`]. On every other link (Wi-Fi, and
+/// any link whose kind could not be read) it is made from the machine's
+/// hardware UUID and the interface's name (`address_made_for` in the
+/// source) and holds nothing of the card's address: macOS shows each
+/// Wi-Fi network a private address, and an identity an observer could
+/// trace to the card would undo that.
+///
+/// Elsewhere: the card's hardware address.
 pub(crate) fn clock_card_address(address: Ipv4Addr) -> Option<[u8; 6]> {
-    let card = hardware_address(address)?;
-    if cfg!(target_os = "macos") && link_kind(address) == LinkKind::Wireless {
-        Some(address_made_from(card))
-    } else {
-        Some(card)
+    #[cfg(target_os = "macos")]
+    {
+        if link_kind(address) != LinkKind::Wired {
+            let (name, _) = interfaces()
+                .into_iter()
+                .find(|(_, held)| *held == address)?;
+            return Some(address_made_for(&machine_uuid()?, &name));
+        }
     }
+    hardware_address(address)
 }
 
 /// The hardware (MAC) address of the interface that has `address`, when
@@ -355,7 +397,8 @@ pub(crate) fn clock_card_address(address: Ipv4Addr) -> Option<[u8; 6]> {
 /// Ethernet adapter as well); the address is then read from the system's
 /// list of hardware ports (`SCNetworkInterfaceCopyAll`), and is none for
 /// an interface that list does not hold. For Wi-Fi that is the card's
-/// own address, not the private one macOS shows the network.
+/// own address, not the private one macOS shows the network: not to be
+/// sent anywhere (a clock identity takes `clock_card_address`).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn hardware_address(address: Ipv4Addr) -> Option<[u8; 6]> {
     use std::ffi::CStr;
@@ -2127,6 +2170,12 @@ mod tests {
                     mac_listed_port(&interface.name),
                     mac_tether_flags(&interface.name)
                 );
+                println!(
+                    "    clock identity from {:02x?} (the card's own: {})",
+                    clock_card_address(address),
+                    clock_card_address(address)
+                        .is_some_and(|from| Some(from) == hardware_address(address))
+                );
             }
         }
     }
@@ -2229,30 +2278,45 @@ mod tests {
     }
 
     #[test]
-    fn an_address_made_from_a_cards_is_fixed_and_cannot_pass_for_a_cards() {
-        let card = [0x00, 0x1b, 0xc5, 0x0a, 0xff, 0x9e];
-        let made = address_made_from(card);
-        assert_eq!(made, address_made_from(card), "the same every time");
-        // Pinned, so that it stays the same from one build to the next.
-        assert_eq!(made, [0x0e, 0x97, 0x8b, 0x7c, 0x69, 0xaf]);
+    #[cfg(target_os = "macos")]
+    fn an_identity_made_for_an_interface_is_fixed_and_cannot_pass_for_a_cards() {
+        let machine = *b"\x00\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb\xcc\xdd\xee\xff";
+        let made = address_made_for(&machine, "en0");
+        assert_eq!(
+            made,
+            address_made_for(&machine, "en0"),
+            "the same every time"
+        );
+        // Pinned (worked out with `shasum -a 256`), so that it stays the
+        // same from one build to the next.
+        assert_eq!(made, [0xda, 0xd0, 0x67, 0x5d, 0x2b, 0x56]);
         assert_eq!(made[0] & 0x03, 0x02, "locally administered, not a group");
-        let other = address_made_from([0x00, 0x1b, 0xc5, 0x0a, 0xff, 0x9f]);
-        assert_ne!(made, other);
-        assert_eq!(other[0] & 0x03, 0x02);
+        let other_interface = address_made_for(&machine, "en1");
+        assert_ne!(made, other_interface);
+        assert_eq!(other_interface[0] & 0x03, 0x02);
+        let mut other_machine = machine;
+        other_machine[15] ^= 1;
+        assert_ne!(made, address_made_for(&other_machine, "en0"));
     }
 
     /// The defect of 2026-12-15: on macOS `getifaddrs` gave a placeholder
     /// for a USB Ethernet adapter's address, so the clock identity was
-    /// made up anew on each run.
+    /// made up anew on each run. And the rule for which address goes
+    /// out: the card's own on a wired link only.
     #[test]
     #[cfg(target_os = "macos")]
-    fn every_wired_port_of_a_mac_has_a_hardware_address() {
+    fn a_macs_clock_address_is_lasting_and_the_cards_own_only_when_wired() {
         for (name, address) in interfaces() {
+            let first = clock_card_address(address);
+            assert!(first.is_some(), "{name} has no lasting clock address");
+            assert_eq!(first, clock_card_address(address), "{name}");
+            let card = hardware_address(address);
             if link_kind(address) == LinkKind::Wired {
-                let first = hardware_address(address);
-                assert!(first.is_some(), "{name} has no hardware address");
-                assert_eq!(first, hardware_address(address), "{name}");
-                assert_eq!(clock_card_address(address), first, "{name}");
+                assert!(card.is_some(), "{name} has no hardware address");
+                assert_eq!(first, card, "{name}");
+            } else {
+                assert_ne!(first, card, "{name}: the card's address must not go out");
+                assert_eq!(first.unwrap()[0] & 0x03, 0x02, "{name}");
             }
         }
     }
