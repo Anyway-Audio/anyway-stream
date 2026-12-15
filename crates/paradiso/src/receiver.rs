@@ -79,6 +79,10 @@ pub struct ReceiverStats {
     pub transit_frames: Option<(i32, i32)>,
 }
 
+/// Transits beyond this many seconds are not transits (see
+/// [`ReceiverStats::transit_frames`]).
+const MAX_TRANSIT_S: i64 = 10;
+
 /// What has arrived, counted so that loss, lateness and a sender's restart
 /// are told apart. Counted by the receiver as each packet comes in, from
 /// its RTP header and where its audio lands; readable without the receiver
@@ -634,10 +638,15 @@ impl Receiver {
         self.last_arrival = Some((arrival_local_ns, timestamp));
         if let Some(now) = arrival_timestamp {
             let transit = now.wrapping_sub(timestamp) as i32;
-            self.stats.transit_frames = Some(match self.stats.transit_frames {
-                Some((low, high)) => (low.min(transit), high.max(transit)),
-                None => (transit, transit),
-            });
+            // A transit beyond 10 s is the stream being re-anchored (its
+            // sender restarted), not a transit: kept out of the range.
+            let sane = (transit as i64).abs() <= MAX_TRANSIT_S * self.config.sample_rate as i64;
+            if sane {
+                self.stats.transit_frames = Some(match self.stats.transit_frames {
+                    Some((low, high)) => (low.min(transit), high.max(transit)),
+                    None => (transit, transit),
+                });
+            }
         }
 
         // Placement. A packet behind the newest lands in its own slot if
@@ -1665,5 +1674,26 @@ mod tests {
         );
         assert_eq!(r.take_transit(), Some((96, 120)));
         assert_eq!(r.take_transit(), None);
+    }
+
+    #[test]
+    fn a_transit_beyond_10_s_is_not_a_transit() {
+        let all = packets(1000, 6);
+        let mut r = receiver();
+        // Re-anchoring: the arrival clock is minutes off the stream's.
+        for (i, p) in all.iter().take(2).enumerate() {
+            let off = 1000 + (i * FRAMES) as u32;
+            r.push(p, i as i64 * 1_000_000, Some(off.wrapping_add(8_000_000)))
+                .unwrap();
+        }
+        assert_eq!(r.take_transit(), None);
+        // Then a second with sane ones and one wild one: only the sane count.
+        for (i, p) in all.iter().enumerate().skip(2) {
+            let off = 1000 + (i * FRAMES) as u32;
+            let wild = if i == 3 { 8_000_000 } else { 96 };
+            r.push(p, i as i64 * 1_000_000, Some(off.wrapping_add(wild)))
+                .unwrap();
+        }
+        assert_eq!(r.take_transit(), Some((96, 96)));
     }
 }

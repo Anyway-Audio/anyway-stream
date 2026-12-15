@@ -569,6 +569,10 @@ pub struct Transmit {
     pub report: Option<Sent>,
 }
 
+/// How long a lesser clock's Announce is still reported in
+/// [`ClockStatus::lesser_heard`].
+const LESSER_HEARD_NS: i64 = 6_000_000_000;
+
 /// A snapshot of a clock for display and for hosts; more fields may come.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
@@ -624,6 +628,13 @@ pub struct ClockStatus {
     /// Masters this clock stopped following because they announced but
     /// their Syncs did not come ([`PtpEvent::NoSync`]); starts at 0.
     pub no_sync: u64,
+    /// A clock this one ranks above, heard announcing within the last 6 s
+    /// and not followed (a clock that may serve does not follow a worse
+    /// one): its announced description, which names it
+    /// ([`Announce::grandmaster`]). `None` when none was heard lately.
+    /// A host shows it while the role is [`Role::Listening`], so that
+    /// "no master" is not said of a network that has a lesser one.
+    pub lesser_heard: Option<Announce>,
 }
 
 impl ClockStatus {
@@ -685,6 +696,8 @@ pub struct OrdinaryClock {
     announces_sent: u64,
     /// See [`ClockStatus::no_sync`].
     no_sync: u64,
+    /// See [`ClockStatus::lesser_heard`], and when it was heard.
+    lesser_heard: Option<(Announce, i64)>,
     /// When Announces with this clock's identity that it did not send
     /// arrived, within [`CLASH_WINDOW_NS`].
     twin_heard: VecDeque<i64>,
@@ -765,6 +778,7 @@ impl OrdinaryClock {
             announced: VecDeque::new(),
             announces_sent: 0,
             no_sync: 0,
+            lesser_heard: None,
             twin_heard: VecDeque::new(),
             clash: false,
             guard: ServeGuard::default(),
@@ -895,6 +909,9 @@ impl OrdinaryClock {
                 let worse = announce.rank() >= self.own_announce().rank();
                 // A master barred for sending no Sync is not waited for.
                 let barred = self.follower.barred(header.source, rx_local_ns);
+                if self.config.master_capable && worse {
+                    self.lesser_heard = Some((announce, rx_local_ns));
+                }
                 if self.config.master_capable && !worse && !barred {
                     self.guard
                         .heard(header.source, &announce, header.log_interval, rx_local_ns);
@@ -936,6 +953,12 @@ impl OrdinaryClock {
         // master is followed meanwhile: a clock that follows from the
         // start has listened by the time it loses its master.
         self.listen_until.get_or_insert(now_ns + LISTEN_NS);
+        if self
+            .lesser_heard
+            .is_some_and(|(_, at)| now_ns.saturating_sub(at) > LESSER_HEARD_NS)
+        {
+            self.lesser_heard = None;
+        }
         self.clear_clash(now_ns);
         self.finish_rejoining(now_ns);
         let following = self.follower.status().state != LockState::NoMaster;
@@ -1298,6 +1321,7 @@ impl OrdinaryClock {
             resumes: self.resumes,
             stale_discarded: 0,
             no_sync: self.no_sync,
+            lesser_heard: self.lesser_heard.map(|(announce, _)| announce),
             not_serving: if self.clash {
                 Some(NotServing::IdentityClash)
             } else if !self.config.master_capable {
@@ -1895,6 +1919,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_lesser_clock_heard_is_reported_for_6_s_though_not_followed() {
+        let config = ClockConfig::preferred(0, identity(2), 10, 10);
+        let mut clock = OrdinaryClock::new(config, ClockModel::fixed(0, 5_000_000_000_000));
+        assert!(clock.status().lesser_heard.is_none());
+        let bytes = foreign_announce(9, 255, 1);
+        clock.handle_message(&bytes, S);
+        let heard = clock.status().lesser_heard.expect("heard");
+        assert_eq!(heard.grandmaster, foreign_identity(9));
+        assert_eq!(heard.priority1, 255);
+        assert_eq!(clock.status().follower.state, LockState::NoMaster);
+        clock.poll(S + 5 * S);
+        assert!(clock.status().lesser_heard.is_some());
+        clock.poll(S + 7 * S);
+        assert!(clock.status().lesser_heard.is_none());
     }
 
     #[test]

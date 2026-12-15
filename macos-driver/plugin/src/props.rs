@@ -52,7 +52,10 @@ pub struct Names {
 
 impl Names {
     pub const fn new() -> Names {
-        Names { inputs: BTreeMap::new(), outputs: BTreeMap::new() }
+        Names {
+            inputs: BTreeMap::new(),
+            outputs: BTreeMap::new(),
+        }
     }
 
     /// The stored name of a channel, if it has one.
@@ -92,7 +95,16 @@ fn format(channels: u32, ranged: bool) -> Option<Val> {
     const FLOAT_PACKED: u32 = 1 | 8;
     let mut b = Vec::with_capacity(56);
     b.extend(RATE.to_ne_bytes());
-    for w in [fcc(b"lpcm"), FLOAT_PACKED, 4 * channels, 1, 4 * channels, channels, 32, 0] {
+    for w in [
+        fcc(b"lpcm"),
+        FLOAT_PACKED,
+        4 * channels,
+        1,
+        4 * channels,
+        channels,
+        32,
+        0,
+    ] {
         b.extend(w.to_ne_bytes());
     }
     if ranged {
@@ -120,7 +132,10 @@ fn layout(outputs: u32) -> Option<Val> {
 /// "<crate version> layout <lowest>-<highest>": the layouts of the shared
 /// memory this build serves (today only the one).
 pub fn version_text() -> String {
-    format!("{} layout {LAYOUT_VERSION}-{LAYOUT_VERSION}", env!("CARGO_PKG_VERSION"))
+    format!(
+        "{} layout {LAYOUT_VERSION}-{LAYOUT_VERSION}",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 /// The value of a property, or None when the object does not have it.
@@ -141,7 +156,11 @@ pub fn value(obj: u32, addr: &Addr, qualifier: Option<&str>, s: &Snapshot) -> Op
             b"lmak" => text(MAKER),
             b"ownd" | b"dev#" => u32s(&[DEVICE]),
             b"box#" | b"clk#" => u32s(&[]),
-            b"uidd" => u32s(&[if qualifier == Some(DEVICE_UID) { DEVICE } else { 0 }]),
+            b"uidd" => u32s(&[if qualifier == Some(DEVICE_UID) {
+                DEVICE
+            } else {
+                0
+            }]),
             b"uidb" | b"uidc" => u32s(&[0]),
             b"rsrc" => text(""),
             _ => None,
@@ -165,13 +184,28 @@ pub fn value(obj: u32, addr: &Addr, qualifier: Option<&str>, s: &Snapshot) -> Op
             b"stm#" | b"ownd" => u32s(streams),
             b"ctrl" => u32s(&[]),
             b"nsrt" => Some(Val::Bytes(RATE.to_ne_bytes().to_vec())),
-            b"nsr#" => Some(Val::Bytes([RATE.to_ne_bytes(), RATE.to_ne_bytes()].concat())),
+            b"nsr#" => Some(Val::Bytes(
+                [RATE.to_ne_bytes(), RATE.to_ne_bytes()].concat(),
+            )),
             b"hidn" => u32s(&[0]),
             b"dch2" => u32s(&[1, 2]),
             b"srnd" => layout(s.outputs),
             b"ring" => u32s(&[PERIOD]),
             b"cstb" => u32s(&[1]),
-            b"cust" => u32s(&[SEL_CHANNELS, CFSTRING, 0, SEL_STATUS, CFSTRING, 0, SEL_NAMES, CFSTRING, 0, SEL_VERSION, CFSTRING, 0]),
+            b"cust" => u32s(&[
+                SEL_CHANNELS,
+                CFSTRING,
+                0,
+                SEL_STATUS,
+                CFSTRING,
+                0,
+                SEL_NAMES,
+                CFSTRING,
+                0,
+                SEL_VERSION,
+                CFSTRING,
+                0,
+            ]),
             b"pdCh" => Some(Val::Text(format!("{},{}", s.inputs, s.outputs))),
             b"pdSt" => text(&s.status),
             b"pdNm" => text(&s.names.text()),
@@ -184,20 +218,30 @@ pub fn value(obj: u32, addr: &Addr, qualifier: Option<&str>, s: &Snapshot) -> Op
                 };
                 (1..=count).contains(&addr.elem).then(|| {
                     let stored = s.names.get(scope == *b"inpt", addr.elem);
-                    Val::Text(stored.map_or_else(|| format!("Paradiso {}", addr.elem), str::to_string))
+                    Val::Text(
+                        stored.map_or_else(|| format!("Paradiso {}", addr.elem), str::to_string),
+                    )
                 })
             }
             _ => None,
         },
         STREAM_IN | STREAM_OUT => {
-            let channels = if obj == STREAM_IN { s.inputs } else { s.outputs };
+            let channels = if obj == STREAM_IN {
+                s.inputs
+            } else {
+                s.outputs
+            };
             match &sel {
                 b"bcls" => u32s(&[fcc(b"aobj")]),
                 b"clas" => u32s(&[fcc(b"astr")]),
                 b"stdv" => u32s(&[DEVICE]),
                 b"sact" => u32s(&[1]),
                 b"sdir" => u32s(&[(obj == STREAM_IN) as u32]),
-                b"term" => u32s(&[if obj == STREAM_IN { fcc(b"micr") } else { fcc(b"spkr") }]),
+                b"term" => u32s(&[if obj == STREAM_IN {
+                    fcc(b"micr")
+                } else {
+                    fcc(b"spkr")
+                }]),
                 b"schn" => u32s(&[1]),
                 b"ltnc" => u32s(&[0]),
                 b"sfmt" | b"pft " => format(channels, false),
@@ -214,7 +258,16 @@ pub fn value(obj: u32, addr: &Addr, qualifier: Option<&str>, s: &Snapshot) -> Op
 pub fn is_list(addr: &Addr) -> bool {
     matches!(
         &addr.sel.to_be_bytes(),
-        b"ownd" | b"dev#" | b"box#" | b"clk#" | b"stm#" | b"ctrl" | b"nsr#" | b"cust" | b"sfma" | b"pfta"
+        b"ownd"
+            | b"dev#"
+            | b"box#"
+            | b"clk#"
+            | b"stm#"
+            | b"ctrl"
+            | b"nsr#"
+            | b"cust"
+            | b"sfma"
+            | b"pfta"
     )
 }
 
@@ -228,10 +281,20 @@ mod tests {
     use super::*;
 
     fn snap(inputs: u32, outputs: u32) -> Snapshot {
-        Snapshot { inputs, outputs, running: false, status: String::new(), names: Names::default() }
+        Snapshot {
+            inputs,
+            outputs,
+            running: false,
+            status: String::new(),
+            names: Names::default(),
+        }
     }
     fn addr(sel: &[u8; 4], scope: &[u8; 4], elem: u32) -> Addr {
-        Addr { sel: fcc(sel), scope: fcc(scope), elem }
+        Addr {
+            sel: fcc(sel),
+            scope: fcc(scope),
+            elem,
+        }
     }
     fn bytes(v: Option<Val>) -> Vec<u8> {
         match v {
@@ -251,19 +314,26 @@ mod tests {
             let input = bytes(value(STREAM_IN, &a, None, &s));
             let output = bytes(value(STREAM_OUT, &a, None, &s));
             // mBytesPerPacket, mBytesPerFrame, mChannelsPerFrame
-            assert_eq!((word(&input, 16), word(&input, 24), word(&input, 28)), (256, 256, 64));
-            assert_eq!((word(&output, 16), word(&output, 24), word(&output, 28)), (64, 64, 16));
+            assert_eq!(
+                (word(&input, 16), word(&input, 24), word(&input, 28)),
+                (256, 256, 64)
+            );
+            assert_eq!(
+                (word(&output, 16), word(&output, 24), word(&output, 28)),
+                (64, 64, 16)
+            );
         }
     }
 
     #[test]
     fn channel_names() {
         let s = snap(64, 16);
-        let name = |scope: &[u8; 4], elem| match value(DEVICE, &addr(b"lchn", scope, elem), None, &s) {
-            Some(Val::Text(t)) => Some(t),
-            Some(Val::Bytes(_)) => panic!("lchn is text"),
-            None => None,
-        };
+        let name =
+            |scope: &[u8; 4], elem| match value(DEVICE, &addr(b"lchn", scope, elem), None, &s) {
+                Some(Val::Text(t)) => Some(t),
+                Some(Val::Bytes(_)) => panic!("lchn is text"),
+                None => None,
+            };
         assert_eq!(name(b"inpt", 1).as_deref(), Some("Paradiso 1"));
         assert_eq!(name(b"inpt", 64).as_deref(), Some("Paradiso 64"));
         assert_eq!(name(b"inpt", 65), None);
@@ -279,10 +349,11 @@ mod tests {
         s.names.inputs.insert(2, "Left".into());
         s.names.inputs.insert(9, "Later".into());
         s.names.outputs.insert(1, "Main".into());
-        let name = |scope: &[u8; 4], elem| match value(DEVICE, &addr(b"lchn", scope, elem), None, &s) {
-            Some(Val::Text(t)) => Some(t),
-            _ => None,
-        };
+        let name =
+            |scope: &[u8; 4], elem| match value(DEVICE, &addr(b"lchn", scope, elem), None, &s) {
+                Some(Val::Text(t)) => Some(t),
+                _ => None,
+            };
         assert_eq!(name(b"inpt", 2).as_deref(), Some("Left"));
         assert_eq!(name(b"inpt", 3).as_deref(), Some("Paradiso 3"));
         assert_eq!(name(b"inpt", 9), None);

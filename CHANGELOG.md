@@ -6,6 +6,21 @@ any release may break the API, and each break is marked **Breaking**.
 
 ## Unreleased
 
+- PTP follower: after the master's time steps by less than 50 ms, the lock
+  is withdrawn after one window of 8 Syncs that all lie beyond the bound on
+  the same side (it took two windows of mostly-far ones, up to 23 s at one
+  Sync a second); mixed windows still need two.
+- PTP follower: a lock's bound follows each window's scatter (4 x RMS, 1 to
+  10 ms), by at most a factor of two a window, so a bound widened for a noisy
+  link narrows again once the link is quiet.
+- `receive`: a transit beyond 10 s (a stream being re-anchored after its
+  sender restarted) is not a transit: the status line says `transit n/a`
+  for that second, and the link-offset advice ignores it.
+- `ptp`, `send`, `receive` with `--grandmaster`: while listening, the line
+  says which lesser clock it hears and that it will serve, not `no master`
+  (`ClockStatus::lesser_heard`, new).
+- `send`: packets held while the interface was away are reported as held,
+  not as `failed to send`; failed means the socket refused them.
 - `receive`: packets that return after the stream stopped (5 s) are counted
   as `missed while the stream was away` (`ReceiveCounts::sender_away`), not
   lost; the link-offset advice waits for settled, steady readings; the

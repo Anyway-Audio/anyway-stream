@@ -78,7 +78,10 @@ pub type NameLists = (Vec<(u32, String)>, Vec<(u32, String)>);
 /// and an empty name clears the channel. Each line goes through the rules
 /// the plug-in uses (paradiso_card_layout::names), so nothing is built that
 /// the card would refuse.
-pub fn names_text(inputs: &[(u32, String)], outputs: &[(u32, String)]) -> Result<String, ControlError> {
+pub fn names_text(
+    inputs: &[(u32, String)],
+    outputs: &[(u32, String)],
+) -> Result<String, ControlError> {
     let mut lines = Vec::new();
     for (side, list) in [('i', inputs), ('o', outputs)] {
         for (n, name) in list {
@@ -93,7 +96,9 @@ pub fn names_text(inputs: &[(u32, String)], outputs: &[(u32, String)]) -> Result
         }
     }
     if lines.len() > MAX_LINES {
-        return Err(ControlError::BadNames(format!("at most {MAX_LINES} names at once.")));
+        return Err(ControlError::BadNames(format!(
+            "at most {MAX_LINES} names at once."
+        )));
     }
     Ok(lines.join("\n"))
 }
@@ -101,8 +106,9 @@ pub fn names_text(inputs: &[(u32, String)], outputs: &[(u32, String)]) -> Result
 /// The names list as (input channel, name) and (output channel, name), from
 /// the card's text.
 pub fn parse_names(text: &str) -> Result<NameLists, ControlError> {
-    names::parse_list(text)
-        .ok_or_else(|| ControlError::BadNames(format!("the card sent names that do not read: {text:?}")))
+    names::parse_list(text).ok_or_else(|| {
+        ControlError::BadNames(format!("the card sent names that do not read: {text:?}"))
+    })
 }
 
 /// True when Core Audio lists the card.
@@ -173,11 +179,15 @@ pub fn parse_plugin_version(text: &str) -> Option<PluginVersion> {
     let (version, layouts) = text.split_once(" layout ")?;
     let (low, high) = layouts.split_once('-')?;
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if version.is_empty() || version.contains(char::is_whitespace) || !digits(low) || !digits(high) {
+    if version.is_empty() || version.contains(char::is_whitespace) || !digits(low) || !digits(high)
+    {
         return None;
     }
     let (low, high) = (low.parse().ok()?, high.parse().ok()?);
-    (low <= high).then(|| PluginVersion { version: version.to_string(), layouts: (low, high) })
+    (low <= high).then(|| PluginVersion {
+        version: version.to_string(),
+        layouts: (low, high),
+    })
 }
 
 /// The plug-in's version. `Ok(None)` when the card is there and a build
@@ -192,7 +202,9 @@ pub fn plugin_version() -> Result<Option<PluginVersion>, ControlError> {
 /// without the property.
 fn version_from(got: Result<String, ControlError>) -> Result<Option<PluginVersion>, ControlError> {
     match got {
-        Ok(text) => parse_plugin_version(&text).map(Some).ok_or(ControlError::BadVersion(text)),
+        Ok(text) => parse_plugin_version(&text)
+            .map(Some)
+            .ok_or(ControlError::BadVersion(text)),
         Err(ControlError::CoreAudio(st)) if st == fcc(b"who?") as i32 => Ok(None),
         Err(e) => Err(e),
     }
@@ -271,7 +283,8 @@ unsafe fn cfstr(s: &str) -> Cf {
 fn text_room(units: isize, most: isize) -> Option<usize> {
     // UTF-8 takes at most three bytes for a UTF-16 unit.
     let most_ever = 3 * names::MAX_TEXT_UNITS;
-    if units < 0 || units as usize > names::MAX_TEXT_UNITS || most < 0 || most as usize > most_ever {
+    if units < 0 || units as usize > names::MAX_TEXT_UNITS || most < 0 || most as usize > most_ever
+    {
         return None;
     }
     Some(most as usize + 1)
@@ -298,7 +311,11 @@ fn device() -> Result<u32, ControlError> {
         if uid.is_null() {
             return Err(ControlError::NotInstalled);
         }
-        let a = Addr { sel: SEL_DEVICE_FOR_UID, scope: GLOBAL, elem: 0 };
+        let a = Addr {
+            sel: SEL_DEVICE_FOR_UID,
+            scope: GLOBAL,
+            elem: 0,
+        };
         let mut dev = 0u32;
         let mut size = 4u32;
         let st = AudioObjectGetPropertyData(
@@ -327,10 +344,21 @@ fn device_from(st: i32, dev: u32) -> Result<u32, ControlError> {
 }
 
 unsafe fn get_text(dev: u32, sel: u32) -> Result<String, ControlError> {
-    let a = Addr { sel, scope: GLOBAL, elem: 0 };
+    let a = Addr {
+        sel,
+        scope: GLOBAL,
+        elem: 0,
+    };
     let mut p: Cf = std::ptr::null();
     let mut size = std::mem::size_of::<Cf>() as u32;
-    let st = AudioObjectGetPropertyData(dev, &a, 0, std::ptr::null(), &mut size, &mut p as *mut Cf as *mut c_void);
+    let st = AudioObjectGetPropertyData(
+        dev,
+        &a,
+        0,
+        std::ptr::null(),
+        &mut size,
+        &mut p as *mut Cf as *mut c_void,
+    );
     if st != 0 {
         return Err(ControlError::CoreAudio(st));
     }
@@ -342,7 +370,11 @@ unsafe fn get_text(dev: u32, sel: u32) -> Result<String, ControlError> {
 }
 
 unsafe fn set_text(dev: u32, sel: u32, text: &str) -> Result<(), ControlError> {
-    let a = Addr { sel, scope: GLOBAL, elem: 0 };
+    let a = Addr {
+        sel,
+        scope: GLOBAL,
+        elem: 0,
+    };
     let value = cfstr(text);
     if value.is_null() {
         return Err(ControlError::CoreAudio(-1));
@@ -383,14 +415,27 @@ mod tests {
     fn a_version_text_parses() {
         assert_eq!(
             parse_plugin_version("0.1.0-alpha.2 layout 1-1"),
-            Some(PluginVersion { version: "0.1.0-alpha.2".into(), layouts: (1, 1) })
+            Some(PluginVersion {
+                version: "0.1.0-alpha.2".into(),
+                layouts: (1, 1)
+            })
         );
-        assert_eq!(parse_plugin_version("1.0 layout 2-5").map(|v| v.layouts), Some((2, 5)));
+        assert_eq!(
+            parse_plugin_version("1.0 layout 2-5").map(|v| v.layouts),
+            Some((2, 5))
+        );
     }
 
     #[test]
     fn a_version_text_that_is_not_one_is_refused() {
-        for bad in ["", "1.0", "1.0 layout 2-1", "1.0 layout a-b", "1.0 layout 1", " layout 1-1"] {
+        for bad in [
+            "",
+            "1.0",
+            "1.0 layout 2-1",
+            "1.0 layout a-b",
+            "1.0 layout 1",
+            " layout 1-1",
+        ] {
             assert_eq!(parse_plugin_version(bad), None, "{bad:?}");
         }
     }
@@ -399,21 +444,45 @@ mod tests {
     fn the_version_read_tells_missing_from_absent_from_present() {
         let who = ControlError::CoreAudio(fcc(b"who?") as i32);
         assert_eq!(version_from(Err(who)), Ok(None));
-        assert_eq!(version_from(Err(ControlError::NotInstalled)), Err(ControlError::NotInstalled));
-        assert_eq!(version_from(Err(ControlError::CoreAudio(-1))), Err(ControlError::CoreAudio(-1)));
+        assert_eq!(
+            version_from(Err(ControlError::NotInstalled)),
+            Err(ControlError::NotInstalled)
+        );
+        assert_eq!(
+            version_from(Err(ControlError::CoreAudio(-1))),
+            Err(ControlError::CoreAudio(-1))
+        );
         assert_eq!(
             version_from(Ok("2.0 layout 1-3".into())),
-            Ok(Some(PluginVersion { version: "2.0".into(), layouts: (1, 3) }))
+            Ok(Some(PluginVersion {
+                version: "2.0".into(),
+                layouts: (1, 3)
+            }))
         );
-        assert_eq!(version_from(Ok("junk".into())), Err(ControlError::BadVersion("junk".into())));
+        assert_eq!(
+            version_from(Ok("junk".into())),
+            Err(ControlError::BadVersion("junk".into()))
+        );
     }
 
     #[test]
     fn channel_text() {
         assert_eq!(channels_text(2, 2).unwrap(), "2,2");
         assert_eq!(channels_text(256, 64).unwrap(), "256,64");
-        assert_eq!(channels_text(1, 2), Err(ControlError::BadChannels { inputs: 1, outputs: 2 }));
-        assert_eq!(channels_text(2, 257), Err(ControlError::BadChannels { inputs: 2, outputs: 257 }));
+        assert_eq!(
+            channels_text(1, 2),
+            Err(ControlError::BadChannels {
+                inputs: 1,
+                outputs: 2
+            })
+        );
+        assert_eq!(
+            channels_text(2, 257),
+            Err(ControlError::BadChannels {
+                inputs: 2,
+                outputs: 257
+            })
+        );
     }
 
     #[test]
@@ -437,7 +506,11 @@ mod tests {
 
     #[test]
     fn names_text_lists_inputs_then_outputs() {
-        let t = names_text(&pairs(&[(1, "L"), (2, " R ")]), &pairs(&[(1, "Main"), (3, "")])).unwrap();
+        let t = names_text(
+            &pairs(&[(1, "L"), (2, " R ")]),
+            &pairs(&[(1, "Main"), (3, "")]),
+        )
+        .unwrap();
         assert_eq!(t, "i1=L\ni2=R\no1=Main\no3=");
         assert_eq!(names_text(&[], &[]).unwrap(), "");
     }
@@ -445,7 +518,10 @@ mod tests {
     #[test]
     fn names_text_refuses_what_the_card_would() {
         let bad = |i: &[(u32, &str)], o: &[(u32, &str)]| {
-            matches!(names_text(&pairs(i), &pairs(o)), Err(ControlError::BadNames(_)))
+            matches!(
+                names_text(&pairs(i), &pairs(o)),
+                Err(ControlError::BadNames(_))
+            )
         };
         assert!(bad(&[(0, "x")], &[]));
         assert!(bad(&[], &[(257, "x")]));
@@ -457,13 +533,19 @@ mod tests {
     #[test]
     fn names_read_back_in_channel_order() {
         let (i, o) = parse_names("i1=L\ni2=R\no1=Main").unwrap();
-        assert_eq!((i, o), (pairs(&[(1, "L"), (2, "R")]), pairs(&[(1, "Main")])));
+        assert_eq!(
+            (i, o),
+            (pairs(&[(1, "L"), (2, "R")]), pairs(&[(1, "Main")]))
+        );
         assert_eq!(parse_names("").unwrap(), (vec![], vec![]));
         // A name may hold an equals sign.
         let (i, _) = parse_names("i4=a=b").unwrap();
         assert_eq!(i, pairs(&[(4, "a=b")]));
         for bad in names::BAD.iter().filter(|t| !t.is_empty()) {
-            assert!(matches!(parse_names(bad), Err(ControlError::BadNames(_))), "{bad:?}");
+            assert!(
+                matches!(parse_names(bad), Err(ControlError::BadNames(_))),
+                "{bad:?}"
+            );
         }
         for (good, _) in names::GOOD {
             assert!(parse_names(good).is_ok(), "{good:?}");
@@ -478,10 +560,18 @@ mod tests {
             let parsed = parse_line(text);
             let as_args = parsed.as_ref().map(|(i, n, name)| {
                 let pairs = vec![(*n, name.clone())];
-                if *i { names_text(&pairs, &[]) } else { names_text(&[], &pairs) }
+                if *i {
+                    names_text(&pairs, &[])
+                } else {
+                    names_text(&[], &pairs)
+                }
             });
             if one_line {
-                assert_eq!(parsed.is_some(), as_args.is_some_and(|r| r.is_ok()), "{text:?}");
+                assert_eq!(
+                    parsed.is_some(),
+                    as_args.is_some_and(|r| r.is_ok()),
+                    "{text:?}"
+                );
             }
         }
         for bad in ["a\rb", "a\tb", "a\u{0}b", "a\u{7f}b", "a\nb"] {
@@ -495,9 +585,15 @@ mod tests {
     #[test]
     fn messages() {
         assert_eq!(
-            ControlError::BadChannels { inputs: 0, outputs: 2 }.to_string(),
+            ControlError::BadChannels {
+                inputs: 0,
+                outputs: 2
+            }
+            .to_string(),
             "0 in and 2 out: each count must be 2 to 256."
         );
-        assert!(ControlError::NotInstalled.to_string().contains("not installed"));
+        assert!(ControlError::NotInstalled
+            .to_string()
+            .contains("not installed"));
     }
 }

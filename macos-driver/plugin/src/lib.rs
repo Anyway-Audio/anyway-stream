@@ -64,7 +64,10 @@ fn driver_ref() -> *mut c_void {
 
 /// The factory named in Info.plist.
 #[no_mangle]
-pub unsafe extern "C" fn ParadisoCard_Create(_alloc: *const c_void, type_uuid: *const c_void) -> *mut c_void {
+pub unsafe extern "C" fn ParadisoCard_Create(
+    _alloc: *const c_void,
+    type_uuid: *const c_void,
+) -> *mut c_void {
     if type_uuid.is_null() || CFUUIDGetUUIDBytes(type_uuid) != TYPE_UUID {
         return std::ptr::null_mut();
     }
@@ -117,7 +120,10 @@ pub fn ticker_threads_for_tests() -> u32 {
 #[doc(hidden)]
 pub fn ticker_counts_for_tests() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    (io::TICKER_WAKES.load(Relaxed), io::TICKER_STEPS.load(Relaxed))
+    (
+        io::TICKER_WAKES.load(Relaxed),
+        io::TICKER_STEPS.load(Relaxed),
+    )
 }
 
 /// How many callers are waiting for the clock's claim now.
@@ -170,7 +176,12 @@ unsafe extern "C" fn initialize(_d: Drv, host: Host) -> OSStatus {
     state::initialize(host);
     NO_ERROR
 }
-unsafe extern "C" fn create_device(_d: Drv, _a: *const c_void, _b: *const c_void, _o: *mut u32) -> OSStatus {
+unsafe extern "C" fn create_device(
+    _d: Drv,
+    _a: *const c_void,
+    _b: *const c_void,
+    _o: *mut u32,
+) -> OSStatus {
     UNSUPPORTED
 }
 unsafe extern "C" fn destroy_device(_d: Drv, _o: u32) -> OSStatus {
@@ -222,11 +233,18 @@ unsafe extern "C" fn has_property(_d: Drv, obj: u32, _pid: i32, a: *const Addr) 
     }
     props::value(obj, &*a, None, &state::snapshot(&*a)).is_some() as Bool
 }
-unsafe extern "C" fn is_settable(_d: Drv, obj: u32, _pid: i32, a: *const Addr, out: *mut Bool) -> OSStatus {
+unsafe extern "C" fn is_settable(
+    _d: Drv,
+    obj: u32,
+    _pid: i32,
+    a: *const Addr,
+    out: *mut Bool,
+) -> OSStatus {
     if !known(obj) {
         return BAD_OBJECT;
     }
-    if a.is_null() || out.is_null() || props::value(obj, &*a, None, &state::snapshot(&*a)).is_none() {
+    if a.is_null() || out.is_null() || props::value(obj, &*a, None, &state::snapshot(&*a)).is_none()
+    {
         return UNKNOWN_PROPERTY;
     }
     *out = props::settable(obj, &*a) as Bool;
@@ -325,7 +343,11 @@ unsafe extern "C" fn set_data(
             return BAD_SIZE;
         }
         let text = text_of(*(data as *const *const c_void));
-        let request = if (*a).sel == SEL_NAMES { state::request_names } else { state::request_channels };
+        let request = if (*a).sel == SEL_NAMES {
+            state::request_names
+        } else {
+            state::request_channels
+        };
         return match text.as_deref().map(request) {
             Some(Ok(())) => NO_ERROR,
             _ => ILLEGAL_OPERATION,
@@ -393,7 +415,14 @@ unsafe extern "C" fn will_do(
     }
     NO_ERROR
 }
-unsafe extern "C" fn begin_io(_d: Drv, _dev: u32, _c: u32, _op: u32, _n: u32, _i: *const CycleInfo) -> OSStatus {
+unsafe extern "C" fn begin_io(
+    _d: Drv,
+    _dev: u32,
+    _c: u32,
+    _op: u32,
+    _n: u32,
+    _i: *const CycleInfo,
+) -> OSStatus {
     NO_ERROR
 }
 unsafe extern "C" fn do_io(
@@ -410,6 +439,13 @@ unsafe extern "C" fn do_io(
     io::do_io(stream, op, frames, cycle, main);
     NO_ERROR
 }
-unsafe extern "C" fn end_io(_d: Drv, _dev: u32, _c: u32, _op: u32, _n: u32, _i: *const CycleInfo) -> OSStatus {
+unsafe extern "C" fn end_io(
+    _d: Drv,
+    _dev: u32,
+    _c: u32,
+    _op: u32,
+    _n: u32,
+    _i: *const CycleInfo,
+) -> OSStatus {
     NO_ERROR
 }

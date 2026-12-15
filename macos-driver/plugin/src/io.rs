@@ -168,7 +168,10 @@ fn last_zero() -> (u64, u64) {
         let seq = LAST_SEQ.load(Ordering::Acquire);
         let slot = &LAST[seq as usize % SLOTS];
         if slot.stamp.load(Ordering::Acquire) == seq {
-            let read = (slot.frame.load(Ordering::Relaxed), slot.host.load(Ordering::Relaxed));
+            let read = (
+                slot.frame.load(Ordering::Relaxed),
+                slot.host.load(Ordering::Relaxed),
+            );
             fence(Ordering::Acquire);
             if slot.stamp.load(Ordering::Relaxed) == seq {
                 return read;
@@ -177,7 +180,10 @@ fn last_zero() -> (u64, u64) {
         std::hint::spin_loop();
     }
     let slot = &LAST[LAST_SEQ.load(Ordering::Acquire) as usize % SLOTS];
-    (slot.frame.load(Ordering::Relaxed), slot.host.load(Ordering::Relaxed))
+    (
+        slot.frame.load(Ordering::Relaxed),
+        slot.host.load(Ordering::Relaxed),
+    )
 }
 
 /// The claim on the clock (`CLOCK_BUSY`). Whoever holds a `Claim` may

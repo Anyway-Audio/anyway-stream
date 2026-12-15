@@ -28,7 +28,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// The usual wait between wakes: a quarter of a zero period.
-const WAKE: Duration = Duration::from_nanos(ZERO_PERIOD as u64 * 1_000_000_000 / 4 / SAMPLE_RATE as u64);
+const WAKE: Duration =
+    Duration::from_nanos(ZERO_PERIOD as u64 * 1_000_000_000 / 4 / SAMPLE_RATE as u64);
 /// The shortest wait a test may ask for, so even then it does not spin.
 #[cfg(feature = "test-hooks")]
 const SHORTEST_WAKE: Duration = Duration::from_micros(50);
@@ -79,7 +80,9 @@ fn spawn(f: impl FnOnce() + Send + 'static) -> std::io::Result<JoinHandle<()>> {
     if TEST_REFUSE_SPAWN.swap(false, Ordering::Relaxed) {
         return Err(std::io::Error::other("refused for a test"));
     }
-    std::thread::Builder::new().name("paradiso-card-clock".into()).spawn(f)
+    std::thread::Builder::new()
+        .name("paradiso-card-clock".into())
+        .spawn(f)
 }
 
 /// What the card's status gains when the ticker cannot run.
@@ -135,7 +138,9 @@ pub fn stop() {
 /// Sets the wait between wakes (None: the usual quarter period).
 #[cfg(feature = "test-hooks")]
 pub fn set_test_wake(wake: Option<Duration>) {
-    let ns = wake.map_or(u64::MAX, |w| u64::try_from(w.as_nanos()).unwrap_or(u64::MAX - 1));
+    let ns = wake.map_or(u64::MAX, |w| {
+        u64::try_from(w.as_nanos()).unwrap_or(u64::MAX - 1)
+    });
     TEST_WAKE_NS.store(ns, Ordering::Relaxed);
 }
 

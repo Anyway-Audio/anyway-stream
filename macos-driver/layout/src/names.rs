@@ -44,7 +44,10 @@ pub fn parse_line(line: &str) -> Option<(bool, u32, String)> {
     if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let channel = number.parse::<u32>().ok().filter(|n| (1..=MAX_NAMED_CHANNEL).contains(n))?;
+    let channel = number
+        .parse::<u32>()
+        .ok()
+        .filter(|n| (1..=MAX_NAMED_CHANNEL).contains(n))?;
     let name = name.trim();
     if name.len() > MAX_NAME_BYTES || name.chars().any(char::is_control) {
         return None;
@@ -132,7 +135,9 @@ mod tests {
     #[test]
     fn good_values_parse() {
         for (text, lines) in GOOD {
-            let Some(NamesEdit::Set(set)) = parse_edit(text) else { panic!("{text:?} refused") };
+            let Some(NamesEdit::Set(set)) = parse_edit(text) else {
+                panic!("{text:?} refused")
+            };
             if *lines > 0 {
                 assert_eq!(set.len(), *lines, "{text:?}");
             }
@@ -144,7 +149,11 @@ mod tests {
     fn bad_values_are_refused_whole() {
         for text in BAD {
             assert_eq!(parse_edit(text), None, "{text:?}");
-            assert_eq!(parse_list(text).filter(|_| !text.is_empty()), None, "{text:?}");
+            assert_eq!(
+                parse_list(text).filter(|_| !text.is_empty()),
+                None,
+                "{text:?}"
+            );
         }
     }
 
@@ -156,7 +165,12 @@ mod tests {
 
     #[test]
     fn at_most_512_lines() {
-        let lines = |n: usize| (0..n).map(|i| format!("i{}=x", i % 256 + 1)).collect::<Vec<_>>().join("\n");
+        let lines = |n: usize| {
+            (0..n)
+                .map(|i| format!("i{}=x", i % 256 + 1))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         assert!(parse_edit(&lines(512)).is_some());
         assert_eq!(parse_edit(&lines(513)), None);
         assert_eq!(parse_edit(&lines(100_000)), None);

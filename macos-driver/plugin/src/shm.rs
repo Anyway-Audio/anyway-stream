@@ -66,7 +66,11 @@ pub fn open_or_create(name: &str) -> Result<*mut u8, String> {
 /// `shm_open` read-write, creating; then opens the permissions up past the
 /// umask (failing that is not fatal: the object may be someone else's).
 unsafe fn open(c: &CString) -> Result<i32, String> {
-    let fd = libc::shm_open(c.as_ptr(), libc::O_RDWR | libc::O_CREAT, 0o666 as libc::c_uint);
+    let fd = libc::shm_open(
+        c.as_ptr(),
+        libc::O_RDWR | libc::O_CREAT,
+        0o666 as libc::c_uint,
+    );
     if fd < 0 {
         return Err(os_error("shm_open"));
     }

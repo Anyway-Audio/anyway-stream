@@ -12,8 +12,13 @@ fn main() {
     match Card::watch() {
         Ok(card) => {
             let s = card.status();
-            let owner = s.owner.map_or("none".to_string(), |p| format!("process {p}"));
-            println!("channels: {} in, {} out (generation {})", s.inputs, s.outputs, s.generation);
+            let owner = s
+                .owner
+                .map_or("none".to_string(), |p| format!("process {p}"));
+            println!(
+                "channels: {} in, {} out (generation {})",
+                s.inputs, s.outputs, s.generation
+            );
             println!("owner: {owner}");
             println!(
                 "heads: output {}, input {}; input frames missing {}",
