@@ -26,8 +26,8 @@
 # there by whoever runs it), and it refuses unless this script, its folder,
 # the build folder and the bundle are owned by that user or by root, are
 # not writable by group or other, have no access list and are not symbolic
-# links, and no folder above them can be written by group or other (unless
-# sticky): otherwise another user could change or swap them between those
+# links, and every folder above them is that user's or root's and cannot
+# be written by group or other (unless sticky): otherwise another user could change or swap them between those
 # checks and root's copy (checkout_checks; the early checks look through
 # the inside of the bundle the same way). When it runs as root with
 # no SUDO_UID (a root shell), they are made as root, and the same check is
@@ -144,7 +144,8 @@
 # PARADISO_TEST_ONLY=checkout-ok (judge PARADISO_TEST_DIR as a part of the
 # checkout, the user who ran sudo being PARADISO_TEST_EXPECT_UID),
 # PARADISO_TEST_ONLY=checkout-checks (run the whole check of the checkout,
-# the same way) or PARADISO_TEST_ONLY=here (print this script's folder).
+# the same way), PARADISO_TEST_ONLY=parent-ok (judge PARADISO_TEST_DIR as a
+# folder above the checkout, the same way) or PARADISO_TEST_ONLY=here (print this script's folder).
 # Without --sandbox none of this changes anything.
 #
 # install.sh --early-checks BUNDLE runs only the early checks of BUNDLE and
@@ -460,13 +461,28 @@ checkout_ok() {
 }
 
 # Succeeds if $1, a folder above the checkout, cannot be used by another
-# user to swap what is below it: not writable by group or other, or sticky
-# (in a sticky folder only an entry's owner can rename or remove it).
+# user to swap what is below it, $2 being the uid of the user who ran sudo:
+# owned by that user or by root (a folder's owner can rename what is in it
+# whatever its mode, and in a sticky folder too), and not writable by group
+# or other, or sticky (in a sticky folder only an entry's owner, and the
+# folder's, can rename or remove it).
 # Access lists are not looked at here: macOS puts one on the folders of a
 # home folder.
 parent_ok() {
-    if ! P_MODE="$(/usr/bin/stat -f '%p' "$1" 2>/dev/null)"; then
-        echo "could not read the mode of $1, a folder above the checkout: refusing to install; nothing changed" >&2
+    if ! P_INFO="$(/usr/bin/stat -f '%u %p' "$1" 2>/dev/null)"; then
+        echo "could not read the owner and mode of $1, a folder above the checkout: refusing to install; nothing changed" >&2
+        return 1
+    fi
+    P_UID="${P_INFO%% *}"
+    P_MODE="${P_INFO##* }"
+    case "$P_UID" in
+        '' | *[!0-9]*) P_UID=unreadable ;;
+    esac
+    case "$2" in
+        '' | *[!0-9]*) P_UID=unreadable ;;
+    esac
+    if [ "$P_UID" = unreadable ] || { [ "$P_UID" -ne 0 ] && [ "$P_UID" -ne "$2" ]; }; then
+        echo "$1, a folder above the checkout, is owned by uid $P_UID, not by the user who ran sudo (uid $2) or by root: its owner could swap what gets installed; refusing to install; nothing changed" >&2
         return 1
     fi
     case "$P_MODE" in
@@ -507,11 +523,17 @@ checkout_checks() {
         fi
         while [ "$F" != / ]; do
             F="$(/usr/bin/dirname "$F")"
-            parent_ok "$F" || return 1
+            parent_ok "$F" "$1" || return 1
         done
     done
 }
 
+if [ "$TEST_ONLY" = parent-ok ]; then
+    if parent_ok "$TEST_DIR" "$TEST_EXPECT_UID"; then
+        exit 0
+    fi
+    exit 1
+fi
 if [ "$TEST_ONLY" = checkout-checks ]; then
     if checkout_checks "$TEST_EXPECT_UID"; then
         exit 0

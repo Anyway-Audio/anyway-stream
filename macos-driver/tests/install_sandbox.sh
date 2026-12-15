@@ -739,6 +739,17 @@ check "n2 the same folder with the sticky bit: accepted" ok
 checkout_checks "$ME"
 check "n2 a symbolic link at the build folder: refused" failed
 check "n2 a symbolic link at the build folder: says so" said "$S/build is a symbolic link"
+# A folder above the checkout must itself be the sudo user's or root's
+# (PARADISO_TEST_ONLY=parent-ok on PARADISO_TEST_DIR): its owner could swap
+# what is below it whatever its mode.
+new_sandbox n2-parent - - C
+run_install PARADISO_TEST_ONLY=parent-ok PARADISO_TEST_DIR="$S" PARADISO_TEST_EXPECT_UID="$ME"
+check "n2 a folder above owned by the sudo user: accepted" ok
+run_install PARADISO_TEST_ONLY=parent-ok PARADISO_TEST_DIR="$S" PARADISO_TEST_EXPECT_UID=$((ME + 1))
+check "n2 a folder above owned by another user: refused" failed
+check "n2 a folder above owned by another user: says who owns it" said "$S, a folder above the checkout, is owned by uid $ME, not by the user who ran sudo (uid $((ME + 1))) or by root"
+run_install PARADISO_TEST_ONLY=parent-ok PARADISO_TEST_DIR=/ PARADISO_TEST_EXPECT_UID="$ME"
+check "n2 a folder above owned by root: accepted" ok
 # 3. The script itself reached through a symbolic link.
 new_sandbox n3 - - C
 /bin/ln -s "$INSTALL" "$S/linked-install.sh"

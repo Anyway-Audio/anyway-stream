@@ -898,7 +898,8 @@ user who ran `sudo` (in a root shell: by the owner of the script's folder)
 or by root, cannot be written by group or other, have no access list and
 are not symbolic links; unless nothing inside the bundle has an access
 list, group or other write or another owner; and unless every folder above
-them, up to `/`, is either not writable by group or other or sticky.
+them, up to `/`, is owned by that user or by root and is either not writable
+by group or other or sticky.
 Otherwise another user could change or swap what gets installed between
 those checks and root's copy. (It reads the owner, mode and access list as
 macOS reports them: keep the checkout on an ordinary volume, not one
