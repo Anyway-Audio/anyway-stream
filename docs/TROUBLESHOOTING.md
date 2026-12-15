@@ -292,11 +292,14 @@ Controller shows latency peaks of tens of milliseconds, while `paradiso
 send` reports its packets on time and PTP locked, but with a jitter
 above about 10 µs on a wired link (the `PTP locked ... jitter ... µs`
 line). The switch is interfering with PTP. `receive`, `send` and `ptp` say
-so, once per run, when PTP has stayed locked on a wired link for 60 s with
+so on Linux, once per run, when PTP has stayed locked on a wired link for 60 s with
 the jitter above 10 µs (both figures come from one network and are not
 verified on others); other devices may then disagree with this machine
 about the time. If it has an AES67 or Pro AV
 profile (or a setting for PTP or audio-over-IP traffic), turn it on.
+The hint names this machine's own network adapter as the other cause (USB
+adapters often add jitter). On macOS with a USB adapter, tens of
+microseconds is normal and harmless, and the hint is not given there.
 Seen with one maker's switch: after the change the jitter fell to about
 2.5 µs and Dante Controller's peak latency to 1.3 ms, and the audio was
 clean. Other switches have not been tried.
