@@ -7,11 +7,33 @@ any release may break the API, and each break is marked **Breaking**.
 ## Unreleased: `paradiso` 0.1.0-alpha.5 and the crates released with it
 
 Prepared, not yet published. Pull requests merged since 0.1.0-alpha.4:
-#1, #3 to #19, #21 to #24 and #27 to #33. Among them: sleep handling (#21,
+#1, #3 to #24, #27 to #34, #36 and #37. Among them: sleep handling (#21,
 #24), the bench tool (#22), `paradiso-dns` fixes (#23), interface loss
-(#27), Windows groundwork (#28), release machinery (#29), late-packet
-counting (#30), hostile input (#31), make before break and unambiguous
-names (#32), and documentation for testers (#33).
+(#27, #34), Windows groundwork (#28), release machinery (#29),
+late-packet counting (#30), hostile input (#31), make before break and
+unambiguous names (#32), documentation for testers (#33), the card
+bridge through the `CardHost` trait (#20) and its recovery after sleep
+and interface loss (#37).
+
+### Tested on hardware
+
+On one Linux laptop, one Mac, one Dante device in AES67 mode (an
+Audinate AVIO) and wired switches:
+
+- An 8-hour receive of the AVIO's stream on Linux: no packet lost or
+  late, PTP locked throughout.
+- The bench tool's standard plan between Linux and macOS over a wired
+  link: every step passed.
+- The AVIO's analog output playing a stream sent from Linux: clean, with
+  a peak latency of 1.3 ms shown by Dante Controller.
+- On macOS, the sound card recovering after the Mac slept and after its
+  network adapter was pulled for 40 s.
+
+### Not yet tested
+
+- Suspend and resume, and a cable pull, on Linux with real gear.
+- RAVENNA devices, and any other maker's AES67 devices.
+- Windows on a real machine (Windows is planned, not yet supported).
 
 ### `paradiso-dns` 0.1.0-alpha.3 (was 0.1.0-alpha.2)
 
@@ -76,6 +98,15 @@ names (#32), and documentation for testers (#33).
 - Bounds on everything the network can grow (the SAP directory at
   4 MiB, RAVENNA sessions, the PTP foreign table); see
   `docs/robustness.md`.
+- After an interface returns (#34): a receive takes the first packet
+  as the new sequence reference (before, every packet was counted
+  reordered for several seconds); a send whose sockets still fail a
+  second later reopens them, retrying 1 s doubling to 30 s
+  (`link::RETRY_FIRST_NS`, `link::RETRY_LONGEST_NS`; counted by
+  `SendSession::reopen_attempts`, `reopen_failures`, `reopen_failure`);
+  the PTP service sets its sending interface again
+  (`PtpService::interface_resets`, `interface_reset_failures`). New API,
+  additive. The reopening is a fallback, not yet needed on hardware.
 - Windows: the library builds, lints and passes its unit tests in CI.
   Windows is planned, not yet supported: never run on a real machine.
 
@@ -103,21 +134,40 @@ names (#32), and documentation for testers (#33).
 - `send` says when packets fail to send (exit status 1 if all did), when
   real-time scheduling is refused, when the interface goes and comes
   back, and when it holds after a sleep.
+- `paradiso card` (macOS): the status line says `interface away` for
+  feeds and sends whose interface is away, and shows names escaped
+  (#37).
 - Windows: builds in CI; never run.
 
-### `paradiso-card-bridge` 0.1.0-alpha.5 (never published)
+### `paradiso-card-bridge` 0.1.0-alpha.5 (first release)
 
-- Its version follows the workspace's, so it moves with it; it is on the
-  sound cards' own track (see the README) and its first publication
-  waits for `paradiso-card` 0.1.0-alpha.4.
+On the sound cards' own track (see the README); its version follows the
+workspace's.
+
+- The bridge between a virtual sound card and the network: a host adds
+  and removes streams while audio runs.
+- The card is taken through a trait, `CardHost` (#20), so a card on
+  another system can run on the same `Bridge<H>`; `Owned<H>`,
+  `line::Reattach`, `OwnError`, `CardError`; on macOS `MacCard`,
+  `MacBridge`, `MacOwned`. A fake card for tests behind `test-support`.
+- Recovery (#37): a feed refused because PTP was not locked is tried
+  again once PTP locks (before, it stayed silent after a sleep); a
+  failed join is retried 1 s doubling to 30 s; a feed whose interface
+  is away is kept, so the library's rejoin works.
+
+### `paradiso-card` 0.1.0-alpha.4 (was 0.1.0-alpha.3)
+
+- Published from `macos-driver/`, at the version the bridge and the
+  command pin. macOS only.
 
 ### Not published
 
 - `paradiso-bench` (`publish = false`), new: two machines test each
-  other's PTP, sending and receiving, and write one report. Run on
-  loopback only so far.
-- `paradiso-card-layout` (0.1.0-alpha.3) and `paradiso-card`
-  (0.1.0-alpha.4, not yet published): unchanged by this release.
+  other's PTP, sending and receiving, and write one report. Its standard
+  plan has passed between Linux and macOS (see "Tested on hardware").
+- `paradiso-card-layout` stays at 0.1.0-alpha.3, not republished.
+- The Mac sound card's own bench example (`macos-driver`, #36) leaves
+  out a sample whose two reads were held apart.
 
 ## Earlier
 

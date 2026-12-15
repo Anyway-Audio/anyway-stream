@@ -664,8 +664,9 @@ packet counts of both ends, arrival and send timing, and each clock's
 PTP events. PTP follows only unless `--allow-serve` (last resort,
 255/255); peers only from the interface's subnet; without a token,
 streams of at most 15 min and sessions of at most 60 min; a stream never
-sent to a group heard announced over SAP. Run only on loopback so far
-(on macOS only type-checked). For it, the library gains, additively:
+sent to a group heard announced over SAP. Run on loopback, and its
+standard plan between Linux and macOS over a wired link, every step
+passing. For it, the library gains, additively:
 `ReceiveSession::start_from`, which takes a stream's packets from one
 source address only, and `ReceiveSession::foreign_packets`, which counts
 the rest it left out; `net::recv_timestamped_from`, a timestamped receive

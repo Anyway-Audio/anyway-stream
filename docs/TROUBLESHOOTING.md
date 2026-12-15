@@ -264,6 +264,18 @@ sender's address: `paradiso receive "Mix@192.0.2.20"`. Names from the
 network are printed escaped, so a name with control characters shows
 them as escapes; either form matches.
 
+## Crunchy or stuttering audio at a Dante device playing our stream
+
+The device plays the stream with crackles or breaks, and Dante
+Controller shows latency peaks of tens of milliseconds, while `paradiso
+send` reports its packets on time and PTP locked, but with a jitter
+above about 10 µs on a wired link (the `PTP locked ... jitter ... µs`
+line). The switch is interfering with PTP. If it has an AES67 or Pro AV
+profile (or a setting for PTP or audio-over-IP traffic), turn it on.
+Seen with one maker's switch: after the change the jitter fell to about
+2.5 µs and Dante Controller's peak latency to 1.3 ms, and the audio was
+clean. Other switches have not been tried.
+
 ## The network interface went away
 
 A cable pulled, an adapter unplugged, Wi-Fi dropped. `send` says
