@@ -200,6 +200,11 @@ fn ns_to_ticks(ns: i64, (numer, denom): (u32, u32)) -> u64 {
 pub struct RtCard {
     card: Card,
     last: Cell<CardTime>,
+    /// The plug-in's count of missed input frames when this owner took
+    /// the card: the plug-in counts for as long as it lives, whoever read
+    /// the card before, and `health` reports what was missed since (see
+    /// `missing_since`).
+    missing_at_start: Cell<u64>,
     /// Host ticks a second, from the timebase.
     ticks_per_second: f64,
 }
@@ -208,11 +213,13 @@ impl RtCard {
     /// Off the real-time thread: reads the card's time the patient way.
     pub(crate) fn new(card: Card) -> RtCard {
         let last = Cell::new(card.time());
+        let missing_at_start = Cell::new(card.input_missing());
         let (numer, denom) = timebase();
         let ticks_per_second = 1e9 * denom as f64 / numer as f64;
         RtCard {
             card,
             last,
+            missing_at_start,
             ticks_per_second,
         }
     }
@@ -225,6 +232,11 @@ impl RtCard {
     /// After a reattach, off the real-time thread: the time afresh.
     fn reread(&self) {
         self.last.set(self.card.time());
+        // A change of the card's size zeroes the plug-in's counter: what
+        // it counts from then on is all this owner's.
+        if self.card.input_missing() < self.missing_at_start.get() {
+            self.missing_at_start.set(0);
+        }
     }
 }
 
@@ -295,15 +307,28 @@ impl CardIo for RtCard {
         Card::read_output(&self.card, frame, out).map_err(|Reconfigured| Stale)
     }
 
-    /// The input frames the plug-in missed, and whether the card's clock
-    /// is still: its latest zero timestamp is old by the host clock (see
+    /// The input frames the plug-in missed since this owner took the card
+    /// (not those an earlier program left it counting), and whether the
+    /// card's clock is still: its latest zero timestamp is old by the host clock (see
     /// [`card_idle`]).
     fn health(&self) -> CardHealth {
-        let input_missing = self.card.input_missing();
+        let input_missing = missing_since(self.missing_at_start.get(), self.card.input_missing());
         // SAFETY: reads the host clock.
         let now_ticks = unsafe { mach_absolute_time() };
         let idle = card_idle(self.time().host_ticks, now_ticks, self.ticks_per_second);
         CardHealth::new(input_missing, idle)
+    }
+}
+
+/// The input frames missed since the owner took the card: the plug-in's
+/// count `now` less its count `at_start`. A count below the start means
+/// the plug-in zeroed it since (the card changed size), so all of it is
+/// the owner's.
+fn missing_since(at_start: u64, now: u64) -> u64 {
+    if now >= at_start {
+        now - at_start
+    } else {
+        now
     }
 }
 
@@ -341,6 +366,17 @@ mod tests {
     const PTP_NOW: i64 = 1_797_000_000_000_000_000;
     const START: i64 = 6_000_000_000;
     const MS: i64 = 1_000_000;
+
+    #[test]
+    fn missed_frames_are_counted_from_when_the_owner_took_the_card() {
+        // What an earlier reader left on the plug-in's counter is not ours.
+        assert_eq!(missing_since(1_821_184, 1_821_184), 0);
+        assert_eq!(missing_since(1_821_184, 1_821_232), 48);
+        assert_eq!(missing_since(0, 17), 17);
+        // The plug-in zeroed its counter (the card changed size): all of
+        // the new count is ours.
+        assert_eq!(missing_since(1_821_184, 5), 5);
+    }
 
     #[test]
     fn the_macs_card_reads_receives_at_least_240_frames_behind() {
