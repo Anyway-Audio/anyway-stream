@@ -1116,6 +1116,14 @@ impl PtpNarration {
             PtpEvent::Following { grandmaster } => format!("PTP: following {grandmaster}"),
             PtpEvent::Locked { grandmaster } => format!("PTP: locked to {grandmaster}"),
             PtpEvent::MasterLost { grandmaster } => format!("PTP: lost grandmaster {grandmaster}"),
+            PtpEvent::LockFailed {
+                grandmaster,
+                off_by_ns,
+            } => format!(
+                "PTP: the lock to {grandmaster} was a false one (a Sync {} off it); no time \
+                 until relocked",
+                signed_time(off_by_ns)
+            ),
             PtpEvent::NoSync {
                 grandmaster,
                 barred_ns: None,
