@@ -4,6 +4,34 @@ What a user of each crate will notice, release by release. The README's
 "Changes" section has the long form, item by item. Versions are alphas:
 any release may break the API, and each break is marked **Breaking**.
 
+## Unreleased
+
+### Fixed on `main`, not yet confirmed on hardware
+
+- PTP no longer claims a lock its measurements do not support. Locked
+  now needs the last eight Syncs to agree within 1 ms of the fit and a
+  path delay measured after they came to; the lock is withdrawn when
+  more than half of the last eight lie further out; and within 16 s of
+  a lock, a Sync 50 ms or more off withdraws it at once as a false lock
+  (new event `PtpEvent::LockFailed`, printed once) instead of riding
+  through it. Measurements from before the agreeing run, and path delays
+  measured against them, are dropped rather than averaged in. This is
+  the known issue of 0.1.0-alpha.5 below (suspend and resume on Linux):
+  there PTP said locked with 2.3 ms and then 14 ms of jitter, and the
+  measurements that did not agree drew the time given about 1 ms off for
+  some 20 s after the step. The half-second step itself was most likely the
+  grandmaster's own time moving: in that run the grandmaster was the
+  sender, powered from the laptop's USB, and it restarted. Locking takes
+  about 5 ms longer in simulation (1.385 s from 1.380 s).
+- A two-step Sync whose Follow_Up was read first is no longer lost. Sync
+  and Follow_Up come on different sockets (ports 319 and 320), read by
+  different threads, and a Follow_Up read before its Sync was dropped:
+  against another PTP implementation on a virtual link, only 83 to 88 %
+  of Syncs were used, and at one Sync a second a healthy master was
+  reported as sending no Sync. Up to four Follow_Ups read early are now
+  kept, for 2 s each, and paired with their Sync by sender and sequence
+  number.
+
 ## `paradiso` 0.1.0-alpha.5 and the crates released with it
 
 Pull requests merged since 0.1.0-alpha.4:
@@ -42,7 +70,8 @@ Audinate AVIO) and wired switches:
   within seconds of the wake to a time about half a second wrong, stepped
   to the right time some 20 s later, and took about a minute more to
   remove the last millisecond. Playback was held or silent meanwhile, not
-  mistimed. Suspend while sending is not yet tested.
+  mistimed. Suspend while sending is not yet tested. Fixed on `main` (see
+  Unreleased), not yet confirmed on hardware.
 - After a sender's power cycle the packets it did not send can be counted
   as lost, and one status line can advise a larger link offset that is
   not needed.

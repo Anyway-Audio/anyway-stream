@@ -68,7 +68,7 @@ The once-a-second line says where the clock is:
 | Line | Means |
 |---|---|
 | `PTP no master` | No master heard on this domain. |
-| `PTP locking to {grandmaster} ({n} syncs)` | A master is heard; not yet enough measurements. Locking takes a few seconds. |
+| `PTP locking to {grandmaster} ({n} syncs)` | A master is heard; not yet enough measurements. Locking takes a few seconds: the last eight Syncs must agree within 1 ms, and a path delay is then measured. Over a link whose Syncs scatter by more than that, it stays here. |
 | `PTP locked {grandmaster}  delay {d} µs  jitter {j} µs  drift {p} ppm` | Locked. |
 | `PTP grandmaster (this machine) {id}` | This machine is serving time. |
 
@@ -120,8 +120,19 @@ master is taken as lost four of its announce intervals after its last
 Announce, and never sooner than 6 s: 6 s at one Announce a second, 8 s at
 one every 2 s, and longer if its Announces were seen to come further
 apart (the largest of its last four gaps counts; the interval is held to
-AES67's 1 to 16 s). Check cabling and the switch. Over Wi-Fi the
-lock is not dependable at all; see "Wi-Fi" below.
+AES67's 1 to 16 s). The lock is also withdrawn when more than half of
+the last eight Syncs lie over 1 ms from the time given. Check cabling
+and the switch. Over Wi-Fi the lock is not dependable at all; see
+"Wi-Fi" below.
+
+**A lock that was a false one.** Within 16 s of a lock, a Sync 50 ms or
+more off the time just given withdraws it at once:
+
+    PTP: the lock to {grandmaster} was a false one (a Sync {t} off it); no time until relocked
+
+then the clock measures afresh and says `PTP: time stepped by {t}` and
+`PTP: locked to {grandmaster}` when it has the time again. Seen when the
+master's own time moves just after it starts (a device restarting).
 
 **The stream names another clock.** At the start of a `receive`:
 
@@ -334,8 +345,14 @@ waking and says so:
 and if it waits long, `Still holding after {t} s: no PTP master heard
 since the machine slept, and this machine does not serve ({why}).`
 `receive` counts the silence as `the machine slept` and the packets
-missed as `slept`, not lost. This is tested in simulation and with a
-faked sleep; no machine has yet been suspended with it.
+missed as `slept`, not lost. After the wake nothing measured before it
+is used: messages queued over the sleep are discarded, and the lock
+needs eight Syncs measured after it that agree within 1 ms, and a path
+delay measured after them. One Linux laptop has been suspended while
+receiving (19 s): it recovered by itself but not cleanly, PTP claiming a
+lock while its measurements scattered by milliseconds; that is fixed on
+`main`, not yet tried again on the machine. Suspend while sending is not
+yet tested.
 
 For a long run, keep the machine awake, and on mains power if you can:
 waking also restarts what the machine powers over USB (a USB network
