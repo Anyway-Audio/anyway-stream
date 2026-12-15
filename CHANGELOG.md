@@ -4,6 +4,15 @@ What a user of each crate will notice, release by release. The README's
 "Changes" section has the long form, item by item. Versions are alphas:
 any release may break the API, and each break is marked **Breaking**.
 
+## Unreleased
+
+- `receive`: packets that return after the stream stopped (5 s) are counted
+  as `missed while the stream was away` (`ReceiveCounts::sender_away`), not
+  lost; the link-offset advice waits for settled, steady readings; the
+  "firewall drops IGMP" advice is only given for a stream that stops about
+  a minute in. `receive`, `send` and `ptp` hint once at a switch when wired
+  PTP jitter stays above 10 µs for 60 s.
+
 ## `paradiso` 0.1.0-alpha.5 and the crates released with it
 
 Pull requests merged since 0.1.0-alpha.4:

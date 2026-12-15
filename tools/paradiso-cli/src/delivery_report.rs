@@ -119,6 +119,10 @@ pub struct Packets {
     /// ([`ReceiveCounts::away`]), and how long they were.
     pub away: u64,
     pub away_ns: i64,
+    /// Packets missed while the stream was away (sender or network)
+    /// ([`ReceiveCounts::sender_away`]), and how long they were.
+    pub sender_away: u64,
+    pub sender_away_ns: i64,
 }
 
 impl Packets {
@@ -133,6 +137,8 @@ impl Packets {
             slept_ns: counts.slept as i64 * packet_ns,
             away: counts.away,
             away_ns: counts.away as i64 * packet_ns,
+            sender_away: counts.sender_away,
+            sender_away_ns: counts.sender_away as i64 * packet_ns,
         }
     }
 
@@ -235,8 +241,15 @@ pub fn interval_text(before: &Totals, after: &Totals, rate: u32) -> String {
             Packets::slept_text(n, a.away_ns.saturating_sub(b.away_ns))
         ),
     };
+    let gone = match a.sender_away.saturating_sub(b.sender_away) {
+        0 => String::new(),
+        n => format!(
+            " missed while the stream was away {}",
+            Packets::slept_text(n, a.sender_away_ns.saturating_sub(b.sender_away_ns))
+        ),
+    };
     text += &format!(
-        " | packets lost {} late {} duplicate {}{slept}{away} | sender restarts {}",
+        " | packets lost {} late {} duplicate {}{slept}{away}{gone} | sender restarts {}",
         a.lost as i64 - b.lost as i64,
         a.late.saturating_sub(b.late),
         a.duplicates.saturating_sub(b.duplicates),
@@ -365,8 +378,15 @@ pub fn summary_text(totals: &Totals, rate: u32) -> String {
         0 => String::new(),
         n => format!(", {n} missed away ({:.1} s)", p.away_ns as f64 / 1e9),
     };
+    let gone = match p.sender_away {
+        0 => String::new(),
+        n => format!(
+            ", {n} missed while the stream was away ({:.1} s)",
+            p.sender_away_ns as f64 / 1e9
+        ),
+    };
     let packets = format!(
-        "packets {} lost, {} late, {} duplicate{slept}{away}; sender {}",
+        "packets {} lost, {} late, {} duplicate{slept}{away}{gone}; sender {}",
         p.lost,
         p.late,
         p.duplicates,
@@ -738,6 +758,29 @@ mod tests {
              restarts."
         );
         assert!(!interval_text(&before, &before, RATE).contains("away"));
+    }
+
+    #[test]
+    fn a_stream_that_was_away_is_said_apart_from_loss() {
+        let before = Totals::default();
+        let after = Totals {
+            played: None,
+            packets: Packets {
+                sender_away: 22_500,
+                sender_away_ns: 22_500_000_000,
+                ..Packets::default()
+            },
+        };
+        let line = interval_text(&before, &after, RATE);
+        assert!(
+            line.contains(
+                "lost 0 late 0 duplicate 0 missed while the stream was away 22500 (22.5 s)"
+            ),
+            "{line}"
+        );
+        assert!(summary_text(&after, RATE)
+            .contains("0 duplicate, 22500 missed while the stream was away (22.5 s); sender"));
+        assert!(!interval_text(&before, &before, RATE).contains("stream was away"));
     }
 
     #[test]
