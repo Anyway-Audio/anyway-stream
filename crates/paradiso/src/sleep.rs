@@ -26,6 +26,14 @@
 //!   except that it also includes any time that the system is suspended".
 //!   Both take the same frequency adjustments (NTP's slewing), so their
 //!   difference changes only when the kernel adds the time a suspend took.
+//!   The local clock itself is `CLOCK_MONOTONIC_RAW` (see
+//!   [`crate::net::LOCAL_CLOCK`]), which no NTP daemon moves and which
+//!   also stops in a suspend; it has no through-sleep twin, so the pair
+//!   is read on `CLOCK_MONOTONIC`, whose slewing cancels in the difference.
+//!   The amount the kernel adds comes from its persistent clock and may be
+//!   off (the wall clock is often a second or more wrong after a wake):
+//!   it serves only to notice the sleep, and to move on a time that is
+//!   served without a master; a follower measures afresh.
 //! - **macOS**: `CLOCK_MONOTONIC_RAW` less `CLOCK_UPTIME_RAW`. Apple's
 //!   documentation of `mach_continuous_time`: "a clock that increments
 //!   monotonically in tick units ..., including while the system is

@@ -3150,4 +3150,366 @@ pub(crate) mod tests {
         follower.handle_message(&sync, 99_000 + EARLY_FOLLOW_UP_NS + 1);
         assert_eq!(follower.status().sync_count, 1);
     }
+
+    /// The follower against a machine whose system clock an NTP daemon
+    /// corrects (slews, steps), and which sleeps: the clocks are faked as
+    /// the kernel keeps them, and read through what the library reads them
+    /// with ([`crate::net::LOCAL_CLOCK`], [`crate::net::wall_stamp_to_local`]),
+    /// so these tests judge that choice of clock. Linux only: the clocks are
+    /// Linux's.
+    #[cfg(target_os = "linux")]
+    mod system_clock_corrections {
+        use super::*;
+        use crate::net::{self, ClockReading};
+        use crate::sleep::SleepWatch;
+
+        /// The kernel's clocks, driven by true time (the master's, which
+        /// runs through a sleep too). The raw clock runs at true rate;
+        /// `CLOCK_MONOTONIC` and the wall clock run `slew` faster (an NTP
+        /// daemon's correction); the wall clock and `CLOCK_BOOTTIME` are
+        /// offsets from `CLOCK_MONOTONIC`.
+        struct Kernel {
+            true_ns: i64,
+            raw: f64,
+            monotonic: f64,
+            wall_offset: i64,
+            boot_offset: i64,
+            slew: f64,
+        }
+
+        /// A Sync every 125 ms of true time.
+        const TICK_NS: i64 = 125_000_000;
+        /// A datagram is read this long after the kernel stamped it.
+        const READ_DELAY_NS: i64 = 50_000;
+
+        impl Kernel {
+            fn new() -> Self {
+                Kernel {
+                    true_ns: 0,
+                    raw: 4_000_000_000.0,
+                    monotonic: 4_000_000_000.0,
+                    wall_offset: 1_797_000_000_000_000_000,
+                    boot_offset: 0,
+                    slew: 0.0,
+                }
+            }
+
+            fn advance(&mut self, ns: i64) {
+                self.true_ns += ns;
+                self.raw += ns as f64;
+                self.monotonic += ns as f64 * (1.0 + self.slew);
+            }
+
+            /// Suspended for `true_ns`; the kernel adds `counted_ns` (from
+            /// its persistent clock, maybe wrong) to the wall clock and to
+            /// `CLOCK_BOOTTIME`. The monotonic clocks stop.
+            fn suspend(&mut self, true_ns: i64, counted_ns: i64) {
+                self.true_ns += true_ns;
+                self.wall_offset += counted_ns;
+                self.boot_offset += counted_ns;
+            }
+
+            fn read(&self, clock: libc::clockid_t) -> i64 {
+                let monotonic = self.monotonic as i64;
+                match clock {
+                    libc::CLOCK_MONOTONIC_RAW => self.raw as i64,
+                    libc::CLOCK_MONOTONIC => monotonic,
+                    libc::CLOCK_REALTIME => monotonic + self.wall_offset,
+                    libc::CLOCK_BOOTTIME => monotonic + self.boot_offset,
+                    _ => unreachable!(),
+                }
+            }
+
+            fn local(&self) -> i64 {
+                self.read(net::LOCAL_CLOCK)
+            }
+
+            fn slept(&self) -> i64 {
+                self.read(libc::CLOCK_BOOTTIME) - self.read(libc::CLOCK_MONOTONIC)
+            }
+
+            /// As `net::read_clocks`, 30 ns a read.
+            fn reading(&mut self) -> ClockReading {
+                let local_before_ns = self.local();
+                self.advance(30);
+                let wall_ns = self.read(libc::CLOCK_REALTIME);
+                self.advance(30);
+                ClockReading {
+                    local_before_ns,
+                    wall_ns,
+                    local_after_ns: self.local(),
+                }
+            }
+
+            /// A datagram arriving now, read [`READ_DELAY_NS`] later: its
+            /// arrival time as `net::recv_timestamped` gives it.
+            fn receive(&mut self) -> i64 {
+                let stamp = self.read(libc::CLOCK_REALTIME);
+                self.advance(READ_DELAY_NS);
+                let reading = self.reading();
+                net::wall_stamp_to_local(stamp, &reading).unwrap_or(reading.local_after_ns)
+            }
+
+            /// PTP time now, by the master.
+            fn ptp(&self) -> i64 {
+                PTP_START + self.true_ns
+            }
+        }
+
+        /// A master on a symmetric link of [`DELAY_NS`], two-step.
+        struct Master {
+            network: Network,
+        }
+
+        impl Master {
+            fn new() -> Self {
+                Master {
+                    network: Network::new(port(1)),
+                }
+            }
+
+            /// One Sync interval of true time, with a delay exchange when
+            /// one is due.
+            fn tick(&mut self, kernel: &mut Kernel, follower: &mut Follower) {
+                let start = kernel.true_ns;
+                let network = &mut self.network;
+                if network.sequence.is_multiple_of(8) {
+                    let now = kernel.local();
+                    network.send_announce(follower, now);
+                }
+                network.sequence = network.sequence.wrapping_add(1);
+                let origin = kernel.ptp();
+                kernel.advance(DELAY_NS);
+                let arrival = kernel.receive();
+                let sync = ptp::write(
+                    &network.header(ptp::SYNC, network.sequence),
+                    &Message::Sync { origin_ns: 0 },
+                )
+                .unwrap();
+                let follow_up = ptp::write(
+                    &network.header(ptp::FOLLOW_UP, network.sequence),
+                    &Message::FollowUp {
+                        precise_origin_ns: origin,
+                    },
+                )
+                .unwrap();
+                follower.handle_message(&sync, arrival);
+                follower.handle_message(&follow_up, arrival + 1_000);
+
+                if let Some((request, sequence)) = follower.poll_delay_req(kernel.local()) {
+                    let (request_header, _) = ptp::parse(&request).unwrap();
+                    // Sent within a 20 µs call, timed at its middle.
+                    let before = kernel.local();
+                    kernel.advance(10_000);
+                    let departed = kernel.ptp();
+                    kernel.advance(10_000);
+                    let after = kernel.local();
+                    follower.delay_req_sent(sequence, (before + after) / 2);
+                    kernel.advance(DELAY_NS);
+                    let mut header = network.header(ptp::DELAY_RESP, sequence);
+                    header.log_interval = 0;
+                    let response = ptp::write(
+                        &header,
+                        &Message::DelayResp {
+                            receive_ns: departed + DELAY_NS,
+                            requesting: request_header.source,
+                        },
+                    )
+                    .unwrap();
+                    kernel.advance(DELAY_NS);
+                    let arrival = kernel.receive();
+                    follower.handle_message(&response, arrival);
+                }
+                kernel.advance(start + TICK_NS - kernel.true_ns);
+            }
+        }
+
+        /// The model's error now, in nanoseconds.
+        fn error_ns(kernel: &Kernel, follower: &Follower) -> i64 {
+            follower.clock().unwrap().ptp_ns(kernel.local()) - kernel.ptp()
+        }
+
+        /// Locked over 10 s of a quiet system clock; gives the error then.
+        fn locked(kernel: &mut Kernel, master: &mut Master, follower: &mut Follower) -> i64 {
+            for _ in 0..80 {
+                master.tick(kernel, follower);
+            }
+            assert!(follower.locked());
+            error_ns(kernel, follower)
+        }
+
+        /// An NTP daemon slews the system clock at 80,000 ppm (chrony's
+        /// default limit is 83,333) for 15 s, then stops: the time given
+        /// moves by no more than a few microseconds, and the lock holds.
+        /// On `CLOCK_MONOTONIC` (slewed with the wall clock) the model is
+        /// 1.2 s off by the end, and the lock is lost.
+        #[test]
+        fn a_slew_of_the_system_clock_does_not_move_the_time_given() {
+            let mut kernel = Kernel::new();
+            let mut master = Master::new();
+            let mut follower = Follower::new(0, port(9));
+            let before = locked(&mut kernel, &mut master, &mut follower);
+            assert!(before.abs() < 1_000, "error {before} ns before the slew");
+
+            let mut worst = 0i64;
+            for second in 0..25 {
+                kernel.slew = if second < 15 { 80_000e-6 } else { 0.0 };
+                for _ in 0..8 {
+                    master.tick(&mut kernel, &mut follower);
+                    assert!(follower.locked(), "unlocked {second} s into the slew");
+                    assert_eq!(follower.take_failed_lock(), None);
+                    let moved = error_ns(&kernel, &follower) - before;
+                    worst = worst.max(moved.abs());
+                }
+            }
+            // The stamps' ages (50 µs) are measured on the slewed wall
+            // clock: 8 % of them, 4 µs.
+            assert!(worst < 10_000, "moved {worst} ns");
+        }
+
+        /// The system clock is stepped by 1.3 s, forward then back, while
+        /// locked: nothing moves.
+        #[test]
+        fn a_step_of_the_system_clock_does_nothing() {
+            let mut kernel = Kernel::new();
+            let mut master = Master::new();
+            let mut follower = Follower::new(0, port(9));
+            let before = locked(&mut kernel, &mut master, &mut follower);
+            let mut worst = 0i64;
+            for step in [1_300_000_000i64, -1_300_000_000] {
+                kernel.wall_offset += step;
+                for _ in 0..40 {
+                    master.tick(&mut kernel, &mut follower);
+                    assert!(follower.locked());
+                    assert_eq!(follower.take_failed_lock(), None);
+                    worst = worst.max((error_ns(&kernel, &follower) - before).abs());
+                }
+            }
+            assert!(worst < 1_000, "moved {worst} ns");
+        }
+
+        /// A step that falls between a Sync's stamp and its reading: the
+        /// stamp's age is out of bounds, so the read time is used, and
+        /// that one Sync is late by the read delay only.
+        #[test]
+        fn a_stamp_across_a_step_falls_back_to_the_read_time() {
+            let mut kernel = Kernel::new();
+            let stamp = kernel.read(libc::CLOCK_REALTIME);
+            kernel.advance(READ_DELAY_NS);
+            for step in [1_300_000_000i64, -100_000] {
+                kernel.wall_offset += step;
+                let reading = kernel.reading();
+                assert_eq!(net::wall_stamp_to_local(stamp, &reading), None);
+                kernel.wall_offset -= step;
+            }
+            let reading = kernel.reading();
+            let arrival = net::wall_stamp_to_local(stamp, &reading).unwrap();
+            assert!((reading.local_ns() - arrival - READ_DELAY_NS).abs() < 1_000);
+        }
+
+        /// The thread is preempted between the reads of the first bracket
+        /// (1 ms wide): a second is taken, and its narrow middle is used.
+        #[test]
+        fn a_wide_clock_reading_is_taken_again() {
+            let mut kernel = Kernel::new();
+            let mut tries = 0;
+            let reading = net::narrowest_reading(|| {
+                tries += 1;
+                let before = kernel.local();
+                kernel.advance(if tries == 1 { 1_000_000 } else { 30 });
+                let wall_ns = kernel.read(libc::CLOCK_REALTIME);
+                kernel.advance(30);
+                net::ClockReading {
+                    local_before_ns: before,
+                    wall_ns,
+                    local_after_ns: kernel.local(),
+                }
+            });
+            assert_eq!(tries, 2);
+            assert!(reading.local_after_ns - reading.local_before_ns <= 60);
+            let wall_at = reading.wall_ns - kernel.wall_offset;
+            assert!((reading.local_ns() - wall_at).abs() <= 30);
+        }
+
+        /// The system times a nap on `CLOCK_MONOTONIC`; slewed at
+        /// -80,000 ppm, a nap runs 8.7 % long on the local clock. Waits of
+        /// a packet and of 10 ms wake at most 5 µs late; slept whole they
+        /// would be some 40 µs and 870 µs late.
+        #[test]
+        fn a_slewed_nap_does_not_overrun_the_deadline() {
+            for (wait, longest) in [(970_000, Some(490_000)), (10_000_000, None)] {
+                let kernel = std::cell::RefCell::new(Kernel::new());
+                kernel.borrow_mut().slew = -80_000e-6;
+                let deadline = kernel.borrow().local() + wait;
+                let mut naps = 0;
+                net::sleep_in_naps(
+                    deadline,
+                    longest,
+                    true,
+                    || kernel.borrow().local(),
+                    |ns| {
+                        naps += 1;
+                        let mut kernel = kernel.borrow_mut();
+                        // `ns` on the slewed clock, in true (raw) time.
+                        let raw = (ns as f64 / (1.0 + kernel.slew)) as i64;
+                        kernel.advance(raw);
+                    },
+                );
+                let late = kernel.borrow().local() - deadline;
+                assert!((0..5_000).contains(&late), "{late} ns late");
+                assert!(naps < 40, "{naps} naps");
+            }
+        }
+
+        /// After a sleep of 27.6 s, which the kernel counted 1.29 s long
+        /// (so the wall clock is that wrong), an NTP daemon notices 5 s
+        /// after the wake and slews the wall clock back at 83,333 ppm (for
+        /// about 15.5 s): the first lock after the wake is right, and is
+        /// not withdrawn.
+        #[test]
+        fn after_a_sleep_the_system_clock_correction_does_not_spoil_the_lock() {
+            let mut kernel = Kernel::new();
+            let mut master = Master::new();
+            let mut follower = Follower::new(0, port(9));
+            let mut watch = SleepWatch::new();
+            assert_eq!(watch.observe(kernel.slept()), None);
+            locked(&mut kernel, &mut master, &mut follower);
+
+            const SLEPT: i64 = 27_598_000_000;
+            const WRONG: i64 = 1_289_474_000;
+            kernel.suspend(SLEPT, SLEPT + WRONG);
+            let slept = watch.observe(kernel.slept()).expect("a sleep is seen");
+            assert_eq!(slept, SLEPT + WRONG);
+            follower.resumed(kernel.local());
+
+            let mut corrected = 0i64;
+            let mut first_lock = None;
+            for tick in 0..8 * 40 {
+                let woken_s = tick / 8;
+                // Slewed back until the 1.29 s is gone.
+                kernel.slew = if woken_s >= 5 && corrected < WRONG {
+                    -83_333e-6
+                } else {
+                    0.0
+                };
+                let wall_before = kernel.read(libc::CLOCK_REALTIME) - kernel.true_ns;
+                master.tick(&mut kernel, &mut follower);
+                corrected += wall_before - (kernel.read(libc::CLOCK_REALTIME) - kernel.true_ns);
+                assert_eq!(follower.take_failed_lock(), None, "at tick {tick}");
+                if follower.locked() {
+                    let error = error_ns(&kernel, &follower);
+                    first_lock.get_or_insert((tick, error));
+                    assert!(error.abs() < 100_000, "error {error} ns at tick {tick}");
+                } else {
+                    assert!(first_lock.is_none(), "lock withdrawn at tick {tick}");
+                }
+            }
+            let (tick, error) = first_lock.expect("locked again after the wake");
+            assert!(tick < 8 * 5, "first lock at tick {tick}, error {error} ns");
+            assert!(
+                corrected >= WRONG,
+                "the daemon's correction ran: {corrected}"
+            );
+        }
+    }
 }

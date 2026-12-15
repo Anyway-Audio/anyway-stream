@@ -372,6 +372,14 @@ receiving (19 s): it recovered by itself but not cleanly, PTP claiming a
 lock while its measurements scattered by milliseconds; that is fixed on
 `main`, not yet tried again on the machine. Suspend while sending is not
 yet tested.
+After a wake the system clock is often a second or more wrong, and an NTP
+daemon (chrony, `journalctl -u chronyd`: `System clock wrong by ...`)
+then slews it, by default at up to 8 % for some 15 s. On Linux
+Paradiso times by `CLOCK_MONOTONIC_RAW`, which no NTP daemon moves, so
+that correction does not move PTP's time (fixed on `main`, not yet tried
+on hardware; up to 0.1.0-alpha.5 it timed by `CLOCK_MONOTONIC`, slewed
+with the system clock, and a lock was withdrawn and took some 15 s to
+settle after such a wake).
 
 For a long run, keep the machine awake, and on mains power if you can:
 waking also restarts what the machine powers over USB (a USB network
