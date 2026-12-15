@@ -34,6 +34,23 @@ On 2026-12-15, state machine kinds only:
 
 ### Fixed on `main`, not yet confirmed on hardware
 
+- On Linux the local clock (`net::local_now_ns`, `net::LOCAL_CLOCK`) is
+  now `CLOCK_MONOTONIC_RAW`, which an NTP daemon neither steps nor slews;
+  it was `CLOCK_MONOTONIC`, which is slewed with the system clock. When
+  chrony corrected the system clock (after a wake it is often a second or
+  more wrong, removed at up to 83,333 ppm), the PTP model fitted on that
+  clock moved by up to 8 % of the elapsed time: on a laptop, a lock 3 s
+  after a wake was called false 4 s later, and a send held and showed
+  "locking" for 18 s. Kernel receive stamps (wall clock) are brought to
+  the raw clock by their age, against the wall clock read between two
+  readings of the raw clock (`net::read_clocks`,
+  `net::wall_stamp_to_local`); the error is what the wall clock was
+  slewed by within that age (8 % of it at most, normally parts per
+  million). Sleep is still noticed by `CLOCK_BOOTTIME` against
+  `CLOCK_MONOTONIC`. **Breaking** for a Linux card that shares the
+  library's clock: it is `CLOCK_MONOTONIC_RAW` now, and times on
+  `CLOCK_MONOTONIC` (a PipeWire driver's) must be brought over. macOS
+  is unchanged (`CLOCK_UPTIME_RAW`, not adjusted by NTP).
 - PTP no longer claims a lock its measurements do not support. Lock is
   claimed when 6 of the last 8 Syncs lie within the lock bound of one
   another, with a path delay measured after them. The bound is 1 ms for

@@ -97,7 +97,7 @@ fn mono_ns() -> i64 {
             tv_nsec: 0,
         };
         // SAFETY: writes one timespec; this clock always exists on Linux.
-        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) };
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut time) };
         time.tv_sec * SECOND + time.tv_nsec
     }
     #[cfg(not(target_os = "linux"))]

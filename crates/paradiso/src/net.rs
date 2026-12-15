@@ -32,24 +32,103 @@ pub fn local_now_ns() -> i64 {
     time.tv_sec * 1_000_000_000 + time.tv_nsec
 }
 
+/// The clock [`local_now_ns`] reads on Linux: `CLOCK_MONOTONIC_RAW`.
+///
+/// clock_gettime(2): it is "not subject to NTP adjustments or the
+/// incremental adjustments performed by adjtime(3)", and, like
+/// `CLOCK_MONOTONIC`, it does not count time the system is suspended.
+/// `CLOCK_MONOTONIC` is slewed with the wall clock: chrony removes a wrong
+/// time at up to 83,333 ppm by default (8 % of the time it takes), so a
+/// PTP model fitted on it moves by that much while a correction runs, as
+/// after a wake, when the wall clock is often a second or more off. A
+/// model on this clock does not move: only the crystal's own drift is
+/// left, which the fit follows.
+#[cfg(target_os = "linux")]
+pub const LOCAL_CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC_RAW;
+
 /// This machine's monotonic clock, in nanoseconds. Only differences mean
-/// anything. On Linux it is `CLOCK_MONOTONIC` as the system reads it, so
-/// that another program, or a sound card's driver, that reads that clock
-/// shares Paradiso's: it stops while the machine sleeps (see
-/// [`crate::sleep`]) and is slewed by NTP as `CLOCK_MONOTONIC` is. The
+/// anything. On Linux it is [`LOCAL_CLOCK`], `CLOCK_MONOTONIC_RAW` as the
+/// system reads it, with no offset: it stops while the machine sleeps
+/// (see [`crate::sleep`]) and is neither stepped nor slewed by an NTP
+/// daemon. Another program, or a sound card's driver, on
+/// `CLOCK_MONOTONIC` (a PipeWire driver's `spa_io_clock.nsec`) must bring
+/// its times over: the two differ by an offset that a slew changes. The
 /// kernel's receive stamps (`SO_TIMESTAMPNS`) are on the wall clock and
-/// are brought to it by their age (see [`recv_timestamped`]).
+/// are brought to it by their age (see [`wall_stamp_to_local`]).
+#[cfg(target_os = "linux")]
+pub fn local_now_ns() -> i64 {
+    read_clock(LOCAL_CLOCK)
+}
+
+/// One reading of a clock of `clock_gettime`, in nanoseconds.
 #[cfg(target_os = "linux")]
 // The fields are 32 bits wide on some targets (32-bit Linux).
 #[allow(clippy::unnecessary_cast)]
-pub fn local_now_ns() -> i64 {
+fn read_clock(clock: libc::clockid_t) -> i64 {
     let mut time = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    // SAFETY: writes one timespec; this clock always exists on Linux.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) };
+    // SAFETY: writes one timespec; the clocks read here (MONOTONIC_RAW,
+    // REALTIME) exist on every supported Linux (2.6.28 on).
+    unsafe { libc::clock_gettime(clock, &mut time) };
     (time.tv_sec as i64) * 1_000_000_000 + time.tv_nsec as i64
+}
+
+/// The local clock and the wall clock read together, as a datagram is
+/// read: the wall clock between two readings of the local one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClockReading {
+    /// The local clock, before the wall clock was read.
+    pub local_before_ns: i64,
+    /// The wall clock (`CLOCK_REALTIME`), in nanoseconds since 1970.
+    pub wall_ns: i64,
+    /// The local clock, after the wall clock was read.
+    pub local_after_ns: i64,
+}
+
+impl ClockReading {
+    /// The local time the wall clock was read at: the bracket's middle.
+    pub fn local_ns(&self) -> i64 {
+        self.local_before_ns + (self.local_after_ns - self.local_before_ns) / 2
+    }
+}
+
+/// Reads the local clock, the wall clock and the local clock again.
+#[cfg(target_os = "linux")]
+pub fn read_clocks() -> ClockReading {
+    let local_before_ns = local_now_ns();
+    let wall_ns = read_clock(libc::CLOCK_REALTIME);
+    let local_after_ns = local_now_ns();
+    ClockReading {
+        local_before_ns,
+        wall_ns,
+        local_after_ns,
+    }
+}
+
+/// A receive stamp older than this on the wall clock, or from its future,
+/// is not believed: the wall clock was stepped between the stamp and its
+/// reading, or the stamp is not an arrival time.
+pub const MAX_STAMP_AGE_NS: i64 = 1_000_000_000;
+
+/// Brings a kernel receive stamp on the wall clock (`stamp_wall_ns`) to
+/// the local clock: the stamp's age on the wall clock, taken off the local
+/// time at which the wall clock was read (`reading`). `None` when that age
+/// is negative or [`MAX_STAMP_AGE_NS`] or more (see there).
+///
+/// The error is the change of (wall clock less local clock) over the
+/// stamp's age: what an NTP daemon slewed or stepped the wall clock by in
+/// that time. Under a slew at chrony's limit (83,333 ppm) it is 8 % of the
+/// age, 8 µs for a datagram read 100 µs after it arrived; with no
+/// correction running, parts per million of it. A step inside the age
+/// either puts the age out of bounds (`None`; the read time is used) or
+/// misplaces that one arrival by the step.
+pub fn wall_stamp_to_local(stamp_wall_ns: i64, reading: &ClockReading) -> Option<i64> {
+    let age = reading.wall_ns.checked_sub(stamp_wall_ns)?;
+    (0..MAX_STAMP_AGE_NS)
+        .contains(&age)
+        .then(|| reading.local_ns() - age)
 }
 
 /// This machine's monotonic clock, in nanoseconds since first use: on
@@ -802,6 +881,19 @@ mod stamps {
 
     #[cfg(target_os = "macos")]
     mod platform {
+        use crate::net::ClockReading;
+
+        /// The local clock; the kernel's stamps are on it already, so the
+        /// wall clock is not read.
+        pub fn now() -> ClockReading {
+            let local = crate::net::local_now_ns();
+            ClockReading {
+                local_before_ns: local,
+                wall_ns: 0,
+                local_after_ns: local,
+            }
+        }
+
         /// Not in the `libc` crate: a `u64` of `mach_absolute_time` ticks.
         const SCM_TIMESTAMP_MONOTONIC: libc::c_int = 0x04;
         pub const OPTION: libc::c_int = libc::SO_TIMESTAMP_MONOTONIC;
@@ -834,7 +926,7 @@ mod stamps {
             level: libc::c_int,
             kind: libc::c_int,
             data: *const u8,
-            _now_ns: i64,
+            _now: &ClockReading,
         ) -> Option<i64> {
             if level != libc::SOL_SOCKET || kind != SCM_TIMESTAMP_MONOTONIC {
                 return None;
@@ -848,11 +940,33 @@ mod stamps {
 
     #[cfg(not(target_os = "macos"))]
     mod platform {
+        use crate::net::{wall_stamp_to_local, ClockReading};
+
         pub const OPTION: libc::c_int = libc::SO_TIMESTAMPNS;
+
+        /// The local clock, with the wall clock read beside it.
+        pub fn now() -> ClockReading {
+            #[cfg(target_os = "linux")]
+            {
+                crate::net::read_clocks()
+            }
+            // Other systems with this option: no seam to the wall clock
+            // here, so stamps are not used (see `decode`).
+            #[cfg(not(target_os = "linux"))]
+            {
+                let local = crate::net::local_now_ns();
+                ClockReading {
+                    local_before_ns: local,
+                    wall_ns: i64::MIN,
+                    local_after_ns: local,
+                }
+            }
+        }
 
         /// The arrival time a control message carries, on the local clock.
         /// The kernel stamps with the wall clock, so the stamp's age on
-        /// that clock is taken off the local clock's reading.
+        /// that clock is taken off the local clock's reading (see
+        /// [`wall_stamp_to_local`]).
         ///
         /// # Safety
         /// `data` must point at the payload of a control message of the
@@ -861,22 +975,18 @@ mod stamps {
             level: libc::c_int,
             kind: libc::c_int,
             data: *const u8,
-            now_ns: i64,
+            now: &ClockReading,
         ) -> Option<i64> {
             if level != libc::SOL_SOCKET || kind != libc::SCM_TIMESTAMPNS {
                 return None;
             }
             let stamp = std::ptr::read_unaligned(data as *const libc::timespec);
-            let mut wall = libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
-            libc::clock_gettime(libc::CLOCK_REALTIME, &mut wall);
             // The fields are narrower than 64 bits on 32-bit systems.
             #[allow(clippy::unnecessary_cast)]
-            let age = (wall.tv_sec as i64 - stamp.tv_sec as i64) * 1_000_000_000
-                + (wall.tv_nsec as i64 - stamp.tv_nsec as i64);
-            Some(now_ns - age)
+            let stamp_ns = (stamp.tv_sec as i64)
+                .checked_mul(1_000_000_000)?
+                .checked_add(stamp.tv_nsec as i64)?;
+            wall_stamp_to_local(stamp_ns, now)
         }
     }
 
@@ -1005,7 +1115,11 @@ mod stamps {
         if length < 0 {
             return Err(io::Error::last_os_error());
         }
-        let now = local_now_ns();
+        // Read once, before the control messages: on Linux the wall clock
+        // between two readings of the local one, so that a stamp's age is
+        // taken off the local time the wall clock was read at.
+        let reading = platform::now();
+        let now = reading.local_after_ns;
 
         let mut stamp = None;
         let mut destination = None;
@@ -1021,7 +1135,7 @@ mod stamps {
                     let info = std::ptr::read_unaligned(data as *const libc::in_pktinfo);
                     destination = Some(Ipv4Addr::from(u32::from_be(info.ipi_addr.s_addr)));
                 }
-                stamp = stamp.or(platform::decode(level, kind, data, now));
+                stamp = stamp.or(platform::decode(level, kind, data, &reading));
                 header = libc::CMSG_NXTHDR(&message, header);
             }
         }
@@ -1094,9 +1208,10 @@ mod tests {
     use super::*;
     use std::net::{Ipv4Addr, SocketAddrV4};
 
-    /// On Linux the local clock is CLOCK_MONOTONIC as the system reads it
-    /// (a ruling for the card bridge, whose card shares it), not a clock
-    /// counted from the process's first use of it.
+    /// On Linux the local clock is CLOCK_MONOTONIC_RAW as the system reads
+    /// it (one a card's driver can read too), not a clock counted from the
+    /// process's first use of it, and not CLOCK_MONOTONIC, which an NTP
+    /// daemon slews.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_local_clock_on_linux_is_the_raw_monotonic_reading() {
@@ -1106,7 +1221,7 @@ mod tests {
                 tv_nsec: 0,
             };
             // SAFETY: writes one timespec.
-            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) };
+            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut time) };
             time.tv_sec * 1_000_000_000 + time.tv_nsec
         };
         let before = raw();
