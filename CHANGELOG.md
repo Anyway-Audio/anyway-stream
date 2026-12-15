@@ -11,7 +11,8 @@ any release may break the API, and each break is marked **Breaking**.
   lost; the link-offset advice waits for settled, steady readings; the
   "firewall drops IGMP" advice is only given for a stream that stops about
   a minute in. `receive`, `send` and `ptp` hint once at a switch when wired
-  PTP jitter stays above 10 µs for 60 s.
+  PTP jitter stays above 10 µs for 60 s (Linux only; it names the switch or
+  this machine's adapter).
 - `paradiso card` (macOS): `input frames missing` in the status line counts
   from when the command took the card, not from when the plug-in started:
   frames another program left on the plug-in's counter no longer show as

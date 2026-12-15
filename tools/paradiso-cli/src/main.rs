@@ -908,10 +908,14 @@ struct JitterHint {
 
 impl JitterHint {
     /// Takes one second of PTP: the follower's jitter if this machine is
-    /// locked to a master, and the link kind.
-    fn second(&mut self, jitter_ns: Option<f64>, link: LinkKind) -> Option<String> {
+    /// locked to a master, the link kind, and whether the platform is one
+    /// the hint is given on (Linux only: on a Mac with a USB adapter 14 to
+    /// 77 µs is normal on a correct switch).
+    fn second(&mut self, jitter_ns: Option<f64>, link: LinkKind, linux: bool) -> Option<String> {
         match jitter_ns {
-            Some(jitter) if link == LinkKind::Wired && jitter > JITTER_HINT_NS => self.high_s += 1,
+            Some(jitter) if linux && link == LinkKind::Wired && jitter > JITTER_HINT_NS => {
+                self.high_s += 1
+            }
             _ => self.high_s = 0,
         }
         if self.told || self.high_s < JITTER_HINT_AFTER_S {
@@ -920,9 +924,9 @@ impl JitterHint {
         self.told = true;
         Some(format!(
             "PTP jitter has stayed above {:.0} µs for {JITTER_HINT_AFTER_S} s on a wired link. \
-             That often means a switch is delaying PTP messages, and other devices may then \
-             disagree with this machine about the time. Look for an AES67 or PTP profile on the \
-             switch (or a setting for PTP or audio-over-IP traffic) and turn it on; see \
+             Either a switch is delaying PTP messages (look for an AES67 or pro-AV profile on a \
+             managed switch), or this machine's own network adapter is (USB adapters often \
+             do); other devices may then disagree with this machine about the time. See \
              docs/TROUBLESHOOTING.md, \"Crunchy or stuttering audio at a Dante device playing \
              our stream\".",
             JITTER_HINT_NS / 1e3
@@ -937,7 +941,11 @@ impl JitterHint {
             self.master = master;
             self.high_s = 0;
         }
-        self.second(following.then_some(status.follower.jitter_ns), link)
+        self.second(
+            following.then_some(status.follower.jitter_ns),
+            link,
+            cfg!(target_os = "linux"),
+        )
     }
 }
 
@@ -2718,25 +2726,33 @@ mod tests {
         let mut hint = JitterHint::default();
         let high = Some(15_000.0);
         for _ in 0..JITTER_HINT_AFTER_S - 1 {
-            assert!(hint.second(high, LinkKind::Wired).is_none());
+            assert!(hint.second(high, LinkKind::Wired, true).is_none());
         }
-        let line = hint.second(high, LinkKind::Wired).unwrap();
-        assert!(line.contains("switch") && line.contains("AES67"), "{line}");
+        let line = hint.second(high, LinkKind::Wired, true).unwrap();
+        assert!(
+            line.contains("switch") && line.contains("AES67") && line.contains("adapter"),
+            "{line}"
+        );
         assert!(line.contains("docs/TROUBLESHOOTING.md"), "{line}");
         // Once per run.
-        assert!(hint.second(high, LinkKind::Wired).is_none());
+        assert!(hint.second(high, LinkKind::Wired, true).is_none());
         // A dip below the threshold restarts the count; Wi-Fi and an
         // unlocked clock never count.
         let mut hint = JitterHint::default();
         for _ in 0..JITTER_HINT_AFTER_S - 1 {
-            hint.second(high, LinkKind::Wired);
+            hint.second(high, LinkKind::Wired, true);
         }
-        assert!(hint.second(Some(3_000.0), LinkKind::Wired).is_none());
-        assert!(hint.second(high, LinkKind::Wired).is_none());
+        assert!(hint.second(Some(3_000.0), LinkKind::Wired, true).is_none());
+        assert!(hint.second(high, LinkKind::Wired, true).is_none());
+        // Never off Linux.
         let mut hint = JitterHint::default();
         for _ in 0..JITTER_HINT_AFTER_S * 2 {
-            assert!(hint.second(high, LinkKind::Wireless).is_none());
-            assert!(hint.second(None, LinkKind::Wired).is_none());
+            assert!(hint.second(high, LinkKind::Wired, false).is_none());
+        }
+        let mut hint = JitterHint::default();
+        for _ in 0..JITTER_HINT_AFTER_S * 2 {
+            assert!(hint.second(high, LinkKind::Wireless, true).is_none());
+            assert!(hint.second(None, LinkKind::Wired, true).is_none());
         }
     }
 
