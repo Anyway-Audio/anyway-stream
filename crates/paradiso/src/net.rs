@@ -94,17 +94,43 @@ impl ClockReading {
     }
 }
 
-/// Reads the local clock, the wall clock and the local clock again.
+/// A bracket of the local clock around the wall clock's reading at most
+/// this wide is taken at once: its middle is then within 10 µs of the
+/// wall clock's reading.
+pub const TIGHT_READING_NS: i64 = 20_000;
+
+/// Takes `read` up to three times, until a bracket is no wider than
+/// [`TIGHT_READING_NS`] (a thread preempted between the reads makes it
+/// wide), and gives the narrowest. No allocation.
+pub fn narrowest_reading(mut read: impl FnMut() -> ClockReading) -> ClockReading {
+    let width = |r: &ClockReading| r.local_after_ns.saturating_sub(r.local_before_ns);
+    let mut best = read();
+    for _ in 1..3 {
+        if width(&best) <= TIGHT_READING_NS {
+            break;
+        }
+        let next = read();
+        if width(&next) < width(&best) {
+            best = next;
+        }
+    }
+    best
+}
+
+/// Reads the local clock, the wall clock and the local clock again, the
+/// narrowest of up to three tries (see [`narrowest_reading`]).
 #[cfg(target_os = "linux")]
 pub fn read_clocks() -> ClockReading {
-    let local_before_ns = local_now_ns();
-    let wall_ns = read_clock(libc::CLOCK_REALTIME);
-    let local_after_ns = local_now_ns();
-    ClockReading {
-        local_before_ns,
-        wall_ns,
-        local_after_ns,
-    }
+    narrowest_reading(|| {
+        let local_before_ns = local_now_ns();
+        let wall_ns = read_clock(libc::CLOCK_REALTIME);
+        let local_after_ns = local_now_ns();
+        ClockReading {
+            local_before_ns,
+            wall_ns,
+            local_after_ns,
+        }
+    })
 }
 
 /// A receive stamp older than this on the wall clock, or from its future,
@@ -170,7 +196,7 @@ pub fn sleep_until(deadline_ns: i64) {
     use std::sync::OnceLock;
     static LONGEST_NAP: OnceLock<Option<i64>> = OnceLock::new();
     let longest = *LONGEST_NAP.get_or_init(|| longest_nap_ns(sleep_states()));
-    sleep_in_naps(deadline_ns, longest, local_now_ns, |ns| {
+    sleep_in_naps(deadline_ns, longest, SHORTEN_NAPS, local_now_ns, |ns| {
         // Windows: one high-resolution waitable timer per thread.
         #[cfg(windows)]
         crate::windows::timer::sleep_ns(ns as u64);
@@ -215,9 +241,17 @@ fn sleep_states() -> Vec<(u64, u64)> {
 
 /// Sleeps until `now` reads `deadline_ns`, no more than `longest_ns` at
 /// a time.
-fn sleep_in_naps(
+///
+/// With `shorten`, a wait of more than [`SHORTEN_ABOVE_NS`] sleeps only
+/// seven eighths of what is left, and looks again: the system times a nap
+/// on a clock an NTP daemon slews (`CLOCK_MONOTONIC` on Linux), up to 8 %
+/// slower than `now`, so a nap of all that is left could overrun by 9 %
+/// of it. The last nap is then at most [`SHORTEN_ABOVE_NS`], late by 9 %
+/// of that (4.5 µs) at worst. It adds a few naps a wait, no spinning.
+pub(crate) fn sleep_in_naps(
     deadline_ns: i64,
     longest_ns: Option<i64>,
+    shorten: bool,
     now: impl Fn() -> i64,
     mut sleep: impl FnMut(i64),
 ) {
@@ -226,9 +260,20 @@ fn sleep_in_naps(
         if left <= 0 {
             return;
         }
-        sleep(longest_ns.map_or(left, |longest| left.min(longest)));
+        let nap = if shorten && left > SHORTEN_ABOVE_NS {
+            left - left / 8
+        } else {
+            left
+        };
+        sleep(longest_ns.map_or(nap, |longest| nap.min(longest)));
     }
 }
+
+/// Whether naps are shortened (see [`sleep_in_naps`]): on Linux, where
+/// the local clock is not the one the system times a sleep by.
+const SHORTEN_NAPS: bool = cfg!(target_os = "linux");
+/// A wait no longer than this is slept whole: 50 µs.
+pub(crate) const SHORTEN_ABOVE_NS: i64 = 50_000;
 
 /// The IPv4 interfaces that are up, without loopback: (name, address).
 ///
@@ -1240,6 +1285,7 @@ mod tests {
         sleep_in_naps(
             clock.get() + wait_ns,
             longest_ns,
+            false,
             || clock.get(),
             |ns| {
                 naps.push(ns);

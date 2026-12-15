@@ -3407,6 +3407,60 @@ pub(crate) mod tests {
             assert!((reading.local_ns() - arrival - READ_DELAY_NS).abs() < 1_000);
         }
 
+        /// The thread is preempted between the reads of the first bracket
+        /// (1 ms wide): a second is taken, and its narrow middle is used.
+        #[test]
+        fn a_wide_clock_reading_is_taken_again() {
+            let mut kernel = Kernel::new();
+            let mut tries = 0;
+            let reading = net::narrowest_reading(|| {
+                tries += 1;
+                let before = kernel.local();
+                kernel.advance(if tries == 1 { 1_000_000 } else { 30 });
+                let wall_ns = kernel.read(libc::CLOCK_REALTIME);
+                kernel.advance(30);
+                net::ClockReading {
+                    local_before_ns: before,
+                    wall_ns,
+                    local_after_ns: kernel.local(),
+                }
+            });
+            assert_eq!(tries, 2);
+            assert!(reading.local_after_ns - reading.local_before_ns <= 60);
+            let wall_at = reading.wall_ns - kernel.wall_offset;
+            assert!((reading.local_ns() - wall_at).abs() <= 30);
+        }
+
+        /// The system times a nap on `CLOCK_MONOTONIC`; slewed at
+        /// -80,000 ppm, a nap runs 8.7 % long on the local clock. Waits of
+        /// a packet and of 10 ms wake at most 5 µs late; slept whole they
+        /// would be some 40 µs and 870 µs late.
+        #[test]
+        fn a_slewed_nap_does_not_overrun_the_deadline() {
+            for (wait, longest) in [(970_000, Some(490_000)), (10_000_000, None)] {
+                let kernel = std::cell::RefCell::new(Kernel::new());
+                kernel.borrow_mut().slew = -80_000e-6;
+                let deadline = kernel.borrow().local() + wait;
+                let mut naps = 0;
+                net::sleep_in_naps(
+                    deadline,
+                    longest,
+                    true,
+                    || kernel.borrow().local(),
+                    |ns| {
+                        naps += 1;
+                        let mut kernel = kernel.borrow_mut();
+                        // `ns` on the slewed clock, in true (raw) time.
+                        let raw = (ns as f64 / (1.0 + kernel.slew)) as i64;
+                        kernel.advance(raw);
+                    },
+                );
+                let late = kernel.borrow().local() - deadline;
+                assert!((0..5_000).contains(&late), "{late} ns late");
+                assert!(naps < 40, "{naps} naps");
+            }
+        }
+
         /// After a sleep of 27.6 s, which the kernel counted 1.29 s long
         /// (so the wall clock is that wrong), an NTP daemon notices 5 s
         /// after the wake and slews the wall clock back at 83,333 ppm (for
