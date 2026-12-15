@@ -17,6 +17,11 @@ any release may break the API, and each break is marked **Breaking**.
   from when the command took the card, not from when the plug-in started:
   frames another program left on the plug-in's counter no longer show as
   this run's (`CardHealth::input_missing` from `MacCard`).
+- `paradiso card` (macOS), for someone who installed the command from
+  crates.io: `card --help`, the "not installed" message and the README say
+  that the plug-in is built and installed from a clone of the repository,
+  with the commands; the "no stream to receive or send" error gives an
+  example.
 
 ### Tested on hardware (Unreleased)
 

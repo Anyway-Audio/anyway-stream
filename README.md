@@ -21,6 +21,17 @@ downloads the crates and the crates.io index. The compile itself takes
 under a minute on a recent machine. The project's own crates are held to exact
 versions, so a later library cannot break an earlier command.
 
+`paradiso card` on macOS also needs the sound card's plug-in, which
+`cargo install` does not provide. It is built and installed from a clone
+of this repository:
+
+    git clone https://github.com/TheChaseFiore/paradiso && cd paradiso
+    macos-driver/build.sh
+    sudo macos-driver/install.sh      # restarts Core Audio: all sound stops for a moment
+
+then, for example, `paradiso card --send "Mac Out@1-2"`. More in
+[macos-driver/docs/sound-card.md](macos-driver/docs/sound-card.md).
+
 ## Platforms
 
 | | The library (`paradiso`, `paradiso-audio`, `paradiso-proto`, `paradiso-dns`) | The command (`paradiso`) | The sound card |

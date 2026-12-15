@@ -242,7 +242,12 @@ impl fmt::Display for MappingError {
                 "\"{text}\" is not NAME@CHANNELS (for example \"Atmos 1-8@1-8\")"
             ),
             MappingError::Toml(message) => write!(f, "the mapping file is not valid: {message}"),
-            MappingError::Empty => write!(f, "the mapping has no stream to receive or send"),
+            MappingError::Empty => write!(
+                f,
+                "the mapping has no stream to receive or send: give at least one, for example \
+                 --send \"Mac Out@1-2\" (the card's outputs 1-2 as a stream) or --receive \
+                 \"NAME@1-2\" (a name from `paradiso discover`), or a mapping file with --file"
+            ),
             MappingError::NoName { kind } => write!(f, "a {kind} has no name"),
             MappingError::BeyondCard {
                 stream,
