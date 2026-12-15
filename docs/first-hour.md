@@ -31,8 +31,8 @@ it names. Where a step has a known problem, a link goes to
    - Fedora: `sudo dnf install gcc alsa-lib-devel`
    - Debian, Ubuntu, Raspberry Pi OS: `sudo apt install build-essential libasound2-dev`
    - macOS: Xcode's command line tools (`xcode-select --install`).
-3. Install the command. Releases so far are alphas, which `cargo install`
-   skips unless you name the version, so name it (the current one is at
+3. Install the command. While the project is in pre-release, the version must be named
+   (`cargo install` skips pre-releases otherwise) (the current one is at
    the top of the [README](../README.md)):
 
        cargo install paradiso-cli@0.1.0-alpha.5
@@ -109,11 +109,10 @@ If the list is empty:
 stream, Paradiso lists them and stops: use more of the name. The audio
 plays on the default sound output.
 
-Once a second it prints a status line. Its layout (this one is built from
-the command's format and our measured figures, not pasted from a run; no
-full line from a real run is in the repository yet):
+Once a second it prints a status line. This one was measured on
+2026-12-15 on a wired Linux laptop receiving a Dante device's stream:
 
-    PTP locked, jitter 2 µs | 1000 pkt/s  lost 0  late 0  reordered 0 | arrival jitter {n} ms | transit 0.90 to 4.12 ms | gaps 0.0 ms | peak {level}
+    PTP locked, jitter 1 µs | 1000 pkt/s  lost 0  late 0  reordered 0 | arrival jitter 0.002 ms | transit 1.02 to 1.06 ms | gaps 0.0 ms | peak silent | packets lost 0 late 0 duplicate 0 | sender restarts 0
 
 How to read it:
 
@@ -125,9 +124,12 @@ How to read it:
 - `late` is packets that came after their time to be played. It should
   stay at 0. If it climbs, the network is delaying audio.
 - `transit` is the range of times packets took from the sender's
-  timestamp to arrival. On our wired test a one-hour run showed 0.90 to
-  4.12 ms. A Dante receiver's default allows 2 ms and drops packets
-  later than that, so a transit that keeps growing is a warning.
+  timestamp to arrival: here 1.02 to 1.06 ms. A Dante receiver's default
+  allows 2 ms and drops packets later than that, so a transit that keeps
+  growing is a warning.
+- `peak` is the loudest sample in the last second. `silent` here because
+  nothing was being played into that device's stream; with audio it shows
+  a level.
 
 Stop with Ctrl-C.
 
