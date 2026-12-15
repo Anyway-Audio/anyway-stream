@@ -15,11 +15,12 @@ use paradiso::receive_session::Why;
 
 use crate::main_thread::Told;
 use crate::rules::{CardClock, SettleWhy, Silence, Stopped};
-use crate::state::{BridgeError, BridgeThread, ClockState, FeedId, FeedState, SendId};
+use crate::state::{BridgeError, BridgeThread, ClockState, FeedId, FeedState, SendId, Waiting};
 use crate::Span;
 
 impl Told {
-    /// [`Told::Silent`].
+    /// [`Told::Silent`]: feature `test-support`,
+    /// outside the crate's stability promise.
     pub fn silent(
         feed: FeedId,
         name: impl Into<String>,
@@ -37,12 +38,14 @@ impl Told {
         }
     }
 
-    /// [`Told::LateLockTooNoisy`].
+    /// [`Told::LateLockTooNoisy`]: feature `test-support`,
+    /// outside the crate's stability promise.
     pub fn late_lock_too_noisy(jitter_ns: f64, kept: CardClock) -> Told {
         Told::LateLockTooNoisy { jitter_ns, kept }
     }
 
-    /// [`Told::TookPtp`].
+    /// [`Told::TookPtp`]: feature `test-support`,
+    /// outside the crate's stability promise.
     pub fn took_ptp(grandmaster: impl Into<String>, has_sends: bool) -> Told {
         let grandmaster = grandmaster.into();
         Told::TookPtp {
@@ -51,12 +54,14 @@ impl Told {
         }
     }
 
-    /// [`Told::SendsOnNoisyLock`].
+    /// [`Told::SendsOnNoisyLock`]: feature `test-support`,
+    /// outside the crate's stability promise.
     pub fn sends_on_noisy_lock(jitter_ns: f64) -> Told {
         Told::SendsOnNoisyLock { jitter_ns }
     }
 
-    /// [`Told::ReopenFailed`].
+    /// [`Told::ReopenFailed`]: feature `test-support`,
+    /// outside the crate's stability promise.
     pub fn reopen_failed(
         send: SendId,
         name: impl Into<String>,
@@ -72,7 +77,8 @@ impl Told {
         }
     }
 
-    /// [`Told::Receiving`].
+    /// [`Told::Receiving`]: feature `test-support`,
+    /// outside the crate's stability promise.
     pub fn receiving(feed: FeedId, stream: StreamInfo, range: Span, as_clock: bool) -> Told {
         Told::Receiving {
             feed,
@@ -82,26 +88,38 @@ impl Told {
         }
     }
 
-    /// [`Told::PacketsAgain`].
+    /// [`Told::PacketsAgain`]: feature `test-support`,
+    /// outside the crate's stability promise.
     pub fn packets_again(feed: FeedId, name: impl Into<String>) -> Told {
         let name = name.into();
         Told::PacketsAgain { feed, name }
     }
 
-    /// [`Told::FollowsStream`].
+    /// [`Told::FollowsStream`]: feature `test-support`,
+    /// outside the crate's stability promise.
     pub fn follows_stream(feed: FeedId, name: impl Into<String>) -> Told {
         let name = name.into();
         Told::FollowsStream { feed, name }
     }
 }
 
+impl Waiting {
+    /// [`Waiting::Withdrawal`]: feature `test-support`,
+    /// outside the crate's stability promise.
+    pub fn withdrawal(of: impl Into<String>) -> Waiting {
+        Waiting::Withdrawal { of: of.into() }
+    }
+}
+
 impl ClockState {
-    /// [`ClockState::Settling`].
+    /// [`ClockState::Settling`]: feature `test-support`,
+    /// outside the crate's stability promise.
     pub fn settling(clock: CardClock, for_ns: i64, why: Option<SettleWhy>) -> ClockState {
         ClockState::Settling { clock, for_ns, why }
     }
 
-    /// [`ClockState::Ptp`].
+    /// [`ClockState::Ptp`]: feature `test-support`,
+    /// outside the crate's stability promise.
     pub fn ptp(grandmaster: impl Into<String>, jitter_ns: f64) -> ClockState {
         let grandmaster = grandmaster.into();
         ClockState::Ptp {
@@ -110,77 +128,126 @@ impl ClockState {
         }
     }
 
-    /// [`ClockState::Stream`].
+    /// [`ClockState::Stream`]: feature `test-support`,
+    /// outside the crate's stability promise.
     pub fn stream(feed: FeedId) -> ClockState {
         ClockState::Stream { feed }
     }
 }
 
 impl FeedState {
-    /// [`FeedState::Receiving`].
+    /// [`FeedState::Receiving`]: feature `test-support`,
+    /// outside the crate's stability promise.
     pub fn receiving(packets: u64, lost: u64, late: u64, peak: f32) -> FeedState {
         FeedState::Receiving {
             packets,
             lost,
             late,
             peak,
+            interface_away: false,
+        }
+    }
+
+    /// [`FeedState::Receiving`] with its interface away: feature
+    /// `test-support`, outside the crate's stability promise.
+    pub fn receiving_away(packets: u64, lost: u64, late: u64, peak: f32) -> FeedState {
+        FeedState::Receiving {
+            packets,
+            lost,
+            late,
+            peak,
+            interface_away: true,
         }
     }
 }
 
 impl SettleWhy {
-    /// [`SettleWhy::Unsteady`].
+    /// [`SettleWhy::Unsteady`]: feature `test-support`,
+    /// outside the crate's stability promise.
     pub fn unsteady(jitter_ns: Option<f64>) -> SettleWhy {
         SettleWhy::Unsteady { jitter_ns }
     }
 }
 
 impl Silence {
-    /// [`Silence::Channels`].
+    /// [`Silence::Rate`]: feature `test-support`,
+    /// outside the crate's stability promise.
+    pub fn rate(rate: u32) -> Silence {
+        Silence::Rate { rate }
+    }
+
+    /// [`Silence::Channels`]: feature `test-support`,
+    /// outside the crate's stability promise.
     pub fn channels(stream: u16, range: u32) -> Silence {
         Silence::Channels { stream, range }
     }
 
-    /// [`Silence::OtherDomain`].
+    /// [`Silence::OtherDomain`]: feature `test-support`,
+    /// outside the crate's stability promise.
     pub fn other_domain(stream: u8, ours: u8) -> Silence {
         Silence::OtherDomain { stream, ours }
     }
 
-    /// [`Silence::OffClock`].
+    /// [`Silence::OffClock`]: feature `test-support`,
+    /// outside the crate's stability promise.
     pub fn off_clock(why: Why) -> Silence {
         Silence::OffClock { why }
     }
 }
 
 impl Stopped {
-    /// [`Stopped::Resized`].
+    /// [`Stopped::Busy`]: feature `test-support`,
+    /// outside the crate's stability promise.
+    pub fn busy(pid: Option<u32>) -> Stopped {
+        Stopped::Busy { pid }
+    }
+
+    /// [`Stopped::Resized`]: feature `test-support`,
+    /// outside the crate's stability promise.
     pub fn resized(now: (usize, usize), needs: (u32, u32)) -> Stopped {
         Stopped::Resized { now, needs }
+    }
+
+    /// [`Stopped::TooWide`]: feature `test-support`,
+    /// outside the crate's stability promise.
+    pub fn too_wide(now: (usize, usize), most: usize) -> Stopped {
+        Stopped::TooWide { now, most }
     }
 }
 
 impl BridgeError {
-    /// [`BridgeError::Owned`].
-    pub fn owned(pid: u32) -> BridgeError {
+    /// [`BridgeError::Owned`]: feature `test-support`,
+    /// outside the crate's stability promise.
+    pub fn owned(pid: Option<u32>) -> BridgeError {
         BridgeError::Owned { pid }
     }
 
-    /// [`BridgeError::ResizeTimedOut`].
+    /// [`BridgeError::ResizeTimedOut`]: feature `test-support`,
+    /// outside the crate's stability promise.
     pub fn resize_timed_out(asked: (u32, u32), grow: bool) -> BridgeError {
         BridgeError::ResizeTimedOut { asked, grow }
     }
 
-    /// [`BridgeError::Stopped`].
+    /// [`BridgeError::TooManyChannels`]: feature `test-support`,
+    /// outside the crate's stability promise.
+    pub fn too_many_channels(asked: usize, most: usize) -> BridgeError {
+        BridgeError::TooManyChannels { asked, most }
+    }
+
+    /// [`BridgeError::Stopped`]: feature `test-support`,
+    /// outside the crate's stability promise.
     pub fn stopped(why: Option<Stopped>, failed: Option<BridgeThread>) -> BridgeError {
         BridgeError::Stopped { why, failed }
     }
 
-    /// [`BridgeError::Full`].
+    /// [`BridgeError::Full`]: feature `test-support`,
+    /// outside the crate's stability promise.
     pub fn full(capacity: usize) -> BridgeError {
         BridgeError::Full { capacity }
     }
 
-    /// [`BridgeError::TooSmall`].
+    /// [`BridgeError::TooSmall`]: feature `test-support`,
+    /// outside the crate's stability promise.
     pub fn too_small(asked: (u32, u32), needs: (u32, u32)) -> BridgeError {
         BridgeError::TooSmall { asked, needs }
     }

@@ -400,6 +400,9 @@ pub struct Receiver {
     /// The machine slept, noticed at this local time, and no packet of the
     /// sender has skipped or started the stream again since.
     asleep: Option<(Unheard, i64)>,
+    /// Whether the next packet is the old count's new sequence reference:
+    /// the first after a sleep or an away was noted.
+    rebase: bool,
     last_arrival: Option<(i64, u32)>,
     stats: ReceiverStats,
     scratch: Vec<f32>,
@@ -420,6 +423,7 @@ impl Receiver {
             stale_run: 0,
             restart_unstored: false,
             asleep: None,
+            rebase: false,
             last_arrival: None,
             stats: ReceiverStats::default(),
             scratch: Vec::new(),
@@ -514,6 +518,12 @@ impl Receiver {
         // Sequence accounting.
         match self.next_sequence {
             None => self.next_sequence = Some(packet.header.sequence.wrapping_add(1)),
+            // After a sleep or the interface away, the gap may be past half
+            // the sequence numbers: the first packet after it is the new
+            // reference, not a reordered one (nor is its gap loss).
+            Some(_) if self.rebase => {
+                self.next_sequence = Some(packet.header.sequence.wrapping_add(1));
+            }
             Some(expected) => {
                 let ahead = packet.header.sequence.wrapping_sub(expected) as i16;
                 if ahead >= 0 {
@@ -527,6 +537,7 @@ impl Receiver {
                 }
             }
         }
+        self.rebase = false;
 
         let held = self.ring.holds(timestamp, frames as u32);
         let slept_before = self.counts.slept + self.counts.away;
@@ -629,6 +640,7 @@ impl Receiver {
     /// buffer). Nor does the gap count as jitter.
     pub fn note_sleep(&mut self, noticed_ns: i64) {
         self.asleep = Some((Unheard::Slept, noticed_ns));
+        self.rebase = true;
         self.last_arrival = None;
     }
 
@@ -638,6 +650,7 @@ impl Receiver {
     /// [`Receiver::note_sleep`], counting the gap in [`ReceiveCounts::away`].
     pub fn note_away(&mut self, noticed_ns: i64) {
         self.asleep = Some((Unheard::Away, noticed_ns));
+        self.rebase = true;
         self.last_arrival = None;
     }
 
@@ -1094,6 +1107,35 @@ mod tests {
         );
         assert_eq!((r.counts().lost, r.counts().slept), (5, 0));
         assert_eq!(r.stats().lost, 5);
+    }
+
+    /// Away 49 s (a Mac's adapter pull): 49,000 packets sent meanwhile,
+    /// more than half the sequence numbers, so the old count would take
+    /// every packet after the return as reordered until the numbers came
+    /// round (16,483 so counted on a Mac). The return starts it afresh.
+    #[test]
+    fn a_long_away_does_not_count_the_packets_after_it_reordered() {
+        let mut r = receiver();
+        push_all(&mut r, &in_order(10, 1000, 5));
+        r.note_away(0);
+        r.note_away(0);
+        let back = 15u16.wrapping_add(49_000);
+        push_all(
+            &mut r,
+            &in_order(back, 1000 + (5 + 49_000) * FRAMES as u32, 100),
+        );
+        let stats = r.stats();
+        assert_eq!((stats.reordered, stats.lost), (0, 0), "{stats:?}");
+        // A later gap is loss again.
+        push_all(
+            &mut r,
+            &in_order(
+                back.wrapping_add(107),
+                1000 + (5 + 49_107) * FRAMES as u32,
+                1,
+            ),
+        );
+        assert_eq!(r.stats().lost, 7);
     }
 
     #[test]

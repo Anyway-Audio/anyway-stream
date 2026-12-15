@@ -59,6 +59,10 @@ const MAX_ROUTES: usize = 16;
 /// it is taken: one frame of a few channels of the 24-bit signal is too
 /// easily met by chance somewhere in MAX_DELAY frames.
 const VERIFY: usize = 16;
+/// The owner's input lead is sampled from two reads (the head, then the
+/// card's frame now); a sample whose reads took longer than this many
+/// frames (0.5 ms) is left out.
+const LEAD_SAMPLE_MAX_FRAMES: f64 = 24.0;
 
 fn mix64(mut z: u64) -> u64 {
     z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -1194,8 +1198,18 @@ unsafe fn run(args: Args) {
             let s = c.status();
             if s.owner.is_some() && s.input_head > 0 {
                 // An owner that writes no input (clock) leaves the head far behind.
-                let lead = s.input_head as f64 - c.frame_now();
-                if lead > -48_000.0 {
+                // The head and the card's frame now are two reads: when this
+                // thread was held between them the head is old by then, and
+                // the difference reads low by as long as it was held (seen
+                // once as -78 frames in a run whose owner never fell under
+                // +75 and whose card missed no frame). Such a sample is
+                // left out: frame now is read again and the two must be
+                // within 0.5 ms of each other.
+                let before = c.frame_now();
+                let s_head = c.status().input_head as f64;
+                let after = c.frame_now();
+                let lead = s_head - after;
+                if lead > -48_000.0 && after - before <= LEAD_SAMPLE_MAX_FRAMES {
                     lead_min = lead_min.min(lead);
                 }
             }

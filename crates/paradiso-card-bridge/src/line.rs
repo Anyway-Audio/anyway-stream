@@ -25,32 +25,87 @@ use paradiso::ring::RingReader;
 /// What the bridge needs of the card: the Mac's card implements it inside
 /// this crate (on `paradiso_card::Card`), tests use a fake.
 ///
-/// Every method is called on the real-time thread (but for
-/// [`CardIo::input_lead`] and [`CardIo::output_lag`], which are read when the
-/// engine is built and again after the card is attached again, off it): an
-/// implementation must not allocate, free, lock, print or make a system
-/// call that may block.
+/// Every method is called on the real-time thread: an implementation must
+/// not allocate, free, lock, print or make a system call that may block.
+/// [`CardIo::input_lead`] and [`CardIo::output_lag`] are also read when the
+/// engine is built and after the card is attached again, off it, and on it
+/// in the pass that finds a new [`CardIo::timing_epoch`]: they must be
+/// plain loads.
+///
+/// **Local time.** Every time given to or asked of a card is on the
+/// library's local clock, [`paradiso::net::local_now_ns`] (the one
+/// `paradiso` item a card implementer needs), in nanoseconds: the clock
+/// that stops while the machine sleeps. On macOS it is Mach's uptime clock
+/// (`CLOCK_UPTIME_RAW`, `mach_absolute_time` in nanoseconds), the clock
+/// the Mac's card is on. On Linux it is `CLOCK_MONOTONIC` as the system
+/// reads it, with no offset, so a card there may read that clock itself,
+/// or hand the library's time to an interface on it (a PipeWire driver's
+/// `spa_io_clock.nsec`) as it is. On any other system it counts from its
+/// first use, and a card takes its times from it.
+///
+/// **Passes.** The engine makes one pass a millisecond, each calling
+/// [`CardIo::tick`] first: on the packet times of the first send when
+/// there are sends, and on the engine's own milliseconds when there are
+/// none. A pass can come late (a stall of the machine), and none come while
+/// the card is attached again ([`Reattach`]: 100 ms a try while it is
+/// unavailable), nor after the bridge stops.
+///
+/// **A card driven by `tick`.** Where `tick` is what runs another system's
+/// graph (a PipeWire driver whose cycles the card starts), it may be the
+/// only thing that does: such a card keeps its own deadline and runs its
+/// graph itself when no tick came for a while (a stall, a reattach), and
+/// should run a cycle that is a whole number of the engine's 48-frame
+/// packets, so that each cycle starts on a pass, not up to a pass late.
+///
+/// **Handles.** A card whose system objects can be made again while the
+/// bridge runs (a node remade for a resize, or after its server restarted)
+/// must not hand this side a raw handle to them without a fence: the
+/// thread that frees one must first be sure this side is not using it
+/// (say, a pointer this side loads and the other thread clears, then waits
+/// for this side to be out of its use of it).
 pub trait CardIo {
     /// (inputs, outputs).
     fn channels(&self) -> (usize, usize);
     /// How far ahead of the card's present frame its inputs must be
-    /// written, in frames.
+    /// written, in frames. A plain load (see [`CardIo::timing_epoch`]).
     fn input_lead(&self) -> u32;
     /// How far behind the card's present frame its outputs are read, in
-    /// frames.
+    /// frames. A plain load (see [`CardIo::timing_epoch`]).
     fn output_lag(&self) -> u32;
-    /// Called once on every tick of the engine, at local time
-    /// `now_local_ns` (the library's local clock), before anything else
-    /// the engine does with the card on that tick, whether or not it has a
-    /// clock, is locked or the card is stale. By default it does nothing.
+    /// Read by the engine once a pass. When it differs from the value the
+    /// engine last read, the engine reads [`CardIo::input_lead`] and
+    /// [`CardIo::output_lag`] again in that pass, on the real-time thread,
+    /// and goes on by them, without settling the card again and without
+    /// attaching it again: its writes go on from where they were (a longer
+    /// lead is written up to in that pass; frames the card took before then
+    /// were not written in time, and are missed, as many as the lead grew;
+    /// a shorter lead writes nothing until the card catches up), its reads
+    /// go back where a longer lag puts them (the sends' packets are then
+    /// cut that much further behind the card), and a feed read at the
+    /// card's least delay follows the new lead. For a card whose timing can
+    /// change while it runs (a cycle the system may lengthen); one whose
+    /// timing cannot never overrides it. By default 0.
+    ///
+    /// A card whose timing changes stores the new lead and lag first and
+    /// the new epoch after them, the epoch with `Ordering::Release`, and
+    /// loads the epoch here with `Ordering::Acquire` (before the engine
+    /// loads the lead and lag): so the engine, seeing the new epoch, sees
+    /// the new lead and lag, never the epoch with the old ones.
+    fn timing_epoch(&self) -> u32 {
+        0
+    }
+    /// Called once on every pass of the engine (see the trait's notes), at
+    /// local time `now_local_ns`, before anything else the engine does with
+    /// the card in that pass, whether or not it has a clock, is locked or
+    /// the card is stale. By default it does nothing.
     fn tick(&self, now_local_ns: u64) {
         let _ = now_local_ns;
     }
-    /// The card's frame count at local time `local_ns` (the library's
-    /// local clock), on the card's latest line.
+    /// The card's frame count at local time `local_ns`, on the card's
+    /// latest line.
     fn frame_at(&self, local_ns: i64) -> f64;
-    /// Card frame `frame` should fall at host time `local_ns` (the
-    /// library's local clock), running at `ratio`.
+    /// Card frame `frame` should fall at local time `local_ns`, running at
+    /// `ratio`.
     fn publish_line(&self, local_ns: i64, frame: f64, ratio: f64);
     /// Writes the card's inputs from card frame `frame` on: `samples`
     /// interleaved, as many channels wide as the card has inputs.
@@ -59,6 +114,92 @@ pub trait CardIo {
     /// interleaved, as many channels wide as the card has outputs; gives
     /// how many frames were real (the rest silence).
     fn read_output(&self, frame: u64, out: &mut [f32]) -> Result<usize, Stale>;
+    /// Read by the engine once a pass, on the real-time thread (so: no
+    /// allocation, lock or blocking call): input frames the card missed so
+    /// far, whether no program is using the card, whether it is driven and
+    /// how many of its cycles did not finish. By default
+    /// [`CardHealth::default`]: nothing missed, in use, driven, every cycle
+    /// finished.
+    fn health(&self) -> CardHealth {
+        CardHealth::default()
+    }
+}
+
+/// What a card says of itself once a pass ([`CardIo::health`]). Made with
+/// [`CardHealth::new`], and the builder methods for what a card driven by
+/// [`CardIo::tick`] can say besides.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CardHealth {
+    /// Input frames the card missed so far (it read them before they were
+    /// written).
+    pub input_missing: u64,
+    /// No program is using the card: its clock is not moving.
+    pub idle: bool,
+    /// Something runs the card's cycles: true unless the card knows that
+    /// nothing does (another driver took the graph its ticks would run).
+    pub driven: bool,
+    /// The card's cycles that had not finished when the next began, so far.
+    pub unfinished: u64,
+}
+
+impl Default for CardHealth {
+    /// Nothing missed, in use, driven, every cycle finished.
+    fn default() -> CardHealth {
+        CardHealth::new(0, false)
+    }
+}
+
+impl CardHealth {
+    /// `input_missing` frames missed so far; `idle` when no program is
+    /// using the card. Driven, with no cycle unfinished.
+    pub fn new(input_missing: u64, idle: bool) -> CardHealth {
+        CardHealth {
+            input_missing,
+            idle,
+            driven: true,
+            unfinished: 0,
+        }
+    }
+
+    /// The same, with `driven`: false when the card knows nothing runs
+    /// its cycles.
+    pub fn with_driven(self, driven: bool) -> CardHealth {
+        CardHealth { driven, ..self }
+    }
+
+    /// The same, with `unfinished` cycles so far that had not finished when
+    /// the next began.
+    pub fn with_unfinished(self, unfinished: u64) -> CardHealth {
+        CardHealth { unfinished, ..self }
+    }
+}
+
+/// A card that can be attached again after it changed ([`Stale`]): the
+/// one method of a card's real-time side that is called off real-time
+/// scheduling, by the engine's thread, and may block.
+pub trait Reattach {
+    /// Attaches again; gives the counts, or why not. Tried again every
+    /// 100 ms while it answers [`Reattached::Unavailable`]. The counts a
+    /// reattach gives ([`Reattached::Counts`]) must be what
+    /// [`CardIo::channels`] gives from then on: the engine sizes what it
+    /// writes and reads by them, and the bridge waits for them after a
+    /// resize.
+    fn reattach(&mut self) -> Reattached;
+}
+
+/// What attaching again to a card that changed gave.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reattached {
+    /// Attached again, with these (inputs, outputs).
+    Counts(usize, usize),
+    /// Another program owns the card now: this process, if the card knows
+    /// it. A card with no single owner never answers this.
+    Busy(Option<u32>),
+    /// Not reachable for now (the sound server restarting, say): tried
+    /// again shortly.
+    Unavailable,
 }
 
 /// The card changed under its owner (its channels, a Core Audio restart,
@@ -424,6 +565,12 @@ pub(crate) struct OutputHistory {
 }
 
 impl OutputHistory {
+    /// The most channels it holds.
+    #[cfg(test)]
+    pub(crate) fn max_channels(&self) -> usize {
+        self.max_channels
+    }
+
     pub(crate) fn new(max_channels: usize) -> OutputHistory {
         OutputHistory {
             samples: vec![0.0; HISTORY_FRAMES * max_channels],

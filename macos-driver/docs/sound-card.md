@@ -1142,7 +1142,7 @@ survived would be a second writer of the card time.
 
 **What moved.** The bridge between the card and the network left the
 `paradiso card` command and became a library, `crates/paradiso-card-bridge`
-(`paradiso_card_bridge::Bridge`). It holds the real-time thread (one
+(`paradiso_card_bridge::Bridge`; on the Mac `MacBridge`). It holds the real-time thread (one
 pass a millisecond: the line that keeps the network's media clock a whole
 number of frames from the card's frame count, the card's inputs written, its
 outputs read, the sends cut), the main thread (each receive looked after, the
@@ -1153,7 +1153,19 @@ names, the browser that finds the streams, the words and the status line.
 
 **The interface a host uses.**
 
-- `Bridge::own()` owns the card; the `Owned` it gives can be sized
+- The card comes through a trait, `CardHost` (owning it, its size and
+  names, its heartbeat, and handing its real-time side, a `CardIo`, to the
+  engine at start), so that another system's card (PipeWire on Linux) runs
+  on the same `Bridge<H: CardHost>`. The Mac's card is `MacCard`, and a
+  Mac host writes no generic: `MacBridge` is `Bridge<MacCard>` and
+  `MacOwned` is `Owned<MacCard>`. Once started, the bridge's main thread
+  holds the `MacCard` (resizes and renames go through it, to Core Audio)
+  and the real-time thread the card itself; on stop the sends are withdrawn
+  and the card released by the real-time side, then the `MacCard` goes.
+  The most channels a side (256 on the Mac) is the card's
+  (`most_channels`): a size past it is refused (`TooManyChannels`) before
+  the card is asked.
+- `MacBridge::own()` owns the card; the `MacOwned` it gives can be sized
   (`set_channels`) and named before the bridge starts, and `beat()` keeps
   its claim up through a pause.
 - `Owned::start(config)` (or `start_watching(config, watch)`, which can give
@@ -1178,9 +1190,9 @@ names, the browser that finds the streams, the words and the status line.
   same stream is not opened until the removed one's withdrawal has gone
   out (its state's error says it waits), so receivers do not take that
   withdrawal for the new stream's.
-- `set_channels` on a running bridge is carried out by its main thread, one
-  request after another with the adds, so it cannot slip between an add's
-  check and its grow.
+- `set_channels` and `set_names` on a running bridge are carried out by
+  its main thread, one request after another with the adds, so a resize
+  cannot slip between an add's check and its grow.
 - `state()` is the bridge now (`BridgeState`: the clock, resyncs, each
   feed's packets, lost, late or why it is silent, each send's packets);
   `events()` is what happened since last asked, in order.
@@ -1224,7 +1236,7 @@ Resyncs 0, lost 0 and late 0 on every status line; each run ended
     cargo build --release -p paradiso-card-bridge --example live_patch
     target/release/examples/live_patch --interface <Wi-Fi address> --domain 100 --seconds 85 --grow-at 72
 
-It owns the card, starts a `Bridge` (`PtpOrMac`, this Mac as grandmaster
+It owns the card, starts a `MacBridge` (`PtpOrMac`, this Mac as grandmaster
 with priority1 1), adds send A from outputs 1-2 and feed A, A's own stream,
 onto inputs 1-2. At 15, 30 and 45 s it adds send B (outputs 3-4) and feed B
 (B's stream onto inputs 3-4), removes feed B 5 s later and send B 5 s after

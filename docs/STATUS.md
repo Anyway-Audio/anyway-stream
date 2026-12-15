@@ -3,7 +3,7 @@
 Kept by the project manager session (the Linux laptop). Every session
 working on any of the three repositories reads this first and says here,
 through a pull request, what it has in flight. Last updated 2026-12-14
-(at main e5ae822).
+(at main b712b3c).
 
 ## Who owns what
 
@@ -35,19 +35,19 @@ through a pull request, what it has in flight. Last updated 2026-12-14
 
 ## In flight
 
-What git shows at `b712b3c` (main after pull request #33), with the open
+What git shows at `73543a1` (main after pull request #37), with the open
 pull requests and issues. The repository was recreated; its pull
 requests are numbered from #1 again, and the numbers #38 to #46 in older
 notes are those of the repository before. Every branch on the remote but
-`card-host` (#20) and `release-alpha5` is merged into main.
+`install-putback` (#35) and `release-alpha5` is merged into main.
 
 | Repository | Branch or pull request | What | State |
 |---|---|---|---|
-| Paradiso | #20 `card-host` (draft) | `paradiso-card-bridge`: the card through a trait (`CardHost`), for a Linux card | open; 20 commits not in main; waits on runs on the Mac |
+| Paradiso | #35 `install-putback` | `macos-driver`: put-back as a short command, and two installer follow-ups | open |
 | Paradiso | issue #25 | Windows support (tracking) | open; planned, not yet supported |
 | Paradiso | issue #26 | card bridge: the first pass after a clock relock is slow with many sends | open |
 | Paradiso | `linux-card` (local worktree) | `paradiso card` on Linux | not on the remote; 2 commits (the pure parts) |
-| Paradiso | `release-alpha5` | the next alpha prepared, not published: `paradiso-dns` 0.1.0-alpha.3, `paradiso-proto` 0.1.0-alpha.4, the workspace 0.1.0-alpha.5, `CHANGELOG.md` | pushed; waits for the hardware check with the maintainer; publishing the command also needs `paradiso-card` 0.1.0-alpha.4 on crates.io |
+| Paradiso | `release-alpha5` | the next alpha: `paradiso-dns` 0.1.0-alpha.3, `paradiso-proto` 0.1.0-alpha.4, `paradiso-card` 0.1.0-alpha.4 (from `macos-driver/`), the workspace 0.1.0-alpha.5, `CHANGELOG.md` | pushed; to be published |
 | Cielo | unknown | | not read from this repository |
 | Primo Mobile | unknown | | not read from this repository |
 
@@ -55,7 +55,10 @@ Merged since the last update of this table: release machinery (#29),
 Windows groundwork (#28: a CI job that builds, lints and unit-tests for
 Windows, not required; never run on a Windows machine), a bench test
 flake (#30), hostile input (#31, with `docs/robustness.md`), and PTP make
-before break with unambiguous stream names (#32). The 8-hour receive of
+before break with unambiguous stream names (#32), and the beta's
+documentation gates (#33: this file, the README's platforms and
+sound-card track, `docs/HELP-WANTED.md`, `docs/TROUBLESHOOTING.md`,
+issue forms). The 8-hour receive of
 the hardware sender on Linux has finished: 0 lost, 0 late, PTP locked
 throughout (`docs/hardware-testing.md`, check 2.5).
 
@@ -301,6 +304,37 @@ a second). macOS: nothing of `paradiso::sleep` has run on a Mac.
 - `paradiso-bench` counts packets missed while its interface was away as
   lost (for a bench of the network that is the network's loss); its
   protocol is unchanged.
+
+## Additive: a send opens its sockets again after its interface is back (`send-reopen`)
+
+- `SendSession::reopen_attempts`, `reopen_failures` and
+  `reopen_failure`; `PtpService::interface_resets` and
+  `interface_reset_failures`; `link::RETRY_FIRST_NS` (1 s) and
+  `RETRY_LONGEST_NS` (30 s). Test hooks behind `test-hooks`:
+  `SendSession::keep_sockets_broken_after_away_for_test`,
+  `fail_next_reopens_for_test`, `set_reopen_time_scale_for_test`,
+  `PtpService::fail_next_interface_resets_for_test`,
+  `set_reset_time_scale_for_test`. No signature changed.
+- Behaviour: a send away looks for its address at most once a second (by
+  binding a socket to it: no allocation on the sending thread), and if
+  its sends on the old sockets still fail a second after the address is
+  there (a fallback: a Mac's plain send recovered on its old sockets),
+  opens both its sockets again through the one function that
+  opened them; a send failing for a second with any error does the same.
+  A try that fails, or sockets that still fail, are tried again after
+  1, 2, 4 s, up to every 30 s, for ever; the send stays away until a
+  packet leaves. A PTP service sets its sockets' sending interface again
+  once its groups are joined again, with the same retries, and is away
+  until that works. A receive's old sequence count (`ReceiverStats`)
+  takes the first packet after a sleep or an away as its new reference,
+  so a gap past half the sequence numbers no longer counts every packet
+  after it reordered. A `SendSession` opened while
+  `link::set_away_for_test` has its address away now fails with "address
+  not available".
+- Needs hardware: the adapter pull on a Mac, repeated (why its send
+  stayed broken is not known: a socket bound to the address, or
+  `IP_MULTICAST_IF` set by address, kept across the unplug is the
+  guess); the errors a Mac's sends give meanwhile.
 
 ## `paradiso-dns` (plan 5b: discovery)
 

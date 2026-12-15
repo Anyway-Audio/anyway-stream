@@ -11,17 +11,25 @@
 use paradiso::proto::sdp::RefClock;
 use paradiso::receive_session::{choose_timing, Timing, Why};
 
+use crate::line::Reattached;
+
 /// The only rate the card runs at.
 pub const CARD_RATE: u32 = 48_000;
 
 /// A PTP lock with more jitter than this is too noisy to time a received
 /// stream by: the threshold the library's `choose_timing` applies (a test
-/// holds the two together).
-pub const NOISY_JITTER_NS: f64 = 1_000_000.0;
+/// holds the two together). A host asks [`SettleWhy::too_noisy`] and
+/// `Bridge::noisy_ptp_jitter_ns`.
+pub(crate) const NOISY_JITTER_NS: f64 = 1_000_000.0;
 
 /// Whether a PTP lock with this jitter is too noisy, as the library judges.
-pub fn noisy(jitter_ns: f64) -> bool {
+pub(crate) fn noisy(jitter_ns: f64) -> bool {
     jitter_ns > NOISY_JITTER_NS
+}
+
+/// The jitter, if a PTP lock with it is too noisy ([`noisy`]).
+pub(crate) fn noisy_jitter(jitter_ns: f64) -> Option<f64> {
+    noisy(jitter_ns).then_some(jitter_ns)
 }
 
 /// How long a PTP lock heard after the start must stay locked and steady
@@ -78,7 +86,9 @@ impl LatePtp {
 /// zero timestamp is at most about 1.25 periods (0.43 s) old while no
 /// program has IO started and about 2.25 periods (0.77 s) while one has IO
 /// started but Core Audio is not asking: this is never true of it while it
-/// runs.
+/// runs. (The Mac's card reads its health by it; other systems' cards say
+/// whether they are idle their own way.)
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn card_idle(zero_ticks: u64, now_ticks: u64, ticks_per_second: f64) -> bool {
     zero_ticks == 0 || now_ticks.saturating_sub(zero_ticks) as f64 > ticks_per_second
 }
@@ -98,6 +108,15 @@ pub enum SettleWhy {
         /// The PTP jitter, in nanoseconds, when the clock is PTP.
         jitter_ns: Option<f64>,
     },
+}
+
+impl SettleWhy {
+    /// Whether the clock is PTP with a jitter reading over the 1 ms
+    /// receivers accept (the threshold the library times receives by): the
+    /// clock is too unsteady to follow, rather than not settled yet.
+    pub fn too_noisy(&self) -> bool {
+        matches!(self, SettleWhy::Unsteady { jitter_ns: Some(jitter), .. } if noisy(*jitter))
+    }
 }
 
 /// The reason, from what the command can tell: whether the card is idle,
@@ -240,7 +259,9 @@ pub(crate) fn may_hear(
         });
     }
     if offer.sample_rate != CARD_RATE {
-        return Hearing::No(Silence::Rate(offer.sample_rate));
+        return Hearing::No(Silence::Rate {
+            rate: offer.sample_rate,
+        });
     }
     match (card, timing) {
         (CardClock::Ptp, _) if offer.ptp_domain.is_some_and(|d| d != domain) => {
@@ -275,7 +296,11 @@ pub enum Silence {
         range: u32,
     },
     /// Not at the card's rate.
-    Rate(u32),
+    #[non_exhaustive]
+    Rate {
+        /// The stream's rate, in Hz.
+        rate: u32,
+    },
     /// It names PTP in another domain than the one followed.
     #[non_exhaustive]
     OtherDomain {
@@ -302,17 +327,6 @@ pub enum Silence {
     Failed(String),
 }
 
-/// What reattaching to a card that changed under the command gave.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Reattached {
-    /// Attached again, with these (inputs, outputs).
-    Counts(usize, usize),
-    /// Another program owns the card now.
-    Busy(u32),
-    /// Not reachable for now (Core Audio restarting, say).
-    Unavailable,
-}
-
 /// What the command does after the card changed under it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AfterStale {
@@ -327,8 +341,12 @@ pub(crate) enum AfterStale {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Stopped {
-    /// Another program (this pid) took the card.
-    Busy(u32),
+    /// Another program took the card: this process, where the card knew it.
+    #[non_exhaustive]
+    Busy {
+        /// The process that took it, where the card knew it.
+        pid: Option<u32>,
+    },
     /// The card was resized below what the feeds and sends need.
     #[non_exhaustive]
     Resized {
@@ -340,12 +358,30 @@ pub enum Stopped {
     /// A thread of the program failed (the bridge's: its main thread or
     /// its real-time thread panicked); the card is released.
     Failed,
+    /// The card was attached again with more channels on a side than the
+    /// bridge was started for. (A card already that wide when the bridge
+    /// starts is refused at start: `Owned::start` gives
+    /// [`BridgeError::Card`](crate::BridgeError::Card).)
+    #[non_exhaustive]
+    TooWide {
+        /// The card's (inputs, outputs) now.
+        now: (usize, usize),
+        /// The most channels a side the bridge handles.
+        most: usize,
+    },
 }
 
 /// The decision after a reattach, given the highest (input, output)
-/// channel the mapping names (0 for a side it does not use).
-pub(crate) fn after_reattach(reattached: Reattached, needs: (u32, u32)) -> AfterStale {
+/// channel the mapping names (0 for a side it does not use) and the most
+/// channels a side the engine was built for.
+pub(crate) fn after_reattach(reattached: Reattached, needs: (u32, u32), most: usize) -> AfterStale {
     match reattached {
+        Reattached::Counts(inputs, outputs) if inputs > most || outputs > most => {
+            AfterStale::Stop(Stopped::TooWide {
+                now: (inputs, outputs),
+                most,
+            })
+        }
         Reattached::Counts(inputs, outputs)
             if inputs >= needs.0 as usize && outputs >= needs.1 as usize =>
         {
@@ -355,7 +391,7 @@ pub(crate) fn after_reattach(reattached: Reattached, needs: (u32, u32)) -> After
             now: (inputs, outputs),
             needs,
         }),
-        Reattached::Busy(pid) => AfterStale::Stop(Stopped::Busy(pid)),
+        Reattached::Busy(pid) => AfterStale::Stop(Stopped::Busy { pid }),
         Reattached::Unavailable => AfterStale::TryAgain,
     }
 }
@@ -376,6 +412,19 @@ mod tests {
     }
 
     #[test]
+    fn a_settle_is_too_noisy_and_a_ptp_jitter_noisy_only_past_the_threshold() {
+        let unsteady = |jitter_ns| SettleWhy::Unsteady { jitter_ns };
+        assert!(unsteady(Some(NOISY_JITTER_NS + 1.0)).too_noisy());
+        assert!(!unsteady(Some(NOISY_JITTER_NS)).too_noisy());
+        assert!(!unsteady(Some(0.0)).too_noisy());
+        assert!(!unsteady(None).too_noisy());
+        assert!(!SettleWhy::NoProgram.too_noisy());
+        assert_eq!(noisy_jitter(1_500_000.0), Some(1_500_000.0));
+        assert_eq!(noisy_jitter(NOISY_JITTER_NS), None);
+        assert_eq!(noisy_jitter(0.0), None);
+    }
+
+    #[test]
     fn a_stream_on_the_cards_ptp_clock_is_heard() {
         assert_eq!(
             may_hear(8, PTP_HERE, 0, CardClock::Ptp, &Timing::Ptp),
@@ -391,7 +440,7 @@ mod tests {
         };
         assert_eq!(
             may_hear(8, offer, 0, CardClock::Ptp, &Timing::Ptp),
-            Hearing::No(Silence::Rate(96_000))
+            Hearing::No(Silence::Rate { rate: 96_000 })
         );
     }
 
@@ -453,11 +502,11 @@ mod tests {
     #[test]
     fn a_card_that_changed_but_still_holds_the_mapping_carries_on() {
         assert_eq!(
-            after_reattach(Reattached::Counts(16, 8), (16, 8)),
+            after_reattach(Reattached::Counts(16, 8), (16, 8), 256),
             AfterStale::CarryOn
         );
         assert_eq!(
-            after_reattach(Reattached::Counts(64, 64), (16, 0)),
+            after_reattach(Reattached::Counts(64, 64), (16, 0), 256),
             AfterStale::CarryOn
         );
     }
@@ -642,7 +691,7 @@ mod tests {
 
     #[test]
     fn a_card_resized_under_the_mapping_stops_the_bridge() {
-        let after = after_reattach(Reattached::Counts(2, 2), (16, 8));
+        let after = after_reattach(Reattached::Counts(2, 2), (16, 8), 256);
         assert_eq!(
             after,
             AfterStale::Stop(Stopped::Resized {
@@ -652,17 +701,48 @@ mod tests {
         );
         // One side short is enough.
         assert!(matches!(
-            after_reattach(Reattached::Counts(16, 4), (16, 8)),
+            after_reattach(Reattached::Counts(16, 4), (16, 8), 256),
             AfterStale::Stop(Stopped::Resized { .. })
         ));
     }
 
     #[test]
-    fn a_card_taken_by_another_program_stops_the_bridge_and_one_away_is_tried_again() {
-        let after = after_reattach(Reattached::Busy(4242), (2, 2));
-        assert_eq!(after, AfterStale::Stop(Stopped::Busy(4242)));
+    fn a_card_attached_again_wider_than_the_bridge_handles_stops_it() {
+        let after = after_reattach(Reattached::Counts(10, 8), (2, 2), 8);
+        let too_wide = Stopped::TooWide {
+            now: (10, 8),
+            most: 8,
+        };
+        assert_eq!(after, AfterStale::Stop(too_wide));
         assert_eq!(
-            after_reattach(Reattached::Unavailable, (2, 2)),
+            after_reattach(Reattached::Counts(8, 10), (2, 2), 8),
+            AfterStale::Stop(Stopped::TooWide {
+                now: (8, 10),
+                most: 8
+            })
+        );
+        // Wide enough for the needs is not enough: too wide wins.
+        assert_eq!(
+            after_reattach(Reattached::Counts(10, 8), (10, 8), 8),
+            AfterStale::Stop(too_wide)
+        );
+        // At the most, it carries on.
+        assert_eq!(
+            after_reattach(Reattached::Counts(8, 8), (2, 2), 8),
+            AfterStale::CarryOn
+        );
+    }
+
+    #[test]
+    fn a_card_taken_by_another_program_stops_the_bridge_and_one_away_is_tried_again() {
+        let after = after_reattach(Reattached::Busy(Some(4242)), (2, 2), 256);
+        assert_eq!(after, AfterStale::Stop(Stopped::Busy { pid: Some(4242) }));
+        // A card that cannot name the process stops the bridge all the same,
+        // naming none.
+        let after = after_reattach(Reattached::Busy(None), (2, 2), 256);
+        assert_eq!(after, AfterStale::Stop(Stopped::Busy { pid: None }));
+        assert_eq!(
+            after_reattach(Reattached::Unavailable, (2, 2), 256),
             AfterStale::TryAgain
         );
     }

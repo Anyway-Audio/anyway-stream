@@ -24,6 +24,13 @@
 //! makes the leave do the work) and the owner told. A join that fails is
 //! tried again at the next check.
 //!
+//! What sends is set up again too: a send opens its sockets again
+//! ([`crate::send_session::SendSession::reopen_attempts`]), a PTP service
+//! sets its sockets' sending interface again
+//! ([`crate::ptp_service::PtpService::interface_resets`]). One that fails
+//! is tried again after [`RETRY_FIRST_NS`], doubling to
+//! [`RETRY_LONGEST_NS`], for ever.
+//!
 //! What this cannot see:
 //!
 //! - A cable pulled with the address kept (Linux keeps a static address
@@ -56,7 +63,7 @@
 
 use std::io;
 use std::net::{Ipv4Addr, UdpSocket};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Least time between two looks at the system's addresses: 1 s.
 pub const CHECK_NS: i64 = 1_000_000_000;
@@ -99,6 +106,20 @@ pub(crate) fn away_for_test(interface: Ipv4Addr) -> bool {
     away != 0 && away == u32::from(interface)
 }
 
+/// The system's "address not available" (`EADDRNOTAVAIL`: 49 on macOS,
+/// 99 on Linux; Winsock's `WSAEADDRNOTAVAIL`, 10049): what binding to,
+/// or sending multicast from, an address the machine no longer holds
+/// gives. [`is_gone`] takes it as gone.
+#[cfg(unix)]
+pub(crate) const ADDRESS_NOT_AVAILABLE: i32 = libc::EADDRNOTAVAIL;
+#[cfg(not(unix))]
+pub(crate) const ADDRESS_NOT_AVAILABLE: i32 = 10049; // WSAEADDRNOTAVAIL
+
+/// Times a test has taken an address away ([`set_away_for_test`]), so
+/// that a socket opened before the latest can be told from one opened
+/// after it.
+static AWAY_GENERATION: AtomicU64 = AtomicU64::new(0);
+
 /// For tests only, behind the `test-hooks` feature, not a stable
 /// interface: from now on `interface` reads as gone
 /// ([`interface_present`] false, and a send from it fails as a send from
@@ -107,10 +128,19 @@ pub(crate) fn away_for_test(interface: Ipv4Addr) -> bool {
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub fn set_away_for_test(interface: Ipv4Addr, away: bool) {
+    if away {
+        AWAY_GENERATION.fetch_add(1, Ordering::SeqCst);
+    }
     AWAY_FOR_TEST.store(
         if away { u32::from(interface) } else { 0 },
         Ordering::SeqCst,
     );
+}
+
+/// How many times a test has taken an address away: a socket opened
+/// when this was lower was open across an away. One atomic load.
+pub(crate) fn away_generation() -> u64 {
+    AWAY_GENERATION.load(Ordering::SeqCst)
 }
 
 /// Whether a failed send or read says the interface or its address is
@@ -150,6 +180,94 @@ pub fn is_gone(error: &io::Error) -> bool {
                 | io::ErrorKind::NetworkUnreachable
                 | io::ErrorKind::NetworkDown
         )
+    }
+}
+
+/// Whether the machine holds `interface` now, judged by binding a socket
+/// to it (`EADDRNOTAVAIL` while it does not). Unlike
+/// [`interface_present`] it allocates nothing (a socket opened, bound and
+/// closed), so a real-time thread may look, rarely. A socket that cannot
+/// be opened, or a bind refused for another reason, cannot tell: taken to
+/// be there, so that what is tried next says why it fails.
+pub(crate) fn address_assigned(interface: Ipv4Addr) -> bool {
+    if away_for_test(interface) {
+        return false;
+    }
+    if interface.is_unspecified() {
+        return true;
+    }
+    let Ok(socket) = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None) else {
+        return true;
+    };
+    match socket.bind(&socket2::SockAddr::from(std::net::SocketAddrV4::new(
+        interface, 0,
+    ))) {
+        Ok(()) => true,
+        Err(error) => !is_gone(&error),
+    }
+}
+
+/// The first wait before trying again what an interface's return should
+/// have made work (a send's sockets opened again, the PTP sockets' sending
+/// interface set again) and did not: 1 s.
+pub const RETRY_FIRST_NS: i64 = 1_000_000_000;
+
+/// The longest such wait: 30 s. Each try that does not end it doubles the
+/// wait, up to this, forever: it is never given up.
+pub const RETRY_LONGEST_NS: i64 = 30_000_000_000;
+
+/// When to try again something the interface's return should have made
+/// work: at once the first time, then after [`RETRY_FIRST_NS`], doubling
+/// to [`RETRY_LONGEST_NS`], until [`Retry::reset`] says it worked. Pure:
+/// the time is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Retry {
+    next_ns: Option<i64>,
+    wait_ns: i64,
+    /// The waits are divided by this: 1 but in tests.
+    scale: i64,
+}
+
+impl Retry {
+    pub(crate) const fn new() -> Self {
+        Retry {
+            next_ns: None,
+            wait_ns: RETRY_FIRST_NS,
+            scale: 1,
+        }
+    }
+
+    /// Whether a try has been made since the last reset.
+    pub(crate) fn waiting(&self) -> bool {
+        self.next_ns.is_some()
+    }
+
+    /// Whether a try is due at `now_ns`.
+    pub(crate) fn due(&self, now_ns: i64) -> bool {
+        self.next_ns.is_none_or(|at| now_ns >= at)
+    }
+
+    /// A try made at `now_ns` that did not end it: the next waits, and
+    /// the wait after that is twice as long, up to the longest.
+    pub(crate) fn tried(&mut self, now_ns: i64) {
+        self.next_ns = Some(now_ns.saturating_add(self.wait_ns / self.scale));
+        self.wait_ns = (self.wait_ns * 2).min(RETRY_LONGEST_NS);
+    }
+
+    /// It worked: the next time anything fails, tried at once again.
+    pub(crate) fn reset(&mut self) {
+        self.next_ns = None;
+        self.wait_ns = RETRY_FIRST_NS;
+    }
+
+    /// For tests: the waits run `scale` times as fast (1 to 1,000).
+    pub(crate) fn set_scale(&mut self, scale: u32) {
+        self.scale = i64::from(scale.clamp(1, 1_000));
+    }
+
+    /// The wait divided as the tests ask.
+    pub(crate) fn scaled(&self, ns: i64) -> i64 {
+        ns / self.scale
     }
 }
 
@@ -536,6 +654,45 @@ mod tests {
             let other = join_error_text(group, io::ErrorKind::Other, Some(libc::EADDRNOTAVAIL));
             assert!(!other.contains("igmp_max_memberships"), "{other}");
         }
+    }
+
+    #[test]
+    fn a_retry_is_at_once_then_after_one_two_four_seconds_up_to_thirty_for_ever() {
+        const S: i64 = 1_000_000_000;
+        let mut retry = Retry::new();
+        assert!(!retry.waiting() && retry.due(0), "the first try at once");
+        let mut now = 5 * S;
+        let mut waits = Vec::new();
+        for _ in 0..9 {
+            retry.tried(now);
+            assert!(retry.waiting());
+            let mut wait = 0;
+            while !retry.due(now + wait) {
+                wait += S / 2;
+            }
+            assert!(!retry.due(now + wait - 1));
+            waits.push(wait / S);
+            now += wait;
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30, 30, 30]);
+        retry.reset();
+        assert!(!retry.waiting() && retry.due(now));
+        retry.tried(now);
+        assert!(!retry.due(now + S - 1) && retry.due(now + S), "back to 1 s");
+        // Scaled for a test: a hundred times as fast.
+        let mut fast = Retry::new();
+        fast.set_scale(100);
+        fast.tried(0);
+        assert!(fast.due(S / 100) && !fast.due(S / 100 - 1));
+        assert_eq!(fast.scaled(CHECK_NS), CHECK_NS / 100);
+    }
+
+    #[test]
+    fn an_address_is_assigned_if_a_socket_binds_to_it() {
+        assert!(address_assigned(Ipv4Addr::LOCALHOST));
+        assert!(address_assigned(Ipv4Addr::UNSPECIFIED));
+        // No machine's address (a documentation one).
+        assert!(!address_assigned(Ipv4Addr::new(192, 0, 2, 254)));
     }
 
     #[test]
