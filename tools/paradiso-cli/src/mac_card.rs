@@ -101,10 +101,18 @@ fn owned_words(pid: u32, name: Option<&str>) -> String {
     }
 }
 
+/// What to say when the plug-in is not installed: someone who got the
+/// command from `cargo install` has no checkout, so the words say where
+/// the plug-in comes from and the commands that install it.
+const NOT_INSTALLED: &str = "The Paradiso sound card is not installed. `cargo install` does not \
+     provide it: in a clone of https://github.com/TheChaseFiore/paradiso run \
+     macos-driver/build.sh, then sudo macos-driver/install.sh (it restarts Core Audio); see \
+     macos-driver/docs/sound-card.md.";
+
 /// The command's words for the bridge refusing.
 fn bridge_words(error: BridgeError) -> String {
     match error {
-        BridgeError::NotInstalled => AttachError::NotInstalled.to_string(),
+        BridgeError::NotInstalled => NOT_INSTALLED.to_string(),
         BridgeError::Owned { pid: Some(pid), .. } => owned_words(pid, process_name(pid).as_deref()),
         BridgeError::Owned { pid: None, .. } => {
             "Another program is using the Paradiso sound card.".to_string()
@@ -582,10 +590,16 @@ mod tests {
             "the card did not grow to 16 in, 18 out within 5 s"
         );
         assert!(bridge_words(BridgeError::NoMaster).starts_with("no PTP master on this network;"));
-        assert_eq!(
-            bridge_words(BridgeError::NotInstalled),
-            AttachError::NotInstalled.to_string()
-        );
+        // Not installed: the words name the repository and both commands.
+        let words = bridge_words(BridgeError::NotInstalled);
+        assert!(words.starts_with("The Paradiso sound card is not installed."));
+        for needed in [
+            "cargo install",
+            "macos-driver/build.sh",
+            "sudo macos-driver/install.sh",
+        ] {
+            assert!(words.contains(needed), "{words}");
+        }
     }
 
     #[test]

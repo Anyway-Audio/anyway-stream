@@ -12,6 +12,11 @@ any release may break the API, and each break is marked **Breaking**.
   "firewall drops IGMP" advice is only given for a stream that stops about
   a minute in. `receive`, `send` and `ptp` hint once at a switch when wired
   PTP jitter stays above 10 µs for 60 s.
+- `paradiso card` (macOS), for someone who installed the command from
+  crates.io: `card --help`, the "not installed" message and the README say
+  that the plug-in is built and installed from a clone of the repository,
+  with the commands; the "no stream to receive or send" error gives an
+  example.
 
 ## `paradiso` 0.1.0-alpha.5 and the crates released with it
 

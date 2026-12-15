@@ -221,6 +221,12 @@ enum Command {
     },
     /// Put streams on the Mac sound card's inputs and send its outputs,
     /// with the card on the network's clock (macOS)
+    ///
+    /// Needs the Paradiso sound card plug-in, which `cargo install` does not
+    /// provide. In a clone of the repository run macos-driver/build.sh, then
+    /// sudo macos-driver/install.sh (it restarts Core Audio). Then, for
+    /// example: paradiso card --send "Mac Out@1-2". The whole of it is in
+    /// macos-driver/docs/sound-card.md.
     Card {
         /// A mapping file (TOML) of the streams and the card's size
         #[arg(long)]
