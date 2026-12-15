@@ -12,6 +12,10 @@ any release may break the API, and each break is marked **Breaking**.
   "firewall drops IGMP" advice is only given for a stream that stops about
   a minute in. `receive`, `send` and `ptp` hint once at a switch when wired
   PTP jitter stays above 10 µs for 60 s.
+- `paradiso card` (macOS): `input frames missing` in the status line counts
+  from when the command took the card, not from when the plug-in started:
+  frames another program left on the plug-in's counter no longer show as
+  this run's (`CardHealth::input_missing` from `MacCard`).
 
 ### Tested on hardware (Unreleased)
 
