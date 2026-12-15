@@ -28,6 +28,7 @@ pub const LINK_TTL: u32 = 255;
 /// (port 5353, group 224.0.0.251, time to live 255) or, for tests,
 /// [`SocketPlan::loopback_test`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SocketPlan {
     /// Where the socket is bound.
     pub bind: SocketAddrV4,
@@ -234,6 +235,7 @@ pub fn send_on(socket: &UdpSocket, index: IfIndex, address: Ipv4Addr) -> io::Res
 
 /// A packet received.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Received {
     pub length: usize,
     pub from: SocketAddrV4,

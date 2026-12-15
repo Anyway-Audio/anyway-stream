@@ -95,6 +95,7 @@ pub const TYPE_SRV: u16 = message::TYPE_SRV;
 
 /// Why a message could not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DnsError {
     /// The message ends before what it says it holds.
     Truncated,
@@ -240,6 +241,8 @@ impl fmt::Display for Name {
 
 /// A question.
 #[derive(Debug, Clone, PartialEq, Eq)]
+// Not `#[non_exhaustive]`: this legacy module's queries are built by
+// literal (paradiso's RAVENNA browser does).
 pub struct Question {
     /// The name asked about.
     pub name: Name,
@@ -252,6 +255,7 @@ pub struct Question {
 
 /// What a record says.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RecordData {
     /// An address.
     A(Ipv4Addr),
@@ -278,6 +282,8 @@ pub enum RecordData {
 
 /// A record.
 #[derive(Debug, Clone, PartialEq, Eq)]
+// Not `#[non_exhaustive]`: this legacy module's queries are built by
+// literal (paradiso's RAVENNA browser does).
 pub struct Record {
     /// The name the record is for.
     pub name: Name,
@@ -292,6 +298,8 @@ pub struct Record {
 
 /// A message.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+// Not `#[non_exhaustive]`: this legacy module's queries are built by
+// literal (paradiso's RAVENNA browser does).
 pub struct Message {
     /// The message's id.
     pub id: u16,

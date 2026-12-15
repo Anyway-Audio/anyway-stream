@@ -10,12 +10,16 @@
 
 /// Payload sample encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Encoding {
+    /// 16-bit big-endian linear PCM (RFC 3551).
     L16,
+    /// 24-bit big-endian linear PCM (RFC 3190).
     L24,
 }
 
 impl Encoding {
+    /// The size of one sample of one channel in a payload, in bytes.
     pub fn bytes_per_sample(self) -> usize {
         match self {
             Encoding::L16 => 2,
@@ -31,6 +35,7 @@ impl Encoding {
         }
     }
 
+    /// The encoding an SDP `rtpmap` name stands for (`L16` or `L24`, in any case), or `None`.
     pub fn from_name(name: &str) -> Option<Self> {
         if name.eq_ignore_ascii_case("L16") {
             Some(Encoding::L16)

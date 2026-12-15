@@ -13,6 +13,24 @@ any release may break the API, and each break is marked **Breaking**.
   a minute in. `receive`, `send` and `ptp` hint once at a switch when wired
   PTP jitter stays above 10 µs for 60 s (Linux only; it names the switch or
   this machine's adapter).
+- `paradiso card` (macOS): `input frames missing` in the status line counts
+  from when the command took the card, not from when the plug-in started:
+  frames another program left on the plug-in's counter no longer show as
+  this run's (`CardHealth::input_missing` from `MacCard`).
+
+### Tested on hardware (Unreleased)
+
+On 2026-12-15, state machine kinds only:
+
+- A one-hour unattended receive of an AVIO's stream on Linux: 3,600,013
+  packets, 0 lost, 0 late, PTP locked every second, transit 0.90 to
+  4.12 ms.
+- The same on macOS: 3,600,034 packets, 0 lost, 0 late, transit worst
+  3.38 ms.
+- 0.1.0-alpha.5 installed from crates.io alone, on macOS and on Fedora.
+- PTP checked against an independent implementation on a virtual link:
+  it accepted Paradiso as master; Paradiso followed it; handover and
+  master loss as documented. Protocol only, not accuracy.
 
 ### Fixed on `main`, not yet confirmed on hardware
 

@@ -30,7 +30,7 @@
 // No `unsafe` but in the driver's socket code (feature `std`), each block
 // there for a socket option or call the `socket2` crate does not offer.
 #![deny(unsafe_code)]
-#![warn(missing_docs)]
+#![deny(missing_docs)]
 
 extern crate alloc;
 #[cfg(feature = "std")]
