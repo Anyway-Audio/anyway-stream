@@ -34,23 +34,40 @@ const STEP_NS: i64 = 50_000_000;
 const STEP_STRIKES: u32 = 3;
 /// Path delay measurements kept; the smallest is used.
 const DELAY_WINDOW: usize = 16;
-/// Sync measurements needed, with a path delay, to call the clock locked:
-/// the last this many must each lie within [`LOCK_BOUND_NS`] of the fit.
+/// The window of Sync measurements the lock is judged on: the last 8.
 const LOCK_SAMPLES: usize = 8;
-/// How far one of the last [`LOCK_SAMPLES`] measurements may lie from the
-/// fit and still agree with it: 1 ms, the largest difference between two
-/// times that is slewed rather than stepped
-/// ([`crate::ordinary_clock::SLEW_LIMIT_NS`]). A wired link shows a few
-/// to a few hundred microseconds. The lock is claimed when all of the last
-/// [`LOCK_SAMPLES`] agree (then only they are kept, and a path delay is
-/// measured afresh against them), and withdrawn when more than half of
-/// them do not.
+/// Of the last [`LOCK_SAMPLES`], how many must lie within the lock bound
+/// (see [`LOCK_BOUND_NS`]) of one another for the lock to be claimed,
+/// with a path delay measured after them.
+const LOCK_AGREEING: usize = 6;
+/// The lock bound for the first [`NARROW_BOUND_SAMPLES`] measurements
+/// after a start, a wake, a new master or a withdrawn lock: 1 ms, the
+/// largest difference between two times that is slewed rather than
+/// stepped ([`crate::ordinary_clock::SLEW_LIMIT_NS`]). A wired link shows
+/// a few to a few hundred microseconds, so it locks within this bound,
+/// and a transient after a wake cannot lock early.
 const LOCK_BOUND_NS: i64 = 1_000_000;
-/// For this long after the lock is claimed (the fit's window), a
-/// measurement [`STEP_NS`] or more from the fit means the lock was a
-/// false one: it is withdrawn at once and measured afresh, and
-/// [`Follower::take_failed_lock`] says so, rather than the lock riding
-/// through [`STEP_STRIKES`] such measurements.
+/// Measurements (unlocked) after which, if no lock was reached, the bound
+/// widens to [`WIDE_BOUND_SCATTERS`] times the RMS scatter of the last
+/// [`LOCK_SAMPLES`], held to [`LOCK_BOUND_NS`] .. [`MAX_LOCK_BOUND_NS`]:
+/// a noisy link (Wi-Fi) then locks, with its jitter shown. 32 is 4 s at 8
+/// Syncs a second and 32 s at one a second. The widened bound and its
+/// numbers are UNVERIFIED on real Wi-Fi.
+const NARROW_BOUND_SAMPLES: u32 = 32;
+const WIDE_BOUND_SCATTERS: f64 = 4.0;
+const MAX_LOCK_BOUND_NS: i64 = 10_000_000;
+/// A lock is withdrawn when more than half of a window of
+/// [`LOCK_SAMPLES`] lie beyond the bound it was claimed with, in this many
+/// consecutive windows, so that a short burst is ridden through.
+const WITHDRAW_WINDOWS: u32 = 2;
+/// Consecutive measurements [`STEP_NS`] or more from the fit that restart
+/// it before a lock, or that make a lock claimed within [`LOCK_TRIAL_NS`]
+/// a false one; a single one is dropped. After that, [`STEP_STRIKES`].
+const FALSE_LOCK_STRIKES: u32 = 2;
+/// For this long after the lock is claimed (the fit's window),
+/// [`FALSE_LOCK_STRIKES`] measurements in a row [`STEP_NS`] or more from
+/// the fit mean the lock was a false one: it is withdrawn at once and
+/// measured afresh, and [`Follower::take_failed_lock`] says so.
 const LOCK_TRIAL_NS: i64 = WINDOW_NS;
 /// Announce intervals without an Announce before a master is dropped: 4,
 /// as 0.1.0-alpha.4 (tested on hardware) had it, one more than the AES67
@@ -547,9 +564,24 @@ pub struct Follower {
     next_delay_req_ns: i64,
     delay_interval_ns: i64,
     sync_count: u64,
-    /// When (local time) the last [`LOCK_SAMPLES`] measurements last came
-    /// to agree within [`LOCK_BOUND_NS`]; `None` while they do not.
+    /// When (local time) the lock was last claimed: [`LOCK_AGREEING`] of
+    /// the last [`LOCK_SAMPLES`] measurements agreeing; `None` while not,
+    /// or once withdrawn.
     agreed_at: Option<i64>,
+    /// Whether a lock has been claimed since the measurements last started
+    /// afresh (start, wake, new master, a hold past the window).
+    ever_agreed: bool,
+    /// The bound the lock was claimed with, which its withdrawal uses.
+    lock_bound_ns: i64,
+    /// Measurements since the lock was last lost or never had, for
+    /// [`NARROW_BOUND_SAMPLES`].
+    unlocked_samples: u32,
+    /// Measurements into the current window of [`LOCK_SAMPLES`] while
+    /// locked, how many of them lay beyond the bound, and consecutive
+    /// windows found mostly beyond it.
+    window_fill: usize,
+    window_far: usize,
+    far_windows: u32,
     /// How far off the fit the measurement was that showed a lock false
     /// (see [`LOCK_TRIAL_NS`]), until [`Follower::take_failed_lock`] reads it.
     failed_lock: Option<i64>,
@@ -580,6 +612,12 @@ impl Follower {
             delay_interval_ns: 1_000_000_000,
             sync_count: 0,
             agreed_at: None,
+            ever_agreed: false,
+            lock_bound_ns: LOCK_BOUND_NS,
+            unlocked_samples: 0,
+            window_fill: 0,
+            window_far: 0,
+            far_windows: 0,
             failed_lock: None,
         }
     }
@@ -630,6 +668,7 @@ impl Follower {
             Message::FollowUp { precise_origin_ns } => match self.pending_sync {
                 Some((sequence, rx, correction)) if sequence == header.sequence_id => {
                     self.pending_sync = None;
+                    self.forget_early_follow_ups(header.source);
                     let origin = precise_origin_ns
                         .saturating_add(correction)
                         .saturating_add(header.correction_ns());
@@ -999,7 +1038,16 @@ impl Follower {
             .early_follow_ups
             .iter()
             .position(|e| e.source == source && e.sequence == sequence)?;
-        self.early_follow_ups.remove(index).map(|e| e.origin_ns)
+        let origin_ns = self.early_follow_ups.remove(index).map(|e| e.origin_ns);
+        self.forget_early_follow_ups(source);
+        origin_ns
+    }
+
+    /// Drops what is kept of `source`'s Follow_Ups once one of its Syncs
+    /// pairs, so that one master's cannot push out another's (a master
+    /// waiting to take over) while both send.
+    fn forget_early_follow_ups(&mut self, source: PortIdentity) {
+        self.early_follow_ups.retain(|e| e.source != source);
     }
 
     fn reset_measurements(&mut self) {
@@ -1012,6 +1060,11 @@ impl Follower {
         self.delays.clear();
         self.delay_ns = None;
         self.agreed_at = None;
+        self.ever_agreed = false;
+        self.unlocked_samples = 0;
+        self.window_fill = 0;
+        self.window_far = 0;
+        self.far_windows = 0;
     }
 
     /// The grandmaster followed and how far off the fit (nanoseconds) the
@@ -1023,46 +1076,118 @@ impl Follower {
         Some((grandmaster, off_ns))
     }
 
-    /// How many of the last [`LOCK_SAMPLES`] measurements lie further than
-    /// [`LOCK_BOUND_NS`] from the fit; `None` while fewer are held.
-    fn disagreeing(&self) -> Option<usize> {
+    /// The residuals from the fit of the last [`LOCK_SAMPLES`]
+    /// measurements, oldest first, and their median; `None` while fewer
+    /// are held.
+    fn residuals(&self) -> Option<(Vec<i64>, i64)> {
         let fit = self.fit.as_ref()?;
-        if self.samples.len() < LOCK_SAMPLES {
+        let n = self.samples.len();
+        if n < LOCK_SAMPLES {
             return None;
         }
-        let far = self
+        let residuals: Vec<i64> = self
             .samples
-            .iter()
-            .rev()
-            .take(LOCK_SAMPLES)
-            .filter(|&&(x, y)| y.saturating_sub(fit.at(x)).saturating_abs() > LOCK_BOUND_NS)
-            .count();
-        Some(far)
+            .range(n - LOCK_SAMPLES..)
+            .map(|&(x, y)| y.saturating_sub(fit.at(x)))
+            .collect();
+        let mut sorted = residuals.clone();
+        sorted.sort_unstable();
+        let median = sorted[LOCK_SAMPLES / 2];
+        Some((residuals, median))
     }
 
-    /// After a measurement at `rx_ns`: whether the last [`LOCK_SAMPLES`]
-    /// agree (see [`LOCK_BOUND_NS`]).
-    fn judge_agreement(&mut self, rx_ns: i64) {
-        match self.disagreeing() {
-            None => self.agreed_at = None,
-            Some(0) if self.agreed_at.is_none() => {
-                // Only the run that agrees is kept: what came before it
-                // (a measurement queued over a sleep, a master settling)
-                // is not averaged into the time given.
-                while self.samples.len() > LOCK_SAMPLES {
-                    self.samples.pop_front();
-                }
-                self.fit = Some(self.compute_fit());
-                // A path delay measured against the fit before it agreed
-                // is not trusted: one is measured afresh, at once.
-                self.delays.clear();
-                self.delay_ns = None;
-                self.next_delay_req_ns = self.next_delay_req_ns.min(rx_ns);
-                self.agreed_at = Some(rx_ns);
-            }
-            Some(far) if far * 2 > LOCK_SAMPLES => self.agreed_at = None,
-            Some(_) => {}
+    /// The bound a lock would be claimed with now (see
+    /// [`NARROW_BOUND_SAMPLES`]).
+    fn bound_now(&self, residuals: &[i64], median: i64) -> i64 {
+        if self.unlocked_samples < NARROW_BOUND_SAMPLES {
+            return LOCK_BOUND_NS;
         }
+        let mean_square = residuals
+            .iter()
+            .map(|&r| ((r - median) as f64).powi(2))
+            .sum::<f64>()
+            / residuals.len() as f64;
+        ((WIDE_BOUND_SCATTERS * mean_square.sqrt()) as i64).clamp(LOCK_BOUND_NS, MAX_LOCK_BOUND_NS)
+    }
+
+    /// While locked, counts a measurement `off_ns` from the fit into the
+    /// current window of [`LOCK_SAMPLES`], and withdraws the lock when more
+    /// than half of [`WITHDRAW_WINDOWS`] windows in a row lay beyond its
+    /// bound. Gives whether this one did, and the lock still stands.
+    fn judge_window(&mut self, off_ns: i64) -> bool {
+        let far = off_ns > self.lock_bound_ns;
+        self.window_fill += 1;
+        self.window_far += usize::from(far);
+        if self.window_fill >= LOCK_SAMPLES {
+            if self.window_far * 2 > LOCK_SAMPLES {
+                self.far_windows += 1;
+            } else {
+                self.far_windows = 0;
+            }
+            self.window_fill = 0;
+            self.window_far = 0;
+            if self.far_windows >= WITHDRAW_WINDOWS {
+                self.agreed_at = None;
+                self.unlocked_samples = 0;
+                self.far_windows = 0;
+                // Measured from here on as when locking; this one too.
+                return false;
+            }
+        }
+        far
+    }
+
+    /// After a measurement at `rx_ns`: claims the lock, or withdraws it
+    /// (see [`LOCK_AGREEING`] and [`WITHDRAW_WINDOWS`]).
+    fn judge_agreement(&mut self, rx_ns: i64) {
+        if self.agreed_at.is_none() {
+            self.unlocked_samples = self.unlocked_samples.saturating_add(1);
+        }
+        let Some((residuals, median)) = self.residuals() else {
+            // Too few measurements: as good as a fresh start.
+            self.agreed_at = None;
+            self.ever_agreed = false;
+            return;
+        };
+        if self.agreed_at.is_some() {
+            return;
+        }
+        // Judged on measurements made since the lock was lost or never had.
+        if self.unlocked_samples < LOCK_SAMPLES as u32 {
+            return;
+        }
+        let bound = self.bound_now(&residuals, median);
+        let near = |r: i64| r.saturating_sub(median).saturating_abs() <= bound;
+        if residuals.iter().filter(|&&r| near(r)).count() < LOCK_AGREEING {
+            return;
+        }
+        // Those that disagree with the window's agreeing measurements are
+        // dropped. Before the first lock since a fresh start, so is
+        // everything before the window (a measurement queued over a sleep,
+        // a master settling), and the path delay is measured afresh
+        // against what is kept. A relock after a withdrawal keeps the
+        // older measurements that agree, drift and path delay with them.
+        let fresh = !self.ever_agreed;
+        let window_start = self.samples.len() - LOCK_SAMPLES;
+        let fit = self.fit.expect("residuals need a fit");
+        let mut index = 0;
+        self.samples.retain(|&(x, y)| {
+            let keep = (index >= window_start || !fresh) && near(y.saturating_sub(fit.at(x)));
+            index += 1;
+            keep
+        });
+        self.fit = Some(self.compute_fit());
+        if fresh {
+            self.delays.clear();
+            self.delay_ns = None;
+            self.next_delay_req_ns = self.next_delay_req_ns.min(rx_ns);
+        }
+        self.agreed_at = Some(rx_ns);
+        self.ever_agreed = true;
+        self.lock_bound_ns = bound;
+        self.window_fill = 0;
+        self.window_far = 0;
+        self.far_windows = 0;
     }
 
     /// Records a Sync that left the master at `origin_ns` (PTP time) and
@@ -1078,9 +1203,13 @@ impl Follower {
                 .agreed_at
                 .is_some_and(|at| rx_ns.saturating_sub(at) <= LOCK_TRIAL_NS);
             if off_ns.saturating_abs() > STEP_NS && (self.agreed_at.is_none() || on_trial) {
-                // Not yet agreed, or only just locked: the fit is not
-                // trusted against this, so it starts again from here. A
-                // lock claimed this lately was a false one, and is said so.
+                // Not yet locked, or only just: the fit starts again from
+                // the second such measurement in a row. A lock claimed
+                // this lately was a false one, and is said so.
+                self.step_strikes += 1;
+                if self.step_strikes < FALSE_LOCK_STRIKES {
+                    return;
+                }
                 if on_trial && self.locked() {
                     self.failed_lock = Some(off_ns);
                 }
@@ -1094,6 +1223,12 @@ impl Follower {
                 self.reset_measurements();
             } else {
                 self.step_strikes = 0;
+            }
+            if self.agreed_at.is_some() && self.judge_window(off_ns.saturating_abs()) {
+                // Beyond the lock's bound: counted towards withdrawing it,
+                // not let pull the time given.
+                self.sync_count += 1;
+                return;
             }
         }
         self.sync_count += 1;
@@ -1339,9 +1474,9 @@ impl Follower {
     }
 
     /// Whether a master is followed whose Syncs are coming, with enough
-    /// measured to give its time: the last [`LOCK_SAMPLES`] measurements
-    /// agreeing within [`LOCK_BOUND_NS`] and a path delay measured since
-    /// they came to; not while its Syncs are said not to come
+    /// measured to give its time: 6 of the last 8 measurements agreeing
+    /// within the lock bound (1 ms, or wider on a noisy link) and a path
+    /// delay measured since; not while its Syncs are said not to come
     /// ([`crate::ordinary_clock::PtpEvent::NoSync`]), though its last fit
     /// is held for when they do.
     pub fn locked(&self) -> bool {
@@ -2690,7 +2825,7 @@ pub(crate) mod tests {
         let tick = locked_after.expect("locked again");
         // Eight fresh measurements in a row after the stale one, then a
         // fresh path delay.
-        assert!(tick >= 3 + LOCK_SAMPLES, "locked after {tick} ticks");
+        assert!(tick >= LOCK_AGREEING, "locked after {tick} ticks");
         assert!(follower.locked(), "{:?}", follower.status());
         assert!((follower.status().path_delay_ns.unwrap() - DELAY_NS).abs() < 100);
         assert_eq!(follower.take_failed_lock(), None);
@@ -2712,44 +2847,174 @@ pub(crate) mod tests {
             assert!(!follower.locked());
             let (ticks, at) = ticks_to_lock(&mut network, &mut follower, 375_000_000, 80)
                 .expect("locks in the end");
-            assert!(ticks >= LOCK_SAMPLES, "{wrong_ns}: locked after {ticks}");
+            assert!(ticks >= LOCK_AGREEING, "{wrong_ns}: locked after {ticks}");
             let error = error_ns(&follower, &network, at);
             assert!(error.abs() < 1_000, "{wrong_ns}: locked {error} ns off");
         }
     }
 
-    #[test]
-    fn offsets_scattered_beyond_the_bound_are_never_called_locked() {
-        let mut network = Network::new(port(1));
-        network.jitter_ns = 8_000_000; // each arrival up to 8 ms late
-        let mut follower = Follower::new(0, port(9));
-        let mut now = 0;
-        for tick in 0..30 * 8 {
-            if tick % 8 == 0 {
-                network.send_announce(&mut follower, now);
-            }
-            network.tick(&mut follower, now);
-            assert!(
-                !follower.locked(),
-                "locked at tick {tick}, jitter {}",
-                follower.status().jitter_ns
-            );
+    /// One Sync from `network`'s master at `now`, arriving `late_ns` later
+    /// than the path delay, with an Announce each second and the delay
+    /// exchange when due (not late).
+    fn step(network: &mut Network, follower: &mut Follower, now: i64, late_ns: i64) {
+        if (now / 125_000_000) % 8 == 0 {
+            network.send_announce(follower, now);
+        }
+        let origin = network.ptp_at(now);
+        let arrival = now + DELAY_NS + late_ns;
+        sync_pair(network, follower, origin, arrival);
+        if let Some((request, sequence)) = follower.poll_delay_req(arrival) {
+            let (request_header, _) = ptp::parse(&request).unwrap();
+            follower.delay_req_sent(sequence, arrival);
+            let mut header = network.header(ptp::DELAY_RESP, sequence);
+            header.log_interval = 0;
+            let response = ptp::write(
+                &header,
+                &Message::DelayResp {
+                    receive_ns: network.ptp_at(arrival + DELAY_NS),
+                    requesting: request_header.source,
+                },
+            )
+            .unwrap();
+            follower.handle_message(&response, arrival + 2 * DELAY_NS);
+        }
+    }
+
+    /// A follower locked on a clean link, run on until a window of
+    /// [`LOCK_SAMPLES`] starts; gives the time of the next Sync.
+    fn locked_at_a_window_start(network: &mut Network, follower: &mut Follower) -> i64 {
+        let (_, at) = ticks_to_lock(network, follower, 0, 80).expect("locked");
+        let mut now = at + 125_000_000;
+        for _ in 0..32 {
+            step(network, follower, now, 0);
             now += 125_000_000;
         }
-        assert_eq!(follower.status().state, LockState::Locking);
+        while follower.window_fill != 0 {
+            step(network, follower, now, 0);
+            now += 125_000_000;
+        }
+        assert!(follower.locked());
+        assert_eq!(follower.lock_bound_ns, LOCK_BOUND_NS);
+        now
     }
 
     #[test]
-    fn a_step_just_after_the_lock_is_a_failed_lock_said_once() {
+    fn a_lock_is_withdrawn_only_when_most_of_two_windows_in_a_row_disagree() {
+        // Which of each window of 8 arrive 3 ms late (beyond the 1 ms
+        // bound), for how many windows, then clean ones.
+        let cases: [(&str, [bool; 8], usize, bool); 3] = [
+            (
+                "5 of 8, two windows",
+                [true, false, true, true, false, true, false, true],
+                2,
+                true,
+            ),
+            (
+                "5 of 8, one window",
+                [true, false, true, true, false, true, false, true],
+                1,
+                false,
+            ),
+            (
+                "4 of 8, four windows",
+                [true, false, true, false, true, false, true, false],
+                4,
+                false,
+            ),
+        ];
+        for (name, pattern, windows, withdrawn) in cases {
+            let mut network = Network::new(port(1));
+            let mut follower = Follower::new(0, port(9));
+            let mut now = locked_at_a_window_start(&mut network, &mut follower);
+            for _ in 0..windows {
+                for late in pattern {
+                    step(
+                        &mut network,
+                        &mut follower,
+                        now,
+                        if late { 3_000_000 } else { 0 },
+                    );
+                    now += 125_000_000;
+                }
+            }
+            assert_eq!(!follower.locked(), withdrawn, "{name}");
+            assert_eq!(follower.take_failed_lock(), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn jitter_of_0_9_ms_locks_under_the_1_ms_bound() {
+        let mut network = Network::new(port(1));
+        network.jitter_ns = 1_800_000; // 0.9 ms either side of its mean
+        let mut follower = Follower::new(0, port(9));
+        let (ticks, _) = ticks_to_lock(&mut network, &mut follower, 0, 80).expect("locked");
+        assert!(
+            ticks < NARROW_BOUND_SAMPLES as usize,
+            "locked after {ticks}"
+        );
+        assert_eq!(follower.lock_bound_ns, LOCK_BOUND_NS);
+    }
+
+    #[test]
+    fn wi_fi_like_jitter_locks_once_the_bound_widens_and_rides_an_outlier() {
+        let mut network = Network::new(port(1));
+        network.jitter_ns = 6_000_000; // 3 ms either side of its mean
+        let mut follower = Follower::new(0, port(9));
+        let (ticks, at) = ticks_to_lock(&mut network, &mut follower, 0, 200).expect("locked");
+        assert!(
+            ticks >= NARROW_BOUND_SAMPLES as usize,
+            "locked after {ticks}"
+        );
+        assert!(follower.lock_bound_ns > LOCK_BOUND_NS);
+        assert!(follower.lock_bound_ns <= MAX_LOCK_BOUND_NS);
+        // Its jitter is shown, not hidden.
+        assert!(follower.status().jitter_ns > 1_000_000.0);
+        // Within about a millisecond of the master's time.
+        assert!(error_ns(&follower, &network, at).abs() < 1_500_000);
+        let mut now = at + 125_000_000;
+        step(&mut network, &mut follower, now, 30_000_000);
+        for _ in 0..80 {
+            now += 125_000_000;
+            let late = network.lateness();
+            step(&mut network, &mut follower, now, late);
+            assert!(
+                follower.locked(),
+                "withdrawn after one 30 ms outlier: bound {} jitter {}",
+                follower.lock_bound_ns,
+                follower.status().jitter_ns
+            );
+        }
+        assert_eq!(follower.take_failed_lock(), None);
+    }
+
+    #[test]
+    fn one_sync_off_by_60_ms_after_a_lock_is_dropped_two_are_a_false_lock() {
         let mut network = Network::new(port(1));
         let mut follower = Follower::new(0, port(9));
         let (_, locked_at) = ticks_to_lock(&mut network, &mut follower, 0, 80).expect("locked");
         let mut now = locked_at + 125_000_000;
-        network.run(&mut follower, now, 2);
-        now += 2_000_000_000;
+        for _ in 0..40 {
+            step(&mut network, &mut follower, now, 0);
+            now += 125_000_000;
+        }
+        // 5 s after the lock: one Sync 60 ms off, then the master as before.
+        step(&mut network, &mut follower, now, 60_000_000);
         assert!(follower.locked());
-        // The master's time moves by half a second, 2 s after the lock.
+        assert_eq!(follower.take_failed_lock(), None);
+        for _ in 0..8 {
+            now += 125_000_000;
+            step(&mut network, &mut follower, now, 0);
+        }
+        assert!(follower.locked());
+        assert_eq!(follower.take_failed_lock(), None);
+        // Then the master's time moves by half a second: two in a row.
         let jump = -517_253_000;
+        now += 125_000_000;
+        let origin = network.ptp_at(now) + jump;
+        sync_pair(&mut network, &mut follower, origin, now + DELAY_NS);
+        assert!(follower.locked());
+        assert_eq!(follower.take_failed_lock(), None);
+        now += 125_000_000;
         let origin = network.ptp_at(now) + jump;
         sync_pair(&mut network, &mut follower, origin, now + DELAY_NS);
         assert!(!follower.locked(), "still called locked after a step");
@@ -2766,18 +3031,27 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_long_lock_rides_through_one_outlier_as_before() {
+    fn one_sync_a_second_with_jitter_locks_in_about_ten_seconds() {
         let mut network = Network::new(port(1));
+        network.jitter_ns = 400_000;
         let mut follower = Follower::new(0, port(9));
-        let mut now = network.run(&mut follower, 0, 20);
-        assert!(follower.locked());
-        let origin = network.ptp_at(now) + 400_000_000;
-        sync_pair(&mut network, &mut follower, origin, now + DELAY_NS);
-        assert!(follower.locked());
-        now += 125_000_000;
-        network.run(&mut follower, now, 1);
-        assert!(follower.locked());
-        assert_eq!(follower.take_failed_lock(), None);
+        let mut now = 0;
+        let mut locked_at = None;
+        for second in 0..20 {
+            network.send_announce(&mut follower, now);
+            network.tick(&mut follower, now);
+            follower.poll_delay_req(now + 500_000_000);
+            assert_eq!(follower.take_no_sync(), None, "at {second} s");
+            if locked_at.is_none() && follower.locked() {
+                locked_at = Some(second);
+                assert!(error_ns(&follower, &network, now).abs() < LOCK_BOUND_NS);
+            }
+            now += 1_000_000_000;
+        }
+        assert!(
+            locked_at.is_some_and(|s| s <= 10),
+            "locked at {locked_at:?}"
+        );
     }
 
     #[test]
@@ -2840,6 +3114,33 @@ pub(crate) mod tests {
             follower.handle_message(&follow_up, i64::from(sequence) * 1_000);
         }
         assert_eq!(follower.early_follow_ups.len(), EARLY_FOLLOW_UPS);
+        // The oldest went: a Sync for it is not paired; one for a kept
+        // one is, and the rest of that sender's go with it.
+        let sync = ptp::write(
+            &network.header(ptp::SYNC, 95),
+            &Message::Sync { origin_ns: 0 },
+        )
+        .unwrap();
+        follower.handle_message(&sync, 99_000);
+        assert_eq!(follower.status().sync_count, 0);
+        let sync = ptp::write(
+            &network.header(ptp::SYNC, 98),
+            &Message::Sync { origin_ns: 0 },
+        )
+        .unwrap();
+        follower.handle_message(&sync, 99_500);
+        assert_eq!(follower.status().sync_count, 1);
+        assert!(follower.early_follow_ups.is_empty());
+        for sequence in 99..103u16 {
+            let follow_up = ptp::write(
+                &network.header(ptp::FOLLOW_UP, sequence),
+                &Message::FollowUp {
+                    precise_origin_ns: PTP_START,
+                },
+            )
+            .unwrap();
+            follower.handle_message(&follow_up, 99_000);
+        }
         // A Sync for one kept, but read after it went stale: not paired.
         let sync = ptp::write(
             &network.header(ptp::SYNC, 99),
@@ -2847,6 +3148,6 @@ pub(crate) mod tests {
         )
         .unwrap();
         follower.handle_message(&sync, 99_000 + EARLY_FOLLOW_UP_NS + 1);
-        assert_eq!(follower.status().sync_count, 0);
+        assert_eq!(follower.status().sync_count, 1);
     }
 }

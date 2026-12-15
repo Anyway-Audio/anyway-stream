@@ -68,7 +68,7 @@ The once-a-second line says where the clock is:
 | Line | Means |
 |---|---|
 | `PTP no master` | No master heard on this domain. |
-| `PTP locking to {grandmaster} ({n} syncs)` | A master is heard; not yet enough measurements. Locking takes a few seconds: the last eight Syncs must agree within 1 ms, and a path delay is then measured. Over a link whose Syncs scatter by more than that, it stays here. |
+| `PTP locking to {grandmaster} ({n} syncs)` | A master is heard; not yet enough measurements. Locking takes about 1.4 s at 8 Syncs a second and about 9 s at one a second: 6 of the last 8 Syncs must agree within 1 ms, then a path delay is measured. A noisier link (Wi-Fi) waits 32 Syncs (4 s, or 32 s at one a second) and then locks within 4 times its scatter, at most 10 ms, with its jitter shown (not yet checked on real Wi-Fi). |
 | `PTP locked {grandmaster}  delay {d} µs  jitter {j} µs  drift {p} ppm` | Locked. |
 | `PTP grandmaster (this machine) {id}` | This machine is serving time. |
 
@@ -121,12 +121,13 @@ Announce, and never sooner than 6 s: 6 s at one Announce a second, 8 s at
 one every 2 s, and longer if its Announces were seen to come further
 apart (the largest of its last four gaps counts; the interval is held to
 AES67's 1 to 16 s). The lock is also withdrawn when more than half of
-the last eight Syncs lie over 1 ms from the time given. Check cabling
+the Syncs in two windows of eight in a row lie beyond the bound it was
+claimed with (1 ms on a wired link). Check cabling
 and the switch. Over Wi-Fi the lock is not dependable at all; see
 "Wi-Fi" below.
 
-**A lock that was a false one.** Within 16 s of a lock, a Sync 50 ms or
-more off the time just given withdraws it at once:
+**A lock that was a false one.** Within 16 s of a lock, two Syncs in a
+row 50 ms or more off the time just given withdraw it at once:
 
     PTP: the lock to {grandmaster} was a false one (a Sync {t} off it); no time until relocked
 
@@ -214,6 +215,16 @@ lost. This is multicast being cut off by the network, not Paradiso:
   off. Not seen on the bench, and the fix not tried there: this is how
   IGMP snooping is meant to work.
 
+A stream that stops after much longer than a minute (`No packets for 5 s:
+the stream stopped after N s`), or while the network interface is away,
+is the sender or the network stopping, not this: `receive` leaves out the
+IGMP advice then. When packets return after such a stop, the sequence gap
+is counted as `missed while the stream was away`, not as lost (a Dante
+device power-cycled while received continued its numbers across the
+restart, 22.5 s of them). The advice to raise `--link-offset-ms` is held
+back for a few seconds after a stop, sleep, interface return or sender
+restart.
+
 ## Late or lost packets on Wi-Fi
 
 Receiving over Wi-Fi works only for listening or measuring, and only
@@ -280,7 +291,11 @@ The device plays the stream with crackles or breaks, and Dante
 Controller shows latency peaks of tens of milliseconds, while `paradiso
 send` reports its packets on time and PTP locked, but with a jitter
 above about 10 µs on a wired link (the `PTP locked ... jitter ... µs`
-line). The switch is interfering with PTP. If it has an AES67 or Pro AV
+line). The switch is interfering with PTP. `receive`, `send` and `ptp` say
+so, once per run, when PTP has stayed locked on a wired link for 60 s with
+the jitter above 10 µs (both figures come from one network and are not
+verified on others); other devices may then disagree with this machine
+about the time. If it has an AES67 or Pro AV
 profile (or a setting for PTP or audio-over-IP traffic), turn it on.
 Seen with one maker's switch: after the change the jitter fell to about
 2.5 µs and Dante Controller's peak latency to 1.3 ms, and the audio was
@@ -347,7 +362,7 @@ since the machine slept, and this machine does not serve ({why}).`
 `receive` counts the silence as `the machine slept` and the packets
 missed as `slept`, not lost. After the wake nothing measured before it
 is used: messages queued over the sleep are discarded, and the lock
-needs eight Syncs measured after it that agree within 1 ms, and a path
+needs 6 of 8 Syncs measured after it to agree within 1 ms, and a path
 delay measured after them. One Linux laptop has been suspended while
 receiving (19 s): it recovered by itself but not cleanly, PTP claiming a
 lock while its measurements scattered by milliseconds; that is fixed on

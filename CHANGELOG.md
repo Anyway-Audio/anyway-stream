@@ -6,16 +6,31 @@ any release may break the API, and each break is marked **Breaking**.
 
 ## Unreleased
 
+- `receive`: packets that return after the stream stopped (5 s) are counted
+  as `missed while the stream was away` (`ReceiveCounts::sender_away`), not
+  lost; the link-offset advice waits for settled, steady readings; the
+  "firewall drops IGMP" advice is only given for a stream that stops about
+  a minute in. `receive`, `send` and `ptp` hint once at a switch when wired
+  PTP jitter stays above 10 µs for 60 s.
+
 ### Fixed on `main`, not yet confirmed on hardware
 
-- PTP no longer claims a lock its measurements do not support. Locked
-  now needs the last eight Syncs to agree within 1 ms of the fit and a
-  path delay measured after they came to; the lock is withdrawn when
-  more than half of the last eight lie further out; and within 16 s of
-  a lock, a Sync 50 ms or more off withdraws it at once as a false lock
-  (new event `PtpEvent::LockFailed`, printed once) instead of riding
-  through it. Measurements from before the agreeing run, and path delays
-  measured against them, are dropped rather than averaged in. This is
+- PTP no longer claims a lock its measurements do not support. Lock is
+  claimed when 6 of the last 8 Syncs lie within the lock bound of one
+  another, with a path delay measured after them. The bound is 1 ms for
+  the first 32 Syncs after a start, a wake, a new master or a withdrawn
+  lock; a link that has not locked by then (a noisy one, such as Wi-Fi)
+  gets 4 times the scatter of its last 8 Syncs, held to 1 to 10 ms, and
+  locks with its jitter shown (UNVERIFIED on real Wi-Fi). Lock takes
+  about 1.4 s at 8 Syncs a second and about 9 s at one a second on a
+  quiet link, about 4.5 s and 33 s on a noisy one. A Sync beyond the
+  bound while locked is not let pull the time; the lock is withdrawn
+  when more than half of two windows of 8 in a row are beyond it. Within
+  16 s of a lock, two Syncs in a row 50 ms or more off withdraw it as a
+  false lock (new event `PtpEvent::LockFailed`, printed once). Before
+  the first lock since a start or wake, measurements from before the
+  agreeing ones, and path delays measured against them, are dropped
+  rather than averaged in. This is
   the known issue of 0.1.0-alpha.5 below (suspend and resume on Linux):
   there PTP said locked with 2.3 ms and then 14 ms of jitter, and the
   measurements that did not agree drew the time given about 1 ms off for
@@ -30,7 +45,7 @@ any release may break the API, and each break is marked **Breaking**.
   of Syncs were used, and at one Sync a second a healthy master was
   reported as sending no Sync. Up to four Follow_Ups read early are now
   kept, for 2 s each, and paired with their Sync by sender and sequence
-  number.
+  number; a sender's are dropped when one of its Syncs pairs.
 
 ## `paradiso` 0.1.0-alpha.5 and the crates released with it
 

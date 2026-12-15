@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use paradiso::anchor::ReceiveEvent;
 use paradiso::browse::{Browser, Lookup, SessionKey, StreamEvent, Via};
 use paradiso::capture::{CaptureSource, DEFAULT_CAPTURE_DELAY_MS};
 use paradiso::clock::{ClockModel, MediaClock};
@@ -763,17 +764,28 @@ struct Quiet {
     told: bool,
 }
 
+/// A stream that stops this many seconds after it starts, or later, up to
+/// the next bound, may be one the machine's firewall cut off by dropping
+/// IGMP. Seen three times out of three at 64 to 71 s on one network: the
+/// margins around that are a guess, UNVERIFIED elsewhere. A stream that ran
+/// longer than this was received well, and its stopping is the sender's or
+/// the network's.
+const IGMP_STOP_FROM_S: u32 = 45;
+const IGMP_STOP_UNTIL_S: u32 = 75;
+
 impl Quiet {
     /// Takes the number of packets that arrived in the last second, and
     /// gives something to say when the stream stops or comes back.
-    fn second(&mut self, packets: u64) -> Option<String> {
+    /// `interface_away`: the network interface is known to be away, which
+    /// explains the silence.
+    fn second(&mut self, packets: u64, interface_away: bool) -> Option<String> {
         /// Quiet for this long is worth a line.
         const QUIET_S: u32 = 5;
         if packets > 0 {
             self.quiet_s = 0;
             if self.told {
                 self.told = false;
-                self.heard_s = 0;
+                self.heard_s = 1;
                 return Some("Packets are arriving again.".to_string());
             }
             self.heard_s += 1;
@@ -790,16 +802,126 @@ impl Quiet {
                  this machine's firewall lets the stream's port in, and that the network \
                  sends multicast this way."
             )
-        } else {
+        } else if interface_away {
             format!(
-                "No packets for {QUIET_S} s: the stream stopped after {} s. Either the sender \
-                 stopped, or the network stopped sending it here. A stream that stops a minute \
-                 or so after it starts, every time, usually means this machine's firewall \
-                 drops IGMP, so the network never hears that the stream is still wanted \
-                 (with firewalld: sudo firewall-cmd --add-protocol=igmp).",
+                "No packets for {QUIET_S} s: the stream stopped after {} s, and the network \
+                 interface is away.",
                 self.heard_s
             )
+        } else {
+            let stopped = format!(
+                "No packets for {QUIET_S} s: the stream stopped after {} s. Either the sender \
+                 stopped, or the network stopped sending it here.",
+                self.heard_s
+            );
+            if (IGMP_STOP_FROM_S..=IGMP_STOP_UNTIL_S).contains(&self.heard_s) {
+                format!(
+                    "{stopped} A stream that stops a minute or so after it starts, every time, \
+                     usually means this machine's firewall drops IGMP, so the network never \
+                     hears that the stream is still wanted (with firewalld: sudo firewall-cmd \
+                     --add-protocol=igmp)."
+                )
+            } else {
+                stopped
+            }
         })
+    }
+}
+
+/// Holds back the advice to raise the link offset until the readings can be
+/// trusted: not in the seconds after packets stopped, the machine slept, the
+/// interface came back or the sender restarted (the first readings of the
+/// stream's return include packets that were queued or stamped for another
+/// time), and only once the need has held in 3 of the last 5 seconds.
+#[derive(Default)]
+struct OffsetAdvice {
+    calm_s: u32,
+    /// The last seconds' readings, newest in bit 0: 1 where it asked.
+    wanted: u8,
+    disturbances: u64,
+}
+
+impl OffsetAdvice {
+    /// Seconds without a disturbance before a reading counts.
+    const SETTLE_S: u32 = 5;
+    /// The advice is given when the need holds in this many of the last
+    /// [`Self::WINDOW_S`] seconds (not in a row: a jittery stream asks in
+    /// some seconds only).
+    const HOLD_S: u32 = 3;
+    const WINDOW_S: u32 = 5;
+
+    /// Takes one second: the packets that arrived in it, the running total
+    /// of disturbances (stops and returns, sleeps, interface returns, sender
+    /// restarts: anything that only grows), whether the stream's own clock
+    /// has settled, and whether this second's reading asks for a bigger
+    /// offset. Gives whether to say so.
+    fn second(&mut self, packets: u64, disturbances: u64, settled: bool, wanted: bool) -> bool {
+        if packets == 0 || disturbances != self.disturbances || !settled {
+            self.calm_s = 0;
+            self.wanted = 0;
+            self.disturbances = disturbances;
+            return false;
+        }
+        self.calm_s += 1;
+        if self.calm_s <= Self::SETTLE_S {
+            return false;
+        }
+        self.wanted = (self.wanted << 1 | wanted as u8) & ((1 << Self::WINDOW_S) - 1);
+        wanted && self.wanted.count_ones() >= Self::HOLD_S
+    }
+}
+
+/// How long PTP must have stayed locked to one master on a wired link with
+/// its jitter above [`JITTER_HINT_NS`] before the hint is said. Both come
+/// from one network (a wired link whose switch mishandled PTP showed 11 to
+/// 18 µs, and 1 to 3 µs once its AES67 profile was on; on a healthy network
+/// the figure sat at 11 to 16 µs for over 30 s after a change of
+/// grandmaster, then fell to 1 to 2 µs, hence 60 s) and are UNVERIFIED on
+/// any other. The count restarts when the master changes or PTP relocks.
+const JITTER_HINT_AFTER_S: u32 = 60;
+const JITTER_HINT_NS: f64 = 10_000.0;
+
+/// Says, once per run, that high PTP jitter on a wired link points at the
+/// switch.
+#[derive(Default)]
+struct JitterHint {
+    high_s: u32,
+    told: bool,
+    master: Option<String>,
+}
+
+impl JitterHint {
+    /// Takes one second of PTP: the follower's jitter if this machine is
+    /// locked to a master, and the link kind.
+    fn second(&mut self, jitter_ns: Option<f64>, link: LinkKind) -> Option<String> {
+        match jitter_ns {
+            Some(jitter) if link == LinkKind::Wired && jitter > JITTER_HINT_NS => self.high_s += 1,
+            _ => self.high_s = 0,
+        }
+        if self.told || self.high_s < JITTER_HINT_AFTER_S {
+            return None;
+        }
+        self.told = true;
+        Some(format!(
+            "PTP jitter has stayed above {:.0} µs for {JITTER_HINT_AFTER_S} s on a wired link. \
+             That often means a switch is delaying PTP messages, and other devices may then \
+             disagree with this machine about the time. Look for an AES67 or PTP profile on the \
+             switch (or a setting for PTP or audio-over-IP traffic) and turn it on; see \
+             docs/TROUBLESHOOTING.md, \"Crunchy or stuttering audio at a Dante device playing \
+             our stream\".",
+            JITTER_HINT_NS / 1e3
+        ))
+    }
+
+    /// As [`JitterHint::second`], from a clock's status.
+    fn status(&mut self, status: &ClockStatus, link: LinkKind) -> Option<String> {
+        let following = status.role == Role::Follower && status.follower.state == LockState::Locked;
+        let master = status.grandmaster().map(|g| g.to_string());
+        if master != self.master {
+            self.master = master;
+            self.high_s = 0;
+        }
+        self.second(following.then_some(status.follower.jitter_ns), link)
     }
 }
 
@@ -913,6 +1035,7 @@ fn ptp(interface: Ipv4Addr, options: PtpOptions, seconds: Option<u64>) -> Result
     );
     let until = until(seconds);
     let (mut cursor, mut said) = (0, PtpNarration::default());
+    let mut jitter_hint = JitterHint::default();
     let mut next_status = local_now_ns() + 1_000_000_000;
     while running(until) {
         std::thread::sleep(Duration::from_millis(50));
@@ -931,6 +1054,9 @@ fn ptp(interface: Ipv4Addr, options: PtpOptions, seconds: Option<u64>) -> Result
         }
         next_status = local_now_ns() + 1_000_000_000;
         println!("{}", ptp_serve_line(&status, service.link()));
+        if let Some(line) = jitter_hint.status(&status, service.link()) {
+            eprintln!("{line}");
+        }
         if let (LockState::Locking, Some(a)) = (status.follower.state, status.follower.announce) {
             println!(
                 "  grandmaster priority {}/{} class {} accuracy 0x{:02x} steps {}",
@@ -1258,6 +1384,9 @@ fn receive(
     let mut last_faded = 0u64;
     let mut last_raises = 0u64;
     let mut quiet = Quiet::default();
+    let mut offset_advice = OffsetAdvice::default();
+    let mut interface_away = false;
+    let mut jitter_hint = JitterHint::default();
     let mut health = Health::Running;
     // A sound card's failure is said once, when it first appears.
     let mut told_failure = false;
@@ -1310,6 +1439,11 @@ fn receive(
             watch.drain(|line| eprintln!("{line}"));
         }
         for event in session.events(&mut session_events) {
+            match event {
+                ReceiveEvent::InterfaceGone => interface_away = true,
+                ReceiveEvent::InterfaceBack { .. } => interface_away = false,
+                _ => {}
+            }
             eprintln!("{event}");
         }
         if let Some(ptp) = &ptp {
@@ -1405,6 +1539,9 @@ fn receive(
         if now >= next_report {
             next_report += 1_000_000_000;
             let (stats, transit) = (session.stats(), session.take_transit());
+            let counts = session.counts();
+            let disturbances = counts.slept + counts.away + counts.sender_away + counts.restarts();
+            let packets_now = stats.packets - last.packets;
             let timed = match (&ptp, current) {
                 (_, Some(model)) if stream_timed && session.settled() => format!(
                     "stream-timed, {:+.1} ppm{}",
@@ -1438,8 +1575,14 @@ fn receive(
                 ),
                 None => "n/a".to_string(),
             };
+            let advise = offset_advice.second(
+                packets_now,
+                disturbances,
+                !stream_timed || session.settled(),
+                needed.is_some_and(|needed| needed > link_offset as i32) && player.is_none(),
+            );
             let transit = match needed {
-                Some(needed) if needed > link_offset as i32 && player.is_none() => format!(
+                Some(needed) if advise => format!(
                     "{transit} (audio arrives after it is read: raise --link-offset-ms to {:.0})",
                     (frames_to_ms(needed as f64) + 2.0).ceil()
                 ),
@@ -1537,8 +1680,14 @@ fn receive(
             );
             last_totals = now_totals;
             last_report_ns = now;
-            if let Some(line) = quiet.second(stats.packets - last.packets) {
+            let interface_away = interface_away || !paradiso::link::interface_present(interface);
+            if let Some(line) = quiet.second(stats.packets - last.packets, interface_away) {
                 eprintln!("{line}");
+            }
+            if let Some(ptp) = &ptp {
+                if let Some(line) = jitter_hint.status(&ptp.status(), ptp.link()) {
+                    eprintln!("{line}");
+                }
             }
             if let Some(line) = health_change(&mut health, session.health()) {
                 eprintln!("{line}");
@@ -1762,6 +1911,7 @@ fn send(
     let (mut late_sum, mut late_count, mut over_quarter) = (0i64, 0u32, 0u32);
     let mut failed = 0u64;
     let mut holds = Holds::default();
+    let mut jitter_hint = JitterHint::default();
 
     while running(until) {
         let source: &mut dyn PacketSource = match &mut feeding {
@@ -1805,6 +1955,11 @@ fn send(
 
         if local_now_ns() >= next_report {
             next_report += 1_000_000_000;
+            if let Some(ptp) = &ptp {
+                if let Some(line) = jitter_hint.status(&ptp.status(), ptp.link()) {
+                    eprintln!("{line}");
+                }
+            }
             let clock = match &ptp {
                 Some(ptp) => ptp_line(&ptp.status()),
                 None => "free-running".to_string(),
@@ -2462,7 +2617,10 @@ mod tests {
 
     /// Feeds a second-by-second packet count and collects what is said.
     fn said(quiet: &mut Quiet, seconds: &[u64]) -> Vec<String> {
-        seconds.iter().filter_map(|&n| quiet.second(n)).collect()
+        seconds
+            .iter()
+            .filter_map(|&n| quiet.second(n, false))
+            .collect()
     }
 
     #[test]
@@ -2482,6 +2640,103 @@ mod tests {
         assert!(lines[0].contains("--add-protocol=igmp"), "{}", lines[0]);
         // And not again while it stays quiet.
         assert!(said(&mut quiet, &[0; 600]).is_empty());
+    }
+
+    #[test]
+    fn a_stream_that_ran_well_for_long_or_has_its_interface_away_is_not_blamed_on_igmp() {
+        // 76 s of good reception, then the sender went off.
+        let mut quiet = Quiet::default();
+        let mut seconds = vec![1000; 76];
+        seconds.extend([0; 5]);
+        let lines = said(&mut quiet, &seconds);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("after 76 s"), "{}", lines[0]);
+        assert!(lines[0].contains("sender stopped"), "{}", lines[0]);
+        assert!(!lines[0].contains("IGMP"), "{}", lines[0]);
+        // A minute in, but the interface is away.
+        let mut quiet = Quiet::default();
+        for _ in 0..66 {
+            quiet.second(1000, false);
+        }
+        let mut line = None;
+        for _ in 0..5 {
+            line = quiet.second(0, true).or(line);
+        }
+        let line = line.unwrap();
+        assert!(
+            line.contains("interface is away") && !line.contains("IGMP"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn the_link_offset_is_advised_only_when_settled_and_held_for_a_few_seconds() {
+        let mut advice = OffsetAdvice::default();
+        // A stream running well, with one outlier second: no advice.
+        for _ in 0..10 {
+            assert!(!advice.second(1000, 0, true, false));
+        }
+        assert!(!advice.second(1000, 0, true, true));
+        assert!(!advice.second(1000, 0, true, false));
+        // A need that holds in 3 of the last 5 seconds (not in a row):
+        // advice. The one outlier above is one of them.
+        assert!(!advice.second(1000, 0, true, true));
+        assert!(advice.second(1000, 0, true, true));
+        // The stream stops and returns (and the sender restarts): the
+        // readings of the first seconds are not advised on, however high.
+        assert!(!advice.second(0, 0, true, true));
+        for _ in 0..=OffsetAdvice::SETTLE_S {
+            assert!(!advice.second(1000, 1, true, true));
+        }
+        assert!(!advice.second(1000, 1, true, true));
+        assert!(!advice.second(1000, 1, true, false));
+        assert!(!advice.second(1000, 1, true, true));
+        assert!(advice.second(1000, 1, true, true));
+        // A stream clock that has not settled holds it back too.
+        assert!(!advice.second(1000, 1, false, true));
+        assert!(!advice.second(1000, 1, true, true));
+    }
+
+    #[test]
+    fn high_jitter_on_a_wired_link_is_said_once_after_it_has_held() {
+        let mut hint = JitterHint::default();
+        let high = Some(15_000.0);
+        for _ in 0..JITTER_HINT_AFTER_S - 1 {
+            assert!(hint.second(high, LinkKind::Wired).is_none());
+        }
+        let line = hint.second(high, LinkKind::Wired).unwrap();
+        assert!(line.contains("switch") && line.contains("AES67"), "{line}");
+        assert!(line.contains("docs/TROUBLESHOOTING.md"), "{line}");
+        // Once per run.
+        assert!(hint.second(high, LinkKind::Wired).is_none());
+        // A dip below the threshold restarts the count; Wi-Fi and an
+        // unlocked clock never count.
+        let mut hint = JitterHint::default();
+        for _ in 0..JITTER_HINT_AFTER_S - 1 {
+            hint.second(high, LinkKind::Wired);
+        }
+        assert!(hint.second(Some(3_000.0), LinkKind::Wired).is_none());
+        assert!(hint.second(high, LinkKind::Wired).is_none());
+        let mut hint = JitterHint::default();
+        for _ in 0..JITTER_HINT_AFTER_S * 2 {
+            assert!(hint.second(high, LinkKind::Wireless).is_none());
+            assert!(hint.second(None, LinkKind::Wired).is_none());
+        }
+    }
+
+    #[test]
+    fn a_stream_never_received_is_not_said_to_have_stopped_and_a_return_counts_its_second() {
+        let mut quiet = Quiet::default();
+        let line = (0..5).filter_map(|_| quiet.second(0, true)).next().unwrap();
+        assert!(line.contains("No packets have arrived"), "{line}");
+        assert!(!line.contains("after 0 s"), "{line}");
+        let mut quiet = Quiet::default();
+        let mut seconds = vec![1000; 10];
+        seconds.extend([0; 5]);
+        said(&mut quiet, &seconds);
+        said(&mut quiet, &[1000; 5]);
+        let line = said(&mut quiet, &[0; 5]).remove(0);
+        assert!(line.contains("after 5 s"), "{line}");
     }
 
     #[test]
