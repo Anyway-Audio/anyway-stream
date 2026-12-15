@@ -300,9 +300,62 @@ fn in_order(found: impl Iterator<Item = (String, Ipv4Addr)>) -> Vec<(String, Ipv
     found
 }
 
+/// A hardware address as macOS writes it: six bytes of two hex digits
+/// each, colons between (`02:1b:c5:0a:ff:9e`). `None` for anything else.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_hardware_text(text: &str) -> Option<[u8; 6]> {
+    let mut mac = [0u8; 6];
+    let mut parts = text.split(':');
+    for byte in &mut mac {
+        let part = parts.next()?;
+        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        *byte = u8::from_str_radix(part, 16).ok()?;
+    }
+    parts.next().is_none().then_some(mac)
+}
+
+/// Six bytes made from a card's hardware address `card`: the same for
+/// that card on every run and every build (64-bit FNV-1a over a fixed
+/// label and the address), marked locally administered and not a group
+/// address, so they cannot pass for a vendor's. For a clock identity on a
+/// link where the card's own address should not be shown.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn address_made_from(card: [u8; 6]) -> [u8; 6] {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in b"paradiso clock identity".iter().chain(&card) {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let mut made = [0u8; 6];
+    made.copy_from_slice(&hash.to_be_bytes()[..6]);
+    made[0] = (made[0] | 0x02) & !0x01;
+    made
+}
+
+/// The six bytes a PTP clock identity is made from for the interface
+/// that has `address`, the same on every run: the card's hardware
+/// address ([`hardware_address`]). On a Mac's Wi-Fi it is not the card's
+/// address but one made from it ([`address_made_from`]): macOS shows
+/// each Wi-Fi network a private address, and the card's own is not put
+/// on the air here either.
+pub(crate) fn clock_card_address(address: Ipv4Addr) -> Option<[u8; 6]> {
+    let card = hardware_address(address)?;
+    if cfg!(target_os = "macos") && link_kind(address) == LinkKind::Wireless {
+        Some(address_made_from(card))
+    } else {
+        Some(card)
+    }
+}
+
 /// The hardware (MAC) address of the interface that has `address`, when
-/// the system will say. macOS keeps a Wi-Fi card's address from ordinary
-/// programs, answering with a placeholder that is treated here as none.
+/// the system will say. On macOS `getifaddrs` answers an ordinary
+/// program with a placeholder (for Wi-Fi, and on macOS 27.2 for a USB
+/// Ethernet adapter as well); the address is then read from the system's
+/// list of hardware ports (`SCNetworkInterfaceCopyAll`), and is none for
+/// an interface that list does not hold. For Wi-Fi that is the card's
+/// own address, not the private one macOS shows the network.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn hardware_address(address: Ipv4Addr) -> Option<[u8; 6]> {
     use std::ffi::CStr;
@@ -359,6 +412,17 @@ pub fn hardware_address(address: Ipv4Addr) -> Option<[u8; 6]> {
             mac.copy_from_slice(&(&(*link).sll_addr)[..6]);
         }
         const HIDDEN: [u8; 6] = [2, 0, 0, 0, 0, 0];
+        // macOS answers an ordinary program with the placeholder, for a
+        // Wi-Fi card and (seen on macOS 27.2) for a USB Ethernet adapter
+        // too; its list of hardware ports gives the address itself.
+        #[cfg(target_os = "macos")]
+        if mac == HIDDEN {
+            return mac_listed(name.to_str().ok()?)?
+                .hardware
+                .as_deref()
+                .and_then(parse_hardware_text)
+                .filter(|listed| *listed != [0; 6] && *listed != HIDDEN);
+        }
         (mac != [0; 6] && mac != HIDDEN).then_some(mac)
     }
 }
@@ -868,6 +932,25 @@ fn mac_tether_flags(name: &str) -> (bool, bool) {
 /// `networksetup -listallhardwareports` show) or the list cannot be had.
 #[cfg(target_os = "macos")]
 fn mac_listed_port(name: &str) -> Option<(MacPortType, Option<String>)> {
+    mac_listed(name).map(|listed| (listed.kind, listed.shown))
+}
+
+/// An interface as macOS lists it among its hardware ports.
+#[cfg(target_os = "macos")]
+struct MacListed {
+    kind: MacPortType,
+    /// The name shown for the port.
+    shown: Option<String>,
+    /// Its hardware address as the system writes it
+    /// (`SCNetworkInterfaceGetHardwareAddressString`), if it says.
+    hardware: Option<String>,
+}
+
+/// Interface `name` in the system's list of hardware ports
+/// (`SCNetworkInterfaceCopyAll`); `None` when it is not there or the
+/// list cannot be had.
+#[cfg(target_os = "macos")]
+fn mac_listed(name: &str) -> Option<MacListed> {
     use std::ffi::{c_char, c_long, c_void, CStr};
 
     type CFTypeRef = *const c_void;
@@ -891,6 +974,7 @@ fn mac_listed_port(name: &str) -> Option<(MacPortType, Option<String>)> {
         fn SCNetworkInterfaceGetBSDName(interface: CFTypeRef) -> CFTypeRef;
         fn SCNetworkInterfaceGetInterfaceType(interface: CFTypeRef) -> CFTypeRef;
         fn SCNetworkInterfaceGetLocalizedDisplayName(interface: CFTypeRef) -> CFTypeRef;
+        fn SCNetworkInterfaceGetHardwareAddressString(interface: CFTypeRef) -> CFTypeRef;
     }
 
     /// A CFString as text; `None` for a null one or one that does not
@@ -932,7 +1016,11 @@ fn mac_listed_port(name: &str) -> Option<(MacPortType, Option<String>)> {
                 _ => MacPortType::Other,
             };
             let shown = text(SCNetworkInterfaceGetLocalizedDisplayName(interface));
-            found = Some((kind, shown));
+            found = Some(MacListed {
+                kind,
+                shown,
+                hardware: text(SCNetworkInterfaceGetHardwareAddressString(interface)),
+            });
             break;
         }
         CFRelease(all);
@@ -2115,6 +2203,58 @@ mod tests {
                     nameserver 203.0.113.53\nnameserver 203.0.113.54\n";
         assert_eq!(dns_server_in(text), Some(Ipv4Addr::new(203, 0, 113, 53)));
         assert_eq!(dns_server_in("search example.com\n"), None);
+    }
+
+    #[test]
+    fn a_hardware_address_is_read_from_the_systems_text() {
+        assert_eq!(
+            parse_hardware_text("02:1b:c5:0a:ff:9e"),
+            Some([0x02, 0x1b, 0xc5, 0x0a, 0xff, 0x9e])
+        );
+        assert_eq!(
+            parse_hardware_text("02:1B:C5:0A:FF:9E"),
+            Some([0x02, 0x1b, 0xc5, 0x0a, 0xff, 0x9e])
+        );
+        for bad in [
+            "",
+            "02:1b:c5:0a:ff",
+            "02:1b:c5:0a:ff:9e:00",
+            "02:1b:c5:0a:ff:zz",
+            "021b:c5:0a:ff:9e:00",
+            "2:1b:c5:0a:ff:9e",
+            "02-1b-c5-0a-ff-9e",
+        ] {
+            assert_eq!(parse_hardware_text(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn an_address_made_from_a_cards_is_fixed_and_cannot_pass_for_a_cards() {
+        let card = [0x00, 0x1b, 0xc5, 0x0a, 0xff, 0x9e];
+        let made = address_made_from(card);
+        assert_eq!(made, address_made_from(card), "the same every time");
+        // Pinned, so that it stays the same from one build to the next.
+        assert_eq!(made, [0x0e, 0x97, 0x8b, 0x7c, 0x69, 0xaf]);
+        assert_eq!(made[0] & 0x03, 0x02, "locally administered, not a group");
+        let other = address_made_from([0x00, 0x1b, 0xc5, 0x0a, 0xff, 0x9f]);
+        assert_ne!(made, other);
+        assert_eq!(other[0] & 0x03, 0x02);
+    }
+
+    /// The defect of 2026-12-15: on macOS `getifaddrs` gave a placeholder
+    /// for a USB Ethernet adapter's address, so the clock identity was
+    /// made up anew on each run.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn every_wired_port_of_a_mac_has_a_hardware_address() {
+        for (name, address) in interfaces() {
+            if link_kind(address) == LinkKind::Wired {
+                let first = hardware_address(address);
+                assert!(first.is_some(), "{name} has no hardware address");
+                assert_eq!(first, hardware_address(address), "{name}");
+                assert_eq!(clock_card_address(address), first, "{name}");
+            }
+        }
     }
 
     #[test]

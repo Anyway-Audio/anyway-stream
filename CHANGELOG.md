@@ -31,6 +31,14 @@ any release may break the API, and each break is marked **Breaking**.
   anything else is `Unknown`, a port with no name and a Thunderbolt
   port itself among them. The library links the SystemConfiguration
   and CoreFoundation frameworks on macOS for this.
+- PTP on macOS: a grandmaster's clock identity is the same on every run.
+  macOS gave an ordinary program a placeholder for a USB Ethernet
+  adapter's hardware address (as it does for Wi-Fi), so each start of
+  `--grandmaster` made up a new identity: three starts, three clocks, to
+  everything following it. The address is now read from the system's
+  list of hardware ports (`net::hardware_address`). On a Mac's Wi-Fi the
+  identity is a fixed one made from the card's address, not the address
+  itself, which macOS keeps off the air.
 
 ### Tested on hardware (Unreleased)
 

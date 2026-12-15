@@ -89,8 +89,9 @@ struct Cli {
     priority1: u8,
     /// This machine's PTP clock identity, as eight hex bytes
     /// (02-00-00-FF-FE-00-00-01). By default it comes from the network
-    /// card when --grandmaster is given; set it to run two such clocks on
-    /// one machine
+    /// card when --grandmaster is given, so it is the same on every run
+    /// (on a Mac's Wi-Fi it is made from the card's address and is not
+    /// the address itself); set it to run two such clocks on one machine
     #[arg(long, global = true)]
     clock_id: Option<String>,
     /// Find streams without multicast: ask a DNS server for the RAVENNA

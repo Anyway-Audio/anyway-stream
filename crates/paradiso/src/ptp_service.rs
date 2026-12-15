@@ -601,8 +601,9 @@ pub struct PtpService {
 }
 
 /// This clock's identity on the network: the one `given`, else, when
-/// `from_card`, the network card's (from `card`, its hardware address),
-/// else one unique to this run.
+/// `from_card`, the network card's (from `card`: its hardware address, or
+/// on a Mac's Wi-Fi a fixed address made from it), else one unique to
+/// this run.
 fn identity_for(
     given: Option<ClockIdentity>,
     from_card: bool,
@@ -875,7 +876,7 @@ impl PtpService {
     /// [`PtpService::start_with`].
     pub fn start(interface: Ipv4Addr, options: PtpOptions) -> io::Result<Self> {
         let identity = identity_for(options.identity, options.grandmaster, || {
-            net::hardware_address(interface)
+            net::clock_card_address(interface)
         });
         let mut plan = Plan::legacy(&options, identity);
         plan.link = net::link_kind(interface);
@@ -948,7 +949,7 @@ impl PtpService {
         let may_serve = refusal(config.serve, link).is_none();
         let from_card = may_serve && matches!(config.serve, Serve::Prefer { .. });
         let identity = identity_for(config.identity, from_card, || {
-            net::hardware_address(interface)
+            net::clock_card_address(interface)
         });
         let plan = Plan::new(&config, link, identity, net::system_clock_synchronised());
         Self::launch(interface, plan, network, monitor)
