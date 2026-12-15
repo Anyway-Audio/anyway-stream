@@ -153,11 +153,19 @@ loopback `Unknown` (on Linux loopback reads `Wired`). With only Wi-Fi up it
 read `Wireless` (the adapter's interface was gone from the system); with
 only the adapter up it read `Wired`; with Wi-Fi switched off its interface
 stays present but holds no address, so `link_kind` of the address it had is
-`Absent` (reasoned from the code, not called directly). Still untried: a
-built-in or Thunderbolt Ethernet port, a phone tether or personal hotspot,
-a VPN tunnel interface, a bridge. A tether or tunnel that reads `Wired`
-would let a send that should be refused go out, so callers should not rely
-on `link_kind` for those. To run it again:
+`Absent` (reasoned from the code, not called directly).
+
+**On 2026-12-15 an iPhone on a cable with Personal Hotspot on read
+`Wired`** under that rule, and so did the second, link-local interface the
+phone brings. The rule is now stricter (see `mac_link_kind` in
+`crates/paradiso/src/net.rs`): `Wired` also needs the system to list the
+interface as a hardware port of the Ethernet type, and no sign of a tether
+(the expensive or constrained flag, or a port named for an iPhone or
+iPad). With it, the same day: the USB adapter `Wired`, Wi-Fi `Wireless`,
+loopback `Unknown`. Not yet seen with the new rule: the iPhone itself (the
+rule is unit-tested against the facts read from it), a built-in or
+Thunderbolt Ethernet port, an Android tether, a VPN tunnel, a bridge,
+Internet Sharing. To run it again:
 
     cargo test -p paradiso --lib link_kind_of_every_interface -- --ignored --nocapture
 
@@ -722,12 +730,14 @@ research behind the route is not in the repository.
 - PTP serving and `net::link_kind`: serving needs a link read as `Wired`,
   which now takes evidence (see the README's behaviour change). On Linux
   that is a heuristic for USB tethers (`rndis_host` and `ipheth` are
-  `Unknown`; a tether on `cdc_ether` reads `Wired`). The macOS rule (only
-  an `en` port of the Ethernet media type is `Wired`) is written by
-  reasoning and UNVERIFIED on a Mac: the Mac session should run the
-  ignored `link_kind_of_every_interface` with a bridge (Thunderbolt
-  Bridge), `awdl`, `llw`, `ap`, `utun`, an iPhone tether and a
-  Thunderbolt Ethernet port up.
+  `Unknown`; a tether on `cdc_ether` reads `Wired`). On macOS `Wired`
+  takes the Ethernet media type, an `en` name, a listed hardware port of
+  the Ethernet type and no sign of a tether; run on one Mac with a USB
+  adapter and Wi-Fi, and unit-tested against what an iPhone tether
+  reported there. Still to see on a Mac with the ignored
+  `link_kind_of_every_interface`: the iPhone tether itself with this
+  rule, an Android tether, a Thunderbolt Bridge, a Thunderbolt Ethernet
+  port, Internet Sharing.
 - PTP serving under load: a Sync whose send takes over 200 µs gets no
   Follow_Up (`ClockStatus::follow_ups_withheld` counts them). After
   three in a row the next is stamped if its send took at most 1 ms (at

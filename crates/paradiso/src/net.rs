@@ -412,25 +412,29 @@ pub enum LinkKind {
 /// are not wired refuses it.
 ///
 /// On macOS, `Wireless` when the interface's media word (`SIOCGIFMEDIA`)
-/// has the IEEE 802.11 network type, `Wired` when it has the Ethernet type
-/// and the interface is named `en` and a number, and otherwise `Unknown`:
-/// an interface that reports no media, loopback among them, a bridge, and
-/// Apple's virtual interfaces (see `media_word_kind`; that rule is
-/// UNVERIFIED on a Mac: the runs below were of the rule before it, which
-/// read every interface reporting a media word other than 802.11 as
-/// `Wired`).
-/// Run on a Mac on 2026-12-13 (macOS 27.2.1, Apple silicon, at commit
-/// 8e5d5c0), with that earlier rule. With Wi-Fi and a USB Ethernet adapter both up: Wi-Fi read
-/// `Wireless`, the adapter `Wired`, loopback `Unknown`. With only Wi-Fi up:
-/// `Wireless` (the adapter's interface was gone from the system). With only
-/// the adapter up: `Wired`. With Wi-Fi switched off its interface stays
-/// present but holds no address, so `link_kind` of the address it had is
-/// `Absent` (reasoned from the code, not called directly). Not tried: a
-/// built-in or Thunderbolt Ethernet port, a phone tether or personal
-/// hotspot, a VPN tunnel interface, a bridge. A tether or a tunnel that
-/// reads `Wired` would let a send that should be refused go out, so callers
-/// should not rely on this for those. The ignored test
-/// `link_kind_of_every_interface` prints what each interface reads.
+/// has the IEEE 802.11 network type. `Wired` only on all of this: the
+/// Ethernet media type, a name of `en` and a number, the system listing
+/// the interface as a hardware port of the Ethernet type
+/// (`SCNetworkInterfaceCopyAll`), and no sign of a phone tether (the
+/// expensive or constrained flag, or a port named for an iPhone or iPad).
+/// Otherwise `Unknown`: a tether, an interface with no listed port,
+/// loopback, a bridge, a tunnel, Apple's virtual interfaces, and every
+/// interface if the system's list of ports cannot be read (see
+/// `mac_link_kind` in the source for the rule and its limits).
+///
+/// Run on a Mac (macOS 27.2, Apple silicon). On 2026-12-15, with the
+/// rule before this one (the media type and the name alone), an iPhone
+/// on a cable with Personal Hotspot on read `Wired`, and so did the
+/// second, link-local interface it brings: the defect this rule answers.
+/// With this rule, the same day: a USB Ethernet adapter `Wired`, loopback
+/// `Unknown`. NOT YET SEEN with this rule: the tether itself (the rule
+/// is tested against the facts read from it that day: port name
+/// `iPhone USB`, both flags set, and no listed port for the second
+/// interface), a built-in or Thunderbolt Ethernet port, an Android
+/// tether, a VPN tunnel, a bridge, Internet Sharing. With Wi-Fi switched
+/// off its interface holds no address, so `link_kind` of the address it
+/// had is `Absent`. The ignored test `link_kind_of_every_interface`
+/// prints what each interface reads and the facts read for it.
 ///
 /// Elsewhere `Unknown` for any interface that holds the address.
 pub fn link_kind(address: Ipv4Addr) -> LinkKind {
@@ -683,7 +687,18 @@ fn media_link_kind(name: &str) -> LinkKind {
     // Copied out: the fields of a packed struct are read by value.
     let (active, current) = (request.ifm_active, request.ifm_current);
     let media = if active != 0 { active } else { current };
-    media_word_kind(name, media)
+    let port = mac_listed_port(name);
+    let (expensive, constrained) = mac_tether_flags(name);
+    mac_link_kind(&MacLinkFacts {
+        name,
+        media,
+        port: port.as_ref().map(|(kind, display_name)| MacPort {
+            kind: *kind,
+            display_name,
+        }),
+        expensive,
+        constrained,
+    })
 }
 
 /// From <net/if_media.h>: the network type in a media word, and the two
@@ -692,27 +707,221 @@ const IFM_NMASK: i32 = 0x0000_00e0;
 const IFM_ETHER: i32 = 0x0000_0020;
 const IFM_IEEE80211: i32 = 0x0000_0080;
 
-/// The kind of link a macOS interface `name` with media word `media` is
-/// on: `Wireless` for the IEEE 802.11 type; `Wired` only for the Ethernet
-/// type on an interface named `en` and a number, the names macOS gives
-/// hardware network ports; everything else `Unknown`. So a bridge (the
-/// Thunderbolt Bridge among them), `awdl`, `llw`, `ap`, `utun`, `gif`,
-/// `stf`, `anpi` and loopback, and an interface reporting no media, are
-/// `Unknown`.
-///
-/// UNVERIFIED on a Mac: written from the headers and by reasoning. Which
-/// media word `bridge`, `awdl`, `llw` and `ap` interfaces report has not
-/// been seen, and an iPhone or Android tether, or a Thunderbolt IP port,
-/// that appears as `en` with the Ethernet type would read `Wired`.
+/// The type of a hardware network port, as macOS lists it
+/// (`SCNetworkInterfaceGetInterfaceType`).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn media_word_kind(name: &str, media: i32) -> LinkKind {
-    let hardware_port = name
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacPortType {
+    /// `Ethernet`.
+    Ethernet,
+    /// `IEEE80211`.
+    Wifi,
+    /// Any other: a bridge, a modem, a VPN, FireWire, Bluetooth.
+    Other,
+}
+
+/// A hardware network port as macOS lists it (System Settings' Network
+/// list; `networksetup -listallhardwareports`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MacPort<'a> {
+    kind: MacPortType,
+    /// The name shown for it, such as `USB 10/100/1000 LAN` or
+    /// `iPhone USB`.
+    display_name: &'a str,
+}
+
+/// What macOS says of one interface, for [`mac_link_kind`].
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MacLinkFacts<'a> {
+    /// Its name, such as `en0`.
+    name: &'a str,
+    /// Its media word (`SIOCGIFMEDIA`), 0 if it reports none.
+    media: i32,
+    /// The hardware port it is listed as, if it is listed.
+    port: Option<MacPort<'a>>,
+    /// Marked expensive by the system (`IFEF_EXPENSIVE`), as a personal
+    /// hotspot is.
+    expensive: bool,
+    /// Marked constrained (`IFXF_CONSTRAINED`, Low Data Mode).
+    constrained: bool,
+}
+
+/// The kind of link a macOS interface is on, from what the system says
+/// of it. `Wireless` for the IEEE 802.11 media type. `Wired` only on
+/// all of this evidence: the Ethernet media type; a name of `en` and a
+/// number, the names macOS gives hardware network ports; the system
+/// listing it as a hardware port of the Ethernet type; and no sign of a
+/// phone tether, which is the expensive or the constrained flag, or a
+/// port named for an iPhone or iPad (`iPhone USB`). Everything else is
+/// `Unknown`: when in doubt, not wired, since a clock of last resort
+/// serves time on a wired link.
+///
+/// So a tether, the second interface an iPhone on a cable brings (it has
+/// no listed port), a bridge (the Thunderbolt Bridge and Internet
+/// Sharing's among them), `awdl`, `llw`, `utun`, `gif`, `stf`, `anpi`,
+/// loopback, and an interface reporting no media are `Unknown`; and so is
+/// every interface when the system's list of ports cannot be read.
+///
+/// Limits: a phone tether that the system lists as an Ethernet port under
+/// another name and does not mark expensive or constrained (an Android
+/// phone may be one; not tried) reads `Wired`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn mac_link_kind(facts: &MacLinkFacts<'_>) -> LinkKind {
+    let en_name = facts
+        .name
         .strip_prefix("en")
         .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()));
-    match media & IFM_NMASK {
+    let ethernet_port = facts.port.is_some_and(|port| {
+        port.kind == MacPortType::Ethernet
+            && !["iPhone", "iPad"]
+                .iter()
+                .any(|phone| port.display_name.contains(phone))
+    });
+    let tether = facts.expensive || facts.constrained;
+    match facts.media & IFM_NMASK {
         IFM_IEEE80211 => LinkKind::Wireless,
-        IFM_ETHER if hardware_port => LinkKind::Wired,
+        IFM_ETHER if en_name && ethernet_port && !tether => LinkKind::Wired,
         _ => LinkKind::Unknown,
+    }
+}
+
+/// The extended flags of interface `name` that mark a tether: whether it
+/// is expensive (`IFEF_EXPENSIVE`) and whether it is constrained
+/// (`IFXF_CONSTRAINED`). A flag word that cannot be read counts as set,
+/// so that the interface is not taken for wired.
+#[cfg(target_os = "macos")]
+fn mac_tether_flags(name: &str) -> (bool, bool) {
+    use libc::{c_char, c_ulong};
+
+    // `struct ifreq` from <net/if.h> with the 64-bit member of its union
+    // (`ifr_eflags`, `ifr_xflags`): 16 bytes of name, 16 of union.
+    #[repr(C)]
+    struct IfReqFlags {
+        ifr_name: [c_char; libc::IFNAMSIZ],
+        flags: u64,
+        rest: u64,
+    }
+    const _: () = assert!(std::mem::size_of::<IfReqFlags>() == 32);
+    // _IOWR('i', 142, struct ifreq) and _IOWR('i', 206, struct ifreq),
+    // from the kernel's <sys/sockio_private.h> (not in the SDK;
+    // `ifconfig -v` reads its eflags and xflags lines with them).
+    const fn iowr_ifreq(number: c_ulong) -> c_ulong {
+        0xc000_0000 | (32 << 16) | ((b'i' as c_ulong) << 8) | number
+    }
+    const SIOCGIFEFLAGS: c_ulong = iowr_ifreq(142);
+    const SIOCGIFXFLAGS: c_ulong = iowr_ifreq(206);
+    const IFEF_EXPENSIVE: u64 = 0x0000_4000;
+    const IFXF_CONSTRAINED: u64 = 0x0000_0200;
+
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() >= libc::IFNAMSIZ {
+        return (true, true);
+    }
+    let read = |request_number: c_ulong| -> Option<u64> {
+        let mut request = IfReqFlags {
+            ifr_name: [0; libc::IFNAMSIZ],
+            flags: 0,
+            rest: 0,
+        };
+        for (to, from) in request.ifr_name.iter_mut().zip(bytes) {
+            *to = *from as c_char;
+        }
+        // SAFETY: a socket only for the request, closed below; the
+        // request is a whole `ifreq`, which the call fills in.
+        let answered = unsafe {
+            let socket = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+            if socket < 0 {
+                return None;
+            }
+            let result = libc::ioctl(socket, request_number, &mut request as *mut IfReqFlags);
+            libc::close(socket);
+            result == 0
+        };
+        answered.then_some(request.flags)
+    };
+    (
+        read(SIOCGIFEFLAGS).is_none_or(|flags| flags & IFEF_EXPENSIVE != 0),
+        read(SIOCGIFXFLAGS).is_none_or(|flags| flags & IFXF_CONSTRAINED != 0),
+    )
+}
+
+/// The hardware port macOS lists interface `name` as, with its name
+/// shown: `None` when it is not in the system's list
+/// (`SCNetworkInterfaceCopyAll`, what System Settings' Network list and
+/// `networksetup -listallhardwareports` show) or the list cannot be had.
+#[cfg(target_os = "macos")]
+fn mac_listed_port(name: &str) -> Option<(MacPortType, String)> {
+    use std::ffi::{c_char, c_long, c_void, CStr};
+
+    type CFTypeRef = *const c_void;
+    const UTF8: u32 = 0x0800_0100; // kCFStringEncodingUTF8
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFArrayGetCount(array: CFTypeRef) -> c_long;
+        fn CFArrayGetValueAtIndex(array: CFTypeRef, index: c_long) -> CFTypeRef;
+        fn CFStringGetCString(
+            string: CFTypeRef,
+            buffer: *mut c_char,
+            size: c_long,
+            encoding: u32,
+        ) -> u8;
+        fn CFRelease(object: CFTypeRef);
+    }
+    #[link(name = "SystemConfiguration", kind = "framework")]
+    extern "C" {
+        fn SCNetworkInterfaceCopyAll() -> CFTypeRef;
+        fn SCNetworkInterfaceGetBSDName(interface: CFTypeRef) -> CFTypeRef;
+        fn SCNetworkInterfaceGetInterfaceType(interface: CFTypeRef) -> CFTypeRef;
+        fn SCNetworkInterfaceGetLocalizedDisplayName(interface: CFTypeRef) -> CFTypeRef;
+    }
+
+    /// A CFString as text; `None` for a null one or one that does not
+    /// fit 256 bytes.
+    ///
+    /// SAFETY (of the caller): `string` is null or a live CFString.
+    unsafe fn text(string: CFTypeRef) -> Option<String> {
+        if string.is_null() {
+            return None;
+        }
+        let mut buffer = [0 as c_char; 256];
+        let fits = CFStringGetCString(string, buffer.as_mut_ptr(), 256, UTF8) != 0;
+        fits.then(|| {
+            CStr::from_ptr(buffer.as_ptr())
+                .to_string_lossy()
+                .into_owned()
+        })
+    }
+
+    // SAFETY: the array is owned here (a Copy function) and released
+    // once; its members and the strings got from them (Get functions)
+    // are borrowed and used only before that release.
+    unsafe {
+        let all = SCNetworkInterfaceCopyAll();
+        if all.is_null() {
+            return None;
+        }
+        let mut found = None;
+        for index in 0..CFArrayGetCount(all) {
+            let interface = CFArrayGetValueAtIndex(all, index);
+            if interface.is_null()
+                || text(SCNetworkInterfaceGetBSDName(interface)).as_deref() != Some(name)
+            {
+                continue;
+            }
+            let kind = match text(SCNetworkInterfaceGetInterfaceType(interface)).as_deref() {
+                Some("Ethernet") => MacPortType::Ethernet,
+                Some("IEEE80211") => MacPortType::Wifi,
+                _ => MacPortType::Other,
+            };
+            let shown = text(SCNetworkInterfaceGetLocalizedDisplayName(interface));
+            found = Some((kind, shown.unwrap_or_default()));
+            break;
+        }
+        CFRelease(all);
+        found
     }
 }
 
@@ -1527,28 +1736,121 @@ mod tests {
         }
     }
 
+    /// What macOS says of an interface, for [`mac_link_kind`]: its name,
+    /// media word, hardware port (type and name) if listed, and the
+    /// expensive and constrained flags.
+    fn mac(
+        name: &'static str,
+        media: i32,
+        port: Option<(MacPortType, &'static str)>,
+        expensive: bool,
+        constrained: bool,
+    ) -> LinkKind {
+        mac_link_kind(&MacLinkFacts {
+            name,
+            media,
+            port: port.map(|(kind, display_name)| MacPort { kind, display_name }),
+            expensive,
+            constrained,
+        })
+    }
+
+    const MAC_ETHER: i32 = IFM_ETHER | 0x10;
+
     #[test]
-    fn a_mac_interface_is_wired_only_as_an_ethernet_port() {
-        use LinkKind::{Unknown, Wired, Wireless};
-        let ether = IFM_ETHER | 0x10;
-        let wifi = IFM_IEEE80211;
-        for (name, media, kind) in [
-            ("en0", wifi, Wireless),
-            ("en7", ether, Wired),
-            ("en12", ether, Wired),
-            ("en5", 0, Unknown),
-            ("bridge0", ether, Unknown),
-            ("awdl0", ether, Unknown),
-            ("llw0", ether, Unknown),
-            ("ap1", wifi, Wireless),
-            ("ap1", ether, Unknown),
-            ("utun3", 0, Unknown),
-            ("anpi0", ether, Unknown),
-            ("lo0", 0, Unknown),
-            ("en", ether, Unknown),
-            ("enx1", ether, Unknown),
+    fn a_mac_ethernet_port_the_system_lists_is_wired() {
+        use MacPortType::Ethernet;
+        for (name, port) in [
+            ("en3", "USB 10/100/1G/2.5G LAN"),
+            ("en7", "Ethernet"),
+            ("en12", "Thunderbolt Ethernet Slot 1"),
         ] {
-            assert_eq!(media_word_kind(name, media), kind, "{name} {media:#x}");
+            assert_eq!(
+                mac(name, MAC_ETHER, Some((Ethernet, port)), false, false),
+                LinkKind::Wired,
+                "{name} {port}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mac_wifi_interface_is_wireless() {
+        let wifi = Some((MacPortType::Wifi, "Wi-Fi"));
+        assert_eq!(
+            mac("en0", IFM_IEEE80211, wifi, false, false),
+            LinkKind::Wireless
+        );
+        // The access point interface of Internet Sharing: no listed port.
+        assert_eq!(
+            mac("ap1", IFM_IEEE80211, None, false, false),
+            LinkKind::Wireless
+        );
+    }
+
+    #[test]
+    fn a_phone_tether_on_a_mac_is_unknown() {
+        use MacPortType::Ethernet;
+        // As an iPhone on a cable read on 2026-12-15: an `en` interface of
+        // the Ethernet media type, listed as the port "iPhone USB", marked
+        // expensive and constrained.
+        let seen = mac("en2", MAC_ETHER, Some((Ethernet, "iPhone USB")), true, true);
+        assert_eq!(seen, LinkKind::Unknown);
+        // Each sign alone is enough.
+        for (port, expensive, constrained) in [
+            ("iPhone USB", false, false),
+            ("iPad USB", false, false),
+            ("USB 10/100/1000 LAN", true, false),
+            ("USB 10/100/1000 LAN", false, true),
+        ] {
+            assert_eq!(
+                mac(
+                    "en2",
+                    MAC_ETHER,
+                    Some((Ethernet, port)),
+                    expensive,
+                    constrained
+                ),
+                LinkKind::Unknown,
+                "{port} {expensive} {constrained}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mac_interface_with_no_listed_hardware_port_is_unknown() {
+        // The second interface an iPhone on a cable brings: `en`, Ethernet
+        // media, a link-local address, no flags, and no hardware port.
+        assert_eq!(mac("en4", MAC_ETHER, None, false, false), LinkKind::Unknown);
+    }
+
+    #[test]
+    fn a_mac_bridge_tunnel_or_virtual_interface_is_unknown() {
+        use MacPortType::{Ethernet, Other};
+        for (name, media, port) in [
+            ("bridge0", MAC_ETHER, Some((Other, "Thunderbolt Bridge"))),
+            ("bridge100", MAC_ETHER, None),
+            // Whatever the port is called, a name that is not `en` and a
+            // number is not a hardware network port.
+            ("bridge0", MAC_ETHER, Some((Ethernet, "Ethernet"))),
+            ("utun3", 0, None),
+            ("utun3", 0, Some((Other, "VPN"))),
+            ("awdl0", MAC_ETHER, None),
+            ("llw0", MAC_ETHER, None),
+            ("ap1", MAC_ETHER, None),
+            ("anpi0", MAC_ETHER, None),
+            ("lo0", 0, None),
+            ("en", MAC_ETHER, Some((Ethernet, "Ethernet"))),
+            ("enx1", MAC_ETHER, Some((Ethernet, "Ethernet"))),
+            // A listed Ethernet port that reports no media.
+            ("en5", 0, Some((Ethernet, "Ethernet"))),
+            // A port of another type on an `en` name.
+            ("en6", MAC_ETHER, Some((Other, "Thunderbolt 1"))),
+        ] {
+            assert_eq!(
+                mac(name, media, port, false, false),
+                LinkKind::Unknown,
+                "{name}"
+            );
         }
     }
 
@@ -1688,6 +1990,12 @@ mod tests {
                     interface.name,
                     address,
                     link_kind(address)
+                );
+                #[cfg(target_os = "macos")]
+                println!(
+                    "    listed port {:?}, (expensive, constrained) {:?}",
+                    mac_listed_port(&interface.name),
+                    mac_tether_flags(&interface.name)
                 );
             }
         }
