@@ -374,6 +374,17 @@ adapter, or a device powered from it).
   it. Turn PoE off on its switch port so the computer powers it.
 - **AES67 mode is multicast only** on Dante devices, so unicast cannot
   be tried with them.
+- **Turn AES67 mode on, and restart the device.** In Dante Controller,
+  AES67 mode must be on for the device, and the device restarted after.
+- **Addresses and packets.** The streams use addresses in
+  239.69.0.0/16, with 1 ms packets.
+- **A device announces a stream only once a multicast flow is created
+  for it.** Until then `discover` will not list it.
+- **A managed switch with an "AES67" or pro-AV profile: turn it on.**
+  Measured here on 2026-12-14 on a UniFi switch. Before: a Dante
+  receiver showed 20.6 ms peak latency and crackling audio, and our PTP
+  jitter was 11 to 18 µs. After: 1.3 ms peak, clean audio, jitter 1 to
+  3 µs. See also "Crunchy or stuttering audio" above.
 
 ## Still stuck
 
