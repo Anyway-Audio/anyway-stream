@@ -33,10 +33,11 @@ run (the lines the command printed) is welcome too.
 
 ## What to run
 
-**Build from a checkout of main.** The published `paradiso-cli`
-0.1.0-alpha.4 (what `cargo install paradiso-cli` gives) does not have
+**Use 0.1.0-alpha.5 or later.** 0.1.0-alpha.4 does not have
 `--no-serve` and prints no `Counted:` line, so the commands below would
-be refused. Until 0.1.0-alpha.5 is published:
+be refused by it. Install the command with
+`cargo install paradiso-cli@0.1.0-alpha.5`; the bench tool is not
+published, so build it (and, if you like, the command) from a checkout:
 
     git clone https://github.com/TheChaseFiore/paradiso && cd paradiso
     cargo build --release -p paradiso-cli -p paradiso-bench

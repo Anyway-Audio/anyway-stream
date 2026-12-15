@@ -8,12 +8,11 @@ laptop, one Mac, one Dante device in AES67 mode, one managed switch); a
 fix marked "not tried" is reasoning only. If none of this helps, open an
 issue with the bug report form, and say which section you tried.
 
-This page describes the command built from main. The published 0.1.0-alpha.4
-lacks `--no-serve`, serving as a clock of last resort by default, the
+This page describes 0.1.0-alpha.5 and later. 0.1.0-alpha.4 lacks
+`--no-serve`, serving as a clock of last resort by default, the
 `Counted:` and `Played:` lines, the `!` lines, `NAME@ADDRESS`, and the
-messages about sleep and about a master sending no Sync; until
-0.1.0-alpha.5 is published, build from a checkout of main (see
-[HELP-WANTED.md](HELP-WANTED.md), "What to run").
+messages about sleep and about a master sending no Sync: install
+0.1.0-alpha.5 (see [HELP-WANTED.md](HELP-WANTED.md), "What to run").
 
 Before anything else: which interface is in use? Without `--interface`
 the command takes the first interface with an IPv4 address and says
