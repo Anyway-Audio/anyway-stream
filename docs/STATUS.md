@@ -161,11 +161,15 @@ phone brings. The rule is now stricter (see `mac_link_kind` in
 `crates/paradiso/src/net.rs`): `Wired` also needs the system to list the
 interface as a hardware port of the Ethernet type, and no sign of a tether
 (the expensive or constrained flag, or a port named for an iPhone or
-iPad). With it, the same day: the USB adapter `Wired`, Wi-Fi `Wireless`,
+iPad); a port the system gives no name, and a Thunderbolt port itself
+(`Thunderbolt 1`), are not taken for Ethernet ports. With it, the same
+day, and again on macOS 27.3: the USB adapter `Wired`, Wi-Fi `Wireless`,
 loopback `Unknown`. Not yet seen with the new rule: the iPhone itself (the
 rule is unit-tested against the facts read from it), a built-in or
-Thunderbolt Ethernet port, an Android tether, a VPN tunnel, a bridge,
-Internet Sharing. To run it again:
+Thunderbolt Ethernet port, a Thunderbolt Bridge and its members (the
+bench Mac has no Thunderbolt port), a VPN tunnel, a bridge, Internet
+Sharing. Known gap: an Android phone tethering over USB probably reads
+`Wired` (not verified). To run it again:
 
     cargo test -p paradiso --lib link_kind_of_every_interface -- --ignored --nocapture
 

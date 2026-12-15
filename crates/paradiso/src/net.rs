@@ -416,7 +416,9 @@ pub enum LinkKind {
 /// Ethernet media type, a name of `en` and a number, the system listing
 /// the interface as a hardware port of the Ethernet type
 /// (`SCNetworkInterfaceCopyAll`), and no sign of a phone tether (the
-/// expensive or constrained flag, or a port named for an iPhone or iPad).
+/// expensive or constrained flag, or a port named for an iPhone or iPad;
+/// an Android phone tethering over USB probably still reads `Wired`, not
+/// tried).
 /// Otherwise `Unknown`: a tether, an interface with no listed port,
 /// loopback, a bridge, a tunnel, Apple's virtual interfaces, and every
 /// interface if the system's list of ports cannot be read (see
@@ -694,7 +696,7 @@ fn media_link_kind(name: &str) -> LinkKind {
         media,
         port: port.as_ref().map(|(kind, display_name)| MacPort {
             kind: *kind,
-            display_name,
+            display_name: display_name.as_deref(),
         }),
         expensive,
         constrained,
@@ -727,8 +729,8 @@ enum MacPortType {
 struct MacPort<'a> {
     kind: MacPortType,
     /// The name shown for it, such as `USB 10/100/1000 LAN` or
-    /// `iPhone USB`.
-    display_name: &'a str,
+    /// `iPhone USB`; `None` when the system gives none.
+    display_name: Option<&'a str>,
 }
 
 /// What macOS says of one interface, for [`mac_link_kind`].
@@ -752,11 +754,14 @@ struct MacLinkFacts<'a> {
 /// of it. `Wireless` for the IEEE 802.11 media type. `Wired` only on
 /// all of this evidence: the Ethernet media type; a name of `en` and a
 /// number, the names macOS gives hardware network ports; the system
-/// listing it as a hardware port of the Ethernet type; and no sign of a
-/// phone tether, which is the expensive or the constrained flag, or a
-/// port named for an iPhone or iPad (`iPhone USB`). Everything else is
-/// `Unknown`: when in doubt, not wired, since a clock of last resort
-/// serves time on a wired link.
+/// listing it as a hardware port of the Ethernet type, with a name; and
+/// no sign of a phone tether, which is the expensive or the constrained
+/// flag, or a port named for an iPhone or iPad (`iPhone USB`). A port
+/// with no name is not taken for listed, as the name is what tells a
+/// tether; nor is one named as a Thunderbolt port itself
+/// (`Thunderbolt 1`), which carries a link between two computers, not
+/// a LAN. Everything else is `Unknown`: when in doubt, not wired, since
+/// a clock of last resort serves time on a wired link.
 ///
 /// So a tether, the second interface an iPhone on a cable brings (it has
 /// no listed port), a bridge (the Thunderbolt Bridge and Internet
@@ -766,7 +771,10 @@ struct MacLinkFacts<'a> {
 ///
 /// Limits: a phone tether that the system lists as an Ethernet port under
 /// another name and does not mark expensive or constrained (an Android
-/// phone may be one; not tried) reads `Wired`.
+/// phone on USB probably is one; not tried) reads `Wired`. The port
+/// names are the ones the system shows, read on a Mac set to English.
+/// The Thunderbolt rule is by reasoning: the Mac this was run on has no
+/// Thunderbolt port.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn mac_link_kind(facts: &MacLinkFacts<'_>) -> LinkKind {
     let en_name = facts
@@ -774,10 +782,17 @@ fn mac_link_kind(facts: &MacLinkFacts<'_>) -> LinkKind {
         .strip_prefix("en")
         .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()));
     let ethernet_port = facts.port.is_some_and(|port| {
+        let Some(shown) = port.display_name.filter(|shown| !shown.is_empty()) else {
+            return false;
+        };
+        // `Thunderbolt 1`: the port itself, not an Ethernet adapter on
+        // it (`Thunderbolt Ethernet Slot 1`).
+        let thunderbolt_port = shown
+            .strip_prefix("Thunderbolt ")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
         port.kind == MacPortType::Ethernet
-            && !["iPhone", "iPad"]
-                .iter()
-                .any(|phone| port.display_name.contains(phone))
+            && !thunderbolt_port
+            && !["iPhone", "iPad"].iter().any(|phone| shown.contains(phone))
     });
     let tether = facts.expensive || facts.constrained;
     match facts.media & IFM_NMASK {
@@ -852,7 +867,7 @@ fn mac_tether_flags(name: &str) -> (bool, bool) {
 /// (`SCNetworkInterfaceCopyAll`, what System Settings' Network list and
 /// `networksetup -listallhardwareports` show) or the list cannot be had.
 #[cfg(target_os = "macos")]
-fn mac_listed_port(name: &str) -> Option<(MacPortType, String)> {
+fn mac_listed_port(name: &str) -> Option<(MacPortType, Option<String>)> {
     use std::ffi::{c_char, c_long, c_void, CStr};
 
     type CFTypeRef = *const c_void;
@@ -917,7 +932,7 @@ fn mac_listed_port(name: &str) -> Option<(MacPortType, String)> {
                 _ => MacPortType::Other,
             };
             let shown = text(SCNetworkInterfaceGetLocalizedDisplayName(interface));
-            found = Some((kind, shown.unwrap_or_default()));
+            found = Some((kind, shown));
             break;
         }
         CFRelease(all);
@@ -1749,7 +1764,10 @@ mod tests {
         mac_link_kind(&MacLinkFacts {
             name,
             media,
-            port: port.map(|(kind, display_name)| MacPort { kind, display_name }),
+            port: port.map(|(kind, display_name)| MacPort {
+                kind,
+                display_name: Some(display_name),
+            }),
             expensive,
             constrained,
         })
@@ -1824,6 +1842,25 @@ mod tests {
     }
 
     #[test]
+    fn a_mac_port_the_system_gives_no_name_is_unknown() {
+        // The name is what tells a tether, so a port without one is not
+        // taken for a listed Ethernet port.
+        for display_name in [None, Some("")] {
+            let kind = mac_link_kind(&MacLinkFacts {
+                name: "en2",
+                media: MAC_ETHER,
+                port: Some(MacPort {
+                    kind: MacPortType::Ethernet,
+                    display_name,
+                }),
+                expensive: false,
+                constrained: false,
+            });
+            assert_eq!(kind, LinkKind::Unknown, "{display_name:?}");
+        }
+    }
+
+    #[test]
     fn a_mac_bridge_tunnel_or_virtual_interface_is_unknown() {
         use MacPortType::{Ethernet, Other};
         for (name, media, port) in [
@@ -1845,6 +1882,11 @@ mod tests {
             ("en5", 0, Some((Ethernet, "Ethernet"))),
             // A port of another type on an `en` name.
             ("en6", MAC_ETHER, Some((Other, "Thunderbolt 1"))),
+            // A Thunderbolt port itself (a member of the Thunderbolt
+            // Bridge, or a link to another computer), should the system
+            // type it Ethernet and it hold an address.
+            ("en1", MAC_ETHER, Some((Ethernet, "Thunderbolt 1"))),
+            ("en2", MAC_ETHER, Some((Ethernet, "Thunderbolt 12"))),
         ] {
             assert_eq!(
                 mac(name, media, port, false, false),

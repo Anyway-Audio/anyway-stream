@@ -28,7 +28,8 @@ any release may break the API, and each break is marked **Breaking**.
   served time there. `Wired` now also needs the system to list the
   interface as an Ethernet hardware port, and no sign of a tether (the
   expensive or constrained flag, a port named for an iPhone or iPad);
-  anything else is `Unknown`. The library links the SystemConfiguration
+  anything else is `Unknown`, a port with no name and a Thunderbolt
+  port itself among them. The library links the SystemConfiguration
   and CoreFoundation frameworks on macOS for this.
 
 ### Tested on hardware (Unreleased)

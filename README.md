@@ -981,7 +981,9 @@ What Paradiso bounds:
 - A master that announces but sends no Sync is dropped and barred.
 - PTP serving is refused on Wi-Fi and on a link not known to be wired.
   Otherwise it serves only as a clock of last resort (priority 255/255)
-  unless asked.
+  unless asked. Known gap: on macOS an Android phone tethering over USB
+  probably reads as wired (not verified), as a tether on `cdc_ether`
+  does on Linux.
 - What was dropped or left out is counted.
 
 What it does not stop: a forged Announce of a better master will be
