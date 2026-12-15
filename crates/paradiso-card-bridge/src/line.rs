@@ -37,10 +37,13 @@ use paradiso::ring::RingReader;
 /// `paradiso` item a card implementer needs), in nanoseconds: the clock
 /// that stops while the machine sleeps. On macOS it is Mach's uptime clock
 /// (`CLOCK_UPTIME_RAW`, `mach_absolute_time` in nanoseconds), the clock
-/// the Mac's card is on. On Linux it is `CLOCK_MONOTONIC` as the system
-/// reads it, with no offset, so a card there may read that clock itself,
-/// or hand the library's time to an interface on it (a PipeWire driver's
-/// `spa_io_clock.nsec`) as it is. On any other system it counts from its
+/// the Mac's card is on. On Linux it is `CLOCK_MONOTONIC_RAW` as the
+/// system reads it, with no offset (not `CLOCK_MONOTONIC`, which an NTP
+/// daemon slews by up to 8 % while it corrects the system clock), so a
+/// card there may read that clock itself; one that hands times to an
+/// interface on `CLOCK_MONOTONIC` (a PipeWire driver's
+/// `spa_io_clock.nsec`) must bring them over by the two clocks' present
+/// difference, read beside them. On any other system it counts from its
 /// first use, and a card takes its times from it.
 ///
 /// **Passes.** The engine makes one pass a millisecond, each calling

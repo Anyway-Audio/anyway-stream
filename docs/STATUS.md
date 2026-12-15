@@ -2,8 +2,8 @@
 
 Kept by the project manager session (the Linux laptop). Every session
 working on any of the three repositories reads this first and says here,
-through a pull request, what it has in flight. Last updated 2026-12-14
-(at main b712b3c).
+through a pull request, what it has in flight. Last updated 2026-12-15
+(at main 41b7288).
 
 ## Who owns what
 
@@ -35,32 +35,30 @@ through a pull request, what it has in flight. Last updated 2026-12-14
 
 ## In flight
 
-What git shows at `73543a1` (main after pull request #37), with the open
+What git shows at `41b7288` (main after pull request #35), with the open
 pull requests and issues. The repository was recreated; its pull
 requests are numbered from #1 again, and the numbers #38 to #46 in older
-notes are those of the repository before. Every branch on the remote but
-`install-putback` (#35) and `release-alpha5` is merged into main.
+notes are those of the repository before.
 
 | Repository | Branch or pull request | What | State |
 |---|---|---|---|
-| Paradiso | #35 `install-putback` | `macos-driver`: put-back as a short command, and two installer follow-ups | open |
+| Paradiso | #40 | PTP lock rule and Sync/Follow_Up pairing | open |
 | Paradiso | issue #25 | Windows support (tracking) | open; planned, not yet supported |
 | Paradiso | issue #26 | card bridge: the first pass after a clock relock is slow with many sends | open |
 | Paradiso | `linux-card` (local worktree) | `paradiso card` on Linux | not on the remote; 2 commits (the pure parts) |
-| Paradiso | `release-alpha5` | `paradiso-dns` 0.1.0-alpha.3, `paradiso-proto` 0.1.0-alpha.4, the workspace 0.1.0-alpha.5, `CHANGELOG.md` | published, with `paradiso-card` 0.1.0-alpha.4 from `macos-driver/`; tags `paradiso-dns-v0.1.0-alpha.3`, `paradiso-proto-v0.1.0-alpha.4`, `paradiso-card-v0.1.0-alpha.4`, `v0.1.0-alpha.5` |
 | Cielo | unknown | | not read from this repository |
 | Primo Mobile | unknown | | not read from this repository |
 
-Merged since the last update of this table: release machinery (#29),
-Windows groundwork (#28: a CI job that builds, lints and unit-tests for
-Windows, not required; never run on a Windows machine), a bench test
-flake (#30), hostile input (#31, with `docs/robustness.md`), and PTP make
-before break with unambiguous stream names (#32), and the beta's
-documentation gates (#33: this file, the README's platforms and
-sound-card track, `docs/HELP-WANTED.md`, `docs/TROUBLESHOOTING.md`,
-issue forms). The 8-hour receive of
-the hardware sender on Linux has finished: 0 lost, 0 late, PTP locked
-throughout (`docs/hardware-testing.md`, check 2.5).
+Published: `0.1.0-alpha.5` (`paradiso`, `paradiso-audio`,
+`paradiso-cli`, `paradiso-card-bridge`), with `paradiso-dns`
+0.1.0-alpha.3, `paradiso-proto` 0.1.0-alpha.4 and `paradiso-card`
+0.1.0-alpha.4. Tags `paradiso-dns-v0.1.0-alpha.3`,
+`paradiso-proto-v0.1.0-alpha.4`, `paradiso-card-v0.1.0-alpha.4`,
+`v0.1.0-alpha.5`.
+
+Merged this week: receive reporting fixes (#39), the installer put-back
+(#35), send recovery after sleep or an adapter's return (#34), card
+bridge recovery (#37), and PTP handover (#32).
 
 ## The sound cards' own track
 

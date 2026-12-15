@@ -108,7 +108,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// List the network interfaces that can be used
+    /// List the network interfaces that can be used, each with its link (wired, wifi or unknown)
     Interfaces,
     /// List the sound card inputs and outputs
     Devices,
@@ -135,7 +135,7 @@ enum Command {
         #[arg(long)]
         sdp: Option<PathBuf>,
         /// Fetch the stream's description from its device instead, with
-        /// no searching: rtsp://<device>/by-name/<session>
+        /// no searching: `rtsp://DEVICE/by-name/SESSION`
         #[arg(long)]
         rtsp: Option<String>,
         /// Record to this 24-bit WAV file
@@ -279,10 +279,26 @@ fn main() {
     }
 }
 
+/// One line of `paradiso interfaces`: the name, the address, and the kind
+/// of link as one word (`wired`, `wifi` or `unknown`), two spaces apart.
+fn interface_line(name: &str, address: Ipv4Addr, kind: net::LinkKind) -> String {
+    let word = match kind {
+        net::LinkKind::Wired => "wired",
+        net::LinkKind::Wireless => "wifi",
+        // `Absent` (the address went away since it was listed) and any
+        // kind added later are not known to be either.
+        _ => "unknown",
+    };
+    format!("{name}  {address}  {word}")
+}
+
 fn run(cli: Cli) -> Result<()> {
     if let Command::Interfaces = cli.command {
         for (name, address) in net::interfaces() {
-            println!("{name}  {address}");
+            println!(
+                "{}",
+                interface_line(&name, address, net::link_kind(address))
+            );
         }
         return Ok(());
     }
@@ -898,10 +914,14 @@ struct JitterHint {
 
 impl JitterHint {
     /// Takes one second of PTP: the follower's jitter if this machine is
-    /// locked to a master, and the link kind.
-    fn second(&mut self, jitter_ns: Option<f64>, link: LinkKind) -> Option<String> {
+    /// locked to a master, the link kind, and whether the platform is one
+    /// the hint is given on (Linux only: on a Mac with a USB adapter 14 to
+    /// 77 µs is normal on a correct switch).
+    fn second(&mut self, jitter_ns: Option<f64>, link: LinkKind, linux: bool) -> Option<String> {
         match jitter_ns {
-            Some(jitter) if link == LinkKind::Wired && jitter > JITTER_HINT_NS => self.high_s += 1,
+            Some(jitter) if linux && link == LinkKind::Wired && jitter > JITTER_HINT_NS => {
+                self.high_s += 1
+            }
             _ => self.high_s = 0,
         }
         if self.told || self.high_s < JITTER_HINT_AFTER_S {
@@ -910,9 +930,9 @@ impl JitterHint {
         self.told = true;
         Some(format!(
             "PTP jitter has stayed above {:.0} µs for {JITTER_HINT_AFTER_S} s on a wired link. \
-             That often means a switch is delaying PTP messages, and other devices may then \
-             disagree with this machine about the time. Look for an AES67 or PTP profile on the \
-             switch (or a setting for PTP or audio-over-IP traffic) and turn it on; see \
+             Either a switch is delaying PTP messages (look for an AES67 or pro-AV profile on a \
+             managed switch), or this machine's own network adapter is (USB adapters often \
+             do); other devices may then disagree with this machine about the time. See \
              docs/TROUBLESHOOTING.md, \"Crunchy or stuttering audio at a Dante device playing \
              our stream\".",
             JITTER_HINT_NS / 1e3
@@ -927,7 +947,11 @@ impl JitterHint {
             self.master = master;
             self.high_s = 0;
         }
-        self.second(following.then_some(status.follower.jitter_ns), link)
+        self.second(
+            following.then_some(status.follower.jitter_ns),
+            link,
+            cfg!(target_os = "linux"),
+        )
     }
 }
 
@@ -1122,6 +1146,14 @@ impl PtpNarration {
             PtpEvent::Following { grandmaster } => format!("PTP: following {grandmaster}"),
             PtpEvent::Locked { grandmaster } => format!("PTP: locked to {grandmaster}"),
             PtpEvent::MasterLost { grandmaster } => format!("PTP: lost grandmaster {grandmaster}"),
+            PtpEvent::LockFailed {
+                grandmaster,
+                off_by_ns,
+            } => format!(
+                "PTP: the lock to {grandmaster} was a false one (a Sync {} off it); no time \
+                 until relocked",
+                signed_time(off_by_ns)
+            ),
             PtpEvent::NoSync {
                 grandmaster,
                 barred_ns: None,
@@ -2700,25 +2732,33 @@ mod tests {
         let mut hint = JitterHint::default();
         let high = Some(15_000.0);
         for _ in 0..JITTER_HINT_AFTER_S - 1 {
-            assert!(hint.second(high, LinkKind::Wired).is_none());
+            assert!(hint.second(high, LinkKind::Wired, true).is_none());
         }
-        let line = hint.second(high, LinkKind::Wired).unwrap();
-        assert!(line.contains("switch") && line.contains("AES67"), "{line}");
+        let line = hint.second(high, LinkKind::Wired, true).unwrap();
+        assert!(
+            line.contains("switch") && line.contains("AES67") && line.contains("adapter"),
+            "{line}"
+        );
         assert!(line.contains("docs/TROUBLESHOOTING.md"), "{line}");
         // Once per run.
-        assert!(hint.second(high, LinkKind::Wired).is_none());
+        assert!(hint.second(high, LinkKind::Wired, true).is_none());
         // A dip below the threshold restarts the count; Wi-Fi and an
         // unlocked clock never count.
         let mut hint = JitterHint::default();
         for _ in 0..JITTER_HINT_AFTER_S - 1 {
-            hint.second(high, LinkKind::Wired);
+            hint.second(high, LinkKind::Wired, true);
         }
-        assert!(hint.second(Some(3_000.0), LinkKind::Wired).is_none());
-        assert!(hint.second(high, LinkKind::Wired).is_none());
+        assert!(hint.second(Some(3_000.0), LinkKind::Wired, true).is_none());
+        assert!(hint.second(high, LinkKind::Wired, true).is_none());
+        // Never off Linux.
         let mut hint = JitterHint::default();
         for _ in 0..JITTER_HINT_AFTER_S * 2 {
-            assert!(hint.second(high, LinkKind::Wireless).is_none());
-            assert!(hint.second(None, LinkKind::Wired).is_none());
+            assert!(hint.second(high, LinkKind::Wired, false).is_none());
+        }
+        let mut hint = JitterHint::default();
+        for _ in 0..JITTER_HINT_AFTER_S * 2 {
+            assert!(hint.second(high, LinkKind::Wireless, true).is_none());
+            assert!(hint.second(None, LinkKind::Wired, true).is_none());
         }
     }
 
@@ -2795,6 +2835,25 @@ mod tests {
             ),
             "{line}"
         );
+    }
+
+    #[test]
+    fn an_interface_line_names_its_link_in_one_word() {
+        let address = Ipv4Addr::new(192, 0, 2, 10);
+        let line = |kind| interface_line("eth0", address, kind);
+        assert_eq!(line(net::LinkKind::Wired), "eth0  192.0.2.10  wired");
+        assert_eq!(line(net::LinkKind::Wireless), "eth0  192.0.2.10  wifi");
+        assert_eq!(line(net::LinkKind::Unknown), "eth0  192.0.2.10  unknown");
+        assert_eq!(line(net::LinkKind::Absent), "eth0  192.0.2.10  unknown");
+    }
+
+    #[test]
+    fn the_interface_flag_is_taken_before_or_after_the_subcommand() {
+        let want = Some(Ipv4Addr::new(192, 0, 2, 10));
+        let before = Cli::try_parse_from(["paradiso", "--interface", "192.0.2.10", "discover"]);
+        let after = Cli::try_parse_from(["paradiso", "discover", "--interface", "192.0.2.10"]);
+        assert_eq!(before.expect("before the subcommand").interface, want);
+        assert_eq!(after.expect("after the subcommand").interface, want);
     }
 
     #[test]

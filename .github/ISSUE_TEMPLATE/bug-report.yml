@@ -48,7 +48,7 @@ body:
     id: gear
     attributes:
       label: Senders, receivers and clock
-      description: The other devices or programs in play (maker, model, firmware; for Dante, that AES67 mode is on), which one is the PTP grandmaster, and the switch (maker, model, IGMP snooping on or off, a querier, PTP-aware or not).
+      description: The other device's maker and model, and other devices or programs in play (firmware; for Dante, that AES67 mode is on), which one is the PTP grandmaster, and the switch (maker, model, IGMP snooping on or off, a querier, PTP-aware or not).
     validations:
       required: true
   - type: textarea
@@ -63,7 +63,7 @@ body:
     id: output
     attributes:
       label: Its output
-      description: The first lines and the closing lines (`Done:`, then `Counted:` or `Played:`; any `error:` or `warning:`), redacted as above. For a long run, the lines around where it went wrong.
+      description: The last 20 lines, and the first lines if it failed at the start (`Done:`, then `Counted:` or `Played:`; any `error:` or `warning:`), redacted as above. For a long run, the lines around where it went wrong.
       render: text
     validations:
       required: true
@@ -78,5 +78,5 @@ body:
     attributes:
       label: Private detail
       options:
-        - label: I have removed or replaced the addresses, host names and clock identities I do not want public.
+        - label: I have REMOVED the addresses, host names and clock identities from everything above (replace them, for example with 192.0.2.x).
           required: true

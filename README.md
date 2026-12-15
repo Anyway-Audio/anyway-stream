@@ -16,10 +16,10 @@ the interfaces to change. The library: `paradiso = "0.1.0-alpha.5"`
 
 The command: `cargo install paradiso-cli@0.1.0-alpha.5`, or build it from
 this repository with `cargo build --release -p paradiso-cli` (the program
-is `target/release/paradiso`). The project's own crates are held to exact
-versions, so a later library cannot break an earlier command. Installing
-from crates.io takes a few minutes the first time (fetching the index and
-some sixty crates; the build itself is under a minute on a recent machine).
+is `target/release/paradiso`). The first `cargo install` takes minutes: it
+downloads the crates and the crates.io index. The compile itself takes
+under a minute on a recent machine. The project's own crates are held to exact
+versions, so a later library cannot break an earlier command.
 
 `paradiso card` on macOS also needs the sound card's plug-in, which
 `cargo install` does not provide. It is built and installed from a clone
@@ -40,6 +40,10 @@ then, for example, `paradiso card --send "Mac Out@1-2"`. More in
 | macOS | In alpha. Run on real hardware on one Mac: macOS 27.2.1, Apple silicon. Intel Macs never run. CI: GitHub's macOS runner. | In alpha, as the library. | The Core Audio card (`paradiso card`, plug-in in `macos-driver/`): on its own track, single-user Macs only for now. |
 | Windows | Planned, not yet supported. CI builds, lints and unit-tests it; it has never run on a real Windows machine (#25). | Planned, not yet supported. Builds in CI; never run. | Planned, not started. |
 
+Other Linux distributions: the code builds there in principle, but none has
+been tried. Windows is planned and not yet supported. Intel Macs have never
+been tried (see "Help wanted" below).
+
 Tested with Audinate's stack only: every hardware check so far is against
 one Dante device in AES67 mode. No RAVENNA device and no other maker's
 gear has been tried; the maintainer has waived those for the first beta
@@ -52,6 +56,11 @@ the Linux PipeWire card are not part of the first beta of the library and
 the command: they stay alpha, and change on their own schedule. How to
 build and use them is unchanged: [macos-driver/docs/sound-card.md](macos-driver/docs/sound-card.md)
 and [docs/linux-sound-card.md](docs/linux-sound-card.md).
+
+**Versions.** The path is alpha.N now, then `0.1.0-beta.1`, then release
+candidates, then 1.0. 1.0 needs ST 2110-30, ST 2022-7 and Windows support;
+none of the three is built yet. What is frozen at beta 1:
+[docs/stability.md](docs/stability.md).
 
 ## Help wanted: hardware and setups we could not test
 
@@ -953,16 +962,31 @@ What does not exist yet:
 
 ## Trust and the network
 
-Paradiso is for a trusted LAN, as AES67 is. Anyone on the network can
-announce streams over SAP or multicast DNS, send audio to a stream's
-group, and send PTP messages: a forged Announce of a better clock is
-followed, a forged Announce with an endpoint's own identity keeps it from
-serving, and forged Syncs move its time. None of these protocols, as
-used here, says who sent a packet. What Paradiso does promise: no packet
-makes it panic; every table the network fills is bounded, with the
-bound written down; a master that announces but sends no Sync is not
-taken to give time; what was dropped or left out is counted; and text
-from the network is shown escaped. The readers, the limits and
+Paradiso is for a trusted LAN only, as AES67 is. AES67 has no
+authentication and no encryption, and none of the protocols used here
+says who sent a packet. Anyone on the network can:
+
+- announce streams over SAP;
+- forge PTP: claim another endpoint's identity (a clash of identity),
+  send a stray Announce, or send an Announce without any Sync;
+- forge multicast DNS answers;
+- send audio to a stream's address.
+
+What Paradiso bounds:
+
+- No packet makes it panic.
+- A sample rate above 384 kHz is refused, and a stream's receive ring is
+  capped at 64 MiB; every table the network fills is bounded.
+- Names from the network are escaped before they are printed.
+- A master that announces but sends no Sync is dropped and barred.
+- PTP serving is refused on Wi-Fi and on a link not known to be wired.
+  Otherwise it serves only as a clock of last resort (priority 255/255)
+  unless asked.
+- What was dropped or left out is counted.
+
+What it does not stop: a forged Announce of a better master will be
+followed, and forged audio sent to a stream's address will be played. Do
+not run it on an untrusted or public network. The readers, the limits and
 what a hostile host can still do are in
 [docs/robustness.md](docs/robustness.md). Security reports: see
 [SECURITY.md](SECURITY.md).

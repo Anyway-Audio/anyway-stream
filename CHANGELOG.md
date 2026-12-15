@@ -11,12 +11,82 @@ any release may break the API, and each break is marked **Breaking**.
   lost; the link-offset advice waits for settled, steady readings; the
   "firewall drops IGMP" advice is only given for a stream that stops about
   a minute in. `receive`, `send` and `ptp` hint once at a switch when wired
-  PTP jitter stays above 10 µs for 60 s.
+  PTP jitter stays above 10 µs for 60 s (Linux only; it names the switch or
+  this machine's adapter).
+- `paradiso card` (macOS): `input frames missing` in the status line counts
+  from when the command took the card, not from when the plug-in started:
+  frames another program left on the plug-in's counter no longer show as
+  this run's (`CardHealth::input_missing` from `MacCard`).
 - `paradiso card` (macOS), for someone who installed the command from
   crates.io: `card --help`, the "not installed" message and the README say
   that the plug-in is built and installed from a clone of the repository,
   with the commands; the "no stream to receive or send" error gives an
   example.
+
+### Tested on hardware (Unreleased)
+
+On 2026-12-15, state machine kinds only:
+
+- A one-hour unattended receive of an AVIO's stream on Linux: 3,600,013
+  packets, 0 lost, 0 late, PTP locked every second, transit 0.90 to
+  4.12 ms.
+- The same on macOS: 3,600,034 packets, 0 lost, 0 late, transit worst
+  3.38 ms.
+- 0.1.0-alpha.5 installed from crates.io alone, on macOS and on Fedora.
+- PTP checked against an independent implementation on a virtual link:
+  it accepted Paradiso as master; Paradiso followed it; handover and
+  master loss as documented. Protocol only, not accuracy.
+
+### Fixed on `main`, not yet confirmed on hardware
+
+- On Linux the local clock (`net::local_now_ns`, `net::LOCAL_CLOCK`) is
+  now `CLOCK_MONOTONIC_RAW`, which an NTP daemon neither steps nor slews;
+  it was `CLOCK_MONOTONIC`, which is slewed with the system clock. When
+  chrony corrected the system clock (after a wake it is often a second or
+  more wrong, removed at up to 83,333 ppm), the PTP model fitted on that
+  clock moved by up to 8 % of the elapsed time: on a laptop, a lock 3 s
+  after a wake was called false 4 s later, and a send held and showed
+  "locking" for 18 s. Kernel receive stamps (wall clock) are brought to
+  the raw clock by their age, against the wall clock read between two
+  readings of the raw clock (`net::read_clocks`,
+  `net::wall_stamp_to_local`); the error is what the wall clock was
+  slewed by within that age (8 % of it at most, normally parts per
+  million). Sleep is still noticed by `CLOCK_BOOTTIME` against
+  `CLOCK_MONOTONIC`. **Breaking** for a Linux card that shares the
+  library's clock: it is `CLOCK_MONOTONIC_RAW` now, and times on
+  `CLOCK_MONOTONIC` (a PipeWire driver's) must be brought over. macOS
+  is unchanged (`CLOCK_UPTIME_RAW`, not adjusted by NTP).
+- PTP no longer claims a lock its measurements do not support. Lock is
+  claimed when 6 of the last 8 Syncs lie within the lock bound of one
+  another, with a path delay measured after them. The bound is 1 ms for
+  the first 32 Syncs after a start, a wake, a new master or a withdrawn
+  lock; a link that has not locked by then (a noisy one, such as Wi-Fi)
+  gets 4 times the scatter of its last 8 Syncs, held to 1 to 10 ms, and
+  locks with its jitter shown (UNVERIFIED on real Wi-Fi). Lock takes
+  about 1.4 s at 8 Syncs a second and about 9 s at one a second on a
+  quiet link, about 4.5 s and 33 s on a noisy one. A Sync beyond the
+  bound while locked is not let pull the time; the lock is withdrawn
+  when more than half of two windows of 8 in a row are beyond it. Within
+  16 s of a lock, two Syncs in a row 50 ms or more off withdraw it as a
+  false lock (new event `PtpEvent::LockFailed`, printed once). Before
+  the first lock since a start or wake, measurements from before the
+  agreeing ones, and path delays measured against them, are dropped
+  rather than averaged in. This is
+  the known issue of 0.1.0-alpha.5 below (suspend and resume on Linux):
+  there PTP said locked with 2.3 ms and then 14 ms of jitter, and the
+  measurements that did not agree drew the time given about 1 ms off for
+  some 20 s after the step. The half-second step itself was most likely the
+  grandmaster's own time moving: in that run the grandmaster was the
+  sender, powered from the laptop's USB, and it restarted. Locking takes
+  about 5 ms longer in simulation (1.385 s from 1.380 s).
+- A two-step Sync whose Follow_Up was read first is no longer lost. Sync
+  and Follow_Up come on different sockets (ports 319 and 320), read by
+  different threads, and a Follow_Up read before its Sync was dropped:
+  against another PTP implementation on a virtual link, only 83 to 88 %
+  of Syncs were used, and at one Sync a second a healthy master was
+  reported as sending no Sync. Up to four Follow_Ups read early are now
+  kept, for 2 s each, and paired with their Sync by sender and sequence
+  number; a sender's are dropped when one of its Syncs pairs.
 
 ## `paradiso` 0.1.0-alpha.5 and the crates released with it
 
@@ -56,7 +126,8 @@ Audinate AVIO) and wired switches:
   within seconds of the wake to a time about half a second wrong, stepped
   to the right time some 20 s later, and took about a minute more to
   remove the last millisecond. Playback was held or silent meanwhile, not
-  mistimed. Suspend while sending is not yet tested.
+  mistimed. Suspend while sending is not yet tested. Fixed on `main` (see
+  Unreleased), not yet confirmed on hardware.
 - After a sender's power cycle the packets it did not send can be counted
   as lost, and one status line can advise a larger link offset that is
   not needed.

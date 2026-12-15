@@ -196,6 +196,18 @@ pub enum PtpEvent {
     Locked { grandmaster: ClockIdentity },
     /// The master followed went quiet for the receipt time-out.
     MasterLost { grandmaster: ClockIdentity },
+    /// The lock just claimed (within 16 s) was a false one: two Syncs in a
+    /// row were measured 50 ms or more from the time it gave, the second
+    /// `off_by_ns`. The time is withdrawn at once ([`OrdinaryClock::clock`]
+    /// gives none) and measured afresh: the next [`PtpEvent::Locked`] needs
+    /// 6 of 8 Syncs that agree within 1 ms and a path delay measured after
+    /// them,
+    /// and is joined to the time given before by the usual rule (a
+    /// [`PtpEvent::TimeStepped`] for this much). Said once for each.
+    LockFailed {
+        grandmaster: ClockIdentity,
+        off_by_ns: i64,
+    },
     /// The master followed went on announcing itself, but its Syncs (or
     /// the Follow_Ups that give their times) did not come for 8 of its Sync
     /// intervals: its stated one (held to 62.5 ms to 2 s), or the longest
@@ -996,6 +1008,15 @@ impl OrdinaryClock {
         if let Some(grandmaster) = self.follower.take_lost() {
             self.push(now_ns, PtpEvent::MasterLost { grandmaster });
         }
+        if let Some((grandmaster, off_by_ns)) = self.follower.take_failed_lock() {
+            self.push(
+                now_ns,
+                PtpEvent::LockFailed {
+                    grandmaster,
+                    off_by_ns,
+                },
+            );
+        }
         if let Some(no_sync) = self.follower.take_no_sync() {
             if no_sync.barred_ns.is_some() {
                 self.guard.forget_port(no_sync.port);
@@ -1081,7 +1102,8 @@ impl OrdinaryClock {
     ///
     /// The clock then:
     /// - drops its follower's measurements and keeps its master, so it
-    ///   gives no time until relocked;
+    ///   gives no time until relocked: 6 of 8 Syncs measured after the
+    ///   wake that agree within 1 ms, and a path delay measured after them;
     /// - if serving, stops at once (no Announce, Sync or Follow_Up leaves
     ///   with the old time) and listens again for the full listening
     ///   period, as at start, since another master may have taken over;
@@ -1684,11 +1706,12 @@ mod tests {
         // Pinned: for a master that announces regularly, the time-outs of
         // 0.1.0-alpha.4 (6 s and 8 s after its last Announce, which left
         // 0.5 s and 1 s before it stopped), and the lock times measured
-        // before this branch.
+        // before this branch: 1.380 s then, 5 ms more now that the path
+        // delay is measured afresh once 6 of the last 8 Syncs agree.
         assert_eq!(takeover_after(0, 1), 5_010_000_000);
         assert_eq!(takeover_after(1, 2), 7_010_000_000);
-        assert_eq!(follow_only_lock_after(1, 2), 1_380_000_000);
-        assert_eq!(follow_only_lock_after(-2, 1), 1_380_000_000);
+        assert_eq!(follow_only_lock_after(1, 2), 1_385_000_000);
+        assert_eq!(follow_only_lock_after(-2, 1), 1_385_000_000);
     }
 
     #[test]

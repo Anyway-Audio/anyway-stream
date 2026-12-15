@@ -52,15 +52,15 @@ occurrence then fails until the count is raised.
 ## Semver checks
 
 `scripts/semver-report.sh` runs `cargo semver-checks` on each published
-library crate against its latest version on crates.io. While the crates
-are alpha, any release may break their API, so the CI job "Semver report
-(not blocking in alpha)" only reports: a break it finds is a warning, and
-must be marked "Breaking" in the README's change list. A check that could
-not run fails the job.
-At the first beta, the job runs the script with `--blocking`, limited to
-the crates frozen at beta, is renamed, and becomes a required check: a
-breaking change to it then needs a new major (or, before 1.0, minor)
-version. How releases are made: [docs/RELEASING.md](docs/RELEASING.md).
+library crate against its latest version on crates.io. Only `paradiso-proto`
+and `paradiso-dns` freeze their API at beta 1: for them the CI job "Semver"
+blocks a breaking change once the crate's version and its baseline's (the
+latest on crates.io) are both beta or later (a breaking change then needs a
+new major, or before 1.0 minor, version). Until then, and for the other
+crates, any release may break the API: a break found is a warning in the
+run's summary and must be marked "Breaking" in the README's change list. A
+check that could not run fails the job.
+How releases are made: [docs/RELEASING.md](docs/RELEASING.md).
 
 ## Before you open a pull request
 

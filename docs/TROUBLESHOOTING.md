@@ -21,8 +21,9 @@ the command takes the first interface with an IPv4 address and says
 
 If that is not the interface on the audio network (a laptop with Wi-Fi
 and a wired adapter, a VPN, a container bridge), nothing below will
-work. `paradiso interfaces` lists the choices, one `{name}  {address}`
-line each; give the address: `--interface 192.0.2.10`.
+work. `paradiso interfaces` lists the choices, one `{name}  {address}  {link}`
+line each, the link being `wired`, `wifi` or `unknown`; give the
+address: `--interface 192.0.2.10`.
 
 ## Linux: permission for PTP's ports
 
@@ -68,7 +69,7 @@ The once-a-second line says where the clock is:
 | Line | Means |
 |---|---|
 | `PTP no master` | No master heard on this domain. |
-| `PTP locking to {grandmaster} ({n} syncs)` | A master is heard; not yet enough measurements. Locking takes a few seconds. |
+| `PTP locking to {grandmaster} ({n} syncs)` | A master is heard; not yet enough measurements. Locking takes about 1.4 s at 8 Syncs a second and about 9 s at one a second: 6 of the last 8 Syncs must agree within 1 ms, then a path delay is measured. A noisier link (Wi-Fi) waits 32 Syncs (4 s, or 32 s at one a second) and then locks within 4 times its scatter, at most 10 ms, with its jitter shown (not yet checked on real Wi-Fi). |
 | `PTP locked {grandmaster}  delay {d} µs  jitter {j} µs  drift {p} ppm` | Locked. |
 | `PTP grandmaster (this machine) {id}` | This machine is serving time. |
 
@@ -120,8 +121,20 @@ master is taken as lost four of its announce intervals after its last
 Announce, and never sooner than 6 s: 6 s at one Announce a second, 8 s at
 one every 2 s, and longer if its Announces were seen to come further
 apart (the largest of its last four gaps counts; the interval is held to
-AES67's 1 to 16 s). Check cabling and the switch. Over Wi-Fi the
-lock is not dependable at all; see "Wi-Fi" below.
+AES67's 1 to 16 s). The lock is also withdrawn when more than half of
+the Syncs in two windows of eight in a row lie beyond the bound it was
+claimed with (1 ms on a wired link). Check cabling
+and the switch. Over Wi-Fi the lock is not dependable at all; see
+"Wi-Fi" below.
+
+**A lock that was a false one.** Within 16 s of a lock, two Syncs in a
+row 50 ms or more off the time just given withdraw it at once:
+
+    PTP: the lock to {grandmaster} was a false one (a Sync {t} off it); no time until relocked
+
+then the clock measures afresh and says `PTP: time stepped by {t}` and
+`PTP: locked to {grandmaster}` when it has the time again. Seen when the
+master's own time moves just after it starts (a device restarting).
 
 **The stream names another clock.** At the start of a `receive`:
 
@@ -280,11 +293,14 @@ Controller shows latency peaks of tens of milliseconds, while `paradiso
 send` reports its packets on time and PTP locked, but with a jitter
 above about 10 µs on a wired link (the `PTP locked ... jitter ... µs`
 line). The switch is interfering with PTP. `receive`, `send` and `ptp` say
-so, once per run, when PTP has stayed locked on a wired link for 60 s with
+so on Linux, once per run, when PTP has stayed locked on a wired link for 60 s with
 the jitter above 10 µs (both figures come from one network and are not
 verified on others); other devices may then disagree with this machine
 about the time. If it has an AES67 or Pro AV
 profile (or a setting for PTP or audio-over-IP traffic), turn it on.
+The hint names this machine's own network adapter as the other cause (USB
+adapters often add jitter). On macOS with a USB adapter, tens of
+microseconds is normal and harmless, and the hint is not given there.
 Seen with one maker's switch: after the change the jitter fell to about
 2.5 µs and Dante Controller's peak latency to 1.3 ms, and the audio was
 clean. Other switches have not been tried.
@@ -348,8 +364,22 @@ waking and says so:
 and if it waits long, `Still holding after {t} s: no PTP master heard
 since the machine slept, and this machine does not serve ({why}).`
 `receive` counts the silence as `the machine slept` and the packets
-missed as `slept`, not lost. This is tested in simulation and with a
-faked sleep; no machine has yet been suspended with it.
+missed as `slept`, not lost. After the wake nothing measured before it
+is used: messages queued over the sleep are discarded, and the lock
+needs 6 of 8 Syncs measured after it to agree within 1 ms, and a path
+delay measured after them. One Linux laptop has been suspended while
+receiving (19 s): it recovered by itself but not cleanly, PTP claiming a
+lock while its measurements scattered by milliseconds; that is fixed on
+`main`, not yet tried again on the machine. Suspend while sending is not
+yet tested.
+After a wake the system clock is often a second or more wrong, and an NTP
+daemon (chrony, `journalctl -u chronyd`: `System clock wrong by ...`)
+then slews it, by default at up to 8 % for some 15 s. On Linux
+Paradiso times by `CLOCK_MONOTONIC_RAW`, which no NTP daemon moves, so
+that correction does not move PTP's time (fixed on `main`, not yet tried
+on hardware; up to 0.1.0-alpha.5 it timed by `CLOCK_MONOTONIC`, slewed
+with the system clock, and a lock was withdrawn and took some 15 s to
+settle after such a wake).
 
 For a long run, keep the machine awake, and on mains power if you can:
 waking also restarts what the machine powers over USB (a USB network
@@ -374,6 +404,17 @@ adapter, or a device powered from it).
   it. Turn PoE off on its switch port so the computer powers it.
 - **AES67 mode is multicast only** on Dante devices, so unicast cannot
   be tried with them.
+- **Turn AES67 mode on, and restart the device.** In Dante Controller,
+  AES67 mode must be on for the device, and the device restarted after.
+- **Addresses and packets.** The streams use addresses in
+  239.69.0.0/16, with 1 ms packets.
+- **A device announces a stream only once a multicast flow is created
+  for it.** Until then `discover` will not list it.
+- **A managed switch with an "AES67" or pro-AV profile: turn it on.**
+  Measured here on 2026-12-14 on a UniFi switch. Before: a Dante
+  receiver showed 20.6 ms peak latency and crackling audio, and our PTP
+  jitter was 11 to 18 µs. After: 1.3 ms peak, clean audio, jitter 1 to
+  3 µs. See also "Crunchy or stuttering audio" above.
 
 ## Still stuck
 
