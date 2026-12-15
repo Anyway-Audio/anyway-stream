@@ -28,10 +28,27 @@ Audinate AVIO) and wired switches:
   a peak latency of 1.3 ms shown by Dante Controller.
 - On macOS, the sound card recovering after the Mac slept and after its
   network adapter was pulled for 40 s.
+- On Linux, a cable pull while sending and while receiving: held, then
+  sending or playing again within seconds of the cable's return, PTP
+  locked again, the time away reported as missed and not as lost.
+- On Linux, a receive across the sender's power cycle, which was also a
+  change of PTP grandmaster: the new grandmaster followed and locked, the
+  stream playing again when it returned.
+
+### Known issues
+
+- Suspend and resume on Linux while receiving recovers by itself, but
+  not cleanly. Seen once (a 19 s suspend): PTP reported itself locked
+  within seconds of the wake to a time about half a second wrong, stepped
+  to the right time some 20 s later, and took about a minute more to
+  remove the last millisecond. Playback was held or silent meanwhile, not
+  mistimed. Suspend while sending is not yet tested.
+- After a sender's power cycle the packets it did not send can be counted
+  as lost, and one status line can advise a larger link offset that is
+  not needed.
 
 ### Not yet tested
 
-- Suspend and resume, and a cable pull, on Linux with real gear.
 - RAVENNA devices, and any other maker's AES67 devices.
 - Windows on a real machine (Windows is planned, not yet supported).
 
