@@ -203,6 +203,16 @@ lost. This is multicast being cut off by the network, not Paradiso:
   off. Not seen on the bench, and the fix not tried there: this is how
   IGMP snooping is meant to work.
 
+A stream that stops after much longer than a minute (`No packets for 5 s:
+the stream stopped after N s`), or while the network interface is away,
+is the sender or the network stopping, not this: `receive` leaves out the
+IGMP advice then. When packets return after such a stop, the sequence gap
+is counted as `missed while the sender was away`, not as lost (a Dante
+device power-cycled while received continued its numbers across the
+restart, 22.5 s of them). The advice to raise `--link-offset-ms` is held
+back for a few seconds after a stop, sleep, interface return or sender
+restart.
+
 ## Late or lost packets on Wi-Fi
 
 Receiving over Wi-Fi works only for listening or measuring, and only
@@ -269,7 +279,11 @@ The device plays the stream with crackles or breaks, and Dante
 Controller shows latency peaks of tens of milliseconds, while `paradiso
 send` reports its packets on time and PTP locked, but with a jitter
 above about 10 µs on a wired link (the `PTP locked ... jitter ... µs`
-line). The switch is interfering with PTP. If it has an AES67 or Pro AV
+line). The switch is interfering with PTP. `receive`, `send` and `ptp` say
+so, once per run, when PTP has stayed locked on a wired link for 30 s with
+the jitter above 10 µs (both figures come from one network and are not
+verified on others); other devices may then disagree with this machine
+about the time. If it has an AES67 or Pro AV
 profile (or a setting for PTP or audio-over-IP traffic), turn it on.
 Seen with one maker's switch: after the change the jitter fell to about
 2.5 µs and Dante Controller's peak latency to 1.3 ms, and the audio was
