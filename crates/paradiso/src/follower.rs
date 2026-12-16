@@ -242,6 +242,10 @@ const MAX_PATH_DELAY_NS: i64 = MAX_LOCK_BOUND_NS;
 /// A Delay_Resp is used only if it arrives within this long of its
 /// request.
 const DELAY_RESP_WINDOW_NS: i64 = 1_000_000_000;
+/// A change of path delay beyond the lock bound is taken (said, and the
+/// lock withdrawn) at most once in this long; a delay swinging across the
+/// bound meanwhile is not used, the one the lock stands on kept.
+const PATH_CHANGE_GAP_NS: i64 = 10_000_000_000;
 
 /// How long a Delay_Req waits for the previous one's Delay_Resp before it is
 /// sent regardless: 100 ms.
@@ -1098,7 +1102,7 @@ impl Sums {
 }
 
 /// A least-squares line through (arrival time, origin time − arrival time).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Fit {
     x0: i64,
     y0: i64,
@@ -1218,6 +1222,8 @@ pub struct Follower {
     delay_change: Option<(i64, i64)>,
     /// When the master followed last had its grandmaster change taken.
     grandmaster_taken_at: Option<i64>,
+    /// When the path delay last changed beyond the lock bound.
+    delay_changed_at: Option<i64>,
 }
 
 impl Follower {
@@ -1278,6 +1284,7 @@ impl Follower {
             delay_reference: None,
             delay_change: None,
             grandmaster_taken_at: None,
+            delay_changed_at: None,
         }
     }
 
@@ -2164,6 +2171,64 @@ impl Follower {
         }
     }
 
+    /// The fit as it was made before the running sums (0.1.0-beta.1):
+    /// passes over the samples, kept to check the sums against.
+    #[cfg(test)]
+    fn compute_fit_by_passes(&self) -> Fit {
+        let &(x0, y_base) = self.samples.back().expect("at least one sample");
+        let points: Vec<(f64, f64)> = self
+            .samples
+            .iter()
+            .map(|&(x, y)| ((x - x0) as f64, y.saturating_sub(y_base) as f64))
+            .collect();
+        let span_ns = x0 - self.samples.front().map_or(x0, |&(x, _)| x);
+        let with_drift = points.len() >= 4 && span_ns >= DRIFT_MIN_SPAN_NS;
+
+        let line = |points: &[(f64, f64)]| -> (f64, f64) {
+            let n = points.len() as f64;
+            let mean_x = points.iter().map(|p| p.0).sum::<f64>() / n;
+            let mean_y = points.iter().map(|p| p.1).sum::<f64>() / n;
+            let sxx: f64 = points.iter().map(|p| (p.0 - mean_x).powi(2)).sum();
+            let sxy: f64 = points.iter().map(|p| (p.0 - mean_x) * (p.1 - mean_y)).sum();
+            let slope = if with_drift && sxx > 0.0 {
+                (sxy / sxx).clamp(-DRIFT_LIMIT, DRIFT_LIMIT)
+            } else {
+                0.0
+            };
+            (slope, mean_y - slope * mean_x)
+        };
+        let rms = |points: &[(f64, f64)], (slope, intercept): (f64, f64)| -> f64 {
+            let sum: f64 = points
+                .iter()
+                .map(|p| (p.1 - (intercept + slope * p.0)).powi(2))
+                .sum();
+            (sum / points.len() as f64).sqrt()
+        };
+
+        let mut fitted = line(&points);
+        let mut scatter = rms(&points, fitted);
+        // Fit again without the stragglers: a packet delayed in a switch or
+        // in this machine's network stack lands far from the line.
+        if scatter > 0.0 {
+            let (slope, intercept) = fitted;
+            let kept: Vec<(f64, f64)> = points
+                .iter()
+                .copied()
+                .filter(|p| (p.1 - (intercept + slope * p.0)).abs() <= 2.0 * scatter)
+                .collect();
+            if kept.len() >= 4 && kept.len() < points.len() {
+                fitted = line(&kept);
+                scatter = rms(&kept, fitted);
+            }
+        }
+        Fit {
+            x0,
+            y0: y_base.saturating_add(fitted.1.round() as i64),
+            drift: fitted.0,
+            rms_ns: scatter,
+        }
+    }
+
     /// Records a delay exchange: our request left at `tx_ns` (local time)
     /// and reached the master at `receive_ns` (PTP time).
     fn add_delay(&mut self, receive_ns: i64, tx_ns: i64) {
@@ -2186,9 +2251,20 @@ impl Follower {
         // it withdraws the lock, which is claimed again on the next Syncs
         // with the new delay, and is said, so that the time given never
         // moves by it unannounced.
+        // At most one such change in PATH_CHANGE_GAP_NS: within it, the
+        // delay the lock stands on is kept (not the new one used).
         match self.delay_reference {
+            Some(reference)
+                if (delay - reference).abs() > self.lock_bound_ns
+                    && self
+                        .delay_changed_at
+                        .is_some_and(|at| tx_ns.saturating_sub(at) < PATH_CHANGE_GAP_NS) =>
+            {
+                self.delay_ns = Some(reference);
+            }
             Some(reference) if (delay - reference).abs() > self.lock_bound_ns => {
                 self.delay_change = Some((reference, delay));
+                self.delay_changed_at = Some(tx_ns);
                 self.delay_reference = Some(delay);
                 if self.agreed_at.is_some() {
                     self.agreed_at = None;
@@ -5662,6 +5738,17 @@ pub(crate) mod tests {
             assert!((a.0 - b.0).abs() < 1e-12, "{a:?} {b:?}");
             assert!((a.1 - b.1).abs() < 1.0, "{a:?} {b:?}");
             assert_eq!(held.n, follower.samples.len() as i128);
+            // And the fit agrees with the one made by passes before the
+            // sums: the same time within a nanosecond, the same drift and
+            // scatter within rounding.
+            let (new, old) = (follower.compute_fit(), follower.compute_fit_by_passes());
+            assert_eq!(new.x0, old.x0);
+            assert!((new.y0 - old.y0).abs() <= 1, "{new:?} {old:?}");
+            assert!((new.drift - old.drift).abs() < 1e-12, "{new:?} {old:?}");
+            assert!(
+                (new.rms_ns - old.rms_ns).abs() < 1e-3 * old.rms_ns.max(1.0),
+                "{new:?} {old:?}"
+            );
         }
     }
 
@@ -5890,6 +5977,26 @@ pub(crate) mod tests {
             assert_eq!(follower.status().path_delay_ns, Some(before));
             assert_eq!(follower.delay_resps_refused(), 2);
             assert!(follower.locked());
+        }
+
+        #[test]
+        fn a_path_delay_swinging_across_the_bound_is_said_at_most_once_in_10_s() {
+            let (mut follower, mut network, mut now) = locked();
+            let start = now;
+            let mut said = Vec::new();
+            for n in 0..150 {
+                // 1.2 ms longer for 17 exchanges, then one as before.
+                let extra = if n % 18 == 17 { 0 } else { 2_400_000 };
+                now = second(&mut follower, &mut network, now, extra, 300_000);
+                if follower.take_path_delay_change().is_some() {
+                    said.push(now);
+                }
+            }
+            assert!(!said.is_empty());
+            for pair in said.windows(2) {
+                assert!(pair[1] - pair[0] >= 10_000_000_000, "{said:?}");
+            }
+            let _ = start;
         }
 
         #[test]
