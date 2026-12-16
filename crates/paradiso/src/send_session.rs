@@ -259,6 +259,10 @@ impl SendConfig {
 pub enum SendError {
     Channels,
     NotMulticast(Ipv4Addr),
+    /// The destination is in 224.0.0.0/24 or 224.0.1.0/24, the multicast
+    /// control blocks, which a media sender must not send to (ST 2110-10
+    /// clause 6.5).
+    ControlBlock(Ipv4Addr),
     Io(io::Error),
     /// The clock service given has no lock: a stream sent now would carry
     /// timestamps no receiver could place.
@@ -285,6 +289,10 @@ impl fmt::Display for SendError {
             SendError::NotMulticast(destination) => {
                 write!(f, "{destination} is not a multicast address")
             }
+            SendError::ControlBlock(destination) => write!(
+                f,
+                "{destination} is in a multicast control block (224.0.0.0/24 or 224.0.1.0/24), which a media stream must not be sent to (ST 2110-10 clause 6.5)"
+            ),
             SendError::Io(error) => error.fmt(f),
             SendError::NoLock => f.write_str("the clock is not locked to a PTP master"),
             SendError::Domain { asked, service } => write!(
@@ -740,6 +748,9 @@ impl SendSession {
         if !destination.is_multicast() {
             return Err(SendError::NotMulticast(destination));
         }
+        if destination.octets()[..2] == [224, 0] && destination.octets()[2] <= 1 {
+            return Err(SendError::ControlBlock(destination));
+        }
         let (session_version, announced_version) = next_version(
             interface,
             session_id,
@@ -760,7 +771,9 @@ impl SendSession {
             frames_per_packet: FRAMES_PER_PACKET,
             ref_clock,
             media_clock_offset: Some(0),
-            source: None,
+            // The source filter of ST 2110-10 clause 8.4 (RFC 4570): the
+            // stream comes from the address it is sent from.
+            source: Some(interface),
         };
         let (sap_socket, socket) = open_sockets(interface, stream.ttl as u32)?;
         let seed = local_now_ns() as u64 ^ stream.session_version;

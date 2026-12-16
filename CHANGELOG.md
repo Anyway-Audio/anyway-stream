@@ -9,6 +9,18 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Changes
 
+- `paradiso` send: a stream is no longer sent to the multicast control
+  blocks 224.0.0.0/24 and 224.0.1.0/24 (ST 2110-10 clause 6.5): opening a
+  send session with such a destination is refused, with an error that says
+  why (`SendError::ControlBlock`). The default group (239.69.x.x) is never
+  in them.
+- `paradiso` send: the stream's SDP, and so its SAP announcement, carries a
+  media-level source filter (`a=source-filter: incl IN IP4 <group>
+  <sender address>`, RFC 4570; ST 2110-10 clause 8.4). Not yet seen
+  accepted by a Dante device in AES67 mode.
+- Tested: receive of 1 to 8 channels (L24, 48 kHz, 1 ms) and of L16 (1, 2
+  and 8 channels) on loopback, every frame of every channel exact and none
+  lost.
 - `receive`: on a status line, in a second in which no packet arrived the
   margin reads `n/a`, as transit does, with no "(audio arrived late)"
   note: it was measured against the last packet before the outage and

@@ -400,6 +400,13 @@ fn a_given_session_id_is_announced() {
         .find(|line| line.starts_with("o="))
         .expect("an origin line");
     assert_eq!(origin.split(' ').nth(1), Some(id.to_string().as_str()));
+    // The announcement carries the source filter (ST 2110-10 clause 8.4).
+    assert!(
+        sdp.contains(&format!(
+            "a=source-filter: incl IN IP4 239.69.250.11 {interface}"
+        )),
+        "{sdp}"
+    );
     sender.withdraw();
 }
 
@@ -766,4 +773,67 @@ fn level_a_l16_streams_are_received_exact() {
             |n, c| l16_pattern(n, c) as f32 / 32_768.0,
         );
     }
+}
+
+/// ST 2110-10 clause 6.5: 224.0.0.0/24 and 224.0.1.0/24 are the multicast
+/// control blocks, which a media sender must not send to.
+#[test]
+fn a_destination_in_a_multicast_control_block_is_refused() {
+    let Some(interface) = interface() else { return };
+    for group in [
+        Ipv4Addr::new(224, 0, 0, 1),
+        Ipv4Addr::new(224, 0, 0, 251),
+        Ipv4Addr::new(224, 0, 0, 255),
+        Ipv4Addr::new(224, 0, 1, 129),
+    ] {
+        let Err(error) = SendSession::open(interface, config(Some(group), 2), None, free_running())
+        else {
+            panic!("{group} accepted");
+        };
+        let text = error.to_string();
+        assert!(
+            text.contains(&group.to_string()) && text.contains("control"),
+            "{text}"
+        );
+    }
+    // The blocks' neighbours are not control blocks.
+    for group in [Ipv4Addr::new(224, 0, 2, 1), Ipv4Addr::new(239, 69, 252, 1)] {
+        SendSession::open(interface, config(Some(group), 2), None, free_running())
+            .unwrap_or_else(|e| panic!("{group}: {e}"));
+    }
+}
+
+/// The group chosen when none is given is never in a control block.
+#[test]
+fn the_default_group_is_never_in_a_control_block() {
+    let interface = Ipv4Addr::new(192, 0, 2, 1);
+    for n in 0..20_000 {
+        let group = paradiso::send_session::default_group(interface, &format!("stream {n}"));
+        assert_eq!(group.octets()[..2], [239, 69], "{group}");
+    }
+}
+
+/// ST 2110-10 clause 8.4: the SDP carries a source filter naming the
+/// group and the sender (RFC 4570), at media level; the receiver's parser
+/// reads it back, and a stream with it is received.
+#[test]
+fn a_sent_stream_carries_a_source_filter() {
+    let Some(interface) = interface() else { return };
+    let group = Ipv4Addr::new(239, 69, 252, 7);
+    let sender = SendSession::open(interface, config(Some(group), 2), None, free_running())
+        .expect("the sender opens");
+    assert_eq!(sender.stream().source, Some(interface));
+    let sdp = sender.stream().to_sdp();
+    let line = format!("a=source-filter: incl IN IP4 {group} {interface}");
+    let media = sdp.split("m=audio").nth(1).expect("a media section");
+    assert!(media.contains(&line), "{sdp}");
+    assert!(!sdp
+        .split("m=audio")
+        .next()
+        .unwrap()
+        .contains("source-filter"));
+    let parsed = paradiso::proto::sdp::Sdp::parse(&sdp)
+        .expect("parses")
+        .streams();
+    assert_eq!(parsed[0].source, Some(interface));
 }
