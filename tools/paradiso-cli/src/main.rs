@@ -595,6 +595,9 @@ fn start_ptp(interface: Ipv4Addr, options: PtpOptions) -> std::io::Result<PtpSer
              each start (give one with --clock-id)"
         );
     }
+    if let Some(warning) = ptp.dscp_warning() {
+        eprintln!("PTP: {warning}");
+    }
     Ok(ptp)
 }
 
@@ -1951,6 +1954,9 @@ fn send(
     config.port = port;
     config.domain = options.domain;
     let mut session = SendSession::open(interface, config, ptp.clone(), model)?;
+    if let Some(warning) = session.dscp_warning() {
+        eprintln!("send: {warning}");
+    }
     eprintln!("Sending {}", session.stream());
 
     let mut feeding = match source {

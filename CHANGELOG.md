@@ -9,6 +9,10 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Changes
 
+- DSCP marking (AES67: AF41 for the stream, EF for PTP) that the system
+  refuses is no longer swallowed: `SendSession::dscp_warning` and
+  `PtpService::dscp_warning` say so, and the command line prints it once.
+  Sending goes on unmarked, as before.
 - `paradiso`: a serving clock now sends the Follow_Up of every two-step
   Sync, stamped with the middle of its send however long the send took;
   before, it withheld the Follow_Up after a send over 200 µs, which broke

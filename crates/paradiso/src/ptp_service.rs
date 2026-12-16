@@ -612,6 +612,8 @@ pub struct PtpService {
     resets: Arc<Resets>,
     /// See [`PtpService::identity_is_for_this_run_only`].
     identity_this_run_only: bool,
+    /// See [`PtpService::dscp_warning`].
+    dscp_warning: Option<String>,
 }
 
 /// This clock's identity on the network: the one `given`, else, when
@@ -676,10 +678,15 @@ fn to_unicast(mut bytes: Vec<u8>) -> Vec<u8> {
 /// network's time to live, and unicast (replies to hybrid followers) with
 /// a time to live of 1, so that PTP stays on its link and a forged
 /// Delay_Req cannot make this machine send beyond it.
-fn configure_socket(socket: &UdpSocket, interface: Ipv4Addr, network: Network) -> io::Result<()> {
+fn configure_socket(
+    socket: &UdpSocket,
+    interface: Ipv4Addr,
+    network: Network,
+) -> io::Result<Option<String>> {
     let socket = SockRef::from(socket);
-    net::configure_sending(&socket, interface, network.ttl, net::DSCP_CLOCK)?;
-    socket.set_ttl(1)
+    let warning = net::configure_sending(&socket, interface, network.ttl, net::DSCP_CLOCK)?;
+    socket.set_ttl(1)?;
+    Ok(warning)
 }
 
 /// Sets up both PTP sockets to send on `interface` ([`configure_socket`]):
@@ -689,11 +696,13 @@ fn configure_sockets(
     sockets: [&UdpSocket; 2],
     interface: Ipv4Addr,
     network: Network,
-) -> io::Result<()> {
+) -> io::Result<Option<String>> {
+    let mut warning = None;
     for socket in sockets {
-        configure_socket(socket, interface, network)?;
+        let this = configure_socket(socket, interface, network)?;
+        warning = warning.or(this);
     }
-    Ok(())
+    Ok(warning)
 }
 
 /// Setting the sockets' sending interface again after the interface came
@@ -732,6 +741,7 @@ impl Resets {
             interface,
             sockets.network,
         )
+        .map(|_| ())
     }
 }
 
@@ -906,7 +916,7 @@ impl PtpService {
         // Messages leave from the sockets bound to the PTP ports, so they
         // carry those ports as their source. Loopback stays on so that
         // other programs on this machine hear them.
-        configure_sockets([&event, &general], interface, network)?;
+        let dscp_warning = configure_sockets([&event, &general], interface, network)?;
         for socket in [&event, &general] {
             // To tell a request sent to this machine alone from one sent
             // to the group; without it, every reply goes to the group.
@@ -1017,6 +1027,7 @@ impl PtpService {
             rejoins,
             resets,
             identity_this_run_only: false,
+            dscp_warning,
         })
     }
 
@@ -1183,6 +1194,13 @@ impl PtpService {
         self.identity_this_run_only
     }
 
+    /// Why this clock's packets go out without the DSCP marking AES67
+    /// asks for (EF for PTP), if the system refused it when the sockets
+    /// were set up: a host should show it once. Sending is not affected.
+    pub fn dscp_warning(&self) -> Option<&str> {
+        self.dscp_warning.as_deref()
+    }
+
     /// The PTP domain this clock follows (or serves), as it was started.
     pub fn domain(&self) -> u8 {
         self.domain
@@ -1213,6 +1231,7 @@ impl PtpService {
             rejoins: Arc::default(),
             resets: Arc::default(),
             identity_this_run_only: false,
+            dscp_warning: None,
         }
     }
 }
@@ -1311,6 +1330,7 @@ mod tests {
             rejoins: Arc::default(),
             resets: Arc::default(),
             identity_this_run_only: false,
+            dscp_warning: None,
         };
         let _ = service.status();
         // Updates through the lock carry on too.
@@ -1489,6 +1509,7 @@ mod tests {
             rejoins: Arc::default(),
             resets: Arc::default(),
             identity_this_run_only: false,
+            dscp_warning: None,
         }
     }
 

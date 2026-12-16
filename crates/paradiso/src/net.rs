@@ -1117,26 +1117,56 @@ pub fn open_receiver(
     Ok(socket.into())
 }
 
-/// Opens a socket for sending multicast out of `interface`.
+/// Opens a socket for sending multicast out of `interface`. A refused
+/// DSCP marking is not reported here: see [`open_sender_reporting`].
 pub fn open_sender(interface: Ipv4Addr, ttl: u32, dscp: u8) -> io::Result<UdpSocket> {
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-    socket.bind(&SockAddr::from(SocketAddrV4::new(interface, 0)))?;
-    configure_sending(&socket, interface, ttl, dscp)?;
-    Ok(socket.into())
+    open_sender_reporting(interface, ttl, dscp).map(|(socket, _)| socket)
 }
 
+/// As [`open_sender`], and with it the warning, if any, that the DSCP
+/// marking was refused (see `dscp_marking_warning`). The socket sends
+/// either way.
+pub fn open_sender_reporting(
+    interface: Ipv4Addr,
+    ttl: u32,
+    dscp: u8,
+) -> io::Result<(UdpSocket, Option<String>)> {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.bind(&SockAddr::from(SocketAddrV4::new(interface, 0)))?;
+    let warning = configure_sending(&socket, interface, ttl, dscp)?;
+    Ok((socket.into(), warning))
+}
+
+/// Sets `socket` to send multicast out of `interface` and marks it with
+/// `dscp`. Marking is best effort, as some systems refuse it without
+/// privileges: when it is refused the socket still sends, and the warning
+/// says so (see [`dscp_marking_warning`]).
 pub(crate) fn configure_sending(
     socket: &Socket,
     interface: Ipv4Addr,
     ttl: u32,
     dscp: u8,
-) -> io::Result<()> {
+) -> io::Result<Option<String>> {
     socket.set_multicast_if_v4(&interface)?;
     socket.set_multicast_ttl_v4(ttl)?;
     socket.set_multicast_loop_v4(true)?;
-    // Marking is best effort: some systems refuse it without privileges.
-    let _ = socket.set_tos((dscp as u32) << 2);
-    Ok(())
+    Ok(dscp_marking_warning(dscp, |tos| socket.set_tos(tos)))
+}
+
+/// Marks with `dscp` through `set_tos` (given the whole type-of-service
+/// byte), and says in words if that is refused, so that a caller can show
+/// it once; a refusal is never an error, as sending goes on unmarked.
+/// `None` when it worked or when `dscp` is 0 (no marking asked for).
+pub(crate) fn dscp_marking_warning(
+    dscp: u8,
+    set_tos: impl FnOnce(u32) -> io::Result<()>,
+) -> Option<String> {
+    if dscp == 0 {
+        return None;
+    }
+    set_tos((dscp as u32) << 2).err().map(|error| {
+        format!("could not mark packets with DSCP {dscp} ({error}); they go out unmarked")
+    })
 }
 
 /// True for the errors a socket read returns when its timeout passes.
@@ -1605,6 +1635,31 @@ mod stamps {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_refused_dscp_marking_is_reported_not_swallowed() {
+        let refused = |_: u32| Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        let warning = dscp_marking_warning(DSCP_MEDIA, refused).expect("a warning");
+        assert!(warning.contains("DSCP 34"), "{warning}");
+        assert!(warning.contains("unmarked"), "{warning}");
+        // A marking that works says nothing.
+        let mut asked = None;
+        let ok = |tos: u32| {
+            asked = Some(tos);
+            Ok(())
+        };
+        assert_eq!(dscp_marking_warning(DSCP_MEDIA, ok), None);
+        assert_eq!(asked, Some(34 << 2));
+        // No marking asked for, none tried, nothing to say.
+        let never = |_: u32| panic!("not to be called");
+        assert_eq!(dscp_marking_warning(0, never), None);
+    }
+
+    #[test]
+    fn a_sender_that_marks_fine_has_no_warning() {
+        let (_socket, warning) = open_sender_reporting(Ipv4Addr::LOCALHOST, 0, DSCP_MEDIA).unwrap();
+        assert_eq!(warning, None);
+    }
+
     use super::*;
     use std::net::{Ipv4Addr, SocketAddrV4};
 
