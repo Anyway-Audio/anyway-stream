@@ -619,15 +619,18 @@ const GONE_SENDS_FOR_AWAY: u32 = 2;
 /// back), the stream's marked as media. The one way they are opened, when
 /// the session opens and again after the interface was away, so the two
 /// cannot differ.
-fn open_sockets(interface: Ipv4Addr, ttl: u32) -> io::Result<(UdpSocket, UdpSocket)> {
+fn open_sockets(
+    interface: Ipv4Addr,
+    ttl: u32,
+) -> io::Result<(UdpSocket, UdpSocket, Option<String>)> {
     if crate::link::away_for_test(interface) {
         return Err(io::Error::from_raw_os_error(
             crate::link::ADDRESS_NOT_AVAILABLE,
         ));
     }
-    let sap_socket = net::open_sender(interface, ttl, 0)?;
-    let socket = net::open_sender(interface, ttl, net::DSCP_MEDIA)?;
-    Ok((sap_socket, socket))
+    let (sap_socket, _) = net::open_sender_reporting(interface, ttl, 0)?;
+    let (socket, warning) = net::open_sender_reporting(interface, ttl, net::DSCP_MEDIA)?;
+    Ok((sap_socket, socket, warning))
 }
 
 /// The error a send from an interface that is gone gives, for a test.
@@ -693,6 +696,8 @@ pub struct SendSession {
     reopen_attempts: u64,
     reopen_failures: u64,
     reopen_error: Option<(io::ErrorKind, Option<i32>)>,
+    /// See [`SendSession::dscp_warning`].
+    dscp_warning: Option<String>,
     /// Tries at opening again still to fail, for a test.
     fail_reopens_for_test: u32,
     /// Sends still to fail as from a gone interface, for a unit test.
@@ -775,7 +780,7 @@ impl SendSession {
             // stream comes from the address it is sent from.
             source: Some(interface),
         };
-        let (sap_socket, socket) = open_sockets(interface, stream.ttl as u32)?;
+        let (sap_socket, socket, dscp_warning) = open_sockets(interface, stream.ttl as u32)?;
         let seed = local_now_ns() as u64 ^ stream.session_version;
         let packetizer = Packetizer::new(
             stream.payload_type,
@@ -828,6 +833,7 @@ impl SendSession {
             reopen_attempts: 0,
             reopen_failures: 0,
             reopen_error: None,
+            dscp_warning,
             fail_reopens_for_test: 0,
             #[cfg(test)]
             fail_for_tests: 0,
@@ -943,6 +949,14 @@ impl SendSession {
     /// allocates nothing (`socket`, `bind`, `setsockopt` and `close`).
     pub fn reopen_attempts(&self) -> u64 {
         self.reopen_attempts
+    }
+
+    /// Why the stream goes out without the DSCP marking AES67 asks for
+    /// (AF41), if the system refused it when the socket was opened (the
+    /// first time it was, if again later): a host should show it once.
+    /// Sending is not affected.
+    pub fn dscp_warning(&self) -> Option<&str> {
+        self.dscp_warning.as_deref()
     }
 
     /// Tries at opening the sockets again that failed.
@@ -1384,7 +1398,8 @@ impl SendSession {
             open_sockets(self.interface, self.announcement.stream.ttl as u32)
         };
         match opened {
-            Ok((sap_socket, socket)) => {
+            Ok((sap_socket, socket, warning)) => {
+                self.dscp_warning = self.dscp_warning.take().or(warning);
                 // The old ones are closed here.
                 self.sap_socket = sap_socket;
                 self.socket = socket;
