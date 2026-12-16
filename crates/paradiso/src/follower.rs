@@ -145,6 +145,21 @@ fn delay_req_interval_ns(stated_log: i8) -> i64 {
     }
 }
 
+/// Whether a message is none of this instance's business: its majorSdoId
+/// (the high nibble of octet 0, once transportSpecific) is not 0, as the
+/// domain's must match (IEEE 1588-2019 7.1.3.1); or it says it came from an
+/// alternate master (flagField octet 0 bit 0), which Announce, Sync,
+/// Follow_Up and Delay_Resp are not to be used for (9.3.2.2 e, 9.1).
+pub(crate) fn not_for_us(buf: &[u8], header: &Header) -> bool {
+    const ALTERNATE_MASTER: u16 = 0x0100;
+    let alternate = header.flags & ALTERNATE_MASTER != 0
+        && matches!(
+            header.message_type,
+            ptp::ANNOUNCE | ptp::SYNC | ptp::FOLLOW_UP | ptp::DELAY_RESP
+        );
+    buf.first().is_some_and(|octet| octet >> 4 != 0) || alternate
+}
+
 /// A starting state for a follower's generator of waits between
 /// Delay_Reqs, from its port identity: fixed for one clock, so a run can be
 /// repeated, and unlike another clock's, so followers do not ask in step.
@@ -726,7 +741,10 @@ impl Follower {
         let Ok((header, message)) = ptp::parse(buf) else {
             return;
         };
-        if header.domain != self.domain || header.source == self.identity {
+        if header.domain != self.domain
+            || header.source == self.identity
+            || not_for_us(buf, &header)
+        {
             return;
         }
         if let Message::Announce(announce) = message {

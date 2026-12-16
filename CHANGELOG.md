@@ -9,6 +9,11 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Changes
 
+- `paradiso`: PTP messages whose majorSdoId (the high four bits of the first
+  octet, once transportSpecific) is not 0 are dropped on receipt, as are
+  Announce, Sync, Follow_Up and Delay_Resp marked as from an alternate
+  master. Neither is used for election or following. Hardware that sends 0
+  there, as the devices tried so far do, is unaffected.
 - `paradiso`: the PTP follower spaces its Delay_Req messages at random, each
   wait drawn evenly from 0 to twice the interval in force, so the mean
   is that interval (IEEE 1588-2019 9.5.11.2) and followers do not ask in
