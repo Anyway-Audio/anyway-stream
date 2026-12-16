@@ -23,6 +23,7 @@ use paradiso_proto::sdp::{Limit, Sdp, StreamInfo};
 
 use crate::anchor::SourceKind;
 use crate::link::Membership;
+use crate::media_clock::MediaClockKind;
 use crate::net;
 use crate::ravenna;
 
@@ -134,6 +135,16 @@ pub(crate) fn sources_offered(
         .and_then(|found| include_sources_in(text, found))
 }
 
+/// The media clock the description `text` gives the stream read from it
+/// ([`MediaClockKind::of`]); [`MediaClockKind::Unstated`] when none was.
+fn media_clock_in(text: &str, described: &Result<StreamInfo, Unreadable>) -> MediaClockKind {
+    match (described, Sdp::parse(text)) {
+        (Ok(found), Ok(sdp)) => MediaClockKind::of(&sdp, found),
+        (Ok(found), Err(_)) => MediaClockKind::from_stream(found),
+        _ => MediaClockKind::Unstated,
+    }
+}
+
 /// What a SAP announcement says of the stream, if it is of its session.
 /// `sent` is the announcement last given; a repeat of it is given only
 /// when `asked`.
@@ -165,8 +176,14 @@ pub(crate) fn from_announcement(
 
 /// A description read again: the address it was announced from (SAP; for
 /// RTSP, asked of the device itself, `None`), and it, or why it could not
-/// be read.
-pub(crate) type Described = (Option<IpAddr>, Result<StreamInfo, Unreadable>);
+/// be read, with the media clock it gives the stream ([`MediaClockKind`],
+/// which the stream alone cannot say; [`MediaClockKind::Unstated`] when it
+/// could not be read).
+pub(crate) type Described = (
+    Option<IpAddr>,
+    Result<StreamInfo, Unreadable>,
+    MediaClockKind,
+);
 
 /// Reads a stream's description again, on a thread of its own. Stops
 /// when dropped; dropping it never waits more than 50 ms (an RTSP request
@@ -260,8 +277,9 @@ impl DescriptionWatch {
                                     }
                                 }
                                 if news || asked {
+                                    let kind = media_clock_in(&text, &described);
                                     last = Some(text);
-                                    if give.send((Some(from), described)).is_err() {
+                                    if give.send((Some(from), described, kind)).is_err() {
                                         return;
                                     }
                                 }
@@ -288,6 +306,7 @@ impl DescriptionWatch {
                                 }
                                 // Requests that piled up meanwhile are one.
                                 while asked.try_recv().is_ok() {}
+                                let mut kind = MediaClockKind::Unstated;
                                 let described = ravenna::describe_url(&url, DESCRIBE_TIMEOUT)
                                     .map_err(|e| Unreadable::Failed(format!("{url}: {e}")))
                                     .and_then(|text| {
@@ -301,10 +320,11 @@ impl DescriptionWatch {
                                         {
                                             let _ = offer_sources(&give_sources, None, sources);
                                         }
+                                        kind = MediaClockKind::of(&sdp, &found);
                                         Ok(found)
                                     });
                                 if stop.load(Ordering::Relaxed)
-                                    || give.send((None, described)).is_err()
+                                    || give.send((None, described, kind)).is_err()
                                 {
                                     return;
                                 }
@@ -545,6 +565,29 @@ mod tests {
             began.elapsed() < Duration::from_millis(100),
             "{:?}",
             began.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_description_read_again_says_its_media_clock() {
+        let ours = stream("Stage", 5004);
+        let direct = ours.to_sdp();
+        let found = Ok(ours.clone());
+        assert_eq!(
+            media_clock_in(&direct, &found),
+            MediaClockKind::Direct { offset: 1000 }
+        );
+        let sender = direct.replace("a=mediaclk:direct=1000", "a=mediaclk:sender");
+        assert_ne!(sender, direct);
+        let mut read_back = ours.clone();
+        read_back.media_clock_offset = None;
+        assert_eq!(
+            media_clock_in(&sender, &Ok(read_back)),
+            MediaClockKind::Sender
+        );
+        assert_eq!(
+            media_clock_in(&sender, &Err(Unreadable::Failed("gone".into()))),
+            MediaClockKind::Unstated
         );
     }
 }

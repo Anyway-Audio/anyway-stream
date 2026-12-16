@@ -24,6 +24,8 @@
 //!   receiver that cannot follow PTP
 //! * [`anchor`]: the media clock offset a stream is played with, and when its
 //!   timestamps stop agreeing with it (a sender restarted on a new one)
+//! * [`media_clock`]: what a description says a stream's media clock is
+//!   (`mediaclk:direct=` or `mediaclk:sender`)
 //!
 //! [`net`] and [`ptp_service`] connect those to real sockets and threads, and
 //! [`receive_session`] and [`send_session`] run a whole stream on them,
@@ -39,6 +41,7 @@ pub mod delivery;
 pub mod discovery;
 pub mod follower;
 pub mod link;
+pub mod media_clock;
 pub mod net;
 pub mod ordinary_clock;
 pub mod playout;

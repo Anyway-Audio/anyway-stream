@@ -30,6 +30,7 @@ use paradiso::browse::{Browser, Lookup, SessionKey, StreamEvent, Via};
 use paradiso::capture::{CaptureSource, DEFAULT_CAPTURE_DELAY_MS};
 use paradiso::clock::{ClockModel, MediaClock};
 use paradiso::follower::LockState;
+use paradiso::media_clock::MediaClockKind;
 use paradiso::net::{self, local_now_ns, LinkKind};
 use paradiso::ordinary_clock::{ClockStatus, NotServing, PtpEvent, Role};
 use paradiso::playout::LinkOffset;
@@ -1360,31 +1361,37 @@ fn receive(
     // The first stream (a description that offers none readable is refused
     // with the reason), and the sources its include-mode source filter
     // allows (none for a stream without one, with an exclude filter, or
-    // naming a source by host name: those are received from any source).
-    let first_stream = |sdp: &str| -> Result<(StreamInfo, Vec<Ipv4Addr>)> {
+    // naming a source by host name: those are received from any source),
+    // and what it says the stream's media clock is (`mediaclk`).
+    let first_stream = |sdp: &str| -> Result<(StreamInfo, Vec<Ipv4Addr>, MediaClockKind)> {
         let stream = description_stream(sdp)?;
-        let sources = Sdp::parse(sdp)?
+        let parsed = Sdp::parse(sdp)?;
+        let sources = parsed
             .include_sources(stream.destination)
             .unwrap_or_default();
-        Ok((stream, sources))
+        let kind = MediaClockKind::of(&parsed, &stream);
+        Ok((stream, sources, kind))
     };
     // Where its description came from is where it is read again, should
     // the sender restart on a new media clock offset. A stream found by
-    // name has no description text here, so it is joined for any source.
-    let (stream, described, sources) = match source {
+    // name has no description text here, so it is joined for any source,
+    // and its media clock is what its offset says (a `mediaclk:sender`
+    // stream is then told apart only when its description is read again).
+    let (stream, described, sources, kind) = match source {
         StreamSource::SdpFile(path) => {
-            let (stream, sources) = first_stream(&std::fs::read_to_string(&path)?)?;
-            (stream, DescriptionSource::Fixed, sources)
+            let (stream, sources, kind) = first_stream(&std::fs::read_to_string(&path)?)?;
+            (stream, DescriptionSource::Fixed, sources, kind)
         }
         StreamSource::Rtsp(url) => {
             let sdp = paradiso::ravenna::describe_url(&url, Duration::from_secs(3))
                 .map_err(|error| format!("could not fetch {url}: {error}"))?;
-            let (stream, sources) = first_stream(&sdp)?;
-            (stream, DescriptionSource::Rtsp { url }, sources)
+            let (stream, sources, kind) = first_stream(&sdp)?;
+            (stream, DescriptionSource::Rtsp { url }, sources, kind)
         }
         StreamSource::Named(name, lookup) => {
             let (stream, described) = find_stream(interface, &name, &lookup)?;
-            (stream, described, Vec::new())
+            let kind = MediaClockKind::from_stream(&stream);
+            (stream, described, Vec::new(), kind)
         }
     };
     eprintln!("Receiving {stream}");
@@ -1394,12 +1401,14 @@ fn receive(
     let ms_to_frames = |ms: f64| (ms * rate as f64 / 1000.0).round() as u32;
     let frames_to_ms = |frames: f64| frames * 1000.0 / rate as f64;
 
-    // The clock the stream names, if it is to be used at all.
+    // The clock the stream names, if it is to be used at all: not for a
+    // stream whose media clock is the sender's own, which is timed from
+    // its packets whatever clock it names.
     let names_ptp = matches!(
         stream.ref_clock,
         RefClock::Ptp { .. } | RefClock::PtpTraceable
     );
-    let ptp = if names_ptp && !stream_clock {
+    let ptp = if names_ptp && !stream_clock && kind.follows_reference() {
         let options = match &stream.ref_clock {
             RefClock::Ptp { domain, .. } => PtpOptions {
                 domain: *domain,
@@ -1414,9 +1423,10 @@ fn receive(
     let locked = ptp
         .as_ref()
         .is_some_and(|ptp| wait_for_lock(ptp, 15).is_some());
-    let session = ReceiveSession::start_filtered(
+    let session = ReceiveSession::start_clocked(
         interface,
         &stream,
+        &kind,
         ptp.clone(),
         ReceiveOptions {
             stream_clock,

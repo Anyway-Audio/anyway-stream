@@ -156,6 +156,22 @@ times the stream from its own packets and says so:
 The audio plays at a steady delay, not in step with other devices. If
 the lock comes later: `PTP lock is now available; restart to use it.`
 
+**The stream's media clock is the sender's own.** A description with
+`a=mediaclk:sender` says the stream's timestamps are not tied to the
+reference clock, so `receive` does not start PTP for it and times it
+from its packets:
+
+    Timing from the stream's own packets: its description says its media clock is the sender's own (mediaclk:sender), not derived from PTP.
+
+That is expected, not a fault. If a receive that started by PTP later
+reads the stream's description again and it says `mediaclk:sender`
+(after the sender restarted), it says `The stream's description changed
+its media clock: direct=0 → sender.` and goes on from the packets. The
+reverse, for a receive started on a `mediaclk:sender` stream, is
+followed only with a PTP time, which `receive` does not have there: it
+says `... still played from the packets' arrival. Receive the stream
+again to play it by PTP.`
+
 ## Nothing is found
 
 `paradiso discover` listens for 35 s (`--seconds` to change it) and

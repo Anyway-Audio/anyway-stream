@@ -9,6 +9,31 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Fixes
 
+- A stream whose description says `a=mediaclk:sender` (its media clock
+  is the sender's own, not derived from the reference clock: ST 2110-10
+  clause 8.3) was played by PTP at offset 0, which no such stream's
+  timestamps follow. It is now timed from its own packets, whatever
+  `ts-refclk` it names, and `receive` says why (`Why::SenderMediaClock`,
+  new). `mediaclk:direct=` and a description with no `mediaclk` line
+  are played as before. A description read again that, from the
+  stream's sender after a restart or while held, changes the media
+  clock to or from `sender` re-anchors the stream the other way
+  (`ReceiveEvent::MediaClockChanged`, `RetimedFromPackets`,
+  `RetimedByPtp`, `KeptOnArrival`, new). New in `paradiso`:
+  `media_clock::MediaClockKind` (reads the line from an `Sdp`, since
+  `StreamInfo` cannot say `sender`), `ReceiveSession::start_clocked`,
+  `ReceiveSession::start_timed_by_clocked` and
+  `ReceiveSession::timing_now`; `Timing` is now `Clone`. The existing
+  `start*` functions take the media clock from the stream's offset, as
+  before. `paradiso-proto` is unchanged. Loopback only; no device sending
+  `mediaclk:sender` has been tried.
+- A unicast stream whose description is read again with another source
+  in its source filter no longer fails with "could not join for the new
+  sources": a unicast address has no group to join, and the new source
+  is now only taken (`link::Membership::change_sources`). Unicast receive
+  is now tested end to end on loopback, from a description file and over
+  RTSP, bit for bit.
+
 - A protected (encrypted) stream is no longer taken for plain audio.
   A media line naming a profile other than `RTP/AVP` (`RTP/SAVP`,
   `RTP/SAVPF`, ...), or a description carrying an `a=crypto` (RFC 4568)

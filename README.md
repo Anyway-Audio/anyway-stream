@@ -838,7 +838,30 @@ own packets, following the earliest arrivals, and plays or records it at
 a delay that is steady but not tied to the network's clock. It will not
 play in step with other devices, and does not try to. The same clock is
 used on its own account when a stream names no PTP clock, when no lock
-comes, or when the lock is too noisy to trust. Lost audio is faded at
+comes, when the lock is too noisy to trust, or when the stream's
+description says its media clock is the sender's own (`a=mediaclk:sender`,
+ST 2110-10 clause 8.3: the sender's clock is not locked to the reference
+clock, so no offset turns PTP time into its timestamps, whatever
+`ts-refclk` it names). `receive` says which, and why, when it starts
+(`Timing from the stream's own packets: its description says its media
+clock is the sender's own (mediaclk:sender), not derived from PTP.`).
+With `mediaclk:direct=` the stream is played by PTP at that offset, as
+before; a description with no `mediaclk` line (which ST 2110-10 and
+AES67 both require of a sender) is played as `direct=0`, the offset
+ST 2110-10 clause 7.3 requires, as it always was. A stream whose
+description is read again (SAP or RTSP) and, from its sender after a
+restart or while held, now says the other kind is re-anchored the other
+way under the same rule as a changed offset (`Its media clock is the
+sender's own ...: played from its packets' arrival from here.`, or `...
+derived from PTP again: played by PTP at media clock offset N from
+here.`); back to PTP only if the receive has a PTP time, which `receive`
+does not start for a `mediaclk:sender` stream, so there it stays on
+arrival and says so. A stream found by name (SAP or RAVENNA) is kept
+without its `mediaclk` line, so it starts by PTP; once its timestamps
+are seen not to follow PTP it is held, and re-anchored on its packets
+when its description is read again. Tested on loopback only, with a
+stand-in sender and RTSP server; no device that sends `mediaclk:sender`
+has been tried. Lost audio is faded at
 its edges rather than cut, and counted. Tested by simulation (jitter,
 bursts, bunched delivery, loss, a sender that pauses or steps) and across
 real Wi-Fi from one device to one laptop's speakers: five minutes on
@@ -863,7 +886,16 @@ multicast group. Tried against a real DNS server on the internet and an
 independent DNS server (dnslib) holding session records. The audio and
 the clock are another matter: a stream described as unicast is received
 as it is, but asking a device to send unicast (RTSP SETUP or SIP), and
-unicast PTP, are not built.
+unicast PTP, are not built. Unicast receive (a description whose
+connection address is not a multicast group: nothing is joined, the
+port is bound on every address) is tested on loopback only, from a
+description file and over RTSP, bit for bit; a description read again
+that names another source in its source filter is followed with no
+group to join (before, that change was attempted as a multicast join
+and failed). Only one receiver per unicast port on a machine: the port
+is bound for sharing, as for multicast, and the system would share a
+unicast stream's packets between two such receivers rather than copy
+them. Untried with a device.
 
 Tried against one real device, a Dante AVIO USB-C adapter in AES67
 mode, from macOS and from Linux: following its PTP clock, finding its
