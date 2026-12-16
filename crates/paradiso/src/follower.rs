@@ -1143,6 +1143,12 @@ pub struct Follower {
     window_below: usize,
     /// The offsets from the fit in the current window, for the bound.
     window_offs: Vec<i64>,
+    /// The outlier gate: which of the last [`LOCK_SAMPLES`] Syncs it kept
+    /// out (a bit each, newest lowest), those Syncs (with how many Syncs
+    /// ago each came), and how many more Syncs it stays open for.
+    gated_recent: u32,
+    gated_held: Vec<(i64, i64, u32)>,
+    gate_open_for: u32,
     /// Windows in a row whose scatter asked for a narrower bound.
     narrow_windows: u32,
     far_windows: u32,
@@ -1212,6 +1218,9 @@ impl Follower {
             window_above: 0,
             window_below: 0,
             window_offs: Vec::new(),
+            gated_recent: 0,
+            gated_held: Vec::new(),
+            gate_open_for: 0,
             narrow_windows: 0,
             far_windows: 0,
             failed_lock: None,
@@ -1763,6 +1772,9 @@ impl Follower {
         self.window_offs.clear();
         self.narrow_windows = 0;
         self.far_windows = 0;
+        self.gated_recent = 0;
+        self.gated_held.clear();
+        self.gate_open_for = 0;
     }
 
     /// The grandmaster followed and how far off the fit (nanoseconds) the
@@ -1812,10 +1824,12 @@ impl Follower {
     /// current window of [`LOCK_SAMPLES`], and withdraws the lock when more
     /// than half of [`WITHDRAW_WINDOWS`] windows in a row lay beyond its
     /// bound. Gives whether this one did, and the lock still stands.
-    fn judge_window(&mut self, signed_off_ns: i64) -> bool {
+    fn judge_window(&mut self, signed_off_ns: i64, gated: bool) -> bool {
         let far = signed_off_ns.saturating_abs() > self.lock_bound_ns;
         self.window_fill += 1;
-        self.window_far += usize::from(far);
+        // One kept out of the fit by the outlier gate counts as far too
+        // (but not towards a step: that is for those beyond the bound).
+        self.window_far += usize::from(far || gated);
         self.window_above += usize::from(far && signed_off_ns > 0);
         self.window_below += usize::from(far && signed_off_ns < 0);
         self.window_offs.push(signed_off_ns);
@@ -1936,6 +1950,48 @@ impl Follower {
         self.window_offs.clear();
         self.narrow_windows = 0;
         self.far_windows = 0;
+        self.gated_recent = 0;
+        self.gated_held.clear();
+        self.gate_open_for = 0;
+    }
+
+    /// The outlier gate, for a Sync at `(rx_ns, y)` that is `beyond` it:
+    /// whether to keep it out of the fit. [`LOCK_SAMPLES`] in a row beyond
+    /// it open the gate (the master's time or the path really moved): the
+    /// ones held go into the fit, and the gate stays open until
+    /// [`LOCK_SAMPLES`] Syncs in a row are within it again, so a step or
+    /// ramp within the lock bound is followed as it was before the gate.
+    /// Ones between Syncs within it stay out.
+    fn outlier_gate(&mut self, beyond: bool, rx_ns: i64, y: i64) -> bool {
+        let window = LOCK_SAMPLES as u32;
+        self.gated_recent = ((self.gated_recent << 1) | u32::from(beyond)) & ((1 << window) - 1);
+        for held in &mut self.gated_held {
+            held.2 += 1;
+        }
+        self.gated_held.retain(|held| held.2 < window);
+        if self.gate_open_for > 0 {
+            self.gate_open_for = if beyond {
+                window
+            } else {
+                self.gate_open_for - 1
+            };
+            return false;
+        }
+        if !beyond {
+            return false;
+        }
+        if self.gated_recent.count_ones() < window {
+            self.gated_held.push((rx_ns, y, 0));
+            return true;
+        }
+        // Opened: the held ones join the fit (this one is added by the
+        // caller), oldest first.
+        for (x, y, _) in std::mem::take(&mut self.gated_held) {
+            self.samples.push_back((x, y));
+            self.sums.add((x, y));
+        }
+        self.gate_open_for = window;
+        false
     }
 
     /// Records a Sync that left the master at `origin_ns` (PTP time) and
@@ -1972,24 +2028,28 @@ impl Follower {
             } else {
                 self.step_strikes = 0;
             }
-            if self.agreed_at.is_some() && self.judge_window(off_ns) {
+            // Locked, within the bound, but far from the fit for its
+            // scatter: kept out of the fit, unless the last LOCK_SAMPLES
+            // Syncs all were (see `outlier_gate`). Kept out, it counts as
+            // far towards withdrawing the lock.
+            let gated = self.agreed_at.is_some() && {
+                let gate = ((OUTLIER_SCATTERS * fit.rms_ns) as i64)
+                    .max(OUTLIER_FLOOR_NS)
+                    .min(self.lock_bound_ns);
+                let beyond =
+                    off_ns.saturating_abs() > gate && off_ns.saturating_abs() <= self.lock_bound_ns;
+                self.outlier_gate(beyond, rx_ns, y)
+            };
+            if self.agreed_at.is_some() && self.judge_window(off_ns, gated) {
                 // Beyond the lock's bound: counted towards withdrawing it,
                 // not let pull the time given.
                 self.sync_count += 1;
                 return;
             }
-            // Locked, and within the bound, but far from the fit for its
-            // scatter: not let into the fit (counted; it still counted
-            // towards withdrawing the lock above, as any measurement).
-            if self.agreed_at.is_some() {
-                let gate = ((OUTLIER_SCATTERS * fit.rms_ns) as i64)
-                    .max(OUTLIER_FLOOR_NS)
-                    .min(self.lock_bound_ns);
-                if off_ns.saturating_abs() > gate {
-                    self.sync_outliers += 1;
-                    self.sync_count += 1;
-                    return;
-                }
+            if gated {
+                self.sync_outliers += 1;
+                self.sync_count += 1;
+                return;
             }
         }
         self.sync_count += 1;
@@ -2447,6 +2507,11 @@ pub(crate) mod tests {
         path_ns: i64,
         sequence: u16,
         seed: u64,
+        /// A step of the master's time, added from now on.
+        step_ns: i64,
+        /// From local time `.0` on, the master's time runs `.1` faster
+        /// (a change of drift: a ramp from there).
+        ramp: (i64, f64),
     }
 
     impl Network {
@@ -2466,11 +2531,19 @@ pub(crate) mod tests {
                 path_ns: DELAY_NS,
                 sequence: 0,
                 seed: 0x9e37_79b9_7f4a_7c15,
+                step_ns: 0,
+                ramp: (i64::MAX, 0.0),
             }
         }
 
         fn ptp_at(&self, local_ns: i64) -> i64 {
-            PTP_START + local_ns + (local_ns as f64 * self.drift) as i64
+            let (from, rate) = self.ramp;
+            let ramped = if local_ns > from {
+                ((local_ns - from) as f64 * rate) as i64
+            } else {
+                0
+            };
+            PTP_START + local_ns + (local_ns as f64 * self.drift) as i64 + self.step_ns + ramped
         }
 
         fn lateness(&mut self) -> i64 {
@@ -5856,6 +5929,73 @@ pub(crate) mod tests {
                 (n / 2 % 2) as u8 + 7
             });
             assert!((5..=7).contains(&changes), "{changes} changes");
+        }
+    }
+
+    /// The outlier gate keeps isolated far Syncs out of the fit, but never
+    /// holds the follower on time that no longer is: a run of Syncs that
+    /// agree with each other opens it, and Syncs kept out still count
+    /// towards withdrawing the lock.
+    mod outlier_gate {
+        use super::*;
+
+        /// Locked to a master with a little jitter, then the master's time
+        /// changes by `change`; runs `seconds` more, checking the lock is
+        /// never withdrawn. Gives the error at the end.
+        fn followed_through(change: impl FnOnce(&mut Network, i64), seconds: i64) -> i64 {
+            let mut network = Network::new(port(1));
+            network.jitter_ns = 20_000;
+            let mut follower = Follower::new(0, port(99));
+            let mut now = network.run(&mut follower, 0, 20);
+            assert!(follower.locked());
+            change(&mut network, now);
+            for _ in 0..seconds {
+                now = network.run(&mut follower, now, 1);
+                assert!(follower.locked(), "the lock was withdrawn");
+            }
+            error_ns(&follower, &network, now)
+        }
+
+        // Before the gate (f21c795), steps and ramps within the lock bound
+        // were followed through the fit with no withdrawal; so here.
+
+        #[test]
+        fn a_step_of_0_3_ms_is_followed_without_withdrawing_the_lock() {
+            let error = followed_through(|n, _| n.step_ns = 300_000, 30);
+            assert!(error.abs() < 30_000, "{error} ns off");
+        }
+
+        #[test]
+        fn a_step_of_0_9_ms_is_followed_without_withdrawing_the_lock() {
+            let error = followed_through(|n, _| n.step_ns = 900_000, 30);
+            assert!(error.abs() < 30_000, "{error} ns off");
+        }
+
+        #[test]
+        fn a_ramp_of_5_ppm_through_250_us_is_followed() {
+            // 5 ppm: 250 us after 50 s; run 120 s, to 600 us.
+            let error = followed_through(|n, now| n.ramp = (now, 5e-6), 120);
+            assert!(error.abs() < 30_000, "{error} ns off");
+        }
+
+        #[test]
+        fn a_sudden_rise_of_scatter_is_taken_in_as_before() {
+            // A loaded host: Syncs now arrive up to 400 us late. As before
+            // the gate, they go into the fit and the lock stands.
+            let error = followed_through(|n, _| n.jitter_ns = 400_000, 30);
+            assert!(error.abs() < 300_000, "{error} ns off");
+        }
+
+        #[test]
+        fn syncs_kept_out_count_as_far() {
+            let mut network = Network::new(port(1));
+            let mut follower = Follower::new(0, port(99));
+            network.run(&mut follower, 0, 20);
+            assert!(follower.locked());
+            for _ in 0..LOCK_SAMPLES {
+                follower.judge_window(0, true);
+            }
+            assert_eq!(follower.far_windows, 1);
         }
     }
 }

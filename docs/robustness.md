@@ -56,7 +56,7 @@ allocator), and is stated per message in `paradiso-dns`'s README for DNS.
 | PTP Sync samples, delays, gaps | 2048 (and 16 s: 16 s of Syncs at 128 a second, ST 2059-2's fastest), 16, 4 | oldest dropped | the fit's window |
 | PTP events kept | 64 | oldest dropped, gap shown in the sequence | readers poll often |
 | PTP Syncs measured | twice the stated rate, 4 at once (stated interval held to 1/128 s at the fastest); one mode and interval, a change taken after 1 s and 8 alone | refused and counted (`syncs_refused`) | a Sync late and the next on time both pass |
-| PTP Sync outliers while locked | 4 times the fit's scatter, at least 250 µs, at most the lock bound | kept out of the fit, counted (`sync_outliers`); still counts towards withdrawing the lock | software timestamps on a wired link scatter by tens to a few hundred µs |
+| PTP Sync outliers while locked | 4 times the fit's scatter, at least 250 µs, at most the lock bound | kept out of the fit and counted (`sync_outliers`), and counted as far from the fit towards withdrawing the lock; 8 in a row are taken as a real move of the master's time or path, go into the fit, and the gate stays open until 8 in a row are within it | software timestamps on a wired link scatter by tens to a few hundred µs; a step or ramp within the lock bound is followed as before the gate |
 | PTP path delay | -1 ms to 10 ms, answer within 1 s of its request | not used, counted (`delay_resps_refused`) | one way across a LAN is under a ms to a few; 10 ms is the widest lock bound |
 | PTP path delay change | the lock bound (1 ms by default) from the delay the lock stands on | lock withdrawn, `PtpEvent::PathDelayChanged`, relocked | the time given never moves by it unannounced |
 | PTP grandmaster changes of one master | taken when named in 2 Announces in a row, at most once in 10 s | waits | each is a new session version of every stream sent |
@@ -150,7 +150,8 @@ known:
   send Syncs, Follow_Ups and Delay_Resps of its own. They are held to the
   master's rate and mode, kept out of the fit when far from it, and a
   path delay out of bounds is refused; within those bounds a forged
-  message still moves the time given, by up to the outlier bound (and
+  message still moves the time given, by up to the outlier bound (more
+  if it replaces the master's Syncs eight in a row) (and
   the path delay up to the lock bound before the lock is withdrawn and
   said). Messages from another interface or from off the subnet are not
   heard (where the system says which).
