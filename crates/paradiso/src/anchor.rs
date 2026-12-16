@@ -26,7 +26,7 @@
 //! it finds. What it noticed is told as [`ReceiveEvent`]s.
 
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -566,6 +566,9 @@ pub enum ReceiveEvent {
     WaitingForDescription { from: SourceKind },
     /// Still held after `waited_ns`: said once a minute.
     StillWaiting { waited_ns: i64, from: SourceKind },
+    /// The description's source filter named other sources than the stream
+    /// was joined for: the group was joined again for these.
+    SourcesFollowed { sources: Vec<Ipv4Addr> },
     /// Held for 5 minutes (the longest RFC 2974 lets announcements be
     /// apart) with no description that fits: said once. Still held.
     GaveUpWaiting { from: SourceKind },
@@ -770,6 +773,14 @@ impl fmt::Display for ReceiveEvent {
                 "The network interface went away: playback held until it is back and the \
                  stream's group is joined again.",
             ),
+            ReceiveEvent::SourcesFollowed { sources } => {
+                let list: Vec<String> = sources.iter().map(Ipv4Addr::to_string).collect();
+                write!(
+                    f,
+                    "The description's source filter changed: the group is now joined for {}.",
+                    list.join(", ")
+                )
+            }
             ReceiveEvent::InterfaceBack { away_ns } => write!(
                 f,
                 "The network interface is back after {:.1} s: the stream's group is joined \

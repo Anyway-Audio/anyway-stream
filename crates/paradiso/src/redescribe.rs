@@ -72,6 +72,12 @@ fn pick(streams: Vec<StreamInfo>, stream: &StreamInfo) -> Result<StreamInfo, Str
         .ok_or_else(|| "the stream is no longer in its session's description".to_string())
 }
 
+/// The sources the include filter in the description `text` allows for
+/// the group of `stream`, if it has one.
+fn include_sources_in(text: &str, stream: &StreamInfo) -> Option<Vec<Ipv4Addr>> {
+    Sdp::parse(text).ok()?.include_sources(stream.destination)
+}
+
 /// What a SAP announcement says of the stream, if it is of its session.
 /// `sent` is the announcement last given; a repeat of it is given only
 /// when `asked`.
@@ -110,6 +116,9 @@ pub(crate) struct DescriptionWatch {
     asked: Option<Sender<()>>,
     wanted: Arc<AtomicBool>,
     found: Receiver<Described>,
+    /// The sources an include filter allows, from the descriptions read
+    /// (see [`DescriptionWatch::take_sources`]).
+    sources: Receiver<(Option<IpAddr>, Vec<Ipv4Addr>)>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     kind: SourceKind,
@@ -127,12 +136,14 @@ impl DescriptionWatch {
         stream: &StreamInfo,
     ) -> io::Result<DescriptionWatch> {
         let (give, found) = mpsc::channel();
+        let (give_sources, sources) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let wanted = Arc::new(AtomicBool::new(false));
         let mut watch = DescriptionWatch {
             asked: None,
             wanted: wanted.clone(),
             found,
+            sources,
             stop: stop.clone(),
             thread: None,
             kind: source.kind(),
@@ -175,6 +186,13 @@ impl DescriptionWatch {
                                 };
                                 let news = last.as_deref() != Some(text.as_str());
                                 if news || wanted.swap(false, Ordering::Relaxed) {
+                                    if let Some(sources) = described
+                                        .as_ref()
+                                        .ok()
+                                        .and_then(|found| include_sources_in(&text, found))
+                                    {
+                                        let _ = give_sources.send((Some(from), sources));
+                                    }
                                     last = Some(text);
                                     if give.send((Some(from), described)).is_err() {
                                         return;
@@ -208,7 +226,15 @@ impl DescriptionWatch {
                                     .and_then(|text| {
                                         Sdp::parse(&text).map_err(|error| format!("{url}: {error}"))
                                     })
-                                    .and_then(|sdp| pick(sdp.streams(), &stream));
+                                    .and_then(|sdp| {
+                                        let found = pick(sdp.streams(), &stream)?;
+                                        if let Some(sources) =
+                                            sdp.include_sources(found.destination)
+                                        {
+                                            let _ = give_sources.send((None, sources));
+                                        }
+                                        Ok(found)
+                                    });
                                 if stop.load(Ordering::Relaxed)
                                     || give.send((None, described)).is_err()
                                 {
@@ -236,6 +262,15 @@ impl DescriptionWatch {
             }
             None => self.wanted.store(true, Ordering::Relaxed),
         }
+    }
+
+    /// The sources the include filter of a description read since the
+    /// last call allows for the stream's group (see
+    /// [`Sdp::include_sources`]), with the address it was announced from
+    /// (SAP; `None` for RTSP). Nothing for a description without one.
+    /// Never waits.
+    pub(crate) fn take_sources(&self) -> Option<(Option<IpAddr>, Vec<Ipv4Addr>)> {
+        self.sources.try_recv().ok()
     }
 
     /// A description read since the last call, if one was (or why reading
@@ -307,6 +342,19 @@ mod tests {
         );
         assert!(from_announcement(&gone, origin, 77, &ours).is_none());
         assert!(from_announcement(b"junk", origin, 77, &ours).is_none());
+    }
+
+    #[test]
+    fn the_sources_of_a_description_read_again_are_those_of_its_include_filter() {
+        let mut described = stream("Stage", 5004);
+        assert_eq!(include_sources_in(&described.to_sdp(), &described), None);
+        let sender = Ipv4Addr::new(198, 51, 100, 7);
+        described.source = Some(sender);
+        assert_eq!(
+            include_sources_in(&described.to_sdp(), &described),
+            Some(vec![sender])
+        );
+        assert_eq!(include_sources_in("junk", &described), None);
     }
 
     #[test]

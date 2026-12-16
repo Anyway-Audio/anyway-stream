@@ -247,6 +247,16 @@ fn restarts_between(before: &ReceiveCounts, after: &ReceiveCounts) -> Vec<Restar
     kinds
 }
 
+/// Which sources a session takes packets from, and whether it joins the
+/// group for them.
+#[derive(Debug, Clone, Default)]
+struct SourceCheck {
+    /// The addresses packets are taken from; none: from any.
+    allowed: Vec<Ipv4Addr>,
+    /// Whether the group is joined for these sources.
+    join: bool,
+}
+
 /// One stream being received. It stops when dropped; audio already
 /// received stays readable through any reader taken from it.
 ///
@@ -275,6 +285,8 @@ pub struct ReceiveSession {
     last_packet: Arc<AtomicI64>,
     /// Packets left out for their source (see [`ReceiveSession::start_from`]).
     foreign: Arc<AtomicU64>,
+    /// See [`ReceiveSession::source_warning`].
+    source_warning: Arc<Mutex<Option<String>>>,
     /// Whether the receiving thread got real-time scheduling: unknown
     /// until it has asked (see [`ReceiveSession::realtime`]).
     realtime: Arc<AtomicU32>,
@@ -323,7 +335,49 @@ impl ReceiveSession {
             ptp,
             options,
             DescriptionSource::Fixed,
-            Some(only_from),
+            SourceCheck {
+                allowed: vec![only_from],
+                join: false,
+            },
+        )
+    }
+
+    /// As [`ReceiveSession::start_described`], for a stream whose
+    /// description has an include-mode source filter naming `sources`
+    /// ([`paradiso_proto::sdp::Sdp::include_sources`] reads them): the
+    /// group is joined for those sources only (IGMPv3 `IP_ADD_SOURCE_MEMBERSHIP`,
+    /// so a network that honours it delivers nothing from other sources),
+    /// and packets from any other address are left out on arrival as well,
+    /// counted in [`ReceiveSession::foreign_packets`]. With no sources
+    /// this is [`ReceiveSession::start_described`].
+    ///
+    /// If the system refuses the join for the sources (or there are more
+    /// than [`net::MAX_SSM_SOURCES`]) the group is joined for any source
+    /// and the check on arrival is all there is; [`ReceiveSession::source_warning`]
+    /// says so. A description read again (see [`DescriptionSource`]) that
+    /// names other sources makes the session leave the old ones and join
+    /// the new, when it was announced from one of the sources, old or
+    /// new, or fetched from the device (RTSP): see
+    /// [`ReceiveEvent::SourcesFollowed`]. That happens only for a stream
+    /// timed by PTP (the only one whose description is read again).
+    pub fn start_filtered(
+        interface: Ipv4Addr,
+        stream: &StreamInfo,
+        ptp: Option<Arc<PtpService>>,
+        options: ReceiveOptions,
+        source: DescriptionSource,
+        sources: &[Ipv4Addr],
+    ) -> io::Result<ReceiveSession> {
+        Self::start_with(
+            interface,
+            stream,
+            ptp,
+            options,
+            source,
+            SourceCheck {
+                allowed: sources.to_vec(),
+                join: !sources.is_empty(),
+            },
         )
     }
 
@@ -342,7 +396,14 @@ impl ReceiveSession {
         options: ReceiveOptions,
         source: DescriptionSource,
     ) -> io::Result<ReceiveSession> {
-        Self::start_with(interface, stream, ptp, options, source, None)
+        Self::start_with(
+            interface,
+            stream,
+            ptp,
+            options,
+            source,
+            SourceCheck::default(),
+        )
     }
 
     fn start_with(
@@ -351,7 +412,7 @@ impl ReceiveSession {
         ptp: Option<Arc<PtpService>>,
         options: ReceiveOptions,
         source: DescriptionSource,
-        only_from: Option<Ipv4Addr>,
+        check: SourceCheck,
     ) -> io::Result<ReceiveSession> {
         Self::refuse_wide(stream)?;
         // The stream's timestamps mean something only against the clock it
@@ -373,9 +434,7 @@ impl ReceiveSession {
             }
             _ => None,
         };
-        Self::launch(
-            interface, stream, timed_by, timing, options, source, only_from,
-        )
+        Self::launch(interface, stream, timed_by, timing, options, source, check)
     }
 
     /// Receives a stream timed by `clock`, taken to be the PTP clock the
@@ -398,7 +457,15 @@ impl ReceiveSession {
         } else {
             (Timing::Ptp, Some((clock, None)))
         };
-        Self::launch(interface, stream, timed_by, timing, options, source, None)
+        Self::launch(
+            interface,
+            stream,
+            timed_by,
+            timing,
+            options,
+            source,
+            SourceCheck::default(),
+        )
     }
 
     fn refuse_wide(stream: &StreamInfo) -> io::Result<()> {
@@ -436,7 +503,7 @@ impl ReceiveSession {
         timing: Timing,
         options: ReceiveOptions,
         source: DescriptionSource,
-        only_from: Option<Ipv4Addr>,
+        check: SourceCheck,
     ) -> io::Result<ReceiveSession> {
         let rate = stream.sample_rate;
         let ms_to_frames = |ms: f64| (ms * rate as f64 / 1000.0).round() as u32;
@@ -497,7 +564,11 @@ impl ReceiveSession {
         let counts = receiver.counts_reader();
         let receiver = Arc::new(Mutex::new(receiver));
 
-        let socket = net::open_receiver(stream.destination, stream.port, interface, true)?;
+        let SourceCheck { allowed, join: ssm } = check;
+        let joined_for: &[Ipv4Addr] = if ssm { &allowed } else { &[] };
+        let (socket, how) =
+            net::open_receiver_from(stream.destination, stream.port, interface, true, joined_for)?;
+        let source_warning = Arc::new(Mutex::new(how.warning.clone()));
         net::enable_rx_timestamps(&socket);
         let stop = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
@@ -541,6 +612,8 @@ impl ReceiveSession {
         };
         let thread = {
             let foreign = foreign.clone();
+            let source_warning = source_warning.clone();
+            let mut allowed = allowed;
             let realtime = realtime.clone();
             let events = events.clone();
             let ended = ended.clone();
@@ -569,7 +642,11 @@ impl ReceiveSession {
                     let mut noticed = Vec::new();
                     // The stream's group, joined again when the interface
                     // comes back after going away (see `crate::link`).
-                    let mut membership = Membership::joined(destination, interface);
+                    let mut membership = if ssm {
+                        Membership::joined_from(destination, interface, &allowed, &how)
+                    } else {
+                        Membership::joined(destination, interface)
+                    };
                     let mut away_since: Option<i64> = None;
                     // Whether a join again failed, told as the session's
                     // failure while it does.
@@ -622,6 +699,37 @@ impl ReceiveSession {
                                 if end {
                                     break 'receiving;
                                 }
+                            }
+                        }
+                        // A description read again that names other
+                        // sources: the group is joined for them.
+                        if ssm {
+                            while let Some((from, sources)) =
+                                watch.as_ref().and_then(|w| w.take_sources())
+                            {
+                                // Taken from where it can be trusted as
+                                // far as the stream is: the device itself,
+                                // or an announcement from one of the
+                                // sources it names, old or new.
+                                let trusted = from.is_none_or(|from| {
+                                    let from = match from {
+                                        IpAddr::V4(from) => from,
+                                        IpAddr::V6(_) => return false,
+                                    };
+                                    allowed.contains(&from) || sources.contains(&from)
+                                });
+                                if !trusted || sources == allowed {
+                                    continue;
+                                }
+                                let result = membership.change_sources(&socket, &sources);
+                                allowed = sources.clone();
+                                *recover(&source_warning) = match &result {
+                                    Ok(how) => how.warning.clone(),
+                                    Err(error) => {
+                                        Some(format!("could not join for the new sources: {error}"))
+                                    }
+                                };
+                                recover(&events).push(ReceiveEvent::SourcesFollowed { sources });
                             }
                         }
                         // At most once a second: is the interface still
@@ -697,11 +805,10 @@ impl ReceiveSession {
                         let (received, addressing) = match result {
                             // Left out for its source (see `start_from`).
                             Ok((_, addressing))
-                                if only_from.is_some_and(|wanted| {
-                                    addressing
+                                if !allowed.is_empty()
+                                    && addressing
                                         .source
-                                        .is_none_or(|source| *source.ip() != wanted)
-                                }) =>
+                                        .is_none_or(|source| !allowed.contains(source.ip())) =>
                             {
                                 foreign.fetch_add(1, Ordering::Relaxed);
                                 continue;
@@ -803,6 +910,7 @@ impl ReceiveSession {
             failure,
             last_packet,
             foreign,
+            source_warning,
             realtime,
             thread: Some(thread),
         })
@@ -946,6 +1054,16 @@ impl ReceiveSession {
     /// any other way.
     pub fn foreign_packets(&self) -> u64 {
         self.foreign.load(Ordering::Relaxed)
+    }
+
+    /// Why the group was not joined for the sources the description names
+    /// ([`ReceiveSession::start_filtered`]), if the system refused it: the
+    /// stream is then joined for any source, and only the check on
+    /// arrival keeps other sources out. A host should show it once. The
+    /// stream is received either way. Updated when the sources are
+    /// followed to new ones; none for a session without a source filter.
+    pub fn source_warning(&self) -> Option<String> {
+        recover(&self.source_warning).clone()
     }
 
     /// When the newest packet taken arrived, by [`net::local_now_ns`]'s
@@ -1149,6 +1267,81 @@ mod tests {
         let open =
             ReceiveSession::start(interface, &stream, None, ReceiveOptions::default()).unwrap();
         assert_eq!(open.foreign_packets(), 0);
+    }
+
+    /// Sends on loopback from two addresses, as the test above.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_session_joined_for_its_source_is_given_no_other_by_the_system_and_drops_any_that_comes() {
+        let interface = Ipv4Addr::LOCALHOST;
+        let mut stream = wide_stream(2);
+        stream.destination = Ipv4Addr::new(239, 69, 250, 13);
+        let start = |sources: &[Ipv4Addr]| {
+            ReceiveSession::start_filtered(
+                interface,
+                &stream,
+                None,
+                ReceiveOptions::default(),
+                DescriptionSource::Fixed,
+                sources,
+            )
+        };
+        let session = match start(&[Ipv4Addr::LOCALHOST]) {
+            Ok(session) => session,
+            Err(error) => {
+                eprintln!("no multicast here ({error}): skipped");
+                return;
+            }
+        };
+        let sender = |from: Ipv4Addr| -> Option<std::net::UdpSocket> {
+            let socket = std::net::UdpSocket::bind((from, 0)).ok()?;
+            let options = socket2::SockRef::from(&socket);
+            options.set_multicast_if_v4(&interface).ok()?;
+            options.set_multicast_ttl_v4(0).ok()?;
+            Some(socket)
+        };
+        let (Some(ours), Some(foreign)) = (
+            sender(Ipv4Addr::LOCALHOST),
+            sender(Ipv4Addr::new(127, 0, 0, 2)),
+        ) else {
+            eprintln!("no second loopback address here: skipped");
+            return;
+        };
+        let to = (stream.destination, stream.port);
+        for sequence in 0..20u16 {
+            ours.send_to(&packet(1, sequence), to).unwrap();
+            foreign.send_to(&packet(2, sequence), to).unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while session.counts().packets < 20 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let counts = session.counts();
+        // Whichever did it, the other source is not in the stream.
+        assert_eq!(counts.packets, 20, "{counts:?}");
+        assert_eq!(counts.other_senders, 0, "{counts:?}");
+        if session.source_warning().is_none() && cfg!(target_os = "linux") {
+            // Joined for the source: the system gave the socket none of
+            // the other's packets, so the check after arrival met none.
+            assert_eq!(session.foreign_packets(), 0);
+        } else {
+            // Joined for any source: the check after arrival did it.
+            assert_eq!(session.foreign_packets(), 20);
+        }
+        drop(session);
+        // More sources than are joined one by one: joined for any source,
+        // said, and the check after arrival drops the rest.
+        let many: Vec<Ipv4Addr> = (1..=net::MAX_SSM_SOURCES as u8 + 1)
+            .map(|n| Ipv4Addr::new(127, 0, 0, n))
+            .collect();
+        let wide = start(&many).unwrap();
+        let warning = wide.source_warning().expect("a warning");
+        assert!(warning.contains("any source"), "{warning}");
+        // A stream without a source filter says nothing and checks nothing.
+        let plain = start(&[]).unwrap();
+        assert_eq!(plain.source_warning(), None);
+        assert_eq!(plain.foreign_packets(), 0);
     }
 
     #[test]

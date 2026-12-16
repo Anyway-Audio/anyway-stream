@@ -349,6 +349,57 @@ impl Sdp {
             .collect()
     }
 
+    /// The sources an include-mode source filter (RFC 4570,
+    /// `a=source-filter: incl IN IP4 <group> <sources>`) allows for
+    /// `group`, from the session-level lines and those of the media
+    /// sections whose connection address is `group`, in the order given
+    /// and without repeats.
+    ///
+    /// `Some` only when the description has such a filter for `group` and
+    /// every filter line that applies to it is an include filter naming
+    /// IPv4 addresses (not host names), so that a receiver can join the
+    /// group for exactly those sources. `None` for no filter, for any
+    /// `excl` filter on the group, for a source named by host name, and
+    /// for a line that cannot be read: a receiver then does as it does for
+    /// a description without a filter. A line for another group, or for a
+    /// network or address type other than `IN IP4` (or `*`), is not one
+    /// that applies. [`StreamInfo::source`] does not tell these apart.
+    pub fn include_sources(&self, group: Ipv4Addr) -> Option<Vec<Ipv4Addr>> {
+        let media_at_group = self
+            .media
+            .iter()
+            .filter(|m| m.connection.or(self.connection).map(|c| c.address) == Some(group));
+        let lines = self
+            .attributes
+            .iter()
+            .chain(media_at_group.flat_map(|m| m.attributes.iter()))
+            .filter(|a| a.name == "source-filter");
+        let mut sources: Vec<Ipv4Addr> = Vec::new();
+        for line in lines {
+            let mut words = line.value.as_deref().unwrap_or("").split_whitespace();
+            let (mode, net, kind, destination) =
+                (words.next(), words.next(), words.next(), words.next());
+            if net != Some("IN") || !matches!(kind, Some("IP4" | "*")) {
+                continue;
+            }
+            match destination {
+                Some("*") => {}
+                Some(address) if address.parse() == Ok(group) => {}
+                _ => continue,
+            }
+            if mode != Some("incl") {
+                return None;
+            }
+            for word in words {
+                let source: Ipv4Addr = word.parse().ok()?;
+                if !sources.contains(&source) {
+                    sources.push(source);
+                }
+            }
+        }
+        (!sources.is_empty()).then_some(sources)
+    }
+
     fn stream(&self, media: &Media) -> Option<Result<StreamInfo, LeftOut>> {
         if media.kind != "audio" {
             return None;
@@ -779,6 +830,60 @@ mod tests {
         );
         assert_eq!(s.media_clock_offset, Some(142_410_716));
         assert_eq!(s.source, None);
+    }
+
+    #[test]
+    fn include_sources_are_given_only_for_an_include_filter_of_addresses() {
+        let group = Ipv4Addr::new(239, 1, 2, 3);
+        let with = |filters: &str| {
+            let text = format!(
+                "v=0\no=- 5 7 IN IP4 198.51.100.9\ns=S\nt=0 0\n\
+                 m=audio 5004 RTP/AVP 98\nc=IN IP4 239.1.2.3/15\n{filters}\
+                 a=rtpmap:98 L24/48000/2\n"
+            );
+            Sdp::parse(&text).unwrap().include_sources(group)
+        };
+        let a = Ipv4Addr::new(198, 51, 100, 9);
+        let b = Ipv4Addr::new(198, 51, 100, 10);
+        assert_eq!(with(""), None);
+        assert_eq!(
+            with("a=source-filter: incl IN IP4 239.1.2.3 198.51.100.9\n"),
+            Some(vec![a])
+        );
+        // Several sources, and several lines, are one list without repeats.
+        assert_eq!(
+            with(
+                "a=source-filter: incl IN IP4 239.1.2.3 198.51.100.9 198.51.100.10\n\
+                 a=source-filter: incl IN IP4 * 198.51.100.10\n"
+            ),
+            Some(vec![a, b])
+        );
+        // Not an include filter, or not addresses: no source-specific join.
+        assert_eq!(
+            with("a=source-filter: excl IN IP4 239.1.2.3 198.51.100.9\n"),
+            None
+        );
+        assert_eq!(
+            with(
+                "a=source-filter: incl IN IP4 239.1.2.3 198.51.100.9\n\
+                 a=source-filter: excl IN IP4 239.1.2.3 198.51.100.10\n"
+            ),
+            None
+        );
+        assert_eq!(
+            with("a=source-filter: incl IN IP4 239.1.2.3 sender.example.com\n"),
+            None
+        );
+        assert_eq!(with("a=source-filter: incl IN IP4 239.1.2.3\n"), None);
+        // A filter for another group, or for IPv6, does not apply.
+        assert_eq!(
+            with("a=source-filter: incl IN IP4 239.9.9.9 198.51.100.9\n"),
+            None
+        );
+        assert_eq!(
+            with("a=source-filter: incl IN IP6 239.1.2.3 2001:db8::1\n"),
+            None
+        );
     }
 
     #[test]

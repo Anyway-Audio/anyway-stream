@@ -938,6 +938,24 @@ the receiver accepts (L24 to L16 on one channel, 48 frames, for example)
 and its offset is neither refused nor impossible, so it plays as wrong
 audio until the session is restarted.
 
+A stream whose description has an include-mode source filter naming IPv4
+addresses is joined for those sources only (IGMPv3
+`IP_ADD_SOURCE_MEMBERSHIP`), so a network that honours it delivers nothing
+from other senders, and packets from other addresses are dropped on arrival
+as well. Where the system refuses the join, or more than 8 sources are
+named, the group is joined for any source, as for a stream without a
+filter, and `ReceiveSession::source_warning` (printed by `paradiso
+receive`) says so. A filter in exclude mode, or one naming a source by host
+name, is not acted on: the group is joined for any source and nothing is
+dropped on arrival. `paradiso receive` takes the filter from a description
+file or one fetched over RTSP, not from a stream found by name. A
+description read again (PTP-timed streams only) that names other sources
+makes the receiver join for them, if it was announced from one of the
+sources or fetched from the device. This has been tested on loopback only
+(on Linux the kernel gave the socket nothing from a second loopback source);
+no routed network with IGMPv3 snooping has been tried, and macOS and Windows
+have been built for but not run.
+
 Not built yet: listing its own streams the RAVENNA way, unicast stream
 setup and unicast PTP, following PTP over Wi-Fi, kernel or hardware
 transmit timestamps, redundant streams (ST 2022-7), control (AES70, NMOS),
