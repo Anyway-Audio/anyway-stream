@@ -15,33 +15,37 @@
 //!   leg lands in its own place although it comes behind later packets;
 //! * a later copy of the same packet stops here ([`Offer::Copy`]), so the
 //!   receiver sees each packet once, as from one clean leg;
-//! * a packet further behind the stream than the receiver class's bound on
-//!   the difference between the paths stops here and is counted
-//!   ([`Offer::Stale`]): the merger only lets through what the class
-//!   allows for, and a packet that late is no use to a playout set up for
-//!   that class;
-//! * a leg whose packets do not belong to the stream the first leg (the
-//!   primary) carries is held back while the primary is heard
-//!   ([`Offer::HeldBack`]): legs that disagree degrade to the primary
-//!   alone, counted, rather than splice two streams together;
+//! * a packet further behind the stream than the receiver's ring reaches
+//!   stops here ([`Offer::Stale`]): the receiver could not store it
+//!   either. One behind by more than the receiver class's bound on the
+//!   difference between the paths, but within the ring, goes on and is
+//!   counted ([`LegCounts::beyond_bound`]);
+//! * a packet that would move the stream elsewhere (another SSRC, another
+//!   sequence or timestamp base, or a jump forward past the class's
+//!   bound) is held back ([`Offer::HeldBack`]) while another leg is heard
+//!   following the stream, until another leg brings the same packet, or
+//!   no other leg is heard. One leg alone can neither silence nor redirect
+//!   the stream another leg carries; the primary (leg 0) only takes over
+//!   a stream that no two legs have yet agreed on;
+//! * a leg whose copy carried other bytes than another leg's under the
+//!   same header is held back for [`HOLD_DOWN_COPIES`] agreeing copies in
+//!   a row (the primary's bytes win, the higher leg is the one held);
 //! * what the receiver could not use anyway (not RTP, another payload
 //!   type, not whole frames) goes on untouched ([`Offer::Pass`]), for the
 //!   receiver to count as it does today.
 //!
 //! A packet is known by its SSRC, sequence number and timestamp, compared
 //! in full, in a table of fixed size indexed by sequence number. The table
-//! spans at least twice the class's bound in packets, at least 1,024
-//! slots, so the copies of one packet always meet in it. Memory is fixed
-//! at construction; [`Merger::offer`] allocates nothing.
+//! spans the receiver's ring and twice the class's bound, in packets, and
+//! at least 1,024 slots. Memory is fixed at construction;
+//! [`Merger::offer`] allocates nothing.
 //!
-//! What a single-leg receiver does with a sender that restarts (new SSRC,
-//! sequence or timestamps) is kept: the restart comes out as the first
-//! packet of the new stream, once, and the receiver sees it as it would on
-//! one leg. Two cases differ from one leg, both bounded by the class:
-//! a packet the primary reorders by more than the bound is dropped as
-//! stale (one leg would store it), and a straggler of the stream as it was
-//! before a restart is dropped (one leg would store it, where its audio no
-//! longer plays).
+//! A sender restart is kept as a single-leg receiver sees it: the new
+//! stream comes out once, from its first packet that two legs agree on
+//! (or that one leg brings while no other is heard), and the receiver's
+//! own restart handling runs on it. Stragglers of the stream as it was
+//! before the restart are the old stream, as the receiver's tracker has
+//! them; they are dropped, not handed on twice.
 //!
 //! Standard references are by clause only: ST 2022-7:2019 clause 6 (the
 //! copies are identical in RTP header and payload), clause 7 and its
@@ -64,12 +68,27 @@ pub(crate) const MAX_LEGS: usize = 4;
 pub(crate) const LEG_SILENT_NS: i64 = 50_000_000;
 
 /// A leg held back for this long with nothing agreeing in between is
-/// taken to disagree with the primary (see [`LegState::Disagrees`]).
+/// taken to disagree with the stream (see [`LegState::Disagrees`]).
 pub(crate) const DISAGREE_AFTER_NS: i64 = 1_000_000_000;
+
+/// Agreeing copies in a row a leg must bring, after one of its copies
+/// carried other bytes, before its packets are handed on again: the run
+/// the receiver itself asks of a new sender before believing it (50
+/// packets, `receiver::RESTART_AFTER`). Any copy that differs again
+/// starts the count over, so a leg that alternates good and bad copies
+/// stays held.
+pub(crate) const HOLD_DOWN_COPIES: u32 = 50;
+
+/// Sequence numbers a leg's own tracking remembers: as the receiver's.
+const SEEN: usize = 1024;
 
 /// Fewest and most slots in the table of packets seen.
 const MIN_SLOTS: usize = 1024;
 const MAX_SLOTS: usize = 32768;
+
+/// Frames the stream may move on within one epoch of the table, so that
+/// timestamps compared within it never wrap (2^30, 6.2 hours at 48 kHz).
+const EPOCH_FRAMES: u64 = 1 << 30;
 
 /// The receiver classes of ST 2022-7:2019 clause 7, by the largest
 /// difference between the paths' delays each must ride through. Class D
@@ -111,8 +130,11 @@ pub(crate) struct MergeConfig {
     pub(crate) payload_type: u8,
     /// Bytes of one frame: bytes per sample times channels.
     pub(crate) frame_bytes: usize,
-    /// Frames in a packet, as described: sizes the table.
+    /// Frames in a packet, as described.
     pub(crate) packet_frames: u32,
+    /// The receiver's ring, in frames: a packet further behind the stream
+    /// than this could not be stored, and is the window.
+    pub(crate) ring_frames: usize,
 }
 
 /// What became of a packet offered to the merger.
@@ -122,11 +144,10 @@ pub(crate) enum Offer {
     First,
     /// A copy of a packet already handed on (or held back): drop it.
     Copy,
-    /// Behind the stream by more than the class allows, or a straggler of
+    /// Behind the stream by more than the ring holds, or a straggler of
     /// the stream as it was before a restart: drop it.
     Stale,
-    /// From a leg that disagrees with the primary while the primary is
-    /// heard: drop it.
+    /// Held back (see the [module](self) documentation): drop it.
     HeldBack,
     /// Not a packet the receiver can use: hand it on unchanged, for the
     /// receiver to count as rejected as it would from one leg.
@@ -142,15 +163,14 @@ pub(crate) enum LegState {
     Active,
     /// Heard once, but not within [`LEG_SILENT_NS`].
     Silent,
-    /// Its packets disagree with the primary's (another SSRC, another
-    /// sequence or timestamp base, or other bytes under the same header):
-    /// held back while the primary is heard.
+    /// Held down after its bytes differed, or held back for
+    /// [`DISAGREE_AFTER_NS`] for another stream.
     Disagrees,
 }
 
 /// What came on one leg. Its own loss, reordering and restarts are counted
-/// from its own packets alone, as [`crate::receiver::ReceiveCounts`] counts
-/// them for a single stream.
+/// from its own packets alone, exactly as
+/// [`crate::receiver::ReceiveCounts`] counts them for a single stream.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct LegCounts {
     /// Packets taken on the leg (not those passed on as unusable).
@@ -174,18 +194,28 @@ pub(crate) struct LegCounts {
     pub(crate) only_here: u64,
     /// Packets dropped as [`Offer::Stale`].
     pub(crate) outside_window: u64,
-    /// Packets dropped as [`Offer::HeldBack`].
+    /// Packets and copies more than the class's bound behind the stream,
+    /// but within the ring: a leg that late protects less than the class
+    /// claims.
+    pub(crate) beyond_bound: u64,
+    /// Packets dropped as [`Offer::HeldBack`], for any reason below.
     pub(crate) held_back: u64,
     /// Held back for another SSRC than the stream's.
     pub(crate) ssrc_differs: u64,
     /// Held back for the same SSRC with a sequence and timestamp that do
     /// not continue the stream (another timestamp or sequence base).
     pub(crate) timestamp_differs: u64,
+    /// Held back for jumping the stream forward past the class's bound
+    /// with no other leg agreeing.
+    pub(crate) jumps_held: u64,
+    /// Held back while held down after its bytes differed.
+    pub(crate) held_down: u64,
     /// Copies whose bytes (header extension, payload or its length)
-    /// differ from the first copy's under the same SSRC, sequence and
-    /// timestamp. The first copy is kept.
+    /// differ from another leg's copy under the same SSRC, sequence and
+    /// timestamp.
     pub(crate) payload_differs: u64,
-    /// Times the leg was found to disagree (see [`LegState::Disagrees`]).
+    /// Times the leg was found to disagree: held down, or held back for
+    /// [`DISAGREE_AFTER_NS`]. Counted once each time.
     pub(crate) disagreements: u64,
     /// Packets passed on as [`Offer::Pass`].
     pub(crate) unusable: u64,
@@ -202,14 +232,17 @@ pub(crate) struct MergeCounts {
     pub(crate) stale: u64,
     pub(crate) held_back: u64,
     pub(crate) passed: u64,
-    /// Packets skipped by every leg: what will play as silence.
+    /// Packets skipped by every leg: what will play as silence. A packet
+    /// that came, too late to keep, is not counted here.
     pub(crate) lost: u64,
-    /// Packets handed on behind a later one: a leg's reordering, or a
+    /// Packets that came behind a later one: a leg's reordering, or a
     /// repair by a slower leg.
     pub(crate) reordered: u64,
     /// Times the stream handed on restarted (new SSRC, sequence or
     /// timestamps), as the receiver will see them.
     pub(crate) restarts: u64,
+    /// Packets of the stream as it was before the last restart.
+    pub(crate) old_stream: u64,
 }
 
 /// A packet's identity and size.
@@ -221,9 +254,9 @@ struct Head {
     frames: u32,
 }
 
-/// How many packets on from `from` a packet is, if its timestamp moved by
-/// the same number of packets of `frames` as its sequence number did
-/// (modulo 2^16): as `receiver::continues`.
+/// How many packets of `frames` on from `from` a packet is, if its
+/// timestamp moved by as many packets as its sequence number did (modulo
+/// 2^16).
 fn steps(from: Head, to: Head, frames: u32) -> Option<i64> {
     let moved = to.timestamp.wrapping_sub(from.timestamp) as i32 as i64;
     let frames = frames as i64;
@@ -233,13 +266,6 @@ fn steps(from: Head, to: Head, frames: u32) -> Option<i64> {
     let packets = moved / frames;
     (packets.rem_euclid(1 << 16) == to.sequence.wrapping_sub(from.sequence) as i64)
         .then_some(packets)
-}
-
-fn continues(from: Head, to: Head) -> Option<i64> {
-    if from.ssrc != to.ssrc {
-        return None;
-    }
-    steps(from, to, from.frames).or_else(|| steps(from, to, to.frames))
 }
 
 /// Frames `to` lies behind `from`.
@@ -265,10 +291,15 @@ enum Rel {
 /// Epochs run 0..=0xFFFE; a slot marked with 0xFFFF is empty.
 const UNSEEN: u32 = u32::MAX;
 
-/// A stream's newest packet and which sequence numbers came, as the
-/// receiver's own tracker keeps them; clearing is O(1) (by epoch), so a
-/// run of restarts costs no more than a run of packets.
+/// A stream's newest packet and which sequence numbers came. With no
+/// fixed packet size this is the receiver's own tracker (`receiver.rs`,
+/// `Tracker`), rule for rule, so that a leg's counts are what the receiver
+/// would count of that leg alone; clearing is O(1) (by epoch). With a
+/// fixed size (the merged stream) a packet's place in the stream is its
+/// timestamp over that size, the same for every packet, so "continues"
+/// is an equivalence and two copies of one stream never part.
 struct Track {
+    fixed_frames: Option<u32>,
     newest: Option<Head>,
     old: Option<Head>,
     seen: Box<[u32]>,
@@ -283,11 +314,12 @@ struct Track {
 }
 
 impl Track {
-    fn new(slots: usize) -> Self {
+    fn new(fixed_frames: Option<u32>) -> Self {
         Track {
+            fixed_frames,
             newest: None,
             old: None,
-            seen: vec![UNSEEN; slots].into_boxed_slice(),
+            seen: vec![UNSEEN; SEEN].into_boxed_slice(),
             epoch: 0,
             lost: 0,
             reordered: 0,
@@ -299,12 +331,18 @@ impl Track {
         }
     }
 
-    fn mark(&self, sequence: u16) -> u32 {
-        (self.epoch as u32) << 16 | sequence as u32
+    fn continues(&self, from: Head, to: Head) -> Option<i64> {
+        if from.ssrc != to.ssrc {
+            return None;
+        }
+        match self.fixed_frames {
+            Some(frames) => steps(from, to, frames),
+            None => steps(from, to, from.frames).or_else(|| steps(from, to, to.frames)),
+        }
     }
 
-    fn index(&self, sequence: u16) -> usize {
-        sequence as usize & (self.seen.len() - 1)
+    fn mark(&self, sequence: u16) -> u32 {
+        (self.epoch as u32) << 16 | sequence as u32
     }
 
     fn forget(&mut self) {
@@ -319,17 +357,17 @@ impl Track {
         let Some(newest) = self.newest else {
             return Rel::Start;
         };
-        if let Some(k) = continues(newest, h) {
+        if let Some(k) = self.continues(newest, h) {
             return if k > 0 { Rel::Ahead(k) } else { Rel::Behind(k) };
         }
-        match self.old.and_then(|old| continues(old, h)) {
+        match self.old.and_then(|old| self.continues(old, h)) {
             Some(k) => Rel::Old(k),
             None => Rel::Disc,
         }
     }
 
     fn take(&mut self, rel: Rel, h: Head) {
-        let slots = self.seen.len() as i64;
+        let at = h.sequence as usize % SEEN;
         match rel {
             Rel::Start => {
                 self.forget();
@@ -337,22 +375,22 @@ impl Track {
             }
             Rel::Ahead(k) => {
                 let from = self.newest.map_or(h.sequence, |n| n.sequence);
-                for skipped in 1..k.min(slots) {
-                    let at = self.index(from.wrapping_add(skipped as u16));
-                    self.seen[at] = UNSEEN;
+                for skipped in 1..k.min(SEEN as i64) {
+                    let i = from.wrapping_add(skipped as u16) as usize % SEEN;
+                    self.seen[i] = UNSEEN;
                 }
                 self.lost += (k - 1) as u64;
                 self.newest = Some(h);
             }
             Rel::Behind(k) => {
-                let at = self.index(h.sequence);
-                if -k < slots && self.seen[at] == self.mark(h.sequence) {
+                let remembered = -k < SEEN as i64;
+                if remembered && self.seen[at] == self.mark(h.sequence) {
                     self.duplicates += 1;
                     return;
                 }
                 self.lost = self.lost.saturating_sub(1);
                 self.reordered += 1;
-                if -k >= slots {
+                if !remembered {
                     return;
                 }
             }
@@ -374,7 +412,6 @@ impl Track {
                 self.newest = Some(h);
             }
         }
-        let at = self.index(h.sequence);
         self.seen[at] = self.mark(h.sequence);
     }
 }
@@ -392,6 +429,8 @@ struct Entry {
     ssrc: u32,
     timestamp: u32,
     sequence: u16,
+    /// The table's epoch when it was written.
+    epoch: u16,
     /// Legs that delivered it, one bit each.
     seen_by: u8,
     flags: u8,
@@ -405,6 +444,7 @@ impl Entry {
         ssrc: 0,
         timestamp: 0,
         sequence: 0,
+        epoch: 0,
         seen_by: 0,
         flags: 0,
         first_by: EMPTY,
@@ -440,6 +480,15 @@ fn digest(bytes: &[u8]) -> u64 {
     h ^ (h >> 32)
 }
 
+/// Why a packet was held back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    Ssrc,
+    Timestamp,
+    Jump,
+    Down,
+}
+
 struct Leg {
     track: Track,
     counts: LegCounts,
@@ -448,34 +497,42 @@ struct Leg {
     /// Last packet that belonged to the stream being handed on.
     followed: Option<i64>,
     last_arrival: Option<(i64, u32)>,
-    /// Held back, with nothing agreeing since this time.
+    /// Held back for another stream, with nothing agreeing since.
     differs_since: Option<i64>,
     /// Counted in `disagreements` for the current run of being held back.
     told: bool,
-    /// A copy of this leg's carried other bytes than the primary's: its
-    /// packets are held back while a lower leg is heard, until a copy
-    /// agrees again.
-    bytes_differ: bool,
+    /// Agreeing copies still owed after its bytes differed.
+    hold_down: u32,
+    /// The first and the latest packet of the run it is held back for
+    /// (another stream, or a jump), and its length: a packet of that run
+    /// from another leg confirms it.
+    candidate: Option<(Head, Head, u32)>,
+    /// Another leg brought a packet of that run.
+    candidate_confirmed: bool,
 }
 
 impl Leg {
-    fn new(slots: usize) -> Self {
+    fn new() -> Self {
         Leg {
-            track: Track::new(slots),
+            track: Track::new(None),
             counts: LegCounts::default(),
             heard: None,
             followed: None,
             last_arrival: None,
             differs_since: None,
             told: false,
-            bytes_differ: false,
+            hold_down: 0,
+            candidate: None,
+            candidate_confirmed: false,
         }
     }
 
-    fn agrees(&mut self, now: i64) {
+    fn follows(&mut self, now: i64) {
         self.followed = Some(now);
         self.differs_since = None;
         self.told = false;
+        self.candidate = None;
+        self.candidate_confirmed = false;
     }
 }
 
@@ -484,37 +541,67 @@ pub(crate) struct Merger {
     config: MergeConfig,
     /// The class's bound, in frames.
     bound_frames: i64,
+    /// The ring, in frames.
+    window_frames: i64,
     silent_ns: i64,
     table: Box<[Entry]>,
     /// The stream handed on.
     merged: Track,
     legs: Box<[Leg]>,
     counts: MergeCounts,
+    /// Bumped at each restart handed on: entries of an earlier epoch are
+    /// the old stream's.
+    epoch: u16,
+    /// The packet the current epoch began with: nothing before it in the
+    /// stream is handed on again.
+    epoch_start: Option<Head>,
+    /// Frames the stream moved on in this epoch.
+    advanced: u64,
+    /// Two legs have agreed on a packet of this epoch.
+    confirmed: bool,
+    /// This epoch is the first stream heard: until two legs agree on it,
+    /// the primary's stream may take its place.
+    opening: bool,
+    /// Last packet handed on.
+    last_first: Option<i64>,
 }
 
 impl Merger {
     /// A merger for `config.legs` legs. Panics if that is 0 or more than
-    /// [`MAX_LEGS`], or if the frame size, packet size or rate is 0.
+    /// [`MAX_LEGS`], or if the frame size, packet size, rate or ring is 0.
     pub(crate) fn new(config: MergeConfig) -> Self {
         assert!(
             (1..=MAX_LEGS).contains(&config.legs),
             "1 to {MAX_LEGS} legs, not {}",
             config.legs
         );
-        assert!(config.frame_bytes > 0 && config.packet_frames > 0 && config.sample_rate > 0);
+        assert!(
+            config.frame_bytes > 0
+                && config.packet_frames > 0
+                && config.sample_rate > 0
+                && config.ring_frames > 0
+        );
         let bound_ns = config.class.pd_bound_ns(config.hbr) as u128;
         let rate = config.sample_rate as u128;
         let bound_frames = (bound_ns * rate).div_ceil(1_000_000_000) as i64;
+        let window_frames = config.ring_frames.min(i32::MAX as usize) as i64;
         let packet_ns = config.packet_frames as i64 * 1_000_000_000 / config.sample_rate as i64;
-        let slots = slots(bound_frames, config.packet_frames);
+        let slots = slots(bound_frames, window_frames, config.packet_frames);
         Merger {
             config,
             bound_frames,
+            window_frames,
             silent_ns: LEG_SILENT_NS.max(20 * packet_ns),
             table: vec![Entry::EMPTY; slots].into_boxed_slice(),
-            merged: Track::new(slots),
-            legs: (0..config.legs).map(|_| Leg::new(slots)).collect(),
+            merged: Track::new(Some(config.packet_frames)),
+            legs: (0..config.legs).map(|_| Leg::new()).collect(),
             counts: MergeCounts::default(),
+            epoch: 0,
+            epoch_start: None,
+            advanced: 0,
+            confirmed: false,
+            opening: true,
+            last_first: None,
         }
     }
 
@@ -542,12 +629,14 @@ impl Merger {
 
     /// What came out, all legs together.
     pub(crate) fn counts(&self) -> MergeCounts {
-        let mut counts = self.counts;
-        counts.lost = self.merged.lost;
-        counts.reordered = self.merged.reordered;
-        counts.restarts =
-            self.merged.ssrc_changes + self.merged.sequence_restarts + self.merged.timestamp_jumps;
-        counts
+        let t = &self.merged;
+        MergeCounts {
+            lost: t.lost,
+            reordered: t.reordered,
+            restarts: t.ssrc_changes + t.sequence_restarts + t.timestamp_jumps,
+            old_stream: t.old_stream,
+            ..self.counts
+        }
     }
 
     /// What came on leg `leg`.
@@ -572,7 +661,7 @@ impl Merger {
         match l.heard {
             None => LegState::Absent,
             Some(at) if now_ns.saturating_sub(at) > self.silent_ns => LegState::Silent,
-            Some(_) if l.bytes_differ || l.told => LegState::Disagrees,
+            Some(_) if l.hold_down > 0 || l.told => LegState::Disagrees,
             Some(_) => LegState::Active,
         }
     }
@@ -605,43 +694,78 @@ impl Merger {
             return Offer::Pass;
         };
         let digest = digest(packet);
-        self.heard(leg, h, arrival_ns);
+        let now = arrival_ns;
+        self.heard(leg, h, now);
 
         let slot = h.sequence as usize & (self.table.len() - 1);
         let entry = self.table[slot];
+        // Another leg already brought this very packet, held back: this
+        // copy confirms it.
+        let mut confirmed = false;
         if entry.holds(h) {
-            if entry.flags & EMITTED != 0 || entry.first_by as usize == leg {
-                return self.copy(leg, slot, digest, arrival_ns);
+            let first = entry.first_by as usize;
+            let same = entry.hash == digest;
+            if entry.flags & EMITTED != 0 || (first == leg && same) {
+                return self.copy(leg, slot, h, digest, now);
             }
-            // Held back from a leg whose bytes differed: compare, then
-            // judge this copy as new.
-            let holder = entry.first_by as usize;
-            if entry.hash == digest {
-                self.legs[holder].bytes_differ = false;
-                self.legs[holder].agrees(arrival_ns);
-            } else {
-                self.legs[leg].counts.payload_differs += 1;
+            // Held back, and another leg's copy agrees: confirmed. One
+            // with other bytes confirms nothing, and is judged afresh.
+            if first != leg {
+                self.compare(first, leg, same, now);
+                confirmed = same;
             }
         }
 
-        let bound = self.bound_frames;
-        let slots = self.table.len() as i64;
         match self.merged.relate(h) {
-            rel @ (Rel::Start | Rel::Ahead(_)) => {
-                self.forward(leg, slot, h, rel, digest, arrival_ns)
+            Rel::Start => self.emit(leg, slot, h, Rel::Start, digest, now, confirmed),
+            Rel::Ahead(k) => {
+                let newest = self.merged.newest.unwrap_or(h);
+                let confirmed = self.confirm(leg, h, confirmed);
+                if -behind(newest, h) > self.bound_frames
+                    && !self.believed(leg, now, confirmed, Some(h))
+                {
+                    return self.hold(leg, slot, h, digest, now, Hold::Jump);
+                }
+                self.emit(leg, slot, h, Rel::Ahead(k), digest, now, confirmed)
             }
             Rel::Behind(k) => {
                 let newest = self.merged.newest.unwrap_or(h);
-                if -k >= slots || behind(newest, h) > bound {
-                    self.stale(leg, arrival_ns)
-                } else {
-                    self.forward(leg, slot, h, Rel::Behind(k), digest, arrival_ns)
+                let late = behind(newest, h);
+                let before_epoch = self
+                    .epoch_start
+                    .and_then(|start| self.merged.continues(start, h))
+                    .is_some_and(|k| k < 0);
+                if before_epoch || -k >= self.table.len() as i64 || late > self.window_frames {
+                    // Arrived, too late to keep: not lost.
+                    self.merged.take(Rel::Behind(k), h);
+                    return self.stale(leg, now);
                 }
+                if late > self.bound_frames {
+                    self.legs[leg].counts.beyond_bound += 1;
+                }
+                self.emit(leg, slot, h, Rel::Behind(k), digest, now, confirmed)
             }
-            // A straggler of the stream before a restart: its audio is no
-            // longer played, and its slot may hold the new stream's.
-            Rel::Old(k) if k <= 0 => self.stale(leg, arrival_ns),
-            Rel::Old(_) | Rel::Disc => self.discontinuity(leg, slot, h, digest, arrival_ns),
+            // The old stream, while the new one is heard: as the
+            // receiver's tracker has it. Once the new one has stopped, the
+            // old one coming on is a restart back to it.
+            Rel::Old(k) if self.stream_heard(now) => {
+                self.merged.take(Rel::Old(k), h);
+                let other = self.merged.newest.is_some_and(|n| n.ssrc != h.ssrc);
+                let why = if other { Hold::Ssrc } else { Hold::Timestamp };
+                self.hold(leg, slot, h, digest, now, why)
+            }
+            Rel::Old(_) | Rel::Disc => {
+                let confirmed = self.confirm(leg, h, confirmed);
+                // Ruling 3: at the opening only, the primary's stream wins
+                // over one no other leg has agreed on yet.
+                let opening = leg == 0 && self.opening && !self.confirmed;
+                if self.believed(leg, now, confirmed, Some(h)) || opening {
+                    return self.emit(leg, slot, h, Rel::Disc, digest, now, confirmed);
+                }
+                let other = self.merged.newest.is_some_and(|n| n.ssrc != h.ssrc);
+                let why = if other { Hold::Ssrc } else { Hold::Timestamp };
+                self.hold(leg, slot, h, digest, now, why)
+            }
         }
     }
 
@@ -681,65 +805,208 @@ impl Merger {
         l.track.take(rel, h);
     }
 
-    /// Whether a leg below `leg` is following the stream handed on: then
-    /// `leg` may not lead it elsewhere.
-    fn lower_heard(&self, leg: usize, now: i64) -> bool {
-        self.legs[..leg].iter().any(|l| {
-            l.followed
-                .is_some_and(|at| now.saturating_sub(at) <= self.silent_ns)
+    fn within(&self, at: Option<i64>, now: i64) -> bool {
+        at.is_some_and(|at| now.saturating_sub(at) <= self.silent_ns)
+    }
+
+    /// Whether the stream handed on is still coming.
+    fn stream_heard(&self, now: i64) -> bool {
+        self.within(self.last_first, now)
+    }
+
+    /// Whether `h` belongs to the run from `first` to `last`: it goes on
+    /// from `first`, no further past `last` than the class bound.
+    fn in_run(&self, (first, last): (Head, Head), h: Head) -> bool {
+        let reach = self.bound_frames / self.config.packet_frames as i64 + 1;
+        let span = self.merged.continues(first, last).unwrap_or(0);
+        self.merged
+            .continues(first, h)
+            .is_some_and(|k| (0..=span + reach).contains(&k))
+    }
+
+    /// The run of packets leg `leg` is held back for, with `h`.
+    fn run_with(&self, leg: usize, h: Head) -> (Head, u32) {
+        match self.legs[leg].candidate {
+            Some((first, last, run)) if self.in_run((first, last), h) => {
+                (first, run.saturating_add(1))
+            }
+            _ => (h, 1),
+        }
+    }
+
+    /// Whether a packet that would move the stream elsewhere may: another
+    /// leg brought it too (`confirmed`), or no other leg is heard
+    /// following the stream, nor held back, while heard, for a longer run
+    /// of another (the primary first at a tie).
+    fn believed(&self, leg: usize, now: i64, confirmed: bool, h: Option<Head>) -> bool {
+        let own_confirmed = |h: Head| {
+            let l = &self.legs[leg];
+            l.candidate_confirmed
+                && l.candidate
+                    .is_some_and(|(first, last, _)| self.in_run((first, last), h))
+        };
+        if confirmed || h.is_some_and(own_confirmed) {
+            return true;
+        }
+        let mine = h.map(|h| self.run_with(leg, h).1);
+        !self.legs.iter().enumerate().any(|(j, l)| {
+            j != leg
+                && (self.within(l.followed, now)
+                    || mine.is_some_and(|mine| {
+                        self.within(l.heard, now)
+                            && l.candidate
+                                .is_some_and(|(_, _, run)| run > mine || (run == mine && j < leg))
+                    }))
         })
     }
 
-    fn copy(&mut self, leg: usize, slot: usize, digest: u64, now: i64) -> Offer {
+    /// Whether `h` belongs to the run another leg is held back for: two
+    /// legs then agree on where the stream went.
+    fn agrees_with_another(&self, leg: usize, h: Head) -> Option<usize> {
+        self.legs.iter().enumerate().position(|(j, l)| {
+            j != leg
+                && l.candidate
+                    .is_some_and(|(first, last, _)| self.in_run((first, last), h))
+        })
+    }
+
+    /// Whether another leg confirms `h`: by the same packet (`by_copy`), or
+    /// by being held back for a run `h` belongs to. That leg's run is then
+    /// confirmed too, so its next packet goes on even if `leg` may not
+    /// (held down).
+    fn confirm(&mut self, leg: usize, h: Head, by_copy: bool) -> bool {
+        match self.agrees_with_another(leg, h) {
+            Some(j) => {
+                self.legs[j].candidate_confirmed = true;
+                true
+            }
+            None => by_copy,
+        }
+    }
+
+    /// A copy of a packet already handed on (or held back by this leg).
+    fn copy(&mut self, leg: usize, slot: usize, h: Head, digest: u64, now: i64) -> Offer {
         let entry = &mut self.table[slot];
         entry.seen_by |= 1 << leg;
-        let first = entry.first_by as usize;
-        let same = entry.hash == digest;
+        let (first, same, current) = (
+            entry.first_by as usize,
+            entry.hash == digest,
+            entry.epoch == self.epoch,
+        );
         self.legs[leg].counts.copies += 1;
         self.counts.copies += 1;
-        if !same {
-            self.legs[leg].counts.payload_differs += 1;
-            // The primary's bytes win: the higher of the two legs is the
-            // one that disagrees.
-            let suspect = leg.max(first);
-            if suspect != leg.min(first) {
-                self.bytes_differ(suspect, now);
+        if let Some(newest) = self.merged.newest {
+            if current && behind(newest, h) > self.bound_frames {
+                self.legs[leg].counts.beyond_bound += 1;
             }
-        } else if first != leg {
-            for l in [leg, first] {
-                self.legs[l].bytes_differ = false;
-                self.legs[l].agrees(now);
+        }
+        if first != leg {
+            self.compare(first, leg, same, now);
+            if current {
+                self.confirmed = true;
             }
         }
         Offer::Copy
     }
 
-    fn bytes_differ(&mut self, leg: usize, now: i64) {
-        let l = &mut self.legs[leg];
-        if !l.bytes_differ {
-            l.bytes_differ = true;
+    /// Two legs' copies of one packet met: `same` if their bytes agree.
+    /// The primary's bytes win: the higher leg is the one held down.
+    fn compare(&mut self, a: usize, b: usize, same: bool, now: i64) {
+        let suspect = a.max(b);
+        if same {
+            // Both follow the stream; a run either is held back for
+            // stays, to be confirmed or not on its own, but neither leg is
+            // on another stream alone.
+            for l in [a, b] {
+                let l = &mut self.legs[l];
+                l.hold_down = l.hold_down.saturating_sub(1);
+                l.followed = Some(now);
+                l.differs_since = None;
+                l.told = false;
+            }
+            return;
+        }
+        self.legs[b].counts.payload_differs += 1;
+        let l = &mut self.legs[suspect];
+        if l.hold_down == 0 {
             l.counts.disagreements += 1;
         }
-        l.differs_since.get_or_insert(now);
+        l.hold_down = HOLD_DOWN_COPIES;
     }
 
     fn stale(&mut self, leg: usize, now: i64) -> Offer {
         let l = &mut self.legs[leg];
         l.counts.outside_window += 1;
-        // It follows the stream, late: it still holds the stream to its
-        // primary, so a lower leg that lags cannot be overruled.
+        // Late, but following: it still holds the stream against a jump.
         l.followed = Some(now);
         self.counts.stale += 1;
         Offer::Stale
     }
 
-    fn held_back(&mut self, leg: usize) -> Offer {
-        self.legs[leg].counts.held_back += 1;
+    /// Whether `slot` may take another packet: not while it holds one
+    /// handed on in this epoch that the ring could still hold.
+    fn free(&self, slot: usize) -> bool {
+        let e = self.table[slot];
+        if e.first_by == EMPTY || e.flags & EMITTED == 0 || e.epoch != self.epoch {
+            return true;
+        }
+        let Some(newest) = self.merged.newest else {
+            return true;
+        };
+        let late = newest.timestamp.wrapping_sub(e.timestamp) as i32 as i64;
+        !(0..=self.window_frames).contains(&late)
+    }
+
+    fn hold(
+        &mut self,
+        leg: usize,
+        slot: usize,
+        h: Head,
+        digest: u64,
+        now: i64,
+        why: Hold,
+    ) -> Offer {
+        if why == Hold::Down {
+            // Kept, not handed on: another leg's copy is compared with it,
+            // and handed on.
+            let entry = self.table[slot];
+            if entry.holds(h) {
+                self.table[slot].seen_by |= 1 << leg;
+            } else if self.free(slot) {
+                self.replace(slot, h, digest, leg, 0, 0);
+            }
+        } else {
+            let (first, run) = self.run_with(leg, h);
+            let l = &mut self.legs[leg];
+            if run == 1 {
+                // Another run: what confirmed the last one says nothing
+                // of this.
+                l.candidate_confirmed = false;
+            }
+            l.candidate = Some((first, h, run));
+        }
+        let l = &mut self.legs[leg];
+        l.counts.held_back += 1;
         self.counts.held_back += 1;
+        match why {
+            Hold::Ssrc => l.counts.ssrc_differs += 1,
+            Hold::Timestamp => l.counts.timestamp_differs += 1,
+            Hold::Jump => l.counts.jumps_held += 1,
+            Hold::Down => {
+                l.counts.held_down += 1;
+                return Offer::HeldBack;
+            }
+        }
+        let since = *l.differs_since.get_or_insert(now);
+        if !l.told && now.saturating_sub(since) >= DISAGREE_AFTER_NS {
+            l.told = true;
+            l.counts.disagreements += 1;
+        }
         Offer::HeldBack
     }
 
-    fn forward(
+    #[allow(clippy::too_many_arguments)]
+    fn emit(
         &mut self,
         leg: usize,
         slot: usize,
@@ -747,7 +1014,11 @@ impl Merger {
         rel: Rel,
         digest: u64,
         now: i64,
+        confirmed: bool,
     ) -> Offer {
+        if self.legs[leg].hold_down > 0 && !self.believed(leg, now, false, None) {
+            return self.hold(leg, slot, h, digest, now, Hold::Down);
+        }
         let carried = {
             let e = self.table[slot];
             if e.holds(h) {
@@ -756,45 +1027,67 @@ impl Merger {
                 0
             }
         };
-        if self.legs[leg].bytes_differ && self.lower_heard(leg, now) {
-            // Kept, not handed on, so that the lower leg's copy is
-            // compared with it and still handed on.
-            self.replace(slot, h, digest, leg, carried, 0);
-            self.legs[leg].followed = Some(now);
-            return self.held_back(leg);
+        // A restart begins an epoch, in which the old stream's entries
+        // are dead. Otherwise, only a stream that does not hold together
+        // in its own numbers finds its slot taken: never hand on what may
+        // come again, nor move the stream for it.
+        if carried == 0 && !matches!(rel, Rel::Start | Rel::Disc) && !self.free(slot) {
+            if let Rel::Behind(_) = rel {
+                self.merged.take(rel, h);
+            }
+            return self.stale(leg, now);
+        }
+        match rel {
+            // Nothing came before the first packet: only a restart has a
+            // past to keep out.
+            Rel::Start => {
+                self.new_epoch(h, confirmed);
+                self.epoch_start = None;
+                self.opening = true;
+            }
+            Rel::Disc => self.new_epoch(h, confirmed),
+            Rel::Ahead(_) => {
+                let moved = self.merged.newest.map_or(0, |n| -behind(n, h) as u64);
+                self.advanced += moved;
+                if self.advanced >= EPOCH_FRAMES {
+                    let confirmed = self.confirmed;
+                    self.new_epoch(h, confirmed);
+                }
+            }
+            _ => {}
         }
         self.replace(slot, h, digest, leg, carried, EMITTED);
         self.merged.take(rel, h);
+        self.last_first = Some(now);
         let l = &mut self.legs[leg];
-        if !l.bytes_differ {
-            l.agrees(now);
-        } else {
-            l.followed = Some(now);
-        }
+        l.follows(now);
         l.counts.first += 1;
         self.counts.first += 1;
         Offer::First
     }
 
-    /// A packet that does not continue the stream handed on: a restart if
-    /// no lower leg is following that stream, else held back.
-    fn discontinuity(&mut self, leg: usize, slot: usize, h: Head, digest: u64, now: i64) -> Offer {
-        if !self.lower_heard(leg, now) {
-            return self.forward(leg, slot, h, Rel::Disc, digest, now);
+    fn new_epoch(&mut self, h: Head, confirmed: bool) {
+        self.epoch += 1;
+        if self.epoch == u16::MAX {
+            self.settle();
+            self.table.fill(Entry::EMPTY);
+            self.epoch = 0;
         }
-        let other_ssrc = self.merged.newest.is_some_and(|n| n.ssrc != h.ssrc);
-        let l = &mut self.legs[leg];
-        if other_ssrc {
-            l.counts.ssrc_differs += 1;
-        } else {
-            l.counts.timestamp_differs += 1;
-        }
-        let since = *l.differs_since.get_or_insert(now);
-        if !l.told && now.saturating_sub(since) >= DISAGREE_AFTER_NS {
-            l.told = true;
-            l.counts.disagreements += 1;
-        }
-        self.held_back(leg)
+        // The stream begins where the first leg held back for it began:
+        // those packets were never handed on, and a slower leg's copies of
+        // them are still welcome.
+        let start = self
+            .legs
+            .iter()
+            .filter_map(|l| l.candidate)
+            .filter_map(|(first, _, _)| Some((self.merged.continues(first, h)?, first)))
+            .filter(|&(k, _)| k >= 0)
+            .max_by_key(|&(k, _)| k)
+            .map_or(h, |(_, first)| first);
+        self.epoch_start = Some(start);
+        self.advanced = 0;
+        self.confirmed = confirmed;
+        self.opening = false;
     }
 
     fn replace(&mut self, slot: usize, h: Head, digest: u64, leg: usize, carried: u8, flags: u8) {
@@ -806,6 +1099,7 @@ impl Merger {
             ssrc: h.ssrc,
             timestamp: h.timestamp,
             sequence: h.sequence,
+            epoch: self.epoch,
             seen_by: carried | 1 << leg,
             flags,
             first_by: leg as u8,
@@ -822,20 +1116,17 @@ impl Merger {
             self.legs[e.first_by as usize].counts.only_here += 1;
         }
     }
-
-    #[cfg(test)]
-    fn newest(&self) -> (Option<Head>, Option<Head>) {
-        (self.merged.newest, self.merged.old)
-    }
 }
 
-/// Table slots for a bound of `bound_frames` and packets of
-/// `packet_frames`: twice the bound in packets and one more, as a power of
-/// two (so the sequence number's wrap at 2^16 keeps slots in step), within
-/// [`MIN_SLOTS`]..=[`MAX_SLOTS`].
-fn slots(bound_frames: i64, packet_frames: u32) -> usize {
-    let packets = (bound_frames as u64).div_ceil(packet_frames as u64) as usize;
-    (2 * packets + 1)
+/// Table slots: the ring's span in packets, and twice the class's bound
+/// and one more, as a power of two (so the sequence number's wrap at 2^16
+/// keeps slots in step), within [`MIN_SLOTS`]..=[`MAX_SLOTS`].
+fn slots(bound_frames: i64, window_frames: i64, packet_frames: u32) -> usize {
+    let frames = packet_frames as u64;
+    let bound = (bound_frames as u64).div_ceil(frames) as usize;
+    let window = (window_frames as u64).div_ceil(frames) as usize;
+    window
+        .max(2 * bound + 1)
         .next_power_of_two()
         .clamp(MIN_SLOTS, MAX_SLOTS)
 }
@@ -856,6 +1147,8 @@ mod tests {
     const CH: usize = 2;
     const FRAME_BYTES: usize = 3 * CH;
     const MS: i64 = 1_000_000;
+    /// The receiver's ring when PTP-timed at 48 kHz: 683 ms.
+    const RING: usize = 32_768;
 
     fn config(class: ReceiverClass, hbr: bool, frames: u32) -> MergeConfig {
         MergeConfig {
@@ -866,6 +1159,7 @@ mod tests {
             payload_type: PT,
             frame_bytes: FRAME_BYTES,
             packet_frames: frames,
+            ring_frames: RING,
         }
     }
 
@@ -964,12 +1258,12 @@ mod tests {
         // (class, hbr, frames per packet at 48 kHz, slots).
         let cases = [
             (ReceiverClass::A, false, 48, 1024),
-            (ReceiverClass::A, false, 6, 1024),
+            (ReceiverClass::A, false, 6, 8192),
             (ReceiverClass::B, false, 48, 1024),
-            (ReceiverClass::B, false, 6, 1024),
+            (ReceiverClass::B, false, 6, 8192),
             (ReceiverClass::C, true, 48, 1024),
             (ReceiverClass::C, false, 48, 1024),
-            (ReceiverClass::C, true, 6, 4096),
+            (ReceiverClass::C, true, 6, 8192),
             (ReceiverClass::C, false, 6, 8192),
         ];
         for (class, hbr, frames, slots) in cases {
@@ -982,6 +1276,9 @@ mod tests {
             // Twice the bound in packets fits, so the copies of one packet
             // always meet in the table.
             assert!(slots as i64 * frames as i64 > 2 * m.bound_frames());
+            // And the ring's span: what the receiver could still store is
+            // judged against the table.
+            assert!(slots * frames as usize >= RING);
         }
         assert_eq!(std::mem::size_of::<Entry>(), 24);
         let a = Merger::new(config(ReceiverClass::A, false, 48));
@@ -1078,54 +1375,54 @@ mod tests {
         );
     }
 
-    // Property 3.
+    // Property 3, with the window the ring's span (review item 3).
     #[test]
-    fn a_leg_late_by_up_to_the_bound_repairs_and_later_is_counted() {
+    fn a_leg_late_beyond_the_bound_but_within_the_ring_still_repairs() {
         let cases = [
             (ReceiverClass::A, false, 48),
             (ReceiverClass::A, false, 6),
-            (ReceiverClass::B, false, 48),
             (ReceiverClass::B, false, 6),
-            (ReceiverClass::C, true, 6),
             (ReceiverClass::C, false, 48),
-            (ReceiverClass::C, false, 6),
+            (ReceiverClass::C, true, 6),
         ];
         for (class, hbr, frames) in cases {
             let p = packet_ns(frames);
             let bound = class.pd_bound_ns(hbr);
-            let n = (3 * bound / p) as usize + 100;
-            let packets = stream(9, 1, 0, frames, n);
-            // The other leg loses every fifth packet; either leg is the
-            // slow one.
-            // Not near the end, where the fast leg's last packet is
-            // within the bound of everything the slow leg still brings.
-            let tail = n - 2 * (bound / p) as usize - 4;
-            let drops = |i: usize| i % 5 == 2 && i < tail;
+            let ring_ns = RING as i64 * 1_000_000_000 / RATE as i64;
             for slow in [1, 0] {
-                for (delay, inside) in [(bound, true), (bound + 2 * p, false)] {
+                // Up to the bound, past it but within the ring, and past
+                // the ring.
+                for delay in [bound, bound + 2 * p, ring_ns + 3 * p] {
+                    let late = delay / p;
+                    let n = 2 * late as usize + 200;
+                    let packets = stream(9, 1, 0, frames, n);
+                    // The fast leg loses every fifth packet, not near the
+                    // end (where nothing newer comes to judge it by).
+                    let tail = n - late as usize - 4;
+                    let drops = |i: usize| i % 5 == 2 && i < tail;
+                    let dropped = (0..n).filter(|&i| drops(i)).count() as u64;
                     let mut lateness = [0; 2];
                     lateness[slow] = delay;
-                    let fast = 1 - slow;
                     let mut m = Merger::new(config(class, hbr, frames));
                     let arrivals = schedule(n, frames, lateness, |leg, i| leg == slow || !drops(i));
                     let results = feed(&mut m, [&packets, &packets], &arrivals);
                     let got = indices(&firsts(&results));
-                    let what = format!("{class:?} hbr {hbr} {frames} slow {slow} inside {inside}");
-                    let dropped = (0..n).filter(|&i| drops(i)).count() as u64;
-                    if inside {
+                    let what = format!("{class:?} hbr {hbr} {frames} slow {slow} {delay}");
+                    let c = m.leg_counts(slow);
+                    // A packet that did arrive is never left counted lost,
+                    // even when it came too late to keep.
+                    assert_eq!(m.counts().lost, 0, "{what}");
+                    if delay <= ring_ns {
                         let mut sorted = got.clone();
                         sorted.sort();
                         assert_eq!(sorted, (0..n).collect::<Vec<_>>(), "{what}");
-                        assert_eq!(m.leg_counts(slow).outside_window, 0, "{what}");
-                        assert_eq!(m.counts().lost, 0, "{what}");
+                        assert_eq!(c.outside_window, 0, "{what}");
+                        assert_eq!(c.beyond_bound > 0, delay > bound, "{what}");
                     } else {
-                        // Nothing behind the bound is handed on: what
-                        // comes out is the fast leg's, in order.
                         let expected: Vec<usize> = (0..n).filter(|&i| !drops(i)).collect();
                         assert_eq!(got, expected, "{what}");
-                        assert_eq!(m.leg_counts(slow).outside_window, dropped, "{what}");
-                        assert_eq!(m.counts().lost, dropped, "{what}");
-                        assert_eq!(m.leg_counts(fast).outside_window, 0, "{what}");
+                        assert_eq!(c.outside_window, dropped, "{what}");
+                        assert_eq!(m.counts().stale, dropped, "{what}");
                     }
                 }
             }
@@ -1386,22 +1683,19 @@ mod tests {
             let first_new = got.iter().position(|&i| i >= 1000).unwrap();
             assert_eq!(got[first_new], 1000, "{delay:?}");
             assert!(got[first_new..].iter().all(|&i| i >= 1000));
-            if delay[0] <= delay[1] {
-                assert_eq!(got, (0..n).collect::<Vec<_>>(), "{delay:?}");
+            // The restart waits for the other leg to confirm it (review
+            // item 1), so the new stream may come out of order, but never
+            // further than the legs are apart.
+            let mut newest = 0;
+            for &i in &got {
+                assert!(i + 3 >= newest, "{delay:?}: {i} after {newest}");
+                newest = newest.max(i);
             }
             assert_eq!(m.counts().restarts, 1);
             assert_eq!(m.counts().lost, 0);
             for leg in 0..2 {
                 assert_eq!(m.leg_counts(leg).ssrc_changes, 1);
-                assert_eq!(
-                    m.leg_counts(leg).held_back + m.leg_counts(leg).outside_window,
-                    if leg == 1 && delay[1] < delay[0] {
-                        3
-                    } else {
-                        0
-                    },
-                    "{delay:?} leg {leg}"
-                );
+                assert_eq!(m.leg_counts(leg).outside_window, 0, "{delay:?} leg {leg}");
             }
             // A receiver fed what came out sees what one leg shows it.
             let mut merged = receiver();
@@ -1431,7 +1725,8 @@ mod tests {
 
     /// One random datagram, sometimes not RTP at all, sometimes another
     /// payload type or not whole frames, mostly near a stream so that
-    /// copies, gaps, wraps and restarts are all met.
+    /// copies, gaps, wraps and restarts are all met, with jumps far
+    /// forward and back as well.
     fn hostile(rng: &mut Rng, frames: u32, base: &mut (u32, u16, u32), buf: &mut [u8]) -> usize {
         if rng.chance(3) {
             let len = rng.below(40) as usize;
@@ -1444,19 +1739,31 @@ mod tests {
             *base = (rng.below(3) as u32, rng.next() as u16, rng.next() as u32);
         }
         let (ssrc, sequence, timestamp) = *base;
-        let step = rng.below(80) as i64 - 40;
+        let step: i64 = match rng.below(10) {
+            0..=6 => rng.below(80) as i64 - 40,
+            7 | 8 => {
+                let far = 1000 + rng.below(31_000) as i64;
+                if rng.chance(50) {
+                    far
+                } else {
+                    -far
+                }
+            }
+            _ => rng.next() as i32 as i64,
+        };
+        let moved = (step as u32).wrapping_mul(frames);
         let (ssrc, sequence, timestamp) = match rng.below(10) {
             0 => (rng.below(4) as u32, rng.next() as u16, rng.next() as u32),
             1 => (ssrc, sequence.wrapping_add(step as u16), rng.next() as u32),
             2 => (
                 ssrc ^ 1,
                 sequence.wrapping_add(step as u16),
-                timestamp.wrapping_add((step as u32).wrapping_mul(frames)),
+                timestamp.wrapping_add(moved),
             ),
             _ => (
                 ssrc,
                 sequence.wrapping_add(step as u16),
-                timestamp.wrapping_add((step as u32).wrapping_mul(frames)),
+                timestamp.wrapping_add(moved),
             ),
         };
         if rng.chance(40) {
@@ -1473,6 +1780,7 @@ mod tests {
         let payload = match rng.below(10) {
             0 => rng.below(4 * FRAME_BYTES as u64) as usize,
             1 => 0,
+            2 => 2 * frames as usize * FRAME_BYTES,
             _ => frames as usize * FRAME_BYTES,
         };
         for b in &mut buf[HEADER_LEN..HEADER_LEN + payload] {
@@ -1488,9 +1796,19 @@ mod tests {
         HEADER_LEN + payload
     }
 
-    // Property 8.
+    /// The (SSRC, sequence, timestamp) of an RTP datagram, read here
+    /// without the module's parser.
+    fn key_of(packet: &[u8]) -> (u32, u16, u32) {
+        (
+            u32::from_be_bytes([packet[8], packet[9], packet[10], packet[11]]),
+            u16::from_be_bytes([packet[2], packet[3]]),
+            u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]),
+        )
+    }
+
+    // Property 8; review item 5: no allowance for restarts.
     #[test]
-    fn hostile_input_never_panics_grows_or_comes_out_twice_or_out_of_order() {
+    fn hostile_input_never_panics_grows_or_comes_out_twice() {
         let classes = [ReceiverClass::A, ReceiverClass::B, ReceiverClass::C];
         let mut buf = vec![0u8; 2048];
         for case in 0..300u64 {
@@ -1503,16 +1821,13 @@ mod tests {
             });
             let legs = m.legs.len() as u64;
             let memory = m.memory_bytes();
-            let bound = m.bound_frames();
-            let mut emitted: HashMap<(u32, u16, u32), u64> = HashMap::new();
+            let mut emitted = HashMap::new();
             let mut now: i64 = rng.next() as i64;
             let mut base = (1, rng.next() as u16, rng.next() as u32);
             for _ in 0..3000 {
                 now = now.wrapping_add(rng.below(6 * MS as u64) as i64 - 2 * MS);
                 let len = hostile(&mut rng, frames, &mut base, &mut buf);
                 let leg = rng.below(legs) as usize;
-                let (newest, _) = m.newest();
-                let restarts = m.counts().restarts;
                 let before = EVENTS.with(Cell::get);
                 COUNTING.with(|c| c.set(true));
                 let offer = m.offer(leg, &buf[..len], now);
@@ -1522,25 +1837,17 @@ mod tests {
                     before,
                     "case {case}: offer allocated"
                 );
-                if offer != Offer::First {
-                    continue;
-                }
-                let h = m
-                    .usable(&buf[..len])
-                    .expect("only usable packets are First");
-                let key = (h.ssrc, h.sequence, h.timestamp);
-                let after = m.counts().restarts;
-                if let Some(&at) = emitted.get(&key) {
-                    assert!(
-                        at < after,
-                        "case {case}: {key:?} out twice with no restart between"
-                    );
-                }
-                emitted.insert(key, after);
-                if after == restarts {
-                    if let Some(newest) = newest {
-                        let k = continues(newest, h).expect("in order or a restart");
-                        assert!(k > 0 || behind(newest, h) <= bound, "case {case}: {k} back");
+                if offer == Offer::First {
+                    let key = key_of(&buf[..len]);
+                    let restarts = m.counts().restarts;
+                    // Never twice, but for one case no fixed memory can
+                    // tell from a sender: the stream went elsewhere and
+                    // came back to numbers it had played (two restarts at
+                    // least), after their slots were reused. One restart,
+                    // with any copies of the stream before it, is not
+                    // enough (review item 5).
+                    if let Some(at) = emitted.insert(key, restarts) {
+                        assert!(restarts >= at + 2, "case {case}: {key:?} out twice");
                     }
                 }
             }
@@ -1556,6 +1863,725 @@ mod tests {
                 firsts += c.first;
             }
             assert_eq!(firsts, m.counts().first);
+        }
+    }
+
+    // Review item 1.
+    #[test]
+    fn one_crafted_jump_on_either_leg_cannot_silence_the_other() {
+        let n = 3000;
+        let packets = stream(0x51, 7, 1000, 48, n);
+        for crafted_leg in [0, 1] {
+            for jump in [20_000i64, -20_000, 300, -300] {
+                let mut m = Merger::new(config(ReceiverClass::A, false, 48));
+                let arrivals = schedule(n, 48, [0, 2 * MS], |_, _| true);
+                let mut crafted = packets[1000].clone();
+                let (_, sequence, timestamp) = key_of(&crafted);
+                RtpHeader {
+                    marker: false,
+                    payload_type: PT,
+                    sequence: sequence.wrapping_add(jump as u16),
+                    timestamp: timestamp.wrapping_add((jump * 48) as u32),
+                    ssrc: 0x51,
+                }
+                .write(&mut crafted);
+                let mut got = Vec::new();
+                for &(at, leg, i) in &arrivals {
+                    if i == 1000 && leg == crafted_leg {
+                        assert_ne!(
+                            m.offer(leg, &crafted, at),
+                            Offer::First,
+                            "{crafted_leg} {jump}"
+                        );
+                    }
+                    if m.offer(leg, &packets[i], at) == Offer::First {
+                        got.push(i);
+                    }
+                }
+                assert_eq!(
+                    got,
+                    (0..n).collect::<Vec<_>>(),
+                    "leg {crafted_leg} jump {jump}"
+                );
+                assert_eq!(m.counts().lost, 0, "leg {crafted_leg} jump {jump}");
+                assert_eq!(m.counts().restarts, 0);
+                if jump > 0 {
+                    assert_eq!(m.leg_counts(crafted_leg).jumps_held, 1);
+                }
+            }
+        }
+    }
+
+    // Review item 1: a jump both legs make is believed when the other
+    // confirms it, or at once when the other is not heard.
+    #[test]
+    fn a_jump_is_believed_when_confirmed_or_alone() {
+        let n = 1000;
+        let packets = stream(3, 60_000, 0, 48, n);
+        // Both legs lose 30 packets (30 ms, past Class A's 10 ms).
+        let gap = 100..130;
+        for (other_heard, delay) in [(true, 2 * MS), (true, -2 * MS), (false, 0)] {
+            let mut m = Merger::new(config(ReceiverClass::A, false, 48));
+            let arrivals = schedule(n, 48, [0, delay.max(0) + 3 * MS], |leg, i| {
+                !gap.contains(&i) && (leg == 0 || other_heard)
+            });
+            let arrivals: Vec<_> = arrivals
+                .into_iter()
+                .map(|(at, leg, i)| {
+                    (
+                        if leg == 0 && delay < 0 {
+                            at + 5 * MS
+                        } else {
+                            at
+                        },
+                        leg,
+                        i,
+                    )
+                })
+                .collect();
+            let mut arrivals = arrivals;
+            arrivals.sort();
+            let results = feed(&mut m, [&packets, &packets], &arrivals);
+            let mut got = indices(&firsts(&results));
+            got.sort();
+            let expected: Vec<usize> = (0..n).filter(|i| !gap.contains(i)).collect();
+            assert_eq!(got, expected, "other heard {other_heard} {delay}");
+            let held = m.leg_counts(0).jumps_held + m.leg_counts(1).jumps_held;
+            assert_eq!(held > 0, other_heard, "{other_heard} {delay}");
+            assert_eq!(m.counts().lost, 30);
+        }
+    }
+
+    // Review item 2.
+    #[test]
+    fn a_leg_alternating_good_and_bad_copies_is_held_down() {
+        let n = 1000;
+        let primary = stream(1, 500, 0, 48, n);
+        let mut other = primary.clone();
+        let bad = |i: usize| (100..400).contains(&i) && i % 2 == 1;
+        for (i, packet) in other.iter_mut().enumerate() {
+            if bad(i) {
+                let last = packet.len() - 1;
+                packet[last] ^= 0xFF;
+            }
+        }
+        // Leg 1 leads by a millisecond, so its copy is always first.
+        let mut m = Merger::new(config(ReceiverClass::A, false, 48));
+        let arrivals = schedule(n, 48, [MS, 0], |_, _| true);
+        let mut out = Vec::new();
+        let mut state_at_300 = None;
+        for &(at, leg, i) in &arrivals {
+            let packet = if leg == 0 { &primary[i] } else { &other[i] };
+            if m.offer(leg, packet, at) == Offer::First {
+                out.push((i, leg, packet.clone()));
+            }
+            if (leg, i) == (1, 300) {
+                state_at_300 = Some(m.leg_state(1, at));
+            }
+        }
+        let bad_out: Vec<usize> = out
+            .iter()
+            .filter(|o| o.2 != primary[o.0])
+            .map(|o| o.0)
+            .collect();
+        assert_eq!(
+            bad_out,
+            vec![101],
+            "only the copy that showed the difference"
+        );
+        let mut seen: Vec<usize> = out.iter().map(|o| o.0).collect();
+        seen.sort();
+        assert_eq!(seen, (0..n).collect::<Vec<_>>());
+        assert_eq!(m.leg_counts(1).disagreements, 1, "said once");
+        assert_eq!(
+            m.leg_counts(0).payload_differs + m.leg_counts(1).payload_differs,
+            150
+        );
+        assert_eq!(state_at_300, Some(LegState::Disagrees));
+        // Held down until HOLD_DOWN_COPIES agreeing copies in a row after
+        // the last bad one (399): then leg 1 leads again.
+        let release = 399 + HOLD_DOWN_COPIES as usize + 1;
+        assert!(out
+            .iter()
+            .filter(|o| o.0 > 101 && o.0 < release)
+            .all(|o| o.1 == 0));
+        assert!(out.iter().filter(|o| o.0 > release).all(|o| o.1 == 1));
+        assert_eq!(m.leg_state(1, arrivals.last().unwrap().0), LegState::Active);
+    }
+
+    // Review item 4: the legs' own counts are the receiver's, packet for
+    // packet, through gaps, reordering, duplicates, the wrap, restarts,
+    // timestamp jumps and the old stream's stragglers.
+    #[test]
+    fn leg_tracking_counts_as_the_receiver_does() {
+        let receiver = || {
+            Receiver::new(ReceiverConfig {
+                payload_type: PT,
+                encoding: Encoding::L24,
+                channels: CH,
+                sample_rate: RATE,
+                capacity_frames: 1 << 18,
+            })
+        };
+        // (sequence offset, timestamp offset in packets) from a base.
+        let scripted: Vec<Vec<(i64, i64)>> = vec![
+            vec![
+                (0, 0),
+                (1, 1),
+                (2, 2),
+                (5, 5),
+                (3, 3),
+                (4, 4),
+                (4, 4),
+                (6, 6),
+                (2, 2),
+                (7, 7),
+            ],
+            // A sequence restart, stragglers of the old stream, the old
+            // stream continuing, then the new.
+            vec![
+                (0, 0),
+                (1, 1),
+                (2, 2),
+                (900, 50),
+                (1, 1),
+                (3, 3),
+                (901, 51),
+                (4, 4),
+                (902, 52),
+            ],
+            // A timestamp jump, then a duplicate across it.
+            vec![(0, 0), (1, 1), (2, 400), (3, 401), (1, 1), (4, 402)],
+        ];
+        let mut cases: Vec<(u16, Vec<(i64, i64)>)> = scripted
+            .into_iter()
+            .flat_map(|s| [(100, s.clone()), (65_533, s)])
+            .collect();
+        let mut rng = Rng(0xACE);
+        for _ in 0..40 {
+            let mut at = (0i64, 0i64);
+            let script = (0..600)
+                .map(|_| {
+                    match rng.below(20) {
+                        0 => {
+                            at = (
+                                at.0 + 1 + rng.below(3000) as i64,
+                                at.1 + 1 + rng.below(9000) as i64,
+                            )
+                        }
+                        1 => at = (at.0 + 1, at.1 + 2 + rng.below(50) as i64),
+                        _ => {
+                            let d = rng.below(12) as i64 - 4;
+                            at = (at.0 + d, at.1 + d);
+                        }
+                    }
+                    at
+                })
+                .collect();
+            cases.push((rng.next() as u16, script));
+        }
+        for (case, (base, script)) in cases.iter().enumerate() {
+            let mut one = receiver();
+            let mut m = Merger::new(MergeConfig {
+                legs: 1,
+                ..config(ReceiverClass::A, false, 48)
+            });
+            let mut buf = vec![0u8; HEADER_LEN + 48 * FRAME_BYTES];
+            for (k, &(s, t)) in script.iter().enumerate() {
+                RtpHeader {
+                    marker: false,
+                    payload_type: PT,
+                    sequence: base.wrapping_add(s as u16),
+                    timestamp: 1_000_000u32.wrapping_add((t * 48) as u32),
+                    ssrc: 9,
+                }
+                .write(&mut buf);
+                one.push(&buf, k as i64 * MS, None).unwrap();
+                m.offer(0, &buf, k as i64 * MS);
+            }
+            let (r, l) = (one.counts(), m.leg_counts(0));
+            assert_eq!(
+                (
+                    r.lost,
+                    r.reordered,
+                    r.duplicates,
+                    r.sequence_restarts,
+                    r.timestamp_jumps,
+                    r.old_stream
+                ),
+                (
+                    l.lost,
+                    l.reordered,
+                    l.duplicates,
+                    l.sequence_restarts,
+                    l.timestamp_jumps,
+                    l.old_stream
+                ),
+                "case {case}"
+            );
+        }
+    }
+
+    // Review item 4: the stream before a restart, continuing, is the old
+    // stream (as the receiver's tracker has it), not another restart.
+    #[test]
+    fn the_old_stream_continuing_is_not_another_restart() {
+        let a = stream(1, 10, 0, 48, 120);
+        let b = stream(1, 30_000, 9_000_000, 48, 40);
+        let mut m = Merger::new(config(ReceiverClass::A, false, 48));
+        let mut t = 0;
+        let mut offer = |m: &mut Merger, p: &Vec<u8>| {
+            t += MS;
+            m.offer(0, p, t)
+        };
+        for p in &a[..100] {
+            assert_eq!(offer(&mut m, p), Offer::First);
+        }
+        for i in 0..20 {
+            assert_eq!(offer(&mut m, &b[i]), Offer::First);
+            assert_ne!(offer(&mut m, &a[100 + i]), Offer::First);
+        }
+        assert_eq!(m.counts().restarts, 1);
+        assert_eq!(m.counts().old_stream, 20);
+    }
+
+    // Review item 5: a restart and back, with a leg late with the first
+    // stream's copies, hands nothing on twice.
+    #[test]
+    fn a_restart_and_back_never_hands_a_packet_on_twice() {
+        for class in [ReceiverClass::A, ReceiverClass::B, ReceiverClass::C] {
+            // B reuses A's sequence numbers under another SSRC, so its
+            // packets take A's slots.
+            let a = stream(1, 0, 0, 48, 400);
+            let b = stream(2, 0, 5_000_000, 48, 200);
+            let mut m = Merger::new(config(class, false, 48));
+            let mut emitted = std::collections::HashSet::new();
+            let mut offer = |m: &mut Merger, leg: usize, p: &Vec<u8>, at: i64| {
+                if m.offer(leg, p, at) == Offer::First {
+                    assert!(
+                        emitted.insert(key_of(p)),
+                        "{class:?}: {:?} twice",
+                        key_of(p)
+                    );
+                }
+            };
+            let mut t = 0;
+            for p in &a[..200] {
+                t += MS;
+                offer(&mut m, 0, p, t);
+                offer(&mut m, 1, p, t);
+            }
+            for p in &b {
+                t += MS;
+                offer(&mut m, 0, p, t);
+                offer(&mut m, 1, p, t);
+            }
+            t += 60 * MS;
+            for i in 200..400 {
+                t += MS;
+                offer(&mut m, 0, &a[i], t);
+                offer(&mut m, 1, &a[i], t);
+                // Leg 1 also brings late copies of A's last packets.
+                if i < 210 {
+                    offer(&mut m, 1, &a[190 + i - 200], t);
+                }
+            }
+        }
+    }
+
+    /// Who a datagram in a reference scenario is.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Label {
+        /// The stream's packet `i`, as sent.
+        Good(usize),
+        /// Packet `i`'s header over other bytes.
+        Bad(usize),
+        /// Anything else: a jump, another stream, junk.
+        Fake,
+    }
+
+    struct Scenario {
+        config: MergeConfig,
+        n: usize,
+        /// Index of the sender's restart, if any.
+        restart: Option<usize>,
+        /// Packets either side of the restart that may be lost while the
+        /// legs agree on it.
+        slack: usize,
+        /// Packets apart the legs may come.
+        spread: usize,
+        /// In time order: time, leg, datagram, label.
+        arrivals: Vec<(i64, usize, Vec<u8>, Label)>,
+    }
+
+    /// A seeded scenario: one stream on two legs with their own delay,
+    /// jitter and loss, maybe a sender restart; on one leg ("x"), an
+    /// outage, and crafted packets: jumps far ahead and behind, another
+    /// stream, junk, and (on leg 1 only: the primary's bytes win, ruling
+    /// 3) copies with other bytes, alternating with good ones.
+    fn scenario(seed: u64) -> Scenario {
+        let mut rng = Rng(seed | 1);
+        let class = [ReceiverClass::A, ReceiverClass::B, ReceiverClass::C][rng.below(3) as usize];
+        let hbr = rng.chance(30);
+        let frames: u32 = [6, 48][rng.below(2) as usize];
+        let config = config(class, hbr, frames);
+        let p = packet_ns(frames);
+        let bound = (class.pd_bound_ns(hbr) / p) as usize;
+        let jitter = rng.below(3) as usize;
+        let reach = bound.min(400) - jitter;
+        let delay = [
+            rng.below(reach as u64 + 1) as i64,
+            rng.below(reach as u64 + 1) as i64,
+        ];
+        let spread = delay[0].abs_diff(delay[1]) as usize + jitter;
+        let n = 1500;
+        let restart = rng.chance(40).then(|| 500 + rng.below(500) as usize);
+        let (a, b) = ((rng.next() as u32) | 1, (rng.next() as u32) & !1);
+        let (sa, ta, sb, tb) = (
+            rng.next() as u16,
+            rng.next() as u32,
+            rng.next() as u16,
+            rng.next() as u32,
+        );
+        let header = |i: usize| match restart {
+            Some(r) if i >= r => (
+                b,
+                sb.wrapping_add((i - r) as u16),
+                tb.wrapping_add((i - r) as u32 * frames),
+            ),
+            _ => (
+                a,
+                sa.wrapping_add(i as u16),
+                ta.wrapping_add(i as u32 * frames),
+            ),
+        };
+        let make = |ssrc: u32, sequence: u16, timestamp: u32, fill: u64| {
+            let mut out = vec![0u8; HEADER_LEN + frames as usize * FRAME_BYTES];
+            RtpHeader {
+                marker: false,
+                payload_type: PT,
+                sequence,
+                timestamp,
+                ssrc,
+            }
+            .write(&mut out);
+            let mut r = Rng(fill | 1);
+            for byte in &mut out[HEADER_LEN..] {
+                *byte = r.next() as u8;
+            }
+            out
+        };
+        let x = rng.below(2) as usize;
+        let y = 1 - x;
+        let loss = [rng.below(9), rng.below(9)];
+        let outage = rng.chance(40).then(|| {
+            let start = 100 + rng.below(n as u64 - 600) as usize;
+            start..start + 10 + rng.below(390) as usize
+        });
+        let in_outage = |i: usize| outage.as_ref().is_some_and(|o| o.contains(&i));
+        let bad_run = (x == 1 && rng.chance(60)).then(|| {
+            let start = 100 + rng.below(n as u64 - 500) as usize;
+            (start..start + 20 + rng.below(280) as usize, rng.chance(50))
+        });
+        let mut has = vec![[false; 2]; n];
+        for i in 0..n {
+            let edge = i < 50 || i >= n - 20;
+            for leg in 0..2 {
+                has[i][leg] = edge || !rng.chance(loss[leg]);
+            }
+            if in_outage(i) {
+                has[i][x] = false;
+            }
+            // Never two packets in a row lost on both legs: a gap the
+            // stream must jump is item 1's own test.
+            if !has[i][x] && i > 0 && !has[i - 1][y] && !has[i - 1][x] {
+                has[i][y] = true;
+            }
+            if !has[i][x] && !has[i][y] && i > 0 && !has[i - 1][x] && !has[i - 1][y] {
+                has[i][y] = true;
+            }
+        }
+        let mut arrivals = Vec::new();
+        for (i, has) in has.iter().enumerate() {
+            let (ssrc, sequence, timestamp) = header(i);
+            let good = make(ssrc, sequence, timestamp, seed ^ (i as u64) << 20);
+            for leg in 0..2 {
+                if !has[leg] {
+                    continue;
+                }
+                let at =
+                    (i as i64 + delay[leg]) * p + rng.below(jitter as u64 * p as u64 + 1) as i64;
+                let bad = leg == x
+                    && bad_run.as_ref().is_some_and(|(run, alternate)| {
+                        run.contains(&i)
+                            && if *alternate {
+                                i % 2 == 1
+                            } else {
+                                rng.chance(50)
+                            }
+                    });
+                if bad {
+                    let mut other = good.clone();
+                    let last = other.len() - 1;
+                    other[last] ^= 0x5A;
+                    arrivals.push((at, leg, other, Label::Bad(i)));
+                } else {
+                    arrivals.push((at, leg, good.clone(), Label::Good(i)));
+                }
+            }
+        }
+        // Crafted packets on leg x, after the start and away from its
+        // outage (the other leg is heard throughout).
+        for _ in 0..rng.below(30) {
+            let i = 100 + rng.below(n as u64 - 150) as usize;
+            if outage
+                .as_ref()
+                .is_some_and(|o| i + 100 > o.start && i < o.end + 100)
+            {
+                continue;
+            }
+            // And once the other leg has been heard a while, and long
+            // before it ends.
+            let tick = i as i64 + delay[x];
+            let mut other_left = (n as i64 + delay[y] - 60 - tick).max(0) as usize;
+            // Nor into the outage: a leg bringing only crafted packets
+            // while the stream restarts on the other is two streams and no
+            // agreement.
+            if let Some(o) = outage.as_ref().filter(|o| o.start > i) {
+                other_left = other_left.min(o.start - i - 50);
+            }
+            if tick < delay[y] + 100 || other_left == 0 {
+                continue;
+            }
+            let at = (i as i64 + delay[x]) * p + rng.below(p as u64) as i64;
+            let (ssrc, sequence, timestamp) = header(i);
+            match rng.below(3) {
+                0 => {
+                    // Ahead, past the class's bound: within it a leg is
+                    // trusted to lead (and the stream behind it still
+                    // comes, within the ring).
+                    let far = n as i64 + 50 + bound as i64 + rng.below(30_000) as i64;
+                    // Behind, past the ring: within it a packet of the
+                    // stream's own numbers is a late one, kept as one leg
+                    // would keep it, and harms nothing.
+                    let back = -far - n as i64 - (RING as i64 / frames as i64);
+                    let m = if rng.chance(50) { far } else { back };
+                    let crafted = make(
+                        ssrc,
+                        sequence.wrapping_add(m as u16),
+                        timestamp.wrapping_add((m * frames as i64) as u32),
+                        rng.next(),
+                    );
+                    arrivals.push((at, x, crafted, Label::Fake));
+                }
+                1 => {
+                    let (s, q, t) = (
+                        rng.next() as u32 | 0x8000_0000,
+                        rng.next() as u16,
+                        rng.next() as u32,
+                    );
+                    // Over before the other leg ends: alone, a leg is
+                    // believed (that is item 1's own test).
+                    let most = 200.min(other_left) as u64;
+                    for k in 0..1 + rng.below(most) as usize {
+                        let crafted = make(
+                            s,
+                            q.wrapping_add(k as u16),
+                            t.wrapping_add(k as u32 * frames),
+                            rng.next(),
+                        );
+                        arrivals.push((at + k as i64 * p, x, crafted, Label::Fake));
+                    }
+                }
+                _ => {
+                    let junk: Vec<u8> = (0..rng.below(60)).map(|_| rng.next() as u8).collect();
+                    arrivals.push((at, x, junk, Label::Fake));
+                }
+            }
+        }
+        arrivals.sort_by_key(|a| (a.0, a.1));
+        Scenario {
+            config,
+            n,
+            restart,
+            slack: spread + 3,
+            spread,
+            arrivals,
+        }
+    }
+
+    // Review item 0: an independent reference. It knows each datagram's
+    // truth (the scenario's labels) and judges by index alone; it shares
+    // nothing with the merger but the packets.
+    #[test]
+    fn the_merger_agrees_with_a_reference_on_seeded_scenarios() {
+        for seed in 0..200u64 {
+            let sc = scenario(0xC0FF_EE00 + seed);
+            let mut m = Merger::new(sc.config);
+            let what = format!("seed {seed}");
+            // The reference's own reckoning of each leg being held down:
+            // a copy with other bytes than the other leg's starts it; 50
+            // agreeing copies in a row end it.
+            let mut copies: Vec<[Option<bool>; 2]> = vec![[None; 2]; sc.n];
+            let mut hold = [0u32; 2];
+            let mut detections = 0u64;
+            let mut out: Vec<Label> = Vec::new();
+            // Near the sender's restart a leg's packets wait for the other
+            // leg to agree on the new stream, unkept: their bytes are not
+            // compared, and either leg's may come out.
+            let near_restart = |i: usize| {
+                sc.restart
+                    .is_some_and(|r| i + sc.slack >= r && i <= r + sc.slack)
+            };
+            // A restart on one leg waits while the other leg is heard on
+            // the old stream, and for the leg-loss time after (review item
+            // 1): what only that leg brought meanwhile may be lost.
+            let p = packet_ns(sc.config.packet_frames);
+            let silent = LEG_SILENT_NS.max(20 * p);
+            let mut unkept = vec![false; sc.n];
+            let mut keys = std::collections::HashSet::new();
+            let mut first_arrival = vec![true; sc.n];
+            let mut first_at = vec![i64::MAX; sc.n];
+            // The last time a packet of the stream before the restart came:
+            // a leg that brought it was following that stream.
+            let mut old_last_at = i64::MIN;
+            let mut bad_allowed = vec![false; sc.n];
+            let mut only_held = vec![false; sc.n];
+            // Whether the merger compared copies near the restart is its
+            // own business (it may hold a leg's run unkept); after such a
+            // pair with other bytes, or while a leg was held down, the
+            // reference is unsure of the hold for a while, and of the
+            // count by one per such pair.
+            let mut unsure = 0u32;
+            let mut unsure_pairs = 0u32;
+            let mut lenient = vec![false; sc.n];
+            // A copy came on a held-down leg (or one the reference is
+            // unsure of).
+            let mut held_copy = vec![false; sc.n];
+            for (at, leg, packet, label) in &sc.arrivals {
+                // Before the merger sees it, as the reference has it.
+                if let Label::Good(i) | Label::Bad(i) = *label {
+                    let good = matches!(label, Label::Good(_));
+                    if matches!(label, Label::Bad(_)) && first_arrival[i] && hold[*leg] == 0 {
+                        bad_allowed[i] = true;
+                    }
+                    if first_arrival[i] && hold[*leg] > 0 {
+                        only_held[i] = true;
+                    }
+                    if first_arrival[i] && unsure > 0 {
+                        lenient[i] = true;
+                    }
+                    if hold[*leg] > 0 || unsure > 0 {
+                        held_copy[i] = true;
+                    }
+                    first_arrival[i] = false;
+                    first_at[i] = first_at[i].min(*at);
+                    if sc.restart.is_some_and(|r| i < r) {
+                        old_last_at = old_last_at.max(*at);
+                    }
+                    copies[i][*leg] = Some(good);
+                    // Of the new stream, first come while the old one was
+                    // still heard (so far: by the time a second copy of it
+                    // comes, both legs are past the old one).
+                    let new = sc.restart.is_some_and(|r| i >= r);
+                    unkept[i] = new
+                        && (near_restart(i)
+                            || first_at[i] <= old_last_at.saturating_add(silent + 2 * p));
+                    if let (Some(other), true) = (copies[i][1 - leg], unkept[i]) {
+                        if other != good || hold[1] > 0 {
+                            unsure = 2 * HOLD_DOWN_COPIES;
+                            unsure_pairs += u32::from(other != good);
+                        }
+                    } else if let Some(other) = copies[i][1 - leg] {
+                        unsure = unsure.saturating_sub(1);
+                        if other == good {
+                            if hold[1] > 0 {
+                                hold[1] -= 1;
+                            }
+                        } else {
+                            if hold[1] == 0 {
+                                detections += 1;
+                            }
+                            hold[1] = HOLD_DOWN_COPIES;
+                        }
+                        only_held[i] = false;
+                    }
+                }
+                if m.offer(*leg, packet, *at) == Offer::First {
+                    assert!(keys.insert(key_of(packet)), "{what}: {label:?} out twice");
+                    out.push(*label);
+                }
+            }
+            // No crafted packet comes out.
+            assert!(
+                !out.contains(&Label::Fake),
+                "{what}: a crafted packet came out"
+            );
+            // Other bytes only where nothing could have known yet.
+            for l in &out {
+                if let Label::Bad(i) = *l {
+                    assert!(
+                        bad_allowed[i] || unkept[i] || lenient[i],
+                        "{what}: bad copy of {i} after the leg was held down"
+                    );
+                }
+            }
+            let counted = m.leg_counts(1).disagreements;
+            assert!(
+                counted.abs_diff(detections) <= u64::from(unsure_pairs),
+                "{what}: {counted} disagreements, {detections} by the reference"
+            );
+            // Every packet that came is out, but near the restart or where
+            // only a held-down leg brought it.
+            let mut came = vec![false; sc.n];
+            for l in &out {
+                if let Label::Good(i) | Label::Bad(i) = *l {
+                    came[i] = true;
+                }
+            }
+            let waited = |i: usize| {
+                sc.restart.is_some_and(|r| i >= r)
+                    && first_at[i] <= old_last_at.saturating_add(silent + p)
+                    && copies[i].iter().filter(|c| c.is_some()).count() < 2
+            };
+            for i in 0..sc.n {
+                let arrived = copies[i].iter().any(|c| c.is_some());
+                if arrived && !came[i] && !near_restart(i) && !waited(i) {
+                    // Or the one copy not held down came unkept, while the
+                    // stream was elsewhere.
+                    let unkept_and_held = unkept[i] && held_copy[i];
+                    assert!(
+                        only_held[i] || lenient[i] || unkept_and_held,
+                        "{what}: packet {i} arrived but never came out"
+                    );
+                }
+            }
+            // In order, but for the legs' spread; nothing of the stream
+            // before the restart after the restart's first packet.
+            let mut newest: Option<usize> = None;
+            let mut restarted = false;
+            for l in &out {
+                let (Label::Good(i) | Label::Bad(i)) = *l else {
+                    continue;
+                };
+                let new = sc.restart.is_some_and(|r| i >= r);
+                if restarted {
+                    assert!(new, "{what}: {i} of the old stream after the restart");
+                }
+                restarted |= new;
+                if let Some(top) = newest {
+                    assert!(i + sc.spread + 2 >= top, "{what}: {i} after {top}");
+                }
+                newest = Some(newest.map_or(i, |t| t.max(i)));
+            }
+            for leg in 0..2 {
+                let c = m.leg_counts(leg);
+                assert_eq!(
+                    c.packets,
+                    c.first + c.copies + c.outside_window + c.held_back,
+                    "{what}"
+                );
+            }
         }
     }
 }
