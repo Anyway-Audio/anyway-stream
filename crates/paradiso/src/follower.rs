@@ -114,6 +114,13 @@ const MAX_FOREIGN: usize = 16;
 /// not considered at all (1588-2008 9.3.2.5; TO VERIFY).
 const MAX_STEPS_REMOVED: u16 = 255;
 
+/// The Delay_Req interval kept, log seconds: never faster than 8 a
+/// second, and never faster than the master states up to 1588's slowest
+/// (log 5, 32 s). A path delay changes rarely, and the first request after
+/// a fresh lock goes out at once whatever the interval.
+const MIN_LOG_DELAY_REQ: i8 = -3;
+const MAX_LOG_DELAY_REQ: i8 = 5;
+
 /// Sync intervals without a Sync measured before a master is taken to be
 /// unusable (release gate P-B-21; OWNER DECIDES). A master can go on
 /// announcing itself, and so stay elected, while its Syncs (or the
@@ -709,8 +716,13 @@ impl Follower {
                     return;
                 }
                 self.pending_delay = None;
-                // The master states how often it will accept requests.
-                let log = header.log_interval.clamp(-3, 3);
+                // The master states how often it will accept requests:
+                // never asked more often (up to 1588's slowest, log 5,
+                // 32 s; a larger value, 0x7F included, is taken as that),
+                // and at most 8 a second however often it allows.
+                let log = header
+                    .log_interval
+                    .clamp(MIN_LOG_DELAY_REQ, MAX_LOG_DELAY_REQ);
                 self.delay_interval_ns = (1_000_000_000f64 * 2f64.powi(log as i32)) as i64;
                 self.add_delay(receive_ns.saturating_sub(header.correction_ns()), tx);
             }
@@ -1618,6 +1630,10 @@ pub(crate) mod tests {
         /// The Sync interval sent at and stated, as a power of two in
         /// seconds, at most 0.
         log_sync: i8,
+        /// The Delay_Req interval stated in each Delay_Resp, log seconds.
+        log_delay_req: i8,
+        /// Delay_Reqs the follower has sent.
+        delay_reqs: u32,
         sequence: u16,
         seed: u64,
     }
@@ -1632,6 +1648,8 @@ pub(crate) mod tests {
                 two_step: true,
                 follow_up_first: |_| false,
                 log_sync: -3,
+                log_delay_req: 0,
+                delay_reqs: 0,
                 sequence: 0,
                 seed: 0x9e37_79b9_7f4a_7c15,
             }
@@ -1711,10 +1729,11 @@ pub(crate) mod tests {
                 let (request_header, _) = ptp::parse(&request).unwrap();
                 assert_eq!(request_header.message_type, ptp::DELAY_REQ);
                 follower.delay_req_sent(sequence, arrival);
+                self.delay_reqs += 1;
                 let late = self.lateness();
                 let received = self.ptp_at(arrival + DELAY_NS + late);
                 let mut response_header = self.header(ptp::DELAY_RESP, sequence);
-                response_header.log_interval = 0;
+                response_header.log_interval = self.log_delay_req;
                 let response = ptp::write(
                     &response_header,
                     &Message::DelayResp {
@@ -1796,6 +1815,37 @@ pub(crate) mod tests {
                 "log {log_sync}"
             );
         }
+    }
+
+    #[test]
+    fn a_master_allowing_one_delay_req_in_32_s_is_asked_no_more_often() {
+        let mut network = Network::new(port(1));
+        network.log_delay_req = 5;
+        let mut follower = Follower::new(0, port(9));
+        let now = network.run(&mut follower, 0, 3);
+        // Requests go out at once when the fit starts and again when the
+        // first lock is agreed (the delay is measured afresh then), so the
+        // lock is not held up for 32 s.
+        assert!(follower.locked());
+        assert_eq!(network.delay_reqs, 2);
+        network.run(&mut follower, now, 200);
+        // Then one each 32 s: 6 more in the next 200 s.
+        assert_eq!(network.delay_reqs, 2 + 200 / 32);
+        assert!(follower.locked());
+    }
+
+    #[test]
+    fn a_master_allowing_16_delay_reqs_a_second_is_asked_8_times() {
+        // Slower than the master allows is allowed; faster is not useful.
+        let mut network = Network::new(port(1));
+        network.log_sync = -7;
+        network.log_delay_req = -4;
+        let mut follower = Follower::new(0, port(9));
+        let now = network.run(&mut follower, 0, 2);
+        let before = network.delay_reqs;
+        network.run(&mut follower, now, 10);
+        let sent = network.delay_reqs - before;
+        assert!((79..=81).contains(&sent), "{sent} in 10 s");
     }
 
     #[test]

@@ -9,6 +9,12 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Changes
 
+- `paradiso`: the PTP follower never sends Delay_Req more often than the
+  master's Delay_Resp allows, up to 1588's slowest, one every 32 s (log
+  5). The interval was held to log -3..3, so a master stating log 4 or 5
+  (or 0x7F, now read as 32 s) was asked every 8 s. Requests still go out
+  at once when the first lock is agreed, so the lock is not delayed; at
+  most 8 a second, as before.
 - `paradiso`: the PTP follower estimates drift at Sync rates up to 128 a
   second (SMPTE ST 2059-2's fastest, log -7). It kept at most 256 Sync
   measurements, which at 128 a second span 1.99 s, under the 2 s the

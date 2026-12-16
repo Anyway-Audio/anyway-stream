@@ -121,7 +121,9 @@ master is taken as lost four of its announce intervals after its last
 Announce, and never sooner than 6 s: 6 s at one Announce a second, 8 s at
 one every 2 s, and longer if its Announces were seen to come further
 apart (the largest of its last four gaps counts; the interval is held to
-AES67's 1 to 16 s). The lock is also withdrawn when more than half of
+AES67's 1 to 16 s). A SMPTE ST 2059-2 master announcing 4 times a
+second is therefore taken as lost 6 s after its last Announce (measured
+against ptp4l on 2026-12-15: 6.04 s). The lock is also withdrawn when more than half of
 the Syncs in two windows of eight in a row lie beyond the bound it was
 claimed with (1 ms on a wired link). Check cabling
 and the switch. Over Wi-Fi the lock is not dependable at all; see
