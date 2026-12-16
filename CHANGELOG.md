@@ -19,8 +19,9 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   estimates the packet index (RFC 3711 Appendix A) and keeps a
   1024-packet replay list. A joining receiver searches from the index key
   management gives and fixes it only when a second packet confirms it;
-  once following, the highest verified index wins: every 16th packet that
-  fails the ordinary estimate is also tried ahead, and a confirmed stream
+  once following, the highest verified index wins: a packet that fails
+  the ordinary estimate is also tried ahead with probability 1/16, chosen
+  by a secret random coin an attacker cannot steer, and a confirmed stream
   ahead is moved to, so neither a gap of more than 2^15 packets nor a
   replayed old stream holds the receiver back; at most 8 tag checks per
   packet. No freshness yet: that needs the session's check of the RTP

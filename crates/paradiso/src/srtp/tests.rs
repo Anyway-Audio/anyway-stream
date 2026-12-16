@@ -145,7 +145,7 @@ fn rfc7714_16_1_2_decryption() {
 
     // And through a receiver given ROC 0.
     let mut receiver = following(
-        SrtpReceiver::from_keys(rfc7714_keys(), RFC7714_SSRC, 0xf17b, 0),
+        SrtpReceiver::from_keys(rfc7714_keys(), RFC7714_SSRC, 0xf17b, 0, &[0; 16]),
         0xf17b,
     );
     let mut buf = hex(RFC7714_SEALED);
@@ -200,7 +200,7 @@ fn rfc7714_16_1_4_tag_verification() {
 
     // The transform reads the same bytes as an encrypted packet: refused.
     let mut receiver = following(
-        SrtpReceiver::from_keys(rfc7714_keys(), RFC7714_SSRC, 0xf17b, 0),
+        SrtpReceiver::from_keys(rfc7714_keys(), RFC7714_SSRC, 0xf17b, 0, &[0; 16]),
         0xf17b,
     );
     let mut buf = tagged.clone();
@@ -242,7 +242,7 @@ fn key_derivation_for_a_96_bit_salt_matches_libsrtp() {
     assert_eq!(sender.protect(&mut buf, plain.len()), Ok(66));
     assert_eq!(buf, hex(LIBSRTP_SEALED));
 
-    let mut receiver = following(SrtpReceiver::new(&master, RFC7714_SSRC, 0xf17b, 0), 0xf17b);
+    let mut receiver = following(receiver_for(&master, RFC7714_SSRC, 0xf17b, 0), 0xf17b);
     let mut buf = hex(LIBSRTP_SEALED);
     assert_eq!(receiver.unprotect(&mut buf).map(|u| u.len), Ok(50));
     assert_eq!(buf[..50], plain[..]);
@@ -296,11 +296,13 @@ fn payload(i: u64) -> Vec<u8> {
 /// the tests of everything else need not join first.
 fn pair(first: u64) -> (SrtpSender, SrtpReceiver) {
     let sender = SrtpSender::new(SSRC).expect("random key");
-    let receiver = following(
-        SrtpReceiver::new(sender.master_key(), SSRC, first, 0),
-        first,
-    );
+    let receiver = following(receiver_for(sender.master_key(), SSRC, first, 0), first);
     (sender, receiver)
+}
+
+/// A receiver whose coin is seeded, so that each test repeats.
+fn receiver_for(key: &MasterKey, ssrc: u32, floor: u64, rocs_ahead: u32) -> SrtpReceiver {
+    SrtpReceiver::seeded(key, ssrc, floor, rocs_ahead, 1)
 }
 
 /// `receiver` as if its join had been confirmed just below `first`.
@@ -340,6 +342,7 @@ fn every_sender_draws_its_own_key() {
     let a = SrtpSender::new(SSRC).unwrap();
     let b = SrtpSender::new(SSRC).unwrap();
     assert_eq!((a.ssrc(), b.ssrc()), (SSRC, SSRC));
+    assert!(SrtpReceiver::new(a.master_key(), SSRC, 0, 0).is_ok());
     assert_ne!(a.master_key().key(), b.master_key().key());
     assert_ne!(a.master_key().salt(), b.master_key().salt());
     assert_ne!(a.master_key().key(), &[0; 16]);
@@ -349,7 +352,7 @@ fn every_sender_draws_its_own_key() {
 fn a_wrong_key_makes_every_packet_forged() {
     let (mut sender, _) = pair(0);
     let other = SrtpSender::new(SSRC).unwrap();
-    let mut receiver = SrtpReceiver::new(other.master_key(), SSRC, 0, 0);
+    let mut receiver = receiver_for(other.master_key(), SSRC, 0, 0);
     for i in 0..200u64 {
         let mut p = sealed(&mut sender, 100 + i as u16, i);
         assert_eq!(receiver.unprotect(&mut p), Err(Refused::Forged));
@@ -650,7 +653,7 @@ fn a_late_joiner_is_confirmed_by_a_second_packet() {
     sender.last = Some((3 << 16) + 100);
     let floor = sender.index().unwrap();
     sender.last = Some((4 << 16) + 7);
-    let mut receiver = SrtpReceiver::new(sender.master_key(), SSRC, floor, 2);
+    let mut receiver = receiver_for(sender.master_key(), SSRC, floor, 2);
     let live = stream(&mut sender, 3);
     let mut p = live[0].clone();
     assert_eq!(receiver.unprotect(&mut p), Err(Refused::Unconfirmed));
@@ -677,7 +680,7 @@ fn a_replayed_old_packet_does_not_capture_a_joiner() {
     let live = stream(&mut sender, 4);
 
     // Below the floor key management gave: never even tried.
-    let mut receiver = SrtpReceiver::new(sender.master_key(), SSRC, floor, 1);
+    let mut receiver = receiver_for(sender.master_key(), SSRC, floor, 1);
     for o in &old {
         let mut p = o.clone();
         assert_eq!(receiver.unprotect(&mut p), Err(Refused::Forged));
@@ -689,7 +692,7 @@ fn a_replayed_old_packet_does_not_capture_a_joiner() {
 
     // Given a stale floor (0) the old packet verifies, but one packet does
     // not commit, and the live stream, higher, wins.
-    let mut receiver = SrtpReceiver::new(sender.master_key(), SSRC, 0, 4);
+    let mut receiver = receiver_for(sender.master_key(), SSRC, 0, 4);
     let mut p = old[0].clone();
     assert_eq!(receiver.unprotect(&mut p), Err(Refused::Unconfirmed));
     for (k, l) in live.iter().enumerate() {
@@ -711,7 +714,7 @@ fn a_replayed_old_packet_does_not_capture_a_joiner() {
 fn a_joiner_given_a_wrong_floor_refuses_until_given_the_right_one() {
     let (mut sender, _) = pair(0);
     sender.last = Some((40 << 16) + 7);
-    let mut receiver = SrtpReceiver::new(sender.master_key(), SSRC, 2 << 16, 4);
+    let mut receiver = receiver_for(sender.master_key(), SSRC, 2 << 16, 4);
     for p in stream(&mut sender, 50) {
         let mut p = p;
         assert_eq!(receiver.unprotect(&mut p), Err(Refused::Forged));
@@ -757,7 +760,7 @@ fn a_gap_of_40000_packets_is_recovered_from_by_itself() {
     sender.last = Some(sender.index().unwrap() + 40_000);
     let mut refused = 0;
     let mut accepted = Vec::new();
-    for p in stream(&mut sender, RESYNC_AFTER as u64 + 20) {
+    for p in stream(&mut sender, LOST_BOUND as u64 + 20) {
         let mut p = p;
         match receiver.unprotect(&mut p) {
             Ok(u) => accepted.push(u.index),
@@ -765,13 +768,12 @@ fn a_gap_of_40000_packets_is_recovered_from_by_itself() {
             Err(e) => panic!("{e:?}"),
         }
     }
-    // GAP_PACKETS_LOST: the 16th refusal is the searched packet, held;
-    // the 17th confirms it and is accepted.
-    assert_eq!(refused, RESYNC_AFTER);
-    assert_eq!(refused as usize, GAP_PACKETS_LOST);
+    // Each live packet is searched with probability 1/16; the one found
+    // is held, the next confirms it.
+    assert!((1..=LOST_BOUND).contains(&refused), "{refused} lost");
     assert_eq!(
         accepted.first(),
-        Some(&(1009 + 40_000 + RESYNC_AFTER as u64 + 1))
+        Some(&(1009 + 40_000 + refused as u64 + 1))
     );
     assert_eq!(accepted.last(), sender.index().as_ref());
     assert!(accepted.windows(2).all(|w| w[1] == w[0] + 1));
@@ -809,13 +811,41 @@ fn a_flood_of_forgeries_moves_nothing_and_stays_within_the_cost_bound() {
         assert_eq!(receiver.window.highest, highest);
         forgery_checks += cost;
     }
-    // Amortised: of every RESYNC_AFTER forgeries in a row, one costs at
-    // most 8 checks, the rest one each.
-    let per_run = (RESYNC_AFTER as u64 - 1) + MAX_TAG_CHECKS_PER_PACKET;
-    assert!(
-        forgery_checks * RESYNC_AFTER as u64 <= per_run * 20_000 + 64 * per_run,
-        "{forgery_checks} checks for 20000 forgeries"
-    );
+    // Expected: 1 check each, and 7 more for the 1 in 16 searched: 23 per
+    // 16 forgeries.
+    let per_16 = forgery_checks as f64 * 16.0 / 20_000.0;
+    assert!(per_16 <= 23.0 * 1.05, "{per_16} checks per 16 forgeries");
+}
+
+#[test]
+fn a_flood_while_a_packet_ahead_is_held_costs_at_most_38_per_16() {
+    let (mut sender, mut receiver) = pair(20_000);
+    sender.last = Some(19_999);
+    let mut p = stream(&mut sender, 1).remove(0);
+    assert!(receiver.unprotect(&mut p).is_ok());
+    // As if a packet four wraps ahead had verified and were held.
+    receiver.ahead = Some(20_000 + (4 << 16));
+    let mut rng = Rng(0xf100d2);
+    let mut checks = 0;
+    for round in 0..20_000u64 {
+        // Sequence numbers the estimate reads in the receiver's own ROC.
+        let seq = 20_001u16.wrapping_add(rng.below(30_000) as u16);
+        let (mut buf, len) = rtp(seq, &payload(round), &[], None);
+        for b in &mut buf[len..] {
+            *b = rng.next() as u8;
+        }
+        let before = receiver.tag_checks();
+        assert_eq!(receiver.unprotect(&mut buf), Err(Refused::Forged));
+        let cost = receiver.tag_checks() - before;
+        assert!(cost <= MAX_TAG_CHECKS_PER_PACKET);
+        checks += cost;
+    }
+    // Expected: the estimate and the held one's continuation for each, and
+    // 6 more for the 1 in 16 searched: 2 * 16 + 6 = 38 per 16 forgeries.
+    let per_16 = checks as f64 * 16.0 / 20_000.0;
+    assert!(per_16 <= 38.0 * 1.05, "{per_16} checks per 16 forgeries");
+    assert!(per_16 >= 32.0, "{per_16}");
+    assert_eq!(receiver.ahead, Some(20_000 + (4 << 16)));
 }
 
 /// Feeds `replays` and `live` interleaved (one replay, then one live
@@ -851,14 +881,14 @@ fn two_old_packets_replayed_at_a_join_do_not_hold_the_receiver() {
     let live = stream(&mut sender, 200);
     // Key management's floor is stale (0); two consecutive old packets
     // confirm each other and the receiver commits there.
-    let mut receiver = SrtpReceiver::new(sender.master_key(), SSRC, 0, 6);
+    let mut receiver = receiver_for(sender.master_key(), SSRC, 0, 6);
     let mut p = old[0].clone();
     assert_eq!(receiver.unprotect(&mut p), Err(Refused::Unconfirmed));
     let mut p = old[1].clone();
     assert_eq!(receiver.unprotect(&mut p).unwrap().index, 101);
     // The attacker goes on replaying in order; the live stream arrives.
     let n = live_wins(&mut receiver, &old[2..], &live);
-    assert_eq!(n, JOIN_CAPTURE_LIVE_PACKETS_LOST, "live packets lost");
+    assert!(n <= JOIN_LOST_BOUND, "{n} live packets lost");
     assert_eq!(receiver.roc(), Some((240_200 >> 16) as u32));
 }
 
@@ -874,7 +904,7 @@ fn the_missed_packets_replayed_after_a_gap_do_not_hold_the_receiver() {
     let missed = stream(&mut sender, 40_000);
     let live = stream(&mut sender, 200);
     let n = live_wins(&mut receiver, &missed, &live);
-    assert_eq!(n, GAP_PACKETS_LOST, "live packets lost");
+    assert!(n <= LOST_BOUND, "{n} live packets lost");
 }
 
 #[test]
@@ -887,7 +917,7 @@ fn junk_every_15_packets_does_not_stop_recovery_from_a_gap() {
         assert!(receiver.unprotect(&mut p).is_ok());
     }
     sender.last = Some(sender.index().unwrap() + 40_000);
-    let live = stream(&mut sender, 120);
+    let live = stream(&mut sender, 2 * LOST_BOUND as u64);
     let mut first = None;
     for (k, l) in live.iter().enumerate() {
         if k % 15 == 14 {
@@ -908,14 +938,94 @@ fn junk_every_15_packets_does_not_stop_recovery_from_a_gap() {
             first.get_or_insert(k);
         }
     }
-    assert_eq!(first, Some(GAP_PACKETS_LOST));
+    assert!(first.is_some_and(|n| n <= LOST_BOUND), "{first:?}");
+}
+
+/// Live packets lost before a stream 1 << 16 packets on is followed. Bound
+/// used with fixed seeds: P(more) = (15/16)^96, about 0.2 %.
+const LOST_BOUND: usize = 96;
+/// The same at a join (searched with probability 1/2 at first).
+const JOIN_LOST_BOUND: usize = 32;
+
+/// A receiver following a stream (a replayed one if `captured`, else the
+/// real one, which then has a 40,000-packet gap), and an attacker who sends
+/// 15 failing packets after each live one: garbage under the stream's SSRC,
+/// and genuine packets from an older ROC. Returns the live packets lost.
+fn interleaving_attack(seed: u64, captured: bool) -> usize {
+    let mut sender = SrtpSender::new(SSRC).unwrap();
+    sender.last = Some(99);
+    let older = stream(&mut sender, 8);
+    sender.last = Some((1 << 16) + 5_000);
+    let followed = stream(&mut sender, 2);
+    let replay = stream(&mut sender, 300);
+    let jump = if captured { 210_000 } else { 40_000 };
+    sender.last = Some(sender.index().unwrap() + jump);
+    let live = stream(&mut sender, 300);
+    // Following from the stream's packet 5,002 of ROC 1 (not just joined).
+    assert_eq!(followed.len(), 2);
+    let mut receiver = following(
+        SrtpReceiver::seeded(sender.master_key(), SSRC, 0, 0, seed),
+        (1 << 16) + 5_002,
+    );
+    let mut rng = Rng(seed | 1);
+    let mut first = None;
+    for (k, l) in live.iter().enumerate() {
+        if captured {
+            let mut r = replay[k].clone();
+            let _ = receiver.unprotect(&mut r);
+        }
+        let mut p = l.clone();
+        if receiver.unprotect(&mut p).is_ok() {
+            first = Some(k);
+            break;
+        }
+        for j in 0..15 {
+            let mut junk = if j % 2 == 0 {
+                let (mut buf, len) = rtp(rng.next() as u16, &payload(j), &[], None);
+                for b in &mut buf[len..] {
+                    *b = rng.next() as u8;
+                }
+                buf
+            } else {
+                older[(j % 8) as usize].clone()
+            };
+            let got = receiver.unprotect(&mut junk);
+            assert!(
+                matches!(got, Err(Refused::Forged | Refused::IndexOutOfRange)),
+                "{got:?}"
+            );
+        }
+    }
+    first.expect("never recovered")
+}
+
+#[test]
+fn the_interleaving_attack_does_not_prevent_recovery() {
+    for captured in [true, false] {
+        let lost = interleaving_attack(7, captured);
+        assert!(lost <= LOST_BOUND, "captured {captured}: {lost} lost");
+    }
+}
+
+#[test]
+fn live_packets_lost_to_the_attack_average_16_over_many_seeds() {
+    // Geometric with p = 1/16 (the searched packet held and counted):
+    // mean 16, standard deviation about 15.5; over 200 seeds the mean's is
+    // about 1.1, so 16 +- 4 holds but for a 1-in-10^4 chance (and the seeds
+    // are fixed, so the outcome never changes).
+    let n = 200;
+    let total: usize = (0..n)
+        .map(|seed| interleaving_attack(1000 + seed, false))
+        .sum();
+    let mean = total as f64 / n as f64;
+    assert!((12.0..=20.0).contains(&mean), "mean {mean}");
 }
 
 #[test]
 fn a_joiner_given_many_rocs_still_stays_within_the_cost_bound() {
     let (mut sender, _) = pair(0);
     sender.last = Some((90 << 16) + 1);
-    let mut receiver = SrtpReceiver::new(sender.master_key(), SSRC, 0, 1000);
+    let mut receiver = receiver_for(sender.master_key(), SSRC, 0, 1000);
     for p in stream(&mut sender, 20) {
         let mut p = p;
         let before = receiver.tag_checks();
@@ -1146,7 +1256,7 @@ fn protect_and_unprotect_allocate_nothing() {
     use crate::send_session::tests::counting::{COUNTING, EVENTS};
     let (mut sender, mut receiver) = pair(65500);
     // Given a floor far off, so that every packet is tried under several.
-    let mut joiner = SrtpReceiver::new(sender.master_key(), SSRC, 100 << 16, 4);
+    let mut joiner = receiver_for(sender.master_key(), SSRC, 100 << 16, 4);
     let (mut buf, len) = rtp(65_500, &[0x55; 1152], &[3], Some(&[9; 8]));
     let mut copy = [0u8; 2048];
     let mut copy2 = [0u8; 2048];

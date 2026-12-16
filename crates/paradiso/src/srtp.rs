@@ -77,30 +77,41 @@
 //! That alone does not stop a replay: an attacker with no key can send two
 //! consecutive old packets above a stale floor, and then the rest of the
 //! old stream in order, all of it genuine. So the rule once following is
-//! that the highest verified index wins. Every packet that fails the
-//! ordinary estimate (RFC 3711 Appendix A) is counted, and accepted
-//! packets do not reset the count (nor does junk: malformed datagrams,
-//! other SSRCs, duplicates); every [`RESYNC_AFTER`]th such packet is also
-//! tried under the 6 ROCs ahead of the receiver's (a forward search), and
-//! one that verifies there is held. The next packet that continues it
-//! moves the receiver forward; the replayed stream then falls behind and
-//! no longer verifies. Right after a join, the first failing packet is
-//! searched at once.
+//! that the highest verified index wins. A packet that fails the ordinary
+//! estimate (RFC 3711 Appendix A) is also tried under the 6 ROCs ahead of
+//! the receiver's (a forward search) with probability 1/16, decided by
+//! the receiver's own secret coin (AES-128 under a key from the system's
+//! random source, on a counter), so an attacker can neither predict nor
+//! steer which packets are searched: sending failing packets of its own
+//! around each live one only uses up tosses, each an independent coin.
+//! Accepted packets and junk (malformed datagrams, other SSRCs,
+//! duplicates) toss nothing. One that verifies ahead is held; the next
+//! packet that continues it moves the receiver forward, and the replayed
+//! stream then falls behind and no longer verifies. For the first
+//! [`JOIN_EAGER_PACKETS`] failing packets after a join the probability is
+//! 1/2.
 //!
 //! What it costs, and what it does not do:
 //!
 //! * A real gap of more than 2^15 packets (4 s at 8000 packets per
-//!   second, 33 s at 1000; tested at 40,000) loses
-//!   [`GAP_PACKETS_LOST`] = 16 live packets after it (15 refused, 1 held)
-//!   before the receiver follows again, with or without an attacker
-//!   replaying the missed packets meanwhile. A join captured by replayed
-//!   old packets loses [`JOIN_CAPTURE_LIVE_PACKETS_LOST`] = 1 live packet
-//!   (held, then confirmed by the next).
+//!   second, 33 s at 1000; tested at 40,000), or a stream replayed to a
+//!   following receiver, costs `n` live packets before it follows the
+//!   live stream again, `n` geometric: each live packet is searched with
+//!   probability 1/16, the one found is held and the next is accepted. So
+//!   the expectation is 16 lost (2 ms at 8000 packets per second, 16 ms at
+//!   1000), P(n > k) = (15/16)^k (about 0.2 % past 96), whatever an
+//!   attacker sends meanwhile. After a join, with no attacker's packets
+//!   using up the eager tosses: expectation 2, P(n > k) = 2^-k for k up to
+//!   32; with them, no worse than the 1/16 case after the eager span.
 //! * Cost: any packet costs at most [`MAX_TAG_CHECKS_PER_PACKET`] = 8
 //!   AES-GCM tag checks. A following receiver flooded with forgeries
-//!   spends 1 on each and 8 on every 16th: at most 23 per 16 forgeries,
-//!   about 1.44 each, while nothing ahead is held. The index only moves
-//!   forward, and only on verified packets.
+//!   spends on each one check (the estimate), plus one while a packet
+//!   ahead is held (its continuation), plus the rest up to 8 on the 1 in
+//!   16 searched: expected 23 per 16 forgeries (about 1.44 each) with
+//!   nothing held, 38 per 16 (about 2.4 each) while something is held, and
+//!   for the 32 eager packets after a join at most 8 each. The coin costs
+//!   one AES block per failing packet. The index only moves forward, and
+//!   only on verified packets.
 //! * An attacker who can delay or drop traffic can always deny service;
 //!   none of this helps against that.
 //! * Freshness: SRTP does not provide it. A receiver that hears no live
@@ -138,14 +149,14 @@ pub(crate) const MAX_INDEX: u64 = (1 << 48) - 1;
 pub(crate) const REPLAY_WINDOW: u64 = 1024;
 /// The most AES-GCM tag checks one received packet may cost.
 pub(crate) const MAX_TAG_CHECKS_PER_PACKET: u64 = 8;
-/// A following receiver searches ahead on every this-many-th packet that
-/// fails the ordinary estimate.
-pub(crate) const RESYNC_AFTER: u32 = 16;
-/// Live packets lost to a gap of more than 2^15 packets before the
-/// receiver follows again (the first accepted is the one after these).
-pub(crate) const GAP_PACKETS_LOST: usize = 16;
-/// Live packets lost when a join was captured by replayed old packets.
-pub(crate) const JOIN_CAPTURE_LIVE_PACKETS_LOST: usize = 1;
+/// A following receiver searches ahead on a packet that fails the
+/// ordinary estimate with probability 1 in this, by its secret coin.
+pub(crate) const SEARCH_ONE_IN: u8 = 16;
+/// After a join, the next this-many packets that fail the estimate are
+/// searched with probability 1 in [`JOIN_SEARCH_ONE_IN`] instead.
+pub(crate) const JOIN_EAGER_PACKETS: u32 = 32;
+/// See [`JOIN_EAGER_PACKETS`].
+pub(crate) const JOIN_SEARCH_ONE_IN: u8 = 2;
 
 /// The fixed RTP header (RFC 3550 5.1).
 const RTP_HEADER_LEN: usize = 12;
@@ -376,16 +387,20 @@ pub(crate) struct SrtpReceiver {
     /// While set, the receiver is joining: the index is searched for from
     /// a floor (on [`Self::new`] and [`Self::rejoin`]).
     search: Option<Search>,
-    /// While following: packets that failed under the ordinary estimate
-    /// since the last forward search. Only a forward search (finding
-    /// nothing, or moving forward) resets it: not an accepted packet, not
-    /// junk; so a replayed old stream that is accepted cannot hold it back.
-    failing: u32,
+    /// Packets failing the estimate that are still searched with the
+    /// join's higher probability.
+    eager: u32,
     /// While following: a verified index ahead of the stream, held until
     /// a second packet continues it.
     ahead: Option<u64>,
     /// AES-GCM tag checks made, all packets together.
     opens: u64,
+    /// The receiver's own secret coin: AES-128 under a key from the
+    /// system's random source, never shown (wiped on drop by `aes`'s
+    /// `zeroize` feature), encrypting a counter.
+    coin: aes::Aes128,
+    /// Coins tossed so far: the counter the coin encrypts.
+    tosses: u64,
 }
 
 /// A join: candidate indices carry the packet's SEQ under a ROC from
@@ -423,19 +438,46 @@ impl SrtpReceiver {
     /// RTP timestamp against PTP time and refuse what is out of its bound
     /// (as it already does for timestamps that disagree with the
     /// description), and count those apart.
-    pub(crate) fn new(key: &MasterKey, ssrc: u32, floor: u64, rocs_ahead: u32) -> Self {
-        Self::from_keys(SessionKeys::derive(key), ssrc, floor, rocs_ahead)
+    pub(crate) fn new(
+        key: &MasterKey,
+        ssrc: u32,
+        floor: u64,
+        rocs_ahead: u32,
+    ) -> Result<Self, KeyError> {
+        let mut coin_key = [0u8; 16];
+        getrandom::fill(&mut coin_key).map_err(KeyError)?;
+        let receiver =
+            Self::from_keys(SessionKeys::derive(key), ssrc, floor, rocs_ahead, &coin_key);
+        coin_key.zeroize();
+        Ok(receiver)
     }
 
-    fn from_keys(keys: SessionKeys, ssrc: u32, floor: u64, rocs_ahead: u32) -> Self {
+    /// As [`Self::new`], with the coin's key given: for tests only, so
+    /// that a test's coin tosses repeat.
+    #[cfg(test)]
+    fn seeded(key: &MasterKey, ssrc: u32, floor: u64, rocs_ahead: u32, seed: u64) -> Self {
+        let mut coin_key = [0u8; 16];
+        coin_key[8..].copy_from_slice(&seed.to_be_bytes());
+        Self::from_keys(SessionKeys::derive(key), ssrc, floor, rocs_ahead, &coin_key)
+    }
+
+    fn from_keys(
+        keys: SessionKeys,
+        ssrc: u32,
+        floor: u64,
+        rocs_ahead: u32,
+        coin_key: &[u8; 16],
+    ) -> Self {
         let mut receiver = Self {
             keys,
             ssrc,
             window: ReplayWindow::new(),
             search: None,
-            failing: 0,
+            eager: 0,
             ahead: None,
             opens: 0,
+            coin: aes::Aes128::new(coin_key.into()),
+            tosses: 0,
         };
         receiver.rejoin(floor, rocs_ahead);
         receiver
@@ -479,13 +521,12 @@ impl SrtpReceiver {
     }
 
     /// Following the stream: RFC 3711 Appendix A's estimate, one tag check.
-    /// A packet that fails it is counted; while a verified index ahead is
-    /// held, its continuation is tried (one more check); from the
-    /// [`RESYNC_AFTER`]th failure on, one packet is also tried under the
-    /// ROCs ahead (a forward search), after which the count starts again.
-    /// The highest verified index wins: a stream ahead of the one followed,
-    /// confirmed by two packets, is moved to, whatever was accepted
-    /// meanwhile.
+    /// For a packet that fails it: while a verified index ahead is held,
+    /// its continuation is tried (one more check); and on a toss of the
+    /// secret coin (1 in 16, or 1 in 2 just after a join) it is also tried
+    /// under the ROCs ahead (a forward search). The highest verified index
+    /// wins: a stream ahead of the one followed, confirmed by two packets,
+    /// is moved to, whatever was accepted meanwhile.
     fn following(&mut self, header: Header, buf: &mut [u8]) -> Result<Unprotected, Refused> {
         let mut tried = [u64::MAX; MAX_TAG_CHECKS_PER_PACKET as usize];
         let mut checks = 0usize;
@@ -501,7 +542,6 @@ impl SrtpReceiver {
                 return result;
             }
         }
-        self.failing = self.failing.saturating_add(1);
         let highest = self.window.highest.unwrap_or(0);
         if let Some(held) = self.ahead {
             let roc = (held >> 16) as u32;
@@ -517,8 +557,13 @@ impl SrtpReceiver {
                 }
             }
         }
-        if self.failing >= RESYNC_AFTER {
-            self.failing = 0;
+        let one_in = if self.eager > 0 {
+            self.eager -= 1;
+            JOIN_SEARCH_ONE_IN
+        } else {
+            SEARCH_ONE_IN
+        };
+        if self.toss(one_in) {
             let roc = (highest >> 16) as u32;
             let candidates = (0..=FORWARD_ROCS)
                 .map_while(|k| roc.checked_add(k))
@@ -560,7 +605,6 @@ impl SrtpReceiver {
         if index > held && index - held <= CONFIRM_WITHIN {
             self.window.accept(held);
             self.ahead = None;
-            self.failing = 0;
             return self.commit(index, len);
         }
         self.ahead = Some(held.max(index));
@@ -639,15 +683,15 @@ impl SrtpReceiver {
                 // Confirmed: both go into the replay list, the search ends
                 // (only now, after the replay check passed). What was
                 // confirmed may itself be a replay of old packets above a
-                // stale floor, so the first packet that then fails the
-                // estimate searches ahead at once.
+                // stale floor, so packets that then fail the estimate are
+                // searched ahead eagerly for a while.
                 if self.window.check(held).is_ok() {
                     self.window.accept(held);
                 }
                 let result = self.commit(index, buf.len());
                 self.search = None;
                 self.ahead = None;
-                self.failing = RESYNC_AFTER - 1;
+                self.eager = JOIN_EAGER_PACKETS;
                 result
             }
             held => {
@@ -658,6 +702,23 @@ impl SrtpReceiver {
                 Err(Refused::Unconfirmed)
             }
         }
+    }
+
+    /// The secret coin: true with probability 1 in `one_in` (16 or 2, so
+    /// that it divides 256 and the octet is unbiased). AES-128 under the
+    /// receiver's own random key, encrypting the count of tosses: the
+    /// input is only a counter, so nothing in an attacker's packets enters
+    /// it, and without the key its outputs cannot be predicted from the
+    /// count or from earlier outcomes (AES as a pseudorandom permutation).
+    /// An attacker can only choose how many tosses its packets use up, and
+    /// each is an independent unknown coin.
+    fn toss(&mut self, one_in: u8) -> bool {
+        let mut block = u128::from(self.tosses).to_be_bytes();
+        self.tosses += 1;
+        self.coin.encrypt_block((&mut block).into());
+        let heads = block[0] % one_in == 0;
+        block.zeroize();
+        heads
     }
 
     /// One tag check (and, on success, decryption) under `index`.
