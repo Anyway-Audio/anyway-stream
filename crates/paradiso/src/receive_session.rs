@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -24,7 +24,7 @@ use crate::net;
 use crate::proto::sdp::{RefClock, StreamInfo};
 use crate::ptp_service::PtpService;
 use crate::receiver::{CountsReader, ReceiveCounts, Receiver, ReceiverConfig, ReceiverStats};
-use crate::redescribe::{DescriptionSource, DescriptionWatch, Unreadable};
+use crate::redescribe::{DescriptionSource, DescriptionWatch, Trust, Unreadable};
 use crate::ring::RingReader;
 use crate::sleep;
 use crate::stream_clock::{SharedStreamClock, StreamClock};
@@ -146,6 +146,14 @@ impl fmt::Display for Why {
         }
     }
 }
+
+/// [`ReceiveSession::timing_now`]'s word: not retimed since the start,
+/// or retimed to PTP, or to arrival for one of the two media clock
+/// reasons a description read again can give.
+const RETIMED_NOT: u8 = 0;
+const RETIMED_PTP: u8 = 1;
+const RETIMED_SENDER: u8 = 2;
+const RETIMED_OTHER: u8 = 3;
 
 /// What a received stream is timed by.
 #[derive(Clone, Debug, PartialEq)]
@@ -442,9 +450,6 @@ fn restarts_between(before: &ReceiveCounts, after: &ReceiveCounts) -> Vec<Restar
 /// looked up in.
 pub const MAX_SOURCES: usize = 64;
 
-/// `sources` as a session keeps them: sorted, each once, so that a
-/// packet's source is found by a binary search; `None` for more than
-/// [`MAX_SOURCES`].
 /// How many addresses the `source-filter` lines of `sdp` name, at session
 /// and media level, counted with any repeats: at least as many as
 /// [`paradiso_proto::sdp::Sdp::include_sources`] would gather, counted in
@@ -466,6 +471,9 @@ pub(crate) fn source_filter_addresses(sdp: &paradiso_proto::sdp::Sdp) -> usize {
         .sum()
 }
 
+/// `sources` as a session keeps them: sorted, each once, so that a
+/// packet's source is found by a binary search; `None` for more than
+/// [`MAX_SOURCES`].
 fn source_list(mut sources: Vec<Ipv4Addr>) -> Option<Vec<Ipv4Addr>> {
     if sources.len() > MAX_SOURCES {
         return None;
@@ -540,8 +548,9 @@ struct SourceCheck {
 /// noticed is told by [`ReceiveSession::events`].
 pub struct ReceiveSession {
     timing: Timing,
-    /// What it is timed by now (see [`ReceiveSession::timing_now`]).
-    timing_now: Arc<Mutex<Timing>>,
+    /// What it is timed by now, if retimed since the start (`RETIMED_*`;
+    /// see [`ReceiveSession::timing_now`]).
+    timing_now: Arc<AtomicU8>,
     clock: Arc<dyn ClockSource>,
     media: MediaClock,
     anchor: MediaAnchor,
@@ -919,7 +928,9 @@ impl ReceiveSession {
             recovered: recovered.clone(),
             arrival: AtomicBool::new(stream_timed),
         });
-        let timing_now = Arc::new(Mutex::new(timing.clone()));
+        // Retimed since the start (see `RETIMED_*`), written by the
+        // receiving thread without a lock.
+        let timing_now = Arc::new(AtomicU8::new(RETIMED_NOT));
         // A recording has no need to be prompt, so over Wi-Fi it reads
         // well behind.
         let read_behind_frames =
@@ -987,7 +998,13 @@ impl ReceiveSession {
         let (mut reanchoring, watch) = if !watched {
             (None, None)
         } else {
-            let watch = match DescriptionWatch::start(interface, &source, stream) {
+            // Whether the PTP time can be trusted to time the stream by,
+            // judged where waiting is allowed (see `ptp_trusted`).
+            let trust: Option<Trust> = ptp_clock.clone().map(|clock| {
+                let status = status.clone();
+                Arc::new(move || ptp_trusted(Some(clock.as_ref()), status.as_deref())) as Trust
+            });
+            let watch = match DescriptionWatch::start_trusting(interface, &source, stream, trust) {
                 Ok(watch) => Some(watch),
                 Err(error) => {
                     recover(&events).push(ReceiveEvent::DescriptionFailed {
@@ -1032,6 +1049,10 @@ impl ReceiveSession {
             let running_late = running_late.clone();
             let stop = stop.clone();
             let mut recovering = stream_timed.then(|| StreamClock::new(rate, options.hold_delay));
+            // Made here, reset when it is needed again: the receiving
+            // thread does not allocate when a stream is retimed.
+            // One of the two always holds a clock.
+            let mut spare = (!stream_timed).then(|| StreamClock::new(rate, options.hold_delay));
             let destination = stream.destination;
             std::thread::Builder::new()
                 .name("rtp-receive".into())
@@ -1096,18 +1117,32 @@ impl ReceiveSession {
                                     };
                                     if arrival {
                                         recovered.publish(None);
-                                        *recovering =
-                                            Some(StreamClock::new(rate, options.hold_delay));
-                                    } else {
-                                        *recovering = None;
+                                        if recovering.is_none() {
+                                            *recovering = spare.take();
+                                        }
+                                        match recovering {
+                                            Some(clock) => clock.reset(),
+                                            None => {
+                                                *recovering =
+                                                    Some(StreamClock::new(rate, options.hold_delay))
+                                            }
+                                        }
+                                    } else if let Some(clock) = recovering.take() {
+                                        spare = Some(clock);
                                     }
                                     running_late.store(0, Ordering::Relaxed);
                                     settled.store(false, Ordering::Relaxed);
                                     clock.arrival.store(arrival, Ordering::Release);
-                                    *recover(&timing_now) = match retime {
-                                        Retime::Arrival(why) => Timing::Stream { why },
-                                        Retime::Ptp(_) => Timing::Ptp,
-                                    };
+                                    timing_now.store(
+                                        match retime {
+                                            Retime::Arrival(Why::SenderMediaClock) => {
+                                                RETIMED_SENDER
+                                            }
+                                            Retime::Arrival(_) => RETIMED_OTHER,
+                                            Retime::Ptp(_) => RETIMED_PTP,
+                                        },
+                                        Ordering::Release,
+                                    );
                                     media.offset = offset;
                                     writer.reanchor(offset);
                                 }
@@ -1123,8 +1158,9 @@ impl ReceiveSession {
                             // Its sender's announcements have their own
                             // place among those waiting (see `redescribe`).
                             if let (Some(watch), Some(sender)) = (&watch, reanchoring.sender()) {
-                                if told_sender != Some(sender) {
-                                    watch.vouch(sender);
+                                // Never waits: if the watch's thread holds
+                                // the place just now, again next pass.
+                                if told_sender != Some(sender) && watch.try_vouch(sender) {
                                     told_sender = Some(sender);
                                 }
                             }
@@ -1132,10 +1168,12 @@ impl ReceiveSession {
                                 watch.as_ref().and_then(|w| w.take())
                             {
                                 if found.is_ok() {
-                                    reanchoring.set_ptp_ready(ptp_trusted(
-                                        ptp_clock.as_deref(),
-                                        status.as_deref(),
-                                    ));
+                                    // Judged on the watch's thread as the
+                                    // description was read: the PTP
+                                    // service's status takes a lock.
+                                    reanchoring.set_ptp_ready(
+                                        watch.as_ref().is_some_and(|w| w.ptp_trusted()),
+                                    );
                                 }
                                 actions.extend(match found {
                                     Ok(found) => reanchoring.described_clocked(
@@ -1403,7 +1441,16 @@ impl ReceiveSession {
     /// the sender's own (see [`ReceiveSession::start_with`] and
     /// [`ReceiveEvent::RetimedFromPackets`]).
     pub fn timing_now(&self) -> Timing {
-        recover(&self.timing_now).clone()
+        match self.timing_now.load(Ordering::Acquire) {
+            RETIMED_PTP => Timing::Ptp,
+            RETIMED_SENDER => Timing::Stream {
+                why: Why::SenderMediaClock,
+            },
+            RETIMED_OTHER => Timing::Stream {
+                why: Why::OtherMediaClock,
+            },
+            _ => self.timing.clone(),
+        }
     }
 
     /// Whether it was timed from its own packets when the session started.

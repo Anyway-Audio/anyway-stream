@@ -1670,6 +1670,13 @@ impl Reanchoring {
         }
     }
 
+    /// The address the stream's packets are arriving from: the one
+    /// announcements are vouched by ([`Reanchoring::vouched`]); none
+    /// before the first packet.
+    pub(crate) fn sender(&self) -> Option<IpAddr> {
+        self.sender
+    }
+
     /// Whether an announcement from `from` is of the stream's own sender:
     /// the address its packets are arriving from. `Err` holds that
     /// address, none while no packet has come (nothing is accepted
@@ -1678,13 +1685,6 @@ impl Reanchoring {
     /// [`Reanchoring::described_protected`] (both through
     /// [`Reanchoring::heard_from_sender`]), and a change of the sources the group
     /// is joined for.
-    /// The address the stream's packets are arriving from: the one
-    /// announcements are vouched by ([`Reanchoring::vouched`]); none
-    /// before the first packet.
-    pub(crate) fn sender(&self) -> Option<IpAddr> {
-        self.sender
-    }
-
     pub(crate) fn vouched(&self, from: IpAddr) -> Result<(), Option<IpAddr>> {
         match self.sender {
             Some(sender) if sender == from => Ok(()),
