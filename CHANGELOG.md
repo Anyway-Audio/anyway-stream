@@ -33,6 +33,29 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   mismatched, into a stream at another rate, rather than audio at the
   wrong pitch.
 
+- `paradiso`: a serving clock now sends the Follow_Up of every two-step
+  Sync, stamped with the middle of its send however long the send took;
+  before, it withheld the Follow_Up after a send over 200 µs, which broke
+  the promise the Sync's two-step flag had made and left followers with
+  a Sync they discard. A slow send is not hidden instead: each is counted
+  in the new `ClockStatus::late_sync_stamps` (on the `paradiso` status
+  line as `serving; N slow Sync sends`) and said in the new
+  `PtpEvent::LateSyncStamps` at most every 10 s; `follow_ups_withheld`
+  and `follow_ups_withheld_beyond_run` stay, always 0.
+  `OrdinaryClock::sent_between` (the send's start and end) does this for
+  a host that sends its own messages.
+- `paradiso` and the `paradiso` command: PTP version 2.1 (IEEE
+  1588-2019) as an option, off by default. `PtpConfig::ptp_minor_version`
+  and `ClockConfig::ptp_minor_version` (and `--ptp-minor-version 1` for
+  `ptp`, `receive` and `send`) set minorVersionPTP to 1 in every PTP
+  message sent, so the header's second octet is 0x12 instead of 0x02.
+  It is not yet tried against hardware: 2008-era devices should ignore
+  those bits, but one that does not would drop every message, which is
+  why the default stays 0 (PTP 2.0). Received messages are accepted
+  whatever their minor version, as before, and any version other than 2
+  is still dropped. When following, `ClockStatus::master_minor_version`
+  gives the master's minor version from its Announce, and the status
+  line shows it after the grandmaster (`(v2.0)` or `(v2.1)`).
 - `paradiso`: the PTP follower counts a foreign master's Announces by
   `sequenceId`, so one Announce heard twice (by two paths, or replayed)
   does not qualify it. Two Announces naming the same grandmaster are

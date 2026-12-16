@@ -294,6 +294,15 @@ pub enum PtpEvent {
     /// step: whatever was timed from the old map must be timed again.
     /// [`ClockStatus::resumes`] counts these events.
     Resumed { slept_ns: i64 },
+    /// While serving, Syncs whose send took over [`LATE_SEND_NS`]: `count`
+    /// of them since this event was last sent, the slowest send taking
+    /// `slowest_send_ns`. Each still got its Follow_Up, with the departure
+    /// taken as the middle of its send, which may be off by up to half of
+    /// it; followers fold such a time into theirs. Sent at the first such
+    /// Sync, then at most once every 10 s while they go on (the
+    /// count gathers the ones between); [`ClockStatus::late_sync_stamps`]
+    /// counts every one.
+    LateSyncStamps { count: u64, slowest_send_ns: i64 },
 }
 
 /// An event, when it happened, and its number.
@@ -360,6 +369,14 @@ pub struct ClockConfig {
     /// two clocks that share an identity and start in the same nanosecond
     /// still number apart. 0 by default.
     pub sequence_seed: u64,
+    /// minorVersionPTP written in every message this clock sends: 0 (IEEE
+    /// 1588-2008, the default) or 1 (IEEE 1588-2019, header octet 1 then
+    /// 0x12). Not yet tried against hardware: a 2008-era device should
+    /// ignore these four bits (reserved in its edition), but one that
+    /// reads the whole octet as the version would drop every message.
+    /// Only the low four bits are used. Messages received are accepted
+    /// whatever their minor version, as long as versionPTP is 2.
+    pub ptp_minor_version: u8,
 }
 
 impl ClockConfig {
@@ -488,6 +505,7 @@ impl ClockConfig {
             priority2: LAST_RESORT_PRIORITY,
             utc_offset_valid,
             sequence_seed: 0,
+            ptp_minor_version: 0,
         }
     }
 
@@ -507,6 +525,7 @@ impl ClockConfig {
             priority2,
             utc_offset_valid: false,
             sequence_seed: 0,
+            ptp_minor_version: 0,
         }
     }
 
@@ -521,6 +540,7 @@ impl ClockConfig {
             priority2: LAST_RESORT_PRIORITY,
             utc_offset_valid: false,
             sequence_seed: 0,
+            ptp_minor_version: 0,
         }
     }
 
@@ -573,6 +593,23 @@ pub struct Transmit {
 /// [`ClockStatus::lesser_heard`].
 const LESSER_HEARD_NS: i64 = 6_000_000_000;
 
+/// A send call that takes longer than this leaves a Sync's departure
+/// uncertain by more than 100 µs: 200 µs. Such a Sync still gets its
+/// Follow_Up (IEEE 1588-2019 7.3.8.3: a Sync flagged two-step is followed
+/// by one), stamped with the middle of the call, and is counted
+/// ([`ClockStatus::late_sync_stamps`], [`PtpEvent::LateSyncStamps`]).
+///
+/// Why 200 µs: the departure is taken as the midpoint of the call, so a
+/// call of T can be off by up to T/2. On one Linux machine the call took 2
+/// to 3 µs (median), at worst 69 µs over 3000 calls; a stall past 200 µs
+/// is the thread being preempted or the system under load, and it can put
+/// up to half of itself into a follower's time, against the 1 to 2 ms link
+/// offsets AES67 receivers use.
+pub const LATE_SEND_NS: i64 = 200_000;
+
+/// The least time between two [`PtpEvent::LateSyncStamps`].
+const LATE_SYNC_EVENT_INTERVAL_NS: i64 = 10_000_000_000;
+
 /// A snapshot of a clock for display and for hosts; more fields may come.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
@@ -594,27 +631,20 @@ pub struct ClockStatus {
     pub generation: u64,
     /// Why this clock will not become master, or not yet, if so.
     pub not_serving: Option<NotServing>,
-    /// Syncs sent with no Follow_Up, because the send took too long for
-    /// its departure to be known (see `PtpService`). Counted by
-    /// `PtpService`; 0 from an [`OrdinaryClock`] itself. A serving host
-    /// should watch it: while it climbs, followers get fewer Syncs from
-    /// this clock. After three in a row withheld, the next is stamped if
-    /// its send took at most 1 ms (at most 500 µs off), so followers still
-    /// measure one Sync in four and do not say [`PtpEvent::NoSync`] of it;
-    /// a slower send is never stamped.
+    /// Always 0. Up to 0.1.0-beta.1 a `PtpService` sent no Follow_Up for
+    /// a Sync whose send was slow, and counted those here; every two-step
+    /// Sync now gets its Follow_Up, and slow sends are counted in
+    /// [`ClockStatus::late_sync_stamps`].
     pub follow_ups_withheld: u64,
-    /// Of [`ClockStatus::follow_ups_withheld`], those withheld after three
-    /// in a row already were (their send took over 1 ms): each one is one
-    /// more interval in which followers measure no Sync from this clock.
-    /// If every send takes over 1 ms, no Follow_Up is stamped at all:
-    /// after 8 intervals (at least 2 s) followers report no Sync
-    /// ([`PtpEvent::NoSync`]) and, where another qualified master is known,
-    /// leave this clock and bar it. The margin of 4 intervals holds only
-    /// while the fourth send takes 1 ms or less. Standard two-step
-    /// followers drop a Sync without its Follow_Up; what Dante devices do
-    /// with one is not verified.
-    /// Counted by `PtpService`; 0 from an [`OrdinaryClock`] itself.
+    /// Always 0, as [`ClockStatus::follow_ups_withheld`].
     pub follow_ups_withheld_beyond_run: u64,
+    /// Syncs this clock sent while serving whose send took over
+    /// [`LATE_SEND_NS`], as reported to [`OrdinaryClock::sent_between`]:
+    /// each got its Follow_Up all the same, with a departure that may be
+    /// off by up to half its send. A serving host should watch it (and
+    /// [`PtpEvent::LateSyncStamps`]): while it climbs, followers are given
+    /// times less exact than this clock's usual. Starts at 0.
+    pub late_sync_stamps: u64,
     /// Sleeps of the machine this clock was told of
     /// ([`PtpEvent::Resumed`]); starts at 0. From `PtpService::status`
     /// instead: the count of the process's record of sleeps
@@ -635,6 +665,10 @@ pub struct ClockStatus {
     /// A host shows it while the role is [`Role::Listening`], so that
     /// "no master" is not said of a network that has a lesser one.
     pub lesser_heard: Option<Announce>,
+    /// minorVersionPTP of the master followed, from its last Announce: 0
+    /// for IEEE 1588-2008, 1 for 1588-2019. `None` when not following, or
+    /// until a newly followed master's first Announce after it is followed.
+    pub master_minor_version: Option<u8>,
 }
 
 impl ClockStatus {
@@ -717,6 +751,13 @@ pub struct OrdinaryClock {
     next_sync: i64,
     announce_sequence: u16,
     sync_sequence: u16,
+    /// See [`ClockStatus::late_sync_stamps`].
+    late_sync_stamps: u64,
+    /// Late stamps not yet in a [`PtpEvent::LateSyncStamps`], and the
+    /// slowest of their sends.
+    late_unsaid: (u64, i64),
+    /// When the last [`PtpEvent::LateSyncStamps`] was sent.
+    late_said_at: Option<i64>,
 }
 
 /// Where this clock's Announce numbers start: from its seed time, so that
@@ -736,6 +777,17 @@ fn announce_hash(buf: &[u8]) -> u64 {
         .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
             (hash ^ byte as u64).wrapping_mul(0x0100_0000_01b3)
         })
+}
+
+/// A message as [`ptp::write`] gives it (minorVersionPTP 0), with
+/// minorVersionPTP `minor` instead: the high four bits of header octet 1,
+/// which `ptp::write` leaves 0 and `ptp::parse` does not read
+/// (IEEE 1588-2019 13.3.2.4 and 13.3.2.5; reserved in 1588-2008).
+fn with_minor_version(mut bytes: Vec<u8>, minor: u8) -> Vec<u8> {
+    if let Some(octet) = bytes.get_mut(1) {
+        *octet = (minor & 0x0f) << 4 | (*octet & 0x0f);
+    }
+    bytes
 }
 
 /// `model` with its PTP time `by_ns` later at every local time.
@@ -790,6 +842,9 @@ impl OrdinaryClock {
             next_sync: 0,
             announce_sequence: first_sequence(&own_time, config.sequence_seed),
             sync_sequence: 0,
+            late_sync_stamps: 0,
+            late_unsaid: (0, 0),
+            late_said_at: None,
         }
     }
 
@@ -882,6 +937,13 @@ impl OrdinaryClock {
         }
     }
 
+    /// [`ptp::write`], with this clock's minorVersionPTP
+    /// ([`ClockConfig::ptp_minor_version`]).
+    fn write(&self, header: &Header, message: &Message) -> Option<Vec<u8>> {
+        ptp::write(header, message)
+            .map(|bytes| with_minor_version(bytes, self.config.ptp_minor_version))
+    }
+
     /// Feeds one message from either port, with its arrival time. Returns
     /// anything to send in reply.
     pub fn handle_message(&mut self, buf: &[u8], rx_local_ns: i64) -> Vec<Transmit> {
@@ -933,7 +995,7 @@ impl OrdinaryClock {
                     receive_ns: self.own_time.ptp_ns(rx_local_ns),
                     requesting: header.source,
                 };
-                if let Some(bytes) = ptp::write(&reply, &message) {
+                if let Some(bytes) = self.write(&reply, &message) {
                     out.push(Transmit {
                         port: Port::General,
                         bytes,
@@ -1212,7 +1274,7 @@ impl OrdinaryClock {
         if let Some((bytes, sequence)) = self.follower.poll_delay_req(now_ns) {
             out.push(Transmit {
                 port: Port::Event,
-                bytes,
+                bytes: with_minor_version(bytes, self.config.ptp_minor_version),
                 report: Some(Sent::DelayReq(sequence)),
             });
         }
@@ -1231,7 +1293,7 @@ impl OrdinaryClock {
                 self.announce_sequence,
                 ANNOUNCE_LOG_INTERVAL,
             );
-            if let Some(bytes) = ptp::write(&header, &Message::Announce(self.own_announce())) {
+            if let Some(bytes) = self.write(&header, &Message::Announce(self.own_announce())) {
                 if self.announced.len() >= ANNOUNCES_REMEMBERED {
                     self.announced.pop_front();
                 }
@@ -1256,12 +1318,44 @@ impl OrdinaryClock {
                 self.sync_sequence,
                 SYNC_LOG_INTERVAL,
             );
-            if let Some(bytes) = ptp::write(&header, &Message::Sync { origin_ns: 0 }) {
+            if let Some(bytes) = self.write(&header, &Message::Sync { origin_ns: 0 }) {
                 out.push(Transmit {
                     port: Port::Event,
                     bytes,
                     report: Some(Sent::Sync(self.sync_sequence)),
                 });
+            }
+        }
+        out
+    }
+
+    /// Reports a message's send, by the local times just before and just
+    /// after the call that sent it, and returns anything that must follow
+    /// it: as [`OrdinaryClock::sent`], with the departure taken as the
+    /// middle of the two. A Sync's Follow_Up is returned however long the
+    /// send took; one that took over [`LATE_SEND_NS`] is counted
+    /// ([`ClockStatus::late_sync_stamps`]) and said
+    /// ([`PtpEvent::LateSyncStamps`]). This is what `PtpService` calls.
+    pub fn sent_between(&mut self, what: Sent, before_ns: i64, after_ns: i64) -> Vec<Transmit> {
+        let took_ns = after_ns.saturating_sub(before_ns);
+        let out = self.sent(what, before_ns.saturating_add(took_ns / 2));
+        if let (Sent::Sync(_), false, true) = (what, out.is_empty(), took_ns > LATE_SEND_NS) {
+            self.late_sync_stamps += 1;
+            let (count, slowest) = self.late_unsaid;
+            self.late_unsaid = (count + 1, slowest.max(took_ns));
+            let due = self
+                .late_said_at
+                .is_none_or(|at| after_ns.saturating_sub(at) >= LATE_SYNC_EVENT_INTERVAL_NS);
+            if due {
+                let (count, slowest_send_ns) = std::mem::take(&mut self.late_unsaid);
+                self.late_said_at = Some(after_ns);
+                self.push(
+                    after_ns,
+                    PtpEvent::LateSyncStamps {
+                        count,
+                        slowest_send_ns,
+                    },
+                );
             }
         }
         out
@@ -1282,7 +1376,7 @@ impl OrdinaryClock {
                 let message = Message::FollowUp {
                     precise_origin_ns: self.own_time.ptp_ns(tx_local_ns),
                 };
-                ptp::write(&header, &message)
+                self.write(&header, &message)
                     .map(|bytes| Transmit {
                         port: Port::General,
                         bytes,
@@ -1319,10 +1413,15 @@ impl OrdinaryClock {
             generation: self.generation,
             follow_ups_withheld: 0,
             follow_ups_withheld_beyond_run: 0,
+            late_sync_stamps: self.late_sync_stamps,
             resumes: self.resumes,
             stale_discarded: 0,
             no_sync: self.no_sync,
             lesser_heard: self.lesser_heard.map(|(announce, _)| announce),
+            master_minor_version: match self.role {
+                Role::Follower => self.follower.master_minor_version(),
+                _ => None,
+            },
             not_serving: if self.clash {
                 Some(NotServing::IdentityClash)
             } else if !self.config.master_capable {
@@ -1399,6 +1498,8 @@ mod tests {
         /// Clocks whose Syncs and Follow_Ups reach no one; their other
         /// messages go as usual.
         no_sync: Vec<usize>,
+        /// Every message delivered, as sent.
+        sent: Vec<Vec<u8>>,
     }
 
     impl Network {
@@ -1417,6 +1518,7 @@ mod tests {
                 together: false,
                 blocked: Vec::new(),
                 no_sync: Vec::new(),
+                sent: Vec::new(),
             }
         }
 
@@ -1452,6 +1554,7 @@ mod tests {
                 {
                     continue;
                 }
+                self.sent.push(transmit.bytes.clone());
                 if let Some(report) = transmit.report {
                     for follow in self.clocks[from].sent(report, self.now) {
                         queue.push((from, follow));
@@ -3580,6 +3683,229 @@ mod tests {
                 network.clocks[1].status().follower.grandmaster,
                 Some(identity(3).clock)
             );
+        }
+    }
+
+    /// A Sync whose send was slow: its Follow_Up still goes, counted.
+    mod slow_sends {
+        use super::*;
+
+        const S: i64 = 1_000_000_000;
+
+        /// A clock serving its own time, 1000 s at local time 0, and the
+        /// number of the Sync it sends at `LISTEN_NS`.
+        fn serving() -> (OrdinaryClock, u16) {
+            let mut clock =
+                OrdinaryClock::new(config(1, true, 128), ClockModel::fixed(0, 1_000 * S));
+            assert!(clock.poll(0).is_empty());
+            let due = clock.poll(LISTEN_NS);
+            let Some(Sent::Sync(sequence)) = due[1].report else {
+                panic!("expected a Sync to report")
+            };
+            (clock, sequence)
+        }
+
+        /// The Follow_Up's number and time, from what `sent_between` gave.
+        fn follow_up(out: &[Transmit]) -> (u16, i64) {
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].port, Port::General);
+            let (header, message) = ptp::parse(&out[0].bytes).unwrap();
+            let Message::FollowUp { precise_origin_ns } = message else {
+                panic!("expected a Follow_Up, got {message:?}")
+            };
+            (header.sequence_id, precise_origin_ns)
+        }
+
+        fn late_events(clock: &OrdinaryClock) -> Vec<PtpEvent> {
+            clock
+                .events(&mut 0)
+                .into_iter()
+                .map(|timed| timed.event)
+                .filter(|event| matches!(event, PtpEvent::LateSyncStamps { .. }))
+                .collect()
+        }
+
+        #[test]
+        fn a_slow_sync_send_still_gets_its_follow_up_with_the_software_time() {
+            let (mut clock, sequence) = serving();
+            // Sent 5 ms slowly: the departure is taken as the middle of
+            // the send, as for any other.
+            let before = LISTEN_NS + 1_000;
+            let out = clock.sent_between(Sent::Sync(sequence), before, before + 5_000_000);
+            assert_eq!(follow_up(&out), (sequence, 1_000 * S + before + 2_500_000));
+            let status = clock.status();
+            assert_eq!(status.late_sync_stamps, 1);
+            assert_eq!(status.follow_ups_withheld, 0);
+            assert_eq!(
+                late_events(&clock),
+                [PtpEvent::LateSyncStamps {
+                    count: 1,
+                    slowest_send_ns: 5_000_000
+                }]
+            );
+        }
+
+        #[test]
+        fn a_send_within_the_bound_is_not_counted() {
+            let (mut clock, sequence) = serving();
+            let before = LISTEN_NS;
+            let out = clock.sent_between(Sent::Sync(sequence), before, before + LATE_SEND_NS);
+            assert_eq!(
+                follow_up(&out),
+                (sequence, 1_000 * S + before + LATE_SEND_NS / 2)
+            );
+            assert_eq!(clock.status().late_sync_stamps, 0);
+            assert!(late_events(&clock).is_empty());
+        }
+
+        #[test]
+        fn every_slow_send_is_counted_and_said_at_most_every_ten_seconds() {
+            let (mut clock, mut sequence) = serving();
+            let mut now = LISTEN_NS;
+            let slow = |clock: &mut OrdinaryClock, now: i64, sequence: u16, took: i64| {
+                let out = clock.sent_between(Sent::Sync(sequence), now, now + took);
+                assert_eq!(follow_up(&out).0, sequence);
+            };
+            slow(&mut clock, now, sequence, 300_000);
+            // Ten more in the next 10 s (less a tick): counted, not said.
+            for took in [
+                400_000, 2_000_000, 300_000, 300_000, 300_000, 300_000, 300_000, 300_000, 300_000,
+                300_000,
+            ] {
+                now += SYNC_INTERVAL_NS;
+                let due = clock.poll(now);
+                if let Some(Sent::Sync(next)) = due.iter().find_map(|t| t.report) {
+                    sequence = next;
+                }
+                slow(&mut clock, now, sequence, took);
+            }
+            assert_eq!(clock.status().late_sync_stamps, 11);
+            assert_eq!(late_events(&clock).len(), 1);
+            // The next, 11 s after the first said: it and the ten before
+            // it, and the slowest of them.
+            now = LISTEN_NS + 11 * S;
+            let due = clock.poll(now);
+            if let Some(Sent::Sync(next)) = due.iter().find_map(|t| t.report) {
+                sequence = next;
+            }
+            slow(&mut clock, now, sequence, 250_000);
+            assert_eq!(clock.status().late_sync_stamps, 12);
+            assert_eq!(
+                late_events(&clock)[1],
+                PtpEvent::LateSyncStamps {
+                    count: 11,
+                    slowest_send_ns: 2_000_000
+                }
+            );
+        }
+
+        #[test]
+        fn a_slow_delay_req_send_is_reported_and_not_counted() {
+            let mut clock = OrdinaryClock::new(config(2, false, 128), ClockModel::fixed(0, 0));
+            assert!(clock
+                .sent_between(Sent::DelayReq(1), S, S + 5_000_000)
+                .is_empty());
+            assert_eq!(clock.status().late_sync_stamps, 0);
+        }
+    }
+
+    /// minorVersionPTP: what is written, and what is accepted.
+    mod minor_version {
+        use super::*;
+
+        const S: i64 = 1_000_000_000;
+
+        /// A master (priority1 100) and a follow-only clock, writing
+        /// minorVersionPTP `master_minor` and `follower_minor`.
+        fn pair(master_minor: u8, follower_minor: u8) -> Network {
+            let mut master = config(1, true, 100);
+            master.ptp_minor_version = master_minor;
+            let mut follower = config(2, false, 128);
+            follower.ptp_minor_version = follower_minor;
+            Network::new(vec![
+                OrdinaryClock::new(master, ClockModel::fixed(0, 1_000 * S)),
+                OrdinaryClock::new(follower, ClockModel::fixed(0, 0)),
+            ])
+        }
+
+        #[test]
+        fn every_message_sent_carries_the_minor_version_configured() {
+            // Octet 1: minorVersionPTP in the high four bits, versionPTP
+            // (2) in the low four.
+            for (minor, octet) in [(0, 0x02), (1, 0x12)] {
+                let mut network = pair(minor, minor);
+                network.run(10.0);
+                assert_eq!(network.role(1), Role::Follower);
+                assert!(network.clocks[1].status().locked(), "minor {minor}");
+                let types: std::collections::BTreeSet<u8> =
+                    network.sent.iter().map(|bytes| bytes[0] & 0x0f).collect();
+                assert_eq!(
+                    types,
+                    [
+                        ptp::SYNC,
+                        ptp::DELAY_REQ,
+                        ptp::FOLLOW_UP,
+                        ptp::DELAY_RESP,
+                        ptp::ANNOUNCE
+                    ]
+                    .into(),
+                );
+                for bytes in &network.sent {
+                    assert_eq!(bytes[1], octet, "type {:#x}", bytes[0] & 0x0f);
+                }
+            }
+        }
+
+        #[test]
+        fn the_default_is_ieee_1588_2008() {
+            let identity = identity(1);
+            for config in [
+                ClockConfig::last_resort(0, identity, false),
+                ClockConfig::preferred(0, identity, 100, 128),
+                ClockConfig::follow_only(0, identity),
+            ] {
+                assert_eq!(config.ptp_minor_version, 0);
+            }
+        }
+
+        #[test]
+        fn clocks_of_either_minor_version_follow_each_other() {
+            for (master, follower) in [(1, 0), (0, 1)] {
+                let mut network = pair(master, follower);
+                network.run(10.0);
+                let status = network.clocks[1].status();
+                assert_eq!(status.role, Role::Follower);
+                assert!(status.locked(), "master {master}, follower {follower}");
+                assert_eq!(status.master_minor_version, Some(master));
+            }
+        }
+
+        #[test]
+        fn any_minor_version_of_ptp_2_is_accepted_and_other_versions_are_not() {
+            // As a first master heard is followed on its first Announce.
+            for (octet, followed) in [
+                (0x02, true),
+                (0x12, true),
+                (0x22, true),
+                (0xf2, true),
+                (0x01, false),
+                (0x11, false),
+                (0x03, false),
+                (0x13, false),
+            ] {
+                let mut clock = OrdinaryClock::new(config(2, false, 128), ClockModel::fixed(0, 0));
+                let mut bytes = foreign_announce(9, 100, 1);
+                bytes[1] = octet;
+                clock.handle_message(&bytes, S);
+                let status = clock.status();
+                assert_eq!(
+                    status.role == Role::Follower,
+                    followed,
+                    "octet 1 = {octet:#04x}"
+                );
+                let minor = followed.then_some(octet >> 4);
+                assert_eq!(status.master_minor_version, minor, "{octet:#04x}");
+            }
         }
     }
 }
