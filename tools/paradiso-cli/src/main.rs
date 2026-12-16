@@ -20,7 +20,7 @@ mod wav;
 use std::error::Error;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -59,6 +59,8 @@ const CARD_RESYNC_NS: i64 = 100_000_000;
 static STOP: AtomicBool = AtomicBool::new(false);
 /// Set from `--no-serve` once, before any PTP service starts.
 static NO_SERVE: AtomicBool = AtomicBool::new(false);
+/// Set from `--ptp-minor-version` once, before any PTP service starts.
+static PTP_MINOR_VERSION: AtomicU8 = AtomicU8::new(0);
 
 fn stopped() -> bool {
     STOP.load(Ordering::Relaxed)
@@ -87,6 +89,13 @@ struct Cli {
     /// devices default to 128, so the default here yields to any of them
     #[arg(long, global = true, default_value_t = 254)]
     priority1: u8,
+    /// PTP minor version written in every PTP message sent (for `ptp`,
+    /// `receive` and `send`): 0 is IEEE 1588-2008, which devices of that
+    /// era expect; 1 is IEEE 1588-2019 (PTP 2.1), untested against
+    /// hardware. Messages of either are accepted whatever this is
+    #[arg(long, global = true, default_value_t = 0, value_name = "0|1",
+          value_parser = clap::value_parser!(u8).range(0..=1))]
+    ptp_minor_version: u8,
     /// This machine's PTP clock identity, as eight hex bytes
     /// (02-00-00-FF-FE-00-00-01). By default it comes from the network
     /// card when --grandmaster is given, so it is the same on every run
@@ -340,7 +349,16 @@ fn run(cli: Cli) -> Result<()> {
                 .into(),
         );
     }
+    if cli.ptp_minor_version != 0 && matches!(cli.command, Command::Card { .. }) {
+        return Err(
+            "--ptp-minor-version is for `ptp`, `receive` and `send`. `card` does not \
+                    take it: its PTP is started by its own session, which writes \
+                    IEEE 1588-2008 (minor version 0)"
+                .into(),
+        );
+    }
     NO_SERVE.store(cli.no_serve, Ordering::Relaxed);
+    PTP_MINOR_VERSION.store(cli.ptp_minor_version, Ordering::Relaxed);
     let lookup = match (cli.dns_domain, cli.dns_server) {
         (Some(domain), server) => {
             let server = match server {
@@ -506,6 +524,10 @@ fn ptp_line(status: &ClockStatus) -> String {
         .grandmaster()
         .map(|g| g.to_string())
         .unwrap_or_default();
+    // The followed master's PTP version, from its Announce, when known.
+    let version = status
+        .master_minor_version
+        .map(|minor| format!("v2.{minor}"));
     match (status.role, follower.state) {
         (Role::Master, _) => format!("PTP grandmaster (this machine) {grandmaster}"),
         (Role::Listening, _) => match status.lesser_heard {
@@ -523,24 +545,27 @@ fn ptp_line(status: &ClockStatus) -> String {
             None => "PTP no master".to_string(),
         },
         (Role::Follower, LockState::Locked) => format!(
-            "PTP locked {grandmaster}  delay {:.1} µs  jitter {:.1} µs  drift {:+.2} ppm",
+            "PTP locked {grandmaster}{}  delay {:.1} µs  jitter {:.1} µs  drift {:+.2} ppm",
+            version.map(|v| format!(" ({v})")).unwrap_or_default(),
             follower.path_delay_ns.unwrap_or(0) as f64 / 1e3,
             follower.jitter_ns / 1e3,
             follower.drift_ppm,
         ),
         (Role::Follower, _) => {
-            format!(
-                "PTP locking to {grandmaster} ({} syncs)",
-                follower.sync_count
-            )
+            let syncs = follower.sync_count;
+            match version {
+                Some(v) => format!("PTP locking to {grandmaster} ({v}, {syncs} syncs)"),
+                None => format!("PTP locking to {grandmaster} ({syncs} syncs)"),
+            }
         }
     }
 }
 
 /// How the flags ask this machine to take part in PTP: preferred with
 /// --grandmaster, never serving with --no-serve, and otherwise serving
-/// when it hears no master, on a wired link.
-fn ptp_config(options: PtpOptions, no_serve: bool) -> PtpConfig {
+/// when it hears no master, on a wired link; writing minorVersionPTP
+/// `minor_version`.
+fn ptp_config(options: PtpOptions, no_serve: bool, minor_version: u8) -> PtpConfig {
     let mut config = if options.grandmaster {
         PtpConfig::prefer(options.domain, options.priority1)
     } else if no_serve {
@@ -549,6 +574,7 @@ fn ptp_config(options: PtpOptions, no_serve: bool) -> PtpConfig {
         PtpConfig::serve_if_alone(options.domain)
     };
     config.identity = options.identity;
+    config.ptp_minor_version = minor_version;
     config
 }
 
@@ -556,7 +582,11 @@ fn ptp_config(options: PtpOptions, no_serve: bool) -> PtpConfig {
 fn start_ptp(interface: Ipv4Addr, options: PtpOptions) -> std::io::Result<PtpService> {
     let ptp = PtpService::start_with(
         interface,
-        ptp_config(options, NO_SERVE.load(Ordering::Relaxed)),
+        ptp_config(
+            options,
+            NO_SERVE.load(Ordering::Relaxed),
+            PTP_MINOR_VERSION.load(Ordering::Relaxed),
+        ),
     )?;
     if ptp.identity_is_for_this_run_only() {
         eprintln!(
@@ -594,6 +624,9 @@ fn why_not_serving(why: NotServing, link: LinkKind) -> &'static str {
 /// serve, and why.
 fn ptp_serve_line(status: &ClockStatus, link: LinkKind) -> String {
     let serving = match (status.serving(), status.role, status.not_serving) {
+        (true, ..) if status.late_sync_stamps > 0 => {
+            format!("serving; {} slow Sync sends", status.late_sync_stamps)
+        }
         (true, ..) => "serving".to_string(),
         (_, Role::Follower, None) => "following; serves if the master goes".to_string(),
         (_, Role::Follower, Some(why)) => {
@@ -1205,6 +1238,15 @@ impl PtpNarration {
                 self.serving = false;
                 format!("PTP: not serving: {}", why_not_serving(why, link))
             }
+            PtpEvent::LateSyncStamps {
+                count,
+                slowest_send_ns,
+            } => format!(
+                "PTP: {count} Sync{} sent slowly (up to {}); their Follow_Ups went, their \
+                 times less exact",
+                if count == 1 { "" } else { "s" },
+                time_words(slowest_send_ns.unsigned_abs())
+            ),
             PtpEvent::Resumed { slept_ns } => {
                 let then = if self.serving {
                     "stopped serving, listening again"
@@ -2281,6 +2323,38 @@ mod tests {
     use paradiso::ptp_service::Serve;
 
     #[test]
+    fn slow_sync_sends_are_said() {
+        use paradiso::ordinary_clock::{ClockConfig, OrdinaryClock};
+        use paradiso::proto::ptp::PortIdentity;
+        let own = PortIdentity {
+            clock: ClockIdentity([2, 0, 0, 0xff, 0xfe, 0, 0, 1]),
+            port: 1,
+        };
+        let clock = OrdinaryClock::new(
+            ClockConfig::last_resort(0, own, false),
+            paradiso::clock::ClockModel::fixed(0, 0),
+        );
+        let mut status = clock.status();
+        status.role = Role::Master;
+        assert!(ptp_serve_line(&status, LinkKind::Wired).ends_with("(serving)"));
+        status.late_sync_stamps = 3;
+        let line = ptp_serve_line(&status, LinkKind::Wired);
+        assert!(line.ends_with("(serving; 3 slow Sync sends)"), "{line}");
+        let event = PtpEvent::LateSyncStamps {
+            count: 2,
+            slowest_send_ns: 1_500_000,
+        };
+        assert_eq!(
+            PtpNarration::default().event(&event, LinkKind::Wired),
+            Some(
+                "PTP: 2 Syncs sent slowly (up to 1.500 ms); their Follow_Ups went, \
+                 their times less exact"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
     fn a_listening_clock_says_what_lesser_clock_it_hears() {
         use paradiso::ordinary_clock::{ClockConfig, OrdinaryClock};
         use paradiso::proto::ptp::{ClockIdentity, PortIdentity};
@@ -2581,17 +2655,68 @@ mod tests {
     fn the_flags_choose_how_this_machine_serves() {
         let mut options = PtpOptions::follow(3);
         options.identity = Some(ClockIdentity([7; 8]));
-        let by_default = ptp_config(options, false);
+        let by_default = ptp_config(options, false, 0);
         assert_eq!(by_default.serve, Serve::IfAlone);
         assert_eq!(by_default.domain, 3);
         assert_eq!(by_default.identity, Some(ClockIdentity([7; 8])));
-        assert_eq!(ptp_config(options, true).serve, Serve::Never);
+        assert_eq!(ptp_config(options, true, 0).serve, Serve::Never);
         options.grandmaster = true;
         options.priority1 = 100;
         assert_eq!(
-            ptp_config(options, false).serve,
+            ptp_config(options, false, 0).serve,
             Serve::Prefer { priority1: 100 }
         );
+    }
+
+    #[test]
+    fn the_ptp_minor_version_is_0_unless_asked() {
+        let parsed = |args: &[&str]| {
+            Cli::try_parse_from([&["paradiso"], args].concat()).map(|cli| cli.ptp_minor_version)
+        };
+        assert_eq!(parsed(&["ptp"]).unwrap(), 0);
+        assert_eq!(parsed(&["ptp", "--ptp-minor-version", "1"]).unwrap(), 1);
+        assert_eq!(
+            parsed(&["--ptp-minor-version", "1", "receive", "x"]).unwrap(),
+            1
+        );
+        assert!(parsed(&["ptp", "--ptp-minor-version", "2"]).is_err());
+        let options = PtpOptions::follow(0);
+        assert_eq!(ptp_config(options, false, 0).ptp_minor_version, 0);
+        assert_eq!(ptp_config(options, true, 1).ptp_minor_version, 1);
+    }
+
+    #[test]
+    fn a_followed_masters_ptp_version_is_shown_once() {
+        use paradiso::ordinary_clock::{ClockConfig, OrdinaryClock};
+        use paradiso::proto::ptp::PortIdentity;
+        let own = PortIdentity {
+            clock: ClockIdentity([2, 0, 0, 0xff, 0xfe, 0, 0, 1]),
+            port: 1,
+        };
+        let clock = OrdinaryClock::new(
+            ClockConfig::follow_only(0, own),
+            paradiso::clock::ClockModel::fixed(0, 0),
+        );
+        let mut status = clock.status();
+        status.role = Role::Follower;
+        status.follower.state = LockState::Locking;
+        status.follower.grandmaster = Some(ClockIdentity([2, 0, 0, 0xff, 0xfe, 0, 0, 9]));
+        status.master_minor_version = Some(1);
+        assert_eq!(
+            ptp_line(&status),
+            "PTP locking to 02-00-00-FF-FE-00-00-09 (v2.1, 0 syncs)"
+        );
+        status.follower.state = LockState::Locked;
+        status.master_minor_version = Some(0);
+        let line = ptp_line(&status);
+        assert!(
+            line.starts_with("PTP locked 02-00-00-FF-FE-00-00-09 (v2.0)  delay"),
+            "{line}"
+        );
+        assert_eq!(line.matches("v2.").count(), 1, "{line}");
+        // Not known (no Announce read yet): nothing said.
+        status.master_minor_version = None;
+        assert!(!ptp_line(&status).contains("v2."));
     }
 
     #[test]
