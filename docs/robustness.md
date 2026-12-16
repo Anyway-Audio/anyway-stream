@@ -53,7 +53,7 @@ allocator), and is stated per message in `paradiso-dns`'s README for DNS.
 | PTP masters barred for sending no Sync | 16, remembered 10 min after a bar ends; 10 s, doubling on a repeat, at most 60 s | the bar ending (or ended) soonest gives way | rarely more than one |
 | Late Sync stamps said | one `PtpEvent::LateSyncStamps` per 10 s at most | the ones between are counted into the next; `ClockStatus::late_sync_stamps` counts every one | a loaded machine would otherwise say it 8 times a second |
 | PTP signs of an identity twin | 2 (`CLASH_EVIDENCE`) | oldest dropped | only "two within 4 s" is asked |
-| PTP Sync samples, delays, gaps | 256 (and 16 s), 16, 4 | oldest dropped | the fit's window |
+| PTP Sync samples, delays, gaps | 2048 (and 16 s: 16 s of Syncs at 128 a second, ST 2059-2's fastest), 16, 4 | oldest dropped | the fit's window |
 | PTP events kept | 64 | oldest dropped, gap shown in the sequence | readers poll often |
 | RTP sequence numbers remembered | 1024 | overwritten | duplicate or late |
 | Bench control line | 4096 bytes, 96 fields, 400-byte texts | line refused | stated in `wire.rs` |
