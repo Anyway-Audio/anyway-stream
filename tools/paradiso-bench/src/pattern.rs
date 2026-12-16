@@ -256,11 +256,20 @@ impl Verifier {
         (0..self.channels).all(|c| self.held[c as usize] == value(self.seed, c, at))
     }
 
-    /// Whether every channel holds this position's audio of some channel,
-    /// and not all of them their own.
+    /// Whether the channels hold this position's audio exchanged among
+    /// themselves: the values held are the values due, as a set, yet not
+    /// each in its own channel. One channel differing, even to another
+    /// channel's value, is not a swap: the other would be left unmatched.
     fn is_swap(&self, index: u32) -> bool {
-        (0..self.channels as usize)
-            .all(|c| (0..self.channels).any(|from| self.held[c] == value(self.seed, from, index)))
+        let mut held = self.held.clone();
+        let mut due = self.expected.clone();
+        debug_assert!(due
+            .iter()
+            .enumerate()
+            .all(|(c, v)| *v == value(self.seed, c as u16, index)));
+        held.sort_unstable();
+        due.sort_unstable();
+        held == due
     }
 }
 
@@ -523,6 +532,21 @@ mod tests {
         assert_eq!(w.unaccounted, 0);
         assert_eq!((w.gaps, w.longest_gap), (1, 48));
         assert_eq!(w.gaps_at, vec![(START.wrapping_add(480), 48)]);
+    }
+
+    #[test]
+    fn one_channel_taking_anothers_value_is_corruption_not_a_swap() {
+        // Frame 50: channel 1 holds channel 0's value, channel 0 its own.
+        let mut verifier = Verifier::new(SEED, 2);
+        let mut samples = [0f32; 2];
+        for n in 0..100u32 {
+            let index = START.wrapping_add(n);
+            samples[0] = to_f32(value(SEED, 0, index));
+            samples[1] = to_f32(value(SEED, if n == 50 { 0 } else { 1 }, index));
+            verifier.frame(index, &samples, true);
+        }
+        let tally = verifier.tally();
+        assert_eq!((tally.wrong, tally.swapped, tally.corrupt), (1, 0, 1));
     }
 
     #[test]
