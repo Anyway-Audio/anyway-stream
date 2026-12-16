@@ -7,6 +7,10 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ## Unreleased
 
+### Added
+
+- `fuzz/`: a `cargo fuzz` target for each parser of network input (RTP, SDP, SAP, PTP, RTSP, DNS), with a seed corpus and a CI job that runs each for 60 s. No crate's API changed.
+
 ### Fixes
 
 - A protected (encrypted) stream is no longer taken for plain audio.

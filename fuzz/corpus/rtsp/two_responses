@@ -1,0 +1,10 @@
+RTSP/1.0 200 OK
+CSeq: 3
+content-type: application/sdp
+Content-Length: 9
+
+v=0
+s=x
+RTSP/1.0 404 Not Found
+CSeq: 4
+
