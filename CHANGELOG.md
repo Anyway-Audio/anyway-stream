@@ -36,22 +36,44 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   take one, and `paradiso send --dest` too. Such a stream is not announced
   over SAP, and its description has no time to live on the `c=` line
   (RFC 4566 clause 5.7 gives one to multicast addresses only). Multicast
-  descriptions are unchanged, byte for byte. `SendError::NotMulticast` now
-  means an address no stream is sent to (0.0.0.0, 240.0.0.0/4 and
-  255.255.255.255), and says so. Tested on loopback only.
+  descriptions are unchanged, byte for byte. A change to an existing
+  variant (it is in `paradiso` 0.1.0-beta.1, which is not frozen):
+  `SendError::NotMulticast` no longer refuses every unicast address; it
+  now means an address no stream is sent to (0.0.0.0/8, 240.0.0.0/4 with
+  255.255.255.255, and the subnet broadcast address of the interface the
+  leg leaves by), and says so. A unicast leg's socket is bound to the
+  leg's own address (which fixes the packets' source address) and held to
+  that address's interface (`IP_UNICAST_IF` on Linux and Windows,
+  `IP_BOUND_IF` on macOS; no privilege needed), so two unicast legs leave
+  by their own interfaces whatever the routes say; when the system routes
+  both legs' destinations by one interface, or a leg cannot be held, the
+  new `SendSession::warnings` says so at open (and `paradiso send` prints
+  it). One leg to a multicast group and the other to a unicast address is
+  refused with the new `SendError::MixedLegs`, as SAP could announce one
+  leg only. Tested on loopback only: the source address of each leg's
+  packets and the option set on each socket; that each leg leaves by its
+  own card on a machine with two is not verified on hardware.
 - `paradiso`: `SendSession::description` gives the stream's description
   as announced (or, for a unicast stream, as it would be), so that a host
   can give it another way (ST 2110-10 clause 8.1). `paradiso send
   --sdp-out FILE` (`-` for standard output) writes it at the start and at
-  each new version.
+  each new version. A file is replaced whole: written beside it (0644 on
+  Unix) and renamed over it, so a reader never sees part of one. New
+  versions are written by a thread of their own; the sending thread only
+  copies the text into room made beforehand, without waiting or
+  allocating. With `--sdp-out -` standard output carries the description
+  only, and the status lines go to standard error.
 - `paradiso`: a stream that rejoins the present after its sending thread
   stalled (over 100 ms) now skips its RTP sequence numbers as far as its
-  timestamps, by the packets not sent (up to half the sequence space), so
-  sequence and timestamp keep regular steps (ST 2110-10 clause 7.7.1) and
-  a receiver counts those packets lost. Before, the sequence went on by
-  one and the timestamps jumped, which a receiver took for a sender
-  restart. New `sender::Packetizer::skip`. A clock stepped back still
-  jumps the timestamps back with the sequence going on.
+  timestamps, by the packets not sent (modulo 2^16, at any length of
+  stall), so sequence and timestamp keep regular steps (ST 2110-10 clause
+  7.7.1). Receivers (Paradiso's and others') will report such a sender
+  stall as packet loss: the packets were never sent. Before, the sequence
+  went on by one and the timestamps jumped, which a receiver took for a
+  sender restart. New `sender::Packetizer::skip`, and
+  `SendSession::stalled_packets`, the packets skipped so (shown by
+  `paradiso send` in its status line and at the end). A clock stepped back
+  still jumps the timestamps back with the sequence going on.
 - `paradiso` (additions only): a stream can be sent on two legs, as SMPTE
   ST 2022-7 describes (clause 6). New `SendConfig::secondary`, an
   `Option<send_session::SecondaryLeg>` (`SecondaryLeg::new(interface)`,

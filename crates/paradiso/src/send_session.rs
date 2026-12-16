@@ -425,8 +425,9 @@ impl SendConfig {
 pub enum SendError {
     Channels,
     /// An address no stream is sent to: neither a multicast group nor a
-    /// unicast address (0.0.0.0, 255.255.255.255, 240.0.0.0/4). The name
-    /// is from when only multicast was sent.
+    /// unicast address (0.0.0.0/8, 240.0.0.0/4 with 255.255.255.255, or
+    /// the subnet broadcast address of the interface it would leave by).
+    /// The name is from when only multicast was sent.
     NotMulticast(Ipv4Addr),
     /// The destination is in 224.0.0.0/24 or 224.0.1.0/24, the multicast
     /// control blocks, which a media sender must not send to (ST 2110-10
@@ -455,6 +456,10 @@ pub enum SendError {
     /// source address and the destination group (whatever the ports),
     /// which ST 2110-10 clause 8.5 bars.
     Legs(DupError),
+    /// One leg of a stream sent twice to a multicast group and the other
+    /// to a unicast address: refused, as such a stream could be announced
+    /// (SAP) on one leg only.
+    MixedLegs,
 }
 
 impl fmt::Display for SendError {
@@ -486,6 +491,11 @@ impl fmt::Display for SendError {
                  give the second leg another group or another interface (another port is not \
                  enough); copies alike in both source and destination address are barred by \
                  ST 2110-10 clause 8.5",
+            ),
+            SendError::MixedLegs => f.write_str(
+                "one leg is sent to a multicast group and the other to a unicast address: send \
+                 both to groups or both to unicast addresses (a unicast stream is not announced \
+                 by SAP, so a mixed stream could be announced on one leg only)",
             ),
             SendError::Legs(error) => {
                 write!(f, "the two legs cannot be one duplicated stream: {error}")
@@ -929,6 +939,44 @@ fn open_sockets(
     Ok((sap_socket, socket, warning))
 }
 
+/// Holds a socket sending to the unicast address `to` to the interface
+/// that has `interface`, so that each leg of a stream sent twice leaves by
+/// its own interface whatever the routes say (a socket bound to an
+/// address fixes the packets' source address, not the interface they
+/// leave by). Multicast leaves by the interface set on the socket
+/// already. `None` when held or multicast; otherwise why not, in words.
+fn hold_to_interface(socket: &UdpSocket, interface: Ipv4Addr, to: Ipv4Addr) -> Option<String> {
+    if to.is_multicast() {
+        return None;
+    }
+    let why = match net::interface_index(interface) {
+        Some(index) => net::hold_unicast_to_interface(socket, index)
+            .err()?
+            .to_string(),
+        None => "no interface has the address".to_string(),
+    };
+    Some(format!(
+        "datagrams from {interface} to {to} are not held to that address's interface ({why}): \
+         they leave by whichever interface the system's route to {to} takes"
+    ))
+}
+
+/// A warning when the system routes the two unicast destinations `first`
+/// and `second` by one interface: each leg is held to its own (see
+/// `hold_to_interface`), but the routes say the networks are not apart,
+/// so the path separation two legs are for may not be there.
+fn same_route_warning(first: Ipv4Addr, second: Ipv4Addr) -> Option<String> {
+    let index = |to| net::route_source(to).and_then(net::interface_index);
+    let (a, b) = (index(first)?, index(second)?);
+    (a == b).then(|| {
+        format!(
+            "the system routes both legs' destinations ({first} and {second}) by one \
+             interface: each leg is held to its own interface, but check that the two \
+             networks are really apart"
+        )
+    })
+}
+
 /// The error a send from an interface that is gone gives, for a test.
 #[cfg(unix)]
 const NETWORK_DOWN: i32 = libc::ENETDOWN;
@@ -1006,8 +1054,9 @@ impl LegOut {
         to: SocketAddrV4,
         ttl: u32,
         nonblocking: bool,
-    ) -> io::Result<(LegOut, Option<String>)> {
+    ) -> io::Result<(LegOut, Option<String>, Option<String>)> {
         let (sap_socket, socket, warning) = open_sockets(interface, ttl, nonblocking)?;
+        let held = hold_to_interface(&socket, interface, *to.ip());
         let leg = LegOut {
             interface,
             socket,
@@ -1031,7 +1080,7 @@ impl LegOut {
             fail_sends_for_test: 0,
             fail_error_for_test: NETWORK_DOWN,
         };
-        Ok((leg, warning))
+        Ok((leg, warning, held))
     }
 
     /// Hands `packet` to the network: one `sendto`, or a failure a test
@@ -1149,6 +1198,8 @@ impl LegOut {
         match opened {
             Ok((sap_socket, socket, warning)) => {
                 *reopening.dscp_warning = reopening.dscp_warning.take().or(warning);
+                // Said at open, if it failed then; it would fail alike now.
+                let _ = hold_to_interface(&socket, self.interface, *self.to.ip());
                 // The old ones are closed here.
                 self.sap_socket = sap_socket;
                 self.socket = socket;
@@ -1205,6 +1256,10 @@ pub struct SendSession {
     /// 1 but in tests (see [SendSession::set_time_scale_for_tests]).
     time_scale: i64,
     announced: u64,
+    /// See [`SendSession::stalled_packets`].
+    stalled_packets: u64,
+    /// See [`SendSession::warnings`].
+    warnings: Vec<String>,
     /// See [`SendSession::dscp_warning`].
     dscp_warning: Option<String>,
     /// Tries at opening again still to fail, for a test.
@@ -1223,12 +1278,17 @@ pub struct SendSession {
     stale_for_test: bool,
 }
 
-/// Refuses a destination a stream may not be sent to: one that is
-/// neither a multicast group nor a unicast address (ST 2110-10 clause 6.5
-/// allows both), or a multicast control block.
-fn check_destination(destination: Ipv4Addr) -> Result<(), SendError> {
+/// Refuses a destination a stream may not be sent to from `interface`:
+/// one that is neither a multicast group nor a unicast address (ST
+/// 2110-10 clause 6.5 allows both): 0.0.0.0/8, 240.0.0.0/4 with the
+/// limited broadcast address, and the subnet broadcast address of
+/// `interface`'s subnet; or a multicast control block.
+fn check_destination(destination: Ipv4Addr, interface: Ipv4Addr) -> Result<(), SendError> {
     if !destination.is_multicast() {
-        if destination.is_unspecified() || destination.octets()[0] >= 240 {
+        if destination.octets()[0] == 0
+            || destination.octets()[0] >= 240
+            || net::subnet_broadcast(interface) == Some(destination)
+        {
             return Err(SendError::NotMulticast(destination));
         }
         return Ok(());
@@ -1280,14 +1340,17 @@ impl SendSession {
         let destination = config
             .destination
             .unwrap_or_else(|| default_group(interface, &name));
-        check_destination(destination)?;
+        check_destination(destination, interface)?;
         // The second leg's address, group and port.
         let secondary = match &config.secondary {
             Some(leg) => {
                 let to = leg
                     .destination
                     .unwrap_or_else(|| default_group(leg.interface, &name));
-                check_destination(to)?;
+                check_destination(to, leg.interface)?;
+                if to.is_multicast() != destination.is_multicast() {
+                    return Err(SendError::MixedLegs);
+                }
                 Some((leg.interface, to, leg.port.unwrap_or(config.port)))
             }
             None => None,
@@ -1330,19 +1393,26 @@ impl SendSession {
         };
         let ttl = stream.ttl as u32;
         let two = secondary.is_some();
-        let announce =
-            destination.is_multicast() && secondary.is_none_or(|(_, to, _)| to.is_multicast());
-        let (first, dscp_warning) = LegOut::open(
+        // Both legs are multicast or both unicast (refused otherwise,
+        // above), so this is the first leg's.
+        let announce = destination.is_multicast();
+        let mut warnings = Vec::new();
+        let (first, dscp_warning, held) = LegOut::open(
             interface,
             SocketAddrV4::new(destination, config.port),
             ttl,
             two,
         )?;
+        warnings.extend(held);
         let mut legs_out = Vec::with_capacity(MAX_LEGS);
         legs_out.push(first);
         if let Some((from, to, port)) = secondary {
-            let (second, _) = LegOut::open(from, SocketAddrV4::new(to, port), ttl, true)?;
+            let (second, _, held) = LegOut::open(from, SocketAddrV4::new(to, port), ttl, true)?;
+            warnings.extend(held);
             legs_out.push(second);
+            if !to.is_multicast() {
+                warnings.extend(same_route_warning(destination, to));
+            }
         }
         let seed = local_now_ns() as u64 ^ stream.session_version;
         let packetizer = Packetizer::new(
@@ -1388,6 +1458,8 @@ impl SendSession {
             withdrawn: false,
             sleeps,
             wait: net::sleep_until,
+            stalled_packets: 0,
+            warnings,
             gate: ResumeGate::default(),
             time_scale: 1,
             announced: 0,
@@ -1508,6 +1580,25 @@ impl SendSession {
     /// time on by the sleep (free-running).
     pub fn resumes(&self) -> u64 {
         self.gate.resumes
+    }
+
+    /// What a host should show once about how the stream was opened,
+    /// sending going on regardless: a leg's unicast datagrams that could
+    /// not be held to its interface, or two unicast legs whose
+    /// destinations the system routes by one interface. Empty for most
+    /// streams. The DSCP marking has its own,
+    /// [`SendSession::dscp_warning`].
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// How many packets were never sent because the sending thread
+    /// stalled (or the clock jumped forward) past the 100 ms at which the
+    /// stream rejoins the present: their sequence numbers and timestamps
+    /// are skipped, so a receiver reports them as lost. Not counted in
+    /// [`SendSession::sent`].
+    pub fn stalled_packets(&self) -> u64 {
+        self.stalled_packets
     }
 
     /// How many announcements of the stream have been sent, grandmaster
@@ -1867,14 +1958,16 @@ impl SendSession {
             // This machine stalled, or the clock stepped: rejoin the present.
             let next = self.next_packet(now);
             // Forward, the packets not sent are skipped in the sequence
-            // numbers too, so that sequence and timestamp keep step (ST
-            // 2110-10 clause 7.7.1) and a receiver counts them lost. Not
-            // past half the sequence space, where a receiver could not
-            // tell a skip from a packet out of order; nor back (a clock
-            // stepped back), where no step is regular.
+            // numbers too, by however many there were modulo 2^16, so that
+            // sequence and timestamp keep the same relation at any length
+            // of stall (ST 2110-10 clause 7.7.1) and a receiver counts
+            // them lost. Not back (a clock stepped back), where no step is
+            // regular.
             let skipped = (next - frame) / self.frames;
-            if (1..i64::from(u16::MAX / 2)).contains(&skipped) {
+            if skipped > 0 {
+                // Truncation is the modulo 2^16 wanted.
                 self.packetizer.skip(skipped as u16);
+                self.stalled_packets = self.stalled_packets.saturating_add(skipped as u64);
             }
             self.frame = Some(next);
             return Sent {
@@ -2370,6 +2463,47 @@ pub(crate) mod tests {
             packets,
             "the sequence number keeps step with the timestamp"
         );
+        assert_eq!(session.stalled_packets(), u64::from(packets) - 1);
+    }
+
+    /// A stall longer than the sequence space (65,536 packet times; 70 s
+    /// at 1 ms packets here, faked by moving the clock model's time on
+    /// instead of sleeping): the sequence still advances by the packets
+    /// skipped, modulo 2^16, so sequence and timestamp keep the same
+    /// relation as before the stall, and every skipped packet is counted.
+    #[test]
+    fn a_stall_longer_than_the_sequence_space_still_keeps_sequence_and_timestamp_in_step() {
+        let mut config = SendConfig::new("long stall test", 2);
+        config.destination = Some(Ipv4Addr::new(239, 69, 253, 52));
+        let _member = member_on(Ipv4Addr::LOCALHOST, Ipv4Addr::new(239, 69, 253, 52));
+        let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
+        let mut session = SendSession::open(Ipv4Addr::LOCALHOST, config, None, model).unwrap();
+        let mut tone = Tone::new(1000.0, -20.0, SAMPLE_RATE, 2);
+        for _ in 0..20 {
+            session.send_next(&mut tone);
+        }
+        assert_eq!(session.stalled_packets(), 0);
+        let (sequence, timestamp) = last_header(&session);
+        // The fake clock: 70 s pass in an instant.
+        session.model.ptp_ref += 70_000_000_000;
+        assert!(
+            session.send_next(&mut tone).resynced,
+            "rejoined the present"
+        );
+        let sent = session.send_next(&mut tone);
+        assert!(!sent.resynced && !sent.failed, "{sent:?}");
+        let (after_sequence, after_timestamp) = last_header(&session);
+        let packets = u64::from(after_timestamp.wrapping_sub(timestamp) / FRAMES as u32);
+        assert!(
+            (70_000..70_010).contains(&packets),
+            "{packets} packet times skipped"
+        );
+        assert_eq!(
+            u64::from(after_sequence.wrapping_sub(sequence)),
+            packets % 65_536,
+            "the sequence number keeps step with the timestamp"
+        );
+        assert_eq!(session.stalled_packets(), packets - 1);
     }
 
     /// One send that fails as from a gone interface (`ENETUNREACH` from a

@@ -249,10 +249,12 @@ enum Command {
         /// loopback, Paradiso to Paradiso only
         #[arg(long, value_name = "ADDR")]
         secondary_interface: Option<Ipv4Addr>,
-        /// The second leg's multicast group (default: 239.69.x.y from its
-        /// address). Without --secondary-interface the second leg is sent
-        /// from --interface, and then needs a group of its own (another
-        /// port is not enough: ST 2110-10 clause 8.5)
+        /// The second leg's destination: a multicast group (default:
+        /// 239.69.x.y from its address), or a unicast address when --dest
+        /// is one too (one leg multicast and the other unicast is
+        /// refused). Without --secondary-interface the second leg is sent
+        /// from --interface, and then needs a destination of its own
+        /// (another port is not enough: ST 2110-10 clause 8.5)
         #[arg(long, value_name = "GROUP")]
         secondary_dest: Option<Ipv4Addr>,
         /// The second leg's port (default: --port)
@@ -260,8 +262,11 @@ enum Command {
         secondary_port: Option<u16>,
         /// Write the stream's description (SDP) to this file, or to
         /// standard output for `-`, when the stream starts and again at
-        /// each new version (a new grandmaster). For a receiver given the
-        /// description by hand, such as with `receive --sdp`
+        /// each new version (a new grandmaster). A file is replaced whole
+        /// (written beside it, then renamed over it). With `-` standard
+        /// output carries the description only, and the status lines go
+        /// to standard error. For a receiver given the description by
+        /// hand, such as with `receive --sdp`
         #[arg(long, value_name = "FILE")]
         sdp_out: Option<std::path::PathBuf>,
     },
@@ -2056,14 +2061,166 @@ fn send_format(
 
 /// Writes a sent stream's description to `path`, whole, replacing what was
 /// there; `-` is standard output.
+///
+/// A file is replaced atomically: the text is written to a temporary file
+/// in the same directory (`.NAME.PID.tmp`), made readable by all and
+/// writable by its owner (0644 on Unix, whatever the umask), flushed to
+/// disk, and renamed over `path`, so that a reader sees the old
+/// description or the new one, never part of one.
 fn write_description(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
     if path == std::path::Path::new("-") {
-        use std::io::Write;
         let mut out = std::io::stdout().lock();
         out.write_all(text.as_bytes())?;
         return out.flush();
     }
-    std::fs::write(path, text)
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} names no file", path.display()),
+        )
+    })?;
+    let mut temp_name = std::ffi::OsString::from(".");
+    temp_name.push(name);
+    temp_name.push(format!(".{}.tmp", std::process::id()));
+    let temp = path.with_file_name(temp_name);
+    let written = (|| {
+        let mut file = std::fs::File::create(&temp)?;
+        file.write_all(text.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        }
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
+}
+
+/// The most a description handed to [`DescriptionWriter`] may hold: a
+/// SAP packet's, which holds the description, is never more.
+const DESCRIPTION_ROOM: usize = 65_536;
+
+/// What the sending thread and the description's writer share: the newest
+/// text not yet written, if any (a channel of one, the newest winning),
+/// and whether to stop.
+struct DescriptionSlot {
+    text: Vec<u8>,
+    fresh: bool,
+    stop: bool,
+}
+
+/// Writes the stream's description (with [`write_description`]) on a
+/// thread of its own, so that the sending thread neither blocks nor
+/// allocates for it: [`DescriptionWriter::offer`] copies the text into
+/// room made when the writer was made, under a lock it only tries for
+/// (the writer holds it just to swap buffers), and wakes the writer. A
+/// text offered before the last was written replaces it.
+struct DescriptionWriter {
+    shared: Arc<(std::sync::Mutex<DescriptionSlot>, std::sync::Condvar)>,
+    /// A text the lock was not had for: offered again by
+    /// [`DescriptionWriter::owed`].
+    owed: bool,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DescriptionWriter {
+    fn start(path: std::path::PathBuf) -> std::io::Result<DescriptionWriter> {
+        let shared = Arc::new((
+            std::sync::Mutex::new(DescriptionSlot {
+                text: Vec::with_capacity(DESCRIPTION_ROOM),
+                fresh: false,
+                stop: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let theirs = shared.clone();
+        let thread = std::thread::Builder::new()
+            .name("sdp-out".to_string())
+            .spawn(move || {
+                let (slot, wake) = &*theirs;
+                let mut spare = Vec::with_capacity(DESCRIPTION_ROOM);
+                loop {
+                    let mut taken = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    while !taken.fresh && !taken.stop {
+                        taken = wake.wait(taken).unwrap_or_else(|e| e.into_inner());
+                    }
+                    if !taken.fresh {
+                        return;
+                    }
+                    std::mem::swap(&mut taken.text, &mut spare);
+                    taken.fresh = false;
+                    drop(taken);
+                    let text = String::from_utf8_lossy(&spare);
+                    if let Err(error) = write_description(&path, &text) {
+                        eprintln!("The new description could not be written: {error}");
+                    }
+                }
+            })?;
+        Ok(DescriptionWriter {
+            shared,
+            owed: false,
+            thread: Some(thread),
+        })
+    }
+
+    /// Hands `text` to the writer, for the sending thread: no allocation
+    /// and no wait. If the writer holds the lock this moment, the text is
+    /// owed (see [`DescriptionWriter::owed`]). One longer than
+    /// [`DESCRIPTION_ROOM`] (never the case) is not written.
+    fn offer(&mut self, text: &str) {
+        let (slot, wake) = &*self.shared;
+        let mut slot = match slot.try_lock() {
+            Ok(slot) => slot,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.owed = true;
+                return;
+            }
+        };
+        self.owed = false;
+        if text.len() > slot.text.capacity() {
+            return;
+        }
+        slot.text.clear();
+        slot.text.extend_from_slice(text.as_bytes());
+        slot.fresh = true;
+        drop(slot);
+        wake.notify_one();
+    }
+
+    /// Whether a text offered could not be handed over yet: offer the
+    /// newest again.
+    fn owed(&self) -> bool {
+        self.owed
+    }
+
+    /// Writes what is still to be written, and ends the thread.
+    fn finish(&mut self) {
+        let (slot, wake) = &*self.shared;
+        slot.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
+        wake.notify_one();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for DescriptionWriter {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// Whether `send`'s status lines go to standard error: when standard
+/// output carries the description (`--sdp-out -`) and nothing else.
+fn status_to_stderr(sdp_out: Option<&std::path::Path>) -> bool {
+    sdp_out == Some(std::path::Path::new("-"))
 }
 
 /// The second leg `send` is asked for, if any: one of the three flags
@@ -2187,9 +2344,19 @@ fn send(
     if let Some(line) = legs_line(&session, ptp.is_some()) {
         eprintln!("{line}");
     }
-    if let Some(path) = &sdp_out {
-        write_description(path, session.description())?;
+    for warning in session.warnings() {
+        eprintln!("send: {warning}");
     }
+    // The first description is written here, an error stopping the send;
+    // new versions by the writer's thread, off the sending thread.
+    let status_to_stderr = status_to_stderr(sdp_out.as_deref());
+    let mut description_writer = match sdp_out {
+        Some(path) => {
+            write_description(&path, session.description())?;
+            Some(DescriptionWriter::start(path)?)
+        }
+        None => None,
+    };
     let two_legs = session.leg_count() > 1;
 
     let mut feeding = match source {
@@ -2306,13 +2473,13 @@ fn send(
         late_sum += sent.late_ns;
         late_count += 1;
         over_quarter += (sent.late_ns > packet_ns / 4) as u32;
+        if let Some(writer) = &mut description_writer {
+            if sent.grandmaster_changed || writer.owed() {
+                writer.offer(session.description());
+            }
+        }
         if sent.grandmaster_changed {
             eprintln!("The grandmaster changed. Now sending {}", session.stream());
-            if let Some(path) = &sdp_out {
-                if let Err(error) = write_description(path, session.description()) {
-                    eprintln!("The new description could not be written: {error}");
-                }
-            }
         }
 
         if local_now_ns() >= next_report {
@@ -2378,27 +2545,45 @@ fn send(
                     refused(failed, session.away_packets()),
                 )
             };
-            println!(
-                "{clock} | {} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over {} ms | resyncs {resyncs}{}{}{input}{}{}",
+            let line = format!(
+                "{clock} | {} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over {} ms | resyncs {resyncs}{}{}{}{input}{}{}",
                 session.sent(),
                 late_sum as f64 / late_count.max(1) as f64 / 1e6,
                 worst_late as f64 / 1e6,
                 (packet_ns as f64 / 4e3).round() / 1e3,
+                stalled_status(session.stalled_packets()),
                 held_status(session.held()),
                 away_status(away),
                 failed_status(failed),
                 legs_status(&legs_of(&session))
             );
+            if status_to_stderr {
+                eprintln!("{line}");
+            } else {
+                println!("{line}");
+            }
             worst_late = 0;
             (late_sum, late_count, over_quarter) = (0, 0, 0);
         }
     }
 
     session.withdraw();
+    if let Some(writer) = &mut description_writer {
+        if writer.owed() {
+            writer.offer(session.description());
+        }
+        writer.finish();
+    }
     eprintln!(
         "Stopped after {} packets; announcement withdrawn.",
         session.sent()
     );
+    if session.stalled_packets() > 0 {
+        eprintln!(
+            "{}.",
+            stalled_status(session.stalled_packets()).trim_start_matches(" | ")
+        );
+    }
     if two_legs {
         eprintln!(
             "{}.",
@@ -2425,6 +2610,16 @@ fn send(
             .into());
     }
     Ok(())
+}
+
+/// What the status line adds once the sending thread has stalled past the
+/// point where the stream rejoins the present: the packets never sent
+/// for it, which receivers report as lost.
+fn stalled_status(stalled: u64) -> String {
+    match stalled {
+        0 => String::new(),
+        n => format!(" | {n} packets skipped by stalls of this sender (receivers count them lost)"),
+    }
 }
 
 /// What the status line adds once a send has held after a sleep: nothing
@@ -3560,28 +3755,140 @@ mod tests {
         };
         assert_eq!(sdp_out, None);
 
-        // Written to a file, whole, and again over it for a new version.
-        let stream = paradiso::proto::sdp::Sdp::parse(
-            "v=0\r\no=- 1 2 IN IP4 192.0.2.10\r\ns=Out\r\nc=IN IP4 239.69.1.2/32\r\nt=0 0\r\n\
-             m=audio 5004 RTP/AVP 97\r\na=rtpmap:97 L24/48000/2\r\na=ptime:1\r\n",
+        // What is written is the session's own description, whole: here
+        // a stream to a unicast address (loopback, free-running, nothing
+        // sent), whose `c=` line has no time to live.
+        let mut config = SendConfig::new("sdp out", 2);
+        config.destination = Some(Ipv4Addr::LOCALHOST);
+        let session = SendSession::open(
+            Ipv4Addr::LOCALHOST,
+            config,
+            None,
+            ClockModel::fixed(local_now_ns(), net::system_tai_ns()),
         )
-        .unwrap()
-        .streams()
-        .remove(0);
-        let path =
-            std::env::temp_dir().join(format!("paradiso-sdp-out-{}.sdp", std::process::id()));
-        let mut newer = stream.clone();
-        newer.session_version = 3;
-        for version in [&stream, &newer] {
-            write_description(&path, &version.to_sdp()).unwrap();
-            let text = std::fs::read_to_string(&path).unwrap();
-            let read = paradiso::proto::sdp::Sdp::parse(&text)
-                .unwrap()
-                .streams()
-                .remove(0);
-            assert_eq!(&read, version);
+        .unwrap();
+        let description = session.description();
+        assert!(
+            description.contains("c=IN IP4 127.0.0.1\r\n"),
+            "{description}"
+        );
+        let dir = test_dir("sdp-out");
+        let path = dir.join("stream.sdp");
+        write_description(&path, description).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), description);
+        let mut read = Sdp::parse(&std::fs::read_to_string(&path).unwrap())
+            .unwrap()
+            .streams()
+            .remove(0);
+        // No time to live written, so none read: the rest is the stream.
+        read.ttl = session.stream().ttl;
+        assert_eq!(&read, session.stream());
+        assert_eq!(read.destination, Ipv4Addr::LOCALHOST);
+        // Again over it for a new version: replaced whole.
+        let newer = description.replace("s=sdp out", "s=sdp out 2");
+        write_description(&path, &newer).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A directory of its own for a test, under the system's temporary
+    /// directory.
+    fn test_dir(what: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("paradiso-{what}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The file is replaced by a rename, never written in place: a reader
+    /// reading it over and over while it is rewritten with a long text and
+    /// a short one in turn sees one or the other whole, every time. The
+    /// file is 0644, and no temporary file is left.
+    #[test]
+    fn a_reader_never_sees_part_of_the_description() {
+        let dir = test_dir("sdp-atomic");
+        let path = dir.join("stream.sdp");
+        let long = "v=0\r\n".repeat(4000);
+        let short = "v=0\r\ns=short\r\n".to_string();
+        write_description(&path, &short).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader = {
+            let (path, stop) = (path.clone(), stop.clone());
+            let (long, short) = (long.clone(), short.clone());
+            std::thread::spawn(move || {
+                let mut reads = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    assert!(
+                        text == long || text == short,
+                        "a partial description: {} bytes",
+                        text.len()
+                    );
+                    reads += 1;
+                }
+                reads
+            })
+        };
+        for n in 0..300 {
+            write_description(&path, if n % 2 == 0 { &long } else { &short }).unwrap();
         }
-        let _ = std::fs::remove_file(&path);
+        stop.store(true, Ordering::Relaxed);
+        let reads = reader.join().expect("no partial description read");
+        assert!(reads > 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o644);
+        }
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["stream.sdp"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The sending thread's writer: texts offered faster than they are
+    /// written leave the newest in the file once it finishes; nothing
+    /// offered, nothing written.
+    #[test]
+    fn the_description_writer_writes_the_newest_text() {
+        let dir = test_dir("sdp-writer");
+        let path = dir.join("stream.sdp");
+        let mut writer = DescriptionWriter::start(path.clone()).unwrap();
+        writer.finish();
+        assert!(!path.exists());
+        let mut writer = DescriptionWriter::start(path.clone()).unwrap();
+        let texts: Vec<String> = (0..1000).map(|n| format!("v=0\r\no=- 1 {n}\r\n")).collect();
+        for text in &texts {
+            writer.offer(text);
+            while writer.owed() {
+                writer.offer(text);
+            }
+        }
+        writer.finish();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), texts[999]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With `--sdp-out -` standard output carries the description only:
+    /// the status lines go to standard error. Otherwise they stay on
+    /// standard output.
+    #[test]
+    fn with_the_description_on_standard_output_the_status_goes_to_standard_error() {
+        assert!(status_to_stderr(Some(Path::new("-"))));
+        assert!(!status_to_stderr(Some(Path::new("stream.sdp"))));
+        assert!(!status_to_stderr(None));
+    }
+
+    #[test]
+    fn stalls_are_counted_in_the_status_line_once_there_are_any() {
+        assert_eq!(stalled_status(0), "");
+        assert_eq!(
+            stalled_status(150),
+            " | 150 packets skipped by stalls of this sender (receivers count them lost)"
+        );
     }
 
     #[test]

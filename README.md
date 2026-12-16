@@ -121,7 +121,8 @@ Not yet released (`paradiso`): a stream can be sent to a unicast address
 and `paradiso send --sdp-out FILE` give the stream's description; after a
 stall of the sending thread the RTP sequence numbers skip as far as the
 timestamps (ST 2110-10 clause 7.7.1), so a receiver counts the packets
-not sent as lost. Details in [CHANGELOG.md](CHANGELOG.md).
+not sent as lost (`SendSession::stalled_packets` counts them on the
+sending side). Details in [CHANGELOG.md](CHANGELOG.md).
 
 Not yet released (`paradiso`, additions only): a stream can be sent on two
 legs (SMPTE ST 2022-7): `SendConfig::secondary` with
@@ -831,6 +832,13 @@ on both networks, its origin the first leg's address. The second leg is
 sent to `--secondary-dest` (default: a 239.69.x.y group from its own
 address) on `--secondary-port` (default: `--port`). Legs alike in both
 source address and destination are refused (ST 2110-10 clause 8.5).
+Both legs go to multicast groups, or both to unicast addresses (a unicast
+stream is not announced over SAP; give its receiver the description from
+`--sdp-out`); one of each is refused. A unicast leg's socket is bound to
+the leg's own address and held to its interface (`IP_UNICAST_IF` on Linux
+and Windows, `IP_BOUND_IF` on macOS), so the two legs leave by their own
+interfaces whatever the routes say; if the system routes both
+destinations by one interface, `send` says so when it starts.
 
 When one leg's sends fail, or its interface goes away, that leg alone is
 held, counted and opened again; the other sends on, not held up by it. In a two-leg send both legs' sockets are non-blocking, so a leg
@@ -846,7 +854,11 @@ packets sent and failed. In the library: `SendConfig::secondary` and the
 Limits, plainly:
 
 - Tested on loopback only (two loopback addresses on Linux), the tests
-  comparing the two legs' copies byte for byte. No hardware has been
+  comparing the two legs' copies byte for byte, and, for two unicast
+  legs, the source address of each leg's packets and the option holding
+  each socket to its interface. That each leg's packets leave by its own
+  card on a machine with two is not verified on hardware, nor the macOS
+  and Windows forms of that option (built for, never run). No hardware has been
   tried, on one network or two, and no other maker's ST 2022-7 receiver:
   it implements ST 2022-7 and is tested Paradiso to Paradiso only.
 - PTP runs on one interface, the first leg's (`--interface`); there is no
@@ -931,7 +943,9 @@ independent DNS server (dnslib) holding session records. The audio and
 the clock are another matter: a stream described as unicast is received
 as it is, and `paradiso send --dest` takes a unicast address (tested on
 loopback only; such a stream is not announced over SAP, so give its
-receiver the description from `--sdp-out`), but asking a device to send
+receiver the description from `--sdp-out`: a file is replaced whole, and
+with `--sdp-out -` standard output carries only the description, the
+status lines going to standard error), but asking a device to send
 unicast (RTSP SETUP or SIP), and unicast PTP, are not built.
 
 Tried against one real device, a Dante AVIO USB-C adapter in AES67

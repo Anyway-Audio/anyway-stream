@@ -584,17 +584,116 @@ fn a_secondary_leg_alike_in_source_and_destination_is_refused() {
         Err(SendError::Legs(DupError::SameDestinationAndSource { .. }))
     ));
 
-    // A secondary destination that is not multicast is refused as the
-    // first's would be.
-    let mut config = SendConfig::new("two legs unicast", 2);
-    config.destination = Some(group);
-    let mut secondary = SecondaryLeg::new(LEG_A);
-    secondary.destination = Some(Ipv4Addr::UNSPECIFIED);
+    // A secondary destination no stream is sent to is refused as the
+    // first's would be: 0.0.0.0/8, and the subnet broadcast address of
+    // the leg's interface (loopback is a /8 here).
+    let broadcast = if cfg!(target_os = "linux") {
+        vec![Ipv4Addr::new(127, 255, 255, 255)]
+    } else {
+        Vec::new()
+    };
+    for refused in [Ipv4Addr::UNSPECIFIED, Ipv4Addr::new(0, 1, 2, 3)]
+        .into_iter()
+        .chain(broadcast)
+    {
+        let mut config = SendConfig::new("two legs refused", 2);
+        config.destination = Some(group);
+        let mut secondary = SecondaryLeg::new(LEG_A);
+        secondary.destination = Some(refused);
+        config.secondary = Some(secondary);
+        assert!(
+            matches!(
+                SendSession::open(LEG_A, config, None, free_running()),
+                Err(SendError::NotMulticast(to)) if to == refused
+            ),
+            "{refused} as the secondary destination"
+        );
+        let mut config = SendConfig::new("one leg refused", 2);
+        config.destination = Some(refused);
+        assert!(
+            matches!(
+                SendSession::open(LEG_A, config, None, free_running()),
+                Err(SendError::NotMulticast(to)) if to == refused
+            ),
+            "{refused} as the destination"
+        );
+    }
+}
+
+/// One leg to a group and the other to a unicast address: refused, either
+/// way round, and the error says why (SAP could announce one leg only).
+#[test]
+fn a_multicast_leg_with_a_unicast_leg_is_refused() {
+    let group = Ipv4Addr::new(239, 69, 253, 10);
+    for (first, second) in [(group, LEG_A), (LEG_A, group)] {
+        let mut config = SendConfig::new("mixed legs", 2);
+        config.destination = Some(first);
+        let mut secondary = SecondaryLeg::new(leg_b());
+        secondary.destination = Some(second);
+        config.secondary = Some(secondary);
+        match SendSession::open(LEG_A, config, None, free_running()) {
+            Err(error @ SendError::MixedLegs) => {
+                assert!(error.to_string().contains("SAP"), "{error}")
+            }
+            Err(error) => panic!("refused for another reason: {error}"),
+            Ok(_) => panic!("a multicast leg with a unicast leg was opened"),
+        }
+    }
+}
+
+/// Two unicast legs: each leg's packets leave from its own source
+/// address (each socket is bound to it, and held to its interface), and
+/// as both destinations are routed by one interface here (loopback), the
+/// session says so at open. Linux only, for its second loopback address.
+/// What loopback cannot show: that on a machine with two cards each
+/// leg's packets leave by its own card.
+#[cfg(target_os = "linux")]
+#[test]
+fn two_unicast_legs_send_from_their_own_addresses_and_one_route_is_warned_of() {
+    let receive = |address| std::net::UdpSocket::bind((address, 0)).unwrap();
+    let (to_a, to_b) = (receive(LEG_A), receive(leg_b()));
+    for socket in [&to_a, &to_b] {
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+    }
+    let port = |socket: &std::net::UdpSocket| socket.local_addr().unwrap().port();
+    let mut config = SendConfig::new("two unicast legs", 2);
+    config.destination = Some(LEG_A);
+    config.port = port(&to_a);
+    let mut secondary = SecondaryLeg::new(leg_b());
+    secondary.destination = Some(leg_b());
+    secondary.port = Some(port(&to_b));
     config.secondary = Some(secondary);
-    assert!(matches!(
-        SendSession::open(LEG_A, config, None, free_running()),
-        Err(SendError::NotMulticast(_))
-    ));
+    let mut session = SendSession::open(LEG_A, config, None, free_running())
+        .expect("two unicast legs open on loopback");
+    assert!(
+        session
+            .warnings()
+            .iter()
+            .any(|warning| warning.contains("by one interface")),
+        "{:?}",
+        session.warnings()
+    );
+    assert!(
+        !session
+            .warnings()
+            .iter()
+            .any(|warning| warning.contains("not held")),
+        "{:?}",
+        session.warnings()
+    );
+    let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
+    for _ in 0..10 {
+        assert!(!session.send_next(&mut tone).failed);
+    }
+    let mut buf = [0u8; 2048];
+    for (socket, from) in [(&to_a, LEG_A), (&to_b, leg_b())] {
+        for _ in 0..10 {
+            let (_, source) = socket.recv_from(&mut buf).expect("a packet on each leg");
+            assert_eq!(source.ip(), std::net::IpAddr::V4(from));
+        }
+    }
 }
 
 #[test]
