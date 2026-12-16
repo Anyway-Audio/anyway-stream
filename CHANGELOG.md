@@ -9,6 +9,27 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Changes
 
+- `paradiso`: the PTP follower never sends Delay_Req more often than the
+  master's Delay_Resp allows, up to 1588's slowest, one every 32 s (log
+  5). The interval was held to log -3..3, so a master stating log 4 or 5
+  was asked every 8 s. A logMessageInterval outside log -7..5 (0x7F is
+  "not specified") now gives 1 s, as does a master newly followed until
+  it states its own (it was 8 s for 0x7F, and the last master's
+  interval was kept). Until a path delay is held, a request whose
+  response is lost is retried after 1 s at most, so a lost first
+  response cannot hold the lock back. The path delay (the smallest of
+  the last 16 measurements) also drops measurements older than 128 s
+  (`DELAY_KEPT_NS`), so at 32 s a rise is believed within about 160 s,
+  not 512 s; at 8 s or faster nothing changes. At most 8 requests a
+  second, as before.
+- `paradiso`: the PTP follower estimates drift at Sync rates up to 128 a
+  second (SMPTE ST 2059-2's fastest, log -7). It kept at most 256 Sync
+  measurements, which at 128 a second span 1.99 s, under the 2 s the
+  drift fit needs, so drift read `+0.00 ppm` whenever no Sync of the
+  last 256 was missed. It now keeps up to 2048, so the 16 s window, not
+  the count, bounds the fit at every rate. At 8 a second and slower
+  nothing changes; at 16 a second the fit holds 257 measurements, one
+  more than before (the window keeps one exactly 16 s old).
 - `receive`: on a status line, in a second in which no packet arrived the
   margin reads `n/a`, as transit does, with no "(audio arrived late)"
   note: it was measured against the last packet before the outage and
