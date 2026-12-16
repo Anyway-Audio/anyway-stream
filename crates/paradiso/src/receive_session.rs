@@ -23,7 +23,7 @@ use crate::net;
 use crate::proto::sdp::{RefClock, StreamInfo};
 use crate::ptp_service::PtpService;
 use crate::receiver::{CountsReader, ReceiveCounts, Receiver, ReceiverConfig, ReceiverStats};
-use crate::redescribe::{DescriptionSource, DescriptionWatch};
+use crate::redescribe::{DescriptionSource, DescriptionWatch, Unreadable};
 use crate::ring::RingReader;
 use crate::sleep;
 use crate::stream_clock::{SharedStreamClock, StreamClock};
@@ -607,12 +607,16 @@ impl ReceiveSession {
                             let now = net::local_now_ns();
                             let mut actions = reanchoring.tick(now, &mut noticed);
                             while let Some((from, found)) = watch.as_ref().and_then(|w| w.take()) {
-                                actions.extend(reanchoring.described(
-                                    now,
-                                    from,
-                                    found,
-                                    &mut noticed,
-                                ));
+                                actions.extend(match found {
+                                    Ok(found) => {
+                                        reanchoring.described(now, from, Ok(found), &mut noticed)
+                                    }
+                                    Err(Unreadable::Failed(error)) => {
+                                        reanchoring.described(now, from, Err(error), &mut noticed)
+                                    }
+                                    Err(Unreadable::Protected(said)) => reanchoring
+                                        .described_protected(now, from, said, &mut noticed),
+                                });
                             }
                             {
                                 let end = act(actions, &mut media);

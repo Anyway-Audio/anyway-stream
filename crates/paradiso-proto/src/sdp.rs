@@ -52,6 +52,9 @@ pub const MAX_SAMPLE_RATE: u32 = 384_000;
 /// [`MAX_SAMPLE_RATE`]'s are.
 pub const MAX_RING_BYTES: u64 = 64 << 20;
 
+/// The most characters of a transport profile [`LeftOut::profile`] keeps.
+pub const MAX_PROFILE_LEN: usize = 48;
+
 /// The bytes of samples a receive buffer holding one second of a stream
 /// takes: the rate rounded up to a power of two frames (at least 64), a
 /// 32-bit word per channel each. (Each frame also has a flag byte, a
@@ -60,7 +63,8 @@ pub fn ring_bytes(sample_rate: u32, channels: u16) -> u64 {
     u64::from(sample_rate.max(64)).next_power_of_two() * 4 * u64::from(channels)
 }
 
-/// Which limit a stream left out passed.
+/// Why a stream is left out: which limit it passed, or that it is
+/// protected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Limit {
@@ -68,10 +72,21 @@ pub enum Limit {
     SampleRate,
     /// [`MAX_RING_BYTES`].
     RingBytes,
+    /// The stream is protected (SRTP, RFC 3711), or says it is: its media
+    /// line names a secure profile (`RTP/SAVP`, `RTP/SAVPF`, ...), or its
+    /// description carries an `a=crypto` (RFC 4568) or `a=key-mgmt`
+    /// (RFC 4567) line. Its payloads are encrypted, and this crate cannot
+    /// decrypt them; played as audio they would be full-scale noise. Its
+    /// rate and channels are as stated, and no limit is checked.
+    Protected,
+    /// The media line names a transport profile other than `RTP/AVP` that
+    /// is not a secure one (`RTP/AVPF`, say): not one this crate reads.
+    /// [`LeftOut::profile`] names it.
+    Profile,
 }
 
-/// An audio stream a description offers that is not taken because it is
-/// over a limit ([`Sdp::left_out`]).
+/// An audio stream a description offers that is not taken ([`Sdp::left_out`]):
+/// it is over a limit, or it is protected ([`Limit::Protected`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LeftOut {
@@ -85,14 +100,35 @@ pub struct LeftOut {
     pub sample_rate: u32,
     /// The stream's channel count.
     pub channels: u16,
-    /// The limit it passed.
+    /// The limit it passed, or [`Limit::Protected`] or [`Limit::Profile`].
     pub limit: Limit,
+    /// The media line's transport profile as written, cut to
+    /// [`MAX_PROFILE_LEN`] characters.
+    pub profile: String,
 }
 
 impl fmt::Display for LeftOut {
-    /// `"name" (port P) left out: over the limit: ...`, the name shown
+    /// `"name" (port P) left out: over the limit: ...` (or `left out:
+    /// protected (SRTP): this build cannot read it`), the name shown
     /// escaped.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.limit == Limit::Profile {
+            return write!(
+                f,
+                "\"{}\" (port {}) left out: transport profile \"{}\" is one this build cannot read",
+                shown(&self.name),
+                self.port,
+                shown(&self.profile)
+            );
+        }
+        if self.limit == Limit::Protected {
+            return write!(
+                f,
+                "\"{}\" (port {}) left out: protected (SRTP): this build cannot read it",
+                shown(&self.name),
+                self.port
+            );
+        }
         write!(
             f,
             "\"{}\" (port {}) left out: over the limit: ",
@@ -100,6 +136,7 @@ impl fmt::Display for LeftOut {
             self.port
         )?;
         match self.limit {
+            Limit::Protected | Limit::Profile => Ok(()),
             Limit::SampleRate => write!(f, "{} Hz, over {MAX_SAMPLE_RATE} Hz", self.sample_rate),
             Limit::RingBytes => write!(
                 f,
@@ -330,8 +367,8 @@ impl Sdp {
     /// The audio streams this description offers that use an encoding this
     /// crate handles. Other media sections are skipped, as are streams of
     /// no channels or of a rate of 0, and those over a limit
-    /// ([`MAX_SAMPLE_RATE`], [`MAX_RING_BYTES`]), which [`Sdp::left_out`]
-    /// gives.
+    /// ([`MAX_SAMPLE_RATE`], [`MAX_RING_BYTES`]) and protected ones
+    /// ([`Limit::Protected`]), which [`Sdp::left_out`] gives.
     pub fn streams(&self) -> Vec<StreamInfo> {
         self.media
             .iter()
@@ -340,7 +377,7 @@ impl Sdp {
     }
 
     /// The audio streams this description offers that are left out of
-    /// [`Sdp::streams`] for being over a limit, to be said rather than
+    /// [`Sdp::streams`] for being over a limit or protected, to be said rather than
     /// dropped without a word.
     pub fn left_out(&self) -> Vec<LeftOut> {
         self.media
@@ -376,7 +413,21 @@ impl Sdp {
         if sample_rate == 0 || channels == 0 {
             return None;
         }
-        let limit = if sample_rate > MAX_SAMPLE_RATE {
+        // Protected: encrypted payloads this crate cannot read: a secure
+        // profile (`...SAVP...`), or crypto lines on any profile, as RFC
+        // 4568 says an endpoint that does not understand `a=crypto` "will
+        // not correctly process the particular media stream". Any other
+        // profile than `RTP/AVP` is not one this crate reads.
+        let crypto = media.attributes.iter().chain(&self.attributes).any(|a| {
+            a.name.eq_ignore_ascii_case("crypto") || a.name.eq_ignore_ascii_case("key-mgmt")
+        });
+        let plain = media.protocol.eq_ignore_ascii_case("RTP/AVP");
+        let secure = media.protocol.to_ascii_uppercase().contains("SAVP");
+        let limit = if crypto || secure {
+            Some(Limit::Protected)
+        } else if !plain {
+            Some(Limit::Profile)
+        } else if sample_rate > MAX_SAMPLE_RATE {
             Some(Limit::SampleRate)
         } else if ring_bytes(sample_rate, channels) > MAX_RING_BYTES {
             Some(Limit::RingBytes)
@@ -391,6 +442,7 @@ impl Sdp {
                 sample_rate,
                 channels,
                 limit,
+                profile: media.protocol.chars().take(MAX_PROFILE_LEN).collect(),
             }));
         }
 
@@ -1403,6 +1455,121 @@ mod tests {
             .to_string()
             .ends_with("over the limit: 768000 Hz, over 384000 Hz"));
         assert_eq!(ring_bytes(48_000, 2), 65_536 * 8);
+    }
+
+    fn description(media_line: &str, extra: &str) -> String {
+        format!(
+            "v=0\r\no=- 9 1 IN IP4 192.0.2.1\r\ns=Secret\r\nc=IN IP4 239.69.0.1/32\r\nt=0 0\r\n\
+             {media_line}\r\na=rtpmap:97 L24/48000/2\r\na=ptime:1\r\n{extra}"
+        )
+    }
+
+    #[test]
+    fn a_protected_stream_is_left_out_and_said_not_offered() {
+        for profile in ["RTP/SAVP", "RTP/SAVPF", "rtp/savp", "UDP/TLS/RTP/SAVP"] {
+            let text = description(&format!("m=audio 5004 {profile} 97"), "");
+            let sdp = Sdp::parse(&text).unwrap();
+            assert!(sdp.streams().is_empty(), "{profile}");
+            let left_out = sdp.left_out();
+            assert_eq!(left_out.len(), 1, "{profile}");
+            assert_eq!(left_out[0].limit, Limit::Protected);
+            assert_eq!(
+                left_out[0].to_string(),
+                "\"Secret\" (port 5004) left out: protected (SRTP): this build cannot read it"
+            );
+        }
+    }
+
+    #[test]
+    fn a_profile_that_is_not_srtp_is_said_by_name_not_called_encrypted() {
+        let text = description("m=audio 5004 RTP/AVPF 97", "");
+        let sdp = Sdp::parse(&text).unwrap();
+        assert!(sdp.streams().is_empty());
+        let left_out = sdp.left_out();
+        assert_eq!(left_out[0].limit, Limit::Profile);
+        assert_eq!(left_out[0].profile, "RTP/AVPF");
+        assert_eq!(
+            left_out[0].to_string(),
+            "\"Secret\" (port 5004) left out: transport profile \"RTP/AVPF\" is one this build cannot read"
+        );
+        // Long and hostile tokens are bounded and escaped.
+        let text = description(
+            &format!("m=audio 5004 {}\u{1b}[2J 97", "X".repeat(5000)),
+            "",
+        );
+        let said = Sdp::parse(&text).unwrap().left_out()[0].to_string();
+        assert!(said.len() < 300, "{}", said.len());
+        assert!(!said.contains('\u{1b}'), "{said:?}");
+        // With crypto lines it is protected all the same.
+        let text = description("m=audio 5004 RTP/AVPF 97", "a=crypto:1 x inline:y\r\n");
+        assert_eq!(
+            Sdp::parse(&text).unwrap().left_out()[0].limit,
+            Limit::Protected
+        );
+    }
+
+    #[test]
+    fn a_stream_with_crypto_or_key_management_is_not_offered() {
+        let key = "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:d0RmdmcmVCspeEc3QGZiNWpVLFJhQX1cfHAwJSoj\r\n";
+        let mgmt = "a=key-mgmt:mikey AQAFgM0XflABAAAAAAAAAAAAAAsAyONQ6gAAAAAA\r\n";
+        for extra in [key, mgmt, "a=CRYPTO:1 x inline:y\r\n"] {
+            // On the media section, and at the session level.
+            let on_media = description("m=audio 5004 RTP/AVP 97", extra);
+            let on_session = on_media.replace("t=0 0\r\n", &format!("t=0 0\r\n{extra}"));
+            for text in [on_media, on_session] {
+                let sdp = Sdp::parse(&text).unwrap();
+                assert!(sdp.streams().is_empty(), "{text}");
+                assert_eq!(sdp.left_out().len(), 1, "{text}");
+                assert_eq!(sdp.left_out()[0].limit, Limit::Protected);
+            }
+        }
+        // Without them the same description is offered.
+        let plain = description("m=audio 5004 RTP/AVP 97", "");
+        assert_eq!(Sdp::parse(&plain).unwrap().streams().len(), 1);
+    }
+
+    #[test]
+    fn a_protected_and_a_plain_stream_of_one_description_are_told_apart() {
+        let text = description("m=audio 5004 RTP/SAVP 97", "")
+            + "m=audio 5006 RTP/AVP 97\r\na=rtpmap:97 L24/48000/2\r\n";
+        let sdp = Sdp::parse(&text).unwrap();
+        assert_eq!(
+            sdp.streams().iter().map(|s| s.port).collect::<Vec<_>>(),
+            [5006]
+        );
+        assert_eq!(
+            sdp.left_out().iter().map(|s| s.port).collect::<Vec<_>>(),
+            [5004]
+        );
+    }
+
+    #[test]
+    fn odd_profile_tokens_never_panic() {
+        let long = "R".repeat(100_000);
+        for profile in [
+            "RTP/AVP".to_string(),
+            "Rtp/Avp".to_string(),
+            "RTP/AVP ".to_string(),
+            "\u{1b}[2J".to_string(),
+            "\u{0}".to_string(),
+            "RTP/\u{10ffff}".to_string(),
+            long,
+        ] {
+            let text = description(&format!("m=audio   5004    {profile}   97"), "");
+            if let Ok(sdp) = Sdp::parse(&text) {
+                let (streams, left_out) = (sdp.streams(), sdp.left_out());
+                // Offered, or left out: never both, never neither.
+                assert_eq!(streams.len() + left_out.len(), 1);
+                for l in &left_out {
+                    let _ = l.to_string();
+                }
+            }
+        }
+        // The plain profile, in any case, is still offered.
+        for profile in ["RTP/AVP", "rtp/avp"] {
+            let text = description(&format!("m=audio 5004 {profile} 97"), "");
+            assert_eq!(Sdp::parse(&text).unwrap().streams().len(), 1, "{profile}");
+        }
     }
 
     #[test]

@@ -269,12 +269,27 @@ every 10 s:
     ! "{name}" (port {port}) left out: over the limit: {rate} Hz, over 384000 Hz
     ! "{name}" (port {port}) left out: over the limit: {rate} Hz and {channels} channels need a {n} MiB receive buffer, over 64 MiB
 
+A stream can also be marked as protected:
+
+    ! "{name}" (port {port}) left out: protected (SRTP): this build cannot read it
+
+Its media line names a secure profile (`RTP/SAVP`, `RTP/SAVPF`), or its
+description has an `a=crypto` or `a=key-mgmt` line: its audio is encrypted, and Paradiso cannot decrypt it. It is not
+offered, and `receive` of it stops with `error: the stream ...; refusing
+to receive it`, rather than play noise. Turn the sender's encryption
+off to receive it. A stream playing when its description turns
+protected goes silent with that reason, and plays again if a readable
+description from the same sender follows; if it stays protected for 120 s,
+or the stream stops, the session ends. A media line naming another profile than `RTP/AVP`
+that is not secure (`RTP/AVPF`) is marked `! ... left out: transport
+profile "RTP/AVPF" is one this build cannot read`.
+
 Paradiso does not take streams beyond its limits: sample rates above
 384 kHz, and streams whose receive buffer would pass 64 MiB (more than
 256 channels at 48 kHz, 128 at 96 kHz, 64 at 192 kHz, 32 at 352.8 or
 384 kHz). The stream is listed so you know it is there, and
-`discover` ends with `{n} stream(s) left out: over the limit (marked
-!), not offered.` A `receive` of it stops with `error: the stream`
+`discover` ends with `{n} stream(s) left out (marked !): over a limit,
+protected (SRTP) or in a profile it cannot read, not offered.` A `receive` of it stops with `error: the stream`
 and the same words as the `!` line. These limits are fixed in this version
 (see docs/robustness.md); if a real device needs more, open an issue.
 
