@@ -3,6 +3,29 @@
 AES67 audio over IP in Rust: an open, full-stack implementation of the
 standard, built to be a library first. Early days; see State below.
 
+What is different about it:
+
+- **It receives over Wi-Fi.** A stream can be received and played without
+  PTP, timed from its own packets, so a laptop on Wi-Fi can listen to an
+  AES67 stream (`paradiso receive "name" --stream-clock`; see "State").
+  Sending, and following PTP, stay on a wired link.
+- **It is written against the text of the standards.** The code has been
+  read clause by clause against AES67-2023, SMPTE ST 2110-30 (Level A) and
+  ST 2059-2, and IEEE 1588-2019. Nobody has certified it, it does not meet
+  every clause yet, and what is not built is listed under "State".
+- **It is tested against real hardware:** Dante devices in AES67 mode, with
+  the figures under "Measured".
+- **It is a library first,** with a command and a sound card (macOS and
+  Linux) built on it.
+
+It is one of three open projects that fit together:
+
+- **Paradiso** (this one): AES67, the audio.
+- [Primo Mobile](https://github.com/TheChaseFiore/primo-mobile): AES70 (OCA), the control.
+- [Cielo](https://github.com/TheChaseFiore/cielo): patching, built on both.
+  Subscriptions live in the device, come back by themselves after a power
+  cut or a pulled cable, and are set over AES70.
+
 The name: Dante wrote the *Inferno* first. This is the other end of the poem.
 
 Licensed under the [Mozilla Public License 2.0](LICENSE) (releases up to
@@ -1043,6 +1066,14 @@ not run it on an untrusted or public network. The readers, the limits and
 what a hostile host can still do are in
 [docs/robustness.md](docs/robustness.md). Security reports: see
 [SECURITY.md](SECURITY.md).
+
+## Sponsoring
+
+The Sponsor button at the top of this page supports the maintainer. The
+money goes to three things: hardware to test against (AES67 and AES70
+devices from more makers than the few on the bench today), the
+certificate and accounts needed to sign a Windows driver, and the
+development tools the project is built with.
 
 ## Licence
 
