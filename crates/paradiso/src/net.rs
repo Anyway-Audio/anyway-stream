@@ -300,9 +300,105 @@ fn in_order(found: impl Iterator<Item = (String, Ipv4Addr)>) -> Vec<(String, Ipv
     found
 }
 
+/// A hardware address as macOS writes it: six bytes of two hex digits
+/// each, colons between (`02:00:5e:12:34:56`). `None` for anything else.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_hardware_text(text: &str) -> Option<[u8; 6]> {
+    let mut mac = [0u8; 6];
+    let mut parts = text.split(':');
+    for byte in &mut mac {
+        let part = parts.next()?;
+        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        *byte = u8::from_str_radix(part, 16).ok()?;
+    }
+    parts.next().is_none().then_some(mac)
+}
+
+/// Six bytes for a clock identity on interface `interface` of the
+/// machine whose hardware UUID is `machine`, where the card's own address
+/// is not to be shown: the first six bytes of SHA-256 over a fixed label,
+/// the UUID and the interface's name, marked locally administered and
+/// not a group address, so they cannot pass for a vendor's. The same on
+/// every run and after a restart, different on each Mac and each
+/// interface, and nothing someone on the network knows goes into it: the
+/// card's address is no part of it and cannot be had from it.
+#[cfg(target_os = "macos")]
+fn address_made_for(machine: &[u8; 16], interface: &str) -> [u8; 6] {
+    extern "C" {
+        // CommonCrypto, in the system library.
+        fn CC_SHA256(data: *const std::ffi::c_void, len: u32, md: *mut u8) -> *mut u8;
+    }
+    let mut input = b"paradiso clock identity 1\0".to_vec();
+    input.extend_from_slice(machine);
+    input.extend_from_slice(interface.as_bytes());
+    let mut digest = [0u8; 32];
+    // SAFETY: `input` is readable for the length given (an interface
+    // name and 42 bytes: far below u32::MAX), and `digest` holds the 32
+    // bytes SHA-256 writes.
+    unsafe {
+        CC_SHA256(
+            input.as_ptr().cast(),
+            input.len() as u32,
+            digest.as_mut_ptr(),
+        );
+    }
+    let mut made = [0u8; 6];
+    made.copy_from_slice(&digest[..6]);
+    made[0] = (made[0] | 0x02) & !0x01;
+    made
+}
+
+/// This Mac's hardware UUID (`gethostuuid`: the `IOPlatformUUID` of the
+/// I/O Registry's `IOPlatformExpertDevice`, the Hardware UUID that
+/// System Information shows); `None` if the system does not give it.
+#[cfg(target_os = "macos")]
+fn machine_uuid() -> Option<[u8; 16]> {
+    let mut id = [0u8; 16];
+    let wait = libc::timespec {
+        tv_sec: 1,
+        tv_nsec: 0,
+    };
+    // SAFETY: `id` is the 16 bytes of a uuid_t, and `wait` a live timespec.
+    let read = unsafe { libc::gethostuuid(id.as_mut_ptr(), &wait) } == 0;
+    (read && id != [0; 16]).then_some(id)
+}
+
+/// The six bytes a PTP clock identity is made from for the interface
+/// that has `address`, the same on every run; `None` when the system
+/// gives nothing lasting to make them from.
+///
+/// On macOS: the card's hardware address ([`hardware_address`]) only on
+/// a link that reads [`LinkKind::Wired`]. On every other link (Wi-Fi, and
+/// any link whose kind could not be read) it is made from the machine's
+/// hardware UUID and the interface's name (`address_made_for` in the
+/// source) and holds nothing of the card's address: macOS shows each
+/// Wi-Fi network a private address, and an identity an observer could
+/// trace to the card would undo that.
+///
+/// Elsewhere: the card's hardware address.
+pub(crate) fn clock_card_address(address: Ipv4Addr) -> Option<[u8; 6]> {
+    #[cfg(target_os = "macos")]
+    {
+        if link_kind(address) != LinkKind::Wired {
+            let (name, _) = interfaces()
+                .into_iter()
+                .find(|(_, held)| *held == address)?;
+            return Some(address_made_for(&machine_uuid()?, &name));
+        }
+    }
+    hardware_address(address)
+}
+
 /// The hardware (MAC) address of the interface that has `address`, when
-/// the system will say. macOS keeps a Wi-Fi card's address from ordinary
-/// programs, answering with a placeholder that is treated here as none.
+/// the system will say. On macOS `getifaddrs` answers an ordinary
+/// program with a placeholder (for Wi-Fi, and on macOS 27.2 for a USB
+/// Ethernet adapter as well); the address is then read from the system's
+/// list of hardware ports (`SCNetworkInterfaceCopyAll`), and is none for
+/// an interface that list does not hold. For Wi-Fi that is the card's
+/// own address, not the private one macOS shows the network: not to be
+/// sent anywhere (a clock identity takes `clock_card_address`).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn hardware_address(address: Ipv4Addr) -> Option<[u8; 6]> {
     use std::ffi::CStr;
@@ -359,6 +455,17 @@ pub fn hardware_address(address: Ipv4Addr) -> Option<[u8; 6]> {
             mac.copy_from_slice(&(&(*link).sll_addr)[..6]);
         }
         const HIDDEN: [u8; 6] = [2, 0, 0, 0, 0, 0];
+        // macOS answers an ordinary program with the placeholder, for a
+        // Wi-Fi card and (seen on macOS 27.2) for a USB Ethernet adapter
+        // too; its list of hardware ports gives the address itself.
+        #[cfg(target_os = "macos")]
+        if mac == HIDDEN {
+            return mac_listed(name.to_str().ok()?)?
+                .hardware
+                .as_deref()
+                .and_then(parse_hardware_text)
+                .filter(|listed| *listed != [0; 6] && *listed != HIDDEN);
+        }
         (mac != [0; 6] && mac != HIDDEN).then_some(mac)
     }
 }
@@ -429,10 +536,10 @@ pub enum LinkKind {
 /// on a cable with Personal Hotspot on read `Wired`, and so did the
 /// second, link-local interface it brings: the defect this rule answers.
 /// With this rule, the same day: a USB Ethernet adapter `Wired`, loopback
-/// `Unknown`. NOT YET SEEN with this rule: the tether itself (the rule
-/// is tested against the facts read from it that day: port name
-/// `iPhone USB`, both flags set, and no listed port for the second
-/// interface), a built-in or Thunderbolt Ethernet port, an Android
+/// `Unknown`, and the iPhone's tether and its second interface both
+/// `Unknown` (port name `iPhone USB`, both flags set; no listed port
+/// for the second). NOT YET SEEN with this rule: a built-in or
+/// Thunderbolt Ethernet port, an Android
 /// tether, a VPN tunnel, a bridge, Internet Sharing. With Wi-Fi switched
 /// off its interface holds no address, so `link_kind` of the address it
 /// had is `Absent`. The ignored test `link_kind_of_every_interface`
@@ -868,6 +975,25 @@ fn mac_tether_flags(name: &str) -> (bool, bool) {
 /// `networksetup -listallhardwareports` show) or the list cannot be had.
 #[cfg(target_os = "macos")]
 fn mac_listed_port(name: &str) -> Option<(MacPortType, Option<String>)> {
+    mac_listed(name).map(|listed| (listed.kind, listed.shown))
+}
+
+/// An interface as macOS lists it among its hardware ports.
+#[cfg(target_os = "macos")]
+struct MacListed {
+    kind: MacPortType,
+    /// The name shown for the port.
+    shown: Option<String>,
+    /// Its hardware address as the system writes it
+    /// (`SCNetworkInterfaceGetHardwareAddressString`), if it says.
+    hardware: Option<String>,
+}
+
+/// Interface `name` in the system's list of hardware ports
+/// (`SCNetworkInterfaceCopyAll`); `None` when it is not there or the
+/// list cannot be had.
+#[cfg(target_os = "macos")]
+fn mac_listed(name: &str) -> Option<MacListed> {
     use std::ffi::{c_char, c_long, c_void, CStr};
 
     type CFTypeRef = *const c_void;
@@ -891,6 +1017,7 @@ fn mac_listed_port(name: &str) -> Option<(MacPortType, Option<String>)> {
         fn SCNetworkInterfaceGetBSDName(interface: CFTypeRef) -> CFTypeRef;
         fn SCNetworkInterfaceGetInterfaceType(interface: CFTypeRef) -> CFTypeRef;
         fn SCNetworkInterfaceGetLocalizedDisplayName(interface: CFTypeRef) -> CFTypeRef;
+        fn SCNetworkInterfaceGetHardwareAddressString(interface: CFTypeRef) -> CFTypeRef;
     }
 
     /// A CFString as text; `None` for a null one or one that does not
@@ -932,7 +1059,11 @@ fn mac_listed_port(name: &str) -> Option<(MacPortType, Option<String>)> {
                 _ => MacPortType::Other,
             };
             let shown = text(SCNetworkInterfaceGetLocalizedDisplayName(interface));
-            found = Some((kind, shown));
+            found = Some(MacListed {
+                kind,
+                shown,
+                hardware: text(SCNetworkInterfaceGetHardwareAddressString(interface)),
+            });
             break;
         }
         CFRelease(all);
@@ -2024,6 +2155,19 @@ mod tests {
     #[test]
     #[ignore = "prints this machine's interfaces; run by hand"]
     fn link_kind_of_every_interface() {
+        // A Mac's hardware ports by name as well, so that one holding no
+        // address (a tether that is not up) is read too.
+        #[cfg(target_os = "macos")]
+        for number in 0..16 {
+            let name = format!("en{number}");
+            if let Some(port) = mac_listed_port(&name) {
+                println!(
+                    "{name:<16} by name         {:?}\n    listed port {port:?}, (expensive, constrained) {:?}",
+                    interface_link_kind(&name),
+                    mac_tether_flags(&name)
+                );
+            }
+        }
         let all = if_addrs::get_if_addrs().expect("the interfaces are listed");
         for interface in all {
             if let std::net::IpAddr::V4(address) = interface.ip() {
@@ -2038,6 +2182,12 @@ mod tests {
                     "    listed port {:?}, (expensive, constrained) {:?}",
                     mac_listed_port(&interface.name),
                     mac_tether_flags(&interface.name)
+                );
+                println!(
+                    "    clock identity from {:02x?} (the card's own: {})",
+                    clock_card_address(address),
+                    clock_card_address(address)
+                        .is_some_and(|from| Some(from) == hardware_address(address))
                 );
             }
         }
@@ -2115,6 +2265,73 @@ mod tests {
                     nameserver 203.0.113.53\nnameserver 203.0.113.54\n";
         assert_eq!(dns_server_in(text), Some(Ipv4Addr::new(203, 0, 113, 53)));
         assert_eq!(dns_server_in("search example.com\n"), None);
+    }
+
+    #[test]
+    fn a_hardware_address_is_read_from_the_systems_text() {
+        assert_eq!(
+            parse_hardware_text("02:00:5e:12:34:56"),
+            Some([0x02, 0x00, 0x5e, 0x12, 0x34, 0x56])
+        );
+        assert_eq!(
+            parse_hardware_text("02:00:5E:12:34:56"),
+            Some([0x02, 0x00, 0x5e, 0x12, 0x34, 0x56])
+        );
+        for bad in [
+            "",
+            "02:00:5e:12:34",
+            "02:00:5e:12:34:56:00",
+            "02:00:5e:12:34:zz",
+            "0200:5e:12:34:56:00",
+            "2:00:5e:12:34:56",
+            "02-00-5e-12-34-56",
+        ] {
+            assert_eq!(parse_hardware_text(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn an_identity_made_for_an_interface_is_fixed_and_cannot_pass_for_a_cards() {
+        let machine = *b"\x00\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb\xcc\xdd\xee\xff";
+        let made = address_made_for(&machine, "en0");
+        assert_eq!(
+            made,
+            address_made_for(&machine, "en0"),
+            "the same every time"
+        );
+        // Pinned (worked out with `shasum -a 256`), so that it stays the
+        // same from one build to the next.
+        assert_eq!(made, [0xda, 0xd0, 0x67, 0x5d, 0x2b, 0x56]);
+        assert_eq!(made[0] & 0x03, 0x02, "locally administered, not a group");
+        let other_interface = address_made_for(&machine, "en1");
+        assert_ne!(made, other_interface);
+        assert_eq!(other_interface[0] & 0x03, 0x02);
+        let mut other_machine = machine;
+        other_machine[15] ^= 1;
+        assert_ne!(made, address_made_for(&other_machine, "en0"));
+    }
+
+    /// The defect of 2026-12-15: on macOS `getifaddrs` gave a placeholder
+    /// for a USB Ethernet adapter's address, so the clock identity was
+    /// made up anew on each run. And the rule for which address goes
+    /// out: the card's own on a wired link only.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_macs_clock_address_is_lasting_and_the_cards_own_only_when_wired() {
+        for (name, address) in interfaces() {
+            let first = clock_card_address(address);
+            assert!(first.is_some(), "{name} has no lasting clock address");
+            assert_eq!(first, clock_card_address(address), "{name}");
+            let card = hardware_address(address);
+            if link_kind(address) == LinkKind::Wired {
+                assert!(card.is_some(), "{name} has no hardware address");
+                assert_eq!(first, card, "{name}");
+            } else {
+                assert_ne!(first, card, "{name}: the card's address must not go out");
+                assert_eq!(first.unwrap()[0] & 0x03, 0x02, "{name}");
+            }
+        }
     }
 
     #[test]

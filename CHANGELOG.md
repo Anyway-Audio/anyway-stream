@@ -46,6 +46,20 @@ any release may break the API, and each break is marked **Breaking**.
   anything else is `Unknown`, a port with no name and a Thunderbolt
   port itself among them. The library links the SystemConfiguration
   and CoreFoundation frameworks on macOS for this.
+- PTP on macOS: a grandmaster's clock identity is the same on every run.
+  macOS gave an ordinary program a placeholder for a USB Ethernet
+  adapter's hardware address (as it does for Wi-Fi), so each start of
+  `--grandmaster` made up a new identity: three starts, three clocks, to
+  everything following it. The address is now read from the system's
+  list of hardware ports (`net::hardware_address`), and is the identity
+  only on a link that reads `Wired`. On any other link of a Mac (Wi-Fi,
+  or a kind that could not be read) the identity is made from the
+  machine's hardware UUID and the interface's name (SHA-256, locally
+  administered): the same on every run, different on each Mac, and
+  nothing of the card's address is in it. If the system gives nothing
+  lasting, the identity is made up for the run as before, and
+  `PtpService::identity_is_for_this_run_only` (new) says so; the command
+  prints it once.
 
 ### Tested on hardware (Unreleased)
 

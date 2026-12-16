@@ -598,18 +598,29 @@ pub struct PtpService {
     rejoins: Arc<AtomicU64>,
     /// Its sockets' sending interface set again after it came back.
     resets: Arc<Resets>,
+    /// See [`PtpService::identity_is_for_this_run_only`].
+    identity_this_run_only: bool,
 }
 
 /// This clock's identity on the network: the one `given`, else, when
-/// `from_card`, the network card's (from `card`, its hardware address),
-/// else one unique to this run.
+/// `from_card`, a lasting one (from `card`, see
+/// [`net::clock_card_address`]: the network card's hardware address, or
+/// on a Mac's link that is not wired one made from the machine's hardware
+/// UUID and the interface's name), else one unique to this run. With it,
+/// whether a lasting one was wanted and could not be had, so that the
+/// one unique to this run stands in for it.
 fn identity_for(
     given: Option<ClockIdentity>,
     from_card: bool,
     card: impl FnOnce() -> Option<[u8; 6]>,
-) -> PortIdentity {
-    let card_identity = || from_card.then(card).flatten().map(ClockIdentity::from_mac);
-    let clock = given.or_else(card_identity).unwrap_or_else(|| {
+) -> (PortIdentity, bool) {
+    let lasting = if given.is_none() && from_card {
+        card().map(ClockIdentity::from_mac)
+    } else {
+        None
+    };
+    let stands_in = given.is_none() && from_card && lasting.is_none();
+    let clock = given.or(lasting).unwrap_or_else(|| {
         let mut id = RandomState::new().build_hasher().finish().to_be_bytes();
         // Locally administered and not a group address, as an EUI-48
         // made up here must be, so it cannot pass for a vendor's.
@@ -618,7 +629,7 @@ fn identity_for(
         id[4] = 0xfe;
         ClockIdentity(id)
     });
-    PortIdentity { clock, port: 1 }
+    (PortIdentity { clock, port: 1 }, stands_in)
 }
 
 /// Where the reply to `message` must go when not to the group: the sender
@@ -874,12 +885,14 @@ impl PtpService {
     /// when alone, and refusing Wi-Fi and unknown links, use
     /// [`PtpService::start_with`].
     pub fn start(interface: Ipv4Addr, options: PtpOptions) -> io::Result<Self> {
-        let identity = identity_for(options.identity, options.grandmaster, || {
-            net::hardware_address(interface)
+        let (identity, stands_in) = identity_for(options.identity, options.grandmaster, || {
+            net::clock_card_address(interface)
         });
         let mut plan = Plan::legacy(&options, identity);
         plan.link = net::link_kind(interface);
-        Self::launch(interface, plan, PTP_NETWORK, sleep::monitor())
+        let mut service = Self::launch(interface, plan, PTP_NETWORK, sleep::monitor())?;
+        service.identity_this_run_only = stands_in;
+        Ok(service)
     }
 
     /// Starts a clock as `config` says. Whether it may serve is decided
@@ -947,11 +960,13 @@ impl PtpService {
     ) -> io::Result<Self> {
         let may_serve = refusal(config.serve, link).is_none();
         let from_card = may_serve && matches!(config.serve, Serve::Prefer { .. });
-        let identity = identity_for(config.identity, from_card, || {
-            net::hardware_address(interface)
+        let (identity, stands_in) = identity_for(config.identity, from_card, || {
+            net::clock_card_address(interface)
         });
         let plan = Plan::new(&config, link, identity, net::system_clock_synchronised());
-        Self::launch(interface, plan, network, monitor)
+        let mut service = Self::launch(interface, plan, network, monitor)?;
+        service.identity_this_run_only = stands_in;
+        Ok(service)
     }
 
     fn launch(
@@ -1082,6 +1097,7 @@ impl PtpService {
             away,
             rejoins,
             resets,
+            identity_this_run_only: false,
         })
     }
 
@@ -1240,6 +1256,16 @@ impl PtpService {
         self.link
     }
 
+    /// Whether this clock was to have the same identity on every run (one
+    /// that may be preferred as master, with no identity given) and the
+    /// system gave nothing lasting to make it from, so that it has one
+    /// made up for this run: a host should say so, as other devices will
+    /// see a new clock at each start. `false` for an identity that was
+    /// given, and for a clock that takes one for the run by design.
+    pub fn identity_is_for_this_run_only(&self) -> bool {
+        self.identity_this_run_only
+    }
+
     /// The PTP domain this clock follows (or serves), as it was started.
     pub fn domain(&self) -> u8 {
         self.domain
@@ -1270,6 +1296,7 @@ impl PtpService {
             away: Arc::default(),
             rejoins: Arc::default(),
             resets: Arc::default(),
+            identity_this_run_only: false,
         }
     }
 }
@@ -1368,6 +1395,7 @@ mod tests {
             away: Arc::default(),
             rejoins: Arc::default(),
             resets: Arc::default(),
+            identity_this_run_only: false,
         };
         let _ = service.status();
         // Updates through the lock carry on too.
@@ -1482,11 +1510,23 @@ mod tests {
     fn only_a_preferred_clock_takes_the_cards_identity() {
         let card = || Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
         let from_card = ClockIdentity::from_mac([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
-        assert_eq!(identity_for(None, true, card).clock, from_card);
-        assert_ne!(identity_for(None, false, card).clock, from_card);
+        assert_eq!(identity_for(None, true, card).0.clock, from_card);
+        assert_ne!(identity_for(None, false, card).0.clock, from_card);
         let given = ClockIdentity([9; 8]);
-        assert_eq!(identity_for(Some(given), true, card).clock, given);
-        assert_eq!(identity_for(Some(given), false, card).clock, given);
+        assert_eq!(identity_for(Some(given), true, card).0.clock, given);
+        assert_eq!(identity_for(Some(given), false, card).0.clock, given);
+    }
+
+    #[test]
+    fn a_run_identity_standing_in_for_a_lasting_one_is_told() {
+        let none = || None;
+        let card = || Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        // Wanted and not to be had: told.
+        assert!(identity_for(None, true, none).1);
+        // Had, given, or not wanted: nothing to tell.
+        assert!(!identity_for(None, true, card).1);
+        assert!(!identity_for(Some(ClockIdentity([9; 8])), true, none).1);
+        assert!(!identity_for(None, false, none).1);
     }
 
     /// A service with no sockets and no threads, run by hand.
@@ -1511,6 +1551,7 @@ mod tests {
             away: Arc::default(),
             rejoins: Arc::default(),
             resets: Arc::default(),
+            identity_this_run_only: false,
         }
     }
 
@@ -1731,7 +1772,7 @@ mod tests {
     #[test]
     fn a_run_unique_identity_is_locally_administered_and_not_a_group() {
         for _ in 0..64 {
-            let id = identity_for(None, false, || None).clock.0;
+            let id = identity_for(None, false, || None).0.clock.0;
             assert_eq!(id[0] & 0x03, 0x02, "{id:02x?}");
             assert_eq!((id[3], id[4]), (0xff, 0xfe));
         }
