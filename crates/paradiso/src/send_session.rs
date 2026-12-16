@@ -24,17 +24,104 @@ use crate::ptp_service::{PtpService, StatusSnapshot};
 use crate::sender::Packetizer;
 use crate::sleep::{self, SleepCursor};
 
-/// The rate streams are sent at.
+/// The rate streams are sent at unless [`SendConfig::sample_rate`] says
+/// otherwise.
 pub const SAMPLE_RATE: u32 = 48_000;
-/// 1 ms, the packet time every AES67 device accepts.
+/// 1 ms at 48 kHz, the packet time every AES67 device accepts: the
+/// packet length unless [`SendConfig::frames_per_packet`] says otherwise.
 pub const FRAMES_PER_PACKET: u32 = 48;
+/// The rates a stream may be sent at: AES67's three (48 kHz required,
+/// 44.1 and 96 kHz recommended: clause 7.1) and the doubles of 88.2 and
+/// 96 kHz. Each is tested on loopback only.
+pub const SEND_RATES: [u32; 6] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
+/// The most audio a packet may carry, in bytes: AES67 clause 6.3, for a
+/// 1,500-byte Ethernet MTU with no fragmentation.
+pub const MAX_PAYLOAD_BYTES: usize = 1440;
+/// The default packet's frames, for the tests written for it.
+#[cfg(test)]
 const FRAMES: i64 = FRAMES_PER_PACKET as i64;
 const SAP_INTERVAL_NS: i64 = 30_000_000_000;
 /// Announce often at first so a listener finds the stream quickly.
 const SAP_BURST_S: [i64; 5] = [1, 2, 4, 8, 16];
 const RESYNC_NS: i64 = 100_000_000;
-/// One packet's time, which a call that holds waits.
-const PACKET_NS: i64 = FRAMES * 1_000_000_000 / SAMPLE_RATE as i64;
+
+/// How many times 48 kHz (or 44.1 kHz) the rate is, if it is one of
+/// [`SEND_RATES`].
+fn rate_multiple(sample_rate: u32) -> Option<u32> {
+    let base = if sample_rate.is_multiple_of(48_000) {
+        48_000
+    } else {
+        44_100
+    };
+    SEND_RATES
+        .contains(&sample_rate)
+        .then_some(sample_rate / base)
+}
+
+/// The frames in a packet of one of the packet times AES67 names (Table 2
+/// of clause 7.2.2), given as its designator in microseconds: 125, 250,
+/// 333, 1000 or 4000. As AES67 counts them (7.2.1, and Annex G.2.2): the
+/// sample count of the 48 kHz packet, times the rate's multiple of 48 kHz
+/// or of 44.1 kHz. So "1000" at 44.1 kHz is 48 frames (about 1.088 ms),
+/// and at 96 kHz 96 frames. `None` for another designator, or a rate not
+/// in [`SEND_RATES`].
+pub fn frames_for_packet_time(sample_rate: u32, packet_time_us: u32) -> Option<u32> {
+    let frames_at_48k = match packet_time_us {
+        125 => 6,
+        250 => 12,
+        333 => 16,
+        1000 => 48,
+        4000 => 192,
+        _ => return None,
+    };
+    Some(frames_at_48k * rate_multiple(sample_rate)?)
+}
+
+/// Whether a stream may be sent in this form: `sample_rate` one of
+/// [`SEND_RATES`]; a packet of `frames_per_packet` frames from AES67's
+/// shortest packet time to its longest (125 µs to 4 ms, counted as
+/// [`frames_for_packet_time`] counts them); 1 to 8 channels, or more in a
+/// packet shorter than 1 ms (ST 2110-30 levels C and CX send 9 to 64 and 9
+/// to 32 channels in 125 µs packets); and no more than
+/// [`MAX_PAYLOAD_BYTES`] of audio in a packet. A 48 kHz L24 1 ms stream
+/// of 0 or more than 8 channels is refused as [`check_channels`] refuses
+/// it.
+pub fn check_format(
+    sample_rate: u32,
+    encoding: Encoding,
+    channels: u16,
+    frames_per_packet: u32,
+) -> Result<(), SendError> {
+    let Some(multiple) = rate_multiple(sample_rate) else {
+        return Err(SendError::Format(format!(
+            "a stream is not sent at {sample_rate} Hz: the rates sent are 44100, 48000, \
+             88200, 96000, 176400 and 192000 Hz"
+        )));
+    };
+    if channels == 0 {
+        return Err(SendError::Channels);
+    }
+    let (shortest, one_ms, longest) = (6 * multiple, 48 * multiple, 192 * multiple);
+    if frames_per_packet < shortest || frames_per_packet > longest {
+        return Err(SendError::Format(format!(
+            "a packet of {frames_per_packet} frames at {sample_rate} Hz is not sent: packet \
+             times from 125 µs ({shortest} frames) to 4 ms ({longest} frames) are"
+        )));
+    }
+    if channels > 8 && frames_per_packet >= one_ms {
+        return Err(SendError::Channels);
+    }
+    let bytes = frames_per_packet as usize * channels as usize * encoding.bytes_per_sample();
+    if bytes > MAX_PAYLOAD_BYTES {
+        return Err(SendError::Format(format!(
+            "{channels} channels of {} in packets of {frames_per_packet} frames is {bytes} bytes \
+             of audio a packet, over the {MAX_PAYLOAD_BYTES} AES67 allows (clause 6.3): send \
+             fewer channels or a shorter packet time",
+            encoding.name()
+        )));
+    }
+    Ok(())
+}
 
 /// What [`SendSession::send_next`] does about a sleep of the machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,13 +321,22 @@ pub struct SendConfig {
     /// versions of a session are unique and strictly rising, and none is
     /// below one the process has taken (and forgotten) for any session.
     pub session_id: Option<u64>,
+    /// The sample rate, in hertz: [`SAMPLE_RATE`] (48 kHz) unless changed;
+    /// one of [`SEND_RATES`] (see [check_format]).
+    pub sample_rate: u32,
+    /// The sample encoding: L24 unless changed.
+    pub encoding: Encoding,
+    /// The frames in each packet: [`FRAMES_PER_PACKET`] (1 ms at 48 kHz)
+    /// unless changed. [`frames_for_packet_time`] gives the count for one
+    /// of AES67's packet times at a rate.
+    pub frames_per_packet: u32,
 }
 
 impl SendConfig {
     /// A stream of `channels` channels named `name`, sent as existing
     /// callers sent theirs: to the group and with the session id settled
     /// by the sender's address and the name, on port 5004 (AES67's), timed
-    /// on PTP domain 0.
+    /// on PTP domain 0, as L24 at 48 kHz in 1 ms packets.
     pub fn new(name: impl Into<String>, channels: u16) -> SendConfig {
         SendConfig {
             name: name.into(),
@@ -249,6 +345,9 @@ impl SendConfig {
             channels,
             domain: 0,
             session_id: None,
+            sample_rate: SAMPLE_RATE,
+            encoding: Encoding::L24,
+            frames_per_packet: FRAMES_PER_PACKET,
         }
     }
 }
@@ -278,6 +377,9 @@ pub enum SendError {
     /// A capture source was asked to read a capture buffer it cannot: the
     /// text says why.
     Capture(String),
+    /// A rate, packet time or packet size that is not sent (see
+    /// [check_format]): the text says why.
+    Format(String),
 }
 
 impl fmt::Display for SendError {
@@ -299,7 +401,7 @@ impl fmt::Display for SendError {
                 f,
                 "the stream asks for PTP domain {asked}, and the clock service follows domain {service}"
             ),
-            SendError::Capture(why) => f.write_str(why),
+            SendError::Capture(why) | SendError::Format(why) => f.write_str(why),
             SendError::SessionId(id) => write!(
                 f,
                 "session id {id} is out of range: it must be 1 to {}",
@@ -657,6 +759,10 @@ pub struct SendSession {
     sent: u64,
     samples: Vec<f32>,
     packet: Vec<u8>,
+    /// Frames in a packet, and one packet's time in nanoseconds (which a
+    /// call that holds waits).
+    frames: i64,
+    packet_ns: i64,
     withdrawn: bool,
     /// Its place in the record of sleeps its clock service reads (the
     /// process's), so the two agree on whether the machine slept.
@@ -726,7 +832,12 @@ impl SendSession {
         ptp: Option<Arc<PtpService>>,
         model: ClockModel,
     ) -> Result<SendSession, SendError> {
-        check_channels(config.channels)?;
+        check_format(
+            config.sample_rate,
+            config.encoding,
+            config.channels,
+            config.frames_per_packet,
+        )?;
         // The same session every run, so that a receiver takes a restart as
         // a new version of the stream it knows and not as another stream.
         // The version is the time, so each run's is higher than the last.
@@ -765,10 +876,10 @@ impl SendSession {
             port: config.port,
             ttl: 32,
             payload_type: 97,
-            encoding: Encoding::L24,
-            sample_rate: SAMPLE_RATE,
+            encoding: config.encoding,
+            sample_rate: config.sample_rate,
             channels: config.channels,
-            frames_per_packet: FRAMES_PER_PACKET,
+            frames_per_packet: config.frames_per_packet,
             ref_clock,
             media_clock_offset: Some(0),
             // The source filter of ST 2110-10 clause 8.4 (RFC 4570): the
@@ -784,8 +895,10 @@ impl SendSession {
             seed as u32,
             (seed >> 32) as u16,
         );
+        let frames = i64::from(config.frames_per_packet);
+        let packet_ns = frames * 1_000_000_000 / i64::from(config.sample_rate);
         let packet_bytes = RTP_HEADER_LEN
-            + FRAMES as usize * config.channels as usize * stream.encoding.bytes_per_sample();
+            + frames as usize * config.channels as usize * stream.encoding.bytes_per_sample();
         let sleeps = ptp
             .as_ref()
             .map_or_else(sleep::monitor, |ptp| ptp.sleep_monitor())
@@ -799,7 +912,7 @@ impl SendSession {
             to: SocketAddrV4::new(destination, config.port),
             packetizer,
             media: MediaClock {
-                sample_rate: SAMPLE_RATE,
+                sample_rate: config.sample_rate,
                 offset: 0,
             },
             ptp,
@@ -808,8 +921,10 @@ impl SendSession {
             next_sap: 0,
             announcements: 0,
             sent: 0,
-            samples: vec![0f32; FRAMES as usize * config.channels as usize],
+            samples: vec![0f32; frames as usize * config.channels as usize],
             packet: Vec::with_capacity(packet_bytes),
+            frames,
+            packet_ns,
             withdrawn: false,
             sleeps,
             wait: net::sleep_until,
@@ -858,7 +973,8 @@ impl SendSession {
 
     /// How many calls of [SendSession::send_next] sent nothing because the
     /// machine had slept and the clock had no newer time yet: each waits
-    /// one packet's time (1 ms), so this is about the packets not sent.
+    /// one packet's time (1 ms by default), so this is about the packets
+    /// not sent.
     pub fn held(&self) -> u64 {
         self.gate.held
     }
@@ -1056,7 +1172,7 @@ impl SendSession {
 
     fn next_packet(&self, now: i64) -> i64 {
         let frame = self.media.frame(self.model.ptp_ns(now));
-        frame - frame.rem_euclid(FRAMES) + FRAMES
+        frame - frame.rem_euclid(self.frames) + self.frames
     }
 
     /// Waits until the next packet is due, sends it, and announces the
@@ -1149,7 +1265,7 @@ impl SendSession {
         // A sleep being recorded by another thread this moment: not yet
         // told, but no time from before it may be used. Next call tells it.
         if sign.is_none() && self.sleeps.recording() {
-            (self.wait)(local_now_ns() + PACKET_NS / 8);
+            (self.wait)(local_now_ns() + self.packet_ns / 8);
             return resynced;
         }
         let status = self.ptp.as_ref().and_then(|ptp| ptp.try_status_snapshot());
@@ -1164,7 +1280,7 @@ impl SendSession {
                 }
             }
             Gate::Hold => {
-                (self.wait)(local_now_ns() + PACKET_NS);
+                (self.wait)(local_now_ns() + self.packet_ns);
                 return resynced;
             }
             Gate::Reanchor => {
@@ -1185,7 +1301,7 @@ impl SendSession {
             None => self.next_packet(local_now_ns()),
         };
         // A packet leaves once its last frame has been "captured".
-        let due = self.model.local_ns(self.media.ptp_ns(frame + FRAMES));
+        let due = self.model.local_ns(self.media.ptp_ns(frame + self.frames));
         let now = local_now_ns();
         if (now - due).abs() > RESYNC_NS {
             // This machine stalled, or the clock stepped: rejoin the present.
@@ -1270,7 +1386,7 @@ impl SendSession {
                 true
             }
         };
-        self.frame = Some(frame + FRAMES);
+        self.frame = Some(frame + self.frames);
 
         let now = local_now_ns();
         let mut grandmaster_changed = false;

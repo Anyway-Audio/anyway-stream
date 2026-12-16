@@ -15,6 +15,7 @@ use paradiso::net;
 use paradiso::proto::pcm::Encoding;
 use paradiso::proto::sdp::{RefClock, StreamInfo};
 use paradiso::receive_session::{ReceiveOptions, ReceiveSession};
+use paradiso::send_session::{self, PacketSource, SendConfig, SendSession};
 
 /// As in `tests/sessions.rs`: the loopback interface if multicast works on
 /// it, the one `PARADISO_TEST_INTERFACE` names, or none (skipped).
@@ -88,17 +89,8 @@ fn stream_timed() -> ReceiveOptions {
     }
 }
 
-#[allow(dead_code)]
 fn free_running() -> ClockModel {
     ClockModel::fixed(net::local_now_ns(), net::system_tai_ns())
-}
-
-#[allow(dead_code)]
-fn media(rate: u32) -> MediaClock {
-    MediaClock {
-        sample_rate: rate,
-        offset: 0,
-    }
 }
 
 /// A datagram longer than the receive buffer used to be cut to it (2,048
@@ -143,4 +135,244 @@ fn a_long_datagram_is_taken_whole_or_refused_never_cut() {
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(reader.head(), Some(10_000 + 997), "not taken");
     assert_eq!(receiver.stats().rejected, 1);
+}
+
+/// The sample of channel `c` at frame `n` of a pattern that tells every
+/// frame of every channel from all others, as an integer of the encoding.
+fn pattern(encoding: Encoding, n: u32, c: usize) -> i32 {
+    match encoding {
+        Encoding::L24 => ((n as u64 + c as u64 * 1_000_003) % 8_000_000) as i32 - 4_000_000,
+        _ => ((n as u64 + c as u64 * 1_009) % 60_000) as i32 - 30_000,
+    }
+}
+
+/// Full scale of the encoding, as a divisor.
+fn scale(encoding: Encoding) -> f32 {
+    match encoding {
+        Encoding::L24 => 8_388_608.0,
+        _ => 32_768.0,
+    }
+}
+
+/// Fills each packet with [`pattern`] of its frame counter.
+struct Pattern {
+    encoding: Encoding,
+    channels: usize,
+    next: u32,
+}
+
+impl PacketSource for Pattern {
+    fn fill(&mut self, frame: i64, _: &ClockModel, _: &MediaClock, samples: &mut [f32]) -> i64 {
+        for frame_samples in samples.chunks_exact_mut(self.channels) {
+            for (c, sample) in frame_samples.iter_mut().enumerate() {
+                *sample = pattern(self.encoding, self.next, c) as f32 / scale(self.encoding);
+            }
+            self.next += 1;
+        }
+        frame
+    }
+}
+
+/// One stream mode: rate, encoding, channels, packet time designator.
+#[derive(Clone, Copy, Debug)]
+struct Mode {
+    rate: u32,
+    encoding: Encoding,
+    channels: u16,
+    packet_us: u32,
+}
+
+/// Sends `mode` from a [`SendSession`] for `seconds`, receives it from
+/// the description the sender announces (read back from its SDP), and
+/// checks that nothing was lost and the last 100 ms received are the
+/// pattern sent, bit for bit. Returns the sender's lateness, worst and
+/// mean, in nanoseconds, and the packets sent.
+fn loop_back(group: Ipv4Addr, mode: Mode, seconds: f64) -> (i64, i64, u64) {
+    let interface = interface().expect("checked by the caller");
+    let frames = send_session::frames_for_packet_time(mode.rate, mode.packet_us)
+        .unwrap_or_else(|| panic!("{mode:?}: no packet time"));
+    let mut config = SendConfig::new("rates test", mode.channels);
+    config.destination = Some(group);
+    config.sample_rate = mode.rate;
+    config.encoding = mode.encoding;
+    config.frames_per_packet = frames;
+    let mut sender = SendSession::open(interface, config, None, free_running())
+        .unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+    // As a receiver finds it: through the announced description.
+    let described = paradiso::proto::sdp::Sdp::parse(&sender.stream().to_sdp())
+        .expect("the SDP parses")
+        .streams()
+        .remove(0);
+    assert_eq!(
+        (
+            described.sample_rate,
+            described.encoding,
+            described.channels,
+            described.frames_per_packet
+        ),
+        (mode.rate, mode.encoding, mode.channels, frames),
+        "{mode:?}: the description"
+    );
+    let receiver = ReceiveSession::start(interface, &described, None, stream_timed())
+        .unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+    let mut source = Pattern {
+        encoding: mode.encoding,
+        channels: mode.channels as usize,
+        next: 0,
+    };
+    let (mut worst, mut total, mut timed) = (0i64, 0i64, 0i64);
+    let began = Instant::now();
+    while began.elapsed().as_secs_f64() < seconds {
+        let sent = sender.send_next(&mut source);
+        if !sent.resynced {
+            worst = worst.max(sent.late_ns);
+            total += sent.late_ns;
+            timed += 1;
+        }
+    }
+    let sent = sender.sent();
+    let expected = (seconds * mode.rate as f64 / frames as f64) as u64;
+    assert!(
+        sent + sent / 10 >= expected,
+        "{mode:?}: sent {sent} of {expected}"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    let stats = receiver.stats();
+    assert_eq!(stats.lost, 0, "{mode:?}");
+    assert_eq!(stats.rejected, 0, "{mode:?}");
+    assert!(
+        stats.packets + 5 >= sent,
+        "{mode:?}: received {} of {sent}",
+        stats.packets
+    );
+    let channels = mode.channels as usize;
+    let window = mode.rate as usize / 10;
+    let mut reader = receiver.reader();
+    let head = reader.head().expect("audio arrived");
+    let mut audio = vec![0f32; window * channels];
+    reader.read(head.wrapping_sub(window as u32), &mut audio);
+    let offset = match mode.encoding {
+        Encoding::L24 => 4_000_000,
+        _ => 30_000,
+    };
+    let n0 = ((audio[0] * scale(mode.encoding)).round() as i64 + offset) as u32;
+    for (i, frame) in audio.chunks_exact(channels).enumerate() {
+        for (c, sample) in frame.iter().enumerate() {
+            let want = pattern(mode.encoding, n0 + i as u32, c) as f32 / scale(mode.encoding);
+            assert_eq!(*sample, want, "{mode:?}: frame {i} channel {c}");
+        }
+    }
+    (worst, total / timed.max(1), sent)
+}
+
+/// AES67 7.1, 7.2.1 and Table 2 (with Annex G's stream modes): at each
+/// rate, each encoding at each of the packet times the standard names, sent
+/// and received bit for bit, at 1 and 2 channels and at the most channels
+/// that fit 1,440 bytes (up to 8). 4 ms at 96 kHz fits one channel
+/// (Table 2's note).
+fn every_packet_time_at(rate: u32, first_group: u8) {
+    let mut group = first_group;
+    for encoding in [Encoding::L16, Encoding::L24] {
+        for packet_us in [125, 250, 333, 1000, 4000] {
+            let frames = send_session::frames_for_packet_time(rate, packet_us).unwrap() as usize;
+            let most = (1440 / (frames * encoding.bytes_per_sample())).min(8) as u16;
+            let mut counts = vec![1, 2, most];
+            counts.retain(|&c| c <= most);
+            counts.dedup();
+            for channels in counts {
+                let mode = Mode {
+                    rate,
+                    encoding,
+                    channels,
+                    packet_us,
+                };
+                loop_back(Ipv4Addr::new(239, 69, 242, group), mode, 0.3);
+                group = group.wrapping_add(1);
+            }
+        }
+    }
+}
+
+#[test]
+fn streams_at_44_1_khz_are_sent_and_received_exact() {
+    if interface().is_none() {
+        return;
+    }
+    every_packet_time_at(44_100, 0);
+}
+
+#[test]
+fn streams_at_48_khz_are_sent_and_received_exact() {
+    if interface().is_none() {
+        return;
+    }
+    every_packet_time_at(48_000, 40);
+}
+
+#[test]
+fn streams_at_96_khz_are_sent_and_received_exact() {
+    if interface().is_none() {
+        return;
+    }
+    every_packet_time_at(96_000, 80);
+}
+
+/// AES67 7.2.1 and Annex G.2.2: "1 millisecond" at 44.1 kHz is 48 frames
+/// (about 1.088 ms), as at 48 kHz; each packet time designator is the
+/// sample count of the 48 kHz packet, scaled with the rate's multiple.
+/// The description states the packet time to within half a frame (8.1).
+#[test]
+fn packet_times_are_counted_in_frames_as_aes67_names_them() {
+    use send_session::frames_for_packet_time as frames;
+    for (rate, expected) in [
+        (44_100, [6, 12, 16, 48, 192]),
+        (48_000, [6, 12, 16, 48, 192]),
+        (88_200, [12, 24, 32, 96, 384]),
+        (96_000, [12, 24, 32, 96, 384]),
+        (176_400, [24, 48, 64, 192, 768]),
+        (192_000, [24, 48, 64, 192, 768]),
+    ] {
+        for (us, want) in [125, 250, 333, 1000, 4000].into_iter().zip(expected) {
+            assert_eq!(frames(rate, us), Some(want), "{rate} Hz, {us} µs");
+        }
+    }
+    assert_eq!(frames(32_000, 1000), None);
+    assert_eq!(frames(48_000, 500), None);
+}
+
+/// What is not sent is refused when the stream is opened, saying why;
+/// 48 kHz L24 at 1 ms keeps the refusals it had.
+#[test]
+fn formats_that_are_not_sent_are_refused_with_a_reason() {
+    let Some(interface) = interface() else { return };
+    let refused = |change: &dyn Fn(&mut SendConfig)| {
+        let mut config = SendConfig::new("refused", 2);
+        config.destination = Some(Ipv4Addr::new(239, 69, 243, 1));
+        change(&mut config);
+        match SendSession::open(interface, config, None, free_running()) {
+            Ok(_) => panic!("accepted"),
+            Err(error) => error.to_string(),
+        }
+    };
+    assert!(refused(&|c| c.sample_rate = 32_000).contains("32000 Hz"));
+    assert!(refused(&|c| c.sample_rate = 384_000).contains("384000 Hz"));
+    // 4 frames at 48 kHz is under 125 µs; 400 is over 4 ms.
+    assert!(refused(&|c| c.frames_per_packet = 4).contains("125 µs"));
+    assert!(refused(&|c| c.frames_per_packet = 400).contains("4 ms"));
+    // 96 kHz 1 ms L24: 6 channels is 1,728 bytes of audio.
+    let text = refused(&|c| {
+        c.sample_rate = 96_000;
+        c.frames_per_packet = 96;
+        c.channels = 6;
+    });
+    assert!(
+        text.contains("1728 bytes") && text.contains("1440"),
+        "{text}"
+    );
+    for channels in [0, 9] {
+        assert_eq!(
+            refused(&|c| c.channels = channels),
+            "channels must be 1 to 8 (the most a 1 ms L24 packet interoperates with)"
+        );
+    }
 }
