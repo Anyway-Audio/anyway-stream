@@ -17,7 +17,11 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   keys (RFC 3711 4.3), protects and unprotects RTP packets in place
   (headers, CSRCs and header extensions authenticated, not encrypted),
   estimates the packet index (RFC 3711 Appendix A) and keeps a
-  1024-packet replay list. A sender makes its own random master key and
+  1024-packet replay list. A joining receiver searches from the index key
+  management gives and fixes it only when a second packet confirms it,
+  so a replayed old packet cannot pin it; after 16 refusals in a row a
+  following receiver searches ahead, so a gap of more than 2^15 packets
+  is recovered from; at most 8 tag checks per packet. A sender makes its own random master key and
   refuses any packet whose index is not the next one, and stops at the
   key's 2^48-packet limit. The AEAD is RustCrypto's `aes-gcm`. Checked
   against the RFC 3711 B.2 and B.3 and RFC 7714 16.1 test vectors and one
