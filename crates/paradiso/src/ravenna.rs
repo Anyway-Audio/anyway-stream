@@ -952,7 +952,7 @@ impl RavennaBrowser {
                 let mut own_read_ns = i64::MIN;
                 while !stopped.load(Ordering::Relaxed) {
                     if local_now_ns() >= own_read_ns {
-                        sessions.own = own_addresses();
+                        sessions.refresh_own(own_addresses());
                         own_read_ns = local_now_ns().saturating_add(OWN_ADDRESSES_EVERY_NS);
                     }
                     if let Some(event) = browse.recv_timeout(EVENT_WAIT) {
@@ -995,7 +995,7 @@ impl RavennaBrowser {
                 while !stopped.load(Ordering::Relaxed) {
                     let now = local_now_ns();
                     if now >= own_read_ns {
-                        sessions.own = own_addresses();
+                        sessions.refresh_own(own_addresses());
                         own_read_ns = now.saturating_add(OWN_ADDRESSES_EVERY_NS);
                     }
                     for question in browser.poll(now) {
@@ -1115,12 +1115,20 @@ fn may_fetch_from(address: Ipv4Addr) -> bool {
 
 /// This host's IPv4 addresses, on every interface: a fetch that
 /// discovery asks for never goes to one (it would reach this host's own
-/// services), unless loopback itself is browsed. Empty if they cannot be
-/// listed.
-fn own_addresses() -> Vec<Ipv4Addr> {
+/// services), unless loopback itself is browsed. `None` if they cannot
+/// be listed: then the list read before is kept.
+fn own_addresses() -> Option<Vec<Ipv4Addr>> {
     driver::list_interfaces()
+        .ok()
         .map(|interfaces| interfaces.iter().flat_map(|i| i.ipv4()).collect())
-        .unwrap_or_default()
+}
+
+/// Whether two lists hold the same addresses, in whatever order.
+fn same_addresses(one: &[Ipv4Addr], other: &[Ipv4Addr]) -> bool {
+    let (mut one, mut other) = (one.to_vec(), other.to_vec());
+    one.sort_unstable();
+    other.sort_unstable();
+    one == other
 }
 
 /// How often the list of this host's own addresses is read again.
@@ -1438,6 +1446,15 @@ impl Sessions {
         }
     }
 
+    /// Takes this host's own addresses as read again; `None` (they could
+    /// not be read) keeps those read before. Sessions already waiting are
+    /// held to a new list by [`Sessions::start_due`].
+    fn refresh_own(&mut self, own: Option<Vec<Ipv4Addr>>) {
+        if let Some(own) = own {
+            self.own = own;
+        }
+    }
+
     fn order(&mut self) -> u64 {
         self.next_order += 1;
         self.next_order
@@ -1469,7 +1486,7 @@ impl Sessions {
                     // Heard again, changed or not: it keeps its place, its
                     // tries and any fetch under way, which the next
                     // attempt follows.
-                    if p.candidates != candidates {
+                    if !same_addresses(&p.candidates, &candidates) {
                         p.next_candidate = 0;
                     }
                     p.session = session;
@@ -1481,13 +1498,12 @@ impl Sessions {
                     return;
                 }
                 // Listed again soon after it was withdrawn: as it was.
-                let again =
-                    (self.remembered.iter()).position(|r| r.pending.session.name == session.name);
+                let again = (self.remembered.iter()).position(|r| {
+                    r.pending.session.name == session.name
+                        && same_addresses(&r.pending.candidates, &candidates)
+                });
                 let pending = match again.and_then(|at| self.remembered.remove(at)) {
                     Some(Remembered { mut pending, .. }) => {
-                        if pending.candidates != candidates {
-                            pending.next_candidate = 0;
-                        }
                         pending.session = session;
                         pending.candidates = candidates;
                         pending
@@ -1539,12 +1555,29 @@ impl Sessions {
     /// The fetches to start now: of the sessions due and not being
     /// fetched, those due longest, as many as there are free places.
     fn start_due(&mut self, now: i64) -> Vec<Fetch> {
+        // This host's addresses may have changed since a session was
+        // queued: none of them is tried, and a session with no other is
+        // left (once no fetch for it is under way).
+        if !self.loopback_browsed && !self.own.is_empty() {
+            let own = &self.own;
+            for pending in &mut self.pending {
+                let before = pending.candidates.len();
+                pending.candidates.retain(|a| !own.contains(a));
+                if pending.candidates.len() != before {
+                    pending.next_candidate = 0;
+                }
+            }
+            (self.pending).retain(|p| !p.candidates.is_empty() || p.fetching.is_some());
+        }
         let free = FETCHES_AT_ONCE.saturating_sub(self.fetching);
         if free == 0 {
             return Vec::new();
         }
         let mut due: Vec<usize> = (0..self.pending.len())
-            .filter(|&at| self.pending[at].fetching.is_none() && self.pending[at].due <= now)
+            .filter(|&at| {
+                let p = &self.pending[at];
+                p.fetching.is_none() && p.due <= now && !p.candidates.is_empty()
+            })
             .collect();
         due.sort_unstable_by_key(|&at| (self.pending[at].due, self.pending[at].order));
         due.truncate(free);
@@ -2638,6 +2671,51 @@ mod tests {
             name_key(&one.keys, &Name::new("STAGE.left.LOCAL"))
         );
         assert_ne!(name_key(&one.keys, &name), name_key(&two.keys, &name));
+    }
+
+    /// The list of this host's own addresses is kept when it cannot be
+    /// read again, and a change to it reaches sessions already waiting.
+    #[test]
+    fn own_addresses_kept_on_failure_and_applied_to_those_waiting() {
+        let (sender, _events) = mpsc::channel();
+        let mut sessions = Sessions::new(sender);
+        let mine = Ipv4Addr::new(192, 0, 2, 9);
+        sessions.refresh_own(Some(vec![mine]));
+        sessions.refresh_own(None);
+        assert_eq!(sessions.own, [mine]);
+
+        let other = Ipv4Addr::new(192, 0, 2, 21);
+        let lone = Ipv4Addr::new(192, 0, 2, 22);
+        sessions.take(found("Mix", 8554), vec![other, DEVICE], 0);
+        sessions.take(found("Lone", 8554), vec![lone], 0);
+        // This host now holds `other` and `lone`.
+        sessions.refresh_own(Some(vec![other, lone]));
+        let fetches = sessions.start_due(0);
+        assert_eq!(fetches.len(), 1);
+        assert_eq!(fetches[0].candidates, [DEVICE]);
+        assert_eq!(sessions.pending.len(), 1);
+    }
+
+    /// The same addresses in another order do not start the rotation
+    /// over; a withdrawn session comes back as it was only with the same
+    /// name and addresses.
+    #[test]
+    fn rotation_and_memory_go_by_the_set_of_addresses() {
+        let (sender, _events) = mpsc::channel();
+        let mut sessions = Sessions::new(sender);
+        let four: Vec<Ipv4Addr> = (21..25).map(|n| Ipv4Addr::new(192, 0, 2, n)).collect();
+        sessions.take(found("Mix", 8554), four.clone(), 0);
+        let fetches = sessions.start_due(0);
+        sessions.finished(fetches[0].id, None, 0);
+        let mut reordered = four.clone();
+        reordered.reverse();
+        sessions.take(found("Mix", 8554), reordered, 1);
+        assert_eq!(sessions.pending[0].next_candidate, MAX_CANDIDATES);
+
+        // Withdrawn, then listed again elsewhere: new, due at once.
+        sessions.take(lost("Mix"), Vec::new(), 2);
+        sessions.take(found("Mix", 8554), vec![DEVICE], 3);
+        assert_eq!(sessions.start_due(3).len(), 1);
     }
 
     #[test]
