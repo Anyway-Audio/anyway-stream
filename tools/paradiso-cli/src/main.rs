@@ -2063,7 +2063,8 @@ fn send_format(
 /// there; `-` is standard output.
 ///
 /// A file is replaced atomically: the text is written to a temporary file
-/// in the same directory (`.NAME.PID.tmp`), made readable by all and
+/// in the same directory (`.NAME.RANDOM.tmp`, made new, never through a
+/// link: see `write_description_file`), made readable by all and
 /// writable by its owner (0644 on Unix, whatever the umask), flushed to
 /// disk, and renamed over `path`, so that a reader sees the old
 /// description or the new one, never part of one.
@@ -2074,18 +2075,73 @@ fn write_description(path: &std::path::Path, text: &str) -> std::io::Result<()> 
         out.write_all(text.as_bytes())?;
         return out.flush();
     }
+    write_description_file(path, text, random_suffix)
+}
+
+/// A suffix for a temporary file's name that another user cannot guess:
+/// the standard library's per-process random hash keys, over the time and
+/// a count.
+fn random_suffix() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(COUNT.fetch_add(1, Ordering::Relaxed));
+    hasher.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos()),
+    );
+    hasher.finish()
+}
+
+/// How many temporary names are tried before giving up when each is
+/// already taken.
+const TEMP_TRIES: u32 = 16;
+
+/// [`write_description`] to a file: the temporary file is
+/// `.NAME.SUFFIX.tmp` beside `path`, `suffix` giving each try's. It is
+/// made new (`create_new`: an existing file or symbolic link at that name
+/// is never opened or followed, and another name is tried, at most
+/// [`TEMP_TRIES`]), created 0644 on Unix (no less strict at any moment;
+/// set to exactly 0644 once written, whatever the umask), and removed on
+/// any failure after it was made.
+fn write_description_file(
+    path: &std::path::Path,
+    text: &str,
+    mut suffix: impl FnMut() -> u64,
+) -> std::io::Result<()> {
+    use std::io::Write;
     let name = path.file_name().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("{} names no file", path.display()),
         )
     })?;
-    let mut temp_name = std::ffi::OsString::from(".");
-    temp_name.push(name);
-    temp_name.push(format!(".{}.tmp", std::process::id()));
-    let temp = path.with_file_name(temp_name);
+    let mut tries = 0;
+    let (temp, mut file) = loop {
+        let mut temp_name = std::ffi::OsString::from(".");
+        temp_name.push(name);
+        temp_name.push(format!(".{:016x}.tmp", suffix()));
+        let temp = path.with_file_name(temp_name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o644);
+        }
+        match options.open(&temp) {
+            Ok(file) => break (temp, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                tries += 1;
+                if tries >= TEMP_TRIES {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    };
     let written = (|| {
-        let mut file = std::fs::File::create(&temp)?;
         file.write_all(text.as_bytes())?;
         #[cfg(unix)]
         {
@@ -2093,9 +2149,9 @@ fn write_description(path: &std::path::Path, text: &str) -> std::io::Result<()> 
             file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
         }
         file.sync_all()?;
-        drop(file);
         std::fs::rename(&temp, path)
     })();
+    drop(file);
     if written.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
@@ -3846,6 +3902,39 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(names, ["stream.sdp"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A symbolic link planted at the temporary file's name is neither
+    /// followed nor removed: its target is untouched, another name is
+    /// used, and the description is written.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_planted_at_the_temporary_name_is_not_followed() {
+        let dir = test_dir("sdp-link");
+        let path = dir.join("stream.sdp");
+        let target = dir.join("precious");
+        std::fs::write(&target, "keep me").unwrap();
+        let planted = dir.join(format!(".stream.sdp.{:016x}.tmp", 7));
+        std::os::unix::fs::symlink(&target, &planted).unwrap();
+        let mut suffixes = [7u64, 8].into_iter();
+        write_description_file(&path, "v=0\r\n", || suffixes.next().unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep me");
+        assert!(std::fs::symlink_metadata(&planted)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "v=0\r\n");
+        assert!(!std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        // Every name taken: refused after the tries, the target untouched.
+        let mut same = || 7u64;
+        let error = write_description_file(&path, "v=1\r\n", &mut same).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep me");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "v=0\r\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
