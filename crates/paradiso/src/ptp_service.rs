@@ -84,7 +84,7 @@ use paradiso_proto::ptp::{self, ClockIdentity, PortIdentity};
 use socket2::SockRef;
 
 use crate::clock::{ClockModel, ClockSource};
-pub use crate::follower::PtpProfile;
+pub use crate::follower::{GrandmasterQuality, PtpProfile};
 use crate::link::{LinkChange, Membership, Retry};
 use crate::net::{self, local_now_ns, LinkKind};
 use crate::ordinary_clock::{
@@ -382,6 +382,9 @@ struct Shared {
     model: Snapshot<4>,
     /// The [`StatusSnapshot`], as words.
     status: Snapshot<4>,
+    /// [`PtpService::try_grandmaster_quality`]: 0 for none, else the
+    /// quality's word with the top bit set.
+    quality: Snapshot<1>,
     domain: u8,
     /// This service's place in the process's record of sleeps; looked at,
     /// under the clock's lock, at the start of every pass of its threads.
@@ -526,6 +529,15 @@ impl StatusSnapshot {
     }
 }
 
+/// A grandmaster's quality as one snapshot word: 0 for none.
+fn quality_word(quality: Option<GrandmasterQuality>) -> u64 {
+    quality.map_or(0, |q| q.to_word() | 1 << 63)
+}
+
+fn quality_of(word: u64) -> Option<GrandmasterQuality> {
+    (word & 1 << 63 != 0).then(|| GrandmasterQuality::from_word(word & !(1 << 63)))
+}
+
 /// A lock whose holder panicked is taken as it stands: the clock's state
 /// is still readable.
 fn recover<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -549,6 +561,7 @@ impl Shared {
             clock: Mutex::new(clock),
             model: Snapshot::new([0; 4]),
             status: Snapshot::new(status),
+            quality: Snapshot::new([0]),
             domain,
             sleeps: Mutex::new(sleeps),
             acked: AtomicU64::new(acked),
@@ -621,6 +634,10 @@ impl Shared {
         // lock is held, so a read here finds no write under way.
         if self.status.try_read() != Some(status) {
             self.status.write(status);
+        }
+        let quality = [quality_word(clock.status().grandmaster_quality)];
+        if self.quality.try_read() != Some(quality) {
+            self.quality.write(quality);
         }
         result
     }
@@ -1262,6 +1279,15 @@ impl PtpService {
         self.clock.status.try_read().map(StatusSnapshot::from_words)
     }
 
+    /// What the followed grandmaster's Announce says of its time
+    /// ([`ClockStatus::grandmaster_quality`]), read as
+    /// [`PtpService::try_status_snapshot`] is: without waiting, safe on a
+    /// real-time thread, `None` if it was being written just then, and
+    /// `Some(None)` when no master is followed (serving included).
+    pub fn try_grandmaster_quality(&self) -> Option<Option<GrandmasterQuality>> {
+        self.clock.quality.try_read().map(|[word]| quality_of(word))
+    }
+
     /// Whether arrivals are stamped by the kernel rather than read by this
     /// program after it wakes.
     pub fn kernel_timestamps(&self) -> bool {
@@ -1503,6 +1529,73 @@ mod tests {
                 Arrivals::on(Ipv4Addr::LOCALHOST, false).admit(from(192, 0, 2, 9), loopback.index)
             );
         }
+    }
+
+    #[test]
+    fn the_grandmasters_quality_is_read_without_the_lock() {
+        let own = PortIdentity {
+            clock: ClockIdentity([1; 8]),
+            port: 1,
+        };
+        let shared = Shared::new(
+            OrdinaryClock::new(ClockConfig::follow_only(0, own), ClockModel::fixed(0, 0)),
+            0,
+        );
+        assert_eq!(
+            shared.quality.try_read().map(|[w]| quality_of(w)),
+            Some(None)
+        );
+        // An Announce of a traceable grandmaster, class 6, GNSS.
+        let master = PortIdentity {
+            clock: ClockIdentity([0xaa, 0, 0, 0xff, 0xfe, 0, 0, 1]),
+            port: 1,
+        };
+        let header = ptp::Header {
+            message_type: ptp::ANNOUNCE,
+            domain: 0,
+            flags: 0x023c,
+            correction: 0,
+            source: master,
+            sequence_id: 1,
+            log_interval: 0,
+        };
+        let announce = ptp::Announce {
+            origin_ns: 0,
+            utc_offset: 37,
+            priority1: 128,
+            clock_class: 6,
+            clock_accuracy: 0x21,
+            variance: 0x4e5d,
+            priority2: 128,
+            grandmaster: master.clock,
+            steps_removed: 0,
+            time_source: 0x20,
+        };
+        let bytes = ptp::write(&header, &ptp::Message::Announce(announce)).unwrap();
+        shared.with_message(Port::General, |clock| {
+            clock.handle_message(&bytes, local_now_ns())
+        });
+        let quality = shared
+            .quality
+            .try_read()
+            .map(|[w]| quality_of(w))
+            .expect("not being written")
+            .expect("a master followed");
+        assert!(quality.time_traceable && quality.frequency_traceable);
+        assert!(quality.ptp_timescale && quality.utc_offset_valid);
+        assert_eq!(
+            (
+                quality.utc_offset,
+                quality.clock_class,
+                quality.clock_accuracy,
+                quality.time_source
+            ),
+            (37, 6, 0x21, 0x20)
+        );
+        assert_eq!(
+            shared.clock.lock().unwrap().status().grandmaster_quality,
+            Some(quality)
+        );
     }
 
     #[test]

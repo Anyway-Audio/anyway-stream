@@ -40,6 +40,13 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Changes
 
+- `paradiso` (additions): what the followed grandmaster's Announce says
+  of its time, for a sender's ST 2110-10 traceability signalling:
+  `GrandmasterQuality` (timeTraceable, frequencyTraceable, ptpTimescale,
+  currentUtcOffsetValid and currentUtcOffset, clockClass, clockAccuracy,
+  timeSource), in `ClockStatus::grandmaster_quality`,
+  `Follower::grandmaster_quality`, and lock-free in
+  `PtpService::try_grandmaster_quality`; `paradiso ptp` prints it.
 - `paradiso`: a master followed that is contested (two streams of
   Syncs under its one port identity) is said: new
   `PtpEvent::MasterContested` (once a minute) and

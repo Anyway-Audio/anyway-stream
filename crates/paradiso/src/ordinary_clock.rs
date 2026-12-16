@@ -848,6 +848,10 @@ pub struct ClockStatus {
     /// Times the master followed was found contested: two streams of
     /// Syncs under its one port identity ([`PtpEvent::MasterContested`]).
     pub master_contested: u64,
+    /// What the Announce of the master followed says of its grandmaster's
+    /// time (traceability, timescale, UTC offset, class, accuracy, time
+    /// source); `None` when not following one.
+    pub grandmaster_quality: Option<crate::follower::GrandmasterQuality>,
     /// Delay_Reqs not answered while serving, as beyond the rate
     /// answered: 32 at once and 128 a second for each requester (port
     /// identity), 64 at once and 256 a second for each address they come
@@ -1658,6 +1662,10 @@ impl OrdinaryClock {
             sync_outliers: self.follower.sync_outliers(),
             delay_resps_refused: self.follower.delay_resps_refused(),
             master_contested: self.follower.master_contested(),
+            grandmaster_quality: match self.role {
+                Role::Follower => self.follower.grandmaster_quality(),
+                _ => None,
+            },
             delay_reqs_refused: self.delay_reqs.refused,
             off_link_discarded: 0,
             not_serving: if self.clash {

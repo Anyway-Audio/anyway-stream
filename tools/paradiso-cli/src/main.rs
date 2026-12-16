@@ -38,7 +38,7 @@ use paradiso::proto::pcm::Encoding;
 use paradiso::proto::ptp::ClockIdentity;
 use paradiso::proto::sdp::{LeftOut, Limit, RefClock, Sdp, StreamInfo};
 use paradiso::proto::text::shown;
-use paradiso::ptp_service::{PtpConfig, PtpOptions, PtpProfile, PtpService};
+use paradiso::ptp_service::{GrandmasterQuality, PtpConfig, PtpOptions, PtpProfile, PtpService};
 use paradiso::receive_session::{
     Health, ReadCursor, ReceiveOptions, ReceiveSession, Timing, Why, NETWORK_ALLOWANCE_MS,
     STREAM_ALLOWANCE_MS,
@@ -1276,6 +1276,7 @@ fn ptp(interface: Ipv4Addr, options: PtpOptions, seconds: Option<u64>) -> Result
     let mut jitter_hint = JitterHint::default();
     let mut next_status = local_now_ns() + 1_000_000_000;
     let mut counted = String::new();
+    let mut quality_said = String::new();
     while running(until) {
         std::thread::sleep(Duration::from_millis(50));
         // What happened, as it happens, then the lock it left.
@@ -1293,6 +1294,15 @@ fn ptp(interface: Ipv4Addr, options: PtpOptions, seconds: Option<u64>) -> Result
         }
         next_status = local_now_ns() + 1_000_000_000;
         println!("{}", ptp_serve_line(&status, service.link()));
+        // What the grandmaster says of its time, when it changes.
+        if let Some(line) = status
+            .grandmaster_quality
+            .map(quality_line)
+            .filter(|line| *line != quality_said)
+        {
+            println!("{line}");
+            quality_said = line;
+        }
         // What was not measured, when it changes.
         if let Some(line) = ptp_counted_line(&status).filter(|line| *line != counted) {
             println!("{line}");
@@ -1309,6 +1319,30 @@ fn ptp(interface: Ipv4Addr, options: PtpOptions, seconds: Option<u64>) -> Result
         }
     }
     Ok(())
+}
+
+/// What the followed grandmaster's Announce says of its time.
+fn quality_line(quality: GrandmasterQuality) -> String {
+    let traceable = match (quality.time_traceable, quality.frequency_traceable) {
+        (true, true) => "time and frequency traceable",
+        (true, false) => "time traceable",
+        (false, true) => "frequency traceable",
+        (false, false) => "not traceable",
+    };
+    format!(
+        "  grandmaster time: {traceable}, {} timescale, UTC offset {} s{}, class {}, \
+         accuracy 0x{:02x}, source 0x{:02x}",
+        if quality.ptp_timescale { "PTP" } else { "ARB" },
+        quality.utc_offset,
+        if quality.utc_offset_valid {
+            ""
+        } else {
+            " (not valid)"
+        },
+        quality.clock_class,
+        quality.clock_accuracy,
+        quality.time_source
+    )
 }
 
 /// What the PTP service did not measure or answer, since it started, when
@@ -2583,6 +2617,30 @@ fn send_failed_entirely(sent: u64, failed: u64) -> bool {
 mod tests {
     use super::*;
     use paradiso::ptp_service::Serve;
+
+    #[test]
+    fn the_grandmasters_time_is_said() {
+        use paradiso::proto::ptp::{Announce, ClockIdentity};
+        let announce = Announce {
+            origin_ns: 0,
+            utc_offset: 37,
+            priority1: 128,
+            clock_class: 6,
+            clock_accuracy: 0x21,
+            variance: 0x4e5d,
+            priority2: 128,
+            grandmaster: ClockIdentity([0xaa; 8]),
+            steps_removed: 0,
+            time_source: 0x20,
+        };
+        assert_eq!(
+            quality_line(GrandmasterQuality::of(&announce, 0x023c)),
+            "  grandmaster time: time and frequency traceable, PTP timescale, UTC offset 37 s, \
+             class 6, accuracy 0x21, source 0x20"
+        );
+        assert!(quality_line(GrandmasterQuality::of(&announce, 0x0008))
+            .contains("not traceable, PTP timescale, UTC offset 37 s (not valid)"));
+    }
 
     #[test]
     fn what_ptp_did_not_measure_is_said_when_any() {

@@ -801,6 +801,79 @@ pub enum LockState {
     Locked,
 }
 
+/// What a grandmaster's Announce says of its time (IEEE 1588-2019 7.6 and
+/// 13.5): what a sender needs to say whether its stream's clock is
+/// traceable (SMPTE ST 2110-10). Read from the Announce of the master
+/// followed; more fields may come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GrandmasterQuality {
+    /// flagField timeTraceable.
+    pub time_traceable: bool,
+    /// flagField frequencyTraceable.
+    pub frequency_traceable: bool,
+    /// flagField ptpTimescale.
+    pub ptp_timescale: bool,
+    /// flagField currentUtcOffsetValid, and currentUtcOffset.
+    pub utc_offset_valid: bool,
+    pub utc_offset: i16,
+    /// clockQuality.clockClass.
+    pub clock_class: u8,
+    /// clockQuality.clockAccuracy.
+    pub clock_accuracy: u8,
+    /// timeSource.
+    pub time_source: u8,
+}
+
+/// flagField bits (octet 1 of the two, as this program holds the field
+/// big-endian in a `u16`).
+const FLAG_UTC_OFFSET_VALID: u16 = 0x0004;
+const FLAG_PTP_TIMESCALE: u16 = 0x0008;
+const FLAG_TIME_TRACEABLE: u16 = 0x0010;
+const FLAG_FREQUENCY_TRACEABLE: u16 = 0x0020;
+
+impl GrandmasterQuality {
+    /// From an Announce and the flagField of its header.
+    pub fn of(announce: &Announce, flags: u16) -> Self {
+        GrandmasterQuality {
+            time_traceable: flags & FLAG_TIME_TRACEABLE != 0,
+            frequency_traceable: flags & FLAG_FREQUENCY_TRACEABLE != 0,
+            ptp_timescale: flags & FLAG_PTP_TIMESCALE != 0,
+            utc_offset_valid: flags & FLAG_UTC_OFFSET_VALID != 0,
+            utc_offset: announce.utc_offset,
+            clock_class: announce.clock_class,
+            clock_accuracy: announce.clock_accuracy,
+            time_source: announce.time_source,
+        }
+    }
+
+    /// Packed into one word, for a snapshot read without a lock.
+    pub(crate) fn to_word(self) -> u64 {
+        let flags = u64::from(self.time_traceable)
+            | u64::from(self.frequency_traceable) << 1
+            | u64::from(self.ptp_timescale) << 2
+            | u64::from(self.utc_offset_valid) << 3;
+        flags
+            | u64::from(self.utc_offset as u16) << 8
+            | u64::from(self.clock_class) << 24
+            | u64::from(self.clock_accuracy) << 32
+            | u64::from(self.time_source) << 40
+    }
+
+    pub(crate) fn from_word(word: u64) -> Self {
+        GrandmasterQuality {
+            time_traceable: word & 1 != 0,
+            frequency_traceable: word & 2 != 0,
+            ptp_timescale: word & 4 != 0,
+            utc_offset_valid: word & 8 != 0,
+            utc_offset: (word >> 8) as u16 as i16,
+            clock_class: (word >> 24) as u8,
+            clock_accuracy: (word >> 32) as u8,
+            time_source: (word >> 40) as u8,
+        }
+    }
+}
+
 /// A snapshot for display and logging.
 #[derive(Debug, Clone, Copy)]
 pub struct Status {
@@ -980,6 +1053,8 @@ impl ServeGuard {
 struct Master {
     port: PortIdentity,
     announce: Announce,
+    /// The flagField of the Announce `announce` came in.
+    flags: u16,
     last_seen_ns: i64,
     timeout_ns: i64,
     /// The random part of the receipt time-out drawn at its last
@@ -1092,6 +1167,8 @@ impl SyncWatch {
 struct Foreign {
     port: PortIdentity,
     announce: Announce,
+    /// The flagField of the Announce `announce` came in.
+    flags: u16,
     /// Arrivals of its recent Announces, oldest first.
     arrivals: VecDeque<i64>,
     /// The `sequenceId` of each of those (`None` if not known), so that an
@@ -1581,6 +1658,7 @@ impl Follower {
                 self.foreign.push(Foreign {
                     port: source,
                     announce,
+                    flags: header.flags,
                     arrivals: VecDeque::new(),
                     sequences: VecDeque::new(),
                     window_ns: MIN_FOREIGN_WINDOW_NS,
@@ -1619,6 +1697,7 @@ impl Follower {
         record.dropped = false;
         record.timeout_ns = record.gaps.timeout_ns(self.profile, header.log_interval);
         record.announce = announce;
+        record.flags = header.flags;
         record.stated_log = header.log_interval;
         record.window_ns = window_ns;
         record.arrivals.push_back(now_ns);
@@ -1731,6 +1810,7 @@ impl Follower {
             };
             candidate.receipt_extra_ns = extra;
             candidate.announce = announce;
+            candidate.flags = header.flags;
             candidate.last_seen_ns = now_ns;
             candidate.sync.announced(now_ns);
             return;
@@ -1771,6 +1851,7 @@ impl Follower {
             let next = Master {
                 port: header.source,
                 announce,
+                flags: header.flags,
                 last_seen_ns: now_ns,
                 timeout_ns,
                 receipt_extra_ns,
@@ -1814,6 +1895,7 @@ impl Follower {
         if announce.grandmaster == master.announce.grandmaster {
             master.named = None;
             master.announce = announce;
+            master.flags = header.flags;
             return;
         }
         // Another grandmaster named: taken (with the rest of the Announce)
@@ -1830,6 +1912,7 @@ impl Follower {
         if count >= GRANDMASTER_NAMED && spaced {
             master.named = None;
             master.announce = announce;
+            master.flags = header.flags;
             self.grandmaster_taken_at = Some(now_ns);
         }
     }
@@ -2507,6 +2590,7 @@ impl Follower {
             self.foreign.push(Foreign {
                 port: dropped.port,
                 announce: dropped.announce,
+                flags: dropped.flags,
                 arrivals: VecDeque::from([dropped.last_seen_ns]),
                 sequences: VecDeque::from([None]),
                 window_ns: MIN_FOREIGN_WINDOW_NS,
@@ -2654,19 +2738,20 @@ impl Follower {
         let best = self.best_foreign(now_ns).map(|f| {
             (
                 f.port,
-                f.announce,
+                (f.announce, f.flags),
                 f.last_ns(),
                 f.gaps.timeout_ns(self.profile, f.stated_log),
                 f.gaps.clone(),
                 f.stated_log,
             )
         });
-        if let Some((port, announce, last_seen_ns, timeout_ns, gaps, stated_log)) = best {
+        if let Some((port, (announce, flags), last_seen_ns, timeout_ns, gaps, stated_log)) = best {
             self.foreign.retain(|f| f.port != port);
             let receipt_extra_ns = self.receipt_extra_ns(stated_log, &gaps);
             self.master = Some(Master {
                 port,
                 announce,
+                flags,
                 last_seen_ns,
                 timeout_ns,
                 receipt_extra_ns,
@@ -2732,6 +2817,13 @@ impl Follower {
     /// new lock (and the step or slew it brings) and never silently.
     pub fn take_path_delay_change(&mut self) -> Option<(i64, i64)> {
         self.delay_change.take()
+    }
+
+    /// What the Announce of the master followed says of its grandmaster's
+    /// time, as last taken: `None` when no master is followed.
+    pub fn grandmaster_quality(&self) -> Option<GrandmasterQuality> {
+        let master = self.master.as_ref()?;
+        Some(GrandmasterQuality::of(&master.announce, master.flags))
     }
 
     /// How many times the master followed was found contested: two
@@ -6536,6 +6628,70 @@ pub(crate) mod tests {
             let mut follower = Follower::new(0, port(99));
             network.run(&mut follower, 0, 60);
             assert_eq!(follower.master_contested(), 0);
+        }
+    }
+
+    /// What the followed grandmaster's Announce says of its time.
+    mod grandmaster_quality {
+        use super::*;
+
+        #[test]
+        fn read_from_announce_bytes_as_a_grandmaster_sends_them() {
+            // An Announce as a GPS-locked grandmaster sends it, written out
+            // byte by byte: two-step, flagField 0x023c (two-step; then
+            // frequencyTraceable, timeTraceable, ptpTimescale,
+            // currentUtcOffsetValid), currentUtcOffset 37, class 6,
+            // accuracy 0x21 (100 ns), timeSource 0x20 (GNSS).
+            let mut bytes = vec![0u8; 64];
+            bytes[0] = 0x0b; // Announce
+            bytes[1] = 0x02; // PTP 2
+            bytes[2..4].copy_from_slice(&64u16.to_be_bytes());
+            bytes[6..8].copy_from_slice(&0x023cu16.to_be_bytes());
+            bytes[20..28].copy_from_slice(&[0xaa, 0, 0, 0xff, 0xfe, 0, 0, 1]);
+            bytes[28..30].copy_from_slice(&1u16.to_be_bytes());
+            bytes[30..32].copy_from_slice(&7u16.to_be_bytes());
+            bytes[33] = 0; // logMessageInterval 0
+            bytes[44..46].copy_from_slice(&37i16.to_be_bytes());
+            bytes[47] = 128; // priority1
+            bytes[48] = 6; // clockClass
+            bytes[49] = 0x21; // clockAccuracy
+            bytes[50..52].copy_from_slice(&0x4e5du16.to_be_bytes());
+            bytes[52] = 128; // priority2
+            bytes[53..61].copy_from_slice(&[0xaa, 0, 0, 0xff, 0xfe, 0, 0, 1]);
+            bytes[61..63].copy_from_slice(&0u16.to_be_bytes());
+            bytes[63] = 0x20; // timeSource
+            let mut follower = Follower::new(0, port(99));
+            assert_eq!(follower.grandmaster_quality(), None);
+            follower.handle_message(&bytes, 1_000_000_000);
+            let quality = follower.grandmaster_quality().expect("followed");
+            assert_eq!(
+                quality,
+                GrandmasterQuality {
+                    time_traceable: true,
+                    frequency_traceable: true,
+                    ptp_timescale: true,
+                    utc_offset_valid: true,
+                    utc_offset: 37,
+                    clock_class: 6,
+                    clock_accuracy: 0x21,
+                    time_source: 0x20,
+                }
+            );
+            assert_eq!(GrandmasterQuality::from_word(quality.to_word()), quality);
+            // A free-running one: nothing traceable, class 248.
+            let mut header = Network::new(port(1)).header(ptp::ANNOUNCE, 1);
+            header.flags = 0x0008;
+            let mut body = announce(128, port(1));
+            body.clock_class = 248;
+            body.utc_offset = -5;
+            let bytes = ptp::write(&header, &Message::Announce(body)).unwrap();
+            let mut follower = Follower::new(0, port(99));
+            follower.handle_message(&bytes, 1_000_000_000);
+            let quality = follower.grandmaster_quality().unwrap();
+            assert!(!quality.time_traceable && !quality.frequency_traceable);
+            assert!(quality.ptp_timescale && !quality.utc_offset_valid);
+            assert_eq!((quality.clock_class, quality.utc_offset), (248, -5));
+            assert_eq!(GrandmasterQuality::from_word(quality.to_word()), quality);
         }
     }
 }
