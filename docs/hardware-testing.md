@@ -210,6 +210,7 @@ capture of both announcements for comparison:
 | 4.1 | `paradiso ptp --grandmaster --interface A` | Paradiso should stay a follower: the AVIO (priority 249) outranks the default 254. |
 | 4.2 | `paradiso ptp --grandmaster --priority1 100 --interface A` | Whether the AVIO follows an outside PTPv2 master (watch Clock Status in Dante Controller). Either answer is a result. Paradiso's identity should come from the adapter's hardware address and be the same every run. |
 | 4.3 | With 3.2 running, pull the AVIO's network cable for 10 s. | Paradiso reports it, relocks, and carries on without a restart. |
+| 4.4 | 4.2 with `--ptp-minor-version 1` (IEEE 1588-2019 headers; not yet tried on hardware) | Whether the AVIO still follows when every message says PTP 2.1. Then 3.2 with `--ptp-minor-version 1` (Paradiso following the AVIO): the status line should read `(v2.0)` for the AVIO's version, and the AVIO should answer Paradiso's Delay_Req. If either fails, 2.1 stays off by default. |
 
 ### 5. Receiving over Wi-Fi (5.1 run on 2026-12-12 and 13; the rest not yet)
 

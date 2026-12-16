@@ -647,6 +647,10 @@ pub struct Follower {
     domain: u8,
     identity: PortIdentity,
     master: Option<Master>,
+    /// minorVersionPTP (the high four bits of header octet 1) of the last
+    /// Announce of the master followed, and that master. Shown only; no
+    /// rule reads it.
+    master_minor: Option<(PortIdentity, u8)>,
     /// Better clocks heard but not yet qualified to be followed.
     foreign: Vec<Foreign>,
     /// The grandmaster of a master dropped at its receipt time-out, until
@@ -722,6 +726,7 @@ impl Follower {
             domain,
             identity,
             master: None,
+            master_minor: None,
             foreign: Vec::new(),
             lost: None,
             candidate: None,
@@ -771,6 +776,10 @@ impl Follower {
         }
         if let Message::Announce(announce) = message {
             self.handle_announce(&header, announce, rx_local_ns);
+            if self.master.as_ref().map(|m| m.port) == Some(header.source) {
+                // `parse` read octet 1's low four bits as versionPTP 2.
+                self.master_minor = Some((header.source, buf[1] >> 4));
+            }
             return;
         }
         if self.candidate.as_ref().map(|c| c.0.port) == Some(header.source) {
@@ -1725,6 +1734,14 @@ impl Follower {
             && self.delay_ns.is_some()
     }
 
+    /// minorVersionPTP of the master followed (0 for IEEE 1588-2008, 1 for
+    /// 1588-2019), from its last Announce; `None` with no master, or until
+    /// a new master's first Announce after it is followed.
+    pub(crate) fn master_minor_version(&self) -> Option<u8> {
+        let (port, minor) = self.master_minor?;
+        (self.master.as_ref()?.port == port).then_some(minor)
+    }
+
     pub fn status(&self) -> Status {
         let state = match &self.master {
             None => LockState::NoMaster,
@@ -1937,6 +1954,67 @@ pub(crate) mod tests {
 
     fn error_ns(follower: &Follower, network: &Network, local_ns: i64) -> i64 {
         follower.clock().unwrap().ptp_ns(local_ns) - network.ptp_at(local_ns)
+    }
+
+    /// A clean link of 10 s at 8 Syncs a second, but for the Sync of
+    /// tick `late_tick`, whose Follow_Up says it left 300 µs later than it
+    /// did (as from a master whose send was slow). Gives the tick it
+    /// locked at, the largest error of the time given from then on, and the
+    /// error at the end.
+    fn with_one_late_stamp(late_tick: usize, jitter_ns: i64) -> (usize, i64, i64) {
+        let mut network = Network::new(port(1));
+        network.jitter_ns = jitter_ns;
+        let mut follower = Follower::new(0, port(9));
+        let (mut locked_at, mut worst) = (None, 0i64);
+        let mut now = 0;
+        for tick in 0..80 {
+            if tick % 8 == 0 {
+                network.send_announce(&mut follower, now);
+            }
+            if tick == late_tick {
+                let origin = network.ptp_at(now) + 300_000;
+                sync_pair(&mut network, &mut follower, origin, now + DELAY_NS);
+            } else {
+                network.tick(&mut follower, now);
+            }
+            if follower.locked() {
+                locked_at.get_or_insert(tick);
+                worst = worst.max(error_ns(&follower, &network, now).abs());
+            } else {
+                assert!(locked_at.is_none(), "lock lost at tick {tick}");
+            }
+            now += 125_000_000;
+        }
+        let end = error_ns(&follower, &network, now);
+        (locked_at.expect("locked"), worst, end)
+    }
+
+    /// Pins what the follower does today with one Follow_Up stamped
+    /// 300 µs late (what a serving Paradiso may now send after a slow
+    /// send, where it once sent none): before the first lock and after
+    /// it, the lock comes at the same tick and holds. On a clean link the
+    /// point lies far outside the fit's scatter and is left out: the time
+    /// given is exactly as without it. With 20 µs of jitter it moves the
+    /// time given by under 5 µs (measured: about 2 µs).
+    #[test]
+    fn one_follow_up_stamped_300_us_late_moves_the_time_little() {
+        // Tick 2 is before the first lock (tick 7), tick 60 after it.
+        for late_tick in [2, 60] {
+            let clean = with_one_late_stamp(usize::MAX, 0);
+            assert_eq!(with_one_late_stamp(late_tick, 0), clean, "tick {late_tick}");
+
+            let (clean_lock, clean_worst, clean_end) = with_one_late_stamp(usize::MAX, 20_000);
+            let (lock, worst, end) = with_one_late_stamp(late_tick, 20_000);
+            assert_eq!(lock, clean_lock, "tick {late_tick}");
+            assert!(
+                worst < clean_worst + 5_000,
+                "tick {late_tick}: {worst} {clean_worst}"
+            );
+            assert!(
+                (end - clean_end).abs() < 5_000,
+                "tick {late_tick}: {end} {clean_end}"
+            );
+        }
     }
 
     #[test]
