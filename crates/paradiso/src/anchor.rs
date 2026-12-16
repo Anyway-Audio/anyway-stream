@@ -590,6 +590,12 @@ pub enum ReceiveEvent {
     /// well and with no sender restart in the last minute: not acted on.
     /// Said at most once a minute.
     ChangeIgnored { what: String },
+    /// A description with media clock offset `to` (played by: `from`),
+    /// heard from the stream's sender while the stream is stopped: kept,
+    /// the newest only, for at most [`STOPPED_DESCRIPTION_KEPT_NS`], and
+    /// taken if the stream's packets return following it and not the
+    /// offset played by.
+    DescriptionKeptWhileStopped { from: u32, to: u32 },
     /// Announcements of the session came from another address than the
     /// stream's packets (`count` of them since this was last said): not
     /// acted on. Said at most once a minute.
@@ -600,6 +606,10 @@ pub enum ReceiveEvent {
     },
     /// Playing again at this offset after `held_ns` held.
     Reanchored { offset: u32, held_ns: i64 },
+    /// The stream's packets returned following the description kept while
+    /// it was stopped (see [`ReceiveEvent::DescriptionKeptWhileStopped`]):
+    /// re-anchored on its `offset` at once, with no wait for another.
+    ReanchoredOnReturn { offset: u32 },
     /// The timestamps agree with the offset again by themselves.
     TimestampsAgreeAgain { held_ns: i64 },
     /// The machine slept this long: playback is held until the stream's
@@ -710,6 +720,13 @@ impl fmt::Display for ReceiveEvent {
                 "A description of the stream with {what} was heard while it plays well, \
                  with no sender restart: ignored."
             ),
+            ReceiveEvent::DescriptionKeptWhileStopped { from, to } => write!(
+                f,
+                "A description of the stream with media clock offset {from} → {to} was heard \
+                 while the stream is stopped: kept for {} s, for if its packets return \
+                 following it.",
+                STOPPED_DESCRIPTION_KEPT_NS / 1_000_000_000
+            ),
             ReceiveEvent::AnnouncementFromElsewhere {
                 from,
                 sender,
@@ -724,6 +741,11 @@ impl fmt::Display for ReceiveEvent {
                 f,
                 "Re-anchored on media clock offset {offset} after {:.1} s: playing again.",
                 seconds(*held_ns)
+            ),
+            ReceiveEvent::ReanchoredOnReturn { offset } => write!(
+                f,
+                "The stream returned following the description heard while it was stopped: \
+                 re-anchored on media clock offset {offset} at once."
             ),
             ReceiveEvent::TimestampsAgreeAgain { held_ns } => write!(
                 f,
@@ -773,6 +795,13 @@ pub(crate) const RESTART_WINDOW_NS: i64 = 60_000_000_000;
 
 /// How long without a packet taken a stream is taken to have stopped.
 const STOPPED_NS: i64 = 1_000_000_000;
+
+/// How long a changed description heard while the stream is stopped is
+/// kept (120 s), for its packets to return following it (see
+/// [`ReceiveEvent::DescriptionKeptWhileStopped`]): longer than a device
+/// takes to power-cycle and announce, short enough that an old one is not
+/// taken for a later return.
+pub const STOPPED_DESCRIPTION_KEPT_NS: i64 = 120_000_000_000;
 
 /// Least time between two reports of the same kind of ignored
 /// announcement, and between two "still waiting" lines.
@@ -865,6 +894,11 @@ pub(crate) struct Reanchoring {
     /// A changed offset the timestamps did not follow yet, and until when
     /// it is kept.
     pending: Option<(u32, i64)>,
+    /// A changed offset heard while the stream was stopped, and when: the
+    /// newest only, taken on the first packet back with a transit if that
+    /// packet is impossible at the current offset and possible at it, and
+    /// dropped on that packet otherwise (see [`STOPPED_DESCRIPTION_KEPT_NS`]).
+    stopped_pending: Option<(u32, i64)>,
     /// The newest packet's transit, as read with the current offset.
     last_transit: Option<i32>,
     /// Where the stream's packets come from.
@@ -895,6 +929,7 @@ impl Reanchoring {
             state: State::Playing,
             current: stream.clone(),
             pending: None,
+            stopped_pending: None,
             last_transit: None,
             sender: None,
             source,
@@ -966,6 +1001,7 @@ impl Reanchoring {
         };
         self.state = State::Playing;
         self.pending = None;
+        self.stopped_pending = None;
         self.watch.rearm();
         actions.push(Action::Reanchor(offset));
         held
@@ -1143,6 +1179,9 @@ impl Reanchoring {
             self.resume_packet(now_ns, transit_frames, &mut actions, events);
             return actions;
         }
+        if self.returned(now_ns, transit_frames, &mut actions, events) {
+            return actions;
+        }
         match self.watch.packet(now_ns, transit_frames, generation) {
             Some(TransitVerdict::Impossible { transit_frames }) => {
                 self.impossible(now_ns, transit_frames, &mut actions, events);
@@ -1155,6 +1194,47 @@ impl Reanchoring {
             None => {}
         }
         actions
+    }
+
+    /// Whether the stream is stopped: it has played, and no packet of it
+    /// was taken for [`STOPPED_NS`].
+    fn stopped(&self, now_ns: i64) -> bool {
+        self.last_taken_ns
+            .is_some_and(|at| now_ns - at >= STOPPED_NS)
+    }
+
+    /// The first packet with a transit since a changed description was
+    /// kept while the stream was stopped: taken at once, re-anchored on,
+    /// if the packet is impossible at the offset played by and possible at
+    /// the kept one (as a kept offset is taken on a verdict); otherwise
+    /// dropped. Whether it was taken.
+    fn returned(
+        &mut self,
+        now_ns: i64,
+        transit_frames: Option<i32>,
+        actions: &mut Vec<Action>,
+        events: &mut Vec<ReceiveEvent>,
+    ) -> bool {
+        let Some((to, heard_ns)) = self.stopped_pending else {
+            return false;
+        };
+        if now_ns - heard_ns > STOPPED_DESCRIPTION_KEPT_NS {
+            self.stopped_pending = None;
+            return false;
+        }
+        if transit_frames.is_none() || self.holding() {
+            return false;
+        }
+        self.stopped_pending = None;
+        if self.possible(transit_frames) || !self.possible(self.transit_at(to)) {
+            return false;
+        }
+        let from = self.offset();
+        self.current.media_clock_offset = Some(to);
+        events.push(ReceiveEvent::DescriptionChanged { from, to });
+        self.reanchor(to, now_ns, actions);
+        events.push(ReceiveEvent::ReanchoredOnReturn { offset: to });
+        true
     }
 
     /// The sender restarted.
@@ -1313,6 +1393,25 @@ impl Reanchoring {
                 actions.push(Action::End(reason));
                 return actions;
             }
+        }
+        // Stopped, playing (not held) and with no restart: a changed
+        // offset is kept for the packets' return, the newest only; one
+        // with the offset played by clears it. Nothing is acted on now.
+        if let (
+            false,
+            true,
+            Ok(Comparison {
+                clock: None,
+                offset,
+                ..
+            }),
+        ) = (acting, self.stopped(now_ns), &comparison)
+        {
+            self.stopped_pending = offset.map(|(_, to)| (to, now_ns));
+            if let Some((from, to)) = *offset {
+                events.push(ReceiveEvent::DescriptionKeptWhileStopped { from, to });
+            }
+            return actions;
         }
         if !acting || comparison.is_err() {
             let what = match &comparison {
@@ -2278,5 +2377,115 @@ mod tests {
             "Still silent after 120 s, waiting for the device to describe the stream as it \
              now sends it."
         );
+    }
+
+    /// A device power-cycled: its stream stops, it announces its new
+    /// offset while stopped, and its packets return with a new identity,
+    /// stamped by the new offset. The description heard while stopped is
+    /// kept and taken on the first packet back that follows it.
+    #[test]
+    fn a_description_heard_while_stopped_is_taken_when_the_packets_return_following_it() {
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        let mut events = Vec::new();
+        assert!(run(&mut r, 0, 2_000, Some(53), 0, &mut events).is_empty());
+        let new = 1000u32.wrapping_sub(HALF_DAY as u32);
+        // Stopped for 5 s: heard, kept, nothing done yet.
+        assert!(described(&mut r, 7_000, sap(new), &mut events).is_empty());
+        assert_eq!(
+            events,
+            [ReceiveEvent::DescriptionKeptWhileStopped {
+                from: 1000,
+                to: new
+            }]
+        );
+        events.clear();
+        // Back 3 s later, as a new sender, half a day out at the old offset.
+        assert_eq!(
+            r.restarted(10_000 * MS, RestartKind::NewSsrc, &mut events),
+            [Action::Request]
+        );
+        let actions = run(
+            &mut r,
+            10_000,
+            1,
+            Some(HALF_DAY.wrapping_add(53)),
+            0,
+            &mut events,
+        );
+        assert_eq!(actions, [Action::Reanchor(new)]);
+        assert_eq!(r.offset(), new);
+        // Then it plays on, never held.
+        assert!(run(&mut r, 10_001, 3_000, Some(53), 0, &mut events).is_empty());
+        assert!(!r.holding());
+        assert_eq!(
+            &events[1..],
+            [
+                ReceiveEvent::DescriptionChanged {
+                    from: 1000,
+                    to: new
+                },
+                ReceiveEvent::ReanchoredOnReturn { offset: new },
+            ]
+        );
+    }
+
+    /// The packets that return agree with the description played by: the
+    /// one heard while stopped is dropped, and is not taken later either.
+    /// So a forged announcement heard during a stop cannot move the stream
+    /// once its own packets are back.
+    #[test]
+    fn a_description_heard_while_stopped_is_dropped_when_the_packets_return_agreeing_with_the_old()
+    {
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        let mut events = Vec::new();
+        run(&mut r, 0, 2_000, Some(53), 0, &mut events);
+        let forged = 1000u32.wrapping_sub(HALF_DAY as u32);
+        assert!(described(&mut r, 7_000, sap(forged), &mut events).is_empty());
+        let mut actions = run(&mut r, 10_000, 3_000, Some(53), 0, &mut events);
+        assert!(actions.is_empty(), "{actions:?}");
+        assert_eq!(r.offset(), 1000);
+        // Later the timestamps turn impossible, and would fit the forged
+        // offset: held and asked, not moved to it.
+        actions.extend(run(
+            &mut r,
+            13_000,
+            3_000,
+            Some(HALF_DAY.wrapping_add(53)),
+            0,
+            &mut events,
+        ));
+        assert_eq!(actions, [Action::Hold(1000), Action::Request]);
+        assert_eq!(r.offset(), 1000);
+    }
+
+    /// Kept at most [`STOPPED_DESCRIPTION_KEPT_NS`]; and while the stream
+    /// plays, a changed description is not kept this way at all.
+    #[test]
+    fn a_description_heard_while_stopped_is_kept_for_two_minutes_and_not_while_playing() {
+        let new = 1000u32.wrapping_sub(HALF_DAY as u32);
+        let impossible = Some(HALF_DAY.wrapping_add(53));
+        // Too old when the packets return: held and asked, as before.
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        let mut events = Vec::new();
+        run(&mut r, 0, 2_000, Some(53), 0, &mut events);
+        described(&mut r, 7_000, sap(new), &mut events);
+        let back = 7_000 + STOPPED_DESCRIPTION_KEPT_NS / MS + 1;
+        let actions = run(&mut r, back, 2_000, impossible, 0, &mut events);
+        assert_eq!(actions, [Action::Hold(1000), Action::Request]);
+        // Heard while it plays: ignored, and nothing kept for a stop after.
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        let mut events = Vec::new();
+        run(&mut r, 0, 2_000, Some(53), 0, &mut events);
+        assert!(described(&mut r, 1_999, sap(new), &mut events).is_empty());
+        let actions = run(&mut r, 10_000, 2_000, impossible, 0, &mut events);
+        assert_eq!(actions, [Action::Hold(1000), Action::Request]);
+        // The newest wins: one heard after it with the old offset clears it.
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        let mut events = Vec::new();
+        run(&mut r, 0, 2_000, Some(53), 0, &mut events);
+        described(&mut r, 7_000, sap(new), &mut events);
+        described(&mut r, 8_000, sap(1000), &mut events);
+        let actions = run(&mut r, 10_000, 2_000, impossible, 0, &mut events);
+        assert_eq!(actions, [Action::Hold(1000), Action::Request]);
     }
 }
