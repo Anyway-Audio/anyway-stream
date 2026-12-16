@@ -26,6 +26,7 @@
 //! return, and report departures with [`OrdinaryClock::sent`].
 
 use std::collections::VecDeque;
+use std::net::Ipv4Addr;
 
 use paradiso_proto::ptp::{self, Announce, ClockIdentity, Header, Message, PortIdentity};
 
@@ -65,6 +66,12 @@ const DELAY_REQ_BURST_ALL: i64 = 256;
 /// Requesters whose rate is kept; past this, the one heard longest ago
 /// gives way (its next request starts afresh, within the total).
 const DELAY_REQ_REQUESTERS: usize = 64;
+/// And for each address requests come from, when known: 256 a second and
+/// 64 at once (two followers at the fastest on one host), so that a host
+/// giving a new port identity at each request takes at most this of the
+/// total. The rates of 64 addresses are kept, as for requesters.
+const DELAY_REQ_RATE_SOURCE: i64 = 256;
+const DELAY_REQ_BURST_SOURCE: i64 = 64;
 
 /// A token bucket: up to `burst` at once, `rate` a second after.
 #[derive(Debug, Clone, Copy)]
@@ -101,36 +108,71 @@ impl Bucket {
 struct DelayReqLimit {
     all: Option<Bucket>,
     requesters: Vec<(PortIdentity, Bucket)>,
+    sources: Vec<(Ipv4Addr, Bucket)>,
     refused: u64,
+}
+
+/// The bucket of `key` in `table`, made full if new, the one used longest
+/// ago giving way when the table holds `most`.
+fn bucket_of<K: PartialEq>(
+    table: &mut Vec<(K, Bucket)>,
+    key: K,
+    burst: i64,
+    most: usize,
+    now_ns: i64,
+) -> usize {
+    if let Some(index) = table.iter().position(|(k, _)| *k == key) {
+        return index;
+    }
+    if table.len() >= most {
+        let oldest = (0..table.len())
+            .min_by_key(|&i| table[i].1.at_ns)
+            .unwrap_or(0);
+        table.swap_remove(oldest);
+    }
+    table.push((key, Bucket::full(burst, now_ns)));
+    table.len() - 1
 }
 
 impl DelayReqLimit {
     /// Whether to answer a request from `requester` at `now_ns`.
-    fn admit(&mut self, requester: PortIdentity, now_ns: i64) -> bool {
+    fn admit(&mut self, requester: PortIdentity, source: Option<Ipv4Addr>, now_ns: i64) -> bool {
+        // The address first: one over its rate takes nothing from the
+        // requester's or the total's.
+        let source_index = source.map(|address| {
+            bucket_of(
+                &mut self.sources,
+                address,
+                DELAY_REQ_BURST_SOURCE,
+                DELAY_REQ_REQUESTERS,
+                now_ns,
+            )
+        });
+        let source_ready = source_index.is_none_or(|i| {
+            self.sources[i]
+                .1
+                .ready(DELAY_REQ_RATE_SOURCE, DELAY_REQ_BURST_SOURCE, now_ns)
+        });
         let all = self
             .all
             .get_or_insert_with(|| Bucket::full(DELAY_REQ_BURST_ALL, now_ns));
         let all_ready = all.ready(DELAY_REQ_RATE_ALL, DELAY_REQ_BURST_ALL, now_ns);
-        let index = match self.requesters.iter().position(|(p, _)| *p == requester) {
-            Some(index) => index,
-            None => {
-                if self.requesters.len() >= DELAY_REQ_REQUESTERS {
-                    let oldest = (0..self.requesters.len())
-                        .min_by_key(|&i| self.requesters[i].1.at_ns)
-                        .unwrap_or(0);
-                    self.requesters.swap_remove(oldest);
-                }
-                self.requesters
-                    .push((requester, Bucket::full(DELAY_REQ_BURST, now_ns)));
-                self.requesters.len() - 1
-            }
-        };
+        let index = bucket_of(
+            &mut self.requesters,
+            requester,
+            DELAY_REQ_BURST,
+            DELAY_REQ_REQUESTERS,
+            now_ns,
+        );
         let own = &mut self.requesters[index].1;
         let own_ready = own.ready(DELAY_REQ_RATE, DELAY_REQ_BURST, now_ns);
-        if all_ready && own_ready {
+        if source_ready && all_ready && own_ready {
             own.take();
             if let Some(all) = self.all.as_mut() {
                 all.take();
+            }
+            if let Some(i) = source_index {
+                self.sources[i].1.take();
             }
             true
         } else {
@@ -797,8 +839,9 @@ pub struct ClockStatus {
     /// ([`crate::follower::Follower::delay_resps_refused`]).
     pub delay_resps_refused: u64,
     /// Delay_Reqs not answered while serving, as beyond the rate
-    /// answered: 160 at once and 128 a second for each requester, 256 at
-    /// once and 1024 a second in all (`DELAY_REQ_RATE` and those after it,
+    /// answered: 32 at once and 128 a second for each requester (port
+    /// identity), 64 at once and 256 a second for each address they come
+    /// from, 256 at once and 1024 a second in all (`DELAY_REQ_RATE` and those after it,
     /// in this module).
     pub delay_reqs_refused: u64,
 }
@@ -831,6 +874,9 @@ impl ClockStatus {
 
 pub struct OrdinaryClock {
     config: ClockConfig,
+    /// The address of the message being handled, when given
+    /// ([`OrdinaryClock::handle_message_from`]).
+    message_source: Option<Ipv4Addr>,
     /// The rate Delay_Reqs are answered at while serving.
     delay_reqs: DelayReqLimit,
     follower: Follower,
@@ -963,6 +1009,7 @@ impl OrdinaryClock {
             step_on_lock: false,
             rejoining: false,
             delay_reqs: DelayReqLimit::default(),
+            message_source: None,
             seen_master: None,
             events: VecDeque::new(),
             event_sequence: 0,
@@ -1083,6 +1130,22 @@ impl OrdinaryClock {
             .map(|bytes| with_minor_version(bytes, self.config.ptp_minor_version))
     }
 
+    /// As [`OrdinaryClock::handle_message`], with the address the message
+    /// came from when known: Delay_Reqs answered while serving are then
+    /// limited by that address too, not only by the port identity the
+    /// message gives.
+    pub fn handle_message_from(
+        &mut self,
+        buf: &[u8],
+        rx_local_ns: i64,
+        source: Option<Ipv4Addr>,
+    ) -> Vec<Transmit> {
+        self.message_source = source;
+        let out = self.handle_message(buf, rx_local_ns);
+        self.message_source = None;
+        out
+    }
+
     /// Feeds one message from either port, with its arrival time. Returns
     /// anything to send in reply.
     pub fn handle_message(&mut self, buf: &[u8], rx_local_ns: i64) -> Vec<Transmit> {
@@ -1128,7 +1191,9 @@ impl OrdinaryClock {
             }
             Message::DelayReq { .. }
                 if self.role == Role::Master
-                    && !self.delay_reqs.admit(header.source, rx_local_ns) => {}
+                    && !self
+                        .delay_reqs
+                        .admit(header.source, self.message_source, rx_local_ns) => {}
             Message::DelayReq { .. } if self.role == Role::Master => {
                 let mut reply =
                     self.header(ptp::DELAY_RESP, 0, header.sequence_id, DELAY_LOG_INTERVAL);
@@ -3491,6 +3556,30 @@ mod tests {
         }
         assert!(answered <= 2 * 1024 + 256, "{answered} answered");
         assert!(answered >= 2 * 1024 - 64, "{answered} answered");
+    }
+
+    #[test]
+    fn a_host_changing_identity_at_each_request_cannot_starve_another() {
+        // From one address, 10 000 requests a second, each from a new port
+        // identity; beside it a follower at 128 a second from another.
+        let mut master = serving();
+        let forger = Some(Ipv4Addr::new(192, 0, 2, 66));
+        let follower = Some(Ipv4Addr::new(192, 0, 2, 7));
+        let mut answered = 0;
+        for n in 0..10_000u32 {
+            let at = LISTEN_NS + i64::from(n) * 100_000;
+            master.poll(at);
+            let mut bytes = delay_req(9, n as u16);
+            bytes[28..30].copy_from_slice(&(n as u16).to_be_bytes());
+            bytes[27] = (n >> 16) as u8;
+            master.handle_message_from(&bytes, at, forger);
+            if n % 78 == 0 {
+                answered += master
+                    .handle_message_from(&delay_req(7, n as u16), at, follower)
+                    .len();
+            }
+        }
+        assert_eq!(answered, 10_000usize.div_ceil(78));
     }
 
     #[test]

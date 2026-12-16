@@ -1410,7 +1410,11 @@ fn spawn_receiver(
                     Ok((received, addressing, _)) => {
                         let message = &buf[..received.length];
                         match clock.with_message(port, |clock| {
-                            clock.handle_message(message, received.arrival_ns)
+                            clock.handle_message_from(
+                                message,
+                                received.arrival_ns,
+                                addressing.source.map(|from| *from.ip()),
+                            )
                         }) {
                             Some(replies) => {
                                 sockets.send(&clock, replies, reply_to(message, addressing))

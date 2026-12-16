@@ -54,7 +54,7 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   withdraws the lock and is said: new `PtpEvent::PathDelayChanged`. A
   grandmaster change named by the master followed is taken once named
   twice in a row, at most once in 10 s. Serving, Delay_Reqs are answered
-  at most 128 a second per requester and 1024 in all
+  at most 128 a second per requester, 256 per address and 1024 in all
   (`delay_reqs_refused`). The fit's first line comes from running sums:
   each Sync costs about half as much with the window full.
 - `paradiso` and the `paradiso` command: an SMPTE ST 2059-2 follower
