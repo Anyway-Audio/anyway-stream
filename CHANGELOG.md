@@ -13,6 +13,28 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   refuses is no longer swallowed: `SendSession::dscp_warning` and
   `PtpService::dscp_warning` say so, and the command line prints it once.
   Sending goes on unmarked, as before.
+- `paradiso-proto` (additions only; nothing existing changes): a session
+  description that duplicates a stream over two or more paths, with a
+  session-level `a=group:DUP` naming media sections by `a=mid` (RFC 5888,
+  RFC 7104; ST 2110-10 clause 8.5), can now be read and written. New:
+  `sdp::Group` and `Sdp::groups`; `Media::mid`; `sdp::Duplicates` (built by
+  `Sdp::duplicates` or `Duplicates::new`, read through `mids()`,
+  `streams()` and `into_parts()`, written by `write_sdp` and `to_sdp`,
+  and `follow_grandmaster`); `sdp::DupError` and `sdp::DupField`, which say why
+  a group is refused (a mid that no section has, fewer than two legs, legs
+  that differ in rate, channels, payload type, encoding, packet time or
+  media clock offset, or two legs with one destination and one source);
+  and `sdp::MAX_MID_LEN` (64 bytes). A group over the bounds (16 mids,
+  64 bytes each) is left out of `Sdp::groups` and refused by
+  `Sdp::duplicates`; the description still parses. `Sdp::parse`,
+  `Sdp::streams`, `Sdp::left_out` and `StreamInfo::write_sdp` are
+  unchanged: a description with no group is read and written as before.
+  The group word `DUP` is matched in any ASCII case, and (RFC 5888
+  clause 6) a description with a section that has no `a=mid` is not
+  grouped. At most 16 DUP groups and 16 legs in all are read; the result
+  then ends with `DupError::TooMany`. Legs to one group and port need a
+  source filter each that tells them apart. Nothing in `paradiso` uses
+  these yet.
 - `paradiso`: a serving clock now sends the Follow_Up of every two-step
   Sync, stamped with the middle of its send however long the send took;
   before, it withheld the Follow_Up after a send over 200 µs, which broke

@@ -685,6 +685,546 @@ impl fmt::Display for StreamInfo {
     }
 }
 
+// Duplicated streams (ST 2110-10 clause 8.5; RFC 7104; RFC 5888).
+//
+// Everything here is added to the module: nothing above it is changed,
+// and `Sdp::parse` does not look at a group at all, so what it takes and
+// refuses is what it was.
+
+/// The longest group identification (`a=mid` value, or the group's
+/// semantics token) taken, in bytes. A group with a longer one is left out
+/// of [`Sdp::groups`] and refused by [`Sdp::duplicates`]
+/// ([`DupError::GroupTooLarge`]); the description is still read.
+pub const MAX_MID_LEN: usize = 64;
+
+/// A session-level `a=group` line (RFC 5888 clause 5): a semantics token
+/// and the `a=mid` values it names, in the order written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Group {
+    /// The semantics token as written (`DUP`, `LS`, ...).
+    pub semantics: String,
+    /// The identification tags, in order; at most [`MAX_MEDIA`], each at
+    /// most [`MAX_MID_LEN`] bytes.
+    pub mids: Vec<String>,
+}
+
+/// The streams of one `a=group:DUP` (ST 2110-10 clause 8.5; RFC 7104
+/// clause 3.1): copies of one stream sent over different paths. The first
+/// is the primary.
+///
+/// What it holds is always writable and reads back equal: two to
+/// [`MAX_MEDIA`] legs, unique mids that can be written, one session (name,
+/// origin, id and version), legs that agree on payload type, encoding,
+/// rate, channels, packet time and media clock offset, and no two legs
+/// that could receive each other's packets. It is built by
+/// [`Sdp::duplicates`] or by [`Duplicates::new`], which run the same
+/// checks, and its parts are read through accessors so that they stay so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Duplicates {
+    mids: Vec<String>,
+    streams: Vec<StreamInfo>,
+}
+
+/// A property the legs of a duplicated stream must share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DupField {
+    /// The session: its name, origin address, id and version (the
+    /// description is one session; its `o=` line is written once).
+    Session,
+    /// The RTP payload type.
+    PayloadType,
+    /// The sample encoding.
+    Encoding,
+    /// The sample rate.
+    SampleRate,
+    /// The channel count.
+    Channels,
+    /// The packet time.
+    PacketTime,
+    /// The `mediaclk` offset (the same timestamps need the same offset).
+    MediaClock,
+}
+
+impl fmt::Display for DupField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            DupField::Session => "session",
+            DupField::PayloadType => "payload type",
+            DupField::Encoding => "encoding",
+            DupField::SampleRate => "sample rate",
+            DupField::Channels => "channel count",
+            DupField::PacketTime => "packet time",
+            DupField::MediaClock => "media clock offset",
+        })
+    }
+}
+
+/// Why an `a=group:DUP` does not give a [`Duplicates`]
+/// ([`Sdp::duplicates`], [`Duplicates::new`]). Names that came from the
+/// description are shown escaped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DupError {
+    /// The group names fewer than two legs.
+    TooFewLegs {
+        /// How many it names.
+        legs: usize,
+    },
+    /// The group has more than [`MAX_MEDIA`] mids, or a token longer than
+    /// [`MAX_MID_LEN`].
+    GroupTooLarge,
+    /// More DUP groups, or more legs in all of them, than
+    /// [`Sdp::duplicates`] reads: [`MAX_MEDIA`] of each. It is the last
+    /// result, and the groups after it were not read.
+    TooMany,
+    /// A section has no `a=mid`. RFC 5888 clause 6 allows no grouping then,
+    /// whether the section is in the group or not.
+    SectionWithoutMid,
+    /// No media section has this mid (a mid at session level names none).
+    /// RFC 5888 clause 6 has such a group ignored: a caller that does so
+    /// reads the description as if the group were absent.
+    MissingMid(String),
+    /// This mid is on more than one media section, or is listed twice in
+    /// the group.
+    DuplicateMid(String),
+    /// This mid is empty, or over [`MAX_MID_LEN`] bytes, or has whitespace
+    /// or a control character, so that it could not be written and read
+    /// back ([`Duplicates::new`] only).
+    BadMid(String),
+    /// [`Duplicates::new`] was given a different number of mids and
+    /// streams.
+    LegCountDiffers,
+    /// The section with this mid is not audio this crate handles.
+    NotDecodable(String),
+    /// The section with this mid is audio over a limit
+    /// ([`Sdp::left_out`] says which).
+    OverLimit(String),
+    /// A leg differs from the first in a property the legs must share.
+    Mismatch {
+        /// The leg's mid.
+        mid: String,
+        /// What differs.
+        field: DupField,
+    },
+    /// Two legs have the same destination address and port, and either has
+    /// no source filter or both name one source: a receiver of one leg
+    /// would take the other's packets too (ST 2110-10 clause 8.5 bars
+    /// legs alike in both destination and source; RFC 7104 clause 4.1
+    /// separates a shared group by source).
+    SameDestinationAndSource {
+        /// The first leg's mid.
+        first: String,
+        /// The second leg's mid.
+        second: String,
+    },
+}
+
+impl fmt::Display for DupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DupError::TooFewLegs { legs } => {
+                write!(f, "DUP group names {legs} leg(s), needs at least 2")
+            }
+            DupError::GroupTooLarge => write!(
+                f,
+                "DUP group has more than {MAX_MEDIA} mids or one over {MAX_MID_LEN} bytes"
+            ),
+            DupError::TooMany => write!(
+                f,
+                "more than {MAX_MEDIA} DUP groups or {MAX_MEDIA} legs in all: the rest are not read"
+            ),
+            DupError::SectionWithoutMid => {
+                write!(f, "a media section has no mid, so nothing is grouped")
+            }
+            DupError::MissingMid(mid) => {
+                write!(
+                    f,
+                    "DUP group names mid \"{}\", no section has it",
+                    shown(mid)
+                )
+            }
+            DupError::DuplicateMid(mid) => {
+                write!(
+                    f,
+                    "mid \"{}\" is named twice or on two sections",
+                    shown(mid)
+                )
+            }
+            DupError::BadMid(mid) => {
+                write!(f, "mid \"{}\" cannot be written and read back", shown(mid))
+            }
+            DupError::LegCountDiffers => write!(f, "different numbers of mids and streams"),
+            DupError::NotDecodable(mid) => {
+                write!(
+                    f,
+                    "section \"{}\" is not audio this crate handles",
+                    shown(mid)
+                )
+            }
+            DupError::OverLimit(mid) => {
+                write!(f, "section \"{}\" is over a stream limit", shown(mid))
+            }
+            DupError::Mismatch { mid, field } => {
+                write!(f, "leg \"{}\" differs in {field}", shown(mid))
+            }
+            DupError::SameDestinationAndSource { first, second } => write!(
+                f,
+                "legs \"{}\" and \"{}\" could receive each other's packets",
+                shown(first),
+                shown(second)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DupError {}
+
+impl Media {
+    /// The section's `a=mid` (RFC 5888 clause 4): the value of its first
+    /// `mid` attribute, trimmed; `None` if it has none or it is empty. A
+    /// `mid` before the first `m=` line is session-level and belongs to no
+    /// section.
+    pub fn mid(&self) -> Option<&str> {
+        let mid = find(&self.attributes, "mid")?.value.as_deref()?.trim();
+        (!mid.is_empty()).then_some(mid)
+    }
+}
+
+/// Reads the value of an `a=group`: `None` if it has no semantics token,
+/// `Some(Err(()))` if over the bounds (nothing is copied before that is
+/// known), else the group.
+fn read_group(value: &str) -> Option<Result<Group, ()>> {
+    let mut tokens = value.split_whitespace();
+    let semantics = tokens.next()?;
+    if semantics.len() > MAX_MID_LEN {
+        return Some(Err(()));
+    }
+    let mut mids = Vec::new();
+    for mid in tokens {
+        if mids.len() >= MAX_MEDIA || mid.len() > MAX_MID_LEN {
+            return Some(Err(()));
+        }
+        mids.push(mid.to_string());
+    }
+    Some(Ok(Group {
+        semantics: semantics.to_string(),
+        mids,
+    }))
+}
+
+impl Sdp {
+    /// The session-level `a=group` lines (RFC 5888 clause 5), in order. A
+    /// line with no semantics token is skipped, and so is one over the
+    /// bounds ([`MAX_MEDIA`] mids, each and the semantics at most
+    /// [`MAX_MID_LEN`] bytes); [`Sdp::duplicates`] says so for a DUP one.
+    /// The mids are not checked against the sections.
+    pub fn groups(&self) -> Vec<Group> {
+        self.attributes
+            .iter()
+            .filter(|a| a.name == "group")
+            .filter_map(|a| read_group(a.value.as_deref()?)?.ok())
+            .collect()
+    }
+
+    /// One result for each session-level `a=group:DUP` (RFC 7104 clause
+    /// 3.1), in order: the group's legs in the group's order, the first
+    /// being the primary, or why it is not usable. The semantics token is
+    /// matched without regard to ASCII case (RFC 5888 clause 5 writes its
+    /// semantics as ABNF quoted strings, which RFC 5234 clause 2.3 makes
+    /// case-insensitive). Other groups are not looked at; a description
+    /// with no DUP group gives an empty vector. A mid may be in more than
+    /// one group (RFC 5888 clause 6). Never panics.
+    ///
+    /// A group is refused for: fewer than two legs; being over the bounds
+    /// of [`Sdp::groups`]; a section with no mid (RFC 5888 clause 6: no
+    /// grouping then); a mid that no section has or that is not unique; a
+    /// leg that is not audio taken by [`Sdp::streams`]; a leg that differs
+    /// from the first in payload type, encoding, rate, channels, packet
+    /// time or `mediaclk` offset (RFC 7104 does not ask this, and its
+    /// examples differ in payload type; the legs of an ST 2022-7 stream
+    /// carry the same RTP packets, so this crate asks it); and two legs
+    /// that could receive each other's packets ([`DupError::SameDestinationAndSource`]).
+    /// The `ts-refclk` of the legs may differ (two grandmasters).
+    ///
+    /// What is built is bounded: at most [`MAX_MEDIA`] groups and
+    /// [`MAX_MEDIA`] legs in all are read, and the result then ends with
+    /// [`DupError::TooMany`]; each section is read once, however many
+    /// groups name it.
+    pub fn duplicates(&self) -> Vec<Result<Duplicates, DupError>> {
+        let mut results = Vec::new();
+        let mut built: Option<Vec<Option<Result<StreamInfo, LeftOut>>>> = None;
+        let mut legs_left = MAX_MEDIA;
+        let values = self
+            .attributes
+            .iter()
+            .filter(|a| a.name == "group")
+            .filter_map(|a| a.value.as_deref())
+            .filter(|v| {
+                v.split_whitespace()
+                    .next()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("DUP"))
+            });
+        for value in values {
+            if results.len() >= MAX_MEDIA {
+                results.push(Err(DupError::TooMany));
+                break;
+            }
+            let Some(group) = read_group(value) else {
+                continue;
+            };
+            let streams =
+                built.get_or_insert_with(|| self.media.iter().map(|m| self.stream(m)).collect());
+            let result = match group {
+                Err(()) => Err(DupError::GroupTooLarge),
+                Ok(group) => self.duplicate(group, streams),
+            };
+            if let Ok(d) = &result {
+                if d.streams.len() > legs_left {
+                    results.push(Err(DupError::TooMany));
+                    break;
+                }
+                legs_left -= d.streams.len();
+            }
+            results.push(result);
+        }
+        results
+    }
+
+    fn duplicate(
+        &self,
+        group: Group,
+        built: &[Option<Result<StreamInfo, LeftOut>>],
+    ) -> Result<Duplicates, DupError> {
+        let legs = group.mids.len();
+        if legs < 2 {
+            return Err(DupError::TooFewLegs { legs });
+        }
+        if self.media.iter().any(|m| m.mid().is_none()) {
+            return Err(DupError::SectionWithoutMid);
+        }
+        let mut streams: Vec<StreamInfo> = Vec::with_capacity(legs);
+        for (at, mid) in group.mids.iter().enumerate() {
+            if group.mids[..at].contains(mid) {
+                return Err(DupError::DuplicateMid(mid.clone()));
+            }
+            let mut sections = (0..self.media.len()).filter(|&i| self.media[i].mid() == Some(mid));
+            let section = sections
+                .next()
+                .ok_or_else(|| DupError::MissingMid(mid.clone()))?;
+            if sections.next().is_some() {
+                return Err(DupError::DuplicateMid(mid.clone()));
+            }
+            match &built[section] {
+                Some(Ok(stream)) => streams.push(stream.clone()),
+                Some(Err(_)) => return Err(DupError::OverLimit(mid.clone())),
+                None => return Err(DupError::NotDecodable(mid.clone())),
+            }
+        }
+        Duplicates::new(group.mids, streams)
+    }
+}
+
+/// Whether a receiver of `a` would also take `b`'s packets: one
+/// destination address and port, and no source filter on either that
+/// tells them apart.
+fn could_hear_each_other(a: &StreamInfo, b: &StreamInfo) -> bool {
+    (a.destination, a.port) == (b.destination, b.port)
+        && match (a.source, b.source) {
+            (Some(x), Some(y)) => x == y,
+            _ => true,
+        }
+}
+
+impl Duplicates {
+    /// Makes the legs of a duplicated stream from their mids and streams,
+    /// in order (the first is the primary), after the checks
+    /// [`Sdp::duplicates`] makes of a description, and these: as many mids
+    /// as streams, each mid writable ([`DupError::BadMid`]), and one
+    /// session (name, origin, id and version) over all legs, since the
+    /// description is written with one `o=` line. The `ts-refclk` of the
+    /// legs may differ.
+    pub fn new(mids: Vec<String>, streams: Vec<StreamInfo>) -> Result<Duplicates, DupError> {
+        if mids.len() != streams.len() {
+            return Err(DupError::LegCountDiffers);
+        }
+        if mids.len() < 2 {
+            return Err(DupError::TooFewLegs { legs: mids.len() });
+        }
+        if mids.len() > MAX_MEDIA {
+            return Err(DupError::GroupTooLarge);
+        }
+        for (at, mid) in mids.iter().enumerate() {
+            if mid.is_empty()
+                || mid.len() > MAX_MID_LEN
+                || mid.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err(DupError::BadMid(mid.clone()));
+            }
+            if mids[..at].contains(mid) {
+                return Err(DupError::DuplicateMid(mid.clone()));
+            }
+        }
+        let first = &streams[0];
+        for (at, leg) in streams.iter().enumerate().skip(1) {
+            let field = if (&leg.name, leg.origin, leg.session_id, leg.session_version)
+                != (
+                    &first.name,
+                    first.origin,
+                    first.session_id,
+                    first.session_version,
+                ) {
+                Some(DupField::Session)
+            } else if leg.payload_type != first.payload_type {
+                Some(DupField::PayloadType)
+            } else if leg.encoding != first.encoding {
+                Some(DupField::Encoding)
+            } else if leg.sample_rate != first.sample_rate {
+                Some(DupField::SampleRate)
+            } else if leg.channels != first.channels {
+                Some(DupField::Channels)
+            } else if leg.frames_per_packet != first.frames_per_packet {
+                Some(DupField::PacketTime)
+            } else if leg.media_clock_offset != first.media_clock_offset {
+                Some(DupField::MediaClock)
+            } else {
+                None
+            };
+            if let Some(field) = field {
+                return Err(DupError::Mismatch {
+                    mid: mids[at].clone(),
+                    field,
+                });
+            }
+            if let Some(earlier) = streams[..at]
+                .iter()
+                .position(|other| could_hear_each_other(other, leg))
+            {
+                return Err(DupError::SameDestinationAndSource {
+                    first: mids[earlier].clone(),
+                    second: mids[at].clone(),
+                });
+            }
+        }
+        Ok(Duplicates { mids, streams })
+    }
+
+    /// The legs' mids, in the group's order.
+    pub fn mids(&self) -> &[String] {
+        &self.mids
+    }
+
+    /// The legs' streams, in the same order as [`Duplicates::mids`].
+    pub fn streams(&self) -> &[StreamInfo] {
+        &self.streams
+    }
+
+    /// The mids and streams, as [`Duplicates::new`] takes them.
+    pub fn into_parts(self) -> (Vec<String>, Vec<StreamInfo>) {
+        (self.mids, self.streams)
+    }
+
+    /// Records that the clock of every leg that names a PTP grandmaster
+    /// now comes from `grandmaster`. Returns whether that changed the
+    /// description; if so every leg's session version is raised to one more
+    /// than the highest held (the description is one session, and its `o=`
+    /// line is written from the first leg), and it must be announced
+    /// again.
+    pub fn follow_grandmaster(&mut self, grandmaster: ClockIdentity) -> bool {
+        let mut changed = false;
+        for stream in &mut self.streams {
+            if let RefClock::Ptp {
+                grandmaster: named, ..
+            } = &mut stream.ref_clock
+            {
+                if *named != grandmaster {
+                    *named = grandmaster;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let version = self
+                .streams
+                .iter()
+                .map(|s| s.session_version)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            for stream in &mut self.streams {
+                stream.session_version = version;
+            }
+        }
+        changed
+    }
+
+    /// Writes the description: [`Duplicates::write_sdp`] into a `String`.
+    pub fn to_sdp(&self) -> String {
+        let mut sdp = String::new();
+        // Writing to a `String` does not fail.
+        let _ = self.write_sdp(&mut sdp);
+        sdp
+    }
+
+    /// Writes the description to `out`, piece by piece (into a fixed
+    /// buffer it allocates nothing): at session level `v=`, `o=` and `s=`
+    /// from the first leg, `t=0 0` and `a=group:DUP` with the mids (RFC
+    /// 7104 clause 3.1); then for each leg its `m=`, its own `c=`,
+    /// `rtpmap`, `recvonly`, `ptime`, `ts-refclk`, `mediaclk`,
+    /// `source-filter` and `a=mid` (RFC 5888 clause 4). What it writes is
+    /// what [`Sdp::duplicates`] gives back as an equal value: a
+    /// [`Duplicates`] holds only what that accepts. It stops with an error,
+    /// leaving a part written, if `out` does.
+    pub fn write_sdp(&self, out: &mut dyn fmt::Write) -> fmt::Result {
+        let first = &self.streams[0];
+        write!(out, "v=0\r\n")?;
+        write!(
+            out,
+            "o=- {} {} IN IP4 {}\r\n",
+            first.session_id, first.session_version, first.origin
+        )?;
+        write!(out, "s={}\r\n", first.name)?;
+        write!(out, "t=0 0\r\n")?;
+        write!(out, "a=group:DUP")?;
+        for mid in &self.mids {
+            write!(out, " {mid}")?;
+        }
+        write!(out, "\r\n")?;
+        for (mid, s) in self.mids.iter().zip(&self.streams) {
+            write!(out, "m=audio {} RTP/AVP {}\r\n", s.port, s.payload_type)?;
+            write!(out, "c=IN IP4 {}/{}\r\n", s.destination, s.ttl)?;
+            write!(
+                out,
+                "a=rtpmap:{} {}/{}/{}\r\n",
+                s.payload_type,
+                s.encoding.name(),
+                s.sample_rate,
+                s.channels
+            )?;
+            write!(out, "a=recvonly\r\n")?;
+            write!(out, "a=ptime:")?;
+            s.write_ptime(out)?;
+            write!(out, "\r\n")?;
+            if s.ref_clock != RefClock::Unknown {
+                write!(out, "a=ts-refclk:{}\r\n", s.ref_clock)?;
+            }
+            if let Some(offset) = s.media_clock_offset {
+                write!(out, "a=mediaclk:direct={offset}\r\n")?;
+            }
+            if let Some(source) = s.source {
+                write!(
+                    out,
+                    "a=source-filter: incl IN IP4 {} {}\r\n",
+                    s.destination, source
+                )?;
+            }
+            write!(out, "a=mid:{mid}\r\n")?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
