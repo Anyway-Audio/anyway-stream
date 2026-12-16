@@ -466,6 +466,8 @@ const MAX_BARRED: usize = 16;
 const SYNC_RATE_FACTOR: i64 = 2;
 /// Syncs that may pass at once beyond the rate (a burst after a delay).
 const SYNC_BURST: i64 = 4;
+/// Arrivals the rate a master sends at is measured over.
+const SYNC_RATE_WINDOW: usize = 16;
 /// The fastest Sync interval stated that the rate is taken from, log
 /// seconds (ST 2059-2's fastest); a faster one is held to it.
 const FASTEST_LOG_SYNC: i8 = -7;
@@ -479,6 +481,11 @@ const SYNC_CHANGE_COUNT: u32 = 8;
 /// scatter from it (and at least [`OUTLIER_FLOOR_NS`], at most the lock
 /// bound) is kept out of the fit and counted, not measured.
 const OUTLIER_SCATTERS: f64 = 4.0;
+/// Syncs beyond the outlier gate open it only when they have come with no
+/// Sync within it for this long (and [`LOCK_SAMPLES`] in a row at
+/// least): in a real move of the master's time none stays near the fit,
+/// while Syncs of other origin come between the master's own.
+const GATE_OPEN_NS: i64 = 1_000_000_000;
 /// The least distance from the fit at which a measurement is kept out:
 /// 250 us, past the few to few hundred microseconds a wired link shows
 /// with software timestamps.
@@ -495,6 +502,11 @@ struct SyncGate {
     /// Tokens (in thousandths of a Sync) and when last counted.
     tokens: i64,
     counted_at: Option<i64>,
+    /// When the last [`SYNC_RATE_WINDOW`] Syncs from the master's port
+    /// arrived (all of them, admitted or not), oldest first, to measure
+    /// the rate it sends at.
+    arrivals: [i64; SYNC_RATE_WINDOW],
+    arrived: usize,
 }
 
 /// What [`SyncGate::admit`] decides.
@@ -529,12 +541,36 @@ impl SyncGate {
                 verdict = Admit::Changed;
             }
         }
-        let log = log.clamp(FASTEST_LOG_SYNC, MAX_LOG_SYNC);
-        let interval = if log >= 0 {
-            1_000_000_000i64 << log
-        } else {
-            1_000_000_000i64 >> -log
-        };
+        // The rate is twice that of the shorter of the interval stated
+        // and the one measured over the last SYNC_RATE_WINDOW arrivals (a
+        // device may state one and keep another; 0x7F states none), and at
+        // most twice 128 a second: 256 a second in all.
+        self.arrivals[self.arrived % SYNC_RATE_WINDOW] = at;
+        self.arrived += 1;
+        let held = self.arrived.min(SYNC_RATE_WINDOW);
+        let measured = (held >= 4).then(|| {
+            let oldest = if self.arrived >= SYNC_RATE_WINDOW {
+                self.arrivals[self.arrived % SYNC_RATE_WINDOW]
+            } else {
+                self.arrivals[0]
+            };
+            at.saturating_sub(oldest) / (held as i64 - 1)
+        });
+        let stated = (log != 0x7f).then(|| {
+            let log = log.clamp(FASTEST_LOG_SYNC, MAX_LOG_SYNC);
+            if log >= 0 {
+                1_000_000_000i64 << log
+            } else {
+                1_000_000_000i64 >> -log
+            }
+        });
+        let fastest = 1_000_000_000i64 >> -FASTEST_LOG_SYNC;
+        let interval = match (stated, measured) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => fastest,
+        }
+        .max(fastest);
         let full = SYNC_BURST * 1000;
         let earned = match self.counted_at {
             None => full,
@@ -1147,6 +1183,8 @@ pub struct Follower {
     /// out (a bit each, newest lowest), those Syncs (with how many Syncs
     /// ago each came), and how many more Syncs it stays open for.
     gated_recent: u32,
+    /// When the Syncs beyond the gate in a row began.
+    gated_since: Option<i64>,
     gated_held: Vec<(i64, i64, u32)>,
     gate_open_for: u32,
     /// Windows in a row whose scatter asked for a narrower bound.
@@ -1219,6 +1257,7 @@ impl Follower {
             window_below: 0,
             window_offs: Vec::new(),
             gated_recent: 0,
+            gated_since: None,
             gated_held: Vec::new(),
             gate_open_for: 0,
             narrow_windows: 0,
@@ -1773,6 +1812,7 @@ impl Follower {
         self.narrow_windows = 0;
         self.far_windows = 0;
         self.gated_recent = 0;
+        self.gated_since = None;
         self.gated_held.clear();
         self.gate_open_for = 0;
     }
@@ -1824,12 +1864,10 @@ impl Follower {
     /// current window of [`LOCK_SAMPLES`], and withdraws the lock when more
     /// than half of [`WITHDRAW_WINDOWS`] windows in a row lay beyond its
     /// bound. Gives whether this one did, and the lock still stands.
-    fn judge_window(&mut self, signed_off_ns: i64, gated: bool) -> bool {
+    fn judge_window(&mut self, signed_off_ns: i64) -> bool {
         let far = signed_off_ns.saturating_abs() > self.lock_bound_ns;
         self.window_fill += 1;
-        // One kept out of the fit by the outlier gate counts as far too
-        // (but not towards a step: that is for those beyond the bound).
-        self.window_far += usize::from(far || gated);
+        self.window_far += usize::from(far);
         self.window_above += usize::from(far && signed_off_ns > 0);
         self.window_below += usize::from(far && signed_off_ns < 0);
         self.window_offs.push(signed_off_ns);
@@ -1951,13 +1989,15 @@ impl Follower {
         self.narrow_windows = 0;
         self.far_windows = 0;
         self.gated_recent = 0;
+        self.gated_since = None;
         self.gated_held.clear();
         self.gate_open_for = 0;
     }
 
     /// The outlier gate, for a Sync at `(rx_ns, y)` that is `beyond` it:
     /// whether to keep it out of the fit. [`LOCK_SAMPLES`] in a row beyond
-    /// it open the gate (the master's time or the path really moved): the
+    /// it, over [`GATE_OPEN_NS`] at least, open the gate (the master's
+    /// time or the path really moved): the
     /// ones held go into the fit, and the gate stays open until
     /// [`LOCK_SAMPLES`] Syncs in a row are within it again, so a step or
     /// ramp within the lock bound is followed as it was before the gate.
@@ -1978,9 +2018,11 @@ impl Follower {
             return false;
         }
         if !beyond {
+            self.gated_since = None;
             return false;
         }
-        if self.gated_recent.count_ones() < window {
+        let since = *self.gated_since.get_or_insert(rx_ns);
+        if self.gated_recent.count_ones() < window || rx_ns.saturating_sub(since) < GATE_OPEN_NS {
             self.gated_held.push((rx_ns, y, 0));
             return true;
         }
@@ -2029,9 +2071,9 @@ impl Follower {
                 self.step_strikes = 0;
             }
             // Locked, within the bound, but far from the fit for its
-            // scatter: kept out of the fit, unless the last LOCK_SAMPLES
-            // Syncs all were (see `outlier_gate`). Kept out, it counts as
-            // far towards withdrawing the lock.
+            // scatter: kept out of the fit, unless the Syncs have all been
+            // so for a while (see `outlier_gate`). Not counted as far: a
+            // flood of them would withdraw the lock and win the relock.
             let gated = self.agreed_at.is_some() && {
                 let gate = ((OUTLIER_SCATTERS * fit.rms_ns) as i64)
                     .max(OUTLIER_FLOOR_NS)
@@ -2040,7 +2082,7 @@ impl Follower {
                     off_ns.saturating_abs() > gate && off_ns.saturating_abs() <= self.lock_bound_ns;
                 self.outlier_gate(beyond, rx_ns, y)
             };
-            if self.agreed_at.is_some() && self.judge_window(off_ns, gated) {
+            if self.agreed_at.is_some() && self.judge_window(off_ns) {
                 // Beyond the lock's bound: counted towards withdrawing it,
                 // not let pull the time given.
                 self.sync_count += 1;
@@ -2396,7 +2438,7 @@ impl Follower {
     }
 
     /// Syncs from the master followed that were not measured, since this
-    /// follower started: beyond twice the rate it states, or in another
+    /// follower started: beyond twice the rate it states or sends (at most 256 a second), or in another
     /// mode (one-step, two-step) or stated interval than its own, until a
     /// change has lasted (1 s and 8 of them).
     pub fn syncs_refused(&self) -> u64 {
@@ -2509,6 +2551,8 @@ pub(crate) mod tests {
         seed: u64,
         /// A step of the master's time, added from now on.
         step_ns: i64,
+        /// The Sync interval stated, when not the one sent at.
+        stated_log: Option<i8>,
         /// From local time `.0` on, the master's time runs `.1` faster
         /// (a change of drift: a ramp from there).
         ramp: (i64, f64),
@@ -2532,6 +2576,7 @@ pub(crate) mod tests {
                 sequence: 0,
                 seed: 0x9e37_79b9_7f4a_7c15,
                 step_ns: 0,
+                stated_log: None,
                 ramp: (i64::MAX, 0.0),
             }
         }
@@ -2565,7 +2610,7 @@ pub(crate) mod tests {
                 correction: 0,
                 source: self.master,
                 sequence_id: sequence,
-                log_interval: self.log_sync,
+                log_interval: self.stated_log.unwrap_or(self.log_sync),
             }
         }
 
@@ -5690,23 +5735,51 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn a_flood_of_syncs_is_held_to_twice_the_stated_rate_and_far_ones_kept_out() {
+        fn a_flood_of_syncs_is_held_to_256_a_second_and_far_ones_kept_out() {
             let mut network = Network::new(port(1));
             network.two_step = false;
             let mut follower = Follower::new(0, port(99));
             let now = network.run(&mut follower, 0, 5);
             assert!(follower.locked());
-            // Seven forged Syncs between each two real ones (64 a second
-            // in all, the master stating 8), 800 us ahead of its time.
-            let end = run_with_forged(&mut follower, &mut network, now, 20, 7, 800_000, -3);
+            // 31 forged Syncs between each two real ones (256 a second in
+            // all, the master stating 8), 800 us ahead of its time: all
+            // measured, the forged kept out of the fit.
+            let end = run_with_forged(&mut follower, &mut network, now, 20, 31, 800_000, -3);
             let error = error_ns(&follower, &network, end);
             assert!(follower.locked());
             assert!(error.abs() < 50_000, "pulled {error} ns");
-            // Of 56 a second forged, at most 8 more than the master's own
-            // pass the rate (16 a second in all).
+            assert!(follower.sync_outliers() > 20 * 200);
+            // 512 a second: at most 256 a second measured.
+            let mut follower = Follower::new(0, port(99));
+            let now = network.run(&mut follower, end, 5);
             let refused = follower.syncs_refused();
-            assert!(refused >= 20 * 40, "{refused}");
-            assert!(follower.sync_outliers() > 0);
+            run_with_forged(&mut follower, &mut network, now, 10, 63, 800_000, -3);
+            let refused = follower.syncs_refused() - refused;
+            assert!(refused >= 10 * 250, "{refused}");
+        }
+
+        /// A master stating `stated` but sending 8 Syncs a second: every
+        /// one is measured, and the follower locks.
+        fn every_sync_measured_when_stating(stated: i8) {
+            let mut network = Network::new(port(1));
+            network.stated_log = Some(stated);
+            network.jitter_ns = 20_000;
+            let mut follower = Follower::new(0, port(99));
+            let now = network.run(&mut follower, 0, 20);
+            assert!(follower.locked());
+            assert_eq!(follower.syncs_refused(), 0);
+            assert!(error_ns(&follower, &network, now).abs() < 30_000);
+        }
+
+        #[test]
+        fn a_master_stating_once_a_second_but_sending_8_is_measured_whole() {
+            every_sync_measured_when_stating(0);
+        }
+
+        #[test]
+        fn a_master_stating_no_interval_is_measured_at_the_rate_it_sends() {
+            // 0x7F: the interval is not said.
+            every_sync_measured_when_stating(0x7f);
         }
 
         #[test]
@@ -5984,18 +6057,6 @@ pub(crate) mod tests {
             // the gate, they go into the fit and the lock stands.
             let error = followed_through(|n, _| n.jitter_ns = 400_000, 30);
             assert!(error.abs() < 300_000, "{error} ns off");
-        }
-
-        #[test]
-        fn syncs_kept_out_count_as_far() {
-            let mut network = Network::new(port(1));
-            let mut follower = Follower::new(0, port(99));
-            network.run(&mut follower, 0, 20);
-            assert!(follower.locked());
-            for _ in 0..LOCK_SAMPLES {
-                follower.judge_window(0, true);
-            }
-            assert_eq!(follower.far_windows, 1);
         }
     }
 }

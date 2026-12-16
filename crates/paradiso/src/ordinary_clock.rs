@@ -784,7 +784,7 @@ pub struct ClockStatus {
     /// until a newly followed master's first Announce after it is followed.
     pub master_minor_version: Option<u8>,
     /// Syncs from the master followed not measured since the start: beyond
-    /// twice the rate it states, or in another mode (one-step, two-step)
+    /// twice the rate it states or sends (at most 256 a second), or in another mode (one-step, two-step)
     /// or interval than its own until such a change has lasted 1 s
     /// ([`crate::follower::Follower::syncs_refused`]).
     pub syncs_refused: u64,

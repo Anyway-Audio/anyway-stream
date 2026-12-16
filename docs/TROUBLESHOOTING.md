@@ -169,7 +169,7 @@ not a LAN's), nor an answer more than 1 s after its request:
 `ClockStatus::delay_resps_refused` counts them.
 
 **Messages not heard.** `ClockStatus` counts what the follower does not
-measure: Syncs beyond twice the rate the master states, or in another
+measure: Syncs beyond twice the rate the master states or sends (at most 256 a second), or in another
 mode (one-step, two-step) or interval than its own until such a change
 has lasted 1 s (`syncs_refused`; the master is then measured afresh);
 Syncs far from the fit while locked (`sync_outliers`); messages that came
