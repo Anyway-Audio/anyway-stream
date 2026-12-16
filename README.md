@@ -917,7 +917,41 @@ own packets, following the earliest arrivals, and plays or records it at
 a delay that is steady but not tied to the network's clock. It will not
 play in step with other devices, and does not try to. The same clock is
 used on its own account when a stream names no PTP clock, when no lock
-comes, or when the lock is too noisy to trust. Lost audio is faded at
+comes, when the lock is too noisy to trust, or when the stream's
+description says its media clock is the sender's own (`a=mediaclk:sender`,
+ST 2110-10 clause 8.3: the sender's clock is not locked to the reference
+clock, so no offset turns PTP time into its timestamps, whatever
+`ts-refclk` it names). `receive` says which, and why, when it starts
+(`Timing from the stream's own packets: its description says its media
+clock is the sender's own (mediaclk:sender), not derived from PTP.`).
+With `mediaclk:direct=` the stream is played by PTP at that offset, as
+before. A `mediaclk` form Paradiso does not know is played from arrival
+too, as `sender` is (`Why::OtherMediaClock`). A description with no
+`mediaclk` line is played as `direct=0`, as it always was: ST 2110-10
+and AES67 (clause 8.3 of each) oblige senders to include the line and
+set no default for a receiver, so this is an interoperability choice for
+senders that leave it out, not something either standard requires. A
+stream whose description is read again (SAP or RTSP) and now says the
+other kind is re-anchored the other way under the same rule as a changed
+offset (from its sender, after a restart or while held: see
+`crate::anchor`), and only if its packets agree: to arrival only if the
+stream is held or its newest packets cannot be read at the offset in
+use; to PTP only if the receive has a PTP lock it trusts (locked, jitter
+low enough) and the packets can be read at the new offset (`Its
+description says mediaclk:sender ...: played from its packets' arrival
+from here.`, or `... derived from PTP again: played by PTP at media clock
+offset N from here.`). Otherwise it is left as it plays and the change is
+reported as ignored. `receive` does not start PTP for a stream not
+clocked by PTP, so such a stream stays on arrival and says so; when it
+is re-timed, `receive` reads it at the delay it would have used had it
+started that way (`Now reading the stream N ms behind its clock.`), and
+its status line follows. A stream found by name (SAP or RAVENNA) takes
+its media clock from the description it was heard in. A unicast
+description whose destination is not one of this machine's addresses is
+received on its port all the same, and said at the start
+(`ReceiveEvent::NotThisMachinesAddress`). Tested on loopback only, with a
+stand-in sender and RTSP server; no device that sends `mediaclk:sender`
+has been tried. Lost audio is faded at
 its edges rather than cut, and counted. Tested by simulation (jitter,
 bursts, bunched delivery, loss, a sender that pauses or steps) and across
 real Wi-Fi from one device to one laptop's speakers: five minutes on
@@ -963,7 +997,16 @@ loopback only; such a stream is not announced over SAP, so give its
 receiver the description from `--sdp-out`: a file is replaced whole, and
 with `--sdp-out -` standard output carries only the description, the
 status lines going to standard error), but asking a device to send
-unicast (RTSP SETUP or SIP), and unicast PTP, are not built.
+unicast (RTSP SETUP or SIP), and unicast PTP, are not built. Unicast
+receive (a description whose connection address is not a multicast
+group: nothing is joined, the port is bound on every address) is tested
+on loopback only, from a description file and over RTSP, bit for bit; a
+description read again that names another source in its source filter is
+followed with no group to join (before, that change was attempted as a
+multicast join and failed). Only one receiver per unicast port on a
+machine: the port is bound for sharing, as for multicast, and the system
+would share a unicast stream's packets between two such receivers rather
+than copy them. Untried with a device.
 
 Tried against one real device, a Dante AVIO USB-C adapter in AES67
 mode, from macOS and from Linux: following its PTP clock, finding its
@@ -1106,7 +1149,10 @@ from other senders, and packets from other addresses are dropped on arrival
 as well. Where the system refuses the join, or more than 8 sources are
 named, the group is joined for any source, as for a stream without a
 filter, and `ReceiveSession::source_warning` (printed by `paradiso
-receive`) says so. A filter in exclude mode, or one naming a source by host
+receive`) says so. More than 64 sources (`MAX_SOURCES`) are not taken:
+such a description is refused at start, and one read again is not
+followed (counted in `ReceiveSession::refused_source_lists`). A filter in
+exclude mode, or one naming a source by host
 name, is not acted on: the group is joined for any source and nothing is
 dropped on arrival. `paradiso receive` takes the filter from a description
 file or one fetched over RTSP, not from a stream found by name. A

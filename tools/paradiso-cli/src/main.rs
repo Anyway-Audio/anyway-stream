@@ -40,8 +40,9 @@ use paradiso::proto::sdp::{LeftOut, Limit, RefClock, Sdp, StreamInfo};
 use paradiso::proto::text::shown;
 use paradiso::ptp_service::{PtpConfig, PtpOptions, PtpService};
 use paradiso::receive_session::{
-    Health, ReadCursor, ReceiveOptions, ReceiveSession, Timing, Why, NETWORK_ALLOWANCE_MS,
-    STREAM_ALLOWANCE_MS,
+    Health, ReadCursor, ReceiveClock, ReceiveOptions, ReceiveSession, ReceiveTarget,
+    StreamDescription, Timing, Why, NETWORK_ALLOWANCE_MS, STREAM_ALLOWANCE_MS,
+    STREAM_RECORD_BEHIND_MS,
 };
 use paradiso::receiver::ReceiverStats;
 use paradiso::redescribe::DescriptionSource;
@@ -707,6 +708,24 @@ fn why_words(why: &Why) -> String {
     }
 }
 
+/// How far behind its clock a receive reads a stream timed as
+/// `stream_timed` says, as it would have from the start: what was given
+/// (`given`), else for a card the allowance it plays with, else what a
+/// session reads by default.
+fn retimed_offset(
+    stream_timed: bool,
+    card: bool,
+    given: Option<u32>,
+    ms_to_frames: impl Fn(f64) -> u32,
+) -> u32 {
+    match (given, card, stream_timed) {
+        (Some(frames), _, _) => frames,
+        (None, true, true) => ms_to_frames(STREAM_ALLOWANCE_MS),
+        (None, false, true) => ms_to_frames(STREAM_RECORD_BEHIND_MS),
+        (None, _, false) => ms_to_frames(NETWORK_ALLOWANCE_MS),
+    }
+}
+
 /// Waits for the PTP clock to have a time, reporting progress.
 fn wait_for_lock(ptp: &PtpService, seconds: u64) -> Option<ClockModel> {
     let give_up = local_now_ns() + seconds as i64 * 1_000_000_000;
@@ -886,7 +905,7 @@ fn find_stream(
     interface: Ipv4Addr,
     text: &str,
     lookup: &Lookup,
-) -> Result<(StreamInfo, DescriptionSource)> {
+) -> Result<(StreamInfo, StreamDescription)> {
     let mut browser = start_browser(interface, lookup)?;
     let mut events = Vec::new();
     eprintln!(
@@ -898,7 +917,7 @@ fn find_stream(
         browser.poll(&mut events)?;
         events.clear();
         // Exactly one, or an exact name; never the first of several.
-        match browser.choose(text) {
+        match browser.choose_described(text) {
             Ok(Some(found)) => return Ok(found),
             Ok(None) => {}
             Err(ambiguous) => return Err(ambiguous.to_string().into()),
@@ -1397,34 +1416,32 @@ fn receive(
     card: Option<(String, u32)>,
 ) -> Result<()> {
     // The first stream (a description that offers none readable is refused
-    // with the reason), and the sources its include-mode source filter
-    // allows (none for a stream without one, with an exclude filter, or
-    // naming a source by host name: those are received from any source).
-    let first_stream = |sdp: &str| -> Result<(StreamInfo, Vec<Ipv4Addr>)> {
+    // with the reason), and what its description says beyond it: the
+    // sources its include-mode source filter allows (none for a stream
+    // without one, with an exclude filter, or naming a source by host name:
+    // those are received from any source), and its media clock
+    // (`mediaclk`).
+    let first_stream = |sdp: &str| -> Result<(StreamInfo, StreamDescription)> {
         let stream = description_stream(sdp)?;
-        let sources = Sdp::parse(sdp)?
-            .include_sources(stream.destination)
-            .unwrap_or_default();
-        Ok((stream, sources))
+        let described = StreamDescription::from_sdp(&Sdp::parse(sdp)?, &stream);
+        Ok((stream, described))
     };
     // Where its description came from is where it is read again, should
     // the sender restart on a new media clock offset. A stream found by
-    // name has no description text here, so it is joined for any source.
-    let (stream, described, sources) = match source {
-        StreamSource::SdpFile(path) => {
-            let (stream, sources) = first_stream(&std::fs::read_to_string(&path)?)?;
-            (stream, DescriptionSource::Fixed, sources)
-        }
+    // name is joined for any source, its media clock read from the
+    // description it was heard in.
+    let (stream, described) = match source {
+        StreamSource::SdpFile(path) => first_stream(&std::fs::read_to_string(&path)?)?,
         StreamSource::Rtsp(url) => {
             let sdp = paradiso::ravenna::describe_url(&url, Duration::from_secs(3))
                 .map_err(|error| format!("could not fetch {url}: {error}"))?;
-            let (stream, sources) = first_stream(&sdp)?;
-            (stream, DescriptionSource::Rtsp { url }, sources)
+            let (stream, described) = first_stream(&sdp)?;
+            (
+                stream,
+                described.read_again_from(DescriptionSource::Rtsp { url }),
+            )
         }
-        StreamSource::Named(name, lookup) => {
-            let (stream, described) = find_stream(interface, &name, &lookup)?;
-            (stream, described, Vec::new())
-        }
+        StreamSource::Named(name, lookup) => find_stream(interface, &name, &lookup)?,
     };
     eprintln!("Receiving {stream}");
 
@@ -1433,12 +1450,14 @@ fn receive(
     let ms_to_frames = |ms: f64| (ms * rate as f64 / 1000.0).round() as u32;
     let frames_to_ms = |frames: f64| frames * 1000.0 / rate as f64;
 
-    // The clock the stream names, if it is to be used at all.
+    // The clock the stream names, if it is to be used at all: not for a
+    // stream whose media clock is the sender's own, which is timed from
+    // its packets whatever clock it names.
     let names_ptp = matches!(
         stream.ref_clock,
         RefClock::Ptp { .. } | RefClock::PtpTraceable
     );
-    let ptp = if names_ptp && !stream_clock {
+    let ptp = if names_ptp && !stream_clock && described.media_clock.follows_reference() {
         let options = match &stream.ref_clock {
             RefClock::Ptp { domain, .. } => PtpOptions {
                 domain: *domain,
@@ -1453,22 +1472,22 @@ fn receive(
     let locked = ptp
         .as_ref()
         .is_some_and(|ptp| wait_for_lock(ptp, 15).is_some());
-    let session = ReceiveSession::start_filtered(
-        interface,
-        &stream,
-        ptp.clone(),
+    let session = ReceiveSession::start_with(
+        ReceiveTarget::one(interface, &stream),
+        ReceiveClock::Ptp(ptp.clone()),
         ReceiveOptions {
             stream_clock,
             hold_delay,
             read_behind_frames: link_offset_ms.map(ms_to_frames),
         },
         described,
-        &sources,
     )?;
     if let Some(warning) = session.source_warning() {
         eprintln!("receive: {warning}");
     }
-    let stream_timed = session.stream_timed();
+    // Changed when a description read again re-times the stream (see
+    // `ReceiveEvent::RetimedFromPackets`).
+    let mut stream_timed = session.stream_timed();
     match session.timing() {
         Timing::Ptp => {
             if let (Some(ptp), RefClock::Ptp { grandmaster, .. }) = (&ptp, &stream.ref_clock) {
@@ -1510,7 +1529,7 @@ fn receive(
     // level; the sound card keeps its own (see audio::start_playback).
     // A card is heard as it plays, so it reads as close behind as playing
     // would.
-    let link_offset = match (&card, link_offset_ms) {
+    let mut link_offset = match (&card, link_offset_ms) {
         (Some(_), None) if stream_timed => ms_to_frames(STREAM_ALLOWANCE_MS),
         _ => session.read_behind_frames(),
     };
@@ -1625,7 +1644,7 @@ fn receive(
     // in bunches, and the delay grows to cover how late they run, unless
     // it was given.
     let mut card_delay = link_offset;
-    let card_delay_grows = stream_timed && link_offset_ms.is_none();
+    let mut card_delay_grows = stream_timed && link_offset_ms.is_none();
 
     while running(until) {
         // Every pass (at most a few ms apart), not once a second: the log
@@ -1634,12 +1653,34 @@ fn receive(
             watch.drain(|line| eprintln!("{line}"));
         }
         for event in session.events(&mut session_events) {
+            eprintln!("{event}");
             match event {
                 ReceiveEvent::InterfaceGone => interface_away = true,
                 ReceiveEvent::InterfaceBack { .. } => interface_away = false,
+                ReceiveEvent::RetimedFromPackets { .. } | ReceiveEvent::RetimedByPtp { .. } => {
+                    // Read as the stream would have been read had it
+                    // started so; the sound card keeps the mode it began
+                    // with (an automatic offset raises itself on late
+                    // audio; a told one is told how late packets run).
+                    stream_timed = matches!(session.timing_now(), Timing::Stream { .. });
+                    link_offset = retimed_offset(
+                        stream_timed,
+                        card.is_some(),
+                        link_offset_ms.map(ms_to_frames),
+                        ms_to_frames,
+                    );
+                    card_delay = link_offset;
+                    card_delay_grows = stream_timed && link_offset_ms.is_none();
+                    awaiting_lock = false;
+                    reading = ReadCursor::default();
+                    cycle_due = None;
+                    eprintln!(
+                        "Now reading the stream {:.0} ms behind its clock.",
+                        frames_to_ms(link_offset as f64)
+                    );
+                }
                 _ => {}
             }
-            eprintln!("{event}");
         }
         if let Some(ptp) = &ptp {
             for timed in ptp.events(&mut ptp_events) {
@@ -3394,6 +3435,31 @@ mod tests {
         assert_eq!(health_change(&mut told, Health::Running), None);
         // And it can fail again.
         assert!(health_change(&mut told, failing("x")).is_some());
+    }
+
+    #[test]
+    fn a_stream_retimed_mid_session_is_read_as_if_it_had_started_so() {
+        let frames = |ms: f64| (ms * 48.0).round() as u32;
+        // To arrival: the stream allowance for a card, the recording one
+        // otherwise; back to PTP: the network allowance; a given offset
+        // stays.
+        assert_eq!(
+            retimed_offset(true, true, None, frames),
+            frames(STREAM_ALLOWANCE_MS)
+        );
+        assert_eq!(
+            retimed_offset(true, false, None, frames),
+            frames(STREAM_RECORD_BEHIND_MS)
+        );
+        assert_eq!(
+            retimed_offset(false, true, None, frames),
+            frames(NETWORK_ALLOWANCE_MS)
+        );
+        assert_eq!(
+            retimed_offset(false, false, None, frames),
+            frames(NETWORK_ALLOWANCE_MS)
+        );
+        assert_eq!(retimed_offset(true, true, Some(77), frames), 77);
     }
 
     #[test]

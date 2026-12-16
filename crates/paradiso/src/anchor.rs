@@ -33,6 +33,8 @@ use std::sync::Arc;
 use paradiso_proto::ptp::ClockIdentity;
 use paradiso_proto::sdp::{RefClock, StreamInfo};
 
+use crate::media_clock::MediaClockKind;
+use crate::receive_session::Why;
 use crate::ring::Snapshot;
 use crate::sleep::{SleepCursor, SleepMonitor};
 
@@ -632,6 +634,31 @@ pub enum ReceiveEvent {
     InterfaceGone,
     /// It is back, and the stream's group joined again after `away_ns`.
     InterfaceBack { away_ns: i64 },
+    /// The description, read again and taken (from the stream's sender,
+    /// while its playback is held or in the minute after a sender
+    /// restart), changed what it says the media clock is, from `from` to
+    /// `to`, in a way that changes how the stream is timed.
+    MediaClockChanged {
+        from: MediaClockKind,
+        to: MediaClockKind,
+    },
+    /// Its media clock is now one not derived from PTP (`kind`: the
+    /// sender's own, or a form not known): played from its packets'
+    /// arrival from here (see [`crate::stream_clock`]), not by PTP.
+    RetimedFromPackets { kind: MediaClockKind },
+    /// Its media clock is now derived from PTP again: played by the PTP
+    /// clock at this media clock offset from here.
+    RetimedByPtp { offset: u32 },
+    /// The description says the media clock is derived from PTP again,
+    /// but the session cannot play it by PTP (`why`): still played from
+    /// its packets' arrival.
+    KeptOnArrival { why: String },
+    /// The description gives a unicast destination that is not one of this
+    /// machine's addresses (said at the start). The stream's port is bound
+    /// on every address of the machine, so it is received if it is sent
+    /// here all the same; a description that names its sender's address
+    /// as the destination looks so.
+    NotThisMachinesAddress { address: Ipv4Addr },
 }
 
 fn seconds(ns: i64) -> f64 {
@@ -787,6 +814,32 @@ impl fmt::Display for ReceiveEvent {
                  again.",
                 seconds(*away_ns)
             ),
+            ReceiveEvent::MediaClockChanged { from, to } => write!(
+                f,
+                "The stream's description changed its media clock: {from} → {to}."
+            ),
+            ReceiveEvent::RetimedFromPackets { kind } => write!(
+                f,
+                "Its description says mediaclk:{kind}, a media clock not derived from PTP: \
+                 played from its packets' arrival from here."
+            ),
+            ReceiveEvent::RetimedByPtp { offset } => write!(
+                f,
+                "Its media clock is derived from PTP again: played by PTP at media clock \
+                 offset {offset} from here."
+            ),
+            ReceiveEvent::NotThisMachinesAddress { address } => write!(
+                f,
+                "warning: the description says the stream is sent to {address}, which is not \
+                 an address of this machine; listening on its port on every address of this \
+                 machine all the same."
+            ),
+            ReceiveEvent::KeptOnArrival { why } => write!(
+                f,
+                "The description says the media clock is derived from PTP again, but {why}: \
+                 still played from the packets' arrival. Receive the stream again to play it \
+                 by PTP."
+            ),
         }
     }
 }
@@ -823,7 +876,7 @@ const REPORT_GAP_NS: i64 = 60_000_000_000;
 const GIVE_UP_NS: i64 = 300_000_000_000;
 
 /// What the session's thread is to do, as [`Reanchoring`] decides.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Action {
     /// Ask for the description again.
     Request,
@@ -838,6 +891,18 @@ pub(crate) enum Action {
     Checked(u64),
     /// The network interface is away (true) or back (false).
     Away(bool),
+    /// Time the stream another way from now, re-anchored.
+    Retime(Retime),
+}
+
+/// How a stream is timed from now (see [`Action::Retime`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Retime {
+    /// From its packets' arrival (the stream's own clock, recovered), at
+    /// offset 0, for this reason.
+    Arrival(Why),
+    /// By the PTP clock, at this media clock offset.
+    Ptp(u32),
 }
 
 /// Packets in a row, after a sleep and with a clock again, on one side of
@@ -940,12 +1005,43 @@ pub(crate) struct Reanchoring {
     /// protected ([`Reanchoring::described_protected`]).
     protected_since_ns: Option<i64>,
     sample_rate: u32,
+    /// What the description played by says the media clock is.
+    kind: MediaClockKind,
+    /// Whether the stream is played from its packets' arrival (its media
+    /// clock the sender's own) rather than by PTP: no transit is judged.
+    arrival: bool,
+    /// Whether the session has a PTP clock with a time, to be timed by
+    /// should the description say the media clock is derived from it.
+    ptp_ready: bool,
+    /// Whether [`ReceiveEvent::KeptOnArrival`] was said since the last
+    /// description that did not ask for PTP.
+    kept_said: bool,
 }
 
 impl Reanchoring {
     /// For `stream`, whose description can be read again from `source`,
     /// read `read_behind_frames` behind the clock.
+    #[cfg(test)]
     pub(crate) fn new(stream: &StreamInfo, source: SourceKind, read_behind_frames: u32) -> Self {
+        Self::new_clocked(
+            stream,
+            MediaClockKind::from_stream(stream),
+            false,
+            source,
+            read_behind_frames,
+        )
+    }
+
+    /// For `stream`, whose description can be read again from `source` and
+    /// says its media clock is `kind`, read `read_behind_frames` behind the
+    /// clock, played from its packets' arrival (`arrival`) or by PTP.
+    pub(crate) fn new_clocked(
+        stream: &StreamInfo,
+        kind: MediaClockKind,
+        arrival: bool,
+        source: SourceKind,
+        read_behind_frames: u32,
+    ) -> Self {
         Reanchoring {
             watch: TransitWatch::new(stream.sample_rate, read_behind_frames),
             state: State::Playing,
@@ -965,10 +1061,33 @@ impl Reanchoring {
             elsewhere: Throttled::default(),
             protected_since_ns: None,
             sample_rate: stream.sample_rate,
+            kind,
+            arrival,
+            ptp_ready: false,
+            kept_said: false,
         }
     }
 
+    /// Whether the stream is played from its packets' arrival, not by PTP.
+    #[cfg(test)]
+    pub(crate) fn arrival(&self) -> bool {
+        self.arrival
+    }
+
+    /// Says whether the session has a PTP clock it would time a stream by
+    /// now: locked, and with no more jitter than a wire gives, as
+    /// [`crate::receive_session::choose_timing`] asks (looked at before a
+    /// description read again is given). Played from arrival, the session
+    /// gives each packet's transit by that clock at offset 0, for a
+    /// description that asks for PTP to be checked against.
+    pub(crate) fn set_ptp_ready(&mut self, ready: bool) {
+        self.ptp_ready = ready;
+    }
+
     fn offset(&self) -> u32 {
+        if self.arrival {
+            return 0;
+        }
         self.current.media_clock_offset.unwrap_or(0)
     }
 
@@ -1203,6 +1322,20 @@ impl Reanchoring {
         if self.protected_since_ns.is_some() {
             return actions;
         }
+        // Played from its packets' arrival, there is no transit to judge:
+        // a check after a sleep is over with the first packet.
+        if self.arrival {
+            if let Some(held_ns) = self.checked(now_ns, &mut actions) {
+                match self.state {
+                    State::Holding { .. } => actions.push(Action::Hold(0)),
+                    State::Playing => {
+                        self.reanchor(0, now_ns, &mut actions);
+                        events.push(ReceiveEvent::CheckedAfterSleep { held_ns });
+                    }
+                }
+            }
+            return actions;
+        }
         if self.resume.is_some() {
             self.resume_packet(now_ns, transit_frames, &mut actions, events);
             return actions;
@@ -1419,6 +1552,93 @@ impl Reanchoring {
         vec![Action::Hold(self.offset())]
     }
 
+    /// A description taken that asks for the stream to be timed the other
+    /// way (see [`Reanchoring::described_clocked`]).
+    fn retime(
+        &mut self,
+        now_ns: i64,
+        fresh: StreamInfo,
+        kind: MediaClockKind,
+        comparison: &Comparison,
+        actions: &mut Vec<Action>,
+        events: &mut Vec<ReceiveEvent>,
+    ) {
+        let offset = match kind {
+            MediaClockKind::Direct { offset } => offset,
+            _ => fresh.media_clock_offset.unwrap_or(0),
+        };
+        if !self.arrival {
+            // As for a changed offset: taken only when the packets already
+            // say so (held, or the newest impossible at the offset played
+            // by), so that a forged announcement, even after a forged
+            // restart, cannot move a stream that plays well off PTP.
+            let followed = self.holding()
+                || (self.last_transit.is_some() && !self.possible(self.last_transit));
+            if !followed {
+                if self.ignored.due(now_ns).is_some() {
+                    events.push(ReceiveEvent::ChangeIgnored {
+                        what: format!(
+                            "media clock {} → {kind}, its packets still following PTP",
+                            self.kind
+                        ),
+                    });
+                }
+                return;
+            }
+        }
+        if self.arrival {
+            let why = if comparison.clock.is_some() {
+                Some(format!(
+                    "it names another reference clock ({})",
+                    clock_words(&fresh.ref_clock)
+                ))
+            } else if !self.ptp_ready {
+                Some("this receiver has no PTP lock it trusts for it".to_string())
+            } else if !self.possible(self.transit_at(offset)) {
+                // The newest packet's transit by PTP, read at the new
+                // offset: a description its packets do not follow is not
+                // taken.
+                Some(format!("its packets do not follow PTP at offset {offset}"))
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                if !self.kept_said {
+                    self.kept_said = true;
+                    events.push(ReceiveEvent::KeptOnArrival { why });
+                }
+                return;
+            }
+        }
+        events.push(ReceiveEvent::MediaClockChanged {
+            from: self.kind.clone(),
+            to: kind.clone(),
+        });
+        self.kind = kind;
+        self.arrival = !self.arrival;
+        self.kept_said = false;
+        self.clock_said = false;
+        self.pending = None;
+        self.stopped_pending = None;
+        self.last_transit = None;
+        let mut taken = fresh;
+        taken.media_clock_offset = Some(offset);
+        self.current = taken;
+        self.state = State::Playing;
+        self.watch.rearm();
+        if self.arrival {
+            actions.push(Action::Retime(Retime::Arrival(Why::from_media_clock(
+                &self.kind,
+            ))));
+            events.push(ReceiveEvent::RetimedFromPackets {
+                kind: self.kind.clone(),
+            });
+        } else {
+            actions.push(Action::Retime(Retime::Ptp(offset)));
+            events.push(ReceiveEvent::RetimedByPtp { offset });
+        }
+    }
+
     /// The test of origin every description read again passes before it is
     /// acted on, readable or protected: asked of the device itself
     /// (`from` is `None`), or [`Reanchoring::vouched`] for. One from
@@ -1448,6 +1668,13 @@ impl Reanchoring {
                 false
             }
         }
+    }
+
+    /// The address the stream's packets are arriving from: the one
+    /// announcements are vouched by ([`Reanchoring::vouched`]); none
+    /// before the first packet.
+    pub(crate) fn sender(&self) -> Option<IpAddr> {
+        self.sender
     }
 
     /// Whether an announcement from `from` is of the stream's own sender:
@@ -1487,6 +1714,37 @@ impl Reanchoring {
         fresh: Result<StreamInfo, String>,
         events: &mut Vec<ReceiveEvent>,
     ) -> Vec<Action> {
+        let kind = match &fresh {
+            Ok(fresh) => MediaClockKind::from_stream(fresh),
+            Err(_) => MediaClockKind::Unstated,
+        };
+        self.described_clocked(now_ns, from, fresh, kind, events)
+    }
+
+    /// As [`Reanchoring::described`], the description saying the media
+    /// clock is `kind` ([`MediaClockKind::of`]).
+    ///
+    /// A change of kind that changes how the stream is timed (to or from
+    /// `mediaclk:sender`) is taken under the same rule as a changed
+    /// offset: only from the stream's own sender, only while held or in
+    /// the minute after a sender restart, and only when the packets already
+    /// follow it; otherwise it is said ([`ReceiveEvent::ChangeIgnored`] or
+    /// [`ReceiveEvent::KeptOnArrival`]) and nothing more. To `sender`: the
+    /// stream is held, or its newest packet is impossible at the offset
+    /// played by; it is then played from its packets' arrival
+    /// ([`Retime::Arrival`]). To `direct`: the session has a PTP lock it
+    /// trusts (as [`crate::receive_session::choose_timing`] judges one),
+    /// the description names the same kind of reference clock, and the
+    /// newest packet's transit by PTP is possible at the new offset; it is
+    /// then played by PTP at that offset ([`Retime::Ptp`]).
+    pub(crate) fn described_clocked(
+        &mut self,
+        now_ns: i64,
+        from: Option<IpAddr>,
+        fresh: Result<StreamInfo, String>,
+        kind: MediaClockKind,
+        events: &mut Vec<ReceiveEvent>,
+    ) -> Vec<Action> {
         let mut actions = Vec::new();
         // No packet yet means no restart and no verdict: nothing to act on.
         if !self.heard_from_sender(now_ns, from, events) {
@@ -1508,7 +1766,17 @@ impl Reanchoring {
             }
         };
         let acting = self.holding() || self.just_restarted(now_ns);
-        let comparison = compare(&self.current, &fresh);
+        let mut comparison = compare(&self.current, &fresh);
+        // Played from arrival, the offset is not used.
+        if let (true, Ok(comparison)) = (self.arrival, &mut comparison) {
+            comparison.offset = None;
+        }
+        // Whether the description asks for the stream to be timed the
+        // other way: by PTP when it is played from arrival, or the reverse.
+        let retime = kind.follows_reference() == self.arrival;
+        if !retime {
+            self.kept_said = false;
+        }
         let failing = self.failing(now_ns);
         if let Err(refused) = &comparison {
             if failing {
@@ -1526,12 +1794,13 @@ impl Reanchoring {
         if let (
             false,
             true,
+            false,
             Ok(Comparison {
                 clock: None,
                 offset,
                 ..
             }),
-        ) = (acting, self.stopped(now_ns), &comparison)
+        ) = (acting, self.stopped(now_ns), retime, &comparison)
         {
             let kept = self.stopped_pending.map(|(kept, _)| kept);
             self.stopped_pending = offset.map(|(_, to)| (to, now_ns));
@@ -1552,6 +1821,7 @@ impl Reanchoring {
                         .unwrap_or_default()
                         .to_string(),
                 ),
+                Ok(_) if retime => Some(format!("media clock {} → {kind}", self.kind)),
                 Ok(Comparison {
                     offset: Some((from, to)),
                     ..
@@ -1571,7 +1841,13 @@ impl Reanchoring {
         let Ok(comparison) = comparison else {
             return actions;
         };
-        if let Some(clock) = &comparison.clock {
+        if retime {
+            self.retime(now_ns, fresh, kind, &comparison, &mut actions, events);
+            return actions;
+        }
+        self.kind = kind;
+        // Played from arrival, the reference clock it names is not used.
+        if let Some(clock) = comparison.clock.as_ref().filter(|_| !self.arrival) {
             // Not the clock the stream is played by: nothing of it is
             // taken, and the next description is waited for.
             if !self.clock_said {
@@ -2155,11 +2431,11 @@ mod tests {
         // The readable one would be followed (the test's control).
         let (text, found) = heard(&readable);
         assert_eq!(
-            sources_offered(&text, &found),
+            sources_offered(&text, &found, &Default::default()),
             Some(vec![Ipv4Addr::new(192, 0, 2, 77)])
         );
         let (text, found) = heard(&secure);
-        assert_eq!(sources_offered(&text, &found), None);
+        assert_eq!(sources_offered(&text, &found, &Default::default()), None);
         let Err(Unreadable::Protected(said)) = found else {
             panic!("{found:?}")
         };
@@ -2842,5 +3118,256 @@ mod tests {
         );
         assert_eq!(actions, [Action::Hold(new), Action::Request]);
         assert!(r.holding());
+    }
+
+    /// A description saying `mediaclk:sender` (no offset), from the sender.
+    fn sender_clocked(
+        r: &mut Reanchoring,
+        at_ms: i64,
+        from: IpAddr,
+        events: &mut Vec<ReceiveEvent>,
+    ) -> Vec<Action> {
+        let mut fresh = stream(0);
+        fresh.media_clock_offset = None;
+        r.described_clocked(
+            at_ms * MS,
+            Some(from),
+            Ok(fresh),
+            MediaClockKind::Sender,
+            events,
+        )
+    }
+
+    #[test]
+    fn a_description_turned_sender_clocked_after_a_restart_retimes_from_arrival() {
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        let mut events = Vec::new();
+        assert!(run(&mut r, 0, 2_000, Some(53), 0, &mut events).is_empty());
+        // Playing well, no restart: said, not taken, however often heard.
+        assert!(sender_clocked(&mut r, 2_000, SENDER, &mut events).is_empty());
+        assert!(sender_clocked(&mut r, 2_500, SENDER, &mut events).is_empty());
+        assert_eq!(
+            events,
+            [ReceiveEvent::ChangeIgnored {
+                what: "media clock direct=1000 → sender".into()
+            }]
+        );
+        events.clear();
+        // After a restart, from elsewhere: not taken.
+        r.restarted(3_000 * MS, RestartKind::NewSsrc, &mut events);
+        assert!(sender_clocked(&mut r, 3_100, STRANGER, &mut events).is_empty());
+        assert!(!r.arrival());
+        // From the sender, after a restart, but its packets still follow
+        // PTP (a forged restart and announcement would look so): not
+        // taken (and not said again within the minute).
+        events.clear();
+        run(&mut r, 3_100, 50, Some(60), 0, &mut events);
+        assert!(sender_clocked(&mut r, 3_150, SENDER, &mut events).is_empty());
+        assert!(!r.arrival());
+        assert!(events.is_empty(), "{events:?}");
+        // Its newest packets no longer follow PTP (before any verdict):
+        // re-anchored on its packets' arrival at once.
+        events.clear();
+        run(&mut r, 3_150, 50, Some(HALF_DAY), 0, &mut events);
+        assert!(!r.holding());
+        let actions = sender_clocked(&mut r, 3_200, SENDER, &mut events);
+        assert_eq!(
+            actions,
+            [Action::Retime(Retime::Arrival(Why::SenderMediaClock))]
+        );
+        assert!(r.arrival());
+        assert_eq!(
+            events,
+            [
+                ReceiveEvent::MediaClockChanged {
+                    from: MediaClockKind::Direct { offset: 1000 },
+                    to: MediaClockKind::Sender
+                },
+                ReceiveEvent::RetimedFromPackets {
+                    kind: MediaClockKind::Sender
+                },
+            ]
+        );
+        // From here no transit is judged, however far out: never held.
+        events.clear();
+        let actions = run(&mut r, 3_300, 5_000, Some(HALF_DAY), 0, &mut events);
+        assert!(
+            actions.is_empty() && events.is_empty(),
+            "{actions:?} {events:?}"
+        );
+        assert!(!r.holding());
+        // The same description again changes nothing.
+        assert!(sender_clocked(&mut r, 8_400, SENDER, &mut events).is_empty());
+        assert!(events.is_empty(), "{events:?}");
+    }
+
+    #[test]
+    fn a_held_stream_whose_description_turned_sender_clocked_plays_from_arrival() {
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Rtsp, BEHIND);
+        let mut events = Vec::new();
+        run(&mut r, 0, 1_000, Some(53), 0, &mut events);
+        // Its timestamps drift off PTP: held, the device asked.
+        let actions = run(&mut r, 1_000, 2_000, Some(HALF_DAY), 0, &mut events);
+        assert_eq!(actions, [Action::Hold(1000), Action::Request]);
+        // The device itself answers (no announcing address).
+        let mut fresh = stream(0);
+        fresh.media_clock_offset = None;
+        events.clear();
+        let actions = r.described_clocked(
+            3_000 * MS,
+            None,
+            Ok(fresh),
+            MediaClockKind::Sender,
+            &mut events,
+        );
+        assert_eq!(
+            actions,
+            [Action::Retime(Retime::Arrival(Why::SenderMediaClock))]
+        );
+        assert!(!r.holding());
+        assert_eq!(
+            events.last(),
+            Some(&ReceiveEvent::RetimedFromPackets {
+                kind: MediaClockKind::Sender
+            })
+        );
+    }
+
+    #[test]
+    fn a_sender_clocked_stream_turned_direct_is_timed_by_ptp_only_with_a_ptp_time() {
+        let mut started = stream(0);
+        started.media_clock_offset = None;
+        let mut r = Reanchoring::new_clocked(
+            &started,
+            MediaClockKind::Sender,
+            true,
+            SourceKind::Sap,
+            BEHIND,
+        );
+        let mut events = Vec::new();
+        // Played from arrival, each packet's transit by PTP at offset 0 is
+        // given: here the sender's media clock is 777 off PTP.
+        let by_ptp = Some(53 - 777);
+        assert!(run(&mut r, 0, 2_000, by_ptp, 0, &mut events).is_empty());
+        r.restarted(2_000 * MS, RestartKind::NewSsrc, &mut events);
+        events.clear();
+        let direct = |r: &mut Reanchoring, at_ms: i64, events: &mut Vec<ReceiveEvent>| {
+            r.described_clocked(
+                at_ms * MS,
+                Some(SENDER),
+                Ok(stream(777)),
+                MediaClockKind::Direct { offset: 777 },
+                events,
+            )
+        };
+        // No PTP time: kept on arrival, said once.
+        assert!(direct(&mut r, 2_100, &mut events).is_empty());
+        assert!(direct(&mut r, 2_200, &mut events).is_empty());
+        assert_eq!(
+            events,
+            [ReceiveEvent::KeptOnArrival {
+                why: "this receiver has no PTP lock it trusts for it".into()
+            }]
+        );
+        assert!(r.arrival());
+        // With one, but packets that do not follow the new offset (a
+        // forged announcement): kept on arrival.
+        r.set_ptp_ready(true);
+        let mut forged = Reanchoring::new_clocked(
+            &started,
+            MediaClockKind::Sender,
+            true,
+            SourceKind::Sap,
+            BEHIND,
+        );
+        forged.set_ptp_ready(true);
+        let mut said = Vec::new();
+        run(&mut forged, 0, 100, Some(HALF_DAY), 0, &mut said);
+        forged.restarted(100 * MS, RestartKind::NewSsrc, &mut said);
+        said.clear();
+        assert!(direct(&mut forged, 200, &mut said).is_empty());
+        assert_eq!(
+            said,
+            [ReceiveEvent::KeptOnArrival {
+                why: "its packets do not follow PTP at offset 777".into()
+            }]
+        );
+        // Packets that follow it: timed by PTP at the new offset, judged
+        // as ever.
+        events.clear();
+        let actions = direct(&mut r, 2_300, &mut events);
+        assert_eq!(actions, [Action::Retime(Retime::Ptp(777))]);
+        assert!(!r.arrival());
+        assert_eq!(
+            events,
+            [
+                ReceiveEvent::MediaClockChanged {
+                    from: MediaClockKind::Sender,
+                    to: MediaClockKind::Direct { offset: 777 }
+                },
+                ReceiveEvent::RetimedByPtp { offset: 777 },
+            ]
+        );
+        let actions = run(&mut r, 2_400, 2_000, Some(HALF_DAY), 0, &mut events);
+        assert_eq!(actions, [Action::Hold(777), Action::Request]);
+    }
+
+    #[test]
+    fn a_description_turned_direct_naming_another_clock_kind_is_not_timed_by_ptp() {
+        let mut started = stream(0);
+        started.media_clock_offset = None;
+        let mut r = Reanchoring::new_clocked(
+            &started,
+            MediaClockKind::Sender,
+            true,
+            SourceKind::Rtsp,
+            BEHIND,
+        );
+        r.set_ptp_ready(true);
+        let mut events = Vec::new();
+        run(&mut r, 0, 1_000, None, 0, &mut events);
+        r.restarted(1_000 * MS, RestartKind::NewSsrc, &mut events);
+        events.clear();
+        let mut local = stream(5);
+        local.ref_clock = RefClock::Local;
+        let actions = r.described_clocked(
+            1_100 * MS,
+            None,
+            Ok(local),
+            MediaClockKind::Direct { offset: 5 },
+            &mut events,
+        );
+        assert!(actions.is_empty());
+        assert_eq!(
+            events,
+            [ReceiveEvent::KeptOnArrival {
+                why: "it names another reference clock (local)".into()
+            }]
+        );
+        assert!(
+            events[0].to_string().contains("Receive the stream again"),
+            "{}",
+            events[0]
+        );
+    }
+
+    #[test]
+    fn a_forged_restart_and_sender_clocked_announcement_cannot_move_a_stream_that_plays_well() {
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        let mut events = Vec::new();
+        run(&mut r, 0, 2_000, Some(53), 0, &mut events);
+        // One forged packet with a new SSRC is a restart; the sender's own
+        // keep coming and fitting.
+        r.restarted(2_000 * MS, RestartKind::NewSsrc, &mut events);
+        run(&mut r, 2_000, 500, Some(53), 0, &mut events);
+        events.clear();
+        assert!(sender_clocked(&mut r, 2_500, SENDER, &mut events).is_empty());
+        assert!(!r.arrival() && !r.holding());
+        assert_eq!(
+            events,
+            [ReceiveEvent::ChangeIgnored {
+                what: "media clock direct=1000 → sender, its packets still following PTP".into()
+            }]
+        );
     }
 }

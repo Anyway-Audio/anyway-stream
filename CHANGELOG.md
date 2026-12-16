@@ -22,6 +22,64 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Fixes
 
+- Bounded work per packet on the receiving thread. A packet whose
+  timestamp is far ahead of the stream no longer makes the receive ring
+  clear the frames it skips: each slot now records which frame it holds
+  (a 64-bit frame count, 8 bytes per frame slot instead of 1: 7 bytes
+  more per frame of capacity), so skipped slots read as silence with
+  nothing written. One packet now costs at most its own frames ×
+  (channels + 1) stores to the ring, whatever its timestamp; the most a
+  received packet can bring (8,953 bytes) makes the worst case 8,940
+  stores, for one-channel L16. Tested by counting: a one-frame packet a
+  ring's length ahead on 64 channels made 2,129,985 stores before, 65
+  (its own frame) now. The list of sources a
+  session takes packets from is kept sorted and looked up by binary
+  search, and holds at most `MAX_SOURCES` (64, new): a longer one is
+  refused at start, and when read again is not followed and is counted
+  (`ReceiveSession::refused_source_lists`, new); a description whose
+  source filters name more than that is refused before the addresses are
+  gathered. Descriptions read again wait for the receiving thread one per
+  announcing address, newest kept: the stream's own sender (the address
+  its packets come from) or the device asked over RTSP in a place of its
+  own, and at most 4 other addresses; any more are dropped, taken at
+  their next repeat, and counted (`ReceiveSession::dropped_descriptions`,
+  new).
+- A stream whose description says `a=mediaclk:sender` (its media clock
+  is the sender's own, not derived from the reference clock: ST 2110-10
+  clause 8.3) was played by PTP at offset 0, which no such stream's
+  timestamps follow. It is now timed from its own packets, whatever
+  `ts-refclk` it names, and `receive` says why (`Why::SenderMediaClock`,
+  new). A `mediaclk` form not known is timed so too
+  (`Why::OtherMediaClock`, new), instead of being held at offset 0.
+  `mediaclk:direct=` and a description with no `mediaclk` line are
+  played as before (the absent line read as `direct=0`, an
+  interoperability choice: the standards oblige senders to give the line
+  and set no receiver default). A description read again that, from the
+  stream's sender after a restart or while held, changes the media clock
+  to or from `sender` re-anchors the stream the other way, if its packets
+  agree and, for PTP, the lock is trusted
+  (`ReceiveEvent::MediaClockChanged`, `RetimedFromPackets`,
+  `RetimedByPtp`, `KeptOnArrival`, new). `paradiso receive` re-derives its
+  read delay and status line when that happens, and takes a stream found
+  by name's media clock from the description it was heard in
+  (`Browser::choose_described`, new). New in `paradiso`:
+  `media_clock::MediaClockKind` (reads the line from an `Sdp`, since
+  `StreamInfo` cannot say `sender`), `ReceiveSession::start_with` with
+  `ReceiveTarget` (the stream and its interface, `ReceiveTarget::one`;
+  room for a second leg), `ReceiveClock` and `StreamDescription` (the
+  general constructor: the existing five `start*` functions are
+  unchanged and take the media clock from the stream's offset), `ReceiveSession::timing_now`, and
+  `ReceiveEvent::NotThisMachinesAddress`, said at the start for a unicast
+  destination that is not one of this machine's addresses; `Timing` is
+  now `Clone`. `paradiso-proto` is unchanged. Loopback only; no device
+  sending `mediaclk:sender` has been tried.
+- A unicast stream whose description is read again with another source
+  in its source filter no longer fails with "could not join for the new
+  sources": a unicast address has no group to join, and the new source
+  is now only taken (`link::Membership::change_sources`). Unicast receive
+  is now tested end to end on loopback, from a description file and over
+  RTSP, bit for bit.
+
 - A protected (encrypted) stream is no longer taken for plain audio.
   A media line naming a profile other than `RTP/AVP` (`RTP/SAVP`,
   `RTP/SAVPF`, ...), or a description carrying an `a=crypto` (RFC 4568)

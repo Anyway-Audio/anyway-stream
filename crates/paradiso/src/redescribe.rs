@@ -12,9 +12,9 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -23,8 +23,10 @@ use paradiso_proto::sdp::{Limit, Sdp, StreamInfo};
 
 use crate::anchor::SourceKind;
 use crate::link::Membership;
+use crate::media_clock::MediaClockKind;
 use crate::net;
 use crate::ravenna;
+use crate::receive_session::{source_filter_addresses, MAX_SOURCES};
 
 /// How long a request to a device over RTSP may take.
 const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -113,10 +115,115 @@ fn offer_sources(
     to.try_send((from, sources)).is_ok()
 }
 
+/// Announcements from addresses other than the stream's own sender that
+/// may wait for the session at once, one from each address (the newest
+/// it sent). One from yet another address while these wait is dropped and
+/// counted; it is offered again at its next repeat.
+pub(crate) const OTHER_SENDERS: usize = 4;
+
+/// Descriptions read again waiting for the session: the newest from the
+/// stream's own sender (the address its packets come from, as the session
+/// says with [`DescriptionWatch::vouch`]) or fetched from the device, in a
+/// slot of its own, and the newest from each of at most
+/// [`OTHER_SENDERS`] other addresses. Other addresses can never push the
+/// sender's own out, however many announce; a newer description from an
+/// address replaces the one waiting from it (the older counted dropped).
+/// The session takes at most `1 + OTHER_SENDERS` a pass.
+#[derive(Default)]
+struct Mailbox {
+    /// The address the stream's packets come from, once the session says.
+    vouched: Option<IpAddr>,
+    own: Option<Described>,
+    others: [Option<Described>; OTHER_SENDERS],
+}
+
+impl Mailbox {
+    /// Leaves `found` for the session. False when it was dropped: from an
+    /// address not yet waiting, with every slot for other addresses taken.
+    /// Every description dropped or replaced unread is counted in
+    /// `dropped`.
+    fn put(&mut self, found: Described, dropped: &AtomicU64) -> bool {
+        let from = found.0;
+        if from.is_none() || from == self.vouched {
+            if self.own.replace(found).is_some() {
+                dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            return true;
+        }
+        let slot = match self
+            .others
+            .iter()
+            .position(|o| o.as_ref().is_some_and(|o| o.0 == from))
+        {
+            Some(same) => Some(same),
+            None => self.others.iter().position(Option::is_none),
+        };
+        match slot {
+            Some(slot) => {
+                if self.others[slot].replace(found).is_some() {
+                    dropped.fetch_add(1, Ordering::Relaxed);
+                }
+                true
+            }
+            None => {
+                dropped.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    /// The next waiting: the sender's own first.
+    fn take(&mut self) -> Option<Described> {
+        self.own
+            .take()
+            .or_else(|| self.others.iter_mut().find_map(Option::take))
+    }
+
+    /// The stream's packets come from `sender`: one waiting from it moves
+    /// to the sender's own slot (unless a newer one is there).
+    fn vouch(&mut self, sender: IpAddr) {
+        if self.vouched == Some(sender) {
+            return;
+        }
+        self.vouched = Some(sender);
+        if let Some(slot) = self
+            .others
+            .iter()
+            .position(|o| o.as_ref().is_some_and(|o| o.0 == Some(sender)))
+        {
+            let waiting = self.others[slot].take();
+            if self.own.is_none() {
+                self.own = waiting;
+            }
+        }
+    }
+}
+
 /// The sources the include filter in the description `text` allows for
-/// the group of `stream`, if it has one.
-fn include_sources_in(text: &str, stream: &StreamInfo) -> Option<Vec<Ipv4Addr>> {
-    Sdp::parse(text).ok()?.include_sources(stream.destination)
+/// the group of `stream`, if it has one. One naming more than
+/// [`MAX_SOURCES`] addresses gives none, counted in `refused`, before
+/// they are gathered.
+fn include_sources_in(
+    text: &str,
+    stream: &StreamInfo,
+    refused: &AtomicU64,
+) -> Option<Vec<Ipv4Addr>> {
+    included_sources(&Sdp::parse(text).ok()?, stream.destination, refused)
+}
+
+/// [`Sdp::include_sources`], refusing (counted in `refused`) a description
+/// whose source filters name more than [`MAX_SOURCES`] addresses, before
+/// they are gathered: gathering costs the square of their number.
+pub(crate) fn included_sources(
+    sdp: &Sdp,
+    group: Ipv4Addr,
+    refused: &AtomicU64,
+) -> Option<Vec<Ipv4Addr>> {
+    if source_filter_addresses(sdp) > MAX_SOURCES {
+        refused.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    sdp.include_sources(group)
 }
 
 /// The sources a description read again offers the session, from its
@@ -127,11 +234,22 @@ fn include_sources_in(text: &str, stream: &StreamInfo) -> Option<Vec<Ipv4Addr>> 
 pub(crate) fn sources_offered(
     text: &str,
     described: &Result<StreamInfo, Unreadable>,
+    refused: &AtomicU64,
 ) -> Option<Vec<Ipv4Addr>> {
     described
         .as_ref()
         .ok()
-        .and_then(|found| include_sources_in(text, found))
+        .and_then(|found| include_sources_in(text, found, refused))
+}
+
+/// The media clock the description `text` gives the stream read from it
+/// ([`MediaClockKind::of`]); [`MediaClockKind::Unstated`] when none was.
+fn media_clock_in(text: &str, described: &Result<StreamInfo, Unreadable>) -> MediaClockKind {
+    match (described, Sdp::parse(text)) {
+        (Ok(found), Ok(sdp)) => MediaClockKind::of(&sdp, found),
+        (Ok(found), Err(_)) => MediaClockKind::from_stream(found),
+        _ => MediaClockKind::Unstated,
+    }
 }
 
 /// What a SAP announcement says of the stream, if it is of its session.
@@ -165,8 +283,14 @@ pub(crate) fn from_announcement(
 
 /// A description read again: the address it was announced from (SAP; for
 /// RTSP, asked of the device itself, `None`), and it, or why it could not
-/// be read.
-pub(crate) type Described = (Option<IpAddr>, Result<StreamInfo, Unreadable>);
+/// be read, with the media clock it gives the stream ([`MediaClockKind`],
+/// which the stream alone cannot say; [`MediaClockKind::Unstated`] when it
+/// could not be read).
+pub(crate) type Described = (
+    Option<IpAddr>,
+    Result<StreamInfo, Unreadable>,
+    MediaClockKind,
+);
 
 /// Reads a stream's description again, on a thread of its own. Stops
 /// when dropped; dropping it never waits more than 50 ms (an RTSP request
@@ -174,7 +298,14 @@ pub(crate) type Described = (Option<IpAddr>, Result<StreamInfo, Unreadable>);
 pub(crate) struct DescriptionWatch {
     asked: Option<Sender<()>>,
     wanted: Arc<AtomicBool>,
-    found: Receiver<Described>,
+    found: Arc<Mutex<Mailbox>>,
+    /// Descriptions dropped or replaced unread (see [`Mailbox`]).
+    dropped: Arc<AtomicU64>,
+    /// Descriptions whose source filters named too many addresses.
+    refused: Arc<AtomicU64>,
+    /// Whether PTP could be trusted when the newest description was read
+    /// (see [`DescriptionWatch::start_trusting`]).
+    trusted: Arc<AtomicBool>,
     /// The sources an include filter allows, from the descriptions read
     /// (see [`DescriptionWatch::take_sources`]).
     sources: Receiver<Offered>,
@@ -189,19 +320,49 @@ impl DescriptionWatch {
     /// all along: an announcement that differs from the last one heard is
     /// given whether asked for or not, and a repeat only when asked for.
     /// For RTSP it waits to be asked. A fixed description starts nothing.
+    #[cfg(test)]
     pub(crate) fn start(
         interface: Ipv4Addr,
         source: &DescriptionSource,
         stream: &StreamInfo,
     ) -> io::Result<DescriptionWatch> {
-        let (give, found) = mpsc::channel();
+        Self::start_trusting(interface, source, stream, None)
+    }
+
+    /// [`DescriptionWatch::start`], also asking `trust`, on the watch's
+    /// thread, each time a description is read, whether PTP can be trusted
+    /// to time the stream by: an answer that may take a lock, so not
+    /// asked on the receiving thread, which reads it in
+    /// [`DescriptionWatch::ptp_trusted`].
+    pub(crate) fn start_trusting(
+        interface: Ipv4Addr,
+        source: &DescriptionSource,
+        stream: &StreamInfo,
+        trust: Option<Trust>,
+    ) -> io::Result<DescriptionWatch> {
+        let found = Arc::new(Mutex::new(Mailbox::default()));
+        let give = found.clone();
+        let refused = Arc::new(AtomicU64::new(0));
+        let trusted = Arc::new(AtomicBool::new(false));
+        let judge = {
+            let trusted = trusted.clone();
+            move || {
+                if let Some(trust) = &trust {
+                    trusted.store(trust(), Ordering::Release);
+                }
+            }
+        };
         let (give_sources, sources) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let wanted = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicU64::new(0));
         let mut watch = DescriptionWatch {
             asked: None,
             wanted: wanted.clone(),
             found,
+            dropped: dropped.clone(),
+            refused: refused.clone(),
+            trusted,
             sources,
             stop: stop.clone(),
             thread: None,
@@ -220,6 +381,7 @@ impl DescriptionWatch {
                         .name("sap-redescribe".into())
                         .spawn(move || {
                             let mut buf = [0u8; 4096];
+                            let mut refusing = RefusedOnce::new(refused);
                             // The announcement as heard when the stream
                             // was started is not news.
                             let mut last = Some(stream.to_sdp());
@@ -251,7 +413,11 @@ impl DescriptionWatch {
                                 let news = last.as_deref() != Some(text.as_str());
                                 let asked = !news && wanted.swap(false, Ordering::Relaxed);
                                 if news || asked || offered.as_deref() != Some(text.as_str()) {
-                                    if let Some(sources) = sources_offered(&text, &described) {
+                                    let refused_now = AtomicU64::new(0);
+                                    let offered_now =
+                                        sources_offered(&text, &described, &refused_now);
+                                    refusing.note(&text, refused_now.load(Ordering::Relaxed) > 0);
+                                    if let Some(sources) = offered_now {
                                         if offer_sources(&give_sources, Some(from), sources) {
                                             offered = Some(text.clone());
                                         }
@@ -260,9 +426,12 @@ impl DescriptionWatch {
                                     }
                                 }
                                 if news || asked {
-                                    last = Some(text);
-                                    if give.send((Some(from), described)).is_err() {
-                                        return;
+                                    let kind = media_clock_in(&text, &described);
+                                    // One dropped is still news at its
+                                    // next repeat.
+                                    judge();
+                                    if lock(&give).put((Some(from), described, kind), &dropped) {
+                                        last = Some(text);
                                     }
                                 }
                             }
@@ -280,6 +449,7 @@ impl DescriptionWatch {
                     std::thread::Builder::new()
                         .name("rtsp-redescribe".into())
                         .spawn(move || {
+                            let mut refusing = RefusedOnce::new(refused);
                             while !stop.load(Ordering::Relaxed) {
                                 match asked.recv_timeout(Duration::from_millis(50)) {
                                     Ok(()) => {}
@@ -288,26 +458,35 @@ impl DescriptionWatch {
                                 }
                                 // Requests that piled up meanwhile are one.
                                 while asked.try_recv().is_ok() {}
+                                let mut kind = MediaClockKind::Unstated;
+                                let mut fetched = None;
+                                let refused_now = AtomicU64::new(0);
                                 let described = ravenna::describe_url(&url, DESCRIBE_TIMEOUT)
                                     .map_err(|e| Unreadable::Failed(format!("{url}: {e}")))
                                     .and_then(|text| {
-                                        Sdp::parse(&text)
-                                            .map_err(|e| Unreadable::Failed(format!("{url}: {e}")))
+                                        let sdp = Sdp::parse(&text)
+                                            .map_err(|e| Unreadable::Failed(format!("{url}: {e}")));
+                                        fetched = Some(text);
+                                        sdp
                                     })
                                     .and_then(|sdp| {
                                         let found = read(&sdp, &stream)?;
                                         if let Some(sources) =
-                                            sdp.include_sources(found.destination)
+                                            included_sources(&sdp, found.destination, &refused_now)
                                         {
                                             let _ = offer_sources(&give_sources, None, sources);
                                         }
+                                        kind = MediaClockKind::of(&sdp, &found);
                                         Ok(found)
                                     });
-                                if stop.load(Ordering::Relaxed)
-                                    || give.send((None, described)).is_err()
-                                {
+                                if let Some(text) = &fetched {
+                                    refusing.note(text, refused_now.load(Ordering::Relaxed) > 0);
+                                }
+                                if stop.load(Ordering::Relaxed) {
                                     return;
                                 }
+                                judge();
+                                lock(&give).put((None, described, kind), &dropped);
                             }
                         })?,
                 );
@@ -341,10 +520,47 @@ impl DescriptionWatch {
         self.sources.try_recv().ok()
     }
 
+    /// Descriptions read again and dropped or replaced unread (see
+    /// [`Mailbox`]), since the watch started: a counter shared with its
+    /// thread.
+    pub(crate) fn dropped(&self) -> Arc<AtomicU64> {
+        self.dropped.clone()
+    }
+
+    /// Descriptions read again whose source filters named more than
+    /// [`MAX_SOURCES`] addresses: their sources not offered.
+    pub(crate) fn refused(&self) -> Arc<AtomicU64> {
+        self.refused.clone()
+    }
+
+    /// The stream's packets come from `sender`: its announcements have a
+    /// place of their own from now (see [`Mailbox`]). Never waits: false,
+    /// with nothing done, while the watch's thread is leaving a
+    /// description; ask again.
+    pub(crate) fn try_vouch(&self, sender: IpAddr) -> bool {
+        match self.found.try_lock() {
+            Ok(mut found) => found.vouch(sender),
+            Err(std::sync::TryLockError::Poisoned(found)) => found.into_inner().vouch(sender),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        }
+        true
+    }
+
+    /// Whether PTP could be trusted to time the stream by when the newest
+    /// description was read: false with no way to judge. One load.
+    pub(crate) fn ptp_trusted(&self) -> bool {
+        self.trusted.load(Ordering::Acquire)
+    }
+
     /// A description read since the last call, if one was (or why reading
-    /// one failed). Never waits.
+    /// one failed): the stream's own sender's first. Never waits: while
+    /// the watch's thread is leaving one, nothing, until the next call.
     pub(crate) fn take(&self) -> Option<Described> {
-        self.found.try_recv().ok()
+        match self.found.try_lock() {
+            Ok(mut found) => found.take(),
+            Err(std::sync::TryLockError::Poisoned(found)) => found.into_inner().take(),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 }
 
@@ -356,6 +572,45 @@ impl Drop for DescriptionWatch {
             let _ = thread.join();
         }
     }
+}
+
+/// Whether PTP can be trusted to time a stream by, as a session judges it.
+pub(crate) type Trust = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Counts descriptions refused for naming too many sources once per
+/// distinct text: an announcement repeats unchanged every few seconds.
+struct RefusedOnce {
+    counter: Arc<AtomicU64>,
+    /// A hash of the text last counted.
+    last: Option<u64>,
+}
+
+impl RefusedOnce {
+    fn new(counter: Arc<AtomicU64>) -> Self {
+        RefusedOnce {
+            counter,
+            last: None,
+        }
+    }
+
+    /// `text` was read, and refused or not.
+    fn note(&mut self, text: &str, refused: bool) {
+        if !refused {
+            return;
+        }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(text, &mut hasher);
+        let hash = std::hash::Hasher::finish(&hasher);
+        if self.last != Some(hash) {
+            self.last = Some(hash);
+            self.counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// `mutex`, locked, whether or not a thread panicked holding it.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -434,14 +689,18 @@ mod tests {
     #[test]
     fn the_sources_of_a_description_read_again_are_those_of_its_include_filter() {
         let mut described = stream("Stage", 5004);
-        assert_eq!(include_sources_in(&described.to_sdp(), &described), None);
+        let refused = AtomicU64::new(0);
+        assert_eq!(
+            include_sources_in(&described.to_sdp(), &described, &refused),
+            None
+        );
         let sender = Ipv4Addr::new(198, 51, 100, 7);
         described.source = Some(sender);
         assert_eq!(
-            include_sources_in(&described.to_sdp(), &described),
+            include_sources_in(&described.to_sdp(), &described, &refused),
             Some(vec![sender])
         );
-        assert_eq!(include_sources_in("junk", &described), None);
+        assert_eq!(include_sources_in("junk", &described, &refused), None);
     }
 
     #[test]
@@ -469,6 +728,128 @@ mod tests {
             None,
             vec![Ipv4Addr::new(198, 51, 100, 2)]
         ));
+    }
+
+    #[test]
+    fn a_flood_from_other_addresses_never_keeps_the_sender_s_own_out() {
+        let genuine = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let spoofer = |n: u32| IpAddr::V4(Ipv4Addr::from(0xC633_6400 + n));
+        let found = |from: IpAddr, port: u16| -> Described {
+            (Some(from), Ok(stream("S", port)), MediaClockKind::Unstated)
+        };
+        let dropped = AtomicU64::new(0);
+        let mut mailbox = Mailbox::default();
+        // Before the session has seen a packet, nothing is vouched: a
+        // flood from many addresses fills the other slots, and the genuine
+        // change is dropped (and counted) this once...
+        for n in 0..1000 {
+            mailbox.put(found(spoofer(n), 1), &dropped);
+        }
+        assert!(!mailbox.put(found(genuine, 7), &dropped));
+        // ...until the session says where its packets come from: then the
+        // genuine sender's next repeat is taken first, whatever the flood.
+        mailbox.vouch(genuine);
+        for n in 0..1000 {
+            mailbox.put(found(spoofer(n), 1), &dropped);
+        }
+        assert!(mailbox.put(found(genuine, 7), &dropped));
+        for n in 1000..2000 {
+            mailbox.put(found(spoofer(n), 1), &dropped);
+        }
+        let first = mailbox.take().expect("one waits");
+        assert_eq!((first.0, first.1), (Some(genuine), Ok(stream("S", 7))));
+        // Bounded: at most the other slots remain, each the newest from
+        // its address; the rest counted.
+        let mut rest = 0;
+        while mailbox.take().is_some() {
+            rest += 1;
+        }
+        assert_eq!(rest, OTHER_SENDERS);
+        assert_eq!(dropped.load(Ordering::Relaxed), 3001 - OTHER_SENDERS as u64);
+        // The newest from an address replaces the older; one fetched from
+        // the device (no address) has the sender's own place too.
+        assert!(mailbox.put(found(genuine, 8), &dropped));
+        assert!(mailbox.put(found(genuine, 9), &dropped));
+        assert_eq!(mailbox.take().map(|f| f.1), Some(Ok(stream("S", 9))));
+        let fetched = (None, Ok(stream("S", 3)), MediaClockKind::Unstated);
+        for n in 0..10 {
+            mailbox.put(found(spoofer(n), 1), &dropped);
+        }
+        assert!(mailbox.put(fetched, &dropped));
+        assert_eq!(mailbox.take().map(|f| f.0), Some(None));
+    }
+
+    #[test]
+    fn the_receiving_thread_never_waits_to_say_where_packets_come_from() {
+        let watch = DescriptionWatch::start(
+            Ipv4Addr::LOCALHOST,
+            &DescriptionSource::Fixed,
+            &stream("S", 5004),
+        )
+        .unwrap();
+        let sender = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let held = watch.found.clone();
+        let (locked, is_locked) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = held.lock().unwrap();
+            locked.send(()).unwrap();
+            let _ = released.recv();
+        });
+        is_locked.recv().unwrap();
+        let began = std::time::Instant::now();
+        assert!(!watch.try_vouch(sender), "not while the place is held");
+        assert_eq!(watch.take(), None);
+        assert!(
+            began.elapsed() < Duration::from_millis(5),
+            "{:?}",
+            began.elapsed()
+        );
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(watch.try_vouch(sender));
+        assert_eq!(lock(&watch.found).vouched, Some(sender));
+    }
+
+    #[test]
+    fn a_refused_announcement_repeated_unchanged_is_counted_once() {
+        let counter = Arc::new(AtomicU64::new(0));
+        let mut refusing = RefusedOnce::new(counter.clone());
+        for _ in 0..10 {
+            refusing.note("one", true);
+        }
+        refusing.note("fine", false);
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        refusing.note("two", true);
+        refusing.note("two", true);
+        refusing.note("one", true);
+        assert_eq!(counter.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn a_source_filter_naming_too_many_addresses_is_refused_before_it_is_read() {
+        let mut described = stream("Stage", 5004);
+        let refused = AtomicU64::new(0);
+        let many: Vec<String> = (0..=MAX_SOURCES as u32)
+            .map(|n| Ipv4Addr::from(0xC633_6400 + n).to_string())
+            .collect();
+        described.source = Some(Ipv4Addr::new(198, 51, 100, 7));
+        let text = described
+            .to_sdp()
+            .replace("198.51.100.7\r\n", &format!("{}\r\n", many.join(" ")));
+        assert!(text.contains(&many[MAX_SOURCES]), "{text}");
+        assert_eq!(include_sources_in(&text, &described, &refused), None);
+        assert_eq!(refused.load(Ordering::Relaxed), 1);
+        // At the limit, read as ever.
+        let text = described.to_sdp().replace(
+            "198.51.100.7\r\n",
+            &format!("{}\r\n", many[..MAX_SOURCES].join(" ")),
+        );
+        assert_eq!(
+            include_sources_in(&text, &described, &refused).map(|l| l.len()),
+            Some(MAX_SOURCES)
+        );
+        assert_eq!(refused.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -545,6 +926,29 @@ mod tests {
             began.elapsed() < Duration::from_millis(100),
             "{:?}",
             began.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_description_read_again_says_its_media_clock() {
+        let ours = stream("Stage", 5004);
+        let direct = ours.to_sdp();
+        let found = Ok(ours.clone());
+        assert_eq!(
+            media_clock_in(&direct, &found),
+            MediaClockKind::Direct { offset: 1000 }
+        );
+        let sender = direct.replace("a=mediaclk:direct=1000", "a=mediaclk:sender");
+        assert_ne!(sender, direct);
+        let mut read_back = ours.clone();
+        read_back.media_clock_offset = None;
+        assert_eq!(
+            media_clock_in(&sender, &Ok(read_back)),
+            MediaClockKind::Sender
+        );
+        assert_eq!(
+            media_clock_in(&sender, &Err(Unreadable::Failed("gone".into()))),
+            MediaClockKind::Unstated
         );
     }
 }
