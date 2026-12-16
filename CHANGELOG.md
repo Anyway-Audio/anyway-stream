@@ -20,7 +20,12 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   prints it marked `!` ("protected (SRTP): this build cannot read it"),
   and `receive` (by name, `--sdp` or `--rtsp`) refuses it with that
   reason. A description with plain and protected streams still offers
-  the plain ones. Paradiso cannot play SRTP.
+  the plain ones. Paradiso cannot play SRTP. A media line naming
+  another, unsecured profile (`RTP/AVPF`) is left out as
+  `Limit::Profile`, said by name, not called encrypted
+  (`LeftOut::profile`, new). A playing stream whose description is read
+  again and has turned protected is stopped, with that reason, not
+  played as noise.
 
 ### Changes
 

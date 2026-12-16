@@ -19,7 +19,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use paradiso_proto::sap::{self, SapPacket};
-use paradiso_proto::sdp::{Sdp, StreamInfo};
+use paradiso_proto::sdp::{Limit, Sdp, StreamInfo};
 
 use crate::anchor::SourceKind;
 use crate::link::Membership;
@@ -72,6 +72,30 @@ fn pick(streams: Vec<StreamInfo>, stream: &StreamInfo) -> Result<StreamInfo, Str
         .ok_or_else(|| "the stream is no longer in its session's description".to_string())
 }
 
+/// Why a description read again gave no stream to go on with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Unreadable {
+    /// The stream is now protected (SRTP): what to say of it. The audio is
+    /// noise from here, so the session ends.
+    Protected(String),
+    /// It could not be read, or no longer holds the stream.
+    Failed(String),
+}
+
+/// The stream in a description read again, or why there is none: told
+/// protected when the description now offers it only as a protected
+/// stream (by name or port).
+fn read(sdp: &Sdp, stream: &StreamInfo) -> Result<StreamInfo, Unreadable> {
+    pick(sdp.streams(), stream).map_err(|error| {
+        match sdp.left_out().into_iter().find(|l| {
+            l.limit == Limit::Protected && (l.name == stream.name || l.port == stream.port)
+        }) {
+            Some(left_out) => Unreadable::Protected(left_out.to_string()),
+            None => Unreadable::Failed(error),
+        }
+    })
+}
+
 /// What a SAP announcement says of the stream, if it is of its session.
 /// `sent` is the announcement last given; a repeat of it is given only
 /// when `asked`.
@@ -80,7 +104,7 @@ pub(crate) fn from_announcement(
     origin: IpAddr,
     session_id: u64,
     stream: &StreamInfo,
-) -> Option<(String, Result<StreamInfo, String>)> {
+) -> Option<(String, Result<StreamInfo, Unreadable>)> {
     let packet = SapPacket::parse(packet).ok()?;
     if packet.deletion
         || packet.origin != origin
@@ -91,17 +115,20 @@ pub(crate) fn from_announcement(
         return None;
     }
     let sdp = Sdp::parse(packet.payload).ok()?;
-    let streams = sdp.streams();
-    if streams.first()?.session_id != session_id {
+    if sdp.origin.session_id != session_id {
         return None;
     }
-    Some((packet.payload.to_string(), pick(streams, stream)))
+    let found = read(&sdp, stream);
+    if matches!(found, Err(Unreadable::Failed(_))) && sdp.streams().is_empty() {
+        return None;
+    }
+    Some((packet.payload.to_string(), found))
 }
 
 /// A description read again: the address it was announced from (SAP; for
 /// RTSP, asked of the device itself, `None`), and it, or why it could not
 /// be read.
-pub(crate) type Described = (Option<IpAddr>, Result<StreamInfo, String>);
+pub(crate) type Described = (Option<IpAddr>, Result<StreamInfo, Unreadable>);
 
 /// Reads a stream's description again, on a thread of its own. Stops
 /// when dropped; dropping it never waits more than 50 ms (an RTSP request
@@ -204,11 +231,12 @@ impl DescriptionWatch {
                                 // Requests that piled up meanwhile are one.
                                 while asked.try_recv().is_ok() {}
                                 let described = ravenna::describe_url(&url, DESCRIBE_TIMEOUT)
-                                    .map_err(|error| format!("{url}: {error}"))
+                                    .map_err(|e| Unreadable::Failed(format!("{url}: {e}")))
                                     .and_then(|text| {
-                                        Sdp::parse(&text).map_err(|error| format!("{url}: {error}"))
+                                        Sdp::parse(&text)
+                                            .map_err(|e| Unreadable::Failed(format!("{url}: {e}")))
                                     })
-                                    .and_then(|sdp| pick(sdp.streams(), &stream));
+                                    .and_then(|sdp| read(&sdp, &stream));
                                 if stop.load(Ordering::Relaxed)
                                     || give.send((None, described)).is_err()
                                 {
@@ -310,6 +338,25 @@ mod tests {
     }
 
     #[test]
+    fn a_description_that_turned_protected_is_told_apart_from_one_that_lost_the_stream() {
+        let origin = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 5));
+        let ours = stream("Stage", 5004);
+        let heard = |text: &str| {
+            let packet = sap::write(false, sap::id_hash(text), Ipv4Addr::new(192, 0, 2, 5), text);
+            from_announcement(&packet, origin, 77, &ours).map(|(_, found)| found)
+        };
+        let secure = ours.to_sdp().replace("RTP/AVP", "RTP/SAVP");
+        let Some(Err(Unreadable::Protected(said))) = heard(&secure) else {
+            panic!("{:?}", heard(&secure))
+        };
+        assert!(said.contains("protected (SRTP)"), "{said}");
+        let keyed = ours.to_sdp() + "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:AAAA\r\n";
+        assert!(matches!(heard(&keyed), Some(Err(Unreadable::Protected(_)))));
+        // Plain still reads as before.
+        assert_eq!(heard(&ours.to_sdp()), Some(Ok(ours.clone())));
+    }
+
+    #[test]
     fn the_stream_is_picked_by_name_then_alone_then_by_address() {
         let wanted = stream("Stage", 5004);
         let renamed = stream("Renamed", 5004);
@@ -361,7 +408,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         };
         assert_eq!(found.0, None, "asked of the device, not announced");
-        assert!(found.1.unwrap_err().contains(&port.to_string()));
+        assert!(matches!(found.1, Err(Unreadable::Failed(e)) if e.contains(&port.to_string())));
     }
 
     /// A device that takes the connection and never answers: the request

@@ -1347,6 +1347,42 @@ impl Reanchoring {
     /// Otherwise a change in it is said, at most once a minute, and nothing
     /// more, so that a forged announcement, even after a forged restart,
     /// cannot stop or shift a stream that plays well.
+    /// The description read again offers the stream only as a protected
+    /// one (`said` says so): once the sender encrypts, the audio is noise,
+    /// so a description from the stream's own sender ends the session at
+    /// once, without waiting for the stream to fail the old description.
+    pub(crate) fn described_protected(
+        &mut self,
+        now_ns: i64,
+        from: Option<IpAddr>,
+        said: String,
+        events: &mut Vec<ReceiveEvent>,
+    ) -> Vec<Action> {
+        if let Some(from) = from {
+            let Some(sender) = self.sender else {
+                return Vec::new();
+            };
+            if from != sender {
+                if let Some(count) = self.elsewhere.due(now_ns) {
+                    events.push(ReceiveEvent::AnnouncementFromElsewhere {
+                        from,
+                        sender,
+                        count,
+                    });
+                }
+                return Vec::new();
+            }
+        }
+        let reason = format!(
+            "the stream's description now says it is protected, its audio encrypted ({said}); \
+             playing it would be noise, so it is stopped"
+        );
+        events.push(ReceiveEvent::DescriptionRefused {
+            reason: reason.clone(),
+        });
+        vec![Action::End(reason)]
+    }
+
     pub(crate) fn described(
         &mut self,
         now_ns: i64,
@@ -1879,6 +1915,30 @@ mod tests {
         assert_eq!(asked, 9, "asked again with each line");
         assert!(r.holding(), "still held: nothing is picked up by name");
         assert!(events[gave_up].to_string().contains("new identity"));
+    }
+
+    #[test]
+    fn a_description_that_turned_protected_ends_a_stream_that_plays_well() {
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        let mut events = Vec::new();
+        run(&mut r, 0, 3_000, Some(53), 0, &mut events);
+        assert!(!r.holding());
+        // Not from the stream's sender: said, not acted on.
+        let elsewhere = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 99));
+        let said = "protected (SRTP): this build cannot read it".to_string();
+        assert!(r
+            .described_protected(3_000 * MS, Some(elsewhere), said.clone(), &mut events)
+            .is_empty());
+        // From it, however well the packets play: the audio is noise.
+        let actions = r.described_protected(3_001 * MS, Some(SENDER), said, &mut events);
+        assert!(
+            matches!(actions.as_slice(), [Action::End(reason)] if reason.contains("protected (SRTP)") && reason.contains("encrypt")),
+            "{actions:?}"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(ReceiveEvent::DescriptionRefused { .. })
+        ));
     }
 
     #[test]

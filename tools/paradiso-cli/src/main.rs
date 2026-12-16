@@ -689,7 +689,7 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
     );
     if browser.left_out() > 0 {
         eprintln!(
-            "{} stream(s) left out (marked !): over a limit, or protected (SRTP), not offered.",
+            "{} stream(s) left out (marked !): over a limit, protected (SRTP) or in a profile it cannot read, not offered.",
             browser.left_out()
         );
     }
@@ -766,13 +766,13 @@ fn discovery_line(event: &StreamEvent) -> String {
 /// Why a stream left out is not received: what was said of it, and for a
 /// protected one that it is refused, not played.
 fn left_out_refusal(left_out: &LeftOut) -> String {
-    if left_out.limit == Limit::Protected {
-        format!(
+    match left_out.limit {
+        Limit::Protected => format!(
             "the stream {left_out}; refusing to receive it: its audio is encrypted and would \
              play as noise"
-        )
-    } else {
-        format!("the stream {left_out}")
+        ),
+        Limit::Profile => format!("the stream {left_out}; refusing to receive it"),
+        _ => format!("the stream {left_out}"),
     }
 }
 
@@ -3072,6 +3072,16 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("protected (SRTP)"));
+        let feedback = PROTECTED_SDP.replace("RTP/SAVP", "RTP/AVPF");
+        let said = description_stream(&feedback).unwrap_err().to_string();
+        assert!(
+            said.contains("\"RTP/AVPF\" is one this build cannot read"),
+            "{said}"
+        );
+        assert!(
+            !said.contains("SRTP") && !said.contains("encrypted"),
+            "{said}"
+        );
         let plain = PROTECTED_SDP.replace("RTP/SAVP", "RTP/AVP");
         assert_eq!(description_stream(&plain).unwrap().name, "Secret");
         let none = "v=0\r\no=- 3 1 IN IP4 127.0.0.1\r\ns=x\r\nt=0 0\r\n";
