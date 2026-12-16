@@ -109,6 +109,25 @@ impl StreamClock {
         }
     }
 
+    /// As [`StreamClock::new`] makes it, keeping the room it set aside:
+    /// for a real-time thread, which must not allocate, to start over.
+    pub fn reset(&mut self) {
+        self.newest = None;
+        self.window_start = 0;
+        self.window_min = None;
+        self.minima.clear();
+        self.slopes.clear();
+        self.windows = 0;
+        self.off_windows = 0;
+        self.window_late = 0;
+        self.late.clear();
+        self.slope = 0.0;
+        self.phase = 0.0;
+        self.anchor = 0;
+        self.model = None;
+        self.restarts = 0;
+    }
+
     /// Local time to stream time: the unwrapped RTP timestamp in
     /// nanoseconds, to be read with a [`crate::clock::MediaClock`] whose
     /// offset is zero.
@@ -670,5 +689,25 @@ mod tests {
         assert_eq!(model.ptp_ns(5_000), 10_000_000);
         assert_eq!(model.drift, 0.0);
         assert!(!clock.settled());
+    }
+
+    #[test]
+    fn a_clock_reset_is_as_new_and_follows_the_same_packets_the_same_way() {
+        let feed = |clock: &mut StreamClock, from: i64| {
+            for n in 0..20_000i64 {
+                let timestamp = (n * 48) as u32;
+                clock.packet(from + n * 1_000_000 + (n % 7) * 10_000, timestamp);
+            }
+        };
+        let mut fresh = StreamClock::new(48_000, false);
+        feed(&mut fresh, 5_000_000_000);
+        let mut used = StreamClock::new(48_000, false);
+        feed(&mut used, 1_000_000_000);
+        used.reset();
+        assert_eq!(used.model(), None);
+        assert_eq!(used.restarts(), 0);
+        feed(&mut used, 5_000_000_000);
+        assert_eq!(used.model(), fresh.model());
+        assert_eq!(used.settled(), fresh.settled());
     }
 }

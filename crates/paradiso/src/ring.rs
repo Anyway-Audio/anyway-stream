@@ -14,7 +14,7 @@
 //!
 //! Neither uses `unsafe`: every shared word is an atomic.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::delivery::FrameState;
@@ -28,14 +28,25 @@ const ORDER: Ordering = Ordering::SeqCst;
 
 const NO_HEAD: u64 = u64::MAX;
 
+/// Where the writer's frame numbers start: far enough from zero that a
+/// frame up to `i32::MAX` behind the first is still a positive number.
+const FIRST_FRAME: u64 = 1 << 40;
+
 struct Shared {
     samples: Box<[AtomicU32]>,
-    /// For each frame slot, whether audio was put there: silence that
-    /// was sent is audio, silence left where a packet never came is not.
-    written: Box<[AtomicBool]>,
+    /// For each frame slot, the number of the frame whose audio is there
+    /// (counted without wrapping, see [`RingWriter::put`]), plus one; 0
+    /// for none. A slot holds audio for frame `n` only if it says `n + 1`:
+    /// silence that was sent is audio, silence left where a packet never
+    /// came is not, and a slot last written for an older frame is not
+    /// that frame's. So frames a jump skips need no clearing: their slots
+    /// name other frames. Eight bytes a frame slot (a flag of one byte
+    /// before): 7 bytes more per frame of capacity.
+    written: Box<[AtomicU64]>,
     mask: usize,
     channels: usize,
-    /// One past the newest frame held, or `NO_HEAD`.
+    /// One past the newest frame held, as a frame number counted without
+    /// wrapping (its low 32 bits are the stream's timestamp), or `NO_HEAD`.
     head: AtomicU64,
     /// The oldest frame held. Raised before a slot is reused.
     floor: AtomicU32,
@@ -65,7 +76,7 @@ pub fn ring(channels: usize, capacity_frames: usize) -> (RingWriter, RingReader)
         samples: (0..capacity * channels)
             .map(|_| AtomicU32::new(0))
             .collect(),
-        written: (0..capacity).map(|_| AtomicBool::new(false)).collect(),
+        written: (0..capacity).map(|_| AtomicU64::new(0)).collect(),
         mask: capacity - 1,
         channels,
         head: AtomicU64::new(NO_HEAD),
@@ -78,8 +89,11 @@ pub fn ring(channels: usize, capacity_frames: usize) -> (RingWriter, RingReader)
         RingWriter {
             shared: shared.clone(),
             head: None,
+            head_number: FIRST_FRAME,
             floor: 0,
             restarts: 0,
+            #[cfg(test)]
+            slot_stores: std::cell::Cell::new(0),
         },
         RingReader::new(shared),
     )
@@ -89,8 +103,16 @@ pub fn ring(channels: usize, capacity_frames: usize) -> (RingWriter, RingReader)
 pub struct RingWriter {
     shared: Arc<Shared>,
     head: Option<u32>,
+    /// `head` counted without wrapping; with no head, at least one past
+    /// every frame number written so far, so that a stream started afresh
+    /// never finds its frames' numbers in the slots.
+    head_number: u64,
     floor: u32,
     restarts: u64,
+    /// Stores to the ring's slots (samples and their marks), for tests of
+    /// the work one put can cause.
+    #[cfg(test)]
+    slot_stores: std::cell::Cell<u64>,
 }
 
 impl RingWriter {
@@ -139,6 +161,8 @@ impl RingWriter {
     /// A playout that says how far it has played just after may set it
     /// from the old stream again, until it reads the new one.
     pub fn reset(&mut self) {
+        // Every number written is below `head_number`, which stays as the
+        // least the next stream's frames are numbered from.
         self.head = None;
         self.shared.head.store(NO_HEAD, ORDER);
         self.shared.played.store(NO_HEAD, ORDER);
@@ -160,9 +184,10 @@ impl RingWriter {
         {
             return false;
         }
+        let number = self.number(position);
         (0..frames).all(|index| {
             let at = position.wrapping_add(index) as usize & shared.mask;
-            shared.written[at].load(ORDER)
+            shared.written[at].load(ORDER) == number + u64::from(index) + 1
         })
     }
 
@@ -173,12 +198,29 @@ impl RingWriter {
         self.shared.arrived_late.fetch_add(frames, ORDER);
     }
 
+    /// The number of the frame at `position`, counted without wrapping:
+    /// the nearest to the head with those low 32 bits. Needs a head.
+    fn number(&self, position: u32) -> u64 {
+        let head = self.head.unwrap_or(position);
+        self.head_number
+            .wrapping_add_signed(i64::from(position.wrapping_sub(head) as i32))
+    }
+
     /// Stores `samples` (interleaved) with its first frame at `position`.
     ///
     /// Writing past the head moves the head and leaves silence in any
     /// frames skipped. Writing behind the head fills in frames that were
     /// missing; `position` must then be within the ring's capacity of the
     /// head, which the caller checks.
+    ///
+    /// The work is the samples' own, whatever `position` is: one store
+    /// for each sample and one mark for each frame, `frames × (channels +
+    /// 1)` stores to the ring's slots, and a few to its head and floor.
+    /// Frames skipped are not visited: their slots name older frames (see
+    /// [`RingReader::read`]), so a packet far ahead costs what a packet
+    /// in order does. The most a received packet can bring is bounded by
+    /// the receiving thread's buffer (8,953 bytes): 4,470 frames of
+    /// one-channel L16, 8,940 stores, the worst case.
     pub fn put(&mut self, position: u32, samples: &[f32]) {
         let channels = self.shared.channels;
         let capacity = self.shared.capacity();
@@ -190,6 +232,15 @@ impl RingWriter {
         let end = position.wrapping_add(frames as u32);
 
         let Some(head) = self.head else {
+            // Numbered afresh above everything written before: the
+            // least number at or above `head_number` with these low bits.
+            let base = self.head_number;
+            let mut number = (base & !u64::from(u32::MAX)) | u64::from(position);
+            if number < base {
+                number += 1 << 32;
+            }
+            self.head = Some(position);
+            self.head_number = number;
             self.set_floor(position);
             self.store(position, samples);
             self.set_head(end);
@@ -207,21 +258,10 @@ impl RingWriter {
             self.set_floor(lowest);
         }
 
-        let ahead = position.wrapping_sub(head) as i32;
-        if ahead > 0 {
-            // Silence whatever was skipped so stale audio never replays.
-            let skipped = (ahead as usize).min(capacity);
-            self.clear(position.wrapping_sub(skipped as u32), skipped);
-        }
+        // Frames skipped ahead, or between a frame older than the floor
+        // and the floor, were never written: their slots name other
+        // frames, so they read as silence with nothing cleared.
         let before_floor = self.floor.wrapping_sub(position) as i32 > 0;
-        if before_floor {
-            // Older than anything held: the frames between this and the
-            // floor were never written.
-            let gap = self.floor.wrapping_sub(end) as i32;
-            if gap > 0 {
-                self.clear(end, gap as usize);
-            }
-        }
         self.store(position, samples);
         if before_floor {
             self.set_floor(position);
@@ -237,15 +277,20 @@ impl RingWriter {
     }
 
     fn set_head(&mut self, head: u32) {
+        self.head_number = self.number(head);
         self.head = Some(head);
-        self.shared.head.store(head as u64, ORDER);
+        self.shared.head.store(self.head_number, ORDER);
     }
 
     fn store(&self, position: u32, samples: &[f32]) {
         let shared = &*self.shared;
+        let first = self.number(position);
         for (index, frame) in samples.chunks_exact(shared.channels).enumerate() {
             let frame_slot = position.wrapping_add(index as u32) as usize & shared.mask;
-            shared.written[frame_slot].store(true, ORDER);
+            // A reader looks at the mark before the samples: marked last,
+            // a frame is never taken as written before its samples are.
+            // (A slot about to hold another frame is below the floor
+            // first: see `put`.)
             let slot = frame_slot * shared.channels;
             for (cell, sample) in shared.samples[slot..slot + shared.channels]
                 .iter()
@@ -253,18 +298,10 @@ impl RingWriter {
             {
                 cell.store(sample.to_bits(), ORDER);
             }
-        }
-    }
-
-    fn clear(&self, from: u32, frames: usize) {
-        let shared = &*self.shared;
-        for index in 0..frames {
-            let frame_slot = from.wrapping_add(index as u32) as usize & shared.mask;
-            shared.written[frame_slot].store(false, ORDER);
-            let slot = frame_slot * shared.channels;
-            for cell in &shared.samples[slot..slot + shared.channels] {
-                cell.store(0, ORDER);
-            }
+            shared.written[frame_slot].store(first + index as u64 + 1, ORDER);
+            #[cfg(test)]
+            self.slot_stores
+                .set(self.slot_stores.get() + 1 + shared.channels as u64);
         }
     }
 }
@@ -300,8 +337,14 @@ impl RingReader {
 
     /// One past the newest frame written.
     pub fn head(&self) -> Option<u32> {
+        self.head_number().map(|head| head as u32)
+    }
+
+    /// [`RingReader::head`] counted without wrapping, as the slots' marks
+    /// count frames.
+    fn head_number(&self) -> Option<u64> {
         let head = self.shared.head.load(ORDER);
-        (head != NO_HEAD).then_some(head as u32)
+        (head != NO_HEAD).then_some(head)
     }
 
     /// Frames this reader asked for that had not been written yet.
@@ -336,7 +379,7 @@ impl RingReader {
                 *slot = state;
             }
         };
-        let Some(head) = self.head() else {
+        let Some(head_number) = self.head_number() else {
             out.fill(0.0);
             self.underrun_frames += frames as u64;
             for index in 0..frames {
@@ -344,16 +387,26 @@ impl RingReader {
             }
             return;
         };
+        let head = head_number as u32;
         for (index, frame) in out.chunks_exact_mut(channels).enumerate() {
             let at = position.wrapping_add(index as u32);
             let age = head.wrapping_sub(at) as i32;
             if age > 0 && age as usize <= shared.capacity() {
                 let frame_slot = at as usize & shared.mask;
                 let slot = frame_slot * channels;
-                for (sample, cell) in frame.iter_mut().zip(&shared.samples[slot..slot + channels]) {
-                    *sample = f32::from_bits(cell.load(ORDER));
+                // The mark first: a slot that names another frame (one a
+                // jump skipped, or older) is silence, whatever it holds.
+                let written =
+                    shared.written[frame_slot].load(ORDER) == head_number - age as u64 + 1;
+                if written {
+                    for (sample, cell) in
+                        frame.iter_mut().zip(&shared.samples[slot..slot + channels])
+                    {
+                        *sample = f32::from_bits(cell.load(ORDER));
+                    }
+                } else {
+                    frame.fill(0.0);
                 }
-                let written = shared.written[frame_slot].load(ORDER);
                 mark(
                     index,
                     if written {
@@ -401,9 +454,10 @@ impl RingReader {
     /// 340: 18 µs at best, 42 µs at worst of 200; 2.4 µs over 8,192.
     pub fn arrivals(&self, position: u32, frames: u32) -> (u32, u32) {
         let shared = &*self.shared;
-        let Some(head) = self.head() else {
+        let Some(head_number) = self.head_number() else {
             return (0, 0);
         };
+        let head = head_number as u32;
         let mut start = position;
         let mut end = position.wrapping_add(frames);
         if end.wrapping_sub(head) as i32 > 0 {
@@ -419,9 +473,11 @@ impl RingReader {
         let span = end.wrapping_sub(start).min(i32::MAX as u32) as i32;
         let span = span.max(0) as u32;
         let mut written = 0;
+        let first = head_number - u64::from(head.wrapping_sub(start));
         for index in 0..span {
             let at = start.wrapping_add(index);
-            if shared.written[at as usize & shared.mask].load(ORDER) {
+            if shared.written[at as usize & shared.mask].load(ORDER) == first + u64::from(index) + 1
+            {
                 written += 1;
             }
         }
@@ -473,16 +529,18 @@ impl RingReader {
     /// before the ring's oldest. Counts no underruns.
     pub fn lost_frames(&self, position: u32, lost: &mut [bool]) {
         let shared = &*self.shared;
-        let Some(head) = self.head() else {
+        let Some(head_number) = self.head_number() else {
             lost.fill(false);
             return;
         };
+        let head = head_number as u32;
         for (index, lost) in lost.iter_mut().enumerate() {
             let at = position.wrapping_add(index as u32);
             let age = head.wrapping_sub(at) as i32;
             *lost = age > 0
                 && age as usize <= shared.capacity()
-                && !shared.written[at as usize & shared.mask].load(ORDER);
+                && shared.written[at as usize & shared.mask].load(ORDER)
+                    != head_number - age as u64 + 1;
         }
         // As in `read`: anything now below the floor is not held.
         let floor = shared.floor.load(ORDER);
@@ -646,6 +704,68 @@ mod tests {
             let held = (16..24).contains(&at) || (40..48).contains(&at);
             assert_eq!(*sample, if held { value(at) } else { 0.0 }, "frame {at}");
         }
+    }
+
+    /// The work one put does is bounded by the frames it brings, whatever
+    /// its timestamp: `frames × (channels + 1)` stores to the ring's slots
+    /// (a mark and the samples of each frame), never a pass over the frames
+    /// it skips. A jump ahead leaves nothing of the old audio readable.
+    #[test]
+    fn a_put_far_ahead_costs_no_more_than_its_own_frames() {
+        let channels = 64;
+        let (mut writer, mut reader) = ring(channels, 32_768);
+        let capacity = writer.capacity_frames() as u32;
+        let packet = |position: u32, frames: usize| -> Vec<f32> {
+            (0..frames as u32)
+                .flat_map(|i| std::iter::repeat_n(value(position.wrapping_add(i)), channels))
+                .collect()
+        };
+        let mut position = 0u32;
+        for _ in 0..(capacity / 48 + 2) {
+            writer.put(position, &packet(position, 48));
+            position = position.wrapping_add(48);
+        }
+        let bound = |frames: u64| frames * (channels as u64 + 1);
+        // Jumps of one frame, each about the ring's length ahead, and ones
+        // that skip less than it holds.
+        for jump in [
+            capacity + 1,
+            capacity * 3,
+            capacity - 7,
+            2 * capacity + 5,
+            100,
+        ] {
+            writer.slot_stores.set(0);
+            position = position.wrapping_add(jump);
+            writer.put(position, &packet(position, 1));
+            assert!(
+                writer.slot_stores.get() <= bound(1),
+                "a jump of {jump} frames: {} stores, bound {}",
+                writer.slot_stores.get(),
+                bound(1)
+            );
+            // What lies between the old audio and the new is silent, and
+            // marked lost; the new frame is there.
+            let span = jump.min(capacity) as usize;
+            let mut out = vec![9.0; span * channels];
+            let mut marks = vec![FrameState::Audio; span];
+            let from = position.wrapping_add(1).wrapping_sub(span as u32);
+            reader.read_marked(from, &mut out, &mut marks);
+            let (gap, last) = out.split_at(out.len() - channels);
+            assert!(gap.iter().all(|s| *s == 0.0), "jump {jump}: stale audio");
+            assert!(
+                marks[..span - 1]
+                    .iter()
+                    .all(|m| matches!(m, FrameState::Lost | FrameState::NotHeld)),
+                "jump {jump}"
+            );
+            assert!(last.iter().all(|s| *s == value(position)), "jump {jump}");
+            position = position.wrapping_add(1);
+        }
+        // A normal packet: the same bound for its 48 frames.
+        writer.slot_stores.set(0);
+        writer.put(position, &packet(position, 48));
+        assert_eq!(writer.slot_stores.get(), bound(48));
     }
 
     #[test]

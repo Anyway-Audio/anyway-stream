@@ -25,7 +25,7 @@ most useful thing you can send. Use the
 | **Take-over and hand-back between two Paradiso clocks** on a network with no other master | Shown on loopback only, never on a wire | `paradiso ptp --seconds 600` on both, stop one after a minute, start it again |
 | **Long runs**: an hour and more each way between two machines, a device's stream for hours on macOS | One 8-hour receive of a device's stream on Linux; nothing longer than ten minutes between two machines | 3 with `--seconds 3600` or more; 4 with the soak plan, as shown under 4 |
 | **Wi-Fi**, any access point, 5 and 6 GHz | One network tried; receive only, timed from the stream | 3 with `--stream-clock` |
-| **IPv6, unicast streams, unicast PTP** | Not built. A report that your device needs one of them helps us choose | Say what the device offers |
+| **IPv6, unicast streams, unicast PTP** | IPv6 and unicast PTP not built. Sending a stream to a unicast address is built and tried on loopback only; asking a device to send one is not built. A report that your device needs one of them helps us choose | Say what the device offers |
 
 Machine sleep and an unplugged network adapter are handled in the code
 and tested by simulation only; a report of either happening during a

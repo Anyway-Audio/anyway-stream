@@ -583,3 +583,103 @@ fn a_serving_clock_told_it_slept_stops_listens_and_serves_on() {
         "{events:?}"
     );
 }
+
+/// A stream sent on two legs (SMPTE ST 2022-7) timed by a follower, whose
+/// master then goes, while the first leg (the PTP leg) is failing as if
+/// its interface were gone: the stream carries on, on the second leg, from
+/// the last clock model, with no resync and its RTP timestamps regular.
+/// What the README says of PTP on one leg.
+#[test]
+#[ignore = "two processes serving PTP on loopback; set PARADISO_PTP_TESTS=1 and pass --ignored"]
+fn a_two_leg_send_carries_on_from_the_last_model_when_the_ptp_leg_and_its_master_go() {
+    use paradiso::send_session::{SecondaryLeg, SendConfig, SendSession, Tone};
+    if !enabled() {
+        return;
+    }
+    let base = 41970;
+    let mut server = Server::spawn(SERVER, base, 120);
+    server.wait_serving(15);
+    let follower = Arc::new(start(base, PtpConfig::follow(0), FOLLOWER));
+    wait_locked(&follower, 10).expect("locked within 10 s");
+
+    // The second leg on another loopback address where there is one.
+    let second = if cfg!(target_os = "linux") {
+        Ipv4Addr::new(127, 0, 0, 2)
+    } else {
+        Ipv4Addr::LOCALHOST
+    };
+    let (group_a, group_b) = (
+        Ipv4Addr::new(239, 69, 253, 40),
+        Ipv4Addr::new(239, 69, 253, 41),
+    );
+    let listener = paradiso::net::open_receiver(group_b, 5004, second, true)
+        .expect("the second leg can be heard on loopback");
+    let heard: Arc<Mutex<Vec<(u16, u32)>>> = Arc::default();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let thread = {
+        let (heard, stop) = (heard.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok(length) = listener.recv(&mut buf) {
+                    if length >= 12 {
+                        heard.lock().unwrap().push((
+                            u16::from_be_bytes([buf[2], buf[3]]),
+                            u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]),
+                        ));
+                    }
+                }
+            }
+        })
+    };
+    let mut config = SendConfig::new("two legs, PTP leg lost", 2);
+    config.destination = Some(group_a);
+    let mut leg = SecondaryLeg::new(second);
+    leg.destination = Some(group_b);
+    config.secondary = Some(leg);
+    let model = follower.clock().expect("locked");
+    let mut session = SendSession::open(Ipv4Addr::LOCALHOST, config, Some(follower.clone()), model)
+        .expect("a two-leg session opens on the follower's clock");
+    let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
+    let send_for = |session: &mut SendSession, tone: &mut Tone, seconds: i64| {
+        let until = local_now_ns() + seconds * SECOND;
+        let mut resyncs = 0;
+        while local_now_ns() < until {
+            let sent = session.send_next(tone);
+            assert!(!sent.failed, "{sent:?}");
+            resyncs += sent.resynced as u32;
+        }
+        resyncs
+    };
+    assert!(send_for(&mut session, &mut tone, 1) <= 1);
+
+    // The PTP leg goes: its master killed, and the first leg's sends
+    // failing as from a gone interface.
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+    session.fail_next_sends_on_leg_for_tests(0, u32::MAX);
+    let sent_before = session.leg_sent(1);
+    let resyncs = send_for(&mut session, &mut tone, 10);
+    let lost_lock = follower.clock().is_none();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = thread.join();
+    let heard = heard.lock().unwrap();
+    println!(
+        "measured: 10 s after the PTP leg went, the follower had a time: {}; leg 1 sent {} \
+         packets, {resyncs} resyncs; first leg away: {}",
+        !lost_lock,
+        session.leg_sent(1) - sent_before,
+        session.leg_away(0)
+    );
+    assert!(lost_lock, "the follower lost its master in 10 s");
+    assert_eq!(resyncs, 0, "the stream went on from the last model");
+    assert!(session.leg_away(0) && !session.leg_away(1));
+    assert!(session.leg_sent(1) - sent_before >= 9_500);
+    // On the second leg: no gap, and the timestamps 48 frames apart.
+    assert!(heard.len() > 10_000, "{} heard", heard.len());
+    for pair in heard.windows(2) {
+        let ((s0, t0), (s1, t1)) = (pair[0], pair[1]);
+        assert_eq!(s1.wrapping_sub(s0), 1, "a gap on the second leg");
+        assert_eq!(t1.wrapping_sub(t0), 48, "irregular timestamps");
+    }
+}
