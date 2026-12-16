@@ -65,34 +65,55 @@
 //! as harmless.) A receiver per leg works as well: each accepts its own
 //! copy once and the merger counts the second as a copy.
 //!
-//! # Finding the index: joining and gaps
+//! # Finding the index: the highest verified index wins
 //!
 //! A receiver joining a running stream is given the stream's index at the
 //! time (ROC and SEQ) by key management (RFC 3711 3.3.1): its floor. Each
 //! packet is tried under the floor's ROC and a few after it, never below
 //! the floor. A packet that verifies is held ([`Refused::Unconfirmed`]);
 //! the index is fixed only when a second packet continues it (within
-//! [`CONFIRM_WITHIN`]), and of two that do not, the higher is held. So a
-//! replayed old packet, which needs no key, cannot pin the receiver behind
-//! the live stream, even with a stale floor.
+//! [`CONFIRM_WITHIN`]), and of two that do not, the higher is held.
 //!
-//! A receiver that follows the stream and then misses more than 2^15
-//! packets (4 s at 8000 packets per second, 33 s at 1000) gets the wrong
-//! ROC from Appendix A for every later packet. After [`RESYNC_AFTER`]
-//! refusals in a row it also tries the ROCs ahead of its own (6 more, so
-//! gaps up to about 6 * 2^16 packets), never below its highest index, and
-//! confirms what it finds in the same way; the ordinary estimate is still
-//! tried first, so a stream that never stopped is not disturbed by a flood
-//! of forgeries. 16 is chosen because a following receiver never refuses
-//! a genuine packet: 16 in a row means a gap or an attack, while it costs
-//! a real gap only 2 ms at 8000 packets per second (16 ms at 1000) before
-//! the search starts. An attacker can switch the search on, which costs
-//! tag checks only: whatever the packet, one costs at most
-//! [`MAX_TAG_CHECKS_PER_PACKET`] AES-GCM tag checks (one while
-//! following), and the index only moves forward, on verified packets.
-//! The stage that wires the receiver in should count `Forged` and
-//! `Unconfirmed` apart, and call [`SrtpReceiver::rejoin`] with each fresh
-//! floor from key management.
+//! That alone does not stop a replay: an attacker with no key can send two
+//! consecutive old packets above a stale floor, and then the rest of the
+//! old stream in order, all of it genuine. So the rule once following is
+//! that the highest verified index wins. Every packet that fails the
+//! ordinary estimate (RFC 3711 Appendix A) is counted, and accepted
+//! packets do not reset the count (nor does junk: malformed datagrams,
+//! other SSRCs, duplicates); every [`RESYNC_AFTER`]th such packet is also
+//! tried under the 6 ROCs ahead of the receiver's (a forward search), and
+//! one that verifies there is held. The next packet that continues it
+//! moves the receiver forward; the replayed stream then falls behind and
+//! no longer verifies. Right after a join, the first failing packet is
+//! searched at once.
+//!
+//! What it costs, and what it does not do:
+//!
+//! * A real gap of more than 2^15 packets (4 s at 8000 packets per
+//!   second, 33 s at 1000; tested at 40,000) loses
+//!   [`GAP_PACKETS_LOST`] = 16 live packets after it (15 refused, 1 held)
+//!   before the receiver follows again, with or without an attacker
+//!   replaying the missed packets meanwhile. A join captured by replayed
+//!   old packets loses [`JOIN_CAPTURE_LIVE_PACKETS_LOST`] = 1 live packet
+//!   (held, then confirmed by the next).
+//! * Cost: any packet costs at most [`MAX_TAG_CHECKS_PER_PACKET`] = 8
+//!   AES-GCM tag checks. A following receiver flooded with forgeries
+//!   spends 1 on each and 8 on every 16th: at most 23 per 16 forgeries,
+//!   about 1.44 each, while nothing ahead is held. The index only moves
+//!   forward, and only on verified packets.
+//! * An attacker who can delay or drop traffic can always deny service;
+//!   none of this helps against that.
+//! * Freshness: SRTP does not provide it. A receiver that hears no live
+//!   packet at all (the sender is off, or its packets are dropped) will
+//!   accept a whole old stream replayed to it. The receive session that
+//!   wires this in (Stage 4) MUST check each accepted packet's
+//!   authenticated RTP timestamp against PTP time and refuse packets
+//!   outside its bound, as it already refuses packets whose timestamps
+//!   disagree with the description by more than its bound.
+//!
+//! The wiring stage should also count `Forged` and `Unconfirmed` apart,
+//! and call [`SrtpReceiver::rejoin`] with each fresh floor from key
+//! management.
 
 // Built and tested on its own in this stage (Stage 1 of the authenticated
 // audio work). The send session takes it in Stage 3 and the receive
@@ -117,8 +138,14 @@ pub(crate) const MAX_INDEX: u64 = (1 << 48) - 1;
 pub(crate) const REPLAY_WINDOW: u64 = 1024;
 /// The most AES-GCM tag checks one received packet may cost.
 pub(crate) const MAX_TAG_CHECKS_PER_PACKET: u64 = 8;
-/// Packets refused in a row before a following receiver searches ahead.
+/// A following receiver searches ahead on every this-many-th packet that
+/// fails the ordinary estimate.
 pub(crate) const RESYNC_AFTER: u32 = 16;
+/// Live packets lost to a gap of more than 2^15 packets before the
+/// receiver follows again (the first accepted is the one after these).
+pub(crate) const GAP_PACKETS_LOST: usize = 16;
+/// Live packets lost when a join was captured by replayed old packets.
+pub(crate) const JOIN_CAPTURE_LIVE_PACKETS_LOST: usize = 1;
 
 /// The fixed RTP header (RFC 3550 5.1).
 const RTP_HEADER_LEN: usize = 12;
@@ -346,36 +373,39 @@ pub(crate) struct SrtpReceiver {
     keys: SessionKeys,
     ssrc: u32,
     window: ReplayWindow,
-    /// While set, the packet index is being searched for: on joining, on
-    /// [`Self::rejoin`], or after [`RESYNC_AFTER`] refusals in a row.
+    /// While set, the receiver is joining: the index is searched for from
+    /// a floor (on [`Self::new`] and [`Self::rejoin`]).
     search: Option<Search>,
-    /// Packets refused in a row (`Forged`, `IndexOutOfRange`) while
-    /// following.
-    refused_run: u32,
+    /// While following: packets that failed under the ordinary estimate
+    /// since the last forward search. Only a forward search (finding
+    /// nothing, or moving forward) resets it: not an accepted packet, not
+    /// junk; so a replayed old stream that is accepted cannot hold it back.
+    failing: u32,
+    /// While following: a verified index ahead of the stream, held until
+    /// a second packet continues it.
+    ahead: Option<u64>,
     /// AES-GCM tag checks made, all packets together.
     opens: u64,
 }
 
-/// A search for the packet index: candidate indices carry the packet's
-/// SEQ under a ROC from `floor`'s up to `rocs_ahead` after it, and are
-/// never below `floor`. One that verifies is held (`held`) until a second
-/// packet confirms it by continuing it.
+/// A join: candidate indices carry the packet's SEQ under a ROC from
+/// `floor`'s up to `rocs_ahead` after it, and are never below `floor`. One
+/// that verifies is held (`held`) until a second packet confirms it by
+/// continuing it; of two that do not, the higher is held.
 #[derive(Clone, Copy)]
 struct Search {
     floor: u64,
     rocs_ahead: u32,
     held: Option<u64>,
-    /// A resync (the receiver followed the stream before): the ordinary
-    /// estimate is tried first, and its success ends the search.
-    resync: bool,
 }
 
 /// How far past a held index a packet may be and still confirm it.
 pub(crate) const CONFIRM_WITHIN: u64 = 64;
-/// ROCs past the current one a resync tries (so 7 ROCs in all, with the
-/// estimate within [`MAX_TAG_CHECKS_PER_PACKET`]): a gap of up to about
-/// 6 * 2^16 packets, 49 s at 8000 packets per second, 393 s at 1000.
-const RESYNC_ROCS_AHEAD: u32 = 6;
+/// ROCs past the current one a forward search tries: with the ordinary
+/// estimate and the held continuation, within
+/// [`MAX_TAG_CHECKS_PER_PACKET`]. Covers a jump of at least 5 * 2^16
+/// packets (41 s at 8000 packets per second, 327 s at 1000).
+const FORWARD_ROCS: u32 = 6;
 
 impl SrtpReceiver {
     /// A receiver for `ssrc` under `key`. Key management gives the
@@ -385,8 +415,14 @@ impl SrtpReceiver {
     /// [`MAX_TAG_CHECKS_PER_PACKET`]), never below the floor; the first
     /// that verifies is held ([`Refused::Unconfirmed`]) and the index is
     /// fixed when a second one continues it. Of two that verify and do not
-    /// continue each other, the higher is held: a replayed old packet
-    /// cannot pin the receiver behind the live stream.
+    /// continue each other, the higher is held.
+    ///
+    /// TODO(stage 4): SRTP gives no freshness. A receiver that hears no
+    /// live packet (the sender is off) accepts a replayed old stream. The
+    /// receive session must check each accepted packet's authenticated
+    /// RTP timestamp against PTP time and refuse what is out of its bound
+    /// (as it already does for timestamps that disagree with the
+    /// description), and count those apart.
     pub(crate) fn new(key: &MasterKey, ssrc: u32, floor: u64, rocs_ahead: u32) -> Self {
         Self::from_keys(SessionKeys::derive(key), ssrc, floor, rocs_ahead)
     }
@@ -397,7 +433,8 @@ impl SrtpReceiver {
             ssrc,
             window: ReplayWindow::new(),
             search: None,
-            refused_run: 0,
+            failing: 0,
+            ahead: None,
             opens: 0,
         };
         receiver.rejoin(floor, rocs_ahead);
@@ -405,13 +442,12 @@ impl SrtpReceiver {
     }
 
     /// Searches for the index again, from a new floor (fresh key
-    /// management, or a long gap), keeping the replay list.
+    /// management), keeping the replay list.
     pub(crate) fn rejoin(&mut self, floor: u64, rocs_ahead: u32) {
         self.search = Some(Search {
             floor: floor.min(MAX_INDEX),
             rocs_ahead,
             held: None,
-            resync: false,
         });
     }
 
@@ -436,38 +472,99 @@ impl SrtpReceiver {
         if header.ssrc != self.ssrc {
             return Err(Refused::UnknownSsrc(header.ssrc));
         }
-        let result = match self.search {
-            Some(search) => self.searching(search, header, buf),
+        match self.search {
+            Some(search) => self.joining(search, header, buf),
             None => self.following(header, buf),
-        };
-        match result {
-            Err(Refused::Forged | Refused::IndexOutOfRange) => {
-                self.refused_run = self.refused_run.saturating_add(1);
-                // A gap of more than 2^15 packets leaves Appendix A's
-                // estimate one ROC off for good: search ahead.
-                if self.refused_run >= RESYNC_AFTER && self.search.is_none() {
-                    if let Some(highest) = self.window.highest {
-                        self.search = Some(Search {
-                            floor: (highest + 1).min(MAX_INDEX),
-                            rocs_ahead: RESYNC_ROCS_AHEAD,
-                            held: None,
-                            resync: true,
-                        });
-                    }
-                }
-            }
-            _ => self.refused_run = 0,
         }
-        result
     }
 
     /// Following the stream: RFC 3711 Appendix A's estimate, one tag check.
+    /// A packet that fails it is counted; while a verified index ahead is
+    /// held, its continuation is tried (one more check); from the
+    /// [`RESYNC_AFTER`]th failure on, one packet is also tried under the
+    /// ROCs ahead (a forward search), after which the count starts again.
+    /// The highest verified index wins: a stream ahead of the one followed,
+    /// confirmed by two packets, is moved to, whatever was accepted
+    /// meanwhile.
     fn following(&mut self, header: Header, buf: &mut [u8]) -> Result<Unprotected, Refused> {
-        let index = self.estimate(header).ok_or(Refused::IndexOutOfRange)?;
-        if !self.open(index, header, buf) {
-            return Err(Refused::Forged);
+        let mut tried = [u64::MAX; MAX_TAG_CHECKS_PER_PACKET as usize];
+        let mut checks = 0usize;
+        let estimate = self.estimate(header);
+        if let Some(index) = estimate {
+            tried[checks] = index;
+            checks += 1;
+            if self.open(index, header, buf) {
+                let result = self.commit(index, buf.len());
+                if result.is_ok() && self.ahead.is_some_and(|a| index >= a) {
+                    self.ahead = None;
+                }
+                return result;
+            }
         }
-        self.commit(index, buf.len())
+        self.failing = self.failing.saturating_add(1);
+        let highest = self.window.highest.unwrap_or(0);
+        if let Some(held) = self.ahead {
+            let roc = (held >> 16) as u32;
+            if let Some(index) =
+                index_of(roc, estimate_roc(roc, held as u16, header.seq), header.seq)
+            {
+                if !tried.contains(&index) && index > highest && index <= MAX_INDEX {
+                    tried[checks] = index;
+                    checks += 1;
+                    if self.open(index, header, buf) {
+                        return self.found_ahead(index, held, buf.len());
+                    }
+                }
+            }
+        }
+        if self.failing >= RESYNC_AFTER {
+            self.failing = 0;
+            let roc = (highest >> 16) as u32;
+            let candidates = (0..=FORWARD_ROCS)
+                .map_while(|k| roc.checked_add(k))
+                .map(|v| (u64::from(v) << 16) | u64::from(header.seq));
+            for index in candidates {
+                if checks >= MAX_TAG_CHECKS_PER_PACKET as usize {
+                    break;
+                }
+                if index <= highest || index > MAX_INDEX || tried.contains(&index) {
+                    continue;
+                }
+                tried[checks] = index;
+                checks += 1;
+                if self.open(index, header, buf) {
+                    return match self.ahead {
+                        Some(held) => self.found_ahead(index, held, buf.len()),
+                        None => {
+                            self.ahead = Some(index);
+                            Err(Refused::Unconfirmed)
+                        }
+                    };
+                }
+            }
+        }
+        Err(if estimate.is_none() && checks == 0 {
+            Refused::IndexOutOfRange
+        } else {
+            Refused::Forged
+        })
+    }
+
+    /// A verified `index` ahead of the stream while `held` is held: it
+    /// confirms `held` if it continues it, and the receiver moves there;
+    /// otherwise the higher of the two is held.
+    fn found_ahead(&mut self, index: u64, held: u64, len: usize) -> Result<Unprotected, Refused> {
+        if index == held {
+            return Err(Refused::Duplicate);
+        }
+        if index > held && index - held <= CONFIRM_WITHIN {
+            self.window.accept(held);
+            self.ahead = None;
+            self.failing = 0;
+            return self.commit(index, len);
+        }
+        self.ahead = Some(held.max(index));
+        Err(Refused::Unconfirmed)
     }
 
     /// The index Appendix A gives from the highest accepted, if any.
@@ -490,12 +587,11 @@ impl SrtpReceiver {
         })
     }
 
-    /// A packet while the index is searched for. Tried, in order and
-    /// within the cost bound: the estimate from the held index (the likely
-    /// continuation), on a resync the ordinary estimate, then each
-    /// candidate from the floor's ROC on. Failed trials leave the buffer
-    /// as it was (the AEAD checks the tag before it decrypts).
-    fn searching(
+    /// A packet while joining. Tried, in order and within the cost bound:
+    /// the estimate from the held index (the likely continuation), then
+    /// each candidate from the floor's ROC on. Failed trials leave the
+    /// buffer as it was (the AEAD checks the tag before it decrypts).
+    fn joining(
         &mut self,
         mut search: Search,
         header: Header,
@@ -504,21 +600,6 @@ impl SrtpReceiver {
         let mut checks = 0u64;
         let mut tried = [u64::MAX; MAX_TAG_CHECKS_PER_PACKET as usize];
         let mut found = None;
-        if search.resync {
-            if let Some(index) = self.estimate(header) {
-                tried[0] = index;
-                checks += 1;
-                if self.open(index, header, buf) {
-                    let highest = self.window.highest.unwrap_or(0);
-                    let result = self.commit(index, buf.len());
-                    if result.is_ok() && index > highest {
-                        // The stream simply went on: no gap after all.
-                        self.search = None;
-                    }
-                    return result;
-                }
-            }
-        }
         let continuation = search.held.and_then(|held| {
             let roc = (held >> 16) as u32;
             index_of(roc, estimate_roc(roc, held as u16, header.seq), header.seq)
@@ -556,12 +637,17 @@ impl SrtpReceiver {
             Some(held) if index == held => Err(Refused::Duplicate),
             Some(held) if index > held && index - held <= CONFIRM_WITHIN => {
                 // Confirmed: both go into the replay list, the search ends
-                // (only now, after the replay check passed).
+                // (only now, after the replay check passed). What was
+                // confirmed may itself be a replay of old packets above a
+                // stale floor, so the first packet that then fails the
+                // estimate searches ahead at once.
                 if self.window.check(held).is_ok() {
                     self.window.accept(held);
                 }
                 let result = self.commit(index, buf.len());
                 self.search = None;
+                self.ahead = None;
+                self.failing = RESYNC_AFTER - 1;
                 result
             }
             held => {

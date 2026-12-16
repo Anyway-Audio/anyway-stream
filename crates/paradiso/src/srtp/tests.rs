@@ -765,11 +765,13 @@ fn a_gap_of_40000_packets_is_recovered_from_by_itself() {
             Err(e) => panic!("{e:?}"),
         }
     }
-    // RESYNC_AFTER refusals before the search, one held to be confirmed.
-    assert_eq!(refused, RESYNC_AFTER + 1);
+    // GAP_PACKETS_LOST: the 16th refusal is the searched packet, held;
+    // the 17th confirms it and is accepted.
+    assert_eq!(refused, RESYNC_AFTER);
+    assert_eq!(refused as usize, GAP_PACKETS_LOST);
     assert_eq!(
         accepted.first(),
-        Some(&(1009 + 40_000 + RESYNC_AFTER as u64 + 2))
+        Some(&(1009 + 40_000 + RESYNC_AFTER as u64 + 1))
     );
     assert_eq!(accepted.last(), sender.index().as_ref());
     assert!(accepted.windows(2).all(|w| w[1] == w[0] + 1));
@@ -780,6 +782,7 @@ fn a_flood_of_forgeries_moves_nothing_and_stays_within_the_cost_bound() {
     let (mut sender, mut receiver) = pair(20_000);
     sender.last = Some(19_999);
     let mut rng = Rng(0xf100d);
+    let mut forgery_checks = 0;
     for round in 0..20_000u64 {
         if round % 1000 == 0 {
             // The genuine stream goes on underneath, unharmed.
@@ -804,7 +807,108 @@ fn a_flood_of_forgeries_moves_nothing_and_stays_within_the_cost_bound() {
         assert!(cost <= MAX_TAG_CHECKS_PER_PACKET, "round {round}: {cost}");
         assert!(cost >= 1 || got == Err(Refused::IndexOutOfRange));
         assert_eq!(receiver.window.highest, highest);
+        forgery_checks += cost;
     }
+    // Amortised: of every RESYNC_AFTER forgeries in a row, one costs at
+    // most 8 checks, the rest one each.
+    let per_run = (RESYNC_AFTER as u64 - 1) + MAX_TAG_CHECKS_PER_PACKET;
+    assert!(
+        forgery_checks * RESYNC_AFTER as u64 <= per_run * 20_000 + 64 * per_run,
+        "{forgery_checks} checks for 20000 forgeries"
+    );
+}
+
+/// Feeds `replays` and `live` interleaved (one replay, then one live
+/// packet), and returns the position in `live` of the first live packet
+/// accepted, checking that every later one is accepted too and that no
+/// replay is accepted once live packets are.
+fn live_wins(receiver: &mut SrtpReceiver, replays: &[Vec<u8>], live: &[Vec<u8>]) -> usize {
+    let mut first = None;
+    for (k, l) in live.iter().enumerate() {
+        let mut r = replays[k].clone();
+        let replay = receiver.unprotect(&mut r);
+        if first.is_some() {
+            assert!(replay.is_err(), "replay {k} accepted after the live stream");
+        }
+        let mut p = l.clone();
+        match receiver.unprotect(&mut p) {
+            Ok(_) => {
+                first.get_or_insert(k);
+            }
+            Err(e) => assert!(first.is_none(), "live {k} refused after recovery: {e:?}"),
+        }
+    }
+    first.expect("never moved to the live stream")
+}
+
+#[test]
+fn two_old_packets_replayed_at_a_join_do_not_hold_the_receiver() {
+    let (mut sender, _) = pair(0);
+    sender.last = Some(99);
+    let old = stream(&mut sender, 300);
+    // Thirty seconds on at 8000 packets per second.
+    sender.last = Some(240_000);
+    let live = stream(&mut sender, 200);
+    // Key management's floor is stale (0); two consecutive old packets
+    // confirm each other and the receiver commits there.
+    let mut receiver = SrtpReceiver::new(sender.master_key(), SSRC, 0, 6);
+    let mut p = old[0].clone();
+    assert_eq!(receiver.unprotect(&mut p), Err(Refused::Unconfirmed));
+    let mut p = old[1].clone();
+    assert_eq!(receiver.unprotect(&mut p).unwrap().index, 101);
+    // The attacker goes on replaying in order; the live stream arrives.
+    let n = live_wins(&mut receiver, &old[2..], &live);
+    assert_eq!(n, JOIN_CAPTURE_LIVE_PACKETS_LOST, "live packets lost");
+    assert_eq!(receiver.roc(), Some((240_200 >> 16) as u32));
+}
+
+#[test]
+fn the_missed_packets_replayed_after_a_gap_do_not_hold_the_receiver() {
+    let (mut sender, mut receiver) = pair(1000);
+    sender.last = Some(999);
+    for p in stream(&mut sender, 10) {
+        let mut p = p;
+        assert!(receiver.unprotect(&mut p).is_ok());
+    }
+    // 40,000 packets the receiver never got, captured by an attacker.
+    let missed = stream(&mut sender, 40_000);
+    let live = stream(&mut sender, 200);
+    let n = live_wins(&mut receiver, &missed, &live);
+    assert_eq!(n, GAP_PACKETS_LOST, "live packets lost");
+}
+
+#[test]
+fn junk_every_15_packets_does_not_stop_recovery_from_a_gap() {
+    let (mut sender, mut receiver) = pair(1000);
+    sender.last = Some(999);
+    let before_gap = stream(&mut sender, 10);
+    for p in &before_gap {
+        let mut p = p.clone();
+        assert!(receiver.unprotect(&mut p).is_ok());
+    }
+    sender.last = Some(sender.index().unwrap() + 40_000);
+    let live = stream(&mut sender, 120);
+    let mut first = None;
+    for (k, l) in live.iter().enumerate() {
+        if k % 15 == 14 {
+            // A duplicate, a malformed datagram, a stranger's SSRC, in turn.
+            let mut junk = match (k / 15) % 3 {
+                0 => before_gap[9].clone(),
+                1 => vec![0x40; 30],
+                _ => {
+                    let mut j = l.clone();
+                    j[8] ^= 0xFF;
+                    j
+                }
+            };
+            assert!(receiver.unprotect(&mut junk).is_err());
+        }
+        let mut p = l.clone();
+        if receiver.unprotect(&mut p).is_ok() {
+            first.get_or_insert(k);
+        }
+    }
+    assert_eq!(first, Some(GAP_PACKETS_LOST));
 }
 
 #[test]
@@ -823,7 +927,7 @@ fn a_joiner_given_many_rocs_still_stays_within_the_cost_bound() {
 
 #[test]
 fn a_failed_tag_check_leaves_the_buffer_untouched() {
-    // The join and resync searches try one packet under several indices:
+    // The join and forward searches try one packet under several indices:
     // they rely on aes-gcm (0.11.1) checking the tag before it decrypts.
     let keys = rfc7714_keys();
     let sealed = hex(RFC7714_SEALED);

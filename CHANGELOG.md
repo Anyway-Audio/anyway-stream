@@ -18,10 +18,14 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   (headers, CSRCs and header extensions authenticated, not encrypted),
   estimates the packet index (RFC 3711 Appendix A) and keeps a
   1024-packet replay list. A joining receiver searches from the index key
-  management gives and fixes it only when a second packet confirms it,
-  so a replayed old packet cannot pin it; after 16 refusals in a row a
-  following receiver searches ahead, so a gap of more than 2^15 packets
-  is recovered from; at most 8 tag checks per packet. A sender makes its own random master key and
+  management gives and fixes it only when a second packet confirms it;
+  once following, the highest verified index wins: every 16th packet that
+  fails the ordinary estimate is also tried ahead, and a confirmed stream
+  ahead is moved to, so neither a gap of more than 2^15 packets nor a
+  replayed old stream holds the receiver back; at most 8 tag checks per
+  packet. No freshness yet: that needs the session's check of the RTP
+  timestamp against PTP time, a later stage. A sender makes its own
+  random master key and
   refuses any packet whose index is not the next one, and stops at the
   key's 2^48-packet limit. The AEAD is RustCrypto's `aes-gcm`. Checked
   against the RFC 3711 B.2 and B.3 and RFC 7714 16.1 test vectors and one
