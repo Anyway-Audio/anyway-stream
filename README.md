@@ -21,6 +21,9 @@ downloads the crates and the crates.io index. The compile itself takes
 under a minute on a recent machine. The project's own crates are held to exact
 versions, so a later library cannot break an earlier command.
 
+New to it? [docs/first-hour.md](docs/first-hour.md) goes from a fresh account to
+hearing a device and sending it a tone.
+
 `paradiso card` on macOS also needs the sound card's plug-in, which
 `cargo install` does not provide. It is built and installed from a clone
 of this repository:
@@ -959,6 +962,28 @@ What does not exist yet:
   time is supported for multicast DNS.
 - No sound card. An ASIO driver (for programs that use ASIO), then a
   kernel driver (a card every program sees), are planned and not started.
+
+## Measured
+
+Each figure is one run on one machine, on its date. None is a bound or a
+promise.
+
+- 2026-12-15, a 12-thread AMD laptop, Fedora 45, USB 2.5 Gb adapter,
+  real-time scheduling granted (`cap_sys_nice`). One-hour send, 3,600,030
+  packets: send lateness typical 0.003 ms, worst 0.08 ms, none over
+  0.25 ms. One-hour receive, 3,600,013 packets: 0 lost, 0 late, transit
+  0.90 to 4.12 ms.
+- Same laptop, same day: `send` (2 channels, 1 ms packets) used about 1 %
+  of one core and 5.3 MB resident; `receive` under 1 % of one core and
+  5.6 MB resident.
+- 2026-12-15, macOS 27.2, Apple silicon, USB adapter: one-hour receive,
+  3,600,034 packets, 0 lost, 0 late, transit worst 3.38 ms.
+- Linux and Mac, one hour each way with every sample compared:
+  172,801,968 and 172,802,496 frames, all exact.
+- Without real-time scheduling: NOT MEASURED.
+- PTP jitter while a stream flows: 1 to 3 µs on the Linux laptop, a median
+  of 19 µs on the Mac. On the Linux laptop's USB adapter with nothing else
+  flowing it reads about 200 µs and stays locked (cause not established).
 
 ## Trust and the network
 

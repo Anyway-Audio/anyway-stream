@@ -1,0 +1,187 @@
+# Your first hour
+
+Written 2026-12-15. Not yet tried by someone following only this page.
+
+This page takes you from a fresh Linux or Mac account to two things: you
+hear a hardware device's AES67 stream, and a hardware device plays a tone
+that Paradiso sends. Every command here is in the `--help` of the command
+it names. Where a step has a known problem, a link goes to
+[TROUBLESHOOTING.md](TROUBLESHOOTING.md).
+
+## What you need
+
+- A computer with a wired network port (a built-in jack or a USB
+  adapter). Wi-Fi is not enough for this page.
+- A network switch that the computer and the device both plug into.
+- One AES67 device. The one this page was written against is a Dante
+  device with AES67 mode turned on in Dante Controller, and restarted
+  afterwards. Turning it on and not restarting leaves it silent.
+- If the switch is a managed one with an AES67 or pro-AV profile, turn
+  that profile on. Without it, audio at a Dante receiver was crackling in
+  our test ([TROUBLESHOOTING.md](TROUBLESHOOTING.md), "Dante specifics").
+
+## Install
+
+1. Install Rust with rustup (version 1.88 or later):
+
+       curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+
+   Open a new terminal afterwards, so `cargo` is on your path.
+2. Install what the sound code needs to build.
+   - Fedora: `sudo dnf install gcc alsa-lib-devel`
+   - Debian, Ubuntu, Raspberry Pi OS: `sudo apt install build-essential libasound2-dev`
+   - macOS: Xcode's command line tools (`xcode-select --install`).
+3. Install the command. While the project is in pre-release, the version must be named
+   (`cargo install` skips pre-releases otherwise) (the current one is at
+   the top of the [README](../README.md)):
+
+       cargo install paradiso-cli@0.1.0-alpha.5
+
+   The first install takes minutes: it downloads the crates and the
+   crates.io index. The program is `~/.cargo/bin/paradiso`.
+4. Check it runs: `paradiso --help` lists `interfaces`, `discover`,
+   `receive`, `send` and `ptp`.
+
+### Linux only: permission, and the firewall
+
+PTP uses UDP ports 319 and 320, which Linux keeps for root, and `send`
+wants real-time scheduling. Give the installed program both:
+
+    sudo setcap cap_net_bind_service,cap_sys_nice+ep ~/.cargo/bin/paradiso
+
+**Repeat this after every reinstall**: a new install removes it, and a
+second `setcap` replaces the first, so always give both in one line.
+Without it you will see `error: PTP needs UDP ports 319 and 320 ...`
+([TROUBLESHOOTING.md](TROUBLESHOOTING.md), "Linux: permission for PTP's
+ports").
+
+If the machine has a firewall (Fedora does), allow PTP and IGMP:
+
+    sudo firewall-cmd --add-port=319-320/udp
+    sudo firewall-cmd --add-protocol=igmp
+
+Without IGMP the network's question "who still wants this stream?" goes
+unanswered, and the stream stops after about a minute. Fedora
+Workstation's default zone already opens UDP 1025 and up. A stricter zone
+also needs 9875/udp (SAP), 5004/udp (audio) and 5353/udp; the full list
+is in [TROUBLESHOOTING.md](TROUBLESHOOTING.md), "Nothing is found". These
+last until the firewall reloads or the machine restarts.
+
+### macOS
+
+The command needs no `setcap`. No firewall step has been needed on the
+test Mac. The Mac sound card (`paradiso card`) is a separate matter and is not used
+on this page.
+
+## Find your interface
+
+    paradiso interfaces
+
+Each line is `{name}  {address}  {link}`. Pick the line whose link is
+`wired`, and note its address. The rest of this page writes it as
+`ADDR`; replace it with your interface's address (the documentation
+examples use `192.0.2.10`). If you leave `--interface` out, Paradiso
+takes the first interface with an IPv4 address, which on a laptop with
+Wi-Fi and a wired adapter may be the wrong one: say which one every time.
+
+## See streams
+
+    paradiso discover --interface ADDR
+
+It listens for up to 35 s and prints one line per stream:
+`+ {stream}  from {address}`. Wait for the whole time: devices repeat
+their announcements about every 30 s. You should see your device's stream.
+
+If the list is empty:
+
+- A Dante device announces a stream only once a multicast flow exists for
+  it. In Dante Controller, make a multicast flow from the device (or
+  subscribe another device to it), then run `discover` again.
+- AES67 mode must be on for the device, and the device restarted.
+- Then the interface, the firewall and the switch:
+  [TROUBLESHOOTING.md](TROUBLESHOOTING.md), "Nothing is found".
+
+## Listen
+
+    paradiso receive "NAME" --interface ADDR --no-serve --play
+
+`NAME` is part of the name `discover` printed. If it fits more than one
+stream, Paradiso lists them and stops: use more of the name. The audio
+plays on the default sound output.
+
+Once a second it prints a status line. This one was measured on
+2026-12-15 on a wired Linux laptop receiving a Dante device's stream:
+
+    PTP locked, jitter 1 µs | 1000 pkt/s  lost 0  late 0  reordered 0 | arrival jitter 0.002 ms | transit 1.02 to 1.06 ms | gaps 0.0 ms | peak silent | packets lost 0 late 0 duplicate 0 | sender restarts 0
+
+How to read it:
+
+- `PTP locked` is what you want. `PTP unlocked` means no clock lock yet;
+  it takes a few seconds ([TROUBLESHOOTING.md](TROUBLESHOOTING.md), "PTP
+  does not lock").
+- `pkt/s` is 1000 for 1 ms packets. 0 means the stream has stopped.
+- `lost` is packets that never came. It should stay at 0 on a wired link.
+- `late` is packets that came after their time to be played. It should
+  stay at 0. If it climbs, the network is delaying audio.
+- `transit` is the range of times packets took from the sender's
+  timestamp to arrival: here 1.02 to 1.06 ms. A Dante receiver's default
+  allows 2 ms and drops packets later than that, so a transit that keeps
+  growing is a warning.
+- `peak` is the loudest sample in the last second. `silent` here because
+  nothing was being played into that device's stream; with audio it shows
+  a level.
+
+Stop with Ctrl-C.
+
+## Send a tone
+
+    paradiso send --interface ADDR --name "My Tone" --no-serve --tone 440 --level -20 --channels 2
+
+It announces the stream "My Tone" and sends a 440 Hz sine at -20 dBFS on
+two channels, as L24 at 48 kHz with 1 ms packets. In Dante Controller,
+"My Tone" appears as an AES67 transmitter (if it does not, and you run Dante Controller on a Mac with Wi-Fi and a
+wired adapter both up, put Dante Controller on the wired interface:
+[TROUBLESHOOTING.md](TROUBLESHOOTING.md), "Dante specifics"). Subscribe a receiving channel of your device to it.
+When the subscription goes green, the device plays the tone. Lower the
+volume first: -20 dBFS is not quiet on a loud monitor.
+
+Stop with Ctrl-C.
+
+## What `--no-serve` means
+
+PTP is the network's clock; AES67 needs everyone on the same one. Normally
+a device on the network is the clock and Paradiso only follows it. With
+`--no-serve`, Paradiso only ever follows: it never offers time.
+
+Leave `--no-serve` off when no other PTP clock is on the network. Then
+Paradiso serves time as a clock of last resort (the lowest priority, 255),
+but only on a wired link, and only if it hears no master at all. A Dante
+device with AES67 mode on normally is the clock, so on this page
+`--no-serve` is the safe choice. If the commands above say `PTP no master`
+for more than a few seconds, drop `--no-serve` and try again.
+
+## Five likely problems
+
+1. **`error: PTP needs UDP ports 319 and 320 ...`** (Linux): the `setcap`
+   line, repeated after the install.
+   [Linux: permission for PTP's ports](TROUBLESHOOTING.md#linux-permission-for-ptps-ports)
+2. **`discover` finds nothing, or `receive` says no stream was found.**
+   [Nothing is found](TROUBLESHOOTING.md#nothing-is-found)
+3. **The status line says `PTP unlocked` or `PTP no master`.**
+   [PTP does not lock](TROUBLESHOOTING.md#ptp-does-not-lock)
+4. **The stream plays, then stops after about a minute.** The firewall is
+   dropping IGMP.
+   [A stream starts, then stops after about a minute](TROUBLESHOOTING.md#a-stream-starts-then-stops-after-about-a-minute)
+5. **The Dante device plays your tone crackling.** Turn on the switch's
+   AES67 or pro-AV profile.
+   [Crunchy or stuttering audio](TROUBLESHOOTING.md#crunchy-or-stuttering-audio-at-a-dante-device-playing-our-stream)
+
+## Reporting a problem
+
+Say which section of this page or of TROUBLESHOOTING.md you tried, then
+open an issue with the bug report form at
+<https://github.com/TheChaseFiore/paradiso/issues/new/choose>. It asks for
+the version, the system, the network, the command and its closing lines.
+Replace addresses, host names and clock identities you want to keep
+private before you paste. If you tried this page, say whether it worked:
+it has not yet been tried by anyone but its author.
