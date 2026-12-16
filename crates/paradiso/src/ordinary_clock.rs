@@ -360,6 +360,14 @@ pub struct ClockConfig {
     /// two clocks that share an identity and start in the same nanosecond
     /// still number apart. 0 by default.
     pub sequence_seed: u64,
+    /// minorVersionPTP written in every message this clock sends: 0 (IEEE
+    /// 1588-2008, the default) or 1 (IEEE 1588-2019, header octet 1 then
+    /// 0x12). Not yet tried against hardware: a 2008-era device should
+    /// ignore these four bits (reserved in its edition), but one that
+    /// reads the whole octet as the version would drop every message.
+    /// Only the low four bits are used. Messages received are accepted
+    /// whatever their minor version, as long as versionPTP is 2.
+    pub ptp_minor_version: u8,
 }
 
 impl ClockConfig {
@@ -488,6 +496,7 @@ impl ClockConfig {
             priority2: LAST_RESORT_PRIORITY,
             utc_offset_valid,
             sequence_seed: 0,
+            ptp_minor_version: 0,
         }
     }
 
@@ -507,6 +516,7 @@ impl ClockConfig {
             priority2,
             utc_offset_valid: false,
             sequence_seed: 0,
+            ptp_minor_version: 0,
         }
     }
 
@@ -521,6 +531,7 @@ impl ClockConfig {
             priority2: LAST_RESORT_PRIORITY,
             utc_offset_valid: false,
             sequence_seed: 0,
+            ptp_minor_version: 0,
         }
     }
 
@@ -635,6 +646,10 @@ pub struct ClockStatus {
     /// A host shows it while the role is [`Role::Listening`], so that
     /// "no master" is not said of a network that has a lesser one.
     pub lesser_heard: Option<Announce>,
+    /// minorVersionPTP of the master followed, from its last Announce: 0
+    /// for IEEE 1588-2008, 1 for 1588-2019. `None` when not following, or
+    /// until a newly followed master's first Announce after it is followed.
+    pub master_minor_version: Option<u8>,
 }
 
 impl ClockStatus {
@@ -736,6 +751,17 @@ fn announce_hash(buf: &[u8]) -> u64 {
         .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
             (hash ^ byte as u64).wrapping_mul(0x0100_0000_01b3)
         })
+}
+
+/// A message as [`ptp::write`] gives it (minorVersionPTP 0), with
+/// minorVersionPTP `minor` instead: the high four bits of header octet 1,
+/// which `ptp::write` leaves 0 and `ptp::parse` does not read
+/// (IEEE 1588-2019 13.3.2.4 and 13.3.2.5; reserved in 1588-2008).
+fn with_minor_version(mut bytes: Vec<u8>, minor: u8) -> Vec<u8> {
+    if let Some(octet) = bytes.get_mut(1) {
+        *octet = (minor & 0x0f) << 4 | (*octet & 0x0f);
+    }
+    bytes
 }
 
 /// `model` with its PTP time `by_ns` later at every local time.
@@ -882,6 +908,13 @@ impl OrdinaryClock {
         }
     }
 
+    /// [`ptp::write`], with this clock's minorVersionPTP
+    /// ([`ClockConfig::ptp_minor_version`]).
+    fn write(&self, header: &Header, message: &Message) -> Option<Vec<u8>> {
+        ptp::write(header, message)
+            .map(|bytes| with_minor_version(bytes, self.config.ptp_minor_version))
+    }
+
     /// Feeds one message from either port, with its arrival time. Returns
     /// anything to send in reply.
     pub fn handle_message(&mut self, buf: &[u8], rx_local_ns: i64) -> Vec<Transmit> {
@@ -933,7 +966,7 @@ impl OrdinaryClock {
                     receive_ns: self.own_time.ptp_ns(rx_local_ns),
                     requesting: header.source,
                 };
-                if let Some(bytes) = ptp::write(&reply, &message) {
+                if let Some(bytes) = self.write(&reply, &message) {
                     out.push(Transmit {
                         port: Port::General,
                         bytes,
@@ -1212,7 +1245,7 @@ impl OrdinaryClock {
         if let Some((bytes, sequence)) = self.follower.poll_delay_req(now_ns) {
             out.push(Transmit {
                 port: Port::Event,
-                bytes,
+                bytes: with_minor_version(bytes, self.config.ptp_minor_version),
                 report: Some(Sent::DelayReq(sequence)),
             });
         }
@@ -1231,7 +1264,7 @@ impl OrdinaryClock {
                 self.announce_sequence,
                 ANNOUNCE_LOG_INTERVAL,
             );
-            if let Some(bytes) = ptp::write(&header, &Message::Announce(self.own_announce())) {
+            if let Some(bytes) = self.write(&header, &Message::Announce(self.own_announce())) {
                 if self.announced.len() >= ANNOUNCES_REMEMBERED {
                     self.announced.pop_front();
                 }
@@ -1256,7 +1289,7 @@ impl OrdinaryClock {
                 self.sync_sequence,
                 SYNC_LOG_INTERVAL,
             );
-            if let Some(bytes) = ptp::write(&header, &Message::Sync { origin_ns: 0 }) {
+            if let Some(bytes) = self.write(&header, &Message::Sync { origin_ns: 0 }) {
                 out.push(Transmit {
                     port: Port::Event,
                     bytes,
@@ -1282,7 +1315,7 @@ impl OrdinaryClock {
                 let message = Message::FollowUp {
                     precise_origin_ns: self.own_time.ptp_ns(tx_local_ns),
                 };
-                ptp::write(&header, &message)
+                self.write(&header, &message)
                     .map(|bytes| Transmit {
                         port: Port::General,
                         bytes,
@@ -1323,6 +1356,10 @@ impl OrdinaryClock {
             stale_discarded: 0,
             no_sync: self.no_sync,
             lesser_heard: self.lesser_heard.map(|(announce, _)| announce),
+            master_minor_version: match self.role {
+                Role::Follower => self.follower.master_minor_version(),
+                _ => None,
+            },
             not_serving: if self.clash {
                 Some(NotServing::IdentityClash)
             } else if !self.config.master_capable {
@@ -1399,6 +1436,8 @@ mod tests {
         /// Clocks whose Syncs and Follow_Ups reach no one; their other
         /// messages go as usual.
         no_sync: Vec<usize>,
+        /// Every message delivered, as sent.
+        sent: Vec<Vec<u8>>,
     }
 
     impl Network {
@@ -1417,6 +1456,7 @@ mod tests {
                 together: false,
                 blocked: Vec::new(),
                 no_sync: Vec::new(),
+                sent: Vec::new(),
             }
         }
 
@@ -1452,6 +1492,7 @@ mod tests {
                 {
                     continue;
                 }
+                self.sent.push(transmit.bytes.clone());
                 if let Some(report) = transmit.report {
                     for follow in self.clocks[from].sent(report, self.now) {
                         queue.push((from, follow));
@@ -3582,10 +3623,108 @@ mod tests {
             );
         }
     }
+
+    /// minorVersionPTP: what is written, and what is accepted.
+    mod minor_version {
+        use super::*;
+
+        const S: i64 = 1_000_000_000;
+
+        /// A master (priority1 100) and a follow-only clock, writing
+        /// minorVersionPTP `master_minor` and `follower_minor`.
+        fn pair(master_minor: u8, follower_minor: u8) -> Network {
+            let mut master = config(1, true, 100);
+            master.ptp_minor_version = master_minor;
+            let mut follower = config(2, false, 128);
+            follower.ptp_minor_version = follower_minor;
+            Network::new(vec![
+                OrdinaryClock::new(master, ClockModel::fixed(0, 1_000 * S)),
+                OrdinaryClock::new(follower, ClockModel::fixed(0, 0)),
+            ])
+        }
+
+        #[test]
+        fn every_message_sent_carries_the_minor_version_configured() {
+            // Octet 1: minorVersionPTP in the high four bits, versionPTP
+            // (2) in the low four.
+            for (minor, octet) in [(0, 0x02), (1, 0x12)] {
+                let mut network = pair(minor, minor);
+                network.run(10.0);
+                assert_eq!(network.role(1), Role::Follower);
+                assert!(network.clocks[1].status().locked(), "minor {minor}");
+                let types: std::collections::BTreeSet<u8> =
+                    network.sent.iter().map(|bytes| bytes[0] & 0x0f).collect();
+                assert_eq!(
+                    types,
+                    [
+                        ptp::SYNC,
+                        ptp::DELAY_REQ,
+                        ptp::FOLLOW_UP,
+                        ptp::DELAY_RESP,
+                        ptp::ANNOUNCE
+                    ]
+                    .into(),
+                );
+                for bytes in &network.sent {
+                    assert_eq!(bytes[1], octet, "type {:#x}", bytes[0] & 0x0f);
+                }
+            }
+        }
+
+        #[test]
+        fn the_default_is_ieee_1588_2008() {
+            let identity = identity(1);
+            for config in [
+                ClockConfig::last_resort(0, identity, false),
+                ClockConfig::preferred(0, identity, 100, 128),
+                ClockConfig::follow_only(0, identity),
+            ] {
+                assert_eq!(config.ptp_minor_version, 0);
+            }
+        }
+
+        #[test]
+        fn clocks_of_either_minor_version_follow_each_other() {
+            for (master, follower) in [(1, 0), (0, 1)] {
+                let mut network = pair(master, follower);
+                network.run(10.0);
+                let status = network.clocks[1].status();
+                assert_eq!(status.role, Role::Follower);
+                assert!(status.locked(), "master {master}, follower {follower}");
+                assert_eq!(status.master_minor_version, Some(master));
+            }
+        }
+
+        #[test]
+        fn any_minor_version_of_ptp_2_is_accepted_and_other_versions_are_not() {
+            // As a first master heard is followed on its first Announce.
+            for (octet, followed) in [
+                (0x02, true),
+                (0x12, true),
+                (0x22, true),
+                (0xf2, true),
+                (0x01, false),
+                (0x11, false),
+                (0x03, false),
+                (0x13, false),
+            ] {
+                let mut clock = OrdinaryClock::new(config(2, false, 128), ClockModel::fixed(0, 0));
+                let mut bytes = foreign_announce(9, 100, 1);
+                bytes[1] = octet;
+                clock.handle_message(&bytes, S);
+                let status = clock.status();
+                assert_eq!(
+                    status.role == Role::Follower,
+                    followed,
+                    "octet 1 = {octet:#04x}"
+                );
+                let minor = followed.then_some(octet >> 4);
+                assert_eq!(status.master_minor_version, minor, "{octet:#04x}");
+            }
+        }
+    }
 }
 
-/// Clocks whose machines sleep: the local clock of a sleeping clock stops
-/// while the others' run on, as on a real network.
 #[cfg(test)]
 mod sleep_tests {
     use super::*;

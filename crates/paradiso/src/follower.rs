@@ -647,6 +647,10 @@ pub struct Follower {
     domain: u8,
     identity: PortIdentity,
     master: Option<Master>,
+    /// minorVersionPTP (the high four bits of header octet 1) of the last
+    /// Announce of the master followed, and that master. Shown only; no
+    /// rule reads it.
+    master_minor: Option<(PortIdentity, u8)>,
     /// Better clocks heard but not yet qualified to be followed.
     foreign: Vec<Foreign>,
     /// The grandmaster of a master dropped at its receipt time-out, until
@@ -722,6 +726,7 @@ impl Follower {
             domain,
             identity,
             master: None,
+            master_minor: None,
             foreign: Vec::new(),
             lost: None,
             candidate: None,
@@ -771,6 +776,10 @@ impl Follower {
         }
         if let Message::Announce(announce) = message {
             self.handle_announce(&header, announce, rx_local_ns);
+            if self.master.as_ref().map(|m| m.port) == Some(header.source) {
+                // `parse` read octet 1's low four bits as versionPTP 2.
+                self.master_minor = Some((header.source, buf[1] >> 4));
+            }
             return;
         }
         if self.candidate.as_ref().map(|c| c.0.port) == Some(header.source) {
@@ -1723,6 +1732,14 @@ impl Follower {
             && self.samples.len() >= LOCK_SAMPLES
             && self.agreed_at.is_some()
             && self.delay_ns.is_some()
+    }
+
+    /// minorVersionPTP of the master followed (0 for IEEE 1588-2008, 1 for
+    /// 1588-2019), from its last Announce; `None` with no master, or until
+    /// a new master's first Announce after it is followed.
+    pub(crate) fn master_minor_version(&self) -> Option<u8> {
+        let (port, minor) = self.master_minor?;
+        (self.master.as_ref()?.port == port).then_some(minor)
     }
 
     pub fn status(&self) -> Status {

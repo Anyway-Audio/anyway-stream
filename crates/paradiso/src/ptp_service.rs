@@ -185,6 +185,11 @@ pub struct PtpConfig {
     /// kept by a time service (on Linux with glibc and on macOS, the
     /// kernel's NTP state); never for a time given here.
     pub own_time: Option<ClockModel>,
+    /// minorVersionPTP to write in every message sent: 0 (IEEE 1588-2008,
+    /// the default) or 1 (IEEE 1588-2019). 1 is not yet tried against
+    /// hardware; see [`ClockConfig::ptp_minor_version`]. Messages of PTP
+    /// version 2 are accepted whatever their minor version either way.
+    pub ptp_minor_version: u8,
 }
 
 impl PtpConfig {
@@ -195,6 +200,7 @@ impl PtpConfig {
             serve: Serve::Never,
             identity: None,
             own_time: None,
+            ptp_minor_version: 0,
         }
     }
 
@@ -271,6 +277,10 @@ impl Plan {
                 clock
             }
             _ => ClockConfig::follow_only(config.domain, identity),
+        };
+        let clock = ClockConfig {
+            ptp_minor_version: config.ptp_minor_version,
+            ..clock
         };
         Plan {
             clock,
@@ -1445,6 +1455,29 @@ mod tests {
             clock: ClockIdentity([byte; 8]),
             port: 1,
         }
+    }
+
+    #[test]
+    fn the_minor_version_asked_reaches_the_clock() {
+        for config in [
+            PtpConfig::follow(0),
+            PtpConfig::serve_if_alone(0),
+            PtpConfig::prefer(0, 100),
+        ] {
+            // IEEE 1588-2008 unless asked.
+            assert_eq!(config.ptp_minor_version, 0);
+            for link in [LinkKind::Wired, LinkKind::Wireless] {
+                let plan = Plan::new(&config, link, port_identity(3), true);
+                assert_eq!(plan.clock.ptp_minor_version, 0);
+                let mut asked = config;
+                asked.ptp_minor_version = 1;
+                let plan = Plan::new(&asked, link, port_identity(3), true);
+                assert_eq!(plan.clock.ptp_minor_version, 1, "{config:?} {link:?}");
+            }
+        }
+        // The older start, from `PtpOptions`, has no such setting.
+        let legacy = Plan::legacy(&PtpOptions::follow(0), port_identity(3));
+        assert_eq!(legacy.clock.ptp_minor_version, 0);
     }
 
     #[test]
