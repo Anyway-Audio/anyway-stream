@@ -581,6 +581,28 @@ mod tests {
     }
 
     #[test]
+    fn any_minor_version_of_version_two_is_read() {
+        // Octet 1 holds minorVersionPTP in its high four bits (reserved
+        // in IEEE 1588-2008, 1 in 1588-2019): any value reads as version 2.
+        let bytes = write(&header(SYNC), &Message::Sync { origin_ns: 0 }).unwrap();
+        assert_eq!(bytes[1], 0x02);
+        for minor in 0..16u8 {
+            let mut with_minor = bytes.clone();
+            with_minor[1] = minor << 4 | 2;
+            assert_eq!(parse(&with_minor), parse(&bytes), "minor {minor}");
+        }
+        // Another versionPTP is not, whatever the minor.
+        for octet in [0x01, 0x11, 0x03, 0x13, 0x00] {
+            let mut other = bytes.clone();
+            other[1] = octet;
+            assert_eq!(
+                parse(&other),
+                Err(PtpError::UnsupportedVersion(octet & 0x0f))
+            );
+        }
+    }
+
+    #[test]
     fn unknown_types_parse_as_other() {
         let mut bytes = write(&header(SYNC), &Message::Sync { origin_ns: 0 }).unwrap();
         bytes[0] = 0x0c; // signalling

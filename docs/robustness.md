@@ -51,7 +51,7 @@ allocator), and is stated per message in `paradiso-dns`'s README for DNS.
 | PTP records kept | 64 s after the last Announce | forgotten | four of the profile's longest intervals |
 | PTP clocks waited for before serving | 16 | the one heard fewest times goes | as foreign masters |
 | PTP masters barred for sending no Sync | 16, remembered 10 min after a bar ends; 10 s, doubling on a repeat, at most 60 s | the bar ending (or ended) soonest gives way | rarely more than one |
-| Follow_Ups withheld for a slow Sync send | 3 in a row (`MAX_WITHHELD_IN_A_ROW`) | the next is stamped if its send took at most 1 ms (`FORCED_LATE_SEND_NS`), never beyond; counted in `follow_ups_withheld_beyond_run` | followers say `NoSync` after 8 intervals with none |
+| Late Sync stamps said | one `PtpEvent::LateSyncStamps` per 10 s at most | the ones between are counted into the next; `ClockStatus::late_sync_stamps` counts every one | a loaded machine would otherwise say it 8 times a second |
 | PTP signs of an identity twin | 2 (`CLASH_EVIDENCE`) | oldest dropped | only "two within 4 s" is asked |
 | PTP Sync samples, delays, gaps | 256 (and 16 s), 16, 4 | oldest dropped | the fit's window |
 | PTP events kept | 64 | oldest dropped, gap shown in the sequence | readers poll often |
@@ -205,28 +205,22 @@ at the Announce receipt time-out exactly as before (6 s at 1 s); one
 back from an outage sends its Sync soon after its first Announce and is
 kept.
 
-A serving Paradiso withholds the Follow_Up of a Sync whose send took
-over 200 µs (its departure would be off by up to half of that). A
-loaded machine withholding every one would make its followers say
-`NoSync`; so after three in a row are withheld, the next is stamped if
-its send took at most 1 ms (its departure at most 500 µs off). A slower
-send is never stamped: a missing pair is better than a wrong stamp.
-Why 1 ms: the follower's fit leaves out a point past twice its scatter
-only while such points are under a quarter of its window, and forced
-stamps can be a quarter, so it may keep them all and move by a quarter
-of their error, at most 125 µs, under AES67's shortest link offset
-(1 ms). With sends of 200 µs to 1 ms followers measure at least one Sync
-in four intervals, half their time-out of 8 (at least 2 s): a margin of
-4 intervals (500 ms at 8 a second, at least 1.5 s where the 2 s floor
-applies), then an Announce and a window more. That margin holds only
-while the fourth send takes 1 ms or less. In plain words: if every send
-takes over 1 ms, no Follow_Up is stamped at all; followers report no
-Sync from this clock after 8 intervals (at least 2 s) and, where another
-qualified master is known, leave it and bar it (10 s, up to 60 s). A
-standard two-step follower drops a Sync without its Follow_Up; what
-Dante devices do with one is not verified. `ClockStatus::follow_ups_withheld`
-counts each withheld; `follow_ups_withheld_beyond_run` those after a
-run of three, each one more interval with no Sync measured from it.
+A serving Paradiso sends the Follow_Up of every two-step Sync, as IEEE
+1588-2019 7.3.8.3 requires of a Sync flagged two-step, stamped with the
+middle of its send call. A send that took over 200 µs
+(`ordinary_clock::LATE_SEND_NS`) gives a stamp that may be off by up to
+half of it; it is sent all the same, and counted
+(`ClockStatus::late_sync_stamps`) and said (`PtpEvent::LateSyncStamps`,
+at most every 10 s), so a host sees it. A Paradiso follower takes such a
+time like any other: once locked, one beyond the lock's bound (1 ms, or
+wider where the scatter is wider) does not pull the time given, and
+counts towards withdrawing the lock (as for any outlier); before
+locking, it enters the fit unless 50 ms or more off. These rules are
+unchanged. Before, such a Follow_Up was withheld (up to three in a row,
+then one stamped if its send took at most 1 ms, never if slower): the
+two-step flag had already promised it, standard followers discarded the
+Sync, and a machine whose every send took over 1 ms left its followers
+saying `NoSync`.
 
-The numbers (8 intervals; 10 s to 60 s; 10 minutes; three) are for the
+The numbers (8 intervals; 10 s to 60 s; 10 minutes) are for the
 owner to confirm (release gate P-B-21).
