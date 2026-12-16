@@ -83,8 +83,13 @@
 //! between the paths and the delivering time above of the new stream (a
 //! packet of the restart that the slower leg loses, while the faster is
 //! held for the slower still delivering the old stream). A second fault
-//! while the merger settles on the new stream (a stray, or a loss) can
-//! make that longer, by as far as the stray carried the stream; then
+//! while the merger settles on the new stream makes that longer: a loss
+//! or a stall on a leg, by as long as it lasts; a stray of the new stream
+//! ahead of it, followed while no leg delivers (never within the
+//! delivering time after a followed restart), by the stray's lead less
+//! the ring, however long that lead: the true packets further behind it
+//! than the ring are stale until the stream reaches the stray's place,
+//! where a single-leg receiver would start again after 50 too late. Then
 //! steady state holds again. Either way it never goes back: a packet of
 //! the old stream, after the restart was followed, is counted and
 //! dropped ([`MergeCounts::old_stream`]), and none is handed on twice.
@@ -3158,6 +3163,12 @@ mod tests {
     const X_WARM: i64 = 3;
     const X_DEPTH: i64 = 4;
     const X_TAIL: i64 = 3;
+    /// Steps after the search where the sender restarts: the new stream
+    /// runs on past the settling time, under the strict rule again; by
+    /// default past a short fault's, and in the long search also past a
+    /// stray's 20 packets ahead.
+    const X_RESTART_TAIL: i64 = 12;
+    const X_LONG_TAIL: i64 = 25;
     /// Where the sender restarts, in worlds where it does.
     const X_RESTART: i64 = 5;
     /// The time a leg counts as delivering, in this world (in the merger,
@@ -3239,6 +3250,8 @@ mod tests {
         relay: bool,
         /// The sender restarts, under its SSRC, at packet [`X_RESTART`].
         restart: bool,
+        /// Steps after the search.
+        tail: i64,
     }
 
     /// Streams: the sender's, its restart, another SSRC, a stray under
@@ -3331,7 +3344,8 @@ mod tests {
     }
 
     const X_IDS: usize = 32;
-    const X_LOG: usize = 16;
+    const X_LOG: usize = 48;
+    const X_FAULTS: usize = 8;
 
     /// The checker. It knows the truth and sees only the merger's answers.
     #[derive(Clone)]
@@ -3352,13 +3366,12 @@ mod tests {
         fate: [u8; X_IDS],
         others: i64,
         strays: u32,
-        /// A stray moved the stream (the residual: see `principle`).
-        stray_followed: bool,
         /// The first leg's packets not yet sent, from this one.
         stalled: Option<i64>,
-        /// The first second fault after the sender's restart (a stray, a
-        /// stall), when, and how far it may carry the stream (packets).
-        fault: Option<(i64, i64)>,
+        /// Faults besides the sender's restart (a stray, a stall): from
+        /// when, and until when they may keep the stream away.
+        faults: [(i64, i64); X_FAULTS],
+        nfaults: usize,
         /// When the new stream was first handed on.
         new_at: Option<i64>,
         /// A copy met the one handed on with other bytes.
@@ -3379,9 +3392,9 @@ mod tests {
                 fate: [0; X_IDS],
                 others: 0,
                 strays: 0,
-                stray_followed: false,
                 stalled: None,
-                fault: None,
+                faults: [(0, 0); X_FAULTS],
+                nfaults: 0,
                 new_at: None,
                 differed: false,
                 stopped: false,
@@ -3459,9 +3472,6 @@ mod tests {
                 if s == Sid::Old && self.new_at.is_some_and(|t| at - t <= X_WINDOW) {
                     return Err(format!("back to the old stream: {}", what()));
                 }
-                if elsewhere && (lie || s == Sid::Stray) && self.other_down(leg, at) {
-                    self.stray_followed = true;
-                }
                 // Never twice.
                 if done {
                     return Err(format!("handed on twice: {}", what()));
@@ -3499,19 +3509,6 @@ mod tests {
             Ok(())
         }
 
-        /// The principle, at the end of a path: every true packet of the
-        /// sender's that a single-leg receiver on either leg accepted was
-        /// handed on. Exempt, as ruled: a packet of the restarted stream
-        /// within the path differential (or the window, if longer) of the
-        /// restart, further by the distance a second fault (a stray or a
-        /// stall) within that time carried the stream; a packet of the old
-        /// stream every copy of which came once the restart was followed,
-        /// the other leg truly delivering the new one or within the
-        /// window, or any after such a second fault; any path in which a
-        /// stray under the stream's SSRC was followed while the other leg
-        /// was truly down (as a single-leg receiver on its leg follows
-        /// it). Never twice and never back to the old stream within the
-        /// window, without exemption.
         /// The path differential in this path: the largest difference
         /// between two arrivals of one true packet.
         fn differential(&self) -> i64 {
@@ -3540,32 +3537,45 @@ mod tests {
             }
         }
 
-        /// The other leg than `leg` brought nothing within the window.
-        fn other_down(&self, leg: usize, at: i64) -> bool {
-            let o = 1 - leg;
-            let n = self.logged[o];
-            n == 0 || at - self.log[o][n - 1].2 > X_WINDOW
+        fn fault(&mut self, from: i64, to: i64) {
+            self.faults[self.nfaults] = (from, to);
+            self.nfaults += 1;
         }
 
-        /// How far, in packets, a second fault within the settling time
-        /// after the sender's restart may carry the stream (0: none).
-        fn second_fault(&self, settle: i64) -> i64 {
+        /// Until when, after the sender's restart, packets may be lost:
+        /// the settling time (the path differential, or the window if
+        /// longer); with a second fault (a stray, a stall, an outage)
+        /// during it, that time again after the fault ends; and whether
+        /// there was such a fault.
+        fn settled(&self, settle: i64) -> (i64, bool) {
             let restart = X_RESTART * XP;
-            let within = |t: i64| t >= restart && t - restart <= settle;
             let (from, to) = self.w.outage;
-            let outage = from < to && (from..to).any(|k| within(k * XP));
-            let ring = X_RING / XF as i64;
-            match self.fault {
-                Some((t, k)) if within(t) => k,
-                _ if self.w.restart && outage => ring,
-                _ => 0,
+            let outage = (from < to).then_some((from * XP, to * XP + XP / 2));
+            let mut end = restart + settle;
+            let mut faulted = false;
+            for (s, e) in self.faults[..self.nfaults].iter().copied().chain(outage) {
+                if s <= restart + settle && e >= restart {
+                    end = end.max(e + settle);
+                    faulted = true;
+                }
             }
+            (end, faulted)
         }
 
+        /// The principle, at the end of a path: every true packet of the
+        /// sender's that a single-leg receiver on either leg accepted was
+        /// handed on. Exempt, as ruled, only around a sender's restart: a
+        /// packet of the new stream sent within the settling time (the
+        /// path differential, or the window if longer) of the restart;
+        /// with a second fault during it (a stray, a stall, an outage),
+        /// one sent within that time after the fault ends, a stray ahead
+        /// of the stream ending where the stream reaches it; a packet of
+        /// the old stream held while the other leg delivered the new one
+        /// or within the window after it was followed, or, with a second
+        /// fault, offered between the restart and that end. Never twice
+        /// and never back to the old stream within the window, without
+        /// exemption; and without a restart, no exemption at all.
         fn principle(&self) -> Result<(), String> {
-            if self.stray_followed {
-                return Ok(());
-            }
             // A receiver takes only what it was given: if every true packet
             // offered was handed on, there is nothing to ask it.
             let missing = (0..2).any(|leg| {
@@ -3584,19 +3594,20 @@ mod tests {
                     if !taken || lie || self.out[x as usize] {
                         continue;
                     }
-                    // The restart bound: a packet of the new stream within
-                    // the path differential or the window of the restart;
-                    // with a second fault while settling, further by as
-                    // far as that fault carried the stream.
-                    let new = self.w.sid(id) == Sid::New;
+                    // The restart bound: a packet of the new stream sent
+                    // within the settling time of the restart; with a
+                    // second fault during it, within the settling time
+                    // after that fault ends.
                     let settle = self.differential().max(X_WINDOW);
-                    let fault = self.second_fault(settle);
-                    let bound = (x - X_RESTART) * XP <= settle + fault * XP;
-                    let early = self.fate[x as usize] == 1;
-                    // An old packet, after a second fault while settling,
-                    // is dropped as ruled.
-                    let old = self.w.sid(id) == Sid::Old && (early || fault > 0);
-                    if !(new && bound || old) {
+                    let (end, faulted) = self.settled(settle);
+                    let new = self.w.sid(id) == Sid::New && x * XP <= end;
+                    // An old packet held while the other leg delivered the
+                    // new stream, or (with a second fault) offered within
+                    // that time after the restart.
+                    let old = self.w.sid(id) == Sid::Old
+                        && (self.fate[x as usize] == 1
+                            || faulted && (X_RESTART * XP..=end).contains(&at));
+                    if !(new || old) {
                         return Err(format!(
                             "worse than one leg: {id:?} from leg {leg} at {at}, \
                              which a receiver on that leg alone took, never handed on"
@@ -3617,6 +3628,9 @@ mod tests {
             }
             let at = i * XP + XP / 2;
             let from = self.stalled.take().unwrap_or(i);
+            if from < i {
+                self.fault(from * XP, at);
+            }
             for k in from..=i {
                 if !(self.w.outage.0..self.w.outage.1).contains(&k) {
                     self.offer(m, self.w.first, Id::Stream(k), false, at)?;
@@ -3632,10 +3646,10 @@ mod tests {
             if act.stray() {
                 self.strays += 1;
             }
-            if self.w.restart && at >= X_RESTART * XP && (act.stray() || stall) {
-                let ring = X_RING / XF as i64;
-                let k = if let Act::LieAhead(k) = act { k } else { ring };
-                self.fault.get_or_insert((at, k));
+            if act.stray() {
+                // A stray ahead of the stream carries it that far.
+                let k = if let Act::LieAhead(k) = act { k } else { 0 };
+                self.fault(at, at + k * XP);
             }
             match act {
                 Act::Nothing => {}
@@ -3699,7 +3713,7 @@ mod tests {
     fn x_search(m: &Merger, j: &Judge, i: i64, path: &mut Vec<(Act, bool)>, found: &mut Found) {
         if i == X_WARM + X_DEPTH {
             let (mut m, mut j) = (m.clone(), j.clone());
-            for t in i..i + X_TAIL {
+            for t in i..i + j.w.tail {
                 if let Err(e) = j.step(&mut m, t, Act::Nothing, false) {
                     return found.add(j.w, path, e);
                 }
@@ -3730,7 +3744,7 @@ mod tests {
         }
     }
 
-    fn x_worlds() -> Vec<World> {
+    fn x_worlds(restart_tail: i64) -> Vec<World> {
         let mut worlds = Vec::new();
         for first in [0, 1] {
             for liar in [false, true] {
@@ -3754,6 +3768,7 @@ mod tests {
                                     outage,
                                     relay,
                                     restart,
+                                    tail: if restart { restart_tail } else { X_TAIL },
                                 });
                             }
                         }
@@ -3784,8 +3799,19 @@ mod tests {
     /// depth (see above for what is judged).
     #[test]
     fn exhaustive_search_keeps_the_guarantees() {
+        x_search_all(X_RESTART_TAIL);
+    }
+
+    /// As above, with the new stream running on past a stray's lead.
+    #[test]
+    #[ignore = "long: run with --include-ignored"]
+    fn exhaustive_search_keeps_the_guarantees_long() {
+        x_search_all(X_LONG_TAIL);
+    }
+
+    fn x_search_all(restart_tail: i64) {
         let mut found = Found::default();
-        for w in x_worlds() {
+        for w in x_worlds(restart_tail) {
             x_explore(w, &mut found);
         }
         let mut broken: Vec<_> = found.shortest.into_iter().collect();
