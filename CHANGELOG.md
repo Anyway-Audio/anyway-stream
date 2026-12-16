@@ -25,6 +25,27 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   is fixed when it is made (37 KiB for two legs at Class A, 205 KiB at
   Class C with 125 µs packets) and it allocates nothing per packet. Tested
   by unit tests only, with no network.
+- `paradiso`: the PTP follower counts a foreign master's Announces by
+  `sequenceId`, so one Announce heard twice (by two paths, or replayed)
+  does not qualify it. Two Announces naming the same grandmaster are
+  now told apart by fewer `stepsRemoved`, then the lower sender port
+  identity (IEEE 1588-2019 9.3.4, simplified); before, the master
+  already followed was kept. The first master heard is still followed
+  on its first Announce.
+- `paradiso`: PTP messages whose majorSdoId (the high four bits of the first
+  octet, once transportSpecific) is not 0 are dropped on receipt, as are
+  Announce, Sync, Follow_Up and Delay_Resp marked as from an alternate
+  master. Neither is used for election or following. Hardware that sends 0
+  there, as the devices tried so far do, is unaffected.
+- `paradiso`: the PTP follower spaces its Delay_Req messages at random, each
+  wait drawn evenly from 0 to twice the interval in force, so the mean
+  is that interval (IEEE 1588-2019 9.5.11.2) and followers do not ask in
+  step. The interval itself, the 125 ms floor on it, and the retry after
+  1 s while no path delay is held are as before. A request is held back
+  (up to 100 ms) while the last one's answer is awaited.
+- `paradiso`: a Delay_Resp sent by unicast (the reply to a follower that asked
+  by unicast) now has the unicast flag set in its header, as IEEE 1588
+  asks of a unicast message. Replies to the group are as before.
 - `paradiso` send: a stream is no longer sent to the multicast control
   blocks 224.0.0.0/24 and 224.0.1.0/24 (ST 2110-10 clause 6.5): opening a
   send session with such a destination is refused, with an error that says
