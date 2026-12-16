@@ -22,6 +22,15 @@ any release may break the API, and each break is marked **Breaking**.
   that the plug-in is built and installed from a clone of the repository,
   with the commands; the "no stream to receive or send" error gives an
   example.
+- `net::link_kind` on macOS: a phone tether no longer reads `Wired`. An
+  iPhone on a cable with Personal Hotspot on, and the second interface it
+  brings, read `Wired` (2026-12-15), so a clock of last resort would have
+  served time there. `Wired` now also needs the system to list the
+  interface as an Ethernet hardware port, and no sign of a tether (the
+  expensive or constrained flag, a port named for an iPhone or iPad);
+  anything else is `Unknown`, a port with no name and a Thunderbolt
+  port itself among them. The library links the SystemConfiguration
+  and CoreFoundation frameworks on macOS for this.
 
 ### Tested on hardware (Unreleased)
 
