@@ -702,8 +702,10 @@ fn identity_for(
 /// `on_link_only` ([`PtpConfig::on_link_only`]), also: from an address on
 /// one of the subnets of the addresses that interface holds now (read
 /// again at most once a second), or a link-local one (169.254/16), as a
-/// device with no DHCP server takes. Each check is skipped where the
-/// system does not say what it needs.
+/// device with no DHCP server takes; while the interface holds no address,
+/// only a link-local one. The interface check is skipped where the system
+/// does not say the interface, the on-link one where it does not say the
+/// source.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Arrivals {
     index: Option<u32>,
@@ -751,7 +753,9 @@ impl Arrivals {
             _ => true,
         };
         let on_link = match addressing.source {
-            Some(source) if self.on_link_only && !self.subnets.is_empty() => {
+            // With no address on the interface (as during DHCP), only
+            // link-local sources.
+            Some(source) if self.on_link_only && self.index.is_some() => {
                 let source = *source.ip();
                 source.is_link_local()
                     || self.subnets.iter().any(|&(address, mask)| {
@@ -1479,6 +1483,14 @@ mod tests {
         assert!(strict.admit(from(169, 254, 10, 20), Some(3)));
         assert!(!strict.admit(from(198, 51, 100, 200), Some(3)));
         assert!(!strict.admit(from(203, 0, 113, 1), Some(3)));
+        // While the interface holds no address (as during DHCP): only
+        // link-local sources.
+        let bare = Arrivals {
+            subnets: Vec::new(),
+            ..strict.clone()
+        };
+        assert!(bare.admit(from(169, 254, 10, 20), Some(3)));
+        assert!(!bare.admit(from(192, 0, 2, 9), Some(3)));
 
         // Loopback, as the tests run: its index, and 127/8 when opted in.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
