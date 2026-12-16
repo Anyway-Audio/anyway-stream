@@ -779,7 +779,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "paradiso"
-version = "0.1.0-alpha.5"
+version = "0.1.0-beta.1"
 dependencies = [
  "if-addrs",
  "libc",
@@ -791,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "paradiso-audio"
-version = "0.1.0-alpha.5"
+version = "0.1.0-beta.1"
 dependencies = [
  "cpal",
  "paradiso",
@@ -799,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "paradiso-bench"
-version = "0.1.0-alpha.5"
+version = "0.1.0-beta.1"
 dependencies = [
  "clap",
  "ctrlc",
@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "paradiso-card"
-version = "0.1.0-alpha.4"
+version = "0.1.0-alpha.5"
 dependencies = [
  "libc",
  "paradiso-card-layout",
@@ -819,7 +819,7 @@ dependencies = [
 
 [[package]]
 name = "paradiso-card-bridge"
-version = "0.1.0-alpha.5"
+version = "0.1.0-beta.1"
 dependencies = [
  "libc",
  "paradiso",
@@ -828,11 +828,11 @@ dependencies = [
 
 [[package]]
 name = "paradiso-card-layout"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 
 [[package]]
 name = "paradiso-cli"
-version = "0.1.0-alpha.5"
+version = "0.1.0-beta.1"
 dependencies = [
  "clap",
  "ctrlc",
@@ -847,7 +847,7 @@ dependencies = [
 
 [[package]]
 name = "paradiso-dns"
-version = "0.1.0-alpha.3"
+version = "0.1.0-beta.1"
 dependencies = [
  "if-addrs",
  "libc",
@@ -856,7 +856,7 @@ dependencies = [
 
 [[package]]
 name = "paradiso-proto"
-version = "0.1.0-alpha.4"
+version = "0.1.0-beta.1"
 dependencies = [
  "paradiso-dns",
 ]

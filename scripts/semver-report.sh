@@ -78,9 +78,12 @@ check() { # $1 = crate, rest = arguments for cargo semver-checks
     echo "semver-report: $crate: no breaking change found"
   elif grep -q 'semver requires new major version' "$out"; then
     # The baseline's version, from the tool's line "Parsing NAME vX.Y.Z
-    # (baseline, ...)". UNVERIFIED until CI has run it: if the line is not
+    # (baseline)". In CI the tool colours its lines, so the colour codes
+    # are taken out first (seen on the first beta's pull request, where
+    # the line was not found and the break blocked). If the line is not
     # found, a frozen crate's break blocks (see blocks).
-    baseline=$(sed -n 's/^ *Parsing [^ ]* v\([^ ]*\) (baseline.*/\1/p' "$out" | head -n 1)
+    baseline=$(sed 's/\x1b\[[0-9;]*m//g' "$out" |
+      sed -n 's/^ *Parsing [^ ]* v\([^ ]*\) (baseline.*/\1/p' | head -n 1)
     broken+=("$crate")
     if blocks "$crate" "$baseline"; then
       blocked+=("$crate")

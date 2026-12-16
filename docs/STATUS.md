@@ -3,7 +3,7 @@
 Kept by the project manager session (the Linux laptop). Every session
 working on any of the three repositories reads this first and says here,
 through a pull request, what it has in flight. Last updated 2026-12-15
-(at main 41b7288).
+(at main c08b8a9).
 
 ## Who owns what
 
@@ -35,14 +35,20 @@ through a pull request, what it has in flight. Last updated 2026-12-15
 
 ## In flight
 
-What git shows at `41b7288` (main after pull request #35), with the open
-pull requests and issues. The repository was recreated; its pull
-requests are numbered from #1 again, and the numbers #38 to #46 in older
-notes are those of the repository before.
+What git shows at `c08b8a9` (main after pull request #51, the candidate
+for `0.1.0-beta.1`). There are no open pull requests at the candidate.
+The repository was recreated; its pull requests are numbered from #1
+again, and the numbers #38 to #46 in older notes are those of the
+repository before.
+
+Merged since `41b7288` (by branch name): #40 `resume-lock`, #41
+`docs-beta-gates`, #42 `beta-api-gates`, #43 `card-missing-since-claim`,
+#44 `card-first-steps`, #45 `jitter-hint-scope`, #46 `local-timebase`,
+#47 `mdns-mac-hand-checks`, #48 `first-hour-guide`, #49 `beta-fixes`,
+#50 `mac-tether-link-kind` and #51 `mac-stable-clock-id`.
 
 | Repository | Branch or pull request | What | State |
 |---|---|---|---|
-| Paradiso | #40 | PTP lock rule and Sync/Follow_Up pairing | open |
 | Paradiso | issue #25 | Windows support (tracking) | open; planned, not yet supported |
 | Paradiso | issue #26 | card bridge: the first pass after a clock relock is slow with many sends | open |
 | Paradiso | `linux-card` (local worktree) | `paradiso card` on Linux | not on the remote; 2 commits (the pure parts) |
@@ -54,11 +60,8 @@ Published: `0.1.0-alpha.5` (`paradiso`, `paradiso-audio`,
 0.1.0-alpha.3, `paradiso-proto` 0.1.0-alpha.4 and `paradiso-card`
 0.1.0-alpha.4. Tags `paradiso-dns-v0.1.0-alpha.3`,
 `paradiso-proto-v0.1.0-alpha.4`, `paradiso-card-v0.1.0-alpha.4`,
-`v0.1.0-alpha.5`.
-
-Merged this week: receive reporting fixes (#39), the installer put-back
-(#35), send recovery after sleep or an adapter's return (#34), card
-bridge recovery (#37), and PTP handover (#32).
+`v0.1.0-alpha.5`. `0.1.0-beta.1` is prepared on the branch
+`release-beta1` (with `paradiso-proto` and `paradiso-dns` at 0.1.0-beta.1 too), not yet published or tagged.
 
 ## The sound cards' own track
 

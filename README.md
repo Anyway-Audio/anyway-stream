@@ -8,13 +8,15 @@ The name: Dante wrote the *Inferno* first. This is the other end of the poem.
 Licensed under the [Mozilla Public License 2.0](LICENSE) (releases up to
 `0.1.0-alpha.2` were MIT or Apache-2.0); see "Licence" at the end.
 
-On crates.io as alpha releases while it is tested against hardware; expect
-the interfaces to change. The library: `paradiso = "0.1.0-alpha.5"`
-(with `paradiso-audio` 0.1.0-alpha.5, `paradiso-proto` 0.1.0-alpha.4 and
-`paradiso-dns` 0.1.0-alpha.3). What changed, crate by crate:
+On crates.io as beta 1 while it is tested against hardware: `paradiso-proto`
+and `paradiso-dns` are frozen, while `paradiso` and `paradiso-audio` may
+still change before the 1.0 release candidate (see
+[docs/stability.md](docs/stability.md)); the sound cards stay alpha. The
+library: `paradiso = "0.1.0-beta.1"` (with `paradiso-audio` 0.1.0-beta.1,
+`paradiso-proto` 0.1.0-beta.1 and `paradiso-dns` 0.1.0-beta.1). What changed, crate by crate:
 [CHANGELOG.md](CHANGELOG.md).
 
-The command: `cargo install paradiso-cli@0.1.0-alpha.5`, or build it from
+The command: `cargo install paradiso-cli@0.1.0-beta.1`, or build it from
 this repository with `cargo build --release -p paradiso-cli` (the program
 is `target/release/paradiso`). The first `cargo install` takes minutes: it
 downloads the crates and the crates.io index. The compile itself takes
@@ -39,8 +41,8 @@ then, for example, `paradiso card --send "Mac Out@1-2"`. More in
 
 | | The library (`paradiso`, `paradiso-audio`, `paradiso-proto`, `paradiso-dns`) | The command (`paradiso`) | The sound card |
 |---|---|---|---|
-| Linux | In alpha. Run on real hardware on one machine, an x86-64 laptop with a USB network adapter, kernel 7.3, PipeWire 1.6: on Fedora 44 for the checks of 2026-12-12, on Fedora 45 from 2026-12-13 (the 8-hour receive included). CI: the container image `fedora:latest`, on x86-64. | In alpha, as the library. | The PipeWire card (`send --card`, `receive --card`, build feature `pipewire`): on its own track, first version, tried on that one machine. |
-| macOS | In alpha. Run on real hardware on one Mac: macOS 27.2.1, Apple silicon. Intel Macs never run. CI: GitHub's macOS runner. | In alpha, as the library. | The Core Audio card (`paradiso card`, plug-in in `macos-driver/`): on its own track, single-user Macs only for now. |
+| Linux | In beta 1. Run on real hardware on one machine, an x86-64 laptop with a USB network adapter, kernel 7.3, PipeWire 1.6: on Fedora 44 for the checks of 2026-12-12, on Fedora 45 from 2026-12-13 (the 8-hour receive included). CI: the container image `fedora:latest`, on x86-64. A Raspberry Pi 5 (Debian 13, aarch64, kernel 6.18) has received a hardware sender's stream for ten minutes and a Paradiso stream for five with nothing lost (receive only so far). | In beta 1, as the library. | The PipeWire card (`send --card`, `receive --card`, build feature `pipewire`): on its own track, first version, tried on that one machine. |
+| macOS | In beta 1. Run on real hardware on one Mac, on macOS 27.2.1 and 27.3, Apple silicon. Intel Macs never run. CI: GitHub's macOS runner. | In beta 1, as the library. | The Core Audio card (`paradiso card`, plug-in in `macos-driver/`): on its own track, single-user Macs only for now. |
 | Windows | Planned, not yet supported. CI builds, lints and unit-tests it; it has never run on a real Windows machine (#25). | Planned, not yet supported. Builds in CI; never run. | Planned, not started. |
 
 Other Linux distributions: the code builds there in principle, but none has
@@ -60,7 +62,7 @@ the command: they stay alpha, and change on their own schedule. How to
 build and use them is unchanged: [macos-driver/docs/sound-card.md](macos-driver/docs/sound-card.md)
 and [docs/linux-sound-card.md](docs/linux-sound-card.md).
 
-**Versions.** The path is alpha.N now, then `0.1.0-beta.1`, then release
+**Versions.** The path was alpha.N, now `0.1.0-beta.1`, then release
 candidates, then 1.0. 1.0 needs ST 2110-30, ST 2022-7 and Windows support;
 none of the three is built yet. What is frozen at beta 1:
 [docs/stability.md](docs/stability.md).
@@ -78,6 +80,25 @@ reports go through the issue forms; security reports privately (see
 [SECURITY.md](SECURITY.md)).
 
 ## Changes
+
+What changed in 0.1.0-beta.1 (`paradiso-proto` and `paradiso-dns` are
+released with it, as 0.1.0-beta.1; crate by crate in
+[CHANGELOG.md](CHANGELOG.md)):
+
+- Breaking, `paradiso-proto` (since 0.1.0-alpha.4): 16 public types are
+  `#[non_exhaustive]` (`Encoding`, `Message`, `RtpError`, `RtpPacket`,
+  `RtspError`, `Response`, `SapError`, `SapPacket`, `Limit`, `LeftOut`,
+  `Origin`, `Connection`, `Attribute`, `Media`, `Sdp`, `RefClock`): a
+  `match` on an enum needs a wildcard arm, and a struct is no longer
+  built by literal outside the crate. `missing_docs` is denied.
+- Breaking, `paradiso-dns` (since 0.1.0-alpha.3): 4 public types are
+  `#[non_exhaustive]` (`SocketPlan`, `Received`, `DnsError`,
+  `RecordData`), with the same consequences. `missing_docs` is denied.
+- Both crates are frozen from this release: a further break needs a new
+  minor version ([docs/stability.md](docs/stability.md)).
+- `paradiso`, `paradiso-audio` and the `paradiso` command: the changes
+  since 0.1.0-alpha.5 are listed under "Changes" in
+  [CHANGELOG.md](CHANGELOG.md).
 
 What changed in 0.1.0-alpha.4, for a user of the library:
 
@@ -980,6 +1001,11 @@ promise.
   3,600,034 packets, 0 lost, 0 late, transit worst 3.38 ms.
 - Linux and Mac, one hour each way with every sample compared:
   172,801,968 and 172,802,496 frames, all exact.
+- 2026-12-16, the candidate for 0.1.0-beta.1, an x86-64 laptop with a USB
+  network adapter, a hardware sender: our cable pulled, the sender's cable
+  pulled, the sender power-cycled and a 71 s suspend all recovered with no
+  restart of the command and 0 packets lost, playing again 1.3 to 1.6 s
+  after the sender's new description.
 - Without real-time scheduling: NOT MEASURED.
 - PTP jitter while a stream flows: 1 to 3 µs on the Linux laptop, a median
   of 19 µs on the Mac. On the Linux laptop's USB adapter with nothing else

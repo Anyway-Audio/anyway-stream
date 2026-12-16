@@ -8,7 +8,7 @@ exclude = ["macos-driver"]
 [workspace.package]
 edition = "2021"
 license = "MPL-2.0"
-version = "0.1.0-alpha.5"
+version = "0.1.0-beta.1"
 rust-version = "1.88"
 repository = "https://github.com/TheChaseFiore/paradiso"
 keywords = ["aes67", "audio", "aoip", "ptp", "rtp"]
