@@ -1,10 +1,42 @@
 # Changelog
 
 What a user of each crate will notice, release by release. The README's
-"Changes" section has the long form, item by item. Versions are alphas:
-any release may break the API, and each break is marked **Breaking**.
+"Changes" section has the long form, item by item. Versions before
+0.1.0-beta.1 are alphas: any release may break the API, and each break is
+marked **Breaking**. From beta 1 see "What beta means" below.
 
 ## Unreleased
+
+Nothing yet.
+
+## `paradiso` 0.1.0-beta.1 and the crates released with it (2026-12-16)
+
+What beta means. The wire behaviour and the `paradiso` command are what
+testers can rely on. `paradiso-proto` and `paradiso-dns` are frozen under
+semver's pre-release rules; `paradiso` and `paradiso-audio` are not
+frozen until the 1.0 release candidate (see
+[docs/stability.md](docs/stability.md)). The sound cards stay alpha, on
+their own track. Windows is planned and not yet supported.
+
+Released at 0.1.0-beta.1: `paradiso`, `paradiso-audio`,
+`paradiso-card-bridge` and `paradiso-cli`. `paradiso-dns` and
+`paradiso-proto` are unchanged.
+
+### Known issues
+
+- On a status line, while no packets arrive, the margin figure is
+  meaningless, and one packet may be counted reordered when a stream
+  returns.
+- A new description of a stream heard while that stream is stopped is not
+  used until the stream's packets return, which can add a second or two of
+  silence after a sender restarts.
+- Idle PTP jitter on one tested USB network adapter on Linux reads about
+  200 µs with no audio flowing (3 µs with audio flowing; 0.5 µs on a
+  Raspberry Pi 5's built-in port): the cause is not established.
+- An Android phone's USB tether probably reads `wired` on macOS (not
+  verified).
+
+### Changes
 
 - PTP follower: after the master's time steps by less than 50 ms, the lock
   is withdrawn after one window of 8 Syncs that all lie beyond the bound on
@@ -61,7 +93,7 @@ any release may break the API, and each break is marked **Breaking**.
   `PtpService::identity_is_for_this_run_only` (new) says so; the command
   prints it once.
 
-### Tested on hardware (Unreleased)
+### Tested on hardware
 
 On 2026-12-15, state machine kinds only:
 
@@ -75,7 +107,7 @@ On 2026-12-15, state machine kinds only:
   it accepted Paradiso as master; Paradiso followed it; handover and
   master loss as documented. Protocol only, not accuracy.
 
-### Fixed on `main`, not yet confirmed on hardware
+### Fixed, not yet confirmed on hardware
 
 - On Linux the local clock (`net::local_now_ns`, `net::LOCAL_CLOCK`) is
   now `CLOCK_MONOTONIC_RAW`, which an NTP daemon neither steps nor slews;

@@ -24,7 +24,7 @@ name = "in_memory"
 required-features = ["test-support"]
 
 [dependencies]
-paradiso = { path = "../paradiso", version = "=0.1.0-alpha.5" }
+paradiso = { path = "../paradiso", version = "=0.1.0-beta.1" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

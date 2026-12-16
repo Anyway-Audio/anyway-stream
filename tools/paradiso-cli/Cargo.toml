@@ -15,17 +15,17 @@ name = "paradiso"
 path = "src/main.rs"
 
 [dependencies]
-paradiso = { path = "../../crates/paradiso", version = "=0.1.0-alpha.5" }
+paradiso = { path = "../../crates/paradiso", version = "=0.1.0-beta.1" }
 clap = { version = "4", features = ["derive"] }
 ctrlc = "3"
 toml = "0.8"
 serde = { version = "1", features = ["derive"] }
-paradiso-card-bridge = { path = "../../crates/paradiso-card-bridge", version = "=0.1.0-alpha.5" }
-paradiso-audio = { path = "../../crates/paradiso-audio", version = "=0.1.0-alpha.5" }
+paradiso-card-bridge = { path = "../../crates/paradiso-card-bridge", version = "=0.1.0-beta.1" }
+paradiso-audio = { path = "../../crates/paradiso-audio", version = "=0.1.0-beta.1" }
 
 [dev-dependencies]
 # Constructors of the bridge's values, for the tests of `paradiso card`.
-paradiso-card-bridge = { path = "../../crates/paradiso-card-bridge", version = "=0.1.0-alpha.5", features = ["test-support"] }
+paradiso-card-bridge = { path = "../../crates/paradiso-card-bridge", version = "=0.1.0-beta.1", features = ["test-support"] }
 
 [features]
 # Sound cards in PipeWire that run at the network's rate: one programs
