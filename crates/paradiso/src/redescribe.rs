@@ -81,8 +81,12 @@ type Offered = (Option<IpAddr>, Vec<Ipv4Addr>);
 /// for sources) never makes the queue grow, and one that does takes them
 /// every 50 ms. A later one is dropped while one waits; announcements
 /// repeat, and the one waiting is acted on first.
-fn offer_sources(to: &mpsc::SyncSender<Offered>, from: Option<IpAddr>, sources: Vec<Ipv4Addr>) {
-    let _ = to.try_send((from, sources));
+fn offer_sources(
+    to: &mpsc::SyncSender<Offered>,
+    from: Option<IpAddr>,
+    sources: Vec<Ipv4Addr>,
+) -> bool {
+    to.try_send((from, sources)).is_ok()
 }
 
 /// The sources the include filter in the description `text` allows for
@@ -177,6 +181,11 @@ impl DescriptionWatch {
                             // The announcement as heard when the stream
                             // was started is not news.
                             let mut last = Some(stream.to_sdp());
+                            // The announcement whose sources were last
+                            // taken by the session: apart from `last`, so
+                            // one dropped for a full queue is offered
+                            // again at its next repeat.
+                            let mut offered = last.clone();
                             while !stop.load(Ordering::Relaxed) {
                                 membership.poll(&socket, net::local_now_ns());
                                 let (length, from) = match socket.recv_from(&mut buf) {
@@ -198,14 +207,21 @@ impl DescriptionWatch {
                                     continue;
                                 };
                                 let news = last.as_deref() != Some(text.as_str());
-                                if news || wanted.swap(false, Ordering::Relaxed) {
+                                let asked = !news && wanted.swap(false, Ordering::Relaxed);
+                                if news || asked || offered.as_deref() != Some(text.as_str()) {
                                     if let Some(sources) = described
                                         .as_ref()
                                         .ok()
                                         .and_then(|found| include_sources_in(&text, found))
                                     {
-                                        offer_sources(&give_sources, Some(from), sources);
+                                        if offer_sources(&give_sources, Some(from), sources) {
+                                            offered = Some(text.clone());
+                                        }
+                                    } else {
+                                        offered = Some(text.clone());
                                     }
+                                }
+                                if news || asked {
                                     last = Some(text);
                                     if give.send((Some(from), described)).is_err() {
                                         return;
@@ -244,7 +260,7 @@ impl DescriptionWatch {
                                         if let Some(sources) =
                                             sdp.include_sources(found.destination)
                                         {
-                                            offer_sources(&give_sources, None, sources);
+                                            let _ = offer_sources(&give_sources, None, sources);
                                         }
                                         Ok(found)
                                     });
@@ -382,7 +398,18 @@ mod tests {
             };
             offer_sources(&to, None, sources);
         }
+        // A refused offer says so, so that the caller offers it again.
+        assert!(!offer_sources(
+            &to,
+            None,
+            vec![Ipv4Addr::new(198, 51, 100, 2)]
+        ));
         assert_eq!(taken.try_recv(), Ok((None, first)));
+        assert!(offer_sources(
+            &to,
+            None,
+            vec![Ipv4Addr::new(198, 51, 100, 2)]
+        ));
         assert!(taken.try_recv().is_err(), "one at most is kept");
     }
 
