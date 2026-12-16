@@ -35,7 +35,7 @@ use paradiso::ordinary_clock::{ClockStatus, NotServing, PtpEvent, Role};
 use paradiso::playout::LinkOffset;
 use paradiso::proto::dns;
 use paradiso::proto::ptp::ClockIdentity;
-use paradiso::proto::sdp::{RefClock, Sdp, StreamInfo};
+use paradiso::proto::sdp::{LeftOut, Limit, RefClock, Sdp, StreamInfo};
 use paradiso::proto::text::shown;
 use paradiso::ptp_service::{PtpConfig, PtpOptions, PtpService};
 use paradiso::receive_session::{
@@ -689,7 +689,7 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
     );
     if browser.left_out() > 0 {
         eprintln!(
-            "{} stream(s) left out: over the limit (marked !), not offered.",
+            "{} stream(s) left out (marked !): over a limit, or protected (SRTP), not offered.",
             browser.left_out()
         );
     }
@@ -763,6 +763,33 @@ fn discovery_line(event: &StreamEvent) -> String {
     }
 }
 
+/// Why a stream left out is not received: what was said of it, and for a
+/// protected one that it is refused, not played.
+fn left_out_refusal(left_out: &LeftOut) -> String {
+    if left_out.limit == Limit::Protected {
+        format!(
+            "the stream {left_out}; refusing to receive it: its audio is encrypted and would \
+             play as noise"
+        )
+    } else {
+        format!("the stream {left_out}")
+    }
+}
+
+/// The first stream a description (an `--sdp` file, an RTSP answer) offers
+/// to be received. One that is protected or over a limit is refused, with
+/// the reason, rather than said to hold no stream.
+fn description_stream(sdp: &str) -> Result<StreamInfo> {
+    let sdp = Sdp::parse(sdp)?;
+    if let Some(stream) = sdp.streams().into_iter().next() {
+        return Ok(stream);
+    }
+    match sdp.left_out().first() {
+        Some(left_out) => Err(left_out_refusal(left_out).into()),
+        None => Err("the description holds no L16 or L24 audio stream".into()),
+    }
+}
+
 fn find_stream(
     interface: Ipv4Addr,
     text: &str,
@@ -786,7 +813,7 @@ fn find_stream(
         }
     }
     if let Some(left_out) = browser.left_out_named(text) {
-        return Err(format!("the stream {left_out}").into());
+        return Err(left_out_refusal(left_out).into());
     }
     let heard: Vec<String> = browser
         .heard()
@@ -1268,13 +1295,7 @@ fn receive(
     hold_delay: bool,
     card: Option<(String, u32)>,
 ) -> Result<()> {
-    let first_stream = |sdp: &str| -> Result<StreamInfo> {
-        Ok(Sdp::parse(sdp)?
-            .streams()
-            .into_iter()
-            .next()
-            .ok_or("the description holds no L16 or L24 audio stream")?)
-    };
+    let first_stream = |sdp: &str| description_stream(sdp);
     // Where its description came from is where it is read again, should
     // the sender restart on a new media clock offset.
     let (stream, described) = match source {
@@ -2372,6 +2393,24 @@ mod tests {
         }
         assert!(discovery_line(&events[3]).contains(r"\u{d}\u{a}fake\u{202e}x"));
 
+        // A protected stream is said, and marked, not dropped.
+        let protected = sdp.replace("RTP/AVP", "RTP/SAVP");
+        let left_out = Sdp::parse(&protected).unwrap().left_out().remove(0);
+        let line = discovery_line(&StreamEvent::LeftOut {
+            left_out,
+            from,
+            via: Via::Sap,
+            key: SessionKey::Sap {
+                origin: from,
+                session_id: 1,
+            },
+        });
+        assert!(line.starts_with("! \"Mix\\u{1b}[2J"), "{line}");
+        assert!(
+            line.ends_with("left out: protected (SRTP): this build cannot read it  from 192.0.2.1"),
+            "{line}"
+        );
+
         // A stream over a limit is said, not dropped.
         let big = sdp.replace("L24/48000/2", "L24/384000/64");
         let left_out = Sdp::parse(&big).unwrap().left_out().remove(0);
@@ -3016,5 +3055,57 @@ mod tests {
             }) => assert!(!stream_clock && !hold_delay),
             _ => panic!("not parsed as receive"),
         }
+    }
+
+    const PROTECTED_SDP: &str = "v=0\r\no=- 3 1 IN IP4 127.0.0.1\r\ns=Secret\r\n\
+        c=IN IP4 239.69.0.9/32\r\nt=0 0\r\nm=audio 5004 RTP/SAVP 97\r\n\
+        a=rtpmap:97 L24/48000/2\r\na=ptime:1\r\n";
+
+    #[test]
+    fn a_protected_description_is_refused_with_the_reason() {
+        let said = description_stream(PROTECTED_SDP).unwrap_err().to_string();
+        assert!(said.contains("protected (SRTP)"), "{said}");
+        assert!(said.contains("refusing to receive"), "{said}");
+        let crypto = PROTECTED_SDP.replace("RTP/SAVP", "RTP/AVP")
+            + "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:AAAA\r\n";
+        assert!(description_stream(&crypto)
+            .unwrap_err()
+            .to_string()
+            .contains("protected (SRTP)"));
+        let plain = PROTECTED_SDP.replace("RTP/SAVP", "RTP/AVP");
+        assert_eq!(description_stream(&plain).unwrap().name, "Secret");
+        let none = "v=0\r\no=- 3 1 IN IP4 127.0.0.1\r\ns=x\r\nt=0 0\r\n";
+        assert!(description_stream(none)
+            .unwrap_err()
+            .to_string()
+            .contains("no L16"));
+    }
+
+    /// `receive --sdp` on a protected description stops before it starts a
+    /// clock, a socket or a sound device (loopback; nothing is opened, and
+    /// it returns at once).
+    #[test]
+    fn receiving_a_protected_description_file_opens_nothing_and_fails() {
+        let dir = std::env::temp_dir().join(format!("paradiso-protected-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("secret.sdp");
+        std::fs::write(&file, PROTECTED_SDP).unwrap();
+        let started = std::time::Instant::now();
+        let result = receive(
+            Ipv4Addr::LOCALHOST,
+            PtpOptions::follow(0),
+            StreamSource::SdpFile(file),
+            None,
+            Some(1),
+            None,
+            Output::None,
+            false,
+            false,
+            None,
+        );
+        std::fs::remove_dir_all(&dir).ok();
+        let said = result.unwrap_err().to_string();
+        assert!(said.contains("protected (SRTP)"), "{said}");
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

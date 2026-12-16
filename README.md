@@ -97,7 +97,9 @@ devices, other makers' AES67 devices, IGMP-snooping or PTP-aware
 switches, boundary clocks, 96 kHz and up, other Linux distributions and
 macOS versions, Intel Macs, Windows machines), a report helps more than
 anything: [docs/HELP-WANTED.md](docs/HELP-WANTED.md) says what to run and
-what to send. When something does not work:
+what to send. Paradiso cannot play encrypted (SRTP) streams: one is
+marked `!` in `discover` and refused by `receive`, not played as noise.
+When something does not work:
 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md). Bugs and hardware
 reports go through the issue forms; security reports privately (see
 [SECURITY.md](SECURITY.md)).

@@ -7,6 +7,21 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ## Unreleased
 
+### Fixes
+
+- A protected (encrypted) stream is no longer taken for plain audio.
+  A media line naming a profile other than `RTP/AVP` (`RTP/SAVP`,
+  `RTP/SAVPF`, ...), or a description carrying an `a=crypto` (RFC 4568)
+  or `a=key-mgmt` (RFC 4567) line, was read as an ordinary stream, and
+  `receive` would have played its encrypted payloads as full-scale
+  noise. Such a stream is now not offered: `paradiso-proto`'s
+  `Sdp::streams` leaves it out and `Sdp::left_out` lists it, with the
+  new `Limit::Protected` (`Limit` is `#[non_exhaustive]`); `discover`
+  prints it marked `!` ("protected (SRTP): this build cannot read it"),
+  and `receive` (by name, `--sdp` or `--rtsp`) refuses it with that
+  reason. A description with plain and protected streams still offers
+  the plain ones. Paradiso cannot play SRTP.
+
 ### Changes
 
 - `paradiso`: the PTP follower counts a foreign master's Announces by
