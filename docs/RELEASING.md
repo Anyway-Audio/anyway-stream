@@ -133,18 +133,21 @@ One tag per release, on the commit published, pushed to the remote:
 Tags so far (`git tag -l`): `paradiso-dns-v0.1.0-alpha.1` (lightweight),
 `paradiso-dns-v0.1.0-alpha.2`, `v0.1.0-alpha.4` (both annotated), then
 `paradiso-dns-v0.1.0-alpha.3`, `paradiso-proto-v0.1.0-alpha.4`,
-`paradiso-card-v0.1.0-alpha.4` and `v0.1.0-alpha.5` (annotated). The
-releases before 0.1.0-alpha.4 were made before the repository was
-recreated and have no tag here. New tags are annotated.
+`paradiso-card-v0.1.0-alpha.4` and `v0.1.0-alpha.5` (annotated), then
+on 2026-12-16 `v0.1.0-beta.1`, `paradiso-dns-v0.1.0-beta.1`,
+`paradiso-proto-v0.1.0-beta.1`, `paradiso-card-v0.1.0-alpha.5` and
+`paradiso-card-layout-v0.1.0-alpha.4` (annotated). The releases before
+0.1.0-alpha.4 were made before the repository was recreated and have no
+tag here. New tags are annotated.
 
 A pushed tag never moves and is never deleted: crates.io keeps what was
 published, and the tag is the record of where it came from. A mistake is
 fixed by a new version and a new tag.
 
-What enforces it, read from the repository's rulesets on 2026-12-14
+What enforces it, read from the repository's rulesets on 2026-12-16
 (`gh api repos/TheChaseFiore/paradiso/rulesets`): the tag ruleset
 "release tags: no move, no deletion" is active, has no bypass actors,
 and forbids deletion, update and non-fast-forward of tags matching
-`refs/tags/v*` only. **`paradiso-dns-v*` tags are not covered**: they
-are kept in place by practice alone, until the ruleset also includes
-`refs/tags/*-v*` (a settings change for the maintainer).
+`refs/tags/v*` and `refs/tags/*-v*`, so the per-crate tags
+(`paradiso-dns-v*` and the others) are covered as well as the
+workspace's.

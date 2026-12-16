@@ -1681,11 +1681,7 @@ fn receive(
                             );
                         }
                     }
-                    let margin = match player.stats.take_margin_ms() {
-                        Some(ms) if ms < 0.0 => format!("{ms:+.1} ms (audio arrived late)"),
-                        Some(ms) => format!("{ms:+.1} ms"),
-                        None => "n/a".to_string(),
-                    };
+                    let margin = margin_text(player.stats.take_margin_ms(), packets_now);
                     let offset = match player.stats.offset() {
                         None => "offset learning the card".to_string(),
                         Some((ms, 0)) => format!("offset {ms:.1} ms"),
@@ -2184,6 +2180,18 @@ impl Holds {
     }
 }
 
+/// The status line's margin: the tightest of the second (`margin_ms`), or
+/// `n/a` in a second in which no packet arrived (`packets`), as transit
+/// is: the margin is measured against the newest packet, so while none
+/// comes it only grows by the time gone, and says nothing about lateness.
+fn margin_text(margin_ms: Option<f64>, packets: u64) -> String {
+    match margin_ms.filter(|_| packets > 0) {
+        Some(ms) if ms < 0.0 => format!("{ms:+.1} ms (audio arrived late)"),
+        Some(ms) => format!("{ms:+.1} ms"),
+        None => "n/a".to_string(),
+    }
+}
+
 /// The line a receive ends with: the packets, the audio they carried
 /// (`packet_ns` each), and apart from it the run's length (`run_frames`
 /// at `rate`: what was played or written, silence included), how much of
@@ -2385,6 +2393,23 @@ mod tests {
             ),
             "{line}"
         );
+    }
+
+    /// During an outage the card keeps playing on and the margin, measured
+    /// against the newest packet, grows by a second each second: in a
+    /// second with no packets it says nothing, and no lateness is read
+    /// into it.
+    #[test]
+    fn the_margin_is_n_a_in_a_second_with_no_packets() {
+        assert_eq!(margin_text(Some(-13_226.1), 0), "n/a");
+        assert_eq!(margin_text(Some(2.5), 0), "n/a");
+        assert_eq!(margin_text(None, 0), "n/a");
+        assert_eq!(margin_text(Some(2.5), 1000), "+2.5 ms");
+        assert_eq!(
+            margin_text(Some(-1.3), 1000),
+            "-1.3 ms (audio arrived late)"
+        );
+        assert_eq!(margin_text(None, 1000), "n/a");
     }
 
     /// A sender that stopped 3 s before the end of a 600 s run: the audio
