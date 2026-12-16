@@ -40,7 +40,8 @@ struct Shared {
     /// silence that was sent is audio, silence left where a packet never
     /// came is not, and a slot last written for an older frame is not
     /// that frame's. So frames a jump skips need no clearing: their slots
-    /// name other frames.
+    /// name other frames. Eight bytes a frame slot (a flag of one byte
+    /// before): 7 bytes more per frame of capacity.
     written: Box<[AtomicU64]>,
     mask: usize,
     channels: usize,
@@ -217,7 +218,9 @@ impl RingWriter {
     /// 1)` stores to the ring's slots, and a few to its head and floor.
     /// Frames skipped are not visited: their slots name older frames (see
     /// [`RingReader::read`]), so a packet far ahead costs what a packet
-    /// in order does.
+    /// in order does. The most a received packet can bring is bounded by
+    /// the receiving thread's buffer (8,953 bytes): 4,470 frames of
+    /// one-channel L16, 8,940 stores, the worst case.
     pub fn put(&mut self, position: u32, samples: &[f32]) {
         let channels = self.shared.channels;
         let capacity = self.shared.capacity();

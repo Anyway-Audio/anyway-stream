@@ -256,6 +256,9 @@ pub struct StreamDescription {
     /// The sources its include-mode source filter allows (none: any): the
     /// group is joined for them and other sources' packets left out.
     pub sources: Vec<Ipv4Addr>,
+    /// How many addresses its source filters named, when more than
+    /// [`MAX_SOURCES`] (they were not gathered): refused at start.
+    too_many_sources: Option<usize>,
 }
 
 impl StreamDescription {
@@ -267,17 +270,28 @@ impl StreamDescription {
             source: DescriptionSource::Fixed,
             media_clock: MediaClockKind::from_stream(stream),
             sources: Vec::new(),
+            too_many_sources: None,
         }
     }
 
     /// What the description `sdp` says of `stream`, read from it: its media
     /// clock ([`MediaClockKind::of`]) and the sources its include filter
     /// allows ([`paradiso_proto::sdp::Sdp::include_sources`]); given once.
+    /// Source filters naming more than [`MAX_SOURCES`] addresses are not
+    /// read (that costs the square of their number), and
+    /// [`ReceiveSession::start_with`] refuses the description.
     pub fn from_sdp(sdp: &paradiso_proto::sdp::Sdp, stream: &StreamInfo) -> StreamDescription {
+        let named = source_filter_addresses(sdp);
+        let too_many_sources = (named > MAX_SOURCES).then_some(named);
         StreamDescription {
             source: DescriptionSource::Fixed,
             media_clock: MediaClockKind::of(sdp, stream),
-            sources: sdp.include_sources(stream.destination).unwrap_or_default(),
+            sources: if too_many_sources.is_some() {
+                Vec::new()
+            } else {
+                sdp.include_sources(stream.destination).unwrap_or_default()
+            },
+            too_many_sources,
         }
     }
 
@@ -296,7 +310,31 @@ impl StreamDescription {
     /// The same, taking packets from these sources only (none: any).
     pub fn sources(mut self, sources: Vec<Ipv4Addr>) -> StreamDescription {
         self.sources = sources;
+        self.too_many_sources = None;
         self
+    }
+}
+
+/// What a session receives, for [`ReceiveSession::start_with`]: the
+/// stream, and the interface it comes in on. One stream on one interface
+/// for now ([`ReceiveTarget::one`]); a stream sent twice over two networks
+/// would be a second leg here, not another constructor.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceiveTarget {
+    /// The interface the stream comes in on.
+    pub interface: Ipv4Addr,
+    /// The stream.
+    pub stream: StreamInfo,
+}
+
+impl ReceiveTarget {
+    /// `stream`, received on `interface`.
+    pub fn one(interface: Ipv4Addr, stream: &StreamInfo) -> ReceiveTarget {
+        ReceiveTarget {
+            interface,
+            stream: stream.clone(),
+        }
     }
 }
 
@@ -407,6 +445,27 @@ pub const MAX_SOURCES: usize = 64;
 /// `sources` as a session keeps them: sorted, each once, so that a
 /// packet's source is found by a binary search; `None` for more than
 /// [`MAX_SOURCES`].
+/// How many addresses the `source-filter` lines of `sdp` name, at session
+/// and media level, counted with any repeats: at least as many as
+/// [`paradiso_proto::sdp::Sdp::include_sources`] would gather, counted in
+/// one pass, so that a list too long is refused before it is gathered.
+pub(crate) fn source_filter_addresses(sdp: &paradiso_proto::sdp::Sdp) -> usize {
+    sdp.attributes
+        .iter()
+        .chain(sdp.media.iter().flat_map(|m| m.attributes.iter()))
+        .filter(|a| a.name == "source-filter")
+        .map(|a| {
+            // Past the mode, network type, address type and destination.
+            a.value
+                .as_deref()
+                .unwrap_or("")
+                .split_whitespace()
+                .count()
+                .saturating_sub(4)
+        })
+        .sum()
+}
+
 fn source_list(mut sources: Vec<Ipv4Addr>) -> Option<Vec<Ipv4Addr>> {
     if sources.len() > MAX_SOURCES {
         return None;
@@ -501,8 +560,10 @@ pub struct ReceiveSession {
     foreign: Arc<AtomicU64>,
     /// See [`ReceiveSession::dropped_descriptions`].
     dropped_descriptions: Arc<AtomicU64>,
-    /// See [`ReceiveSession::refused_source_lists`].
+    /// See [`ReceiveSession::refused_source_lists`]: those the receiving
+    /// thread refused, and those the description's own thread did.
     refused_sources: Arc<AtomicU64>,
+    refused_described: Arc<AtomicU64>,
     /// See [`ReceiveSession::source_warning`].
     source_warning: Arc<Mutex<Option<String>>>,
     /// Whether the receiving thread got real-time scheduling: unknown
@@ -591,8 +652,7 @@ impl ReceiveSession {
         sources: &[Ipv4Addr],
     ) -> io::Result<ReceiveSession> {
         Self::start_with(
-            interface,
-            stream,
+            ReceiveTarget::one(interface, stream),
             ReceiveClock::Ptp(ptp),
             options,
             StreamDescription::of(stream)
@@ -617,8 +677,7 @@ impl ReceiveSession {
         source: DescriptionSource,
     ) -> io::Result<ReceiveSession> {
         Self::start_with(
-            interface,
-            stream,
+            ReceiveTarget::one(interface, stream),
             ReceiveClock::Ptp(ptp),
             options,
             StreamDescription::of(stream).read_again_from(source),
@@ -640,8 +699,7 @@ impl ReceiveSession {
         source: DescriptionSource,
     ) -> io::Result<ReceiveSession> {
         Self::start_with(
-            interface,
-            stream,
+            ReceiveTarget::one(interface, stream),
             ReceiveClock::Host(clock),
             options,
             StreamDescription::of(stream).read_again_from(source),
@@ -671,19 +729,21 @@ impl ReceiveSession {
     /// stream's port is bound on every address of the machine, so the
     /// stream is received if it is sent here all the same.
     pub fn start_with(
-        interface: Ipv4Addr,
-        stream: &StreamInfo,
+        target: ReceiveTarget,
         clock: ReceiveClock,
         options: ReceiveOptions,
         description: StreamDescription,
     ) -> io::Result<ReceiveSession> {
+        let ReceiveTarget { interface, stream } = target;
+        let stream = &stream;
         let StreamDescription {
             source,
             media_clock,
             sources,
+            too_many_sources,
         } = description;
-        let count = sources.len();
-        let Some(sources) = source_list(sources) else {
+        let count = too_many_sources.unwrap_or(sources.len());
+        let Some(sources) = source_list(sources).filter(|_| too_many_sources.is_none()) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("the description names {count} sources; at most {MAX_SOURCES} are taken"),
@@ -952,6 +1012,9 @@ impl ReceiveSession {
             .as_ref()
             .map_or_else(|| Arc::new(AtomicU64::new(0)), |w| w.dropped());
         let refused_sources = Arc::new(AtomicU64::new(0));
+        let refused_described = watch
+            .as_ref()
+            .map_or_else(|| Arc::new(AtomicU64::new(0)), |w| w.refused());
         let thread = {
             let refused_sources = refused_sources.clone();
             let foreign = foreign.clone();
@@ -1052,10 +1115,19 @@ impl ReceiveSession {
                         }
                         false
                     };
+                    let mut told_sender = None;
                     'receiving: while !stop.load(Ordering::Relaxed) {
                         if let Some(reanchoring) = &mut reanchoring {
                             let now = net::local_now_ns();
                             let mut actions = reanchoring.tick(now, &mut noticed);
+                            // Its sender's announcements have their own
+                            // place among those waiting (see `redescribe`).
+                            if let (Some(watch), Some(sender)) = (&watch, reanchoring.sender()) {
+                                if told_sender != Some(sender) {
+                                    watch.vouch(sender);
+                                    told_sender = Some(sender);
+                                }
+                            }
                             while let Some((from, found, kind)) =
                                 watch.as_ref().and_then(|w| w.take())
                             {
@@ -1314,6 +1386,7 @@ impl ReceiveSession {
             foreign,
             dropped_descriptions,
             refused_sources,
+            refused_described,
             source_warning,
             realtime,
             thread: Some(thread),
@@ -1468,19 +1541,22 @@ impl ReceiveSession {
         self.foreign.load(Ordering::Relaxed)
     }
 
-    /// Descriptions read again (SAP or RTSP) that were dropped unread
-    /// because the receiving thread had not yet taken the few before them
-    /// (it takes them at most 50 ms apart). An announcement dropped so is
-    /// taken at its next repeat. Rises only under a flood of changed
+    /// Descriptions read again (SAP or RTSP) that were dropped unread: one
+    /// replaced by a newer one from the same address before the receiving
+    /// thread took it (it takes them at most 50 ms apart), or one from an
+    /// address other than the stream's sender while 4 other addresses'
+    /// wait (taken at its next repeat). The stream's own sender's newest
+    /// always has a place. Rises only under a flood of changed
     /// announcements, or when the receiving thread is held up.
     pub fn dropped_descriptions(&self) -> u64 {
         self.dropped_descriptions.load(Ordering::Relaxed)
     }
 
-    /// Descriptions read again whose source filter named more than
+    /// Descriptions read again whose source filters named more than
     /// [`MAX_SOURCES`] sources: not followed, the sources in use kept.
     pub fn refused_source_lists(&self) -> u64 {
         self.refused_sources.load(Ordering::Relaxed)
+            + self.refused_described.load(Ordering::Relaxed)
     }
 
     /// Why the group was not joined for the sources the description names
@@ -1908,6 +1984,31 @@ mod tests {
         let mut more = most;
         more.push(a);
         assert_eq!(source_list(more), None);
+    }
+
+    #[test]
+    fn a_description_naming_too_many_sources_is_refused_before_they_are_gathered() {
+        let mut stream = wide_stream(2);
+        stream.source = Some(Ipv4Addr::new(198, 51, 100, 7));
+        let many: Vec<String> = (0..=MAX_SOURCES as u32)
+            .map(|n| Ipv4Addr::from(0xC633_6400 + n).to_string())
+            .collect();
+        let text = stream
+            .to_sdp()
+            .replace("198.51.100.7\r\n", &format!("{}\r\n", many.join(" ")));
+        let sdp = paradiso_proto::sdp::Sdp::parse(&text).unwrap();
+        assert_eq!(source_filter_addresses(&sdp), MAX_SOURCES + 1);
+        let described = StreamDescription::from_sdp(&sdp, &stream);
+        assert!(described.sources.is_empty());
+        let refused = ReceiveSession::start_with(
+            ReceiveTarget::one(Ipv4Addr::LOCALHOST, &stream),
+            ReceiveClock::Ptp(None),
+            ReceiveOptions::default(),
+            described,
+        );
+        let error = refused.err().expect("refused");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("65 sources"), "{error}");
     }
 
     #[test]

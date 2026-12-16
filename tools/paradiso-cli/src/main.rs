@@ -40,8 +40,9 @@ use paradiso::proto::sdp::{LeftOut, Limit, RefClock, Sdp, StreamInfo};
 use paradiso::proto::text::shown;
 use paradiso::ptp_service::{PtpConfig, PtpOptions, PtpService};
 use paradiso::receive_session::{
-    Health, ReadCursor, ReceiveClock, ReceiveOptions, ReceiveSession, StreamDescription, Timing,
-    Why, NETWORK_ALLOWANCE_MS, STREAM_ALLOWANCE_MS, STREAM_RECORD_BEHIND_MS,
+    Health, ReadCursor, ReceiveClock, ReceiveOptions, ReceiveSession, ReceiveTarget,
+    StreamDescription, Timing, Why, NETWORK_ALLOWANCE_MS, STREAM_ALLOWANCE_MS,
+    STREAM_RECORD_BEHIND_MS,
 };
 use paradiso::receiver::ReceiverStats;
 use paradiso::redescribe::DescriptionSource;
@@ -1433,8 +1434,7 @@ fn receive(
         .as_ref()
         .is_some_and(|ptp| wait_for_lock(ptp, 15).is_some());
     let session = ReceiveSession::start_with(
-        interface,
-        &stream,
+        ReceiveTarget::one(interface, &stream),
         ReceiveClock::Ptp(ptp.clone()),
         ReceiveOptions {
             stream_clock,

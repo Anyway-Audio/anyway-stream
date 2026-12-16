@@ -1678,6 +1678,13 @@ impl Reanchoring {
     /// [`Reanchoring::described_protected`] (both through
     /// [`Reanchoring::heard_from_sender`]), and a change of the sources the group
     /// is joined for.
+    /// The address the stream's packets are arriving from: the one
+    /// announcements are vouched by ([`Reanchoring::vouched`]); none
+    /// before the first packet.
+    pub(crate) fn sender(&self) -> Option<IpAddr> {
+        self.sender
+    }
+
     pub(crate) fn vouched(&self, from: IpAddr) -> Result<(), Option<IpAddr>> {
         match self.sender {
             Some(sender) if sender == from => Ok(()),
@@ -2424,11 +2431,11 @@ mod tests {
         // The readable one would be followed (the test's control).
         let (text, found) = heard(&readable);
         assert_eq!(
-            sources_offered(&text, &found),
+            sources_offered(&text, &found, &Default::default()),
             Some(vec![Ipv4Addr::new(192, 0, 2, 77)])
         );
         let (text, found) = heard(&secure);
-        assert_eq!(sources_offered(&text, &found), None);
+        assert_eq!(sources_offered(&text, &found, &Default::default()), None);
         let Err(Unreadable::Protected(said)) = found else {
             panic!("{found:?}")
         };

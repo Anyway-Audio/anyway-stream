@@ -14,7 +14,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -26,6 +26,7 @@ use crate::link::Membership;
 use crate::media_clock::MediaClockKind;
 use crate::net;
 use crate::ravenna;
+use crate::receive_session::{source_filter_addresses, MAX_SOURCES};
 
 /// How long a request to a device over RTSP may take.
 const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -114,39 +115,115 @@ fn offer_sources(
     to.try_send((from, sources)).is_ok()
 }
 
-/// Descriptions read again that may wait for the session to take them.
-/// The session takes them every pass of its receive loop (at most 50 ms
-/// apart); one read while this many wait is dropped and counted (see
-/// [`DescriptionWatch::dropped`]), so a flood of announcements costs the
-/// receive thread at most this many a pass.
-pub(crate) const FOUND_QUEUE: usize = 4;
+/// Announcements from addresses other than the stream's own sender that
+/// may wait for the session at once, one from each address (the newest
+/// it sent). One from yet another address while these wait is dropped and
+/// counted; it is offered again at its next repeat.
+pub(crate) const OTHER_SENDERS: usize = 4;
 
-/// What became of a description offered to the session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Given {
-    Taken,
-    /// [`FOUND_QUEUE`] were waiting: dropped, and counted.
-    Dropped,
-    /// The session is gone.
-    Gone,
+/// Descriptions read again waiting for the session: the newest from the
+/// stream's own sender (the address its packets come from, as the session
+/// says with [`DescriptionWatch::vouch`]) or fetched from the device, in a
+/// slot of its own, and the newest from each of at most
+/// [`OTHER_SENDERS`] other addresses. Other addresses can never push the
+/// sender's own out, however many announce; a newer description from an
+/// address replaces the one waiting from it (the older counted dropped).
+/// The session takes at most `1 + OTHER_SENDERS` a pass.
+#[derive(Default)]
+struct Mailbox {
+    /// The address the stream's packets come from, once the session says.
+    vouched: Option<IpAddr>,
+    own: Option<Described>,
+    others: [Option<Described>; OTHER_SENDERS],
 }
 
-/// Offers a description read again to the session without waiting.
-fn give_found(to: &mpsc::SyncSender<Described>, dropped: &AtomicU64, found: Described) -> Given {
-    match to.try_send(found) {
-        Ok(()) => Given::Taken,
-        Err(mpsc::TrySendError::Full(_)) => {
-            dropped.fetch_add(1, Ordering::Relaxed);
-            Given::Dropped
+impl Mailbox {
+    /// Leaves `found` for the session. False when it was dropped: from an
+    /// address not yet waiting, with every slot for other addresses taken.
+    /// Every description dropped or replaced unread is counted in
+    /// `dropped`.
+    fn put(&mut self, found: Described, dropped: &AtomicU64) -> bool {
+        let from = found.0;
+        if from.is_none() || from == self.vouched {
+            if self.own.replace(found).is_some() {
+                dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            return true;
         }
-        Err(mpsc::TrySendError::Disconnected(_)) => Given::Gone,
+        let slot = match self
+            .others
+            .iter()
+            .position(|o| o.as_ref().is_some_and(|o| o.0 == from))
+        {
+            Some(same) => Some(same),
+            None => self.others.iter().position(Option::is_none),
+        };
+        match slot {
+            Some(slot) => {
+                if self.others[slot].replace(found).is_some() {
+                    dropped.fetch_add(1, Ordering::Relaxed);
+                }
+                true
+            }
+            None => {
+                dropped.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    /// The next waiting: the sender's own first.
+    fn take(&mut self) -> Option<Described> {
+        self.own
+            .take()
+            .or_else(|| self.others.iter_mut().find_map(Option::take))
+    }
+
+    /// The stream's packets come from `sender`: one waiting from it moves
+    /// to the sender's own slot (unless a newer one is there).
+    fn vouch(&mut self, sender: IpAddr) {
+        if self.vouched == Some(sender) {
+            return;
+        }
+        self.vouched = Some(sender);
+        if let Some(slot) = self
+            .others
+            .iter()
+            .position(|o| o.as_ref().is_some_and(|o| o.0 == Some(sender)))
+        {
+            let waiting = self.others[slot].take();
+            if self.own.is_none() {
+                self.own = waiting;
+            }
+        }
     }
 }
 
 /// The sources the include filter in the description `text` allows for
-/// the group of `stream`, if it has one.
-fn include_sources_in(text: &str, stream: &StreamInfo) -> Option<Vec<Ipv4Addr>> {
-    Sdp::parse(text).ok()?.include_sources(stream.destination)
+/// the group of `stream`, if it has one. One naming more than
+/// [`MAX_SOURCES`] addresses gives none, counted in `refused`, before
+/// they are gathered.
+fn include_sources_in(
+    text: &str,
+    stream: &StreamInfo,
+    refused: &AtomicU64,
+) -> Option<Vec<Ipv4Addr>> {
+    included_sources(&Sdp::parse(text).ok()?, stream.destination, refused)
+}
+
+/// [`Sdp::include_sources`], refusing (counted in `refused`) a description
+/// whose source filters name more than [`MAX_SOURCES`] addresses, before
+/// they are gathered: gathering costs the square of their number.
+pub(crate) fn included_sources(
+    sdp: &Sdp,
+    group: Ipv4Addr,
+    refused: &AtomicU64,
+) -> Option<Vec<Ipv4Addr>> {
+    if source_filter_addresses(sdp) > MAX_SOURCES {
+        refused.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    sdp.include_sources(group)
 }
 
 /// The sources a description read again offers the session, from its
@@ -157,11 +234,12 @@ fn include_sources_in(text: &str, stream: &StreamInfo) -> Option<Vec<Ipv4Addr>> 
 pub(crate) fn sources_offered(
     text: &str,
     described: &Result<StreamInfo, Unreadable>,
+    refused: &AtomicU64,
 ) -> Option<Vec<Ipv4Addr>> {
     described
         .as_ref()
         .ok()
-        .and_then(|found| include_sources_in(text, found))
+        .and_then(|found| include_sources_in(text, found, refused))
 }
 
 /// The media clock the description `text` gives the stream read from it
@@ -220,9 +298,11 @@ pub(crate) type Described = (
 pub(crate) struct DescriptionWatch {
     asked: Option<Sender<()>>,
     wanted: Arc<AtomicBool>,
-    found: Receiver<Described>,
-    /// Descriptions dropped because [`FOUND_QUEUE`] were waiting.
+    found: Arc<Mutex<Mailbox>>,
+    /// Descriptions dropped or replaced unread (see [`Mailbox`]).
     dropped: Arc<AtomicU64>,
+    /// Descriptions whose source filters named too many addresses.
+    refused: Arc<AtomicU64>,
     /// The sources an include filter allows, from the descriptions read
     /// (see [`DescriptionWatch::take_sources`]).
     sources: Receiver<Offered>,
@@ -242,7 +322,9 @@ impl DescriptionWatch {
         source: &DescriptionSource,
         stream: &StreamInfo,
     ) -> io::Result<DescriptionWatch> {
-        let (give, found) = mpsc::sync_channel(FOUND_QUEUE);
+        let found = Arc::new(Mutex::new(Mailbox::default()));
+        let give = found.clone();
+        let refused = Arc::new(AtomicU64::new(0));
         let (give_sources, sources) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let wanted = Arc::new(AtomicBool::new(false));
@@ -252,6 +334,7 @@ impl DescriptionWatch {
             wanted: wanted.clone(),
             found,
             dropped: dropped.clone(),
+            refused: refused.clone(),
             sources,
             stop: stop.clone(),
             thread: None,
@@ -301,7 +384,9 @@ impl DescriptionWatch {
                                 let news = last.as_deref() != Some(text.as_str());
                                 let asked = !news && wanted.swap(false, Ordering::Relaxed);
                                 if news || asked || offered.as_deref() != Some(text.as_str()) {
-                                    if let Some(sources) = sources_offered(&text, &described) {
+                                    if let Some(sources) =
+                                        sources_offered(&text, &described, &refused)
+                                    {
                                         if offer_sources(&give_sources, Some(from), sources) {
                                             offered = Some(text.clone());
                                         }
@@ -311,12 +396,10 @@ impl DescriptionWatch {
                                 }
                                 if news || asked {
                                     let kind = media_clock_in(&text, &described);
-                                    match give_found(&give, &dropped, (Some(from), described, kind))
-                                    {
-                                        Given::Taken => last = Some(text),
-                                        // Still news at its next repeat.
-                                        Given::Dropped => {}
-                                        Given::Gone => return,
+                                    // One dropped is still news at its
+                                    // next repeat.
+                                    if lock(&give).put((Some(from), described, kind), &dropped) {
+                                        last = Some(text);
                                     }
                                 }
                             }
@@ -352,19 +435,17 @@ impl DescriptionWatch {
                                     .and_then(|sdp| {
                                         let found = read(&sdp, &stream)?;
                                         if let Some(sources) =
-                                            sdp.include_sources(found.destination)
+                                            included_sources(&sdp, found.destination, &refused)
                                         {
                                             let _ = offer_sources(&give_sources, None, sources);
                                         }
                                         kind = MediaClockKind::of(&sdp, &found);
                                         Ok(found)
                                     });
-                                if stop.load(Ordering::Relaxed)
-                                    || give_found(&give, &dropped, (None, described, kind))
-                                        == Given::Gone
-                                {
+                                if stop.load(Ordering::Relaxed) {
                                     return;
                                 }
+                                lock(&give).put((None, described, kind), &dropped);
                             }
                         })?,
                 );
@@ -398,17 +479,35 @@ impl DescriptionWatch {
         self.sources.try_recv().ok()
     }
 
-    /// Descriptions read again and dropped because [`FOUND_QUEUE`] were
-    /// waiting to be taken, since the watch started: a counter shared with
-    /// its thread.
+    /// Descriptions read again and dropped or replaced unread (see
+    /// [`Mailbox`]), since the watch started: a counter shared with its
+    /// thread.
     pub(crate) fn dropped(&self) -> Arc<AtomicU64> {
         self.dropped.clone()
     }
 
+    /// Descriptions read again whose source filters named more than
+    /// [`MAX_SOURCES`] addresses: their sources not offered.
+    pub(crate) fn refused(&self) -> Arc<AtomicU64> {
+        self.refused.clone()
+    }
+
+    /// The stream's packets come from `sender`: its announcements have a
+    /// place of their own from now (see [`Mailbox`]). Waits at most for
+    /// the watch's thread to leave one description.
+    pub(crate) fn vouch(&self, sender: IpAddr) {
+        lock(&self.found).vouch(sender);
+    }
+
     /// A description read since the last call, if one was (or why reading
-    /// one failed). Never waits.
+    /// one failed): the stream's own sender's first. Never waits: while
+    /// the watch's thread is leaving one, nothing, until the next call.
     pub(crate) fn take(&self) -> Option<Described> {
-        self.found.try_recv().ok()
+        match self.found.try_lock() {
+            Ok(mut found) => found.take(),
+            Err(std::sync::TryLockError::Poisoned(found)) => found.into_inner().take(),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 }
 
@@ -420,6 +519,11 @@ impl Drop for DescriptionWatch {
             let _ = thread.join();
         }
     }
+}
+
+/// `mutex`, locked, whether or not a thread panicked holding it.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -498,14 +602,18 @@ mod tests {
     #[test]
     fn the_sources_of_a_description_read_again_are_those_of_its_include_filter() {
         let mut described = stream("Stage", 5004);
-        assert_eq!(include_sources_in(&described.to_sdp(), &described), None);
+        let refused = AtomicU64::new(0);
+        assert_eq!(
+            include_sources_in(&described.to_sdp(), &described, &refused),
+            None
+        );
         let sender = Ipv4Addr::new(198, 51, 100, 7);
         described.source = Some(sender);
         assert_eq!(
-            include_sources_in(&described.to_sdp(), &described),
+            include_sources_in(&described.to_sdp(), &described, &refused),
             Some(vec![sender])
         );
-        assert_eq!(include_sources_in("junk", &described), None);
+        assert_eq!(include_sources_in("junk", &described, &refused), None);
     }
 
     #[test]
@@ -536,19 +644,78 @@ mod tests {
     }
 
     #[test]
-    fn descriptions_waiting_for_the_session_are_bounded_and_the_rest_counted() {
-        let (to, taken) = mpsc::sync_channel(FOUND_QUEUE);
+    fn a_flood_from_other_addresses_never_keeps_the_sender_s_own_out() {
+        let genuine = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let spoofer = |n: u32| IpAddr::V4(Ipv4Addr::from(0xC633_6400 + n));
+        let found = |from: IpAddr, port: u16| -> Described {
+            (Some(from), Ok(stream("S", port)), MediaClockKind::Unstated)
+        };
         let dropped = AtomicU64::new(0);
-        let found = |n: u16| -> Described { (None, Ok(stream("S", n)), MediaClockKind::Unstated) };
-        for n in 0..1000u16 {
-            let given = give_found(&to, &dropped, found(n));
-            assert_eq!(given == Given::Taken, (n as usize) < FOUND_QUEUE, "{n}");
+        let mut mailbox = Mailbox::default();
+        // Before the session has seen a packet, nothing is vouched: a
+        // flood from many addresses fills the other slots, and the genuine
+        // change is dropped (and counted) this once...
+        for n in 0..1000 {
+            mailbox.put(found(spoofer(n), 1), &dropped);
         }
-        assert_eq!(dropped.load(Ordering::Relaxed), 1000 - FOUND_QUEUE as u64);
-        assert_eq!(taken.try_iter().count(), FOUND_QUEUE);
-        assert_eq!(give_found(&to, &dropped, found(1)), Given::Taken);
-        drop(taken);
-        assert_eq!(give_found(&to, &dropped, found(2)), Given::Gone);
+        assert!(!mailbox.put(found(genuine, 7), &dropped));
+        // ...until the session says where its packets come from: then the
+        // genuine sender's next repeat is taken first, whatever the flood.
+        mailbox.vouch(genuine);
+        for n in 0..1000 {
+            mailbox.put(found(spoofer(n), 1), &dropped);
+        }
+        assert!(mailbox.put(found(genuine, 7), &dropped));
+        for n in 1000..2000 {
+            mailbox.put(found(spoofer(n), 1), &dropped);
+        }
+        let first = mailbox.take().expect("one waits");
+        assert_eq!((first.0, first.1), (Some(genuine), Ok(stream("S", 7))));
+        // Bounded: at most the other slots remain, each the newest from
+        // its address; the rest counted.
+        let mut rest = 0;
+        while mailbox.take().is_some() {
+            rest += 1;
+        }
+        assert_eq!(rest, OTHER_SENDERS);
+        assert_eq!(dropped.load(Ordering::Relaxed), 3001 - OTHER_SENDERS as u64);
+        // The newest from an address replaces the older; one fetched from
+        // the device (no address) has the sender's own place too.
+        assert!(mailbox.put(found(genuine, 8), &dropped));
+        assert!(mailbox.put(found(genuine, 9), &dropped));
+        assert_eq!(mailbox.take().map(|f| f.1), Some(Ok(stream("S", 9))));
+        let fetched = (None, Ok(stream("S", 3)), MediaClockKind::Unstated);
+        for n in 0..10 {
+            mailbox.put(found(spoofer(n), 1), &dropped);
+        }
+        assert!(mailbox.put(fetched, &dropped));
+        assert_eq!(mailbox.take().map(|f| f.0), Some(None));
+    }
+
+    #[test]
+    fn a_source_filter_naming_too_many_addresses_is_refused_before_it_is_read() {
+        let mut described = stream("Stage", 5004);
+        let refused = AtomicU64::new(0);
+        let many: Vec<String> = (0..=MAX_SOURCES as u32)
+            .map(|n| Ipv4Addr::from(0xC633_6400 + n).to_string())
+            .collect();
+        described.source = Some(Ipv4Addr::new(198, 51, 100, 7));
+        let text = described
+            .to_sdp()
+            .replace("198.51.100.7\r\n", &format!("{}\r\n", many.join(" ")));
+        assert!(text.contains(&many[MAX_SOURCES]), "{text}");
+        assert_eq!(include_sources_in(&text, &described, &refused), None);
+        assert_eq!(refused.load(Ordering::Relaxed), 1);
+        // At the limit, read as ever.
+        let text = described.to_sdp().replace(
+            "198.51.100.7\r\n",
+            &format!("{}\r\n", many[..MAX_SOURCES].join(" ")),
+        );
+        assert_eq!(
+            include_sources_in(&text, &described, &refused).map(|l| l.len()),
+            Some(MAX_SOURCES)
+        );
+        assert_eq!(refused.load(Ordering::Relaxed), 1);
     }
 
     #[test]

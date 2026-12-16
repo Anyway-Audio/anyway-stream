@@ -36,7 +36,8 @@ use paradiso::proto::ptp::ClockIdentity;
 use paradiso::proto::rtp::RtpHeader;
 use paradiso::proto::sdp::{RefClock, Sdp, StreamInfo};
 use paradiso::receive_session::{
-    Health, ReceiveClock, ReceiveOptions, ReceiveSession, StreamDescription, Timing, Why,
+    Health, ReceiveClock, ReceiveOptions, ReceiveSession, ReceiveTarget, StreamDescription, Timing,
+    Why,
 };
 use paradiso::redescribe::DescriptionSource;
 use paradiso::stream_clock::SharedStreamClock;
@@ -318,8 +319,7 @@ fn a_sender_clocked_stream_plays_from_its_packets_whatever_offset_it_gives() {
         let mut described = described;
         described.media_clock_offset = given;
         let session = ReceiveSession::start_with(
-            Ipv4Addr::LOCALHOST,
-            &described,
+            ReceiveTarget::one(Ipv4Addr::LOCALHOST, &described),
             ReceiveClock::Host(local_clock()),
             ReceiveOptions::default(),
             StreamDescription::of(&described)
@@ -357,8 +357,7 @@ fn a_stream_whose_media_clock_is_not_known_plays_from_its_packets() {
     let kind = MediaClockKind::of(&sdp, &described);
     assert!(matches!(kind, MediaClockKind::Other(_)), "{kind:?}");
     let session = ReceiveSession::start_with(
-        Ipv4Addr::LOCALHOST,
-        &described,
+        ReceiveTarget::one(Ipv4Addr::LOCALHOST, &described),
         ReceiveClock::Host(local_clock()),
         ReceiveOptions::default(),
         StreamDescription::of(&described).media_clock(kind),
@@ -387,8 +386,7 @@ fn a_direct_stream_is_still_played_by_ptp_at_its_offset() {
     let kind = MediaClockKind::of(&sdp, &described);
     assert_eq!(kind, MediaClockKind::Direct { offset: FAR });
     let session = ReceiveSession::start_with(
-        Ipv4Addr::LOCALHOST,
-        &described,
+        ReceiveTarget::one(Ipv4Addr::LOCALHOST, &described),
         ReceiveClock::Host(local_clock()),
         ReceiveOptions::default(),
         StreamDescription::of(&described)
@@ -405,8 +403,7 @@ fn a_direct_stream_is_still_played_by_ptp_at_its_offset() {
     // The same stream described with a wrong offset: read against PTP
     // with it, as before, its timestamps are impossible and it is held.
     let wrong = ReceiveSession::start_with(
-        Ipv4Addr::LOCALHOST,
-        &stream("direct", group, port, Some(0)),
+        ReceiveTarget::one(Ipv4Addr::LOCALHOST, &stream("direct", group, port, Some(0))),
         ReceiveClock::Host(local_clock()),
         ReceiveOptions::default(),
         StreamDescription::of(&stream("direct", group, port, Some(0)))
@@ -458,8 +455,7 @@ fn a_restart_announced_sender_clocked_is_reanchored_on_arrival() {
     let url = rtsp_server(answer.clone());
     let sender = multicast_sender(group, port, 1_000);
     let session = ReceiveSession::start_with(
-        Ipv4Addr::LOCALHOST,
-        &first,
+        ReceiveTarget::one(Ipv4Addr::LOCALHOST, &first),
         ReceiveClock::Host(local_clock()),
         ReceiveOptions::default(),
         StreamDescription::of(&first)
@@ -514,8 +510,7 @@ fn a_sender_clocked_stream_announced_direct_after_a_restart_is_played_by_ptp() {
     let url = rtsp_server(answer.clone());
     let sender = multicast_sender(group, port, FAR);
     let session = ReceiveSession::start_with(
-        Ipv4Addr::LOCALHOST,
-        &first,
+        ReceiveTarget::one(Ipv4Addr::LOCALHOST, &first),
         ReceiveClock::Host(local_clock()),
         ReceiveOptions::default(),
         StreamDescription::of(&first)
@@ -598,8 +593,7 @@ fn a_unicast_stream_from_a_description_file_is_received_exactly() {
         assert_eq!(sources, [Ipv4Addr::LOCALHOST]);
         // As `paradiso receive --sdp` starts it, timed by "PTP".
         ReceiveSession::start_with(
-            Ipv4Addr::LOCALHOST,
-            &described,
+            ReceiveTarget::one(Ipv4Addr::LOCALHOST, &described),
             ReceiveClock::Ptp(None),
             ReceiveOptions::default(),
             StreamDescription::of(&described)
@@ -636,8 +630,7 @@ fn a_unicast_stream_from_a_description_file_is_received_exactly() {
     let (port, timed) = on_free_port(|port| {
         let (described, _, kind) = read_description(&unicast_sdp(port, Ipv4Addr::LOCALHOST));
         ReceiveSession::start_with(
-            Ipv4Addr::LOCALHOST,
-            &described,
+            ReceiveTarget::one(Ipv4Addr::LOCALHOST, &described),
             ReceiveClock::Host(local_clock()),
             ReceiveOptions::default(),
             StreamDescription::of(&described)
@@ -681,8 +674,7 @@ fn a_unicast_stream_described_over_rtsp_follows_its_source_filter() {
         let (described, sources, kind) = read_description(&text);
         assert_eq!(kind, MediaClockKind::Sender);
         ReceiveSession::start_with(
-            Ipv4Addr::LOCALHOST,
-            &described,
+            ReceiveTarget::one(Ipv4Addr::LOCALHOST, &described),
             ReceiveClock::Ptp(None),
             ReceiveOptions::default(),
             StreamDescription::of(&described)
@@ -732,8 +724,7 @@ fn a_unicast_destination_not_of_this_machine_is_said() {
         let (described, _, kind) = read_description(&text);
         assert_eq!(described.destination, elsewhere);
         ReceiveSession::start_with(
-            Ipv4Addr::LOCALHOST,
-            &described,
+            ReceiveTarget::one(Ipv4Addr::LOCALHOST, &described),
             ReceiveClock::Ptp(None),
             ReceiveOptions::default(),
             StreamDescription::of(&described).media_clock(kind),
