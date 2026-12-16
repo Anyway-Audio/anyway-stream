@@ -1275,6 +1275,7 @@ fn ptp(interface: Ipv4Addr, options: PtpOptions, seconds: Option<u64>) -> Result
     let (mut cursor, mut said) = (0, PtpNarration::default());
     let mut jitter_hint = JitterHint::default();
     let mut next_status = local_now_ns() + 1_000_000_000;
+    let mut counted = String::new();
     while running(until) {
         std::thread::sleep(Duration::from_millis(50));
         // What happened, as it happens, then the lock it left.
@@ -1292,6 +1293,11 @@ fn ptp(interface: Ipv4Addr, options: PtpOptions, seconds: Option<u64>) -> Result
         }
         next_status = local_now_ns() + 1_000_000_000;
         println!("{}", ptp_serve_line(&status, service.link()));
+        // What was not measured, when it changes.
+        if let Some(line) = ptp_counted_line(&status).filter(|line| *line != counted) {
+            println!("{line}");
+            counted = line;
+        }
         if let Some(line) = jitter_hint.status(&status, service.link()) {
             eprintln!("{line}");
         }
@@ -1303,6 +1309,30 @@ fn ptp(interface: Ipv4Addr, options: PtpOptions, seconds: Option<u64>) -> Result
         }
     }
     Ok(())
+}
+
+/// What the PTP service did not measure or answer, since it started, when
+/// any: the counts in [`ClockStatus`] that the bounds keep.
+fn ptp_counted_line(status: &ClockStatus) -> Option<String> {
+    let counts = [
+        (
+            status.syncs_refused,
+            "Syncs refused (rate, mode or interval)",
+        ),
+        (status.sync_outliers, "Syncs kept out of the fit"),
+        (status.delay_resps_refused, "Delay_Resps refused"),
+        (
+            status.off_link_discarded,
+            "messages from another interface or subnet",
+        ),
+        (status.delay_reqs_refused, "Delay_Reqs unanswered"),
+    ];
+    let said: Vec<String> = counts
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, what)| format!("{count} {what}"))
+        .collect();
+    (!said.is_empty()).then(|| format!("  not measured: {}", said.join(", ")))
 }
 
 /// A signed time, in the unit that suits it: "+276.000 s", "-3.5 µs".
@@ -2547,6 +2577,29 @@ fn send_failed_entirely(sent: u64, failed: u64) -> bool {
 mod tests {
     use super::*;
     use paradiso::ptp_service::Serve;
+
+    #[test]
+    fn what_ptp_did_not_measure_is_said_when_any() {
+        use paradiso::ordinary_clock::{ClockConfig, OrdinaryClock};
+        use paradiso::proto::ptp::PortIdentity;
+        let own = PortIdentity {
+            clock: ClockIdentity([2, 0, 0, 0xff, 0xfe, 0, 0, 1]),
+            port: 1,
+        };
+        let clock = OrdinaryClock::new(
+            ClockConfig::follow_only(0, own),
+            paradiso::clock::ClockModel::fixed(0, 0),
+        );
+        let mut status = clock.status();
+        assert_eq!(ptp_counted_line(&status), None);
+        status.sync_outliers = 3;
+        status.off_link_discarded = 12;
+        assert_eq!(
+            ptp_counted_line(&status).unwrap(),
+            "  not measured: 3 Syncs kept out of the fit, 12 messages from another \
+             interface or subnet"
+        );
+    }
 
     #[test]
     fn slow_sync_sends_are_said() {
