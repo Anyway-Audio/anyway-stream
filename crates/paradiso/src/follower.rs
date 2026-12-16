@@ -217,6 +217,17 @@ const STATED_LOG_DELAY_REQ: std::ops::RangeInclusive<i8> = -7..=5;
 /// held, so that a lost first response cannot hold the lock back.
 const DELAY_REQ_START_NS: i64 = 1_000_000_000;
 
+/// The largest path delay taken from a Delay_Resp: 10 ms, the widest lock
+/// bound. One way across a LAN, through several switches and a busy
+/// host's software timestamps, is well under a millisecond to a few; a
+/// larger figure is not a LAN's, and would move the time given by as
+/// much. One under -[`LOCK_BOUND_NS`] is refused too; one between that
+/// and 0 is timestamp noise on a short path and taken as 0, as ever.
+const MAX_PATH_DELAY_NS: i64 = MAX_LOCK_BOUND_NS;
+/// A Delay_Resp is used only if it arrives within this long of its
+/// request.
+const DELAY_RESP_WINDOW_NS: i64 = 1_000_000_000;
+
 /// How long a Delay_Req waits for the previous one's Delay_Resp before it is
 /// sent regardless: 100 ms.
 const DELAY_RESP_PATIENCE_NS: i64 = 100_000_000;
@@ -1130,6 +1141,14 @@ pub struct Follower {
     /// Syncs of the master kept out of the fit as too far from it while
     /// locked ([`OUTLIER_SCATTERS`]).
     sync_outliers: u64,
+    /// Delay_Resps of the master not used: a path delay out of bounds, or
+    /// late for their request ([`MAX_PATH_DELAY_NS`]).
+    delay_resps_refused: u64,
+    /// The path delay a lock was last claimed or kept with, and a change
+    /// beyond the lock bound from it, until
+    /// [`Follower::take_path_delay_change`] reads it.
+    delay_reference: Option<i64>,
+    delay_change: Option<(i64, i64)>,
 }
 
 impl Follower {
@@ -1182,6 +1201,9 @@ impl Follower {
             failed_lock: None,
             syncs_refused: 0,
             sync_outliers: 0,
+            delay_resps_refused: 0,
+            delay_reference: None,
+            delay_change: None,
         }
     }
 
@@ -1278,6 +1300,12 @@ impl Follower {
                     return;
                 };
                 if sequence != header.sequence_id {
+                    return;
+                }
+                // An answer must come within a window of its request.
+                let after = rx_local_ns.saturating_sub(tx);
+                if !(0..=DELAY_RESP_WINDOW_NS).contains(&after) {
+                    self.delay_resps_refused += 1;
                     return;
                 }
                 self.pending_delay = None;
@@ -1684,6 +1712,7 @@ impl Follower {
         self.step_strikes = 0;
         self.delays.clear();
         self.delay_ns = None;
+        self.delay_reference = None;
         // A master followed afresh states its own interval.
         self.delay_interval_ns = DELAY_REQ_START_NS;
         self.agreed_at = None;
@@ -1856,6 +1885,7 @@ impl Follower {
         if fresh {
             self.delays.clear();
             self.delay_ns = None;
+            self.delay_reference = None;
             self.next_delay_req_ns = self.next_delay_req_ns.min(rx_ns);
         }
         self.agreed_at = Some(rx_ns);
@@ -1997,7 +2027,29 @@ impl Follower {
             .saturating_sub(tx_ns)
             .saturating_sub(fit.at(tx_ns))
             / 2;
-        self.delay_ns = Some(self.delays.push(tx_ns, delay.max(0)));
+        if !(-LOCK_BOUND_NS..=MAX_PATH_DELAY_NS).contains(&delay) {
+            self.delay_resps_refused += 1;
+            return;
+        }
+        let delay = self.delays.push(tx_ns, delay.max(0));
+        self.delay_ns = Some(delay);
+        // The delay the lock stands on: a move beyond the lock bound from
+        // it withdraws the lock, which is claimed again on the next Syncs
+        // with the new delay, and is said, so that the time given never
+        // moves by it unannounced.
+        match self.delay_reference {
+            Some(reference) if (delay - reference).abs() > self.lock_bound_ns => {
+                self.delay_change = Some((reference, delay));
+                self.delay_reference = Some(delay);
+                if self.agreed_at.is_some() {
+                    self.agreed_at = None;
+                    self.unlocked_samples = 0;
+                    self.far_windows = 0;
+                }
+            }
+            Some(_) => {}
+            None => self.delay_reference = Some(delay),
+        }
     }
 
     /// Returns a Delay_Req to send to the master's event port when one is
@@ -2250,6 +2302,22 @@ impl Follower {
     /// change has lasted ([`SyncGate`]).
     pub fn syncs_refused(&self) -> u64 {
         self.syncs_refused
+    }
+
+    /// Delay_Resps from the master followed not used since this follower
+    /// started: a path delay over [`MAX_PATH_DELAY_NS`] or under
+    /// -[`LOCK_BOUND_NS`], or an answer over [`DELAY_RESP_WINDOW_NS`]
+    /// after its request.
+    pub fn delay_resps_refused(&self) -> u64 {
+        self.delay_resps_refused
+    }
+
+    /// A change of the path delay beyond the lock bound, as (from, to) in
+    /// nanoseconds, once: the lock was withdrawn with it, and is claimed
+    /// again on the next Syncs, so that the time given moves only with a
+    /// new lock (and the step or slew it brings) and never silently.
+    pub fn take_path_delay_change(&mut self) -> Option<(i64, i64)> {
+        self.delay_change.take()
     }
 
     /// Syncs from the master followed kept out of the fit, while locked,
@@ -5549,6 +5617,123 @@ pub(crate) mod tests {
             let later = network.run(&mut follower, now, 5);
             assert!(follower.locked());
             assert!(error_ns(&follower, &network, later).abs() < 20_000);
+        }
+    }
+
+    /// Delay_Resps: bounded, matched to the request outstanding and its
+    /// time, and a large change of the path delay said and relocked on.
+    mod delay_responses {
+        use super::*;
+
+        /// Asks for a delay measurement at `now` and answers it as the
+        /// master would, with the master's receipt time moved by
+        /// `extra_ns` and the answer arriving `answer_after_ns` after the
+        /// request. Gives whether a request was due.
+        fn exchange(
+            follower: &mut Follower,
+            network: &Network,
+            now: i64,
+            extra_ns: i64,
+            answer_after_ns: i64,
+        ) -> bool {
+            let Some((request, sequence)) = follower.poll_delay_req(now) else {
+                return false;
+            };
+            let (request_header, _) = ptp::parse(&request).unwrap();
+            follower.delay_req_sent(sequence, now);
+            let mut header = network.header(ptp::DELAY_RESP, sequence);
+            header.log_interval = 0;
+            let response = ptp::write(
+                &header,
+                &Message::DelayResp {
+                    receive_ns: network.ptp_at(now + network.path_ns) + extra_ns,
+                    requesting: request_header.source,
+                },
+            )
+            .unwrap();
+            follower.handle_message(&response, now + answer_after_ns);
+            true
+        }
+
+        /// Locked to port 1 with the delay measured, the exchanges then
+        /// made by the test.
+        fn locked() -> (Follower, Network, i64) {
+            let mut network = Network::new(port(1));
+            let mut follower = Follower::new(0, port(99));
+            let now = network.run(&mut follower, 0, 5);
+            assert!(follower.locked());
+            network.manual_delay = true;
+            (follower, network, now)
+        }
+
+        /// Runs Syncs for 1 s from `now`, then one exchange.
+        fn second(
+            follower: &mut Follower,
+            network: &mut Network,
+            now: i64,
+            extra_ns: i64,
+            answer_after_ns: i64,
+        ) -> i64 {
+            let now = network.run(follower, now, 1);
+            // Due within the next 2 s (its waits are drawn up to twice
+            // the interval).
+            let mut at = now;
+            while !exchange(follower, network, at, extra_ns, answer_after_ns) {
+                at += 10_000_000;
+                assert!(at - now < 3_000_000_000, "no Delay_Req due");
+            }
+            at
+        }
+
+        #[test]
+        fn a_path_delay_beyond_10_ms_or_below_minus_1_ms_is_refused() {
+            let (mut follower, mut network, mut now) = locked();
+            let before = follower.status().path_delay_ns.unwrap();
+            // 2 x 30 ms more at the master: a path delay of 30 ms.
+            now = second(&mut follower, &mut network, now, 60_000_000, 300_000);
+            // -2 x 3 ms: a path delay of -3 ms.
+            now = second(&mut follower, &mut network, now, -6_300_000, 300_000);
+            let _ = now;
+            assert_eq!(follower.status().path_delay_ns, Some(before));
+            assert_eq!(follower.delay_resps_refused(), 2);
+            assert!(follower.locked());
+        }
+
+        #[test]
+        fn a_delay_resp_arriving_over_1_s_after_its_request_is_refused() {
+            let (mut follower, mut network, now) = locked();
+            let refused = follower.delay_resps_refused();
+            second(&mut follower, &mut network, now, -100_000, 1_500_000_000);
+            assert_eq!(follower.delay_resps_refused(), refused + 1);
+        }
+
+        #[test]
+        fn a_large_change_of_path_delay_is_said_and_the_lock_taken_again() {
+            let (mut follower, mut network, mut now) = locked();
+            let before = follower.status().path_delay_ns.unwrap();
+            // The path lengthens by 3 ms (6 ms at the master, both ways):
+            // once the shorter measurements have left the filter (16 of
+            // them), the delay moves.
+            let mut said = None;
+            for _ in 0..24 {
+                now = second(&mut follower, &mut network, now, 6_000_000, 300_000);
+                if let Some(change) = follower.take_path_delay_change() {
+                    said = Some(change);
+                    // Not given silently: the lock is withdrawn with it.
+                    assert!(!follower.locked());
+                    break;
+                }
+            }
+            let (from, to) = said.expect("the change was said");
+            assert_eq!(from, before);
+            assert!((to - before - 3_000_000).abs() < 50_000, "{from} {to}");
+            // Locked again on the next Syncs, with the new delay.
+            let now = network.run(&mut follower, now, 2);
+            assert!(follower.locked());
+            assert_eq!(follower.status().path_delay_ns, Some(to));
+            let _ = now;
+            // A small change (under the lock bound) is applied as before.
+            assert_eq!(follower.take_path_delay_change(), None);
         }
     }
 }

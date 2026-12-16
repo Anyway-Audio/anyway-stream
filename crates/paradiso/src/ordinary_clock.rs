@@ -208,6 +208,16 @@ pub enum PtpEvent {
         grandmaster: ClockIdentity,
         off_by_ns: i64,
     },
+    /// The path delay to the master followed moved from `from_ns` to
+    /// `to_ns`, by more than the lock bound. The lock is withdrawn with it
+    /// ([`OrdinaryClock::clock`] gives none) and claimed again on the next
+    /// Syncs, joined to the time given before by the usual rule, so the
+    /// time given never moves by it unannounced. Said once for each.
+    PathDelayChanged {
+        grandmaster: ClockIdentity,
+        from_ns: i64,
+        to_ns: i64,
+    },
     /// The master followed went on announcing itself, but its Syncs (or
     /// the Follow_Ups that give their times) did not come for 8 of its Sync
     /// intervals: its stated one (held to 62.5 ms to 2 s), or the longest
@@ -688,6 +698,10 @@ pub struct ClockStatus {
     /// as too far from it for its scatter
     /// ([`crate::follower::Follower::sync_outliers`]).
     pub sync_outliers: u64,
+    /// Delay_Resps from the master followed not used: a path delay over
+    /// 10 ms or under -1 ms, or an answer over 1 s after its request
+    /// ([`crate::follower::Follower::delay_resps_refused`]).
+    pub delay_resps_refused: u64,
 }
 
 impl ClockStatus {
@@ -1125,6 +1139,18 @@ impl OrdinaryClock {
                 },
             );
         }
+        if let Some((from_ns, to_ns)) = self.follower.take_path_delay_change() {
+            if let Some(grandmaster) = status.grandmaster {
+                self.push(
+                    now_ns,
+                    PtpEvent::PathDelayChanged {
+                        grandmaster,
+                        from_ns,
+                        to_ns,
+                    },
+                );
+            }
+        }
         if let Some(no_sync) = self.follower.take_no_sync() {
             if no_sync.barred_ns.is_some() {
                 self.guard.forget_port(no_sync.port);
@@ -1447,6 +1473,7 @@ impl OrdinaryClock {
             },
             syncs_refused: self.follower.syncs_refused(),
             sync_outliers: self.follower.sync_outliers(),
+            delay_resps_refused: self.follower.delay_resps_refused(),
             not_serving: if self.clash {
                 Some(NotServing::IdentityClash)
             } else if !self.config.master_capable {

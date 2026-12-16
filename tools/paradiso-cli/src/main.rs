@@ -1352,6 +1352,16 @@ impl PtpNarration {
                  until relocked",
                 signed_time(off_by_ns)
             ),
+            PtpEvent::PathDelayChanged {
+                grandmaster,
+                from_ns,
+                to_ns,
+            } => format!(
+                "PTP: the path delay to {grandmaster} went from {} to {}; no time until \
+                 relocked",
+                signed_time(from_ns),
+                signed_time(to_ns)
+            ),
             PtpEvent::NoSync {
                 grandmaster,
                 barred_ns: None,
