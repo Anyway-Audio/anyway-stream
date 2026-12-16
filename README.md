@@ -857,17 +857,20 @@ responder. Paradiso's own streams are still announced over SAP only.
 
 Fetching descriptions is bounded so that sessions that never answer
 cannot hold back one that does: at most 16 fetches run at once, each
-attempt has 2 s in all across at most 2 addresses, a session that fails
-waits 1 to 8 s between its 5 tries, and a session heard again unchanged
-keeps its place and its tries. A session found is described within 18
-rounds of 2 s (about 37 s) even with all 256 sessions the multicast DNS
-browser holds unanswering, 66 rounds (about 135 s) with a DNS server's
-1024. Found over multicast DNS, a description is fetched only from an
-address on a subnet of the interface browsed or a link-local one, never
-from a loopback (unless loopback is browsed), unspecified, multicast or
-broadcast address, nor from port 0; through a DNS server, from any
-address but those. A forged record can still point a fetch at another
-host or port on the link, which then receives one fixed-format DESCRIBE.
+attempt tries at most 2 of a session's addresses at once for 2 s (the
+next attempt the next ones), a session that fails waits 1 to 8 s between
+its 5 tries, and a session heard again, or withdrawn and listed again
+within 60 s, keeps its place and its tries. A session found is described
+within 22 rounds of 2 s (about 45 s) even with all 256 sessions the
+multicast DNS browser holds unanswering, 70 rounds (about 144 s) with a
+DNS server's 1024, as long as its own records are not forged. Found over
+multicast DNS, a description is fetched only from an address on a subnet
+of the interface browsed or a link-local one, never from one of this
+host's own addresses, a loopback (unless loopback is browsed),
+unspecified, multicast or broadcast address, nor from port 0; through a
+DNS server, from any address but those. A forged record can still point
+a fetch at another host or port on the link, which then receives one
+fixed-format DESCRIBE.
 
 Finding streams does not need multicast. With `--dns-domain` the same
 session records are asked of an ordinary DNS server (wide-area DNS-SD),

@@ -24,7 +24,8 @@
 //! [`RavennaBrowser::start_with_server`]. And a session whose address is
 //! already known needs no browsing at all: see [`describe_url`].
 
-use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -131,6 +132,8 @@ pub struct Browser {
     /// Sessions and addresses left out because [`MAX_ENTRIES`] or
     /// [`MAX_HOSTS`] were held.
     dropped: u64,
+    /// Keys the hashes names are looked up by, this browser's own.
+    keys: RandomState,
 }
 
 impl Default for Browser {
@@ -179,6 +182,7 @@ impl Browser {
             next_browse_ns: i64::MIN,
             browse_interval_ns: SECOND_NS,
             dropped: 0,
+            keys: RandomState::new(),
         }
     }
 
@@ -214,7 +218,7 @@ impl Browser {
         }
         // A responder usually sends everything with its first answer.
         // What it left out is asked for here.
-        let mut by_host = Index::default();
+        let mut by_host = Index::new(&self.keys);
         for (at, (name, _)) in self.hosts.iter().enumerate() {
             by_host.add(name, at);
         }
@@ -311,7 +315,7 @@ impl Browser {
 
         // A message may give a session's records in any order, so take
         // the list of sessions first, then where each is, then addresses.
-        let mut by_instance = Index::default();
+        let mut by_instance = Index::new(&self.keys);
         for (at, entry) in self.entries.iter().enumerate() {
             by_instance.add(&entry.instance, at);
         }
@@ -369,7 +373,7 @@ impl Browser {
                     _ => None,
                 })
                 .collect();
-            let mut listed_index = Index::default();
+            let mut listed_index = Index::new(&self.keys);
             for (at, instance) in listed.iter().enumerate() {
                 listed_index.add(instance, at);
             }
@@ -414,15 +418,15 @@ impl Browser {
         // What was withdrawn goes now, with the hosts nothing is at; the
         // indexes are made again for what is left.
         self.compact();
-        let mut by_instance = Index::default();
-        let mut by_target = Index::default();
+        let mut by_instance = Index::new(&self.keys);
+        let mut by_target = Index::new(&self.keys);
         for (at, entry) in self.entries.iter().enumerate() {
             by_instance.add(&entry.instance, at);
             if let Some((host, _)) = &entry.target {
                 by_target.add(host, at);
             }
         }
-        let mut by_host = Index::default();
+        let mut by_host = Index::new(&self.keys);
         for (at, (name, _)) in self.hosts.iter().enumerate() {
             by_host.add(name, at);
         }
@@ -549,7 +553,7 @@ impl Browser {
             return;
         }
         self.entries.retain(|e| !e.gone);
-        let mut by_target = Index::default();
+        let mut by_target = Index::new(&self.keys);
         for (at, entry) in self.entries.iter().enumerate() {
             if let Some((host, _)) = &entry.target {
                 by_target.add(host, at);
@@ -563,9 +567,11 @@ impl Browser {
 
 /// A hash of a name that agrees with its equality, which ignores ASCII
 /// case: to look names up without comparing each with every other.
-fn name_key(name: &Name) -> u64 {
-    use std::hash::Hasher;
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+/// `keys` is a [`Browser`]'s own, so names cannot be chosen to share a
+/// hash.
+fn name_key(keys: &RandomState, name: &Name) -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = keys.build_hasher();
     hasher.write_usize(name.0.len());
     for label in &name.0 {
         hasher.write_usize(label.len());
@@ -579,16 +585,27 @@ fn name_key(name: &Name) -> u64 {
 /// Positions in a list, by the [`name_key`] of a name there. A lookup
 /// gives every position of that key: the names there still have to be
 /// compared, as two names may share a key.
-#[derive(Default)]
-struct Index(HashMap<u64, Vec<usize>>);
+struct Index {
+    keys: RandomState,
+    at: HashMap<u64, Vec<usize>>,
+}
 
 impl Index {
+    fn new(keys: &RandomState) -> Self {
+        Index {
+            keys: keys.clone(),
+            at: HashMap::new(),
+        }
+    }
+
     fn add(&mut self, name: &Name, at: usize) {
-        self.0.entry(name_key(name)).or_default().push(at);
+        let key = name_key(&self.keys, name);
+        self.at.entry(key).or_default().push(at);
     }
 
     fn get(&self, name: &Name) -> &[usize] {
-        self.0.get(&name_key(name)).map_or(&[], Vec::as_slice)
+        let key = name_key(&self.keys, name);
+        self.at.get(&key).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -841,8 +858,8 @@ pub enum RavennaEvent {
     },
 }
 
-/// How long one attempt to fetch a session's description may take, across
-/// all the addresses it is tried at: each is given an equal share.
+/// How long one attempt to fetch a session's description may take. Its
+/// addresses are tried at once, each for all of it.
 const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Attempts before a session whose description cannot be fetched is left
 /// until it is next announced (changed, or withdrawn and listed again).
@@ -851,8 +868,18 @@ const DESCRIBE_TRIES: u32 = 5;
 /// With [`DESCRIBE_TIMEOUT`] this bounds how long sessions that never
 /// answer can keep one that does waiting: see [`Sessions`].
 const FETCHES_AT_ONCE: usize = 16;
-/// The most addresses one session's description is tried at.
+/// The most addresses one attempt at a session's description tries, at
+/// once.
 const MAX_CANDIDATES: usize = 2;
+/// The most addresses of a session kept to try, in turn across attempts.
+/// As many as the multicast DNS browser holds for a host.
+const MAX_LISTED: usize = 8;
+/// How long a session withdrawn while waiting for its description is
+/// remembered: listed again within it, it comes back as it was.
+const REMEMBER_NS: i64 = 60 * SECOND_NS;
+/// The most sessions remembered so; the one withdrawn longest ago is
+/// forgotten first.
+const MAX_REMEMBERED: usize = 64;
 /// The most sessions waiting for their description, as many as a
 /// [`Browser`] holds (the multicast DNS browser holds fewer). A new one
 /// beyond it is left out until it is next announced.
@@ -919,12 +946,19 @@ impl RavennaBrowser {
             .name("ravenna-browse".into())
             .spawn(move || {
                 let mut sessions = Sessions::new(sender);
+                sessions.loopback_browsed = on.iter().any(|(mine, _)| mine.is_loopback());
                 let fetcher = Fetcher::new(Arc::new(describe_session));
                 let mut reported = HashMap::new();
+                let mut own_read_ns = i64::MIN;
                 while !stopped.load(Ordering::Relaxed) {
+                    if local_now_ns() >= own_read_ns {
+                        sessions.own = own_addresses();
+                        own_read_ns = local_now_ns().saturating_add(OWN_ADDRESSES_EVERY_NS);
+                    }
                     if let Some(event) = browse.recv_timeout(EVENT_WAIT) {
                         let now = local_now_ns();
-                        for (event, candidates) in session_events(event, &on, &mut reported) {
+                        let own = &sessions.own;
+                        for (event, candidates) in session_events(event, &on, own, &mut reported) {
                             sessions.take(event, candidates, now);
                         }
                     }
@@ -949,11 +983,21 @@ impl RavennaBrowser {
             .spawn(move || {
                 let mut sessions = Sessions::new(sender);
                 let fetcher = Fetcher::new(Arc::new(describe_session));
+                let mut own_read_ns = i64::MIN;
                 let mut sent: Vec<Vec<u8>> = Vec::new();
                 let mut buf = [0u8; 9000];
+                // The answer asked for over TCP, if one is under way. One
+                // at a time, on a thread of its own, so a slow server
+                // stops neither browsing nor fetching; an answer cut short
+                // meanwhile is left, and its question asked again later.
+                let mut over_tcp: Option<mpsc::Receiver<Vec<u8>>> = None;
 
                 while !stopped.load(Ordering::Relaxed) {
                     let now = local_now_ns();
+                    if now >= own_read_ns {
+                        sessions.own = own_addresses();
+                        own_read_ns = now.saturating_add(OWN_ADDRESSES_EVERY_NS);
+                    }
                     for question in browser.poll(now) {
                         let _ = socket.send_to(&question, to);
                         // Kept in case the answer has to be asked for again.
@@ -972,13 +1016,25 @@ impl RavennaBrowser {
                                     // again, over TCP. A cut-short answer
                                     // need not repeat the question, so the
                                     // one that was sent is found by its id.
-                                    sent.iter()
-                                        .find(|query| query[..2] == message.id.to_be_bytes())
-                                        .and_then(|query| ask_over_tcp(to, query, TCP_TIMEOUT).ok())
-                                        .map(|answer| {
-                                            browser.handle_packet(&answer, *from.ip(), now)
-                                        })
-                                        .unwrap_or_default()
+                                    let query = (sent.iter())
+                                        .find(|query| query[..2] == message.id.to_be_bytes());
+                                    if let (Some(query), None) = (query, &over_tcp) {
+                                        let (give, take) = mpsc::sync_channel(1);
+                                        let query = query.clone();
+                                        let asking = std::thread::Builder::new()
+                                            .name("ravenna-dns-tcp".into())
+                                            .spawn(move || {
+                                                if let Ok(answer) =
+                                                    ask_over_tcp(to, &query, TCP_TIMEOUT)
+                                                {
+                                                    let _ = give.send(answer);
+                                                }
+                                            });
+                                        if asking.is_ok() {
+                                            over_tcp = Some(take);
+                                        }
+                                    }
+                                    Vec::new()
                                 }
                                 Ok((message, skipped)) => {
                                     browser.handle(&message, skipped == 0, *from.ip(), now)
@@ -995,6 +1051,14 @@ impl RavennaBrowser {
                             Vec::new()
                         }
                     };
+                    match over_tcp.as_ref().map(mpsc::Receiver::try_recv) {
+                        Some(Ok(answer)) => {
+                            events.extend(browser.handle_packet(&answer, *to.ip(), now));
+                            over_tcp = None;
+                        }
+                        Some(Err(mpsc::TryRecvError::Disconnected)) => over_tcp = None,
+                        Some(Err(mpsc::TryRecvError::Empty)) | None => {}
+                    }
                     events.extend(browser.expire(now));
                     for event in events {
                         sessions.take(event, Vec::new(), now);
@@ -1042,28 +1106,48 @@ fn addresses_of(address: Ipv4Addr) -> io::Result<Vec<(Ipv4Addr, Ipv4Addr)>> {
 /// Whether a fetch that discovery asks for may connect to `address` at
 /// all: never to an unspecified ("this network", 0/8), loopback,
 /// multicast, broadcast or reserved (240/4) address. A session found
-/// through a DNS server is fetched only from an address that passes this.
+/// through a DNS server is fetched only from an address that passes this
+/// and is not one of this host's own.
 fn may_fetch_from(address: Ipv4Addr) -> bool {
     let first = address.octets()[0];
     !(first == 0 || address.is_loopback() || address.is_multicast() || first >= 240)
 }
 
-/// The addresses a host's description is tried at, in order, at most
-/// [`MAX_CANDIDATES`]. A forged multicast DNS answer can name any address,
-/// so only addresses on the link the answer was heard on are taken:
+/// This host's IPv4 addresses, on every interface: a fetch that
+/// discovery asks for never goes to one (it would reach this host's own
+/// services), unless loopback itself is browsed. Empty if they cannot be
+/// listed.
+fn own_addresses() -> Vec<Ipv4Addr> {
+    driver::list_interfaces()
+        .map(|interfaces| interfaces.iter().flat_map(|i| i.ipv4()).collect())
+        .unwrap_or_default()
+}
+
+/// How often the list of this host's own addresses is read again.
+const OWN_ADDRESSES_EVERY_NS: i64 = 30 * SECOND_NS;
+
+/// The addresses a host's description may be tried at, in order, at most
+/// [`MAX_LISTED`]. A forged multicast DNS answer can name any address, so
+/// only addresses on the link the answer was heard on are taken:
 ///
 /// - those on a subnet of the interface browsed (`on`, addresses and
 ///   netmasks), but not the subnet's own (network or broadcast) address;
 /// - then link-local ones (169.254/16 but its first and last 256, which
 ///   RFC 3927 reserves), which are on every link.
 ///
-/// None that [`may_fetch_from`] refuses, except a loopback address when
-/// the interface browsed is loopback itself. Within each kind, as listed.
-/// The browser lists a host's addresses in ascending order, so without
-/// this a device with a link-local address beside its routable one would
-/// be tried at the link-local one first. (The browser's events do not
-/// carry the address an answer came from, which the old browser used.)
-fn candidates(addresses: &[IpAddr], on: &[(Ipv4Addr, Ipv4Addr)]) -> Vec<Ipv4Addr> {
+/// None that [`may_fetch_from`] refuses, and none of this host's own
+/// addresses (`own`, on any interface), except when the interface
+/// browsed is loopback itself: then loopback addresses on it are taken.
+/// Within each kind, as listed. The browser lists a host's addresses in
+/// ascending order, so without this a device with a link-local address
+/// beside its routable one would be tried at the link-local one first.
+/// (The browser's events do not carry the address an answer came from,
+/// which the old browser used.)
+fn candidates(
+    addresses: &[IpAddr],
+    on: &[(Ipv4Addr, Ipv4Addr)],
+    own: &[Ipv4Addr],
+) -> Vec<Ipv4Addr> {
     let on_subnet = |a: Ipv4Addr| {
         on.iter().any(|(mine, mask)| {
             let mask = u32::from(*mask);
@@ -1073,6 +1157,7 @@ fn candidates(addresses: &[IpAddr], on: &[(Ipv4Addr, Ipv4Addr)]) -> Vec<Ipv4Addr
             mask != 0 && mine & mask == a & mask && !ends
         })
     };
+    let loopback_browsed = on.iter().any(|(mine, _)| mine.is_loopback());
     let link_local = |a: Ipv4Addr| a.is_link_local() && !matches!(a.octets()[2], 0 | 255);
     let mut found: Vec<Ipv4Addr> = addresses
         .iter()
@@ -1082,11 +1167,14 @@ fn candidates(addresses: &[IpAddr], on: &[(Ipv4Addr, Ipv4Addr)]) -> Vec<Ipv4Addr
         })
         .filter(|&a| {
             let here = on_subnet(a);
-            (here || link_local(a)) && (may_fetch_from(a) || (here && a.is_loopback()))
+            if loopback_browsed {
+                return here && a.is_loopback();
+            }
+            (here || link_local(a)) && may_fetch_from(a) && !own.contains(&a)
         })
         .collect();
     found.sort_by_key(|a| !on_subnet(*a));
-    found.truncate(MAX_CANDIDATES);
+    found.truncate(MAX_LISTED);
     found
 }
 
@@ -1102,11 +1190,12 @@ type Reported = HashMap<(IfIndex, paradiso_dns::Name), (Ipv4Addr, u16)>;
 fn session_events(
     event: DnsSdEvent,
     on: &[(Ipv4Addr, Ipv4Addr)],
+    own: &[Ipv4Addr],
     reported: &mut Reported,
 ) -> Vec<(BrowseEvent, Vec<Ipv4Addr>)> {
     match event {
         DnsSdEvent::Found(info) | DnsSdEvent::Updated(info) => {
-            let tries = candidates(&info.addresses, on);
+            let tries = candidates(&info.addresses, on, own);
             // Port 0 is no server's.
             let (Some(&address), false) = (tries.first(), info.port == 0) else {
                 return Vec::new();
@@ -1190,17 +1279,36 @@ struct Fetch {
 }
 
 impl Fetch {
-    /// Tries each address in turn, each for an equal share of `budget`,
-    /// so that the whole attempt keeps to it.
+    /// Tries its addresses at once, each on a thread of its own and each
+    /// for the whole of `budget`, so the attempt keeps to `budget` and no
+    /// address has less than it. The first in order that answers is taken.
     fn run(
         &self,
-        describe: &dyn Fn(Ipv4Addr, u16, &str, Duration) -> Option<Described>,
+        describe: &(dyn Fn(Ipv4Addr, u16, &str, Duration) -> Option<Described> + Sync),
         budget: Duration,
     ) -> Fetched {
-        let each = budget / self.candidates.len().max(1) as u32;
-        self.candidates.iter().find_map(|&address| {
-            describe(address, self.session.port, &self.session.name, each)
-                .map(|(sdp, streams)| (address, sdp, streams))
+        let (port, name) = (self.session.port, self.session.name.as_str());
+        let at = |address: Ipv4Addr| {
+            describe(address, port, name, budget).map(|(sdp, streams)| (address, sdp, streams))
+        };
+        if let [address] = self.candidates[..] {
+            return at(address);
+        }
+        std::thread::scope(|scope| {
+            let tries: Vec<_> = (self.candidates.iter())
+                .map(|&address| {
+                    std::thread::Builder::new()
+                        .name("ravenna-describe".into())
+                        .spawn_scoped(scope, move || at(address))
+                })
+                .collect();
+            let mut found = None;
+            for answer in tries {
+                // A thread that could not start is an address not tried.
+                let answer = answer.ok().and_then(|t| t.join().ok()).flatten();
+                found = found.or(answer);
+            }
+            found
         })
     }
 }
@@ -1249,46 +1357,69 @@ impl Fetcher {
 struct Pending {
     /// As found: its address is the one it is known and lost by.
     session: FoundSession,
-    /// The addresses to try, in order: never empty.
+    /// The addresses it may be tried at, in order: never empty, at most
+    /// [`MAX_LISTED`].
     candidates: Vec<Ipv4Addr>,
+    /// Where in `candidates` the next attempt starts: each failed attempt
+    /// moves on by [`MAX_CANDIDATES`], so every address is tried in turn.
+    next_candidate: usize,
     due: i64,
     /// Breaks ties between sessions due at once: the one queued first goes
     /// first.
     order: u64,
     tries: u32,
-    /// The fetch under way for it, if any.
-    fetching: Option<u64>,
+    /// The fetch under way for it, if any, and the port it asked at.
+    fetching: Option<(u64, u16)>,
+}
+
+/// A session withdrawn while waiting for its description, remembered so
+/// that listing it again restores it as it was.
+struct Remembered {
+    pending: Pending,
+    /// When it is forgotten.
+    until: i64,
 }
 
 /// The sessions found, whose descriptions are fetched and reported.
 ///
-/// Fetches run [`FETCHES_AT_ONCE`] at a time, each kept to
-/// [`DESCRIBE_TIMEOUT`] over at most [`MAX_CANDIDATES`] addresses. A
-/// session is fetched when it is due, the one due longest first; one that
-/// fails waits 1, 2, 4 and 8 s before its next try, and is left after
-/// [`DESCRIBE_TRIES`]. Found again unchanged it keeps its place and its
-/// tries; changed (another port or addresses), or withdrawn and listed
-/// again, it goes behind every session already due. So a session due at
-/// some moment waits only for the at most `held - 1` sessions due before
-/// it, and for the fetches under way: it is described within
-/// `(2 + ceil((held - 1) / FETCHES_AT_ONCE))` rounds of
-/// [`DESCRIBE_TIMEOUT`] (plus [`EVENT_WAIT`] each, the loop's step),
-/// however many of the others never answer. With the multicast DNS
-/// browser's 256 sessions that is 18 rounds, about 37 s; with a DNS
-/// server's [`MAX_PENDING`], 66 rounds, about 135 s.
+/// Fetches run [`FETCHES_AT_ONCE`] at a time. Each attempt tries at most
+/// [`MAX_CANDIDATES`] of a session's addresses at once, each for the
+/// whole of [`DESCRIBE_TIMEOUT`]; the next attempt tries the next ones.
+/// A session is fetched when it is due, the one due longest first; one
+/// that fails waits 1, 2, 4 and 8 s before its next try, and is left
+/// after [`DESCRIBE_TRIES`]. Found again, changed or not, it keeps its
+/// place and its tries. Withdrawn and listed again within
+/// [`REMEMBER_NS`] it comes back as it was (at most [`MAX_REMEMBERED`]
+/// are remembered); otherwise it goes behind every session already due.
+///
+/// So a session due at some moment waits only for the sessions waiting
+/// or remembered then that were due before it, at most
+/// `held + MAX_REMEMBERED - 1`, and for the fetches under way: it is
+/// described within `2 + ceil((held + MAX_REMEMBERED - 1) /
+/// FETCHES_AT_ONCE)` rounds of [`DESCRIBE_TIMEOUT`] (plus [`EVENT_WAIT`]
+/// each, the loop's step), however many of the others never answer. With
+/// the multicast DNS browser's 256 sessions that is 22 rounds, about 45 s;
+/// with a DNS server's [`MAX_PENDING`], 70 rounds, about 144 s. This
+/// holds while the session's own records are not forged.
 struct Sessions {
     sender: mpsc::Sender<RavennaEvent>,
     pending: Vec<Pending>,
+    remembered: VecDeque<Remembered>,
     /// Reported added: name, the address found at, the address
     /// described at (the one reported).
     announced: Vec<(String, Ipv4Addr, Ipv4Addr)>,
-    /// Fetches under way, including those whose session has since gone
-    /// or changed: each holds a thread until it ends.
+    /// Fetches under way, including those whose session has since gone:
+    /// each holds a thread until it ends.
     fetching: usize,
     next_order: u64,
     next_id: u64,
     /// Sessions left out because [`MAX_PENDING`] were waiting.
     dropped: u64,
+    /// This host's own addresses ([`own_addresses`]): never fetched from,
+    /// unless `loopback_browsed`.
+    own: Vec<Ipv4Addr>,
+    /// Loopback is the interface browsed: its addresses are the link's.
+    loopback_browsed: bool,
 }
 
 impl Sessions {
@@ -1296,11 +1427,14 @@ impl Sessions {
         Sessions {
             sender,
             pending: Vec::new(),
+            remembered: VecDeque::new(),
             announced: Vec::new(),
             fetching: 0,
             next_order: 0,
             next_id: 0,
             dropped: 0,
+            own: Vec::new(),
+            loopback_browsed: false,
         }
     }
 
@@ -1311,49 +1445,82 @@ impl Sessions {
 
     /// `candidates`: for a found session, the addresses to try its
     /// description at, in order; empty for its found address alone, if
-    /// [`may_fetch_from`] allows it.
+    /// [`may_fetch_from`] allows it. This host's own addresses are left
+    /// out either way.
     fn take(&mut self, event: BrowseEvent, mut candidates: Vec<Ipv4Addr>, now: i64) {
+        self.remembered.retain(|r| r.until > now);
         match event {
             BrowseEvent::Found(session) => {
                 if candidates.is_empty() && may_fetch_from(session.address) {
                     candidates.push(session.address);
                 }
-                candidates.truncate(MAX_CANDIDATES);
+                if !self.loopback_browsed {
+                    candidates.retain(|a| !self.own.contains(a));
+                }
+                candidates.truncate(MAX_LISTED);
                 if candidates.is_empty() || session.port == 0 {
                     return;
                 }
-                let order = self.order();
                 let full = self.pending.len() >= MAX_PENDING;
                 let held = (self.pending.iter_mut()).find(|p| {
                     p.session.name == session.name && p.session.address == session.address
                 });
-                match held {
-                    // Heard again as it was: it keeps its place and its
-                    // tries.
-                    Some(p) if p.session.port == session.port && p.candidates == candidates => {}
-                    // Changed: what is under way for it is let go, and it
-                    // waits behind every session already due.
-                    Some(p) => {
-                        p.session = session;
-                        p.candidates = candidates;
-                        p.fetching = None;
-                        p.due = p.due.max(now);
-                        p.order = order;
+                if let Some(p) = held {
+                    // Heard again, changed or not: it keeps its place, its
+                    // tries and any fetch under way, which the next
+                    // attempt follows.
+                    if p.candidates != candidates {
+                        p.next_candidate = 0;
                     }
-                    None if full => self.dropped += 1,
-                    None => self.pending.push(Pending {
+                    p.session = session;
+                    p.candidates = candidates;
+                    return;
+                }
+                if full {
+                    self.dropped += 1;
+                    return;
+                }
+                // Listed again soon after it was withdrawn: as it was.
+                let again =
+                    (self.remembered.iter()).position(|r| r.pending.session.name == session.name);
+                let pending = match again.and_then(|at| self.remembered.remove(at)) {
+                    Some(Remembered { mut pending, .. }) => {
+                        if pending.candidates != candidates {
+                            pending.next_candidate = 0;
+                        }
+                        pending.session = session;
+                        pending.candidates = candidates;
+                        pending
+                    }
+                    None => Pending {
                         session,
                         candidates,
+                        next_candidate: 0,
                         due: now,
-                        order,
+                        order: self.order(),
                         tries: 0,
                         fetching: None,
-                    }),
-                }
+                    },
+                };
+                self.pending.push(pending);
             }
             BrowseEvent::Lost { name, address } => {
-                self.pending
-                    .retain(|p| !(p.session.name == name && p.session.address == address));
+                let mut at = 0;
+                while at < self.pending.len() {
+                    let p = &self.pending[at];
+                    if p.session.name != name || p.session.address != address {
+                        at += 1;
+                        continue;
+                    }
+                    let pending = self.pending.remove(at);
+                    if self.remembered.len() >= MAX_REMEMBERED {
+                        self.remembered.pop_front();
+                    }
+                    self.remembered.push_back(Remembered {
+                        pending,
+                        until: now + REMEMBER_NS,
+                    });
+                }
                 if let Some(index) = self
                     .announced
                     .iter()
@@ -1386,11 +1553,15 @@ impl Sessions {
             self.next_id += 1;
             self.fetching += 1;
             let pending = &mut self.pending[at];
-            pending.fetching = Some(self.next_id);
+            pending.fetching = Some((self.next_id, pending.session.port));
+            let listed = pending.candidates.len();
+            let candidates = (0..MAX_CANDIDATES.min(listed))
+                .map(|n| pending.candidates[(pending.next_candidate + n) % listed])
+                .collect();
             fetches.push(Fetch {
                 id: self.next_id,
                 session: pending.session.clone(),
-                candidates: pending.candidates.clone(),
+                candidates,
             });
         }
         fetches
@@ -1399,13 +1570,34 @@ impl Sessions {
     /// A fetch [`Sessions::start_due`] gave out has ended with `fetched`.
     fn finished(&mut self, id: u64, fetched: Fetched, now: i64) {
         self.fetching = self.fetching.saturating_sub(1);
-        // Its session may have gone, or changed, since.
-        let Some(index) = self.pending.iter().position(|p| p.fetching == Some(id)) else {
+        let mine = |p: &Pending| p.fetching.is_some_and(|(f, _)| f == id);
+        // Withdrawn meanwhile: the attempt counts as failed, so that a
+        // session withdrawn and listed again cannot be fetched again and
+        // again from its old place.
+        if let Some(at) = self.remembered.iter().position(|r| mine(&r.pending)) {
+            let order = self.order();
+            let pending = &mut self.remembered[at].pending;
+            if pending.tries + 1 < DESCRIBE_TRIES {
+                pending.due = now + (SECOND_NS << pending.tries);
+                pending.tries += 1;
+                pending.fetching = None;
+                pending.order = order;
+                pending.next_candidate += MAX_CANDIDATES;
+            } else {
+                self.remembered.remove(at);
+            }
+            return;
+        }
+        let Some(index) = self.pending.iter().position(mine) else {
             return;
         };
         match fetched {
             Some((described, sdp, streams)) => {
-                let session = self.pending.remove(index).session;
+                let pending = self.pending.remove(index);
+                let port = pending
+                    .fetching
+                    .map_or(pending.session.port, |(_, port)| port);
+                let session = pending.session;
                 self.announced
                     .retain(|(n, found, _)| !(*n == session.name && *found == session.address));
                 self.announced
@@ -1414,7 +1606,7 @@ impl Sessions {
                 let _ = self.sender.send(RavennaEvent::Added(RavennaSession {
                     name: session.name,
                     address: described,
-                    port: session.port,
+                    port,
                     sdp,
                     streams,
                     left_out,
@@ -1427,6 +1619,7 @@ impl Sessions {
                 pending.tries += 1;
                 pending.fetching = None;
                 pending.order = order;
+                pending.next_candidate += MAX_CANDIDATES;
             }
             None => {
                 self.pending.remove(index);
@@ -1953,7 +2146,7 @@ mod tests {
         info.addresses = vec![IpAddr::V4(DEVICE), IpAddr::V4(Ipv4Addr::new(192, 0, 2, 30))];
         let mut reported = HashMap::new();
         let events = |e, reported: &mut Reported| -> Vec<BrowseEvent> {
-            session_events(e, &on, reported)
+            session_events(e, &on, &[], reported)
                 .into_iter()
                 .map(|(event, _)| event)
                 .collect()
@@ -2000,10 +2193,10 @@ mod tests {
             IpAddr::V4(DEVICE),
             IpAddr::V4(elsewhere),
         ];
-        assert_eq!(candidates(&listed, &on), [DEVICE, link_local]);
+        assert_eq!(candidates(&listed, &on, &[]), [DEVICE, link_local]);
         // On a link-local interface, link-local addresses are the link's.
         let on_link_local = [(Ipv4Addr::new(169, 254, 9, 9), Ipv4Addr::new(255, 255, 0, 0))];
-        assert_eq!(candidates(&listed, &on_link_local), [link_local]);
+        assert_eq!(candidates(&listed, &on_link_local, &[]), [link_local]);
 
         let kind = ravenna_sessions();
         let name = paradiso_dns::Name::instance("Mix", kind.instance_parent()).unwrap();
@@ -2011,7 +2204,7 @@ mod tests {
         let mut info = paradiso_dns::browser::ServiceInfo::new(name, kind, IfIndex(2), host, 8554);
         info.addresses = vec![IpAddr::V4(link_local), IpAddr::V4(DEVICE)];
         let mut reported = HashMap::new();
-        let found_at: Vec<_> = session_events(DnsSdEvent::Found(info), &on, &mut reported);
+        let found_at: Vec<_> = session_events(DnsSdEvent::Found(info), &on, &[], &mut reported);
         assert_eq!(found_at, [(found("Mix", 8554), vec![DEVICE, link_local])]);
     }
 
@@ -2044,22 +2237,22 @@ mod tests {
         let mut listed: Vec<IpAddr> = refused.into_iter().map(IpAddr::V4).collect();
         let other = Ipv4Addr::new(192, 0, 2, 21);
         listed.extend([IpAddr::V4(DEVICE), IpAddr::V4(other)]);
-        assert_eq!(candidates(&listed, &on), [DEVICE, other]);
-        // At most two addresses, however many are listed.
+        assert_eq!(candidates(&listed, &on, &[]), [DEVICE, other]);
+        // At most MAX_LISTED addresses, however many are listed.
         let many: Vec<IpAddr> = (2..200)
             .map(|n| IpAddr::V4(Ipv4Addr::new(192, 0, 2, n)))
             .collect();
-        assert_eq!(candidates(&many, &on).len(), MAX_CANDIDATES);
+        assert_eq!(candidates(&many, &on, &[]).len(), MAX_LISTED);
         // A /31 has no subnet broadcast; loopback is taken on loopback.
         let point = [(
             Ipv4Addr::new(192, 0, 2, 0),
             Ipv4Addr::new(255, 255, 255, 254),
         )];
         let both = [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))];
-        assert_eq!(candidates(&both, &point).len(), 1);
+        assert_eq!(candidates(&both, &point, &[]).len(), 1);
         let loopback = [(Ipv4Addr::LOCALHOST, Ipv4Addr::new(255, 0, 0, 0))];
         let here = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
-        assert_eq!(candidates(&here, &loopback), [Ipv4Addr::LOCALHOST]);
+        assert_eq!(candidates(&here, &loopback, &[]), [Ipv4Addr::LOCALHOST]);
 
         // Port 0 is not a session found.
         let kind = ravenna_sessions();
@@ -2067,7 +2260,7 @@ mod tests {
         let host = paradiso_dns::Name::new("desk.local").unwrap();
         let mut info = paradiso_dns::browser::ServiceInfo::new(name, kind, IfIndex(2), host, 0);
         info.addresses = vec![IpAddr::V4(DEVICE)];
-        assert!(session_events(DnsSdEvent::Found(info), &on, &mut HashMap::new()).is_empty());
+        assert!(session_events(DnsSdEvent::Found(info), &on, &[], &mut HashMap::new()).is_empty());
 
         // Through a DNS server (no candidates): only what may_fetch_from
         // allows is fetched.
@@ -2108,7 +2301,7 @@ mod tests {
 
     /// The first address refuses: the next is tried before the session
     /// waits for another try, and it is reported, and later removed, at
-    /// the address that answered. The two share the attempt's time.
+    /// the address that answered. Each has the attempt's whole time.
     #[test]
     fn a_refused_address_is_followed_by_the_next() {
         let tried = std::sync::Mutex::new(Vec::new());
@@ -2125,8 +2318,12 @@ mod tests {
             },
             DESCRIBE_TIMEOUT,
         );
-        let each = DESCRIBE_TIMEOUT / 2;
-        assert_eq!(*tried.lock().unwrap(), [(DEVICE, each), (other, each)]);
+        let mut tried = tried.into_inner().unwrap();
+        tried.sort();
+        assert_eq!(
+            tried,
+            [(DEVICE, DESCRIBE_TIMEOUT), (other, DESCRIBE_TIMEOUT)]
+        );
         sessions.finished(fetches[0].id, fetched, 0);
         match events.try_recv().unwrap() {
             RavennaEvent::Added(session) => assert_eq!(session.address, other),
@@ -2143,25 +2340,117 @@ mod tests {
     }
 
     /// One attempt keeps to its time however many addresses are listed:
-    /// at most [`MAX_CANDIDATES`] are tried, in equal shares of it.
+    /// at most [`MAX_CANDIDATES`] are tried, at once, each for all of it;
+    /// the next attempt tries the next ones, until every one has been.
     #[test]
-    fn one_attempt_keeps_to_its_time_over_all_its_addresses() {
+    fn one_attempt_keeps_to_its_time_and_the_next_tries_the_next_addresses() {
         let (sender, _events) = mpsc::channel();
         let mut sessions = Sessions::new(sender);
-        let eight: Vec<Ipv4Addr> = (1..=8).map(|n| Ipv4Addr::new(192, 0, 2, n)).collect();
-        sessions.take(found("Mix", 8554), eight, 0);
-        let fetches = sessions.start_due(0);
-        let given = std::sync::Mutex::new(Duration::ZERO);
-        let fetched = fetches[0].run(
-            &|_address, _port, _name, timeout| {
-                *given.lock().unwrap() += timeout;
-                None
-            },
-            DESCRIBE_TIMEOUT,
+        let four: Vec<Ipv4Addr> = (21..25).map(|n| Ipv4Addr::new(192, 0, 2, n)).collect();
+        sessions.take(found("Mix", 8554), four.clone(), 0);
+        let budget = Duration::from_millis(200);
+        let tried = std::sync::Mutex::new(Vec::new());
+        let mut now = 0;
+        for _ in 0..2 {
+            let fetches = sessions.start_due(now);
+            assert_eq!(fetches[0].candidates.len(), MAX_CANDIDATES);
+            let began = std::time::Instant::now();
+            let fetched = fetches[0].run(
+                &|address, _port, _name, timeout| {
+                    tried.lock().unwrap().push((address, timeout));
+                    // An address that never answers takes all its time.
+                    std::thread::sleep(timeout);
+                    None
+                },
+                budget,
+            );
+            // At once, not one after the other.
+            assert!(began.elapsed() < budget * 7 / 4, "{:?}", began.elapsed());
+            sessions.finished(fetches[0].id, fetched, now);
+            now += 10 * SECOND_NS;
+        }
+        let mut tried = tried.into_inner().unwrap();
+        assert!(tried.iter().all(|&(_, given)| given == budget));
+        tried.sort();
+        let addresses: Vec<Ipv4Addr> = tried.into_iter().map(|(a, _)| a).collect();
+        assert_eq!(addresses, four);
+    }
+
+    /// This host's own addresses are never fetched from, found over
+    /// multicast DNS or through a DNS server, unless loopback is browsed.
+    #[test]
+    fn this_hosts_own_addresses_are_never_fetched_from() {
+        let on = [(Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(255, 255, 255, 0))];
+        // Its address on the interface browsed, and on another.
+        let own = [Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 9)];
+        let listed: Vec<IpAddr> = (own.iter().copied())
+            .chain([DEVICE])
+            .map(IpAddr::V4)
+            .collect();
+        assert_eq!(candidates(&listed, &on, &own), [DEVICE]);
+        let loopback = [(Ipv4Addr::LOCALHOST, Ipv4Addr::new(255, 0, 0, 0))];
+        let here = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        assert_eq!(
+            candidates(&here, &loopback, &[Ipv4Addr::LOCALHOST]),
+            [Ipv4Addr::LOCALHOST]
         );
-        assert!(fetched.is_none());
-        assert_eq!(fetches[0].candidates.len(), MAX_CANDIDATES);
-        assert!(*given.lock().unwrap() <= DESCRIBE_TIMEOUT);
+
+        let (sender, _events) = mpsc::channel();
+        let mut sessions = Sessions::new(sender);
+        sessions.own = own.to_vec();
+        let at = |address| {
+            BrowseEvent::Found(FoundSession {
+                name: format!("At {address}"),
+                address,
+                port: 554,
+            })
+        };
+        sessions.take(at(own[1]), Vec::new(), 0);
+        sessions.take(found("Mix", 554), vec![own[0], DEVICE], 0);
+        let fetches = sessions.start_due(0);
+        assert_eq!(fetches.len(), 1);
+        assert_eq!(fetches[0].candidates, [DEVICE]);
+    }
+
+    /// Withdrawn and listed again, a session keeps its tries, its wait
+    /// and its place, also while a fetch for it is under way; one whose
+    /// fetch ended while it was withdrawn counts that as a failed try.
+    #[test]
+    fn a_session_withdrawn_and_listed_again_keeps_its_tries_and_place() {
+        let (sender, events) = mpsc::channel();
+        let mut sessions = Sessions::new(sender);
+        sessions.take(found("Mix", 8554), vec![DEVICE], 0);
+        let fetches = sessions.start_due(0);
+        sessions.finished(fetches[0].id, None, 0);
+        sessions.take(lost("Mix"), Vec::new(), 10);
+        sessions.take(found("Mix", 8554), vec![DEVICE], 20);
+        // Still waiting its second.
+        assert!(sessions.start_due(SECOND_NS - 1).is_empty());
+        let fetches = sessions.start_due(SECOND_NS);
+        assert_eq!(fetches.len(), 1);
+        // Withdrawn and listed again while it is fetched: the fetch counts.
+        sessions.take(lost("Mix"), Vec::new(), SECOND_NS + 1);
+        sessions.take(found("Mix", 8554), vec![DEVICE], SECOND_NS + 2);
+        let (sdp, streams) = a_description();
+        sessions.finished(fetches[0].id, Some((DEVICE, sdp, streams)), SECOND_NS + 3);
+        assert!(matches!(events.try_recv(), Ok(RavennaEvent::Added(_))));
+
+        // Withdrawn while fetched, the fetch ending meanwhile: a failed try.
+        sessions.take(found("Two", 8554), vec![DEVICE], 0);
+        let fetches = sessions.start_due(0);
+        sessions.take(lost("Two"), Vec::new(), 1);
+        sessions.finished(fetches[0].id, None, 2);
+        sessions.take(found("Two", 8554), vec![DEVICE], 3);
+        assert!(sessions.start_due(SECOND_NS).is_empty());
+        assert_eq!(sessions.start_due(SECOND_NS + 2).len(), 1);
+        // Forgotten after REMEMBER_NS: new again.
+        let later = 2 * REMEMBER_NS;
+        sessions.take(found("Three", 8554), vec![DEVICE], later);
+        let fetches = sessions.start_due(later);
+        sessions.finished(fetches[0].id, None, later);
+        sessions.take(lost("Three"), Vec::new(), later);
+        sessions.take(found("Three", 8554), vec![DEVICE], later + REMEMBER_NS);
+        assert_eq!(sessions.start_due(later + REMEMBER_NS).len(), 1);
     }
 
     /// A session that cannot be described, heard again as it was, keeps
@@ -2201,12 +2490,12 @@ mod tests {
     #[test]
     fn forged_sessions_delay_a_genuine_one_only_so_long() {
         let held: usize = 256;
-        let rounds = 2 + ((held - 1).div_ceil(FETCHES_AT_ONCE)) as i64;
+        let rounds = 2 + ((held + MAX_REMEMBERED - 1).div_ceil(FETCHES_AT_ONCE)) as i64;
         let step = EVENT_WAIT.as_nanos() as i64;
         let budget = DESCRIBE_TIMEOUT.as_nanos() as i64;
         let bound = rounds * (budget + step);
-        assert_eq!(rounds, 18);
-        assert!(bound <= 37 * SECOND_NS);
+        assert_eq!(rounds, 22);
+        assert!(bound <= 46 * SECOND_NS);
 
         let quiet = described_among_forgeries(held, bound, false);
         let busy = described_among_forgeries(held, bound, true);
@@ -2216,9 +2505,12 @@ mod tests {
             busy / 1_000_000,
             bound / 1_000_000
         );
-        // The quiet forger's case is the one the bound is for: it comes
-        // close to it.
-        assert!(quiet >= (rounds - 4) * budget, "{quiet}");
+        // The quiet forger's case is the slowest: the genuine one waits
+        // for every forged one found before it.
+        assert!(
+            quiet >= ((held - 1) / FETCHES_AT_ONCE) as i64 * budget,
+            "{quiet}"
+        );
     }
 
     /// When the genuine session among `held - 1` forged ones is described,
@@ -2289,6 +2581,63 @@ mod tests {
             assert!(sessions.pending.len() <= held);
             now += step;
         }
+    }
+
+    /// A DNS server whose answer is cut short and that then holds its
+    /// TCP connection open without answering does not stop the browse
+    /// thread: its next question comes on time. Loopback only.
+    #[test]
+    fn a_stalled_answer_over_tcp_does_not_stop_browsing() {
+        // A UDP socket and a TCP listener on one loopback port.
+        let (udp, tcp) = loop {
+            let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = udp.local_addr().unwrap().port();
+            if let Ok(tcp) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+                break (udp, tcp);
+            }
+        };
+        let port = udp.local_addr().unwrap().port();
+        let stalling = std::thread::spawn(move || {
+            // Holds the connection, unanswered, until the test ends.
+            let held = tcp.accept();
+            std::thread::sleep(Duration::from_secs(3));
+            drop(held);
+        });
+        let browser = RavennaBrowser::start_with_server(
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+            "example.com",
+        )
+        .unwrap();
+        udp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut buf = [0u8; 2048];
+        let (length, from) = udp.recv_from(&mut buf).unwrap();
+        // The same message back, as a response cut short.
+        let mut cut = buf[..length].to_vec();
+        cut[2] |= 0x82;
+        udp.send_to(&cut, from).unwrap();
+        let answered = std::time::Instant::now();
+        // The list is asked for again a second after the first question.
+        let (_, _) = udp.recv_from(&mut buf).unwrap();
+        let took = answered.elapsed();
+        assert!(
+            took < Duration::from_millis(1600),
+            "next question after {took:?}"
+        );
+        drop(browser);
+        stalling.join().unwrap();
+    }
+
+    /// Each browser hashes names with keys of its own, which agree with
+    /// name equality (ASCII case ignored).
+    #[test]
+    fn each_browser_hashes_names_with_its_own_keys() {
+        let (one, two) = (Browser::new(), Browser::new());
+        let name = Name::new("Stage.Left.local");
+        assert_eq!(
+            name_key(&one.keys, &name),
+            name_key(&one.keys, &Name::new("STAGE.left.LOCAL"))
+        );
+        assert_ne!(name_key(&one.keys, &name), name_key(&two.keys, &name));
     }
 
     #[test]
