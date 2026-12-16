@@ -96,6 +96,44 @@ fn read(sdp: &Sdp, stream: &StreamInfo) -> Result<StreamInfo, Unreadable> {
     })
 }
 
+/// The sources a description read again names, and the address it was
+/// announced from.
+type Offered = (Option<IpAddr>, Vec<Ipv4Addr>);
+
+/// Offers sources to the session without waiting and without keeping
+/// more than one: a session that does not take them (it was not joined
+/// for sources) never makes the queue grow, and one that does takes them
+/// every 50 ms. A later one is dropped while one waits; announcements
+/// repeat, and the one waiting is acted on first.
+fn offer_sources(
+    to: &mpsc::SyncSender<Offered>,
+    from: Option<IpAddr>,
+    sources: Vec<Ipv4Addr>,
+) -> bool {
+    to.try_send((from, sources)).is_ok()
+}
+
+/// The sources the include filter in the description `text` allows for
+/// the group of `stream`, if it has one.
+fn include_sources_in(text: &str, stream: &StreamInfo) -> Option<Vec<Ipv4Addr>> {
+    Sdp::parse(text).ok()?.include_sources(stream.destination)
+}
+
+/// The sources a description read again offers the session, from its
+/// text and what was read of it: those of its include filter, and only
+/// when it gave a stream to go on with. A description that offers the
+/// stream only as protected, or could not be read, offers none, so it
+/// never changes the sources the group is joined for.
+pub(crate) fn sources_offered(
+    text: &str,
+    described: &Result<StreamInfo, Unreadable>,
+) -> Option<Vec<Ipv4Addr>> {
+    described
+        .as_ref()
+        .ok()
+        .and_then(|found| include_sources_in(text, found))
+}
+
 /// What a SAP announcement says of the stream, if it is of its session.
 /// `sent` is the announcement last given; a repeat of it is given only
 /// when `asked`.
@@ -137,6 +175,9 @@ pub(crate) struct DescriptionWatch {
     asked: Option<Sender<()>>,
     wanted: Arc<AtomicBool>,
     found: Receiver<Described>,
+    /// The sources an include filter allows, from the descriptions read
+    /// (see [`DescriptionWatch::take_sources`]).
+    sources: Receiver<Offered>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     kind: SourceKind,
@@ -154,12 +195,14 @@ impl DescriptionWatch {
         stream: &StreamInfo,
     ) -> io::Result<DescriptionWatch> {
         let (give, found) = mpsc::channel();
+        let (give_sources, sources) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let wanted = Arc::new(AtomicBool::new(false));
         let mut watch = DescriptionWatch {
             asked: None,
             wanted: wanted.clone(),
             found,
+            sources,
             stop: stop.clone(),
             thread: None,
             kind: source.kind(),
@@ -180,6 +223,11 @@ impl DescriptionWatch {
                             // The announcement as heard when the stream
                             // was started is not news.
                             let mut last = Some(stream.to_sdp());
+                            // The announcement whose sources were last
+                            // taken by the session: apart from `last`, so
+                            // one dropped for a full queue is offered
+                            // again at its next repeat.
+                            let mut offered = last.clone();
                             while !stop.load(Ordering::Relaxed) {
                                 membership.poll(&socket, net::local_now_ns());
                                 let (length, from) = match socket.recv_from(&mut buf) {
@@ -201,7 +249,17 @@ impl DescriptionWatch {
                                     continue;
                                 };
                                 let news = last.as_deref() != Some(text.as_str());
-                                if news || wanted.swap(false, Ordering::Relaxed) {
+                                let asked = !news && wanted.swap(false, Ordering::Relaxed);
+                                if news || asked || offered.as_deref() != Some(text.as_str()) {
+                                    if let Some(sources) = sources_offered(&text, &described) {
+                                        if offer_sources(&give_sources, Some(from), sources) {
+                                            offered = Some(text.clone());
+                                        }
+                                    } else {
+                                        offered = Some(text.clone());
+                                    }
+                                }
+                                if news || asked {
                                     last = Some(text);
                                     if give.send((Some(from), described)).is_err() {
                                         return;
@@ -236,7 +294,15 @@ impl DescriptionWatch {
                                         Sdp::parse(&text)
                                             .map_err(|e| Unreadable::Failed(format!("{url}: {e}")))
                                     })
-                                    .and_then(|sdp| read(&sdp, &stream));
+                                    .and_then(|sdp| {
+                                        let found = read(&sdp, &stream)?;
+                                        if let Some(sources) =
+                                            sdp.include_sources(found.destination)
+                                        {
+                                            let _ = offer_sources(&give_sources, None, sources);
+                                        }
+                                        Ok(found)
+                                    });
                                 if stop.load(Ordering::Relaxed)
                                     || give.send((None, described)).is_err()
                                 {
@@ -264,6 +330,15 @@ impl DescriptionWatch {
             }
             None => self.wanted.store(true, Ordering::Relaxed),
         }
+    }
+
+    /// The sources the include filter of a description read since the
+    /// last call allows for the stream's group (see
+    /// [`Sdp::include_sources`]), with the address it was announced from
+    /// (SAP; `None` for RTSP). Nothing for a description without one.
+    /// Never waits.
+    pub(crate) fn take_sources(&self) -> Option<(Option<IpAddr>, Vec<Ipv4Addr>)> {
+        self.sources.try_recv().ok()
     }
 
     /// A description read since the last call, if one was (or why reading
@@ -354,6 +429,46 @@ mod tests {
         assert!(matches!(heard(&keyed), Some(Err(Unreadable::Protected(_)))));
         // Plain still reads as before.
         assert_eq!(heard(&ours.to_sdp()), Some(Ok(ours.clone())));
+    }
+
+    #[test]
+    fn the_sources_of_a_description_read_again_are_those_of_its_include_filter() {
+        let mut described = stream("Stage", 5004);
+        assert_eq!(include_sources_in(&described.to_sdp(), &described), None);
+        let sender = Ipv4Addr::new(198, 51, 100, 7);
+        described.source = Some(sender);
+        assert_eq!(
+            include_sources_in(&described.to_sdp(), &described),
+            Some(vec![sender])
+        );
+        assert_eq!(include_sources_in("junk", &described), None);
+    }
+
+    #[test]
+    fn sources_offered_to_a_session_that_never_takes_them_are_not_piled_up() {
+        let (to, taken) = mpsc::sync_channel(1);
+        let first = vec![Ipv4Addr::new(198, 51, 100, 1)];
+        for n in 0..1000u32 {
+            let sources = if n == 0 {
+                first.clone()
+            } else {
+                vec![Ipv4Addr::from(n)]
+            };
+            offer_sources(&to, None, sources);
+        }
+        // A refused offer says so, so that the caller offers it again.
+        assert!(!offer_sources(
+            &to,
+            None,
+            vec![Ipv4Addr::new(198, 51, 100, 2)]
+        ));
+        assert_eq!(taken.try_recv(), Ok((None, first)));
+        assert!(taken.try_recv().is_err(), "one at most is kept");
+        assert!(offer_sources(
+            &to,
+            None,
+            vec![Ipv4Addr::new(198, 51, 100, 2)]
+        ));
     }
 
     #[test]

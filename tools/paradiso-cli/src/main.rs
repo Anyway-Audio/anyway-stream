@@ -1357,20 +1357,35 @@ fn receive(
     hold_delay: bool,
     card: Option<(String, u32)>,
 ) -> Result<()> {
-    let first_stream = |sdp: &str| description_stream(sdp);
+    // The first stream (a description that offers none readable is refused
+    // with the reason), and the sources its include-mode source filter
+    // allows (none for a stream without one, with an exclude filter, or
+    // naming a source by host name: those are received from any source).
+    let first_stream = |sdp: &str| -> Result<(StreamInfo, Vec<Ipv4Addr>)> {
+        let stream = description_stream(sdp)?;
+        let sources = Sdp::parse(sdp)?
+            .include_sources(stream.destination)
+            .unwrap_or_default();
+        Ok((stream, sources))
+    };
     // Where its description came from is where it is read again, should
-    // the sender restart on a new media clock offset.
-    let (stream, described) = match source {
-        StreamSource::SdpFile(path) => (
-            first_stream(&std::fs::read_to_string(&path)?)?,
-            DescriptionSource::Fixed,
-        ),
+    // the sender restart on a new media clock offset. A stream found by
+    // name has no description text here, so it is joined for any source.
+    let (stream, described, sources) = match source {
+        StreamSource::SdpFile(path) => {
+            let (stream, sources) = first_stream(&std::fs::read_to_string(&path)?)?;
+            (stream, DescriptionSource::Fixed, sources)
+        }
         StreamSource::Rtsp(url) => {
             let sdp = paradiso::ravenna::describe_url(&url, Duration::from_secs(3))
                 .map_err(|error| format!("could not fetch {url}: {error}"))?;
-            (first_stream(&sdp)?, DescriptionSource::Rtsp { url })
+            let (stream, sources) = first_stream(&sdp)?;
+            (stream, DescriptionSource::Rtsp { url }, sources)
         }
-        StreamSource::Named(name, lookup) => find_stream(interface, &name, &lookup)?,
+        StreamSource::Named(name, lookup) => {
+            let (stream, described) = find_stream(interface, &name, &lookup)?;
+            (stream, described, Vec::new())
+        }
     };
     eprintln!("Receiving {stream}");
 
@@ -1399,7 +1414,7 @@ fn receive(
     let locked = ptp
         .as_ref()
         .is_some_and(|ptp| wait_for_lock(ptp, 15).is_some());
-    let session = ReceiveSession::start_described(
+    let session = ReceiveSession::start_filtered(
         interface,
         &stream,
         ptp.clone(),
@@ -1409,7 +1424,11 @@ fn receive(
             read_behind_frames: link_offset_ms.map(ms_to_frames),
         },
         described,
+        &sources,
     )?;
+    if let Some(warning) = session.source_warning() {
+        eprintln!("receive: {warning}");
+    }
     let stream_timed = session.stream_timed();
     match session.timing() {
         Timing::Ptp => {

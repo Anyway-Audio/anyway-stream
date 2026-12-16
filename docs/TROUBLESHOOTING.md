@@ -318,10 +318,11 @@ profile (or a setting for PTP or audio-over-IP traffic), turn it on.
 The hint names this machine's own network adapter as the other cause (USB
 adapters often add jitter). On macOS with a USB adapter, tens of
 microseconds is normal and harmless, and the hint is not given there.
-On a laptop running on battery, PTP jitter measured on one machine rose from
-under 10 µs to 80 to 200 µs with the same network, and returned to under 10 µs on
-mains power (measured 2026-12-16, Linux, a USB network adapter). Measure on
-mains power.
+The machine that measures matters as well: load on it, and its power saving
+(running on battery is one case), raise the jitter it reads. On one Linux
+laptop with a USB network adapter, on the same network, the jitter was 24 to
+108 µs while it was compiling on mains power and 4 to 8 µs when idle
+(measured 2026-12-16). Measure on an idle machine, on mains power.
 Seen with one maker's switch: after the change the jitter fell to about
 2.5 µs and Dante Controller's peak latency to 1.3 ms, and the audio was
 clean. Other switches have not been tried.

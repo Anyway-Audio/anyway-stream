@@ -999,6 +999,29 @@ input (`send --input`), the PipeWire `--card`, and the Mac and card-bridge
 paths send and receive at 48 kHz in 1 ms packets only; a received stream at
 another rate is resampled to the card's.
 
+A stream whose description has an include-mode source filter naming IPv4
+addresses is joined for those sources only (IGMPv3
+`IP_ADD_SOURCE_MEMBERSHIP`), so a network that honours it delivers nothing
+from other senders, and packets from other addresses are dropped on arrival
+as well. Where the system refuses the join, or more than 8 sources are
+named, the group is joined for any source, as for a stream without a
+filter, and `ReceiveSession::source_warning` (printed by `paradiso
+receive`) says so. A filter in exclude mode, or one naming a source by host
+name, is not acted on: the group is joined for any source and nothing is
+dropped on arrival. `paradiso receive` takes the filter from a description
+file or one fetched over RTSP, not from a stream found by name. A
+description read again (PTP-timed streams only) that names other sources
+makes the receiver join for them, if it was announced from the address the
+stream's packets are arriving from (as for any announcement of the stream;
+nothing is followed before the first packet) or fetched from the device. A
+sender that moves to a new address is therefore followed only if the old
+address announces the move; otherwise the receiver reports the silent sender
+and stays as it is. Where both a media-level and a session-level filter
+cover the group, the media-level one is read alone (RFC 4570, section 3.1). This has been tested on loopback only
+(on Linux the kernel gave the socket nothing from a second loopback source);
+no routed network with IGMPv3 snooping has been tried, and macOS and Windows
+have been built for but not run.
+
 Not built yet: L20 and other encodings than L16 and L24 (no standard
 Paradiso follows asks a receiver for them), 32-bit or floating-point
 samples (no registered RTP payload carries them), ST 2110-31's AM824

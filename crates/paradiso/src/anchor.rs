@@ -26,7 +26,7 @@
 //! it finds. What it noticed is told as [`ReceiveEvent`]s.
 
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -566,6 +566,9 @@ pub enum ReceiveEvent {
     WaitingForDescription { from: SourceKind },
     /// Still held after `waited_ns`: said once a minute.
     StillWaiting { waited_ns: i64, from: SourceKind },
+    /// The description's source filter named other sources than the stream
+    /// was joined for: the group was joined again for these.
+    SourcesFollowed { sources: Vec<Ipv4Addr> },
     /// Held for 5 minutes (the longest RFC 2974 lets announcements be
     /// apart) with no description that fits: said once. Still held.
     GaveUpWaiting { from: SourceKind },
@@ -770,6 +773,14 @@ impl fmt::Display for ReceiveEvent {
                 "The network interface went away: playback held until it is back and the \
                  stream's group is joined again.",
             ),
+            ReceiveEvent::SourcesFollowed { sources } => {
+                let list: Vec<String> = sources.iter().map(Ipv4Addr::to_string).collect();
+                write!(
+                    f,
+                    "The description's source filter changed: the group is now joined for {}.",
+                    list.join(", ")
+                )
+            }
             ReceiveEvent::InterfaceBack { away_ns } => write!(
                 f,
                 "The network interface is back after {:.1} s: the stream's group is joined \
@@ -1377,6 +1388,10 @@ impl Reanchoring {
     /// the protected description is still the current one after
     /// [`STOPPED_DESCRIPTION_KEPT_NS`] (checked in [`Reanchoring::tick`]).
     ///
+    /// Its origin is tested first, as for any description read again
+    /// ([`Reanchoring::heard_from_sender`]); a protected description changes no
+    /// source the group is joined for (the caller offers none from it).
+    ///
     /// The limit of this: a host that can send from the sender's address
     /// can silence a stream by announcing it as protected. It could
     /// already put its own audio in the stream's place from there, so it
@@ -1388,20 +1403,8 @@ impl Reanchoring {
         said: String,
         events: &mut Vec<ReceiveEvent>,
     ) -> Vec<Action> {
-        if let Some(from) = from {
-            let Some(sender) = self.sender else {
-                return Vec::new();
-            };
-            if from != sender {
-                if let Some(count) = self.elsewhere.due(now_ns) {
-                    events.push(ReceiveEvent::AnnouncementFromElsewhere {
-                        from,
-                        sender,
-                        count,
-                    });
-                }
-                return Vec::new();
-            }
+        if !self.heard_from_sender(now_ns, from, events) {
+            return Vec::new();
         }
         if self.failing(now_ns) {
             return vec![Action::End(protected_reason(&said, "it is stopped"))];
@@ -1414,6 +1417,52 @@ impl Reanchoring {
             reason: protected_reason(&said, "it is silent until a readable description follows"),
         });
         vec![Action::Hold(self.offset())]
+    }
+
+    /// The test of origin every description read again passes before it is
+    /// acted on, readable or protected: asked of the device itself
+    /// (`from` is `None`), or [`Reanchoring::vouched`] for. One from
+    /// elsewhere is counted and said at most once a minute (while no
+    /// packet has come there is no sender to name, and it is only
+    /// ignored).
+    fn heard_from_sender(
+        &mut self,
+        now_ns: i64,
+        from: Option<IpAddr>,
+        events: &mut Vec<ReceiveEvent>,
+    ) -> bool {
+        let Some(from) = from else {
+            return true;
+        };
+        match self.vouched(from) {
+            Ok(()) => true,
+            Err(None) => false,
+            Err(Some(sender)) => {
+                if let Some(count) = self.elsewhere.due(now_ns) {
+                    events.push(ReceiveEvent::AnnouncementFromElsewhere {
+                        from,
+                        sender,
+                        count,
+                    });
+                }
+                false
+            }
+        }
+    }
+
+    /// Whether an announcement from `from` is of the stream's own sender:
+    /// the address its packets are arriving from. `Err` holds that
+    /// address, none while no packet has come (nothing is accepted
+    /// before the first). The one test every announcement of the stream
+    /// passes before it is acted on: [`Reanchoring::described`] and
+    /// [`Reanchoring::described_protected`] (both through
+    /// [`Reanchoring::heard_from_sender`]), and a change of the sources the group
+    /// is joined for.
+    pub(crate) fn vouched(&self, from: IpAddr) -> Result<(), Option<IpAddr>> {
+        match self.sender {
+            Some(sender) if sender == from => Ok(()),
+            sender => Err(sender),
+        }
     }
 
     /// A description of the stream was read again (or reading it failed):
@@ -1439,22 +1488,9 @@ impl Reanchoring {
         events: &mut Vec<ReceiveEvent>,
     ) -> Vec<Action> {
         let mut actions = Vec::new();
-        if let Some(from) = from {
-            // No packet yet means no restart and no verdict: nothing to
-            // act on.
-            let Some(sender) = self.sender else {
-                return actions;
-            };
-            if from != sender {
-                if let Some(count) = self.elsewhere.due(now_ns) {
-                    events.push(ReceiveEvent::AnnouncementFromElsewhere {
-                        from,
-                        sender,
-                        count,
-                    });
-                }
-                return actions;
-            }
+        // No packet yet means no restart and no verdict: nothing to act on.
+        if !self.heard_from_sender(now_ns, from, events) {
+            return actions;
         }
         // A readable description from the sender after a protected one:
         // playing again (judged by its packets as ever from here).
@@ -2060,6 +2096,79 @@ mod tests {
             [ReceiveEvent::AnnouncementFromElsewhere { .. }]
         ));
         assert!(run(&mut r, 3_000, 1_000, Some(53), 0, &mut events).is_empty());
+    }
+
+    /// Where refusing protected streams meets following sources: a
+    /// protected description passes the one test of origin first, counted
+    /// with any other announcement from elsewhere; from the sender it
+    /// silences, and the sources it names are not offered for a new join.
+    #[test]
+    fn a_protected_description_is_tested_for_origin_first_and_changes_no_sources() {
+        use crate::redescribe::{from_announcement, sources_offered, Unreadable};
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        let mut events = Vec::new();
+        run(&mut r, 0, 3_000, Some(53), 0, &mut events);
+        events.clear();
+        // From another address than the packets': a readable description
+        // and a protected one are counted alike, in one count said at most
+        // once a minute; neither silences the stream.
+        assert!(described(
+            &mut r,
+            3_000,
+            (Some(STRANGER), Ok(stream(1000))),
+            &mut events
+        )
+        .is_empty());
+        assert!(protected(&mut r, 3_100, Some(STRANGER), &mut events).is_empty());
+        let later = 3_100 + REPORT_GAP_NS / MS;
+        assert!(run(&mut r, 3_000, later - 3_000, Some(53), 0, &mut events).is_empty());
+        assert!(protected(&mut r, later, Some(STRANGER), &mut events).is_empty());
+        let counts: Vec<u64> = events
+            .iter()
+            .map(|e| match e {
+                ReceiveEvent::AnnouncementFromElsewhere {
+                    from: STRANGER,
+                    sender: SENDER,
+                    count,
+                } => *count,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(counts, [1, 2]);
+        assert!(r.protected_since_ns.is_none());
+        events.clear();
+        // From the sender, protected and naming another source: silent at
+        // once, and no source is offered, so the join stays as it is.
+        let mut moved = stream(1000);
+        moved.source = Some(Ipv4Addr::new(192, 0, 2, 77));
+        let readable = moved.to_sdp();
+        let secure = readable.replace("RTP/AVP", "RTP/SAVP");
+        let heard = |text: &str| {
+            let packet = crate::proto::sap::write(
+                false,
+                crate::proto::sap::id_hash(text),
+                Ipv4Addr::new(192, 0, 2, 5),
+                text,
+            );
+            from_announcement(&packet, SENDER, 7, &stream(1000)).unwrap()
+        };
+        // The readable one would be followed (the test's control).
+        let (text, found) = heard(&readable);
+        assert_eq!(
+            sources_offered(&text, &found),
+            Some(vec![Ipv4Addr::new(192, 0, 2, 77)])
+        );
+        let (text, found) = heard(&secure);
+        assert_eq!(sources_offered(&text, &found), None);
+        let Err(Unreadable::Protected(said)) = found else {
+            panic!("{found:?}")
+        };
+        let actions = r.described_protected(later * MS + MS, Some(SENDER), said, &mut events);
+        assert_eq!(actions, [Action::Hold(1000)], "{actions:?}");
+        assert!(matches!(
+            events.as_slice(),
+            [ReceiveEvent::DescriptionRefused { reason }] if reason.contains("protected (SRTP)")
+        ));
     }
 
     #[test]

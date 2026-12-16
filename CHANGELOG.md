@@ -104,6 +104,29 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   against the RFC 3711 B.2 and B.3 and RFC 7714 16.1 test vectors and one
   packet protected by libsrtp. Nothing sends or receives with it yet; key
   management and its use by sessions are later stages.
+- `paradiso` receive: a stream whose description has an include-mode
+  source filter (`a=source-filter: incl IN IP4 <group> <sources>`, RFC
+  4570) with one or more IPv4 sources is joined for those sources only
+  (IGMPv3, `IP_ADD_SOURCE_MEMBERSHIP`; left with the matching drop),
+  and packets from other addresses are still left out on arrival. New:
+  `ReceiveSession::start_filtered`, `ReceiveSession::source_warning`,
+  `ReceiveEvent::SourcesFollowed`, `net::open_receiver_from`,
+  `net::join_group`, `net::leave_group`, `Membership::joined_from`, and in
+  `paradiso-proto` `Sdp::include_sources` (an addition). If the system
+  refuses the join for a source, or there are more than 8, the group is
+  joined for any source as before and `source_warning` says so; `paradiso
+  receive` prints it. Exclude-mode filters and sources named by host name
+  are received as before (any source, no check). The command reads the
+  filter of a description from a file or fetched over RTSP; a stream found
+  by name is still joined for any source. A description read again (a
+  PTP-timed stream, from SAP or RTSP) that names other sources makes the
+  session join for them, but only if it was announced from the address the
+  stream's packets arrive from (or fetched from the device): a sender that
+  moves is followed only if its old address announces the move. A
+  media-level filter overrides a session-level one (RFC 4570, 3.1). Tested on loopback only (Linux: the kernel gave
+  the socket nothing from the other source); no routed network with IGMPv3
+  snooping has been tried, and macOS and Windows have been compiled for
+  but not run.
 - `paradiso`: a serving clock now sends the Follow_Up of every two-step
   Sync, stamped with the middle of its send however long the send took;
   before, it withheld the Follow_Up after a send over 200 µs, which broke
