@@ -5,7 +5,8 @@
 //! `paradiso-card`: bench tool for the installed Paradiso sound card.
 
 use paradiso_card::control::{
-    clear_names, names_raw, plugin_status, plugin_version, set_channels, set_names, ControlError, NameLists,
+    clear_names, names_raw, plugin_status, plugin_version, set_channels, set_names, ControlError,
+    NameLists,
 };
 use paradiso_card::names::parse_line;
 use paradiso_card::{AttachError, Card, Reconfigured, DEFAULT_INPUT_LEAD, DEFAULT_OUTPUT_LAG};
@@ -48,7 +49,11 @@ fn install_signal_handlers() {
 }
 
 enum Mode {
-    Tone { hz: f64, level_db: f64, only: Option<usize> },
+    Tone {
+        hz: f64,
+        level_db: f64,
+        only: Option<usize>,
+    },
     Meter,
     Loop,
     Clock,
@@ -100,9 +105,12 @@ fn run(args: &[String]) -> Result<i32, Fail> {
     match args.first().map(String::as_str) {
         Some("status") if rest.is_empty() => Ok(status()),
         Some("channels") => {
-            let [i, o] = rest[..] else { return usage("channels needs <in> and <out>") };
+            let [i, o] = rest[..] else {
+                return usage("channels needs <in> and <out>");
+            };
             let parse = |t: &str| {
-                t.parse::<u32>().or_else(|_| usage(format!("\"{t}\" is not a channel count")))
+                t.parse::<u32>()
+                    .or_else(|_| usage(format!("\"{t}\" is not a channel count")))
             };
             let (i, o) = (parse(i)?, parse(o)?);
             match set_channels(i, o) {
@@ -118,13 +126,19 @@ fn run(args: &[String]) -> Result<i32, Fail> {
             let (mut hz, mut level_db, mut only) = (1000.0, -20.0, None);
             let mut it = rest.into_iter();
             while let Some(flag) = it.next() {
-                let Some(value) = it.next() else { return usage(format!("{flag} needs a value")) };
+                let Some(value) = it.next() else {
+                    return usage(format!("{flag} needs a value"));
+                };
                 match flag {
                     "--level" => level_db = number(value, "--level")?,
                     "--hz" => hz = number(value, "--hz")?,
                     "--channel" => match value.parse::<usize>() {
                         Ok(n) if n >= 1 => only = Some(n - 1),
-                        _ => return usage(format!("--channel: \"{value}\" is not a channel number from 1")),
+                        _ => {
+                            return usage(format!(
+                                "--channel: \"{value}\" is not a channel number from 1"
+                            ))
+                        }
                     },
                     _ => return usage(format!("unknown option {flag}")),
                 }
@@ -135,10 +149,13 @@ fn run(args: &[String]) -> Result<i32, Fail> {
             if !(hz > 0.0 && hz < 24_000.0) {
                 return usage("--hz must be above 0 and below 24000");
             }
-            println!("tone: {hz} Hz at {level_db} dBFS on {}; Ctrl-C to stop", match only {
-                Some(n) => format!("input channel {}", n + 1),
-                None => "every input channel".to_string(),
-            });
+            println!(
+                "tone: {hz} Hz at {level_db} dBFS on {}; Ctrl-C to stop",
+                match only {
+                    Some(n) => format!("input channel {}", n + 1),
+                    None => "every input channel".to_string(),
+                }
+            );
             Ok(card_loop(Mode::Tone { hz, level_db, only }, 1.0))
         }
         Some("meter") if rest.is_empty() => {
@@ -150,7 +167,9 @@ fn run(args: &[String]) -> Result<i32, Fail> {
             Ok(card_loop(Mode::Loop, 1.0))
         }
         Some("clock") => {
-            let [t] = rest[..] else { return usage("clock needs <ppm>") };
+            let [t] = rest[..] else {
+                return usage("clock needs <ppm>");
+            };
             let ppm = number(t, "ppm")?;
             if ppm.abs() > 1000.0 {
                 return usage("ppm must be within 1000 either way");
@@ -188,7 +207,14 @@ fn names_command(rest: &[&str]) -> Result<i32, Fail> {
         [] => {
             // What the card says, as it says it.
             let text = names_raw().map_err(fail)?;
-            println!("{}", if text.is_empty() { "no channel names set" } else { &text });
+            println!(
+                "{}",
+                if text.is_empty() {
+                    "no channel names set"
+                } else {
+                    &text
+                }
+            );
         }
         ["clear"] => {
             clear_names().map_err(fail)?;
@@ -213,8 +239,15 @@ fn status() -> i32 {
     };
     let s = card.status();
     println!("installed: yes");
-    println!("channels: {} in, {} out (generation {})", s.inputs, s.outputs, s.generation);
-    println!("owner: {}", s.owner.map_or("none".to_string(), |p| format!("process {p}")));
+    println!(
+        "channels: {} in, {} out (generation {})",
+        s.inputs, s.outputs, s.generation
+    );
+    println!(
+        "owner: {}",
+        s.owner
+            .map_or("none".to_string(), |p| format!("process {p}"))
+    );
     println!(
         "heads: output {}, input {}; input frames missing {}",
         s.output_head, s.input_head, s.input_missing
@@ -225,7 +258,10 @@ fn status() -> i32 {
         Err(e) => println!("plug-in status: {e}"),
     }
     match plugin_version() {
-        Ok(Some(v)) => println!("plug-in version: {}, layouts {} to {}", v.version, v.layouts.0, v.layouts.1),
+        Ok(Some(v)) => println!(
+            "plug-in version: {}, layouts {} to {}",
+            v.version, v.layouts.0, v.layouts.1
+        ),
         Ok(None) => println!("plug-in version: not given (a build before the version property)"),
         Err(e) => println!("plug-in version: {e}"),
     }
@@ -245,7 +281,12 @@ struct State {
 impl State {
     fn new() -> State {
         let most = MAX_BLOCK as usize * MAX_CHANNELS;
-        State { next_in: None, next_out: None, buf: vec![0.0; most], back: vec![0.0; most] }
+        State {
+            next_in: None,
+            next_out: None,
+            buf: vec![0.0; most],
+            back: vec![0.0; most],
+        }
     }
 
     fn restart(&mut self) {
@@ -402,7 +443,11 @@ fn run_loop(mut card: Card, mode: Mode, ratio: f64, sh: &Shared) -> i32 {
 /// thread until Ctrl-C, and prints from this one; the exit code.
 fn card_loop(mode: Mode, ratio: f64) -> i32 {
     install_signal_handlers();
-    let attached = if mode.owns() { Card::own() } else { Card::watch() };
+    let attached = if mode.owns() {
+        Card::own()
+    } else {
+        Card::watch()
+    };
     let card = match attached {
         Ok(card) => card,
         Err(e) => {
@@ -443,7 +488,9 @@ fn watch(worker: std::thread::JoinHandle<i32>, sh: &Shared, meter: bool) -> i32 
     let code = match worker.join() {
         Ok(code) => code,
         Err(_) => {
-            eprintln!("the card's loop failed (its thread panicked); stopped, and the card is released");
+            eprintln!(
+                "the card's loop failed (its thread panicked); stopped, and the card is released"
+            );
             1
         }
     };
@@ -461,11 +508,27 @@ mod tests {
     fn name_arguments() {
         let args = |a: &[&str]| names_from_args(a);
         let (i, o) = args(&["i1=L", "o2=Sub", "i3="]).unwrap_or_else(|_| panic!("parses"));
-        assert_eq!((i, o), (vec![(1, "L".to_string()), (3, String::new())], vec![(2, "Sub".to_string())]));
+        assert_eq!(
+            (i, o),
+            (
+                vec![(1, "L".to_string()), (3, String::new())],
+                vec![(2, "Sub".to_string())]
+            )
+        );
         // A name may hold spaces and an equals sign.
         let (i, _) = args(&["i4=Front Left=1"]).unwrap_or_else(|_| panic!("parses"));
         assert_eq!(i, vec![(4, "Front Left=1".to_string())]);
-        for bad in [&["L"][..], &["x1=L"], &["i=L"], &["i0x=L"], &["i+1=L"], &["i-1=L"], &["i99999999999=L"], &["i1=L", "o"], &["i1=a\rb"]] {
+        for bad in [
+            &["L"][..],
+            &["x1=L"],
+            &["i=L"],
+            &["i0x=L"],
+            &["i+1=L"],
+            &["i-1=L"],
+            &["i99999999999=L"],
+            &["i1=L", "o"],
+            &["i1=a\rb"],
+        ] {
             assert!(args(bad).is_err(), "{bad:?}");
         }
     }
@@ -485,6 +548,11 @@ mod tests {
         assert!(!Mode::Meter.owns());
         assert!(Mode::Loop.owns());
         assert!(Mode::Clock.owns());
-        assert!(Mode::Tone { hz: 1000.0, level_db: -80.0, only: None }.owns());
+        assert!(Mode::Tone {
+            hz: 1000.0,
+            level_db: -80.0,
+            only: None
+        }
+        .owns());
     }
 }

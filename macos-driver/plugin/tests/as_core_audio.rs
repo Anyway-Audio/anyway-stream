@@ -5,12 +5,13 @@
 //! Calls the plug-in the way Core Audio does, in this process.
 use paradiso_card_layout::{CardClock, CardTime, ClockTarget, Region, REGION_BYTES, ZERO_PERIOD};
 use paradiso_card_plugin::abi::*;
-use paradiso_card_plugin::state::parse_channels;
 use paradiso_card_plugin::io::Claim;
+use paradiso_card_plugin::state::parse_channels;
 use paradiso_card_plugin::{
-    clock_waiters_for_tests, hold_clock_for_tests, panic_ticker_for_tests, refuse_ticker_spawn_for_tests,
-    reset_for_tests, set_host_clock_for_tests, set_region_name_for_tests, set_ticker_wake_for_tests,
-    ticker_counts_for_tests, ticker_threads_for_tests, ParadisoCard_Create,
+    clock_waiters_for_tests, hold_clock_for_tests, panic_ticker_for_tests,
+    refuse_ticker_spawn_for_tests, reset_for_tests, set_host_clock_for_tests,
+    set_region_name_for_tests, set_ticker_wake_for_tests, ticker_counts_for_tests,
+    ticker_threads_for_tests, ParadisoCard_Create,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -80,14 +81,27 @@ impl FakeHost {
 unsafe fn fake(host: Host) -> &'static FakeHost {
     &*(host as *const FakeHost)
 }
-unsafe extern "C" fn fake_properties_changed(h: Host, obj: u32, n: u32, a: *const Addr) -> OSStatus {
+unsafe extern "C" fn fake_properties_changed(
+    h: Host,
+    obj: u32,
+    n: u32,
+    a: *const Addr,
+) -> OSStatus {
     for i in 0..n as usize {
         let a = &*a.add(i);
-        fake(h).changes.lock().unwrap().push((obj, a.sel, a.scope, a.elem));
+        fake(h)
+            .changes
+            .lock()
+            .unwrap()
+            .push((obj, a.sel, a.scope, a.elem));
     }
     0
 }
-unsafe extern "C" fn fake_copy_from_storage(h: Host, key: *const c_void, out: *mut *const c_void) -> OSStatus {
+unsafe extern "C" fn fake_copy_from_storage(
+    h: Host,
+    key: *const c_void,
+    out: *mut *const c_void,
+) -> OSStatus {
     let key = from_cfstr(key);
     *out = match fake(h).storage.lock().unwrap().get(&key) {
         Some(v) => cfstr(v),
@@ -95,15 +109,28 @@ unsafe extern "C" fn fake_copy_from_storage(h: Host, key: *const c_void, out: *m
     };
     0
 }
-unsafe extern "C" fn fake_write_to_storage(h: Host, key: *const c_void, data: *const c_void) -> OSStatus {
-    fake(h).storage.lock().unwrap().insert(from_cfstr(key), from_cfstr(data));
+unsafe extern "C" fn fake_write_to_storage(
+    h: Host,
+    key: *const c_void,
+    data: *const c_void,
+) -> OSStatus {
+    fake(h)
+        .storage
+        .lock()
+        .unwrap()
+        .insert(from_cfstr(key), from_cfstr(data));
     0
 }
 unsafe extern "C" fn fake_delete_from_storage(h: Host, key: *const c_void) -> OSStatus {
     fake(h).storage.lock().unwrap().remove(&from_cfstr(key));
     0
 }
-unsafe extern "C" fn fake_request_change(h: Host, dev: u32, action: u64, _info: *mut c_void) -> OSStatus {
+unsafe extern "C" fn fake_request_change(
+    h: Host,
+    dev: u32,
+    action: u64,
+    _info: *mut c_void,
+) -> OSStatus {
     fake(h).requests.lock().unwrap().push((dev, action));
     0
 }
@@ -132,19 +159,41 @@ impl Mapping {
     fn open(name: &str, create: Option<usize>) -> Mapping {
         let c = CString::new(name).unwrap();
         unsafe {
-            let flags = if create.is_some() { libc::O_RDWR | libc::O_CREAT | libc::O_EXCL } else { libc::O_RDWR };
+            let flags = if create.is_some() {
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL
+            } else {
+                libc::O_RDWR
+            };
             let fd = libc::shm_open(c.as_ptr(), flags, 0o600 as libc::c_uint);
-            assert!(fd >= 0, "shm_open {name}: {}", std::io::Error::last_os_error());
+            assert!(
+                fd >= 0,
+                "shm_open {name}: {}",
+                std::io::Error::last_os_error()
+            );
             if let Some(len) = create {
                 assert_eq!(libc::ftruncate(fd, len as libc::off_t), 0);
             }
             let mut st: libc::stat = std::mem::zeroed();
             assert_eq!(libc::fstat(fd, &mut st), 0);
             let len = st.st_size as usize;
-            let p = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0);
+            let p = libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            );
             libc::close(fd);
-            assert!(p != libc::MAP_FAILED, "mmap: {}", std::io::Error::last_os_error());
-            Mapping { ptr: p as *mut u8, len }
+            assert!(
+                p != libc::MAP_FAILED,
+                "mmap: {}",
+                std::io::Error::last_os_error()
+            );
+            Mapping {
+                ptr: p as *mut u8,
+                len,
+            }
         }
     }
     fn region(&self) -> Region {
@@ -186,7 +235,10 @@ impl Card {
         reset_for_tests();
         set_region_name_for_tests(name);
         let host = FakeHost::new();
-        host.storage.lock().unwrap().extend(stored.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        host.storage
+            .lock()
+            .unwrap()
+            .extend(stored.iter().map(|(k, v)| (k.to_string(), v.to_string())));
         let drv = unsafe {
             let uuid = CFUUIDCreateFromUUIDBytes(std::ptr::null(), TYPE_UUID);
             let drv = ParadisoCard_Create(std::ptr::null(), uuid);
@@ -194,8 +246,15 @@ impl Card {
             drv
         };
         assert!(!drv.is_null(), "factory returned nothing");
-        let card = Card { drv, host, _name: Unlink(name.to_string()) };
-        assert_eq!(unsafe { (card.iface().initialize)(drv, card.host.as_host()) }, 0);
+        let card = Card {
+            drv,
+            host,
+            _name: Unlink(name.to_string()),
+        };
+        assert_eq!(
+            unsafe { (card.iface().initialize)(drv, card.host.as_host()) },
+            0
+        );
         card
     }
     fn iface(&self) -> &Interface {
@@ -256,7 +315,10 @@ impl Card {
     /// GetZeroTimeStamp: (sample time, host time, seed).
     fn zero(&self) -> (f64, u64, u64) {
         let (mut s, mut h, mut seed) = (0.0, 0u64, 0u64);
-        assert_eq!(unsafe { (self.iface().get_zero)(self.drv, 2, 0, &mut s, &mut h, &mut seed) }, 0);
+        assert_eq!(
+            unsafe { (self.iface().get_zero)(self.drv, 2, 0, &mut s, &mut h, &mut seed) },
+            0
+        );
         (s, h, seed)
     }
     /// GetZeroTimeStamp, asked again (for at most 2 s) while it answers
@@ -294,7 +356,10 @@ impl Card {
         unsafe {
             let mut will = 0u8;
             let mut in_place = 0u8;
-            assert_eq!((self.iface().will_do)(self.drv, 2, 0, op, &mut will, &mut in_place), 0);
+            assert_eq!(
+                (self.iface().will_do)(self.drv, 2, 0, op, &mut will, &mut in_place),
+                0
+            );
             assert_eq!((will, in_place), (1, 1), "{}", four(op));
             let mut info: CycleInfo = std::mem::zeroed();
             info.nominal = frames;
@@ -302,7 +367,17 @@ impl Card {
             info.output.sample = at;
             let i = &info as *const CycleInfo;
             assert_eq!((self.iface().begin_io)(self.drv, 2, 0, op, frames, i), 0);
-            let st = (self.iface().do_io)(self.drv, 2, stream, 0, op, frames, i, buf.as_mut_ptr() as _, std::ptr::null_mut());
+            let st = (self.iface().do_io)(
+                self.drv,
+                2,
+                stream,
+                0,
+                op,
+                frames,
+                i,
+                buf.as_mut_ptr() as _,
+                std::ptr::null_mut(),
+            );
             assert_eq!(st, 0);
             assert_eq!((self.iface().end_io)(self.drv, 2, 0, op, frames, i), 0);
         }
@@ -312,7 +387,16 @@ impl Card {
         unsafe {
             let s = cfstr(text);
             let size = size_of::<*const c_void>() as u32;
-            let st = (self.iface().set_data)(self.drv, obj, 0, a, 0, std::ptr::null(), size, &s as *const _ as _);
+            let st = (self.iface().set_data)(
+                self.drv,
+                obj,
+                0,
+                a,
+                0,
+                std::ptr::null(),
+                size,
+                &s as *const _ as _,
+            );
             CFRelease(s);
             st
         }
@@ -393,7 +477,10 @@ fn names_answer_through_the_element_name_property() {
         (2, fcc(b"lchn"), fcc(b"outp"), 2),
         (2, fcc(b"pdNm"), fcc(b"glob"), 0),
     ] {
-        assert!(changes.contains(&want), "{want:?} not announced in {changes:?}");
+        assert!(
+            changes.contains(&want),
+            "{want:?} not announced in {changes:?}"
+        );
     }
     assert_eq!(changes.len(), 3, "{changes:?}");
 }
@@ -449,7 +536,20 @@ fn bad_names_change_nothing() {
     assert_eq!(card.set_names("i1=Keep"), 0);
     let changes = card.host.changes();
     let long = "é".repeat(32); // 64 bytes
-    let bad = ["x1=L", "i0=L", "i257=L", "o0=L", "i1", "i=L", "i+1=L", "i1=A\nbad", "i1=A\n", "", "clear\ni1=A", &format!("i1={long}")];
+    let bad = [
+        "x1=L",
+        "i0=L",
+        "i257=L",
+        "o0=L",
+        "i1",
+        "i=L",
+        "i+1=L",
+        "i1=A\nbad",
+        "i1=A\n",
+        "",
+        "clear\ni1=A",
+        &format!("i1={long}"),
+    ];
     for text in bad {
         assert_eq!(card.set_names(text), ILLEGAL_OPERATION, "{text:?}");
     }
@@ -497,9 +597,23 @@ fn a_cfstring_above_the_limit_is_refused_and_changes_nothing() {
     let huge = format!("i1={}", "x".repeat(50_000_000));
     for text in [line.trim_end().to_string(), huge.clone()] {
         assert_eq!(card.set_names(&text), ILLEGAL_OPERATION);
-        assert_eq!(card.set_text(2, &addr("pdCh", "glob", 0), &format!("8,{}", " ".repeat(text.len()))), ILLEGAL_OPERATION);
+        assert_eq!(
+            card.set_text(
+                2,
+                &addr("pdCh", "glob", 0),
+                &format!("8,{}", " ".repeat(text.len()))
+            ),
+            ILLEGAL_OPERATION
+        );
     }
-    assert_eq!(card.set_text(2, &addr("pdCh", "glob", 0), &format!("{}8,4", " ".repeat(70_000))), ILLEGAL_OPERATION);
+    assert_eq!(
+        card.set_text(
+            2,
+            &addr("pdCh", "glob", 0),
+            &format!("{}8,4", " ".repeat(70_000))
+        ),
+        ILLEGAL_OPERATION
+    );
     std::thread::sleep(std::time::Duration::from_millis(100));
     assert_eq!(card.host.requests(), []);
     assert_eq!(card.names_text(), "i1=Keep");
@@ -516,12 +630,22 @@ fn names_value_that_is_not_text_or_too_small_is_refused() {
     let value = 8i32;
     let number = unsafe { CFNumberCreate(std::ptr::null(), 3, &value as *const i32 as _) };
     assert!(!number.is_null());
-    let st = card.set_raw(2, &pdnm, size_of::<*const c_void>() as u32, &number as *const _ as _);
+    let st = card.set_raw(
+        2,
+        &pdnm,
+        size_of::<*const c_void>() as u32,
+        &number as *const _ as _,
+    );
     unsafe { CFRelease(number) };
     assert_eq!(st, ILLEGAL_OPERATION);
     let s = unsafe { cfstr("i1=L") };
     let small = card.set_raw(2, &pdnm, 4, &s as *const _ as _);
-    let none = card.set_raw(2, &pdnm, size_of::<*const c_void>() as u32, std::ptr::null());
+    let none = card.set_raw(
+        2,
+        &pdnm,
+        size_of::<*const c_void>() as u32,
+        std::ptr::null(),
+    );
     unsafe { CFRelease(s) };
     assert_eq!((small, none), (BAD_SIZE, BAD_SIZE));
     assert_eq!(card.names_text(), "");
@@ -587,7 +711,9 @@ fn all_512_names_fit_and_read_back() {
     assert_eq!(card.host.stored("names").as_deref(), Some(text.as_str()));
 }
 
-const TEXT: [&str; 10] = ["lnam", "lmak", "rsrc", "uid ", "muid", "lchn", "pdCh", "pdSt", "pdNm", "pdVr"];
+const TEXT: [&str; 10] = [
+    "lnam", "lmak", "rsrc", "uid ", "muid", "lchn", "pdCh", "pdSt", "pdNm", "pdVr",
+];
 
 #[test]
 fn the_version_property_gives_the_crate_version_and_the_layout_range() {
@@ -602,7 +728,11 @@ fn the_version_property_gives_the_crate_version_and_the_layout_range() {
     );
     // The custom property list names it with the others.
     let list = card.get_u32s(2, &addr("cust", "glob", 0));
-    assert!(list.chunks(3).any(|p| p[0] == fcc(b"pdVr") && p[1] == fcc(b"cfst")), "pdVr not listed: {list:?}");
+    assert!(
+        list.chunks(3)
+            .any(|p| p[0] == fcc(b"pdVr") && p[1] == fcc(b"cfst")),
+        "pdVr not listed: {list:?}"
+    );
     // The plug-in object does not have it.
     assert!(!card.has(1, &a));
 }
@@ -613,7 +743,10 @@ fn the_version_property_cannot_be_set() {
     let card = Card::start();
     let mut out = 9u8;
     let a = addr("pdVr", "glob", 0);
-    assert_eq!(unsafe { (card.iface().is_settable)(card.drv, 2, 0, &a, &mut out) }, 0);
+    assert_eq!(
+        unsafe { (card.iface().is_settable)(card.drv, 2, 0, &a, &mut out) },
+        0
+    );
     assert_eq!(out, 0);
 }
 
@@ -622,19 +755,26 @@ fn every_property_answers() {
     let _turn = serial();
     unsafe {
         let wrong = CFUUIDCreateFromUUIDBytes(std::ptr::null(), DRIVER_IID);
-        assert!(ParadisoCard_Create(std::ptr::null(), wrong).is_null(), "factory accepted the wrong type");
+        assert!(
+            ParadisoCard_Create(std::ptr::null(), wrong).is_null(),
+            "factory accepted the wrong type"
+        );
         CFRelease(wrong);
     }
     let card = Card::start();
     let mut out = std::ptr::null_mut();
-    assert_eq!(unsafe { (card.iface().query)(card.drv, DRIVER_IID, &mut out) }, 0);
+    assert_eq!(
+        unsafe { (card.iface().query)(card.drv, DRIVER_IID, &mut out) },
+        0
+    );
     assert_eq!(out, card.drv);
 
     let sels = [
-        "bcls", "clas", "stdv", "lnam", "lmak", "ownd", "dev#", "box#", "clk#", "rsrc", "uid ", "muid", "tran",
-        "akin", "clkd", "livn", "goin", "dflt", "sflt", "ltnc", "saft", "stm#", "ctrl", "nsrt", "nsr#", "hidn",
-        "dch2", "srnd", "ring", "cust", "cstb", "sact", "sdir", "term", "schn", "sfmt", "pft ", "sfma", "pfta",
-        "uidd", "lchn", "pdCh", "pdSt", "pdNm", "pdVr", "zzzz",
+        "bcls", "clas", "stdv", "lnam", "lmak", "ownd", "dev#", "box#", "clk#", "rsrc", "uid ",
+        "muid", "tran", "akin", "clkd", "livn", "goin", "dflt", "sflt", "ltnc", "saft", "stm#",
+        "ctrl", "nsrt", "nsr#", "hidn", "dch2", "srnd", "ring", "cust", "cstb", "sact", "sdir",
+        "term", "schn", "sfmt", "pft ", "sfma", "pfta", "uidd", "lchn", "pdCh", "pdSt", "pdNm",
+        "pdVr", "zzzz",
     ];
     let mut answered = 0;
     for obj in 1..=4u32 {
@@ -648,19 +788,26 @@ fn every_property_answers() {
                     if TEXT.contains(&sel) {
                         card.get_text(obj, &a);
                     } else {
-                        card.get(obj, &a).unwrap_or_else(|st| panic!("object {obj} {sel} {scope}: {st}"));
+                        card.get(obj, &a)
+                            .unwrap_or_else(|st| panic!("object {obj} {sel} {scope}: {st}"));
                     }
                     answered += 1;
                 }
             }
         }
-        assert!(!card.has(obj, &addr("zzzz", "glob", 0)), "object {obj} claims zzzz");
+        assert!(
+            !card.has(obj, &addr("zzzz", "glob", 0)),
+            "object {obj} claims zzzz"
+        );
     }
     assert!(answered > 100, "only {answered} answers");
 
     assert_eq!(card.get_text(2, &addr("lnam", "glob", 0)), "Paradiso");
     assert_eq!(card.get_text(2, &addr("lmak", "glob", 0)), "Paradiso");
-    assert_eq!(card.get_text(2, &addr("uid ", "glob", 0)), "ParadisoCard_UID");
+    assert_eq!(
+        card.get_text(2, &addr("uid ", "glob", 0)),
+        "ParadisoCard_UID"
+    );
     assert_eq!(card.get_text(2, &addr("lchn", "inpt", 1)), "Paradiso 1");
     assert_eq!(card.get_u32s(2, &addr("stm#", "glob", 0)), [3, 4]);
     assert_eq!(card.get_u32s(2, &addr("stm#", "inpt", 0)), [3]);
@@ -680,7 +827,10 @@ fn every_property_answers() {
     card.get_text(2, &addr("pdSt", "glob", 0));
     let settable = |sel| {
         let mut out = 9u8;
-        assert_eq!(unsafe { (card.iface().is_settable)(card.drv, 2, 0, &addr(sel, "glob", 0), &mut out) }, 0);
+        assert_eq!(
+            unsafe { (card.iface().is_settable)(card.drv, 2, 0, &addr(sel, "glob", 0), &mut out) },
+            0
+        );
         out != 0
     };
     assert!(settable("pdCh"));
@@ -693,7 +843,17 @@ fn every_property_answers() {
         let a = addr("uidd", "glob", 0);
         let mut id = 0u32;
         let mut got = 0u32;
-        let st = (card.iface().get_data)(card.drv, 1, 0, &a, 8, &uid as *const _ as _, 4, &mut got, &mut id as *mut _ as _);
+        let st = (card.iface().get_data)(
+            card.drv,
+            1,
+            0,
+            &a,
+            8,
+            &uid as *const _ as _,
+            4,
+            &mut got,
+            &mut id as *mut _ as _,
+        );
         CFRelease(uid);
         assert_eq!((st, got, id), (0, 4, 2));
     }
@@ -701,7 +861,10 @@ fn every_property_answers() {
     assert!(!card.has(9, &addr("lnam", "glob", 0)));
     assert_eq!(card.get(9, &addr("lnam", "glob", 0)), Err(BAD_OBJECT));
     let mut out = 0u8;
-    assert_eq!(unsafe { (card.iface().is_settable)(card.drv, 9, 0, &addr("lnam", "glob", 0), &mut out) }, BAD_OBJECT);
+    assert_eq!(
+        unsafe { (card.iface().is_settable)(card.drv, 9, 0, &addr("lnam", "glob", 0), &mut out) },
+        BAD_OBJECT
+    );
 }
 
 const BAD_SIZE: OSStatus = fcc(b"!siz") as i32;
@@ -715,7 +878,17 @@ extern "C" {
 /// get_data with a caller-chosen buffer: (status, bytes written).
 unsafe fn get_raw(card: &Card, obj: u32, a: &Addr, size: u32, out: *mut c_void) -> (OSStatus, u32) {
     let mut got = 0u32;
-    let st = (card.iface().get_data)(card.drv, obj, 0, a, 0, std::ptr::null(), size, &mut got, out);
+    let st = (card.iface().get_data)(
+        card.drv,
+        obj,
+        0,
+        a,
+        0,
+        std::ptr::null(),
+        size,
+        &mut got,
+        out,
+    );
     (st, got)
 }
 
@@ -804,7 +977,11 @@ fn clock_follows_published_target() {
     let r = m.region();
     let start = r.card_time();
     assert!(start.host_ticks > 0, "no card time published at Initialize");
-    let target = ClockTarget { host_ticks: start.host_ticks, frame: start.frame as f64, ratio: 1.0001 };
+    let target = ClockTarget {
+        host_ticks: start.host_ticks,
+        frame: start.frame as f64,
+        ratio: 1.0001,
+    };
     let mut last = 0.0;
     for _ in 0..160 {
         r.publish_target(target, now_ticks());
@@ -818,7 +995,11 @@ fn clock_follows_published_target() {
     assert!(last >= 22.0 * ZERO_PERIOD as f64, "only reached {last}");
     let nominal = host_ticks_per_second() / 48_000.0 / 1.0001;
     let tpf = r.card_time().ticks_per_frame;
-    assert!((tpf / nominal - 1.0).abs() < 1e-6, "{} ppm off", (tpf / nominal - 1.0) * 1e6);
+    assert!(
+        (tpf / nominal - 1.0).abs() < 1e-6,
+        "{} ppm off",
+        (tpf / nominal - 1.0) * 1e6
+    );
 }
 
 #[test]
@@ -921,7 +1102,10 @@ fn scribbled_header_does_not_move_the_timeline() {
         assert!(now.0 > last.0 && now.1 > last.1, "{now:?} after {last:?}");
         // Still 48 kHz: the frames carry on with host time.
         let rate = (now.0 - first.0) / ((now.1 - first.1) as f64 / tps);
-        assert!((rate / 48_000.0 - 1.0).abs() < 1e-4, "{rate} frames a second");
+        assert!(
+            (rate / 48_000.0 - 1.0).abs() < 1e-4,
+            "{rate} frames a second"
+        );
         last = now;
     }
 }
@@ -932,7 +1116,9 @@ struct ClockHeld {
 }
 impl ClockHeld {
     fn take() -> ClockHeld {
-        ClockHeld { _claim: hold_clock_for_tests() }
+        ClockHeld {
+            _claim: hold_clock_for_tests(),
+        }
     }
 }
 
@@ -950,12 +1136,23 @@ fn losing_caller_gets_the_last_zero_timestamp() {
         // Dropped before the card, whose reset waits for the clock.
         let _held = ClockHeld::take();
         // What a reader of the region could see from a winner caught mid-write.
-        r.publish_card_time(CardTime { host_ticks: 1, frame: 7, ticks_per_frame: 1.0 });
+        r.publish_card_time(CardTime {
+            host_ticks: 1,
+            frame: 7,
+            ticks_per_frame: 1.0,
+        });
         std::thread::sleep(std::time::Duration::from_millis(400));
-        assert_eq!(card.zero(), first, "a loser must return the last zero timestamp");
+        assert_eq!(
+            card.zero(),
+            first,
+            "a loser must return the last zero timestamp"
+        );
     }
     let next = card.zero();
-    assert!(next.0 > first.0 && next.1 > first.1, "{next:?} after {first:?}");
+    assert!(
+        next.0 > first.0 && next.1 > first.1,
+        "{next:?} after {first:?}"
+    );
 }
 
 // ---- changing the channel count -------------------------------------------
@@ -1105,7 +1302,12 @@ fn channel_value_that_is_not_text_is_refused() {
     let value = 8i32;
     let number = unsafe { CFNumberCreate(std::ptr::null(), 3, &value as *const i32 as _) };
     assert!(!number.is_null());
-    let st = card.set_raw(2, &pdch, size_of::<*const c_void>() as u32, &number as *const _ as _);
+    let st = card.set_raw(
+        2,
+        &pdch,
+        size_of::<*const c_void>() as u32,
+        &number as *const _ as _,
+    );
     unsafe { CFRelease(number) };
     assert_eq!(st, ILLEGAL_OPERATION);
     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -1122,7 +1324,12 @@ fn channel_data_too_small_or_missing_is_bad_size() {
     let pdch = addr("pdCh", "glob", 0);
     let s = unsafe { cfstr("8,4") };
     let small = card.set_raw(2, &pdch, 4, &s as *const _ as _);
-    let none = card.set_raw(2, &pdch, size_of::<*const c_void>() as u32, std::ptr::null());
+    let none = card.set_raw(
+        2,
+        &pdch,
+        size_of::<*const c_void>() as u32,
+        std::ptr::null(),
+    );
     let zero = card.set_raw(2, &pdch, 0, &s as *const _ as _);
     unsafe { CFRelease(s) };
     assert_eq!((small, none, zero), (BAD_SIZE, BAD_SIZE, BAD_SIZE));
@@ -1177,7 +1384,10 @@ fn ticker_wakes(n: u64) {
     let from = ticker_counts_for_tests().0;
     let deadline = Instant::now() + Duration::from_secs(2);
     while ticker_counts_for_tests().0 < from + n {
-        assert!(Instant::now() < deadline, "the ticker did not wake {n} times");
+        assert!(
+            Instant::now() < deadline,
+            "the ticker did not wake {n} times"
+        );
         std::thread::sleep(Duration::from_micros(200));
     }
 }
@@ -1203,7 +1413,10 @@ fn published_by(r: &Region, now: u64) -> CardTime {
         if t.host_ticks <= now && (now as f64) < next - 1.0 {
             return t;
         }
-        assert!(Instant::now() < deadline, "the card time stayed at {t:?} with the host clock at {now}");
+        assert!(
+            Instant::now() < deadline,
+            "the card time stayed at {t:?} with the host clock at {now}"
+        );
         std::thread::sleep(Duration::from_micros(200));
     }
 }
@@ -1211,8 +1424,14 @@ fn published_by(r: &Region, now: u64) -> CardTime {
 /// The same zero timestamp, but for the host time rounded to a whole tick.
 fn assert_same(got: CardTime, want: CardTime, what: &str) {
     assert_eq!(got.frame, want.frame, "{what}: {got:?} {want:?}");
-    assert!(got.host_ticks.abs_diff(want.host_ticks) <= 1, "{what}: {got:?} {want:?}");
-    assert_eq!(got.ticks_per_frame, want.ticks_per_frame, "{what}: {got:?} {want:?}");
+    assert!(
+        got.host_ticks.abs_diff(want.host_ticks) <= 1,
+        "{what}: {got:?} {want:?}"
+    );
+    assert_eq!(
+        got.ticks_per_frame, want.ticks_per_frame,
+        "{what}: {got:?} {want:?}"
+    );
 }
 
 /// Lets the test share a card with threads of its own, as Core Audio calls
@@ -1244,7 +1463,10 @@ fn the_clock_runs_with_no_program_using_the_card() {
         if t.frame >= 2 * ZERO_PERIOD as u64 && age < 2.0 * period_ticks() {
             break;
         }
-        assert!(Instant::now() < deadline, "idle card at {t:?}, {age} ticks old");
+        assert!(
+            Instant::now() < deadline,
+            "idle card at {t:?}, {age} ticks old"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -1262,7 +1484,11 @@ fn idle_card_follows_a_target_and_returns_home() {
     assert_eq!(r.card_time().host_ticks, start);
     // A fixed +500 ppm line from where the card starts; the same clock asked
     // once a period is what the card must do.
-    let target = ClockTarget { host_ticks: start, frame: 0.0, ratio: 1.0005 };
+    let target = ClockTarget {
+        host_ticks: start,
+        frame: 0.0,
+        ratio: 1.0005,
+    };
     let mut reference = CardClock::new(start, tps);
     reference.advance(start, None);
     r.publish_target(target, start);
@@ -1275,7 +1501,11 @@ fn idle_card_follows_a_target_and_returns_home() {
         clock.set(now);
         r.publish_target(target, now);
         let t = published_by(&r, now);
-        assert_same(t, reference.advance(now, Some(target)), &format!("period {k}"));
+        assert_same(
+            t,
+            reference.advance(now, Some(target)),
+            &format!("period {k}"),
+        );
         rates.push(ppm(&t));
     }
     // The owner goes: no more heartbeats.
@@ -1285,15 +1515,28 @@ fn idle_card_follows_a_target_and_returns_home() {
         clock.set(now);
         let t = published_by(&r, now);
         let fresh = (now - last_beat) as f64 <= 0.5 * tps;
-        assert_same(t, reference.advance(now, fresh.then_some(target)), &format!("period {k}"));
+        assert_same(
+            t,
+            reference.advance(now, fresh.then_some(target)),
+            &format!("period {k}"),
+        );
         rates.push(ppm(&t));
     }
     for (k, w) in rates.windows(2).enumerate() {
-        assert!((w[1] - w[0]).abs() <= 20.0 + 1e-6, "period {}: {} to {} ppm", k + 1, w[0], w[1]);
+        assert!(
+            (w[1] - w[0]).abs() <= 20.0 + 1e-6,
+            "period {}: {} to {} ppm",
+            k + 1,
+            w[0],
+            w[1]
+        );
     }
     // 20 ppm a period up to the target's ratio...
     for (k, rate) in rates.iter().enumerate().take(26) {
-        assert!((rate - 20.0 * k as f64).abs() < 0.01, "period {k}: {rate} ppm");
+        assert!(
+            (rate - 20.0 * k as f64).abs() < 0.01,
+            "period {k}: {rate} ppm"
+        );
     }
     let top = rates.iter().cloned().fold(f64::MIN, f64::max);
     assert!(top < 650.0, "{top} ppm");
@@ -1311,7 +1554,11 @@ fn io_after_an_idle_stretch_continues_the_timeline() {
     let m = card.shared();
     let r = m.region();
     let p = period_ticks();
-    let target = ClockTarget { host_ticks: start, frame: 0.0, ratio: 1.0002 };
+    let target = ClockTarget {
+        host_ticks: start,
+        frame: 0.0,
+        ratio: 1.0002,
+    };
     let mut reference = CardClock::new(start, host_ticks_per_second());
     reference.advance(start, None);
     r.publish_target(target, start);
@@ -1322,7 +1569,11 @@ fn io_after_an_idle_stretch_continues_the_timeline() {
         clock.set(now);
         r.publish_target(target, now);
         let t = published_by(&r, now);
-        assert_same(t, reference.advance(now, Some(target)), &format!("idle step {i}"));
+        assert_same(
+            t,
+            reference.advance(now, Some(target)),
+            &format!("idle step {i}"),
+        );
     }
     let idle = r.card_time();
     assert!(idle.frame >= 50 * ZERO_PERIOD as u64, "{idle:?}");
@@ -1330,7 +1581,11 @@ fn io_after_an_idle_stretch_continues_the_timeline() {
     card.start_io();
     ticker_wakes(2);
     let (sample, host, _) = card.zero();
-    assert_eq!((sample as u64, host), (idle.frame, idle.host_ticks), "the first zero timestamp is the idle card's");
+    assert_eq!(
+        (sample as u64, host),
+        (idle.frame, idle.host_ticks),
+        "the first zero timestamp is the idle card's"
+    );
     for i in 0..30 {
         now += (p / 3.0) as u64;
         clock.set(now);
@@ -1338,7 +1593,10 @@ fn io_after_an_idle_stretch_continues_the_timeline() {
         let (sample, host, _) = card.zero();
         let want = reference.advance(now, Some(target));
         assert_eq!(sample, want.frame as f64, "IO step {i}");
-        assert!(host.abs_diff(want.host_ticks) <= 1, "IO step {i}: {host} {want:?}");
+        assert!(
+            host.abs_diff(want.host_ticks) <= 1,
+            "IO step {i}: {host} {want:?}"
+        );
     }
     card.stop_io();
 }
@@ -1427,7 +1685,10 @@ fn io_starting_and_stopping_under_the_ticker_loses_and_doubles_no_period() {
             let due = ((at(i) - start) as f64 / p).floor() as u64 * ZERO_PERIOD as u64;
             let deadline = Instant::now() + Duration::from_secs(2);
             while r.card_time().frame < due {
-                assert!(Instant::now() < deadline, "nobody stepped the clock to {due} at move {i}");
+                assert!(
+                    Instant::now() < deadline,
+                    "nobody stepped the clock to {due} at move {i}"
+                );
                 std::thread::yield_now();
             }
         }
@@ -1445,16 +1706,34 @@ fn io_starting_and_stopping_under_the_ticker_loses_and_doubles_no_period() {
     // periods from the start, on the start's line.
     let periods = ((end - start) as f64 / p).floor() as u64;
     assert_eq!(last.frame, periods * ZERO_PERIOD as u64, "{last:?}");
-    assert!(last.host_ticks.abs_diff(start + (last.frame as f64 * tpf).round() as u64) <= 1, "{last:?}");
+    assert!(
+        last.host_ticks
+            .abs_diff(start + (last.frame as f64 * tpf).round() as u64)
+            <= 1,
+        "{last:?}"
+    );
     assert!(toggles > 100, "IO started and stopped only {toggles} times");
     let seed = seen[0].0[0].2;
     for (asker, (zeros, asked, ahead)) in seen.iter().enumerate() {
         assert!(*asked > 1_000, "asker {asker} asked only {asked} times");
         // A period stepped twice puts the zero timestamp after now.
-        assert!(ahead.is_empty(), "asker {asker}: zero timestamps after now: {:?}", &ahead[..ahead.len().min(5)]);
-        assert!(zeros.len() > 10, "asker {asker} saw only {} zero timestamps", zeros.len());
+        assert!(
+            ahead.is_empty(),
+            "asker {asker}: zero timestamps after now: {:?}",
+            &ahead[..ahead.len().min(5)]
+        );
+        assert!(
+            zeros.len() > 10,
+            "asker {asker} saw only {} zero timestamps",
+            zeros.len()
+        );
         for w in zeros.windows(2) {
-            assert!(w[1].0 >= w[0].0 && w[1].1 >= w[0].1, "asker {asker}: {:?} after {:?}", w[1], w[0]);
+            assert!(
+                w[1].0 >= w[0].0 && w[1].1 >= w[0].1,
+                "asker {asker}: {:?} after {:?}",
+                w[1],
+                w[0]
+            );
         }
         for &(sample, host, s) in zeros {
             assert_eq!(s, seed);
@@ -1462,12 +1741,18 @@ fn io_starting_and_stopping_under_the_ticker_loses_and_doubles_no_period() {
             assert_eq!(frame % ZERO_PERIOD as u64, 0, "{sample}");
             assert!(frame <= last.frame, "{sample} past {last:?}");
             let want = start + (frame as f64 * tpf).round() as u64;
-            assert!(host.abs_diff(want) <= 1, "asker {asker}: frame {frame} at {host}, its line says {want}");
+            assert!(
+                host.abs_diff(want) <= 1,
+                "asker {asker}: frame {frame} at {host}, its line says {want}"
+            );
         }
     }
     // The ticker did its share of the stepping (about a fifth of the
     // moves in practice).
-    assert!(ticker_steps > steps / 20, "the ticker stepped the clock only {ticker_steps} times");
+    assert!(
+        ticker_steps > steps / 20,
+        "the ticker stepped the clock only {ticker_steps} times"
+    );
 }
 
 #[test]
@@ -1481,7 +1766,11 @@ fn a_host_clock_jump_leaves_a_sane_timeline() {
     let tps = host_ticks_per_second();
     let p = period_ticks();
     // An owner has the card at +500 ppm or so...
-    let target = ClockTarget { host_ticks: start, frame: 0.0, ratio: 1.0005 };
+    let target = ClockTarget {
+        host_ticks: start,
+        frame: 0.0,
+        ratio: 1.0005,
+    };
     r.publish_target(target, start);
     let mut now = start;
     for k in 1..=30u64 {
@@ -1501,7 +1790,10 @@ fn a_host_clock_jump_leaves_a_sane_timeline() {
     let ideal = (after.host_ticks - before.host_ticks) as f64 * 48_000.0 / tps;
     // The oldest periods ran at the rate in force (as an idle card would);
     // the last 64 brought the rate home, the owner long gone.
-    assert!(frames >= ideal && frames <= ideal * (1.0 + 1e-3), "{frames} frames in {ideal} at 48 kHz");
+    assert!(
+        frames >= ideal && frames <= ideal * (1.0 + 1e-3),
+        "{frames} frames in {ideal} at 48 kHz"
+    );
     assert_eq!(ppm(&after), 0.0, "{after:?}");
     // The host clock read going back moves nothing...
     clock.set(later - (5.0 * tps) as u64);
@@ -1539,11 +1831,20 @@ fn a_channel_change_while_idle_waits_for_the_clock_and_keeps_the_timeline() {
         let perform = s.spawn(|| shared.card().perform(1));
         let deadline = Instant::now() + Duration::from_secs(2);
         while clock_waiters_for_tests() == 0 {
-            assert!(!perform.is_finished(), "the change went ahead while the clock was held");
-            assert!(Instant::now() < deadline, "the change never waited for the clock");
+            assert!(
+                !perform.is_finished(),
+                "the change went ahead while the clock was held"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "the change never waited for the clock"
+            );
             std::thread::sleep(Duration::from_micros(200));
         }
-        assert!(!perform.is_finished(), "the change went ahead while the clock was held");
+        assert!(
+            !perform.is_finished(),
+            "the change went ahead while the clock was held"
+        );
         assert_eq!(r.generation(), gen);
         drop(held);
         assert_eq!(perform.join().unwrap(), 0);
@@ -1557,7 +1858,12 @@ fn a_channel_change_while_idle_waits_for_the_clock_and_keeps_the_timeline() {
     clock.set(now);
     let t = published_by(&r, now);
     assert_eq!(t.frame, 5 * ZERO_PERIOD as u64, "{t:?}");
-    assert!(t.host_ticks.abs_diff(start + (t.frame as f64 * tpf).round() as u64) <= 1, "{t:?}");
+    assert!(
+        t.host_ticks
+            .abs_diff(start + (t.frame as f64 * tpf).round() as u64)
+            <= 1,
+        "{t:?}"
+    );
     assert!(host <= t.host_ticks);
 }
 
@@ -1568,7 +1874,10 @@ fn the_ticker_runs_from_initialize_until_reset() {
     let card = Card::start();
     assert_eq!(ticker_threads_for_tests(), 1);
     // A second Initialize keeps the one ticker.
-    assert_eq!(unsafe { (card.iface().initialize)(card.drv, card.host.as_host()) }, 0);
+    assert_eq!(
+        unsafe { (card.iface().initialize)(card.drv, card.host.as_host()) },
+        0
+    );
     assert_eq!(ticker_threads_for_tests(), 1);
     drop(card);
     assert_eq!(ticker_threads_for_tests(), 0);
@@ -1584,11 +1893,22 @@ fn uid_lookup_with_a_qualifier_that_is_not_text_finds_nothing() {
         let number = CFNumberCreate(std::ptr::null(), 3, &value as *const i32 as _);
         assert!(!number.is_null());
         let mut size = 0u32;
-        let st = (card.iface().get_size)(card.drv, 1, 0, &a, 8, &number as *const _ as _, &mut size);
+        let st =
+            (card.iface().get_size)(card.drv, 1, 0, &a, 8, &number as *const _ as _, &mut size);
         assert_eq!((st, size), (0, 4));
         let mut id = 9u32;
         let mut got = 0u32;
-        let st = (card.iface().get_data)(card.drv, 1, 0, &a, 8, &number as *const _ as _, 4, &mut got, &mut id as *mut _ as _);
+        let st = (card.iface().get_data)(
+            card.drv,
+            1,
+            0,
+            &a,
+            8,
+            &number as *const _ as _,
+            4,
+            &mut got,
+            &mut id as *mut _ as _,
+        );
         CFRelease(number);
         assert_eq!((st, got, id), (0, 4, 0));
     }
@@ -1614,7 +1934,11 @@ fn the_ticker_gives_way_while_io_runs_unless_core_audio_stops_asking() {
     clock.set(start + (1.5 * p) as u64);
     let steps = ticker_counts_for_tests().1;
     ticker_wakes(5);
-    assert_eq!(r.card_time().frame, 0, "the ticker stepped the clock while IO ran");
+    assert_eq!(
+        r.card_time().frame,
+        0,
+        "the ticker stepped the clock while IO ran"
+    );
     assert_eq!(ticker_counts_for_tests().1, steps);
     // Past two periods and nobody asked: Core Audio stopped, the ticker steps.
     let now = start + (2.25 * p) as u64;
@@ -1633,7 +1957,10 @@ fn a_card_whose_ticker_cannot_start_says_so_and_runs_with_io() {
     let card = Card::start();
     assert_eq!(ticker_threads_for_tests(), 0);
     let status = card.get_text(2, &addr("pdSt", "glob", 0));
-    assert!(status.starts_with("ready; the clock moves only during IO: no ticker thread"), "{status}");
+    assert!(
+        status.starts_with("ready; the clock moves only during IO: no ticker thread"),
+        "{status}"
+    );
     // As earlier builds: the clock moves when Core Audio asks.
     card.start_io();
     clock.set(start + (2.25 * period_ticks()) as u64);
@@ -1660,7 +1987,10 @@ fn a_ticker_that_panics_says_the_clock_moves_only_during_io() {
         std::thread::sleep(Duration::from_millis(1));
     }
     let status = card.get_text(2, &addr("pdSt", "glob", 0));
-    assert_eq!(status, "ready; the clock moves only during IO: the ticker thread stopped");
+    assert_eq!(
+        status,
+        "ready; the clock moves only during IO: the ticker thread stopped"
+    );
     // Its claim was not held: GetZeroTimeStamp still steps the clock.
     card.start_io();
     clock.set(start + (1.25 * period_ticks()) as u64);

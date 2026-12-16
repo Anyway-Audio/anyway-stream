@@ -5,7 +5,9 @@
 //! The card's state. Counts, the host and the region live in atomics, so
 //! the audio thread can read them; the status text, the region's name and
 //! its backing memory sit behind mutexes that only non-audio calls take.
-use crate::abi::{cfstr, fcc, host_ticks_per_second, text_of, Addr, CFRelease, Host, HostInterface};
+use crate::abi::{
+    cfstr, fcc, host_ticks_per_second, text_of, Addr, CFRelease, Host, HostInterface,
+};
 use crate::props::{Names, Snapshot, DEVICE, SEL_NAMES};
 use crate::{io, shm, ticker};
 use paradiso_card_layout::names::{parse_edit, NamesEdit};
@@ -42,7 +44,10 @@ static REGION_NAME: Mutex<String> = Mutex::new(String::new());
 /// Channel requests waiting for Core Audio's go-ahead. INPUTS and OUTPUTS
 /// change only when Core Audio performs the change, with IO stopped; the
 /// audio path never reads this.
-static PENDING: Mutex<Pending> = Mutex::new(Pending { counts: None, outstanding: 0 });
+static PENDING: Mutex<Pending> = Mutex::new(Pending {
+    counts: None,
+    outstanding: 0,
+});
 
 struct Pending {
     /// The newest counts a program asked for.
@@ -114,7 +119,10 @@ pub unsafe fn initialize(host: Host) {
     // while a program runs IO, as earlier builds did.
     match ticker::start() {
         Ok(()) => set_status(&status),
-        Err(e) => set_status(&format!("{status}; {}: no ticker thread: {e}", ticker::IO_ONLY)),
+        Err(e) => set_status(&format!(
+            "{status}; {}: no ticker thread: {e}",
+            ticker::IO_ONLY
+        )),
     }
 }
 
@@ -228,11 +236,20 @@ pub fn request_channels(text: &str) -> Result<(), Refused> {
     }
     // Not from inside the property call: Core Audio may perform the change
     // on the calling thread, and the property call holds its locks.
-    let asked = std::thread::Builder::new().name("paradiso-card-config".into()).spawn(move || {
-        let host = host as Host;
-        // SAFETY: the host interface Core Audio gave at Initialize lives as long as the plug-in.
-        unsafe { ((*host).request_device_configuration_change)(host, DEVICE, CHANGE_CHANNELS, std::ptr::null_mut()) };
-    });
+    let asked = std::thread::Builder::new()
+        .name("paradiso-card-config".into())
+        .spawn(move || {
+            let host = host as Host;
+            // SAFETY: the host interface Core Audio gave at Initialize lives as long as the plug-in.
+            unsafe {
+                ((*host).request_device_configuration_change)(
+                    host,
+                    DEVICE,
+                    CHANGE_CHANNELS,
+                    std::ptr::null_mut(),
+                )
+            };
+        });
     if asked.is_err() {
         return Err(Refused::CannotAsk);
     }
@@ -289,7 +306,11 @@ impl Names {
             NamesEdit::Clear => *self = Names::new(),
             NamesEdit::Set(lines) => {
                 for (input, channel, name) in lines {
-                    let side = if input { &mut self.inputs } else { &mut self.outputs };
+                    let side = if input {
+                        &mut self.inputs
+                    } else {
+                        &mut self.outputs
+                    };
                     if name.is_empty() {
                         side.remove(&channel);
                     } else {
@@ -304,9 +325,17 @@ impl Names {
 /// The channels whose name differs between two sets: (is an input, channel).
 fn changed_names(before: &Names, after: &Names) -> Vec<(bool, u32)> {
     let mut changed = Vec::new();
-    for (input, a, b) in [(true, &before.inputs, &after.inputs), (false, &before.outputs, &after.outputs)] {
+    for (input, a, b) in [
+        (true, &before.inputs, &after.inputs),
+        (false, &before.outputs, &after.outputs),
+    ] {
         let channels: std::collections::BTreeSet<u32> = a.keys().chain(b.keys()).copied().collect();
-        changed.extend(channels.into_iter().filter(|n| a.get(n) != b.get(n)).map(|n| (input, n)));
+        changed.extend(
+            channels
+                .into_iter()
+                .filter(|n| a.get(n) != b.get(n))
+                .map(|n| (input, n)),
+        );
     }
     changed
 }
@@ -347,9 +376,17 @@ unsafe fn announce_names(host: Host, changed: &[(bool, u32)]) {
     let mut addresses: Vec<Addr> = changed
         .iter()
         .filter(|&&(input, n)| n <= if input { ins } else { outs })
-        .map(|(input, n)| Addr { sel: fcc(b"lchn"), scope: fcc(if *input { b"inpt" } else { b"outp" }), elem: *n })
+        .map(|(input, n)| Addr {
+            sel: fcc(b"lchn"),
+            scope: fcc(if *input { b"inpt" } else { b"outp" }),
+            elem: *n,
+        })
         .collect();
-    addresses.push(Addr { sel: SEL_NAMES, scope: fcc(b"glob"), elem: 0 });
+    addresses.push(Addr {
+        sel: SEL_NAMES,
+        scope: fcc(b"glob"),
+        elem: 0,
+    });
     ((*host).properties_changed)(host, DEVICE, addresses.len() as u32, addresses.as_ptr());
 }
 
@@ -358,7 +395,11 @@ unsafe fn announce_channels(host: Host) {
     if host.is_null() {
         return;
     }
-    let address = Addr { sel: fcc(b"pdCh"), scope: fcc(b"glob"), elem: 0 };
+    let address = Addr {
+        sel: fcc(b"pdCh"),
+        scope: fcc(b"glob"),
+        elem: 0,
+    };
     ((*host).properties_changed)(host, DEVICE, 1, &address);
 }
 
@@ -438,7 +479,11 @@ pub fn snapshot(addr: &Addr) -> Snapshot {
         outputs: OUTPUTS.load(Relaxed),
         running: IO_CLIENTS.load(Relaxed) > 0,
         status: STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-        names: if needs_names { NAMES.lock().unwrap_or_else(|e| e.into_inner()).clone() } else { Names::new() },
+        names: if needs_names {
+            NAMES.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        } else {
+            Names::new()
+        },
     }
 }
 
@@ -457,7 +502,10 @@ pub fn reset() {
     set_region_name("");
     INPUTS.store(DEFAULT_CHANNELS, Relaxed);
     OUTPUTS.store(DEFAULT_CHANNELS, Relaxed);
-    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Pending { counts: None, outstanding: 0 };
+    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Pending {
+        counts: None,
+        outstanding: 0,
+    };
     *NAMES.lock().unwrap_or_else(|e| e.into_inner()) = Names::new();
     IO_CLIENTS.store(0, Relaxed);
     HOST.store(std::ptr::null_mut(), Relaxed);

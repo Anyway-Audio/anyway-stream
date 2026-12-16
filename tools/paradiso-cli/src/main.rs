@@ -506,7 +506,20 @@ fn ptp_line(status: &ClockStatus) -> String {
         .unwrap_or_default();
     match (status.role, follower.state) {
         (Role::Master, _) => format!("PTP grandmaster (this machine) {grandmaster}"),
-        (Role::Listening, _) => "PTP no master".to_string(),
+        (Role::Listening, _) => match status.lesser_heard {
+            Some(lesser) => format!(
+                "PTP hears {} (priority {}/{}), a lesser clock{}",
+                lesser.grandmaster,
+                lesser.priority1,
+                lesser.priority2,
+                if status.not_serving.is_none() {
+                    ": will serve"
+                } else {
+                    ""
+                }
+            ),
+            None => "PTP no master".to_string(),
+        },
         (Role::Follower, LockState::Locked) => format!(
             "PTP locked {grandmaster}  delay {:.1} µs  jitter {:.1} µs  drift {:+.2} ppm",
             follower.path_delay_ns.unwrap_or(0) as f64 / 1e3,
@@ -576,6 +589,7 @@ fn ptp_serve_line(status: &ClockStatus, link: LinkKind) -> String {
         (_, Role::Follower, Some(why)) => {
             format!("following; not serving: {}", why_not_serving(why, link))
         }
+        (_, _, None) if status.lesser_heard.is_some() => "not following it".to_string(),
         (_, _, None) => "serves if no master is heard".to_string(),
         (_, _, Some(why)) => format!("not serving: {}", why_not_serving(why, link)),
     };
@@ -2037,12 +2051,13 @@ fn send(
                 Feeding::Tone(_) => String::new(),
             };
             println!(
-                "{clock} | {} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over 0.25 ms | resyncs {resyncs}{}{input}{}",
+                "{clock} | {} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over 0.25 ms | resyncs {resyncs}{}{}{input}{}",
                 session.sent(),
                 late_sum as f64 / late_count.max(1) as f64 / 1e6,
                 worst_late as f64 / 1e6,
                 held_status(session.held()),
-                failed_status(failed)
+                away_status(session.away_packets()),
+                failed_status(refused(failed, session.away_packets()))
             );
             worst_late = 0;
             (late_sum, late_count, over_quarter) = (0, 0, 0);
@@ -2054,6 +2069,13 @@ fn send(
         "Stopped after {} packets; announcement withdrawn.",
         session.sent()
     );
+    let failed = refused(failed, session.away_packets());
+    if session.away_packets() > 0 {
+        eprintln!(
+            "{}.",
+            away_status(session.away_packets()).trim_start_matches(" | ")
+        );
+    }
     if let Some(line) = failed_summary(session.sent(), failed) {
         eprintln!("{line}");
     }
@@ -2188,6 +2210,24 @@ fn done_text(
     )
 }
 
+/// What the status line adds once packets were held while the interface
+/// was away: nothing before, then the count so far.
+fn away_status(away: u64) -> String {
+    match away {
+        0 => String::new(),
+        1 => " | 1 packet held while the interface was away".to_string(),
+        n => format!(" | {n} packets held while the interface was away"),
+    }
+}
+
+/// The packets the socket refused: those that failed, less the ones that
+/// (every away packet was first a failed call, so `failed >= away_packets`;
+/// a resynced call never fails) failed because the interface was away, which are held, not failed (see
+/// [`SendSession::away_packets`]).
+fn refused(failed: u64, away_packets: u64) -> u64 {
+    failed.saturating_sub(away_packets)
+}
+
 /// What the status line adds once packets have failed to send: nothing
 /// before, then the count so far.
 fn failed_status(failed: u64) -> String {
@@ -2221,6 +2261,42 @@ fn send_failed_entirely(sent: u64, failed: u64) -> bool {
 mod tests {
     use super::*;
     use paradiso::ptp_service::Serve;
+
+    #[test]
+    fn a_listening_clock_says_what_lesser_clock_it_hears() {
+        use paradiso::ordinary_clock::{ClockConfig, OrdinaryClock};
+        use paradiso::proto::ptp::{ClockIdentity, PortIdentity};
+        let own = PortIdentity {
+            clock: ClockIdentity([2, 0, 0, 0xff, 0xfe, 0, 0, 1]),
+            port: 1,
+        };
+        let clock = OrdinaryClock::new(
+            ClockConfig::preferred(0, own, 10, 10),
+            paradiso::clock::ClockModel::fixed(0, 0),
+        );
+        let mut status = clock.status();
+        assert_eq!(ptp_line(&status), "PTP no master");
+        let mut lesser = paradiso::proto::ptp::Announce {
+            origin_ns: 0,
+            utc_offset: 37,
+            priority1: 255,
+            clock_class: 248,
+            clock_accuracy: 0xfe,
+            variance: 0xffff,
+            priority2: 255,
+            grandmaster: ClockIdentity([2, 0, 0, 0xff, 0xfe, 0, 0, 9]),
+            steps_removed: 0,
+            time_source: 0xa0,
+        };
+        status.lesser_heard = Some(lesser);
+        assert_eq!(
+            ptp_line(&status),
+            "PTP hears 02-00-00-FF-FE-00-00-09 (priority 255/255), a lesser clock: will serve"
+        );
+        lesser.priority1 = 200;
+        status.lesser_heard = Some(lesser);
+        assert!(ptp_line(&status).contains("(priority 200/255)"));
+    }
 
     #[test]
     fn discovery_lines_show_names_from_the_network_escaped() {
@@ -2531,6 +2607,19 @@ mod tests {
 
     #[test]
     fn a_send_that_is_failing_says_so_and_one_that_is_not_is_as_before() {
+        // Packets held while the interface was away are not failures.
+        assert_eq!(refused(5, 5), 0);
+        assert_eq!(refused(7, 5), 2);
+        assert_eq!(refused(0, 5), 0);
+        // Held calls (resynced) never count as failed, so a real failure
+        // stays: 2 refused beside 3 held while away.
+        assert_eq!(refused(2 + 3, 3), 2);
+        assert_eq!(away_status(0), "");
+        assert_eq!(
+            away_status(3),
+            " | 3 packets held while the interface was away"
+        );
+        assert_eq!(failed_status(refused(5, 5)), "");
         assert_eq!(failed_status(0), "");
         assert_eq!(failed_status(3), " | 3 packets failed to send");
         assert_eq!(failed_status(1), " | 1 packet failed to send");

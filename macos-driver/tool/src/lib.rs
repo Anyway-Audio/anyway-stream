@@ -80,7 +80,9 @@ impl Peaks {
 
     /// `channel`'s peak since the last take, which starts it again at 0.
     pub fn take(&self, channel: usize) -> f32 {
-        self.0.get(channel).map_or(0.0, |p| f32::from_bits(p.swap(0, Ordering::Relaxed)))
+        self.0
+            .get(channel)
+            .map_or(0.0, |p| f32::from_bits(p.swap(0, Ordering::Relaxed)))
     }
 }
 
@@ -117,7 +119,11 @@ pub fn make_thread_real_time(period_ns: u64, computation_ns: u64) -> Result<(), 
 pub fn make_thread_standard() -> Result<(), i32> {
     const THREAD_STANDARD_POLICY: u32 = 1;
     let mut none = 0u32;
-    set_policy(THREAD_STANDARD_POLICY, &mut none as *mut u32 as *mut c_void, 0)
+    set_policy(
+        THREAD_STANDARD_POLICY,
+        &mut none as *mut u32 as *mut c_void,
+        0,
+    )
 }
 
 #[repr(C)]
@@ -172,7 +178,9 @@ mod tests {
 
     #[test]
     fn a_thread_can_be_made_real_time() {
-        let r = std::thread::spawn(|| make_thread_real_time(1_000_000, 250_000)).join().unwrap();
+        let r = std::thread::spawn(|| make_thread_real_time(1_000_000, 250_000))
+            .join()
+            .unwrap();
         assert_eq!(r, Ok(()));
     }
 

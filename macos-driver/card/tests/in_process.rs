@@ -26,7 +26,11 @@ impl Plugin {
         let c = CString::new(name).unwrap();
         unsafe {
             libc::shm_unlink(c.as_ptr());
-            let fd = libc::shm_open(c.as_ptr(), libc::O_RDWR | libc::O_CREAT, 0o600 as libc::c_uint);
+            let fd = libc::shm_open(
+                c.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT,
+                0o600 as libc::c_uint,
+            );
             assert!(fd >= 0, "shm_open: {}", std::io::Error::last_os_error());
             assert_eq!(libc::ftruncate(fd, REGION_BYTES as libc::off_t), 0);
             let p = libc::mmap(
@@ -41,7 +45,11 @@ impl Plugin {
             assert!(p != libc::MAP_FAILED);
             let ptr = p as *mut u8;
             let region = Region::init(ptr, 2, 2, 11);
-            Plugin { name: c, ptr, region }
+            Plugin {
+                name: c,
+                ptr,
+                region,
+            }
         }
     }
 
@@ -113,8 +121,19 @@ fn version_mismatch() {
     let p = Plugin::new("ver");
     // The header's version field: a u32 right after the 8-byte mark.
     unsafe { (p.ptr.add(8) as *mut u32).write_volatile(2) };
-    let e = Card::watch_named(p.name()).err().expect("attached to another version");
-    assert!(matches!(e, AttachError::Version { found: 2, expected: 1 }), "{e:?}");
+    let e = Card::watch_named(p.name())
+        .err()
+        .expect("attached to another version");
+    assert!(
+        matches!(
+            e,
+            AttachError::Version {
+                found: 2,
+                expected: 1
+            }
+        ),
+        "{e:?}"
+    );
     let msg = e.to_string();
     assert!(msg.contains("reinstall"), "{msg}");
     assert!(msg.contains('2') && msg.contains('1'), "{msg}");
@@ -132,14 +151,29 @@ fn wrong_size_is_refused() {
     }
     unsafe {
         libc::shm_unlink(c.as_ptr());
-        let fd = libc::shm_open(c.as_ptr(), libc::O_RDWR | libc::O_CREAT, 0o600 as libc::c_uint);
+        let fd = libc::shm_open(
+            c.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT,
+            0o600 as libc::c_uint,
+        );
         assert!(fd >= 0);
         assert_eq!(libc::ftruncate(fd, 16_384), 0);
         libc::close(fd);
     }
     let _u = Unlink(c);
-    let e = Card::watch_named(&name).err().expect("attached to a short object");
-    assert!(matches!(e, AttachError::Version { found: 0, expected: 1 }), "{e:?}");
+    let e = Card::watch_named(&name)
+        .err()
+        .expect("attached to a short object");
+    assert!(
+        matches!(
+            e,
+            AttachError::Version {
+                found: 0,
+                expected: 1
+            }
+        ),
+        "{e:?}"
+    );
 }
 
 #[test]
@@ -151,8 +185,13 @@ fn damaged_channel_counts_are_an_attach_error() {
             (p.ptr.add(16) as *mut u32).write_volatile(inputs);
             (p.ptr.add(20) as *mut u32).write_volatile(outputs);
         }
-        let e = Card::watch_named(p.name()).err().expect("attached to a damaged header");
-        assert!(matches!(e, AttachError::Os(ref o) if o.kind() == std::io::ErrorKind::InvalidData), "{e:?}");
+        let e = Card::watch_named(p.name())
+            .err()
+            .expect("attached to a damaged header");
+        assert!(
+            matches!(e, AttachError::Os(ref o) if o.kind() == std::io::ErrorKind::InvalidData),
+            "{e:?}"
+        );
         assert!(e.to_string().contains("channel counts"), "{e}");
         assert!(Card::own_named_as(p.name(), me()).is_err());
     }
@@ -169,7 +208,10 @@ fn second_owner_is_busy_and_watchers_are_welcome() {
     let watcher = Card::watch_named(p.name()).unwrap();
     assert_eq!(watcher.status().owner, Some(me()));
     let msg = AttachError::Busy { pid: 42 }.to_string();
-    assert_eq!(msg, "Another program (process 42) is using the Paradiso sound card.");
+    assert_eq!(
+        msg,
+        "Another program (process 42) is using the Paradiso sound card."
+    );
     drop(first);
     assert_eq!(watcher.status().owner, None);
     let second = Card::own_named_as(p.name(), 1).unwrap();
@@ -208,7 +250,10 @@ fn audio_both_ways() {
 
     let s = card.status();
     assert_eq!((s.inputs, s.outputs, s.generation), (2, 2, 2));
-    assert_eq!((s.input_head, s.output_head, s.input_missing), (1_048, 2_048, 0));
+    assert_eq!(
+        (s.input_head, s.output_head, s.input_missing),
+        (1_048, 2_048, 0)
+    );
 }
 
 #[test]
@@ -257,7 +302,11 @@ fn owner_that_lost_the_card_stops() {
     p.region.release(me());
     // Process 1 is always alive.
     p.region.claim(1, now(), tps(), |_| true).unwrap();
-    let theirs = ClockTarget { host_ticks: now(), frame: 7.0, ratio: 1.0 };
+    let theirs = ClockTarget {
+        host_ticks: now(),
+        frame: 7.0,
+        ratio: 1.0,
+    };
     p.region.publish_target(theirs, now());
     assert_eq!(card.write_input(0, &[0.0; 4]), Err(Reconfigured));
     assert_eq!(p.region.input_head(), 0);
@@ -272,7 +321,11 @@ fn watcher_cannot_publish() {
     card_running(&p);
     let watcher = Card::watch_named(p.name()).unwrap();
     watcher.publish_clock(1.0);
-    watcher.publish_target(ClockTarget { host_ticks: now(), frame: 0.0, ratio: 1.0 });
+    watcher.publish_target(ClockTarget {
+        host_ticks: now(),
+        frame: 0.0,
+        ratio: 1.0,
+    });
     assert_eq!(p.region.target(now(), tps()), None);
     // A watcher writes no input either.
     watcher.write_input(0, &[1.0; 4]).unwrap();

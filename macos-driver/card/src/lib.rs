@@ -216,7 +216,9 @@ impl Card {
                 unsafe { unmap(map) };
                 return Err(match e {
                     OpenError::NotACard => AttachError::NotInstalled,
-                    OpenError::Version { found, expected } => AttachError::Version { found, expected },
+                    OpenError::Version { found, expected } => {
+                        AttachError::Version { found, expected }
+                    }
                 });
             }
         };
@@ -298,7 +300,9 @@ impl Card {
     /// True while this `Card` owns the card it attached to.
     fn owning(&self) -> bool {
         match self.pid {
-            Some(pid) => self.region.instance() == self.instance && self.region.owner() == Some(pid),
+            Some(pid) => {
+                self.region.instance() == self.instance && self.region.owner() == Some(pid)
+            }
             None => false,
         }
     }
@@ -316,7 +320,14 @@ impl Card {
         }
         let now = host_now();
         let frame = frame_on(&self.region.card_time(), now);
-        self.region.publish_target(ClockTarget { host_ticks: now, frame, ratio }, now);
+        self.region.publish_target(
+            ClockTarget {
+                host_ticks: now,
+                frame,
+                ratio,
+            },
+            now,
+        );
     }
 
     /// Owner only: publishes `t` as the card's target line, with the
@@ -458,7 +469,10 @@ fn map(name: &str) -> Result<*mut u8, AttachError> {
             }
             _ => {
                 libc::close(fd);
-                return Err(AttachError::Version { found: 0, expected: LAYOUT_VERSION });
+                return Err(AttachError::Version {
+                    found: 0,
+                    expected: LAYOUT_VERSION,
+                });
             }
         }
         let p = libc::mmap(
