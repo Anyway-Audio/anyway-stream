@@ -55,6 +55,13 @@ allocator), and is stated per message in `paradiso-dns`'s README for DNS.
 | PTP signs of an identity twin | 2 (`CLASH_EVIDENCE`) | oldest dropped | only "two within 4 s" is asked |
 | PTP Sync samples, delays, gaps | 2048 (and 16 s: 16 s of Syncs at 128 a second, ST 2059-2's fastest), 16, 4 | oldest dropped | the fit's window |
 | PTP events kept | 64 | oldest dropped, gap shown in the sequence | readers poll often |
+| PTP Syncs measured | twice the stated rate, 4 at once (stated interval held to 1/128 s at the fastest); one mode and interval, a change taken after 1 s and 8 alone | refused and counted (`syncs_refused`) | a Sync late and the next on time both pass |
+| PTP Sync outliers while locked | 4 times the fit's scatter, at least 250 µs, at most the lock bound | kept out of the fit, counted (`sync_outliers`); still counts towards withdrawing the lock | software timestamps on a wired link scatter by tens to a few hundred µs |
+| PTP path delay | -1 ms to 10 ms, answer within 1 s of its request | not used, counted (`delay_resps_refused`) | one way across a LAN is under a ms to a few; 10 ms is the widest lock bound |
+| PTP path delay change | the lock bound (1 ms by default) from the delay the lock stands on | lock withdrawn, `PtpEvent::PathDelayChanged`, relocked | the time given never moves by it unannounced |
+| PTP grandmaster changes of one master | taken when named in 2 Announces in a row, at most once in 10 s | waits | each is a new session version of every stream sent |
+| PTP Delay_Reqs answered when serving | 128 a second and 32 at once per requester; 1024 a second and 256 at once in all; 64 requesters' rates kept | unanswered, counted (`delay_reqs_refused`) | ST 2059-2's fastest Delay_Req rate is 128 a second |
+| PTP arrivals | the service's interface (by index, Linux and macOS) and its subnet | not heard, counted (`off_link_discarded`) | PTP's messages here stay on their link |
 | RTP sequence numbers remembered | 1024 | overwritten | duplicate or late |
 | Bench control line | 4096 bytes, 96 fields, 400-byte texts | line refused | stated in `wire.rs` |
 
@@ -138,6 +145,15 @@ known:
   heard that sends no Sync keeps every follower unlocked for as long as
   it announces: a forged one, alone, stops the network's time. One that
   sends forged Syncs is followed.
+- What still reaches the follower from a host on the same subnet, since
+  PTP stays unauthenticated: it can claim the master's port identity and
+  send Syncs, Follow_Ups and Delay_Resps of its own. They are held to the
+  master's rate and mode, kept out of the fit when far from it, and a
+  path delay out of bounds is refused; within those bounds a forged
+  message still moves the time given, by up to the outlier bound (and
+  the path delay up to the lock bound before the lock is withdrawn and
+  said). Messages from another interface or from off the subnet are not
+  heard (where the system says which).
 
 ## Changing master: make before break
 

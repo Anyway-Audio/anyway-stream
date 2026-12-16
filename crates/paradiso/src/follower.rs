@@ -2338,15 +2338,14 @@ impl Follower {
     /// Syncs from the master followed that were not measured, since this
     /// follower started: beyond twice the rate it states, or in another
     /// mode (one-step, two-step) or stated interval than its own, until a
-    /// change has lasted ([`SyncGate`]).
+    /// change has lasted (1 s and 8 of them).
     pub fn syncs_refused(&self) -> u64 {
         self.syncs_refused
     }
 
     /// Delay_Resps from the master followed not used since this follower
-    /// started: a path delay over [`MAX_PATH_DELAY_NS`] or under
-    /// -[`LOCK_BOUND_NS`], or an answer over [`DELAY_RESP_WINDOW_NS`]
-    /// after its request.
+    /// started: a path delay over 10 ms or under -1 ms, or an answer more
+    /// than 1 s after its request.
     pub fn delay_resps_refused(&self) -> u64 {
         self.delay_resps_refused
     }
@@ -2360,7 +2359,7 @@ impl Follower {
     }
 
     /// Syncs from the master followed kept out of the fit, while locked,
-    /// as too far from it ([`OUTLIER_SCATTERS`]), since this follower
+    /// as too far from it (4 times its scatter, at least 250 µs), since this follower
     /// started.
     pub fn sync_outliers(&self) -> u64 {
         self.sync_outliers

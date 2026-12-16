@@ -40,6 +40,21 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Changes
 
+- `paradiso`: PTP bounds (stated in `docs/robustness.md`). Heard only
+  from the service's interface and its subnet, with `IP_MULTICAST_ALL`
+  off on Linux (`ClockStatus::off_link_discarded`). Syncs of the master
+  followed are held to twice its stated rate and to its mode (one-step or
+  two-step) and interval, a change taken after 1 s and 8 alone and
+  measured afresh (`syncs_refused`); while locked, one far from the fit
+  stays out of it (`sync_outliers`). A path delay over 10 ms or under
+  -1 ms, or an answer over 1 s after its request, is not used
+  (`delay_resps_refused`); a change of path delay beyond the lock bound
+  withdraws the lock and is said: new `PtpEvent::PathDelayChanged`. A
+  grandmaster change named by the master followed is taken once named
+  twice in a row, at most once in 10 s. Serving, Delay_Reqs are answered
+  at most 128 a second per requester and 1024 in all
+  (`delay_reqs_refused`). The fit's first line comes from running sums:
+  each Sync costs about half as much with the window full.
 - `paradiso` and the `paradiso` command: an SMPTE ST 2059-2 follower
   profile. `PtpProfile` (`Aes67Media`, the default, or `St2059_2`), in
   `PtpConfig::profile` and `ClockConfig::profile`, with

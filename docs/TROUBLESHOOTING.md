@@ -156,6 +156,27 @@ then the clock measures afresh and says `PTP: time stepped by {t}` and
 `PTP: locked to {grandmaster}` when it has the time again. Seen when the
 master's own time moves just after it starts (a device restarting).
 
+**The path delay changed.** When the measured delay to the master moves
+by more than the lock bound (1 ms unless set):
+
+    PTP: the path delay to {grandmaster} went from {t} to {t}; no time until relocked
+
+the lock is withdrawn and taken again on the next Syncs, with a step or
+slew said as usual. A path through another switch, or a link renegotiated
+at another speed, does this; so does a host on the LAN sending forged
+Delay_Resps. A delay over 10 ms, or under -1 ms, is never used (it is
+not a LAN's), nor an answer more than 1 s after its request:
+`ClockStatus::delay_resps_refused` counts them.
+
+**Messages not heard.** `ClockStatus` counts what the follower does not
+measure: Syncs beyond twice the rate the master states, or in another
+mode (one-step, two-step) or interval than its own until such a change
+has lasted 1 s (`syncs_refused`; the master is then measured afresh);
+Syncs far from the fit while locked (`sync_outliers`); messages that came
+in on another interface, or from off its subnet (`off_link_discarded`).
+A climbing count with a master behaving normally means another host is
+sending PTP into the domain.
+
 **The stream names another clock.** At the start of a `receive`:
 
     warning: the stream is timed by grandmaster {grandmaster}, but this network's grandmaster is {other}
