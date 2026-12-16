@@ -61,6 +61,7 @@ crates, any release may break the API: a break found is a warning in the
 run's summary and must be marked "Breaking" in the README's change list. A
 check that could not run fails the job.
 How releases are made: [docs/RELEASING.md](docs/RELEASING.md).
+What each stage promises, and the Rust-version and deprecation rules: [docs/stability.md](docs/stability.md). How defects are rated: [docs/SEVERITY.md](docs/SEVERITY.md).
 
 ## Before you open a pull request
 

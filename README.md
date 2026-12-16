@@ -88,7 +88,7 @@ and [docs/linux-sound-card.md](docs/linux-sound-card.md).
 **Versions.** The path was alpha.N, now `0.1.0-beta.1`, then release
 candidates, then 1.0. 1.0 needs ST 2110-30, ST 2022-7 and Windows support;
 none of the three is built yet. What is frozen at beta 1:
-[docs/stability.md](docs/stability.md).
+[docs/stability.md](docs/stability.md). Severity of defects: [docs/SEVERITY.md](docs/SEVERITY.md). Every command and flag: [docs/COMMAND.md](docs/COMMAND.md).
 
 ## Help wanted: hardware and setups we could not test
 
