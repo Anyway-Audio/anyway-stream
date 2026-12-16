@@ -30,7 +30,7 @@ use std::collections::VecDeque;
 use paradiso_proto::ptp::{self, Announce, ClockIdentity, Header, Message, PortIdentity};
 
 use crate::clock::ClockModel;
-use crate::follower::{Follower, LockState, ServeGuard, Status, ANNOUNCE_INTERVAL_NS};
+use crate::follower::{Follower, LockState, PtpProfile, ServeGuard, Status, ANNOUNCE_INTERVAL_NS};
 
 /// The AES67 media profile's default announce interval, 2 s (log 1;
 /// AES67-2018 Annex A, TO VERIFY). A real master may announce this slowly.
@@ -377,6 +377,13 @@ pub struct ClockConfig {
     /// Only the low four bits are used. Messages received are accepted
     /// whatever their minor version, as long as versionPTP is 2.
     pub ptp_minor_version: u8,
+    /// The profile it follows by ([`PtpProfile::Aes67Media`] by default).
+    /// A profile that is follow-only ([`PtpProfile::follow_only`], as
+    /// ST 2059-2 is here) makes the clock follow only, as if
+    /// [`ClockConfig::master_capable`] were false, and its status says
+    /// [`NotServing::FollowOnly`]; [`crate::ptp_service::PtpService`]
+    /// refuses to be asked to serve under it, rather than not serving.
+    pub profile: PtpProfile,
 }
 
 impl ClockConfig {
@@ -506,6 +513,7 @@ impl ClockConfig {
             utc_offset_valid,
             sequence_seed: 0,
             ptp_minor_version: 0,
+            profile: PtpProfile::Aes67Media,
         }
     }
 
@@ -526,6 +534,7 @@ impl ClockConfig {
             utc_offset_valid: false,
             sequence_seed: 0,
             ptp_minor_version: 0,
+            profile: PtpProfile::Aes67Media,
         }
     }
 
@@ -541,6 +550,7 @@ impl ClockConfig {
             utc_offset_valid: false,
             sequence_seed: 0,
             ptp_minor_version: 0,
+            profile: PtpProfile::Aes67Media,
         }
     }
 
@@ -811,9 +821,13 @@ impl OrdinaryClock {
     /// it becomes master with nothing to carry on from; normally the system
     /// clock.
     pub fn new(config: ClockConfig, own_time: ClockModel) -> Self {
+        let config = ClockConfig {
+            master_capable: config.master_capable && !config.profile.follow_only(),
+            ..config
+        };
         OrdinaryClock {
             config,
-            follower: Follower::new(config.domain, config.identity),
+            follower: Follower::with_profile(config.domain, config.identity, config.profile),
             role: Role::Listening,
             own_time,
             followed_time: None,
@@ -1459,6 +1473,24 @@ mod tests {
 
     fn identity(last: u8) -> PortIdentity {
         config(last, true, 128).identity
+    }
+
+    #[test]
+    fn a_clock_under_the_st_2059_2_profile_only_follows_and_says_so() {
+        let mut asked = config(1, true, 1);
+        asked.profile = PtpProfile::St2059_2;
+        let mut clock = OrdinaryClock::new(asked, ClockModel::fixed(0, 0));
+        // Never serves, however long it hears nothing.
+        for at in [0, LISTEN_NS, 10 * LISTEN_NS] {
+            assert!(clock.poll(at).is_empty(), "{at}");
+        }
+        let status = clock.status();
+        assert_eq!(status.role, Role::Listening);
+        assert_eq!(status.not_serving, Some(NotServing::FollowOnly));
+        // The same clock under AES67 serves once it has listened.
+        let mut aes67 = OrdinaryClock::new(config(1, true, 1), ClockModel::fixed(0, 0));
+        assert!(aes67.poll(0).is_empty());
+        assert!(!aes67.poll(LISTEN_NS).is_empty());
     }
 
     /// What a master sends first: its Announce, header and body.

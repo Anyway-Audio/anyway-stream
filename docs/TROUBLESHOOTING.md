@@ -75,12 +75,14 @@ The once-a-second line says where the clock is:
 
 Each line ends with whether this machine serves, and why not, such as
 `(following; not serving: --no-serve given)` or `(not serving: the
-interface is on Wi-Fi)`.
+interface is on Wi-Fi)`; under `--ptp-profile st2059-2` the reason is
+`--ptp-profile st2059-2 follows only`.
 
 **No master heard.** In order:
 
 1. **The domain.** PTP has numbered domains and the command listens on
-   domain 0 unless given `--domain`. A device on another domain is never
+   domain 0 unless given `--domain` (domain 127 under `--ptp-profile
+   st2059-2`, the ST 2059-2 default). A device on another domain is never
    heard. Check the device's own settings (the bench's Dante device was
    on domain 0) and pass the same number.
 2. **The firewall** drops PTP. See "Nothing is found" below for the
@@ -123,7 +125,13 @@ one every 2 s, and longer if its Announces were seen to come further
 apart (the largest of its last four gaps counts; the interval is held to
 AES67's 1 to 16 s). A SMPTE ST 2059-2 master announcing 4 times a
 second is therefore taken as lost 6 s after its last Announce (measured
-against ptp4l on 2026-12-15: 6.04 s). The lock is also withdrawn when more than half of
+against ptp4l on 2026-12-15: 6.04 s). With `--ptp-profile st2059-2` a
+master is taken as lost three of the announce intervals it states after
+its last Announce, as ST 2059-2 asks (375 ms at 8 a second, 3 s at one a
+second, 6 s at one every 2 s), with no 6 s floor; an interval stated
+outside the profile's 125 ms to 2 s is held to that range and lengthened
+by the gaps seen. That is tested in simulation and on loopback against
+this program's own clock only. The lock is also withdrawn when more than half of
 the Syncs in two windows of eight in a row lie beyond the bound it was
 claimed with (1 ms on a wired link). Check cabling
 and the switch. Over Wi-Fi the lock is not dependable at all; see

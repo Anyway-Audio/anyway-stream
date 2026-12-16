@@ -84,6 +84,7 @@ use paradiso_proto::ptp::{self, ClockIdentity, PortIdentity};
 use socket2::SockRef;
 
 use crate::clock::{ClockModel, ClockSource};
+pub use crate::follower::PtpProfile;
 use crate::link::{LinkChange, Membership, Retry};
 use crate::net::{self, local_now_ns, LinkKind};
 use crate::ordinary_clock::{
@@ -193,6 +194,12 @@ pub struct PtpConfig {
     /// hardware; see [`ClockConfig::ptp_minor_version`]. Messages of PTP
     /// version 2 are accepted whatever their minor version either way.
     pub ptp_minor_version: u8,
+    /// The profile to follow by: [`PtpProfile::Aes67Media`] by default.
+    /// [`PtpProfile::St2059_2`] is follow-only here: with it, `serve` must
+    /// be [`Serve::Never`] and `domain` 0 to 127, or the service refuses
+    /// to start ([`PtpService::start_with`]). Give its default domain
+    /// with [`PtpProfile::default_domain`].
+    pub profile: PtpProfile,
 }
 
 impl PtpConfig {
@@ -204,6 +211,7 @@ impl PtpConfig {
             identity: None,
             own_time: None,
             ptp_minor_version: 0,
+            profile: PtpProfile::Aes67Media,
         }
     }
 
@@ -283,6 +291,7 @@ impl Plan {
         };
         let clock = ClockConfig {
             ptp_minor_version: config.ptp_minor_version,
+            profile: config.profile,
             ..clock
         };
         Plan {
@@ -292,6 +301,30 @@ impl Plan {
             own_time: config.own_time.unwrap_or_else(system_time),
         }
     }
+}
+
+/// Why `config` cannot run as asked, under its profile: serving under a
+/// follow-only profile, or a domain the profile does not allow. Refused
+/// rather than run with other parameters than those asked for.
+fn profile_refusal(config: &PtpConfig) -> Option<String> {
+    let profile = config.profile;
+    if profile.follow_only() && config.serve != Serve::Never {
+        return Some(format!(
+            "the {} profile is follow-only in this version: serving \
+             under it is not offered (asked for {:?}); follow only \
+             (Serve::Never), or serve under the AES67 media profile",
+            profile.name(),
+            config.serve
+        ));
+    }
+    if !profile.allows_domain(config.domain) {
+        return Some(format!(
+            "domain {} is outside the {} profile's domains (0 to 127)",
+            config.domain,
+            profile.name()
+        ));
+    }
+    None
 }
 
 /// Where a service's messages go: the PTP group and ports, except in tests.
@@ -832,7 +865,9 @@ impl PtpService {
     /// changes kind later (the address moved to Wi-Fi) is not noticed.
     /// When the link refuses it, it follows, and [`PtpService::status`]
     /// says why in [`ClockStatus::not_serving`]. Fails as
-    /// [`PtpService::start`] does, when the PTP ports cannot be opened.
+    /// [`PtpService::start`] does, when the PTP ports cannot be opened,
+    /// and with [`io::ErrorKind::InvalidInput`] when the profile does not
+    /// allow what `config` asks ([`PtpConfig::profile`]).
     pub fn start_with(interface: Ipv4Addr, config: PtpConfig) -> io::Result<Self> {
         Self::start_on(
             interface,
@@ -890,6 +925,9 @@ impl PtpService {
         link: LinkKind,
         monitor: &'static SleepMonitor,
     ) -> io::Result<Self> {
+        if let Some(why) = profile_refusal(&config) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+        }
         let may_serve = refusal(config.serve, link).is_none();
         let from_card = may_serve && matches!(config.serve, Serve::Prefer { .. });
         let (identity, stands_in) = identity_for(config.identity, from_card, || {
@@ -1390,6 +1428,56 @@ mod tests {
         // The older start, from `PtpOptions`, has no such setting.
         let legacy = Plan::legacy(&PtpOptions::follow(0), port_identity(3));
         assert_eq!(legacy.clock.ptp_minor_version, 0);
+    }
+
+    #[test]
+    fn the_st_2059_2_profile_follows_only_and_refuses_to_be_asked_to_serve() {
+        let mut config = PtpConfig::follow(PtpProfile::St2059_2.default_domain());
+        config.profile = PtpProfile::St2059_2;
+        assert_eq!(config.domain, 127);
+        assert_eq!(profile_refusal(&config), None);
+        let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true);
+        assert_eq!(plan.clock.profile, PtpProfile::St2059_2);
+        assert_eq!(plan.clock.domain, 127);
+        assert!(!plan.clock.master_capable);
+        // Asked to serve, alone or by preference: refused, not run with
+        // other parameters.
+        for serve in [Serve::IfAlone, Serve::Prefer { priority1: 100 }] {
+            let asked = PtpConfig { serve, ..config };
+            let why = profile_refusal(&asked).expect("refused");
+            assert!(why.contains("ST 2059-2 profile is follow-only"), "{why}");
+        }
+        // Domains 0 to 127 only.
+        for (domain, allowed) in [(0, true), (127, true), (128, false), (255, false)] {
+            let asked = PtpConfig { domain, ..config };
+            assert_eq!(profile_refusal(&asked).is_none(), allowed, "{domain}");
+        }
+        // AES67, as ever: any domain, any way of serving.
+        for serve in [Serve::Never, Serve::IfAlone, Serve::Prefer { priority1: 1 }] {
+            let mut asked = PtpConfig::follow(255);
+            asked.serve = serve;
+            assert_eq!(asked.profile, PtpProfile::Aes67Media);
+            assert_eq!(profile_refusal(&asked), None);
+        }
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_service_asked_to_serve_under_st_2059_2_does_not_start() {
+        let mut config = PtpConfig::serve_if_alone(127);
+        config.profile = PtpProfile::St2059_2;
+        let network = TestNetwork {
+            group: Ipv4Addr::new(239, 255, 80, 9),
+            event_port: 41990,
+            general_port: 41991,
+            link: Some(LinkKind::Wired),
+        };
+        // Refused before any socket is opened.
+        let error = PtpService::start_for_test(Ipv4Addr::LOCALHOST, config, network)
+            .err()
+            .expect("refused");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("follow-only"), "{error}");
     }
 
     #[test]

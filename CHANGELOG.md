@@ -9,6 +9,15 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Fixes
 
+- `paradiso`: two Announces naming the same grandmaster are compared by
+  topology alone (steps removed, then the senders' port identities), as
+  IEEE 1588-2019 9.3.4 (Figure 34) asks; the follower compared what each
+  said of that grandmaster (priority1 and the rest) first, so a longer
+  path carrying a better priority1 won. The data set comparison now
+  follows Figures 34 and 35 step by step, with a table test per branch in
+  both orderings; the best of several qualified masters is found
+  pairwise.
+
 - A protected (encrypted) stream is no longer taken for plain audio.
   A media line naming a profile other than `RTP/AVP` (`RTP/SAVP`,
   `RTP/SAVPF`, ...), or a description carrying an `a=crypto` (RFC 4568)
@@ -31,6 +40,22 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Changes
 
+- `paradiso` and the `paradiso` command: an SMPTE ST 2059-2 follower
+  profile. `PtpProfile` (`Aes67Media`, the default, or `St2059_2`), in
+  `PtpConfig::profile` and `ClockConfig::profile`, with
+  `Follower::with_profile`; `--ptp-profile <aes67|st2059-2>` for `ptp`,
+  `receive` and `send` (`card` refuses it). Under ST 2059-2: domain 127
+  unless given (`--domain` becomes optional; its default stays 0 under
+  AES67), 0 to 127 only; a master is dropped three of the announce
+  intervals it states after its last Announce (log -3 to +1 as stated,
+  no 6 s floor), the random extra of up to one interval in IEEE 1588-2019
+  9.2.6.12 not added; the first master is followed only once it has
+  qualified (two Announces within four of its intervals, no 4 s floor).
+  It follows only: `PtpService::start_with` refuses to serve under it,
+  or a domain over 127, with `InvalidInput`, and the command refuses
+  `--grandmaster` with it. The AES67 profile is unchanged. Tried in
+  simulation and on loopback against this program's own clock only; no
+  ST 2059-2 grandmaster has been tried.
 - DSCP marking (AES67: AF41 for the stream, EF for PTP) that the system
   refuses is no longer swallowed: `SendSession::dscp_warning` and
   `PtpService::dscp_warning` say so, and the command line prints it once.

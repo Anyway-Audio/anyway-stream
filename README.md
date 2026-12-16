@@ -115,6 +115,11 @@ duplicates a stream over two or more paths with `a=group:DUP`
 (ST 2110-10 clause 8.5). Existing items, and the text the existing writer
 makes, do not change. Details in [CHANGELOG.md](CHANGELOG.md).
 
+Not yet released (`paradiso` and the command): an ST 2059-2 follower
+profile (`--ptp-profile st2059-2`, `PtpProfile`), follow only and tried
+on loopback only; and the PTP election now weighs two Announces naming
+one grandmaster by topology alone, as IEEE 1588-2019 9.3.4 asks.
+
 What changed in 0.1.0-beta.1 (`paradiso-proto` and `paradiso-dns` are
 released with it, as 0.1.0-beta.1; crate by crate in
 [CHANGELOG.md](CHANGELOG.md)):
@@ -769,6 +774,23 @@ switched on in Dante Controller.
 Since 0.1.0-alpha.5, `ptp`, `receive` and `send` serve PTP as a clock of
 last resort on a wired link when no master is heard, unless given
 `--no-serve`; 0.1.0-alpha.4 served only with `--grandmaster`.
+
+Under an SMPTE ST 2059-2 grandmaster, `--ptp-profile st2059-2` (for
+`ptp`, `receive` and `send`; the default is `aes67`) follows by that
+profile: domain 127 unless `--domain` says otherwise (0 to 127 only), a
+master qualified by two Announces within four of its intervals before it
+is followed, and dropped three of its stated Announce intervals after its
+last Announce (log -3 to +1 taken as stated, no 6 s floor). It only
+follows: `--grandmaster` is refused, and it never serves when alone.
+Delay_Req goes, on average, no faster than the master allows and at most
+8 a second, as under AES67. Its limits: tried only in simulation and on loopback
+against this program's own clock; no ST 2059-2 grandmaster has been
+tried, and the profile's management messages and its synchronization
+metadata TLV are not read.
+
+```
+target/release/paradiso ptp --ptp-profile st2059-2     # follow an ST 2059-2 grandmaster in domain 127
+```
 
 ```
 cargo build --release

@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use paradiso::anchor::ReceiveEvent;
 use paradiso::browse::{Browser, Lookup, SessionKey, StreamEvent, Via};
 use paradiso::capture::{CaptureSource, DEFAULT_CAPTURE_DELAY_MS};
@@ -38,7 +38,7 @@ use paradiso::proto::pcm::Encoding;
 use paradiso::proto::ptp::ClockIdentity;
 use paradiso::proto::sdp::{LeftOut, Limit, RefClock, Sdp, StreamInfo};
 use paradiso::proto::text::shown;
-use paradiso::ptp_service::{PtpConfig, PtpOptions, PtpService};
+use paradiso::ptp_service::{PtpConfig, PtpOptions, PtpProfile, PtpService};
 use paradiso::receive_session::{
     Health, ReadCursor, ReceiveOptions, ReceiveSession, Timing, Why, NETWORK_ALLOWANCE_MS,
     STREAM_ALLOWANCE_MS,
@@ -62,6 +62,31 @@ static STOP: AtomicBool = AtomicBool::new(false);
 static NO_SERVE: AtomicBool = AtomicBool::new(false);
 /// Set from `--ptp-minor-version` once, before any PTP service starts.
 static PTP_MINOR_VERSION: AtomicU8 = AtomicU8::new(0);
+/// Set from `--ptp-profile st2059-2` once, before any PTP service starts.
+static PTP_PROFILE_ST2059_2: AtomicBool = AtomicBool::new(false);
+
+/// The PTP profiles `--ptp-profile` takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ProfileArg {
+    /// The AES67 media profile: domain 0 by default; serves when alone
+    /// or with --grandmaster
+    Aes67,
+    /// SMPTE ST 2059-2, follow only: domain 127 by default (0 to 127);
+    /// the master is dropped 3 of its stated Announce intervals after its
+    /// last Announce; tried on loopback only, not against an ST 2059-2
+    /// grandmaster
+    #[value(name = "st2059-2")]
+    St2059_2,
+}
+
+impl ProfileArg {
+    fn profile(self) -> PtpProfile {
+        match self {
+            ProfileArg::Aes67 => PtpProfile::Aes67Media,
+            ProfileArg::St2059_2 => PtpProfile::St2059_2,
+        }
+    }
+}
 
 fn stopped() -> bool {
     STOP.load(Ordering::Relaxed)
@@ -73,9 +98,10 @@ struct Cli {
     /// Address of the network interface to use (see `paradiso interfaces`)
     #[arg(long, global = true)]
     interface: Option<Ipv4Addr>,
-    /// PTP domain
-    #[arg(long, global = true, default_value_t = 0)]
-    domain: u8,
+    /// PTP domain [default: 0; 127 with --ptp-profile st2059-2, which
+    /// takes 0 to 127]
+    #[arg(long, global = true)]
+    domain: Option<u8>,
     /// Serve as PTP grandmaster at --priority1 when no better clock is on
     /// the network (only on a wired link). Without it this machine still
     /// serves when it hears no master at all, as a clock of last resort
@@ -97,6 +123,10 @@ struct Cli {
     #[arg(long, global = true, default_value_t = 0, value_name = "0|1",
           value_parser = clap::value_parser!(u8).range(0..=1))]
     ptp_minor_version: u8,
+    /// PTP profile to follow by (for `ptp`, `receive` and `send`). With
+    /// st2059-2 this machine only follows: --grandmaster is refused
+    #[arg(long, global = true, value_enum, default_value_t = ProfileArg::Aes67)]
+    ptp_profile: ProfileArg,
     /// This machine's PTP clock identity, as eight hex bytes
     /// (02-00-00-FF-FE-00-00-01). By default it comes from the network
     /// card when --grandmaster is given, so it is the same on every run
@@ -328,6 +358,11 @@ fn run(cli: Cli) -> Result<()> {
     if let Command::Devices = cli.command {
         return audio::list_devices();
     }
+    let profile = cli.ptp_profile.profile();
+    let domain = cli.domain.unwrap_or(profile.default_domain());
+    if let Some(why) = profile_flags_refused(&cli, profile, domain) {
+        return Err(why.into());
+    }
     let interface = match cli.interface {
         Some(address) => address,
         None => {
@@ -347,7 +382,7 @@ fn run(cli: Cli) -> Result<()> {
         None => None,
     };
     let options = PtpOptions {
-        domain: cli.domain,
+        domain,
         grandmaster: cli.grandmaster,
         priority1: cli.priority1,
         identity,
@@ -371,6 +406,7 @@ fn run(cli: Cli) -> Result<()> {
     }
     NO_SERVE.store(cli.no_serve, Ordering::Relaxed);
     PTP_MINOR_VERSION.store(cli.ptp_minor_version, Ordering::Relaxed);
+    PTP_PROFILE_ST2059_2.store(profile == PtpProfile::St2059_2, Ordering::Relaxed);
     let lookup = match (cli.dns_domain, cli.dns_server) {
         (Some(domain), server) => {
             let server = match server {
@@ -595,14 +631,63 @@ fn ptp_config(options: PtpOptions, no_serve: bool, minor_version: u8) -> PtpConf
     config
 }
 
+/// Why the PTP flags cannot be taken together under `profile`, with
+/// the domain they come to: --grandmaster, or a domain over 127, under
+/// the follow-only ST 2059-2 profile; or any profile but AES67 for `card`.
+fn profile_flags_refused(cli: &Cli, profile: PtpProfile, domain: u8) -> Option<String> {
+    if profile == PtpProfile::Aes67Media {
+        return None;
+    }
+    if matches!(cli.command, Command::Card { .. }) {
+        return Some(
+            "--ptp-profile is for `ptp`, `receive` and `send`. `card` does not take \
+             it: its PTP is started by its own session, under the AES67 media profile"
+                .into(),
+        );
+    }
+    if cli.grandmaster {
+        return Some(format!(
+            "the {} profile follows only: this version does not serve PTP under \
+             it. Drop --grandmaster to follow, or serve under --ptp-profile aes67",
+            profile.name()
+        ));
+    }
+    if !profile.allows_domain(domain) {
+        return Some(format!(
+            "--domain {domain} is outside the {} profile's domains, 0 to 127",
+            profile.name()
+        ));
+    }
+    None
+}
+
+/// [`ptp_config`] under `profile`: a follow-only profile (ST 2059-2) is
+/// asked to follow only, whatever `no_serve` says.
+fn ptp_config_with_profile(
+    options: PtpOptions,
+    no_serve: bool,
+    minor_version: u8,
+    profile: PtpProfile,
+) -> PtpConfig {
+    let mut config = ptp_config(options, no_serve || profile.follow_only(), minor_version);
+    config.profile = profile;
+    config
+}
+
 /// Starts the PTP service the flags ask for (see [`ptp_config`]).
 fn start_ptp(interface: Ipv4Addr, options: PtpOptions) -> std::io::Result<PtpService> {
+    let profile = if PTP_PROFILE_ST2059_2.load(Ordering::Relaxed) {
+        PtpProfile::St2059_2
+    } else {
+        PtpProfile::Aes67Media
+    };
     let ptp = PtpService::start_with(
         interface,
-        ptp_config(
+        ptp_config_with_profile(
             options,
             NO_SERVE.load(Ordering::Relaxed),
             PTP_MINOR_VERSION.load(Ordering::Relaxed),
+            profile,
         ),
     )?;
     if ptp.identity_is_for_this_run_only() {
@@ -618,11 +703,20 @@ fn start_ptp(interface: Ipv4Addr, options: PtpOptions) -> std::io::Result<PtpSer
     Ok(ptp)
 }
 
+/// Why a clock only follows: `--no-serve`, or the ST 2059-2 profile.
+fn follow_only_words(st2059_2: bool) -> &'static str {
+    if st2059_2 {
+        "--ptp-profile st2059-2 follows only"
+    } else {
+        "--no-serve given"
+    }
+}
+
 /// The tool's words for why this machine does not serve PTP time, on a
 /// link that [`net::link_kind`] read as `link`.
 fn why_not_serving(why: NotServing, link: LinkKind) -> &'static str {
     match why {
-        NotServing::FollowOnly => "--no-serve given",
+        NotServing::FollowOnly => follow_only_words(PTP_PROFILE_ST2059_2.load(Ordering::Relaxed)),
         NotServing::Wireless => "the interface is on Wi-Fi",
         NotServing::UnknownLink if link == LinkKind::Absent => {
             "no interface holds this address, so its link is not known to be wired"
@@ -2813,6 +2907,55 @@ mod tests {
         let options = PtpOptions::follow(0);
         assert_eq!(ptp_config(options, false, 0).ptp_minor_version, 0);
         assert_eq!(ptp_config(options, true, 1).ptp_minor_version, 1);
+    }
+
+    #[test]
+    fn the_ptp_profile_is_aes67_unless_asked_and_st2059_2_follows_in_domain_127() {
+        let parsed = |args: &[&str]| Cli::try_parse_from([&["paradiso"], args].concat());
+        let resolve = |args: &[&str]| {
+            let cli = parsed(args).unwrap();
+            let profile = cli.ptp_profile.profile();
+            let domain = cli.domain.unwrap_or(profile.default_domain());
+            (
+                profile,
+                domain,
+                profile_flags_refused(&cli, profile, domain),
+            )
+        };
+        assert_eq!(resolve(&["ptp"]), (PtpProfile::Aes67Media, 0, None));
+        assert_eq!(
+            resolve(&["ptp", "--domain", "200"]),
+            (PtpProfile::Aes67Media, 200, None)
+        );
+        assert_eq!(
+            resolve(&["ptp", "--ptp-profile", "st2059-2"]),
+            (PtpProfile::St2059_2, 127, None)
+        );
+        assert_eq!(
+            resolve(&["--ptp-profile", "st2059-2", "--domain", "5", "receive", "x"]),
+            (PtpProfile::St2059_2, 5, None)
+        );
+        assert!(parsed(&["ptp", "--ptp-profile", "st2059"]).is_err());
+        // Refused, each with its reason: serving, a domain over 127, `card`.
+        let (_, _, why) = resolve(&["ptp", "--ptp-profile", "st2059-2", "--grandmaster"]);
+        assert!(why.unwrap().contains("follows only"));
+        let (_, _, why) = resolve(&["ptp", "--ptp-profile", "st2059-2", "--domain", "128"]);
+        assert!(why.unwrap().contains("0 to 127"));
+        let (_, _, why) = resolve(&["--ptp-profile", "st2059-2", "card"]);
+        assert!(why.unwrap().contains("`card` does not take"));
+        // Follow only, whether or not --no-serve was given.
+        let options = PtpOptions::follow(127);
+        for no_serve in [false, true] {
+            let config = ptp_config_with_profile(options, no_serve, 0, PtpProfile::St2059_2);
+            assert_eq!(config.serve, Serve::Never);
+            assert_eq!((config.profile, config.domain), (PtpProfile::St2059_2, 127));
+        }
+        // AES67 as before.
+        let config = ptp_config_with_profile(options, false, 0, PtpProfile::Aes67Media);
+        assert_eq!(config.serve, Serve::IfAlone);
+        assert_eq!(config.profile, PtpProfile::Aes67Media);
+        assert_eq!(follow_only_words(false), "--no-serve given");
+        assert!(follow_only_words(true).contains("st2059-2"));
     }
 
     #[test]

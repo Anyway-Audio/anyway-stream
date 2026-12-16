@@ -120,6 +120,87 @@ const MAX_FOREIGN: usize = 16;
 /// not considered at all (1588-2008 9.3.2.5; TO VERIFY).
 const MAX_STEPS_REMOVED: u16 = 255;
 
+/// SMPTE ST 2059-2:2021 6.5.2: announceReceiptTimeout defaults to 3.
+const ST2059_2_RECEIPT_TIMEOUT: i64 = 3;
+/// SMPTE ST 2059-2:2021 6.5.2: logAnnounceInterval ranges from -3 to +1
+/// (125 ms to 2 s).
+const ST2059_2_LOG_ANNOUNCE: std::ops::RangeInclusive<i8> = -3..=1;
+
+/// The PTP profile a clock follows by: which defaults and ranges its
+/// election and Announce receipt time-out use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum PtpProfile {
+    /// The AES67 media profile, as this program has always followed it:
+    /// domain 0 by default; a master is dropped four of its intervals
+    /// (stated, held to log 0 to 4, or measured, whichever is longer) and
+    /// at least 6 s after its last Announce; the first master heard is
+    /// followed on its first Announce. May serve.
+    #[default]
+    Aes67Media,
+    /// SMPTE ST 2059-2:2021, as a follower only (slaveOnly; 6.5.2): domain
+    /// 127 by default and 0 to 127 accepted; a master is dropped three of
+    /// the announce intervals it states (log -3 to +1 honoured as stated)
+    /// after its last Announce, with no floor; a master is followed only
+    /// once qualified (two Announces within four of its intervals, IEEE
+    /// 1588-2019 9.3.2.5), the first one too. Serving under it is not
+    /// offered: [`crate::ptp_service::PtpService::start_with`] refuses it.
+    /// Only tried on loopback against this program's own clock; no ST
+    /// 2059-2 grandmaster has been tried.
+    St2059_2,
+}
+
+impl PtpProfile {
+    /// The domain a clock takes when none is given: 0 for AES67, 127 for
+    /// ST 2059-2 (6.5.2).
+    pub fn default_domain(self) -> u8 {
+        match self {
+            PtpProfile::Aes67Media => 0,
+            PtpProfile::St2059_2 => 127,
+        }
+    }
+
+    /// Whether `domain` is one this profile allows: any for AES67 as this
+    /// program has always taken it, 0 to 127 for ST 2059-2 (6.5.2).
+    pub fn allows_domain(self, domain: u8) -> bool {
+        match self {
+            PtpProfile::Aes67Media => true,
+            PtpProfile::St2059_2 => domain <= 127,
+        }
+    }
+
+    /// The profile's name, for messages: "AES67 media" or "ST 2059-2".
+    pub fn name(self) -> &'static str {
+        match self {
+            PtpProfile::Aes67Media => "AES67 media",
+            PtpProfile::St2059_2 => "ST 2059-2",
+        }
+    }
+
+    /// Whether a clock under this profile only follows (slaveOnly).
+    pub fn follow_only(self) -> bool {
+        self == PtpProfile::St2059_2
+    }
+
+    /// Announce intervals without an Announce before the master followed
+    /// is dropped: 4 for AES67 (with a 6 s floor), 3 for ST 2059-2.
+    pub fn announce_receipt_timeout(self) -> u8 {
+        match self {
+            PtpProfile::Aes67Media => ANNOUNCE_RECEIPT_TIMEOUT as u8,
+            PtpProfile::St2059_2 => ST2059_2_RECEIPT_TIMEOUT as u8,
+        }
+    }
+
+    /// The shortest window a foreign master qualifies within: 4 s for
+    /// AES67, as ever; none beyond four intervals for ST 2059-2.
+    fn min_foreign_window_ns(self) -> i64 {
+        match self {
+            PtpProfile::Aes67Media => MIN_FOREIGN_WINDOW_NS,
+            PtpProfile::St2059_2 => 0,
+        }
+    }
+}
+
 /// The Delay_Req interval kept, log seconds: never faster than 8 a
 /// second, and never faster than the master states. A path delay changes
 /// rarely, and the first request after a fresh lock goes out at once
@@ -406,11 +487,34 @@ struct Bar {
 /// mistake or not; trusting that would drop it between two Announces, and
 /// never let two of them qualify it. Overstating only makes this slower to
 /// notice it gone.
-fn announce_interval_ns(stated_log: i8, measured_gap_ns: Option<i64>) -> i64 {
-    let log = stated_log.clamp(MIN_LOG_ANNOUNCE, MAX_LOG_ANNOUNCE);
-    let stated = 1_000_000_000i64 << log;
+///
+/// Under [`PtpProfile::St2059_2`] an interval stated within the profile's
+/// range (log -3 to +1) is taken as stated, so that the time-out is three
+/// of the master's own intervals; one stated outside it is held to the
+/// range and, as for AES67, lengthened by the gaps measured.
+fn announce_interval_ns(profile: PtpProfile, stated_log: i8, measured_gap_ns: Option<i64>) -> i64 {
     let measured = measured_gap_ns.map_or(0, |gap| gap.clamp(0, MAX_ANNOUNCE_INTERVAL_NS));
-    stated.max(ANNOUNCE_INTERVAL_NS).max(measured)
+    match profile {
+        PtpProfile::Aes67Media => {
+            let log = stated_log.clamp(MIN_LOG_ANNOUNCE, MAX_LOG_ANNOUNCE);
+            let stated = 1_000_000_000i64 << log;
+            stated.max(ANNOUNCE_INTERVAL_NS).max(measured)
+        }
+        PtpProfile::St2059_2 => {
+            let range = ST2059_2_LOG_ANNOUNCE;
+            let log = stated_log.clamp(*range.start(), *range.end());
+            let stated = if log >= 0 {
+                1_000_000_000i64 << log
+            } else {
+                1_000_000_000i64 >> -log
+            };
+            if range.contains(&stated_log) {
+                stated
+            } else {
+                stated.max(measured)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -461,13 +565,22 @@ impl Gaps {
         self.0.iter().copied().max()
     }
 
-    /// The receipt time-out for a clock stating `stated_log`: four of its
-    /// intervals (see [`announce_interval_ns`]) and at least 6 s, so as in
-    /// 0.1.0-alpha.4 while no gap is measured; a measured gap can only
-    /// lengthen it.
-    fn timeout_ns(&self, stated_log: i8) -> i64 {
-        (ANNOUNCE_RECEIPT_TIMEOUT * announce_interval_ns(stated_log, self.largest()))
-            .max(MIN_RECEIPT_TIMEOUT_NS)
+    /// The receipt time-out for a clock stating `stated_log`. AES67: four
+    /// of its intervals (see [`announce_interval_ns`]) and at least 6 s,
+    /// so as in 0.1.0-alpha.4 while no gap is measured; a measured gap can
+    /// only lengthen it. ST 2059-2: three of its intervals, no floor.
+    ///
+    /// IEEE 1588-2019 9.2.6.12 adds a random part of up to one interval to
+    /// the time-out; it is not added here. It keeps clocks that would take
+    /// over as master from doing so together; a follower never does.
+    fn timeout_ns(&self, profile: PtpProfile, stated_log: i8) -> i64 {
+        let interval = announce_interval_ns(profile, stated_log, self.largest());
+        match profile {
+            PtpProfile::Aes67Media => {
+                (ANNOUNCE_RECEIPT_TIMEOUT * interval).max(MIN_RECEIPT_TIMEOUT_NS)
+            }
+            PtpProfile::St2059_2 => ST2059_2_RECEIPT_TIMEOUT * interval,
+        }
     }
 }
 
@@ -491,7 +604,10 @@ impl Heard {
     /// How long after its last Announce it may still be there: never less
     /// than a [`Follower`] that knew the same gaps would hold it.
     fn wait_ns(&self) -> i64 {
-        let follower = self.gaps.timeout_ns(self.stated_log);
+        // Only a clock that may serve has a guard, and only under AES67.
+        let follower = self
+            .gaps
+            .timeout_ns(PtpProfile::Aes67Media, self.stated_log);
         if self.gaps.0.len() < GAPS_TO_TRUST {
             follower.max(CAUTIOUS_WAIT_NS)
         } else {
@@ -743,6 +859,7 @@ impl Fit {
 pub struct Follower {
     domain: u8,
     identity: PortIdentity,
+    profile: PtpProfile,
     master: Option<Master>,
     /// minorVersionPTP (the high four bits of header octet 1) of the last
     /// Announce of the master followed, and that master. Shown only; no
@@ -818,10 +935,18 @@ pub struct Follower {
 }
 
 impl Follower {
+    /// A follower under the AES67 media profile ([`PtpProfile::Aes67Media`]).
     pub fn new(domain: u8, identity: PortIdentity) -> Self {
+        Follower::with_profile(domain, identity, PtpProfile::Aes67Media)
+    }
+
+    /// A follower under `profile`. The domain is taken as given, whether
+    /// or not the profile allows it ([`PtpProfile::allows_domain`]).
+    pub fn with_profile(domain: u8, identity: PortIdentity, profile: PtpProfile) -> Self {
         Follower {
             domain,
             identity,
+            profile,
             master: None,
             master_minor: None,
             foreign: Vec::new(),
@@ -1004,8 +1129,8 @@ impl Follower {
         // before it can: so a master that announces less often than it
         // says qualifies on its third Announce.
         let window_ns = (FOREIGN_MASTER_WINDOW
-            * announce_interval_ns(header.log_interval, record.gaps.largest()))
-        .max(MIN_FOREIGN_WINDOW_NS);
+            * announce_interval_ns(self.profile, header.log_interval, record.gaps.largest()))
+        .max(self.profile.min_foreign_window_ns());
         // The same Announce again (a copy by another path, a replay) is not
         // a second one: qualifying counts distinct sequenceIds (9.3.2.5).
         let again = record
@@ -1024,7 +1149,7 @@ impl Follower {
             }
         }
         record.dropped = false;
-        record.timeout_ns = record.gaps.timeout_ns(header.log_interval);
+        record.timeout_ns = record.gaps.timeout_ns(self.profile, header.log_interval);
         record.announce = announce;
         record.stated_log = header.log_interval;
         record.window_ns = window_ns;
@@ -1130,7 +1255,7 @@ impl Follower {
             candidate
                 .gaps
                 .push(now_ns.saturating_sub(candidate.last_seen_ns));
-            candidate.timeout_ns = candidate.gaps.timeout_ns(header.log_interval);
+            candidate.timeout_ns = candidate.gaps.timeout_ns(self.profile, header.log_interval);
             candidate.announce = announce;
             candidate.last_seen_ns = now_ns;
             candidate.sync.announced(now_ns);
@@ -1146,11 +1271,7 @@ impl Follower {
             let qualified = self.qualify(header, announce, now_ns);
             let receiver = self.identity;
             let is_better = self.master.as_ref().is_none_or(|m| {
-                better(
-                    (&announce, header.source),
-                    (&m.announce, m.port),
-                    receiver,
-                )
+                better((&announce, header.source), (&m.announce, m.port), receiver)
             });
             if !is_better {
                 return;
@@ -1159,15 +1280,19 @@ impl Follower {
             // (or, for a clock that is serving, before it is followed at
             // all): so that a better identity heard once, as from a sender
             // that changes its identity at each Announce, unseats nobody.
-            // Known departure from 9.3.2.5: with no master yet, the first Announce heard is followed, for lock time.
-            if (self.master.is_some() || self.qualify_first) && !qualified {
+            // Known departure from 9.3.2.5 under the AES67 profile: with no
+            // master yet, the first Announce heard is followed, for lock
+            // time. Under ST 2059-2 the first master qualifies too.
+            let must_qualify =
+                self.master.is_some() || self.qualify_first || self.profile.follow_only();
+            if must_qualify && !qualified {
                 return;
             }
             // What the record measured carries over; with only this one
             // Announce heard, its stated interval is all there is.
             let record = self.foreign.iter().find(|f| f.port == header.source);
             let gaps = record.map(|f| f.gaps.clone()).unwrap_or_default();
-            let timeout_ns = gaps.timeout_ns(header.log_interval);
+            let timeout_ns = gaps.timeout_ns(self.profile, header.log_interval);
             let next = Master {
                 port: header.source,
                 announce,
@@ -1181,11 +1306,7 @@ impl Follower {
             // (only one waits: the best).
             if self.healthy(now_ns) {
                 let best_waiting = self.candidate.as_ref().is_none_or(|(c, _)| {
-                    better(
-                        (&announce, header.source),
-                        (&c.announce, c.port),
-                        receiver,
-                    )
+                    better((&announce, header.source), (&c.announce, c.port), receiver)
                 });
                 if best_waiting {
                     self.foreign.retain(|f| f.port != header.source);
@@ -1203,7 +1324,7 @@ impl Follower {
             return;
         };
         master.gaps.push(now_ns.saturating_sub(master.last_seen_ns));
-        master.timeout_ns = master.gaps.timeout_ns(header.log_interval);
+        master.timeout_ns = master.gaps.timeout_ns(self.profile, header.log_interval);
         master.announce = announce;
         master.last_seen_ns = now_ns;
         master.sync.announced(now_ns);
@@ -1798,7 +1919,7 @@ impl Follower {
                 f.port,
                 f.announce,
                 f.last_ns(),
-                f.gaps.timeout_ns(f.stated_log),
+                f.gaps.timeout_ns(self.profile, f.stated_log),
                 f.gaps.clone(),
             )
         });
@@ -4742,6 +4863,201 @@ pub(crate) mod tests {
             assert_eq!(follower.take_lost(), Some(port(1).clock));
             assert_eq!(follower.status().master, Some(port(2)));
             assert_eq!(follower.status().state, LockState::Locking);
+        }
+    }
+
+    /// The ST 2059-2 follower ([`PtpProfile::St2059_2`]) against the AES67
+    /// one, on Announces alone.
+    mod st2059_2 {
+        use super::*;
+
+        const S: i64 = 1_000_000_000;
+
+        /// An Announce from `sender` (its own grandmaster) in `domain`,
+        /// stating `log` as its interval, numbered `sequence`.
+        fn announce_in(domain: u8, sender: u8, log: i8, sequence: u16) -> Vec<u8> {
+            let header = Header {
+                message_type: ptp::ANNOUNCE,
+                domain,
+                flags: 0,
+                correction: 0,
+                source: port(sender),
+                sequence_id: sequence,
+                log_interval: log,
+            };
+            ptp::write(&header, &Message::Announce(announce(128, port(sender)))).unwrap()
+        }
+
+        fn interval_ns(log: i8) -> i64 {
+            if log >= 0 {
+                S << log
+            } else {
+                S >> -log
+            }
+        }
+
+        /// A follower under `profile` in domain 127 hears port 1 announce
+        /// `count` times, every interval it states (`log`), then nothing:
+        /// when (after the last Announce) the master is lost, to the
+        /// nanosecond, polled at each nanosecond boundary that matters.
+        fn lost_after(profile: PtpProfile, log: i8, count: u16) -> i64 {
+            let mut follower = Follower::with_profile(127, port(99), profile);
+            let step = interval_ns(log);
+            let mut now = 0;
+            for n in 0..count {
+                now = i64::from(n) * step;
+                follower.handle_message(&announce_in(127, 1, log, n), now);
+            }
+            assert_eq!(follower.status().master, Some(port(1)), "{profile:?} {log}");
+            let last = now;
+            // Search for the first instant it is gone: polls in order, as
+            // the service does every 2 ms, but at 1 ms and then exactly.
+            let mut t = last;
+            while follower.status().master.is_some() {
+                t += 1_000_000;
+                follower.poll_delay_req(t);
+                assert!(t - last < 100 * S, "never lost");
+            }
+            let found = t - last;
+            // Exactly: it is kept at the time-out itself and lost 1 ns on.
+            let mut again = Follower::with_profile(127, port(99), profile);
+            for n in 0..count {
+                again.handle_message(&announce_in(127, 1, log, n), i64::from(n) * step);
+            }
+            let timeout = found - 1_000_000;
+            let mut probe = timeout;
+            loop {
+                again.poll_delay_req(last + probe + 1);
+                if again.status().master.is_none() {
+                    break;
+                }
+                probe += 1;
+                assert!(probe <= found, "lost between polls");
+            }
+            assert_eq!(again.take_lost(), Some(port(1).clock));
+            probe
+        }
+
+        #[test]
+        fn a_master_is_lost_three_stated_intervals_after_its_last_announce() {
+            for log in -3..=1i8 {
+                let expected = 3 * interval_ns(log);
+                assert_eq!(
+                    lost_after(PtpProfile::St2059_2, log, 4),
+                    expected,
+                    "log {log}"
+                );
+            }
+        }
+
+        #[test]
+        fn the_aes67_follower_keeps_four_intervals_and_its_6_s_floor() {
+            // Unchanged by the profile's coming: log -3 to 0 are held to
+            // 1 s, so 6 s; at log 1, four of 2 s.
+            for log in -3..=1i8 {
+                let expected = if log == 1 { 8 * S } else { 6 * S };
+                assert_eq!(
+                    lost_after(PtpProfile::Aes67Media, log, 4),
+                    expected,
+                    "log {log}"
+                );
+            }
+        }
+
+        #[test]
+        fn the_first_master_is_followed_only_once_it_qualifies() {
+            // 9.3.2.5 c): two distinct Announces within four of its
+            // intervals; at log -3 that is 0.5 s.
+            let mut follower = Follower::with_profile(127, port(99), PtpProfile::St2059_2);
+            follower.handle_message(&announce_in(127, 1, -3, 1), 0);
+            assert_eq!(follower.status().state, LockState::NoMaster);
+            follower.handle_message(&announce_in(127, 1, -3, 1), S / 8);
+            assert_eq!(follower.status().state, LockState::NoMaster, "a copy");
+            follower.handle_message(&announce_in(127, 1, -3, 2), S / 4);
+            assert_eq!(follower.status().master, Some(port(1)));
+            // The AES67 follower, as ever, on the first.
+            let mut aes67 = Follower::new(127, port(99));
+            aes67.handle_message(&announce_in(127, 1, -3, 1), 0);
+            assert_eq!(aes67.status().master, Some(port(1)));
+        }
+
+        #[test]
+        fn the_qualification_window_is_four_stated_intervals_without_a_floor() {
+            for (log, gap, qualifies) in [
+                (-3, S / 2, true),
+                (-3, S / 2 + 1, false),
+                (-1, 2 * S, true),
+                (-1, 2 * S + 1, false),
+                (1, 8 * S, true),
+                (1, 8 * S + 1, false),
+            ] {
+                let mut follower = Follower::with_profile(127, port(99), PtpProfile::St2059_2);
+                follower.handle_message(&announce_in(127, 1, log, 1), 0);
+                follower.handle_message(&announce_in(127, 1, log, 2), gap);
+                assert_eq!(
+                    follower.status().master == Some(port(1)),
+                    qualifies,
+                    "log {log}, gap {gap}"
+                );
+            }
+        }
+
+        #[test]
+        fn other_domains_are_not_heard() {
+            let mut follower = Follower::with_profile(127, port(99), PtpProfile::St2059_2);
+            for n in 0..4 {
+                follower.handle_message(&announce_in(0, 1, 0, n), i64::from(n) * S);
+            }
+            assert_eq!(follower.status().state, LockState::NoMaster);
+        }
+
+        #[test]
+        fn an_interval_stated_outside_the_profile_is_held_to_it_and_lengthened_by_gaps() {
+            // Stated log 3 (8 s), outside -3..+1: held to 2 s, but its gaps
+            // (8 s) are measured, so it is kept three of them, 24 s.
+            let mut follower = Follower::with_profile(127, port(99), PtpProfile::St2059_2);
+            for n in 0..4u16 {
+                follower.handle_message(&announce_in(127, 1, 3, n), i64::from(n) * 8 * S);
+            }
+            let last = 24 * S;
+            follower.poll_delay_req(last + 24 * S);
+            assert_eq!(follower.status().master, Some(port(1)));
+            follower.poll_delay_req(last + 24 * S + 1);
+            assert_eq!(follower.status().state, LockState::NoMaster);
+            // Stated 0x7F (not a value at all): held to +1, 2 s.
+            assert_eq!(
+                announce_interval_ns(PtpProfile::St2059_2, 0x7f, None),
+                2 * S
+            );
+            assert_eq!(
+                announce_interval_ns(PtpProfile::St2059_2, -128, None),
+                S / 8
+            );
+        }
+
+        #[test]
+        fn the_profiles_say_their_defaults() {
+            let p = PtpProfile::St2059_2;
+            assert_eq!(
+                (
+                    p.default_domain(),
+                    p.announce_receipt_timeout(),
+                    p.follow_only()
+                ),
+                (127, 3, true)
+            );
+            assert!(p.allows_domain(0) && p.allows_domain(127) && !p.allows_domain(128));
+            let a = PtpProfile::default();
+            assert_eq!(a, PtpProfile::Aes67Media);
+            assert_eq!(
+                (
+                    a.default_domain(),
+                    a.announce_receipt_timeout(),
+                    a.follow_only()
+                ),
+                (0, 4, false)
+            );
+            assert!(a.allows_domain(255));
         }
     }
 }

@@ -38,7 +38,7 @@ use paradiso::clock::ClockModel;
 use paradiso::net::{local_now_ns, LinkKind};
 use paradiso::ordinary_clock::{PtpEvent, Role};
 use paradiso::proto::ptp::ClockIdentity;
-use paradiso::ptp_service::{PtpConfig, PtpService, TestNetwork};
+use paradiso::ptp_service::{PtpConfig, PtpProfile, PtpService, TestNetwork};
 
 const CHILD: &str = "PARADISO_PTP_CHILD";
 /// Better (lower) than any identity the parent takes.
@@ -140,8 +140,10 @@ fn serving_child() {
     };
     let words: Vec<u64> = spec.split(',').map(|w| w.parse().unwrap()).collect();
     let (identity, base, seconds) = (words[0] as u8, words[1] as u16, words[2] as i64);
+    // The domain, if given (0 otherwise, as before it could be).
+    let domain = words.get(3).map_or(0, |&d| d as u8);
     let delta = local_to_mono();
-    let service = start(base, PtpConfig::serve_if_alone(0), identity);
+    let service = start(base, PtpConfig::serve_if_alone(domain), identity);
     let until = local_now_ns() + seconds * SECOND;
     let mut cursor = 0;
     while local_now_ns() < until {
@@ -180,6 +182,11 @@ struct Server {
 
 impl Server {
     fn spawn(identity: u8, base: u16, seconds: u64) -> Server {
+        Server::spawn_in(identity, base, seconds, 0)
+    }
+
+    /// As [`Server::spawn`], serving in `domain`.
+    fn spawn_in(identity: u8, base: u16, seconds: u64, domain: u8) -> Server {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "serving_child",
@@ -188,7 +195,7 @@ impl Server {
                 "--nocapture",
                 "--test-threads=1",
             ])
-            .env(CHILD, format!("{identity},{base},{seconds}"))
+            .env(CHILD, format!("{identity},{base},{seconds},{domain}"))
             .stdout(Stdio::piped())
             .spawn()
             .expect("the serving child starts");
@@ -582,4 +589,82 @@ fn a_serving_clock_told_it_slept_stops_listens_and_serves_on() {
         ),
         "{events:?}"
     );
+}
+
+#[test]
+#[ignore = "two processes serving PTP on loopback; set PARADISO_PTP_TESTS=1 and pass --ignored"]
+fn an_st_2059_2_follower_locks_in_domain_127_and_loses_the_master_after_3_announce_intervals() {
+    if !enabled() {
+        return;
+    }
+    let base = 41970;
+    let delta = local_to_mono();
+    // This program's own clock, serving under the AES67 media profile
+    // (Announce once a second, log 0) but in domain 127.
+    let mut server = Server::spawn_in(SERVER, base, 120, 127);
+    let to_serve = server.wait_serving(15);
+    let mut config = PtpConfig::follow(PtpProfile::St2059_2.default_domain());
+    config.profile = PtpProfile::St2059_2;
+    let follower = start(base, config, FOLLOWER);
+    assert_eq!(follower.domain(), 127);
+    let to_lock = wait_locked(&follower, 10).expect("locked within 10 s");
+    let status = follower.status();
+    assert_eq!(status.role, Role::Follower);
+    assert_eq!(status.grandmaster(), Some(ClockIdentity([SERVER; 8])));
+    assert_eq!(
+        status.not_serving,
+        Some(paradiso::ordinary_clock::NotServing::FollowOnly)
+    );
+    std::thread::sleep(Duration::from_secs(3));
+    let mut cursor = 0;
+    let before = events_of(&follower, &mut cursor);
+    assert!(
+        !before
+            .iter()
+            .any(|e| matches!(e, PtpEvent::MasterLost { .. })),
+        "{before:?}"
+    );
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+    let killed = mono_ns();
+    // When the follower said the master was lost, by the event's own time
+    // (stamped by the service's poll, every 2 ms), on the monotonic clock.
+    let lost_at = loop {
+        let found = follower.events(&mut cursor).into_iter().find_map(|timed| {
+            matches!(timed.event, PtpEvent::MasterLost { .. }).then_some(timed.at_local_ns)
+        });
+        if let Some(at) = found {
+            break at + delta;
+        }
+        assert!(
+            mono_ns() - killed < 20 * SECOND,
+            "the master was never lost"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let after_kill = (lost_at - killed) as f64 / 1e9;
+    println!(
+        "measured: server served {to_serve:.2} s after starting; the ST 2059-2 follower \
+         locked {to_lock:.2} s after starting, in domain 127; the master was lost \
+         {after_kill:.3} s after the server was killed"
+    );
+    // The server announced every 1 s (log 0), so its last Announce came at
+    // most 1 s before the kill and the loss is due 3 s after it: from 2 to
+    // 3 s after the kill. The AES67 follower holds a master at least 6 s
+    // (5 s after the kill at the soonest). Bounds widened for a loaded
+    // machine: an Announce of the server's sent late brings the loss
+    // earlier, a poll of the follower's run late brings it later.
+    assert!(
+        (1.5..4.5).contains(&after_kill),
+        "lost {after_kill:.3} s after the kill; expected 2 to 3 s"
+    );
+    // Following only: nothing served after, whatever is heard.
+    std::thread::sleep(Duration::from_secs(1));
+    let after = events_of(&follower, &mut cursor);
+    assert!(
+        !after.iter().any(|e| matches!(e, PtpEvent::Serving { .. })),
+        "{after:?}"
+    );
+    assert!(!follower.status().serving());
 }
