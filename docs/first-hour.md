@@ -147,6 +147,12 @@ volume first: -20 dBFS is not quiet on a loud monitor.
 
 Stop with Ctrl-C.
 
+With two network interfaces, `--secondary-interface ADDR_B` sends every
+packet on the second network too (SMPTE ST 2022-7), announced as one
+stream of two legs; PTP stays on `--interface`. This has been tested on
+loopback only, against Paradiso only, and never on hardware: see
+"Sending on two networks" in the README.
+
 ## What `--no-serve` means
 
 PTP is the network's clock; AES67 needs everyone on the same one. Normally

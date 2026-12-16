@@ -22,6 +22,64 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Fixes
 
+- Bounded work per packet on the receiving thread. A packet whose
+  timestamp is far ahead of the stream no longer makes the receive ring
+  clear the frames it skips: each slot now records which frame it holds
+  (a 64-bit frame count, 8 bytes per frame slot instead of 1: 7 bytes
+  more per frame of capacity), so skipped slots read as silence with
+  nothing written. One packet now costs at most its own frames ×
+  (channels + 1) stores to the ring, whatever its timestamp; the most a
+  received packet can bring (8,953 bytes) makes the worst case 8,940
+  stores, for one-channel L16. Tested by counting: a one-frame packet a
+  ring's length ahead on 64 channels made 2,129,985 stores before, 65
+  (its own frame) now. The list of sources a
+  session takes packets from is kept sorted and looked up by binary
+  search, and holds at most `MAX_SOURCES` (64, new): a longer one is
+  refused at start, and when read again is not followed and is counted
+  (`ReceiveSession::refused_source_lists`, new); a description whose
+  source filters name more than that is refused before the addresses are
+  gathered. Descriptions read again wait for the receiving thread one per
+  announcing address, newest kept: the stream's own sender (the address
+  its packets come from) or the device asked over RTSP in a place of its
+  own, and at most 4 other addresses; any more are dropped, taken at
+  their next repeat, and counted (`ReceiveSession::dropped_descriptions`,
+  new).
+- A stream whose description says `a=mediaclk:sender` (its media clock
+  is the sender's own, not derived from the reference clock: ST 2110-10
+  clause 8.3) was played by PTP at offset 0, which no such stream's
+  timestamps follow. It is now timed from its own packets, whatever
+  `ts-refclk` it names, and `receive` says why (`Why::SenderMediaClock`,
+  new). A `mediaclk` form not known is timed so too
+  (`Why::OtherMediaClock`, new), instead of being held at offset 0.
+  `mediaclk:direct=` and a description with no `mediaclk` line are
+  played as before (the absent line read as `direct=0`, an
+  interoperability choice: the standards oblige senders to give the line
+  and set no receiver default). A description read again that, from the
+  stream's sender after a restart or while held, changes the media clock
+  to or from `sender` re-anchors the stream the other way, if its packets
+  agree and, for PTP, the lock is trusted
+  (`ReceiveEvent::MediaClockChanged`, `RetimedFromPackets`,
+  `RetimedByPtp`, `KeptOnArrival`, new). `paradiso receive` re-derives its
+  read delay and status line when that happens, and takes a stream found
+  by name's media clock from the description it was heard in
+  (`Browser::choose_described`, new). New in `paradiso`:
+  `media_clock::MediaClockKind` (reads the line from an `Sdp`, since
+  `StreamInfo` cannot say `sender`), `ReceiveSession::start_with` with
+  `ReceiveTarget` (the stream and its interface, `ReceiveTarget::one`;
+  room for a second leg), `ReceiveClock` and `StreamDescription` (the
+  general constructor: the existing five `start*` functions are
+  unchanged and take the media clock from the stream's offset), `ReceiveSession::timing_now`, and
+  `ReceiveEvent::NotThisMachinesAddress`, said at the start for a unicast
+  destination that is not one of this machine's addresses; `Timing` is
+  now `Clone`. `paradiso-proto` is unchanged. Loopback only; no device
+  sending `mediaclk:sender` has been tried.
+- A unicast stream whose description is read again with another source
+  in its source filter no longer fails with "could not join for the new
+  sources": a unicast address has no group to join, and the new source
+  is now only taken (`link::Membership::change_sources`). Unicast receive
+  is now tested end to end on loopback, from a description file and over
+  RTSP, bit for bit.
+
 - A protected (encrypted) stream is no longer taken for plain audio.
   A media line naming a profile other than `RTP/AVP` (`RTP/SAVP`,
   `RTP/SAVPF`, ...), or a description carrying an `a=crypto` (RFC 4568)
@@ -41,9 +99,130 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   with that reason said, and plays again if a readable description from
   the sender follows; it ends only if the stream stops or the
   description stays protected for 120 s.
+- Hardening: RAVENNA descriptions are fetched 16 at a time, the session
+  due longest first; an attempt tries at most 2 of a session's addresses
+  at once, 2 s each, and the next attempt the next ones. A session heard
+  again, or withdrawn and listed again within 60 s, keeps its place and
+  its tries. A session found is described within 22 rounds of 2 s (about
+  45 s) with all 256 multicast DNS sessions unanswering, 70 rounds with
+  a DNS server's 1024, while its own records are not forged. Before, one
+  attempt took 2 s per address, up to 8 addresses, one session at a time.
+- Hardening: a description found over multicast DNS is fetched only from
+  an address on a subnet of the interface browsed or a link-local one,
+  never from this host's own addresses (on any interface), loopback
+  (unless loopback is browsed), unspecified, multicast or broadcast
+  addresses, nor port 0; through a DNS server, from any address but
+  those. A device reachable only off its link is received with `--rtsp`.
+- Hardening: `ravenna::ask_over_tcp`'s timeout now bounds the whole
+  exchange, not each read, and the DNS-server browser asks over TCP on a
+  thread of its own, one answer at a time, so a slow server no longer
+  stops browsing.
+- Hardening: reading an RTSP response looks at each byte a bounded
+  number of times however it arrives, and a body longer than the 64 KiB
+  limit is refused as soon as the head says so; `ravenna::Browser` looks
+  sessions and hosts up by name through indexes keyed per browser, so a
+  message costs about its records plus the sessions held, not their
+  product.
 
 ### Changes
 
+- `paradiso`: groundwork for receiving one stream over two networks (SMPTE
+  ST 2022-7), not yet reachable by users: nothing public changed and
+  nothing a session does changed. A crate-internal merger takes the copies
+  of each RTP packet from two or more legs and hands the receiver the first
+  copy only. It drops later copies and packets older than the receiver's
+  ring can hold; a leg later than the receiver class allows (Class A,
+  10 ms, by default; B, 50 ms, and C, 450 ms or 150 ms at 270 Mbit/s and
+  over, as options) still repairs and is counted, its lag measured. A
+  packet that continues the stream within the ring goes on at once,
+  whatever the other leg does. In steady state it is never worse than a
+  single-leg receiver given the same packets: another SSRC, or a jump
+  beyond the ring, is followed only after 50 such packets in a row on one
+  leg (a lone stray is counted and ignored), and a restart under the same
+  SSRC at once; either only while no other leg delivers the stream (has
+  brought it within 8 packet times, and at least 10 ms). A sender restart
+  is outside the hitless guarantee: alone, it loses at most the larger
+  of the path difference and that window of the new stream; a second
+  fault while settling extends it: a loss by its length, a stray of the
+  new stream ahead of it by its lead less the ring. The merger never
+  goes back to the old stream. Known limit: a stray on one leg during a
+  burst loss on the other costs up to 10 ms (or 8 packet times). The first leg to deliver opens the stream; the wiring stage is to filter each leg by
+  the stream's description, since a leg on the wrong group whose packets
+  come first is followed. The first copy of a
+  packet to arrive is the one handed on: a later copy with other bytes is
+  counted and nothing is held, so a stray packet plays its own audio; an
+  option stops handing anything on from the first such copy until reset.
+  It does not defend against a leg that lies: such a leg can substitute
+  audio and carry the stream ahead; the module documents what is and is
+  not guaranteed. A sender restart starts the merge afresh, so no packet is
+  handed on twice. It counts each per leg. Memory is fixed when it is
+  made (37 KiB for two legs at Class A, 205 KiB at Class C with 125 µs
+  packets) and it allocates nothing per packet. Tested by unit tests and
+  an exhaustive search of small cases, with no network.
+- `paradiso`: a stream can be sent to an IPv4 unicast address (ST 2110-10
+  clause 6.5): `SendConfig::destination` (and `SecondaryLeg::destination`)
+  take one, and `paradiso send --dest` too. Such a stream is not announced
+  over SAP, and its description has no time to live on the `c=` line
+  (RFC 4566 clause 5.7 gives one to multicast addresses only). Multicast
+  descriptions are unchanged, byte for byte. A change to an existing
+  variant (it is in `paradiso` 0.1.0-beta.1, which is not frozen):
+  `SendError::NotMulticast` no longer refuses every unicast address; it
+  now means an address no stream is sent to (0.0.0.0/8, 240.0.0.0/4 with
+  255.255.255.255, and the subnet broadcast address of the interface the
+  leg leaves by), and says so. A unicast leg's socket is bound to the
+  leg's own address (which fixes the packets' source address) and held to
+  that address's interface (`IP_UNICAST_IF` on Linux and Windows,
+  `IP_BOUND_IF` on macOS; no privilege needed), so two unicast legs leave
+  by their own interfaces whatever the routes say; when the system routes
+  both legs' destinations by one interface, or a leg cannot be held, the
+  new `SendSession::warnings` says so at open (and `paradiso send` prints
+  it). One leg to a multicast group and the other to a unicast address is
+  refused with the new `SendError::MixedLegs`, as SAP could announce one
+  leg only. Tested on loopback only: the source address of each leg's
+  packets and the option set on each socket; that each leg leaves by its
+  own card on a machine with two is not verified on hardware.
+- `paradiso`: `SendSession::description` gives the stream's description
+  as announced (or, for a unicast stream, as it would be), so that a host
+  can give it another way (ST 2110-10 clause 8.1). `paradiso send
+  --sdp-out FILE` (`-` for standard output) writes it at the start and at
+  each new version. A file is replaced whole: written beside it (0644 on
+  Unix) and renamed over it, so a reader never sees part of one. New
+  versions are written by a thread of their own; the sending thread only
+  copies the text into room made beforehand, without waiting or
+  allocating. With `--sdp-out -` standard output carries the description
+  only, and the status lines go to standard error.
+- `paradiso`: a stream that rejoins the present after its sending thread
+  stalled (over 100 ms) now skips its RTP sequence numbers as far as its
+  timestamps, by the packets not sent (modulo 2^16, at any length of
+  stall), so sequence and timestamp keep regular steps (ST 2110-10 clause
+  7.7.1). Receivers (Paradiso's and others') will report such a sender
+  stall as packet loss: the packets were never sent. Before, the sequence
+  went on by one and the timestamps jumped, which a receiver took for a
+  sender restart. New `sender::Packetizer::skip`, and
+  `SendSession::stalled_packets`, the packets skipped so (shown by
+  `paradiso send` in its status line and at the end). A clock stepped back
+  still jumps the timestamps back with the sequence going on.
+- `paradiso` (additions only): a stream can be sent on two legs, as SMPTE
+  ST 2022-7 describes (clause 6). New `SendConfig::secondary`, an
+  `Option<send_session::SecondaryLeg>` (`SecondaryLeg::new(interface)`,
+  with `destination` and `port`; `None` by default, and a stream sent once
+  is sent as before). Each packet is built once and the same bytes go out
+  on both legs, the first leg first. The stream is announced as one
+  description with `a=group:DUP` (mids `primary` and `secondary`; ST
+  2110-10 clause 8.5), the same SAP packet on both legs, its origin the
+  first leg's address, and withdrawn on both. Legs alike in both source and
+  destination are refused with the new `SendError::Legs` (`SendError` is
+  `#[non_exhaustive]`). Each leg goes away, opens its sockets again and
+  comes back on its own, and a two-leg session's sockets are non-blocking,
+  so one leg's failure does not hold up the other. New on `SendSession`:
+  `duplicates`, `leg_count`, `leg_sent`, `leg_failed`, `leg_away`,
+  `leg_away_packets` and `leg_reopen_attempts`. On two legs, `sent` counts
+  packets that left on at least one leg, `Sent::failed` means none,
+  `interface_away` means both legs are away, and `away_packets`,
+  `away_times`, `reopen_attempts` and `reopen_failures` are the sums of the
+  legs'. `paradiso send` takes `--secondary-interface`, `--secondary-dest`
+  and `--secondary-port`. PTP runs on the first leg's interface only.
+  Tested on loopback only, Paradiso to Paradiso only; no hardware tried.
 - DSCP marking (AES67: AF41 for the stream, EF for PTP) that the system
   refuses is no longer swallowed: `SendSession::dscp_warning` and
   `PtpService::dscp_warning` say so, and the command line prints it once.
@@ -67,9 +246,10 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   The group word `DUP` is matched in any ASCII case, and (RFC 5888
   clause 6) a description with a section that has no `a=mid` is not
   grouped. At most 16 DUP groups and 16 legs in all are read; the result
-  then ends with `DupError::TooMany`. Legs to one group and port need a
-  source filter each that tells them apart. Nothing in `paradiso` uses
-  these yet.
+  then ends with `DupError::TooMany`. Legs to one group need a source
+  filter each that tells them apart, whatever their ports (ST 2110-10
+  clause 8.5 separates duplicates by address). `paradiso`'s two-leg send
+  uses them.
 - `paradiso`: streams can be sent at 44.1, 48, 88.2, 96, 176.4 and 192 kHz,
   as L16 or L24, at AES67's packet times (125, 250, 333 µs, 1 and 4 ms):
   new `SendConfig` fields `sample_rate`, `encoding` and `frames_per_packet`

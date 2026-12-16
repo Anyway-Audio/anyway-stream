@@ -463,12 +463,20 @@ impl Membership {
     /// Changes the sources the group is joined for to `sources` (none: for
     /// any source): the old membership is left and the new one joined on
     /// `socket`, if the interface is there; else it is kept for when it is
-    /// back. Says how the group was joined, or why it could not be.
+    /// back. Says how the group was joined, or why it could not be. A
+    /// unicast address has no membership: the sources are only kept.
     pub fn change_sources(
         &mut self,
         socket: &UdpSocket,
         sources: &[Ipv4Addr],
     ) -> io::Result<crate::net::GroupJoin> {
+        if !self.group.is_multicast() {
+            self.set_sources(sources);
+            return Ok(crate::net::GroupJoin {
+                source_specific: false,
+                warning: None,
+            });
+        }
         let handle = socket2::SockRef::from(socket);
         let interface = self.watch.interface();
         // The old memberships are left whether the interface is there or
@@ -948,5 +956,16 @@ mod tests {
                 assert!(!is_gone(&io::Error::from_raw_os_error(not)), "{not}");
             }
         }
+    }
+
+    #[test]
+    fn a_unicast_address_has_its_sources_changed_with_no_membership() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut membership = Membership::joined(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST);
+        let sender = Ipv4Addr::new(127, 0, 0, 2);
+        let how = membership.change_sources(&socket, &[sender]).unwrap();
+        assert_eq!((how.source_specific, how.warning), (false, None));
+        assert_eq!(membership.source_list(), [sender]);
+        assert!(!membership.join_failed());
     }
 }

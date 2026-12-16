@@ -863,7 +863,7 @@ pub struct Group {
 /// [`MAX_MEDIA`] legs, unique mids that can be written, one session (name,
 /// origin, id and version), legs that agree on payload type, encoding,
 /// rate, channels, packet time and media clock offset, and no two legs
-/// that could receive each other's packets. It is built by
+/// alike in both destination and source address. It is built by
 /// [`Sdp::duplicates`] or by [`Duplicates::new`], which run the same
 /// checks, and its parts are read through accessors so that they stay so.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -954,10 +954,10 @@ pub enum DupError {
         /// What differs.
         field: DupField,
     },
-    /// Two legs have the same destination address and port, and either has
-    /// no source filter or both name one source: a receiver of one leg
-    /// would take the other's packets too (ST 2110-10 clause 8.5 bars
-    /// legs alike in both destination and source; RFC 7104 clause 4.1
+    /// Two legs have the same destination address, whatever their ports,
+    /// and either has no source filter or both name one source: ST 2110-10
+    /// clause 8.5 bars duplicates alike in both destination and source
+    /// address, and a port does not tell them apart (RFC 7104 clause 4.1
     /// separates a shared group by source).
     SameDestinationAndSource {
         /// The first leg's mid.
@@ -1017,7 +1017,7 @@ impl fmt::Display for DupError {
             }
             DupError::SameDestinationAndSource { first, second } => write!(
                 f,
-                "legs \"{}\" and \"{}\" could receive each other's packets",
+                "legs \"{}\" and \"{}\" have the same destination and source address",
                 shown(first),
                 shown(second)
             ),
@@ -1091,7 +1091,8 @@ impl Sdp {
     /// time or `mediaclk` offset (RFC 7104 does not ask this, and its
     /// examples differ in payload type; the legs of an ST 2022-7 stream
     /// carry the same RTP packets, so this crate asks it); and two legs
-    /// that could receive each other's packets ([`DupError::SameDestinationAndSource`]).
+    /// alike in both destination and source address, whatever their ports
+    /// ([`DupError::SameDestinationAndSource`]).
     /// The `ts-refclk` of the legs may differ (two grandmasters).
     ///
     /// What is built is bounded: at most [`MAX_MEDIA`] groups and
@@ -1172,11 +1173,12 @@ impl Sdp {
     }
 }
 
-/// Whether a receiver of `a` would also take `b`'s packets: one
-/// destination address and port, and no source filter on either that
-/// tells them apart.
+/// Whether `a` and `b` are alike in both destination address and source
+/// address, which ST 2110-10 clause 8.5 bars for duplicates: one
+/// destination address (whatever the ports), and no source filter on
+/// either that tells them apart.
 fn could_hear_each_other(a: &StreamInfo, b: &StreamInfo) -> bool {
-    (a.destination, a.port) == (b.destination, b.port)
+    a.destination == b.destination
         && match (a.source, b.source) {
             (Some(x), Some(y)) => x == y,
             _ => true,

@@ -9,21 +9,22 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::anchor::{
-    Action, AnchorWriter, MediaAnchor, Reanchoring, ReceiveEvent, RestartKind, SourceKind,
+    Action, AnchorWriter, MediaAnchor, Reanchoring, ReceiveEvent, RestartKind, Retime, SourceKind,
 };
-use crate::clock::{ClockSource, MediaClock};
+use crate::clock::{ClockModel, ClockSource, MediaClock};
 use crate::link::{LinkChange, Membership};
+use crate::media_clock::MediaClockKind;
 use crate::net;
 use crate::proto::sdp::{RefClock, StreamInfo};
 use crate::ptp_service::PtpService;
 use crate::receiver::{CountsReader, ReceiveCounts, Receiver, ReceiverConfig, ReceiverStats};
-use crate::redescribe::{DescriptionSource, DescriptionWatch, Unreadable};
+use crate::redescribe::{DescriptionSource, DescriptionWatch, Trust, Unreadable};
 use crate::ring::RingReader;
 use crate::sleep;
 use crate::stream_clock::{SharedStreamClock, StreamClock};
@@ -101,6 +102,26 @@ pub enum Why {
     NoLock,
     /// The lock had more jitter than a wire gives.
     NoisyLock { jitter_ns: f64 },
+    /// The description says the stream's media clock is the sender's own
+    /// (`mediaclk:sender`): no offset turns PTP time into its timestamps,
+    /// whatever reference clock it names.
+    SenderMediaClock,
+    /// The description gives a `mediaclk` form this receiver does not know
+    /// (see [`MediaClockKind::Other`]): no offset can be trusted to turn
+    /// PTP time into its timestamps.
+    OtherMediaClock,
+}
+
+impl Why {
+    /// Why a stream whose description says `kind` is timed from its own
+    /// packets: [`Why::SenderMediaClock`] for `sender`,
+    /// [`Why::OtherMediaClock`] for anything else.
+    pub fn from_media_clock(kind: &MediaClockKind) -> Why {
+        match kind {
+            MediaClockKind::Sender => Why::SenderMediaClock,
+            _ => Why::OtherMediaClock,
+        }
+    }
 }
 
 impl fmt::Display for Why {
@@ -114,12 +135,28 @@ impl fmt::Display for Why {
                 "the PTP lock is too noisy (jitter {:.1} ms)",
                 jitter_ns / 1e6
             ),
+            Why::SenderMediaClock => f.write_str(
+                "its description says its media clock is the sender's own (mediaclk:sender), \
+                 not derived from PTP",
+            ),
+            Why::OtherMediaClock => f.write_str(
+                "its description gives a media clock (mediaclk) this receiver does not know, \
+                 so none it can derive from PTP",
+            ),
         }
     }
 }
 
+/// [`ReceiveSession::timing_now`]'s word: not retimed since the start,
+/// or retimed to PTP, or to arrival for one of the two media clock
+/// reasons a description read again can give.
+const RETIMED_NOT: u8 = 0;
+const RETIMED_PTP: u8 = 1;
+const RETIMED_SENDER: u8 = 2;
+const RETIMED_OTHER: u8 = 3;
+
 /// What a received stream is timed by.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Timing {
     /// The PTP clock the stream names.
     Ptp,
@@ -187,6 +224,128 @@ pub fn choose_timing(forced: bool, names_ptp: bool, locked: bool, jitter_ns: f64
     Timing::Stream { why }
 }
 
+/// Whether a session would time a stream by `clock` now, as
+/// [`choose_timing`] judges at the start: it has a time and, when it is a
+/// [`PtpService`]'s, its jitter is no more than a wire gives. A host's own
+/// clock (`status` none) is the host's to judge, as at the start.
+fn ptp_trusted(clock: Option<&dyn ClockSource>, status: Option<&PtpService>) -> bool {
+    let Some(clock) = clock else {
+        return false;
+    };
+    let locked = clock.clock().is_some();
+    let jitter_ns = status.map_or(0.0, |ptp| ptp.status().follower.jitter_ns);
+    choose_timing(false, true, locked, jitter_ns) == Timing::Ptp
+}
+
+/// What a stream is timed by, for [`ReceiveSession::start_with`].
+#[non_exhaustive]
+#[derive(Clone)]
+pub enum ReceiveClock {
+    /// A PTP service in the stream's PTP domain, if the caller has one: as
+    /// [`ReceiveSession::start`] takes it.
+    Ptp(Option<Arc<PtpService>>),
+    /// A clock the host follows PTP by other means: as
+    /// [`ReceiveSession::start_timed_by`] takes it.
+    Host(Arc<dyn ClockSource>),
+}
+
+/// What a stream's description says beyond its [`StreamInfo`], for
+/// [`ReceiveSession::start_with`]. Built from the stream
+/// ([`StreamDescription::of`]) or from the description it was read from
+/// ([`StreamDescription::from_sdp`]), then changed with the methods that
+/// take and give it.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamDescription {
+    /// Where it can be read again.
+    pub source: DescriptionSource,
+    /// What it says the media clock is.
+    pub media_clock: MediaClockKind,
+    /// The sources its include-mode source filter allows (none: any): the
+    /// group is joined for them and other sources' packets left out.
+    pub sources: Vec<Ipv4Addr>,
+    /// How many addresses its source filters named, when more than
+    /// [`MAX_SOURCES`] (they were not gathered): refused at start.
+    too_many_sources: Option<usize>,
+}
+
+impl StreamDescription {
+    /// What `stream` alone says: given once ([`DescriptionSource::Fixed`]),
+    /// its media clock from its offset ([`MediaClockKind::from_stream`]),
+    /// and any source.
+    pub fn of(stream: &StreamInfo) -> StreamDescription {
+        StreamDescription {
+            source: DescriptionSource::Fixed,
+            media_clock: MediaClockKind::from_stream(stream),
+            sources: Vec::new(),
+            too_many_sources: None,
+        }
+    }
+
+    /// What the description `sdp` says of `stream`, read from it: its media
+    /// clock ([`MediaClockKind::of`]) and the sources its include filter
+    /// allows ([`paradiso_proto::sdp::Sdp::include_sources`]); given once.
+    /// Source filters naming more than [`MAX_SOURCES`] addresses are not
+    /// read (that costs the square of their number), and
+    /// [`ReceiveSession::start_with`] refuses the description.
+    pub fn from_sdp(sdp: &paradiso_proto::sdp::Sdp, stream: &StreamInfo) -> StreamDescription {
+        let named = source_filter_addresses(sdp);
+        let too_many_sources = (named > MAX_SOURCES).then_some(named);
+        StreamDescription {
+            source: DescriptionSource::Fixed,
+            media_clock: MediaClockKind::of(sdp, stream),
+            sources: if too_many_sources.is_some() {
+                Vec::new()
+            } else {
+                sdp.include_sources(stream.destination).unwrap_or_default()
+            },
+            too_many_sources,
+        }
+    }
+
+    /// The same, readable again from `source`.
+    pub fn read_again_from(mut self, source: DescriptionSource) -> StreamDescription {
+        self.source = source;
+        self
+    }
+
+    /// The same, with this media clock.
+    pub fn media_clock(mut self, media_clock: MediaClockKind) -> StreamDescription {
+        self.media_clock = media_clock;
+        self
+    }
+
+    /// The same, taking packets from these sources only (none: any).
+    pub fn sources(mut self, sources: Vec<Ipv4Addr>) -> StreamDescription {
+        self.sources = sources;
+        self.too_many_sources = None;
+        self
+    }
+}
+
+/// What a session receives, for [`ReceiveSession::start_with`]: the
+/// stream, and the interface it comes in on. One stream on one interface
+/// for now ([`ReceiveTarget::one`]); a stream sent twice over two networks
+/// would be a second leg here, not another constructor.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceiveTarget {
+    /// The interface the stream comes in on.
+    pub interface: Ipv4Addr,
+    /// The stream.
+    pub stream: StreamInfo,
+}
+
+impl ReceiveTarget {
+    /// `stream`, received on `interface`.
+    pub fn one(interface: Ipv4Addr, stream: &StreamInfo) -> ReceiveTarget {
+        ReceiveTarget {
+            interface,
+            stream: stream.clone(),
+        }
+    }
+}
+
 /// How a stream is to be received.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ReceiveOptions {
@@ -203,6 +362,36 @@ pub struct ReceiveOptions {
 /// The clock a stream is timed by, and the PTP service it comes from, if
 /// it does (which says when its time steps).
 type TimedBy = (Arc<dyn ClockSource>, Option<Arc<PtpService>>);
+
+/// The clock a session gives for playing its stream: the PTP clock, or
+/// the stream's own recovered from its packets, whichever the stream is
+/// timed by now (a description read again can change that: see
+/// [`ReceiveEvent::RetimedFromPackets`]). It only passes on what the clock
+/// in use says.
+struct SessionClock {
+    ptp: Option<Arc<dyn ClockSource>>,
+    recovered: Arc<SharedStreamClock>,
+    arrival: AtomicBool,
+}
+
+impl SessionClock {
+    fn in_use(&self) -> &dyn ClockSource {
+        match &self.ptp {
+            Some(ptp) if !self.arrival.load(Ordering::Acquire) => ptp.as_ref(),
+            _ => self.recovered.as_ref(),
+        }
+    }
+}
+
+impl ClockSource for SessionClock {
+    fn clock(&self) -> Option<ClockModel> {
+        self.in_use().clock()
+    }
+
+    fn try_clock(&self) -> Option<Option<ClockModel>> {
+        self.in_use().try_clock()
+    }
+}
 
 /// The most events a session keeps for [`ReceiveSession::events`].
 const EVENTS_KEPT: usize = 256;
@@ -253,6 +442,47 @@ fn restarts_between(before: &ReceiveCounts, after: &ReceiveCounts) -> Vec<Restar
     kinds
 }
 
+/// The most sources a session takes packets from. A description that
+/// names more is refused: at start ([`ReceiveSession::start_with`]), and
+/// when read again (counted in [`ReceiveSession::refused_source_lists`]).
+/// The group is joined for at most 8 of them in any case (more, and it is
+/// joined for any source); this bounds the list each packet's source is
+/// looked up in.
+pub const MAX_SOURCES: usize = 64;
+
+/// How many addresses the `source-filter` lines of `sdp` name, at session
+/// and media level, counted with any repeats: at least as many as
+/// [`paradiso_proto::sdp::Sdp::include_sources`] would gather, counted in
+/// one pass, so that a list too long is refused before it is gathered.
+pub(crate) fn source_filter_addresses(sdp: &paradiso_proto::sdp::Sdp) -> usize {
+    sdp.attributes
+        .iter()
+        .chain(sdp.media.iter().flat_map(|m| m.attributes.iter()))
+        .filter(|a| a.name == "source-filter")
+        .map(|a| {
+            // Past the mode, network type, address type and destination.
+            a.value
+                .as_deref()
+                .unwrap_or("")
+                .split_whitespace()
+                .count()
+                .saturating_sub(4)
+        })
+        .sum()
+}
+
+/// `sources` as a session keeps them: sorted, each once, so that a
+/// packet's source is found by a binary search; `None` for more than
+/// [`MAX_SOURCES`].
+fn source_list(mut sources: Vec<Ipv4Addr>) -> Option<Vec<Ipv4Addr>> {
+    if sources.len() > MAX_SOURCES {
+        return None;
+    }
+    sources.sort_unstable();
+    sources.dedup();
+    Some(sources)
+}
+
 /// Acts on the sources a description read again names: leaves the old
 /// ones and joins for the new, and says so. Only when the announcement
 /// passes the test every announcement of the stream does
@@ -270,6 +500,7 @@ fn follow_sources(
     allowed: &mut Vec<Ipv4Addr>,
     warning: &Mutex<Option<String>>,
     events: &Mutex<EventLog>,
+    refused: &AtomicU64,
     from: Option<IpAddr>,
     sources: Vec<Ipv4Addr>,
 ) -> bool {
@@ -278,12 +509,11 @@ fn follow_sources(
             return false;
         }
     }
-    let sorted = |list: &[Ipv4Addr]| {
-        let mut list = list.to_vec();
-        list.sort();
-        list
+    let Some(sources) = source_list(sources) else {
+        refused.fetch_add(1, Ordering::Relaxed);
+        return false;
     };
-    if sorted(&sources) == sorted(allowed) {
+    if sources == *allowed {
         return false;
     }
     let result = membership.change_sources(socket, &sources);
@@ -318,6 +548,9 @@ struct SourceCheck {
 /// noticed is told by [`ReceiveSession::events`].
 pub struct ReceiveSession {
     timing: Timing,
+    /// What it is timed by now, if retimed since the start (`RETIMED_*`;
+    /// see [`ReceiveSession::timing_now`]).
+    timing_now: Arc<AtomicU8>,
     clock: Arc<dyn ClockSource>,
     media: MediaClock,
     anchor: MediaAnchor,
@@ -334,6 +567,12 @@ pub struct ReceiveSession {
     last_packet: Arc<AtomicI64>,
     /// Packets left out for their source (see [`ReceiveSession::start_from`]).
     foreign: Arc<AtomicU64>,
+    /// See [`ReceiveSession::dropped_descriptions`].
+    dropped_descriptions: Arc<AtomicU64>,
+    /// See [`ReceiveSession::refused_source_lists`]: those the receiving
+    /// thread refused, and those the description's own thread did.
+    refused_sources: Arc<AtomicU64>,
+    refused_described: Arc<AtomicU64>,
     /// See [`ReceiveSession::source_warning`].
     source_warning: Arc<Mutex<Option<String>>>,
     /// Whether the receiving thread got real-time scheduling: unknown
@@ -378,9 +617,10 @@ impl ReceiveSession {
         options: ReceiveOptions,
         only_from: Ipv4Addr,
     ) -> io::Result<ReceiveSession> {
-        Self::start_with(
+        Self::start_checked(
             interface,
             stream,
+            &MediaClockKind::from_stream(stream),
             ptp,
             options,
             DescriptionSource::Fixed,
@@ -408,7 +648,10 @@ impl ReceiveSession {
     /// the new, when it was announced from one of the sources, old or
     /// new, or fetched from the device (RTSP): see
     /// [`ReceiveEvent::SourcesFollowed`]. That happens only for a stream
-    /// timed by PTP (the only one whose description is read again).
+    /// whose description is read again: one timed by PTP, or one timed
+    /// from its packets because its media clock is not derived from PTP
+    /// (see [`ReceiveSession::start_with`]). On a unicast address there is
+    /// no group: the new sources are only taken.
     pub fn start_filtered(
         interface: Ipv4Addr,
         stream: &StreamInfo,
@@ -418,15 +661,12 @@ impl ReceiveSession {
         sources: &[Ipv4Addr],
     ) -> io::Result<ReceiveSession> {
         Self::start_with(
-            interface,
-            stream,
-            ptp,
+            ReceiveTarget::one(interface, stream),
+            ReceiveClock::Ptp(ptp),
             options,
-            source,
-            SourceCheck {
-                allowed: sources.to_vec(),
-                join: !sources.is_empty(),
-            },
+            StreamDescription::of(stream)
+                .read_again_from(source)
+                .sources(sources.to_vec()),
         )
     }
 
@@ -446,18 +686,118 @@ impl ReceiveSession {
         source: DescriptionSource,
     ) -> io::Result<ReceiveSession> {
         Self::start_with(
-            interface,
-            stream,
-            ptp,
+            ReceiveTarget::one(interface, stream),
+            ReceiveClock::Ptp(ptp),
             options,
-            source,
-            SourceCheck::default(),
+            StreamDescription::of(stream).read_again_from(source),
         )
     }
 
-    fn start_with(
+    /// Receives a stream timed by `clock`, taken to be the PTP clock the
+    /// stream names: for a host that follows PTP by other means than a
+    /// [`PtpService`]. Whether it is locked, and its jitter, are the
+    /// host's to judge; its steps are not known here (see
+    /// [`crate::anchor`]). Otherwise as
+    /// [`ReceiveSession::start_described`]; with `options.stream_clock` the
+    /// stream is timed from its own packets instead, as there.
+    pub fn start_timed_by(
         interface: Ipv4Addr,
         stream: &StreamInfo,
+        clock: Arc<dyn ClockSource>,
+        options: ReceiveOptions,
+        source: DescriptionSource,
+    ) -> io::Result<ReceiveSession> {
+        Self::start_with(
+            ReceiveTarget::one(interface, stream),
+            ReceiveClock::Host(clock),
+            options,
+            StreamDescription::of(stream).read_again_from(source),
+        )
+    }
+
+    /// The general form of the constructors above: the stream, the clock
+    /// it may be timed by, and what its description says
+    /// ([`StreamDescription`]: where it can be read again, the sources its
+    /// source filter allows, and its media clock, which a [`StreamInfo`]
+    /// alone cannot say).
+    ///
+    /// A stream whose media clock is not derived from PTP
+    /// ([`MediaClockKind::Sender`], or a form not known,
+    /// [`MediaClockKind::Other`]) is timed from its own packets
+    /// ([`Why::SenderMediaClock`], [`Why::OtherMediaClock`]), never by PTP
+    /// at an offset, even when its description names a PTP clock. Its
+    /// description is still read again, and one taken under the usual
+    /// rule (see [`crate::anchor`]) that says its media clock is derived
+    /// from PTP again times it by `clock` from then; the reverse holds for
+    /// a stream timed by PTP. [`MediaClockKind::Direct`] and
+    /// [`MediaClockKind::Unstated`] are timed as before: by PTP, at the
+    /// stream's offset or 0.
+    ///
+    /// A unicast destination that is not one of this machine's addresses is
+    /// said at the start ([`ReceiveEvent::NotThisMachinesAddress`]): the
+    /// stream's port is bound on every address of the machine, so the
+    /// stream is received if it is sent here all the same.
+    pub fn start_with(
+        target: ReceiveTarget,
+        clock: ReceiveClock,
+        options: ReceiveOptions,
+        description: StreamDescription,
+    ) -> io::Result<ReceiveSession> {
+        let ReceiveTarget { interface, stream } = target;
+        let stream = &stream;
+        let StreamDescription {
+            source,
+            media_clock,
+            sources,
+            too_many_sources,
+        } = description;
+        let count = too_many_sources.unwrap_or(sources.len());
+        let Some(sources) = source_list(sources).filter(|_| too_many_sources.is_none()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("the description names {count} sources; at most {MAX_SOURCES} are taken"),
+            ));
+        };
+        let check = SourceCheck {
+            join: !sources.is_empty(),
+            allowed: sources,
+        };
+        match clock {
+            ReceiveClock::Ptp(ptp) => {
+                Self::start_checked(interface, stream, &media_clock, ptp, options, source, check)
+            }
+            ReceiveClock::Host(clock) => {
+                Self::refuse_wide(stream)?;
+                let (timing, timed_by) = if options.stream_clock {
+                    (Timing::Stream { why: Why::Asked }, None)
+                } else if !media_clock.follows_reference() {
+                    (
+                        Timing::Stream {
+                            why: Why::from_media_clock(&media_clock),
+                        },
+                        Some((clock, None)),
+                    )
+                } else {
+                    (Timing::Ptp, Some((clock, None)))
+                };
+                Self::launch(
+                    interface,
+                    stream,
+                    &media_clock,
+                    timed_by,
+                    timing,
+                    options,
+                    source,
+                    check,
+                )
+            }
+        }
+    }
+
+    fn start_checked(
+        interface: Ipv4Addr,
+        stream: &StreamInfo,
+        media_clock: &MediaClockKind,
         ptp: Option<Arc<PtpService>>,
         options: ReceiveOptions,
         source: DescriptionSource,
@@ -476,44 +816,38 @@ impl ReceiveSession {
         let jitter_ns = ptp
             .as_ref()
             .map_or(0.0, |ptp| ptp.status().follower.jitter_ns);
-        let timing = choose_timing(options.stream_clock, names_ptp, locked, jitter_ns);
+        let timing = if !media_clock.follows_reference() && !options.stream_clock {
+            Timing::Stream {
+                why: Why::from_media_clock(media_clock),
+            }
+        } else {
+            choose_timing(options.stream_clock, names_ptp, locked, jitter_ns)
+        };
+        // A stream timed from its packets for its media clock keeps the
+        // PTP service, to be timed by should its description change.
         let timed_by = match ptp {
-            Some(ptp) if timing == Timing::Ptp => {
+            Some(ptp)
+                if matches!(
+                    timing,
+                    Timing::Ptp
+                        | Timing::Stream {
+                            why: Why::SenderMediaClock | Why::OtherMediaClock
+                        }
+                ) =>
+            {
                 Some((ptp.clone() as Arc<dyn ClockSource>, Some(ptp)))
             }
             _ => None,
         };
-        Self::launch(interface, stream, timed_by, timing, options, source, check)
-    }
-
-    /// Receives a stream timed by `clock`, taken to be the PTP clock the
-    /// stream names: for a host that follows PTP by other means than a
-    /// [`PtpService`]. Whether it is locked, and its jitter, are the
-    /// host's to judge; its steps are not known here (see
-    /// [`crate::anchor`]). Otherwise as
-    /// [`ReceiveSession::start_described`]; with `options.stream_clock` the
-    /// stream is timed from its own packets instead, as there.
-    pub fn start_timed_by(
-        interface: Ipv4Addr,
-        stream: &StreamInfo,
-        clock: Arc<dyn ClockSource>,
-        options: ReceiveOptions,
-        source: DescriptionSource,
-    ) -> io::Result<ReceiveSession> {
-        Self::refuse_wide(stream)?;
-        let (timing, timed_by) = if options.stream_clock {
-            (Timing::Stream { why: Why::Asked }, None)
-        } else {
-            (Timing::Ptp, Some((clock, None)))
-        };
         Self::launch(
             interface,
             stream,
+            media_clock,
             timed_by,
             timing,
             options,
             source,
-            SourceCheck::default(),
+            check,
         )
     }
 
@@ -545,9 +879,11 @@ impl ReceiveSession {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn launch(
         interface: Ipv4Addr,
         stream: &StreamInfo,
+        media_clock: &MediaClockKind,
         timed_by: Option<TimedBy>,
         timing: Timing,
         options: ReceiveOptions,
@@ -557,6 +893,15 @@ impl ReceiveSession {
         let rate = stream.sample_rate;
         let ms_to_frames = |ms: f64| (ms * rate as f64 / 1000.0).round() as u32;
         let stream_timed = matches!(timing, Timing::Stream { .. });
+        // Timed from its packets for its media clock: its description is
+        // still read again, as one timed by PTP is, for if that changes.
+        let sender_timed = matches!(
+            timing,
+            Timing::Stream {
+                why: Why::SenderMediaClock | Why::OtherMediaClock
+            }
+        );
+        let watched = !stream_timed || sender_timed;
 
         // The clock playback and a recording ask for the time. Recovered
         // from the stream, it counts in the stream's own timestamps.
@@ -566,26 +911,26 @@ impl ReceiveSession {
         // allow.
         let running_late = Arc::new(AtomicU32::new(0));
         // The PTP service, when there is one, says when its time steps.
-        let mut status = None;
-        let (clock, media): (Arc<dyn ClockSource>, MediaClock) = match timed_by {
-            Some((clock, ptp)) if !stream_timed => {
-                status = ptp;
-                (
-                    clock,
-                    MediaClock {
-                        sample_rate: rate,
-                        offset: stream.media_clock_offset.unwrap_or(0),
-                    },
-                )
-            }
-            _ => (
-                recovered.clone(),
-                MediaClock {
-                    sample_rate: rate,
-                    offset: 0,
-                },
-            ),
+        let (ptp_clock, status) = match timed_by {
+            Some((clock, ptp)) => (Some(clock), ptp),
+            None => (None, None),
         };
+        let media = MediaClock {
+            sample_rate: rate,
+            offset: if stream_timed {
+                0
+            } else {
+                stream.media_clock_offset.unwrap_or(0)
+            },
+        };
+        let clock = Arc::new(SessionClock {
+            ptp: ptp_clock.clone(),
+            recovered: recovered.clone(),
+            arrival: AtomicBool::new(stream_timed),
+        });
+        // Retimed since the start (see `RETIMED_*`), written by the
+        // receiving thread without a lock.
+        let timing_now = Arc::new(AtomicU8::new(RETIMED_NOT));
         // A recording has no need to be prompt, so over Wi-Fi it reads
         // well behind.
         let read_behind_frames =
@@ -627,7 +972,7 @@ impl ReceiveSession {
         // A stream timed by PTP watches the record of sleeps its clock
         // reads: after one, its playout holds until it has been checked
         // against the clock again.
-        let mut sleeps = (!stream_timed).then(|| {
+        let mut sleeps = watched.then(|| {
             status
                 .as_ref()
                 .map_or_else(sleep::monitor, |ptp| ptp.sleep_monitor())
@@ -639,12 +984,27 @@ impl ReceiveSession {
         };
         let anchor = writer.reader();
         let events = Arc::new(Mutex::new(EventLog::default()));
+        // A unicast stream is received on whatever address of this machine
+        // it is sent to; one described as sent to another machine is said.
+        if !stream.destination.is_multicast() && !crate::link::address_assigned(stream.destination)
+        {
+            recover(&events).push(ReceiveEvent::NotThisMachinesAddress {
+                address: stream.destination,
+            });
+        }
         let ended = Arc::new(Mutex::new(None));
-        // Only a stream timed by PTP has an offset to judge.
-        let (mut reanchoring, watch) = if stream_timed {
+        // Only a stream timed by PTP has an offset to judge; one timed from
+        // its packets for its media clock is watched for its description.
+        let (mut reanchoring, watch) = if !watched {
             (None, None)
         } else {
-            let watch = match DescriptionWatch::start(interface, &source, stream) {
+            // Whether the PTP time can be trusted to time the stream by,
+            // judged where waiting is allowed (see `ptp_trusted`).
+            let trust: Option<Trust> = ptp_clock.clone().map(|clock| {
+                let status = status.clone();
+                Arc::new(move || ptp_trusted(Some(clock.as_ref()), status.as_deref())) as Trust
+            });
+            let watch = match DescriptionWatch::start_trusting(interface, &source, stream, trust) {
                 Ok(watch) => Some(watch),
                 Err(error) => {
                     recover(&events).push(ReceiveEvent::DescriptionFailed {
@@ -655,11 +1015,25 @@ impl ReceiveSession {
             };
             let kind = watch.as_ref().map_or(SourceKind::Fixed, |w| w.kind());
             (
-                Some(Reanchoring::new(stream, kind, read_behind_frames)),
+                Some(Reanchoring::new_clocked(
+                    stream,
+                    media_clock.clone(),
+                    stream_timed,
+                    kind,
+                    read_behind_frames,
+                )),
                 watch,
             )
         };
+        let dropped_descriptions = watch
+            .as_ref()
+            .map_or_else(|| Arc::new(AtomicU64::new(0)), |w| w.dropped());
+        let refused_sources = Arc::new(AtomicU64::new(0));
+        let refused_described = watch
+            .as_ref()
+            .map_or_else(|| Arc::new(AtomicU64::new(0)), |w| w.refused());
         let thread = {
+            let refused_sources = refused_sources.clone();
             let foreign = foreign.clone();
             let source_warning = source_warning.clone();
             let mut allowed = allowed;
@@ -670,10 +1044,15 @@ impl ReceiveSession {
             let last_packet = last_packet.clone();
             let receiver = receiver.clone();
             let clock = clock.clone();
+            let timing_now = timing_now.clone();
             let settled = settled.clone();
             let running_late = running_late.clone();
             let stop = stop.clone();
             let mut recovering = stream_timed.then(|| StreamClock::new(rate, options.hold_delay));
+            // Made here, reset when it is needed again: the receiving
+            // thread does not allocate when a stream is retimed.
+            // One of the two always holds a clock.
+            let mut spare = (!stream_timed).then(|| StreamClock::new(rate, options.hold_delay));
             let destination = stream.destination;
             std::thread::Builder::new()
                 .name("rtp-receive".into())
@@ -702,7 +1081,10 @@ impl ReceiveSession {
                     let mut join_failing = false;
                     // What the session's anchor is told to do; whether to
                     // end the session.
-                    let mut act = |actions: Vec<Action>, media: &mut MediaClock| -> bool {
+                    let mut act = |actions: Vec<Action>,
+                                   media: &mut MediaClock,
+                                   recovering: &mut Option<StreamClock>|
+                     -> bool {
                         for action in actions {
                             match action {
                                 Action::Request => {
@@ -724,19 +1106,83 @@ impl ReceiveSession {
                                 }
                                 Action::Checked(sleeps) => writer.checked(sleeps),
                                 Action::Away(away) => writer.set_away(away),
+                                Action::Retime(retime) => {
+                                    // Held while the clock changes, then
+                                    // played afresh: a playout jumps to
+                                    // its new target on the new epoch.
+                                    writer.hold(media.offset);
+                                    let (arrival, offset) = match retime {
+                                        Retime::Arrival(_) => (true, 0),
+                                        Retime::Ptp(offset) => (false, offset),
+                                    };
+                                    if arrival {
+                                        recovered.publish(None);
+                                        if recovering.is_none() {
+                                            *recovering = spare.take();
+                                        }
+                                        match recovering {
+                                            Some(clock) => clock.reset(),
+                                            None => {
+                                                *recovering =
+                                                    Some(StreamClock::new(rate, options.hold_delay))
+                                            }
+                                        }
+                                    } else if let Some(clock) = recovering.take() {
+                                        spare = Some(clock);
+                                    }
+                                    running_late.store(0, Ordering::Relaxed);
+                                    settled.store(false, Ordering::Relaxed);
+                                    clock.arrival.store(arrival, Ordering::Release);
+                                    timing_now.store(
+                                        match retime {
+                                            Retime::Arrival(Why::SenderMediaClock) => {
+                                                RETIMED_SENDER
+                                            }
+                                            Retime::Arrival(_) => RETIMED_OTHER,
+                                            Retime::Ptp(_) => RETIMED_PTP,
+                                        },
+                                        Ordering::Release,
+                                    );
+                                    media.offset = offset;
+                                    writer.reanchor(offset);
+                                }
                             }
                         }
                         false
                     };
+                    let mut told_sender = None;
                     'receiving: while !stop.load(Ordering::Relaxed) {
                         if let Some(reanchoring) = &mut reanchoring {
                             let now = net::local_now_ns();
                             let mut actions = reanchoring.tick(now, &mut noticed);
-                            while let Some((from, found)) = watch.as_ref().and_then(|w| w.take()) {
+                            // Its sender's announcements have their own
+                            // place among those waiting (see `redescribe`).
+                            if let (Some(watch), Some(sender)) = (&watch, reanchoring.sender()) {
+                                // Never waits: if the watch's thread holds
+                                // the place just now, again next pass.
+                                if told_sender != Some(sender) && watch.try_vouch(sender) {
+                                    told_sender = Some(sender);
+                                }
+                            }
+                            while let Some((from, found, kind)) =
+                                watch.as_ref().and_then(|w| w.take())
+                            {
+                                if found.is_ok() {
+                                    // Judged on the watch's thread as the
+                                    // description was read: the PTP
+                                    // service's status takes a lock.
+                                    reanchoring.set_ptp_ready(
+                                        watch.as_ref().is_some_and(|w| w.ptp_trusted()),
+                                    );
+                                }
                                 actions.extend(match found {
-                                    Ok(found) => {
-                                        reanchoring.described(now, from, Ok(found), &mut noticed)
-                                    }
+                                    Ok(found) => reanchoring.described_clocked(
+                                        now,
+                                        from,
+                                        Ok(found),
+                                        kind,
+                                        &mut noticed,
+                                    ),
                                     Err(Unreadable::Failed(error)) => {
                                         reanchoring.described(now, from, Err(error), &mut noticed)
                                     }
@@ -745,7 +1191,7 @@ impl ReceiveSession {
                                 });
                             }
                             {
-                                let end = act(actions, &mut media);
+                                let end = act(actions, &mut media, &mut recovering);
                                 for event in noticed.drain(..) {
                                     recover(&events).push(event);
                                 }
@@ -767,6 +1213,7 @@ impl ReceiveSession {
                                     &mut allowed,
                                     &source_warning,
                                     &events,
+                                    &refused_sources,
                                     from,
                                     sources,
                                 );
@@ -786,7 +1233,7 @@ impl ReceiveSession {
                                 },
                             });
                             away_since = away.then_some(now);
-                            act(vec![Action::Away(away)], &mut media);
+                            act(vec![Action::Away(away)], &mut media, &mut recovering);
                         }
                         if membership.join_failed() != join_failing {
                             join_failing = membership.join_failed();
@@ -846,9 +1293,9 @@ impl ReceiveSession {
                             // Left out for its source (see `start_from`).
                             Ok((_, addressing))
                                 if !allowed.is_empty()
-                                    && addressing
-                                        .source
-                                        .is_none_or(|source| !allowed.contains(source.ip())) =>
+                                    && addressing.source.is_none_or(|source| {
+                                        allowed.binary_search(source.ip()).is_err()
+                                    }) =>
                             {
                                 foreign.fetch_add(1, Ordering::Relaxed);
                                 continue;
@@ -883,10 +1330,16 @@ impl ReceiveSession {
                                     })
                                 })
                             });
-                        let arrival_timestamp = clock
-                            .clock()
-                            .filter(|_| clocked && !doubtful)
-                            .map(|model| media.timestamp_at(model.ptp_ns(arrival)));
+                        // Played from its packets' arrival, the stream's
+                        // own clock says the time, and no transit is
+                        // judged; by PTP, as ever.
+                        let arrival_timed = clock.arrival.load(Ordering::Relaxed);
+                        let arrival_timestamp = if arrival_timed {
+                            recovered.clock()
+                        } else {
+                            clock.clock().filter(|_| clocked && !doubtful)
+                        }
+                        .map(|model| media.timestamp_at(model.ptp_ns(arrival)));
                         let (taken, restarted) = {
                             let mut receiver = recover(&receiver);
                             let before = receiver.counts();
@@ -910,8 +1363,19 @@ impl ReceiveSession {
                                 {
                                     generation = snapshot.generation;
                                 }
-                                let transit =
-                                    arrival_timestamp.map(|now| now.wrapping_sub(timestamp) as i32);
+                                // Played from arrival: the transit by PTP
+                                // (at offset 0, where `media` is), for a
+                                // description that asks for PTP again.
+                                let by_ptp = if arrival_timed {
+                                    ptp_clock
+                                        .as_ref()
+                                        .and_then(|c| c.clock())
+                                        .filter(|_| clocked && !doubtful)
+                                        .map(|model| media.timestamp_at(model.ptp_ns(arrival)))
+                                } else {
+                                    arrival_timestamp
+                                };
+                                let transit = by_ptp.map(|now| now.wrapping_sub(timestamp) as i32);
                                 actions.extend(reanchoring.packet(
                                     arrival,
                                     transit,
@@ -920,7 +1384,7 @@ impl ReceiveSession {
                                     &mut noticed,
                                 ));
                             }
-                            let end = act(actions, &mut media);
+                            let end = act(actions, &mut media, &mut recovering);
                             for event in noticed.drain(..) {
                                 recover(&events).push(event);
                             }
@@ -942,6 +1406,7 @@ impl ReceiveSession {
 
         Ok(ReceiveSession {
             timing,
+            timing_now,
             clock,
             media,
             anchor,
@@ -957,18 +1422,38 @@ impl ReceiveSession {
             failure,
             last_packet,
             foreign,
+            dropped_descriptions,
+            refused_sources,
+            refused_described,
             source_warning,
             realtime,
             thread: Some(thread),
         })
     }
 
-    /// What the stream is timed by.
+    /// What the stream is timed by, as chosen when the session started.
     pub fn timing(&self) -> &Timing {
         &self.timing
     }
 
-    /// Whether it is timed from its own packets.
+    /// What the stream is timed by now: as [`ReceiveSession::timing`],
+    /// unless a description read again changed its media clock to or from
+    /// the sender's own (see [`ReceiveSession::start_with`] and
+    /// [`ReceiveEvent::RetimedFromPackets`]).
+    pub fn timing_now(&self) -> Timing {
+        match self.timing_now.load(Ordering::Acquire) {
+            RETIMED_PTP => Timing::Ptp,
+            RETIMED_SENDER => Timing::Stream {
+                why: Why::SenderMediaClock,
+            },
+            RETIMED_OTHER => Timing::Stream {
+                why: Why::OtherMediaClock,
+            },
+            _ => self.timing.clone(),
+        }
+    }
+
+    /// Whether it was timed from its own packets when the session started.
     pub fn stream_timed(&self) -> bool {
         matches!(self.timing, Timing::Stream { .. })
     }
@@ -1101,6 +1586,24 @@ impl ReceiveSession {
     /// any other way.
     pub fn foreign_packets(&self) -> u64 {
         self.foreign.load(Ordering::Relaxed)
+    }
+
+    /// Descriptions read again (SAP or RTSP) that were dropped unread: one
+    /// replaced by a newer one from the same address before the receiving
+    /// thread took it (it takes them at most 50 ms apart), or one from an
+    /// address other than the stream's sender while 4 other addresses'
+    /// wait (taken at its next repeat). The stream's own sender's newest
+    /// always has a place. Rises only under a flood of changed
+    /// announcements, or when the receiving thread is held up.
+    pub fn dropped_descriptions(&self) -> u64 {
+        self.dropped_descriptions.load(Ordering::Relaxed)
+    }
+
+    /// Descriptions read again whose source filters named more than
+    /// [`MAX_SOURCES`] sources: not followed, the sources in use kept.
+    pub fn refused_source_lists(&self) -> u64 {
+        self.refused_sources.load(Ordering::Relaxed)
+            + self.refused_described.load(Ordering::Relaxed)
     }
 
     /// Why the group was not joined for the sources the description names
@@ -1434,6 +1937,7 @@ mod tests {
         let mut allowed = vec![real];
         let warning = Mutex::new(None);
         let events = Mutex::new(EventLog::default());
+        let refused = AtomicU64::new(0);
         let mut anchoring = Reanchoring::new(&wide_stream(2), SourceKind::Sap, 48);
         let mut told = Vec::new();
         let mut follow = |anchoring: &Reanchoring,
@@ -1447,6 +1951,7 @@ mod tests {
                 allowed,
                 &warning,
                 &events,
+                &refused,
                 from,
                 sources,
             )
@@ -1506,6 +2011,51 @@ mod tests {
             2,
             "one event for each change"
         );
+        // A list longer than a session keeps: refused, counted, the
+        // sources in use kept.
+        let many: Vec<_> = (0..=MAX_SOURCES as u32).map(Ipv4Addr::from).collect();
+        assert!(!follow(&anchoring, &mut allowed, None, many));
+        assert_eq!(refused.load(Ordering::Relaxed), 1);
+        assert_eq!(allowed, [real, moved]);
+    }
+
+    #[test]
+    fn a_source_list_is_kept_sorted_once_each_and_bounded() {
+        let (a, b) = (Ipv4Addr::new(192, 0, 2, 9), Ipv4Addr::new(192, 0, 2, 1));
+        assert_eq!(source_list(vec![a, b, a]), Some(vec![b, a]));
+        let most: Vec<_> = (0..MAX_SOURCES as u32).map(Ipv4Addr::from).collect();
+        assert_eq!(
+            source_list(most.clone()).map(|l| l.len()),
+            Some(MAX_SOURCES)
+        );
+        let mut more = most;
+        more.push(a);
+        assert_eq!(source_list(more), None);
+    }
+
+    #[test]
+    fn a_description_naming_too_many_sources_is_refused_before_they_are_gathered() {
+        let mut stream = wide_stream(2);
+        stream.source = Some(Ipv4Addr::new(198, 51, 100, 7));
+        let many: Vec<String> = (0..=MAX_SOURCES as u32)
+            .map(|n| Ipv4Addr::from(0xC633_6400 + n).to_string())
+            .collect();
+        let text = stream
+            .to_sdp()
+            .replace("198.51.100.7\r\n", &format!("{}\r\n", many.join(" ")));
+        let sdp = paradiso_proto::sdp::Sdp::parse(&text).unwrap();
+        assert_eq!(source_filter_addresses(&sdp), MAX_SOURCES + 1);
+        let described = StreamDescription::from_sdp(&sdp, &stream);
+        assert!(described.sources.is_empty());
+        let refused = ReceiveSession::start_with(
+            ReceiveTarget::one(Ipv4Addr::LOCALHOST, &stream),
+            ReceiveClock::Ptp(None),
+            ReceiveOptions::default(),
+            described,
+        );
+        let error = refused.err().expect("refused");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("65 sources"), "{error}");
     }
 
     #[test]

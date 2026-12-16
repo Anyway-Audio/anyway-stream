@@ -186,10 +186,18 @@ fn legs_with_one_destination_and_one_source_are_refused() {
     let second = leg("secondary", "239.69.1.1", 5004, "198.51.100.50", "", GM_B);
     let text = head("a=group:DUP primary secondary\r\n") + &primary() + &second;
     assert!(only(&text).is_ok());
-    // Another port or group from one source is the other form (4.2): taken.
+    // Another group from one source is the other form: taken.
     let second = leg("secondary", "239.69.2.1", 5004, "192.0.2.50", "", GM_B);
     let text = head("a=group:DUP primary secondary\r\n") + &primary() + &second;
     assert!(only(&text).is_ok());
+    // Another port alone is not: ST 2110-10 clause 8.5 tells duplicates
+    // apart by source or destination address, and a port is neither.
+    let second = leg("secondary", "239.69.1.1", 5006, "192.0.2.50", "", GM_B);
+    let text = head("a=group:DUP primary secondary\r\n") + &primary() + &second;
+    assert!(matches!(
+        only(&text),
+        Err(DupError::SameDestinationAndSource { .. })
+    ));
 }
 
 #[test]

@@ -40,13 +40,14 @@ use paradiso::proto::sdp::{LeftOut, Limit, RefClock, Sdp, StreamInfo};
 use paradiso::proto::text::shown;
 use paradiso::ptp_service::{PtpConfig, PtpOptions, PtpService};
 use paradiso::receive_session::{
-    Health, ReadCursor, ReceiveOptions, ReceiveSession, Timing, Why, NETWORK_ALLOWANCE_MS,
-    STREAM_ALLOWANCE_MS,
+    Health, ReadCursor, ReceiveClock, ReceiveOptions, ReceiveSession, ReceiveTarget,
+    StreamDescription, Timing, Why, NETWORK_ALLOWANCE_MS, STREAM_ALLOWANCE_MS,
+    STREAM_RECORD_BEHIND_MS,
 };
 use paradiso::receiver::ReceiverStats;
 use paradiso::redescribe::DescriptionSource;
 use paradiso::send_session::{
-    self, PacketSource, SendConfig, SendSession, Tone, FRAMES_PER_PACKET, SAMPLE_RATE,
+    self, PacketSource, SecondaryLeg, SendConfig, SendSession, Tone, FRAMES_PER_PACKET, SAMPLE_RATE,
 };
 use paradiso::sleep::through_sleep_ns;
 use paradiso_audio as audio;
@@ -190,7 +191,9 @@ enum Command {
         /// Announced stream name
         #[arg(long, default_value = "Paradiso tone")]
         name: String,
-        /// Multicast group (default: 239.69.x.y from this machine's address)
+        /// Multicast group (default: 239.69.x.y from this machine's address),
+        /// or a unicast address (ST 2110-10 clause 6.5): a stream to a
+        /// unicast address is not announced over SAP; see --sdp-out
         #[arg(long)]
         dest: Option<Ipv4Addr>,
         #[arg(long, default_value_t = 5004)]
@@ -241,6 +244,32 @@ enum Command {
         /// sleeps included (default: until Ctrl-C)
         #[arg(long)]
         seconds: Option<u64>,
+        /// Send every packet a second time, on a second leg from this
+        /// interface address (SMPTE ST 2022-7), announced as one
+        /// duplicated stream. PTP runs on --interface only. Tested on
+        /// loopback, Paradiso to Paradiso only
+        #[arg(long, value_name = "ADDR")]
+        secondary_interface: Option<Ipv4Addr>,
+        /// The second leg's destination: a multicast group (default:
+        /// 239.69.x.y from its address), or a unicast address when --dest
+        /// is one too (one leg multicast and the other unicast is
+        /// refused). Without --secondary-interface the second leg is sent
+        /// from --interface, and then needs a destination of its own
+        /// (another port is not enough: ST 2110-10 clause 8.5)
+        #[arg(long, value_name = "GROUP")]
+        secondary_dest: Option<Ipv4Addr>,
+        /// The second leg's port (default: --port)
+        #[arg(long, value_name = "PORT")]
+        secondary_port: Option<u16>,
+        /// Write the stream's description (SDP) to this file, or to
+        /// standard output for `-`, when the stream starts and again at
+        /// each new version (a new grandmaster). A file is replaced whole
+        /// (written beside it, then renamed over it). With `-` standard
+        /// output carries the description only, and the status lines go
+        /// to standard error. For a receiver given the description by
+        /// hand, such as with `receive --sdp`
+        #[arg(long, value_name = "FILE")]
+        sdp_out: Option<std::path::PathBuf>,
     },
     /// Put streams on the Mac sound card's inputs and send its outputs,
     /// with the card on the network's clock (macOS)
@@ -455,7 +484,17 @@ fn run(cli: Cli) -> Result<()> {
             card,
             card_cycle_ms,
             seconds,
+            secondary_interface,
+            secondary_dest,
+            secondary_port,
+            sdp_out,
         } => {
+            let secondary = secondary_leg(
+                interface,
+                secondary_interface,
+                secondary_dest,
+                secondary_port,
+            );
             let tone_only = card.is_none() && !input && input_device.is_none();
             let format = send_format(rate, &encoding, packet_time, channels, tone_only)?;
             let source = if let Some(name) = card {
@@ -476,6 +515,7 @@ fn run(cli: Cli) -> Result<()> {
             };
             send(
                 interface, options, name, dest, port, channels, format, source, free_run, seconds,
+                secondary, sdp_out,
             )
         }
         #[cfg(target_os = "macos")]
@@ -668,6 +708,24 @@ fn why_words(why: &Why) -> String {
     }
 }
 
+/// How far behind its clock a receive reads a stream timed as
+/// `stream_timed` says, as it would have from the start: what was given
+/// (`given`), else for a card the allowance it plays with, else what a
+/// session reads by default.
+fn retimed_offset(
+    stream_timed: bool,
+    card: bool,
+    given: Option<u32>,
+    ms_to_frames: impl Fn(f64) -> u32,
+) -> u32 {
+    match (given, card, stream_timed) {
+        (Some(frames), _, _) => frames,
+        (None, true, true) => ms_to_frames(STREAM_ALLOWANCE_MS),
+        (None, false, true) => ms_to_frames(STREAM_RECORD_BEHIND_MS),
+        (None, _, false) => ms_to_frames(NETWORK_ALLOWANCE_MS),
+    }
+}
+
 /// Waits for the PTP clock to have a time, reporting progress.
 fn wait_for_lock(ptp: &PtpService, seconds: u64) -> Option<ClockModel> {
     let give_up = local_now_ns() + seconds as i64 * 1_000_000_000;
@@ -847,7 +905,7 @@ fn find_stream(
     interface: Ipv4Addr,
     text: &str,
     lookup: &Lookup,
-) -> Result<(StreamInfo, DescriptionSource)> {
+) -> Result<(StreamInfo, StreamDescription)> {
     let mut browser = start_browser(interface, lookup)?;
     let mut events = Vec::new();
     eprintln!(
@@ -859,7 +917,7 @@ fn find_stream(
         browser.poll(&mut events)?;
         events.clear();
         // Exactly one, or an exact name; never the first of several.
-        match browser.choose(text) {
+        match browser.choose_described(text) {
             Ok(Some(found)) => return Ok(found),
             Ok(None) => {}
             Err(ambiguous) => return Err(ambiguous.to_string().into()),
@@ -1358,34 +1416,32 @@ fn receive(
     card: Option<(String, u32)>,
 ) -> Result<()> {
     // The first stream (a description that offers none readable is refused
-    // with the reason), and the sources its include-mode source filter
-    // allows (none for a stream without one, with an exclude filter, or
-    // naming a source by host name: those are received from any source).
-    let first_stream = |sdp: &str| -> Result<(StreamInfo, Vec<Ipv4Addr>)> {
+    // with the reason), and what its description says beyond it: the
+    // sources its include-mode source filter allows (none for a stream
+    // without one, with an exclude filter, or naming a source by host name:
+    // those are received from any source), and its media clock
+    // (`mediaclk`).
+    let first_stream = |sdp: &str| -> Result<(StreamInfo, StreamDescription)> {
         let stream = description_stream(sdp)?;
-        let sources = Sdp::parse(sdp)?
-            .include_sources(stream.destination)
-            .unwrap_or_default();
-        Ok((stream, sources))
+        let described = StreamDescription::from_sdp(&Sdp::parse(sdp)?, &stream);
+        Ok((stream, described))
     };
     // Where its description came from is where it is read again, should
     // the sender restart on a new media clock offset. A stream found by
-    // name has no description text here, so it is joined for any source.
-    let (stream, described, sources) = match source {
-        StreamSource::SdpFile(path) => {
-            let (stream, sources) = first_stream(&std::fs::read_to_string(&path)?)?;
-            (stream, DescriptionSource::Fixed, sources)
-        }
+    // name is joined for any source, its media clock read from the
+    // description it was heard in.
+    let (stream, described) = match source {
+        StreamSource::SdpFile(path) => first_stream(&std::fs::read_to_string(&path)?)?,
         StreamSource::Rtsp(url) => {
             let sdp = paradiso::ravenna::describe_url(&url, Duration::from_secs(3))
                 .map_err(|error| format!("could not fetch {url}: {error}"))?;
-            let (stream, sources) = first_stream(&sdp)?;
-            (stream, DescriptionSource::Rtsp { url }, sources)
+            let (stream, described) = first_stream(&sdp)?;
+            (
+                stream,
+                described.read_again_from(DescriptionSource::Rtsp { url }),
+            )
         }
-        StreamSource::Named(name, lookup) => {
-            let (stream, described) = find_stream(interface, &name, &lookup)?;
-            (stream, described, Vec::new())
-        }
+        StreamSource::Named(name, lookup) => find_stream(interface, &name, &lookup)?,
     };
     eprintln!("Receiving {stream}");
 
@@ -1394,12 +1450,14 @@ fn receive(
     let ms_to_frames = |ms: f64| (ms * rate as f64 / 1000.0).round() as u32;
     let frames_to_ms = |frames: f64| frames * 1000.0 / rate as f64;
 
-    // The clock the stream names, if it is to be used at all.
+    // The clock the stream names, if it is to be used at all: not for a
+    // stream whose media clock is the sender's own, which is timed from
+    // its packets whatever clock it names.
     let names_ptp = matches!(
         stream.ref_clock,
         RefClock::Ptp { .. } | RefClock::PtpTraceable
     );
-    let ptp = if names_ptp && !stream_clock {
+    let ptp = if names_ptp && !stream_clock && described.media_clock.follows_reference() {
         let options = match &stream.ref_clock {
             RefClock::Ptp { domain, .. } => PtpOptions {
                 domain: *domain,
@@ -1414,22 +1472,22 @@ fn receive(
     let locked = ptp
         .as_ref()
         .is_some_and(|ptp| wait_for_lock(ptp, 15).is_some());
-    let session = ReceiveSession::start_filtered(
-        interface,
-        &stream,
-        ptp.clone(),
+    let session = ReceiveSession::start_with(
+        ReceiveTarget::one(interface, &stream),
+        ReceiveClock::Ptp(ptp.clone()),
         ReceiveOptions {
             stream_clock,
             hold_delay,
             read_behind_frames: link_offset_ms.map(ms_to_frames),
         },
         described,
-        &sources,
     )?;
     if let Some(warning) = session.source_warning() {
         eprintln!("receive: {warning}");
     }
-    let stream_timed = session.stream_timed();
+    // Changed when a description read again re-times the stream (see
+    // `ReceiveEvent::RetimedFromPackets`).
+    let mut stream_timed = session.stream_timed();
     match session.timing() {
         Timing::Ptp => {
             if let (Some(ptp), RefClock::Ptp { grandmaster, .. }) = (&ptp, &stream.ref_clock) {
@@ -1471,7 +1529,7 @@ fn receive(
     // level; the sound card keeps its own (see audio::start_playback).
     // A card is heard as it plays, so it reads as close behind as playing
     // would.
-    let link_offset = match (&card, link_offset_ms) {
+    let mut link_offset = match (&card, link_offset_ms) {
         (Some(_), None) if stream_timed => ms_to_frames(STREAM_ALLOWANCE_MS),
         _ => session.read_behind_frames(),
     };
@@ -1586,7 +1644,7 @@ fn receive(
     // in bunches, and the delay grows to cover how late they run, unless
     // it was given.
     let mut card_delay = link_offset;
-    let card_delay_grows = stream_timed && link_offset_ms.is_none();
+    let mut card_delay_grows = stream_timed && link_offset_ms.is_none();
 
     while running(until) {
         // Every pass (at most a few ms apart), not once a second: the log
@@ -1595,12 +1653,34 @@ fn receive(
             watch.drain(|line| eprintln!("{line}"));
         }
         for event in session.events(&mut session_events) {
+            eprintln!("{event}");
             match event {
                 ReceiveEvent::InterfaceGone => interface_away = true,
                 ReceiveEvent::InterfaceBack { .. } => interface_away = false,
+                ReceiveEvent::RetimedFromPackets { .. } | ReceiveEvent::RetimedByPtp { .. } => {
+                    // Read as the stream would have been read had it
+                    // started so; the sound card keeps the mode it began
+                    // with (an automatic offset raises itself on late
+                    // audio; a told one is told how late packets run).
+                    stream_timed = matches!(session.timing_now(), Timing::Stream { .. });
+                    link_offset = retimed_offset(
+                        stream_timed,
+                        card.is_some(),
+                        link_offset_ms.map(ms_to_frames),
+                        ms_to_frames,
+                    );
+                    card_delay = link_offset;
+                    card_delay_grows = stream_timed && link_offset_ms.is_none();
+                    awaiting_lock = false;
+                    reading = ReadCursor::default();
+                    cycle_due = None;
+                    eprintln!(
+                        "Now reading the stream {:.0} ms behind its clock.",
+                        frames_to_ms(link_offset as f64)
+                    );
+                }
                 _ => {}
             }
-            eprintln!("{event}");
         }
         if let Some(ptp) = &ptp {
             for timed in ptp.events(&mut ptp_events) {
@@ -2020,6 +2100,298 @@ fn send_format(
     })
 }
 
+/// Writes a sent stream's description to `path`, whole, replacing what was
+/// there; `-` is standard output.
+///
+/// A file is replaced atomically: the text is written to a temporary file
+/// in the same directory (`.NAME.RANDOM.tmp`, made new, never through a
+/// link: see `write_description_file`), made readable by all and
+/// writable by its owner (0644 on Unix, whatever the umask), flushed to
+/// disk, and renamed over `path`, so that a reader sees the old
+/// description or the new one, never part of one.
+fn write_description(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if path == std::path::Path::new("-") {
+        let mut out = std::io::stdout().lock();
+        out.write_all(text.as_bytes())?;
+        return out.flush();
+    }
+    write_description_file(path, text, random_suffix)
+}
+
+/// A suffix for a temporary file's name that another user cannot guess:
+/// the standard library's per-process random hash keys, over the time and
+/// a count.
+fn random_suffix() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(COUNT.fetch_add(1, Ordering::Relaxed));
+    hasher.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos()),
+    );
+    hasher.finish()
+}
+
+/// How many temporary names are tried before giving up when each is
+/// already taken.
+const TEMP_TRIES: u32 = 16;
+
+/// [`write_description`] to a file: the temporary file is
+/// `.NAME.SUFFIX.tmp` beside `path`, `suffix` giving each try's. It is
+/// made new (`create_new`: an existing file or symbolic link at that name
+/// is never opened or followed, and another name is tried, at most
+/// [`TEMP_TRIES`]), created 0644 on Unix (no less strict at any moment;
+/// set to exactly 0644 once written, whatever the umask), and removed on
+/// any failure after it was made.
+fn write_description_file(
+    path: &std::path::Path,
+    text: &str,
+    mut suffix: impl FnMut() -> u64,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} names no file", path.display()),
+        )
+    })?;
+    let mut tries = 0;
+    let (temp, mut file) = loop {
+        let mut temp_name = std::ffi::OsString::from(".");
+        temp_name.push(name);
+        temp_name.push(format!(".{:016x}.tmp", suffix()));
+        let temp = path.with_file_name(temp_name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o644);
+        }
+        match options.open(&temp) {
+            Ok(file) => break (temp, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                tries += 1;
+                if tries >= TEMP_TRIES {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let written = (|| {
+        file.write_all(text.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        }
+        file.sync_all()?;
+        std::fs::rename(&temp, path)
+    })();
+    drop(file);
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
+}
+
+/// The most a description handed to [`DescriptionWriter`] may hold: a
+/// SAP packet's, which holds the description, is never more.
+const DESCRIPTION_ROOM: usize = 65_536;
+
+/// What the sending thread and the description's writer share: the newest
+/// text not yet written, if any (a channel of one, the newest winning),
+/// and whether to stop.
+struct DescriptionSlot {
+    text: Vec<u8>,
+    fresh: bool,
+    stop: bool,
+}
+
+/// Writes the stream's description (with [`write_description`]) on a
+/// thread of its own, so that the sending thread neither blocks nor
+/// allocates for it: [`DescriptionWriter::offer`] copies the text into
+/// room made when the writer was made, under a lock it only tries for
+/// (the writer holds it just to swap buffers), and wakes the writer. A
+/// text offered before the last was written replaces it.
+struct DescriptionWriter {
+    shared: Arc<(std::sync::Mutex<DescriptionSlot>, std::sync::Condvar)>,
+    /// A text the lock was not had for: offered again by
+    /// [`DescriptionWriter::owed`].
+    owed: bool,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DescriptionWriter {
+    fn start(path: std::path::PathBuf) -> std::io::Result<DescriptionWriter> {
+        let shared = Arc::new((
+            std::sync::Mutex::new(DescriptionSlot {
+                text: Vec::with_capacity(DESCRIPTION_ROOM),
+                fresh: false,
+                stop: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let theirs = shared.clone();
+        let thread = std::thread::Builder::new()
+            .name("sdp-out".to_string())
+            .spawn(move || {
+                let (slot, wake) = &*theirs;
+                let mut spare = Vec::with_capacity(DESCRIPTION_ROOM);
+                loop {
+                    let mut taken = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    while !taken.fresh && !taken.stop {
+                        taken = wake.wait(taken).unwrap_or_else(|e| e.into_inner());
+                    }
+                    if !taken.fresh {
+                        return;
+                    }
+                    std::mem::swap(&mut taken.text, &mut spare);
+                    taken.fresh = false;
+                    drop(taken);
+                    let text = String::from_utf8_lossy(&spare);
+                    if let Err(error) = write_description(&path, &text) {
+                        eprintln!("The new description could not be written: {error}");
+                    }
+                }
+            })?;
+        Ok(DescriptionWriter {
+            shared,
+            owed: false,
+            thread: Some(thread),
+        })
+    }
+
+    /// Hands `text` to the writer, for the sending thread: no allocation
+    /// and no wait. If the writer holds the lock this moment, the text is
+    /// owed (see [`DescriptionWriter::owed`]). One longer than
+    /// [`DESCRIPTION_ROOM`] (never the case) is not written.
+    fn offer(&mut self, text: &str) {
+        let (slot, wake) = &*self.shared;
+        let mut slot = match slot.try_lock() {
+            Ok(slot) => slot,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.owed = true;
+                return;
+            }
+        };
+        self.owed = false;
+        if text.len() > slot.text.capacity() {
+            return;
+        }
+        slot.text.clear();
+        slot.text.extend_from_slice(text.as_bytes());
+        slot.fresh = true;
+        drop(slot);
+        wake.notify_one();
+    }
+
+    /// Whether a text offered could not be handed over yet: offer the
+    /// newest again.
+    fn owed(&self) -> bool {
+        self.owed
+    }
+
+    /// Writes what is still to be written, and ends the thread.
+    fn finish(&mut self) {
+        let (slot, wake) = &*self.shared;
+        slot.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
+        wake.notify_one();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for DescriptionWriter {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// Whether `send`'s status lines go to standard error: when standard
+/// output carries the description (`--sdp-out -`) and nothing else.
+fn status_to_stderr(sdp_out: Option<&std::path::Path>) -> bool {
+    sdp_out == Some(std::path::Path::new("-"))
+}
+
+/// The second leg `send` is asked for, if any: one of the three flags
+/// given makes one, from `--secondary-interface` or else `--interface`.
+fn secondary_leg(
+    interface: Ipv4Addr,
+    secondary_interface: Option<Ipv4Addr>,
+    destination: Option<Ipv4Addr>,
+    port: Option<u16>,
+) -> Option<SecondaryLeg> {
+    if secondary_interface.is_none() && destination.is_none() && port.is_none() {
+        return None;
+    }
+    let mut leg = SecondaryLeg::new(secondary_interface.unwrap_or(interface));
+    leg.destination = destination;
+    leg.port = port;
+    Some(leg)
+}
+
+/// What a two-leg send says when it starts: each leg's group, port and
+/// address, and where PTP runs.
+fn legs_line(session: &SendSession, ptp: bool) -> Option<String> {
+    let legs = session.duplicates()?;
+    let mut line = "Sending on two legs (SMPTE ST 2022-7):".to_string();
+    for (mid, stream) in legs.mids().iter().zip(legs.streams()) {
+        line.push_str(&format!(
+            " {mid} to {}:{} from {};",
+            stream.destination,
+            stream.port,
+            stream.source.unwrap_or(stream.origin)
+        ));
+    }
+    line.push_str(if ptp {
+        " PTP on the first leg's interface only."
+    } else {
+        " free-running."
+    });
+    Some(line)
+}
+
+/// What the status line adds for a stream sent on two legs: each leg's
+/// packets sent and failed, and whether it is away; nothing for one leg.
+/// Each leg is (sent, failed, away).
+fn legs_status(legs: &[(u64, u64, bool)]) -> String {
+    if legs.len() < 2 {
+        return String::new();
+    }
+    let names = ["primary", "secondary"];
+    let each: Vec<String> = legs
+        .iter()
+        .zip(names)
+        .map(|((sent, failed, away), name)| {
+            format!(
+                "{name} {sent} sent, {failed} failed{}",
+                if *away { " (away)" } else { "" }
+            )
+        })
+        .collect();
+    format!(" | legs: {}", each.join(" / "))
+}
+
+/// The legs of `session`, as [`legs_status`] takes them.
+fn legs_of(session: &SendSession) -> Vec<(u64, u64, bool)> {
+    (0..session.leg_count())
+        .map(|leg| {
+            (
+                session.leg_sent(leg),
+                session.leg_failed(leg),
+                session.leg_away(leg),
+            )
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn send(
     interface: Ipv4Addr,
@@ -2032,6 +2404,8 @@ fn send(
     source: Source,
     free_run: bool,
     seconds: Option<u64>,
+    secondary: Option<SecondaryLeg>,
+    sdp_out: Option<std::path::PathBuf>,
 ) -> Result<()> {
     send_session::check_format(format.rate, format.encoding, channels, format.frames)?;
 
@@ -2057,12 +2431,30 @@ fn send(
     config.sample_rate = format.rate;
     config.encoding = format.encoding;
     config.frames_per_packet = format.frames;
+    config.secondary = secondary;
     let packet_ns = i64::from(format.frames) * 1_000_000_000 / i64::from(format.rate);
     let mut session = SendSession::open(interface, config, ptp.clone(), model)?;
     if let Some(warning) = session.dscp_warning() {
         eprintln!("send: {warning}");
     }
     eprintln!("Sending {}", session.stream());
+    if let Some(line) = legs_line(&session, ptp.is_some()) {
+        eprintln!("{line}");
+    }
+    for warning in session.warnings() {
+        eprintln!("send: {warning}");
+    }
+    // The first description is written here, an error stopping the send;
+    // new versions by the writer's thread, off the sending thread.
+    let status_to_stderr = status_to_stderr(sdp_out.as_deref());
+    let mut description_writer = match sdp_out {
+        Some(path) => {
+            write_description(&path, session.description())?;
+            Some(DescriptionWriter::start(path)?)
+        }
+        None => None,
+    };
+    let two_legs = session.leg_count() > 1;
 
     let mut feeding = match source {
         Source::Tone {
@@ -2124,12 +2516,38 @@ fn send(
         };
         let held_before = session.held();
         let away_before = session.interface_away();
+        let legs_away_before = [session.leg_away(0), session.leg_away(1)];
         let sent = session.send_next(source);
+        if two_legs {
+            for (leg, (was, name)) in legs_away_before
+                .into_iter()
+                .zip(["primary", "secondary"])
+                .enumerate()
+            {
+                match (was, session.leg_away(leg)) {
+                    (false, true) => eprintln!(
+                        "The {name} leg's network interface went away: that leg is held; the \
+                         other sends on."
+                    ),
+                    (true, false) => eprintln!(
+                        "The {name} leg's network interface is back: sending on it again \
+                         ({} packets held on it), and announcing the stream again.",
+                        session.leg_away_packets(leg)
+                    ),
+                    _ => {}
+                }
+            }
+        }
         match (away_before, session.interface_away()) {
+            (false, true) if two_legs => eprintln!(
+                "Both legs' network interfaces are away: sending held (the stream keeps its \
+                 time) until one is back."
+            ),
             (false, true) => eprintln!(
                 "The network interface went away: sending held (the stream keeps its time) \
                  until it is back."
             ),
+            (true, false) if two_legs => {}
             (true, false) => eprintln!(
                 "The network interface is back: sending again, and announcing the stream \
                  again ({} packets held).",
@@ -2152,6 +2570,11 @@ fn send(
         late_sum += sent.late_ns;
         late_count += 1;
         over_quarter += (sent.late_ns > packet_ns / 4) as u32;
+        if let Some(writer) = &mut description_writer {
+            if sent.grandmaster_changed || writer.owed() {
+                writer.offer(session.description());
+            }
+        }
         if sent.grandmaster_changed {
             eprintln!("The grandmaster changed. Now sending {}", session.stream());
         }
@@ -2209,28 +2632,67 @@ fn send(
                 }
                 Feeding::Tone(_) => String::new(),
             };
-            println!(
-                "{clock} | {} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over {} ms | resyncs {resyncs}{}{}{input}{}",
+            // On two legs a packet failed only if it left on neither;
+            // each leg's own failures are in the legs' part.
+            let (away, failed) = if two_legs {
+                (0, failed)
+            } else {
+                (
+                    session.away_packets(),
+                    refused(failed, session.away_packets()),
+                )
+            };
+            let line = format!(
+                "{clock} | {} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over {} ms | resyncs {resyncs}{}{}{}{input}{}{}",
                 session.sent(),
                 late_sum as f64 / late_count.max(1) as f64 / 1e6,
                 worst_late as f64 / 1e6,
                 (packet_ns as f64 / 4e3).round() / 1e3,
+                stalled_status(session.stalled_packets()),
                 held_status(session.held()),
-                away_status(session.away_packets()),
-                failed_status(refused(failed, session.away_packets()))
+                away_status(away),
+                failed_status(failed),
+                legs_status(&legs_of(&session))
             );
+            if status_to_stderr {
+                eprintln!("{line}");
+            } else {
+                println!("{line}");
+            }
             worst_late = 0;
             (late_sum, late_count, over_quarter) = (0, 0, 0);
         }
     }
 
     session.withdraw();
+    if let Some(writer) = &mut description_writer {
+        if writer.owed() {
+            writer.offer(session.description());
+        }
+        writer.finish();
+    }
     eprintln!(
         "Stopped after {} packets; announcement withdrawn.",
         session.sent()
     );
-    let failed = refused(failed, session.away_packets());
-    if session.away_packets() > 0 {
+    if session.stalled_packets() > 0 {
+        eprintln!(
+            "{}.",
+            stalled_status(session.stalled_packets()).trim_start_matches(" | ")
+        );
+    }
+    if two_legs {
+        eprintln!(
+            "{}.",
+            legs_status(&legs_of(&session)).trim_start_matches(" | ")
+        );
+    }
+    let failed = if two_legs {
+        failed
+    } else {
+        refused(failed, session.away_packets())
+    };
+    if !two_legs && session.away_packets() > 0 {
         eprintln!(
             "{}.",
             away_status(session.away_packets()).trim_start_matches(" | ")
@@ -2245,6 +2707,16 @@ fn send(
             .into());
     }
     Ok(())
+}
+
+/// What the status line adds once the sending thread has stalled past the
+/// point where the stream rejoins the present: the packets never sent
+/// for it, which receivers report as lost.
+fn stalled_status(stalled: u64) -> String {
+    match stalled {
+        0 => String::new(),
+        n => format!(" | {n} packets skipped by stalls of this sender (receivers count them lost)"),
+    }
 }
 
 /// What the status line adds once a send has held after a sleep: nothing
@@ -2966,6 +3438,31 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_retimed_mid_session_is_read_as_if_it_had_started_so() {
+        let frames = |ms: f64| (ms * 48.0).round() as u32;
+        // To arrival: the stream allowance for a card, the recording one
+        // otherwise; back to PTP: the network allowance; a given offset
+        // stays.
+        assert_eq!(
+            retimed_offset(true, true, None, frames),
+            frames(STREAM_ALLOWANCE_MS)
+        );
+        assert_eq!(
+            retimed_offset(true, false, None, frames),
+            frames(STREAM_RECORD_BEHIND_MS)
+        );
+        assert_eq!(
+            retimed_offset(false, true, None, frames),
+            frames(NETWORK_ALLOWANCE_MS)
+        );
+        assert_eq!(
+            retimed_offset(false, false, None, frames),
+            frames(NETWORK_ALLOWANCE_MS)
+        );
+        assert_eq!(retimed_offset(true, true, Some(77), frames), 77);
+    }
+
+    #[test]
     fn a_receiving_thread_that_ended_is_said_once_and_stays_ended() {
         let mut told = Health::Running;
         let line = health_change(&mut told, Health::Stopped).unwrap();
@@ -3312,6 +3809,250 @@ mod tests {
             (48_000, "L24", 1000)
         );
         assert!(Cli::try_parse_from(["paradiso", "send", "--encoding", "L20"]).is_err());
+    }
+
+    #[test]
+    fn the_second_leg_flags_make_a_second_leg_and_none_makes_none() {
+        let here = Ipv4Addr::new(192, 0, 2, 10);
+        let there = Ipv4Addr::new(198, 51, 100, 10);
+        let group = Ipv4Addr::new(239, 69, 1, 2);
+        assert_eq!(secondary_leg(here, None, None, None), None);
+        let leg = secondary_leg(here, Some(there), None, None).unwrap();
+        assert_eq!(
+            (leg.interface, leg.destination, leg.port),
+            (there, None, None)
+        );
+        // A group alone: the second leg from the first's interface.
+        let leg = secondary_leg(here, None, Some(group), Some(5006)).unwrap();
+        assert_eq!(
+            (leg.interface, leg.destination, leg.port),
+            (here, Some(group), Some(5006))
+        );
+        let cli = Cli::try_parse_from([
+            "paradiso",
+            "send",
+            "--secondary-interface",
+            "198.51.100.10",
+            "--secondary-dest",
+            "239.69.1.2",
+            "--secondary-port",
+            "5006",
+        ])
+        .unwrap();
+        let Command::Send {
+            secondary_interface,
+            secondary_dest,
+            secondary_port,
+            ..
+        } = cli.command
+        else {
+            panic!("not send");
+        };
+        assert_eq!(
+            (secondary_interface, secondary_dest, secondary_port),
+            (Some(there), Some(group), Some(5006))
+        );
+        // Not flags of receive.
+        assert!(Cli::try_parse_from([
+            "paradiso",
+            "receive",
+            "x",
+            "--secondary-interface",
+            "198.51.100.10"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn the_description_is_written_where_sdp_out_says() {
+        let cli = Cli::try_parse_from(["paradiso", "send", "--sdp-out", "-"]).unwrap();
+        let Command::Send { sdp_out, .. } = cli.command else {
+            panic!("not send");
+        };
+        assert_eq!(sdp_out.as_deref(), Some(std::path::Path::new("-")));
+        let Command::Send { sdp_out, .. } =
+            Cli::try_parse_from(["paradiso", "send"]).unwrap().command
+        else {
+            panic!("not send");
+        };
+        assert_eq!(sdp_out, None);
+
+        // What is written is the session's own description, whole: here
+        // a stream to a unicast address (loopback, free-running, nothing
+        // sent), whose `c=` line has no time to live.
+        let mut config = SendConfig::new("sdp out", 2);
+        config.destination = Some(Ipv4Addr::LOCALHOST);
+        let session = SendSession::open(
+            Ipv4Addr::LOCALHOST,
+            config,
+            None,
+            ClockModel::fixed(local_now_ns(), net::system_tai_ns()),
+        )
+        .unwrap();
+        let description = session.description();
+        assert!(
+            description.contains("c=IN IP4 127.0.0.1\r\n"),
+            "{description}"
+        );
+        let dir = test_dir("sdp-out");
+        let path = dir.join("stream.sdp");
+        write_description(&path, description).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), description);
+        let mut read = Sdp::parse(&std::fs::read_to_string(&path).unwrap())
+            .unwrap()
+            .streams()
+            .remove(0);
+        // No time to live written, so none read: the rest is the stream.
+        read.ttl = session.stream().ttl;
+        assert_eq!(&read, session.stream());
+        assert_eq!(read.destination, Ipv4Addr::LOCALHOST);
+        // Again over it for a new version: replaced whole.
+        let newer = description.replace("s=sdp out", "s=sdp out 2");
+        write_description(&path, &newer).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A directory of its own for a test, under the system's temporary
+    /// directory.
+    fn test_dir(what: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("paradiso-{what}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The file is replaced by a rename, never written in place: a reader
+    /// reading it over and over while it is rewritten with a long text and
+    /// a short one in turn sees one or the other whole, every time. The
+    /// file is 0644, and no temporary file is left.
+    #[test]
+    fn a_reader_never_sees_part_of_the_description() {
+        let dir = test_dir("sdp-atomic");
+        let path = dir.join("stream.sdp");
+        let long = "v=0\r\n".repeat(4000);
+        let short = "v=0\r\ns=short\r\n".to_string();
+        write_description(&path, &short).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader = {
+            let (path, stop) = (path.clone(), stop.clone());
+            let (long, short) = (long.clone(), short.clone());
+            std::thread::spawn(move || {
+                let mut reads = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    assert!(
+                        text == long || text == short,
+                        "a partial description: {} bytes",
+                        text.len()
+                    );
+                    reads += 1;
+                }
+                reads
+            })
+        };
+        for n in 0..300 {
+            write_description(&path, if n % 2 == 0 { &long } else { &short }).unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        let reads = reader.join().expect("no partial description read");
+        assert!(reads > 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o644);
+        }
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["stream.sdp"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A symbolic link planted at the temporary file's name is neither
+    /// followed nor removed: its target is untouched, another name is
+    /// used, and the description is written.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_planted_at_the_temporary_name_is_not_followed() {
+        let dir = test_dir("sdp-link");
+        let path = dir.join("stream.sdp");
+        let target = dir.join("precious");
+        std::fs::write(&target, "keep me").unwrap();
+        let planted = dir.join(format!(".stream.sdp.{:016x}.tmp", 7));
+        std::os::unix::fs::symlink(&target, &planted).unwrap();
+        let mut suffixes = [7u64, 8].into_iter();
+        write_description_file(&path, "v=0\r\n", || suffixes.next().unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep me");
+        assert!(std::fs::symlink_metadata(&planted)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "v=0\r\n");
+        assert!(!std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        // Every name taken: refused after the tries, the target untouched.
+        let mut same = || 7u64;
+        let error = write_description_file(&path, "v=1\r\n", &mut same).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep me");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "v=0\r\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The sending thread's writer: texts offered faster than they are
+    /// written leave the newest in the file once it finishes; nothing
+    /// offered, nothing written.
+    #[test]
+    fn the_description_writer_writes_the_newest_text() {
+        let dir = test_dir("sdp-writer");
+        let path = dir.join("stream.sdp");
+        let mut writer = DescriptionWriter::start(path.clone()).unwrap();
+        writer.finish();
+        assert!(!path.exists());
+        let mut writer = DescriptionWriter::start(path.clone()).unwrap();
+        let texts: Vec<String> = (0..1000).map(|n| format!("v=0\r\no=- 1 {n}\r\n")).collect();
+        for text in &texts {
+            writer.offer(text);
+            while writer.owed() {
+                writer.offer(text);
+            }
+        }
+        writer.finish();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), texts[999]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With `--sdp-out -` standard output carries the description only:
+    /// the status lines go to standard error. Otherwise they stay on
+    /// standard output.
+    #[test]
+    fn with_the_description_on_standard_output_the_status_goes_to_standard_error() {
+        assert!(status_to_stderr(Some(Path::new("-"))));
+        assert!(!status_to_stderr(Some(Path::new("stream.sdp"))));
+        assert!(!status_to_stderr(None));
+    }
+
+    #[test]
+    fn stalls_are_counted_in_the_status_line_once_there_are_any() {
+        assert_eq!(stalled_status(0), "");
+        assert_eq!(
+            stalled_status(150),
+            " | 150 packets skipped by stalls of this sender (receivers count them lost)"
+        );
+    }
+
+    #[test]
+    fn the_status_line_shows_each_leg_of_two_and_nothing_for_one() {
+        assert_eq!(legs_status(&[(10, 0, false)]), "");
+        assert_eq!(
+            legs_status(&[(1000, 0, false), (900, 100, true)]),
+            " | legs: primary 1000 sent, 0 failed / secondary 900 sent, 100 failed (away)"
+        );
     }
 
     #[test]
