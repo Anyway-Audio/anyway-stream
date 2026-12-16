@@ -9,6 +9,9 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Changes
 
+- `paradiso`: a Delay_Resp sent by unicast (the reply to a follower that asked
+  by unicast) now has the unicast flag set in its header, as IEEE 1588
+  asks of a unicast message. Replies to the group are as before.
 - `paradiso`: the PTP follower never sends Delay_Req more often than the
   master's Delay_Resp allows, up to 1588's slowest, one every 32 s (log
   5). The interval was held to log -3..3, so a master stating log 4 or 5
