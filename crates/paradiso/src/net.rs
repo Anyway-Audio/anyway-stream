@@ -1124,7 +1124,7 @@ pub fn open_sender(interface: Ipv4Addr, ttl: u32, dscp: u8) -> io::Result<UdpSoc
 }
 
 /// As [`open_sender`], and with it the warning, if any, that the DSCP
-/// marking was refused (see [`dscp_marking_warning`]). The socket sends
+/// marking was refused (see `dscp_marking_warning`). The socket sends
 /// either way.
 pub fn open_sender_reporting(
     interface: Ipv4Addr,
