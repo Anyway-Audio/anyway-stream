@@ -381,14 +381,42 @@ fn machine_uuid() -> Option<[u8; 16]> {
 pub(crate) fn clock_card_address(address: Ipv4Addr) -> Option<[u8; 6]> {
     #[cfg(target_os = "macos")]
     {
-        if link_kind(address) != LinkKind::Wired {
-            let (name, _) = interfaces()
-                .into_iter()
-                .find(|(_, held)| *held == address)?;
-            return Some(address_made_for(&machine_uuid()?, &name));
-        }
+        mac_clock_address(
+            link_kind(address),
+            || hardware_address(address),
+            || {
+                let (name, _) = interfaces()
+                    .into_iter()
+                    .find(|(_, held)| *held == address)?;
+                Some(address_made_for(&machine_uuid()?, &name))
+            },
+        )
     }
+    #[cfg(not(target_os = "macos"))]
     hardware_address(address)
+}
+
+/// The rule of [`clock_card_address`] on macOS, with nothing read from
+/// the system: on a link of kind `link`, which of the card's hardware
+/// address (`card`) and the address made for the interface (`made`) a
+/// clock identity is made from. The card's own only on
+/// [`LinkKind::Wired`], and there nothing else: a wired link whose
+/// address the system does not give has no lasting identity, and does not
+/// take the made one. On every other kind the made one, and the card's is
+/// not so much as read.
+///
+/// Built on every system's tests, though only macOS uses it, so that each
+/// system's CI holds the rule.
+#[cfg(any(target_os = "macos", test))]
+fn mac_clock_address(
+    link: LinkKind,
+    card: impl FnOnce() -> Option<[u8; 6]>,
+    made: impl FnOnce() -> Option<[u8; 6]>,
+) -> Option<[u8; 6]> {
+    match link {
+        LinkKind::Wired => card(),
+        LinkKind::Wireless | LinkKind::Absent | LinkKind::Unknown => made(),
+    }
 }
 
 /// The hardware (MAC) address of the interface that has `address`, when
@@ -398,9 +426,10 @@ pub(crate) fn clock_card_address(address: Ipv4Addr) -> Option<[u8; 6]> {
 /// list of hardware ports (`SCNetworkInterfaceCopyAll`), and is none for
 /// an interface that list does not hold. For Wi-Fi that is the card's
 /// own address, not the private one macOS shows the network: not to be
-/// sent anywhere (a clock identity takes `clock_card_address`).
+/// sent anywhere (a clock identity takes `clock_card_address`), which is
+/// why this is not part of the library's public interface.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub fn hardware_address(address: Ipv4Addr) -> Option<[u8; 6]> {
+pub(crate) fn hardware_address(address: Ipv4Addr) -> Option<[u8; 6]> {
     use std::ffi::CStr;
 
     struct List(*mut libc::ifaddrs);
@@ -471,7 +500,7 @@ pub fn hardware_address(address: Ipv4Addr) -> Option<[u8; 6]> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub fn hardware_address(_address: Ipv4Addr) -> Option<[u8; 6]> {
+pub(crate) fn hardware_address(_address: Ipv4Addr) -> Option<[u8; 6]> {
     None
 }
 
@@ -2310,6 +2339,40 @@ mod tests {
         let mut other_machine = machine;
         other_machine[15] ^= 1;
         assert_ne!(made, address_made_for(&other_machine, "en0"));
+    }
+
+    /// The macOS rule for a clock identity's six bytes, on every system:
+    /// the card's own address on a wired link and nowhere else, and a
+    /// wired link with no address found has none (not the made one).
+    #[test]
+    fn a_clock_identity_takes_the_cards_address_only_on_a_wired_link() {
+        const CARD: [u8; 6] = [0x00, 0x00, 0x5e, 0x00, 0x53, 0x01];
+        const MADE: [u8; 6] = [0x02, 0x00, 0x5e, 0x00, 0x53, 0x02];
+        let unread = || -> Option<[u8; 6]> { panic!("read, and must not be") };
+
+        assert_eq!(
+            mac_clock_address(LinkKind::Wired, || Some(CARD), unread),
+            Some(CARD)
+        );
+        assert_eq!(mac_clock_address(LinkKind::Wired, || None, unread), None);
+        assert_eq!(
+            mac_clock_address(LinkKind::Wired, || None, || Some(MADE)),
+            None,
+            "a wired link with no address found must not take the made one"
+        );
+        for link in [LinkKind::Wireless, LinkKind::Absent, LinkKind::Unknown] {
+            assert_eq!(
+                mac_clock_address(link, unread, || Some(MADE)),
+                Some(MADE),
+                "{link:?}"
+            );
+            assert_eq!(mac_clock_address(link, unread, || None), None, "{link:?}");
+            assert_eq!(
+                mac_clock_address(link, || Some(CARD), || None),
+                None,
+                "{link:?}: the card's address must not stand in"
+            );
+        }
     }
 
     /// The defect of 2026-12-15: on macOS `getifaddrs` gave a placeholder

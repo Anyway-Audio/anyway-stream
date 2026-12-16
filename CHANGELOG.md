@@ -9,6 +9,12 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Changes
 
+- `paradiso`: **Breaking.** `net::hardware_address` is no longer public.
+  Since 0.1.0-beta.1 it returns a Mac's real Wi-Fi hardware address, the
+  one macOS keeps from each network, and nothing outside the library
+  called it. A PTP clock identity is made as before, and the rule for it
+  on macOS (the card's address on a wired link only; a wired link with
+  no address found gets none) is now tested on every system.
 - `paradiso`: the PTP follower never sends Delay_Req more often than the
   master's Delay_Resp allows, up to 1588's slowest, one every 32 s (log
   5). The interval was held to log -3..3, so a master stating log 4 or 5
