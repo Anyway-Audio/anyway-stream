@@ -593,7 +593,8 @@ fn a_serving_clock_told_it_slept_stops_listens_and_serves_on() {
 
 #[test]
 #[ignore = "two processes serving PTP on loopback; set PARADISO_PTP_TESTS=1 and pass --ignored"]
-fn an_st_2059_2_follower_locks_in_domain_127_and_loses_the_master_after_3_announce_intervals() {
+fn an_st_2059_2_follower_locks_in_domain_127_and_loses_the_master_after_3_to_4_announce_intervals()
+{
     if !enabled() {
         return;
     }
@@ -650,14 +651,15 @@ fn an_st_2059_2_follower_locks_in_domain_127_and_loses_the_master_after_3_announ
          {after_kill:.3} s after the server was killed"
     );
     // The server announced every 1 s (log 0), so its last Announce came at
-    // most 1 s before the kill and the loss is due 3 s after it: from 2 to
-    // 3 s after the kill. The AES67 follower holds a master at least 6 s
-    // (5 s after the kill at the soonest). Bounds widened for a loaded
-    // machine: an Announce of the server's sent late brings the loss
-    // earlier, a poll of the follower's run late brings it later.
+    // most 1 s before the kill, and the loss is due 3 to 4 s after it
+    // (three intervals and a random part of up to one): from 2 to 4 s
+    // after the kill. The AES67 follower holds a master at least 6 s (5 s
+    // after the kill at the soonest). Bounds widened for a loaded machine:
+    // an Announce of the server's sent late brings the loss earlier, a
+    // poll of the follower's run late brings it later.
     assert!(
-        (1.5..4.5).contains(&after_kill),
-        "lost {after_kill:.3} s after the kill; expected 2 to 3 s"
+        (1.5..4.9).contains(&after_kill),
+        "lost {after_kill:.3} s after the kill; expected 2 to 4 s"
     );
     // Following only: nothing served after, whatever is heard.
     std::thread::sleep(Duration::from_secs(1));

@@ -779,8 +779,9 @@ Under an SMPTE ST 2059-2 grandmaster, `--ptp-profile st2059-2` (for
 `ptp`, `receive` and `send`; the default is `aes67`) follows by that
 profile: domain 127 unless `--domain` says otherwise (0 to 127 only), a
 master qualified by two Announces within four of its intervals before it
-is followed, and dropped three of its stated Announce intervals after its
-last Announce (log -3 to +1 taken as stated, no 6 s floor). It only
+is followed, and dropped three to four of its stated Announce intervals
+after its last Announce (three, and a random part of up to one, as IEEE
+1588-2019 9.2.6.12 asks; log -3 to +1 taken as stated, no 6 s floor). It only
 follows: `--grandmaster` is refused, and it never serves when alone.
 Delay_Req goes, on average, no faster than the master allows and at most
 8 a second, as under AES67. Its limits: tried only in simulation and on loopback

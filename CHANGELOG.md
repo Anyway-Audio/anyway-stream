@@ -48,8 +48,9 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   unless given (`--domain` becomes optional; its default stays 0 under
   AES67), 0 to 127 only; a master is dropped three of the announce
   intervals it states after its last Announce (log -3 to +1 as stated,
-  no 6 s floor), the random extra of up to one interval in IEEE 1588-2019
-  9.2.6.12 not added; the first master is followed only once it has
+  no 6 s floor), plus the random part of up to one interval of IEEE
+  1588-2019 9.2.6.12 (AES67 keeps its fixed four intervals and 6 s
+  floor); the first master is followed only once it has
   qualified (two Announces within four of its intervals, no 4 s floor).
   It follows only: `PtpService::start_with` refuses to serve under it,
   or a domain over 127, with `InvalidInput`, and the command refuses

@@ -141,7 +141,8 @@ pub enum PtpProfile {
     /// SMPTE ST 2059-2:2021, as a follower only (slaveOnly; 6.5.2): domain
     /// 127 by default and 0 to 127 accepted; a master is dropped three of
     /// the announce intervals it states (log -3 to +1 honoured as stated)
-    /// after its last Announce, with no floor; a master is followed only
+    /// after its last Announce, and a random part of up to one interval
+    /// more (IEEE 1588-2019 9.2.6.12), with no floor; a master is followed only
     /// once qualified (two Announces within four of its intervals, IEEE
     /// 1588-2019 9.3.2.5), the first one too. Serving under it is not
     /// offered: [`crate::ptp_service::PtpService::start_with`] refuses it.
@@ -568,11 +569,9 @@ impl Gaps {
     /// The receipt time-out for a clock stating `stated_log`. AES67: four
     /// of its intervals (see [`announce_interval_ns`]) and at least 6 s,
     /// so as in 0.1.0-alpha.4 while no gap is measured; a measured gap can
-    /// only lengthen it. ST 2059-2: three of its intervals, no floor.
-    ///
-    /// IEEE 1588-2019 9.2.6.12 adds a random part of up to one interval to
-    /// the time-out; it is not added here. It keeps clocks that would take
-    /// over as master from doing so together; a follower never does.
+    /// only lengthen it. ST 2059-2: three of its intervals, no floor; the
+    /// master followed is given a random part of up to one interval more
+    /// (IEEE 1588-2019 9.2.6.12, [`Follower::receipt_extra_ns`]).
     fn timeout_ns(&self, profile: PtpProfile, stated_log: i8) -> i64 {
         let interval = announce_interval_ns(profile, stated_log, self.largest());
         match profile {
@@ -704,6 +703,9 @@ struct Master {
     announce: Announce,
     last_seen_ns: i64,
     timeout_ns: i64,
+    /// The random part of the receipt time-out drawn at its last
+    /// Announce (see [`Follower::receipt_extra_ns`]); 0 under AES67.
+    receipt_extra_ns: i64,
     gaps: Gaps,
     /// Its Syncs: when the last was measured (or, before the first, when
     /// it was followed), the gaps between them, and the log interval its
@@ -903,6 +905,9 @@ pub struct Follower {
     delay_interval_ns: i64,
     /// State of the generator for the waits between Delay_Reqs.
     delay_req_rng: u64,
+    /// State of the generator for the random part of the Announce receipt
+    /// time-out.
+    receipt_rng: u64,
     sync_count: u64,
     /// When (local time) the lock was last claimed: [`LOCK_AGREEING`] of
     /// the last [`LOCK_SAMPLES`] measurements agreeing; `None` while not,
@@ -967,6 +972,7 @@ impl Follower {
             next_delay_req_ns: 0,
             delay_interval_ns: DELAY_REQ_START_NS,
             delay_req_rng: seed_from(&identity),
+            receipt_rng: seed_from(&identity) ^ 0x5bd1_e995_7f4a_7c15,
             sync_count: 0,
             agreed_at: None,
             ever_agreed: false,
@@ -1256,6 +1262,12 @@ impl Follower {
                 .gaps
                 .push(now_ns.saturating_sub(candidate.last_seen_ns));
             candidate.timeout_ns = candidate.gaps.timeout_ns(self.profile, header.log_interval);
+            let gaps = candidate.gaps.clone();
+            let extra = self.receipt_extra_ns(header.log_interval, &gaps);
+            let Some((candidate, _)) = self.candidate.as_mut() else {
+                return;
+            };
+            candidate.receipt_extra_ns = extra;
             candidate.announce = announce;
             candidate.last_seen_ns = now_ns;
             candidate.sync.announced(now_ns);
@@ -1293,11 +1305,13 @@ impl Follower {
             let record = self.foreign.iter().find(|f| f.port == header.source);
             let gaps = record.map(|f| f.gaps.clone()).unwrap_or_default();
             let timeout_ns = gaps.timeout_ns(self.profile, header.log_interval);
+            let receipt_extra_ns = self.receipt_extra_ns(header.log_interval, &gaps);
             let next = Master {
                 port: header.source,
                 announce,
                 last_seen_ns: now_ns,
                 timeout_ns,
+                receipt_extra_ns,
                 gaps,
                 sync: SyncWatch::new(now_ns),
             };
@@ -1325,6 +1339,12 @@ impl Follower {
         };
         master.gaps.push(now_ns.saturating_sub(master.last_seen_ns));
         master.timeout_ns = master.gaps.timeout_ns(self.profile, header.log_interval);
+        let gaps = master.gaps.clone();
+        let extra = self.receipt_extra_ns(header.log_interval, &gaps);
+        let Some(master) = self.master.as_mut() else {
+            return;
+        };
+        master.receipt_extra_ns = extra;
         master.announce = announce;
         master.last_seen_ns = now_ns;
         master.sync.announced(now_ns);
@@ -1765,7 +1785,7 @@ impl Follower {
         if self
             .candidate
             .as_ref()
-            .is_some_and(|(c, _)| now_local_ns - c.last_seen_ns > c.timeout_ns)
+            .is_some_and(|(c, _)| now_local_ns - c.last_seen_ns > c.timeout_ns + c.receipt_extra_ns)
         {
             self.candidate = None;
         }
@@ -1785,7 +1805,7 @@ impl Follower {
         if self
             .master
             .as_ref()
-            .is_some_and(|m| now_local_ns - m.last_seen_ns > m.timeout_ns)
+            .is_some_and(|m| now_local_ns - m.last_seen_ns > m.timeout_ns + m.receipt_extra_ns)
         {
             let dropped = self.master.take().expect("checked above");
             self.lost = Some(dropped.announce.grandmaster);
@@ -1887,6 +1907,33 @@ impl Follower {
         ((x as u128 * span) >> 64) as i64
     }
 
+    /// The random part of the Announce receipt time-out, drawn afresh each
+    /// time the time-out restarts (IEEE 1588-2019 9.2.6.12: uniform from 0
+    /// to one announce interval). Under ST 2059-2 only: the AES67 follower
+    /// keeps its fixed four intervals and 6 s floor, whose figures the
+    /// bench and its tests rely on, and already waits longer than the
+    /// standard's three to four intervals.
+    fn receipt_extra_ns(&mut self, stated_log: i8, gaps: &Gaps) -> i64 {
+        if self.profile != PtpProfile::St2059_2 {
+            return 0;
+        }
+        let interval = announce_interval_ns(self.profile, stated_log, gaps.largest());
+        self.receipt_rng = self.receipt_rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut x = self.receipt_rng;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        // 0 to just under one interval.
+        ((x as u128 * interval.max(0) as u128) >> 64) as i64
+    }
+
+    /// Sets the generator for the random part of the receipt time-out, so
+    /// that a test sees the same draws each run.
+    #[cfg(test)]
+    fn seed_receipt_extra(&mut self, seed: u64) {
+        self.receipt_rng = seed;
+    }
+
     /// Sets the generator for the waits between Delay_Reqs, so that a test
     /// sees the same ones each run.
     #[cfg(test)]
@@ -1921,15 +1968,18 @@ impl Follower {
                 f.last_ns(),
                 f.gaps.timeout_ns(self.profile, f.stated_log),
                 f.gaps.clone(),
+                f.stated_log,
             )
         });
-        if let Some((port, announce, last_seen_ns, timeout_ns, gaps)) = best {
+        if let Some((port, announce, last_seen_ns, timeout_ns, gaps, stated_log)) = best {
             self.foreign.retain(|f| f.port != port);
+            let receipt_extra_ns = self.receipt_extra_ns(stated_log, &gaps);
             self.master = Some(Master {
                 port,
                 announce,
                 last_seen_ns,
                 timeout_ns,
+                receipt_extra_ns,
                 gaps,
                 sync: SyncWatch::new(now_ns),
             });
@@ -4896,58 +4946,86 @@ pub(crate) mod tests {
             }
         }
 
-        /// A follower under `profile` in domain 127 hears port 1 announce
-        /// `count` times, every interval it states (`log`), then nothing:
-        /// when (after the last Announce) the master is lost, to the
-        /// nanosecond, polled at each nanosecond boundary that matters.
-        fn lost_after(profile: PtpProfile, log: i8, count: u16) -> i64 {
+        /// A follower under `profile` in domain 127 that has heard port 1
+        /// announce `count` times, every interval it states (`log`), from
+        /// 0 on; its draws of the receipt time-out's random part start
+        /// from `seed` when given. Gives it and the last Announce's time.
+        fn heard(profile: PtpProfile, log: i8, count: u16, seed: Option<u64>) -> (Follower, i64) {
             let mut follower = Follower::with_profile(127, port(99), profile);
+            if let Some(seed) = seed {
+                follower.seed_receipt_extra(seed);
+            }
             let step = interval_ns(log);
-            let mut now = 0;
             for n in 0..count {
-                now = i64::from(n) * step;
-                follower.handle_message(&announce_in(127, 1, log, n), now);
+                follower.handle_message(&announce_in(127, 1, log, n), i64::from(n) * step);
             }
             assert_eq!(follower.status().master, Some(port(1)), "{profile:?} {log}");
-            let last = now;
-            // Search for the first instant it is gone: polls in order, as
-            // the service does every 2 ms, but at 1 ms and then exactly.
-            let mut t = last;
-            while follower.status().master.is_some() {
-                t += 1_000_000;
-                follower.poll_delay_req(t);
-                assert!(t - last < 100 * S, "never lost");
-            }
-            let found = t - last;
-            // Exactly: it is kept at the time-out itself and lost 1 ns on.
-            let mut again = Follower::with_profile(127, port(99), profile);
-            for n in 0..count {
-                again.handle_message(&announce_in(127, 1, log, n), i64::from(n) * step);
-            }
-            let timeout = found - 1_000_000;
-            let mut probe = timeout;
-            loop {
-                again.poll_delay_req(last + probe + 1);
-                if again.status().master.is_none() {
-                    break;
+            (follower, i64::from(count - 1) * step)
+        }
+
+        /// How long after its last Announce the master is kept, to the
+        /// nanosecond: lost at that time plus 1 ns, kept at that time.
+        /// Polling changes nothing before the loss, so each probe is a
+        /// follower heard afresh.
+        fn lost_after_seeded(profile: PtpProfile, log: i8, count: u16, seed: Option<u64>) -> i64 {
+            let kept_at = |after: i64| {
+                let (mut follower, last) = heard(profile, log, count, seed);
+                follower.poll_delay_req(last + after);
+                follower.status().master.is_some()
+            };
+            let (mut kept, mut lost) = (0i64, 100 * S);
+            assert!(!kept_at(lost), "never lost");
+            while lost - kept > 1 {
+                let middle = kept + (lost - kept) / 2;
+                if kept_at(middle) {
+                    kept = middle;
+                } else {
+                    lost = middle;
                 }
-                probe += 1;
-                assert!(probe <= found, "lost between polls");
             }
-            assert_eq!(again.take_lost(), Some(port(1).clock));
-            probe
+            let (mut follower, last) = heard(profile, log, count, seed);
+            follower.poll_delay_req(last + lost);
+            assert_eq!(follower.take_lost(), Some(port(1).clock));
+            kept
+        }
+
+        fn lost_after(profile: PtpProfile, log: i8, count: u16) -> i64 {
+            lost_after_seeded(profile, log, count, None)
         }
 
         #[test]
-        fn a_master_is_lost_three_stated_intervals_after_its_last_announce() {
+        fn a_master_is_lost_three_to_four_stated_intervals_after_its_last_announce() {
+            // 1588-2019 9.2.6.12: three intervals (ST 2059-2 6.5.2) plus a
+            // random part from 0 to one interval.
             for log in -3..=1i8 {
-                let expected = 3 * interval_ns(log);
-                assert_eq!(
-                    lost_after(PtpProfile::St2059_2, log, 4),
-                    expected,
-                    "log {log}"
-                );
+                let interval = interval_ns(log);
+                for seed in 0..8 {
+                    let kept = lost_after_seeded(PtpProfile::St2059_2, log, 4, Some(seed));
+                    assert!(
+                        (3 * interval..4 * interval).contains(&kept),
+                        "log {log} seed {seed}: {kept}"
+                    );
+                }
+                let kept = lost_after(PtpProfile::St2059_2, log, 4);
+                assert!((3 * interval..4 * interval).contains(&kept), "log {log}");
             }
+        }
+
+        #[test]
+        fn the_random_part_of_the_time_out_is_spread_and_repeatable() {
+            let kept: Vec<i64> = (0..16)
+                .map(|seed| lost_after_seeded(PtpProfile::St2059_2, 0, 4, Some(seed)))
+                .collect();
+            let (low, high) = (*kept.iter().min().unwrap(), *kept.iter().max().unwrap());
+            assert!(high - low > S / 2, "{kept:?}");
+            // The same seed, the same time.
+            assert_eq!(
+                lost_after_seeded(PtpProfile::St2059_2, 0, 4, Some(5)),
+                kept[5]
+            );
+            // Drawn afresh at each Announce: one more Announce, another draw.
+            let one_more = lost_after_seeded(PtpProfile::St2059_2, 0, 5, Some(5));
+            assert!((3 * S..4 * S).contains(&one_more));
         }
 
         #[test]
@@ -5014,7 +5092,8 @@ pub(crate) mod tests {
         #[test]
         fn an_interval_stated_outside_the_profile_is_held_to_it_and_lengthened_by_gaps() {
             // Stated log 3 (8 s), outside -3..+1: held to 2 s, but its gaps
-            // (8 s) are measured, so it is kept three of them, 24 s.
+            // (8 s) are measured, so it is kept three of them, 24 s, and
+            // lost within one more (the random part).
             let mut follower = Follower::with_profile(127, port(99), PtpProfile::St2059_2);
             for n in 0..4u16 {
                 follower.handle_message(&announce_in(127, 1, 3, n), i64::from(n) * 8 * S);
@@ -5022,7 +5101,7 @@ pub(crate) mod tests {
             let last = 24 * S;
             follower.poll_delay_req(last + 24 * S);
             assert_eq!(follower.status().master, Some(port(1)));
-            follower.poll_delay_req(last + 24 * S + 1);
+            follower.poll_delay_req(last + 32 * S);
             assert_eq!(follower.status().state, LockState::NoMaster);
             // Stated 0x7F (not a value at all): held to +1, 2 s.
             assert_eq!(

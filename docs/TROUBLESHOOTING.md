@@ -127,11 +127,21 @@ AES67's 1 to 16 s). A SMPTE ST 2059-2 master announcing 4 times a
 second is therefore taken as lost 6 s after its last Announce (measured
 against ptp4l on 2026-12-15: 6.04 s). With `--ptp-profile st2059-2` a
 master is taken as lost three of the announce intervals it states after
-its last Announce, as ST 2059-2 asks (375 ms at 8 a second, 3 s at one a
-second, 6 s at one every 2 s), with no 6 s floor; an interval stated
-outside the profile's 125 ms to 2 s is held to that range and lengthened
-by the gaps seen. That is tested in simulation and on loopback against
-this program's own clock only. The lock is also withdrawn when more than half of
+its last Announce, as ST 2059-2 asks, and a random part of up to one
+interval more (IEEE 1588-2019 9.2.6.12): 375 to 500 ms at 8 a second, 3
+to 4 s at one a second, 6 to 8 s at one every 2 s, with no 6 s floor; an
+interval stated outside the profile's 125 ms to 2 s is held to that range
+and lengthened by the gaps seen. That is tested in simulation and on
+loopback against this program's own clock only.
+
+A master that states a shorter Announce interval than it keeps is not
+followed at all under `--ptp-profile st2059-2`: it qualifies only with two
+Announces within four of the intervals it states (500 ms at 8 a second),
+so one stating 8 a second and announcing less often than every 500 ms
+never qualifies, and `PTP no master` stays. The AES67 profile waits at
+least 4 s and learns the gaps it sees, so it follows such a master. Set
+the master's Announce interval to what it sends, or follow it under
+`--ptp-profile aes67`. The lock is also withdrawn when more than half of
 the Syncs in two windows of eight in a row lie beyond the bound it was
 claimed with (1 ms on a wired link). Check cabling
 and the switch. Over Wi-Fi the lock is not dependable at all; see
