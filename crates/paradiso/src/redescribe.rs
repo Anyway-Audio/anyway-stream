@@ -405,12 +405,12 @@ mod tests {
             vec![Ipv4Addr::new(198, 51, 100, 2)]
         ));
         assert_eq!(taken.try_recv(), Ok((None, first)));
+        assert!(taken.try_recv().is_err(), "one at most is kept");
         assert!(offer_sources(
             &to,
             None,
             vec![Ipv4Addr::new(198, 51, 100, 2)]
         ));
-        assert!(taken.try_recv().is_err(), "one at most is kept");
     }
 
     #[test]
