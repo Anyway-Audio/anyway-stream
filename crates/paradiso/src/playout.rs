@@ -528,6 +528,13 @@ const SPARE_MS: u32 = 5;
 /// not the network.
 const HOLD_MS: u32 = 500;
 
+/// `ms` milliseconds in frames at `sample_rate`, to the nearest frame: a
+/// whole time at any rate, 44.1 kHz's included (whose millisecond is not
+/// a whole number of frames).
+fn ms_frames(ms: u32, sample_rate: u32) -> u32 {
+    ((u64::from(ms) * u64::from(sample_rate) + 500) / 1000) as u32
+}
+
 /// The link offset: how far behind the network clock audio leaves the
 /// sound card, in stream frames.
 ///
@@ -603,7 +610,7 @@ impl LinkOffset {
     pub fn told(sample_rate: u32, network_frames: u32) -> Self {
         LinkOffset {
             told: true,
-            ceiling: MAX_TOLD_OFFSET_MS * (sample_rate / 1000),
+            ceiling: ms_frames(MAX_TOLD_OFFSET_MS, sample_rate),
             ..Self::automatic(sample_rate, network_frames)
         }
     }
@@ -614,22 +621,22 @@ impl LinkOffset {
     }
 
     fn new(sample_rate: u32, frames: u32, network: Option<u32>) -> Self {
-        let per_ms = sample_rate / 1000;
+        let ms = |ms: u32| ms_frames(ms, sample_rate);
         LinkOffset {
             frames,
             network,
-            settle_left: SETTLE_MS * per_ms,
+            settle_left: ms(SETTLE_MS),
             settle_need: 0,
-            headroom: HEADROOM_MS * per_ms,
-            ceiling: MAX_OFFSET_MS * per_ms,
+            headroom: ms(HEADROOM_MS),
+            ceiling: ms(MAX_OFFSET_MS),
             raises: 0,
             late: Late::default(),
-            late_window: LATE_MS * per_ms,
-            spare: SPARE_MS * per_ms,
+            late_window: ms(LATE_MS),
+            spare: ms(SPARE_MS),
             told: false,
             hold_left: 0,
             last_late_raise: None,
-            hold_window: HOLD_MS * per_ms,
+            hold_window: ms(HOLD_MS),
             beyond_ceiling: 0,
             beyond_streak: 0,
         }
@@ -890,6 +897,34 @@ mod tests {
         }
         assert!(!fixed.cover_network(5000));
         assert_eq!(fixed.frames(), 1920);
+    }
+
+    /// The offset's times are times at every rate: 250 ms is 11,025
+    /// frames at 44.1 kHz and 44,100 at 176.4 kHz, not 250 times a whole
+    /// number of frames per millisecond (44 or 176), which falls short.
+    #[test]
+    fn the_offset_limits_are_whole_times_at_rates_of_the_44_1_khz_family() {
+        for (rate, ceiling, told_ceiling) in [
+            (44_100, 11_025, 22_050),
+            (88_200, 22_050, 44_100),
+            (176_400, 44_100, 88_200),
+            (48_000, 12_000, 24_000),
+            (96_000, 24_000, 48_000),
+        ] {
+            let mut offset = LinkOffset::automatic(rate, 0);
+            // Settling lasts 200 ms of the stream's frames, to the frame.
+            let settle = rate / 5;
+            for _ in 0..settle - 1 {
+                assert_eq!(offset.before_block(10, 1), OffsetStep::Settling, "{rate}");
+            }
+            assert_ne!(offset.before_block(10, 1), OffsetStep::Settling, "{rate}");
+            assert!(offset.cover_network(10 * rate));
+            assert_eq!(offset.frames(), ceiling, "{rate} Hz");
+            let mut told = LinkOffset::told(rate, 0);
+            assert_ne!(told.before_block(10, settle), OffsetStep::Settling);
+            assert!(told.cover_network(10 * rate));
+            assert_eq!(told.frames(), told_ceiling, "{rate} Hz, told");
+        }
     }
 
     #[test]

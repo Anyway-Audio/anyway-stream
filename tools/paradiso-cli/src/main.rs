@@ -34,8 +34,9 @@ use paradiso::net::{self, local_now_ns, LinkKind};
 use paradiso::ordinary_clock::{ClockStatus, NotServing, PtpEvent, Role};
 use paradiso::playout::LinkOffset;
 use paradiso::proto::dns;
+use paradiso::proto::pcm::Encoding;
 use paradiso::proto::ptp::ClockIdentity;
-use paradiso::proto::sdp::{RefClock, Sdp, StreamInfo};
+use paradiso::proto::sdp::{LeftOut, Limit, RefClock, Sdp, StreamInfo};
 use paradiso::proto::text::shown;
 use paradiso::ptp_service::{PtpConfig, PtpOptions, PtpService};
 use paradiso::receive_session::{
@@ -184,7 +185,7 @@ enum Command {
         #[arg(long, value_name = "MS", default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..=20))]
         card_cycle_ms: u32,
     },
-    /// Send a test tone as an announced stream (L24, 48 kHz, 1 ms packets)
+    /// Send a test tone as an announced stream (by default L24, 48 kHz, 1 ms packets)
     Send {
         /// Announced stream name
         #[arg(long, default_value = "Paradiso tone")]
@@ -196,6 +197,17 @@ enum Command {
         port: u16,
         #[arg(long, default_value_t = 2)]
         channels: u16,
+        /// Sample rate in Hz: 44100, 48000, 88200, 96000, 176400 or 192000.
+        /// Other than 48000 tested on loopback only, not against hardware
+        #[arg(long, default_value_t = 48_000)]
+        rate: u32,
+        /// Sample encoding: L16 or L24
+        #[arg(long, default_value = "L24", value_parser = ["L16", "L24", "l16", "l24"])]
+        encoding: String,
+        /// Packet time as AES67 names it, in µs: 125, 250, 333, 1000 or
+        /// 4000 (at 44.1 kHz, 1000 is 48 frames, about 1.088 ms)
+        #[arg(long, value_name = "US", default_value_t = 1000)]
+        packet_time: u32,
         /// Tone frequency in Hz
         #[arg(long, default_value_t = 1000.0)]
         tone: f64,
@@ -431,6 +443,9 @@ fn run(cli: Cli) -> Result<()> {
             dest,
             port,
             channels,
+            rate,
+            encoding,
+            packet_time,
             tone,
             level,
             free_run,
@@ -441,6 +456,8 @@ fn run(cli: Cli) -> Result<()> {
             card_cycle_ms,
             seconds,
         } => {
+            let tone_only = card.is_none() && !input && input_device.is_none();
+            let format = send_format(rate, &encoding, packet_time, channels, tone_only)?;
             let source = if let Some(name) = card {
                 Source::Card {
                     name,
@@ -458,7 +475,7 @@ fn run(cli: Cli) -> Result<()> {
                 }
             };
             send(
-                interface, options, name, dest, port, channels, source, free_run, seconds,
+                interface, options, name, dest, port, channels, format, source, free_run, seconds,
             )
         }
         #[cfg(target_os = "macos")]
@@ -725,7 +742,7 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
     );
     if browser.left_out() > 0 {
         eprintln!(
-            "{} stream(s) left out: over the limit (marked !), not offered.",
+            "{} stream(s) left out (marked !): over a limit, protected (SRTP) or in a profile it cannot read, not offered.",
             browser.left_out()
         );
     }
@@ -799,6 +816,33 @@ fn discovery_line(event: &StreamEvent) -> String {
     }
 }
 
+/// Why a stream left out is not received: what was said of it, and for a
+/// protected one that it is refused, not played.
+fn left_out_refusal(left_out: &LeftOut) -> String {
+    match left_out.limit {
+        Limit::Protected => format!(
+            "the stream {left_out}; refusing to receive it: its audio is encrypted and would \
+             play as noise"
+        ),
+        Limit::Profile => format!("the stream {left_out}; refusing to receive it"),
+        _ => format!("the stream {left_out}"),
+    }
+}
+
+/// The first stream a description (an `--sdp` file, an RTSP answer) offers
+/// to be received. One that is protected or over a limit is refused, with
+/// the reason, rather than said to hold no stream.
+fn description_stream(sdp: &str) -> Result<StreamInfo> {
+    let sdp = Sdp::parse(sdp)?;
+    if let Some(stream) = sdp.streams().into_iter().next() {
+        return Ok(stream);
+    }
+    match sdp.left_out().first() {
+        Some(left_out) => Err(left_out_refusal(left_out).into()),
+        None => Err("the description holds no L16 or L24 audio stream".into()),
+    }
+}
+
 fn find_stream(
     interface: Ipv4Addr,
     text: &str,
@@ -822,7 +866,7 @@ fn find_stream(
         }
     }
     if let Some(left_out) = browser.left_out_named(text) {
-        return Err(format!("the stream {left_out}").into());
+        return Err(left_out_refusal(left_out).into());
     }
     let heard: Vec<String> = browser
         .heard()
@@ -1313,26 +1357,35 @@ fn receive(
     hold_delay: bool,
     card: Option<(String, u32)>,
 ) -> Result<()> {
-    let first_stream = |sdp: &str| -> Result<StreamInfo> {
-        Ok(Sdp::parse(sdp)?
-            .streams()
-            .into_iter()
-            .next()
-            .ok_or("the description holds no L16 or L24 audio stream")?)
+    // The first stream (a description that offers none readable is refused
+    // with the reason), and the sources its include-mode source filter
+    // allows (none for a stream without one, with an exclude filter, or
+    // naming a source by host name: those are received from any source).
+    let first_stream = |sdp: &str| -> Result<(StreamInfo, Vec<Ipv4Addr>)> {
+        let stream = description_stream(sdp)?;
+        let sources = Sdp::parse(sdp)?
+            .include_sources(stream.destination)
+            .unwrap_or_default();
+        Ok((stream, sources))
     };
     // Where its description came from is where it is read again, should
-    // the sender restart on a new media clock offset.
-    let (stream, described) = match source {
-        StreamSource::SdpFile(path) => (
-            first_stream(&std::fs::read_to_string(&path)?)?,
-            DescriptionSource::Fixed,
-        ),
+    // the sender restart on a new media clock offset. A stream found by
+    // name has no description text here, so it is joined for any source.
+    let (stream, described, sources) = match source {
+        StreamSource::SdpFile(path) => {
+            let (stream, sources) = first_stream(&std::fs::read_to_string(&path)?)?;
+            (stream, DescriptionSource::Fixed, sources)
+        }
         StreamSource::Rtsp(url) => {
             let sdp = paradiso::ravenna::describe_url(&url, Duration::from_secs(3))
                 .map_err(|error| format!("could not fetch {url}: {error}"))?;
-            (first_stream(&sdp)?, DescriptionSource::Rtsp { url })
+            let (stream, sources) = first_stream(&sdp)?;
+            (stream, DescriptionSource::Rtsp { url }, sources)
         }
-        StreamSource::Named(name, lookup) => find_stream(interface, &name, &lookup)?,
+        StreamSource::Named(name, lookup) => {
+            let (stream, described) = find_stream(interface, &name, &lookup)?;
+            (stream, described, Vec::new())
+        }
     };
     eprintln!("Receiving {stream}");
 
@@ -1361,7 +1414,7 @@ fn receive(
     let locked = ptp
         .as_ref()
         .is_some_and(|ptp| wait_for_lock(ptp, 15).is_some());
-    let session = ReceiveSession::start_described(
+    let session = ReceiveSession::start_filtered(
         interface,
         &stream,
         ptp.clone(),
@@ -1371,7 +1424,11 @@ fn receive(
             read_behind_frames: link_offset_ms.map(ms_to_frames),
         },
         described,
+        &sources,
     )?;
+    if let Some(warning) = session.source_warning() {
+        eprintln!("receive: {warning}");
+    }
     let stream_timed = session.stream_timed();
     match session.timing() {
         Timing::Ptp => {
@@ -1920,6 +1977,49 @@ enum Feeding {
     Card(CardSource),
 }
 
+/// What `send` sends: rate, encoding, and frames in a packet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SendFormat {
+    rate: u32,
+    encoding: Encoding,
+    frames: u32,
+}
+
+/// The format `--rate`, `--encoding` and `--packet-time` ask for, checked
+/// as the session will check it, or why it is refused. A sound card input
+/// or `--card` is sent at 48 kHz in 1 ms packets only (`tone_only` false).
+fn send_format(
+    rate: u32,
+    encoding: &str,
+    packet_time_us: u32,
+    channels: u16,
+    tone_only: bool,
+) -> std::result::Result<SendFormat, String> {
+    let encoding =
+        Encoding::from_name(encoding).ok_or(format!("{encoding:?} is not L16 or L24"))?;
+    if !send_session::SEND_RATES.contains(&rate) {
+        return Err(format!(
+            "--rate {rate}: the rates sent are 44100, 48000, 88200, 96000, 176400 and 192000"
+        ));
+    }
+    let frames = send_session::frames_for_packet_time(rate, packet_time_us).ok_or(format!(
+        "--packet-time {packet_time_us}: the packet times sent are 125, 250, 333, 1000 and 4000 µs"
+    ))?;
+    if !tone_only && (rate != send_session::SAMPLE_RATE || packet_time_us != 1000) {
+        return Err(format!(
+            "a sound card input or --card is sent at {} Hz in 1 ms packets only; \
+             {rate} Hz at {packet_time_us} µs can be sent as a tone only",
+            send_session::SAMPLE_RATE
+        ));
+    }
+    send_session::check_format(rate, encoding, channels, frames).map_err(|e| e.to_string())?;
+    Ok(SendFormat {
+        rate,
+        encoding,
+        frames,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn send(
     interface: Ipv4Addr,
@@ -1928,11 +2028,12 @@ fn send(
     dest: Option<Ipv4Addr>,
     port: u16,
     channels: u16,
+    format: SendFormat,
     source: Source,
     free_run: bool,
     seconds: Option<u64>,
 ) -> Result<()> {
-    send_session::check_channels(channels)?;
+    send_session::check_format(format.rate, format.encoding, channels, format.frames)?;
 
     // The clock the stream is timed by.
     let ptp = if free_run {
@@ -1953,6 +2054,10 @@ fn send(
     config.destination = dest;
     config.port = port;
     config.domain = options.domain;
+    config.sample_rate = format.rate;
+    config.encoding = format.encoding;
+    config.frames_per_packet = format.frames;
+    let packet_ns = i64::from(format.frames) * 1_000_000_000 / i64::from(format.rate);
     let mut session = SendSession::open(interface, config, ptp.clone(), model)?;
     if let Some(warning) = session.dscp_warning() {
         eprintln!("send: {warning}");
@@ -1966,7 +2071,7 @@ fn send(
         } => Feeding::Tone(Tone::new(
             frequency,
             level_db,
-            SAMPLE_RATE,
+            format.rate,
             channels as usize,
         )),
         Source::Input { device, delay_ms } => {
@@ -2046,7 +2151,7 @@ fn send(
         worst_late = worst_late.max(sent.late_ns);
         late_sum += sent.late_ns;
         late_count += 1;
-        over_quarter += (sent.late_ns > 250_000) as u32;
+        over_quarter += (sent.late_ns > packet_ns / 4) as u32;
         if sent.grandmaster_changed {
             eprintln!("The grandmaster changed. Now sending {}", session.stream());
         }
@@ -2105,10 +2210,11 @@ fn send(
                 Feeding::Tone(_) => String::new(),
             };
             println!(
-                "{clock} | {} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over 0.25 ms | resyncs {resyncs}{}{}{input}{}",
+                "{clock} | {} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over {} ms | resyncs {resyncs}{}{}{input}{}",
                 session.sent(),
                 late_sum as f64 / late_count.max(1) as f64 / 1e6,
                 worst_late as f64 / 1e6,
+                (packet_ns as f64 / 4e3).round() / 1e3,
                 held_status(session.held()),
                 away_status(session.away_packets()),
                 failed_status(refused(failed, session.away_packets()))
@@ -2451,6 +2557,24 @@ mod tests {
             assert!(line.contains(r"Mix\u{1b}[2J\u{9b}31m\u{1b}]52"), "{line}");
         }
         assert!(discovery_line(&events[3]).contains(r"\u{d}\u{a}fake\u{202e}x"));
+
+        // A protected stream is said, and marked, not dropped.
+        let protected = sdp.replace("RTP/AVP", "RTP/SAVP");
+        let left_out = Sdp::parse(&protected).unwrap().left_out().remove(0);
+        let line = discovery_line(&StreamEvent::LeftOut {
+            left_out,
+            from,
+            via: Via::Sap,
+            key: SessionKey::Sap {
+                origin: from,
+                session_id: 1,
+            },
+        });
+        assert!(line.starts_with("! \"Mix\\u{1b}[2J"), "{line}");
+        assert!(
+            line.ends_with("left out: protected (SRTP): this build cannot read it  from 192.0.2.1"),
+            "{line}"
+        );
 
         // A stream over a limit is said, not dropped.
         let big = sdp.replace("L24/48000/2", "L24/384000/64");
@@ -3112,6 +3236,85 @@ mod tests {
     }
 
     #[test]
+    fn send_takes_the_rates_encodings_and_packet_times_it_sends() {
+        let format = |rate, encoding, us, channels| send_format(rate, encoding, us, channels, true);
+        // The default, as before.
+        assert_eq!(
+            format(48_000, "L24", 1000, 2),
+            Ok(SendFormat {
+                rate: 48_000,
+                encoding: Encoding::L24,
+                frames: 48
+            })
+        );
+        assert_eq!(format(44_100, "l16", 1000, 2).unwrap().frames, 48);
+        assert_eq!(format(96_000, "L24", 125, 8).unwrap().frames, 12);
+        assert_eq!(format(48_000, "L24", 125, 64).unwrap().frames, 6);
+        assert_eq!(format(192_000, "L16", 333, 2).unwrap().frames, 64);
+        // Refused, saying why.
+        assert!(format(32_000, "L24", 1000, 2)
+            .unwrap_err()
+            .contains("--rate 32000"));
+        assert!(format(48_000, "L24", 500, 2)
+            .unwrap_err()
+            .contains("--packet-time 500"));
+        assert!(format(48_000, "L32", 1000, 2).unwrap_err().contains("L32"));
+        assert!(format(96_000, "L24", 1000, 8)
+            .unwrap_err()
+            .contains("2304 bytes"));
+        assert!(format(48_000, "L24", 1000, 9)
+            .unwrap_err()
+            .contains("1 to 8"));
+        assert!(format(48_000, "L24", 125, 81)
+            .unwrap_err()
+            .contains("1458 bytes"));
+        // A card or an input: 48 kHz, 1 ms only.
+        assert!(send_format(48_000, "L24", 1000, 2, false).is_ok());
+        let refused = send_format(96_000, "L24", 1000, 2, false).unwrap_err();
+        assert!(refused.contains("1 ms packets only"), "{refused}");
+        assert!(send_format(48_000, "L24", 125, 2, false).is_err());
+        // A rate never sent is said to be so, card or not.
+        let refused = send_format(32_000, "L24", 1000, 2, false).unwrap_err();
+        assert!(refused.contains("--rate 32000"), "{refused}");
+        // The flags parse, and their defaults are the old stream's.
+        let cli = Cli::try_parse_from([
+            "paradiso",
+            "send",
+            "--rate",
+            "96000",
+            "--encoding",
+            "L16",
+            "--packet-time",
+            "250",
+        ])
+        .unwrap();
+        let Command::Send {
+            rate,
+            encoding,
+            packet_time,
+            ..
+        } = cli.command
+        else {
+            panic!("not send");
+        };
+        assert_eq!((rate, encoding.as_str(), packet_time), (96_000, "L16", 250));
+        let Command::Send {
+            rate,
+            encoding,
+            packet_time,
+            ..
+        } = Cli::try_parse_from(["paradiso", "send"]).unwrap().command
+        else {
+            panic!("not send");
+        };
+        assert_eq!(
+            (rate, encoding.as_str(), packet_time),
+            (48_000, "L24", 1000)
+        );
+        assert!(Cli::try_parse_from(["paradiso", "send", "--encoding", "L20"]).is_err());
+    }
+
+    #[test]
     fn the_link_offset_given_to_receive_is_bounded() {
         assert_eq!(link_offset_ms("1500"), Ok(1500.0));
         assert_eq!(link_offset_ms("0"), Ok(0.0));
@@ -3147,5 +3350,67 @@ mod tests {
             }) => assert!(!stream_clock && !hold_delay),
             _ => panic!("not parsed as receive"),
         }
+    }
+
+    const PROTECTED_SDP: &str = "v=0\r\no=- 3 1 IN IP4 127.0.0.1\r\ns=Secret\r\n\
+        c=IN IP4 239.69.0.9/32\r\nt=0 0\r\nm=audio 5004 RTP/SAVP 97\r\n\
+        a=rtpmap:97 L24/48000/2\r\na=ptime:1\r\n";
+
+    #[test]
+    fn a_protected_description_is_refused_with_the_reason() {
+        let said = description_stream(PROTECTED_SDP).unwrap_err().to_string();
+        assert!(said.contains("protected (SRTP)"), "{said}");
+        assert!(said.contains("refusing to receive"), "{said}");
+        let crypto = PROTECTED_SDP.replace("RTP/SAVP", "RTP/AVP")
+            + "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:AAAA\r\n";
+        assert!(description_stream(&crypto)
+            .unwrap_err()
+            .to_string()
+            .contains("protected (SRTP)"));
+        let feedback = PROTECTED_SDP.replace("RTP/SAVP", "RTP/AVPF");
+        let said = description_stream(&feedback).unwrap_err().to_string();
+        assert!(
+            said.contains("\"RTP/AVPF\" is one this build cannot read"),
+            "{said}"
+        );
+        assert!(
+            !said.contains("SRTP") && !said.contains("encrypted"),
+            "{said}"
+        );
+        let plain = PROTECTED_SDP.replace("RTP/SAVP", "RTP/AVP");
+        assert_eq!(description_stream(&plain).unwrap().name, "Secret");
+        let none = "v=0\r\no=- 3 1 IN IP4 127.0.0.1\r\ns=x\r\nt=0 0\r\n";
+        assert!(description_stream(none)
+            .unwrap_err()
+            .to_string()
+            .contains("no L16"));
+    }
+
+    /// `receive --sdp` on a protected description stops before it starts a
+    /// clock, a socket or a sound device (loopback; nothing is opened, and
+    /// it returns at once).
+    #[test]
+    fn receiving_a_protected_description_file_opens_nothing_and_fails() {
+        let dir = std::env::temp_dir().join(format!("paradiso-protected-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("secret.sdp");
+        std::fs::write(&file, PROTECTED_SDP).unwrap();
+        let started = std::time::Instant::now();
+        let result = receive(
+            Ipv4Addr::LOCALHOST,
+            PtpOptions::follow(0),
+            StreamSource::SdpFile(file),
+            None,
+            Some(1),
+            None,
+            Output::None,
+            false,
+            false,
+            None,
+        );
+        std::fs::remove_dir_all(&dir).ok();
+        let said = result.unwrap_err().to_string();
+        assert!(said.contains("protected (SRTP)"), "{said}");
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

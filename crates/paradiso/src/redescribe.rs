@@ -19,7 +19,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use paradiso_proto::sap::{self, SapPacket};
-use paradiso_proto::sdp::{Sdp, StreamInfo};
+use paradiso_proto::sdp::{Limit, Sdp, StreamInfo};
 
 use crate::anchor::SourceKind;
 use crate::link::Membership;
@@ -72,6 +72,68 @@ fn pick(streams: Vec<StreamInfo>, stream: &StreamInfo) -> Result<StreamInfo, Str
         .ok_or_else(|| "the stream is no longer in its session's description".to_string())
 }
 
+/// Why a description read again gave no stream to go on with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Unreadable {
+    /// The stream is now protected (SRTP): what to say of it. The audio is
+    /// noise from here, so the session ends.
+    Protected(String),
+    /// It could not be read, or no longer holds the stream.
+    Failed(String),
+}
+
+/// The stream in a description read again, or why there is none: told
+/// protected when the description now offers it only as a protected
+/// stream (by name or port).
+fn read(sdp: &Sdp, stream: &StreamInfo) -> Result<StreamInfo, Unreadable> {
+    pick(sdp.streams(), stream).map_err(|error| {
+        match sdp.left_out().into_iter().find(|l| {
+            l.limit == Limit::Protected && (l.name == stream.name || l.port == stream.port)
+        }) {
+            Some(left_out) => Unreadable::Protected(left_out.to_string()),
+            None => Unreadable::Failed(error),
+        }
+    })
+}
+
+/// The sources a description read again names, and the address it was
+/// announced from.
+type Offered = (Option<IpAddr>, Vec<Ipv4Addr>);
+
+/// Offers sources to the session without waiting and without keeping
+/// more than one: a session that does not take them (it was not joined
+/// for sources) never makes the queue grow, and one that does takes them
+/// every 50 ms. A later one is dropped while one waits; announcements
+/// repeat, and the one waiting is acted on first.
+fn offer_sources(
+    to: &mpsc::SyncSender<Offered>,
+    from: Option<IpAddr>,
+    sources: Vec<Ipv4Addr>,
+) -> bool {
+    to.try_send((from, sources)).is_ok()
+}
+
+/// The sources the include filter in the description `text` allows for
+/// the group of `stream`, if it has one.
+fn include_sources_in(text: &str, stream: &StreamInfo) -> Option<Vec<Ipv4Addr>> {
+    Sdp::parse(text).ok()?.include_sources(stream.destination)
+}
+
+/// The sources a description read again offers the session, from its
+/// text and what was read of it: those of its include filter, and only
+/// when it gave a stream to go on with. A description that offers the
+/// stream only as protected, or could not be read, offers none, so it
+/// never changes the sources the group is joined for.
+pub(crate) fn sources_offered(
+    text: &str,
+    described: &Result<StreamInfo, Unreadable>,
+) -> Option<Vec<Ipv4Addr>> {
+    described
+        .as_ref()
+        .ok()
+        .and_then(|found| include_sources_in(text, found))
+}
+
 /// What a SAP announcement says of the stream, if it is of its session.
 /// `sent` is the announcement last given; a repeat of it is given only
 /// when `asked`.
@@ -80,7 +142,7 @@ pub(crate) fn from_announcement(
     origin: IpAddr,
     session_id: u64,
     stream: &StreamInfo,
-) -> Option<(String, Result<StreamInfo, String>)> {
+) -> Option<(String, Result<StreamInfo, Unreadable>)> {
     let packet = SapPacket::parse(packet).ok()?;
     if packet.deletion
         || packet.origin != origin
@@ -91,17 +153,20 @@ pub(crate) fn from_announcement(
         return None;
     }
     let sdp = Sdp::parse(packet.payload).ok()?;
-    let streams = sdp.streams();
-    if streams.first()?.session_id != session_id {
+    if sdp.origin.session_id != session_id {
         return None;
     }
-    Some((packet.payload.to_string(), pick(streams, stream)))
+    let found = read(&sdp, stream);
+    if matches!(found, Err(Unreadable::Failed(_))) && sdp.streams().is_empty() {
+        return None;
+    }
+    Some((packet.payload.to_string(), found))
 }
 
 /// A description read again: the address it was announced from (SAP; for
 /// RTSP, asked of the device itself, `None`), and it, or why it could not
 /// be read.
-pub(crate) type Described = (Option<IpAddr>, Result<StreamInfo, String>);
+pub(crate) type Described = (Option<IpAddr>, Result<StreamInfo, Unreadable>);
 
 /// Reads a stream's description again, on a thread of its own. Stops
 /// when dropped; dropping it never waits more than 50 ms (an RTSP request
@@ -110,6 +175,9 @@ pub(crate) struct DescriptionWatch {
     asked: Option<Sender<()>>,
     wanted: Arc<AtomicBool>,
     found: Receiver<Described>,
+    /// The sources an include filter allows, from the descriptions read
+    /// (see [`DescriptionWatch::take_sources`]).
+    sources: Receiver<Offered>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     kind: SourceKind,
@@ -127,12 +195,14 @@ impl DescriptionWatch {
         stream: &StreamInfo,
     ) -> io::Result<DescriptionWatch> {
         let (give, found) = mpsc::channel();
+        let (give_sources, sources) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let wanted = Arc::new(AtomicBool::new(false));
         let mut watch = DescriptionWatch {
             asked: None,
             wanted: wanted.clone(),
             found,
+            sources,
             stop: stop.clone(),
             thread: None,
             kind: source.kind(),
@@ -153,6 +223,11 @@ impl DescriptionWatch {
                             // The announcement as heard when the stream
                             // was started is not news.
                             let mut last = Some(stream.to_sdp());
+                            // The announcement whose sources were last
+                            // taken by the session: apart from `last`, so
+                            // one dropped for a full queue is offered
+                            // again at its next repeat.
+                            let mut offered = last.clone();
                             while !stop.load(Ordering::Relaxed) {
                                 membership.poll(&socket, net::local_now_ns());
                                 let (length, from) = match socket.recv_from(&mut buf) {
@@ -174,7 +249,17 @@ impl DescriptionWatch {
                                     continue;
                                 };
                                 let news = last.as_deref() != Some(text.as_str());
-                                if news || wanted.swap(false, Ordering::Relaxed) {
+                                let asked = !news && wanted.swap(false, Ordering::Relaxed);
+                                if news || asked || offered.as_deref() != Some(text.as_str()) {
+                                    if let Some(sources) = sources_offered(&text, &described) {
+                                        if offer_sources(&give_sources, Some(from), sources) {
+                                            offered = Some(text.clone());
+                                        }
+                                    } else {
+                                        offered = Some(text.clone());
+                                    }
+                                }
+                                if news || asked {
                                     last = Some(text);
                                     if give.send((Some(from), described)).is_err() {
                                         return;
@@ -204,11 +289,20 @@ impl DescriptionWatch {
                                 // Requests that piled up meanwhile are one.
                                 while asked.try_recv().is_ok() {}
                                 let described = ravenna::describe_url(&url, DESCRIBE_TIMEOUT)
-                                    .map_err(|error| format!("{url}: {error}"))
+                                    .map_err(|e| Unreadable::Failed(format!("{url}: {e}")))
                                     .and_then(|text| {
-                                        Sdp::parse(&text).map_err(|error| format!("{url}: {error}"))
+                                        Sdp::parse(&text)
+                                            .map_err(|e| Unreadable::Failed(format!("{url}: {e}")))
                                     })
-                                    .and_then(|sdp| pick(sdp.streams(), &stream));
+                                    .and_then(|sdp| {
+                                        let found = read(&sdp, &stream)?;
+                                        if let Some(sources) =
+                                            sdp.include_sources(found.destination)
+                                        {
+                                            let _ = offer_sources(&give_sources, None, sources);
+                                        }
+                                        Ok(found)
+                                    });
                                 if stop.load(Ordering::Relaxed)
                                     || give.send((None, described)).is_err()
                                 {
@@ -236,6 +330,15 @@ impl DescriptionWatch {
             }
             None => self.wanted.store(true, Ordering::Relaxed),
         }
+    }
+
+    /// The sources the include filter of a description read since the
+    /// last call allows for the stream's group (see
+    /// [`Sdp::include_sources`]), with the address it was announced from
+    /// (SAP; `None` for RTSP). Nothing for a description without one.
+    /// Never waits.
+    pub(crate) fn take_sources(&self) -> Option<(Option<IpAddr>, Vec<Ipv4Addr>)> {
+        self.sources.try_recv().ok()
     }
 
     /// A description read since the last call, if one was (or why reading
@@ -310,6 +413,65 @@ mod tests {
     }
 
     #[test]
+    fn a_description_that_turned_protected_is_told_apart_from_one_that_lost_the_stream() {
+        let origin = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 5));
+        let ours = stream("Stage", 5004);
+        let heard = |text: &str| {
+            let packet = sap::write(false, sap::id_hash(text), Ipv4Addr::new(192, 0, 2, 5), text);
+            from_announcement(&packet, origin, 77, &ours).map(|(_, found)| found)
+        };
+        let secure = ours.to_sdp().replace("RTP/AVP", "RTP/SAVP");
+        let Some(Err(Unreadable::Protected(said))) = heard(&secure) else {
+            panic!("{:?}", heard(&secure))
+        };
+        assert!(said.contains("protected (SRTP)"), "{said}");
+        let keyed = ours.to_sdp() + "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:AAAA\r\n";
+        assert!(matches!(heard(&keyed), Some(Err(Unreadable::Protected(_)))));
+        // Plain still reads as before.
+        assert_eq!(heard(&ours.to_sdp()), Some(Ok(ours.clone())));
+    }
+
+    #[test]
+    fn the_sources_of_a_description_read_again_are_those_of_its_include_filter() {
+        let mut described = stream("Stage", 5004);
+        assert_eq!(include_sources_in(&described.to_sdp(), &described), None);
+        let sender = Ipv4Addr::new(198, 51, 100, 7);
+        described.source = Some(sender);
+        assert_eq!(
+            include_sources_in(&described.to_sdp(), &described),
+            Some(vec![sender])
+        );
+        assert_eq!(include_sources_in("junk", &described), None);
+    }
+
+    #[test]
+    fn sources_offered_to_a_session_that_never_takes_them_are_not_piled_up() {
+        let (to, taken) = mpsc::sync_channel(1);
+        let first = vec![Ipv4Addr::new(198, 51, 100, 1)];
+        for n in 0..1000u32 {
+            let sources = if n == 0 {
+                first.clone()
+            } else {
+                vec![Ipv4Addr::from(n)]
+            };
+            offer_sources(&to, None, sources);
+        }
+        // A refused offer says so, so that the caller offers it again.
+        assert!(!offer_sources(
+            &to,
+            None,
+            vec![Ipv4Addr::new(198, 51, 100, 2)]
+        ));
+        assert_eq!(taken.try_recv(), Ok((None, first)));
+        assert!(taken.try_recv().is_err(), "one at most is kept");
+        assert!(offer_sources(
+            &to,
+            None,
+            vec![Ipv4Addr::new(198, 51, 100, 2)]
+        ));
+    }
+
+    #[test]
     fn the_stream_is_picked_by_name_then_alone_then_by_address() {
         let wanted = stream("Stage", 5004);
         let renamed = stream("Renamed", 5004);
@@ -361,7 +523,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         };
         assert_eq!(found.0, None, "asked of the device, not announced");
-        assert!(found.1.unwrap_err().contains(&port.to_string()));
+        assert!(matches!(found.1, Err(Unreadable::Failed(e)) if e.contains(&port.to_string())));
     }
 
     /// A device that takes the connection and never answers: the request

@@ -26,7 +26,7 @@
 //! it finds. What it noticed is told as [`ReceiveEvent`]s.
 
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -566,6 +566,9 @@ pub enum ReceiveEvent {
     WaitingForDescription { from: SourceKind },
     /// Still held after `waited_ns`: said once a minute.
     StillWaiting { waited_ns: i64, from: SourceKind },
+    /// The description's source filter named other sources than the stream
+    /// was joined for: the group was joined again for these.
+    SourcesFollowed { sources: Vec<Ipv4Addr> },
     /// Held for 5 minutes (the longest RFC 2974 lets announcements be
     /// apart) with no description that fits: said once. Still held.
     GaveUpWaiting { from: SourceKind },
@@ -770,6 +773,14 @@ impl fmt::Display for ReceiveEvent {
                 "The network interface went away: playback held until it is back and the \
                  stream's group is joined again.",
             ),
+            ReceiveEvent::SourcesFollowed { sources } => {
+                let list: Vec<String> = sources.iter().map(Ipv4Addr::to_string).collect();
+                write!(
+                    f,
+                    "The description's source filter changed: the group is now joined for {}.",
+                    list.join(", ")
+                )
+            }
             ReceiveEvent::InterfaceBack { away_ns } => write!(
                 f,
                 "The network interface is back after {:.1} s: the stream's group is joined \
@@ -884,6 +895,14 @@ impl Throttled {
     }
 }
 
+/// What is said when a stream's description turns protected.
+fn protected_reason(said: &str, then: &str) -> String {
+    format!(
+        "the stream's description now says it is protected, its audio encrypted ({said}); \
+         played, it would be noise, so {then}"
+    )
+}
+
 /// The decisions a receiving session takes about its anchor, from packet
 /// transits, sender restarts and fresh descriptions. Pure: time is given.
 pub(crate) struct Reanchoring {
@@ -917,6 +936,9 @@ pub(crate) struct Reanchoring {
     resume: Option<Resume>,
     ignored: Throttled,
     elsewhere: Throttled,
+    /// Since when the stream is silent because its description turned
+    /// protected ([`Reanchoring::described_protected`]).
+    protected_since_ns: Option<i64>,
     sample_rate: u32,
 }
 
@@ -941,6 +963,7 @@ impl Reanchoring {
             resume: None,
             ignored: Throttled::default(),
             elsewhere: Throttled::default(),
+            protected_since_ns: None,
             sample_rate: stream.sample_rate,
         }
     }
@@ -1175,6 +1198,11 @@ impl Reanchoring {
         if transit_frames.is_some() {
             self.last_transit = transit_frames;
         }
+        // Silent for a protected description: no packet is judged or
+        // played until a readable one follows.
+        if self.protected_since_ns.is_some() {
+            return actions;
+        }
         if self.resume.is_some() {
             self.resume_packet(now_ns, transit_frames, &mut actions, events);
             return actions;
@@ -1262,6 +1290,20 @@ impl Reanchoring {
     /// plainly after 5 minutes that waiting may not help.
     pub(crate) fn tick(&mut self, now_ns: i64, events: &mut Vec<ReceiveEvent>) -> Vec<Action> {
         let mut actions = Vec::new();
+        if let Some(since_ns) = self.protected_since_ns {
+            // Silent: ended if the stream is seen to fail, or the
+            // description is still protected after the time one is kept;
+            // meanwhile the description is asked for, to resume on.
+            if self.failing(now_ns) || now_ns - since_ns >= STOPPED_DESCRIPTION_KEPT_NS {
+                actions.push(Action::End(protected_reason(
+                    "protected (SRTP)",
+                    "it is stopped",
+                )));
+            } else {
+                self.request(now_ns, false, &mut actions);
+            }
+            return actions;
+        }
         if self.pending.is_some_and(|(_, until)| now_ns > until) {
             self.pending = None;
         }
@@ -1334,6 +1376,95 @@ impl Reanchoring {
         actions
     }
 
+    /// The description read again offers the stream only as a protected
+    /// one (`said` says so). Once the sender encrypts, its audio is noise,
+    /// so a description from the stream's own sender (the same address as
+    /// its packets; or asked of the device itself over RTSP) makes the
+    /// stream silent at once, said once, with the session kept. It plays
+    /// again when a readable description from the sender follows
+    /// ([`Reanchoring::described`]). It ends the session only under the
+    /// rule for any description the stream cannot be played by: the
+    /// stream is seen to fail (held, or no packet taken for a second), or
+    /// the protected description is still the current one after
+    /// [`STOPPED_DESCRIPTION_KEPT_NS`] (checked in [`Reanchoring::tick`]).
+    ///
+    /// Its origin is tested first, as for any description read again
+    /// ([`Reanchoring::heard_from_sender`]); a protected description changes no
+    /// source the group is joined for (the caller offers none from it).
+    ///
+    /// The limit of this: a host that can send from the sender's address
+    /// can silence a stream by announcing it as protected. It could
+    /// already put its own audio in the stream's place from there, so it
+    /// gains little; and silence is chosen over noise.
+    pub(crate) fn described_protected(
+        &mut self,
+        now_ns: i64,
+        from: Option<IpAddr>,
+        said: String,
+        events: &mut Vec<ReceiveEvent>,
+    ) -> Vec<Action> {
+        if !self.heard_from_sender(now_ns, from, events) {
+            return Vec::new();
+        }
+        if self.failing(now_ns) {
+            return vec![Action::End(protected_reason(&said, "it is stopped"))];
+        }
+        if self.protected_since_ns.is_some() {
+            return Vec::new();
+        }
+        self.protected_since_ns = Some(now_ns);
+        events.push(ReceiveEvent::DescriptionRefused {
+            reason: protected_reason(&said, "it is silent until a readable description follows"),
+        });
+        vec![Action::Hold(self.offset())]
+    }
+
+    /// The test of origin every description read again passes before it is
+    /// acted on, readable or protected: asked of the device itself
+    /// (`from` is `None`), or [`Reanchoring::vouched`] for. One from
+    /// elsewhere is counted and said at most once a minute (while no
+    /// packet has come there is no sender to name, and it is only
+    /// ignored).
+    fn heard_from_sender(
+        &mut self,
+        now_ns: i64,
+        from: Option<IpAddr>,
+        events: &mut Vec<ReceiveEvent>,
+    ) -> bool {
+        let Some(from) = from else {
+            return true;
+        };
+        match self.vouched(from) {
+            Ok(()) => true,
+            Err(None) => false,
+            Err(Some(sender)) => {
+                if let Some(count) = self.elsewhere.due(now_ns) {
+                    events.push(ReceiveEvent::AnnouncementFromElsewhere {
+                        from,
+                        sender,
+                        count,
+                    });
+                }
+                false
+            }
+        }
+    }
+
+    /// Whether an announcement from `from` is of the stream's own sender:
+    /// the address its packets are arriving from. `Err` holds that
+    /// address, none while no packet has come (nothing is accepted
+    /// before the first). The one test every announcement of the stream
+    /// passes before it is acted on: [`Reanchoring::described`] and
+    /// [`Reanchoring::described_protected`] (both through
+    /// [`Reanchoring::heard_from_sender`]), and a change of the sources the group
+    /// is joined for.
+    pub(crate) fn vouched(&self, from: IpAddr) -> Result<(), Option<IpAddr>> {
+        match self.sender {
+            Some(sender) if sender == from => Ok(()),
+            sender => Err(sender),
+        }
+    }
+
     /// A description of the stream was read again (or reading it failed):
     /// from the address `from` it was announced from, when it was
     /// announced (SAP; `None` when it was asked of the device itself).
@@ -1346,7 +1477,9 @@ impl Reanchoring {
     /// packet is impossible at the old offset and possible at the new.
     /// Otherwise a change in it is said, at most once a minute, and nothing
     /// more, so that a forged announcement, even after a forged restart,
-    /// cannot stop or shift a stream that plays well.
+    /// cannot stop or shift a stream that plays well. (A protected
+    /// description is the one thing that silences a stream that plays
+    /// well: see [`Reanchoring::described_protected`].)
     pub(crate) fn described(
         &mut self,
         now_ns: i64,
@@ -1355,22 +1488,15 @@ impl Reanchoring {
         events: &mut Vec<ReceiveEvent>,
     ) -> Vec<Action> {
         let mut actions = Vec::new();
-        if let Some(from) = from {
-            // No packet yet means no restart and no verdict: nothing to
-            // act on.
-            let Some(sender) = self.sender else {
-                return actions;
-            };
-            if from != sender {
-                if let Some(count) = self.elsewhere.due(now_ns) {
-                    events.push(ReceiveEvent::AnnouncementFromElsewhere {
-                        from,
-                        sender,
-                        count,
-                    });
-                }
-                return actions;
-            }
+        // No packet yet means no restart and no verdict: nothing to act on.
+        if !self.heard_from_sender(now_ns, from, events) {
+            return actions;
+        }
+        // A readable description from the sender after a protected one:
+        // playing again (judged by its packets as ever from here).
+        if fresh.is_ok() && self.protected_since_ns.take().is_some() {
+            let offset = self.offset();
+            self.reanchor(offset, now_ns, &mut actions);
         }
         let fresh = match fresh {
             Ok(fresh) => fresh,
@@ -1879,6 +2005,170 @@ mod tests {
         assert_eq!(asked, 9, "asked again with each line");
         assert!(r.holding(), "still held: nothing is picked up by name");
         assert!(events[gave_up].to_string().contains("new identity"));
+    }
+
+    const SAID: &str = "protected (SRTP): this build cannot read it";
+
+    fn protected(
+        r: &mut Reanchoring,
+        at_ms: i64,
+        from: Option<IpAddr>,
+        events: &mut Vec<ReceiveEvent>,
+    ) -> Vec<Action> {
+        r.described_protected(at_ms * MS, from, SAID.to_string(), events)
+    }
+
+    #[test]
+    fn a_description_that_turned_protected_silences_a_playing_stream_and_it_resumes() {
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        let mut events = Vec::new();
+        run(&mut r, 0, 3_000, Some(53), 0, &mut events);
+        events.clear();
+        // From the sender: silent at once, said once, not ended.
+        let actions = protected(&mut r, 3_000, Some(SENDER), &mut events);
+        assert_eq!(actions, [Action::Hold(1000)], "{actions:?}");
+        assert!(matches!(
+            events.as_slice(),
+            [ReceiveEvent::DescriptionRefused { reason }] if reason.contains("protected (SRTP)")
+        ));
+        // Said again, and packets arriving, change nothing: silent, said once.
+        assert!(protected(&mut r, 3_500, Some(SENDER), &mut events).is_empty());
+        assert!(run(&mut r, 3_000, 1_000, Some(53), 0, &mut events).is_empty());
+        assert!(r
+            .tick(4_000 * MS, &mut events)
+            .iter()
+            .all(|a| *a != Action::Reanchor(1000)));
+        assert_eq!(events.len(), 1, "{events:?}");
+        // A readable description from the sender: playing again.
+        let actions = described(&mut r, 4_100, sap(1000), &mut events);
+        assert_eq!(actions, [Action::Reanchor(1000)]);
+        assert!(run(&mut r, 4_100, 1_000, Some(53), 0, &mut events).is_empty());
+    }
+
+    #[test]
+    fn a_protected_description_ends_the_stream_only_when_it_fails_or_stays_too_long() {
+        let said = |actions: &[Action]| matches!(actions, [Action::End(reason)] if reason.contains("protected (SRTP)"));
+        // The stream stops after it was silenced: seen to fail, ends.
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        let mut events = Vec::new();
+        run(&mut r, 0, 3_000, Some(53), 0, &mut events);
+        protected(&mut r, 3_000, Some(SENDER), &mut events);
+        assert!(!said(&r.tick(3_500 * MS, &mut events)));
+        let actions = r.tick(5_000 * MS, &mut events);
+        assert!(said(&actions), "{actions:?}");
+        // Already stopped when it is heard: ends at once.
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        run(&mut r, 0, 3_000, Some(53), 0, &mut events);
+        assert!(said(&protected(&mut r, 6_000, Some(SENDER), &mut events)));
+        // Still protected, packets still arriving, after the time a
+        // description is kept: ends.
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        run(&mut r, 0, 3_000, Some(53), 0, &mut events);
+        protected(&mut r, 3_000, Some(SENDER), &mut events);
+        let late = 3_000 + STOPPED_DESCRIPTION_KEPT_NS / MS;
+        let mut actions = Vec::new();
+        for at in (3_000..late).step_by(1_000) {
+            run(&mut r, at, 1_000, Some(53), 0, &mut events);
+            actions.extend(r.tick((at + 999) * MS, &mut events));
+        }
+        assert!(
+            !actions.iter().any(|a| matches!(a, Action::End(_))),
+            "{actions:?}"
+        );
+        run(&mut r, late, 1_000, Some(53), 0, &mut events);
+        let actions = r.tick((late + 999) * MS, &mut events);
+        assert!(said(&actions), "{actions:?}");
+    }
+
+    #[test]
+    fn a_protected_description_not_vouched_for_does_nothing() {
+        let mut events = Vec::new();
+        // No packet yet: the sender is not known.
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        assert!(protected(&mut r, 0, Some(SENDER), &mut events).is_empty());
+        // From another address than the packets'.
+        run(&mut r, 0, 3_000, Some(53), 0, &mut events);
+        events.clear();
+        let elsewhere = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 99));
+        assert!(protected(&mut r, 3_000, Some(elsewhere), &mut events).is_empty());
+        assert!(matches!(
+            events.as_slice(),
+            [ReceiveEvent::AnnouncementFromElsewhere { .. }]
+        ));
+        assert!(run(&mut r, 3_000, 1_000, Some(53), 0, &mut events).is_empty());
+    }
+
+    /// Where refusing protected streams meets following sources: a
+    /// protected description passes the one test of origin first, counted
+    /// with any other announcement from elsewhere; from the sender it
+    /// silences, and the sources it names are not offered for a new join.
+    #[test]
+    fn a_protected_description_is_tested_for_origin_first_and_changes_no_sources() {
+        use crate::redescribe::{from_announcement, sources_offered, Unreadable};
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        let mut events = Vec::new();
+        run(&mut r, 0, 3_000, Some(53), 0, &mut events);
+        events.clear();
+        // From another address than the packets': a readable description
+        // and a protected one are counted alike, in one count said at most
+        // once a minute; neither silences the stream.
+        assert!(described(
+            &mut r,
+            3_000,
+            (Some(STRANGER), Ok(stream(1000))),
+            &mut events
+        )
+        .is_empty());
+        assert!(protected(&mut r, 3_100, Some(STRANGER), &mut events).is_empty());
+        let later = 3_100 + REPORT_GAP_NS / MS;
+        assert!(run(&mut r, 3_000, later - 3_000, Some(53), 0, &mut events).is_empty());
+        assert!(protected(&mut r, later, Some(STRANGER), &mut events).is_empty());
+        let counts: Vec<u64> = events
+            .iter()
+            .map(|e| match e {
+                ReceiveEvent::AnnouncementFromElsewhere {
+                    from: STRANGER,
+                    sender: SENDER,
+                    count,
+                } => *count,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(counts, [1, 2]);
+        assert!(r.protected_since_ns.is_none());
+        events.clear();
+        // From the sender, protected and naming another source: silent at
+        // once, and no source is offered, so the join stays as it is.
+        let mut moved = stream(1000);
+        moved.source = Some(Ipv4Addr::new(192, 0, 2, 77));
+        let readable = moved.to_sdp();
+        let secure = readable.replace("RTP/AVP", "RTP/SAVP");
+        let heard = |text: &str| {
+            let packet = crate::proto::sap::write(
+                false,
+                crate::proto::sap::id_hash(text),
+                Ipv4Addr::new(192, 0, 2, 5),
+                text,
+            );
+            from_announcement(&packet, SENDER, 7, &stream(1000)).unwrap()
+        };
+        // The readable one would be followed (the test's control).
+        let (text, found) = heard(&readable);
+        assert_eq!(
+            sources_offered(&text, &found),
+            Some(vec![Ipv4Addr::new(192, 0, 2, 77)])
+        );
+        let (text, found) = heard(&secure);
+        assert_eq!(sources_offered(&text, &found), None);
+        let Err(Unreadable::Protected(said)) = found else {
+            panic!("{found:?}")
+        };
+        let actions = r.described_protected(later * MS + MS, Some(SENDER), said, &mut events);
+        assert_eq!(actions, [Action::Hold(1000)], "{actions:?}");
+        assert!(matches!(
+            events.as_slice(),
+            [ReceiveEvent::DescriptionRefused { reason }] if reason.contains("protected (SRTP)")
+        ));
     }
 
     #[test]
