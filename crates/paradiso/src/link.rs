@@ -389,6 +389,17 @@ pub struct Membership {
     /// Why the last join again failed, while it has not succeeded since:
     /// the error's kind and the system's code.
     join_error: Option<(io::ErrorKind, Option<i32>)>,
+    /// The sources the group is joined for, the first `source_count`;
+    /// none: for any source.
+    sources: [Ipv4Addr; crate::net::MAX_SSM_SOURCES],
+    source_count: u8,
+    /// Whether the membership held now is for those sources (it is not
+    /// when the system refused that and the group was joined for any
+    /// source instead).
+    source_specific: bool,
+    /// Whether the last join for the sources was refused (see
+    /// [`Membership::source_refused`]).
+    source_refused: bool,
 }
 
 impl Membership {
@@ -400,6 +411,97 @@ impl Membership {
             watch: LinkWatch::new(interface),
             rejoins: 0,
             join_error: None,
+            sources: [Ipv4Addr::UNSPECIFIED; crate::net::MAX_SSM_SOURCES],
+            source_count: 0,
+            source_specific: false,
+            source_refused: false,
+        }
+    }
+
+    /// As [`Membership::joined`], for a group joined as `how` says
+    /// ([`crate::net::open_receiver_from`]) for `sources`, which are kept
+    /// to be joined for again.
+    pub fn joined_from(
+        group: Ipv4Addr,
+        interface: Ipv4Addr,
+        sources: &[Ipv4Addr],
+        how: &crate::net::GroupJoin,
+    ) -> Self {
+        let mut membership = Membership::joined(group, interface);
+        membership.set_sources(sources);
+        membership.source_specific = how.source_specific;
+        membership.source_refused = how.warning.is_some();
+        membership
+    }
+
+    fn set_sources(&mut self, sources: &[Ipv4Addr]) {
+        // More than can be joined one by one is not asked for.
+        let kept = if sources.len() > self.sources.len() {
+            &[]
+        } else {
+            sources
+        };
+        self.sources[..kept.len()].copy_from_slice(kept);
+        self.source_count = kept.len() as u8;
+    }
+
+    fn source_list(&self) -> &[Ipv4Addr] {
+        &self.sources[..self.source_count as usize]
+    }
+
+    /// Whether the system refused to join the group for the sources asked
+    /// for, at the last join (the group is then joined for any source).
+    pub fn source_refused(&self) -> bool {
+        self.source_refused
+    }
+
+    /// Joined for the sources given (not for any source) at the last join.
+    pub fn source_specific(&self) -> bool {
+        self.source_specific
+    }
+
+    /// Changes the sources the group is joined for to `sources` (none: for
+    /// any source): the old membership is left and the new one joined on
+    /// `socket`, if the interface is there; else it is kept for when it is
+    /// back. Says how the group was joined, or why it could not be.
+    pub fn change_sources(
+        &mut self,
+        socket: &UdpSocket,
+        sources: &[Ipv4Addr],
+    ) -> io::Result<crate::net::GroupJoin> {
+        let handle = socket2::SockRef::from(socket);
+        let interface = self.watch.interface();
+        // The old memberships are left whether the interface is there or
+        // not (the system may have kept them while it was away).
+        let _ = crate::net::leave_group(
+            &handle,
+            &self.group,
+            &interface,
+            self.source_list(),
+            self.source_specific,
+        );
+        self.source_specific = false;
+        self.set_sources(sources);
+        if !self.watch.present() {
+            return Ok(crate::net::GroupJoin {
+                source_specific: false,
+                warning: None,
+            });
+        }
+        match crate::net::join_group(&handle, &self.group, &interface, self.source_list()) {
+            Ok(how) => {
+                self.source_specific = how.source_specific;
+                self.source_refused = how.warning.is_some();
+                Ok(how)
+            }
+            Err(error) => {
+                // Joined for nothing now: tried again as if the interface
+                // had come back.
+                self.source_specific = false;
+                self.join_error = Some((error.kind(), error.raw_os_error()));
+                self.watch.fall_back();
+                Err(error)
+            }
         }
     }
 
@@ -456,11 +558,20 @@ impl Membership {
             Some(LinkChange::Back) => {
                 // Left first: a membership the system kept would make the
                 // join fail with "address in use".
-                let _ = socket.leave_multicast_v4(&self.group, &interface);
-                match socket.join_multicast_v4(&self.group, &interface) {
-                    Ok(()) => {
+                let handle = socket2::SockRef::from(socket);
+                let _ = crate::net::leave_group(
+                    &handle,
+                    &self.group,
+                    &interface,
+                    self.source_list(),
+                    self.source_specific,
+                );
+                match crate::net::join_group(&handle, &self.group, &interface, self.source_list()) {
+                    Ok(how) => {
                         self.rejoins += 1;
                         self.join_error = None;
+                        self.source_specific = how.source_specific;
+                        self.source_refused = how.warning.is_some();
                         Some(LinkChange::Back)
                     }
                     Err(error) => {
@@ -629,6 +740,126 @@ mod tests {
         assert_eq!(membership.observe(&pair.0, true), Some(LinkChange::Back));
         assert!(heard(&pair, group, 5));
         assert_eq!(membership.rejoins(), 2);
+    }
+
+    #[test]
+    fn a_membership_for_a_source_follows_it_to_another_and_rejoins_for_it() {
+        let group = Ipv4Addr::new(239, 255, 83, 204);
+        let ours = Ipv4Addr::LOCALHOST;
+        let other = Ipv4Addr::new(127, 0, 0, 2);
+        let (receiver, how) =
+            crate::net::open_receiver_from(group, 0, Ipv4Addr::LOCALHOST, false, &[ours]).unwrap();
+        if !how.source_specific {
+            eprintln!("no source-specific join here ({:?}): skipped", how.warning);
+            return;
+        }
+        let port = receiver.local_addr().unwrap().port();
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_millis(200)))
+            .unwrap();
+        let send_from = |from: Ipv4Addr| {
+            let sender = UdpSocket::bind((from, 0)).ok()?;
+            let options = socket2::SockRef::from(&sender);
+            options.set_multicast_if_v4(&Ipv4Addr::LOCALHOST).ok()?;
+            options.set_multicast_ttl_v4(0).ok()?;
+            Some(sender)
+        };
+        let (Some(from_ours), Some(from_other)) = (send_from(ours), send_from(other)) else {
+            eprintln!("no second loopback address here: skipped");
+            return;
+        };
+        // The addresses of the packets heard after both send once.
+        let heard_from = |n: u8| {
+            from_ours.send_to(&[n], (group, port)).unwrap();
+            from_other.send_to(&[n], (group, port)).unwrap();
+            let mut buf = [0u8; 8];
+            let mut from = Vec::new();
+            while let Ok((_, address)) = receiver.recv_from(&mut buf) {
+                from.push(address.ip());
+            }
+            from
+        };
+        if !heard_from(1).contains(&std::net::IpAddr::V4(ours)) {
+            eprintln!("no multicast on loopback here: skipped");
+            return;
+        }
+        let mut membership = Membership::joined_from(group, Ipv4Addr::LOCALHOST, &[ours], &how);
+        assert!(membership.source_specific() && !membership.source_refused());
+        // Followed to the other source: the old one is left, not kept.
+        let how = membership.change_sources(&receiver, &[other]).unwrap();
+        assert!(how.source_specific);
+        let heard = heard_from(2);
+        if cfg!(target_os = "linux") {
+            assert_eq!(heard, [std::net::IpAddr::V4(other)]);
+        }
+        assert!(heard.contains(&std::net::IpAddr::V4(other)));
+        // Away and back: joined again for the source, not for any.
+        membership.observe(&receiver, false);
+        membership.observe(&receiver, false);
+        assert_eq!(membership.observe(&receiver, true), Some(LinkChange::Back));
+        assert!(membership.source_specific());
+        if cfg!(target_os = "linux") {
+            assert_eq!(heard_from(3), [std::net::IpAddr::V4(other)]);
+        }
+    }
+
+    #[test]
+    fn sources_changed_while_the_interface_is_away_leave_the_old_and_join_the_new_when_back() {
+        let group = Ipv4Addr::new(239, 255, 83, 205);
+        let ours = Ipv4Addr::LOCALHOST;
+        let other = Ipv4Addr::new(127, 0, 0, 2);
+        let (receiver, how) =
+            crate::net::open_receiver_from(group, 0, Ipv4Addr::LOCALHOST, false, &[ours]).unwrap();
+        if !how.source_specific {
+            eprintln!("no source-specific join here ({:?}): skipped", how.warning);
+            return;
+        }
+        let port = receiver.local_addr().unwrap().port();
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_millis(200)))
+            .unwrap();
+        let send_from = |from: Ipv4Addr| {
+            let sender = UdpSocket::bind((from, 0)).ok()?;
+            let options = socket2::SockRef::from(&sender);
+            options.set_multicast_if_v4(&Ipv4Addr::LOCALHOST).ok()?;
+            options.set_multicast_ttl_v4(0).ok()?;
+            Some(sender)
+        };
+        let (Some(from_ours), Some(from_other)) = (send_from(ours), send_from(other)) else {
+            eprintln!("no second loopback address here: skipped");
+            return;
+        };
+        let heard_from = |n: u8| {
+            from_ours.send_to(&[n], (group, port)).unwrap();
+            from_other.send_to(&[n], (group, port)).unwrap();
+            let mut buf = [0u8; 8];
+            let mut from = Vec::new();
+            while let Ok((_, address)) = receiver.recv_from(&mut buf) {
+                from.push(address.ip());
+            }
+            from
+        };
+        if !heard_from(1).contains(&std::net::IpAddr::V4(ours)) {
+            eprintln!("no multicast on loopback here: skipped");
+            return;
+        }
+        let mut membership = Membership::joined_from(group, Ipv4Addr::LOCALHOST, &[ours], &how);
+        membership.observe(&receiver, false);
+        assert_eq!(membership.observe(&receiver, false), Some(LinkChange::Gone));
+        // Changed while away: the old membership is left now, nothing
+        // is held for the new until the interface is back.
+        let how = membership.change_sources(&receiver, &[other]).unwrap();
+        assert!(!how.source_specific && !membership.source_specific());
+        if cfg!(target_os = "linux") {
+            assert!(heard_from(2).is_empty(), "the old membership was left");
+        }
+        assert_eq!(membership.observe(&receiver, true), Some(LinkChange::Back));
+        assert!(membership.source_specific());
+        let heard = heard_from(3);
+        assert!(heard.contains(&std::net::IpAddr::V4(other)));
+        if cfg!(target_os = "linux") {
+            assert_eq!(heard, [std::net::IpAddr::V4(other)]);
+        }
     }
 
     #[test]
