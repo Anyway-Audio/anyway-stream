@@ -17,16 +17,18 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   ring can hold; a leg later than the receiver class allows (Class A,
   10 ms, by default; B, 50 ms, and C, 450 ms or 150 ms at 270 Mbit/s and
   over, as options) still repairs and is counted, its lag measured. A
-  packet that continues the stream goes on at once, whatever the other
-  leg does. One that jumps the stream further ahead than the bound, or
-  takes it to another SSRC or a restart, is held back until another leg
-  confirms it or has been silent for 50 ms. Copies with other bytes: by
-  default the primary's win and the other leg is held down until 50
-  copies in a row agree; an option stops handing anything on from the
-  first such copy until reset. It defends against loss, delay and faulty
-  devices, not against a leg that lies: such a leg can substitute audio
-  and carry the stream ahead; the module documents what is and is not
-  guaranteed. A sender restart starts the merge afresh, so no packet is
+  packet that continues the stream within the ring goes on at once,
+  whatever the other leg does. One that jumps the stream further ahead
+  than the ring, or takes it to another SSRC or a restart, is held back
+  while another leg delivers the stream, and followed once none has for 8
+  packet times; so the first leg to deliver opens the stream, and a
+  foreign SSRC on one leg is counted and ignored. The first copy of a
+  packet to arrive is the one handed on: a later copy with other bytes is
+  counted and nothing is held, so a stray packet plays its own audio; an
+  option stops handing anything on from the first such copy until reset.
+  It does not defend against a leg that lies: such a leg can substitute
+  audio and carry the stream ahead; the module documents what is and is
+  not guaranteed. A sender restart starts the merge afresh, so no packet is
   handed on twice. It counts each per leg. Memory is fixed when it is
   made (37 KiB for two legs at Class A, 205 KiB at Class C with 125 µs
   packets) and it allocates nothing per packet. Tested by unit tests and
