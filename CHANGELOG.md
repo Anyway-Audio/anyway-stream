@@ -9,6 +9,18 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Changes
 
+- `paradiso`: groundwork for receiving one stream over two networks (SMPTE
+  ST 2022-7), not yet reachable by users: nothing public changed and
+  nothing a session does changed. A crate-internal merger takes the copies
+  of each RTP packet from two or more legs and hands the receiver the first
+  copy only. It drops later copies, packets further behind than the
+  receiver class allows (Class A, 10 ms, by default; B, 50 ms, and C,
+  450 ms or 150 ms at 270 Mbit/s and over, as options), and the packets
+  of a leg whose SSRC, timestamps or bytes disagree with the primary leg's
+  while the primary is heard. It counts each per leg. Memory is fixed when
+  it is made (37 KiB for two legs at Class A, 289 KiB at
+  Class C with 125 µs packets) and it allocates nothing per packet. Tested
+  by unit tests only, with no network.
 - `paradiso` send: a stream is no longer sent to the multicast control
   blocks 224.0.0.0/24 and 224.0.1.0/24 (ST 2110-10 clause 6.5): opening a
   send session with such a destination is refused, with an error that says
