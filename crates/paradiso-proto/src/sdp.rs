@@ -449,6 +449,17 @@ impl Sdp {
     }
 
     fn stream(&self, media: &Media) -> Option<Result<StreamInfo, LeftOut>> {
+        self.stream_seeing(media, false)
+    }
+
+    /// [`Sdp::stream`]; with `see_protected`, a section on `RTP/AVP` or
+    /// `RTP/SAVP` is read whether or not it is protected (the other limits
+    /// still hold), for [`Sdp::protected_streams`] and [`Sdp::media_of`].
+    fn stream_seeing(
+        &self,
+        media: &Media,
+        see_protected: bool,
+    ) -> Option<Result<StreamInfo, LeftOut>> {
         if media.kind != "audio" {
             return None;
         }
@@ -485,7 +496,18 @@ impl Sdp {
         });
         let plain = media.protocol.eq_ignore_ascii_case("RTP/AVP");
         let secure = media.protocol.to_ascii_uppercase().contains("SAVP");
-        let limit = if crypto || secure {
+        let srtp = media.protocol.eq_ignore_ascii_case(SECURE_PROFILE);
+        let limit = if see_protected {
+            if !(plain || srtp) {
+                Some(Limit::Profile)
+            } else if sample_rate > MAX_SAMPLE_RATE {
+                Some(Limit::SampleRate)
+            } else if ring_bytes(sample_rate, channels) > MAX_RING_BYTES {
+                Some(Limit::RingBytes)
+            } else {
+                None
+            }
+        } else if crypto || secure {
             Some(Limit::Protected)
         } else if !plain {
             Some(Limit::Profile)
@@ -727,6 +749,12 @@ impl StreamInfo {
     /// piece by piece: into a fixed buffer, it needs no allocation. Stops
     /// with an error, leaving a part written, if `out` does.
     pub fn write_sdp(&self, out: &mut dyn fmt::Write) -> fmt::Result {
+        self.write_sdp_profile(out, "RTP/AVP")
+    }
+
+    /// [`StreamInfo::write_sdp`] with the media line's transport profile
+    /// given.
+    fn write_sdp_profile(&self, out: &mut dyn fmt::Write, profile: &str) -> fmt::Result {
         write!(out, "v=0\r\n")?;
         write!(
             out,
@@ -738,7 +766,7 @@ impl StreamInfo {
         write!(out, "t=0 0\r\n")?;
         write!(
             out,
-            "m=audio {} RTP/AVP {}\r\n",
+            "m=audio {} {profile} {}\r\n",
             self.port, self.payload_type
         )?;
         write!(
@@ -1340,6 +1368,140 @@ impl Duplicates {
             write!(out, "a=mid:{mid}\r\n")?;
         }
         Ok(())
+    }
+}
+
+// Protected streams: SRTP (RFC 3711) with its keys carried in the
+// description by `a=key-mgmt` (RFC 4567).
+//
+// Everything here is added to the module: what `Sdp::parse`,
+// `Sdp::streams` and `Sdp::left_out` give is what it was, and a protected
+// stream is still left out of `streams`. These read such a stream for a
+// receiver that holds a key, and write one for a sender.
+
+/// The transport profile of SRTP over RTP/AVP (RFC 3711 section 12; RFC
+/// 8866 section 5.14), as the secure writer puts it on the media line.
+pub const SECURE_PROFILE: &str = "RTP/SAVP";
+
+/// The attribute that carries a protected stream's description
+/// authentication: a Paradiso extension (RFC 8866 section 5.13 leaves an
+/// attribute it does not know to be ignored by a reader), its value in
+/// base64.
+pub const SDP_AUTH_ATTRIBUTE: &str = "x-paradiso-sdp-auth";
+
+impl Sdp {
+    /// The audio streams left out of [`Sdp::streams`] only for being
+    /// protected ([`Limit::Protected`]) whose transport profile is one this
+    /// version reads (now `RTP/AVP` and [`SECURE_PROFILE`]; a later version
+    /// may read more): read as [`Sdp::streams`] reads a plain one, within
+    /// the same limits. Whether such a stream can be
+    /// played is for a receiver that holds its key to decide, from
+    /// [`Sdp::protocol_of`] and [`Sdp::key_mgmt`].
+    pub fn protected_streams(&self) -> Vec<StreamInfo> {
+        self.media
+            .iter()
+            .filter(|m| {
+                matches!(
+                    self.stream(m),
+                    Some(Err(LeftOut {
+                        limit: Limit::Protected,
+                        ..
+                    }))
+                )
+            })
+            .filter_map(|m| self.stream_seeing(m, true)?.ok())
+            .collect()
+    }
+
+    /// The media section `stream` was read from: the first one that reads
+    /// as a stream equal to it, from [`Sdp::streams`] or
+    /// [`Sdp::protected_streams`]. `None` for a stream this description
+    /// does not offer.
+    pub fn media_of(&self, stream: &StreamInfo) -> Option<&Media> {
+        self.media
+            .iter()
+            .find(|m| matches!(self.stream_seeing(m, true), Some(Ok(s)) if s == *stream))
+    }
+
+    /// The transport profile of the media section `stream` was read from
+    /// ([`Media::protocol`], as written: `RTP/AVP`, `RTP/SAVP`).
+    pub fn protocol_of(&self, stream: &StreamInfo) -> Option<&str> {
+        self.media_of(stream).map(|m| m.protocol.as_str())
+    }
+
+    /// The `a=key-mgmt` lines (RFC 4567 section 3.1) that apply to
+    /// `stream`, as (protocol identifier, data) pairs in the order written:
+    /// those of its media section first, then those of the session. A line
+    /// that is not exactly two words (a protocol identifier and its data,
+    /// which has no spaces) is skipped whole, never cut. The data is
+    /// a slice of the description, not decoded; its length is the
+    /// caller's to bound.
+    pub fn key_mgmt(&self, stream: &StreamInfo) -> Vec<(&str, &str)> {
+        let Some(media) = self.media_of(stream) else {
+            return Vec::new();
+        };
+        media
+            .attributes
+            .iter()
+            .chain(&self.attributes)
+            .filter(|a| a.name == "key-mgmt")
+            .filter_map(|a| {
+                let mut words = a.value.as_deref()?.split_whitespace();
+                let (id, data) = (words.next()?, words.next()?);
+                // A third word: not a key-mgmt line; skipped whole.
+                words.next().is_none().then_some((id, data))
+            })
+            .collect()
+    }
+
+    /// The value of the attribute `name` that applies to `stream`: the
+    /// first in its media section, else the first at session level. `None`
+    /// when neither has it, or the line has no value.
+    pub fn attribute_of(&self, stream: &StreamInfo, name: &str) -> Option<&str> {
+        let media = self.media_of(stream)?;
+        find(&media.attributes, name)
+            .or_else(|| find(&self.attributes, name))
+            .and_then(|a| a.value.as_deref())
+    }
+}
+
+/// Whether `text` is one or more characters of the base64 alphabet (RFC
+/// 4648 section 4), so that it cannot end a line or start another.
+fn is_base64(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
+impl StreamInfo {
+    /// Writes the description of [`StreamInfo::write_sdp`] for a protected
+    /// stream: the media line names [`SECURE_PROFILE`], and two lines
+    /// follow the others, `a=key-mgmt:mikey <mikey>` (RFC 4567 section
+    /// 3.1; a MIKEY message, RFC 3830, in base64) and
+    /// `a=x-paradiso-sdp-auth:<sdp_auth>` ([`SDP_AUTH_ATTRIBUTE`]).
+    /// [`StreamInfo::write_sdp`] is unchanged.
+    ///
+    /// It writes MIKEY only, the one key management protocol RFC 4567
+    /// defines for SDP, and always the authentication line: it is the
+    /// writer of a Paradiso protected stream, not of key management in
+    /// general.
+    ///
+    /// Both values must be base64 (letters, digits, `+`, `/`, `=`), at
+    /// least one character: anything else, which could end the line, is
+    /// refused with an error before anything is written.
+    pub fn write_sdp_secure(
+        &self,
+        out: &mut dyn fmt::Write,
+        mikey: &str,
+        sdp_auth: &str,
+    ) -> fmt::Result {
+        if !is_base64(mikey) || !is_base64(sdp_auth) {
+            return Err(fmt::Error);
+        }
+        self.write_sdp_profile(out, SECURE_PROFILE)?;
+        write!(out, "a=key-mgmt:mikey {mikey}\r\n")?;
+        write!(out, "a={SDP_AUTH_ATTRIBUTE}:{sdp_auth}\r\n")
     }
 }
 
