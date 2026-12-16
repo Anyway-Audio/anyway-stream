@@ -14,19 +14,29 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   clause 8.3) was played by PTP at offset 0, which no such stream's
   timestamps follow. It is now timed from its own packets, whatever
   `ts-refclk` it names, and `receive` says why (`Why::SenderMediaClock`,
-  new). `mediaclk:direct=` and a description with no `mediaclk` line
-  are played as before. A description read again that, from the
-  stream's sender after a restart or while held, changes the media
-  clock to or from `sender` re-anchors the stream the other way
+  new). A `mediaclk` form not known is timed so too
+  (`Why::OtherMediaClock`, new), instead of being held at offset 0.
+  `mediaclk:direct=` and a description with no `mediaclk` line are
+  played as before (the absent line read as `direct=0`, an
+  interoperability choice: the standards oblige senders to give the line
+  and set no receiver default). A description read again that, from the
+  stream's sender after a restart or while held, changes the media clock
+  to or from `sender` re-anchors the stream the other way, if its packets
+  agree and, for PTP, the lock is trusted
   (`ReceiveEvent::MediaClockChanged`, `RetimedFromPackets`,
-  `RetimedByPtp`, `KeptOnArrival`, new). New in `paradiso`:
+  `RetimedByPtp`, `KeptOnArrival`, new). `paradiso receive` re-derives its
+  read delay and status line when that happens, and takes a stream found
+  by name's media clock from the description it was heard in
+  (`Browser::choose_described`, new). New in `paradiso`:
   `media_clock::MediaClockKind` (reads the line from an `Sdp`, since
-  `StreamInfo` cannot say `sender`), `ReceiveSession::start_clocked`,
-  `ReceiveSession::start_timed_by_clocked` and
-  `ReceiveSession::timing_now`; `Timing` is now `Clone`. The existing
-  `start*` functions take the media clock from the stream's offset, as
-  before. `paradiso-proto` is unchanged. Loopback only; no device sending
-  `mediaclk:sender` has been tried.
+  `StreamInfo` cannot say `sender`), `ReceiveSession::start_with` with
+  `ReceiveClock` and `StreamDescription` (the general constructor: the
+  existing five `start*` functions are unchanged and take the media clock
+  from the stream's offset), `ReceiveSession::timing_now`, and
+  `ReceiveEvent::NotThisMachinesAddress`, said at the start for a unicast
+  destination that is not one of this machine's addresses; `Timing` is
+  now `Clone`. `paradiso-proto` is unchanged. Loopback only; no device
+  sending `mediaclk:sender` has been tried.
 - A unicast stream whose description is read again with another source
   in its source filter no longer fails with "could not join for the new
   sources": a unicast address has no group to join, and the new source

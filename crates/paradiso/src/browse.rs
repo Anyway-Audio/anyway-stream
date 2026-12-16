@@ -12,13 +12,15 @@ use std::time::Duration;
 
 use paradiso_proto::rtsp;
 use paradiso_proto::sap;
-use paradiso_proto::sdp::{LeftOut, StreamInfo};
+use paradiso_proto::sdp::{LeftOut, Sdp, StreamInfo};
 use paradiso_proto::text::shown;
 
 use crate::discovery::{named_exactly, named_like, Directory, Event, Session};
 use crate::link::Membership;
+use crate::media_clock::MediaClockKind;
 use crate::net::{self, local_now_ns};
 use crate::ravenna::{RavennaBrowser, RavennaEvent, RavennaSession};
+use crate::receive_session::StreamDescription;
 use crate::redescribe::DescriptionSource;
 
 /// Where to look for streams.
@@ -358,7 +360,7 @@ impl Browser {
     /// stream named so; for RAVENNA, its first stream if the session's own
     /// name matches), each with whether the name is exactly `text`; only
     /// those found from `from`, if given. SAP's first.
-    fn named(&self, text: &str, from: Option<IpAddr>) -> Vec<Named> {
+    fn named(&self, text: &str, from: Option<IpAddr>) -> Vec<Named<'_>> {
         let wanted = text.to_lowercase();
         let mut found = Vec::new();
         for session in self.directory.sessions() {
@@ -370,6 +372,7 @@ impl Browser {
                 found.push(Named {
                     exact: named_exactly(&stream.name, &wanted),
                     from: session.origin,
+                    sdp: &session.sdp,
                     stream: stream.clone(),
                     source: DescriptionSource::Sap {
                         origin: session.origin,
@@ -391,6 +394,7 @@ impl Browser {
                     exact: named_exactly(&session.name, &wanted)
                         || named_exactly(&stream.name, &wanted),
                     from: IpAddr::V4(session.address),
+                    sdp: &session.sdp,
                     stream: stream.clone(),
                     source: DescriptionSource::Rtsp { url },
                 });
@@ -420,6 +424,21 @@ impl Browser {
     /// of the name not heard yet (SAP repeats about every 30 s) is not
     /// known.
     pub fn choose(&self, text: &str) -> Result<Option<(StreamInfo, DescriptionSource)>, Ambiguous> {
+        Ok(self
+            .choose_described(text)?
+            .map(|(stream, described)| (stream, described.source)))
+    }
+
+    /// [`Browser::choose`], with what the description it was found in says
+    /// beyond the stream: where it is read again, and its media clock
+    /// ([`crate::media_clock::MediaClockKind::of`], from the description's
+    /// text as heard). No sources are taken from its source filter: a
+    /// stream found by name is received from any source, as by
+    /// [`Browser::choose`].
+    pub fn choose_described(
+        &self,
+        text: &str,
+    ) -> Result<Option<(StreamInfo, StreamDescription)>, Ambiguous> {
         let mut named = self.named(text, None);
         if named.iter().any(|n| n.exact) {
             named.retain(|n| n.exact);
@@ -432,7 +451,7 @@ impl Browser {
             }
         }
         // One stream found by SAP and as a RAVENNA session: the first, SAP.
-        let mut kept: Vec<Named> = Vec::new();
+        let mut kept: Vec<Named<'_>> = Vec::new();
         for one in named {
             if !kept.iter().any(|k| k.same_stream(&one)) {
                 kept.push(one);
@@ -443,7 +462,14 @@ impl Browser {
             0 => Ok(None),
             1 => {
                 let one = named.remove(0);
-                Ok(Some((one.stream, one.source)))
+                let media_clock = match Sdp::parse(one.sdp) {
+                    Ok(sdp) => MediaClockKind::of(&sdp, &one.stream),
+                    Err(_) => MediaClockKind::from_stream(&one.stream),
+                };
+                let described = StreamDescription::of(&one.stream)
+                    .media_clock(media_clock)
+                    .read_again_from(one.source);
+                Ok(Some((one.stream, described)))
             }
             _ => Err(Ambiguous {
                 candidates: named.into_iter().map(|n| (n.stream.name, n.from)).collect(),
@@ -464,14 +490,16 @@ impl Browser {
 }
 
 /// A stream a text names, as [`Browser::choose`] weighs it.
-struct Named {
+struct Named<'a> {
     exact: bool,
     from: IpAddr,
+    /// The description it was found in, as heard.
+    sdp: &'a str,
     stream: StreamInfo,
     source: DescriptionSource,
 }
 
-impl Named {
+impl Named<'_> {
     /// Whether `other` is this stream found again: same sender, group,
     /// port and format.
     fn same_stream(&self, other: &Named) -> bool {
@@ -627,6 +655,37 @@ mod tests {
             browser.choose("mix\\u{200b}").unwrap().unwrap().0.name,
             "Mix\u{200b}"
         );
+    }
+
+    #[test]
+    fn a_stream_chosen_by_name_has_the_media_clock_its_description_gives() {
+        let origin = Ipv4Addr::new(192, 0, 2, 5);
+        let mut browser = browser();
+        let mut events = Vec::new();
+        let text = sdp("Own", origin) + "a=mediaclk:sender\r\n";
+        let packet = sap::write(false, sap::id_hash(&text), origin, &text);
+        browser.take_sap(Some(&packet), 0, &mut events);
+        // Another sender (one origin's session id names one session).
+        browser.take_sap(
+            Some(&announce("Plain", Ipv4Addr::new(192, 0, 2, 6))),
+            0,
+            &mut events,
+        );
+        let (stream, described) = browser.choose_described("Own").unwrap().unwrap();
+        assert_eq!(stream.media_clock_offset, None);
+        assert_eq!(described.media_clock, MediaClockKind::Sender);
+        assert!(described.sources.is_empty());
+        assert!(matches!(described.source, DescriptionSource::Sap { .. }));
+        let (_, described) = browser.choose_described("Plain").unwrap().unwrap();
+        assert_eq!(described.media_clock, MediaClockKind::Unstated);
+        // A RAVENNA session's description, as fetched.
+        let mut listed = session("Listed", "Listed");
+        listed.sdp = sdp("Listed", Ipv4Addr::new(192, 0, 2, 9)) + "a=mediaclk:sender\r\n";
+        listed.streams = Sdp::parse(&listed.sdp).unwrap().streams();
+        browser.take_ravenna(RavennaEvent::Added(listed), &mut events);
+        let (_, described) = browser.choose_described("Listed").unwrap().unwrap();
+        assert_eq!(described.media_clock, MediaClockKind::Sender);
+        assert!(matches!(described.source, DescriptionSource::Rtsp { .. }));
     }
 
     #[test]

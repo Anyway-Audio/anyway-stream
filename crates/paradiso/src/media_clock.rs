@@ -6,17 +6,26 @@
 //! RFC 7273), and so whether its timestamps can be read against the
 //! reference clock (`ts-refclk`) it names.
 //!
-//! SMPTE ST 2110-10 clause 8.3 allows two forms, and asks every stream
-//! description to carry one at media level:
+//! SMPTE ST 2110-10 clause 8.3 allows two forms, and obliges a sender to
+//! put one in every stream's description at media level (AES67 clause 8.3
+//! likewise); neither standard says what a receiver is to assume when it
+//! is missing:
 //!
 //! * `mediaclk:direct=<offset>`: the media clock is derived from the
 //!   reference clock, the offset being the RTP timestamp at its epoch
-//!   (clause 7.3 asks it to be zero). A receiver that follows that clock
-//!   (PTP) can play the stream at the time its timestamps say.
+//!   (ST 2110-10 clause 7.3 asks senders for zero). A receiver that
+//!   follows that clock (PTP) can play the stream at the time its
+//!   timestamps say.
 //! * `mediaclk:sender`: the media clock is the sender's own, not locked to
 //!   the reference clock. Its timestamps cannot be turned into PTP time by
 //!   any offset, even when `ts-refclk` names a PTP clock: a receiver plays
 //!   such a stream from its packets' arrival (see [`crate::stream_clock`]).
+//!
+//! A description with no `mediaclk` line is read here as `direct` at the
+//! offset the stream gives, or 0: this crate's choice, for
+//! interoperability with senders that leave the line out, not a rule of
+//! either standard. A form not known is played from arrival, as `sender`
+//! is (see [`MediaClockKind::follows_reference`]).
 //!
 //! [`paradiso_proto::sdp::StreamInfo`] keeps only the offset, so it cannot
 //! tell `sender` from a description that says nothing:
@@ -106,13 +115,21 @@ impl MediaClockKind {
     }
 
     /// Whether the stream's timestamps may be read against the reference
-    /// clock it names: all but [`MediaClockKind::Sender`]. A description
-    /// with no `mediaclk`, or one this crate does not know, is read as
-    /// `direct` at the offset the stream gives (0 when it gives none), as
-    /// before this was looked at: ST 2110-10 asks every description for the
-    /// line, and asks a direct offset to be zero.
+    /// clock it names: [`MediaClockKind::Direct`], and a description with
+    /// no `mediaclk` line, read as `direct` at the offset the stream gives
+    /// (0 when it gives none), as before this was looked at. The standards
+    /// (ST 2110-10 clauses 7.3 and 8.3, AES67 clause 8.3) oblige senders to
+    /// give the line and set no default for a receiver: reading its absence
+    /// as `direct=0` is this crate's choice, for interoperability with
+    /// senders that leave it out. Not [`MediaClockKind::Sender`], nor a
+    /// form this crate does not know ([`MediaClockKind::Other`]): no offset
+    /// can be trusted to turn PTP time into such a stream's timestamps, so
+    /// it is played from its packets' arrival.
     pub fn follows_reference(&self) -> bool {
-        !matches!(self, MediaClockKind::Sender)
+        matches!(
+            self,
+            MediaClockKind::Direct { .. } | MediaClockKind::Unstated
+        )
     }
 }
 
@@ -163,6 +180,7 @@ mod tests {
         assert!(!MediaClockKind::Sender.follows_reference());
         assert!(direct(5).follows_reference());
         assert!(MediaClockKind::Unstated.follows_reference());
+        assert!(!MediaClockKind::Other("IEEE2002:x".into()).follows_reference());
     }
 
     const HEAD: &str =

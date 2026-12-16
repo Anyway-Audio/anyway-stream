@@ -846,20 +846,31 @@ clock, so no offset turns PTP time into its timestamps, whatever
 (`Timing from the stream's own packets: its description says its media
 clock is the sender's own (mediaclk:sender), not derived from PTP.`).
 With `mediaclk:direct=` the stream is played by PTP at that offset, as
-before; a description with no `mediaclk` line (which ST 2110-10 and
-AES67 both require of a sender) is played as `direct=0`, the offset
-ST 2110-10 clause 7.3 requires, as it always was. A stream whose
-description is read again (SAP or RTSP) and, from its sender after a
-restart or while held, now says the other kind is re-anchored the other
-way under the same rule as a changed offset (`Its media clock is the
-sender's own ...: played from its packets' arrival from here.`, or `...
-derived from PTP again: played by PTP at media clock offset N from
-here.`); back to PTP only if the receive has a PTP time, which `receive`
-does not start for a `mediaclk:sender` stream, so there it stays on
-arrival and says so. A stream found by name (SAP or RAVENNA) is kept
-without its `mediaclk` line, so it starts by PTP; once its timestamps
-are seen not to follow PTP it is held, and re-anchored on its packets
-when its description is read again. Tested on loopback only, with a
+before. A `mediaclk` form Paradiso does not know is played from arrival
+too, as `sender` is (`Why::OtherMediaClock`). A description with no
+`mediaclk` line is played as `direct=0`, as it always was: ST 2110-10
+and AES67 (clause 8.3 of each) oblige senders to include the line and
+set no default for a receiver, so this is an interoperability choice for
+senders that leave it out, not something either standard requires. A
+stream whose description is read again (SAP or RTSP) and now says the
+other kind is re-anchored the other way under the same rule as a changed
+offset (from its sender, after a restart or while held: see
+`crate::anchor`), and only if its packets agree: to arrival only if the
+stream is held or its newest packets cannot be read at the offset in
+use; to PTP only if the receive has a PTP lock it trusts (locked, jitter
+low enough) and the packets can be read at the new offset (`Its
+description says mediaclk:sender ...: played from its packets' arrival
+from here.`, or `... derived from PTP again: played by PTP at media clock
+offset N from here.`). Otherwise it is left as it plays and the change is
+reported as ignored. `receive` does not start PTP for a stream not
+clocked by PTP, so such a stream stays on arrival and says so; when it
+is re-timed, `receive` reads it at the delay it would have used had it
+started that way (`Now reading the stream N ms behind its clock.`), and
+its status line follows. A stream found by name (SAP or RAVENNA) takes
+its media clock from the description it was heard in. A unicast
+description whose destination is not one of this machine's addresses is
+received on its port all the same, and said at the start
+(`ReceiveEvent::NotThisMachinesAddress`). Tested on loopback only, with a
 stand-in sender and RTSP server; no device that sends `mediaclk:sender`
 has been tried. Lost audio is faded at
 its edges rather than cut, and counted. Tested by simulation (jitter,

@@ -20,7 +20,7 @@
 //! The "PTP" clock here is this machine's own clock, as the sender's is:
 //! what is tested is the arithmetic on it, not PTP.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,7 +35,9 @@ use paradiso::proto::pcm::Encoding;
 use paradiso::proto::ptp::ClockIdentity;
 use paradiso::proto::rtp::RtpHeader;
 use paradiso::proto::sdp::{RefClock, Sdp, StreamInfo};
-use paradiso::receive_session::{Health, ReceiveOptions, ReceiveSession, Timing, Why};
+use paradiso::receive_session::{
+    Health, ReceiveClock, ReceiveOptions, ReceiveSession, StreamDescription, Timing, Why,
+};
 use paradiso::redescribe::DescriptionSource;
 use paradiso::stream_clock::SharedStreamClock;
 
@@ -315,13 +317,14 @@ fn a_sender_clocked_stream_plays_from_its_packets_whatever_offset_it_gives() {
         assert_eq!(kind, MediaClockKind::Sender);
         let mut described = described;
         described.media_clock_offset = given;
-        let session = ReceiveSession::start_timed_by_clocked(
+        let session = ReceiveSession::start_with(
             Ipv4Addr::LOCALHOST,
             &described,
-            &kind,
-            local_clock(),
+            ReceiveClock::Host(local_clock()),
             ReceiveOptions::default(),
-            DescriptionSource::Fixed,
+            StreamDescription::of(&described)
+                .media_clock(kind.clone())
+                .read_again_from(DescriptionSource::Fixed),
         )
         .expect("the receiver starts");
         let why = Why::SenderMediaClock;
@@ -334,6 +337,39 @@ fn a_sender_clocked_stream_plays_from_its_packets_whatever_offset_it_gives() {
         assert_eq!(session.timing_now(), Timing::Stream { why });
         assert_eq!(session.health(), Health::Running);
     }
+}
+
+/// A `mediaclk` form this receiver does not know: no offset can be
+/// trusted, so it is played from its packets as a sender-clocked one is,
+/// not held for ever at offset 0.
+#[test]
+fn a_stream_whose_media_clock_is_not_known_plays_from_its_packets() {
+    if !loopback_multicast() {
+        return;
+    }
+    let (group, port) = (Ipv4Addr::new(239, 69, 246, 9), 5124);
+    let _sender = multicast_sender(group, port, FAR);
+    let mut info = stream("unknown clock", group, port, None);
+    info.media_clock_offset = None;
+    let text = info.to_sdp() + "a=mediaclk:IEEE1588-2019=x\r\n";
+    let sdp = Sdp::parse(&text).unwrap();
+    let described = sdp.streams().remove(0);
+    let kind = MediaClockKind::of(&sdp, &described);
+    assert!(matches!(kind, MediaClockKind::Other(_)), "{kind:?}");
+    let session = ReceiveSession::start_with(
+        Ipv4Addr::LOCALHOST,
+        &described,
+        ReceiveClock::Host(local_clock()),
+        ReceiveOptions::default(),
+        StreamDescription::of(&described).media_clock(kind),
+    )
+    .expect("the receiver starts");
+    let why = Why::OtherMediaClock;
+    assert_eq!(session.timing(), &Timing::Stream { why });
+    assert!(wait_for(|| session.counts().packets > 500));
+    let ahead = played(&session);
+    assert!(bounded(ahead), "newest {ahead} frames ahead");
+    assert!(session.anchor().read().playing);
 }
 
 #[test]
@@ -350,13 +386,14 @@ fn a_direct_stream_is_still_played_by_ptp_at_its_offset() {
     let described = sdp.streams().remove(0);
     let kind = MediaClockKind::of(&sdp, &described);
     assert_eq!(kind, MediaClockKind::Direct { offset: FAR });
-    let session = ReceiveSession::start_timed_by_clocked(
+    let session = ReceiveSession::start_with(
         Ipv4Addr::LOCALHOST,
         &described,
-        &kind,
-        local_clock(),
+        ReceiveClock::Host(local_clock()),
         ReceiveOptions::default(),
-        DescriptionSource::Fixed,
+        StreamDescription::of(&described)
+            .media_clock(kind.clone())
+            .read_again_from(DescriptionSource::Fixed),
     )
     .expect("the receiver starts");
     assert_eq!(session.timing(), &Timing::Ptp);
@@ -367,13 +404,14 @@ fn a_direct_stream_is_still_played_by_ptp_at_its_offset() {
 
     // The same stream described with a wrong offset: read against PTP
     // with it, as before, its timestamps are impossible and it is held.
-    let wrong = ReceiveSession::start_timed_by_clocked(
+    let wrong = ReceiveSession::start_with(
         Ipv4Addr::LOCALHOST,
         &stream("direct", group, port, Some(0)),
-        &MediaClockKind::Direct { offset: 0 },
-        local_clock(),
+        ReceiveClock::Host(local_clock()),
         ReceiveOptions::default(),
-        DescriptionSource::Fixed,
+        StreamDescription::of(&stream("direct", group, port, Some(0)))
+            .media_clock(MediaClockKind::Direct { offset: 0 }.clone())
+            .read_again_from(DescriptionSource::Fixed),
     )
     .expect("the receiver starts");
     assert_eq!(wrong.timing(), &Timing::Ptp);
@@ -419,13 +457,14 @@ fn a_restart_announced_sender_clocked_is_reanchored_on_arrival() {
     let answer = Arc::new(Mutex::new(first.to_sdp()));
     let url = rtsp_server(answer.clone());
     let sender = multicast_sender(group, port, 1_000);
-    let session = ReceiveSession::start_timed_by_clocked(
+    let session = ReceiveSession::start_with(
         Ipv4Addr::LOCALHOST,
         &first,
-        &MediaClockKind::Direct { offset: 1_000 },
-        local_clock(),
+        ReceiveClock::Host(local_clock()),
         ReceiveOptions::default(),
-        DescriptionSource::Rtsp { url },
+        StreamDescription::of(&first)
+            .media_clock(MediaClockKind::Direct { offset: 1_000 }.clone())
+            .read_again_from(DescriptionSource::Rtsp { url }),
     )
     .expect("the receiver starts");
     assert_eq!(session.timing(), &Timing::Ptp);
@@ -440,7 +479,9 @@ fn a_restart_announced_sender_clocked_is_reanchored_on_arrival() {
     assert!(
         wait_for(|| {
             events(&session, &mut cursor, &mut seen);
-            seen.contains(&ReceiveEvent::RetimedFromPackets)
+            seen.contains(&ReceiveEvent::RetimedFromPackets {
+                kind: MediaClockKind::Sender,
+            })
         }),
         "{seen:?}"
     );
@@ -472,13 +513,14 @@ fn a_sender_clocked_stream_announced_direct_after_a_restart_is_played_by_ptp() {
     let answer = Arc::new(Mutex::new(sender_clocked_sdp(&first)));
     let url = rtsp_server(answer.clone());
     let sender = multicast_sender(group, port, FAR);
-    let session = ReceiveSession::start_timed_by_clocked(
+    let session = ReceiveSession::start_with(
         Ipv4Addr::LOCALHOST,
         &first,
-        &MediaClockKind::Sender,
-        local_clock(),
+        ReceiveClock::Host(local_clock()),
         ReceiveOptions::default(),
-        DescriptionSource::Rtsp { url },
+        StreamDescription::of(&first)
+            .media_clock(MediaClockKind::Sender.clone())
+            .read_again_from(DescriptionSource::Rtsp { url }),
     )
     .expect("the receiver starts");
     let why = Why::SenderMediaClock;
@@ -506,10 +548,23 @@ fn a_sender_clocked_stream_announced_direct_after_a_restart_is_played_by_ptp() {
     assert!(session.anchor().read().playing);
 }
 
-/// A port nothing on loopback is bound to now.
-fn free_port() -> u16 {
-    let probe = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    probe.local_addr().unwrap().port()
+/// What `start` gives on a port the system calls free: the port is
+/// released before `start` binds it, so another program may take it in
+/// between; another port is then tried.
+fn on_free_port<T>(mut start: impl FnMut(u16) -> io::Result<T>) -> (u16, T) {
+    for _ in 0..20 {
+        let port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        match start(port) {
+            Ok(started) => return (port, started),
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(error) => panic!("could not start on port {port}: {error}"),
+        }
+    }
+    panic!("no free port taken in 20 tries");
 }
 
 /// A unicast description, as a file given to `paradiso receive --sdp`
@@ -536,23 +591,33 @@ fn read_description(text: &str) -> (StreamInfo, Vec<Ipv4Addr>, MediaClockKind) {
 
 #[test]
 fn a_unicast_stream_from_a_description_file_is_received_exactly() {
-    let port = free_port();
-    let (described, sources, kind) = read_description(&unicast_sdp(port, Ipv4Addr::LOCALHOST));
-    assert_eq!(described.destination, Ipv4Addr::LOCALHOST);
-    assert!(!described.destination.is_multicast());
-    assert_eq!(sources, [Ipv4Addr::LOCALHOST]);
-    // As `paradiso receive --sdp` starts it, timed by "PTP".
-    let session = ReceiveSession::start_clocked(
-        Ipv4Addr::LOCALHOST,
-        &described,
-        &kind,
-        None,
-        ReceiveOptions::default(),
-        DescriptionSource::Fixed,
-        &sources,
-    )
-    .expect("the receiver starts on a unicast address");
+    let (port, session) = on_free_port(|port| {
+        let (described, sources, kind) = read_description(&unicast_sdp(port, Ipv4Addr::LOCALHOST));
+        assert_eq!(described.destination, Ipv4Addr::LOCALHOST);
+        assert!(!described.destination.is_multicast());
+        assert_eq!(sources, [Ipv4Addr::LOCALHOST]);
+        // As `paradiso receive --sdp` starts it, timed by "PTP".
+        ReceiveSession::start_with(
+            Ipv4Addr::LOCALHOST,
+            &described,
+            ReceiveClock::Ptp(None),
+            ReceiveOptions::default(),
+            StreamDescription::of(&described)
+                .media_clock(kind)
+                .sources(sources)
+                .read_again_from(DescriptionSource::Fixed),
+        )
+    });
     assert_eq!(session.source_warning(), None);
+    // This machine's own address: nothing said of it.
+    let (mut cursor, mut seen) = (0, Vec::new());
+    events(&session, &mut cursor, &mut seen);
+    assert!(
+        !seen
+            .iter()
+            .any(|e| matches!(e, ReceiveEvent::NotThisMachinesAddress { .. })),
+        "{seen:?}"
+    );
     let _sender = Sender::start(
         UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
         (Ipv4Addr::LOCALHOST, port),
@@ -568,17 +633,18 @@ fn a_unicast_stream_from_a_description_file_is_received_exactly() {
     assert_eq!(session.counts().rejected, 0);
 
     // The same timed by a "PTP" clock: exact, at offset 0.
-    let port = free_port();
-    let (described, _, kind) = read_description(&unicast_sdp(port, Ipv4Addr::LOCALHOST));
-    let timed = ReceiveSession::start_timed_by_clocked(
-        Ipv4Addr::LOCALHOST,
-        &described,
-        &kind,
-        local_clock(),
-        ReceiveOptions::default(),
-        DescriptionSource::Fixed,
-    )
-    .expect("the receiver starts on a unicast address");
+    let (port, timed) = on_free_port(|port| {
+        let (described, _, kind) = read_description(&unicast_sdp(port, Ipv4Addr::LOCALHOST));
+        ReceiveSession::start_with(
+            Ipv4Addr::LOCALHOST,
+            &described,
+            ReceiveClock::Host(local_clock()),
+            ReceiveOptions::default(),
+            StreamDescription::of(&described)
+                .media_clock(kind)
+                .read_again_from(DescriptionSource::Fixed),
+        )
+    });
     let _sender = Sender::start(
         UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
         (Ipv4Addr::LOCALHOST, port),
@@ -597,7 +663,6 @@ fn a_unicast_stream_from_a_description_file_is_received_exactly() {
 /// its media clock is the sender's own, as here.)
 #[test]
 fn a_unicast_stream_described_over_rtsp_follows_its_source_filter() {
-    let port = free_port();
     let first = Ipv4Addr::LOCALHOST;
     // A second loopback address to send from, where the system has one
     // (Linux gives all of 127/8 to loopback; macOS only 127.0.0.1).
@@ -607,21 +672,25 @@ fn a_unicast_stream_described_over_rtsp_follows_its_source_filter() {
         return;
     };
     let own_clock = |text: String| text.replace("a=mediaclk:direct=0", "a=mediaclk:sender");
-    let answer = Arc::new(Mutex::new(own_clock(unicast_sdp(port, first))));
+    let answer = Arc::new(Mutex::new(String::new()));
     let url = rtsp_server(answer.clone());
-    let text = paradiso::ravenna::describe_url(&url, Duration::from_secs(3)).expect("described");
-    let (described, sources, kind) = read_description(&text);
-    assert_eq!(kind, MediaClockKind::Sender);
-    let session = ReceiveSession::start_clocked(
-        Ipv4Addr::LOCALHOST,
-        &described,
-        &kind,
-        None,
-        ReceiveOptions::default(),
-        DescriptionSource::Rtsp { url },
-        &sources,
-    )
-    .expect("the receiver starts on a unicast address");
+    let (port, session) = on_free_port(|port| {
+        *answer.lock().unwrap() = own_clock(unicast_sdp(port, first));
+        let text =
+            paradiso::ravenna::describe_url(&url, Duration::from_secs(3)).expect("described");
+        let (described, sources, kind) = read_description(&text);
+        assert_eq!(kind, MediaClockKind::Sender);
+        ReceiveSession::start_with(
+            Ipv4Addr::LOCALHOST,
+            &described,
+            ReceiveClock::Ptp(None),
+            ReceiveOptions::default(),
+            StreamDescription::of(&described)
+                .media_clock(kind)
+                .sources(sources)
+                .read_again_from(DescriptionSource::Rtsp { url: url.clone() }),
+        )
+    });
     let sender = Sender::start(
         UdpSocket::bind((first, 0)).unwrap(),
         (Ipv4Addr::LOCALHOST, port),
@@ -649,4 +718,38 @@ fn a_unicast_stream_described_over_rtsp_follows_its_source_filter() {
     assert!(wait_for(|| session.counts().packets > packets + 500));
     let ahead = played(&session);
     assert!(bounded(ahead), "newest {ahead} frames ahead");
+}
+
+/// A unicast description naming an address that is not this machine's (a
+/// device that writes its own address there, say): said at the start, and
+/// the stream is still received on the port it gives.
+#[test]
+fn a_unicast_destination_not_of_this_machine_is_said() {
+    let elsewhere = Ipv4Addr::new(192, 0, 2, 1);
+    let (port, session) = on_free_port(|port| {
+        let text = unicast_sdp(port, Ipv4Addr::LOCALHOST)
+            .replace("c=IN IP4 127.0.0.1", &format!("c=IN IP4 {elsewhere}"));
+        let (described, _, kind) = read_description(&text);
+        assert_eq!(described.destination, elsewhere);
+        ReceiveSession::start_with(
+            Ipv4Addr::LOCALHOST,
+            &described,
+            ReceiveClock::Ptp(None),
+            ReceiveOptions::default(),
+            StreamDescription::of(&described).media_clock(kind),
+        )
+    });
+    let (mut cursor, mut seen) = (0, Vec::new());
+    events(&session, &mut cursor, &mut seen);
+    assert!(
+        seen.contains(&ReceiveEvent::NotThisMachinesAddress { address: elsewhere }),
+        "{seen:?}"
+    );
+    let _sender = Sender::start(
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+        (Ipv4Addr::LOCALHOST, port),
+        0,
+    );
+    assert!(wait_for(|| session.counts().packets > 300));
+    assert!(bounded(played(&session)));
 }
