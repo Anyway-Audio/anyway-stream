@@ -53,6 +53,7 @@ path scripts/privacy-scan-fixtures/found/mail.txt -- planted case for scripts/te
 # Addresses a test depends on being private or link-local, and the planted
 # cases written by the scan's test.
 match 169.254.1.5 crates/paradiso/src/ravenna.rs 1 -- link-local address in the test of link-local ordering (RFC 3927 range: the test depends on it)
+match 169.254.0.9 crates/paradiso/src/ravenna.rs 1 -- reserved end of the link-local range in the test of refused addresses (RFC 3927: the test depends on the range)
 match 169.254.9.9 crates/paradiso/src/ravenna.rs 1 -- link-local interface in the same test (the test depends on the range)
 match fe80::1%en0 crates/paradiso/src/net.rs 1 -- a link-local resolver with its zone in a resolv.conf a unit test parses (the test skips it for being IPv6)
 match 10.20.30.40 scripts/test-privacy-scan.sh 3 -- planted case the scan's own test writes and expects
@@ -111,7 +112,8 @@ match amp-9.local crates/paradiso-dns/tests/responder.rs 10 -- synthetic host na
 match evil.local crates/paradiso-dns/tests/responder.rs 1 -- synthetic host name in a loopback or in-memory test
 match x.local crates/paradiso-dns/tests/responder.rs 2 -- synthetic host name in a loopback or in-memory test
 match desk.local crates/paradiso-proto/tests/dns_reexport.rs 1 -- synthetic host name in a loopback or in-memory test
-match desk.local crates/paradiso/src/ravenna.rs 4 -- synthetic host name in the unit tests or the naming rule's docs
+match desk.local crates/paradiso/src/ravenna.rs 5 -- synthetic host name in the unit tests or the naming rule's docs
+match stage.left.local crates/paradiso/src/ravenna.rs 2 -- synthetic host name in the unit test of name hashing (two spellings of one name)
 match rack.local crates/paradiso/src/ravenna.rs 1 -- synthetic host name in the unit tests or the naming rule's docs
 match device-test.local crates/paradiso/tests/ravenna_loopback.rs 1 -- synthetic host name in a loopback or in-memory test
 match mdns-host.local docs/STATUS.md 1 -- example host name in the documentation of the responder's naming rule

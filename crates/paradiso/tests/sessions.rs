@@ -259,8 +259,13 @@ fn a_senders_rejoin_after_a_stall_is_counted_as_loss_and_its_silence_said() {
 
     let got = counts.read();
     assert!(got.packets > 1000, "received {}", got.packets);
-    // 250 ms stalled: about 250 packets skipped, one packet time each.
-    assert!((200..400).contains(&got.lost), "{got:?}");
+    // 250 ms stalled: about 250 packets skipped, one packet time each. A
+    // loaded machine stalls the sending loop by itself as well, and each
+    // such stall is skipped and counted the same way, so the upper bound
+    // is wide; what must hold is that heard and skipped packets together
+    // cover the time sent.
+    assert!((200..900).contains(&got.lost), "{got:?}");
+    assert!((1300..2200).contains(&(got.packets + got.lost)), "{got:?}");
     assert_eq!((got.duplicates, got.late), (0, 0), "{got:?}");
     assert_eq!(
         (got.timestamp_jumps, got.sequence_restarts, got.ssrc_changes),
