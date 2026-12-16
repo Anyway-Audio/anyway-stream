@@ -19,7 +19,7 @@ use crate::proto::pcm::Encoding;
 use crate::proto::ptp::ClockIdentity;
 use crate::proto::rtp::HEADER_LEN as RTP_HEADER_LEN;
 use crate::proto::sap;
-use crate::proto::sdp::{RefClock, StreamInfo};
+use crate::proto::sdp::{DupError, Duplicates, RefClock, StreamInfo};
 use crate::ptp_service::{PtpService, StatusSnapshot};
 use crate::sender::Packetizer;
 use crate::sleep::{self, SleepCursor};
@@ -44,6 +44,10 @@ const SAP_INTERVAL_NS: i64 = 30_000_000_000;
 /// Announce often at first so a listener finds the stream quickly.
 const SAP_BURST_S: [i64; 5] = [1, 2, 4, 8, 16];
 const RESYNC_NS: i64 = 100_000_000;
+/// The most legs a stream is sent on: one, or two for SMPTE ST 2022-7.
+const MAX_LEGS: usize = 2;
+/// The `a=mid` of each leg of a stream sent on two, in order.
+const LEG_MIDS: [&str; MAX_LEGS] = ["primary", "secondary"];
 
 /// How many times 48 kHz (or 44.1 kHz) the rate is, if it is one of
 /// [`SEND_RATES`].
@@ -298,8 +302,12 @@ impl PacketSource for Tone {
 #[non_exhaustive]
 pub struct SendConfig {
     pub name: String,
-    /// The multicast address to send to; by default one settled by the
-    /// sender's address and the stream's name (see [default_group]).
+    /// The address to send to; by default a multicast group settled by
+    /// the sender's address and the stream's name (see [default_group]).
+    /// A unicast address may be given (ST 2110-10 clause 6.5): the stream
+    /// is then not announced over SAP, and its description
+    /// ([`SendSession::description`]) has no time to live on its `c=`
+    /// line.
     pub destination: Option<Ipv4Addr>,
     pub port: u16,
     pub channels: u16,
@@ -341,6 +349,53 @@ pub struct SendConfig {
     /// unless changed. [`frames_for_packet_time`] gives the count for one
     /// of AES67's packet times at a rate.
     pub frames_per_packet: u32,
+    /// A second leg: every packet is sent on it too (SMPTE ST 2022-7), and
+    /// the stream is announced as one duplicated stream. `None` unless
+    /// changed: the stream is sent once. See [`SecondaryLeg`].
+    pub secondary: Option<SecondaryLeg>,
+}
+
+/// The second leg of a stream sent twice, as SMPTE ST 2022-7 (clause 6)
+/// has it: every RTP packet is built once and the same bytes, header and
+/// payload, are sent on both legs, normally out of two interfaces on two
+/// networks. Made with [`SecondaryLeg::new`], then changed field by field.
+///
+/// The stream is then announced as one description with an
+/// `a=group:DUP` of two media sections, `primary` and `secondary` (ST
+/// 2110-10 clause 8.5; RFC 7104), and the same SAP packet, its origin the
+/// first leg's address, is sent on both legs. The two legs may not share
+/// both the source address and the destination group, whatever their
+/// ports (ST 2110-10 clause 8.5 tells copies apart by address):
+/// [`SendError::Legs`].
+///
+/// Limits: the PTP clock service given to [`SendSession::open`] runs on
+/// one interface, normally the first leg's; both legs name its
+/// grandmaster. Tested on loopback only, and against Paradiso only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SecondaryLeg {
+    /// The address the second leg is sent from (its interface).
+    pub interface: Ipv4Addr,
+    /// The address it is sent to (a multicast group, or a unicast
+    /// address as [`SendConfig::destination`] may be); by default the one settled by
+    /// its own address and the stream's name ([`default_group`]), which is
+    /// the first leg's group when both legs are on one address: give one
+    /// then.
+    pub destination: Option<Ipv4Addr>,
+    /// The port it is sent to; by default the first leg's.
+    pub port: Option<u16>,
+}
+
+impl SecondaryLeg {
+    /// A second leg sent from `interface`, to its default group and the
+    /// first leg's port.
+    pub fn new(interface: Ipv4Addr) -> SecondaryLeg {
+        SecondaryLeg {
+            interface,
+            destination: None,
+            port: None,
+        }
+    }
 }
 
 impl SendConfig {
@@ -359,6 +414,7 @@ impl SendConfig {
             sample_rate: SAMPLE_RATE,
             encoding: Encoding::L24,
             frames_per_packet: FRAMES_PER_PACKET,
+            secondary: None,
         }
     }
 }
@@ -368,6 +424,10 @@ impl SendConfig {
 #[non_exhaustive]
 pub enum SendError {
     Channels,
+    /// An address no stream is sent to: neither a multicast group nor a
+    /// unicast address (0.0.0.0/8, 240.0.0.0/4 with 255.255.255.255, or
+    /// the subnet broadcast address of the interface it would leave by).
+    /// The name is from when only multicast was sent.
     NotMulticast(Ipv4Addr),
     /// The destination is in 224.0.0.0/24 or 224.0.1.0/24, the multicast
     /// control blocks, which a media sender must not send to (ST 2110-10
@@ -391,6 +451,15 @@ pub enum SendError {
     /// A rate, packet time or packet size that is not sent (see
     /// [check_format]): the text says why.
     Format(String),
+    /// The two legs of a stream sent twice ([`SendConfig::secondary`])
+    /// cannot be one duplicated stream: most often they share both the
+    /// source address and the destination group (whatever the ports),
+    /// which ST 2110-10 clause 8.5 bars.
+    Legs(DupError),
+    /// One leg of a stream sent twice to a multicast group and the other
+    /// to a unicast address: refused, as such a stream could be announced
+    /// (SAP) on one leg only.
+    MixedLegs,
 }
 
 impl fmt::Display for SendError {
@@ -400,7 +469,11 @@ impl fmt::Display for SendError {
                 "channels must be 1 to 8 (the most a 1 ms L24 packet interoperates with)",
             ),
             SendError::NotMulticast(destination) => {
-                write!(f, "{destination} is not a multicast address")
+                write!(
+                    f,
+                    "{destination} is neither a multicast group nor a unicast address a stream \
+                     can be sent to"
+                )
             }
             SendError::ControlBlock(destination) => write!(
                 f,
@@ -413,6 +486,20 @@ impl fmt::Display for SendError {
                 "the stream asks for PTP domain {asked}, and the clock service follows domain {service}"
             ),
             SendError::Capture(why) | SendError::Format(why) => f.write_str(why),
+            SendError::Legs(DupError::SameDestinationAndSource { .. }) => f.write_str(
+                "the two legs have the same source address and the same destination group: \
+                 give the second leg another group or another interface (another port is not \
+                 enough); copies alike in both source and destination address are barred by \
+                 ST 2110-10 clause 8.5",
+            ),
+            SendError::MixedLegs => f.write_str(
+                "one leg is sent to a multicast group and the other to a unicast address: send \
+                 both to groups or both to unicast addresses (a unicast stream is not announced \
+                 by SAP, so a mixed stream could be announced on one leg only)",
+            ),
+            SendError::Legs(error) => {
+                write!(f, "the two legs cannot be one duplicated stream: {error}")
+            }
             SendError::SessionId(id) => write!(
                 f,
                 "session id {id} is out of range: it must be 1 to {}",
@@ -606,7 +693,11 @@ fn raise(record: &AtomicU64, own: u64) -> u64 {
 /// that does not fit leaves the old announcement as it was.
 struct Announcement {
     interface: Ipv4Addr,
+    /// The stream, as its first leg is described.
     stream: StreamInfo,
+    /// A stream sent on two legs: both, described together. Their session
+    /// version and grandmaster are always `stream`'s.
+    legs: Option<Duplicates>,
     /// The SAP packet: its header, then the SDP.
     live: Box<[u8]>,
     spare: Box<[u8]>,
@@ -620,22 +711,76 @@ struct Announcement {
     refused: Option<ClockIdentity>,
 }
 
+/// Takes the time to live off each `c=` line of the description in
+/// `sdp[..len]` whose address is not multicast: RFC 4566 clause 5.7 gives
+/// a TTL to IPv4 multicast addresses only, and `StreamInfo::write_sdp`
+/// writes one always. Gives the new length. No allocation; a multicast
+/// description is left byte for byte as it was.
+fn drop_unicast_ttl(sdp: &mut [u8], mut len: usize) -> usize {
+    const PREFIX: &[u8] = b"c=IN IP4 ";
+    let mut start = 0;
+    while start < len {
+        let end = sdp[start..len]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(len, |at| start + at + 1);
+        let line = &sdp[start..end];
+        if let Some(rest) = line.strip_prefix(PREFIX) {
+            if let Some(slash) = rest.iter().position(|&b| b == b'/') {
+                let address = std::str::from_utf8(&rest[..slash])
+                    .ok()
+                    .and_then(|text| text.parse::<Ipv4Addr>().ok());
+                if address.is_some_and(|address| !address.is_multicast()) {
+                    // From the slash to the end of the line's text.
+                    let from = start + PREFIX.len() + slash;
+                    let to = start + line.iter().position(|&b| b == b'\r').unwrap_or(line.len());
+                    sdp.copy_within(to..len, from);
+                    len -= to - from;
+                    start = from;
+                    continue;
+                }
+            }
+        }
+        start = end;
+    }
+    len
+}
+
+/// `stream` as the largest description it can come to have: the longest
+/// version number, and a PTP grandmaster in place of any other named
+/// clock's text.
+fn largest(stream: &mut StreamInfo) {
+    stream.session_version = u64::MAX;
+    if let RefClock::Ptp { .. } = stream.ref_clock {
+        stream.ref_clock = RefClock::Ptp {
+            grandmaster: ClockIdentity([0xff; 8]),
+            domain: u8::MAX,
+        };
+    }
+}
+
 impl Announcement {
     /// An announcement with room for the largest description the stream
     /// can come to have: the longest version number, and a PTP
     /// grandmaster in place of any other named clock's text.
     fn new(interface: Ipv4Addr, stream: StreamInfo) -> Announcement {
-        let mut largest = stream.clone();
-        largest.session_version = u64::MAX;
-        if let RefClock::Ptp { .. } = largest.ref_clock {
-            largest.ref_clock = RefClock::Ptp {
-                grandmaster: ClockIdentity([0xff; 8]),
-                domain: u8::MAX,
-            };
-        }
+        let mut biggest = stream.clone();
+        largest(&mut biggest);
         let mut length = Length(0);
-        let _ = largest.write_sdp(&mut length);
+        let _ = biggest.write_sdp(&mut length);
         Announcement::with_capacity(interface, stream, length.0)
+            .expect("the description fits the largest it can come to be")
+    }
+
+    /// As [`Announcement::new`], for a stream sent on the legs given,
+    /// described together; `stream` is the first leg's.
+    fn duplicated(interface: Ipv4Addr, stream: StreamInfo, legs: Duplicates) -> Announcement {
+        let (mids, mut streams) = legs.clone().into_parts();
+        streams.iter_mut().for_each(largest);
+        let biggest = Duplicates::new(mids, streams).expect("the same legs, larger");
+        let mut length = Length(0);
+        let _ = biggest.write_sdp(&mut length);
+        Announcement::make(interface, stream, Some(legs), length.0)
             .expect("the description fits the largest it can come to be")
     }
 
@@ -645,10 +790,20 @@ impl Announcement {
         stream: StreamInfo,
         capacity: usize,
     ) -> Option<Announcement> {
+        Announcement::make(interface, stream, None, capacity)
+    }
+
+    fn make(
+        interface: Ipv4Addr,
+        stream: StreamInfo,
+        legs: Option<Duplicates>,
+        capacity: usize,
+    ) -> Option<Announcement> {
         let size = sap::HEADER_LEN + capacity;
         let mut announcement = Announcement {
             interface,
             stream,
+            legs,
             live: vec![0; size].into_boxed_slice(),
             spare: vec![0; size].into_boxed_slice(),
             len: 0,
@@ -666,15 +821,44 @@ impl Announcement {
             buf: &mut self.spare[sap::HEADER_LEN..],
             len: 0,
         };
-        if self.stream.write_sdp(&mut writer).is_err() {
+        let written = match &self.legs {
+            Some(legs) => legs.write_sdp(&mut writer),
+            None => self.stream.write_sdp(&mut writer),
+        };
+        if written.is_err() {
             return false;
         }
-        let length = writer.len;
+        let written_len = writer.len;
+        let length = drop_unicast_ttl(&mut self.spare[sap::HEADER_LEN..], written_len);
         let hash = sap::id_hash_of_bytes(&self.spare[sap::HEADER_LEN..][..length]);
         sap::write_header(&mut self.spare, false, hash, self.interface);
         std::mem::swap(&mut self.live, &mut self.spare);
         (self.len, self.hash) = (sap::HEADER_LEN + length, hash);
         true
+    }
+
+    /// Gives every leg the stream's session version and grandmaster. No
+    /// allocation: the legs are taken apart and put back together, and
+    /// nothing they are checked for changes.
+    fn copy_to_legs(&mut self) {
+        let Some(legs) = self.legs.take() else {
+            return;
+        };
+        let (mids, mut streams) = legs.into_parts();
+        for leg in &mut streams {
+            leg.session_version = self.stream.session_version;
+            if let (
+                RefClock::Ptp { grandmaster, .. },
+                RefClock::Ptp {
+                    grandmaster: now, ..
+                },
+            ) = (&mut leg.ref_clock, &self.stream.ref_clock)
+            {
+                *grandmaster = *now;
+            }
+        }
+        self.legs = Duplicates::new(mids, streams).ok();
+        debug_assert!(self.legs.is_some(), "the legs stay one duplicated stream");
     }
 
     /// Records that the stream's clock now comes from `grandmaster`, as a
@@ -693,6 +877,7 @@ impl Announcement {
         let (before, version) = (*named, self.stream.session_version);
         *named = grandmaster;
         self.stream.session_version = raise(record, version);
+        self.copy_to_legs();
         if self.render() {
             self.refused = None;
             return true;
@@ -703,6 +888,7 @@ impl Announcement {
             *grandmaster = before;
         }
         self.stream.session_version = version;
+        self.copy_to_legs();
         self.overflows += 1;
         false
     }
@@ -729,12 +915,15 @@ const GONE_SENDS_FOR_AWAY: u32 = 2;
 /// Opens a session's two sockets on `interface`: the announcements' and
 /// the stream's, each bound to the address, sending multicast out of it
 /// ([`net::open_sender`]: the interface, the time to live `ttl`, looped
-/// back), the stream's marked as media. The one way they are opened, when
-/// the session opens and again after the interface was away, so the two
-/// cannot differ.
+/// back), the stream's marked as media; both non-blocking if `nonblocking`
+/// (a stream sent on two legs, so that one leg's full send queue never
+/// holds up the other). The one way they are opened, when the session
+/// opens and again after the interface was away, so the two cannot
+/// differ.
 fn open_sockets(
     interface: Ipv4Addr,
     ttl: u32,
+    nonblocking: bool,
 ) -> io::Result<(UdpSocket, UdpSocket, Option<String>)> {
     if crate::link::away_for_test(interface) {
         return Err(io::Error::from_raw_os_error(
@@ -743,7 +932,49 @@ fn open_sockets(
     }
     let (sap_socket, _) = net::open_sender_reporting(interface, ttl, 0)?;
     let (socket, warning) = net::open_sender_reporting(interface, ttl, net::DSCP_MEDIA)?;
+    if nonblocking {
+        sap_socket.set_nonblocking(true)?;
+        socket.set_nonblocking(true)?;
+    }
     Ok((sap_socket, socket, warning))
+}
+
+/// Holds a socket sending to the unicast address `to` to the interface
+/// that has `interface`, so that each leg of a stream sent twice leaves by
+/// its own interface whatever the routes say (a socket bound to an
+/// address fixes the packets' source address, not the interface they
+/// leave by). Multicast leaves by the interface set on the socket
+/// already. `None` when held or multicast; otherwise why not, in words.
+fn hold_to_interface(socket: &UdpSocket, interface: Ipv4Addr, to: Ipv4Addr) -> Option<String> {
+    if to.is_multicast() {
+        return None;
+    }
+    let why = match net::interface_index(interface) {
+        Some(index) => net::hold_unicast_to_interface(socket, index)
+            .err()?
+            .to_string(),
+        None => "no interface has the address".to_string(),
+    };
+    Some(format!(
+        "datagrams from {interface} to {to} are not held to that address's interface ({why}): \
+         they leave by whichever interface the system's route to {to} takes"
+    ))
+}
+
+/// A warning when the system routes the two unicast destinations `first`
+/// and `second` by one interface: each leg is held to its own (see
+/// `hold_to_interface`), but the routes say the networks are not apart,
+/// so the path separation two legs are for may not be there.
+fn same_route_warning(first: Ipv4Addr, second: Ipv4Addr) -> Option<String> {
+    let index = |to| net::route_source(to).and_then(net::interface_index);
+    let (a, b) = (index(first)?, index(second)?);
+    (a == b).then(|| {
+        format!(
+            "the system routes both legs' destinations ({first} and {second}) by one \
+             interface: each leg is held to its own interface, but check that the two \
+             networks are really apart"
+        )
+    })
 }
 
 /// The error a send from an interface that is gone gives, for a test.
@@ -752,45 +983,30 @@ const NETWORK_DOWN: i32 = libc::ENETDOWN;
 #[cfg(not(unix))]
 const NETWORK_DOWN: i32 = 10050; // WSAENETDOWN
 
-/// One stream being sent. Its announcement is withdrawn when it is
-/// dropped.
-pub struct SendSession {
-    announcement: Announcement,
-    /// The newest version of this session announced in this process.
-    announced_version: Arc<AtomicU64>,
-    sap_socket: UdpSocket,
-    sap_to: SocketAddrV4,
-    socket: UdpSocket,
-    to: SocketAddrV4,
-    packetizer: Packetizer,
-    media: MediaClock,
-    ptp: Option<Arc<PtpService>>,
-    model: ClockModel,
-    /// The first frame of the next packet, once the first has been timed.
-    frame: Option<i64>,
-    next_sap: i64,
-    announcements: usize,
-    sent: u64,
-    samples: Vec<f32>,
-    packet: Vec<u8>,
-    /// Frames in a packet, and one packet's time in nanoseconds (which a
-    /// call that holds waits).
-    frames: i64,
-    packet_ns: i64,
-    withdrawn: bool,
-    /// Its place in the record of sleeps its clock service reads (the
-    /// process's), so the two agree on whether the machine slept.
-    sleeps: SleepCursor,
-    /// Waits until a local time: [`net::sleep_until`], but in tests.
-    wait: fn(i64),
-    /// What to do about it.
-    gate: ResumeGate,
-    /// The announcement intervals are divided by this:
-    /// 1 but in tests (see [SendSession::set_time_scale_for_tests]).
-    time_scale: i64,
-    announced: u64,
+/// What a session shares with its legs when one opens its sockets again.
+struct Reopening<'a> {
+    ttl: u32,
+    /// Tries at opening again still to fail, for a test.
+    fail_for_test: &'a mut u32,
+    /// The session's DSCP warning, if any yet.
+    dscp_warning: &'a mut Option<String>,
+}
+
+/// One leg a stream is sent on: its sockets, where it sends, and the
+/// state of its interface. A stream sent once has one; one sent twice
+/// (SMPTE ST 2022-7) two, each going away, reopening and coming back on
+/// its own.
+struct LegOut {
     /// The address it sends from.
     interface: Ipv4Addr,
+    socket: UdpSocket,
+    to: SocketAddrV4,
+    sap_socket: UdpSocket,
+    /// Whether its sockets are non-blocking (a stream sent on two legs).
+    nonblocking: bool,
+    /// Packets sent on it, and packets that failed on it (away or not).
+    sent: u64,
+    failed: u64,
     /// Whether the interface is away (its sends fail as from an interface
     /// that is gone: see [`crate::link::is_gone`]), the packets not sent
     /// meanwhile, and the times it went.
@@ -813,11 +1029,243 @@ pub struct SendSession {
     reopen_attempts: u64,
     reopen_failures: u64,
     reopen_error: Option<(io::ErrorKind, Option<i32>)>,
+    /// The count of aways when its sockets were opened (see
+    /// [`SendSession::keep_sockets_broken_after_away_for_test`]).
+    sockets_generation: u64,
+    /// Sends still to fail for a test, and the system error they fail
+    /// with (see [`SendSession::fail_next_sends_on_leg_for_tests`]).
+    fail_sends_for_test: u32,
+    fail_error_for_test: i32,
+}
+
+/// What became of one packet on one leg.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    /// It was sent; `back`: the leg was away until now.
+    Sent {
+        back: bool,
+    },
+    Failed,
+}
+
+impl LegOut {
+    fn open(
+        interface: Ipv4Addr,
+        to: SocketAddrV4,
+        ttl: u32,
+        nonblocking: bool,
+    ) -> io::Result<(LegOut, Option<String>, Option<String>)> {
+        let (sap_socket, socket, warning) = open_sockets(interface, ttl, nonblocking)?;
+        let held = hold_to_interface(&socket, interface, *to.ip());
+        let leg = LegOut {
+            interface,
+            socket,
+            to,
+            sap_socket,
+            nonblocking,
+            sent: 0,
+            failed: 0,
+            away: false,
+            away_packets: 0,
+            away_times: 0,
+            gone_in_a_row: 0,
+            failing_since: None,
+            next_look_ns: 0,
+            back_seen: None,
+            retry: crate::link::Retry::new(),
+            reopen_attempts: 0,
+            reopen_failures: 0,
+            reopen_error: None,
+            sockets_generation: crate::link::away_generation(),
+            fail_sends_for_test: 0,
+            fail_error_for_test: NETWORK_DOWN,
+        };
+        Ok((leg, warning, held))
+    }
+
+    /// Hands `packet` to the network: one `sendto`, or a failure a test
+    /// asked for (`fail`, or this leg's own, or its address taken away;
+    /// `stale`: sockets opened before an away stay broken).
+    fn send(&mut self, packet: &[u8], fail: bool, stale: bool) -> io::Result<usize> {
+        let fail_here = self.fail_sends_for_test > 0;
+        self.fail_sends_for_test = self.fail_sends_for_test.saturating_sub(1);
+        if fail_here {
+            Err(io::Error::from_raw_os_error(self.fail_error_for_test))
+        } else if crate::link::away_for_test(self.interface) || fail {
+            Err(io::Error::from_raw_os_error(NETWORK_DOWN))
+        } else if stale && self.sockets_generation != crate::link::away_generation() {
+            Err(io::Error::from_raw_os_error(
+                crate::link::ADDRESS_NOT_AVAILABLE,
+            ))
+        } else {
+            self.socket.send_to(packet, self.to)
+        }
+    }
+
+    /// Counts what a send did, and runs the leg's away and reopen states
+    /// on it (at local time `now`).
+    fn settle(
+        &mut self,
+        result: io::Result<usize>,
+        now: i64,
+        reopening: &mut Reopening<'_>,
+    ) -> Outcome {
+        match result {
+            Ok(_) => {
+                self.sent += 1;
+                self.gone_in_a_row = 0;
+                if self.failing_since.is_some() {
+                    self.failing_since = None;
+                    self.retry.reset();
+                    self.next_look_ns = 0;
+                    self.back_seen = None;
+                }
+                let back = self.away;
+                self.away = false;
+                Outcome::Sent { back }
+            }
+            Err(error) => {
+                self.failed += 1;
+                if crate::link::is_gone(&error) {
+                    self.gone_in_a_row = self.gone_in_a_row.saturating_add(1);
+                    if self.away {
+                        self.away_packets += 1;
+                    } else if self.gone_in_a_row >= GONE_SENDS_FOR_AWAY {
+                        // Confirmed: the packets that failed in the run
+                        // count as not sent while away.
+                        self.away = true;
+                        self.away_times += 1;
+                        self.away_packets += u64::from(self.gone_in_a_row);
+                    }
+                    self.recover(now, reopening);
+                } else {
+                    // Not the interface (EPERM, EMSGSIZE, ENOBUFS, a full
+                    // queue on a non-blocking socket...): no reopen for
+                    // it, and the run of gone sends is over.
+                    self.gone_in_a_row = 0;
+                    self.failing_since = None;
+                }
+                Outcome::Failed
+            }
+        }
+    }
+
+    /// After a send that failed as gone at local time `now`: opens the sockets
+    /// again if that is due (see [`SendSession::reopen_attempts`]).
+    fn recover(&mut self, now: i64, reopening: &mut Reopening<'_>) {
+        let since = *self.failing_since.get_or_insert(now);
+        let due = if self.retry.waiting() {
+            self.retry.due(now)
+        } else if self.away {
+            if let Some(seen) = self.back_seen {
+                // A fallback only: the old sockets usually work again by
+                // themselves (seen on a Mac); a second of sends on them
+                // first.
+                now - seen >= self.retry.scaled(crate::link::CHECK_NS)
+            } else {
+                // Is it back? Looked at once a second at most, by a bind.
+                if now < self.next_look_ns {
+                    return;
+                }
+                self.next_look_ns = now + self.retry.scaled(crate::link::CHECK_NS);
+                if crate::link::address_assigned(self.interface) {
+                    self.back_seen = Some(now);
+                }
+                false
+            }
+        } else {
+            now - since >= self.retry.scaled(crate::link::CHECK_NS)
+        };
+        if due {
+            self.reopen(now, reopening);
+        }
+    }
+
+    /// Opens the sockets again, as they were opened ([`open_sockets`]).
+    /// Whether or not it works, the next try waits (sends that still fail
+    /// after a reopen that worked try again later, too).
+    fn reopen(&mut self, now: i64, reopening: &mut Reopening<'_>) {
+        self.reopen_attempts += 1;
+        self.retry.tried(now);
+        let opened = if *reopening.fail_for_test > 0 {
+            *reopening.fail_for_test -= 1;
+            Err(io::Error::from_raw_os_error(
+                crate::link::ADDRESS_NOT_AVAILABLE,
+            ))
+        } else {
+            open_sockets(self.interface, reopening.ttl, self.nonblocking)
+        };
+        match opened {
+            Ok((sap_socket, socket, warning)) => {
+                *reopening.dscp_warning = reopening.dscp_warning.take().or(warning);
+                // Said at open, if it failed then; it would fail alike now.
+                let _ = hold_to_interface(&socket, self.interface, *self.to.ip());
+                // The old ones are closed here.
+                self.sap_socket = sap_socket;
+                self.socket = socket;
+                self.reopen_error = None;
+                self.sockets_generation = crate::link::away_generation();
+            }
+            Err(error) => {
+                self.reopen_failures += 1;
+                self.reopen_error = Some((error.kind(), error.raw_os_error()));
+            }
+        }
+    }
+}
+
+/// One stream being sent. Its announcement is withdrawn when it is
+/// dropped.
+pub struct SendSession {
+    announcement: Announcement,
+    /// The newest version of this session announced in this process.
+    announced_version: Arc<AtomicU64>,
+    sap_to: SocketAddrV4,
+    /// Whether it is announced over SAP: every leg's destination is a
+    /// multicast group. A stream to a unicast address is not (its
+    /// description is [`SendSession::description`]).
+    announce: bool,
+    /// The legs it is sent on: one, or two (SMPTE ST 2022-7), the first
+    /// the primary.
+    legs: Vec<LegOut>,
+    packetizer: Packetizer,
+    media: MediaClock,
+    ptp: Option<Arc<PtpService>>,
+    model: ClockModel,
+    /// The first frame of the next packet, once the first has been timed.
+    frame: Option<i64>,
+    next_sap: i64,
+    announcements: usize,
+    /// Packets that left on at least one leg.
+    sent: u64,
+    samples: Vec<f32>,
+    packet: Vec<u8>,
+    /// Frames in a packet, and one packet's time in nanoseconds (which a
+    /// call that holds waits).
+    frames: i64,
+    packet_ns: i64,
+    withdrawn: bool,
+    /// Its place in the record of sleeps its clock service reads (the
+    /// process's), so the two agree on whether the machine slept.
+    sleeps: SleepCursor,
+    /// Waits until a local time: [`net::sleep_until`], but in tests.
+    wait: fn(i64),
+    /// What to do about it.
+    gate: ResumeGate,
+    /// The announcement intervals are divided by this:
+    /// 1 but in tests (see [SendSession::set_time_scale_for_tests]).
+    time_scale: i64,
+    announced: u64,
+    /// See [`SendSession::stalled_packets`].
+    stalled_packets: u64,
+    /// See [`SendSession::warnings`].
+    warnings: Vec<String>,
     /// See [`SendSession::dscp_warning`].
     dscp_warning: Option<String>,
     /// Tries at opening again still to fail, for a test.
     fail_reopens_for_test: u32,
-    /// Sends still to fail as from a gone interface, for a unit test.
+    /// Sends still to fail as from a gone interface on the first leg, for
+    /// a unit test.
     #[cfg(test)]
     fail_for_tests: u32,
     /// Packets still to be dropped for a test (see
@@ -826,9 +1274,29 @@ pub struct SendSession {
     drop_for_tests: u32,
     /// For a test: whether sockets opened before the interface was last
     /// taken away by [`crate::link::set_away_for_test`] stay broken until
-    /// reopened, and the count of aways when these were opened.
+    /// reopened.
     stale_for_test: bool,
-    sockets_generation: u64,
+}
+
+/// Refuses a destination a stream may not be sent to from `interface`:
+/// one that is neither a multicast group nor a unicast address (ST
+/// 2110-10 clause 6.5 allows both): 0.0.0.0/8, 240.0.0.0/4 with the
+/// limited broadcast address, and the subnet broadcast address of
+/// `interface`'s subnet; or a multicast control block.
+fn check_destination(destination: Ipv4Addr, interface: Ipv4Addr) -> Result<(), SendError> {
+    if !destination.is_multicast() {
+        if destination.octets()[0] == 0
+            || destination.octets()[0] >= 240
+            || net::subnet_broadcast(interface) == Some(destination)
+        {
+            return Err(SendError::NotMulticast(destination));
+        }
+        return Ok(());
+    }
+    if destination.octets()[..2] == [224, 0] && destination.octets()[2] <= 1 {
+        return Err(SendError::ControlBlock(destination));
+    }
+    Ok(())
 }
 
 impl SendSession {
@@ -872,12 +1340,21 @@ impl SendSession {
         let destination = config
             .destination
             .unwrap_or_else(|| default_group(interface, &name));
-        if !destination.is_multicast() {
-            return Err(SendError::NotMulticast(destination));
-        }
-        if destination.octets()[..2] == [224, 0] && destination.octets()[2] <= 1 {
-            return Err(SendError::ControlBlock(destination));
-        }
+        check_destination(destination, interface)?;
+        // The second leg's address, group and port.
+        let secondary = match &config.secondary {
+            Some(leg) => {
+                let to = leg
+                    .destination
+                    .unwrap_or_else(|| default_group(leg.interface, &name));
+                check_destination(to, leg.interface)?;
+                if to.is_multicast() != destination.is_multicast() {
+                    return Err(SendError::MixedLegs);
+                }
+                Some((leg.interface, to, leg.port.unwrap_or(config.port)))
+            }
+            None => None,
+        };
         let (session_version, announced_version) = next_version(
             interface,
             session_id,
@@ -902,7 +1379,41 @@ impl SendSession {
             // stream comes from the address it is sent from.
             source: Some(interface),
         };
-        let (sap_socket, socket, dscp_warning) = open_sockets(interface, stream.ttl as u32)?;
+        // Both legs described together (ST 2110-10 clause 8.5): one
+        // session, the second leg's section its own group, port and
+        // source. Checked before any socket is opened.
+        let legs = match secondary {
+            Some((from, to, port)) => {
+                let mut second = stream.clone();
+                (second.destination, second.port, second.source) = (to, port, Some(from));
+                let mids = LEG_MIDS.iter().map(|mid| mid.to_string()).collect();
+                Some(Duplicates::new(mids, vec![stream.clone(), second]).map_err(SendError::Legs)?)
+            }
+            None => None,
+        };
+        let ttl = stream.ttl as u32;
+        let two = secondary.is_some();
+        // Both legs are multicast or both unicast (refused otherwise,
+        // above), so this is the first leg's.
+        let announce = destination.is_multicast();
+        let mut warnings = Vec::new();
+        let (first, dscp_warning, held) = LegOut::open(
+            interface,
+            SocketAddrV4::new(destination, config.port),
+            ttl,
+            two,
+        )?;
+        warnings.extend(held);
+        let mut legs_out = Vec::with_capacity(MAX_LEGS);
+        legs_out.push(first);
+        if let Some((from, to, port)) = secondary {
+            let (second, _, held) = LegOut::open(from, SocketAddrV4::new(to, port), ttl, true)?;
+            warnings.extend(held);
+            legs_out.push(second);
+            if !to.is_multicast() {
+                warnings.extend(same_route_warning(destination, to));
+            }
+        }
         let seed = local_now_ns() as u64 ^ stream.session_version;
         let packetizer = Packetizer::new(
             stream.payload_type,
@@ -919,13 +1430,16 @@ impl SendSession {
             .as_ref()
             .map_or_else(sleep::monitor, |ptp| ptp.sleep_monitor())
             .cursor();
+        let announcement = match legs {
+            Some(legs) => Announcement::duplicated(interface, stream, legs),
+            None => Announcement::new(interface, stream),
+        };
         Ok(SendSession {
-            announcement: Announcement::new(interface, stream),
+            announcement,
             announced_version,
-            sap_socket,
             sap_to: SocketAddrV4::new(sap::MULTICAST, sap::PORT),
-            socket,
-            to: SocketAddrV4::new(destination, config.port),
+            announce,
+            legs: legs_out,
             packetizer,
             media: MediaClock {
                 sample_rate: config.sample_rate,
@@ -944,21 +1458,11 @@ impl SendSession {
             withdrawn: false,
             sleeps,
             wait: net::sleep_until,
+            stalled_packets: 0,
+            warnings,
             gate: ResumeGate::default(),
             time_scale: 1,
             announced: 0,
-            interface,
-            away: false,
-            away_packets: 0,
-            away_times: 0,
-            gone_in_a_row: 0,
-            failing_since: None,
-            next_look_ns: 0,
-            back_seen: None,
-            retry: crate::link::Retry::new(),
-            reopen_attempts: 0,
-            reopen_failures: 0,
-            reopen_error: None,
             dscp_warning,
             fail_reopens_for_test: 0,
             #[cfg(test)]
@@ -966,7 +1470,6 @@ impl SendSession {
             #[cfg(feature = "test-hooks")]
             drop_for_tests: 0,
             stale_for_test: false,
-            sockets_generation: crate::link::away_generation(),
         })
     }
 
@@ -983,9 +1486,70 @@ impl SendSession {
         self.announcement.overflows
     }
 
-    /// How many packets have been sent.
+    /// How many packets have been sent: on two legs, those that left on
+    /// at least one ([`SendSession::leg_sent`] counts each leg's).
     pub fn sent(&self) -> u64 {
         self.sent
+    }
+
+    /// The stream's description (SDP) as it is announced, or would be: what
+    /// a receiver needs to take the stream, for a host to give through
+    /// another channel than SAP (ST 2110-10 clause 8.1), such as a file. It
+    /// changes with each new version (a new grandmaster: see
+    /// [`Sent::grandmaster_changed`]). For a multicast stream sent once it
+    /// is what [`StreamInfo::to_sdp`] writes of [`SendSession::stream`];
+    /// a stream to a unicast address has no time to live on its `c=` line,
+    /// and one sent on two legs is [`SendSession::duplicates`]'s. No
+    /// allocation.
+    pub fn description(&self) -> &str {
+        let announcement = &self.announcement;
+        std::str::from_utf8(&announcement.live[sap::HEADER_LEN..announcement.len]).unwrap_or("")
+    }
+
+    /// The stream's legs as announced, when it is sent on two
+    /// ([`SendConfig::secondary`]): one description with an
+    /// `a=group:DUP` (ST 2110-10 clause 8.5), the first leg's section
+    /// being [`SendSession::stream`]. `None` for a stream sent once.
+    pub fn duplicates(&self) -> Option<&Duplicates> {
+        self.announcement.legs.as_ref()
+    }
+
+    /// The legs the stream is sent on: 1, or 2 with
+    /// [`SendConfig::secondary`]. Leg 0 is the first (primary), leg 1 the
+    /// second.
+    pub fn leg_count(&self) -> usize {
+        self.legs.len()
+    }
+
+    /// Packets sent on leg `leg` (0 for a leg that is not there).
+    pub fn leg_sent(&self, leg: usize) -> u64 {
+        self.legs.get(leg).map_or(0, |leg| leg.sent)
+    }
+
+    /// Packets that failed to send on leg `leg`, whatever the error, those
+    /// not sent while it was away included (0 for a leg that is not
+    /// there). A packet that failed on one leg of two and left on the other
+    /// is no [`Sent::failed`].
+    pub fn leg_failed(&self, leg: usize) -> u64 {
+        self.legs.get(leg).map_or(0, |leg| leg.failed)
+    }
+
+    /// Whether leg `leg`'s interface is away now (see
+    /// [`SendSession::interface_away`]; false for a leg that is not
+    /// there). The other leg sends on meanwhile.
+    pub fn leg_away(&self, leg: usize) -> bool {
+        self.legs.get(leg).is_some_and(|leg| leg.away)
+    }
+
+    /// Packets not sent on leg `leg` while its interface was away.
+    pub fn leg_away_packets(&self, leg: usize) -> u64 {
+        self.legs.get(leg).map_or(0, |leg| leg.away_packets)
+    }
+
+    /// Tries at opening leg `leg`'s sockets again (see
+    /// [`SendSession::reopen_attempts`]).
+    pub fn leg_reopen_attempts(&self, leg: usize) -> u64 {
+        self.legs.get(leg).map_or(0, |leg| leg.reopen_attempts)
     }
 
     /// How many calls of [SendSession::send_next] sent nothing because the
@@ -1018,6 +1582,25 @@ impl SendSession {
         self.gate.resumes
     }
 
+    /// What a host should show once about how the stream was opened,
+    /// sending going on regardless: a leg's unicast datagrams that could
+    /// not be held to its interface, or two unicast legs whose
+    /// destinations the system routes by one interface. Empty for most
+    /// streams. The DSCP marking has its own,
+    /// [`SendSession::dscp_warning`].
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// How many packets were never sent because the sending thread
+    /// stalled (or the clock jumped forward) past the 100 ms at which the
+    /// stream rejoins the present: their sequence numbers and timestamps
+    /// are skipped, so a receiver reports them as lost. Not counted in
+    /// [`SendSession::sent`].
+    pub fn stalled_packets(&self) -> u64 {
+        self.stalled_packets
+    }
+
     /// How many announcements of the stream have been sent, grandmaster
     /// changes and repeats included; a withdrawal is not one.
     pub fn announced(&self) -> u64 {
@@ -1035,18 +1618,24 @@ impl SendSession {
     /// the announcement meanwhile hear it at once. Its sockets are opened
     /// again once the address is back ([`SendSession::reopen_attempts`]),
     /// and it stays away until a send works.
+    ///
+    /// On two legs: whether both are away. Each leg goes away, holds and
+    /// comes back on its own ([`SendSession::leg_away`]), and the first
+    /// packet sent on a leg that is back has the stream announced again
+    /// from the start of its schedule, on both legs.
     pub fn interface_away(&self) -> bool {
-        self.away
+        self.legs.iter().all(|leg| leg.away)
     }
 
-    /// Packets not sent while the interface was away.
+    /// Packets not sent while the interface was away; on two legs, the
+    /// sum of the legs' ([`SendSession::leg_away_packets`]).
     pub fn away_packets(&self) -> u64 {
-        self.away_packets
+        self.legs.iter().map(|leg| leg.away_packets).sum()
     }
 
-    /// Times the interface went away.
+    /// Times the interface went away; on two legs, the sum of the legs'.
     pub fn away_times(&self) -> u64 {
-        self.away_times
+        self.legs.iter().map(|leg| leg.away_times).sum()
     }
 
     /// Tries at opening the session's sockets again. A socket is bound to
@@ -1074,8 +1663,10 @@ impl SendSession {
     /// (the system picks one): a receiver that keys a stream on its source
     /// port sees it change. Each try is on the sending thread, and
     /// allocates nothing (`socket`, `bind`, `setsockopt` and `close`).
+    ///
+    /// On two legs, the sum of the legs' ([`SendSession::leg_reopen_attempts`]).
     pub fn reopen_attempts(&self) -> u64 {
-        self.reopen_attempts
+        self.legs.iter().map(|leg| leg.reopen_attempts).sum()
     }
 
     /// Why the stream goes out without the DSCP marking AES67 asks for
@@ -1086,15 +1677,18 @@ impl SendSession {
         self.dscp_warning.as_deref()
     }
 
-    /// Tries at opening the sockets again that failed.
+    /// Tries at opening the sockets again that failed (on two legs, the
+    /// sum of the legs').
     pub fn reopen_failures(&self) -> u64 {
-        self.reopen_failures
+        self.legs.iter().map(|leg| leg.reopen_failures).sum()
     }
 
     /// Why the last try at opening the sockets again failed, while none
-    /// has worked since.
+    /// has worked since (on two legs, the first leg's such failure, else
+    /// the second's).
     pub fn reopen_failure(&self) -> Option<String> {
-        self.reopen_error.map(|(kind, code)| {
+        let error = self.legs.iter().find_map(|leg| leg.reopen_error);
+        error.map(|(kind, code)| {
             let error = code.map_or_else(|| io::Error::from(kind), io::Error::from_raw_os_error);
             format!("opening the stream's sockets again failed: {error}")
         })
@@ -1113,7 +1707,7 @@ impl SendSession {
     /// For tests only, behind the `test-hooks` feature, not a stable
     /// interface: the next packet [`SendSession::send_next`] sends is built,
     /// timed and counted in [`SendSession::sent`] as usual, and then not
-    /// handed to the network, as if the network had lost it. Called twice,
+    /// handed to the network (on any leg), as if the network had lost it. Called twice,
     /// the next two are dropped. For a test of what a receiver makes of a
     /// lost packet; nothing else changes.
     #[cfg(feature = "test-hooks")]
@@ -1151,7 +1745,34 @@ impl SendSession {
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn set_reopen_time_scale_for_test(&mut self, scale: u32) {
-        self.retry.set_scale(scale);
+        for leg in &mut self.legs {
+            leg.retry.set_scale(scale);
+        }
+    }
+
+    /// For tests only, behind the `test-hooks` feature, not a stable
+    /// interface: the next `sends` sends on leg `leg` (0, the first; 1,
+    /// the second) fail as from an interface that is gone, as if that
+    /// leg's network had gone away; the other leg is not touched. Called
+    /// again, the count is replaced. A leg that is not there is ignored.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn fail_next_sends_on_leg_for_tests(&mut self, leg: usize, sends: u32) {
+        self.refuse_next_sends_on_leg_for_tests(leg, sends, NETWORK_DOWN);
+    }
+
+    /// For tests only, behind the `test-hooks` feature, not a stable
+    /// interface: as [`SendSession::fail_next_sends_on_leg_for_tests`],
+    /// the sends failing with the system error `os_error` instead (a
+    /// full queue, `EAGAIN`, or `ENOBUFS`, say: errors that are not the
+    /// interface's, so neither away nor reopened).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn refuse_next_sends_on_leg_for_tests(&mut self, leg: usize, sends: u32, os_error: i32) {
+        if let Some(leg) = self.legs.get_mut(leg) {
+            leg.fail_sends_for_test = sends;
+            leg.fail_error_for_test = os_error;
+        }
     }
 
     /// Whether to drop this packet for a test: never without `test-hooks`.
@@ -1228,9 +1849,11 @@ impl SendSession {
     ///   later;
     /// * calls these system calls, and no others: `sendto` for the packet
     ///   (one per call, on a UDP socket that is not set non-blocking, so
-    ///   it can block as the kernel's send queue does), `sendto` again on
+    ///   it can block as the kernel's send queue does; on two legs, one per
+    ///   leg, the first leg's first, on non-blocking sockets, so a full
+    ///   queue fails that leg's send instead), `sendto` again on
     ///   the SAP socket when an announcement is due (5 in the first 31 s
-    ///   of a stream, then one every 30 s), and the sleep that waits for
+    ///   of a stream, then one every 30 s; one per leg), and the sleep that waits for
     ///   the packet's time: `clock_nanosleep` or `nanosleep`, in naps that
     ///   keep the processor out of its slow sleep states (see
     ///   [`net::sleep_until`]), so several a packet on a machine that has
@@ -1239,7 +1862,10 @@ impl SendSession {
     ///   `CLOCK_MONOTONIC_RAW` on macOS: see [`crate::sleep::slept_ns`])
     ///   goes through the vDSO on Linux, without entering the kernel.
     ///   While its sends fail, it also opens its sockets again
-    ///   ([`SendSession::reopen_attempts`]): `socket`, `bind`,
+    ///   ([`SendSession::reopen_attempts`]; on two legs, the failing leg's
+    ///   only, after both legs' sends of the packet, so the other leg's
+    ///   packet has left first; the next packet can then be late by the
+    ///   reopen's time, but the stream's timing does not move): `socket`, `bind`,
     ///   `setsockopt` and `close`, at a look for the address (at most
     ///   once a second while away) and at each try (at once, then 1, 2,
     ///   4 s, up to every 30 s). These allocate nothing either.
@@ -1330,7 +1956,20 @@ impl SendSession {
         let now = local_now_ns();
         if (now - due).abs() > RESYNC_NS {
             // This machine stalled, or the clock stepped: rejoin the present.
-            self.frame = Some(self.next_packet(now));
+            let next = self.next_packet(now);
+            // Forward, the packets not sent are skipped in the sequence
+            // numbers too, by however many there were modulo 2^16, so that
+            // sequence and timestamp keep the same relation at any length
+            // of stall (ST 2110-10 clause 7.7.1) and a receiver counts
+            // them lost. Not back (a clock stepped back), where no step is
+            // regular.
+            let skipped = (next - frame) / self.frames;
+            if skipped > 0 {
+                // Truncation is the modulo 2^16 wanted.
+                self.packetizer.skip(skipped as u16);
+                self.stalled_packets = self.stalled_packets.saturating_add(skipped as u64);
+            }
+            self.frame = Some(next);
             return Sent {
                 late_ns: 0,
                 resynced: true,
@@ -1361,56 +2000,7 @@ impl SendSession {
             // As above: this packet waits for the sleep to be told.
             return resynced;
         }
-        let result = if self.dropped_for_tests() {
-            Ok(0)
-        } else if crate::link::away_for_test(self.interface) || self.failed_for_tests() {
-            Err(io::Error::from_raw_os_error(NETWORK_DOWN))
-        } else if self.stale_for_test && self.sockets_generation != crate::link::away_generation() {
-            Err(io::Error::from_raw_os_error(
-                crate::link::ADDRESS_NOT_AVAILABLE,
-            ))
-        } else {
-            self.socket.send_to(&self.packet, self.to)
-        };
-        let failed = match result {
-            Ok(_) => {
-                self.sent += 1;
-                self.gone_in_a_row = 0;
-                if self.failing_since.is_some() {
-                    self.failing_since = None;
-                    self.retry.reset();
-                    self.next_look_ns = 0;
-                    self.back_seen = None;
-                }
-                if self.away {
-                    // Back: announced again from the start of its schedule.
-                    self.away = false;
-                    (self.next_sap, self.announcements) = (0, 0);
-                }
-                false
-            }
-            Err(error) => {
-                if crate::link::is_gone(&error) {
-                    self.gone_in_a_row = self.gone_in_a_row.saturating_add(1);
-                    if self.away {
-                        self.away_packets += 1;
-                    } else if self.gone_in_a_row >= GONE_SENDS_FOR_AWAY {
-                        // Confirmed: the packets that failed in the run
-                        // count as not sent while away.
-                        self.away = true;
-                        self.away_times += 1;
-                        self.away_packets += u64::from(self.gone_in_a_row);
-                    }
-                    self.recover(local_now_ns());
-                } else {
-                    // Not the interface (EPERM, EMSGSIZE, ENOBUFS...): no
-                    // reopen for it, and the run of gone sends is over.
-                    self.gone_in_a_row = 0;
-                    self.failing_since = None;
-                }
-                true
-            }
-        };
+        let failed = !self.send_on_every_leg();
         self.frame = Some(frame + self.frames);
 
         let now = local_now_ns();
@@ -1432,16 +2022,19 @@ impl SendSession {
             (self.next_sap, self.announcements) = (0, 0);
             grandmaster_changed = true;
         }
-        if now >= self.next_sap {
+        if self.announce && now >= self.next_sap {
             let wait = SAP_BURST_S
                 .get(self.announcements)
                 .map(|s| s * 1_000_000_000 / self.time_scale);
             self.next_sap = now + wait.unwrap_or(SAP_INTERVAL_NS / self.time_scale);
             self.announcements += 1;
             self.announced += 1;
-            let _ = self
-                .sap_socket
-                .send_to(self.announcement.packet(), self.sap_to);
+            // The same packet on every leg, its origin the first leg's.
+            for leg in &self.legs {
+                let _ = leg
+                    .sap_socket
+                    .send_to(self.announcement.packet(), self.sap_to);
+            }
         }
         Sent {
             late_ns,
@@ -1466,78 +2059,71 @@ impl SendSession {
         if self.announcements == 0 {
             return;
         }
-        let (socket, to) = (&self.sap_socket, self.sap_to);
+        let (legs, to) = (&self.legs, self.sap_to);
         self.announcement.withdrawal(|withdrawal| {
             for n in 0..3 {
                 if n > 0 {
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                let _ = socket.send_to(withdrawal, to);
+                for leg in legs {
+                    let _ = leg.sap_socket.send_to(withdrawal, to);
+                }
             }
         });
     }
 }
 
 impl SendSession {
-    /// After a send that failed as gone at local time `now`: opens the sockets
-    /// again if that is due (see [`SendSession::reopen_attempts`]).
-    fn recover(&mut self, now: i64) {
-        let since = *self.failing_since.get_or_insert(now);
-        let due = if self.retry.waiting() {
-            self.retry.due(now)
-        } else if self.away {
-            if let Some(seen) = self.back_seen {
-                // A fallback only: the old sockets usually work again by
-                // themselves (seen on a Mac); a second of sends on them
-                // first.
-                now - seen >= self.retry.scaled(crate::link::CHECK_NS)
+    /// Sends the packet built (`self.packet`) on every leg, the first
+    /// first: the same bytes, one `sendto` each, one right after the other.
+    /// Only then is each leg's outcome counted and its away and reopen
+    /// states run, so that one leg's failure, and the opening of its
+    /// sockets again, never comes before the other leg's send. Whether it
+    /// left on at least one leg. No allocation.
+    fn send_on_every_leg(&mut self) -> bool {
+        let dropped = self.dropped_for_tests();
+        let fail_first = !dropped && self.failed_for_tests();
+        let stale = self.stale_for_test;
+        let mut results: [Option<io::Result<usize>>; MAX_LEGS] = [None, None];
+        for (n, (leg, result)) in self.legs.iter_mut().zip(&mut results).enumerate() {
+            *result = Some(if dropped {
+                Ok(0)
             } else {
-                // Is it back? Looked at once a second at most, by a bind.
-                if now < self.next_look_ns {
-                    return;
-                }
-                self.next_look_ns = now + self.retry.scaled(crate::link::CHECK_NS);
-                if crate::link::address_assigned(self.interface) {
-                    self.back_seen = Some(now);
-                }
-                false
-            }
-        } else {
-            now - since >= self.retry.scaled(crate::link::CHECK_NS)
-        };
-        if due {
-            self.reopen(now);
+                leg.send(&self.packet, fail_first && n == 0, stale)
+            });
         }
+        let now = local_now_ns();
+        let mut reopening = Reopening {
+            ttl: self.announcement.stream.ttl as u32,
+            fail_for_test: &mut self.fail_reopens_for_test,
+            dscp_warning: &mut self.dscp_warning,
+        };
+        let (mut left, mut back) = (false, false);
+        for (leg, result) in self.legs.iter_mut().zip(&mut results) {
+            if let Some(result) = result.take() {
+                if let Outcome::Sent { back: was_away } = leg.settle(result, now, &mut reopening) {
+                    left = true;
+                    back |= was_away;
+                }
+            }
+        }
+        if back {
+            // Back: announced again from the start of its schedule.
+            (self.next_sap, self.announcements) = (0, 0);
+        }
+        self.sent += u64::from(left);
+        left
     }
 
-    /// Opens the sockets again, as they were opened ([`open_sockets`]).
-    /// Whether or not it works, the next try waits (sends that still fail
-    /// after a reopen that worked try again later, too).
-    fn reopen(&mut self, now: i64) {
-        self.reopen_attempts += 1;
-        self.retry.tried(now);
-        let opened = if self.fail_reopens_for_test > 0 {
-            self.fail_reopens_for_test -= 1;
-            Err(io::Error::from_raw_os_error(
-                crate::link::ADDRESS_NOT_AVAILABLE,
-            ))
-        } else {
-            open_sockets(self.interface, self.announcement.stream.ttl as u32)
+    /// As [`LegOut::recover`] for the first leg, for a unit test.
+    #[cfg(test)]
+    fn recover(&mut self, now: i64) {
+        let mut reopening = Reopening {
+            ttl: self.announcement.stream.ttl as u32,
+            fail_for_test: &mut self.fail_reopens_for_test,
+            dscp_warning: &mut self.dscp_warning,
         };
-        match opened {
-            Ok((sap_socket, socket, warning)) => {
-                self.dscp_warning = self.dscp_warning.take().or(warning);
-                // The old ones are closed here.
-                self.sap_socket = sap_socket;
-                self.socket = socket;
-                self.reopen_error = None;
-                self.sockets_generation = crate::link::away_generation();
-            }
-            Err(error) => {
-                self.reopen_failures += 1;
-                self.reopen_error = Some((error.kind(), error.raw_os_error()));
-            }
-        }
+        self.legs[0].recover(now, &mut reopening);
     }
 }
 
@@ -1756,10 +2342,11 @@ pub(crate) mod tests {
         let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
         let session = SendSession::open(Ipv4Addr::LOCALHOST, config, None, model).unwrap();
         let packet = [0u8; 300];
-        let to_heard = session.socket.send_to(&packet, session.to);
-        let to_unheard = session
-            .socket
-            .send_to(&packet, SocketAddrV4::new(unheard, session.to.port()));
+        let to_heard = session.legs[0].socket.send_to(&packet, session.legs[0].to);
+        let to_unheard = session.legs[0].socket.send_to(
+            &packet,
+            SocketAddrV4::new(unheard, session.legs[0].to.port()),
+        );
         eprintln!("to a heard group: {to_heard:?}; to an unheard group: {to_unheard:?}");
         to_heard.expect("a send to a heard group on loopback");
         if cfg!(windows) {
@@ -1836,6 +2423,89 @@ pub(crate) mod tests {
         );
     }
 
+    /// The RTP header's sequence number and timestamp of the packet last
+    /// built.
+    fn last_header(session: &SendSession) -> (u16, u32) {
+        let packet = crate::proto::rtp::RtpPacket::parse(&session.packet).unwrap();
+        (packet.header.sequence, packet.header.timestamp)
+    }
+
+    /// ST 2110-10 clause 7.7.1: timestamps step by one packet time per
+    /// packet. After a stall of the sending thread (150 ms here, past the
+    /// 100 ms at which the stream rejoins the present) the timestamp skips
+    /// the packets not sent, and the sequence number skips as many, so a
+    /// receiver sees packets lost, not a timestamp out of step with the
+    /// sequence.
+    #[test]
+    fn after_a_stall_the_sequence_skips_as_far_as_the_timestamp() {
+        let mut config = SendConfig::new("stall test", 2);
+        config.destination = Some(Ipv4Addr::new(239, 69, 253, 51));
+        let _member = member_on(Ipv4Addr::LOCALHOST, Ipv4Addr::new(239, 69, 253, 51));
+        let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
+        let mut session = SendSession::open(Ipv4Addr::LOCALHOST, config, None, model).unwrap();
+        let mut tone = Tone::new(1000.0, -20.0, SAMPLE_RATE, 2);
+        for _ in 0..20 {
+            session.send_next(&mut tone);
+        }
+        let (sequence, timestamp) = last_header(&session);
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            session.send_next(&mut tone).resynced,
+            "rejoined the present"
+        );
+        let sent = session.send_next(&mut tone);
+        assert!(!sent.resynced && !sent.failed, "{sent:?}");
+        let (after_sequence, after_timestamp) = last_header(&session);
+        let packets = after_timestamp.wrapping_sub(timestamp) / FRAMES as u32;
+        assert!(packets >= 150, "{packets} packet times skipped");
+        assert_eq!(
+            u32::from(after_sequence.wrapping_sub(sequence)),
+            packets,
+            "the sequence number keeps step with the timestamp"
+        );
+        assert_eq!(session.stalled_packets(), u64::from(packets) - 1);
+    }
+
+    /// A stall longer than the sequence space (65,536 packet times; 70 s
+    /// at 1 ms packets here, faked by moving the clock model's time on
+    /// instead of sleeping): the sequence still advances by the packets
+    /// skipped, modulo 2^16, so sequence and timestamp keep the same
+    /// relation as before the stall, and every skipped packet is counted.
+    #[test]
+    fn a_stall_longer_than_the_sequence_space_still_keeps_sequence_and_timestamp_in_step() {
+        let mut config = SendConfig::new("long stall test", 2);
+        config.destination = Some(Ipv4Addr::new(239, 69, 253, 52));
+        let _member = member_on(Ipv4Addr::LOCALHOST, Ipv4Addr::new(239, 69, 253, 52));
+        let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
+        let mut session = SendSession::open(Ipv4Addr::LOCALHOST, config, None, model).unwrap();
+        let mut tone = Tone::new(1000.0, -20.0, SAMPLE_RATE, 2);
+        for _ in 0..20 {
+            session.send_next(&mut tone);
+        }
+        assert_eq!(session.stalled_packets(), 0);
+        let (sequence, timestamp) = last_header(&session);
+        // The fake clock: 70 s pass in an instant.
+        session.model.ptp_ref += 70_000_000_000;
+        assert!(
+            session.send_next(&mut tone).resynced,
+            "rejoined the present"
+        );
+        let sent = session.send_next(&mut tone);
+        assert!(!sent.resynced && !sent.failed, "{sent:?}");
+        let (after_sequence, after_timestamp) = last_header(&session);
+        let packets = u64::from(after_timestamp.wrapping_sub(timestamp) / FRAMES as u32);
+        assert!(
+            (70_000..70_010).contains(&packets),
+            "{packets} packet times skipped"
+        );
+        assert_eq!(
+            u64::from(after_sequence.wrapping_sub(sequence)),
+            packets % 65_536,
+            "the sequence number keeps step with the timestamp"
+        );
+        assert_eq!(session.stalled_packets(), packets - 1);
+    }
+
     /// One send that fails as from a gone interface (`ENETUNREACH` from a
     /// routing blip, say) is a failed packet only: the stream is not taken
     /// to be away and its announcements do not start again. Two in a row
@@ -1910,8 +2580,8 @@ pub(crate) mod tests {
         // look, then the old sockets have a second before a reopen.
         let mut tone = Tone::new(1000.0, -20.0, SAMPLE_RATE, 2);
         while session.send_next(&mut tone).resynced {}
-        assert!(session.failing_since.is_none() && !session.retry.waiting());
-        session.away = true;
+        assert!(session.legs[0].failing_since.is_none() && !session.legs[0].retry.waiting());
+        session.legs[0].away = true;
         session.recover(now);
         session.recover(now + S - 1);
         assert_eq!(session.reopen_attempts(), 4, "the old sockets first");
@@ -2382,6 +3052,147 @@ pub(crate) mod tests {
         COUNTING.with(|c| c.set(false));
         assert_eq!(EVENTS.with(Cell::get) - before, 0);
         assert_eq!(announcement.stream.session_version, 101);
+    }
+
+    fn two_leg_stream(grandmaster: u8, version: u64) -> (StreamInfo, Duplicates) {
+        let first = ptp_stream(grandmaster, version);
+        let mut second = first.clone();
+        second.destination = Ipv4Addr::new(239, 69, 250, 112);
+        second.source = Some(Ipv4Addr::new(198, 51, 100, 130));
+        let mids = LEG_MIDS.iter().map(|mid| mid.to_string()).collect();
+        let legs = Duplicates::new(mids, vec![first.clone(), second]).unwrap();
+        (first, legs)
+    }
+
+    #[test]
+    fn a_duplicated_announcement_is_the_dup_description_and_follows_the_grandmaster_on_both_legs() {
+        use counting::{COUNTING, EVENTS};
+        let (stream, legs) = two_leg_stream(1, 41);
+        let origin = stream.origin;
+        let mut announcement = Announcement::duplicated(origin, stream, legs.clone());
+        let sdp = legs.to_sdp();
+        assert_eq!(
+            announcement.packet(),
+            sap::write(false, sap::id_hash(&sdp), origin, &sdp)
+        );
+        let before = EVENTS.with(Cell::get);
+        COUNTING.with(|c| c.set(true));
+        for n in 2..=101u8 {
+            assert!(announcement.follow_grandmaster(ClockIdentity([n; 8]), &AtomicU64::new(0)));
+        }
+        COUNTING.with(|c| c.set(false));
+        assert_eq!(EVENTS.with(Cell::get) - before, 0, "no allocation");
+        let now = announcement.legs.as_ref().unwrap();
+        for leg in now.streams() {
+            assert_eq!(leg.session_version, 141);
+            assert_eq!(
+                leg.ref_clock,
+                RefClock::Ptp {
+                    grandmaster: ClockIdentity([101; 8]),
+                    domain: 0
+                }
+            );
+        }
+        assert_eq!(&now.streams()[0], &announcement.stream);
+        let sdp = now.to_sdp();
+        assert_eq!(announcement.packet()[sap::HEADER_LEN..], *sdp.as_bytes());
+        assert_eq!(sdp.matches("65-65-65-65-65-65-65-65").count(), 2, "{sdp}");
+        // Room for the largest it can come to be.
+        announcement.stream.session_version = u64::MAX - 1;
+        assert!(announcement.follow_grandmaster(ClockIdentity([0xff; 8]), &AtomicU64::new(0)));
+        assert_eq!(announcement.overflows, 0);
+    }
+
+    #[test]
+    fn a_duplicated_description_that_does_not_fit_leaves_both_legs_as_announced() {
+        let (stream, legs) = two_leg_stream(1, 9);
+        let exact = legs.to_sdp().len();
+        let mut announcement =
+            Announcement::make(stream.origin, stream, Some(legs.clone()), exact).unwrap();
+        let before = announcement.packet().to_vec();
+        assert!(!announcement.follow_grandmaster(ClockIdentity([2; 8]), &AtomicU64::new(0)));
+        assert_eq!(announcement.overflows, 1);
+        assert_eq!(announcement.packet(), before);
+        assert_eq!(announcement.legs.as_ref(), Some(&legs));
+    }
+
+    /// Measures, on loopback, what the second leg's send costs the first:
+    /// the time of each leg's `sendto` (non-blocking, as a two-leg session
+    /// has them) when one follows the other, and the lateness of the
+    /// packets of a one-leg and a two-leg session. Prints only; run by
+    /// hand:
+    ///
+    /// `cargo test -p paradiso --lib --release measure_two_leg_send_timing -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement, printed: run by hand"]
+    fn measure_two_leg_send_timing() {
+        let second = if cfg!(target_os = "linux") {
+            Ipv4Addr::new(127, 0, 0, 2)
+        } else {
+            Ipv4Addr::LOCALHOST
+        };
+        let (group_a, group_b) = (
+            Ipv4Addr::new(239, 69, 253, 30),
+            Ipv4Addr::new(239, 69, 253, 31),
+        );
+        let _members = (
+            member_on(Ipv4Addr::LOCALHOST, group_a),
+            member_on(second, group_b),
+        );
+        let open = |two: bool| {
+            let mut config = SendConfig::new("two leg timing", 2);
+            config.destination = Some(group_a);
+            if two {
+                let mut leg = SecondaryLeg::new(second);
+                leg.destination = Some(group_b);
+                config.secondary = Some(leg);
+            }
+            let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
+            SendSession::open(Ipv4Addr::LOCALHOST, config, None, model).unwrap()
+        };
+        let stats = |mut ns: Vec<i64>| {
+            ns.sort_unstable();
+            let at = |q: f64| ns[((ns.len() - 1) as f64 * q) as usize] as f64 / 1e3;
+            format!(
+                "median {:.1} µs, 99% {:.1} µs, 99.9% {:.1} µs, worst {:.1} µs",
+                at(0.5),
+                at(0.99),
+                at(0.999),
+                at(1.0)
+            )
+        };
+        // Each leg's sendto, one after the other, as `send_on_every_leg`
+        // makes them, at one packet a millisecond.
+        let mut session = open(true);
+        let mut tone = Tone::new(1000.0, -20.0, SAMPLE_RATE, 2);
+        while session.send_next(&mut tone).resynced {}
+        let (mut first, mut then) = (Vec::new(), Vec::new());
+        for _ in 0..10_000 {
+            let t0 = local_now_ns();
+            session.legs[0].send(&session.packet, false, false).unwrap();
+            let t1 = local_now_ns();
+            session.legs[1].send(&session.packet, false, false).unwrap();
+            let t2 = local_now_ns();
+            first.push(t1 - t0);
+            then.push(t2 - t1);
+            net::sleep_until(t2 + 1_000_000);
+        }
+        eprintln!("first leg's sendto: {}", stats(first));
+        eprintln!("second leg's sendto, after it: {}", stats(then));
+        // The lateness of the packets (the first leg's send follows it at
+        // once) of a one-leg and a two-leg session, 5,000 packets each.
+        for two in [false, true] {
+            let mut session = open(two);
+            let mut late = Vec::new();
+            while late.len() < 5_000 {
+                let sent = session.send_next(&mut tone);
+                if !sent.resynced {
+                    assert!(!sent.failed);
+                    late.push(sent.late_ns);
+                }
+            }
+            eprintln!("lateness, {} leg(s): {}", session.leg_count(), stats(late));
+        }
     }
 
     #[test]

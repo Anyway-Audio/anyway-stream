@@ -86,8 +86,9 @@ build and use them is unchanged: [macos-driver/docs/sound-card.md](macos-driver/
 and [docs/linux-sound-card.md](docs/linux-sound-card.md).
 
 **Versions.** The path was alpha.N, now `0.1.0-beta.1`, then release
-candidates, then 1.0. 1.0 needs ST 2110-30, ST 2022-7 and Windows support;
-none of the three is built yet. What is frozen at beta 1:
+candidates, then 1.0. 1.0 needs ST 2110-30, ST 2022-7 and Windows support.
+Of these, only the sending side of ST 2022-7 is built so far, tested on
+loopback only (see "Sending on two networks" below). What is frozen at beta 1:
 [docs/stability.md](docs/stability.md). Severity of defects: [docs/SEVERITY.md](docs/SEVERITY.md). Every command and flag: [docs/COMMAND.md](docs/COMMAND.md).
 
 ## Help wanted: hardware and setups we could not test
@@ -114,6 +115,22 @@ Not yet released (`paradiso-proto`, additions only): `sdp::Group`,
 duplicates a stream over two or more paths with `a=group:DUP`
 (ST 2110-10 clause 8.5). Existing items, and the text the existing writer
 makes, do not change. Details in [CHANGELOG.md](CHANGELOG.md).
+
+Not yet released (`paradiso`): a stream can be sent to a unicast address
+(ST 2110-10 clause 6.5; not announced over SAP); `SendSession::description`
+and `paradiso send --sdp-out FILE` give the stream's description; after a
+stall of the sending thread the RTP sequence numbers skip as far as the
+timestamps (ST 2110-10 clause 7.7.1), so a receiver counts the packets
+not sent as lost (`SendSession::stalled_packets` counts them on the
+sending side). Details in [CHANGELOG.md](CHANGELOG.md).
+
+Not yet released (`paradiso`, additions only): a stream can be sent on two
+legs (SMPTE ST 2022-7): `SendConfig::secondary` with
+`send_session::SecondaryLeg`, `SendError::Legs`, and on `SendSession`
+`duplicates`, `leg_count`, `leg_sent`, `leg_failed`, `leg_away`,
+`leg_away_packets` and `leg_reopen_attempts`; `paradiso send` takes
+`--secondary-interface`, `--secondary-dest` and `--secondary-port`. A
+stream sent once is sent as before. See "Sending on two networks" below.
 
 What changed in 0.1.0-beta.1 (`paradiso-proto` and `paradiso-dns` are
 released with it, as 0.1.0-beta.1; crate by crate in
@@ -792,6 +809,68 @@ target/release/paradiso receive --rtsp rtsp://192.0.2.20/by-name/Mix    # no sea
 target/release/paradiso receive --sdp stream.sdp                        # no network at all: a description on file
 ```
 
+## Sending on two networks (ST 2022-7)
+
+`paradiso send` can send every packet twice, once on each of two networks,
+as SMPTE ST 2022-7 describes (clause 6: the copies carry the same RTP
+header and payload):
+
+```
+target/release/paradiso send --interface ADDR_A --secondary-interface ADDR_B
+target/release/paradiso send --interface ADDR_A --secondary-dest GROUP_B   # two groups from one interface: for testing
+```
+
+The second form sends both copies out of one interface, onto one network:
+it protects against nothing but a lost packet there, and is meant for
+testing a receiver.
+
+Each packet is built once, and the same bytes go out on the first leg and
+then, right after, on the second. The stream is announced as one
+description holding both legs, `a=group:DUP` with an `a=mid` of `primary`
+and `secondary` (ST 2110-10 clause 8.5), and the same SAP packet goes out
+on both networks, its origin the first leg's address. The second leg is
+sent to `--secondary-dest` (default: a 239.69.x.y group from its own
+address) on `--secondary-port` (default: `--port`). Legs alike in both
+source address and destination are refused (ST 2110-10 clause 8.5).
+Both legs go to multicast groups, or both to unicast addresses (a unicast
+stream is not announced over SAP; give its receiver the description from
+`--sdp-out`); one of each is refused. A unicast leg's socket is bound to
+the leg's own address and held to its interface (`IP_UNICAST_IF` on Linux
+and Windows, `IP_BOUND_IF` on macOS), so the two legs leave by their own
+interfaces whatever the routes say; if the system routes both
+destinations by one interface, `send` says so when it starts.
+
+When one leg's sends fail, or its interface goes away, that leg alone is
+held, counted and opened again; the other sends on, not held up by it. In a two-leg send both legs' sockets are non-blocking, so a leg
+whose send queue is full drops that packet (counted as failed on that leg)
+rather than hold up the other. A leg whose interface is gone has its
+sockets opened again on the sending thread, after both legs' sends of a
+packet, at most at the existing back-off (at once, then 1, 2, 4 s, up to
+every 30 s): the next packet can leave late by the time the reopening
+takes, but the stream's timing does not move, as with one leg. The status line ends with each leg's
+packets sent and failed. In the library: `SendConfig::secondary` and the
+`SendSession::leg_*` counts.
+
+Limits, plainly:
+
+- Tested on loopback only (two loopback addresses on Linux), the tests
+  comparing the two legs' copies byte for byte, and, for two unicast
+  legs, the source address of each leg's packets and the option holding
+  each socket to its interface. That each leg's packets leave by its own
+  card on a machine with two is not verified on hardware, nor the macOS
+  and Windows forms of that option (built for, never run). No hardware has been
+  tried, on one network or two, and no other maker's ST 2022-7 receiver:
+  it implements ST 2022-7 and is tested Paradiso to Paradiso only.
+- PTP runs on one interface, the first leg's (`--interface`); there is no
+  `--ptp-interface` to choose another. Both legs name its grandmaster. If
+  that network fails, the stream goes on from the last clock model on the
+  second leg, free-running at this machine's crystal's error until PTP
+  returns (tested on loopback with the master stopped and the first leg's
+  sends failing).
+- Receiving both legs and merging them is not built yet; a receiver that
+  reads only the first section of the description takes the first leg.
+- `paradiso card` and the sound-card bridges send on one leg only.
+
 ## On a fresh Linux machine
 
 - Building needs the ALSA development files (`alsa-lib-devel` on Fedora).
@@ -879,8 +958,12 @@ is asked directly; in both cases nothing is sent to or heard from a
 multicast group. Tried against a real DNS server on the internet and an
 independent DNS server (dnslib) holding session records. The audio and
 the clock are another matter: a stream described as unicast is received
-as it is, but asking a device to send unicast (RTSP SETUP or SIP), and
-unicast PTP, are not built.
+as it is, and `paradiso send --dest` takes a unicast address (tested on
+loopback only; such a stream is not announced over SAP, so give its
+receiver the description from `--sdp-out`: a file is replaced whole, and
+with `--sdp-out -` standard output carries only the description, the
+status lines going to standard error), but asking a device to send
+unicast (RTSP SETUP or SIP), and unicast PTP, are not built.
 
 Tried against one real device, a Dante AVIO USB-C adapter in AES67
 mode, from macOS and from Linux: following its PTP clock, finding its
@@ -1045,7 +1128,8 @@ samples (no registered RTP payload carries them), ST 2110-31's AM824
 (AES3 carried transparently), sending at 352.8 or 384 kHz, sending from a
 sound card at a rate other than 48 kHz, listing its own streams the RAVENNA way, unicast stream
 setup and unicast PTP, following PTP over Wi-Fi, kernel or hardware
-transmit timestamps, redundant streams (ST 2022-7), control (AES70, NMOS),
+transmit timestamps, receiving redundant streams (ST 2022-7; sending is
+built, see "Sending on two networks"), control (AES70, NMOS),
 and Windows support, which is planned and in flight (see Windows below).
 
 ## Windows

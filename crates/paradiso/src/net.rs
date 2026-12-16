@@ -1258,6 +1258,118 @@ pub(crate) fn configure_sending(
     Ok(dscp_marking_warning(dscp, |tos| socket.set_tos(tos)))
 }
 
+/// The system's index of the interface that has `address`; failing
+/// that, of the one whose subnet holds it (as every address of
+/// 127.0.0.0/8 is the loopback interface's on Linux, though only
+/// 127.0.0.1 is listed).
+pub(crate) fn interface_index(address: Ipv4Addr) -> Option<u32> {
+    let all = if_addrs::get_if_addrs().ok()?;
+    let v4 = || {
+        all.iter().filter_map(|i| match &i.addr {
+            if_addrs::IfAddr::V4(v4) => Some((v4, i.index)),
+            if_addrs::IfAddr::V6(_) => None,
+        })
+    };
+    let mask = |v4: &if_addrs::Ifv4Addr| u32::from(v4.netmask);
+    v4().find(|(v4, _)| v4.ip == address)
+        .or_else(|| {
+            v4().find(|(v4, _)| u32::from(v4.ip) & mask(v4) == u32::from(address) & mask(v4))
+        })?
+        .1
+}
+
+/// The subnet broadcast address of the interface that has `address`
+/// (`address` with every host bit set), if one has it and its subnet has
+/// one (not on a /31 or /32).
+pub(crate) fn subnet_broadcast(address: Ipv4Addr) -> Option<Ipv4Addr> {
+    if_addrs::get_if_addrs()
+        .ok()?
+        .into_iter()
+        .find_map(|i| match i.addr {
+            if_addrs::IfAddr::V4(v4) if v4.ip == address && v4.prefixlen < 31 => {
+                Some(Ipv4Addr::from(u32::from(address) | !u32::from(v4.netmask)))
+            }
+            _ => None,
+        })
+}
+
+/// The source address the system picks for a datagram to `to` from a
+/// socket bound to no address: the address of the interface its route
+/// leaves by. Nothing is sent (a UDP `connect` only looks up the route).
+pub(crate) fn route_source(to: Ipv4Addr) -> Option<Ipv4Addr> {
+    let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect(SocketAddrV4::new(to, 9)).ok()?;
+    match socket.local_addr().ok()? {
+        std::net::SocketAddr::V4(local) => Some(*local.ip()),
+        std::net::SocketAddr::V6(_) => None,
+    }
+}
+
+/// Holds the unicast datagrams `socket` sends to the interface with index
+/// `index`, whatever the routing table says: `IP_UNICAST_IF` on Linux and
+/// Windows, `IP_BOUND_IF` on macOS (which holds every datagram, and
+/// receiving too). Needs no privilege, unlike Linux's `SO_BINDTODEVICE`.
+/// Elsewhere an `Unsupported` error.
+pub(crate) fn hold_unicast_to_interface(socket: &UdpSocket, index: u32) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        // In network byte order, for IPv4 (ip(7)).
+        let value = index.to_be() as libc::c_int;
+        // SAFETY: a live socket, and `value` is the int the option takes,
+        // for its size.
+        let done = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_UNICAST_IF,
+                (&value as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if done != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        socket2::SockRef::from(socket).bind_device_by_index_v4(std::num::NonZeroU32::new(index))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{setsockopt, IPPROTO_IP, IP_UNICAST_IF};
+        // In network byte order, for IPv4.
+        let value = index.to_be();
+        // SAFETY: a live socket, and `value` is the DWORD the option
+        // takes, for its size.
+        let done = unsafe {
+            setsockopt(
+                socket.as_raw_socket() as _,
+                IPPROTO_IP,
+                IP_UNICAST_IF,
+                (&value as *const u32).cast(),
+                std::mem::size_of::<u32>() as i32,
+            )
+        };
+        if done != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        windows
+    )))]
+    {
+        let _ = (socket, index);
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
 /// Marks with `dscp` through `set_tos` (given the whole type-of-service
 /// byte), and says in words if that is refused, so that a caller can show
 /// it once; a refusal is never an error, as sending goes on unmarked.
@@ -2850,5 +2962,39 @@ mod tests {
         } else if from_other > 0 {
             eprintln!("this system delivers {from_other} packets of the other source on loopback");
         }
+    }
+
+    /// A socket held to the loopback interface reads back that
+    /// interface's index (network byte order) from `IP_UNICAST_IF`; the
+    /// loopback interface is found from 127.0.0.1 and from another
+    /// address of 127.0.0.0/8; its subnet broadcast address is
+    /// 127.255.255.255.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_socket_is_held_to_the_loopback_interface() {
+        use std::os::fd::AsRawFd;
+        let index = interface_index(Ipv4Addr::LOCALHOST).expect("loopback has an index");
+        assert_eq!(interface_index(Ipv4Addr::new(127, 0, 0, 2)), Some(index));
+        assert_eq!(
+            subnet_broadcast(Ipv4Addr::LOCALHOST),
+            Some(Ipv4Addr::new(127, 255, 255, 255))
+        );
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        hold_unicast_to_interface(&socket, index).unwrap();
+        let mut value: libc::c_int = 0;
+        let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: a live socket, and `value` and `length` are the int and
+        // its size the option reads into.
+        let done = unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_UNICAST_IF,
+                (&mut value as *mut libc::c_int).cast(),
+                &mut length,
+            )
+        };
+        assert_eq!(done, 0, "{}", io::Error::last_os_error());
+        assert_eq!(u32::from_be(value as u32), index);
     }
 }
