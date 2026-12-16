@@ -145,6 +145,19 @@ fn delay_req_interval_ns(stated_log: i8) -> i64 {
     }
 }
 
+/// A starting state for a follower's generator of waits between
+/// Delay_Reqs, from its port identity: fixed for one clock, so a run can be
+/// repeated, and unlike another clock's, so followers do not ask in step.
+fn seed_from(identity: &PortIdentity) -> u64 {
+    identity
+        .clock
+        .0
+        .iter()
+        .fold(u64::from(identity.port), |seed, &b| {
+            (seed ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+}
+
 /// The path delay measurements kept: at most [`DELAY_WINDOW`], none older
 /// than [`DELAY_KEPT_NS`] before the newest; the smallest is used, since
 /// queueing only ever adds delay.
@@ -633,6 +646,8 @@ pub struct Follower {
     pending_delay: Option<(u16, i64)>,
     next_delay_req_ns: i64,
     delay_interval_ns: i64,
+    /// State of the generator for the waits between Delay_Reqs.
+    delay_req_rng: u64,
     sync_count: u64,
     /// When (local time) the lock was last claimed: [`LOCK_AGREEING`] of
     /// the last [`LOCK_SAMPLES`] measurements agreeing; `None` while not,
@@ -687,6 +702,7 @@ impl Follower {
             pending_delay: None,
             next_delay_req_ns: 0,
             delay_interval_ns: DELAY_REQ_START_NS,
+            delay_req_rng: seed_from(&identity),
             sync_count: 0,
             agreed_at: None,
             ever_agreed: false,
@@ -1539,7 +1555,9 @@ impl Follower {
         let wait_ns = if self.delay_ns.is_none() {
             self.delay_interval_ns.min(DELAY_REQ_START_NS)
         } else {
-            self.delay_interval_ns
+            // Spread at random, with the interval as the mean (IEEE
+            // 1588-2019 9.5.11.2), so followers do not ask in step.
+            self.draw_delay_req_wait(self.delay_interval_ns)
         };
         self.next_delay_req_ns = now_local_ns + wait_ns;
         self.delay_sequence = self.delay_sequence.wrapping_add(1);
@@ -1554,6 +1572,26 @@ impl Follower {
         };
         let bytes = ptp::write(&header, &Message::DelayReq { origin_ns: 0 })?;
         Some((bytes, self.delay_sequence))
+    }
+
+    /// The wait to the next Delay_Req: uniform from 0 to twice `interval_ns`,
+    /// so its mean is `interval_ns`.
+    fn draw_delay_req_wait(&mut self, interval_ns: i64) -> i64 {
+        self.delay_req_rng = self.delay_req_rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut x = self.delay_req_rng;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        // 0 to 2 x interval, both ends included.
+        let span = (2 * interval_ns.max(0)) as u128 + 1;
+        ((x as u128 * span) >> 64) as i64
+    }
+
+    /// Sets the generator for the waits between Delay_Reqs, so that a test
+    /// sees the same ones each run.
+    #[cfg(test)]
+    fn seed_delay_req_wait(&mut self, seed: u64) {
+        self.delay_req_rng = seed;
     }
 
     /// The best other clock still heard that has qualified and is not
@@ -1892,9 +1930,11 @@ pub(crate) mod tests {
         assert!(follower.locked());
         let early = network.delay_reqs;
         assert!((2..=3).contains(&early), "{early}");
-        network.run(&mut follower, now, 200);
-        // Then one each 32 s: 6 more in the next 200 s.
-        assert_eq!(network.delay_reqs - early, 200 / 32);
+        network.run(&mut follower, now, 3200);
+        // Then one each 32 s on average, spaced at random: about 100 in
+        // the next 3200 s.
+        let more = network.delay_reqs - early;
+        assert!((80..=120).contains(&more), "{more}");
         assert!(follower.locked());
     }
 
@@ -1935,6 +1975,61 @@ pub(crate) mod tests {
         for unstated in [0x7f, -128, 6, -8] {
             assert_eq!(delay_req_interval_ns(unstated), 1_000_000_000);
         }
+    }
+
+    #[test]
+    fn delay_req_waits_are_drawn_uniformly_from_0_to_twice_the_interval() {
+        let mut follower = Follower::new(0, port(9));
+        let interval = 1_000_000_000i64;
+        let waits: Vec<i64> = (0..20_000)
+            .map(|_| follower.draw_delay_req_wait(interval))
+            .collect();
+        assert!(waits.iter().all(|w| (0..=2 * interval).contains(w)));
+        let mean = waits.iter().sum::<i64>() as f64 / waits.len() as f64;
+        assert!((mean / interval as f64 - 1.0).abs() < 0.02, "mean {mean}");
+        // Spread over the whole range, not clustered.
+        for tenth in 0..10 {
+            let low = tenth * interval / 5;
+            let n = waits.iter().filter(|&&w| w >= low && w < low + interval / 5).count();
+            assert!((1_600..2_400).contains(&n), "bin {tenth}: {n}");
+        }
+        // The same clock draws the same waits; another clock others.
+        let draw = |id| {
+            let mut f = Follower::new(0, port(id));
+            (0..5).map(|_| f.draw_delay_req_wait(interval)).collect::<Vec<_>>()
+        };
+        assert_eq!(draw(9), draw(9));
+        assert_ne!(draw(9), draw(10));
+        // An injected seed gives a fixed sequence.
+        follower.seed_delay_req_wait(1);
+        let a = follower.draw_delay_req_wait(interval);
+        follower.seed_delay_req_wait(1);
+        assert_eq!(a, follower.draw_delay_req_wait(interval));
+    }
+
+    #[test]
+    fn delay_reqs_are_spaced_irregularly_with_the_stated_interval_as_the_mean() {
+        let mut network = Network::new(port(1));
+        let mut follower = Follower::new(0, port(9));
+        let now = network.run(&mut follower, 0, 5);
+        let before = network.delay_reqs;
+        network.run(&mut follower, now, 400);
+        let sent = network.delay_reqs - before;
+        // One a second on average; polls come each 125 ms, so a little
+        // fewer.
+        assert!((350..=400).contains(&sent), "{sent} in 400 s");
+    }
+
+    #[test]
+    fn delay_req_waits_at_log_minus_7_are_not_below_the_125_ms_mean() {
+        let mut follower = Follower::new(0, port(9));
+        let interval = delay_req_interval_ns(-7);
+        assert_eq!(interval, 125_000_000);
+        let total: i64 = (0..20_000)
+            .map(|_| follower.draw_delay_req_wait(interval))
+            .sum();
+        let mean = total as f64 / 20_000.0;
+        assert!(mean > 0.98 * interval as f64, "mean {mean}");
     }
 
     #[test]
@@ -2005,8 +2100,10 @@ pub(crate) mod tests {
         let now = network.run(&mut follower, 0, 2);
         let before = network.delay_reqs;
         network.run(&mut follower, now, 10);
+        network.run(&mut follower, now + 10_000_000_000, 90);
         let sent = network.delay_reqs - before;
-        assert!((79..=81).contains(&sent), "{sent} in 10 s");
+        // 8 a second on average, at random: about 800 in 100 s.
+        assert!((720..=880).contains(&sent), "{sent} in 100 s");
     }
 
     #[test]
