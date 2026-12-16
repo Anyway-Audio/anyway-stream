@@ -2494,8 +2494,11 @@ pub(crate) mod tests {
         assert!(!sent.resynced && !sent.failed, "{sent:?}");
         let (after_sequence, after_timestamp) = last_header(&session);
         let packets = u64::from(after_timestamp.wrapping_sub(timestamp) / FRAMES as u32);
+        // 70 s of the fake clock, plus the real time the test itself takes
+        // to get here: a slow runner, or a coarse system timer (about
+        // 16 ms on Windows), adds a few tens of packet times.
         assert!(
-            (70_000..70_010).contains(&packets),
+            (70_000..70_200).contains(&packets),
             "{packets} packet times skipped"
         );
         assert_eq!(
