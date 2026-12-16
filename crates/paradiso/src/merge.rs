@@ -78,14 +78,16 @@
 //!   leg's copies bring them.
 //!
 //! A sender restart is outside the hitless guarantee: it breaks the audio
-//! anyway. In steady state the merger is never worse than one leg. At a
-//! restart it settles on the new stream, and may lose packets of the new
-//! stream that some leg brought for at most the larger of the difference
-//! between the paths and the delivering time above (a packet of the
-//! restart that the slower leg loses, while the faster is held for the
-//! slower still delivering the old stream). It never goes back: a packet
-//! of the old stream, after the restart was followed, is counted and
-//! dropped, as one leg alone drops it ([`MergeCounts::old_stream`]).
+//! anyway. In steady state the merger is never worse than one leg. A
+//! restart with no other fault loses at most the larger of the difference
+//! between the paths and the delivering time above of the new stream (a
+//! packet of the restart that the slower leg loses, while the faster is
+//! held for the slower still delivering the old stream). A second fault
+//! while the merger settles on the new stream (a stray, or a loss) can
+//! make that longer, by as far as the stray carried the stream; then
+//! steady state holds again. Either way it never goes back: a packet of
+//! the old stream, after the restart was followed, is counted and
+//! dropped ([`MergeCounts::old_stream`]), and none is handed on twice.
 //!
 //! One residual outside the restart: a stray under the stream's SSRC
 //! whose numbers do not continue it, coming while no other leg delivers
@@ -3354,6 +3356,11 @@ mod tests {
         stray_followed: bool,
         /// The first leg's packets not yet sent, from this one.
         stalled: Option<i64>,
+        /// The first second fault after the sender's restart (a stray, a
+        /// stall), when, and how far it may carry the stream (packets).
+        fault: Option<(i64, i64)>,
+        /// When the new stream was first handed on.
+        new_at: Option<i64>,
         /// A copy met the one handed on with other bytes.
         differed: bool,
         stopped: bool,
@@ -3374,6 +3381,8 @@ mod tests {
                 strays: 0,
                 stray_followed: false,
                 stalled: None,
+                fault: None,
+                new_at: None,
                 differed: false,
                 stopped: false,
             }
@@ -3438,10 +3447,18 @@ mod tests {
                     (s, self.merged),
                     (Sid::New, Some(Sid::Old)) | (Sid::Old, Some(Sid::New))
                 );
-                let early = o == Offer::HeldBack && across && self.other_on(leg, at);
+                // Or an old packet within the window after the new
+                // stream was followed: dropped, as ruled.
+                let settling = s == Sid::Old && self.new_at.is_some_and(|t| at - t <= X_WINDOW);
+                let early = o == Offer::HeldBack && (across && self.other_on(leg, at) || settling);
                 self.fate[x as usize] |= if early { 1 } else { 2 };
             }
             if o == Offer::First {
+                // Never back to the old stream within the window after
+                // the new one was followed.
+                if s == Sid::Old && self.new_at.is_some_and(|t| at - t <= X_WINDOW) {
+                    return Err(format!("back to the old stream: {}", what()));
+                }
                 if elsewhere && (lie || s == Sid::Stray) && self.other_down(leg, at) {
                     self.stray_followed = true;
                 }
@@ -3453,6 +3470,9 @@ mod tests {
                 // another SSRC nor jumps it beyond the ring.
                 if self.w.liar && (s == Sid::Other || jump) {
                     return Err(format!("G4: {}", what()));
+                }
+                if s == Sid::New && self.merged != Some(Sid::New) {
+                    self.new_at = Some(at);
                 }
                 self.merged = Some(s);
                 if self.top[s as usize].is_none_or(|(t, _)| x > t) {
@@ -3483,11 +3503,15 @@ mod tests {
         /// sender's that a single-leg receiver on either leg accepted was
         /// handed on. Exempt, as ruled: a packet of the restarted stream
         /// within the path differential (or the window, if longer) of the
-        /// restart; a packet of the old stream every copy of which came
-        /// once the restart was followed, the other leg truly delivering
-        /// the new one; any path in which a stray under the stream's SSRC
-        /// was followed while the other leg was truly down (as a
-        /// single-leg receiver on its leg follows it).
+        /// restart, further by the distance a second fault (a stray or a
+        /// stall) within that time carried the stream; a packet of the old
+        /// stream every copy of which came once the restart was followed,
+        /// the other leg truly delivering the new one or within the
+        /// window, or any after such a second fault; any path in which a
+        /// stray under the stream's SSRC was followed while the other leg
+        /// was truly down (as a single-leg receiver on its leg follows
+        /// it). Never twice and never back to the old stream within the
+        /// window, without exemption.
         /// The path differential in this path: the largest difference
         /// between two arrivals of one true packet.
         fn differential(&self) -> i64 {
@@ -3523,6 +3547,21 @@ mod tests {
             n == 0 || at - self.log[o][n - 1].2 > X_WINDOW
         }
 
+        /// How far, in packets, a second fault within the settling time
+        /// after the sender's restart may carry the stream (0: none).
+        fn second_fault(&self, settle: i64) -> i64 {
+            let restart = X_RESTART * XP;
+            let within = |t: i64| t >= restart && t - restart <= settle;
+            let (from, to) = self.w.outage;
+            let outage = from < to && (from..to).any(|k| within(k * XP));
+            let ring = X_RING / XF as i64;
+            match self.fault {
+                Some((t, k)) if within(t) => k,
+                _ if self.w.restart && outage => ring,
+                _ => 0,
+            }
+        }
+
         fn principle(&self) -> Result<(), String> {
             if self.stray_followed {
                 return Ok(());
@@ -3546,11 +3585,18 @@ mod tests {
                         continue;
                     }
                     // The restart bound: a packet of the new stream within
-                    // the path differential or the window of the restart.
+                    // the path differential or the window of the restart;
+                    // with a second fault while settling, further by as
+                    // far as that fault carried the stream.
                     let new = self.w.sid(id) == Sid::New;
-                    let bound = (x - X_RESTART) * XP <= self.differential().max(X_WINDOW);
+                    let settle = self.differential().max(X_WINDOW);
+                    let fault = self.second_fault(settle);
+                    let bound = (x - X_RESTART) * XP <= settle + fault * XP;
                     let early = self.fate[x as usize] == 1;
-                    if !(new && bound || !new && early) {
+                    // An old packet, after a second fault while settling,
+                    // is dropped as ruled.
+                    let old = self.w.sid(id) == Sid::Old && (early || fault > 0);
+                    if !(new && bound || old) {
                         return Err(format!(
                             "worse than one leg: {id:?} from leg {leg} at {at}, \
                              which a receiver on that leg alone took, never handed on"
@@ -3585,6 +3631,11 @@ mod tests {
             let at = i * XP;
             if act.stray() {
                 self.strays += 1;
+            }
+            if self.w.restart && at >= X_RESTART * XP && (act.stray() || stall) {
+                let ring = X_RING / XF as i64;
+                let k = if let Act::LieAhead(k) = act { k } else { ring };
+                self.fault.get_or_insert((at, k));
             }
             match act {
                 Act::Nothing => {}
@@ -3749,6 +3800,7 @@ mod tests {
             broken.len(),
             broken.join("\n")
         );
+        eprintln!("exhaustive: {} paths", found.paths);
         assert!(found.paths > 1_000_000, "{}", found.paths);
     }
 }

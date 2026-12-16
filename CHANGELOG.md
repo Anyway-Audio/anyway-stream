@@ -46,9 +46,11 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   leg (a lone stray is counted and ignored), and a restart under the same
   SSRC at once; either only while no other leg delivers the stream (has
   brought it within 8 packet times, and at least 10 ms). A sender restart
-  is outside the hitless guarantee: the merger settles on the new stream,
-  may lose its packets for at most the larger of the path difference and
-  that window, and never goes back to the old stream. The first leg to
+  is outside the hitless guarantee: alone, it loses at most the larger
+  of the path difference and that window of the new stream; a second
+  fault while settling (a stray or a loss) can extend that by as far as
+  the stray carried the stream. The merger never goes back to the old
+  stream. The first leg to
   deliver opens the stream; the wiring stage is to filter each leg by
   the stream's description, since a leg on the wrong group whose packets
   come first is followed. The first copy of a
