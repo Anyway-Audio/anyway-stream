@@ -7,6 +7,16 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ## Unreleased
 
+### Documentation
+
+- New policy pages, documentation only: `docs/stability.md` now holds the
+  Rust-version (MSRV) and deprecation policies (proposed) and the ruling
+  that the command's flags and exit codes may change during beta;
+  `docs/SEVERITY.md` (S1, S2, S3); `docs/COMMAND.md` (every subcommand,
+  flag, default and exit code); `docs/RELEASING.md` has the release order,
+  the branch and tag rules, the hardware checks and a list of steps still
+  to confirm.
+
 ### Fixes
 
 - A protected (encrypted) stream is no longer taken for plain audio.
