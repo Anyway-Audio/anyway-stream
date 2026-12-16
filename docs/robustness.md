@@ -55,13 +55,13 @@ allocator), and is stated per message in `paradiso-dns`'s README for DNS.
 | PTP signs of an identity twin | 2 (`CLASH_EVIDENCE`) | oldest dropped | only "two within 4 s" is asked |
 | PTP Sync samples, delays, gaps | 2048 (and 16 s: 16 s of Syncs at 128 a second, ST 2059-2's fastest), 16, 4 | oldest dropped | the fit's window |
 | PTP events kept | 64 | oldest dropped, gap shown in the sequence | readers poll often |
-| PTP Syncs measured | twice the faster of the rate stated and the rate measured over the last 16 arrivals (0x7F states none), 4 at once, at most 256 a second; one mode and interval, a change taken after 1 s and 8 alone | refused and counted (`syncs_refused`) | a device may state one interval and keep another; a Sync late and the next on time both pass. A flood above 256 a second can crowd out the master's own Syncs |
-| PTP Sync outliers while locked | 4 times the fit's scatter, at least 250 µs, at most the lock bound | kept out of the fit and counted (`sync_outliers`); 8 or more in a row over 1 s with none within it are taken as a real move of the master's time or path: they go into the fit, and the gate stays open until 8 in a row are within it | software timestamps on a wired link scatter by tens to a few hundred µs; a step or ramp within the lock bound is followed as before the gate |
+| PTP Syncs measured | per stream of Syncs (sequenceId rising by one from each to the next): twice the rate stated, or while it is the only stream twice the rate it keeps, 4 at once, at most 256 a second; two streams at once (a contested master) each held to the rate stated, once a second if none is stated; one mode and interval, a change taken after 1 s and 8 alone | refused and counted (`syncs_refused`) | a device may state one interval and keep another; another host's stream cannot raise its own allowance or crowd out the master's |
+| PTP Sync outliers while locked | 4 times the fit's scatter, at least 250 µs, at most the lock bound | kept out of the fit and counted (`sync_outliers`); the gate opens (those held go into the fit, and it stays open until 8 in a row are within it) on 8 or more in a row beyond it over 1 s, or on 8 of the last 16 beyond it on one side over 1 s | software timestamps on a wired link scatter by tens to a few hundred µs; a step or ramp within the lock bound is followed as before the gate, also with Syncs of other origin between the master's |
 | PTP path delay | -1 ms to 10 ms, answer within 1 s of its request | not used, counted (`delay_resps_refused`) | one way across a LAN is under a ms to a few; 10 ms is the widest lock bound |
 | PTP path delay change | the lock bound (1 ms by default) from the delay the lock stands on; at most one in 10 s | lock withdrawn, `PtpEvent::PathDelayChanged`, relocked; within 10 s of one, the delay the lock stands on is kept | the time given never moves by it unannounced |
 | PTP grandmaster changes of one master | reported when named in 2 Announces in a row, at most once in 10 s | the report waits: the old grandmaster is reported one announce interval more, and a second change within 10 s up to 10 s late; the master's Syncs are measured all along, so its time is followed at once | each report is a new session version of every stream sent |
 | PTP Delay_Reqs answered when serving | 128 a second and 32 at once per requester (port identity); 256 a second and 64 at once per address they come from; 1024 a second and 256 at once in all; 64 requesters' and 64 addresses' rates kept | unanswered, counted (`delay_reqs_refused`) | ST 2059-2's fastest Delay_Req rate is 128 a second |
-| PTP arrivals | the service's interface, by index (Linux and macOS; Windows does not say, and there it is not checked), with `IP_MULTICAST_ALL` off on Linux; with `PtpConfig::on_link_only` (`--ptp-on-link-only`, off by default) also a source on a subnet of the interface's addresses as they are now, or link-local | not heard, counted (`off_link_discarded`) | off by default because AES67 lets a master be routed from another subnet, and a device on a link-local address beside a host with a DHCP one is common |
+| PTP arrivals | the service's interface, by index (Linux and macOS; Windows does not say, and there it is not checked), with `IP_MULTICAST_ALL` off on Linux; with `PtpConfig::on_link_only` (`--ptp-on-link-only`, off by default) also a source on a subnet of the interface's addresses as they are now, or link-local (only link-local while the interface holds no address; not checked where the system does not list the interface) | not heard, counted (`off_link_discarded`) | off by default because AES67 lets a master be routed from another subnet, and a device on a link-local address beside a host with a DHCP one is common |
 | RTP sequence numbers remembered | 1024 | overwritten | duplicate or late |
 | Bench control line | 4096 bytes, 96 fields, 400-byte texts | line refused | stated in `wire.rs` |
 
@@ -145,19 +145,29 @@ known:
   heard that sends no Sync keeps every follower unlocked for as long as
   it announces: a forged one, alone, stops the network's time. One that
   sends forged Syncs is followed.
-- What still reaches the follower from a host on the same subnet, since
-  PTP stays unauthenticated: it can claim the master's port identity and
-  send Syncs, Follow_Ups and Delay_Resps of its own. They are held to the
-  master's rate and mode, kept out of the fit when far from it, and a
-  path delay out of bounds is refused; within those bounds a forged
-  message still moves the time given, by up to the outlier bound (more
-  if it replaces all the master's Syncs for a second) (and
-  the path delay up to the lock bound before the lock is withdrawn and
-  said). Messages that came in on another interface are not heard (Linux
-  and macOS; Windows does not say which interface, so there they are).
-  By default a host on the same link but another subnet, or one routing
-  PTP onto the link, is heard; `--ptp-on-link-only` stops those (not a
-  host that takes an address on the link's subnet or a link-local one).
+- A host on the LAN that sends PTP in the master's name cannot be
+  stopped: PTP is unauthenticated, and nothing tells its Syncs,
+  Follow_Ups and Delay_Resps from the master's. What Paradiso does is
+  bound what it can pull, keep honest steps followed, and say when the
+  master is contested. Its Syncs, numbered as a stream of their own, are
+  held to the rate the master states, and two streams under one port
+  identity are said (`PtpEvent::MasterContested`, once a minute;
+  `ClockStatus::master_contested`). Tested bounds, at the default lock
+  bound of 1 ms: Syncs at a fixed offset, one to one with the master's or
+  outside the outlier gate, pull the time given by at most half the lock
+  bound (0.5 ms); Syncs walking away from the master's time, at 1 or 31
+  to each of its own, by at most the lock bound (1 ms). A path delay out
+  of bounds is refused, and one that moves by more than the lock bound
+  withdraws the lock and is said. A host that sends in the master's name
+  and stops the master's own Syncs reaching this machine is followed.
+- Messages that came in on another interface are not heard (Linux and
+  macOS; Windows does not say which interface, so there they are). By
+  default a host on the same link but another subnet, or one routing PTP
+  onto the link, is heard; `--ptp-on-link-only` stops those (not a host
+  that takes an address on the link's subnet or a link-local one).
+- Delay_Reqs with a spoofed source address are limited only by the
+  total (1024 a second): each address's own limit is keyed by an
+  address the sender chooses.
 
 ## Changing master: make before break
 

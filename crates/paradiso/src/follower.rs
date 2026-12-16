@@ -474,8 +474,7 @@ const MAX_BARRED: usize = 16;
 const SYNC_RATE_FACTOR: i64 = 2;
 /// Syncs that may pass at once beyond the rate (a burst after a delay).
 const SYNC_BURST: i64 = 4;
-/// Arrivals the rate a master sends at is measured over.
-const SYNC_RATE_WINDOW: usize = 16;
+
 /// The fastest Sync interval stated that the rate is taken from, log
 /// seconds (ST 2059-2's fastest); a faster one is held to it.
 const FASTEST_LOG_SYNC: i8 = -7;
@@ -500,22 +499,82 @@ const GATE_OPEN_NS: i64 = 1_000_000_000;
 const OUTLIER_FLOOR_NS: i64 = 250_000;
 
 /// What the Syncs of the master followed are held to: the mode
-/// (one-step or two-step) and interval of its first ones, and a rate.
-#[derive(Debug, Clone, Copy, Default)]
+/// (one-step or two-step) and interval of its first ones, and a rate for
+/// each stream of them.
+///
+/// A stream is a run of Syncs whose sequenceId rises by exactly one from
+/// each to the next, as one master numbers them. Each stream is measured
+/// twice the rate stated (or, while it is the only one, twice the rate it
+/// is measured to keep over its current run, so that a device stating one
+/// interval and keeping a shorter one is measured whole), 4 at once, at
+/// most 256 a second. Two streams at once under one port identity are not
+/// one master: the master is then contested ([`Follower::master_contested`]),
+/// and every stream is held to the rate stated (once a second when none
+/// is stated), so another host's stream cannot crowd out the master's.
+#[derive(Debug, Clone, Default)]
 struct SyncGate {
     /// (two-step, stated log interval) of the Syncs admitted.
     kind: Option<(bool, i8)>,
     /// Syncs of another kind since the last of its own, and the first.
     other: Option<((bool, i8), i64, u32)>,
-    /// Tokens (in thousandths of a Sync) and when last counted.
+    /// The streams heard lately, at most [`SYNC_STREAMS`].
+    streams: Vec<SyncStream>,
+    /// Arrivals continuing no stream: their own rate, as one stream's.
+    stray: Bucket,
+    /// When two streams were last heard within a second of each other.
+    contested_at: Option<i64>,
+}
+
+/// A stream of Syncs ([`SyncGate`]).
+#[derive(Debug, Clone, Copy)]
+struct SyncStream {
+    last_sequence: u16,
+    last_at: i64,
+    /// When the current run began, and how many Syncs it holds.
+    run_from: i64,
+    run_count: u32,
+    bucket: Bucket,
+}
+
+/// A token bucket of Syncs, in thousandths of one.
+#[derive(Debug, Clone, Copy, Default)]
+struct Bucket {
     tokens: i64,
     counted_at: Option<i64>,
-    /// When the last [`SYNC_RATE_WINDOW`] Syncs from the master's port
-    /// arrived (all of them, admitted or not), oldest first, to measure
-    /// the rate it sends at.
-    arrivals: [i64; SYNC_RATE_WINDOW],
-    arrived: usize,
 }
+
+impl Bucket {
+    /// Takes one if the bucket, refilled at one per `interval / 2`, holds
+    /// one.
+    fn take(&mut self, interval: i64, at: i64) -> bool {
+        let full = SYNC_BURST * 1000;
+        let earned = match self.counted_at {
+            None => full,
+            Some(then) => {
+                let gap = at.saturating_sub(then).max(0) as i128;
+                (gap * i128::from(SYNC_RATE_FACTOR * 1000) / i128::from(interval)).min(full as i128)
+                    as i64
+            }
+        };
+        self.tokens = self.tokens.saturating_add(earned).min(full);
+        self.counted_at = Some(at);
+        if self.tokens < 1000 {
+            return false;
+        }
+        self.tokens -= 1000;
+        true
+    }
+}
+
+/// A contested master ([`Follower::take_contested`]) is said at most
+/// once in this long.
+const CONTEST_SAID_NS: i64 = 60_000_000_000;
+
+/// Streams of Syncs kept apart ([`SyncGate`]); past this, the one heard
+/// longest ago gives way.
+const SYNC_STREAMS: usize = 4;
+/// A stream unheard this long is no longer counted as heard lately.
+const SYNC_STREAM_QUIET_NS: i64 = 1_000_000_000;
 
 /// What [`SyncGate::admit`] decides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -527,7 +586,7 @@ enum Admit {
 }
 
 impl SyncGate {
-    fn admit(&mut self, two_step: bool, log: i8, at: i64) -> Admit {
+    fn admit(&mut self, two_step: bool, log: i8, sequence: u16, at: i64) -> Admit {
         let kind = (two_step, log);
         let mut verdict = Admit::Yes;
         match self.kind {
@@ -544,57 +603,113 @@ impl SyncGate {
                 }
                 self.kind = Some(kind);
                 self.other = None;
-                self.tokens = 0;
-                self.counted_at = None;
+                self.streams.clear();
+                self.stray = Bucket::default();
                 verdict = Admit::Changed;
             }
         }
-        // The rate is twice that of the shorter of the interval stated
-        // and the one measured over the last SYNC_RATE_WINDOW arrivals (a
-        // device may state one and keep another; 0x7F states none), and at
-        // most twice 128 a second: 256 a second in all.
-        self.arrivals[self.arrived % SYNC_RATE_WINDOW] = at;
-        self.arrived += 1;
-        let held = self.arrived.min(SYNC_RATE_WINDOW);
-        let measured = (held >= 4).then(|| {
-            let oldest = if self.arrived >= SYNC_RATE_WINDOW {
-                self.arrivals[self.arrived % SYNC_RATE_WINDOW]
-            } else {
-                self.arrivals[0]
-            };
-            at.saturating_sub(oldest) / (held as i64 - 1)
-        });
-        let stated = (log != 0x7f).then(|| {
-            let log = log.clamp(FASTEST_LOG_SYNC, MAX_LOG_SYNC);
-            if log >= 0 {
-                1_000_000_000i64 << log
-            } else {
-                1_000_000_000i64 >> -log
+        let stated = (log != 0x7f).then(|| interval_of(log.clamp(FASTEST_LOG_SYNC, MAX_LOG_SYNC)));
+        let fastest = interval_of(FASTEST_LOG_SYNC);
+        // Which stream this continues: the one whose last Sync numbered
+        // one less. A small gap forward (Syncs lost) continues it too,
+        // its run measured afresh.
+        let found = self
+            .streams
+            .iter()
+            .position(|s| s.last_sequence.wrapping_add(1) == sequence)
+            .map(|i| (i, true))
+            .or_else(|| {
+                self.streams
+                    .iter()
+                    .position(|s| {
+                        let ahead = sequence.wrapping_sub(s.last_sequence);
+                        (2..16).contains(&ahead)
+                    })
+                    .map(|i| (i, false))
+            });
+        let index = match found {
+            Some((i, consecutive)) => {
+                let stream = &mut self.streams[i];
+                if consecutive {
+                    stream.run_count += 1;
+                } else {
+                    stream.run_from = at;
+                    stream.run_count = 1;
+                }
+                stream.last_sequence = sequence;
+                stream.last_at = at;
+                Some(i)
             }
-        });
-        let fastest = 1_000_000_000i64 >> -FASTEST_LOG_SYNC;
-        let interval = match (stated, measured) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) | (None, Some(a)) => a,
-            (None, None) => fastest,
-        }
-        .max(fastest);
-        let full = SYNC_BURST * 1000;
-        let earned = match self.counted_at {
-            None => full,
-            Some(then) => {
-                let gap = at.saturating_sub(then).max(0) as i128;
-                (gap * i128::from(SYNC_RATE_FACTOR * 1000) / i128::from(interval)).min(full as i128)
-                    as i64
+            None if self.streams.iter().any(|s| s.last_sequence == sequence) => None,
+            None => {
+                if self.streams.len() >= SYNC_STREAMS {
+                    let oldest = (0..self.streams.len())
+                        .min_by_key(|&i| self.streams[i].last_at)
+                        .unwrap_or(0);
+                    self.streams.swap_remove(oldest);
+                }
+                self.streams.push(SyncStream {
+                    last_sequence: sequence,
+                    last_at: at,
+                    run_from: at,
+                    run_count: 1,
+                    bucket: Bucket::default(),
+                });
+                Some(self.streams.len() - 1)
             }
         };
-        self.tokens = self.tokens.saturating_add(earned).min(full);
-        self.counted_at = Some(at);
-        if self.tokens < 1000 && verdict == Admit::Yes {
+        let lately = self
+            .streams
+            .iter()
+            .filter(|s| at.saturating_sub(s.last_at) < SYNC_STREAM_QUIET_NS && s.run_count >= 4)
+            .count();
+        if lately >= 2 {
+            self.contested_at = Some(at);
+        }
+        let contested = self
+            .contested_at
+            .is_some_and(|then| at.saturating_sub(then) < SYNC_STREAM_QUIET_NS);
+        let interval = match index {
+            Some(i) => {
+                let stream = &self.streams[i];
+                // Measured over its current run (4 Syncs at least), only
+                // while uncontested.
+                let measured = (!contested && stream.run_count >= 4)
+                    .then(|| at.saturating_sub(stream.run_from) / i64::from(stream.run_count - 1));
+                match (stated, measured) {
+                    (Some(a), Some(b)) => a.min(b),
+                    (Some(a), None) => a,
+                    (None, Some(b)) => b,
+                    (None, None) if contested => interval_of(0),
+                    (None, None) => fastest,
+                }
+            }
+            None => stated.unwrap_or(interval_of(0)),
+        }
+        .max(fastest);
+        let bucket = match index {
+            Some(i) => &mut self.streams[i].bucket,
+            None => &mut self.stray,
+        };
+        if !bucket.take(interval, at) && verdict == Admit::Yes {
             return Admit::No;
         }
-        self.tokens = (self.tokens - 1000).max(0);
         verdict
+    }
+
+    /// Whether two streams were heard within the last second, at `at`.
+    fn contested(&self, at: i64) -> bool {
+        self.contested_at
+            .is_some_and(|then| at.saturating_sub(then) < SYNC_STREAM_QUIET_NS)
+    }
+}
+
+/// An interval of `log` (log seconds), in nanoseconds.
+fn interval_of(log: i8) -> i64 {
+    if log >= 0 {
+        1_000_000_000i64 << log
+    } else {
+        1_000_000_000i64 >> -log
     }
 }
 
@@ -1196,6 +1311,11 @@ pub struct Follower {
     /// out (a bit each, newest lowest), those Syncs (with how many Syncs
     /// ago each came), and how many more Syncs it stays open for.
     gated_recent: u32,
+    /// Which of the last 2 x [`LOCK_SAMPLES`] Syncs it kept out above the
+    /// fit, and below, and when those Syncs came.
+    gated_above: u32,
+    gated_below: u32,
+    gate_arrivals: VecDeque<i64>,
     /// When the Syncs beyond the gate in a row began.
     gated_since: Option<i64>,
     gated_held: Vec<(i64, i64, u32)>,
@@ -1224,6 +1344,13 @@ pub struct Follower {
     grandmaster_taken_at: Option<i64>,
     /// When the path delay last changed beyond the lock bound.
     delay_changed_at: Option<i64>,
+    /// Times the master followed was found contested, whether that is
+    /// still to be said, and when it last was.
+    contested_count: u64,
+    contested_said: Option<PortIdentity>,
+    contested_said_at: Option<i64>,
+    /// Whether the master was contested at its last Sync.
+    was_contested: bool,
 }
 
 impl Follower {
@@ -1272,6 +1399,9 @@ impl Follower {
             window_below: 0,
             window_offs: Vec::new(),
             gated_recent: 0,
+            gated_above: 0,
+            gated_below: 0,
+            gate_arrivals: VecDeque::new(),
             gated_since: None,
             gated_held: Vec::new(),
             gate_open_for: 0,
@@ -1285,6 +1415,10 @@ impl Follower {
             delay_change: None,
             grandmaster_taken_at: None,
             delay_changed_at: None,
+            contested_count: 0,
+            contested_said: None,
+            contested_said_at: None,
+            was_contested: false,
         }
     }
 
@@ -1319,16 +1453,18 @@ impl Follower {
         match message {
             Message::Sync { origin_ns } => {
                 let admitted = match self.master.as_mut() {
-                    Some(master) => {
-                        master
-                            .gate
-                            .admit(header.two_step(), header.log_interval, rx_local_ns)
-                    }
+                    Some(master) => master.gate.admit(
+                        header.two_step(),
+                        header.log_interval,
+                        header.sequence_id,
+                        rx_local_ns,
+                    ),
                     None => Admit::No,
                 };
                 match admitted {
                     Admit::No => {
                         self.syncs_refused += 1;
+                        self.note_contest(rx_local_ns);
                         return;
                     }
                     Admit::Changed => {
@@ -1338,6 +1474,7 @@ impl Follower {
                     }
                     Admit::Yes => {}
                 }
+                self.note_contest(rx_local_ns);
                 if let Some(master) = self.master.as_mut() {
                     master.sync.stated_log = Some(header.log_interval);
                 }
@@ -1828,6 +1965,9 @@ impl Follower {
         self.narrow_windows = 0;
         self.far_windows = 0;
         self.gated_recent = 0;
+        self.gated_above = 0;
+        self.gated_below = 0;
+        self.gate_arrivals.clear();
         self.gated_since = None;
         self.gated_held.clear();
         self.gate_open_for = 0;
@@ -2005,9 +2145,34 @@ impl Follower {
         self.narrow_windows = 0;
         self.far_windows = 0;
         self.gated_recent = 0;
+        self.gated_above = 0;
+        self.gated_below = 0;
+        self.gate_arrivals.clear();
         self.gated_since = None;
         self.gated_held.clear();
         self.gate_open_for = 0;
+    }
+
+    /// Counts each time the master followed becomes contested (two
+    /// streams of Syncs under its port identity), and says it at most once
+    /// in [`CONTEST_SAID_NS`]. Steering is not changed by it: which stream
+    /// is the master's cannot be told.
+    fn note_contest(&mut self, at: i64) {
+        let Some(master) = self.master.as_ref() else {
+            return;
+        };
+        let contested = master.gate.contested(at);
+        if contested && !self.was_contested {
+            self.contested_count += 1;
+            let quiet = self
+                .contested_said_at
+                .is_none_or(|then| at.saturating_sub(then) >= CONTEST_SAID_NS);
+            if quiet {
+                self.contested_said = Some(master.port);
+                self.contested_said_at = Some(at);
+            }
+        }
+        self.was_contested = contested;
     }
 
     /// The outlier gate, for a Sync at `(rx_ns, y)` that is `beyond` it:
@@ -2018,13 +2183,21 @@ impl Follower {
     /// [`LOCK_SAMPLES`] Syncs in a row are within it again, so a step or
     /// ramp within the lock bound is followed as it was before the gate.
     /// Ones between Syncs within it stay out.
-    fn outlier_gate(&mut self, beyond: bool, rx_ns: i64, y: i64) -> bool {
+    fn outlier_gate(&mut self, side: i8, rx_ns: i64, y: i64) -> bool {
+        let beyond = side != 0;
         let window = LOCK_SAMPLES as u32;
+        let long = 2 * window;
         self.gated_recent = ((self.gated_recent << 1) | u32::from(beyond)) & ((1 << window) - 1);
+        self.gated_above = ((self.gated_above << 1) | u32::from(side > 0)) & ((1 << long) - 1);
+        self.gated_below = ((self.gated_below << 1) | u32::from(side < 0)) & ((1 << long) - 1);
+        self.gate_arrivals.push_back(rx_ns);
+        if self.gate_arrivals.len() > long as usize {
+            self.gate_arrivals.pop_front();
+        }
         for held in &mut self.gated_held {
             held.2 += 1;
         }
-        self.gated_held.retain(|held| held.2 < window);
+        self.gated_held.retain(|held| held.2 < long);
         if self.gate_open_for > 0 {
             self.gate_open_for = if beyond {
                 window
@@ -2038,7 +2211,22 @@ impl Follower {
             return false;
         }
         let since = *self.gated_since.get_or_insert(rx_ns);
-        if self.gated_recent.count_ones() < window || rx_ns.saturating_sub(since) < GATE_OPEN_NS {
+        let in_a_row =
+            self.gated_recent.count_ones() >= window && rx_ns.saturating_sub(since) >= GATE_OPEN_NS;
+        // Or half of the last 2 x LOCK_SAMPLES on one side, over a second:
+        // a real move of the master's time with Syncs of other origin
+        // coming between its own.
+        let spanned = self.gate_arrivals.len() == long as usize
+            && self
+                .gate_arrivals
+                .front()
+                .is_some_and(|&first| rx_ns.saturating_sub(first) >= GATE_OPEN_NS);
+        let one_side = self
+            .gated_above
+            .count_ones()
+            .max(self.gated_below.count_ones())
+            >= window;
+        if !in_a_row && !(spanned && one_side) {
             self.gated_held.push((rx_ns, y, 0));
             return true;
         }
@@ -2096,7 +2284,8 @@ impl Follower {
                     .min(self.lock_bound_ns);
                 let beyond =
                     off_ns.saturating_abs() > gate && off_ns.saturating_abs() <= self.lock_bound_ns;
-                self.outlier_gate(beyond, rx_ns, y)
+                let side = if beyond { off_ns.signum() as i8 } else { 0 };
+                self.outlier_gate(side, rx_ns, y)
             };
             if self.agreed_at.is_some() && self.judge_window(off_ns) {
                 // Beyond the lock's bound: counted towards withdrawing it,
@@ -2543,6 +2732,19 @@ impl Follower {
     /// new lock (and the step or slew it brings) and never silently.
     pub fn take_path_delay_change(&mut self) -> Option<(i64, i64)> {
         self.delay_change.take()
+    }
+
+    /// How many times the master followed was found contested: two
+    /// streams of Syncs (each numbering its own) under its one port
+    /// identity, as no single master sends.
+    pub fn master_contested(&self) -> u64 {
+        self.contested_count
+    }
+
+    /// The master's port identity, once each time it is found contested
+    /// (at most once a minute).
+    pub fn take_contested(&mut self) -> Option<PortIdentity> {
+        self.contested_said.take()
     }
 
     /// Syncs from the master followed kept out of the fit, while locked,
@@ -5838,13 +6040,16 @@ pub(crate) mod tests {
             let now = network.run(&mut follower, 0, 5);
             assert!(follower.locked());
             // 31 forged Syncs between each two real ones (256 a second in
-            // all, the master stating 8), 800 us ahead of its time: all
-            // measured, the forged kept out of the fit.
+            // all, the master stating 8), 800 us ahead of its time: a
+            // stream of their own, held to the stated rate, and kept out
+            // of the fit; the master is said to be contested.
             let end = run_with_forged(&mut follower, &mut network, now, 20, 31, 800_000, -3);
             let error = error_ns(&follower, &network, end);
             assert!(follower.locked());
             assert!(error.abs() < 50_000, "pulled {error} ns");
-            assert!(follower.sync_outliers() > 20 * 200);
+            assert!(follower.syncs_refused() > 20 * 200);
+            assert!(follower.sync_outliers() > 0);
+            assert!(follower.master_contested() > 0);
             // 512 a second: at most 256 a second measured.
             let mut follower = Follower::new(0, port(99));
             let now = network.run(&mut follower, end, 5);
@@ -6195,6 +6400,142 @@ pub(crate) mod tests {
             // the gate, they go into the fit and the lock stands.
             let error = followed_through(|n, _| n.jitter_ns = 400_000, 30);
             assert!(error.abs() < 300_000, "{error} ns off");
+        }
+    }
+
+    /// Another host sending Syncs under the master's port identity: what
+    /// it can pull, and that it is said.
+    mod contested {
+        use super::*;
+
+        /// Runs the master (8 Syncs a second, one-step) for `seconds` from
+        /// `start`, with `per_sync` Syncs of another host between each two
+        /// of its own, numbered as a stream of their own, giving the
+        /// master's time plus `offset(t)` (t in seconds from `start`).
+        /// Gives the end and the largest error while locked.
+        fn run(
+            follower: &mut Follower,
+            network: &mut Network,
+            start: i64,
+            seconds: i64,
+            per_sync: i64,
+            offset: impl Fn(f64) -> i64,
+        ) -> (i64, i64) {
+            let step = 125_000_000;
+            let mut now = start;
+            let mut sequence = 30_000u16;
+            let mut worst = 0i64;
+            for n in 0..seconds * 8 {
+                if n % 8 == 0 {
+                    network.send_announce(follower, now);
+                }
+                network.tick(follower, now);
+                for k in 1..=per_sync {
+                    sequence = sequence.wrapping_add(1);
+                    let at = now + k * step / (per_sync + 1);
+                    let t = (at - start) as f64 / 1e9;
+                    let mut header = network.header(ptp::SYNC, sequence);
+                    header.flags = 0;
+                    let bytes = ptp::write(
+                        &header,
+                        &Message::Sync {
+                            origin_ns: network.ptp_at(at) + offset(t),
+                        },
+                    )
+                    .unwrap();
+                    follower.handle_message(&bytes, at + network.path_ns);
+                }
+                now += step;
+                if follower.locked() {
+                    worst = worst.max(error_ns(follower, network, now).abs());
+                }
+            }
+            (now, worst)
+        }
+
+        fn locked() -> (Follower, Network, i64) {
+            let mut network = Network::new(port(1));
+            network.two_step = false;
+            network.jitter_ns = 20_000;
+            let mut follower = Follower::new(0, port(99));
+            let now = network.run(&mut follower, 0, 20);
+            assert!(follower.locked());
+            (follower, network, now)
+        }
+
+        #[test]
+        fn a_walk_at_31_to_1_pulls_by_at_most_the_lock_bound() {
+            // 31 Syncs of another host to each of the master's, walking
+            // away from its time at 100 us a second, for a minute.
+            let (mut follower, mut network, now) = locked();
+            let (_, worst) = run(&mut follower, &mut network, now, 60, 31, |t| {
+                (t * 100_000.0) as i64
+            });
+            assert!(worst <= LOCK_BOUND_NS + 50_000, "pulled {worst} ns");
+        }
+
+        #[test]
+        fn a_walk_at_1_to_1_pulls_by_at_most_the_lock_bound() {
+            let (mut follower, mut network, now) = locked();
+            let (_, worst) = run(&mut follower, &mut network, now, 60, 1, |t| {
+                (t * 100_000.0) as i64
+            });
+            assert!(worst <= LOCK_BOUND_NS + 50_000, "pulled {worst} ns");
+        }
+
+        #[test]
+        fn a_fixed_offset_from_outside_the_gate_pulls_by_at_most_half_the_bound() {
+            for offset in [-900_000, 600_000, 900_000] {
+                let (mut follower, mut network, now) = locked();
+                let (_, worst) = run(&mut follower, &mut network, now, 30, 1, |_| offset);
+                assert!(
+                    worst <= LOCK_BOUND_NS / 2 + 50_000,
+                    "{offset}: pulled {worst} ns"
+                );
+            }
+        }
+
+        #[test]
+        fn a_step_of_the_master_is_followed_though_syncs_on_its_old_time_come_between() {
+            // The master's time steps 0.6 ms; another host goes on sending
+            // its old time, one between each two of the master's.
+            let (mut follower, mut network, now) = locked();
+            network.step_ns = 600_000;
+            let (now, _) = run(&mut follower, &mut network, now, 20, 1, |_| -600_000);
+            // The master's Syncs are no longer all kept out: the gate has
+            // opened to them.
+            let outliers = follower.sync_outliers();
+            let (end, _) = run(&mut follower, &mut network, now, 10, 1, |_| -600_000);
+            let kept_out = follower.sync_outliers() - outliers;
+            let error = error_ns(&follower, &network, end);
+            assert!(kept_out < 40, "{kept_out} of 160 kept out in 10 s");
+            assert!(error.abs() <= 300_000 + 50_000, "{error} ns off");
+        }
+
+        #[test]
+        fn a_contested_master_is_said_once_a_minute_and_counted() {
+            let (mut follower, mut network, now) = locked();
+            assert_eq!(follower.master_contested(), 0);
+            assert_eq!(follower.take_contested(), None);
+            let (now, _) = run(&mut follower, &mut network, now, 5, 3, |_| 0);
+            assert!(follower.master_contested() > 0);
+            assert_eq!(follower.take_contested(), Some(port(1)));
+            run(&mut follower, &mut network, now, 30, 3, |_| 0);
+            assert_eq!(
+                follower.take_contested(),
+                None,
+                "said again within a minute"
+            );
+        }
+
+        #[test]
+        fn an_honest_master_is_never_contested() {
+            let mut network = Network::new(port(1));
+            network.jitter_ns = 20_000;
+            // Some Syncs lost on the way.
+            let mut follower = Follower::new(0, port(99));
+            network.run(&mut follower, 0, 60);
+            assert_eq!(follower.master_contested(), 0);
         }
     }
 }

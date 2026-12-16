@@ -1326,6 +1326,7 @@ fn ptp_counted_line(status: &ClockStatus) -> Option<String> {
             "messages from another interface or subnet",
         ),
         (status.delay_reqs_refused, "Delay_Reqs unanswered"),
+        (status.master_contested, "times the master was contested"),
     ];
     let said: Vec<String> = counts
         .iter()
@@ -1391,6 +1392,11 @@ impl PtpNarration {
                 "PTP: the lock to {grandmaster} was a false one (a Sync {} off it); no time \
                  until relocked",
                 signed_time(off_by_ns)
+            ),
+            PtpEvent::MasterContested { master } => format!(
+                "PTP: another host is sending Syncs as master {} port {}; what it can move \
+                 the time by is bounded, but check the network",
+                master.clock, master.port
             ),
             PtpEvent::PathDelayChanged {
                 grandmaster,

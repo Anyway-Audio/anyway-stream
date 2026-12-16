@@ -40,6 +40,10 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Changes
 
+- `paradiso`: a master followed that is contested (two streams of
+  Syncs under its one port identity) is said: new
+  `PtpEvent::MasterContested` (once a minute) and
+  `ClockStatus::master_contested`; each stream's Sync rate is kept apart.
 - `paradiso`: PTP bounds (stated in `docs/robustness.md`). Heard only
   from the service's interface (Linux and macOS), with `IP_MULTICAST_ALL`
   off on Linux; with the new `PtpConfig::on_link_only` (the command's

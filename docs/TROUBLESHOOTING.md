@@ -168,6 +168,14 @@ Delay_Resps. A delay over 10 ms, or under -1 ms, is never used (it is
 not a LAN's), nor an answer more than 1 s after its request:
 `ClockStatus::delay_resps_refused` counts them.
 
+**Another host sending as the master.** `PTP: another host is sending
+Syncs as master {identity} port {n}` means two streams of Syncs came under
+one master's identity, which no single master sends: a misconfigured
+device cloned from another, or a host sending PTP in its name. The time
+given can be moved by it, by at most the lock bound (`docs/robustness.md`);
+find the second sender (a capture of port 319 shows two sequence
+numberings from one clock identity).
+
 **Messages not heard.** `paradiso ptp` prints a line beginning
 `not measured:` when any of these counts changes. `ClockStatus` counts
 what the follower does not measure: Syncs beyond twice the rate the master states or sends (at most 256 a second), or in another

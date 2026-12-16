@@ -348,6 +348,13 @@ pub enum PtpEvent {
         from_ns: i64,
         to_ns: i64,
     },
+    /// Two streams of Syncs, each numbering its own, came under the port
+    /// identity of the master followed: no single master sends that, so
+    /// another host is sending in its name. Which is the master's cannot
+    /// be told; each stream is held to the rate the master states, and
+    /// what the other can pull is bounded (`docs/robustness.md`). Said at
+    /// most once a minute; [`ClockStatus::master_contested`] counts each.
+    MasterContested { master: PortIdentity },
     /// The master followed went on announcing itself, but its Syncs (or
     /// the Follow_Ups that give their times) did not come for 8 of its Sync
     /// intervals: its stated one (held to 62.5 ms to 2 s), or the longest
@@ -838,6 +845,9 @@ pub struct ClockStatus {
     /// 10 ms or under -1 ms, or an answer over 1 s after its request
     /// ([`crate::follower::Follower::delay_resps_refused`]).
     pub delay_resps_refused: u64,
+    /// Times the master followed was found contested: two streams of
+    /// Syncs under its one port identity ([`PtpEvent::MasterContested`]).
+    pub master_contested: u64,
     /// Delay_Reqs not answered while serving, as beyond the rate
     /// answered: 32 at once and 128 a second for each requester (port
     /// identity), 64 at once and 256 a second for each address they come
@@ -1309,6 +1319,9 @@ impl OrdinaryClock {
                 },
             );
         }
+        if let Some(master) = self.follower.take_contested() {
+            self.push(now_ns, PtpEvent::MasterContested { master });
+        }
         if let Some((from_ns, to_ns)) = self.follower.take_path_delay_change() {
             if let Some(grandmaster) = status.grandmaster {
                 self.push(
@@ -1644,6 +1657,7 @@ impl OrdinaryClock {
             syncs_refused: self.follower.syncs_refused(),
             sync_outliers: self.follower.sync_outliers(),
             delay_resps_refused: self.follower.delay_resps_refused(),
+            master_contested: self.follower.master_contested(),
             delay_reqs_refused: self.delay_reqs.refused,
             off_link_discarded: 0,
             not_serving: if self.clash {
