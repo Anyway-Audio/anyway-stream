@@ -149,19 +149,116 @@ fn delay_req_interval_ns(stated_log: i8) -> i64 {
     }
 }
 
-/// How a master stands among others, lower is better: the data set
-/// comparison of [`Announce::rank`], then, for two Announces naming the same
-/// grandmaster, the fewer `stepsRemoved`, then the lower sender port
-/// identity (IEEE 1588-2019 9.3.4, Figure 35, simplified: a hop's slack and
-/// the receiver's identity are not weighed). [`Announce::rank`] ends in the
-/// grandmaster, so these only decide between equals.
-fn standing(announce: &Announce, sender: PortIdentity) -> impl Ord {
-    (
-        announce.rank(),
-        announce.steps_removed,
-        sender.clock,
-        sender.port,
+/// What the data set comparison of IEEE 1588-2019 9.3.4 (Figures 34 and
+/// 35) returns for data sets A and B.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Comparison {
+    ABetter,
+    ABetterByTopology,
+    BBetter,
+    BBetterByTopology,
+    /// Figure 35's error-1: a message sent and received on one port.
+    SamePort,
+    /// Figure 35's error-2: the same message twice, or two messages of
+    /// one sender. Never returned for two different senders.
+    Duplicate,
+}
+
+impl Comparison {
+    /// Whether A is better, or better by topology, than B.
+    pub(crate) fn a_wins(self) -> bool {
+        matches!(self, Comparison::ABetter | Comparison::ABetterByTopology)
+    }
+}
+
+/// One side of a data set comparison: an Announce as received, its
+/// sender (sourcePortIdentity) and the port that received it
+/// (1588-2019 Table 29).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DataSet<'a> {
+    pub announce: &'a Announce,
+    pub sender: PortIdentity,
+    pub receiver: PortIdentity,
+}
+
+/// The data set comparison of IEEE 1588-2019 9.3.4, step by step.
+///
+/// Figure 34: two different grandmasters are compared by priority1,
+/// clockClass, clockAccuracy, offsetScaledLogVariance, priority2 and
+/// finally their identities, lower better at each step
+/// ([`Announce::rank`] is that order). Two Announces naming the same
+/// grandmaster go straight to Figure 35, whatever else they say of it:
+/// stepsRemoved first (more than one apart, the fewer is better; one
+/// apart, the fewer is better, or better by topology when the receiver's
+/// identity is above the sender's of the longer path; error-1 when they
+/// are equal), then, at equal steps, the lower sender port identity is
+/// better by topology, then the lower receiving port number; error-2 if
+/// both are the same.
+pub(crate) fn compare_data_sets(a: DataSet, b: DataSet) -> Comparison {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let key = |p: PortIdentity| (p.clock, p.port);
+    if a.announce.grandmaster != b.announce.grandmaster {
+        return if a.announce.rank() < b.announce.rank() {
+            Comparison::ABetter
+        } else {
+            Comparison::BBetter
+        };
+    }
+    let (steps_a, steps_b) = (
+        u32::from(a.announce.steps_removed),
+        u32::from(b.announce.steps_removed),
+    );
+    if steps_a > steps_b + 1 {
+        return Comparison::BBetter;
+    }
+    if steps_a + 1 < steps_b {
+        return Comparison::ABetter;
+    }
+    match steps_a.cmp(&steps_b) {
+        // A is one step further: B wins, by topology if A's receiver is
+        // above A's sender.
+        Greater => match key(a.receiver).cmp(&key(a.sender)) {
+            Less => Comparison::BBetter,
+            Greater => Comparison::BBetterByTopology,
+            Equal => Comparison::SamePort,
+        },
+        Less => match key(b.receiver).cmp(&key(b.sender)) {
+            Less => Comparison::ABetter,
+            Greater => Comparison::ABetterByTopology,
+            Equal => Comparison::SamePort,
+        },
+        Equal => match key(a.sender).cmp(&key(b.sender)) {
+            Greater => Comparison::BBetterByTopology,
+            Less => Comparison::ABetterByTopology,
+            Equal => match a.receiver.port.cmp(&b.receiver.port) {
+                Greater => Comparison::BBetterByTopology,
+                Less => Comparison::ABetterByTopology,
+                Equal => Comparison::Duplicate,
+            },
+        },
+    }
+}
+
+/// Whether `a`, sent by `a_sender`, is better than `b`, sent by
+/// `b_sender`, both received on `receiver` ([`compare_data_sets`]).
+fn better(
+    (a, a_sender): (&Announce, PortIdentity),
+    (b, b_sender): (&Announce, PortIdentity),
+    receiver: PortIdentity,
+) -> bool {
+    compare_data_sets(
+        DataSet {
+            announce: a,
+            sender: a_sender,
+            receiver,
+        },
+        DataSet {
+            announce: b,
+            sender: b_sender,
+            receiver,
+        },
     )
+    .a_wins()
 }
 
 /// Whether a message is none of this instance's business: its majorSdoId
@@ -1047,11 +1144,15 @@ impl Follower {
             // Counted even when no better than the master followed, so that
             // if that master goes, this one is ready to take its place.
             let qualified = self.qualify(header, announce, now_ns);
-            let better = self
-                .master
-                .as_ref()
-                .is_none_or(|m| standing(&announce, header.source) < standing(&m.announce, m.port));
-            if !better {
+            let receiver = self.identity;
+            let is_better = self.master.as_ref().is_none_or(|m| {
+                better(
+                    (&announce, header.source),
+                    (&m.announce, m.port),
+                    receiver,
+                )
+            });
+            if !is_better {
                 return;
             }
             // A clock must qualify before it displaces the master followed
@@ -1080,7 +1181,11 @@ impl Follower {
             // (only one waits: the best).
             if self.healthy(now_ns) {
                 let best_waiting = self.candidate.as_ref().is_none_or(|(c, _)| {
-                    standing(&announce, header.source) < standing(&c.announce, c.port)
+                    better(
+                        (&announce, header.source),
+                        (&c.announce, c.port),
+                        receiver,
+                    )
                 });
                 if best_waiting {
                     self.foreign.retain(|f| f.port != header.source);
@@ -1671,10 +1776,19 @@ impl Follower {
     /// The best other clock still heard that has qualified and is not
     /// barred.
     fn best_foreign(&self, now_ns: i64) -> Option<&Foreign> {
+        // Pairwise, as 9.3.2.2 b) asks: the comparison need not be a
+        // total order (one grandmaster's two paths are weighed by
+        // topology, two grandmasters by their data), so a best is kept
+        // and each other record compared with it.
         self.foreign
             .iter()
             .filter(|f| f.qualified() && f.present(now_ns) && !self.barred(f.port, now_ns))
-            .min_by_key(|f| standing(&f.announce, f.port))
+            .fold(None, |best: Option<&Foreign>, f| match best {
+                Some(b) if !better((&f.announce, f.port), (&b.announce, b.port), self.identity) => {
+                    Some(b)
+                }
+                _ => Some(f),
+            })
     }
 
     /// Follows [`Follower::best_foreign`], if there is one, at once.
@@ -2286,6 +2400,42 @@ pub(crate) mod tests {
         // Grandmaster 3 (lower identity) beats 5 whatever the steps.
         assert!(takes_over((9, 5, 0), (8, 3, 4)));
         assert!(!takes_over((8, 3, 4), (9, 5, 0)));
+    }
+
+    /// As [`takes_over`], with each Announce's grandmasterPriority1 given
+    /// too: (sender, grandmaster, steps, priority1).
+    fn takes_over_with(first: (u8, u8, u16, u8), other: (u8, u8, u16, u8)) -> bool {
+        let mut follower = Follower::new(0, port(99));
+        follower.handle_message(&announce_from(first.0, first.1, first.2, first.3, 1), 0);
+        assert_eq!(follower.status().master, Some(port(first.0)));
+        let mut network = Network::new(port(first.0));
+        let mut now = 0;
+        for _ in 0..40 {
+            network.tick(&mut follower, now);
+            now += 125_000_000;
+        }
+        follower.handle_message(&announce_from(other.0, other.1, other.2, other.3, 1), now);
+        follower.handle_message(
+            &announce_from(other.0, other.1, other.2, other.3, 2),
+            now + 1_000_000_000,
+        );
+        follower.candidate.as_ref().map(|(c, _)| c.port) == Some(port(other.0))
+            || follower.status().master == Some(port(other.0))
+    }
+
+    #[test]
+    fn two_paths_naming_one_grandmaster_are_compared_by_topology_alone() {
+        // IEEE 1588-2019 9.3.4, Figure 34: when the grandmaster identities
+        // are equal the comparison goes straight to Figure 35 (steps
+        // removed, then identities), whatever else the two Announces say
+        // of that grandmaster. Here the longer path carries a better
+        // priority1 (stale data, or a boundary clock that rewrote it); the
+        // shorter path still wins.
+        assert!(takes_over_with((3, 5, 2, 50), (4, 5, 1, 100)));
+        assert!(!takes_over_with((4, 5, 1, 100), (3, 5, 2, 50)));
+        // Equal steps: the lower sender, whatever the priorities say.
+        assert!(takes_over_with((6, 5, 1, 50), (4, 5, 1, 100)));
+        assert!(!takes_over_with((4, 5, 1, 100), (6, 5, 1, 50)));
     }
 
     #[test]
