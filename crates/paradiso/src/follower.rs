@@ -145,6 +145,21 @@ fn delay_req_interval_ns(stated_log: i8) -> i64 {
     }
 }
 
+/// How a master stands among others, lower is better: the data set
+/// comparison of [`Announce::rank`], then, for two Announces naming the same
+/// grandmaster, the fewer `stepsRemoved`, then the lower sender port
+/// identity (IEEE 1588-2019 9.3.4, Figure 35, simplified: a hop's slack and
+/// the receiver's identity are not weighed). [`Announce::rank`] ends in the
+/// grandmaster, so these only decide between equals.
+fn standing(announce: &Announce, sender: PortIdentity) -> impl Ord {
+    (
+        announce.rank(),
+        announce.steps_removed,
+        sender.clock,
+        sender.port,
+    )
+}
+
 /// Whether a message is none of this instance's business: its majorSdoId
 /// (the high nibble of octet 0, once transportSpecific) is not 0, as the
 /// domain's must match (IEEE 1588-2019 7.1.3.1); or it says it came from an
@@ -576,6 +591,9 @@ struct Foreign {
     announce: Announce,
     /// Arrivals of its recent Announces, oldest first.
     arrivals: VecDeque<i64>,
+    /// The `sequenceId` of each of those (`None` if not known), so that an
+    /// Announce heard twice counts once.
+    sequences: VecDeque<Option<u16>>,
     window_ns: i64,
     /// How long after its last Announce it is still taken to be there.
     timeout_ns: i64,
@@ -861,6 +879,7 @@ impl Follower {
                     port: source,
                     announce,
                     arrivals: VecDeque::new(),
+                    sequences: VecDeque::new(),
                     window_ns: MIN_FOREIGN_WINDOW_NS,
                     timeout_ns: MIN_RECEIPT_TIMEOUT_NS,
                     gaps: Gaps::default(),
@@ -877,6 +896,18 @@ impl Follower {
         let window_ns = (FOREIGN_MASTER_WINDOW
             * announce_interval_ns(header.log_interval, record.gaps.largest()))
         .max(MIN_FOREIGN_WINDOW_NS);
+        // The same Announce again (a copy by another path, a replay) is not
+        // a second one: qualifying counts distinct sequenceIds (9.3.2.5).
+        let again = record
+            .arrivals
+            .iter()
+            .zip(&record.sequences)
+            .any(|(&at, &sequence)| {
+                sequence == Some(header.sequence_id) && now_ns.saturating_sub(at) <= window_ns
+            });
+        if again {
+            return record.qualified();
+        }
         if let Some(&last) = record.arrivals.back() {
             if !record.dropped || record.gaps.0.len() < GAPS_TO_TRUST {
                 record.gaps.push(now_ns.saturating_sub(last));
@@ -888,15 +919,18 @@ impl Follower {
         record.stated_log = header.log_interval;
         record.window_ns = window_ns;
         record.arrivals.push_back(now_ns);
+        record.sequences.push_back(Some(header.sequence_id));
         while record
             .arrivals
             .front()
             .is_some_and(|&t| now_ns - t > record.window_ns)
         {
             record.arrivals.pop_front();
+            record.sequences.pop_front();
         }
         while record.arrivals.len() > FOREIGN_MASTER_THRESHOLD {
             record.arrivals.pop_front();
+            record.sequences.pop_front();
         }
         record.arrivals.len() >= FOREIGN_MASTER_THRESHOLD
     }
@@ -1003,7 +1037,7 @@ impl Follower {
             let better = self
                 .master
                 .as_ref()
-                .is_none_or(|m| announce.rank() < m.announce.rank());
+                .is_none_or(|m| standing(&announce, header.source) < standing(&m.announce, m.port));
             if !better {
                 return;
             }
@@ -1011,6 +1045,7 @@ impl Follower {
             // (or, for a clock that is serving, before it is followed at
             // all): so that a better identity heard once, as from a sender
             // that changes its identity at each Announce, unseats nobody.
+            // Known departure from 9.3.2.5: with no master yet, the first Announce heard is followed, for lock time.
             if (self.master.is_some() || self.qualify_first) && !qualified {
                 return;
             }
@@ -1031,10 +1066,9 @@ impl Follower {
             // better one waits for its first Sync, the lock kept meanwhile
             // (only one waits: the best).
             if self.healthy(now_ns) {
-                let best_waiting = self
-                    .candidate
-                    .as_ref()
-                    .is_none_or(|(c, _)| announce.rank() < c.announce.rank());
+                let best_waiting = self.candidate.as_ref().is_none_or(|(c, _)| {
+                    standing(&announce, header.source) < standing(&c.announce, c.port)
+                });
                 if best_waiting {
                     self.foreign.retain(|f| f.port != header.source);
                     self.candidate = Some((next, None));
@@ -1525,6 +1559,7 @@ impl Follower {
                 port: dropped.port,
                 announce: dropped.announce,
                 arrivals: VecDeque::from([dropped.last_seen_ns]),
+                sequences: VecDeque::from([None]),
                 window_ns: MIN_FOREIGN_WINDOW_NS,
                 timeout_ns: dropped.timeout_ns,
                 gaps: dropped.gaps,
@@ -1618,7 +1653,7 @@ impl Follower {
         self.foreign
             .iter()
             .filter(|f| f.qualified() && f.present(now_ns) && !self.barred(f.port, now_ns))
-            .min_by_key(|f| f.announce.rank())
+            .min_by_key(|f| standing(&f.announce, f.port))
     }
 
     /// Follows [`Follower::best_foreign`], if there is one, at once.
@@ -1801,7 +1836,9 @@ pub(crate) mod tests {
         fn send_announce(&self, follower: &mut Follower, now: i64) {
             let message = Message::Announce(announce(self.priority1, self.master));
             // Announced once a second; the Sync interval is in the others.
-            let mut header = self.header(ptp::ANNOUNCE, 0);
+            // Numbered by the second, as a master announcing once a second
+            // would number them.
+            let mut header = self.header(ptp::ANNOUNCE, (now / 1_000_000_000) as u16);
             header.log_interval = 0;
             let bytes = ptp::write(&header, &message).unwrap();
             follower.handle_message(&bytes, now);
@@ -2008,13 +2045,18 @@ pub(crate) mod tests {
         // Spread over the whole range, not clustered.
         for tenth in 0..10 {
             let low = tenth * interval / 5;
-            let n = waits.iter().filter(|&&w| w >= low && w < low + interval / 5).count();
+            let n = waits
+                .iter()
+                .filter(|&&w| w >= low && w < low + interval / 5)
+                .count();
             assert!((1_600..2_400).contains(&n), "bin {tenth}: {n}");
         }
         // The same clock draws the same waits; another clock others.
         let draw = |id| {
             let mut f = Follower::new(0, port(id));
-            (0..5).map(|_| f.draw_delay_req_wait(interval)).collect::<Vec<_>>()
+            (0..5)
+                .map(|_| f.draw_delay_req_wait(interval))
+                .collect::<Vec<_>>()
         };
         assert_eq!(draw(9), draw(9));
         assert_ne!(draw(9), draw(10));
@@ -2048,6 +2090,114 @@ pub(crate) mod tests {
             .sum();
         let mean = total as f64 / 20_000.0;
         assert!(mean > 0.98 * interval as f64, "mean {mean}");
+    }
+
+    /// `announce` with `sequenceId` `n`: an Announce sent again is a new one
+    /// only if numbered anew.
+    fn numbered(announce: &[u8], n: u16) -> Vec<u8> {
+        let mut bytes = announce.to_vec();
+        bytes[30..32].copy_from_slice(&n.to_be_bytes());
+        bytes
+    }
+
+    /// An Announce from `sender` (port number `sender`) naming the
+    /// grandmaster `gm`, `steps` away, numbered `sequence`.
+    fn announce_from(sender: u8, gm: u8, steps: u16, priority1: u8, sequence: u16) -> Vec<u8> {
+        let source = port(sender);
+        let mut message = announce(priority1, port(gm));
+        message.steps_removed = steps;
+        let header = Header {
+            message_type: ptp::ANNOUNCE,
+            domain: 0,
+            flags: 0,
+            correction: 0,
+            source,
+            sequence_id: sequence,
+            log_interval: 0,
+        };
+        ptp::write(&header, &Message::Announce(message)).unwrap()
+    }
+
+    /// A follower locked to `port(1)` (priority1 128, its own grandmaster).
+    fn locked_to_one() -> (Follower, i64) {
+        let mut network = Network::new(port(1));
+        let mut follower = Follower::new(0, port(99));
+        let now = network.run(&mut follower, 0, 5);
+        assert!(follower.locked());
+        (follower, now)
+    }
+
+    #[test]
+    fn a_duplicated_announce_does_not_qualify_a_master() {
+        let (mut follower, now) = locked_to_one();
+        let better = announce_from(2, 2, 0, 100, 7);
+        follower.handle_message(&better, now);
+        follower.handle_message(&better, now + 1_000_000);
+        assert!(follower.candidate.is_none(), "one Announce twice");
+        // A replay later within the window is no more than the same one.
+        follower.handle_message(&better, now + 500_000_000);
+        assert!(follower.candidate.is_none());
+        // The next one, numbered next, qualifies it.
+        follower.handle_message(&announce_from(2, 2, 0, 100, 8), now + 1_000_000_000);
+        assert!(follower.candidate.is_some());
+    }
+
+    #[test]
+    fn a_master_announcing_with_gaps_in_its_numbers_still_qualifies() {
+        let (mut follower, now) = locked_to_one();
+        follower.handle_message(&announce_from(2, 2, 0, 100, 65_535), now);
+        follower.handle_message(&announce_from(2, 2, 0, 100, 0), now + 1_000_000_000);
+        assert!(follower.candidate.is_some());
+    }
+
+    /// Follows `first`'s Announce (`gm`, `steps`), then hears `other` twice
+    /// (distinct numbers): whether it was taken as better.
+    fn takes_over(first: (u8, u8, u16), other: (u8, u8, u16)) -> bool {
+        let mut follower = Follower::new(0, port(99));
+        // Priority 100 for both: the same grandmaster, the same data.
+        follower.handle_message(&announce_from(first.0, first.1, first.2, 100, 1), 0);
+        assert_eq!(follower.status().master, Some(port(first.0)));
+        let mut network = Network::new(port(first.0));
+        let mut now = 0;
+        for _ in 0..40 {
+            network.tick(&mut follower, now);
+            now += 125_000_000;
+        }
+        follower.handle_message(&announce_from(other.0, other.1, other.2, 100, 1), now);
+        follower.handle_message(
+            &announce_from(other.0, other.1, other.2, 100, 2),
+            now + 1_000_000_000,
+        );
+        follower.candidate.as_ref().map(|(c, _)| c.port) == Some(port(other.0))
+            || follower.status().master == Some(port(other.0))
+    }
+
+    #[test]
+    fn of_two_paths_to_one_grandmaster_the_shorter_is_followed() {
+        // Same grandmaster 5; sender 3 is 2 steps away, sender 4 is 1.
+        assert!(takes_over((3, 5, 2), (4, 5, 1)));
+        assert!(!takes_over((4, 5, 1), (3, 5, 2)));
+    }
+
+    #[test]
+    fn of_two_equal_paths_to_one_grandmaster_the_lower_sender_is_followed() {
+        assert!(takes_over((6, 5, 1), (4, 5, 1)));
+        assert!(!takes_over((4, 5, 1), (6, 5, 1)));
+    }
+
+    #[test]
+    fn a_different_grandmaster_is_still_compared_by_the_data_set_first() {
+        // Grandmaster 3 (lower identity) beats 5 whatever the steps.
+        assert!(takes_over((9, 5, 0), (8, 3, 4)));
+        assert!(!takes_over((8, 3, 4), (9, 5, 0)));
+    }
+
+    #[test]
+    fn an_unqualified_first_master_is_still_followed_on_its_first_announce() {
+        // Known departure from 9.3.2.5: kept for lock time.
+        let mut follower = Follower::new(0, port(99));
+        follower.handle_message(&announce_from(2, 2, 0, 100, 1), 0);
+        assert_eq!(follower.status().master, Some(port(2)));
     }
 
     #[test]
@@ -2266,7 +2416,10 @@ pub(crate) mod tests {
     /// just after: for tests of Announce timing, whose masters are not to
     /// be dropped for sending no Sync.
     fn announced(follower: &mut Follower, announce: &[u8], now: i64) {
-        follower.handle_message(announce, now);
+        // The same bytes each time, numbered by the second.
+        let mut announce = announce.to_vec();
+        announce[30..32].copy_from_slice(&((now / 1_000_000_000) as u16).to_be_bytes());
+        follower.handle_message(&announce, now);
         let mut network = Network::new(port(1));
         network.two_step = false;
         let mut header = network.header(ptp::SYNC, 1);
@@ -2404,12 +2557,12 @@ pub(crate) mod tests {
             let mut follower = Follower::new(0, port(9));
             follower.set_qualify_first(serving);
             if !serving {
-                follower.handle_message(&a, 0);
-                follower.handle_message(&a, 1_000_000_000);
+                follower.handle_message(&numbered(&a, 1), 0);
+                follower.handle_message(&numbered(&a, 2), 1_000_000_000);
             }
-            follower.handle_message(&b, 1_500_000_000);
+            follower.handle_message(&numbered(&b, 1), 1_500_000_000);
             let first = follower.status().master;
-            follower.handle_message(&b, 2_500_000_000);
+            follower.handle_message(&numbered(&b, 2), 2_500_000_000);
             let second = follower.status().master;
             if serving {
                 assert_eq!((first, second), (None, Some(port(2))));
@@ -2794,7 +2947,7 @@ pub(crate) mod tests {
                 master.send_announce(&mut follower, now);
             }
             if step % 56 == 0 {
-                follower.handle_message(&stray, now);
+                follower.handle_message(&numbered(&stray, (step / 56) as u16), now);
             }
             master.tick(&mut follower, now);
             follower.poll_delay_req(now);
@@ -2959,15 +3112,15 @@ pub(crate) mod tests {
         };
         let mut now = master.run(&mut follower, 0, 3);
         // The backup qualifies while the master is followed.
-        follower.handle_message(&backup, now - 2_000_000_000);
-        follower.handle_message(&backup, now - 1_000_000_000);
+        follower.handle_message(&numbered(&backup, 1000), now - 2_000_000_000);
+        follower.handle_message(&numbered(&backup, 1001), now - 1_000_000_000);
         // The master goes quiet. The backup announces every second, and
         // between its Announces come 50 from identities never heard before
         // or after (to the follower, each a new foreign master).
         let mut strangers = 0u32;
         let mut followed = None;
         for second in 0..12 {
-            follower.handle_message(&backup, now);
+            follower.handle_message(&numbered(&backup, second as u16), now);
             for _ in 0..50 {
                 strangers += 1;
                 let stranger = PortIdentity {

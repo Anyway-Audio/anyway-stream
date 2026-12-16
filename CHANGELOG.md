@@ -9,6 +9,13 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Changes
 
+- `paradiso`: the PTP follower counts a foreign master's Announces by
+  `sequenceId`, so one Announce heard twice (by two paths, or replayed)
+  does not qualify it. Two Announces naming the same grandmaster are
+  now told apart by fewer `stepsRemoved`, then the lower sender port
+  identity (IEEE 1588-2019 9.3.4, simplified); before, the master
+  already followed was kept. The first master heard is still followed
+  on its first Announce.
 - `paradiso`: PTP messages whose majorSdoId (the high four bits of the first
   octet, once transportSpecific) is not 0 are dropped on receipt, as are
   Announce, Sync, Follow_Up and Delay_Resp marked as from an alternate
