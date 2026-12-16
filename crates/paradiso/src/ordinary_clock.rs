@@ -348,13 +348,14 @@ pub enum PtpEvent {
         from_ns: i64,
         to_ns: i64,
     },
-    /// Syncs came under the port identity of the master followed that no
-    /// single master sends (two numberings at once, Syncs numbered at
-    /// random, or many numbered as ones already heard), so another host
-    /// is sending in its name. Only the numbering heard alone first is
-    /// measured; where that cannot be told, none is, and the lock is
-    /// withdrawn (`docs/robustness.md`). Said at most once a minute;
-    /// [`ClockStatus::master_contested`] counts each.
+    /// Messages came under the port identity of the master followed that
+    /// no single master sends (one sequenceId with two contents, two
+    /// numberings advancing at once, or many numberings begun), so another
+    /// host is likely sending in its name. Detection only: PTP is
+    /// unauthenticated, which is the master's cannot be told, and the
+    /// time given may be pulled by the other (`docs/robustness.md`). Said
+    /// at most once a minute; [`ClockStatus::master_contested`] counts
+    /// each.
     MasterContested { master: PortIdentity },
     /// The master followed went on announcing itself, but its Syncs (or
     /// the Follow_Ups that give their times) did not come for 8 of its Sync
@@ -833,15 +834,14 @@ pub struct ClockStatus {
     /// for IEEE 1588-2008, 1 for 1588-2019. `None` when not following, or
     /// until a newly followed master's first Announce after it is followed.
     pub master_minor_version: Option<u8>,
-    /// Syncs from the master followed not measured since the start: beyond
-    /// twice the rate it states or sends (at most 256 a second), or in another mode (one-step, two-step)
-    /// or interval than its own until such a change has lasted 1 s
+    /// Syncs from the master followed dropped unprocessed since the start:
+    /// beyond 256 in a second, a bound on the work only
     /// ([`crate::follower::Follower::syncs_refused`]).
     pub syncs_refused: u64,
-    /// Syncs from the master followed kept out of the fit, while locked,
-    /// as too far from it for its scatter
-    /// ([`crate::follower::Follower::sync_outliers`]).
-    pub sync_outliers: u64,
+    /// Exact copies of a Sync from the master followed (the same
+    /// sequenceId and content), processed and counted
+    /// ([`crate::follower::Follower::duplicate_syncs`]).
+    pub duplicate_syncs: u64,
     /// Delay_Resps from the master followed not used: a path delay over
     /// 10 ms or under -1 ms, or an answer over 1 s after its request
     /// ([`crate::follower::Follower::delay_resps_refused`]).
@@ -1661,7 +1661,7 @@ impl OrdinaryClock {
                 _ => None,
             },
             syncs_refused: self.follower.syncs_refused(),
-            sync_outliers: self.follower.sync_outliers(),
+            duplicate_syncs: self.follower.duplicate_syncs(),
             delay_resps_refused: self.follower.delay_resps_refused(),
             master_contested: self.follower.master_contested(),
             grandmaster_quality: match self.role {

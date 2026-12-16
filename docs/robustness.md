@@ -55,9 +55,8 @@ allocator), and is stated per message in `paradiso-dns`'s README for DNS.
 | PTP signs of an identity twin | 2 (`CLASH_EVIDENCE`) | oldest dropped | only "two within 4 s" is asked |
 | PTP Sync samples, delays, gaps | 2048 (and 16 s: 16 s of Syncs at 128 a second, ST 2059-2's fastest), 16, 4 | oldest dropped | the fit's window |
 | PTP events kept | 64 | oldest dropped, gap shown in the sequence | readers poll often |
-| PTP Syncs measured | only the trusted stream (sequenceIds rising by one, or by up to 16 when Syncs were lost, or one of the last 32 not yet heard): trusted once heard alone, with no Sync of any other numbering, for 4 Syncs and 17 intervals; then twice the rate stated, or while uncontested twice the rate it keeps if faster, 4 at once, at most 256 a second; while contested twice the rate stated (twice a second if none is stated: a master stating once a second but sending 8 is then measured at 2 a second); a new master's first 3, once; one mode and interval, a change taken after 1 s and 8 alone | refused and counted (`syncs_refused`) | a device may state one interval and keep another; Syncs of other origin, however numbered, are not measured while the master's come |
-| PTP Sync streams told apart | 4; the trusted one is kept, then one quiet for 17 intervals gives way, else the newest of the shortest runs | the stream given way is heard afresh | a stream begun before many new ones keeps its place |
-| PTP Sync outliers while locked | 4 times the fit's scatter, at least 250 µs, at most the lock bound | kept out of the fit and counted (`sync_outliers`); the gate opens (those held go into the fit, and it stays open until 8 in a row are within it) on 8 or more in a row beyond it over 1 s, or on 8 of the last 16 beyond it on one side over 1 s | software timestamps on a wired link scatter by tens to a few hundred µs; a step or ramp within the lock bound is followed as before the gate, also with Syncs of other origin between the master's |
+| PTP Syncs processed | 256 a second from the master followed, and as many exact copies | dropped and counted (`syncs_refused`) | a bound on the work a flood causes only: twice ST 2059-2's fastest rate, which no honest master reaches; which Syncs are measured is as in 0.1.0-beta.1 |
+| PTP contest detection | 64 messages and 4 numberings remembered; contested on 4 conflicts (one sequenceId, two contents, within 100 ms), two numberings each advancing 8 times since the later began, or 16 numberings begun, within 2 s | the oldest forgotten | detection only: what is measured does not change |
 | PTP path delay | -1 ms to 10 ms, answer within 1 s of its request | not used, counted (`delay_resps_refused`) | one way across a LAN is under a ms to a few; 10 ms is the widest lock bound |
 | PTP path delay change | the lock bound (1 ms by default) from the delay the lock stands on; at most one in 10 s | lock withdrawn, `PtpEvent::PathDelayChanged`, relocked; within 10 s of one, the delay the lock stands on is kept | the time given never moves by it unannounced |
 | PTP grandmaster changes of one master | reported when named in 2 Announces in a row, at most once in 10 s | the report waits: the old grandmaster is reported one announce interval more, and a second change within 10 s up to 10 s late; the master's Syncs are measured all along, so its time is followed at once | each report is a new session version of every stream sent |
@@ -146,42 +145,20 @@ known:
   heard that sends no Sync keeps every follower unlocked for as long as
   it announces: a forged one, alone, stops the network's time. One that
   sends forged Syncs is followed.
-- A host on the LAN that sends PTP in the master's name cannot be
-  stopped: PTP is unauthenticated, and nothing tells its Syncs,
-  Follow_Ups and Delay_Resps from the master's. What Paradiso does is
-  bound what it can pull, keep honest steps followed, and say when the
-  master is contested. Only one stream of Syncs is measured: the one
-  heard alone, with no Sync of another numbering, for 4 Syncs and 17
-  Sync intervals (2.1 s at 8 a second). A second stream, Syncs
-  numbered at random, or 8 Syncs in a second numbered as ones already
-  heard are said (`PtpEvent::MasterContested`, once a minute;
-  `ClockStatus::master_contested`). Tested, over 60 s, with the master's
-  Syncs coming and its stream trusted first: Syncs of another host at 1
-  or 31 to each of the master's, numbered as a stream of their own or at
-  random, at a fixed offset (-0.9 to 0.9 ms) or walking away at
-  100 µs a second, are not measured; the lock holds throughout and the
-  time given stays within 25 µs of the master's (the test link's jitter is
-  20 µs). Syncs numbered as the master's next and
-  sent before them withdraw the lock within 1 s (8 copies) and keep it
-  withdrawn while they come; within 25 µs until then. With the other
-  host there from the first Sync, no lock is claimed (60 s tested); once
-  it stops, the master is followed. When the master's own Syncs stop
-  for 17 intervals, another host's are heard alone, as a master restarted
-  would be, and followed: the time given may then be anything that host
-  sends. Once the master's Syncs come again, 4 of them make a second
-  stream: the master is contested, what was measured is dropped, and the
-  lock is withdrawn (tested: the time given was off the master's by more
-  than 25 µs while locked only from 2.1 s after the stop to 1 s after its
-  Syncs came again); nothing is measured while both come. This can happen again
-  each time the master's Syncs stop for 17 intervals. A network that
-  delivers 8 or more Syncs a second twice keeps the lock withdrawn the
-  same way. Under two streams at once, the master's is measured at
-  twice the rate it states: a master stating once a second but sending
-  8 is measured at 2 a second (4 at once), and keeps its lock (tested).
-  A path delay out of bounds is refused, and one that moves by more than
-  the lock bound withdraws the lock and is said. A host that sends in
-  the master's name and stops the master's own Syncs reaching this
-  machine is followed.
+- PTP is unauthenticated. A host on the same network that sends Syncs
+  (or Follow_Ups or Delay_Resps) under the grandmaster's identity can
+  pull the time given, by as much as it likes; Paradiso does not prevent
+  this. What it does: it says when the master looks contested
+  (`PtpEvent::MasterContested`, once a minute;
+  `ClockStatus::master_contested`), which changes nothing measured;
+  it bounds the work Syncs can cause (256 a second processed); it bounds
+  the path delay it uses and says a large change of it; and it limits
+  the Delay_Reqs it answers while serving. The contest is found from
+  the messages alone, so it can be missed (a host that sends in place
+  of the master rather than beside it is not seen), and exact copies of
+  a message, loss, reordering, a wrap or a restart of the numbering are
+  not taken as one. A host that stops the master's own Syncs reaching
+  this machine is followed.
 - The grandmaster's quality (`GrandmasterQuality`: the traceability and
   timescale flags, the UTC offset, clockClass, clockAccuracy, timeSource)
   is what the master's Announces say. A forged Announce under the

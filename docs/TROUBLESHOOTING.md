@@ -168,26 +168,25 @@ Delay_Resps. A delay over 10 ms, or under -1 ms, is never used (it is
 not a LAN's), nor an answer more than 1 s after its request:
 `ClockStatus::delay_resps_refused` counts them.
 
-**Another host sending as the master.** `PTP: another host is sending
-Syncs as master {identity} port {n}` means Syncs came under one master's
-identity that no single master sends: two numberings at once, Syncs
-numbered at random, or many numbered as ones already heard. A
-misconfigured device cloned from another does this, or a host sending
-PTP in its name. Only the numbering heard alone first is measured; if
-the master's Syncs had stopped long enough for another to take its
-place, or Syncs come numbered as the master's own, nothing is measured
-and the lock is withdrawn until one is heard alone again
-(`docs/robustness.md`). Find the second sender (a capture of port 319
-shows the Syncs of one clock identity from two addresses).
+**Another host sending as the master.** `PTP: another host seems to be
+sending Syncs as master {identity} port {n}` means messages came under
+one master's identity that no single master sends: one sequence number
+with two different contents, two numberings advancing at once, or many
+numberings begun. A misconfigured device cloned from another does this,
+or a host sending PTP in its name. PTP is unauthenticated: Paradiso
+cannot tell which is the master's, and the time given can be pulled by
+the other (`docs/robustness.md`). Find the second sender (a capture of
+port 319 shows the Syncs of one clock identity from two addresses).
 
-**Messages not heard.** `paradiso ptp` prints a line beginning
-`not measured:` when any of these counts changes. `ClockStatus` counts
-what the follower does not measure: Syncs of no numbering heard alone (the first 3 after a master restarts, and the next until 17 intervals have passed), beyond twice the rate the master states or sends (at most 256 a second), or in another
-mode (one-step, two-step) or interval than its own until such a change
-has lasted 1 s (`syncs_refused`; the master is then measured afresh);
-Syncs far from the fit while locked (`sync_outliers`); messages that came
-in on another interface, or, with `--ptp-on-link-only`, from off its
-subnets (`off_link_discarded`). A climbing count with a master behaving
+**PTP counts.** `paradiso ptp` prints a line beginning `counted:` when
+any of these counts changes: Syncs dropped beyond 256 a second
+(`syncs_refused`), exact copies of a Sync (`duplicate_syncs`: a network
+delivering packets twice, not an attack, and still measured as before),
+Delay_Resps not used (`delay_resps_refused`), messages that came in on
+another interface or, with `--ptp-on-link-only`, from off its subnets
+(`off_link_discarded`), Delay_Reqs unanswered while serving
+(`delay_reqs_refused`), and times the master was contested. A climbing
+count of dropped Syncs or off-link messages with a master behaving
 normally means another host is sending PTP into the domain. If a master
 you expect is not heard with `--ptp-on-link-only`, it is on another
 subnet: leave the flag off.

@@ -47,22 +47,23 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   timeSource), in `ClockStatus::grandmaster_quality`,
   `Follower::grandmaster_quality`, and lock-free in
   `PtpService::try_grandmaster_quality`; `paradiso ptp` prints it.
-- `paradiso`: only one numbering (stream) of a master's Syncs is
-  measured: the one heard alone for 4 Syncs and 17 intervals. A master
-  followed that is contested (two streams at once, Syncs numbered at
-  random, or 8 a second numbered as ones already heard) is said: new
-  `PtpEvent::MasterContested` (once a minute) and
-  `ClockStatus::master_contested`; where which stream is the master's
-  cannot be told, nothing is measured and the lock is withdrawn.
+- `paradiso`: a master followed that looks contested is said (detection
+  only; what is measured does not change): one sequenceId with two
+  contents, two numberings advancing at once, or many numberings begun.
+  New `PtpEvent::MasterContested` (once a minute),
+  `ClockStatus::master_contested`, and `ClockStatus::duplicate_syncs`
+  (exact copies, counted, not a contest). PTP is unauthenticated: a host
+  on the network that sends Syncs under the grandmaster's identity can
+  pull the time given, and Paradiso does not prevent it
+  (`docs/robustness.md`).
 - `paradiso`: PTP bounds (stated in `docs/robustness.md`). Heard only
   from the service's interface (Linux and macOS), with `IP_MULTICAST_ALL`
   off on Linux; with the new `PtpConfig::on_link_only` (the command's
   `--ptp-on-link-only`, off by default) only from the interface's subnets
-  or link-local addresses (`ClockStatus::off_link_discarded`). Syncs of the master
-  followed are held to twice the rate it states or sends (at most 256 a second) and to its mode (one-step or
-  two-step) and interval, a change taken after 1 s and 8 alone and
-  measured afresh (`syncs_refused`); while locked, one far from the fit
-  stays out of it (`sync_outliers`). A path delay over 10 ms or under
+  or link-local addresses (`ClockStatus::off_link_discarded`). At most
+  256 Syncs a second from the master followed are processed, a bound on
+  the work only (`syncs_refused`); which are measured is as in
+  0.1.0-beta.1. A path delay over 10 ms or under
   -1 ms, or an answer over 1 s after its request, is not used
   (`delay_resps_refused`); a change of path delay beyond the lock bound
   withdraws the lock and is said: new `PtpEvent::PathDelayChanged`. A

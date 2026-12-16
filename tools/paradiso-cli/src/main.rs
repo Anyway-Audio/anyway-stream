@@ -1345,15 +1345,12 @@ fn quality_line(quality: GrandmasterQuality) -> String {
     )
 }
 
-/// What the PTP service did not measure or answer, since it started, when
-/// any: the counts in [`ClockStatus`] that the bounds keep.
+/// What the PTP service dropped, did not answer, or noticed, since it
+/// started, when any: the counts in [`ClockStatus`] that the bounds keep.
 fn ptp_counted_line(status: &ClockStatus) -> Option<String> {
     let counts = [
-        (
-            status.syncs_refused,
-            "Syncs refused (rate, mode or interval)",
-        ),
-        (status.sync_outliers, "Syncs kept out of the fit"),
+        (status.syncs_refused, "Syncs dropped (over 256 a second)"),
+        (status.duplicate_syncs, "duplicate Syncs"),
         (status.delay_resps_refused, "Delay_Resps refused"),
         (
             status.off_link_discarded,
@@ -1367,7 +1364,7 @@ fn ptp_counted_line(status: &ClockStatus) -> Option<String> {
         .filter(|(count, _)| *count > 0)
         .map(|(count, what)| format!("{count} {what}"))
         .collect();
-    (!said.is_empty()).then(|| format!("  not measured: {}", said.join(", ")))
+    (!said.is_empty()).then(|| format!("  counted: {}", said.join(", ")))
 }
 
 /// A signed time, in the unit that suits it: "+276.000 s", "-3.5 µs".
@@ -1428,8 +1425,8 @@ impl PtpNarration {
                 signed_time(off_by_ns)
             ),
             PtpEvent::MasterContested { master } => format!(
-                "PTP: another host is sending Syncs as master {} port {}; what it can move \
-                 the time by is bounded, but check the network",
+                "PTP: another host seems to be sending Syncs as master {} port {}; PTP is \
+                 unauthenticated and the time given can be pulled by it: find it on the network",
                 master.clock, master.port
             ),
             PtpEvent::PathDelayChanged {
@@ -2656,11 +2653,11 @@ mod tests {
         );
         let mut status = clock.status();
         assert_eq!(ptp_counted_line(&status), None);
-        status.sync_outliers = 3;
+        status.duplicate_syncs = 3;
         status.off_link_discarded = 12;
         assert_eq!(
             ptp_counted_line(&status).unwrap(),
-            "  not measured: 3 Syncs kept out of the fit, 12 messages from another \
+            "  counted: 3 duplicate Syncs, 12 messages from another \
              interface or subnet"
         );
     }
