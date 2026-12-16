@@ -164,8 +164,10 @@ interface as a hardware port of the Ethernet type, and no sign of a tether
 iPad); a port the system gives no name, and a Thunderbolt port itself
 (`Thunderbolt 1`), are not taken for Ethernet ports. With it, the same
 day, and again on macOS 27.3: the USB adapter `Wired`, Wi-Fi `Wireless`,
-loopback `Unknown`. Not yet seen with the new rule: the iPhone itself (the
-rule is unit-tested against the facts read from it), a built-in or
+loopback `Unknown`; and the iPhone on a cable with Personal Hotspot on
+(Wi-Fi off, the adapter out, #51's build): the tether `Unknown` (listed
+as `iPhone USB`, expensive and constrained) and its second interface
+`Unknown` (no listed port). Not yet seen with the new rule: a built-in or
 Thunderbolt Ethernet port, a Thunderbolt Bridge and its members (the
 bench Mac has no Thunderbolt port), a VPN tunnel, a bridge, Internet
 Sharing. Known gap: an Android phone tethering over USB probably reads

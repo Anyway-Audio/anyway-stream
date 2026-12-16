@@ -536,10 +536,10 @@ pub enum LinkKind {
 /// on a cable with Personal Hotspot on read `Wired`, and so did the
 /// second, link-local interface it brings: the defect this rule answers.
 /// With this rule, the same day: a USB Ethernet adapter `Wired`, loopback
-/// `Unknown`. NOT YET SEEN with this rule: the tether itself (the rule
-/// is tested against the facts read from it that day: port name
-/// `iPhone USB`, both flags set, and no listed port for the second
-/// interface), a built-in or Thunderbolt Ethernet port, an Android
+/// `Unknown`, and the iPhone's tether and its second interface both
+/// `Unknown` (port name `iPhone USB`, both flags set; no listed port
+/// for the second). NOT YET SEEN with this rule: a built-in or
+/// Thunderbolt Ethernet port, an Android
 /// tether, a VPN tunnel, a bridge, Internet Sharing. With Wi-Fi switched
 /// off its interface holds no address, so `link_kind` of the address it
 /// had is `Absent`. The ignored test `link_kind_of_every_interface`
@@ -2155,6 +2155,19 @@ mod tests {
     #[test]
     #[ignore = "prints this machine's interfaces; run by hand"]
     fn link_kind_of_every_interface() {
+        // A Mac's hardware ports by name as well, so that one holding no
+        // address (a tether that is not up) is read too.
+        #[cfg(target_os = "macos")]
+        for number in 0..16 {
+            let name = format!("en{number}");
+            if let Some(port) = mac_listed_port(&name) {
+                println!(
+                    "{name:<16} by name         {:?}\n    listed port {port:?}, (expensive, constrained) {:?}",
+                    interface_link_kind(&name),
+                    mac_tether_flags(&name)
+                );
+            }
+        }
         let all = if_addrs::get_if_addrs().expect("the interfaces are listed");
         for interface in all {
             if let std::net::IpAddr::V4(address) = interface.ip() {
