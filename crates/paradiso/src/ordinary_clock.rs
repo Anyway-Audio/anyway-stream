@@ -52,6 +52,94 @@ const SYNC_LOG_INTERVAL: i8 = -3;
 /// Followers may measure delay once a second.
 const DELAY_LOG_INTERVAL: i8 = 0;
 
+/// Delay_Reqs answered while serving, for each requester (port identity):
+/// 128 a second, ST 2059-2's fastest (logMinDelayReqInterval -7; AES67's
+/// is slower), with 32 more at once, so that a follower asking at either
+/// profile's fastest is always answered.
+const DELAY_REQ_RATE: i64 = 128;
+const DELAY_REQ_BURST: i64 = 32;
+/// And in all: 1024 a second and 256 at once (eight followers at the
+/// fastest, or a thousand at AES67's once a second).
+const DELAY_REQ_RATE_ALL: i64 = 1024;
+const DELAY_REQ_BURST_ALL: i64 = 256;
+/// Requesters whose rate is kept; past this, the one heard longest ago
+/// gives way (its next request starts afresh, within the total).
+const DELAY_REQ_REQUESTERS: usize = 64;
+
+/// A token bucket: up to `burst` at once, `rate` a second after.
+#[derive(Debug, Clone, Copy)]
+struct Bucket {
+    /// Tokens, in billionths of one (one token is 1e9).
+    tokens: i128,
+    at_ns: i64,
+}
+
+impl Bucket {
+    fn full(burst: i64, at_ns: i64) -> Self {
+        Bucket {
+            tokens: i128::from(burst) * 1_000_000_000,
+            at_ns,
+        }
+    }
+
+    /// Refills to `now_ns`; whether one token was there to take (not
+    /// taken).
+    fn ready(&mut self, rate: i64, burst: i64, now_ns: i64) -> bool {
+        let gap = i128::from(now_ns.saturating_sub(self.at_ns).max(0));
+        self.tokens = (self.tokens + gap * i128::from(rate)).min(i128::from(burst) * 1_000_000_000);
+        self.at_ns = self.at_ns.max(now_ns);
+        self.tokens >= 1_000_000_000
+    }
+
+    fn take(&mut self) {
+        self.tokens -= 1_000_000_000;
+    }
+}
+
+/// The rate Delay_Reqs are answered at while serving.
+#[derive(Debug, Clone, Default)]
+struct DelayReqLimit {
+    all: Option<Bucket>,
+    requesters: Vec<(PortIdentity, Bucket)>,
+    refused: u64,
+}
+
+impl DelayReqLimit {
+    /// Whether to answer a request from `requester` at `now_ns`.
+    fn admit(&mut self, requester: PortIdentity, now_ns: i64) -> bool {
+        let all = self
+            .all
+            .get_or_insert_with(|| Bucket::full(DELAY_REQ_BURST_ALL, now_ns));
+        let all_ready = all.ready(DELAY_REQ_RATE_ALL, DELAY_REQ_BURST_ALL, now_ns);
+        let index = match self.requesters.iter().position(|(p, _)| *p == requester) {
+            Some(index) => index,
+            None => {
+                if self.requesters.len() >= DELAY_REQ_REQUESTERS {
+                    let oldest = (0..self.requesters.len())
+                        .min_by_key(|&i| self.requesters[i].1.at_ns)
+                        .unwrap_or(0);
+                    self.requesters.swap_remove(oldest);
+                }
+                self.requesters
+                    .push((requester, Bucket::full(DELAY_REQ_BURST, now_ns)));
+                self.requesters.len() - 1
+            }
+        };
+        let own = &mut self.requesters[index].1;
+        let own_ready = own.ready(DELAY_REQ_RATE, DELAY_REQ_BURST, now_ns);
+        if all_ready && own_ready {
+            own.take();
+            if let Some(all) = self.all.as_mut() {
+                all.take();
+            }
+            true
+        } else {
+            self.refused += 1;
+            false
+        }
+    }
+}
+
 /// Announce flag: the time is on the PTP timescale (TAI). Second octet of
 /// flagField, bit 3 (1588-2008 Table 20; TO VERIFY).
 const FLAG_PTP_TIMESCALE: u16 = 0x0008;
@@ -702,6 +790,11 @@ pub struct ClockStatus {
     /// 10 ms or under -1 ms, or an answer over 1 s after its request
     /// ([`crate::follower::Follower::delay_resps_refused`]).
     pub delay_resps_refused: u64,
+    /// Delay_Reqs not answered while serving, as beyond the rate
+    /// answered: 160 at once and 128 a second for each requester, 256 at
+    /// once and 1024 a second in all (`DELAY_REQ_RATE` and those after it,
+    /// in this module).
+    pub delay_reqs_refused: u64,
 }
 
 impl ClockStatus {
@@ -732,6 +825,8 @@ impl ClockStatus {
 
 pub struct OrdinaryClock {
     config: ClockConfig,
+    /// The rate Delay_Reqs are answered at while serving.
+    delay_reqs: DelayReqLimit,
     follower: Follower,
     role: Role,
     /// This clock's own time, used when master.
@@ -861,6 +956,7 @@ impl OrdinaryClock {
             resumes: 0,
             step_on_lock: false,
             rejoining: false,
+            delay_reqs: DelayReqLimit::default(),
             seen_master: None,
             events: VecDeque::new(),
             event_sequence: 0,
@@ -1024,6 +1120,9 @@ impl OrdinaryClock {
                     self.follower.handle_message(buf, rx_local_ns);
                 }
             }
+            Message::DelayReq { .. }
+                if self.role == Role::Master
+                    && !self.delay_reqs.admit(header.source, rx_local_ns) => {}
             Message::DelayReq { .. } if self.role == Role::Master => {
                 let mut reply =
                     self.header(ptp::DELAY_RESP, 0, header.sequence_id, DELAY_LOG_INTERVAL);
@@ -1474,6 +1573,7 @@ impl OrdinaryClock {
             syncs_refused: self.follower.syncs_refused(),
             sync_outliers: self.follower.sync_outliers(),
             delay_resps_refused: self.follower.delay_resps_refused(),
+            delay_reqs_refused: self.delay_reqs.refused,
             not_serving: if self.clash {
                 Some(NotServing::IdentityClash)
             } else if !self.config.master_capable {
@@ -3310,6 +3410,80 @@ mod tests {
         network.run(20.0);
         assert_eq!(network.role(0), Role::Listening);
         assert!(network.clocks[0].poll(network.now).is_empty());
+    }
+
+    /// A Delay_Req from `last`'s port 1, numbered `sequence`.
+    fn delay_req(last: u8, sequence: u16) -> Vec<u8> {
+        ptp::write(
+            &Header {
+                message_type: ptp::DELAY_REQ,
+                domain: 0,
+                flags: 0,
+                correction: 0,
+                source: config(last, false, 128).identity,
+                sequence_id: sequence,
+                log_interval: 0x7f,
+            },
+            &Message::DelayReq { origin_ns: 0 },
+        )
+        .unwrap()
+    }
+
+    /// A clock serving, from `LISTEN_NS`.
+    fn serving() -> OrdinaryClock {
+        let mut master = clock(1, true, 128, 1_000);
+        master.poll(0);
+        master.poll(LISTEN_NS);
+        assert_eq!(master.status().role, Role::Master);
+        master
+    }
+
+    #[test]
+    fn delay_reqs_at_128_a_second_are_all_answered() {
+        // The fastest either profile lets a follower ask (ST 2059-2's
+        // logMinDelayReqInterval at its least, -7), for 10 s.
+        let mut master = serving();
+        let step = 1_000_000_000 / 128;
+        let mut answered = 0;
+        for n in 0..1280u16 {
+            let at = LISTEN_NS + i64::from(n) * step;
+            master.poll(at);
+            answered += master.handle_message(&delay_req(7, n), at).len();
+        }
+        assert_eq!(answered, 1280);
+        assert_eq!(master.status().delay_reqs_refused, 0);
+    }
+
+    #[test]
+    fn delay_reqs_beyond_the_rate_are_not_answered() {
+        // One requester asking 10 000 times in a second.
+        let mut master = serving();
+        let mut answered = 0;
+        for n in 0..10_000u16 {
+            let at = LISTEN_NS + i64::from(n) * 100_000;
+            master.poll(at);
+            answered += master.handle_message(&delay_req(7, n), at).len();
+        }
+        assert!(answered <= 128 + 32, "{answered} answered");
+        assert_eq!(master.status().delay_reqs_refused, 10_000 - answered as u64);
+
+        // 200 requesters asking 50 times a second each, for 2 s: 20 000
+        // in all, at most 1024 a second (and 256 at once) answered.
+        let mut master = serving();
+        let mut answered = 0;
+        for n in 0..100u16 {
+            for requester in 0..200u16 {
+                let at = LISTEN_NS + i64::from(n) * 20_000_000 + i64::from(requester) * 1_000;
+                let last = (requester % 250) as u8;
+                let mut bytes = delay_req(last, n);
+                // A distinct port number for each requester.
+                bytes[28..30].copy_from_slice(&(requester + 1).to_be_bytes());
+                master.poll(at);
+                answered += master.handle_message(&bytes, at).len();
+            }
+        }
+        assert!(answered <= 2 * 1024 + 256, "{answered} answered");
+        assert!(answered >= 2 * 1024 - 64, "{answered} answered");
     }
 
     #[test]
