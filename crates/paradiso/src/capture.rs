@@ -134,6 +134,11 @@ impl FrameSource for CaptureReader {
 /// taken from those. Once made, filling a packet asks for no memory,
 /// whatever it is asked to fill.
 ///
+/// It feeds 48 kHz streams in 1 ms packets only (the defaults of
+/// [`crate::send_session::SendConfig`]): a packet asked for at another
+/// rate is sent as silence and counted in
+/// [`CaptureSource::mismatched_packets`].
+///
 /// The stream it feeds must have as many channels as the pick: each call
 /// of [`PacketSource::fill`] must ask for one 1 ms packet
 /// ([`FRAMES_PER_PACKET`] frames) of `pick.len()` channels, which is what
@@ -262,7 +267,9 @@ impl PacketSource for CaptureSource {
              the stream's channel count must be the pick's length",
             samples.len()
         );
-        if samples.len() != expected {
+        // Resampled to 48 kHz only: a stream at another rate would carry
+        // its audio at the wrong pitch, so it is sent silent and counted.
+        if samples.len() != expected || media.sample_rate != SAMPLE_RATE {
             samples.fill(0.0);
             self.mismatched += 1;
             return first_frame;
@@ -437,6 +444,29 @@ mod tests {
         assert!(samples.iter().all(|s| *s == 0.0));
         assert_eq!(source.take_peak(), 0.0);
         assert_eq!(source.take_margin_ms(), None);
+    }
+
+    /// A 44.1 kHz stream's "1 ms" packet is 48 frames, as at 48 kHz: the
+    /// length fits, but the audio, brought to 48 kHz, would play at the
+    /// wrong pitch. Sent silent and counted instead.
+    #[test]
+    fn a_capture_source_sends_nothing_into_a_stream_at_another_rate() {
+        let (mut writer, reader) = buffer(1, 48_000, 65_536);
+        writer.write(&[0.5f32; 48_000], 1_000_000_000);
+        let mut source = CaptureSource::new(reader, 1, 48_000, &[0], 25.0).unwrap();
+        let mut samples = [1f32; 48];
+        let media = MediaClock {
+            sample_rate: 44_100,
+            offset: 0,
+        };
+        source.fill(
+            44_100 + 44_100 / 2,
+            &ClockModel::fixed(0, 0),
+            &media,
+            &mut samples,
+        );
+        assert!(samples.iter().all(|s| *s == 0.0));
+        assert_eq!(source.mismatched_packets(), 1);
     }
 
     #[test]

@@ -508,6 +508,14 @@ impl Receiver {
         taken
     }
 
+    /// Counts a packet refused before it could be read (one cut short by
+    /// the read: see `receive_session`), in [`ReceiverStats::rejected`].
+    pub(crate) fn count_rejected(&mut self) {
+        self.stats.rejected += 1;
+        self.counts.rejected = self.stats.rejected;
+        self.published.write(self.counts.words());
+    }
+
     fn take(
         &mut self,
         packet: &[u8],

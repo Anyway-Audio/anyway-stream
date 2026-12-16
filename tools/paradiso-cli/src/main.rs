@@ -34,6 +34,7 @@ use paradiso::net::{self, local_now_ns, LinkKind};
 use paradiso::ordinary_clock::{ClockStatus, NotServing, PtpEvent, Role};
 use paradiso::playout::LinkOffset;
 use paradiso::proto::dns;
+use paradiso::proto::pcm::Encoding;
 use paradiso::proto::ptp::ClockIdentity;
 use paradiso::proto::sdp::{LeftOut, Limit, RefClock, Sdp, StreamInfo};
 use paradiso::proto::text::shown;
@@ -184,7 +185,7 @@ enum Command {
         #[arg(long, value_name = "MS", default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..=20))]
         card_cycle_ms: u32,
     },
-    /// Send a test tone as an announced stream (L24, 48 kHz, 1 ms packets)
+    /// Send a test tone as an announced stream (by default L24, 48 kHz, 1 ms packets)
     Send {
         /// Announced stream name
         #[arg(long, default_value = "Paradiso tone")]
@@ -196,6 +197,17 @@ enum Command {
         port: u16,
         #[arg(long, default_value_t = 2)]
         channels: u16,
+        /// Sample rate in Hz: 44100, 48000, 88200, 96000, 176400 or 192000.
+        /// Other than 48000 tested on loopback only, not against hardware
+        #[arg(long, default_value_t = 48_000)]
+        rate: u32,
+        /// Sample encoding: L16 or L24
+        #[arg(long, default_value = "L24", value_parser = ["L16", "L24", "l16", "l24"])]
+        encoding: String,
+        /// Packet time as AES67 names it, in µs: 125, 250, 333, 1000 or
+        /// 4000 (at 44.1 kHz, 1000 is 48 frames, about 1.088 ms)
+        #[arg(long, value_name = "US", default_value_t = 1000)]
+        packet_time: u32,
         /// Tone frequency in Hz
         #[arg(long, default_value_t = 1000.0)]
         tone: f64,
@@ -431,6 +443,9 @@ fn run(cli: Cli) -> Result<()> {
             dest,
             port,
             channels,
+            rate,
+            encoding,
+            packet_time,
             tone,
             level,
             free_run,
@@ -441,6 +456,8 @@ fn run(cli: Cli) -> Result<()> {
             card_cycle_ms,
             seconds,
         } => {
+            let tone_only = card.is_none() && !input && input_device.is_none();
+            let format = send_format(rate, &encoding, packet_time, channels, tone_only)?;
             let source = if let Some(name) = card {
                 Source::Card {
                     name,
@@ -458,7 +475,7 @@ fn run(cli: Cli) -> Result<()> {
                 }
             };
             send(
-                interface, options, name, dest, port, channels, source, free_run, seconds,
+                interface, options, name, dest, port, channels, format, source, free_run, seconds,
             )
         }
         #[cfg(target_os = "macos")]
@@ -1941,6 +1958,49 @@ enum Feeding {
     Card(CardSource),
 }
 
+/// What `send` sends: rate, encoding, and frames in a packet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SendFormat {
+    rate: u32,
+    encoding: Encoding,
+    frames: u32,
+}
+
+/// The format `--rate`, `--encoding` and `--packet-time` ask for, checked
+/// as the session will check it, or why it is refused. A sound card input
+/// or `--card` is sent at 48 kHz in 1 ms packets only (`tone_only` false).
+fn send_format(
+    rate: u32,
+    encoding: &str,
+    packet_time_us: u32,
+    channels: u16,
+    tone_only: bool,
+) -> std::result::Result<SendFormat, String> {
+    let encoding =
+        Encoding::from_name(encoding).ok_or(format!("{encoding:?} is not L16 or L24"))?;
+    if !send_session::SEND_RATES.contains(&rate) {
+        return Err(format!(
+            "--rate {rate}: the rates sent are 44100, 48000, 88200, 96000, 176400 and 192000"
+        ));
+    }
+    let frames = send_session::frames_for_packet_time(rate, packet_time_us).ok_or(format!(
+        "--packet-time {packet_time_us}: the packet times sent are 125, 250, 333, 1000 and 4000 µs"
+    ))?;
+    if !tone_only && (rate != send_session::SAMPLE_RATE || packet_time_us != 1000) {
+        return Err(format!(
+            "a sound card input or --card is sent at {} Hz in 1 ms packets only; \
+             {rate} Hz at {packet_time_us} µs can be sent as a tone only",
+            send_session::SAMPLE_RATE
+        ));
+    }
+    send_session::check_format(rate, encoding, channels, frames).map_err(|e| e.to_string())?;
+    Ok(SendFormat {
+        rate,
+        encoding,
+        frames,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn send(
     interface: Ipv4Addr,
@@ -1949,11 +2009,12 @@ fn send(
     dest: Option<Ipv4Addr>,
     port: u16,
     channels: u16,
+    format: SendFormat,
     source: Source,
     free_run: bool,
     seconds: Option<u64>,
 ) -> Result<()> {
-    send_session::check_channels(channels)?;
+    send_session::check_format(format.rate, format.encoding, channels, format.frames)?;
 
     // The clock the stream is timed by.
     let ptp = if free_run {
@@ -1974,6 +2035,10 @@ fn send(
     config.destination = dest;
     config.port = port;
     config.domain = options.domain;
+    config.sample_rate = format.rate;
+    config.encoding = format.encoding;
+    config.frames_per_packet = format.frames;
+    let packet_ns = i64::from(format.frames) * 1_000_000_000 / i64::from(format.rate);
     let mut session = SendSession::open(interface, config, ptp.clone(), model)?;
     if let Some(warning) = session.dscp_warning() {
         eprintln!("send: {warning}");
@@ -1987,7 +2052,7 @@ fn send(
         } => Feeding::Tone(Tone::new(
             frequency,
             level_db,
-            SAMPLE_RATE,
+            format.rate,
             channels as usize,
         )),
         Source::Input { device, delay_ms } => {
@@ -2067,7 +2132,7 @@ fn send(
         worst_late = worst_late.max(sent.late_ns);
         late_sum += sent.late_ns;
         late_count += 1;
-        over_quarter += (sent.late_ns > 250_000) as u32;
+        over_quarter += (sent.late_ns > packet_ns / 4) as u32;
         if sent.grandmaster_changed {
             eprintln!("The grandmaster changed. Now sending {}", session.stream());
         }
@@ -2126,10 +2191,11 @@ fn send(
                 Feeding::Tone(_) => String::new(),
             };
             println!(
-                "{clock} | {} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over 0.25 ms | resyncs {resyncs}{}{}{input}{}",
+                "{clock} | {} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over {} ms | resyncs {resyncs}{}{}{input}{}",
                 session.sent(),
                 late_sum as f64 / late_count.max(1) as f64 / 1e6,
                 worst_late as f64 / 1e6,
+                (packet_ns as f64 / 4e3).round() / 1e3,
                 held_status(session.held()),
                 away_status(session.away_packets()),
                 failed_status(refused(failed, session.away_packets()))
@@ -3148,6 +3214,85 @@ mod tests {
         let after = Cli::try_parse_from(["paradiso", "discover", "--interface", "192.0.2.10"]);
         assert_eq!(before.expect("before the subcommand").interface, want);
         assert_eq!(after.expect("after the subcommand").interface, want);
+    }
+
+    #[test]
+    fn send_takes_the_rates_encodings_and_packet_times_it_sends() {
+        let format = |rate, encoding, us, channels| send_format(rate, encoding, us, channels, true);
+        // The default, as before.
+        assert_eq!(
+            format(48_000, "L24", 1000, 2),
+            Ok(SendFormat {
+                rate: 48_000,
+                encoding: Encoding::L24,
+                frames: 48
+            })
+        );
+        assert_eq!(format(44_100, "l16", 1000, 2).unwrap().frames, 48);
+        assert_eq!(format(96_000, "L24", 125, 8).unwrap().frames, 12);
+        assert_eq!(format(48_000, "L24", 125, 64).unwrap().frames, 6);
+        assert_eq!(format(192_000, "L16", 333, 2).unwrap().frames, 64);
+        // Refused, saying why.
+        assert!(format(32_000, "L24", 1000, 2)
+            .unwrap_err()
+            .contains("--rate 32000"));
+        assert!(format(48_000, "L24", 500, 2)
+            .unwrap_err()
+            .contains("--packet-time 500"));
+        assert!(format(48_000, "L32", 1000, 2).unwrap_err().contains("L32"));
+        assert!(format(96_000, "L24", 1000, 8)
+            .unwrap_err()
+            .contains("2304 bytes"));
+        assert!(format(48_000, "L24", 1000, 9)
+            .unwrap_err()
+            .contains("1 to 8"));
+        assert!(format(48_000, "L24", 125, 81)
+            .unwrap_err()
+            .contains("1458 bytes"));
+        // A card or an input: 48 kHz, 1 ms only.
+        assert!(send_format(48_000, "L24", 1000, 2, false).is_ok());
+        let refused = send_format(96_000, "L24", 1000, 2, false).unwrap_err();
+        assert!(refused.contains("1 ms packets only"), "{refused}");
+        assert!(send_format(48_000, "L24", 125, 2, false).is_err());
+        // A rate never sent is said to be so, card or not.
+        let refused = send_format(32_000, "L24", 1000, 2, false).unwrap_err();
+        assert!(refused.contains("--rate 32000"), "{refused}");
+        // The flags parse, and their defaults are the old stream's.
+        let cli = Cli::try_parse_from([
+            "paradiso",
+            "send",
+            "--rate",
+            "96000",
+            "--encoding",
+            "L16",
+            "--packet-time",
+            "250",
+        ])
+        .unwrap();
+        let Command::Send {
+            rate,
+            encoding,
+            packet_time,
+            ..
+        } = cli.command
+        else {
+            panic!("not send");
+        };
+        assert_eq!((rate, encoding.as_str(), packet_time), (96_000, "L16", 250));
+        let Command::Send {
+            rate,
+            encoding,
+            packet_time,
+            ..
+        } = Cli::try_parse_from(["paradiso", "send"]).unwrap().command
+        else {
+            panic!("not send");
+        };
+        assert_eq!(
+            (rate, encoding.as_str(), packet_time),
+            (48_000, "L24", 1000)
+        );
+        assert!(Cli::try_parse_from(["paradiso", "send", "--encoding", "L20"]).is_err());
     }
 
     #[test]

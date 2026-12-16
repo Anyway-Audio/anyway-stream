@@ -972,7 +972,38 @@ the receiver accepts (L24 to L16 on one channel, 48 frames, for example)
 and its offset is neither refused nor impossible, so it plays as wrong
 audio until the session is restarted.
 
-Not built yet: listing its own streams the RAVENNA way, unicast stream
+Sample rates, encodings and packet times. Tested on loopback only (one
+machine sending to itself, `crates/paradiso/tests/rates.rs`); no device at
+these rates has been tried: the bench's Dante adapters do 48 kHz AES67
+only, so only 48 kHz L24 1 ms has been tried against hardware.
+
+| | Receive | Send (`paradiso send --rate --encoding --packet-time`) |
+|---|---|---|
+| 48 kHz, L24, 1 ms, up to 8 channels | tried against hardware | tried against hardware |
+| 44.1, 48, 96 kHz, L16 or L24, 125, 250, 333 µs, 1 ms, 4 ms | loopback, bit for bit | loopback, bit for bit |
+| 88.2, 176.4, 192 kHz, the same packet times | loopback, bit for bit | loopback, bit for bit (4 ms only where one channel fits 1,440 bytes) |
+| 125 µs, more than 8 channels (ST 2110-30 levels C, CX) | taken up to 1,440 bytes of audio a packet; tested at 9, 32 and 64 channels at 48 kHz and 9, 16 and 32 at 96 kHz | the same; pacing measured by hand (an ignored test): lateness about 39 µs on average, up to 0.2 to 1.8 ms without real-time priority |
+| 352.8, 384 kHz | taken, untested | refused |
+| more than 1,440 bytes of audio a packet | taken up to 8,952 bytes of UDP payload, untested | refused (AES67 clause 6.3) |
+
+Up to 8 channels at every packet time, and more only in packets shorter
+than 1 ms, as far as 1,440 bytes of audio a packet allows (80 channels of
+L24 at 48 kHz in 125 µs packets); above 64 at 48 kHz and 32 at 96 kHz is
+untested. `a=ptime` is written in microseconds ("1.088" for 48 frames at
+44.1 kHz, where AES67's Table 4 example shows "1.09"; both are within half
+a frame, as its clause 8.1 asks, and both are read).
+
+At 44.1 kHz AES67's "1 ms" is 48 frames (about 1.088 ms), and its other
+packet times likewise count the frames of the 48 kHz packet. A sound card
+input (`send --input`), the PipeWire `--card`, and the Mac and card-bridge
+paths send and receive at 48 kHz in 1 ms packets only; a received stream at
+another rate is resampled to the card's.
+
+Not built yet: L20 and other encodings than L16 and L24 (no standard
+Paradiso follows asks a receiver for them), 32-bit or floating-point
+samples (no registered RTP payload carries them), ST 2110-31's AM824
+(AES3 carried transparently), sending at 352.8 or 384 kHz, sending from a
+sound card at a rate other than 48 kHz, listing its own streams the RAVENNA way, unicast stream
 setup and unicast PTP, following PTP over Wi-Fi, kernel or hardware
 transmit timestamps, redundant streams (ST 2022-7), control (AES70, NMOS),
 and Windows support, which is planned and in flight (see Windows below).

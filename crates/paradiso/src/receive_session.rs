@@ -153,6 +153,12 @@ pub const MAX_CHANNELS: u16 = 256;
 
 /// [`ReceiveSession::realtime`] before the thread has asked.
 const REALTIME_UNKNOWN: u32 = 2;
+/// The buffer a stream's datagrams are read into: one byte more than the
+/// longest taken, the 8,952 bytes of UDP payload ST 2110-10's extended
+/// size allows (8,960 octets with the UDP header, clause 6.4). AES67's
+/// packets carry at most 1,440 bytes of audio (clause 6.3); a datagram
+/// that fills the buffer was cut by the read, and is refused.
+const RECEIVE_BUFFER_BYTES: usize = 8_953;
 
 /// Yields the receiving thread gives a sleep being recorded by another
 /// thread before it reads on without timing the packet: 64, about 64 µs
@@ -560,7 +566,7 @@ impl ReceiveSession {
                     // before the sound card needs it.
                     let promoted = crate::realtime::promote_current_thread(1_000_000, 100_000);
                     realtime.store(promoted as u32, Ordering::Relaxed);
-                    let mut buf = [0u8; 2048];
+                    let mut buf = [0u8; RECEIVE_BUFFER_BYTES];
                     let mut media = media;
                     // Whether the failure is set, so that its lock is
                     // taken only when that changes, not for every packet.
@@ -720,6 +726,13 @@ impl ReceiveSession {
                             }
                         };
                         let (length, arrival) = (received.length, received.arrival_ns);
+                        if length >= buf.len() {
+                            // Longer than any datagram taken: cut short
+                            // by the read, so refused rather than taken as
+                            // a shorter packet.
+                            recover(&receiver).count_rejected();
+                            continue;
+                        }
                         // After a sleep, no transit until the PTP service
                         // has acted on it and is locked again: its time
                         // before that is from before the sleep.
