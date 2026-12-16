@@ -4459,4 +4459,289 @@ pub(crate) mod tests {
             );
         }
     }
+
+    /// The data set comparison of IEEE 1588-2019 9.3.4, one table row per
+    /// branch of Figures 34 and 35, each checked in both orderings.
+    mod data_set_comparison {
+        use super::*;
+
+        fn id(last: u8, port: u16) -> PortIdentity {
+            PortIdentity {
+                clock: ClockIdentity([0, 0, 0, 0, 0, 0, 0, last]),
+                port,
+            }
+        }
+
+        /// An Announce naming grandmaster `gm`, otherwise a device at its
+        /// defaults.
+        fn gm(last: u8) -> Announce {
+            Announce {
+                origin_ns: 0,
+                utc_offset: 37,
+                priority1: 128,
+                clock_class: 248,
+                clock_accuracy: 0xfe,
+                variance: 0xffff,
+                priority2: 128,
+                grandmaster: ClockIdentity([0, 0, 0, 0, 0, 0, 0, last]),
+                steps_removed: 0,
+                time_source: 0xa0,
+            }
+        }
+
+        /// What comparing B with A gives, when comparing A with B gave
+        /// `forward`.
+        fn mirrored(forward: Comparison) -> Comparison {
+            match forward {
+                Comparison::ABetter => Comparison::BBetter,
+                Comparison::ABetterByTopology => Comparison::BBetterByTopology,
+                Comparison::BBetter => Comparison::ABetter,
+                Comparison::BBetterByTopology => Comparison::ABetterByTopology,
+                same => same,
+            }
+        }
+
+        /// Compares A with B and B with A: the second must mirror the
+        /// first.
+        fn both_ways(a: DataSet, b: DataSet) -> Comparison {
+            let forward = compare_data_sets(a, b);
+            assert_eq!(compare_data_sets(b, a), mirrored(forward), "{a:?} {b:?}");
+            forward
+        }
+
+        fn set(announce: &Announce, sender: PortIdentity, receiver: PortIdentity) -> DataSet<'_> {
+            DataSet {
+                announce,
+                sender,
+                receiver,
+            }
+        }
+
+        #[test]
+        fn figure_34_two_grandmasters_each_step_decides_in_order() {
+            // Each row: A wins at exactly this step, every earlier one
+            // equal, every later one tilted towards B so that a step taken
+            // out of order would show.
+            type Tilt = fn(&mut Announce, &mut Announce);
+            let rows: [(&str, Tilt); 6] = [
+                ("priority1", |a, b| {
+                    a.priority1 = 100;
+                    b.priority1 = 101;
+                    (b.clock_class, b.clock_accuracy, b.variance, b.priority2) = (6, 0x20, 0, 0);
+                }),
+                ("clockClass", |a, b| {
+                    a.clock_class = 7;
+                    b.clock_class = 248;
+                    (b.clock_accuracy, b.variance, b.priority2) = (0x20, 0, 0);
+                }),
+                ("clockAccuracy", |a, b| {
+                    a.clock_accuracy = 0x21;
+                    b.clock_accuracy = 0x22;
+                    (b.variance, b.priority2) = (0, 0);
+                }),
+                ("offsetScaledLogVariance", |a, b| {
+                    a.variance = 0x4e5d;
+                    b.variance = 0x4e5e;
+                    b.priority2 = 0;
+                }),
+                ("priority2", |a, b| {
+                    a.priority2 = 1;
+                    b.priority2 = 2;
+                }),
+                ("grandmaster identity", |_, _| {}),
+            ];
+            for (step, tilt) in rows {
+                // A's grandmaster has the lower identity only in the last
+                // row; before it, B's is lower, so that identity is not
+                // what decides.
+                let last_row = step == "grandmaster identity";
+                let (mut a, mut b) = if last_row {
+                    (gm(1), gm(2))
+                } else {
+                    (gm(2), gm(1))
+                };
+                // Topology tilted towards B too: B is the nearer, from the
+                // lower sender.
+                a.steps_removed = 7;
+                tilt(&mut a, &mut b);
+                let got = both_ways(set(&a, id(9, 1), id(50, 1)), set(&b, id(8, 1), id(50, 1)));
+                assert_eq!(got, Comparison::ABetter, "{step}");
+            }
+        }
+
+        #[test]
+        fn figure_34_equal_grandmasters_skip_to_topology_whatever_their_data() {
+            let mut a = gm(5);
+            let b = gm(5);
+            a.priority1 = 0;
+            a.clock_class = 6;
+            a.steps_removed = 3;
+            // B is nearer by two steps: better outright.
+            let mut b2 = b;
+            b2.steps_removed = 1;
+            assert_eq!(
+                both_ways(set(&a, id(2, 1), id(50, 1)), set(&b2, id(3, 1), id(50, 1))),
+                Comparison::BBetter
+            );
+        }
+
+        #[test]
+        fn figure_35_steps_removed_more_than_one_apart() {
+            for (a_steps, b_steps, expected) in [
+                (0, 2, Comparison::ABetter),
+                (3, 1, Comparison::BBetter),
+                (0, 254, Comparison::ABetter),
+                (254, 0, Comparison::BBetter),
+            ] {
+                let (mut a, mut b) = (gm(5), gm(5));
+                a.steps_removed = a_steps;
+                b.steps_removed = b_steps;
+                // Senders chosen so that their order would say otherwise.
+                let got = both_ways(set(&a, id(9, 1), id(50, 1)), set(&b, id(1, 1), id(50, 1)));
+                assert_eq!(got, expected, "{a_steps} {b_steps}");
+            }
+        }
+
+        #[test]
+        fn figure_35_steps_removed_one_apart_receiver_against_sender() {
+            // A one step further than B. Receiver of A below its sender:
+            // B better; above: B better by topology; the same port: error-1.
+            for (receiver, sender, expected) in [
+                (id(3, 1), id(4, 1), Comparison::BBetter),
+                (id(4, 1), id(4, 2), Comparison::BBetter),
+                (id(5, 1), id(4, 1), Comparison::BBetterByTopology),
+                (id(4, 3), id(4, 2), Comparison::BBetterByTopology),
+                (id(4, 1), id(4, 1), Comparison::SamePort),
+            ] {
+                let (mut a, mut b) = (gm(5), gm(5));
+                a.steps_removed = 2;
+                b.steps_removed = 1;
+                let got = both_ways(set(&a, sender, receiver), set(&b, id(200, 1), receiver));
+                assert_eq!(got, expected, "{receiver:?} {sender:?}");
+            }
+        }
+
+        #[test]
+        fn figure_35_equal_steps_sender_then_receiving_port() {
+            for (a_sender, b_sender, a_port, b_port, expected) in [
+                (id(3, 1), id(4, 1), 1, 1, Comparison::ABetterByTopology),
+                (id(4, 2), id(4, 1), 1, 1, Comparison::BBetterByTopology),
+                // One sender heard on two ports: the lower port number.
+                (id(4, 1), id(4, 1), 1, 2, Comparison::ABetterByTopology),
+                (id(4, 1), id(4, 1), 3, 2, Comparison::BBetterByTopology),
+                // The same sender on the same port: error-2.
+                (id(4, 1), id(4, 1), 1, 1, Comparison::Duplicate),
+            ] {
+                let (a, b) = (gm(5), gm(5));
+                let got = both_ways(
+                    set(&a, a_sender, id(50, a_port)),
+                    set(&b, b_sender, id(50, b_port)),
+                );
+                assert_eq!(got, expected, "{a_sender:?} {b_sender:?}");
+            }
+        }
+
+        #[test]
+        fn only_a_win_or_a_win_by_topology_counts_as_better() {
+            assert!(Comparison::ABetter.a_wins());
+            assert!(Comparison::ABetterByTopology.a_wins());
+            for other in [
+                Comparison::BBetter,
+                Comparison::BBetterByTopology,
+                Comparison::SamePort,
+                Comparison::Duplicate,
+            ] {
+                assert!(!other.a_wins(), "{other:?}");
+            }
+        }
+
+        #[test]
+        fn the_best_of_several_qualified_masters_is_found_pairwise() {
+            // Three qualified clocks, then the master goes: the best of the
+            // three is followed. 6 and 7 name grandmaster 5 at 2 and 1
+            // steps, 6 with a better priority1 on its (longer) path; 8 is a
+            // worse grandmaster. By topology 7 wins.
+            let mut follower = Follower::new(0, port(99));
+            follower.handle_message(&announce_from(1, 1, 0, 10, 1), 0);
+            assert_eq!(follower.status().master, Some(port(1)));
+            let mut now = 0;
+            for n in 1..=3u16 {
+                now += 1_000_000_000;
+                follower.handle_message(&announce_from(1, 1, 0, 10, n + 1), now);
+                follower.handle_message(&announce_from(6, 5, 2, 50, n), now);
+                follower.handle_message(&announce_from(7, 5, 1, 100, n), now);
+                follower.handle_message(&announce_from(8, 8, 0, 120, n), now);
+            }
+            // Master 1 stops; others go on.
+            let mut n = 4;
+            while follower.status().master == Some(port(1)) {
+                now += 1_000_000_000;
+                follower.handle_message(&announce_from(6, 5, 2, 50, n), now);
+                follower.handle_message(&announce_from(7, 5, 1, 100, n), now);
+                follower.handle_message(&announce_from(8, 8, 0, 120, n), now);
+                follower.poll_delay_req(now);
+                n += 1;
+                assert!(n < 20, "master 1 never timed out");
+            }
+            assert_eq!(follower.status().master, Some(port(7)));
+        }
+    }
+
+    /// Qualification (1588-2019 9.3.2.4.5, 9.3.2.5) and the Announce
+    /// receipt time-out (9.2.6.12) with the state that follows it.
+    mod qualification_and_timeout {
+        use super::*;
+
+        /// Follows port 1, locked, then hears port 2 (better) twice, `gap`
+        /// apart, both stating log 0: whether 2 qualified.
+        fn qualifies_after(gap_ns: i64) -> bool {
+            let (mut follower, now) = locked_to_one();
+            follower.handle_message(&announce_from(2, 2, 0, 100, 1), now);
+            follower.handle_message(&announce_from(2, 2, 0, 100, 2), now + gap_ns);
+            // Waiting for its first Sync while the master is healthy, or,
+            // with the master's Syncs overdue, followed at once.
+            follower.candidate.is_some() || follower.status().master == Some(port(2))
+        }
+
+        #[test]
+        fn two_distinct_announces_within_the_window_qualify_and_not_beyond_it() {
+            // FOREIGN_MASTER_THRESHOLD 2 within FOREIGN_MASTER_TIME_WINDOW
+            // of 4 announce intervals (4 s at log 0, which is also this
+            // follower's floor in the AES67 profile).
+            assert!(qualifies_after(1_000_000_000));
+            assert!(qualifies_after(4_000_000_000));
+            assert!(!qualifies_after(4_000_000_001));
+            assert!(!qualifies_after(9_000_000_000));
+        }
+
+        #[test]
+        fn a_foreign_master_one_announce_short_is_not_followed_when_the_master_goes() {
+            let (mut follower, now) = locked_to_one();
+            // A lesser clock heard once, long enough before the master goes.
+            follower.handle_message(&announce_from(2, 2, 0, 200, 1), now);
+            assert!(follower.poll_delay_req(now + 7_000_000_000).is_none());
+            assert_eq!(follower.status().state, LockState::NoMaster);
+            assert_eq!(follower.take_lost(), Some(port(1).clock));
+        }
+
+        #[test]
+        fn on_the_time_out_a_qualified_lesser_master_is_followed_at_once() {
+            // Figure 31: the time-out takes the port to LISTENING, and the
+            // next decision (S1) makes the best qualified foreign master
+            // the parent; here, at the same instant.
+            let (mut follower, now) = locked_to_one();
+            follower.handle_message(&announce_from(2, 2, 0, 200, 1), now);
+            follower.handle_message(&announce_from(2, 2, 0, 200, 2), now + 1_000_000_000);
+            follower.handle_message(&announce_from(2, 2, 0, 200, 3), now + 2_000_000_000);
+            assert_eq!(follower.status().master, Some(port(1)));
+            // The master's last Announce was at `now - 1 s`; 4 intervals
+            // (AES67 profile) and at least 6 s later it is dropped.
+            follower.poll_delay_req(now + 2_500_000_000);
+            assert_eq!(follower.status().master, Some(port(1)));
+            assert!(follower.poll_delay_req(now + 5_000_000_001).is_none());
+            assert_eq!(follower.take_lost(), Some(port(1).clock));
+            assert_eq!(follower.status().master, Some(port(2)));
+            assert_eq!(follower.status().state, LockState::Locking);
+        }
+    }
 }
