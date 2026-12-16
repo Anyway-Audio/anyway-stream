@@ -151,6 +151,20 @@ fn key_mgmt_lines_without_data_are_skipped() {
 }
 
 #[test]
+fn a_key_mgmt_line_of_more_than_two_words_is_skipped_not_cut() {
+    // RFC 4567 3.1: a protocol identifier and its data, base64 with no
+    // spaces. A third word means the line is not that: the whole line is
+    // skipped, so no reader takes half of it.
+    let text = MIXED.replace(
+        "a=key-mgmt:mikey QUJD\r\n",
+        "a=key-mgmt:mikey QUJD EXTRA\r\na=key-mgmt:mikey QU JD\r\na=key-mgmt:mikey REFM\r\n",
+    );
+    let sdp = Sdp::parse(&text).unwrap();
+    let s = &sdp.protected_streams()[0];
+    assert_eq!(sdp.key_mgmt(s), vec![("mikey", "REFM")]);
+}
+
+#[test]
 fn the_secure_writer_reads_back_as_the_same_protected_stream() {
     let s = stream();
     let mut text = String::new();

@@ -35,10 +35,16 @@
 //! only as far as needed to find the key's name, the CSB ID, the RAND and
 //! the MAC, all bounded by [`MAX_MESSAGE`]; checks the MAC in constant
 //! time; and only then trusts any field: the header's values, the
-//! timestamp against its clock within [`SKEW_SECS`], a replay cache of
-//! (CSB ID, T) for that window (5.4), the security policy (anything but
-//! `AEAD_AES_128_GCM` is refused by name), then decrypts the key. Nothing
-//! it does allocates.
+//! timestamp against its clock within [`SKEW_SECS`], a replay list of
+//! (CSB ID, T) for that window (5.4) kept per stream (key name and SSRC),
+//! the security policy (anything but `AEAD_AES_128_GCM` is refused by
+//! name), then decrypts the key. Nothing it does allocates.
+//!
+//! No test vectors exist for MIKEY (RFC 3830 publishes none), and no
+//! independent implementation has yet decoded a message built here: the
+//! check against Wireshark's MIKEY dissector (`tshark -V`) is still owed,
+//! as the tool was not installed where this was written. The layout is
+//! checked field by field against the figures of RFC 3830 section 6 only.
 
 #![cfg_attr(not(test), allow(dead_code))]
 
@@ -61,10 +67,18 @@ pub(crate) const MAX_BASE64: usize = base64::encoded_len(MAX_MESSAGE);
 /// The clock skew allowed between a message's T and the receiver's clock,
 /// either way, in seconds (RFC 3830 5.4 leaves it to local policy).
 pub(crate) const SKEW_SECS: u64 = 600;
-/// The (CSB ID, T) pairs remembered (RFC 3830 5.4). A sender announces
-/// every 30 s, so 20 per stream fall in the window: room for 12 streams
-/// announcing at once, twice as often as they do.
-pub(crate) const REPLAY_CACHE: usize = 512;
+/// The (CSB ID, T) pairs remembered per stream (RFC 3830 5.4). A sender
+/// announces every 30 s, so at most 41 of its messages fall in the
+/// window of twice [`SKEW_SECS`]. A stream whose list is full of messages
+/// still inside the window is refused until they leave it; no other
+/// stream is.
+pub(crate) const PER_STREAM: usize = 48;
+/// The streams (key name and SSRC) a receiver keeps a replay list for.
+/// A new stream when all are taken replaces the one not heard from for
+/// longest, whose list is forgotten: a message of that stream could then
+/// be replayed within the window (it carries that stream's own key and
+/// SSRC again, no other).
+pub(crate) const MAX_STREAMS: usize = 128;
 /// The RAND built (RFC 3830 6.11: at least 16 bytes SHOULD be used); a
 /// shorter one is refused.
 pub(crate) const RAND_LEN: usize = 16;
@@ -99,9 +113,54 @@ const POLICY: &[u8] = &[
     0, 1, 6, // encryption algorithm: AES-GCM
     1, 1, 16, // session encryption key length: 16
     20, 1, 16, // AEAD authentication tag length: 16
+    4, 1, 12, // session salt key length: 12 (RFC 7714 12; RFC 3711's default is 14)
     5, 1, 0, // SRTP PRF: AES-CM
-    6, 4, 0, 0, 0, 0, // key derivation rate: 0
+    6, 4, 0, 0, 0, 0, // key derivation rate: 0, in four bytes (RFC 3711 4.3.1: up to 2^24)
 ];
+
+/// The most key data the key transport cipher takes: its keystream.
+const MAX_KEY_DATA: usize = 64;
+
+/// The pre-shared keys a receiver holds, no two of one name (a message
+/// names the key it was made with, RFC 3830 6.7).
+pub(crate) struct Keyring(Vec<Psk>);
+
+/// Two keys given have this name.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct DuplicateName(pub(crate) String);
+
+impl fmt::Display for DuplicateName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "two keys are named {}: each key needs its own name",
+            self.0
+        )
+    }
+}
+
+impl Keyring {
+    /// The keys, refused if two share a name.
+    pub(crate) fn new(keys: Vec<Psk>) -> Result<Self, DuplicateName> {
+        for (i, k) in keys.iter().enumerate() {
+            if keys[..i].iter().any(|o| o.name() == k.name()) {
+                return Err(DuplicateName(k.name().to_owned()));
+            }
+        }
+        Ok(Self(keys))
+    }
+
+    fn position(&self, name: &str) -> Option<usize> {
+        self.0.iter().position(|k| k.name() == name)
+    }
+}
+
+impl std::ops::Index<usize> for Keyring {
+    type Output = Psk;
+    fn index(&self, i: usize) -> &Psk {
+        &self.0[i]
+    }
+}
 
 /// An NTP timestamp (RFC 3830 4.2.8): seconds since 1900 in the high 32
 /// bits, the fraction in the low 32.
@@ -178,8 +237,13 @@ fn derive(psk: &Psk, constant: u32, csb_id: u32, rand: &[u8], out: &mut [u8]) {
 /// Encrypts or decrypts `data` in place with the key transport
 /// encryption of RFC 3830 4.2.3: AES-CM-128 under the derived encryption
 /// key, IV = (S XOR (0x0000 || CSB ID || T)) || 0x0000, S the derived
-/// 112-bit salt.
-fn kemac_cipher(psk: &Psk, csb_id: u32, rand: &[u8], t: u64, data: &mut [u8]) {
+/// 112-bit salt. Refuses (false, `data` untouched) more than
+/// [`MAX_KEY_DATA`] bytes, rather than leave any unencrypted.
+#[must_use]
+fn kemac_cipher(psk: &Psk, csb_id: u32, rand: &[u8], t: u64, data: &mut [u8]) -> bool {
+    if data.len() > MAX_KEY_DATA {
+        return false;
+    }
     let mut key = [0u8; 16];
     let mut salt = [0u8; 14];
     derive(psk, ENCR_KEY, csb_id, rand, &mut key);
@@ -192,8 +256,8 @@ fn kemac_cipher(psk: &Psk, csb_id: u32, rand: &[u8], t: u64, data: &mut [u8]) {
     for (i, b) in t.to_be_bytes().iter().enumerate() {
         iv[6 + i] ^= b;
     }
-    let mut stream = [0u8; 64];
-    let n = data.len().min(stream.len());
+    let mut stream = [0u8; MAX_KEY_DATA];
+    let n = data.len();
     aes_cm_keystream(&key, &iv, &mut stream[..n]);
     for (d, s) in data.iter_mut().zip(&stream[..n]) {
         *d ^= s;
@@ -202,6 +266,7 @@ fn kemac_cipher(psk: &Psk, csb_id: u32, rand: &[u8], t: u64, data: &mut [u8]) {
     salt.zeroize();
     iv.zeroize();
     stream.zeroize();
+    true
 }
 
 /// A built message.
@@ -314,7 +379,8 @@ fn build_with(
     w.put(master.key());
     w.put(&[0, MASTER_SALT_LEN as u8]);
     w.put(master.salt());
-    kemac_cipher(psk, csb_id, rand, t, &mut w.bytes[at..at + KEY_DATA_LEN]);
+    let sealed = kemac_cipher(psk, csb_id, rand, t, &mut w.bytes[at..at + KEY_DATA_LEN]);
+    debug_assert!(sealed, "KEY_DATA_LEN is within MAX_KEY_DATA");
     w.put(&[1]);
     let mut mac = [0u8; MAC_LEN];
     sign(psk, csb_id, rand, &w.bytes[..w.len], &mut mac);
@@ -478,7 +544,7 @@ impl fmt::Display for Refused {
                 "key message timestamp {seconds} s from this machine's clock (more than {SKEW_SECS} s)"
             ),
             Refused::Replayed => write!(f, "key message replayed"),
-            Refused::CacheFull => write!(f, "too many key messages within the clock skew: refused until it passes"),
+            Refused::CacheFull => write!(f, "too many key messages of this stream within the clock skew: refused until they leave it"),
             Refused::Policy(p) => write!(f, "security policy refused: {p}"),
         }
     }
@@ -737,11 +803,23 @@ pub(crate) struct Keyed {
     pub(crate) t: u64,
 }
 
-/// A receiver of key messages: its replay cache.
-pub(crate) struct MikeyReceiver {
-    /// (CSB ID, T) of messages that verified, `used` of them.
-    seen: [(u32, u64); REPLAY_CACHE],
+/// One stream's replay list.
+#[derive(Clone)]
+struct StreamSeen {
+    name: Name,
+    ssrc: u32,
+    /// NTP time of the last message of it that verified.
+    heard: u64,
+    /// (CSB ID, T) of its messages that verified, `used` of them.
+    seen: [(u32, u64); PER_STREAM],
     used: usize,
+}
+
+/// A receiver of key messages: its replay lists, made when it is (so
+/// receiving allocates nothing): at most [`MAX_STREAMS`] streams of
+/// [`PER_STREAM`] messages each.
+pub(crate) struct MikeyReceiver {
+    streams: Vec<StreamSeen>,
 }
 
 /// Seconds from `now` to `t`, if within the skew; else the seconds.
@@ -759,15 +837,72 @@ fn skew(t: u64, now: u64) -> Result<(), i64> {
 impl MikeyReceiver {
     pub(crate) fn new() -> Self {
         Self {
-            seen: [(0, 0); REPLAY_CACHE],
-            used: 0,
+            streams: Vec::with_capacity(MAX_STREAMS),
         }
+    }
+
+    /// The replay list of (`name`, `ssrc`), if kept.
+    fn stream(&self, name: &Name, ssrc: u32) -> Option<usize> {
+        self.streams
+            .iter()
+            .position(|s| s.ssrc == ssrc && s.name == *name)
+    }
+
+    /// Records a verified message of (`name`, `ssrc`): in its list, in a
+    /// free slot or one whose T has left the window; for a new stream, in
+    /// a new list, or the list of the stream silent longest when all are
+    /// taken.
+    fn remember(
+        &mut self,
+        name: Name,
+        ssrc: u32,
+        entry: (u32, u64),
+        now: u64,
+    ) -> Result<(), Refused> {
+        let i = match self.stream(&name, ssrc) {
+            Some(i) => i,
+            None => {
+                let fresh = StreamSeen {
+                    name,
+                    ssrc,
+                    heard: now,
+                    seen: [(0, 0); PER_STREAM],
+                    used: 0,
+                };
+                if self.streams.len() < MAX_STREAMS {
+                    self.streams.push(fresh);
+                    self.streams.len() - 1
+                } else {
+                    // Longest silent: the furthest behind `now`, with the
+                    // era's wrap (RFC 3830 4.2.8).
+                    let i = (0..self.streams.len())
+                        .max_by_key(|&i| now.wrapping_sub(self.streams[i].heard) as i64)
+                        .unwrap_or(0);
+                    self.streams[i] = fresh;
+                    i
+                }
+            }
+        };
+        let s = &mut self.streams[i];
+        if s.used < PER_STREAM {
+            s.seen[s.used] = entry;
+            s.used += 1;
+        } else {
+            let slot = s
+                .seen
+                .iter()
+                .position(|&(_, t)| skew(t, now).is_err())
+                .ok_or(Refused::CacheFull)?;
+            s.seen[slot] = entry;
+        }
+        s.heard = now;
+        Ok(())
     }
 
     /// [`MikeyReceiver::receive`] of the base64 text of `a=key-mgmt:mikey`.
     pub(crate) fn receive_base64(
         &mut self,
-        keys: &[Psk],
+        keys: &Keyring,
         text: &str,
         now: u64,
     ) -> Result<Keyed, Refused> {
@@ -783,7 +918,7 @@ impl MikeyReceiver {
     /// NTP time `now` (the system clock's, [`ntp_now`], in use).
     pub(crate) fn receive(
         &mut self,
-        keys: &[Psk],
+        keys: &Keyring,
         message: &[u8],
         now: u64,
     ) -> Result<Keyed, Refused> {
@@ -792,8 +927,7 @@ impl MikeyReceiver {
         }
         let p = structure(message)?;
         let key = keys
-            .iter()
-            .position(|k| k.name() == p.name.as_str())
+            .position(p.name.as_str())
             .ok_or(Refused::UnknownKey(p.name))?;
         let psk = &keys[key];
 
@@ -830,10 +964,16 @@ impl MikeyReceiver {
         if p.ts_type != 0 {
             return Err(Refused::Unsupported("a timestamp type other than NTP-UTC"));
         }
-        // Freshness, then the replay cache (RFC 3830 5.4).
+        let policy_no = p.map[0];
+        let ssrc = u32::from_be_bytes([p.map[1], p.map[2], p.map[3], p.map[4]]);
+        let roc = u32::from_be_bytes([p.map[5], p.map[6], p.map[7], p.map[8]]);
+        // Freshness, then the stream's replay list (RFC 3830 5.4).
         skew(p.t, now).map_err(|seconds| Refused::Stale { seconds })?;
-        if self.seen[..self.used].contains(&(p.csb_id, p.t)) {
-            return Err(Refused::Replayed);
+        if let Some(i) = self.stream(&p.name, ssrc) {
+            let s = &self.streams[i];
+            if s.seen[..s.used].contains(&(p.csb_id, p.t)) {
+                return Err(Refused::Replayed);
+            }
         }
         if p.rand.len() < RAND_LEN {
             return Err(Refused::Unsupported("a RAND shorter than 16 bytes"));
@@ -841,9 +981,6 @@ impl MikeyReceiver {
         if p.id_type != 0 {
             return Err(Refused::Unsupported("an ID type other than NAI"));
         }
-        let policy_no = p.map[0];
-        let ssrc = u32::from_be_bytes([p.map[1], p.map[2], p.map[3], p.map[4]]);
-        let roc = u32::from_be_bytes([p.map[5], p.map[6], p.map[7], p.map[8]]);
         let Some((sp_no, prot, params)) = p.sp else {
             return Err(Refused::Policy(PolicyRefusal::NoEncryptionAlgorithm));
         };
@@ -868,7 +1005,9 @@ impl MikeyReceiver {
         }
         let mut data = [0u8; KEY_DATA_LEN];
         data.copy_from_slice(p.encr);
-        kemac_cipher(psk, p.csb_id, p.rand, p.t, &mut data);
+        if !kemac_cipher(psk, p.csb_id, p.rand, p.t, &mut data) {
+            return Err(Refused::Malformed("key data"));
+        }
         let shape = data[0] == LAST
             && data[1] == 3 << 4
             && data[2..4] == (MASTER_KEY_LEN as u16).to_be_bytes()
@@ -887,19 +1026,8 @@ impl MikeyReceiver {
             ));
         }
 
-        // Remembered only once it verified (RFC 3830 5.3), in a slot free
-        // or one whose T has left the window.
-        if self.used < REPLAY_CACHE {
-            self.seen[self.used] = (p.csb_id, p.t);
-            self.used += 1;
-        } else {
-            let slot = self
-                .seen
-                .iter()
-                .position(|&(_, t)| skew(t, now).is_err())
-                .ok_or(Refused::CacheFull)?;
-            self.seen[slot] = (p.csb_id, p.t);
-        }
+        // Remembered only once it verified (RFC 3830 5.3).
+        self.remember(p.name, ssrc, (p.csb_id, p.t), now)?;
         Ok(Keyed {
             key,
             ssrc,

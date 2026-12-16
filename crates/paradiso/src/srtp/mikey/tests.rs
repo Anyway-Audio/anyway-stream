@@ -141,10 +141,12 @@ fn the_message_is_laid_out_as_rfc3830_section_6_draws_it() {
     let n = u16::from_be_bytes([b[62], b[63]]) as usize;
     assert_eq!(&b[64..64 + n], POLICY);
     // The parameters (6.10.1; RFC 7714 14.3 and 15): AES-GCM (6), a
-    // 16-byte session key, a 16-byte AEAD tag, PRF AES-CM (0), KDR 0.
+    // 16-byte session key, a 16-byte AEAD tag, a 12-byte salt (RFC 7714
+    // 12, not RFC 3711's default of 112 bits), PRF AES-CM (0), KDR 0
+    // (four bytes: RFC 3711 4.3.1 allows rates up to 2^24).
     assert_eq!(
         POLICY,
-        &[0, 1, 6, 1, 1, 16, 20, 1, 16, 5, 1, 0, 6, 4, 0, 0, 0, 0][..]
+        &[0, 1, 6, 1, 1, 16, 20, 1, 16, 4, 1, 12, 5, 1, 0, 6, 4, 0, 0, 0, 0][..]
     );
     // KEMAC (6.2): last payload, AES-CM-128 (1), 34 bytes of encrypted key
     // data, HMAC-SHA-1-160 (1), 20 bytes of MAC to the end.
@@ -167,7 +169,7 @@ fn the_key_data_decrypts_to_a_tek_and_salt_sub_payload() {
     let b = m.as_bytes();
     let k = b.len() - 20 - 1 - 34;
     let mut data = b[k..k + 34].to_vec();
-    kemac_cipher(&key, CSB, &RAND, NOW, &mut data);
+    assert!(kemac_cipher(&key, CSB, &RAND, NOW, &mut data));
     let mut want = vec![0, 0x30, 0, 16];
     want.extend([0x11; 16]);
     want.extend([0, 12]);
@@ -190,8 +192,23 @@ fn the_mac_covers_everything_before_it() {
 // ---------------------------------------------------------------------
 // Round trip, and each refusal.
 
-fn keys() -> Vec<Psk> {
-    vec![psk("other", 7), psk("studio-a", 1), psk("studio-b", 2)]
+fn keys() -> Keyring {
+    Keyring::new(vec![
+        psk("other", 7),
+        psk("studio-a", 1),
+        psk("studio-b", 2),
+    ])
+    .unwrap()
+}
+
+#[test]
+fn two_keys_of_one_name_are_refused_when_loaded() {
+    let got = Keyring::new(vec![psk("a", 1), psk("b", 2), psk("a", 3)]);
+    match got {
+        Err(DuplicateName(name)) => assert_eq!(name, "a"),
+        Ok(_) => panic!("accepted"),
+    }
+    assert!(Keyring::new(vec![psk("a", 1), psk("b", 1)]).is_ok());
 }
 
 #[test]
@@ -234,7 +251,7 @@ fn a_fresh_message_round_trips_through_base64() {
 #[test]
 fn a_key_name_of_the_longest_length_fits() {
     let name = "n".repeat(MAX_NAME_LEN);
-    let keys = vec![psk(&name, 5)];
+    let keys = Keyring::new(vec![psk(&name, 5)]).unwrap();
     let m = message(&keys[0], NOW, CSB);
     assert!(m.as_bytes().len() <= MAX_MESSAGE);
     assert!(MikeyReceiver::new()
@@ -272,7 +289,7 @@ fn any_byte_changed_is_refused_and_the_mac_says_so_where_structure_holds() {
 #[test]
 fn the_wrong_key_of_the_right_name_fails_the_mac() {
     let m = message(&psk("studio-a", 1), NOW, CSB);
-    let theirs = vec![psk("studio-a", 0x77)];
+    let theirs = Keyring::new(vec![psk("studio-a", 0x77)]).unwrap();
     assert_eq!(
         MikeyReceiver::new()
             .receive(&theirs, m.as_bytes(), NOW)
@@ -387,17 +404,22 @@ fn a_replayed_message_is_refused_once_seen() {
     assert!(receiver.receive(&keys, fresh.as_bytes(), NOW).is_ok());
 }
 
+/// A message of the stream `ssrc` under `key`.
+fn of_stream(key: &Psk, ssrc: u32, t: u64, csb: u32) -> Message {
+    build_with(key, &master(), ssrc, ROC, t, csb, &RAND, POLICY)
+}
+
 #[test]
-fn the_replay_cache_is_bounded_and_refuses_when_full() {
+fn one_stream_s_replay_list_is_bounded_and_blocks_only_that_stream() {
     let keys = keys();
     let mut receiver = MikeyReceiver::new();
-    for i in 0..REPLAY_CACHE as u32 {
+    for i in 0..PER_STREAM as u32 {
         let m = message(&keys[1], NOW, 1000 + i);
         assert!(receiver.receive(&keys, m.as_bytes(), NOW).is_ok(), "{i}");
     }
-    // Full of messages still inside the window: refuse (RFC 3830 5.4:
-    // reject until the skew interval has passed), and still refuse a
-    // replay of one held.
+    // Full of messages still inside the window: that stream is refused
+    // (RFC 3830 5.4: reject until the skew interval has passed), and a
+    // replay of one held is still a replay.
     let next = message(&keys[1], NOW, 1);
     assert_eq!(
         receiver.receive(&keys, next.as_bytes(), NOW).err(),
@@ -408,10 +430,113 @@ fn the_replay_cache_is_bounded_and_refuses_when_full() {
         receiver.receive(&keys, held.as_bytes(), NOW).err(),
         Some(Refused::Replayed)
     );
+    // Another stream of the same key, and a stream of another key, are not.
+    let other = of_stream(&keys[1], SSRC + 1, NOW, 1);
+    assert!(receiver.receive(&keys, other.as_bytes(), NOW).is_ok());
+    let other_key = of_stream(&keys[2], SSRC, NOW, 1);
+    assert!(receiver.receive(&keys, other_key.as_bytes(), NOW).is_ok());
     // Once the window has passed them, there is room again.
     let later = NOW + ((2 * SKEW_SECS + 1) << 32);
     let fresh = message(&keys[1], later, 1);
     assert!(receiver.receive(&keys, fresh.as_bytes(), later).is_ok());
+}
+
+#[test]
+fn a_hundred_announcing_streams_do_not_block_a_new_one() {
+    let keys = keys();
+    let mut receiver = MikeyReceiver::new();
+    let first = of_stream(&keys[1], 0, NOW, 7);
+    assert!(receiver.receive(&keys, first.as_bytes(), NOW).is_ok());
+    // A hundred streams announcing every 30 s for the whole window.
+    let mut csb = 100;
+    for round in 0..=(2 * SKEW_SECS / 30) {
+        let now = NOW + ((30 * round) << 32);
+        for ssrc in 1..=100u32 {
+            csb += 1;
+            let m = of_stream(&keys[1 + (ssrc % 2) as usize], ssrc, now, csb);
+            assert!(
+                receiver.receive(&keys, m.as_bytes(), now).is_ok(),
+                "{round} {ssrc}"
+            );
+        }
+        // Stream 0 announces too, and its first message stays a replay
+        // for as long as it is inside the window.
+        let m = of_stream(&keys[1], 0, now, 50_000 + round as u32);
+        assert!(receiver.receive(&keys, m.as_bytes(), now).is_ok());
+        if 30 * round <= SKEW_SECS {
+            assert_eq!(
+                receiver.receive(&keys, first.as_bytes(), now).err(),
+                Some(Refused::Replayed),
+                "{round}"
+            );
+        }
+        // A new stream (a restarted sender: new SSRC) is taken at once.
+        let new = of_stream(&keys[2], 0x1_0000 + round as u32, now, 1);
+        assert!(
+            receiver.receive(&keys, new.as_bytes(), now).is_ok(),
+            "{round}"
+        );
+    }
+}
+
+#[test]
+fn a_full_stream_table_forgets_the_stream_silent_longest() {
+    let keys = keys();
+    let mut receiver = MikeyReceiver::new();
+    for ssrc in 0..MAX_STREAMS as u32 {
+        let now = NOW + (u64::from(ssrc) << 32);
+        let m = of_stream(&keys[1], ssrc, now, ssrc);
+        assert!(receiver.receive(&keys, m.as_bytes(), now).is_ok());
+    }
+    let late = NOW + ((MAX_STREAMS as u64 + 10) << 32);
+    // Stream 0 is heard again: stream 1 is now the one silent longest.
+    let zero = of_stream(&keys[1], 0, late, 9_000);
+    assert!(receiver.receive(&keys, zero.as_bytes(), late).is_ok());
+    let new = of_stream(&keys[1], 0xffff, late, 1);
+    assert!(receiver.receive(&keys, new.as_bytes(), late).is_ok());
+    // Stream 0 kept its list; stream 1's was dropped (the cost of the
+    // bound: a stream silent longest can have a message replayed within
+    // the window, carrying its own key again).
+    assert_eq!(
+        receiver.receive(&keys, zero.as_bytes(), late).err(),
+        Some(Refused::Replayed)
+    );
+    let one = of_stream(&keys[1], 1, NOW + (1 << 32), 1);
+    assert!(receiver.receive(&keys, one.as_bytes(), late).is_ok());
+}
+
+#[test]
+fn the_key_transport_cipher_refuses_more_than_its_keystream() {
+    let key = psk("k", 9);
+    let mut long = [0x5au8; MAX_KEY_DATA + 1];
+    assert!(!kemac_cipher(&key, CSB, &RAND, NOW, &mut long));
+    assert_eq!(long, [0x5a; MAX_KEY_DATA + 1], "left as it was");
+    let mut fits = [0x5au8; MAX_KEY_DATA];
+    assert!(kemac_cipher(&key, CSB, &RAND, NOW, &mut fits));
+    assert!(fits.iter().any(|&b| b != 0x5a));
+}
+
+#[test]
+fn fuzz_the_structure_reader_with_any_bytes() {
+    // The parser alone, as a fuzz target would drive it: arbitrary bytes,
+    // and payload chains built from valid type numbers with random
+    // lengths.
+    let mut rng = Rng(0xf022_3830);
+    for case in 0..300_000u32 {
+        let r = rng.next();
+        let len = (r % 300) as usize;
+        let mut b: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+        if case % 2 == 0 && b.len() > 12 {
+            b[0] = 1;
+            b[2] = [T, super::RAND, ID, SP, KEMAC, LAST][(r >> 40) as usize % 6];
+            b[8] = (r >> 48) as u8 % 3;
+            b[9] = 0;
+        }
+        if let Ok(p) = structure(&b) {
+            assert!(p.mac_at + MAC_LEN == b.len());
+            assert!(p.rand.len() <= 255 && p.encr.len() <= b.len());
+        }
+    }
 }
 
 /// The message with its policy parameters replaced, the MAC made again.
@@ -507,7 +632,7 @@ fn header_fields_other_than_this_subset_are_refused_after_the_mac() {
 #[test]
 fn key_data_other_than_a_tek_and_salt_is_refused() {
     let key = psk("studio-a", 1);
-    let keys = vec![psk("studio-a", 1)];
+    let keys = Keyring::new(vec![psk("studio-a", 1)]).unwrap();
     let base = message(&key, NOW, CSB);
     let k = base.as_bytes().len() - 20 - 1 - 34;
     for (at, value) in [
@@ -521,9 +646,9 @@ fn key_data_other_than_a_tek_and_salt_is_refused() {
     ] {
         let mut b = base.as_bytes().to_vec();
         // Decrypt, change, encrypt, MAC again.
-        kemac_cipher(&key, CSB, &RAND, NOW, &mut b[k..k + 34]);
+        assert!(kemac_cipher(&key, CSB, &RAND, NOW, &mut b[k..k + 34]));
         b[k + at] = value;
-        kemac_cipher(&key, CSB, &RAND, NOW, &mut b[k..k + 34]);
+        assert!(kemac_cipher(&key, CSB, &RAND, NOW, &mut b[k..k + 34]));
         assert!(remac(&key, &mut b));
         let got = MikeyReceiver::new().receive(&keys, &b, NOW);
         assert!(got.is_err(), "{at} {value:#x}");
@@ -641,7 +766,9 @@ fn length_fields_promising_more_than_is_there_are_refused() {
 fn receiving_allocates_nothing() {
     use crate::send_session::tests::counting::{COUNTING, EVENTS};
     let keys = keys();
-    let messages: Vec<Message> = (0..50).map(|i| message(&keys[1], NOW, 500 + i)).collect();
+    let messages: Vec<Message> = (0..50)
+        .map(|i| of_stream(&keys[1], i, NOW, 500 + i))
+        .collect();
     let texts: Vec<String> = messages.iter().map(Message::base64).collect();
     let mut bad = messages[0].as_bytes().to_vec();
     bad[40] ^= 1;

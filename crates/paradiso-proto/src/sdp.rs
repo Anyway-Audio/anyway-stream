@@ -1431,7 +1431,8 @@ impl Sdp {
     /// The `a=key-mgmt` lines (RFC 4567 section 3.1) that apply to
     /// `stream`, as (protocol identifier, data) pairs in the order written:
     /// those of its media section first, then those of the session. A line
-    /// without both a protocol identifier and data is skipped. The data is
+    /// that is not exactly two words (a protocol identifier and its data,
+    /// which has no spaces) is skipped whole, never cut. The data is
     /// a slice of the description, not decoded; its length is the
     /// caller's to bound.
     pub fn key_mgmt(&self, stream: &StreamInfo) -> Vec<(&str, &str)> {
@@ -1446,7 +1447,8 @@ impl Sdp {
             .filter_map(|a| {
                 let mut words = a.value.as_deref()?.split_whitespace();
                 let (id, data) = (words.next()?, words.next()?);
-                Some((id, data))
+                // A third word: not a key-mgmt line; skipped whole.
+                words.next().is_none().then_some((id, data))
             })
             .collect()
     }
@@ -1474,10 +1476,15 @@ fn is_base64(text: &str) -> bool {
 impl StreamInfo {
     /// Writes the description of [`StreamInfo::write_sdp`] for a protected
     /// stream: the media line names [`SECURE_PROFILE`], and two lines
-    /// follow the others, `a=key-mgmt:mikey <key_mgmt>` (RFC 4567 section
+    /// follow the others, `a=key-mgmt:mikey <mikey>` (RFC 4567 section
     /// 3.1; a MIKEY message, RFC 3830, in base64) and
     /// `a=x-paradiso-sdp-auth:<sdp_auth>` ([`SDP_AUTH_ATTRIBUTE`]).
     /// [`StreamInfo::write_sdp`] is unchanged.
+    ///
+    /// It writes MIKEY only, the one key management protocol RFC 4567
+    /// defines for SDP, and always the authentication line: it is the
+    /// writer of a Paradiso protected stream, not of key management in
+    /// general.
     ///
     /// Both values must be base64 (letters, digits, `+`, `/`, `=`), at
     /// least one character: anything else, which could end the line, is
@@ -1485,14 +1492,14 @@ impl StreamInfo {
     pub fn write_sdp_secure(
         &self,
         out: &mut dyn fmt::Write,
-        key_mgmt: &str,
+        mikey: &str,
         sdp_auth: &str,
     ) -> fmt::Result {
-        if !is_base64(key_mgmt) || !is_base64(sdp_auth) {
+        if !is_base64(mikey) || !is_base64(sdp_auth) {
             return Err(fmt::Error);
         }
         self.write_sdp_profile(out, SECURE_PROFILE)?;
-        write!(out, "a=key-mgmt:mikey {key_mgmt}\r\n")?;
+        write!(out, "a=key-mgmt:mikey {mikey}\r\n")?;
         write!(out, "a={SDP_AUTH_ATTRIBUTE}:{sdp_auth}\r\n")
     }
 }

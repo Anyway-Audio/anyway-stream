@@ -18,7 +18,9 @@
 //!
 //! It is created with mode 0600 and never overwritten. On Unix a file that
 //! any other user may read or write (any group or other permission bit) is
-//! refused when read, with the reason and the remedy said. A key is never
+//! refused when read, with the reason and the remedy said, as are a
+//! symbolic link, anything but a regular file (opened without blocking,
+//! so a FIFO cannot hang the reader), and a file another user owns. A key is never
 //! printed, never in `Debug` output, never taken from a command line (a
 //! path is), and wiped from memory when dropped, as is every buffer that
 //! held its text.
@@ -57,6 +59,10 @@ pub(crate) enum KeyFileError {
     Exists,
     /// Other users may read or write the file (its Unix mode is given).
     Exposed { mode: u32 },
+    /// The path is a symbolic link: a key file is read only where it is.
+    Link,
+    /// Owned by another user (its uid is given) than the one reading it.
+    NotOwner { uid: u32 },
     /// Not a regular file.
     NotAFile,
     /// Longer than [`MAX_FILE_LEN`].
@@ -76,6 +82,13 @@ impl fmt::Display for KeyFileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             KeyFileError::Exists => write!(f, "the file exists; a key file is never overwritten"),
+            KeyFileError::Link => {
+                write!(f, "refused: a symbolic link; give the key file's own path")
+            }
+            KeyFileError::NotOwner { uid } => write!(
+                f,
+                "refused: the key file is owned by user {uid}, not by the user reading it"
+            ),
             KeyFileError::Exposed { mode } => write!(
                 f,
                 "refused: other users may read or write this key file (mode {:04o}); \
@@ -181,12 +194,40 @@ pub(crate) fn write_new(path: &Path, psk: &Psk) -> Result<(), KeyFileError> {
     let written = file.write_all(&text[..n]).and_then(|()| file.sync_all());
     text.zeroize();
     if let Err(e) = written {
-        // Not left half written: a later run would refuse to overwrite it.
-        drop(file);
-        let _ = std::fs::remove_file(path);
+        // Not left half written (a later run would refuse to overwrite
+        // it), but only if what is at the path is still the file made.
+        remove_if_same(path, &file);
         return Err(e.into());
     }
     Ok(())
+}
+
+/// Removes `path` if it is still the file `made` (same device and inode),
+/// returning whether it did. Elsewhere than Unix, where that cannot be
+/// told, it is left (and the error that led here is reported).
+fn remove_if_same(path: &Path, made: &File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(ours), Ok(there)) = (made.metadata(), std::fs::symlink_metadata(path)) else {
+            return false;
+        };
+        if ours.dev() == there.dev() && ours.ino() == there.ino() {
+            return std::fs::remove_file(path).is_ok();
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, made);
+        false
+    }
+}
+
+/// Whether a file owned by `uid` may be read as a key by the effective
+/// user `euid`: only its own.
+fn owned_by(uid: u32, euid: u32) -> bool {
+    uid == euid
 }
 
 /// The file's text for `psk` into `out`; returns its length.
@@ -210,7 +251,22 @@ fn render(psk: &Psk, out: &mut [u8; MAX_FILE_LEN]) -> usize {
 
 /// Reads the key file at `path`.
 pub(crate) fn read(path: &Path) -> Result<Psk, KeyFileError> {
-    let file = File::open(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // Not through a symbolic link, and without waiting on a FIFO or a
+    // device; on a regular file O_NONBLOCK changes nothing (POSIX), so it
+    // is left set.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
+    let file = match options.open(path) {
+        Ok(file) => file,
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(KeyFileError::Link),
+        Err(e) => return Err(e.into()),
+    };
     // Judged on the file opened, not on the path again.
     let meta = file.metadata()?;
     if !meta.is_file() {
@@ -218,7 +274,12 @@ pub(crate) fn read(path: &Path) -> Result<Psk, KeyFileError> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        if !owned_by(meta.uid(), euid) {
+            return Err(KeyFileError::NotOwner { uid: meta.uid() });
+        }
         let mode = meta.permissions().mode();
         if mode & 0o077 != 0 {
             return Err(KeyFileError::Exposed { mode });
@@ -427,6 +488,116 @@ mod tests {
         for mode in [0o600, 0o400] {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
             assert!(read(&path).is_ok(), "{mode:o}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_refused_without_waiting_for_a_writer() {
+        let dir = scratch("fifo");
+        let path = dir.join("fifo");
+        let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        // Opened without blocking; refused as not a regular file.
+        assert!(matches!(read(&path), Err(KeyFileError::NotAFile)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_link_is_refused_even_to_a_good_key_file() {
+        let dir = scratch("symlink");
+        let real = dir.join("real");
+        write_new(&real, &Psk::from_bytes("k", &KEY).unwrap()).unwrap();
+        assert!(read(&real).is_ok());
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let e = read(&link).unwrap_err();
+        assert!(matches!(e, KeyFileError::Link), "{e}");
+        // And a key is not written through one either.
+        let dangling = dir.join("dangling");
+        std::os::unix::fs::symlink(dir.join("nowhere"), &dangling).unwrap();
+        let psk = Psk::from_bytes("k", &KEY).unwrap();
+        assert!(matches!(
+            write_new(&dangling, &psk),
+            Err(KeyFileError::Exists)
+        ));
+        assert!(!dir.join("nowhere").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_another_user_owns_is_refused() {
+        // Files of another owner cannot be made without privilege here, so
+        // the rule is tested on its own, then on a file this user owns.
+        assert!(owned_by(1000, 1000));
+        assert!(!owned_by(0, 1000));
+        assert!(!owned_by(1001, 1000));
+        let e = KeyFileError::NotOwner { uid: 0 };
+        assert!(e.to_string().contains("owned by user 0"), "{e}");
+        let dir = scratch("owner");
+        let path = dir.join("k");
+        write_new(&path, &Psk::from_bytes("k", &KEY).unwrap()).unwrap();
+        assert!(read(&path).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_removes_only_the_file_it_made() {
+        let dir = scratch("unlink");
+        let path = dir.join("k");
+        let made = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        // Still the file made: removed.
+        assert!(remove_if_same(&path, &made));
+        assert!(!path.exists());
+        // Replaced by another file meanwhile: left alone.
+        let made = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let other = dir.join("other");
+        std::fs::write(&other, b"someone else's").unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        assert!(!remove_if_same(&path, &made));
+        assert_eq!(std::fs::read(&path).unwrap(), b"someone else's");
+    }
+
+    #[test]
+    fn fuzz_the_key_file_parser_with_any_bytes() {
+        // As a fuzz target would drive it: arbitrary bytes, and text made
+        // of the format's own pieces in random order and number.
+        let pieces: [&[u8]; 9] = [
+            b"paradiso-key 1",
+            b"name: ",
+            b"key: ",
+            b"studio-a",
+            b"0123456789abcdef",
+            b"\n",
+            b"\r\n",
+            b" ",
+            b"\xff",
+        ];
+        let mut x = 0xf022_4e1f_u64;
+        for _ in 0..200_000 {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            let r = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            let mut bytes = Vec::new();
+            for k in 0..(r % 12) {
+                bytes.extend_from_slice(pieces[((r >> (4 * k)) % 9) as usize]);
+            }
+            if r & 1 == 1 {
+                bytes.extend((0..(r >> 56) as usize).map(|i| (r >> (i % 57)) as u8));
+            }
+            if let Ok(psk) = parse(&bytes) {
+                assert!(valid_name(psk.name()));
+            }
         }
     }
 

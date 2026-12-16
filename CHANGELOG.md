@@ -107,13 +107,15 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 - `paradiso` (feature `srtp`, crate-internal, not yet used by any send or
   receive path): key management for authenticated audio. A pre-shared key
   file (`paradiso-key 1`, a name and 32 random bytes in hex; created mode
-  0600, never overwritten; refused when other users may read or write it;
-  the key wiped on drop and never printed); a MIKEY subset (RFC 3830
+  0600, never overwritten; refused when other users may read or write
+  it, when it is a symbolic link or not a regular file, or when another
+  user owns it; the key wiped on drop and never printed); a MIKEY subset (RFC 3830
   pre-shared key method, one way) that carries a stream's master key,
   SSRC and ROC with an `AEAD_AES_128_GCM` policy (RFC 7714), refusing any
   other policy by name, with a bounded parser that allocates nothing,
   the MAC checked in constant time first, a ±10 min timestamp window and a
-  (CSB ID, T) replay cache; and an HMAC-SHA-256 tag, keyed by HKDF
+  (CSB ID, T) replay list per stream (128 streams of 48 messages; the
+  stream silent longest is forgotten first); and an HMAC-SHA-256 tag, keyed by HKDF
   (RFC 5869), over a protected stream's format lines
   (`a=x-paradiso-sdp-auth`). New dependencies, with the feature only:
   `hmac`, `sha1`, `sha2`, `hkdf`. `paradiso-proto`, additions only:
