@@ -360,8 +360,9 @@ pub struct SendConfig {
 /// `a=group:DUP` of two media sections, `primary` and `secondary` (ST
 /// 2110-10 clause 8.5; RFC 7104), and the same SAP packet, its origin the
 /// first leg's address, is sent on both legs. The two legs may not share
-/// both the source address and the destination group and port (ST 2110-10
-/// clause 8.5): [`SendError::Legs`].
+/// both the source address and the destination group, whatever their
+/// ports (ST 2110-10 clause 8.5 tells copies apart by address):
+/// [`SendError::Legs`].
 ///
 /// Limits: the PTP clock service given to [`SendSession::open`] runs on
 /// one interface, normally the first leg's; both legs name its
@@ -443,8 +444,8 @@ pub enum SendError {
     Format(String),
     /// The two legs of a stream sent twice ([`SendConfig::secondary`])
     /// cannot be one duplicated stream: most often they share both the
-    /// source address and the destination group and port, which ST
-    /// 2110-10 clause 8.5 bars.
+    /// source address and the destination group (whatever the ports),
+    /// which ST 2110-10 clause 8.5 bars.
     Legs(DupError),
 }
 
@@ -469,9 +470,10 @@ impl fmt::Display for SendError {
             ),
             SendError::Capture(why) | SendError::Format(why) => f.write_str(why),
             SendError::Legs(DupError::SameDestinationAndSource { .. }) => f.write_str(
-                "the two legs have the same source address and the same destination group and \
-                 port: give the second leg another group (or port, or interface); copies alike \
-                 in both source and destination are barred by ST 2110-10 clause 8.5",
+                "the two legs have the same source address and the same destination group: \
+                 give the second leg another group or another interface (another port is not \
+                 enough); copies alike in both source and destination address are barred by \
+                 ST 2110-10 clause 8.5",
             ),
             SendError::Legs(error) => {
                 write!(f, "the two legs cannot be one duplicated stream: {error}")
@@ -934,9 +936,10 @@ struct LegOut {
     /// The count of aways when its sockets were opened (see
     /// [`SendSession::keep_sockets_broken_after_away_for_test`]).
     sockets_generation: u64,
-    /// Sends still to fail as from a gone interface, for a test (see
-    /// [`SendSession::fail_next_sends_on_leg_for_tests`]).
+    /// Sends still to fail for a test, and the system error they fail
+    /// with (see [`SendSession::fail_next_sends_on_leg_for_tests`]).
     fail_sends_for_test: u32,
+    fail_error_for_test: i32,
 }
 
 /// What became of one packet on one leg.
@@ -978,6 +981,7 @@ impl LegOut {
             reopen_error: None,
             sockets_generation: crate::link::away_generation(),
             fail_sends_for_test: 0,
+            fail_error_for_test: NETWORK_DOWN,
         };
         Ok((leg, warning))
     }
@@ -988,7 +992,9 @@ impl LegOut {
     fn send(&mut self, packet: &[u8], fail: bool, stale: bool) -> io::Result<usize> {
         let fail_here = self.fail_sends_for_test > 0;
         self.fail_sends_for_test = self.fail_sends_for_test.saturating_sub(1);
-        if crate::link::away_for_test(self.interface) || fail || fail_here {
+        if fail_here {
+            Err(io::Error::from_raw_os_error(self.fail_error_for_test))
+        } else if crate::link::away_for_test(self.interface) || fail {
             Err(io::Error::from_raw_os_error(NETWORK_DOWN))
         } else if stale && self.sockets_generation != crate::link::away_generation() {
             Err(io::Error::from_raw_os_error(
@@ -1587,8 +1593,20 @@ impl SendSession {
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn fail_next_sends_on_leg_for_tests(&mut self, leg: usize, sends: u32) {
+        self.refuse_next_sends_on_leg_for_tests(leg, sends, NETWORK_DOWN);
+    }
+
+    /// For tests only, behind the `test-hooks` feature, not a stable
+    /// interface: as [`SendSession::fail_next_sends_on_leg_for_tests`],
+    /// the sends failing with the system error `os_error` instead (a
+    /// full queue, `EAGAIN`, or `ENOBUFS`, say: errors that are not the
+    /// interface's, so neither away nor reopened).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn refuse_next_sends_on_leg_for_tests(&mut self, leg: usize, sends: u32, os_error: i32) {
         if let Some(leg) = self.legs.get_mut(leg) {
             leg.fail_sends_for_test = sends;
+            leg.fail_error_for_test = os_error;
         }
     }
 
@@ -1679,7 +1697,10 @@ impl SendSession {
     ///   `CLOCK_MONOTONIC_RAW` on macOS: see [`crate::sleep::slept_ns`])
     ///   goes through the vDSO on Linux, without entering the kernel.
     ///   While its sends fail, it also opens its sockets again
-    ///   ([`SendSession::reopen_attempts`]): `socket`, `bind`,
+    ///   ([`SendSession::reopen_attempts`]; on two legs, the failing leg's
+    ///   only, after both legs' sends of the packet, so the other leg's
+    ///   packet has left first; the next packet can then be late by the
+    ///   reopen's time, but the stream's timing does not move): `socket`, `bind`,
     ///   `setsockopt` and `close`, at a look for the address (at most
     ///   once a second while away) and at each try (at once, then 1, 2,
     ///   4 s, up to every 30 s). These allocate nothing either.

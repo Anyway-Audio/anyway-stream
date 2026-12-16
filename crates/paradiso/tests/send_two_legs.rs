@@ -257,37 +257,66 @@ fn the_announcement_is_one_dup_group_of_two_legs_sent_and_withdrawn_on_both() {
     assert_eq!(announced[0].as_ref().unwrap(), &described);
 }
 
-/// Sends `packets` packets, making `leg`'s sends fail as from a gone
-/// interface from packet `from` for `failing` packets; returns the
-/// largest lateness of a packet before and during the failure.
+/// The lateness the existing send tests allow a packet after a
+/// disturbance (`sessions.rs`, a stall rejoined): 50 ms. A packet later
+/// than 100 ms would be a resync, which no packet here may be.
+const LATE_TOLERANCE_NS: i64 = 50_000_000;
+
+/// What a run with one leg failing saw.
+struct Run {
+    /// The largest lateness of a packet before and during the failure.
+    worst_before: i64,
+    worst_during: i64,
+    /// From the first packet's send to the last's.
+    elapsed_ns: i64,
+    /// Announcements made by the packet that found the failed leg back.
+    announced_at_back: u64,
+}
+
+/// Sends `packets` packets; from packet `from`, `fail` makes `leg`'s
+/// sends fail for `failing` packets. Every packet must leave on the other
+/// leg, on time.
 fn send_with_one_leg_failing(
     session: &mut SendSession,
     leg: usize,
     packets: u32,
     from: u32,
     failing: u32,
-) -> (i64, i64) {
+    fail: impl Fn(&mut SendSession, usize, u32),
+) -> Run {
     let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
     let (mut worst_before, mut worst_during) = (0i64, 0i64);
+    let (mut first, mut last) = (0i64, 0i64);
+    let mut announced_at_back = 0;
     let mut n = 0;
     while n < packets {
         if n == from {
-            session.fail_next_sends_on_leg_for_tests(leg, failing);
+            fail(session, leg, failing);
         }
+        let announced = session.announced();
         let sent = session.send_next(&mut tone);
         if sent.resynced {
             assert!(n == 0, "packet {n} resynced");
             continue;
         }
+        let now = net::local_now_ns();
+        if n == 0 {
+            first = now;
+        }
+        last = now;
         assert!(!sent.failed, "packet {n}: the other leg sent it: {sent:?}");
+        assert!(
+            sent.late_ns < LATE_TOLERANCE_NS,
+            "packet {n} left {} ms late",
+            sent.late_ns as f64 / 1e6
+        );
         assert!(!session.interface_away(), "one leg away is not the session");
         if (from..from + failing).contains(&n) {
             worst_during = worst_during.max(sent.late_ns);
-            if n > from {
-                assert!(session.leg_away(leg), "packet {n}: leg {leg} away");
-            }
         } else if n < from {
             worst_before = worst_before.max(sent.late_ns);
+        } else if n == from + failing {
+            announced_at_back = session.announced() - announced;
         }
         assert!(
             !session.leg_away(1 - leg),
@@ -295,18 +324,44 @@ fn send_with_one_leg_failing(
         );
         n += 1;
     }
-    (worst_before, worst_during)
+    Run {
+        worst_before,
+        worst_during,
+        elapsed_ns: last - first,
+        announced_at_back,
+    }
 }
 
 /// Checks that `heard` is `count` packets of consecutive sequence numbers
-/// but for a gap of `gap` packets after the first `before`.
+/// but for a gap of `gap` packets after the first `before`, each RTP
+/// timestamp 48 frames on per sequence number: the media clock regular
+/// across the other leg's failure.
 fn check_heard(heard: &[(Vec<u8>, SocketAddr)], count: usize, before: usize, gap: u16, leg: &str) {
     assert_eq!(heard.len(), count, "leg {leg} heard {}", heard.len());
+    let timestamp = |p: &[u8]| u32::from_be_bytes([p[4], p[5], p[6], p[7]]);
     for (n, pair) in heard.windows(2).enumerate() {
         let step = sequence(&pair[1].0).wrapping_sub(sequence(&pair[0].0));
         let expected = if n + 1 == before { gap + 1 } else { 1 };
         assert_eq!(step, expected, "leg {leg}, after packet {n}");
+        assert_eq!(
+            timestamp(&pair[1].0).wrapping_sub(timestamp(&pair[0].0)),
+            48 * u32::from(step),
+            "leg {leg}, after packet {n}"
+        );
     }
+}
+
+/// The announcements of the stream named `name` heard from `from`.
+fn announcements_from(heard: &[(Vec<u8>, SocketAddr)], name: &str, from: Ipv4Addr) -> usize {
+    heard
+        .iter()
+        .filter(|(packet, source)| {
+            source.ip() == std::net::IpAddr::V4(from)
+                && SapPacket::parse(packet).is_ok_and(|sap| {
+                    !sap.deletion && sap.payload.contains(&format!("s={name}\r\n"))
+                })
+        })
+        .count()
 }
 
 #[test]
@@ -323,25 +378,44 @@ fn one_leg_failing_never_stops_the_other_and_is_counted_on_its_own_leg() {
                 Ipv4Addr::new(239, 69, 253, 8),
             )
         };
+        let name = format!("leg {failing_leg} failing");
         let Some(capture_a) = Capture::start(group_a, 5004, LEG_A) else {
             return;
         };
         let Some(capture_b) = Capture::start(group_b, 5004, leg_b()) else {
             return;
         };
+        let Some(sap_capture) = Capture::start(sap::MULTICAST, sap::PORT, LEG_A) else {
+            return;
+        };
         let mut session = SendSession::open(
             LEG_A,
-            two_legs("one leg failing", group_a, group_b),
+            two_legs(&name, group_a, group_b),
             None,
             free_running(),
         )
         .expect("a two-leg session opens on loopback");
-        let (before, during) = send_with_one_leg_failing(&mut session, failing_leg, 300, 100, 100);
+        let run = send_with_one_leg_failing(
+            &mut session,
+            failing_leg,
+            300,
+            100,
+            100,
+            |session, leg, n| session.fail_next_sends_on_leg_for_tests(leg, n),
+        );
         eprintln!(
             "leg {failing_leg} failing: worst lateness of the other leg's packets {:.3} ms before, \
-             {:.3} ms during",
-            before as f64 / 1e6,
-            during as f64 / 1e6
+             {:.3} ms during; 300 packets in {:.1} ms",
+            run.worst_before as f64 / 1e6,
+            run.worst_during as f64 / 1e6,
+            run.elapsed_ns as f64 / 1e6
+        );
+        // 299 packet times from the first to the last, within the
+        // tolerance a packet is allowed.
+        assert!(
+            (run.elapsed_ns - 299_000_000).abs() < LATE_TOLERANCE_NS,
+            "300 packets took {} ms",
+            run.elapsed_ns as f64 / 1e6
         );
         let other = 1 - failing_leg;
         assert_eq!(session.sent(), 300, "every packet left on a leg");
@@ -353,11 +427,122 @@ fn one_leg_failing_never_stops_the_other_and_is_counted_on_its_own_leg() {
         assert_eq!(session.leg_away_packets(failing_leg), 100);
         assert!(!session.leg_away(failing_leg), "back once its sends work");
         assert!(!session.interface_away());
+        // Back, the stream is announced again at once, on both legs.
+        assert_eq!(run.announced_at_back, 1, "announced again when back");
 
         let (a, b) = (capture_a.finish(), capture_b.finish());
         let (good, bad) = if failing_leg == 1 { (&a, &b) } else { (&b, &a) };
         check_heard(good, 300, 300, 0, "that kept sending");
         check_heard(bad, 200, 100, 100, "that failed");
+        let saps = sap_capture.finish();
+        let failed_from = if failing_leg == 1 { leg_b() } else { LEG_A };
+        if leg_b() != LEG_A {
+            // The first announcement, then the one when back.
+            assert_eq!(announcements_from(&saps, &name, failed_from), 2);
+        } else {
+            assert_eq!(announcements_from(&saps, &name, LEG_A), 4);
+        }
+    }
+}
+
+/// The system's code for a full send queue on a non-blocking socket, and
+/// for no buffer space.
+#[cfg(unix)]
+const FULL_AND_NO_BUFFERS: [(i32, &str); 2] =
+    [(libc::EAGAIN, "EAGAIN"), (libc::ENOBUFS, "ENOBUFS")];
+#[cfg(windows)]
+const FULL_AND_NO_BUFFERS: [(i32, &str); 2] = [(10035, "WSAEWOULDBLOCK"), (10055, "WSAENOBUFS")];
+
+#[test]
+fn a_full_queue_or_no_buffers_on_one_leg_is_counted_there_and_never_retried() {
+    for (n, (code, what)) in FULL_AND_NO_BUFFERS.into_iter().enumerate() {
+        let (group_a, group_b) = (
+            Ipv4Addr::new(239, 69, 253, 11 + 2 * n as u8),
+            Ipv4Addr::new(239, 69, 253, 12 + 2 * n as u8),
+        );
+        let Some(capture_a) = Capture::start(group_a, 5004, LEG_A) else {
+            return;
+        };
+        let Some(capture_b) = Capture::start(group_b, 5004, leg_b()) else {
+            return;
+        };
+        let mut session = SendSession::open(
+            LEG_A,
+            two_legs(&format!("leg refused {what}"), group_a, group_b),
+            None,
+            free_running(),
+        )
+        .expect("a two-leg session opens on loopback");
+        // A retry, were there one, would come within the run.
+        session.set_reopen_time_scale_for_test(1000);
+        let announced = session.announced();
+        let run = send_with_one_leg_failing(&mut session, 1, 300, 100, 100, |session, leg, n| {
+            session.refuse_next_sends_on_leg_for_tests(leg, n, code)
+        });
+        eprintln!(
+            "{what} on leg 1: worst lateness of leg 0's packets {:.3} ms before, {:.3} ms during",
+            run.worst_before as f64 / 1e6,
+            run.worst_during as f64 / 1e6
+        );
+        assert_eq!(
+            (session.leg_sent(0), session.leg_failed(0)),
+            (300, 0),
+            "{what}"
+        );
+        assert_eq!(
+            (session.leg_sent(1), session.leg_failed(1)),
+            (200, 100),
+            "{what}"
+        );
+        // Not the interface: never away, never reopened, nothing announced
+        // again.
+        assert_eq!(session.leg_away_packets(1), 0, "{what}");
+        assert_eq!(session.leg_reopen_attempts(1), 0, "{what}");
+        assert_eq!(session.away_times(), 0, "{what}");
+        assert_eq!(run.announced_at_back, 0, "{what}");
+        assert!(session.announced() - announced <= 1, "{what}");
+        let (a, b) = (capture_a.finish(), capture_b.finish());
+        check_heard(&a, 300, 300, 0, "0");
+        check_heard(&b, 200, 100, 100, "1");
+    }
+}
+
+/// The design's check of the copies over a longer run: 10,000 packets
+/// (10 s), every one byte-identical on both legs. Run in CI with the
+/// ignored loopback tests.
+#[test]
+#[ignore = "10 s of sending on loopback; pass --ignored"]
+fn ten_thousand_packets_are_byte_identical_on_both_legs() {
+    let (group_a, group_b) = (
+        Ipv4Addr::new(239, 69, 253, 15),
+        Ipv4Addr::new(239, 69, 253, 16),
+    );
+    let Some(capture_a) = Capture::start(group_a, 5004, LEG_A) else {
+        return;
+    };
+    let Some(capture_b) = Capture::start(group_b, 5004, leg_b()) else {
+        return;
+    };
+    let mut session = SendSession::open(
+        LEG_A,
+        two_legs("ten thousand identical", group_a, group_b),
+        None,
+        free_running(),
+    )
+    .expect("a two-leg session opens on loopback");
+    let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
+    while session.sent() < 10_000 {
+        assert!(!session.send_next(&mut tone).failed);
+    }
+    let (a, b) = (capture_a.finish(), capture_b.finish());
+    assert_eq!((a.len(), b.len()), (10_000, 10_000));
+    let first = sequence(&a[0].0);
+    for (n, (packet_a, packet_b)) in a.iter().zip(&b).enumerate() {
+        assert_eq!(
+            packet_a.0, packet_b.0,
+            "packet {n} differs between the legs"
+        );
+        assert_eq!(sequence(&packet_a.0), first.wrapping_add(n as u16));
     }
 }
 
@@ -386,16 +571,18 @@ fn a_secondary_leg_alike_in_source_and_destination_is_refused() {
         "{error}"
     );
 
-    // Another port on the same group and address is a different leg.
+    // Another port on the same group and address is not another leg:
+    // ST 2110-10 clause 8.5 tells copies apart by address, not port.
     let mut config = SendConfig::new("two legs two ports", 2);
     config.destination = Some(group);
     let mut secondary = SecondaryLeg::new(LEG_A);
     secondary.destination = Some(group);
     secondary.port = Some(5006);
     config.secondary = Some(secondary);
-    let session = SendSession::open(LEG_A, config, None, free_running()).expect("opens");
-    let legs = session.duplicates().unwrap().streams();
-    assert_eq!((legs[0].port, legs[1].port), (5004, 5006));
+    assert!(matches!(
+        SendSession::open(LEG_A, config, None, free_running()),
+        Err(SendError::Legs(DupError::SameDestinationAndSource { .. }))
+    ));
 
     // A secondary destination that is not multicast is refused as the
     // first's would be.

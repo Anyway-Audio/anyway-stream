@@ -809,8 +809,12 @@ header and payload):
 
 ```
 target/release/paradiso send --interface ADDR_A --secondary-interface ADDR_B
-target/release/paradiso send --interface ADDR_A --secondary-dest GROUP_B   # two groups from one interface
+target/release/paradiso send --interface ADDR_A --secondary-dest GROUP_B   # two groups from one interface: for testing
 ```
+
+The second form sends both copies out of one interface, onto one network:
+it protects against nothing but a lost packet there, and is meant for
+testing a receiver.
 
 Each packet is built once, and the same bytes go out on the first leg and
 then, right after, on the second. The stream is announced as one
@@ -824,7 +828,11 @@ source address and destination are refused (ST 2110-10 clause 8.5).
 When one leg's sends fail, or its interface goes away, that leg alone is
 held, counted and opened again; the other sends on, not held up by it. In a two-leg send both legs' sockets are non-blocking, so a leg
 whose send queue is full drops that packet (counted as failed on that leg)
-rather than hold up the other. The status line ends with each leg's
+rather than hold up the other. A leg whose interface is gone has its
+sockets opened again on the sending thread, after both legs' sends of a
+packet, at most at the existing back-off (at once, then 1, 2, 4 s, up to
+every 30 s): the next packet can leave late by the time the reopening
+takes, but the stream's timing does not move, as with one leg. The status line ends with each leg's
 packets sent and failed. In the library: `SendConfig::secondary` and the
 `SendSession::leg_*` counts.
 
@@ -834,10 +842,12 @@ Limits, plainly:
   comparing the two legs' copies byte for byte. No hardware has been
   tried, on one network or two, and no other maker's ST 2022-7 receiver:
   it implements ST 2022-7 and is tested Paradiso to Paradiso only.
-- PTP runs on one interface, the first leg's (`--interface`). Both legs
-  name its grandmaster. If that network fails, the stream goes on from the
-  last clock model on the second leg, free-running at this machine's
-  crystal's error until PTP returns.
+- PTP runs on one interface, the first leg's (`--interface`); there is no
+  `--ptp-interface` to choose another. Both legs name its grandmaster. If
+  that network fails, the stream goes on from the last clock model on the
+  second leg, free-running at this machine's crystal's error until PTP
+  returns (tested on loopback with the master stopped and the first leg's
+  sends failing).
 - Receiving both legs and merging them is not built yet; a receiver that
   reads only the first section of the description takes the first leg.
 - `paradiso card` and the sound-card bridges send on one leg only.

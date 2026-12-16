@@ -249,7 +249,8 @@ enum Command {
         secondary_interface: Option<Ipv4Addr>,
         /// The second leg's multicast group (default: 239.69.x.y from its
         /// address). Without --secondary-interface the second leg is sent
-        /// from --interface, and then needs a group (or port) of its own
+        /// from --interface, and then needs a group of its own (another
+        /// port is not enough: ST 2110-10 clause 8.5)
         #[arg(long, value_name = "GROUP")]
         secondary_dest: Option<Ipv4Addr>,
         /// The second leg's port (default: --port)

@@ -75,8 +75,9 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   The group word `DUP` is matched in any ASCII case, and (RFC 5888
   clause 6) a description with a section that has no `a=mid` is not
   grouped. At most 16 DUP groups and 16 legs in all are read; the result
-  then ends with `DupError::TooMany`. Legs to one group and port need a
-  source filter each that tells them apart. `paradiso`'s two-leg send
+  then ends with `DupError::TooMany`. Legs to one group need a source
+  filter each that tells them apart, whatever their ports (ST 2110-10
+  clause 8.5 separates duplicates by address). `paradiso`'s two-leg send
   uses them.
 - `paradiso`: streams can be sent at 44.1, 48, 88.2, 96, 176.4 and 192 kHz,
   as L16 or L24, at AES67's packet times (125, 250, 333 µs, 1 and 4 ms):
