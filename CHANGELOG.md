@@ -9,6 +9,21 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Fixes
 
+- Bounded work per packet on the receiving thread. A packet whose
+  timestamp is far ahead of the stream no longer makes the receive ring
+  clear the frames it skips: each slot now records which frame it holds
+  (a 64-bit frame count, 8 bytes per frame slot instead of 1), so skipped
+  slots read as silence with nothing written. One packet now costs at
+  most its own frames × (channels + 1) stores to the ring, whatever its
+  timestamp (tested: a one-frame jump of a ring's length on 64 channels
+  made 2,129,985 stores before, at most 65 now). The list of sources a
+  session takes packets from is kept sorted and looked up by binary
+  search, and holds at most `MAX_SOURCES` (64, new): a longer one is
+  refused at start, and when read again is not followed and is counted
+  (`ReceiveSession::refused_source_lists`, new). Descriptions read again
+  wait for the receiving thread in a queue of 4; one more is dropped,
+  taken at its next repeat, and counted
+  (`ReceiveSession::dropped_descriptions`, new).
 - A stream whose description says `a=mediaclk:sender` (its media clock
   is the sender's own, not derived from the reference clock: ST 2110-10
   clause 8.3) was played by PTP at offset 0, which no such stream's

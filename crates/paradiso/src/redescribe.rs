@@ -12,7 +12,7 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -114,6 +114,35 @@ fn offer_sources(
     to.try_send((from, sources)).is_ok()
 }
 
+/// Descriptions read again that may wait for the session to take them.
+/// The session takes them every pass of its receive loop (at most 50 ms
+/// apart); one read while this many wait is dropped and counted (see
+/// [`DescriptionWatch::dropped`]), so a flood of announcements costs the
+/// receive thread at most this many a pass.
+pub(crate) const FOUND_QUEUE: usize = 4;
+
+/// What became of a description offered to the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Given {
+    Taken,
+    /// [`FOUND_QUEUE`] were waiting: dropped, and counted.
+    Dropped,
+    /// The session is gone.
+    Gone,
+}
+
+/// Offers a description read again to the session without waiting.
+fn give_found(to: &mpsc::SyncSender<Described>, dropped: &AtomicU64, found: Described) -> Given {
+    match to.try_send(found) {
+        Ok(()) => Given::Taken,
+        Err(mpsc::TrySendError::Full(_)) => {
+            dropped.fetch_add(1, Ordering::Relaxed);
+            Given::Dropped
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => Given::Gone,
+    }
+}
+
 /// The sources the include filter in the description `text` allows for
 /// the group of `stream`, if it has one.
 fn include_sources_in(text: &str, stream: &StreamInfo) -> Option<Vec<Ipv4Addr>> {
@@ -192,6 +221,8 @@ pub(crate) struct DescriptionWatch {
     asked: Option<Sender<()>>,
     wanted: Arc<AtomicBool>,
     found: Receiver<Described>,
+    /// Descriptions dropped because [`FOUND_QUEUE`] were waiting.
+    dropped: Arc<AtomicU64>,
     /// The sources an include filter allows, from the descriptions read
     /// (see [`DescriptionWatch::take_sources`]).
     sources: Receiver<Offered>,
@@ -211,14 +242,16 @@ impl DescriptionWatch {
         source: &DescriptionSource,
         stream: &StreamInfo,
     ) -> io::Result<DescriptionWatch> {
-        let (give, found) = mpsc::channel();
+        let (give, found) = mpsc::sync_channel(FOUND_QUEUE);
         let (give_sources, sources) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let wanted = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicU64::new(0));
         let mut watch = DescriptionWatch {
             asked: None,
             wanted: wanted.clone(),
             found,
+            dropped: dropped.clone(),
             sources,
             stop: stop.clone(),
             thread: None,
@@ -278,9 +311,12 @@ impl DescriptionWatch {
                                 }
                                 if news || asked {
                                     let kind = media_clock_in(&text, &described);
-                                    last = Some(text);
-                                    if give.send((Some(from), described, kind)).is_err() {
-                                        return;
+                                    match give_found(&give, &dropped, (Some(from), described, kind))
+                                    {
+                                        Given::Taken => last = Some(text),
+                                        // Still news at its next repeat.
+                                        Given::Dropped => {}
+                                        Given::Gone => return,
                                     }
                                 }
                             }
@@ -324,7 +360,8 @@ impl DescriptionWatch {
                                         Ok(found)
                                     });
                                 if stop.load(Ordering::Relaxed)
-                                    || give.send((None, described, kind)).is_err()
+                                    || give_found(&give, &dropped, (None, described, kind))
+                                        == Given::Gone
                                 {
                                     return;
                                 }
@@ -359,6 +396,13 @@ impl DescriptionWatch {
     /// Never waits.
     pub(crate) fn take_sources(&self) -> Option<(Option<IpAddr>, Vec<Ipv4Addr>)> {
         self.sources.try_recv().ok()
+    }
+
+    /// Descriptions read again and dropped because [`FOUND_QUEUE`] were
+    /// waiting to be taken, since the watch started: a counter shared with
+    /// its thread.
+    pub(crate) fn dropped(&self) -> Arc<AtomicU64> {
+        self.dropped.clone()
     }
 
     /// A description read since the last call, if one was (or why reading
@@ -489,6 +533,22 @@ mod tests {
             None,
             vec![Ipv4Addr::new(198, 51, 100, 2)]
         ));
+    }
+
+    #[test]
+    fn descriptions_waiting_for_the_session_are_bounded_and_the_rest_counted() {
+        let (to, taken) = mpsc::sync_channel(FOUND_QUEUE);
+        let dropped = AtomicU64::new(0);
+        let found = |n: u16| -> Described { (None, Ok(stream("S", n)), MediaClockKind::Unstated) };
+        for n in 0..1000u16 {
+            let given = give_found(&to, &dropped, found(n));
+            assert_eq!(given == Given::Taken, (n as usize) < FOUND_QUEUE, "{n}");
+        }
+        assert_eq!(dropped.load(Ordering::Relaxed), 1000 - FOUND_QUEUE as u64);
+        assert_eq!(taken.try_iter().count(), FOUND_QUEUE);
+        assert_eq!(give_found(&to, &dropped, found(1)), Given::Taken);
+        drop(taken);
+        assert_eq!(give_found(&to, &dropped, found(2)), Given::Gone);
     }
 
     #[test]

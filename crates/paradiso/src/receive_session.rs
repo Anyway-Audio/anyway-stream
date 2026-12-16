@@ -396,6 +396,26 @@ fn restarts_between(before: &ReceiveCounts, after: &ReceiveCounts) -> Vec<Restar
     kinds
 }
 
+/// The most sources a session takes packets from. A description that
+/// names more is refused: at start ([`ReceiveSession::start_with`]), and
+/// when read again (counted in [`ReceiveSession::refused_source_lists`]).
+/// The group is joined for at most 8 of them in any case (more, and it is
+/// joined for any source); this bounds the list each packet's source is
+/// looked up in.
+pub const MAX_SOURCES: usize = 64;
+
+/// `sources` as a session keeps them: sorted, each once, so that a
+/// packet's source is found by a binary search; `None` for more than
+/// [`MAX_SOURCES`].
+fn source_list(mut sources: Vec<Ipv4Addr>) -> Option<Vec<Ipv4Addr>> {
+    if sources.len() > MAX_SOURCES {
+        return None;
+    }
+    sources.sort_unstable();
+    sources.dedup();
+    Some(sources)
+}
+
 /// Acts on the sources a description read again names: leaves the old
 /// ones and joins for the new, and says so. Only when the announcement
 /// passes the test every announcement of the stream does
@@ -413,6 +433,7 @@ fn follow_sources(
     allowed: &mut Vec<Ipv4Addr>,
     warning: &Mutex<Option<String>>,
     events: &Mutex<EventLog>,
+    refused: &AtomicU64,
     from: Option<IpAddr>,
     sources: Vec<Ipv4Addr>,
 ) -> bool {
@@ -421,12 +442,11 @@ fn follow_sources(
             return false;
         }
     }
-    let sorted = |list: &[Ipv4Addr]| {
-        let mut list = list.to_vec();
-        list.sort();
-        list
+    let Some(sources) = source_list(sources) else {
+        refused.fetch_add(1, Ordering::Relaxed);
+        return false;
     };
-    if sorted(&sources) == sorted(allowed) {
+    if sources == *allowed {
         return false;
     }
     let result = membership.change_sources(socket, &sources);
@@ -479,6 +499,10 @@ pub struct ReceiveSession {
     last_packet: Arc<AtomicI64>,
     /// Packets left out for their source (see [`ReceiveSession::start_from`]).
     foreign: Arc<AtomicU64>,
+    /// See [`ReceiveSession::dropped_descriptions`].
+    dropped_descriptions: Arc<AtomicU64>,
+    /// See [`ReceiveSession::refused_source_lists`].
+    refused_sources: Arc<AtomicU64>,
     /// See [`ReceiveSession::source_warning`].
     source_warning: Arc<Mutex<Option<String>>>,
     /// Whether the receiving thread got real-time scheduling: unknown
@@ -658,6 +682,13 @@ impl ReceiveSession {
             media_clock,
             sources,
         } = description;
+        let count = sources.len();
+        let Some(sources) = source_list(sources) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("the description names {count} sources; at most {MAX_SOURCES} are taken"),
+            ));
+        };
         let check = SourceCheck {
             join: !sources.is_empty(),
             allowed: sources,
@@ -917,7 +948,12 @@ impl ReceiveSession {
                 watch,
             )
         };
+        let dropped_descriptions = watch
+            .as_ref()
+            .map_or_else(|| Arc::new(AtomicU64::new(0)), |w| w.dropped());
+        let refused_sources = Arc::new(AtomicU64::new(0));
         let thread = {
+            let refused_sources = refused_sources.clone();
             let foreign = foreign.clone();
             let source_warning = source_warning.clone();
             let mut allowed = allowed;
@@ -1067,6 +1103,7 @@ impl ReceiveSession {
                                     &mut allowed,
                                     &source_warning,
                                     &events,
+                                    &refused_sources,
                                     from,
                                     sources,
                                 );
@@ -1146,9 +1183,9 @@ impl ReceiveSession {
                             // Left out for its source (see `start_from`).
                             Ok((_, addressing))
                                 if !allowed.is_empty()
-                                    && addressing
-                                        .source
-                                        .is_none_or(|source| !allowed.contains(source.ip())) =>
+                                    && addressing.source.is_none_or(|source| {
+                                        allowed.binary_search(source.ip()).is_err()
+                                    }) =>
                             {
                                 foreign.fetch_add(1, Ordering::Relaxed);
                                 continue;
@@ -1275,6 +1312,8 @@ impl ReceiveSession {
             failure,
             last_packet,
             foreign,
+            dropped_descriptions,
+            refused_sources,
             source_warning,
             realtime,
             thread: Some(thread),
@@ -1427,6 +1466,21 @@ impl ReceiveSession {
     /// any other way.
     pub fn foreign_packets(&self) -> u64 {
         self.foreign.load(Ordering::Relaxed)
+    }
+
+    /// Descriptions read again (SAP or RTSP) that were dropped unread
+    /// because the receiving thread had not yet taken the few before them
+    /// (it takes them at most 50 ms apart). An announcement dropped so is
+    /// taken at its next repeat. Rises only under a flood of changed
+    /// announcements, or when the receiving thread is held up.
+    pub fn dropped_descriptions(&self) -> u64 {
+        self.dropped_descriptions.load(Ordering::Relaxed)
+    }
+
+    /// Descriptions read again whose source filter named more than
+    /// [`MAX_SOURCES`] sources: not followed, the sources in use kept.
+    pub fn refused_source_lists(&self) -> u64 {
+        self.refused_sources.load(Ordering::Relaxed)
     }
 
     /// Why the group was not joined for the sources the description names
@@ -1760,6 +1814,7 @@ mod tests {
         let mut allowed = vec![real];
         let warning = Mutex::new(None);
         let events = Mutex::new(EventLog::default());
+        let refused = AtomicU64::new(0);
         let mut anchoring = Reanchoring::new(&wide_stream(2), SourceKind::Sap, 48);
         let mut told = Vec::new();
         let mut follow = |anchoring: &Reanchoring,
@@ -1773,6 +1828,7 @@ mod tests {
                 allowed,
                 &warning,
                 &events,
+                &refused,
                 from,
                 sources,
             )
@@ -1832,6 +1888,26 @@ mod tests {
             2,
             "one event for each change"
         );
+        // A list longer than a session keeps: refused, counted, the
+        // sources in use kept.
+        let many: Vec<_> = (0..=MAX_SOURCES as u32).map(Ipv4Addr::from).collect();
+        assert!(!follow(&anchoring, &mut allowed, None, many));
+        assert_eq!(refused.load(Ordering::Relaxed), 1);
+        assert_eq!(allowed, [real, moved]);
+    }
+
+    #[test]
+    fn a_source_list_is_kept_sorted_once_each_and_bounded() {
+        let (a, b) = (Ipv4Addr::new(192, 0, 2, 9), Ipv4Addr::new(192, 0, 2, 1));
+        assert_eq!(source_list(vec![a, b, a]), Some(vec![b, a]));
+        let most: Vec<_> = (0..MAX_SOURCES as u32).map(Ipv4Addr::from).collect();
+        assert_eq!(
+            source_list(most.clone()).map(|l| l.len()),
+            Some(MAX_SOURCES)
+        );
+        let mut more = most;
+        more.push(a);
+        assert_eq!(source_list(more), None);
     }
 
     #[test]

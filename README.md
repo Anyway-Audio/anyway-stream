@@ -1049,7 +1049,10 @@ from other senders, and packets from other addresses are dropped on arrival
 as well. Where the system refuses the join, or more than 8 sources are
 named, the group is joined for any source, as for a stream without a
 filter, and `ReceiveSession::source_warning` (printed by `paradiso
-receive`) says so. A filter in exclude mode, or one naming a source by host
+receive`) says so. More than 64 sources (`MAX_SOURCES`) are not taken:
+such a description is refused at start, and one read again is not
+followed (counted in `ReceiveSession::refused_source_lists`). A filter in
+exclude mode, or one naming a source by host
 name, is not acted on: the group is joined for any source and nothing is
 dropped on arrival. `paradiso receive` takes the filter from a description
 file or one fetched over RTSP, not from a stream found by name. A
