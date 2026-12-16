@@ -28,6 +28,26 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   with that reason said, and plays again if a readable description from
   the sender follows; it ends only if the stream stops or the
   description stays protected for 120 s.
+- Hardening: RAVENNA descriptions are fetched 16 at a time, each attempt
+  kept to 2 s in all across at most 2 addresses, the session due longest
+  first; a session heard again unchanged keeps its place and its tries.
+  A session found is described within 18 rounds of 2 s (about 37 s) with
+  all 256 multicast DNS sessions unanswering, 66 rounds with a DNS
+  server's 1024. Before, one attempt took 2 s per address, up to 8
+  addresses, one session at a time.
+- Hardening: a description found over multicast DNS is fetched only from
+  an address on a subnet of the interface browsed or a link-local one,
+  never from loopback (unless loopback is browsed), unspecified,
+  multicast or broadcast addresses, nor port 0; through a DNS server,
+  from any address but those. A device reachable only off its link is
+  received with `--rtsp`.
+- Hardening: `ravenna::ask_over_tcp`'s timeout now bounds the whole
+  exchange, not each read.
+- Hardening: reading an RTSP response looks at each byte a bounded number
+  of times however it arrives, and a body longer than the 64 KiB limit
+  is refused as soon as the head says so; `ravenna::Browser` looks
+  sessions and hosts up by name through indexes, so a message costs
+  about its records plus the sessions held, not their product.
 
 ### Changes
 

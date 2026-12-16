@@ -40,6 +40,8 @@ allocator), and is stated per message in `paradiso-dns`'s README for DNS.
 | SDP packet time | 1 frame to 1 s | 1 ms taken instead | a frame count is added to 32-bit values |
 | Received channels | `receive_session::MAX_CHANNELS` = 256 | receive refused | the ring is rate x channels |
 | RTSP description | 64 KiB, 2 to 3 s for the whole exchange | fetch fails | a description is a few KiB |
+| RAVENNA description fetches | 16 at once; 2 s an attempt across at most 2 addresses; 5 tries, 1 to 8 s apart; at most 1024 waiting | the others wait their turn, the one due longest first | a session found is described within 18 rounds of 2 s with 256 sessions held (multicast DNS), 66 with 1024 (DNS server), however many never answer |
+| DNS answer over TCP | 2 s for the whole exchange | answer dropped | a DNS server answers in milliseconds |
 | SAP sessions | `discovery::MAX_SESSIONS` = 1024 | new one dropped and counted; held ones still refresh | far more than a LAN announces |
 | SAP description bytes | `discovery::MAX_DIRECTORY_BYTES` = 4 MiB | new one dropped and counted; a new version of a held session that does not fit is dropped and counted, and the old version removed (`Event::Removed`) | 1024 real descriptions take under 2 MiB; datagram-sized ones would take 80 MiB |
 | SAP session lifetime | `discovery::EXPIRY_NS` = 300 s unheard | removed | announcements repeat about every 30 s |
@@ -117,6 +119,13 @@ known:
 - A host can fill the SAP directory (1024 sessions or 4 MiB) with
   sessions of forged origins for 300 s; a real session first announced
   meanwhile is not listed. The count of dropped sessions shows it.
+- A host can list RAVENNA sessions whose descriptions never come. A
+  real session is still described within the bound above (about 37 s
+  over multicast DNS), and a fetch goes only to an address on the link
+  the listing was heard on (a subnet of the interface, or link-local),
+  never to loopback, unspecified, multicast or broadcast addresses or
+  port 0. A forged listing can still make this host send one
+  fixed-format RTSP DESCRIBE to another host and port on that link.
 - A clock first heard during a flood of Announces from new identities is
   pushed out before its second Announce, so it cannot qualify until the
   flood stops.
