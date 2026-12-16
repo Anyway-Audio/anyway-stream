@@ -151,7 +151,8 @@ Stop with Ctrl-C.
 
 PTP is the network's clock; AES67 needs everyone on the same one. Normally
 a device on the network is the clock and Paradiso only follows it. With
-`--no-serve`, Paradiso only ever follows: it never offers time.
+`--no-serve`, Paradiso only ever follows: it never offers time, which makes
+it a slave-only ordinary clock in IEEE 1588's terms (2019, 9.2.2.1).
 
 Leave `--no-serve` off when no other PTP clock is on the network. Then
 Paradiso serves time as a clock of last resort (the lowest priority, 255),
