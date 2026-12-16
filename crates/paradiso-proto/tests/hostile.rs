@@ -25,11 +25,13 @@ struct Counting;
 thread_local! {
     static LIVE: Cell<usize> = const { Cell::new(0) };
     static PEAK: Cell<usize> = const { Cell::new(0) };
+    static TOTAL: Cell<usize> = const { Cell::new(0) };
 }
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let _ = LIVE.try_with(|live| {
+            let _ = TOTAL.try_with(|total| total.set(total.get() + layout.size()));
             live.set(live.get() + layout.size());
             let _ = PEAK.try_with(|peak| peak.set(peak.get().max(live.get())));
         });
@@ -53,6 +55,16 @@ fn peak_of<T>(f: impl FnOnce() -> T) -> usize {
     let peak = PEAK.with(Cell::get) - base;
     drop(result);
     peak
+}
+
+/// The bytes `f` asks for in all, whether or not it holds them at once:
+/// a measure of the work it does (each copy of a string counts).
+fn total_of<T>(f: impl FnOnce() -> T) -> usize {
+    let base = TOTAL.with(Cell::get);
+    let result = f();
+    let total = TOTAL.with(Cell::get) - base;
+    drop(result);
+    total
 }
 
 /// What reading `len` bytes may set aside: every reader here makes at
@@ -273,8 +285,8 @@ fn read_groups(sdp: &Sdp) {
         assert!(group.mids.iter().all(|m| m.len() <= sdp::MAX_MID_LEN));
     }
     for d in sdp.duplicates().into_iter().flatten() {
-        assert!(d.streams.len() >= 2 && d.streams.len() <= sdp::MAX_MEDIA);
-        assert_eq!(d.mids.len(), d.streams.len());
+        assert!(d.streams().len() >= 2 && d.streams().len() <= sdp::MAX_MEDIA);
+        assert_eq!(d.mids().len(), d.streams().len());
         // What was read is written, and reads back the same.
         let text = d.to_sdp();
         assert_eq!(Sdp::parse(&text).unwrap().duplicates(), [Ok(d)], "{text}");
@@ -650,4 +662,40 @@ fn rtsp_content_lengths_past_what_a_length_holds() {
         Err(RtspError::Malformed)
     );
     assert_eq!(Response::parse(b""), Ok(None));
+}
+
+#[test]
+fn many_valid_groups_over_sixteen_sections_hold_and_do_little() {
+    // A short line per group, each naming two sections that decode, the
+    // sections stating nothing of their own (so each stream is read from
+    // the session's lines), and the longest name.
+    let sections: String = (0..sdp::MAX_MEDIA)
+        .map(|i| {
+            format!(
+                "m=audio {} RTP/AVP 97\na=rtpmap:97 L24/48000/2\nc=IN IP4 239.69.{i}.1/32\na=mid:m{i}\n",
+                5004 + i
+            )
+        })
+        .collect();
+    let session_lines: String = (0..200).map(|i| format!("a=x-pad{i}:1\n")).collect();
+    for groups in [5, 100, 3000] {
+        let lines: String = (0..groups)
+            .map(|i| format!("a=group:DUP m{} m{}\n", i % 16, (i + 1) % 16))
+            .collect();
+        let text = format!(
+            "v=0\no=- 1 1 IN IP4 192.0.2.1\ns={}\n{session_lines}{lines}{sections}",
+            "n".repeat(sdp::MAX_NAME_LEN)
+        );
+        let sdp = Sdp::parse(&text).unwrap();
+        let (mut count, mut peak, mut total) = (0, 0, 0);
+        peak = peak.max(peak_of(|| {
+            total = total_of(|| count = sdp.duplicates().len());
+        }));
+        assert!(count <= sdp::MAX_MEDIA + 1, "{groups} groups gave {count}");
+        assert!(peak <= allowed(text.len()), "{groups}: held {peak}");
+        // Work: what it asks of the allocator in all is bounded too, and
+        // does not grow with the number of groups.
+        assert!(total <= allowed(text.len()), "{groups}: asked for {total}");
+        read_groups(&sdp);
+    }
 }

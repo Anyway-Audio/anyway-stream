@@ -83,7 +83,8 @@ reports go through the issue forms; security reports privately (see
 
 Not yet released (`paradiso-proto`, additions only): `sdp::Group`,
 `Sdp::groups`, `Media::mid`, `sdp::Duplicates` (`Sdp::duplicates`,
-`write_sdp`, `to_sdp`, `follow_grandmaster`), `sdp::DupError`,
+`new`, `mids`, `streams`, `into_parts`, `write_sdp`, `to_sdp`,
+`follow_grandmaster`), `sdp::DupError`,
 `sdp::DupField` and `sdp::MAX_MID_LEN` read and write a description that
 duplicates a stream over two or more paths with `a=group:DUP`
 (ST 2110-10 clause 8.5). Existing items, and the text the existing writer
