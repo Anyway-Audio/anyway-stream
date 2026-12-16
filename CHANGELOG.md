@@ -9,6 +9,10 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Changes
 
+- DSCP marking (AES67: AF41 for the stream, EF for PTP) that the system
+  refuses is no longer swallowed: `SendSession::dscp_warning` and
+  `PtpService::dscp_warning` say so, and the command line prints it once.
+  Sending goes on unmarked, as before.
 - `paradiso` send: a stream is no longer sent to the multicast control
   blocks 224.0.0.0/24 and 224.0.1.0/24 (ST 2110-10 clause 6.5): opening a
   send session with such a destination is refused, with an error that says
