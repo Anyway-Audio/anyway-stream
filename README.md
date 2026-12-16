@@ -1141,8 +1141,9 @@ What Paradiso bounds:
   capped at 64 MiB; every table the network fills is bounded.
 - Names from the network are escaped before they are printed.
 - A master that announces but sends no Sync is dropped and barred.
-- PTP is heard only from the interface it runs on and its subnet (where
-  the system says which); a master's Syncs are held to its rate and mode
+- PTP is heard only from the interface it runs on (Linux and macOS; not
+  checked on Windows), and with `--ptp-on-link-only` only from that
+  interface's subnets or link-local addresses; a master's Syncs are held to its rate and mode
   and kept out of the fit when far from it; a path delay is bounded, and
   a large change of it is said and relocked on; a grandmaster change is
   taken at most once in 10 s; Delay_Reqs are answered at a bounded rate.

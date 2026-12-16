@@ -41,8 +41,10 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 ### Changes
 
 - `paradiso`: PTP bounds (stated in `docs/robustness.md`). Heard only
-  from the service's interface and its subnet, with `IP_MULTICAST_ALL`
-  off on Linux (`ClockStatus::off_link_discarded`). Syncs of the master
+  from the service's interface (Linux and macOS), with `IP_MULTICAST_ALL`
+  off on Linux; with the new `PtpConfig::on_link_only` (the command's
+  `--ptp-on-link-only`, off by default) only from the interface's subnets
+  or link-local addresses (`ClockStatus::off_link_discarded`). Syncs of the master
   followed are held to twice its stated rate and to its mode (one-step or
   two-step) and interval, a change taken after 1 s and 8 alone and
   measured afresh (`syncs_refused`); while locked, one far from the fit

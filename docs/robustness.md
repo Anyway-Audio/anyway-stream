@@ -61,7 +61,7 @@ allocator), and is stated per message in `paradiso-dns`'s README for DNS.
 | PTP path delay change | the lock bound (1 ms by default) from the delay the lock stands on | lock withdrawn, `PtpEvent::PathDelayChanged`, relocked | the time given never moves by it unannounced |
 | PTP grandmaster changes of one master | taken when named in 2 Announces in a row, at most once in 10 s | waits | each is a new session version of every stream sent |
 | PTP Delay_Reqs answered when serving | 128 a second and 32 at once per requester; 1024 a second and 256 at once in all; 64 requesters' rates kept | unanswered, counted (`delay_reqs_refused`) | ST 2059-2's fastest Delay_Req rate is 128 a second |
-| PTP arrivals | the service's interface (by index, Linux and macOS) and its subnet | not heard, counted (`off_link_discarded`) | PTP's messages here stay on their link |
+| PTP arrivals | the service's interface, by index (Linux and macOS; Windows does not say, and there it is not checked), with `IP_MULTICAST_ALL` off on Linux; with `PtpConfig::on_link_only` (`--ptp-on-link-only`, off by default) also a source on a subnet of the interface's addresses as they are now, or link-local | not heard, counted (`off_link_discarded`) | off by default because AES67 lets a master be routed from another subnet, and a device on a link-local address beside a host with a DHCP one is common |
 | RTP sequence numbers remembered | 1024 | overwritten | duplicate or late |
 | Bench control line | 4096 bytes, 96 fields, 400-byte texts | line refused | stated in `wire.rs` |
 
@@ -153,8 +153,11 @@ known:
   message still moves the time given, by up to the outlier bound (more
   if it replaces the master's Syncs eight in a row) (and
   the path delay up to the lock bound before the lock is withdrawn and
-  said). Messages from another interface or from off the subnet are not
-  heard (where the system says which).
+  said). Messages that came in on another interface are not heard (Linux
+  and macOS; Windows does not say which interface, so there they are).
+  By default a host on the same link but another subnet, or one routing
+  PTP onto the link, is heard; `--ptp-on-link-only` stops those (not a
+  host that takes an address on the link's subnet or a link-local one).
 
 ## Changing master: make before break
 

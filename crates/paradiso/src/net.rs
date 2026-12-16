@@ -1425,6 +1425,20 @@ pub(crate) fn interface_index_and_netmask(address: Ipv4Addr) -> Option<(u32, Ipv
         })
 }
 
+/// The IPv4 addresses the interface with the system's index `index` holds
+/// now, each with its netmask; none when the system does not list them.
+pub(crate) fn interface_addresses(index: u32) -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|interface| interface.index == Some(index))
+        .filter_map(|interface| match interface.addr {
+            if_addrs::IfAddr::V4(v4) => Some((v4.ip, v4.netmask)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// As [`recv_addressed`], and the index of the interface the datagram
 /// came in on, where the system says (`IP_PKTINFO`'s `ipi_ifindex` on
 /// Linux and macOS, once [`enable_destination_address`] is agreed to).

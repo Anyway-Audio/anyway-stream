@@ -764,8 +764,9 @@ pub struct ClockStatus {
     /// it. Counted by `PtpService`; 0 from an [`OrdinaryClock`] itself.
     pub stale_discarded: u64,
     /// Messages a `PtpService` did not hear because they came in on
-    /// another interface than its own, or from an address off that
-    /// interface's subnet (where the system says which). Counted by
+    /// another interface than its own (where the system says which), or,
+    /// with `PtpConfig::on_link_only`, from an address off that
+    /// interface's subnets and not link-local. Counted by
     /// `PtpService`; 0 from an [`OrdinaryClock`] itself.
     pub off_link_discarded: u64,
     /// Masters this clock stopped following because they announced but

@@ -200,6 +200,14 @@ pub struct PtpConfig {
     /// to start ([`PtpService::start_with`]). Give its default domain
     /// with [`PtpProfile::default_domain`].
     pub profile: PtpProfile,
+    /// Hear PTP only from addresses on a subnet of the interface's own
+    /// addresses (as they are now, read again each second) or link-local
+    /// ones. Off by default: AES67 lets a master be routed from another
+    /// subnet, and a device that fell back to a link-local address beside
+    /// a host with a DHCP one is common. Whether on or off, only what came
+    /// in on the service's interface is heard (where the system says;
+    /// Windows does not).
+    pub on_link_only: bool,
 }
 
 impl PtpConfig {
@@ -212,6 +220,7 @@ impl PtpConfig {
             own_time: None,
             ptp_minor_version: 0,
             profile: PtpProfile::Aes67Media,
+            on_link_only: false,
         }
     }
 
@@ -244,6 +253,8 @@ struct Plan {
     own_time: ClockModel,
     /// The link's kind as read at start.
     link: LinkKind,
+    /// [`PtpConfig::on_link_only`].
+    on_link_only: bool,
 }
 
 /// The system clock's time now, on the PTP timescale, as a model.
@@ -270,6 +281,7 @@ impl Plan {
             // If this becomes grandmaster with nothing to carry on from, it
             // serves the system clock's idea of the time.
             own_time: system_time(),
+            on_link_only: false,
         }
     }
 
@@ -299,6 +311,7 @@ impl Plan {
             refused: refused.filter(|why| *why != NotServing::FollowOnly),
             link,
             own_time: config.own_time.unwrap_or_else(system_time),
+            on_link_only: config.on_link_only,
         }
     }
 }
@@ -683,32 +696,51 @@ fn identity_for(
     (PortIdentity { clock, port: 1 }, stands_in)
 }
 
-/// Where the reply to `message` must go when not to the group: the sender
-/// of a Delay_Req that was sent to this machine's own address (a hybrid
-/// follower, which asks by unicast and expects its answer so). A request
-/// sent to the group, or one whose destination the system did not say, is
-/// answered to the group, as before.
-/// What a PTP message must have come by to be heard: the interface the
-/// service runs on (by the system's index), and from an address on that
-/// interface's subnet. Either is left unchecked when the system does not
-/// say it (no index for the interface or the arrival, no netmask, no
-/// source address).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// What a PTP message must have come by to be heard. Always: the
+/// interface the service runs on, by the system's index (Linux and macOS
+/// say it; Windows does not, and there it is not checked). With
+/// `on_link_only` ([`PtpConfig::on_link_only`]), also: from an address on
+/// one of the subnets of the addresses that interface holds now (read
+/// again at most once a second), or a link-local one (169.254/16), as a
+/// device with no DHCP server takes. Each check is skipped where the
+/// system does not say what it needs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Arrivals {
     index: Option<u32>,
-    subnet: Option<(Ipv4Addr, Ipv4Addr)>,
+    on_link_only: bool,
+    /// The interface's addresses and netmasks, and when last read.
+    subnets: Vec<(Ipv4Addr, Ipv4Addr)>,
+    read_at_ns: Option<i64>,
 }
 
 impl Arrivals {
     /// For the service on `interface`.
-    fn on(interface: Ipv4Addr) -> Self {
-        match net::interface_index_and_netmask(interface) {
-            Some((index, mask)) => Arrivals {
-                index: Some(index),
-                subnet: Some((interface, mask)),
-            },
-            None => Arrivals::default(),
+    fn on(interface: Ipv4Addr, on_link_only: bool) -> Self {
+        let index = net::interface_index_and_netmask(interface).map(|(index, _)| index);
+        let mut arrivals = Arrivals {
+            index,
+            on_link_only,
+            subnets: Vec::new(),
+            read_at_ns: None,
+        };
+        arrivals.refresh(local_now_ns());
+        arrivals
+    }
+
+    /// Reads the interface's addresses again if on-link checking is on
+    /// and they were last read over a second ago.
+    fn refresh(&mut self, now_ns: i64) {
+        let (true, Some(index)) = (self.on_link_only, self.index) else {
+            return;
+        };
+        if self
+            .read_at_ns
+            .is_some_and(|at| now_ns.saturating_sub(at) < 1_000_000_000)
+        {
+            return;
         }
+        self.subnets = net::interface_addresses(index);
+        self.read_at_ns = Some(now_ns);
     }
 
     /// Whether a message that came in on interface `on`, as `addressing`
@@ -718,10 +750,14 @@ impl Arrivals {
             (Some(index), Some(on)) => index == on,
             _ => true,
         };
-        let on_link = match (self.subnet, addressing.source) {
-            (Some((address, mask)), Some(source)) => {
-                let mask = u32::from(mask);
-                u32::from(address) & mask == u32::from(*source.ip()) & mask
+        let on_link = match addressing.source {
+            Some(source) if self.on_link_only && !self.subnets.is_empty() => {
+                let source = *source.ip();
+                source.is_link_local()
+                    || self.subnets.iter().any(|&(address, mask)| {
+                        let mask = u32::from(mask);
+                        u32::from(address) & mask == u32::from(source) & mask
+                    })
             }
             _ => true,
         };
@@ -729,6 +765,11 @@ impl Arrivals {
     }
 }
 
+/// Where the reply to `message` must go when not to the group: the sender
+/// of a Delay_Req that was sent to this machine's own address (a hybrid
+/// follower, which asks by unicast and expects its answer so). A request
+/// sent to the group, or one whose destination the system did not say, is
+/// answered to the group, as before.
 fn reply_to(message: &[u8], addressing: net::Addressing) -> Option<Ipv4Addr> {
     let delay_req = message
         .first()
@@ -1010,7 +1051,7 @@ impl PtpService {
             // option).
             net::set_multicast_all(socket, false);
         }
-        let arrivals = Arrivals::on(interface);
+        let arrivals = Arrivals::on(interface, plan.on_link_only);
         // Only event messages are timed, but stamping both costs nothing.
         let kernel_timestamps = net::enable_rx_timestamps(&event);
         net::enable_rx_timestamps(&general);
@@ -1035,7 +1076,7 @@ impl PtpService {
             "ptp-event",
             Port::Event,
             event,
-            arrivals,
+            arrivals.clone(),
             &clock,
             &sockets,
             &stop,
@@ -1345,7 +1386,7 @@ fn spawn_receiver(
     name: &str,
     port: Port,
     socket: UdpSocket,
-    arrivals: Arrivals,
+    mut arrivals: Arrivals,
     clock: &Arc<Shared>,
     sockets: &Arc<Sockets>,
     stop: &Arc<AtomicBool>,
@@ -1361,6 +1402,7 @@ fn spawn_receiver(
                 // After a sleep, what was queued before it is old: Syncs
                 // and Delay_Resps that would feed the new fit.
                 clock.drain_if_asked(port, &socket);
+                arrivals.refresh(local_now_ns());
                 match net::recv_addressed_on(&socket, &mut buf) {
                     Ok((_, addressing, on)) if !arrivals.admit(addressing, on) => {
                         clock.off_link.fetch_add(1, Ordering::Relaxed);
@@ -1392,33 +1434,58 @@ mod tests {
     use crate::ordinary_clock::PtpEvent;
 
     #[test]
-    fn only_what_came_in_on_the_interface_from_its_subnet_is_heard() {
-        let here = Arrivals {
-            index: Some(3),
-            subnet: Some((Ipv4Addr::new(192, 0, 2, 3), Ipv4Addr::new(255, 255, 255, 0))),
-        };
+    fn by_default_only_the_interface_is_checked_and_on_link_only_is_opt_in() {
         let from = |a, b, c, d| net::Addressing {
             source: Some(SocketAddrV4::new(Ipv4Addr::new(a, b, c, d), 319)),
             destination: Some(Ipv4Addr::new(224, 0, 1, 129)),
         };
-        // On the interface, from its subnet.
+        // The default: the arriving interface only. A device that fell
+        // back to a link-local address beside a host with a DHCP one, or a
+        // master routed from another subnet, is heard.
+        let here = Arrivals {
+            index: Some(3),
+            on_link_only: false,
+            subnets: vec![(Ipv4Addr::new(192, 0, 2, 3), Ipv4Addr::new(255, 255, 255, 0))],
+            read_at_ns: Some(0),
+        };
         assert!(here.admit(from(192, 0, 2, 9), Some(3)));
-        // On another interface.
+        assert!(here.admit(from(169, 254, 10, 20), Some(3)));
+        assert!(here.admit(from(198, 51, 100, 9), Some(3)));
         assert!(!here.admit(from(192, 0, 2, 9), Some(4)));
-        // From off the subnet (routed in).
-        assert!(!here.admit(from(198, 51, 100, 9), Some(3)));
-        assert!(!here.admit(from(203, 0, 113, 1), Some(3)));
         // What the system does not say is not held against it.
         assert!(here.admit(from(192, 0, 2, 9), None));
         assert!(here.admit(net::Addressing::default(), Some(3)));
         assert!(Arrivals::default().admit(from(203, 0, 113, 1), Some(9)));
-        // Loopback, as the tests run: its index and 127/8.
+
+        // Opted in: any subnet of the interface's addresses, and
+        // link-local; nothing else.
+        let strict = Arrivals {
+            on_link_only: true,
+            subnets: vec![
+                (Ipv4Addr::new(192, 0, 2, 3), Ipv4Addr::new(255, 255, 255, 0)),
+                (
+                    Ipv4Addr::new(198, 51, 100, 1),
+                    Ipv4Addr::new(255, 255, 255, 128),
+                ),
+            ],
+            ..here.clone()
+        };
+        assert!(strict.admit(from(192, 0, 2, 9), Some(3)));
+        assert!(strict.admit(from(198, 51, 100, 9), Some(3)));
+        assert!(strict.admit(from(169, 254, 10, 20), Some(3)));
+        assert!(!strict.admit(from(198, 51, 100, 200), Some(3)));
+        assert!(!strict.admit(from(203, 0, 113, 1), Some(3)));
+
+        // Loopback, as the tests run: its index, and 127/8 when opted in.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let loopback = Arrivals::on(Ipv4Addr::LOCALHOST);
+            let loopback = Arrivals::on(Ipv4Addr::LOCALHOST, true);
             assert!(loopback.index.is_some());
             assert!(loopback.admit(from(127, 0, 0, 1), loopback.index));
             assert!(!loopback.admit(from(192, 0, 2, 9), loopback.index));
+            assert!(
+                Arrivals::on(Ipv4Addr::LOCALHOST, false).admit(from(192, 0, 2, 9), loopback.index)
+            );
         }
     }
 

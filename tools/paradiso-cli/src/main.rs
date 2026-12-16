@@ -64,6 +64,8 @@ static NO_SERVE: AtomicBool = AtomicBool::new(false);
 static PTP_MINOR_VERSION: AtomicU8 = AtomicU8::new(0);
 /// Set from `--ptp-profile st2059-2` once, before any PTP service starts.
 static PTP_PROFILE_ST2059_2: AtomicBool = AtomicBool::new(false);
+/// Set from `--ptp-on-link-only` once, before any PTP service starts.
+static PTP_ON_LINK_ONLY: AtomicBool = AtomicBool::new(false);
 
 /// The PTP profiles `--ptp-profile` takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -127,6 +129,12 @@ struct Cli {
     /// st2059-2 this machine only follows: --grandmaster is refused
     #[arg(long, global = true, value_enum, default_value_t = ProfileArg::Aes67)]
     ptp_profile: ProfileArg,
+    /// Hear PTP only from addresses on the subnets of the interface's own
+    /// addresses, or link-local ones (for `ptp`, `receive` and `send`).
+    /// Off by default: a master routed from another subnet is heard. PTP
+    /// that came in on another interface is never heard
+    #[arg(long, global = true)]
+    ptp_on_link_only: bool,
     /// This machine's PTP clock identity, as eight hex bytes
     /// (02-00-00-FF-FE-00-00-01). By default it comes from the network
     /// card when --grandmaster is given, so it is the same on every run
@@ -407,6 +415,7 @@ fn run(cli: Cli) -> Result<()> {
     NO_SERVE.store(cli.no_serve, Ordering::Relaxed);
     PTP_MINOR_VERSION.store(cli.ptp_minor_version, Ordering::Relaxed);
     PTP_PROFILE_ST2059_2.store(profile == PtpProfile::St2059_2, Ordering::Relaxed);
+    PTP_ON_LINK_ONLY.store(cli.ptp_on_link_only, Ordering::Relaxed);
     let lookup = match (cli.dns_domain, cli.dns_server) {
         (Some(domain), server) => {
             let server = match server {
@@ -671,6 +680,7 @@ fn ptp_config_with_profile(
 ) -> PtpConfig {
     let mut config = ptp_config(options, no_serve || profile.follow_only(), minor_version);
     config.profile = profile;
+    config.on_link_only = PTP_ON_LINK_ONLY.load(Ordering::Relaxed);
     config
 }
 
@@ -2900,6 +2910,17 @@ mod tests {
             ptp_config(options, false, 0).serve,
             Serve::Prefer { priority1: 100 }
         );
+    }
+
+    #[test]
+    fn ptp_on_link_only_is_off_unless_asked() {
+        let parsed = |args: &[&str]| {
+            Cli::try_parse_from([&["paradiso"], args].concat()).map(|cli| cli.ptp_on_link_only)
+        };
+        assert!(!parsed(&["ptp"]).unwrap());
+        assert!(parsed(&["ptp", "--ptp-on-link-only"]).unwrap());
+        assert!(parsed(&["--ptp-on-link-only", "receive", "x"]).unwrap());
+        assert!(!PtpConfig::follow(0).on_link_only);
     }
 
     #[test]

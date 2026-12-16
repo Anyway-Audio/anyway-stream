@@ -173,9 +173,11 @@ measure: Syncs beyond twice the rate the master states, or in another
 mode (one-step, two-step) or interval than its own until such a change
 has lasted 1 s (`syncs_refused`; the master is then measured afresh);
 Syncs far from the fit while locked (`sync_outliers`); messages that came
-in on another interface, or from off its subnet (`off_link_discarded`).
-A climbing count with a master behaving normally means another host is
-sending PTP into the domain.
+in on another interface, or, with `--ptp-on-link-only`, from off its
+subnets (`off_link_discarded`). A climbing count with a master behaving
+normally means another host is sending PTP into the domain. If a master
+you expect is not heard with `--ptp-on-link-only`, it is on another
+subnet: leave the flag off.
 
 **The stream names another clock.** At the start of a `receive`:
 
