@@ -277,7 +277,7 @@ fn every_packet_time_at(rate: u32, first_group: u8) {
             let frames = send_session::frames_for_packet_time(rate, packet_us).unwrap() as usize;
             let most = (1440 / (frames * encoding.bytes_per_sample())).min(8) as u16;
             let mut counts = vec![1, 2, most];
-            counts.retain(|&c| c <= most);
+            counts.retain(|c| (1..=most).contains(c));
             counts.dedup();
             for channels in counts {
                 let mode = Mode {
@@ -315,6 +315,27 @@ fn streams_at_96_khz_are_sent_and_received_exact() {
         return;
     }
     every_packet_time_at(96_000, 80);
+}
+
+/// The doubles of 44.1 and 48 kHz, and 192 kHz: not in AES67 or ST
+/// 2110-30, sent by the same counting (each packet time's frames scaled
+/// with the rate), as far as 1,440 bytes allows (4 ms does not fit one
+/// channel at 176.4 or 192 kHz).
+#[test]
+fn streams_at_88_2_khz_are_sent_and_received_exact() {
+    if interface().is_none() {
+        return;
+    }
+    every_packet_time_at(88_200, 120);
+}
+
+#[test]
+fn streams_at_176_4_and_192_khz_are_sent_and_received_exact() {
+    if interface().is_none() {
+        return;
+    }
+    every_packet_time_at(176_400, 160);
+    every_packet_time_at(192_000, 200);
 }
 
 /// AES67 7.2.1 and Annex G.2.2: "1 millisecond" at 44.1 kHz is 48 frames
@@ -369,6 +390,14 @@ fn formats_that_are_not_sent_are_refused_with_a_reason() {
         text.contains("1728 bytes") && text.contains("1440"),
         "{text}"
     );
+    // 4 ms at 192 kHz: one channel of L16 is 1,536 bytes.
+    let text = refused(&|c| {
+        c.sample_rate = 192_000;
+        c.encoding = Encoding::L16;
+        c.frames_per_packet = 768;
+        c.channels = 1;
+    });
+    assert!(text.contains("1536 bytes"), "{text}");
     for channels in [0, 9] {
         assert_eq!(
             refused(&|c| c.channels = channels),
@@ -412,6 +441,7 @@ fn level_c_and_cx_streams_of_up_to_64_and_32_channels_are_exact() {
 
 /// The CPU time this thread has used, in nanoseconds.
 #[cfg(unix)]
+#[allow(clippy::unnecessary_cast)] // the fields are narrower on some systems
 fn thread_cpu_ns() -> i64 {
     let mut now = libc::timespec {
         tv_sec: 0,
