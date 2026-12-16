@@ -50,7 +50,8 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   of the path difference and that window of the new stream; a second
   fault while settling extends it: a loss by its length, a stray of the
   new stream ahead of it by its lead less the ring. The merger never
-  goes back to the old stream. The first leg to deliver opens the stream; the wiring stage is to filter each leg by
+  goes back to the old stream. Known limit: a stray on one leg during a
+  burst loss on the other costs up to 10 ms (or 8 packet times). The first leg to deliver opens the stream; the wiring stage is to filter each leg by
   the stream's description, since a leg on the wrong group whose packets
   come first is followed. The first copy of a
   packet to arrive is the one handed on: a later copy with other bytes is

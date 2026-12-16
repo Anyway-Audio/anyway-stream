@@ -100,6 +100,15 @@
 //! drops the true stream's packets that follow as too late, up to the 50
 //! after which it starts again: the same as one leg, but said here.
 //!
+//! A known limit, two faults at once in steady state: a stray on one leg
+//! during a burst loss on the other (longer than the delivering time) is
+//! followed, and the merger does not go back for the delivering time
+//! after it (10 ms, or 8 packet times if longer): the other leg's packets
+//! in that time are lost, where that leg alone would play them, and so
+//! are its late packets not past the newest handed on before the stray
+//! (as when that leg stalled rather than lost them). After it, every
+//! packet is handed on again.
+//!
 //! The wiring stage must filter each leg before the merger, by what the
 //! stream's description says (source address, a source-specific join, the
 //! SSRC where given): a leg joined to the wrong group, or hearing another
@@ -3085,6 +3094,36 @@ mod tests {
         assert_eq!(new_out, 40);
     }
 
+    /// Steady state, two faults at once (the known limit): one leg loses
+    /// a burst longer than the delivering time, and the other leg,
+    /// otherwise silent, brings one stray under the stream's SSRC with
+    /// other numbers. The stray is followed (no leg delivers), and the
+    /// merger then keeps the stream from going back for the delivering
+    /// time (10 ms here): the first leg's packets within it are held, and
+    /// every packet after it is handed on again.
+    #[test]
+    fn a_lone_stray_during_a_burst_loss_costs_at_most_the_delivering_time() {
+        let frames = 48;
+        let s = stream(0x10, 1, 0, frames, 60);
+        let stray = stream(0x10, 20_000, 400_000, frames, 1);
+        let mut m = Merger::new(config(ReceiverClass::A, false, frames));
+        for (i, p) in s[..20].iter().enumerate() {
+            assert_eq!(m.offer(1, p, i as i64 * MS), Offer::First);
+        }
+        // Packets 20 to 34 lost on leg 1; the stray on leg 0 at 33 ms.
+        assert_eq!(m.offer(0, &stray[0], 33 * MS), Offer::First);
+        for (i, p) in s.iter().enumerate().skip(35) {
+            let o = m.offer(1, p, i as i64 * MS);
+            let within = i as i64 * MS - 33 * MS <= DOWN_FLOOR_NS;
+            let want = if within {
+                Offer::HeldBack
+            } else {
+                Offer::First
+            };
+            assert_eq!(o, want, "packet {i}");
+        }
+    }
+
     /// One leg alone: the sender restarts with the same SSRC, then goes
     /// back to the stream it had (as a sender switching between two
     /// sources would). The restart is followed at its first packet, as a
@@ -3374,6 +3413,10 @@ mod tests {
         nfaults: usize,
         /// When the new stream was first handed on.
         new_at: Option<i64>,
+        /// Without a restart: a stray followed while the other leg was
+        /// silent past the window; that leg, when, and the newest packet
+        /// handed on before it.
+        quiet_stray: Option<(usize, i64, i64)>,
         /// A copy met the one handed on with other bytes.
         differed: bool,
         stopped: bool,
@@ -3396,6 +3439,7 @@ mod tests {
                 faults: [(0, 0); X_FAULTS],
                 nfaults: 0,
                 new_at: None,
+                quiet_stray: None,
                 differed: false,
                 stopped: false,
             }
@@ -3471,6 +3515,12 @@ mod tests {
                 // the new one was followed.
                 if s == Sid::Old && self.new_at.is_some_and(|t| at - t <= X_WINDOW) {
                     return Err(format!("back to the old stream: {}", what()));
+                }
+                let quiet = self.logged[1 - leg] == 0
+                    || at - self.log[1 - leg][self.logged[1 - leg] - 1].2 > X_WINDOW;
+                if !self.w.restart && elsewhere && (lie || s == Sid::Stray) && quiet {
+                    let newest = self.top[Sid::Old as usize].map_or(-1, |(t, _)| t);
+                    self.quiet_stray.get_or_insert((1 - leg, at, newest));
                 }
                 // Never twice.
                 if done {
@@ -3553,6 +3603,9 @@ mod tests {
             let outage = (from < to).then_some((from * XP, to * XP + XP / 2));
             let mut end = restart + settle;
             let mut faulted = false;
+            if !self.w.restart {
+                return (end, false);
+            }
             for (s, e) in self.faults[..self.nfaults].iter().copied().chain(outage) {
                 if s <= restart + settle && e >= restart {
                     end = end.max(e + settle);
@@ -3574,7 +3627,11 @@ mod tests {
         /// or within the window after it was followed, or, with a second
         /// fault, offered between the restart and that end. Never twice
         /// and never back to the old stream within the window, without
-        /// exemption; and without a restart, no exemption at all.
+        /// exemption. Without a restart, one exemption, the known limit:
+        /// a stray followed on one leg while the other had been silent
+        /// past the window costs that other leg's packets offered within
+        /// the window after it, and its late packets (stalled, not past
+        /// the newest packet handed on before the stray).
         fn principle(&self) -> Result<(), String> {
             // A receiver takes only what it was given: if every true packet
             // offered was handed on, there is nothing to ask it.
@@ -3592,6 +3649,15 @@ mod tests {
                     let taken = matches!(r.push(&self.w.packet(id, lie), at, None), Ok(Some(_)));
                     let Id::Stream(x) = id else { continue };
                     if !taken || lie || self.out[x as usize] {
+                        continue;
+                    }
+                    // The known limit: a stray followed while this leg
+                    // was silent past the window costs its packets for
+                    // the window after it, and its late packets not past
+                    // the stream's newest then; then the strict rule.
+                    if self.quiet_stray.is_some_and(|(l, t, newest)| {
+                        l == leg && at >= t && (at - t <= X_WINDOW || x <= newest)
+                    }) {
                         continue;
                     }
                     // The restart bound: a packet of the new stream sent
