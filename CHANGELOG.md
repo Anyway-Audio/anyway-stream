@@ -24,6 +24,9 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   instead of holding until the next announcement. Packets that return
   following the old offset drop it. While the stream plays a changed
   description is still ignored.
+- Beta 1's known issue "one packet may be counted reordered when a stream
+  returns" was a true count, not a fault: a packet that arrived behind
+  the one before it on the wire.
 
 ## `paradiso` 0.1.0-beta.1 and the crates released with it (2026-12-16)
 

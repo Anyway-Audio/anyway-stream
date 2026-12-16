@@ -1407,8 +1407,10 @@ impl Reanchoring {
             }),
         ) = (acting, self.stopped(now_ns), &comparison)
         {
+            let kept = self.stopped_pending.map(|(kept, _)| kept);
             self.stopped_pending = offset.map(|(_, to)| (to, now_ns));
-            if let Some((from, to)) = *offset {
+            // Said once for each offset kept, however often repeated.
+            if let Some((from, to)) = offset.filter(|(_, to)| kept != Some(*to)) {
                 events.push(ReceiveEvent::DescriptionKeptWhileStopped { from, to });
             }
             return actions;
@@ -2487,5 +2489,68 @@ mod tests {
         described(&mut r, 8_000, sap(1000), &mut events);
         let actions = run(&mut r, 10_000, 2_000, impossible, 0, &mut events);
         assert_eq!(actions, [Action::Hold(1000), Action::Request]);
+    }
+
+    /// Repeated announcements while stopped are said once; a stop of only
+    /// a second arms the slot, and the stream's own packets returning on
+    /// the old offset drop it: no re-anchor, no hold.
+    #[test]
+    fn a_short_stop_arms_the_slot_and_the_stream_returning_on_the_old_offset_drops_it() {
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        let mut events = Vec::new();
+        run(&mut r, 0, 2_000, Some(53), 0, &mut events);
+        let new = 1000u32.wrapping_sub(HALF_DAY as u32);
+        // 1 s after the last packet: stopped.
+        for at in [3_000, 3_100, 3_200] {
+            assert!(described(&mut r, at, sap(new), &mut events).is_empty());
+        }
+        assert_eq!(
+            events,
+            [ReceiveEvent::DescriptionKeptWhileStopped {
+                from: 1000,
+                to: new
+            }],
+            "said once"
+        );
+        let actions = run(&mut r, 3_300, 3_000, Some(53), 0, &mut events);
+        assert!(actions.is_empty(), "{actions:?}");
+        assert!(!r.holding());
+        assert_eq!(r.offset(), 1000);
+        assert_eq!(r.stopped_pending, None);
+    }
+
+    /// One packet back that follows the kept offset is enough to take it
+    /// (the one-packet rule: the stream was stopped, nothing plays to be
+    /// moved). If the packets after it follow the old offset after all,
+    /// the watch finds them impossible at the new one: held, and the
+    /// description asked for, as for any verdict (read at the new offset,
+    /// their timestamps are half a day off and read as silence meanwhile).
+    #[test]
+    fn one_packet_takes_the_kept_offset_and_disagreeing_packets_after_it_hold() {
+        let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+        let mut events = Vec::new();
+        run(&mut r, 0, 2_000, Some(53), 0, &mut events);
+        let new = 1000u32.wrapping_sub(HALF_DAY as u32);
+        described(&mut r, 7_000, sap(new), &mut events);
+        let actions = run(
+            &mut r,
+            10_000,
+            1,
+            Some(HALF_DAY.wrapping_add(53)),
+            0,
+            &mut events,
+        );
+        assert_eq!(actions, [Action::Reanchor(new)]);
+        // Genuine packets on the old offset, as read at the new one.
+        let actions = run(
+            &mut r,
+            10_001,
+            3_000,
+            Some(53i32.wrapping_sub(HALF_DAY)),
+            0,
+            &mut events,
+        );
+        assert_eq!(actions, [Action::Hold(new), Action::Request]);
+        assert!(r.holding());
     }
 }
