@@ -5,14 +5,14 @@ Each release has an issue that records the commands run and their output.
 
 ## The crates and their version lines
 
-| Crate | Where | Version line | On crates.io (after 0.1.0-alpha.5) |
+| Crate | Where | Version line | On crates.io (after 0.1.0-beta.1) |
 |---|---|---|---|
-| `paradiso-dns` | `crates/paradiso-dns` | its own (`version` in its Cargo.toml): released only when it changes, because Paradiso and Primo Mobile both pin it | 0.1.0-alpha.3 |
-| `paradiso-proto` | `crates/paradiso-proto` | its own: held at the last published version until it changes | 0.1.0-alpha.4 |
+| `paradiso-dns` | `crates/paradiso-dns` | its own (`version` in its Cargo.toml): released only when it changes, because Paradiso and Primo Mobile both pin it | 0.1.0-beta.1 |
+| `paradiso-proto` | `crates/paradiso-proto` | its own: held at the last published version until it changes | 0.1.0-beta.1 |
 | `paradiso` | `crates/paradiso` | the workspace's (`[workspace.package] version`) | 0.1.0-beta.1 |
 | `paradiso-audio` | `crates/paradiso-audio` | the workspace's | 0.1.0-beta.1 |
 | `paradiso-card-layout` | `macos-driver/layout` | its own (macos-driver/ is a workspace of its own) | 0.1.0-alpha.4 |
-| `paradiso-card` | `macos-driver/card` | its own, kept equal to the workspace's when it is released (the sound cards stay alpha on their own track, so it went to 0.1.0-alpha.5 while the workspace went to 0.1.0-beta.1) | 0.1.0-beta.1 |
+| `paradiso-card` | `macos-driver/card` | its own, kept equal to the workspace's when it is released (the sound cards stay alpha on their own track, so it went to 0.1.0-alpha.5 while the workspace went to 0.1.0-beta.1) | 0.1.0-alpha.5 |
 | `paradiso-card-bridge` | `crates/paradiso-card-bridge` | the workspace's | 0.1.0-beta.1 (the sound cards stay alpha whatever this number says) |
 | `paradiso-cli` (the `paradiso` command) | `tools/paradiso-cli` | the workspace's | 0.1.0-beta.1 |
 
