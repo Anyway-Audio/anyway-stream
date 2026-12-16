@@ -16,6 +16,9 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   flag, default and exit code); `docs/RELEASING.md` has the release order,
   the branch and tag rules, the hardware checks and a list of steps still
   to confirm.
+### Added
+
+- `fuzz/`: a `cargo fuzz` target for each parser of network input (RTP, SDP, SAP, PTP, RTSP, DNS), with a seed corpus and a CI job that runs each for 60 s. No crate's API changed.
 
 ### Fixes
 

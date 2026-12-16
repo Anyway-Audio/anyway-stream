@@ -1,0 +1,49 @@
+# Fuzz targets
+
+[cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) (libFuzzer) targets
+for every parser of network input. A workspace of its own, not published;
+it uses only the public API of `paradiso-proto` and `paradiso-dns`, which
+hold every parser (nothing in `paradiso` parses bytes from a socket
+except by calling them).
+
+## Run
+
+```sh
+rustup toolchain install nightly --profile minimal
+cargo install cargo-fuzz --locked
+cd fuzz
+cargo +nightly fuzz build                       # every target
+cargo +nightly fuzz run sdp -- -max_total_time=60
+```
+
+`cargo fuzz run` adds what it finds to `corpus/<target>/`; to keep the
+checked-in seeds as they are, name a scratch directory first:
+`cargo +nightly fuzz run sdp /some/scratch/sdp corpus/sdp`. Nothing here
+touches the network: inputs are bytes in memory. CI runs each target for
+60 s (job "Fuzz targets").
+
+## Targets
+
+Each must never panic, overflow or allocate without bound. Where the crate
+has a writer, a successful parse is also written and parsed again, and
+the two values must be equal.
+
+| Target | Entry point | Round trip |
+| --- | --- | --- |
+| `rtp` | `rtp::RtpPacket::parse` | header `write` |
+| `sdp` | `sdp::Sdp::parse`, then `streams`, `left_out`, `groups`, `duplicates`, `include_sources` | each `StreamInfo::to_sdp` |
+| `sap` | `sap::SapPacket::parse` | `sap::write` (IPv4 origins) |
+| `ptp` | `ptp::parse` | `ptp::write` (not `Message::Other`) |
+| `rtsp` | `rtsp::Response::parse` | none (no writer) |
+| `dns_wire` | `dns::Message::parse_counting_skipped` (paradiso-dns `wire`) | `Message::write` |
+| `dns_message` | `paradiso_dns::Message::parse` | `Message::write` |
+
+## Seeds
+
+`corpus/<target>/` holds the repository's own unit-test examples
+(documentation addresses and made-up clock identities, as in the tests):
+the Dante, RAVENNA and DUP descriptions of `paradiso-proto`'s SDP tests
+and `tests/hostile.rs`, the RTSP responses of `rtsp.rs`'s tests, and the
+DNS-SD answer and EDNS query of `wire.rs`'s tests. Binary seeds are
+written by the crates' own writers. No capture of a real network is
+used. To make them again: `cargo +nightly run --example make_seeds -- corpus`.
