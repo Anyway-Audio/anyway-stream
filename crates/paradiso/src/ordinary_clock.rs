@@ -763,6 +763,11 @@ pub struct ClockStatus {
     /// queued on its sockets from before it, and any that arrived with
     /// it. Counted by `PtpService`; 0 from an [`OrdinaryClock`] itself.
     pub stale_discarded: u64,
+    /// Messages a `PtpService` did not hear because they came in on
+    /// another interface than its own, or from an address off that
+    /// interface's subnet (where the system says which). Counted by
+    /// `PtpService`; 0 from an [`OrdinaryClock`] itself.
+    pub off_link_discarded: u64,
     /// Masters this clock stopped following because they announced but
     /// their Syncs did not come ([`PtpEvent::NoSync`]); starts at 0.
     pub no_sync: u64,
@@ -1574,6 +1579,7 @@ impl OrdinaryClock {
             sync_outliers: self.follower.sync_outliers(),
             delay_resps_refused: self.follower.delay_resps_refused(),
             delay_reqs_refused: self.delay_reqs.refused,
+            off_link_discarded: 0,
             not_serving: if self.clash {
                 Some(NotServing::IdentityClash)
             } else if !self.config.master_capable {

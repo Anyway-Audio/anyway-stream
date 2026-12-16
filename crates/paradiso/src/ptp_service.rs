@@ -382,6 +382,9 @@ struct Shared {
     drain: [AtomicBool; 2],
     /// Messages discarded so: [`ClockStatus::stale_discarded`].
     discarded: AtomicU64,
+    /// Messages not heard as from another interface or subnet
+    /// ([`ClockStatus::off_link_discarded`]).
+    off_link: AtomicU64,
 }
 
 /// Messages a receiving thread discards, at most, when it drains its
@@ -538,6 +541,7 @@ impl Shared {
             acked: AtomicU64::new(acked),
             drain: [AtomicBool::new(false), AtomicBool::new(false)],
             discarded: AtomicU64::new(0),
+            off_link: AtomicU64::new(0),
         }
     }
 
@@ -684,6 +688,47 @@ fn identity_for(
 /// follower, which asks by unicast and expects its answer so). A request
 /// sent to the group, or one whose destination the system did not say, is
 /// answered to the group, as before.
+/// What a PTP message must have come by to be heard: the interface the
+/// service runs on (by the system's index), and from an address on that
+/// interface's subnet. Either is left unchecked when the system does not
+/// say it (no index for the interface or the arrival, no netmask, no
+/// source address).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Arrivals {
+    index: Option<u32>,
+    subnet: Option<(Ipv4Addr, Ipv4Addr)>,
+}
+
+impl Arrivals {
+    /// For the service on `interface`.
+    fn on(interface: Ipv4Addr) -> Self {
+        match net::interface_index_and_netmask(interface) {
+            Some((index, mask)) => Arrivals {
+                index: Some(index),
+                subnet: Some((interface, mask)),
+            },
+            None => Arrivals::default(),
+        }
+    }
+
+    /// Whether a message that came in on interface `on`, as `addressing`
+    /// says, is heard.
+    fn admit(&self, addressing: net::Addressing, on: Option<u32>) -> bool {
+        let same_interface = match (self.index, on) {
+            (Some(index), Some(on)) => index == on,
+            _ => true,
+        };
+        let on_link = match (self.subnet, addressing.source) {
+            (Some((address, mask)), Some(source)) => {
+                let mask = u32::from(mask);
+                u32::from(address) & mask == u32::from(*source.ip()) & mask
+            }
+            _ => true,
+        };
+        same_interface && on_link
+    }
+}
+
 fn reply_to(message: &[u8], addressing: net::Addressing) -> Option<Ipv4Addr> {
     let delay_req = message
         .first()
@@ -958,8 +1003,14 @@ impl PtpService {
         for socket in [&event, &general] {
             // To tell a request sent to this machine alone from one sent
             // to the group; without it, every reply goes to the group.
+            // It also says the interface each message came in on.
             net::enable_destination_address(socket);
+            // Only the PTP group joined here, not every group another
+            // program joined on these ports (Linux; elsewhere no such
+            // option).
+            net::set_multicast_all(socket, false);
         }
+        let arrivals = Arrivals::on(interface);
         // Only event messages are timed, but stamping both costs nothing.
         let kernel_timestamps = net::enable_rx_timestamps(&event);
         net::enable_rx_timestamps(&general);
@@ -980,11 +1031,20 @@ impl PtpService {
             network,
         });
 
-        spawn_receiver("ptp-event", Port::Event, event, &clock, &sockets, &stop)?;
+        spawn_receiver(
+            "ptp-event",
+            Port::Event,
+            event,
+            arrivals,
+            &clock,
+            &sockets,
+            &stop,
+        )?;
         spawn_receiver(
             "ptp-general",
             Port::General,
             general,
+            arrivals,
             &clock,
             &sockets,
             &stop,
@@ -1175,6 +1235,7 @@ impl PtpService {
         }
         status.resumes = self.clock.acked.load(Ordering::SeqCst);
         status.stale_discarded = self.clock.discarded.load(Ordering::Relaxed);
+        status.off_link_discarded = self.clock.off_link.load(Ordering::Relaxed);
         status
     }
 
@@ -1284,6 +1345,7 @@ fn spawn_receiver(
     name: &str,
     port: Port,
     socket: UdpSocket,
+    arrivals: Arrivals,
     clock: &Arc<Shared>,
     sockets: &Arc<Sockets>,
     stop: &Arc<AtomicBool>,
@@ -1299,8 +1361,11 @@ fn spawn_receiver(
                 // After a sleep, what was queued before it is old: Syncs
                 // and Delay_Resps that would feed the new fit.
                 clock.drain_if_asked(port, &socket);
-                match net::recv_addressed(&socket, &mut buf) {
-                    Ok((received, addressing)) => {
+                match net::recv_addressed_on(&socket, &mut buf) {
+                    Ok((_, addressing, on)) if !arrivals.admit(addressing, on) => {
+                        clock.off_link.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok((received, addressing, _)) => {
                         let message = &buf[..received.length];
                         match clock.with_message(port, |clock| {
                             clock.handle_message(message, received.arrival_ns)
@@ -1325,6 +1390,37 @@ fn spawn_receiver(
 mod tests {
     use super::*;
     use crate::ordinary_clock::PtpEvent;
+
+    #[test]
+    fn only_what_came_in_on_the_interface_from_its_subnet_is_heard() {
+        let here = Arrivals {
+            index: Some(3),
+            subnet: Some((Ipv4Addr::new(192, 0, 2, 3), Ipv4Addr::new(255, 255, 255, 0))),
+        };
+        let from = |a, b, c, d| net::Addressing {
+            source: Some(SocketAddrV4::new(Ipv4Addr::new(a, b, c, d), 319)),
+            destination: Some(Ipv4Addr::new(224, 0, 1, 129)),
+        };
+        // On the interface, from its subnet.
+        assert!(here.admit(from(192, 0, 2, 9), Some(3)));
+        // On another interface.
+        assert!(!here.admit(from(192, 0, 2, 9), Some(4)));
+        // From off the subnet (routed in).
+        assert!(!here.admit(from(198, 51, 100, 9), Some(3)));
+        assert!(!here.admit(from(203, 0, 113, 1), Some(3)));
+        // What the system does not say is not held against it.
+        assert!(here.admit(from(192, 0, 2, 9), None));
+        assert!(here.admit(net::Addressing::default(), Some(3)));
+        assert!(Arrivals::default().admit(from(203, 0, 113, 1), Some(9)));
+        // Loopback, as the tests run: its index and 127/8.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let loopback = Arrivals::on(Ipv4Addr::LOCALHOST);
+            assert!(loopback.index.is_some());
+            assert!(loopback.admit(from(127, 0, 0, 1), loopback.index));
+            assert!(!loopback.admit(from(192, 0, 2, 9), loopback.index));
+        }
+    }
 
     #[test]
     fn a_refused_ptp_port_says_which_port_and_what_to_do() {
