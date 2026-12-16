@@ -679,6 +679,15 @@ pub struct ClockStatus {
     /// for IEEE 1588-2008, 1 for 1588-2019. `None` when not following, or
     /// until a newly followed master's first Announce after it is followed.
     pub master_minor_version: Option<u8>,
+    /// Syncs from the master followed not measured since the start: beyond
+    /// twice the rate it states, or in another mode (one-step, two-step)
+    /// or interval than its own until such a change has lasted 1 s
+    /// ([`crate::follower::Follower::syncs_refused`]).
+    pub syncs_refused: u64,
+    /// Syncs from the master followed kept out of the fit, while locked,
+    /// as too far from it for its scatter
+    /// ([`crate::follower::Follower::sync_outliers`]).
+    pub sync_outliers: u64,
 }
 
 impl ClockStatus {
@@ -1436,6 +1445,8 @@ impl OrdinaryClock {
                 Role::Follower => self.follower.master_minor_version(),
                 _ => None,
             },
+            syncs_refused: self.follower.syncs_refused(),
+            sync_outliers: self.follower.sync_outliers(),
             not_serving: if self.clash {
                 Some(NotServing::IdentityClash)
             } else if !self.config.master_capable {

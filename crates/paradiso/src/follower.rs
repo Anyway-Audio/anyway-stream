@@ -439,6 +439,99 @@ const BAR_MEMORY_NS: i64 = 600_000_000_000;
 /// bar ended (or ends) first gives way to a new one.
 const MAX_BARRED: usize = 16;
 
+/// Syncs of the master admitted, at most, per interval it states: twice
+/// its rate, so that a Sync delayed and the next on time both pass.
+const SYNC_RATE_FACTOR: i64 = 2;
+/// Syncs that may pass at once beyond the rate (a burst after a delay).
+const SYNC_BURST: i64 = 4;
+/// The fastest Sync interval stated that the rate is taken from, log
+/// seconds (ST 2059-2's fastest); a faster one is held to it.
+const FASTEST_LOG_SYNC: i8 = -7;
+/// A master's Syncs in another mode (one-step, two-step) or stating
+/// another interval than its own are taken as its new ones only once
+/// nothing else has come for this long and this many of them: then it is
+/// measured afresh, as a new master would be.
+const SYNC_CHANGE_NS: i64 = 1_000_000_000;
+const SYNC_CHANGE_COUNT: u32 = 8;
+/// While locked, a measurement more than this many times the fit's
+/// scatter from it (and at least [`OUTLIER_FLOOR_NS`], at most the lock
+/// bound) is kept out of the fit and counted, not measured.
+const OUTLIER_SCATTERS: f64 = 4.0;
+/// The least distance from the fit at which a measurement is kept out:
+/// 250 us, past the few to few hundred microseconds a wired link shows
+/// with software timestamps.
+const OUTLIER_FLOOR_NS: i64 = 250_000;
+
+/// What the Syncs of the master followed are held to: the mode
+/// (one-step or two-step) and interval of its first ones, and a rate.
+#[derive(Debug, Clone, Copy, Default)]
+struct SyncGate {
+    /// (two-step, stated log interval) of the Syncs admitted.
+    kind: Option<(bool, i8)>,
+    /// Syncs of another kind since the last of its own, and the first.
+    other: Option<((bool, i8), i64, u32)>,
+    /// Tokens (in thousandths of a Sync) and when last counted.
+    tokens: i64,
+    counted_at: Option<i64>,
+}
+
+/// What [`SyncGate::admit`] decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Admit {
+    Yes,
+    /// A change of kind that has lasted: admitted, measured afresh.
+    Changed,
+    No,
+}
+
+impl SyncGate {
+    fn admit(&mut self, two_step: bool, log: i8, at: i64) -> Admit {
+        let kind = (two_step, log);
+        let mut verdict = Admit::Yes;
+        match self.kind {
+            None => self.kind = Some(kind),
+            Some(own) if own == kind => self.other = None,
+            Some(_) => {
+                let (first, count) = match self.other {
+                    Some((other, first, count)) if other == kind => (first, count + 1),
+                    _ => (at, 1),
+                };
+                self.other = Some((kind, first, count));
+                if count < SYNC_CHANGE_COUNT || at.saturating_sub(first) < SYNC_CHANGE_NS {
+                    return Admit::No;
+                }
+                self.kind = Some(kind);
+                self.other = None;
+                self.tokens = 0;
+                self.counted_at = None;
+                verdict = Admit::Changed;
+            }
+        }
+        let log = log.clamp(FASTEST_LOG_SYNC, MAX_LOG_SYNC);
+        let interval = if log >= 0 {
+            1_000_000_000i64 << log
+        } else {
+            1_000_000_000i64 >> -log
+        };
+        let full = SYNC_BURST * 1000;
+        let earned = match self.counted_at {
+            None => full,
+            Some(then) => {
+                let gap = at.saturating_sub(then).max(0) as i128;
+                (gap * i128::from(SYNC_RATE_FACTOR * 1000) / i128::from(interval)).min(full as i128)
+                    as i64
+            }
+        };
+        self.tokens = self.tokens.saturating_add(earned).min(full);
+        self.counted_at = Some(at);
+        if self.tokens < 1000 && verdict == Admit::Yes {
+            return Admit::No;
+        }
+        self.tokens = (self.tokens - 1000).max(0);
+        verdict
+    }
+}
+
 /// A two-step Sync waiting for its Follow_Up: its sequence number, when it
 /// arrived (local time), and its correction.
 type PendingSync = (u16, i64, i64);
@@ -711,6 +804,8 @@ struct Master {
     /// it was followed), the gaps between them, and the log interval its
     /// last Sync stated.
     sync: SyncWatch,
+    /// The mode, interval and rate its Syncs are held to.
+    gate: SyncGate,
 }
 
 /// What is known of a master's Syncs, for [`SYNC_RECEIPT_TIMEOUT`].
@@ -1029,6 +1124,12 @@ pub struct Follower {
     /// How far off the fit the measurement was that showed a lock false
     /// (see [`LOCK_TRIAL_NS`]), until [`Follower::take_failed_lock`] reads it.
     failed_lock: Option<i64>,
+    /// Syncs of the master not measured: beyond its rate, or not in its
+    /// mode or stated interval ([`SyncGate`]).
+    syncs_refused: u64,
+    /// Syncs of the master kept out of the fit as too far from it while
+    /// locked ([`OUTLIER_SCATTERS`]).
+    sync_outliers: u64,
 }
 
 impl Follower {
@@ -1079,6 +1180,8 @@ impl Follower {
             narrow_windows: 0,
             far_windows: 0,
             failed_lock: None,
+            syncs_refused: 0,
+            sync_outliers: 0,
         }
     }
 
@@ -1112,6 +1215,26 @@ impl Follower {
         }
         match message {
             Message::Sync { origin_ns } => {
+                let admitted = match self.master.as_mut() {
+                    Some(master) => {
+                        master
+                            .gate
+                            .admit(header.two_step(), header.log_interval, rx_local_ns)
+                    }
+                    None => Admit::No,
+                };
+                match admitted {
+                    Admit::No => {
+                        self.syncs_refused += 1;
+                        return;
+                    }
+                    Admit::Changed => {
+                        // Its Syncs changed mode or interval, and kept to
+                        // it: measured afresh, as a new master is.
+                        self.reset_measurements();
+                    }
+                    Admit::Yes => {}
+                }
                 if let Some(master) = self.master.as_mut() {
                     master.sync.stated_log = Some(header.log_interval);
                 }
@@ -1407,6 +1530,7 @@ impl Follower {
                 receipt_extra_ns,
                 gaps,
                 sync: SyncWatch::new(now_ns),
+                gate: SyncGate::default(),
             };
             // Make before break: while the master followed is healthy, the
             // better one waits for its first Sync, the lock kept meanwhile
@@ -1753,7 +1877,7 @@ impl Follower {
             master.sync.measured(rx_ns);
         }
         let y = origin_ns.saturating_sub(rx_ns);
-        if let Some(fit) = &self.fit {
+        if let Some(fit) = self.fit {
             let off_ns = y.saturating_sub(fit.at(rx_ns));
             let on_trial = self
                 .agreed_at
@@ -1785,6 +1909,19 @@ impl Follower {
                 // not let pull the time given.
                 self.sync_count += 1;
                 return;
+            }
+            // Locked, and within the bound, but far from the fit for its
+            // scatter: not let into the fit (counted; it still counted
+            // towards withdrawing the lock above, as any measurement).
+            if self.agreed_at.is_some() {
+                let gate = ((OUTLIER_SCATTERS * fit.rms_ns) as i64)
+                    .max(OUTLIER_FLOOR_NS)
+                    .min(self.lock_bound_ns);
+                if off_ns.saturating_abs() > gate {
+                    self.sync_outliers += 1;
+                    self.sync_count += 1;
+                    return;
+                }
             }
         }
         self.sync_count += 1;
@@ -2069,6 +2206,7 @@ impl Follower {
                 receipt_extra_ns,
                 gaps,
                 sync: SyncWatch::new(now_ns),
+                gate: SyncGate::default(),
             });
         }
     }
@@ -2104,6 +2242,21 @@ impl Follower {
             && self.samples.len() >= LOCK_SAMPLES
             && self.agreed_at.is_some()
             && self.delay_ns.is_some()
+    }
+
+    /// Syncs from the master followed that were not measured, since this
+    /// follower started: beyond twice the rate it states, or in another
+    /// mode (one-step, two-step) or stated interval than its own, until a
+    /// change has lasted ([`SyncGate`]).
+    pub fn syncs_refused(&self) -> u64 {
+        self.syncs_refused
+    }
+
+    /// Syncs from the master followed kept out of the fit, while locked,
+    /// as too far from it ([`OUTLIER_SCATTERS`]), since this follower
+    /// started.
+    pub fn sync_outliers(&self) -> u64 {
+        self.sync_outliers
     }
 
     /// minorVersionPTP of the master followed (0 for IEEE 1588-2008, 1 for
@@ -5276,6 +5429,126 @@ pub(crate) mod tests {
             assert!((a.0 - b.0).abs() < 1e-12, "{a:?} {b:?}");
             assert!((a.1 - b.1).abs() < 1.0, "{a:?} {b:?}");
             assert_eq!(held.n, follower.samples.len() as i128);
+        }
+    }
+
+    /// Syncs from the master's port identity that the master did not send:
+    /// bounded in rate, held to the master's one-step or two-step mode and
+    /// stated interval, and kept out of the fit when far from it.
+    mod sync_admission {
+        use super::*;
+
+        /// A one-step Sync from the master's port identity, stating
+        /// `log`, giving the master's time at `now` plus `offset_ns`,
+        /// handed over on arrival.
+        fn forged_sync(
+            follower: &mut Follower,
+            network: &Network,
+            now: i64,
+            offset_ns: i64,
+            log: i8,
+            sequence: u16,
+        ) {
+            let mut header = network.header(ptp::SYNC, sequence);
+            header.flags = 0;
+            header.log_interval = log;
+            let bytes = ptp::write(
+                &header,
+                &Message::Sync {
+                    origin_ns: network.ptp_at(now) + offset_ns,
+                },
+            )
+            .unwrap();
+            follower.handle_message(&bytes, now + network.path_ns);
+        }
+
+        /// Runs `network` (8 Syncs a second) for `seconds` from `start`,
+        /// with `per_sync` forged Syncs evenly between each pair of real
+        /// ones. Gives the end.
+        fn run_with_forged(
+            follower: &mut Follower,
+            network: &mut Network,
+            start: i64,
+            seconds: i64,
+            per_sync: i64,
+            offset_ns: i64,
+            log: i8,
+        ) -> i64 {
+            let step = 125_000_000;
+            let mut now = start;
+            let mut sequence = 30_000u16;
+            for n in 0..seconds * 8 {
+                if n % 8 == 0 {
+                    network.send_announce(follower, now);
+                }
+                network.tick(follower, now);
+                for k in 1..=per_sync {
+                    sequence = sequence.wrapping_add(1);
+                    let at = now + k * step / (per_sync + 1);
+                    forged_sync(follower, network, at, offset_ns, log, sequence);
+                }
+                now += step;
+            }
+            now
+        }
+
+        #[test]
+        fn one_step_syncs_from_a_two_step_master_are_refused() {
+            let mut network = Network::new(port(1));
+            let mut follower = Follower::new(0, port(99));
+            let now = network.run(&mut follower, 0, 5);
+            assert!(follower.locked());
+            // One forged Sync between each two real ones, 800 us ahead.
+            let end = run_with_forged(&mut follower, &mut network, now, 20, 1, 800_000, -3);
+            let error = error_ns(&follower, &network, end);
+            assert!(follower.locked());
+            assert!(error.abs() < 20_000, "pulled {error} ns");
+            assert!(
+                follower.syncs_refused() >= 150,
+                "{}",
+                follower.syncs_refused()
+            );
+        }
+
+        #[test]
+        fn a_flood_of_syncs_is_held_to_twice_the_stated_rate_and_far_ones_kept_out() {
+            let mut network = Network::new(port(1));
+            network.two_step = false;
+            let mut follower = Follower::new(0, port(99));
+            let now = network.run(&mut follower, 0, 5);
+            assert!(follower.locked());
+            // Seven forged Syncs between each two real ones (64 a second
+            // in all, the master stating 8), 800 us ahead of its time.
+            let end = run_with_forged(&mut follower, &mut network, now, 20, 7, 800_000, -3);
+            let error = error_ns(&follower, &network, end);
+            assert!(follower.locked());
+            assert!(error.abs() < 50_000, "pulled {error} ns");
+            // Of 56 a second forged, at most 8 more than the master's own
+            // pass the rate (16 a second in all).
+            let refused = follower.syncs_refused();
+            assert!(refused >= 20 * 40, "{refused}");
+            assert!(follower.sync_outliers() > 0);
+        }
+
+        #[test]
+        fn a_master_that_changes_its_sync_interval_is_measured_afresh() {
+            let mut network = Network::new(port(1));
+            let mut follower = Follower::new(0, port(99));
+            let now = network.run(&mut follower, 0, 5);
+            assert!(follower.locked());
+            // It goes to 16 a second: refused at first, then (after 1 s
+            // of nothing but the new interval) taken as a change, and the
+            // lock measured afresh.
+            network.log_sync = -4;
+            let mut now = now;
+            for _ in 0..16 {
+                network.tick(&mut follower, now);
+                now += 62_500_000;
+            }
+            assert!(follower.syncs_refused() > 0);
+            let later = network.run(&mut follower, now, 5);
+            assert!(follower.locked());
+            assert!(error_ns(&follower, &network, later).abs() < 20_000);
         }
     }
 }
