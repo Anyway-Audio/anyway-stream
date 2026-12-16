@@ -9,6 +9,13 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Changes
 
+- `paradiso`: the PTP follower estimates drift at Sync rates up to 128 a
+  second (SMPTE ST 2059-2's fastest, log -7). It kept at most 256 Sync
+  measurements, which at 128 a second span 1.99 s, under the 2 s the
+  drift fit needs, so drift read `+0.00 ppm` whenever no Sync of the
+  last 256 was missed. It now keeps up to 2048, so the 16 s window, not
+  the count, bounds the fit at every rate. At 16 a second and slower
+  nothing changes.
 - `receive`: on a status line, in a second in which no packet arrived the
   margin reads `n/a`, as transit does, with no "(audio arrived late)"
   note: it was measured against the last packet before the outage and

@@ -20,10 +20,17 @@ use paradiso_proto::ptp::{self, Announce, ClockIdentity, Header, Message, PortId
 
 use crate::clock::ClockModel;
 
-/// Sync measurements kept for the fit.
-const MAX_SAMPLES: usize = 256;
 /// Oldest Sync measurement kept, in nanoseconds.
 const WINDOW_NS: i64 = 16_000_000_000;
+/// The shortest Sync interval any profile in use sends at: SMPTE ST 2059-2
+/// allows log -7 (128 a second); AES67's media profile goes to log -4.
+const FASTEST_SYNC_NS: i64 = 1_000_000_000 >> 7;
+/// Sync measurements kept for the fit: enough that [`WINDOW_NS`], not the
+/// count, bounds the fit at every Sync rate up to the fastest (2048 at 128
+/// a second; at 8 a second the window holds 128). With 256, as before, the
+/// fit spanned under [`DRIFT_MIN_SPAN_NS`] at 128 a second and so never
+/// estimated drift.
+const MAX_SAMPLES: usize = (WINDOW_NS / FASTEST_SYNC_NS) as usize;
 /// Shortest span of measurements from which drift is estimated.
 const DRIFT_MIN_SPAN_NS: i64 = 2_000_000_000;
 /// Largest drift accepted; crystals are well inside this.
@@ -1608,6 +1615,9 @@ pub(crate) mod tests {
         /// Which two-step Syncs have their Follow_Up handed over first,
         /// by sequence number (as when the general socket is read first).
         follow_up_first: fn(u16) -> bool,
+        /// The Sync interval sent at and stated, as a power of two in
+        /// seconds, at most 0.
+        log_sync: i8,
         sequence: u16,
         seed: u64,
     }
@@ -1621,6 +1631,7 @@ pub(crate) mod tests {
                 jitter_ns: 0,
                 two_step: true,
                 follow_up_first: |_| false,
+                log_sync: -3,
                 sequence: 0,
                 seed: 0x9e37_79b9_7f4a_7c15,
             }
@@ -1649,7 +1660,7 @@ pub(crate) mod tests {
                 correction: 0,
                 source: self.master,
                 sequence_id: sequence,
-                log_interval: -3,
+                log_interval: self.log_sync,
             }
         }
 
@@ -1716,15 +1727,17 @@ pub(crate) mod tests {
             }
         }
 
-        /// Runs Sync at 8 per second from `start` for `seconds`.
+        /// Runs Sync at the stated rate (8 per second unless changed) from
+        /// `start` for `seconds`, with an Announce once a second.
         fn run(&mut self, follower: &mut Follower, start: i64, seconds: i64) -> i64 {
+            let per_second = 1i64 << -self.log_sync;
             let mut now = start;
-            for step in 0..seconds * 8 {
-                if step % 8 == 0 {
+            for step in 0..seconds * per_second {
+                if step % per_second == 0 {
                     self.send_announce(follower, now);
                 }
                 self.tick(follower, now);
-                now += 125_000_000;
+                now += 1_000_000_000 / per_second;
             }
             now
         }
@@ -1757,6 +1770,31 @@ pub(crate) mod tests {
             // Now, and predicted half a second ahead.
             assert!(error_ns(&follower, &network, end).abs() < 500);
             assert!(error_ns(&follower, &network, end + 500_000_000).abs() < 500);
+        }
+    }
+
+    #[test]
+    fn estimates_drift_at_every_sync_rate_of_the_st_2059_2_profile() {
+        // SMPTE ST 2059-2 allows Sync intervals of log -7 to -1 (128 to 2 a
+        // second); at the fastest, 256 Syncs span less than 2 s.
+        for log_sync in -7..=-1 {
+            let mut network = Network::new(port(1));
+            network.drift = 23e-6;
+            network.log_sync = log_sync;
+            let mut follower = Follower::new(0, port(9));
+            let end = network.run(&mut follower, 0, 10);
+
+            assert!(follower.locked(), "log {log_sync}");
+            let status = follower.status();
+            assert!(
+                (status.drift_ppm - 23.0).abs() < 0.1,
+                "log {log_sync}: drift {}",
+                status.drift_ppm
+            );
+            assert!(
+                error_ns(&follower, &network, end + 500_000_000).abs() < 500,
+                "log {log_sync}"
+            );
         }
     }
 
