@@ -9,6 +9,18 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Changes
 
+- `paradiso` send: a stream is no longer sent to the multicast control
+  blocks 224.0.0.0/24 and 224.0.1.0/24 (ST 2110-10 clause 6.5): opening a
+  send session with such a destination is refused, with an error that says
+  why (`SendError::ControlBlock`). The default group (239.69.x.x) is never
+  in them.
+- `paradiso` send: the stream's SDP, and so its SAP announcement, carries a
+  media-level source filter (`a=source-filter: incl IN IP4 <group>
+  <sender address>`, RFC 4570; ST 2110-10 clause 8.4). A Dante device in
+  AES67 mode was seen to take and play such a stream.
+- Tested: receive of 1 to 8 channels (L24, 48 kHz, 1 ms) and of L16 (1, 2
+  and 8 channels) on loopback, every frame of every channel exact and none
+  lost.
 - `paradiso`: the PTP follower never sends Delay_Req more often than the
   master's Delay_Resp allows, up to 1588's slowest, one every 32 s (log
   5). The interval was held to log -3..3, so a master stating log 4 or 5

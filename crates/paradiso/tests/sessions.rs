@@ -15,7 +15,7 @@ use paradiso::proto::pcm::Encoding;
 use paradiso::proto::sap::{self, SapPacket};
 use paradiso::proto::sdp::{RefClock, StreamInfo};
 use paradiso::receive_session::{Health, ReceiveOptions, ReceiveSession, Timing, Why};
-use paradiso::send_session::{SendConfig, SendError, SendSession, Tone};
+use paradiso::send_session::{PacketSource, SendConfig, SendError, SendSession, Tone};
 
 /// The interface the tests that send and receive real multicast use: the
 /// one whose address is in `PARADISO_TEST_INTERFACE`, or else the loopback
@@ -400,6 +400,13 @@ fn a_given_session_id_is_announced() {
         .find(|line| line.starts_with("o="))
         .expect("an origin line");
     assert_eq!(origin.split(' ').nth(1), Some(id.to_string().as_str()));
+    // The announcement carries the source filter (ST 2110-10 clause 8.4).
+    assert!(
+        sdp.contains(&format!(
+            "a=source-filter: incl IN IP4 239.69.250.11 {interface}"
+        )),
+        "{sdp}"
+    );
     sender.withdraw();
 }
 
@@ -581,4 +588,252 @@ fn a_sent_stream_is_found_and_lost() {
         });
     }
     assert!(lost, "never lost: {events:?}");
+}
+
+// ST 2110-30 Level A evidence: 48 kHz, 1 ms packets, 1 to 8 channels.
+// Each stream carries a pattern that tells every frame of every channel
+// from all others, so a lost, repeated, or swapped-channel frame fails.
+
+/// The L24 pattern: the sample of channel `c` at frame `n`, as an integer.
+fn l24_pattern(n: u32, c: usize) -> i32 {
+    ((n as u64 + c as u64 * 1_000_003) % 8_000_000) as i32 - 4_000_000
+}
+
+/// The L16 pattern, likewise.
+fn l16_pattern(n: u32, c: usize) -> i16 {
+    (((n as u64 + c as u64 * 1_009) % 60_000) as i32 - 30_000) as i16
+}
+
+/// Fills each packet with `l24_pattern` of its frame counter.
+struct Pattern {
+    channels: usize,
+    next: u32,
+}
+
+impl PacketSource for Pattern {
+    fn fill(
+        &mut self,
+        frame: i64,
+        _: &ClockModel,
+        _: &paradiso::clock::MediaClock,
+        samples: &mut [f32],
+    ) -> i64 {
+        for frame_samples in samples.chunks_exact_mut(self.channels) {
+            for (c, sample) in frame_samples.iter_mut().enumerate() {
+                *sample = l24_pattern(self.next, c) as f32 / 8_388_608.0;
+            }
+            self.next += 1;
+        }
+        frame
+    }
+}
+
+/// Reads the last `window` frames the receiver holds and checks each
+/// sample against `expect(frame number, channel)`, the frame number being
+/// read from channel 0 of the first frame (`first`) and counting up.
+fn check_pattern(
+    receiver: &ReceiveSession,
+    channels: usize,
+    window: usize,
+    first: impl Fn(f32) -> u32,
+    expect: impl Fn(u32, usize) -> f32,
+) {
+    let mut reader = receiver.reader();
+    let head = reader.head().expect("audio arrived");
+    let mut audio = vec![0f32; window * channels];
+    reader.read(head.wrapping_sub(window as u32), &mut audio);
+    let n0 = first(audio[0]);
+    for (i, frame) in audio.chunks_exact(channels).enumerate() {
+        for (c, sample) in frame.iter().enumerate() {
+            let want = expect(n0 + i as u32, c);
+            assert_eq!(
+                *sample,
+                want,
+                "frame {i} (pattern {}) channel {c}",
+                n0 + i as u32
+            );
+        }
+    }
+}
+
+#[test]
+fn level_a_l24_streams_of_1_to_8_channels_are_received_exact() {
+    let Some(interface) = interface() else { return };
+    for channels in 1..=8u16 {
+        let group = Ipv4Addr::new(239, 69, 251, channels as u8);
+        let mut sender = SendSession::open(
+            interface,
+            config(Some(group), channels),
+            None,
+            free_running(),
+        )
+        .expect("the sender opens");
+        let receiver = ReceiveSession::start(
+            interface,
+            sender.stream(),
+            None,
+            ReceiveOptions {
+                stream_clock: true,
+                ..ReceiveOptions::default()
+            },
+        )
+        .expect("the receiver starts");
+        let mut source = Pattern {
+            channels: channels as usize,
+            next: 0,
+        };
+        let began = Instant::now();
+        while began.elapsed().as_secs_f64() < 0.8 {
+            sender.send_next(&mut source);
+        }
+        let sent = sender.sent();
+        assert!(sent > 700, "{channels} channels: sent {sent}");
+        // The last packets are on their way.
+        std::thread::sleep(Duration::from_millis(100));
+        let stats = receiver.stats();
+        assert_eq!(stats.lost, 0, "{channels} channels");
+        assert!(
+            stats.packets + 5 >= sent,
+            "{channels} channels: received {} of {sent}",
+            stats.packets
+        );
+        check_pattern(
+            &receiver,
+            channels as usize,
+            19_200,
+            |x| ((x * 8_388_608.0).round() as i64 + 4_000_000) as u32,
+            |n, c| l24_pattern(n, c) as f32 / 8_388_608.0,
+        );
+    }
+}
+
+#[test]
+fn level_a_l16_streams_are_received_exact() {
+    let Some(interface) = interface() else { return };
+    for (index, channels) in [1usize, 2, 8].into_iter().enumerate() {
+        let group = Ipv4Addr::new(239, 69, 251, 20 + index as u8);
+        let mut info = stream(interface, group);
+        info.encoding = Encoding::L16;
+        info.channels = channels as u16;
+        let receiver = ReceiveSession::start(
+            interface,
+            &info,
+            None,
+            ReceiveOptions {
+                stream_clock: true,
+                ..ReceiveOptions::default()
+            },
+        )
+        .expect("the receiver starts");
+        // The same stream as an SDP, as a sender announces it.
+        let described = paradiso::proto::sdp::Sdp::parse(&info.to_sdp())
+            .expect("the SDP parses")
+            .streams();
+        assert_eq!(described.len(), 1);
+        assert_eq!(described[0].encoding, Encoding::L16);
+        assert_eq!(described[0].channels, channels as u16);
+        let info = described.into_iter().next().unwrap();
+        let socket = net::open_sender(interface, 1, 0).expect("a sender socket");
+        let mut packet = vec![0u8; 12 + 48 * channels * 2];
+        let began = Instant::now();
+        let packets = 800u32;
+        for p in 0..packets {
+            let header = paradiso::proto::rtp::RtpHeader {
+                marker: false,
+                payload_type: info.payload_type,
+                sequence: p as u16,
+                timestamp: p * 48,
+                ssrc: 0x1234_5678,
+            };
+            header.write(&mut packet);
+            for f in 0..48u32 {
+                for c in 0..channels {
+                    let at = 12 + (f as usize * channels + c) * 2;
+                    packet[at..at + 2].copy_from_slice(&l16_pattern(p * 48 + f, c).to_be_bytes());
+                }
+            }
+            while began.elapsed() < Duration::from_millis(p as u64) {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            socket.send_to(&packet, (group, info.port)).expect("sent");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let stats = receiver.stats();
+        assert_eq!(stats.lost, 0, "{channels} channels");
+        assert!(
+            stats.packets + 5 >= packets as u64,
+            "{channels} channels: received {}",
+            stats.packets
+        );
+        check_pattern(
+            &receiver,
+            channels,
+            19_200,
+            |x| ((x * 32_768.0).round() as i64 + 30_000) as u32,
+            |n, c| l16_pattern(n, c) as f32 / 32_768.0,
+        );
+    }
+}
+
+/// ST 2110-10 clause 6.5: 224.0.0.0/24 and 224.0.1.0/24 are the multicast
+/// control blocks, which a media sender must not send to.
+#[test]
+fn a_destination_in_a_multicast_control_block_is_refused() {
+    let Some(interface) = interface() else { return };
+    for group in [
+        Ipv4Addr::new(224, 0, 0, 1),
+        Ipv4Addr::new(224, 0, 0, 251),
+        Ipv4Addr::new(224, 0, 0, 255),
+        Ipv4Addr::new(224, 0, 1, 129),
+    ] {
+        let Err(error) = SendSession::open(interface, config(Some(group), 2), None, free_running())
+        else {
+            panic!("{group} accepted");
+        };
+        let text = error.to_string();
+        assert!(
+            text.contains(&group.to_string()) && text.contains("control"),
+            "{text}"
+        );
+    }
+    // The blocks' neighbours are not control blocks.
+    for group in [Ipv4Addr::new(224, 0, 2, 1), Ipv4Addr::new(239, 69, 252, 1)] {
+        SendSession::open(interface, config(Some(group), 2), None, free_running())
+            .unwrap_or_else(|e| panic!("{group}: {e}"));
+    }
+}
+
+/// The group chosen when none is given is never in a control block.
+#[test]
+fn the_default_group_is_never_in_a_control_block() {
+    let interface = Ipv4Addr::new(192, 0, 2, 1);
+    for n in 0..20_000 {
+        let group = paradiso::send_session::default_group(interface, &format!("stream {n}"));
+        assert_eq!(group.octets()[..2], [239, 69], "{group}");
+    }
+}
+
+/// ST 2110-10 clause 8.4: the SDP carries a source filter naming the
+/// group and the sender (RFC 4570), at media level; the receiver's parser
+/// reads it back, and a stream with it is received.
+#[test]
+fn a_sent_stream_carries_a_source_filter() {
+    let Some(interface) = interface() else { return };
+    let group = Ipv4Addr::new(239, 69, 252, 7);
+    let sender = SendSession::open(interface, config(Some(group), 2), None, free_running())
+        .expect("the sender opens");
+    assert_eq!(sender.stream().source, Some(interface));
+    let sdp = sender.stream().to_sdp();
+    let line = format!("a=source-filter: incl IN IP4 {group} {interface}");
+    let media = sdp.split("m=audio").nth(1).expect("a media section");
+    assert!(media.contains(&line), "{sdp}");
+    assert!(!sdp
+        .split("m=audio")
+        .next()
+        .unwrap()
+        .contains("source-filter"));
+    let parsed = paradiso::proto::sdp::Sdp::parse(&sdp)
+        .expect("parses")
+        .streams();
+    assert_eq!(parsed[0].source, Some(interface));
 }
