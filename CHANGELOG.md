@@ -25,7 +25,10 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   filter of a description from a file or fetched over RTSP; a stream found
   by name is still joined for any source. A description read again (a
   PTP-timed stream, from SAP or RTSP) that names other sources makes the
-  session join for them. Tested on loopback only (Linux: the kernel gave
+  session join for them, but only if it was announced from the address the
+  stream's packets arrive from (or fetched from the device): a sender that
+  moves is followed only if its old address announces the move. A
+  media-level filter overrides a session-level one (RFC 4570, 3.1). Tested on loopback only (Linux: the kernel gave
   the socket nothing from the other source); no routed network with IGMPv3
   snooping has been tried, and macOS and Windows have been compiled for
   but not run.

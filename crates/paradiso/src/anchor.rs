@@ -1345,6 +1345,19 @@ impl Reanchoring {
         actions
     }
 
+    /// Whether an announcement from `from` is of the stream's own sender:
+    /// the address its packets are arriving from. `Err` holds that
+    /// address, none while no packet has come (nothing is accepted
+    /// before the first). The one test every announcement of the stream
+    /// passes before it is acted on: [`Reanchoring::described`], and a
+    /// change of the sources the group is joined for.
+    pub(crate) fn vouched(&self, from: IpAddr) -> Result<(), Option<IpAddr>> {
+        match self.sender {
+            Some(sender) if sender == from => Ok(()),
+            sender => Err(sender),
+        }
+    }
+
     /// A description of the stream was read again (or reading it failed):
     /// from the address `from` it was announced from, when it was
     /// announced (SAP; `None` when it was asked of the device itself).
@@ -1369,11 +1382,8 @@ impl Reanchoring {
         if let Some(from) = from {
             // No packet yet means no restart and no verdict: nothing to
             // act on.
-            let Some(sender) = self.sender else {
-                return actions;
-            };
-            if from != sender {
-                if let Some(count) = self.elsewhere.due(now_ns) {
+            if let Err(sender) = self.vouched(from) {
+                if let (Some(sender), Some(count)) = (sender, self.elsewhere.due(now_ns)) {
                     events.push(ReceiveEvent::AnnouncementFromElsewhere {
                         from,
                         sender,

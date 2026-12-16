@@ -471,15 +471,16 @@ impl Membership {
     ) -> io::Result<crate::net::GroupJoin> {
         let handle = socket2::SockRef::from(socket);
         let interface = self.watch.interface();
-        if self.watch.present() {
-            let _ = crate::net::leave_group(
-                &handle,
-                &self.group,
-                &interface,
-                self.source_list(),
-                self.source_specific,
-            );
-        }
+        // The old memberships are left whether the interface is there or
+        // not (the system may have kept them while it was away).
+        let _ = crate::net::leave_group(
+            &handle,
+            &self.group,
+            &interface,
+            self.source_list(),
+            self.source_specific,
+        );
+        self.source_specific = false;
         self.set_sources(sources);
         if !self.watch.present() {
             return Ok(crate::net::GroupJoin {
@@ -799,6 +800,65 @@ mod tests {
         assert!(membership.source_specific());
         if cfg!(target_os = "linux") {
             assert_eq!(heard_from(3), [std::net::IpAddr::V4(other)]);
+        }
+    }
+
+    #[test]
+    fn sources_changed_while_the_interface_is_away_leave_the_old_and_join_the_new_when_back() {
+        let group = Ipv4Addr::new(239, 255, 83, 205);
+        let ours = Ipv4Addr::LOCALHOST;
+        let other = Ipv4Addr::new(127, 0, 0, 2);
+        let (receiver, how) =
+            crate::net::open_receiver_from(group, 0, Ipv4Addr::LOCALHOST, false, &[ours]).unwrap();
+        if !how.source_specific {
+            eprintln!("no source-specific join here ({:?}): skipped", how.warning);
+            return;
+        }
+        let port = receiver.local_addr().unwrap().port();
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_millis(200)))
+            .unwrap();
+        let send_from = |from: Ipv4Addr| {
+            let sender = UdpSocket::bind((from, 0)).ok()?;
+            let options = socket2::SockRef::from(&sender);
+            options.set_multicast_if_v4(&Ipv4Addr::LOCALHOST).ok()?;
+            options.set_multicast_ttl_v4(0).ok()?;
+            Some(sender)
+        };
+        let (Some(from_ours), Some(from_other)) = (send_from(ours), send_from(other)) else {
+            eprintln!("no second loopback address here: skipped");
+            return;
+        };
+        let heard_from = |n: u8| {
+            from_ours.send_to(&[n], (group, port)).unwrap();
+            from_other.send_to(&[n], (group, port)).unwrap();
+            let mut buf = [0u8; 8];
+            let mut from = Vec::new();
+            while let Ok((_, address)) = receiver.recv_from(&mut buf) {
+                from.push(address.ip());
+            }
+            from
+        };
+        if !heard_from(1).contains(&std::net::IpAddr::V4(ours)) {
+            eprintln!("no multicast on loopback here: skipped");
+            return;
+        }
+        let mut membership = Membership::joined_from(group, Ipv4Addr::LOCALHOST, &[ours], &how);
+        membership.observe(&receiver, false);
+        assert_eq!(membership.observe(&receiver, false), Some(LinkChange::Gone));
+        // Changed while away: the old membership is left now, nothing
+        // is held for the new until the interface is back.
+        let how = membership.change_sources(&receiver, &[other]).unwrap();
+        assert!(!how.source_specific && !membership.source_specific());
+        if cfg!(target_os = "linux") {
+            assert!(heard_from(2).is_empty(), "the old membership was left");
+        }
+        assert_eq!(membership.observe(&receiver, true), Some(LinkChange::Back));
+        assert!(membership.source_specific());
+        let heard = heard_from(3);
+        assert!(heard.contains(&std::net::IpAddr::V4(other)));
+        if cfg!(target_os = "linux") {
+            assert_eq!(heard, [std::net::IpAddr::V4(other)]);
         }
     }
 

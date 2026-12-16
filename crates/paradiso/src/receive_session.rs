@@ -247,6 +247,49 @@ fn restarts_between(before: &ReceiveCounts, after: &ReceiveCounts) -> Vec<Restar
     kinds
 }
 
+/// Acts on the sources a description read again names: leaves the old
+/// ones and joins for the new, and says so. Only when the announcement
+/// passes the test every announcement of the stream does
+/// ([`Reanchoring::vouched`]): it was sent from the address the stream's
+/// packets arrive from, so nothing is followed before the first packet,
+/// and a list of sources never vouches for itself. A description fetched
+/// from the device itself (`from` none) is taken as it is, as
+/// [`Reanchoring::described`] takes it. A list that is the same sources
+/// in another order changes nothing. Says whether it followed.
+#[allow(clippy::too_many_arguments)]
+fn follow_sources(
+    reanchoring: Option<&Reanchoring>,
+    membership: &mut Membership,
+    socket: &std::net::UdpSocket,
+    allowed: &mut Vec<Ipv4Addr>,
+    warning: &Mutex<Option<String>>,
+    events: &Mutex<EventLog>,
+    from: Option<IpAddr>,
+    sources: Vec<Ipv4Addr>,
+) -> bool {
+    if let Some(from) = from {
+        if !reanchoring.is_some_and(|r| r.vouched(from).is_ok()) {
+            return false;
+        }
+    }
+    let sorted = |list: &[Ipv4Addr]| {
+        let mut list = list.to_vec();
+        list.sort();
+        list
+    };
+    if sorted(&sources) == sorted(allowed) {
+        return false;
+    }
+    let result = membership.change_sources(socket, &sources);
+    *allowed = sources.clone();
+    *recover(warning) = match &result {
+        Ok(how) => how.warning.clone(),
+        Err(error) => Some(format!("could not join for the new sources: {error}")),
+    };
+    recover(events).push(ReceiveEvent::SourcesFollowed { sources });
+    true
+}
+
 /// Which sources a session takes packets from, and whether it joins the
 /// group for them.
 #[derive(Debug, Clone, Default)]
@@ -707,29 +750,16 @@ impl ReceiveSession {
                             while let Some((from, sources)) =
                                 watch.as_ref().and_then(|w| w.take_sources())
                             {
-                                // Taken from where it can be trusted as
-                                // far as the stream is: the device itself,
-                                // or an announcement from one of the
-                                // sources it names, old or new.
-                                let trusted = from.is_none_or(|from| {
-                                    let from = match from {
-                                        IpAddr::V4(from) => from,
-                                        IpAddr::V6(_) => return false,
-                                    };
-                                    allowed.contains(&from) || sources.contains(&from)
-                                });
-                                if !trusted || sources == allowed {
-                                    continue;
-                                }
-                                let result = membership.change_sources(&socket, &sources);
-                                allowed = sources.clone();
-                                *recover(&source_warning) = match &result {
-                                    Ok(how) => how.warning.clone(),
-                                    Err(error) => {
-                                        Some(format!("could not join for the new sources: {error}"))
-                                    }
-                                };
-                                recover(&events).push(ReceiveEvent::SourcesFollowed { sources });
+                                follow_sources(
+                                    reanchoring.as_ref(),
+                                    &mut membership,
+                                    &socket,
+                                    &mut allowed,
+                                    &source_warning,
+                                    &events,
+                                    from,
+                                    sources,
+                                );
                             }
                         }
                         // At most once a second: is the interface still
@@ -1342,6 +1372,123 @@ mod tests {
         let plain = start(&[]).unwrap();
         assert_eq!(plain.source_warning(), None);
         assert_eq!(plain.foreign_packets(), 0);
+    }
+
+    #[test]
+    fn a_list_of_sources_never_vouches_for_itself_and_the_real_sender_is_followed() {
+        use std::net::UdpSocket;
+        let group = Ipv4Addr::new(239, 69, 250, 14);
+        let real = Ipv4Addr::LOCALHOST;
+        let moved = Ipv4Addr::new(127, 0, 0, 2);
+        let third = Ipv4Addr::new(127, 0, 0, 3);
+        let (socket, how) =
+            net::open_receiver_from(group, 0, Ipv4Addr::LOCALHOST, false, &[real]).unwrap();
+        if !how.source_specific {
+            eprintln!("no source-specific join here ({:?}): skipped", how.warning);
+            return;
+        }
+        let port = socket.local_addr().unwrap().port();
+        let send_from = |from: Ipv4Addr| -> Option<UdpSocket> {
+            let sender = UdpSocket::bind((from, 0)).ok()?;
+            let options = socket2::SockRef::from(&sender);
+            options.set_multicast_if_v4(&Ipv4Addr::LOCALHOST).ok()?;
+            options.set_multicast_ttl_v4(0).ok()?;
+            Some(sender)
+        };
+        let (Some(from_real), Some(from_moved)) = (send_from(real), send_from(moved)) else {
+            eprintln!("no second loopback address here: skipped");
+            return;
+        };
+        let heard_from = |n: u8| {
+            from_real.send_to(&[n], (group, port)).unwrap();
+            from_moved.send_to(&[n], (group, port)).unwrap();
+            let mut buf = [0u8; 8];
+            let mut from = Vec::new();
+            while let Ok((_, address)) = socket.recv_from(&mut buf) {
+                from.push(address.ip());
+            }
+            from
+        };
+        if !heard_from(1).contains(&IpAddr::V4(real)) {
+            eprintln!("no multicast on loopback here: skipped");
+            return;
+        }
+        let mut membership = Membership::joined_from(group, Ipv4Addr::LOCALHOST, &[real], &how);
+        let mut allowed = vec![real];
+        let warning = Mutex::new(None);
+        let events = Mutex::new(EventLog::default());
+        let mut anchoring = Reanchoring::new(&wide_stream(2), SourceKind::Sap, 48);
+        let mut told = Vec::new();
+        let mut follow = |anchoring: &Reanchoring,
+                          allowed: &mut Vec<Ipv4Addr>,
+                          from: Option<IpAddr>,
+                          sources: Vec<Ipv4Addr>| {
+            follow_sources(
+                Some(anchoring),
+                &mut membership,
+                &socket,
+                allowed,
+                &warning,
+                &events,
+                from,
+                sources,
+            )
+        };
+        // Before the first packet nothing is accepted, not even from the
+        // sender's own address.
+        assert!(!follow(
+            &anchoring,
+            &mut allowed,
+            Some(IpAddr::V4(real)),
+            vec![moved]
+        ));
+        // The stream's packets arrive from `real`.
+        anchoring.packet(1, None, 0, Some(IpAddr::V4(real)), &mut told);
+        // A third host announces a description naming itself: nothing
+        // changes, and the real sender is still the one received.
+        assert!(!follow(
+            &anchoring,
+            &mut allowed,
+            Some(IpAddr::V4(third)),
+            vec![third]
+        ));
+        // Nor does one from the address it names as the new source.
+        assert!(!follow(
+            &anchoring,
+            &mut allowed,
+            Some(IpAddr::V4(moved)),
+            vec![moved]
+        ));
+        assert_eq!(allowed, [real]);
+        assert!(recover(&events).events.is_empty(), "no SourcesFollowed");
+        if cfg!(target_os = "linux") {
+            assert_eq!(heard_from(2), [IpAddr::V4(real)], "no rejoin was made");
+        }
+        // The same list from the real sender's address is followed.
+        assert!(follow(
+            &anchoring,
+            &mut allowed,
+            Some(IpAddr::V4(real)),
+            vec![moved]
+        ));
+        assert_eq!(allowed, [moved]);
+        assert_eq!(
+            recover(&events).events.back(),
+            Some(&ReceiveEvent::SourcesFollowed {
+                sources: vec![moved]
+            })
+        );
+        if cfg!(target_os = "linux") {
+            assert_eq!(heard_from(3), [IpAddr::V4(moved)]);
+        }
+        // The same sources in another order are not a change.
+        assert!(follow(&anchoring, &mut allowed, None, vec![real, moved]));
+        assert!(!follow(&anchoring, &mut allowed, None, vec![moved, real]));
+        assert_eq!(
+            recover(&events).events.len(),
+            2,
+            "one event for each change"
+        );
     }
 
     #[test]

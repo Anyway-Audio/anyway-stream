@@ -72,6 +72,19 @@ fn pick(streams: Vec<StreamInfo>, stream: &StreamInfo) -> Result<StreamInfo, Str
         .ok_or_else(|| "the stream is no longer in its session's description".to_string())
 }
 
+/// The sources a description read again names, and the address it was
+/// announced from.
+type Offered = (Option<IpAddr>, Vec<Ipv4Addr>);
+
+/// Offers sources to the session without waiting and without keeping
+/// more than one: a session that does not take them (it was not joined
+/// for sources) never makes the queue grow, and one that does takes them
+/// every 50 ms. A later one is dropped while one waits; announcements
+/// repeat, and the one waiting is acted on first.
+fn offer_sources(to: &mpsc::SyncSender<Offered>, from: Option<IpAddr>, sources: Vec<Ipv4Addr>) {
+    let _ = to.try_send((from, sources));
+}
+
 /// The sources the include filter in the description `text` allows for
 /// the group of `stream`, if it has one.
 fn include_sources_in(text: &str, stream: &StreamInfo) -> Option<Vec<Ipv4Addr>> {
@@ -118,7 +131,7 @@ pub(crate) struct DescriptionWatch {
     found: Receiver<Described>,
     /// The sources an include filter allows, from the descriptions read
     /// (see [`DescriptionWatch::take_sources`]).
-    sources: Receiver<(Option<IpAddr>, Vec<Ipv4Addr>)>,
+    sources: Receiver<Offered>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     kind: SourceKind,
@@ -136,7 +149,7 @@ impl DescriptionWatch {
         stream: &StreamInfo,
     ) -> io::Result<DescriptionWatch> {
         let (give, found) = mpsc::channel();
-        let (give_sources, sources) = mpsc::channel();
+        let (give_sources, sources) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let wanted = Arc::new(AtomicBool::new(false));
         let mut watch = DescriptionWatch {
@@ -191,7 +204,7 @@ impl DescriptionWatch {
                                         .ok()
                                         .and_then(|found| include_sources_in(&text, found))
                                     {
-                                        let _ = give_sources.send((Some(from), sources));
+                                        offer_sources(&give_sources, Some(from), sources);
                                     }
                                     last = Some(text);
                                     if give.send((Some(from), described)).is_err() {
@@ -231,7 +244,7 @@ impl DescriptionWatch {
                                         if let Some(sources) =
                                             sdp.include_sources(found.destination)
                                         {
-                                            let _ = give_sources.send((None, sources));
+                                            offer_sources(&give_sources, None, sources);
                                         }
                                         Ok(found)
                                     });
@@ -355,6 +368,22 @@ mod tests {
             Some(vec![sender])
         );
         assert_eq!(include_sources_in("junk", &described), None);
+    }
+
+    #[test]
+    fn sources_offered_to_a_session_that_never_takes_them_are_not_piled_up() {
+        let (to, taken) = mpsc::sync_channel(1);
+        let first = vec![Ipv4Addr::new(198, 51, 100, 1)];
+        for n in 0..1000u32 {
+            let sources = if n == 0 {
+                first.clone()
+            } else {
+                vec![Ipv4Addr::from(n)]
+            };
+            offer_sources(&to, None, sources);
+        }
+        assert_eq!(taken.try_recv(), Ok((None, first)));
+        assert!(taken.try_recv().is_err(), "one at most is kept");
     }
 
     #[test]

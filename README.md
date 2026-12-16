@@ -950,8 +950,13 @@ name, is not acted on: the group is joined for any source and nothing is
 dropped on arrival. `paradiso receive` takes the filter from a description
 file or one fetched over RTSP, not from a stream found by name. A
 description read again (PTP-timed streams only) that names other sources
-makes the receiver join for them, if it was announced from one of the
-sources or fetched from the device. This has been tested on loopback only
+makes the receiver join for them, if it was announced from the address the
+stream's packets are arriving from (as for any announcement of the stream;
+nothing is followed before the first packet) or fetched from the device. A
+sender that moves to a new address is therefore followed only if the old
+address announces the move; otherwise the receiver reports the silent sender
+and stays as it is. Where both a media-level and a session-level filter
+cover the group, the media-level one is read alone (RFC 4570, section 3.1). This has been tested on loopback only
 (on Linux the kernel gave the socket nothing from a second loopback source);
 no routed network with IGMPv3 snooping has been tried, and macOS and Windows
 have been built for but not run.
