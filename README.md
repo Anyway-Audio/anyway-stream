@@ -855,6 +855,23 @@ multicast DNS side moved onto `paradiso-dns`'s driver; since that move
 it has been run on Linux loopback only, against `paradiso-dns`'s own
 responder. Paradiso's own streams are still announced over SAP only.
 
+Fetching descriptions is bounded so that sessions that never answer
+cannot hold back one that does: at most 16 fetches run at once, each
+attempt tries at most 2 of a session's addresses at once for 2 s (the
+next attempt the next ones), a session that fails waits 1 to 8 s between
+its 5 tries, and a session heard again, or withdrawn and listed again
+within 60 s, keeps its place and its tries. A session found is described
+within 22 rounds of 2 s (about 45 s) even with all 256 sessions the
+multicast DNS browser holds unanswering, 70 rounds (about 144 s) with a
+DNS server's 1024, as long as its own records are not forged. Found over
+multicast DNS, a description is fetched only from an address on a subnet
+of the interface browsed or a link-local one, never from one of this
+host's own addresses, a loopback (unless loopback is browsed),
+unspecified, multicast or broadcast address, nor from port 0; through a
+DNS server, from any address but those. A forged record can still point
+a fetch at another host or port on the link, which then receives one
+fixed-format DESCRIBE.
+
 Finding streams does not need multicast. With `--dns-domain` the same
 session records are asked of an ordinary DNS server (wide-area DNS-SD),
 over UDP and over TCP when the answer is long, and with `--rtsp` a device
