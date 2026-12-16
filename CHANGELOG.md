@@ -81,6 +81,29 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   mismatched, into a stream at another rate, rather than audio at the
   wrong pitch.
 
+- `paradiso`: groundwork for authenticated audio, not reachable by users
+  and making no security claim yet: behind a new cargo feature `srtp`, off
+  by default (the default build and its dependencies are unchanged), a
+  crate-internal SRTP packet transform, `AEAD_AES_128_GCM` (RFC 3711 with
+  RFC 7714), with no I/O and no allocation per packet. It derives session
+  keys (RFC 3711 4.3), protects and unprotects RTP packets in place
+  (headers, CSRCs and header extensions authenticated, not encrypted),
+  estimates the packet index (RFC 3711 Appendix A) and keeps a
+  1024-packet replay list. A joining receiver searches from the index key
+  management gives and fixes it only when a second packet confirms it;
+  once following, the highest verified index wins: a packet that fails
+  the ordinary estimate is also tried ahead with probability 1/16, chosen
+  by a secret random coin an attacker cannot steer, and a confirmed stream
+  ahead is moved to, so neither a gap of more than 2^15 packets nor a
+  replayed old stream holds the receiver back; at most 8 tag checks per
+  packet. No freshness yet: that needs the session's check of the RTP
+  timestamp against PTP time, a later stage. A sender makes its own
+  random master key and
+  refuses any packet whose index is not the next one, and stops at the
+  key's 2^48-packet limit. The AEAD is RustCrypto's `aes-gcm`. Checked
+  against the RFC 3711 B.2 and B.3 and RFC 7714 16.1 test vectors and one
+  packet protected by libsrtp. Nothing sends or receives with it yet; key
+  management and its use by sessions are later stages.
 - `paradiso`: a serving clock now sends the Follow_Up of every two-step
   Sync, stamped with the middle of its send however long the send took;
   before, it withheld the Follow_Up after a send over 200 µs, which broke

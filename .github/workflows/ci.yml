@@ -59,6 +59,13 @@ jobs:
           cargo clippy -p paradiso-dns --all-targets --features test-hooks -- -D warnings
           cargo clippy -p paradiso-audio --all-targets --features test-hooks -- -D warnings
           cargo clippy -p paradiso-bench --all-targets --features test-hooks -- -D warnings
+      # The SRTP packet transform (crates/paradiso/src/srtp.rs), behind the
+      # feature `srtp`, which is off by default: its lints, and its tests
+      # (published vectors, no network).
+      - name: Lints and tests, the SRTP transform
+        run: |
+          cargo clippy -p paradiso --all-targets --features srtp -- -D warnings
+          cargo test -p paradiso --features srtp --lib srtp::
       # The tests that send multicast (crates/paradiso/tests/sessions.rs)
       # are told to use the loopback interface: with the variable unset they
       # probe it and, if multicast does not work there, skip themselves and

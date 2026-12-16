@@ -53,6 +53,9 @@ pub mod ring;
 pub mod send_session;
 pub mod sender;
 pub mod sleep;
+// The SRTP packet transform, not yet used by any session (feature `srtp`).
+#[cfg(feature = "srtp")]
+mod srtp;
 pub mod stream_clock;
 #[cfg(windows)]
 mod windows;

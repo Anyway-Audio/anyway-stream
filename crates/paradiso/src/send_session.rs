@@ -1564,7 +1564,7 @@ impl Drop for SendSession {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn snapshot(locked: bool, generation: u64, resumes: u64) -> Option<StatusSnapshot> {
@@ -2332,7 +2332,7 @@ mod tests {
 
     // The counting allocator of this crate's tests: the work of a call that
     // finds a new grandmaster must not allocate either.
-    mod counting {
+    pub(crate) mod counting {
         use std::alloc::{GlobalAlloc, Layout, System};
         use std::cell::Cell;
 
