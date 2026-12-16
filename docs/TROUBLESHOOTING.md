@@ -278,8 +278,9 @@ description has an `a=crypto` or `a=key-mgmt` line: its audio is encrypted, and 
 offered, and `receive` of it stops with `error: the stream ...; refusing
 to receive it`, rather than play noise. Turn the sender's encryption
 off to receive it. A stream playing when its description turns
-protected is stopped, with that reason (as a stream whose description
-changes format is). A media line naming another profile than `RTP/AVP`
+protected goes silent with that reason, and plays again if a readable
+description from the same sender follows; if it stays protected for 120 s,
+or the stream stops, the session ends. A media line naming another profile than `RTP/AVP`
 that is not secure (`RTP/AVPF`) is marked `! ... left out: transport
 profile "RTP/AVPF" is one this build cannot read`.
 

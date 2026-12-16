@@ -24,8 +24,10 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   another, unsecured profile (`RTP/AVPF`) is left out as
   `Limit::Profile`, said by name, not called encrypted
   (`LeftOut::profile`, new). A playing stream whose description is read
-  again and has turned protected is stopped, with that reason, not
-  played as noise.
+  again from its sender and has turned protected goes silent at once,
+  with that reason said, and plays again if a readable description from
+  the sender follows; it ends only if the stream stops or the
+  description stays protected for 120 s.
 
 ### Changes
 
