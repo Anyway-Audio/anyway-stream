@@ -77,12 +77,14 @@ jobs:
       # A sleep of the machine faked in paradiso's record of sleeps: a
       # stream received on loopback through it, and the feed that plays it
       # allocating nothing meanwhile.
-      # And the interface faked away and back (paradiso::link's hook), on
-      # loopback only.
+      # And the interface faked away and back (paradiso::link's hook), and
+      # a stream sent on two legs with one leg made to fail, on loopback
+      # only.
       - name: Tests, with a faked sleep
         run: |
           cargo test -p paradiso-audio --features test-hooks --test restart --test no_alloc
           cargo test -p paradiso --features test-hooks --test interface_away
+          cargo test -p paradiso --features test-hooks --test send_two_legs
         env:
           PARADISO_TEST_INTERFACE: 127.0.0.1
       # Two processes serving and following PTP on loopback only (high

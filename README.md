@@ -86,8 +86,9 @@ build and use them is unchanged: [macos-driver/docs/sound-card.md](macos-driver/
 and [docs/linux-sound-card.md](docs/linux-sound-card.md).
 
 **Versions.** The path was alpha.N, now `0.1.0-beta.1`, then release
-candidates, then 1.0. 1.0 needs ST 2110-30, ST 2022-7 and Windows support;
-none of the three is built yet. What is frozen at beta 1:
+candidates, then 1.0. 1.0 needs ST 2110-30, ST 2022-7 and Windows support.
+Of these, only the sending side of ST 2022-7 is built so far, tested on
+loopback only (see "Sending on two networks" below). What is frozen at beta 1:
 [docs/stability.md](docs/stability.md).
 
 ## Help wanted: hardware and setups we could not test
@@ -114,6 +115,14 @@ Not yet released (`paradiso-proto`, additions only): `sdp::Group`,
 duplicates a stream over two or more paths with `a=group:DUP`
 (ST 2110-10 clause 8.5). Existing items, and the text the existing writer
 makes, do not change. Details in [CHANGELOG.md](CHANGELOG.md).
+
+Not yet released (`paradiso`, additions only): a stream can be sent on two
+legs (SMPTE ST 2022-7): `SendConfig::secondary` with
+`send_session::SecondaryLeg`, `SendError::Legs`, and on `SendSession`
+`duplicates`, `leg_count`, `leg_sent`, `leg_failed`, `leg_away`,
+`leg_away_packets` and `leg_reopen_attempts`; `paradiso send` takes
+`--secondary-interface`, `--secondary-dest` and `--secondary-port`. A
+stream sent once is sent as before. See "Sending on two networks" below.
 
 What changed in 0.1.0-beta.1 (`paradiso-proto` and `paradiso-dns` are
 released with it, as 0.1.0-beta.1; crate by crate in
@@ -791,6 +800,47 @@ target/release/paradiso receive "name" --dns-domain audio.example.com   # the sa
 target/release/paradiso receive --rtsp rtsp://192.0.2.20/by-name/Mix    # no searching: ask the device itself
 target/release/paradiso receive --sdp stream.sdp                        # no network at all: a description on file
 ```
+
+## Sending on two networks (ST 2022-7)
+
+`paradiso send` can send every packet twice, once on each of two networks,
+as SMPTE ST 2022-7 describes (clause 6: the copies carry the same RTP
+header and payload):
+
+```
+target/release/paradiso send --interface ADDR_A --secondary-interface ADDR_B
+target/release/paradiso send --interface ADDR_A --secondary-dest GROUP_B   # two groups from one interface
+```
+
+Each packet is built once, and the same bytes go out on the first leg and
+then, right after, on the second. The stream is announced as one
+description holding both legs, `a=group:DUP` with an `a=mid` of `primary`
+and `secondary` (ST 2110-10 clause 8.5), and the same SAP packet goes out
+on both networks, its origin the first leg's address. The second leg is
+sent to `--secondary-dest` (default: a 239.69.x.y group from its own
+address) on `--secondary-port` (default: `--port`). Legs alike in both
+source address and destination are refused (ST 2110-10 clause 8.5).
+
+When one leg's sends fail, or its interface goes away, that leg alone is
+held, counted and opened again; the other sends on, not held up by it. In a two-leg send both legs' sockets are non-blocking, so a leg
+whose send queue is full drops that packet (counted as failed on that leg)
+rather than hold up the other. The status line ends with each leg's
+packets sent and failed. In the library: `SendConfig::secondary` and the
+`SendSession::leg_*` counts.
+
+Limits, plainly:
+
+- Tested on loopback only (two loopback addresses on Linux), the tests
+  comparing the two legs' copies byte for byte. No hardware has been
+  tried, on one network or two, and no other maker's ST 2022-7 receiver:
+  it implements ST 2022-7 and is tested Paradiso to Paradiso only.
+- PTP runs on one interface, the first leg's (`--interface`). Both legs
+  name its grandmaster. If that network fails, the stream goes on from the
+  last clock model on the second leg, free-running at this machine's
+  crystal's error until PTP returns.
+- Receiving both legs and merging them is not built yet; a receiver that
+  reads only the first section of the description takes the first leg.
+- `paradiso card` and the sound-card bridges send on one leg only.
 
 ## On a fresh Linux machine
 

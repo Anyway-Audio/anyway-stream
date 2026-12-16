@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use paradiso::net::LinkKind;
 use paradiso::proto::ptp::ClockIdentity;
 use paradiso::ptp_service::{PtpConfig, PtpService, TestNetwork};
-use paradiso::send_session::{SendConfig, SendSession, Tone};
+use paradiso::send_session::{SecondaryLeg, SendConfig, SendSession, Tone};
 
 mod common;
 use common::counted;
@@ -141,6 +141,12 @@ fn sending_a_stream_with_a_clock_service_allocates_nothing_and_starts_no_thread(
     assert!(announcements >= 25, "{announcements} announcements");
     assert_eq!((allocations, frees), (0, 0));
 
+    // The same on two legs (SMPTE ST 2022-7), the second on another
+    // loopback address where there is one, with that leg failing as from a
+    // gone interface for a while (so it goes away, looks for its address,
+    // opens its sockets again, and comes back): neither allocates.
+    two_legs_allocate_nothing(&service);
+
     // The machine sleeps during the wait for a packet (faked in the
     // record of sleeps the service and the session both read): that packet is not sent, nor any other until the service has
     // acted on the sleep and serves again, one generation on; then the
@@ -198,4 +204,55 @@ fn waiting_and_sleeping(until: i64) {
             service.fake_sleep_for_test(1_000_000_000);
         }
     }
+}
+
+/// A two-leg session on the clock service sends, announces, follows the
+/// clock and runs one leg's away, reopen and return without allocating.
+fn two_legs_allocate_nothing(service: &std::sync::Arc<PtpService>) {
+    let mut config = SendConfig::new("no alloc clock two legs", 2);
+    config.destination = Some(Ipv4Addr::new(239, 69, 253, 22));
+    let mut secondary = SecondaryLeg::new(if cfg!(target_os = "linux") {
+        Ipv4Addr::new(127, 0, 0, 2)
+    } else {
+        Ipv4Addr::LOCALHOST
+    });
+    secondary.destination = Some(Ipv4Addr::new(239, 69, 253, 23));
+    config.secondary = Some(secondary);
+    let model = service.clock().expect("locked");
+    let mut session = SendSession::open(Ipv4Addr::LOCALHOST, config, Some(service.clone()), model)
+        .expect("a two-leg session opens with the clock service");
+    session.set_time_scale_for_tests(1000);
+    session.set_reopen_time_scale_for_test(1000);
+    let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
+    for _ in 0..20 {
+        session.send_next(&mut tone);
+    }
+    let (sent, announced) = (session.sent(), session.announced());
+    let (allocations, frees) = counted(|| {
+        for n in 0..1_500 {
+            if n == 500 {
+                session.fail_next_sends_on_leg_for_tests(1, 300);
+            }
+            let sent = session.send_next(&mut tone);
+            assert!(!sent.failed && !sent.resynced, "packet {n}: {sent:?}");
+        }
+    });
+    let packets = session.sent() - sent;
+    let announcements = session.announced() - announced;
+    eprintln!(
+        "two legs with a clock service: {packets} packets, {announcements} announcements, \
+         leg 1: {} failed, {} reopen tries; {allocations} allocations, {frees} frees",
+        session.leg_failed(1),
+        session.leg_reopen_attempts(1)
+    );
+    assert!(packets >= 1_400, "{packets} packets");
+    assert!(announcements >= 25, "{announcements} announcements");
+    assert_eq!(session.leg_failed(1), 300);
+    assert_eq!(session.leg_failed(0), 0);
+    assert!(
+        session.leg_reopen_attempts(1) >= 1,
+        "the failing leg reopened"
+    );
+    assert!(!session.leg_away(1), "back");
+    assert_eq!((allocations, frees), (0, 0));
 }

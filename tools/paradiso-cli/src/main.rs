@@ -46,7 +46,7 @@ use paradiso::receive_session::{
 use paradiso::receiver::ReceiverStats;
 use paradiso::redescribe::DescriptionSource;
 use paradiso::send_session::{
-    self, PacketSource, SendConfig, SendSession, Tone, FRAMES_PER_PACKET, SAMPLE_RATE,
+    self, PacketSource, SecondaryLeg, SendConfig, SendSession, Tone, FRAMES_PER_PACKET, SAMPLE_RATE,
 };
 use paradiso::sleep::through_sleep_ns;
 use paradiso_audio as audio;
@@ -241,6 +241,20 @@ enum Command {
         /// sleeps included (default: until Ctrl-C)
         #[arg(long)]
         seconds: Option<u64>,
+        /// Send every packet a second time, on a second leg from this
+        /// interface address (SMPTE ST 2022-7), announced as one
+        /// duplicated stream. PTP runs on --interface only. Tested on
+        /// loopback, Paradiso to Paradiso only
+        #[arg(long, value_name = "ADDR")]
+        secondary_interface: Option<Ipv4Addr>,
+        /// The second leg's multicast group (default: 239.69.x.y from its
+        /// address). Without --secondary-interface the second leg is sent
+        /// from --interface, and then needs a group (or port) of its own
+        #[arg(long, value_name = "GROUP")]
+        secondary_dest: Option<Ipv4Addr>,
+        /// The second leg's port (default: --port)
+        #[arg(long, value_name = "PORT")]
+        secondary_port: Option<u16>,
     },
     /// Put streams on the Mac sound card's inputs and send its outputs,
     /// with the card on the network's clock (macOS)
@@ -455,7 +469,16 @@ fn run(cli: Cli) -> Result<()> {
             card,
             card_cycle_ms,
             seconds,
+            secondary_interface,
+            secondary_dest,
+            secondary_port,
         } => {
+            let secondary = secondary_leg(
+                interface,
+                secondary_interface,
+                secondary_dest,
+                secondary_port,
+            );
             let tone_only = card.is_none() && !input && input_device.is_none();
             let format = send_format(rate, &encoding, packet_time, channels, tone_only)?;
             let source = if let Some(name) = card {
@@ -476,6 +499,7 @@ fn run(cli: Cli) -> Result<()> {
             };
             send(
                 interface, options, name, dest, port, channels, format, source, free_run, seconds,
+                secondary,
             )
         }
         #[cfg(target_os = "macos")]
@@ -2020,6 +2044,78 @@ fn send_format(
     })
 }
 
+/// The second leg `send` is asked for, if any: one of the three flags
+/// given makes one, from `--secondary-interface` or else `--interface`.
+fn secondary_leg(
+    interface: Ipv4Addr,
+    secondary_interface: Option<Ipv4Addr>,
+    destination: Option<Ipv4Addr>,
+    port: Option<u16>,
+) -> Option<SecondaryLeg> {
+    if secondary_interface.is_none() && destination.is_none() && port.is_none() {
+        return None;
+    }
+    let mut leg = SecondaryLeg::new(secondary_interface.unwrap_or(interface));
+    leg.destination = destination;
+    leg.port = port;
+    Some(leg)
+}
+
+/// What a two-leg send says when it starts: each leg's group, port and
+/// address, and where PTP runs.
+fn legs_line(session: &SendSession, ptp: bool) -> Option<String> {
+    let legs = session.duplicates()?;
+    let mut line = "Sending on two legs (SMPTE ST 2022-7):".to_string();
+    for (mid, stream) in legs.mids().iter().zip(legs.streams()) {
+        line.push_str(&format!(
+            " {mid} to {}:{} from {};",
+            stream.destination,
+            stream.port,
+            stream.source.unwrap_or(stream.origin)
+        ));
+    }
+    line.push_str(if ptp {
+        " PTP on the first leg's interface only."
+    } else {
+        " free-running."
+    });
+    Some(line)
+}
+
+/// What the status line adds for a stream sent on two legs: each leg's
+/// packets sent and failed, and whether it is away; nothing for one leg.
+/// Each leg is (sent, failed, away).
+fn legs_status(legs: &[(u64, u64, bool)]) -> String {
+    if legs.len() < 2 {
+        return String::new();
+    }
+    let names = ["primary", "secondary"];
+    let each: Vec<String> = legs
+        .iter()
+        .zip(names)
+        .map(|((sent, failed, away), name)| {
+            format!(
+                "{name} {sent} sent, {failed} failed{}",
+                if *away { " (away)" } else { "" }
+            )
+        })
+        .collect();
+    format!(" | legs: {}", each.join(" / "))
+}
+
+/// The legs of `session`, as [`legs_status`] takes them.
+fn legs_of(session: &SendSession) -> Vec<(u64, u64, bool)> {
+    (0..session.leg_count())
+        .map(|leg| {
+            (
+                session.leg_sent(leg),
+                session.leg_failed(leg),
+                session.leg_away(leg),
+            )
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn send(
     interface: Ipv4Addr,
@@ -2032,6 +2128,7 @@ fn send(
     source: Source,
     free_run: bool,
     seconds: Option<u64>,
+    secondary: Option<SecondaryLeg>,
 ) -> Result<()> {
     send_session::check_format(format.rate, format.encoding, channels, format.frames)?;
 
@@ -2057,12 +2154,17 @@ fn send(
     config.sample_rate = format.rate;
     config.encoding = format.encoding;
     config.frames_per_packet = format.frames;
+    config.secondary = secondary;
     let packet_ns = i64::from(format.frames) * 1_000_000_000 / i64::from(format.rate);
     let mut session = SendSession::open(interface, config, ptp.clone(), model)?;
     if let Some(warning) = session.dscp_warning() {
         eprintln!("send: {warning}");
     }
     eprintln!("Sending {}", session.stream());
+    if let Some(line) = legs_line(&session, ptp.is_some()) {
+        eprintln!("{line}");
+    }
+    let two_legs = session.leg_count() > 1;
 
     let mut feeding = match source {
         Source::Tone {
@@ -2124,12 +2226,38 @@ fn send(
         };
         let held_before = session.held();
         let away_before = session.interface_away();
+        let legs_away_before = [session.leg_away(0), session.leg_away(1)];
         let sent = session.send_next(source);
+        if two_legs {
+            for (leg, (was, name)) in legs_away_before
+                .into_iter()
+                .zip(["primary", "secondary"])
+                .enumerate()
+            {
+                match (was, session.leg_away(leg)) {
+                    (false, true) => eprintln!(
+                        "The {name} leg's network interface went away: that leg is held; the \
+                         other sends on."
+                    ),
+                    (true, false) => eprintln!(
+                        "The {name} leg's network interface is back: sending on it again \
+                         ({} packets held on it), and announcing the stream again.",
+                        session.leg_away_packets(leg)
+                    ),
+                    _ => {}
+                }
+            }
+        }
         match (away_before, session.interface_away()) {
+            (false, true) if two_legs => eprintln!(
+                "Both legs' network interfaces are away: sending held (the stream keeps its \
+                 time) until one is back."
+            ),
             (false, true) => eprintln!(
                 "The network interface went away: sending held (the stream keeps its time) \
                  until it is back."
             ),
+            (true, false) if two_legs => {}
             (true, false) => eprintln!(
                 "The network interface is back: sending again, and announcing the stream \
                  again ({} packets held).",
@@ -2209,15 +2337,26 @@ fn send(
                 }
                 Feeding::Tone(_) => String::new(),
             };
+            // On two legs a packet failed only if it left on neither;
+            // each leg's own failures are in the legs' part.
+            let (away, failed) = if two_legs {
+                (0, failed)
+            } else {
+                (
+                    session.away_packets(),
+                    refused(failed, session.away_packets()),
+                )
+            };
             println!(
-                "{clock} | {} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over {} ms | resyncs {resyncs}{}{}{input}{}",
+                "{clock} | {} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over {} ms | resyncs {resyncs}{}{}{input}{}{}",
                 session.sent(),
                 late_sum as f64 / late_count.max(1) as f64 / 1e6,
                 worst_late as f64 / 1e6,
                 (packet_ns as f64 / 4e3).round() / 1e3,
                 held_status(session.held()),
-                away_status(session.away_packets()),
-                failed_status(refused(failed, session.away_packets()))
+                away_status(away),
+                failed_status(failed),
+                legs_status(&legs_of(&session))
             );
             worst_late = 0;
             (late_sum, late_count, over_quarter) = (0, 0, 0);
@@ -2229,8 +2368,18 @@ fn send(
         "Stopped after {} packets; announcement withdrawn.",
         session.sent()
     );
-    let failed = refused(failed, session.away_packets());
-    if session.away_packets() > 0 {
+    if two_legs {
+        eprintln!(
+            "{}.",
+            legs_status(&legs_of(&session)).trim_start_matches(" | ")
+        );
+    }
+    let failed = if two_legs {
+        failed
+    } else {
+        refused(failed, session.away_packets())
+    };
+    if !two_legs && session.away_packets() > 0 {
         eprintln!(
             "{}.",
             away_status(session.away_packets()).trim_start_matches(" | ")
@@ -3312,6 +3461,67 @@ mod tests {
             (48_000, "L24", 1000)
         );
         assert!(Cli::try_parse_from(["paradiso", "send", "--encoding", "L20"]).is_err());
+    }
+
+    #[test]
+    fn the_second_leg_flags_make_a_second_leg_and_none_makes_none() {
+        let here = Ipv4Addr::new(192, 0, 2, 10);
+        let there = Ipv4Addr::new(198, 51, 100, 10);
+        let group = Ipv4Addr::new(239, 69, 1, 2);
+        assert_eq!(secondary_leg(here, None, None, None), None);
+        let leg = secondary_leg(here, Some(there), None, None).unwrap();
+        assert_eq!(
+            (leg.interface, leg.destination, leg.port),
+            (there, None, None)
+        );
+        // A group alone: the second leg from the first's interface.
+        let leg = secondary_leg(here, None, Some(group), Some(5006)).unwrap();
+        assert_eq!(
+            (leg.interface, leg.destination, leg.port),
+            (here, Some(group), Some(5006))
+        );
+        let cli = Cli::try_parse_from([
+            "paradiso",
+            "send",
+            "--secondary-interface",
+            "198.51.100.10",
+            "--secondary-dest",
+            "239.69.1.2",
+            "--secondary-port",
+            "5006",
+        ])
+        .unwrap();
+        let Command::Send {
+            secondary_interface,
+            secondary_dest,
+            secondary_port,
+            ..
+        } = cli.command
+        else {
+            panic!("not send");
+        };
+        assert_eq!(
+            (secondary_interface, secondary_dest, secondary_port),
+            (Some(there), Some(group), Some(5006))
+        );
+        // Not flags of receive.
+        assert!(Cli::try_parse_from([
+            "paradiso",
+            "receive",
+            "x",
+            "--secondary-interface",
+            "198.51.100.10"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn the_status_line_shows_each_leg_of_two_and_nothing_for_one() {
+        assert_eq!(legs_status(&[(10, 0, false)]), "");
+        assert_eq!(
+            legs_status(&[(1000, 0, false), (900, 100, true)]),
+            " | legs: primary 1000 sent, 0 failed / secondary 900 sent, 100 failed (away)"
+        );
     }
 
     #[test]

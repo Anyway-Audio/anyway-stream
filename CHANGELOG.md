@@ -31,6 +31,27 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Changes
 
+- `paradiso` (additions only): a stream can be sent on two legs, as SMPTE
+  ST 2022-7 describes (clause 6). New `SendConfig::secondary`, an
+  `Option<send_session::SecondaryLeg>` (`SecondaryLeg::new(interface)`,
+  with `destination` and `port`; `None` by default, and a stream sent once
+  is sent as before). Each packet is built once and the same bytes go out
+  on both legs, the first leg first. The stream is announced as one
+  description with `a=group:DUP` (mids `primary` and `secondary`; ST
+  2110-10 clause 8.5), the same SAP packet on both legs, its origin the
+  first leg's address, and withdrawn on both. Legs alike in both source and
+  destination are refused with the new `SendError::Legs` (`SendError` is
+  `#[non_exhaustive]`). Each leg goes away, opens its sockets again and
+  comes back on its own, and a two-leg session's sockets are non-blocking,
+  so one leg's failure does not hold up the other. New on `SendSession`:
+  `duplicates`, `leg_count`, `leg_sent`, `leg_failed`, `leg_away`,
+  `leg_away_packets` and `leg_reopen_attempts`. On two legs, `sent` counts
+  packets that left on at least one leg, `Sent::failed` means none,
+  `interface_away` means both legs are away, and `away_packets`,
+  `away_times`, `reopen_attempts` and `reopen_failures` are the sums of the
+  legs'. `paradiso send` takes `--secondary-interface`, `--secondary-dest`
+  and `--secondary-port`. PTP runs on the first leg's interface only.
+  Tested on loopback only, Paradiso to Paradiso only; no hardware tried.
 - DSCP marking (AES67: AF41 for the stream, EF for PTP) that the system
   refuses is no longer swallowed: `SendSession::dscp_warning` and
   `PtpService::dscp_warning` say so, and the command line prints it once.
@@ -55,8 +76,8 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   clause 6) a description with a section that has no `a=mid` is not
   grouped. At most 16 DUP groups and 16 legs in all are read; the result
   then ends with `DupError::TooMany`. Legs to one group and port need a
-  source filter each that tells them apart. Nothing in `paradiso` uses
-  these yet.
+  source filter each that tells them apart. `paradiso`'s two-leg send
+  uses them.
 - `paradiso`: streams can be sent at 44.1, 48, 88.2, 96, 176.4 and 192 kHz,
   as L16 or L24, at AES67's packet times (125, 250, 333 µs, 1 and 4 ms):
   new `SendConfig` fields `sample_rate`, `encoding` and `frames_per_packet`
