@@ -222,9 +222,13 @@ const DELAY_REQ_START_NS: i64 = 1_000_000_000;
 /// in [`GRANDMASTER_CHANGE_NS`]: each taken is a new description of every
 /// stream sent (a new session version, announced again), so a master that
 /// names another grandmaster at each Announce costs one such change in
-/// 10 s at most, not one an Announce. The first change after a quiet 10 s
-/// waits only for its second Announce. A change of master (another port)
-/// is bounded by qualification and the receipt time-out instead.
+/// 10 s at most, not one an Announce. What waits is the report only
+/// ([`Status::grandmaster`], and so the streams' descriptions): the
+/// master's Syncs are measured all along, so its time is followed at once.
+/// The old grandmaster is reported one announce interval more after a
+/// change; a second change within 10 s of the one before is reported up
+/// to 10 s late. A change of master (another port) is bounded by
+/// qualification and the receipt time-out instead.
 const GRANDMASTER_NAMED: u32 = 2;
 const GRANDMASTER_CHANGE_NS: i64 = 10_000_000_000;
 
@@ -682,6 +686,11 @@ pub enum LockState {
 #[derive(Debug, Clone, Copy)]
 pub struct Status {
     pub state: LockState,
+    /// The grandmaster the master followed names. A change it names is
+    /// reported once named in two Announces in a row (one announce
+    /// interval late), and at most once in 10 s (a second change within
+    /// 10 s is reported up to 10 s late); the master's Syncs are measured
+    /// all the while, so its time is followed at once.
     pub grandmaster: Option<ClockIdentity>,
     pub master: Option<PortIdentity>,
     pub announce: Option<Announce>,
@@ -5992,6 +6001,28 @@ pub(crate) mod tests {
             let (mut follower, mut network, now) = locked();
             let (changes, _) = changes(&mut follower, &mut network, now, 60, |n| (n % 2) as u8 + 7);
             assert_eq!(changes, 0);
+        }
+
+        #[test]
+        fn a_second_change_within_10_s_is_followed_at_once_and_said_late() {
+            let (mut follower, mut network, now) = locked();
+            // The first change, taken at its second Announce.
+            let (taken, now) = changes(&mut follower, &mut network, now, 2, |_| 7);
+            assert_eq!(taken, 1);
+            // 3 s later another grandmaster, its time 0.3 ms on: its Syncs
+            // are measured at once (the time follows), while the change is
+            // reported only 10 s after the first.
+            network.step_ns = 300_000;
+            let (taken, later) = changes(&mut follower, &mut network, now, 4, |_| 8);
+            assert_eq!(taken, 0, "reported early");
+            assert!(follower.locked());
+            assert!(error_ns(&follower, &network, later).abs() < 50_000);
+            let (taken, _) = changes(&mut follower, &mut network, later, 6, |_| 8);
+            assert_eq!(taken, 1, "reported in the end");
+            assert_eq!(
+                follower.status().grandmaster,
+                Some(ClockIdentity([0xaa, 0, 0, 0, 0, 0, 0, 8]))
+            );
         }
 
         #[test]
