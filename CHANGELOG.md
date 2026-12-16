@@ -25,7 +25,8 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   wait drawn evenly from 0 to twice the interval in force, so the mean
   is that interval (IEEE 1588-2019 9.5.11.2) and followers do not ask in
   step. The interval itself, the 125 ms floor on it, and the retry after
-  1 s while no path delay is held are as before.
+  1 s while no path delay is held are as before. A request is held back
+  (up to 100 ms) while the last one's answer is awaited.
 - `paradiso`: a Delay_Resp sent by unicast (the reply to a follower that asked
   by unicast) now has the unicast flag set in its header, as IEEE 1588
   asks of a unicast message. Replies to the group are as before.

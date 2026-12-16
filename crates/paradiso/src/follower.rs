@@ -135,6 +135,10 @@ const STATED_LOG_DELAY_REQ: std::ops::RangeInclusive<i8> = -7..=5;
 /// held, so that a lost first response cannot hold the lock back.
 const DELAY_REQ_START_NS: i64 = 1_000_000_000;
 
+/// How long a Delay_Req waits for the previous one's Delay_Resp before it is
+/// sent regardless: 100 ms.
+const DELAY_RESP_PATIENCE_NS: i64 = 100_000_000;
+
 /// The Delay_Req interval for the logMessageInterval of a Delay_Resp
 /// (see [`STATED_LOG_DELAY_REQ`]).
 fn delay_req_interval_ns(stated_log: i8) -> i64 {
@@ -1603,6 +1607,14 @@ impl Follower {
         if self.fit.is_none() || now_local_ns < self.next_delay_req_ns {
             return None;
         }
+        // Only one request is tracked: a short draw waits for the last
+        // one's answer, up to [`DELAY_RESP_PATIENCE_NS`]; then it goes at once.
+        if self
+            .pending_delay
+            .is_some_and(|(_, tx)| now_local_ns.saturating_sub(tx) < DELAY_RESP_PATIENCE_NS)
+        {
+            return None;
+        }
         // No path delay held yet: ask again within 1 s if this one's
         // response is lost.
         let wait_ns = if self.delay_ns.is_none() {
@@ -1781,6 +1793,8 @@ pub(crate) mod tests {
         delay_reqs: u32,
         /// Which Delay_Resps are lost, by request number from 1.
         drop_delay_resp: fn(u32) -> bool,
+        /// Whether the test runs the delay exchanges itself.
+        manual_delay: bool,
         /// The path delay each way.
         path_ns: i64,
         sequence: u16,
@@ -1800,6 +1814,7 @@ pub(crate) mod tests {
                 log_delay_req: 0,
                 delay_reqs: 0,
                 drop_delay_resp: |_| false,
+                manual_delay: false,
                 path_ns: DELAY_NS,
                 sequence: 0,
                 seed: 0x9e37_79b9_7f4a_7c15,
@@ -1878,6 +1893,9 @@ pub(crate) mod tests {
                 follower.handle_message(&sync, arrival);
             }
 
+            if self.manual_delay {
+                return;
+            }
             if let Some((request, sequence)) = follower.poll_delay_req(arrival) {
                 let (request_header, _) = ptp::parse(&request).unwrap();
                 assert_eq!(request_header.message_type, ptp::DELAY_REQ);
@@ -2198,6 +2216,60 @@ pub(crate) mod tests {
         let mut follower = Follower::new(0, port(99));
         follower.handle_message(&announce_from(2, 2, 0, 100, 1), 0);
         assert_eq!(follower.status().master, Some(port(2)));
+    }
+
+    #[test]
+    fn a_delay_req_waits_for_the_last_ones_answer_up_to_100_ms() {
+        // The master answers 20 ms after the request, and states the
+        // fastest interval (8 a second). A short draw must not send the
+        // next request before that answer: only one is tracked.
+        let mut network = Network::new(port(1));
+        network.log_sync = -7;
+        network.log_delay_req = -3;
+        let mut follower = Follower::new(0, port(9));
+        let mut now = network.run(&mut follower, 0, 5);
+        network.manual_delay = true;
+        let (mut sent, mut abandoned) = (0u32, 0u32);
+        let mut answers: Vec<(i64, Vec<u8>)> = Vec::new();
+        let end = now + 100_000_000_000;
+        let mut next_sync = now;
+        while now < end {
+            if now >= next_sync {
+                if (now / 1_000_000_000) != ((now - 8_000_000) / 1_000_000_000) {
+                    network.send_announce(&mut follower, now);
+                }
+                network.tick(&mut follower, now);
+                next_sync += 8_000_000;
+            }
+            while answers.first().is_some_and(|(due, _)| *due <= now) {
+                let (due, bytes) = answers.remove(0);
+                follower.handle_message(&bytes, due);
+            }
+            if let Some((request, seq)) = follower.poll_delay_req(now) {
+                if follower.pending_delay.is_some() {
+                    abandoned += 1;
+                }
+                follower.delay_req_sent(seq, now);
+                sent += 1;
+                let (request_header, _) = ptp::parse(&request).unwrap();
+                let mut header = network.header(ptp::DELAY_RESP, seq);
+                header.log_interval = network.log_delay_req;
+                let bytes = ptp::write(
+                    &header,
+                    &Message::DelayResp {
+                        receive_ns: network.ptp_at(now + network.path_ns),
+                        requesting: request_header.source,
+                    },
+                )
+                .unwrap();
+                answers.push((now + 20_000_000, bytes));
+            }
+            now += 1_000_000;
+        }
+        assert_eq!(abandoned, 0, "{abandoned} of {sent} exchanges abandoned");
+        // Not faster than 8 a second on average.
+        assert!(sent <= 830, "{sent} in 100 s");
+        assert!(sent >= 500, "{sent} in 100 s");
     }
 
     #[test]
