@@ -249,6 +249,7 @@ fn sdp_never_panics_and_holds_no_more_than_its_length() {
     hammer("SDP", valid, 0x5eed_0003, |bytes| {
         let text = String::from_utf8_lossy(bytes);
         if let Ok(sdp) = Sdp::parse(&text) {
+            read_groups(&sdp);
             for stream in sdp.streams() {
                 assert!(stream.sample_rate >= 1 && stream.sample_rate <= sdp::MAX_SAMPLE_RATE);
                 assert!(stream.channels >= 1);
@@ -263,6 +264,110 @@ fn sdp_never_panics_and_holds_no_more_than_its_length() {
             }
         }
     });
+}
+
+/// Reads what the description says of groups, checking the bounds.
+fn read_groups(sdp: &Sdp) {
+    for group in sdp.groups() {
+        assert!(group.mids.len() <= sdp::MAX_MEDIA);
+        assert!(group.mids.iter().all(|m| m.len() <= sdp::MAX_MID_LEN));
+    }
+    for d in sdp.duplicates().into_iter().flatten() {
+        assert!(d.streams.len() >= 2 && d.streams.len() <= sdp::MAX_MEDIA);
+        assert_eq!(d.mids.len(), d.streams.len());
+        // What was read is written, and reads back the same.
+        let text = d.to_sdp();
+        assert_eq!(Sdp::parse(&text).unwrap().duplicates(), [Ok(d)], "{text}");
+    }
+    for media in &sdp.media {
+        let _ = media.mid();
+    }
+}
+
+const DUP_TEXT: &str = "v=0\r\n\
+    o=- 77 5 IN IP4 192.0.2.50\r\n\
+    s=Pair\r\n\
+    t=0 0\r\n\
+    a=group:DUP primary secondary\r\n\
+    m=audio 5004 RTP/AVP 97\r\n\
+    c=IN IP4 239.69.1.1/32\r\n\
+    a=rtpmap:97 L24/48000/2\r\n\
+    a=ptime:1\r\n\
+    a=mediaclk:direct=1000\r\n\
+    a=source-filter: incl IN IP4 239.69.1.1 192.0.2.50\r\n\
+    a=mid:primary\r\n\
+    m=audio 5006 RTP/AVP 97\r\n\
+    c=IN IP4 239.69.2.1/32\r\n\
+    a=rtpmap:97 L24/48000/2\r\n\
+    a=ptime:1\r\n\
+    a=mediaclk:direct=1000\r\n\
+    a=source-filter: incl IN IP4 239.69.2.1 198.51.100.50\r\n\
+    a=mid:secondary\r\n";
+
+#[test]
+fn sdp_groups_never_panic_and_hold_no_more_than_their_length() {
+    assert_eq!(Sdp::parse(DUP_TEXT).unwrap().duplicates().len(), 1);
+    assert!(Sdp::parse(DUP_TEXT).unwrap().duplicates()[0].is_ok());
+    hammer("SDP DUP", DUP_TEXT.as_bytes(), 0x5eed_0013, |bytes| {
+        if let Ok(sdp) = Sdp::parse(&String::from_utf8_lossy(bytes)) {
+            read_groups(&sdp);
+        }
+    });
+}
+
+#[test]
+fn sdp_groups_over_their_bounds_are_left_out_holding_little() {
+    let section =
+        |mid: &str| format!("m=audio 5004 RTP/AVP 97\na=rtpmap:97 L24/48000/2\na=mid:{mid}\n");
+    let long = "L".repeat(sdp::MAX_MID_LEN);
+    let sections: String = (0..sdp::MAX_MEDIA)
+        .map(|i| section(&format!("{}{i}", &long[..sdp::MAX_MID_LEN - 2])))
+        .collect();
+    // Sixteen sections with the longest mids, a group naming all of them
+    // and one naming a seventeenth: the first is a group of 16 legs, the
+    // second is over the bound.
+    let all: String = (0..sdp::MAX_MEDIA)
+        .map(|i| format!(" {}{i}", &long[..sdp::MAX_MID_LEN - 2]))
+        .collect();
+    let text = description(&format!("a=group:DUP{all}\n{sections}"));
+    let sdp = Sdp::parse(&text).unwrap();
+    assert_eq!(sdp.groups()[0].mids.len(), sdp::MAX_MEDIA);
+    read_groups(&sdp);
+
+    // 10,000 mids, in one line and in as many lines; and long tokens.
+    let mids: String = (0..10_000).map(|i| format!(" m{i}")).collect();
+    for lines in [
+        format!("a=group:DUP{mids}\n"),
+        (0..10_000)
+            .map(|i| format!("a=group:DUP m{i} n{i}\n"))
+            .collect(),
+        format!("a=group:DUP {} b\n", "x".repeat(60_000)),
+        format!("a=group:{} a b\n", "x".repeat(60_000)),
+    ] {
+        let text = description(&format!("{lines}{}", section("a")));
+        let peak = peak_of(|| {
+            let sdp = Sdp::parse(&text).unwrap();
+            read_groups(&sdp);
+            let _ = sdp.duplicates();
+        });
+        assert!(peak <= allowed(text.len()), "held {peak}");
+    }
+    let text = description(&format!("a=group:DUP{mids}\n{}", section("a")));
+    let sdp = Sdp::parse(&text).unwrap();
+    assert!(sdp.groups().is_empty());
+    assert_eq!(sdp.duplicates(), [Err(sdp::DupError::GroupTooLarge)]);
+
+    // Session-level mids, a mid on every section, and groups in sections.
+    let text = format!(
+        "v=0\no=- 1 1 IN IP4 192.0.2.1\ns=x\nc=IN IP4 239.69.0.1/32\na=mid:a\n\
+         a=group:DUP a b\n{}a=group:DUP a b\n{}",
+        section("a"),
+        section("a")
+    );
+    let sdp = Sdp::parse(&text).unwrap();
+    assert!(sdp.groups().len() == 1);
+    assert_eq!(sdp.duplicates().len(), 1);
+    assert!(sdp.duplicates()[0].is_err());
 }
 
 fn description(media: &str) -> String {

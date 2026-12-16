@@ -9,6 +9,22 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Changes
 
+- `paradiso-proto` (additions only; nothing existing changes): a session
+  description that duplicates a stream over two or more paths, with a
+  session-level `a=group:DUP` naming media sections by `a=mid` (RFC 5888,
+  RFC 7104; ST 2110-10 clause 8.5), can now be read and written. New:
+  `sdp::Group` and `Sdp::groups`; `Media::mid`; `sdp::Duplicates` with
+  `Sdp::duplicates`, `Duplicates::write_sdp`, `to_sdp` and
+  `follow_grandmaster`; `sdp::DupError` and `sdp::DupField`, which say why
+  a group is refused (a mid that no section has, fewer than two legs, legs
+  that differ in rate, channels, payload type, encoding, packet time or
+  media clock offset, or two legs with one destination and one source);
+  and `sdp::MAX_MID_LEN` (64 bytes). A group over the bounds (16 mids,
+  64 bytes each) is left out of `Sdp::groups` and refused by
+  `Sdp::duplicates`; the description still parses. `Sdp::parse`,
+  `Sdp::streams`, `Sdp::left_out` and `StreamInfo::write_sdp` are
+  unchanged: a description with no group is read and written as before.
+  Nothing in `paradiso` uses these yet.
 - `paradiso` send: a stream is no longer sent to the multicast control
   blocks 224.0.0.0/24 and 224.0.1.0/24 (ST 2110-10 clause 6.5): opening a
   send session with such a destination is refused, with an error that says

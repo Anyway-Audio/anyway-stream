@@ -81,6 +81,14 @@ reports go through the issue forms; security reports privately (see
 
 ## Changes
 
+Not yet released (`paradiso-proto`, additions only): `sdp::Group`,
+`Sdp::groups`, `Media::mid`, `sdp::Duplicates` (`Sdp::duplicates`,
+`write_sdp`, `to_sdp`, `follow_grandmaster`), `sdp::DupError`,
+`sdp::DupField` and `sdp::MAX_MID_LEN` read and write a description that
+duplicates a stream over two or more paths with `a=group:DUP`
+(ST 2110-10 clause 8.5). Existing items, and the text the existing writer
+makes, do not change. Details in [CHANGELOG.md](CHANGELOG.md).
+
 What changed in 0.1.0-beta.1 (`paradiso-proto` and `paradiso-dns` are
 released with it, as 0.1.0-beta.1; crate by crate in
 [CHANGELOG.md](CHANGELOG.md)):
