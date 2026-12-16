@@ -179,13 +179,17 @@ the other (`docs/robustness.md`). Find the second sender (a capture of
 port 319 shows the Syncs of one clock identity from two addresses).
 
 **PTP counts.** `paradiso ptp` prints a line beginning `counted:` when
-any of these counts changes: Syncs dropped beyond 256 a second
-(`syncs_refused`), exact copies of a Sync (`duplicate_syncs`: a network
-delivering packets twice, not an attack, and still measured as before),
-Delay_Resps not used (`delay_resps_refused`), messages that came in on
-another interface or, with `--ptp-on-link-only`, from off its subnets
-(`off_link_discarded`), Delay_Reqs unanswered while serving
-(`delay_reqs_refused`), and times the master was contested. A climbing
+any of these counts changes: Syncs dropped beyond 256 new Syncs and 256
+exact copies a second (`syncs_refused`), exact copies of a Sync
+(`duplicate_syncs`: a network delivering packets twice, not an attack,
+and still measured as before), Delay_Resps not used
+(`delay_resps_refused`), messages that came in on another interface or,
+with `--ptp-on-link-only`, from off its subnets (`off_link_discarded`),
+messages heard without the interface check while the interface could
+not be found (`arrivals_unchecked`), changes of path delay that withdrew
+the lock (`path_delay_changes`: a path delay that wanders, as on some
+Wi-Fi), Delay_Reqs unanswered while serving (`delay_reqs_refused`), and
+times the master was contested. A climbing
 count of dropped Syncs or off-link messages with a master behaving
 normally means another host is sending PTP into the domain. If a master
 you expect is not heard with `--ptp-on-link-only`, it is on another

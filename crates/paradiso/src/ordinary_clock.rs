@@ -820,6 +820,11 @@ pub struct ClockStatus {
     /// interface's subnets and not link-local. Counted by
     /// `PtpService`; 0 from an [`OrdinaryClock`] itself.
     pub off_link_discarded: u64,
+    /// PTP messages heard without the interface check, because the
+    /// service's interface could not be found by its address when one
+    /// came in on another index (the check fails open). Counted by
+    /// `PtpService`; 0 from an [`OrdinaryClock`] itself.
+    pub arrivals_unchecked: u64,
     /// Masters this clock stopped following because they announced but
     /// their Syncs did not come ([`PtpEvent::NoSync`]); starts at 0.
     pub no_sync: u64,
@@ -835,7 +840,8 @@ pub struct ClockStatus {
     /// until a newly followed master's first Announce after it is followed.
     pub master_minor_version: Option<u8>,
     /// Syncs from the master followed dropped unprocessed since the start:
-    /// beyond 256 in a second, a bound on the work only
+    /// beyond 256 new Syncs and 256 exact copies in a second, a bound on
+    /// the work only
     /// ([`crate::follower::Follower::syncs_refused`]).
     pub syncs_refused: u64,
     /// Exact copies of a Sync from the master followed (the same
@@ -850,6 +856,10 @@ pub struct ClockStatus {
     /// one port identity that no single master sends
     /// ([`PtpEvent::MasterContested`]).
     pub master_contested: u64,
+    /// Changes of the path delay beyond the lock bound, each withdrawing
+    /// the lock ([`PtpEvent::PathDelayChanged`], at most one in 10 s): a
+    /// climbing count means a path delay that wanders (some Wi-Fi).
+    pub path_delay_changes: u64,
     /// What the Announce of the master followed says of its grandmaster's
     /// time (traceability, timescale, UTC offset, class, accuracy, time
     /// source); `None` when not following one.
@@ -926,6 +936,8 @@ pub struct OrdinaryClock {
     announces_sent: u64,
     /// See [`ClockStatus::no_sync`].
     no_sync: u64,
+    /// Path delay changes said ([`PtpEvent::PathDelayChanged`]).
+    path_delay_changes: u64,
     /// See [`ClockStatus::lesser_heard`], and when it was heard.
     lesser_heard: Option<(Announce, i64)>,
     /// When Announces with this clock's identity that it did not send
@@ -1032,6 +1044,7 @@ impl OrdinaryClock {
             announced: VecDeque::new(),
             announces_sent: 0,
             no_sync: 0,
+            path_delay_changes: 0,
             lesser_heard: None,
             twin_heard: VecDeque::new(),
             clash: false,
@@ -1329,6 +1342,7 @@ impl OrdinaryClock {
             self.push(now_ns, PtpEvent::MasterContested { master });
         }
         if let Some((from_ns, to_ns)) = self.follower.take_path_delay_change() {
+            self.path_delay_changes += 1;
             if let Some(grandmaster) = status.grandmaster {
                 self.push(
                     now_ns,
@@ -1664,12 +1678,14 @@ impl OrdinaryClock {
             duplicate_syncs: self.follower.duplicate_syncs(),
             delay_resps_refused: self.follower.delay_resps_refused(),
             master_contested: self.follower.master_contested(),
+            path_delay_changes: self.path_delay_changes,
             grandmaster_quality: match self.role {
                 Role::Follower => self.follower.grandmaster_quality(),
                 _ => None,
             },
             delay_reqs_refused: self.delay_reqs.refused,
             off_link_discarded: 0,
+            arrivals_unchecked: 0,
             not_serving: if self.clash {
                 Some(NotServing::IdentityClash)
             } else if !self.config.master_capable {

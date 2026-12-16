@@ -60,13 +60,19 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   from the service's interface (Linux and macOS), with `IP_MULTICAST_ALL`
   off on Linux; with the new `PtpConfig::on_link_only` (the command's
   `--ptp-on-link-only`, off by default) only from the interface's subnets
-  or link-local addresses (`ClockStatus::off_link_discarded`). At most
-  256 Syncs a second from the master followed are processed, a bound on
-  the work only (`syncs_refused`); which are measured is as in
+  or link-local addresses (`ClockStatus::off_link_discarded`); the
+  interface is looked up again when it comes back or a message comes in
+  on another index, so an adapter plugged in again is heard without a
+  restart, and while it cannot be found the check fails open
+  (`ClockStatus::arrivals_unchecked`). At most 256 new Syncs and 256
+  exact copies a second from the master followed are processed, a bound
+  on the work only (`syncs_refused`); which are measured is as in
   0.1.0-beta.1. A path delay over 10 ms or under
   -1 ms, or an answer over 1 s after its request, is not used
   (`delay_resps_refused`); a change of path delay beyond the lock bound
-  withdraws the lock and is said: new `PtpEvent::PathDelayChanged`. A
+  withdraws the lock and is said, at most once in 10 s: new
+  `PtpEvent::PathDelayChanged` and `ClockStatus::path_delay_changes` (on
+  a link whose path delay wanders, as some Wi-Fi, this is new). A
   grandmaster change named by the master followed is taken once named
   twice in a row, at most once in 10 s. Serving, Delay_Reqs are answered
   at most 128 a second per requester, 256 per address and 1024 in all

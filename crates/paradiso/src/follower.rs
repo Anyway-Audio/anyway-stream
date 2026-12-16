@@ -469,13 +469,14 @@ const BAR_MEMORY_NS: i64 = 600_000_000_000;
 /// bar ended (or ends) first gives way to a new one.
 const MAX_BARRED: usize = 16;
 
-/// At most this many Syncs from the master followed are processed in a
-/// second (counted from the first of the second); the rest are dropped and
-/// counted ([`Follower::syncs_refused`]). Only a bound on the work a flood
-/// can cause: twice ST 2059-2's fastest rate (128 a second), so no honest
-/// master reaches it. Exact copies of a Sync heard are held to the same
-/// number apart ([`Follower::duplicate_syncs`]), so that a network
-/// delivering every Sync twice is not held either.
+/// Syncs from the master followed processed in a second (counted from the
+/// first of the second): at most 256 new Syncs and 256 exact copies of
+/// Syncs already heard ([`Follower::duplicate_syncs`]); the rest are
+/// dropped and counted ([`Follower::syncs_refused`]). Only a bound on the
+/// work a flood can cause: twice ST 2059-2's fastest rate (128 a second),
+/// so no honest master reaches it, nor a network delivering every Sync
+/// twice. In a flood above it, the master's own Syncs can be among those
+/// dropped.
 const MAX_SYNCS_PER_SECOND: u32 = 256;
 
 /// A contested master ([`Follower::take_contested`]) is said at most
@@ -2621,8 +2622,8 @@ impl Follower {
     }
 
     /// Syncs from the master followed dropped unprocessed since this
-    /// follower started: beyond 256 in a second (twice ST 2059-2's fastest
-    /// rate), or as many exact copies.
+    /// follower started: beyond 256 new Syncs and 256 exact copies in a
+    /// second, a bound on the work only.
     pub fn syncs_refused(&self) -> u64 {
         self.syncs_refused
     }

@@ -401,6 +401,12 @@ struct Shared {
     /// Messages not heard as from another interface or subnet
     /// ([`ClockStatus::off_link_discarded`]).
     off_link: AtomicU64,
+    /// Messages heard from another index while the interface could not
+    /// be found ([`ClockStatus::arrivals_unchecked`]).
+    unchecked: AtomicU64,
+    /// Times the interface came back: each receiving thread looks it up
+    /// again ([`Arrivals::link_back`]).
+    link_backs: AtomicU64,
 }
 
 /// Messages a receiving thread discards, at most, when it drains its
@@ -568,6 +574,8 @@ impl Shared {
             drain: [AtomicBool::new(false), AtomicBool::new(false)],
             discarded: AtomicU64::new(0),
             off_link: AtomicU64::new(0),
+            unchecked: AtomicU64::new(0),
+            link_backs: AtomicU64::new(0),
         }
     }
 
@@ -723,27 +731,110 @@ fn identity_for(
 /// only a link-local one. The interface check is skipped where the system
 /// does not say the interface, the on-link one where it does not say the
 /// source.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// An interface made again (a USB adapter or dock plugged in again, a
+/// bridge or VLAN rebuilt) may come back under another index: the
+/// interface is looked up again by its address when it comes back, and
+/// when a message comes in on another index (at most once a second);
+/// one found under another index is taken. While it cannot be found, the
+/// interface check is not made (fail open), and what it lets through is
+/// counted ([`ClockStatus::arrivals_unchecked`]).
+#[derive(Debug, Clone)]
 struct Arrivals {
+    interface: Ipv4Addr,
     index: Option<u32>,
     on_link_only: bool,
     /// The interface's addresses and netmasks, and when last read.
     subnets: Vec<(Ipv4Addr, Ipv4Addr)>,
     read_at_ns: Option<i64>,
+    /// How the interface's index is found from its address.
+    lookup: fn(Ipv4Addr) -> Option<u32>,
+    /// When it was last looked up again, whether it was found, and
+    /// whether it is to be looked up at the next message from another
+    /// index whenever that was (the link came back).
+    looked_up_at: Option<i64>,
+    unknown: bool,
+    relook: bool,
+}
+
+impl Default for Arrivals {
+    fn default() -> Self {
+        Arrivals {
+            interface: Ipv4Addr::UNSPECIFIED,
+            index: None,
+            on_link_only: false,
+            subnets: Vec::new(),
+            read_at_ns: None,
+            lookup: |interface| net::interface_index_and_netmask(interface).map(|(i, _)| i),
+            looked_up_at: None,
+            unknown: false,
+            relook: false,
+        }
+    }
+}
+
+/// What [`Arrivals::hear`] decides of a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Heard {
+    Yes,
+    /// Heard, the interface not checked: it could not be found.
+    Unchecked,
+    OtherInterface,
+    OffLink,
 }
 
 impl Arrivals {
     /// For the service on `interface`.
     fn on(interface: Ipv4Addr, on_link_only: bool) -> Self {
-        let index = net::interface_index_and_netmask(interface).map(|(index, _)| index);
         let mut arrivals = Arrivals {
-            index,
+            interface,
             on_link_only,
-            subnets: Vec::new(),
-            read_at_ns: None,
+            ..Arrivals::default()
         };
+        arrivals.index = (arrivals.lookup)(interface);
         arrivals.refresh(local_now_ns());
         arrivals
+    }
+
+    /// The link came back: the interface is looked up again at the next
+    /// message from another index.
+    fn link_back(&mut self) {
+        self.relook = true;
+    }
+
+    /// Whether a message that came in on interface `on` at `now_ns`, as
+    /// `addressing` says, is heard; looks the interface up again first
+    /// if it came in on another index (see [`Arrivals`]).
+    fn hear(&mut self, addressing: net::Addressing, on: Option<u32>, now_ns: i64) -> Heard {
+        let other = matches!((self.index, on), (Some(index), Some(on)) if index != on);
+        if other {
+            let due = self.relook
+                || self
+                    .looked_up_at
+                    .is_none_or(|at| now_ns.saturating_sub(at) >= 1_000_000_000);
+            if due {
+                self.relook = false;
+                self.looked_up_at = Some(now_ns);
+                match (self.lookup)(self.interface) {
+                    Some(index) => {
+                        self.unknown = false;
+                        if Some(index) != self.index {
+                            self.index = Some(index);
+                            self.read_at_ns = None;
+                            self.refresh(now_ns);
+                        }
+                    }
+                    None => self.unknown = true,
+                }
+            }
+        }
+        let (same_interface, on_link) = self.check(addressing, on);
+        match (on_link, same_interface, self.unknown) {
+            (false, _, _) => Heard::OffLink,
+            (true, true, _) => Heard::Yes,
+            (true, false, true) => Heard::Unchecked,
+            (true, false, false) => Heard::OtherInterface,
+        }
     }
 
     /// Reads the interface's addresses again if on-link checking is on
@@ -764,7 +855,16 @@ impl Arrivals {
 
     /// Whether a message that came in on interface `on`, as `addressing`
     /// says, is heard.
+    #[cfg(test)]
     fn admit(&self, addressing: net::Addressing, on: Option<u32>) -> bool {
+        let (same_interface, on_link) = self.check(addressing, on);
+        same_interface && on_link
+    }
+
+    /// Whether a message that came in on interface `on`, as `addressing`
+    /// says, came in on the service's interface, and whether from on its
+    /// link where that is asked.
+    fn check(&self, addressing: net::Addressing, on: Option<u32>) -> (bool, bool) {
         let same_interface = match (self.index, on) {
             (Some(index), Some(on)) => index == on,
             _ => true,
@@ -782,7 +882,7 @@ impl Arrivals {
             }
             _ => true,
         };
-        same_interface && on_link
+        (same_interface, on_link)
     }
 }
 
@@ -1148,6 +1248,8 @@ impl PtpService {
                                 Some(LinkChange::Gone) => away.store(true, Ordering::SeqCst),
                                 Some(LinkChange::Back) => {
                                     rejoins.fetch_add(1, Ordering::Relaxed);
+                                    // It may be back under another index.
+                                    clock.link_backs.fetch_add(1, Ordering::Relaxed);
                                     reset_due = true;
                                     retry.reset();
                                 }
@@ -1307,6 +1409,7 @@ impl PtpService {
         status.resumes = self.clock.acked.load(Ordering::SeqCst);
         status.stale_discarded = self.clock.discarded.load(Ordering::Relaxed);
         status.off_link_discarded = self.clock.off_link.load(Ordering::Relaxed);
+        status.arrivals_unchecked = self.clock.unchecked.load(Ordering::Relaxed);
         status
     }
 
@@ -1428,16 +1531,32 @@ fn spawn_receiver(
             // Woken promptly, an arrival timestamp is taken close to the arrival.
             crate::realtime::promote_current_thread(125_000_000, 100_000);
             let mut buf = [0u8; 1500];
+            let mut link_backs = clock.link_backs.load(Ordering::Relaxed);
             while !stop.load(Ordering::Relaxed) {
                 // After a sleep, what was queued before it is old: Syncs
                 // and Delay_Resps that would feed the new fit.
                 clock.drain_if_asked(port, &socket);
                 arrivals.refresh(local_now_ns());
-                match net::recv_addressed_on(&socket, &mut buf) {
-                    Ok((_, addressing, on)) if !arrivals.admit(addressing, on) => {
+                let backs = clock.link_backs.load(Ordering::Relaxed);
+                if backs != link_backs {
+                    link_backs = backs;
+                    arrivals.link_back();
+                }
+                let heard = match net::recv_addressed_on(&socket, &mut buf) {
+                    Ok((received, addressing, on)) => {
+                        let heard = arrivals.hear(addressing, on, local_now_ns());
+                        Ok((received, addressing, heard))
+                    }
+                    Err(error) => Err(error),
+                };
+                match heard {
+                    Ok((_, _, Heard::OtherInterface | Heard::OffLink)) => {
                         clock.off_link.fetch_add(1, Ordering::Relaxed);
                     }
-                    Ok((received, addressing, _)) => {
+                    Ok((received, addressing, heard)) => {
+                        if heard == Heard::Unchecked {
+                            clock.unchecked.fetch_add(1, Ordering::Relaxed);
+                        }
                         let message = &buf[..received.length];
                         match clock.with_message(port, |clock| {
                             clock.handle_message_from(
@@ -1468,6 +1587,55 @@ mod tests {
     use crate::ordinary_clock::PtpEvent;
 
     #[test]
+    fn an_interface_made_again_under_another_index_is_heard_again_without_restart() {
+        // As a USB adapter or dock replugged, or a bridge rebuilt: the
+        // interface's address now stands on index 7, not 3.
+        static INDEX: AtomicU64 = AtomicU64::new(7);
+        let from = net::Addressing {
+            source: Some(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 9), 319)),
+            destination: Some(Ipv4Addr::new(224, 0, 1, 129)),
+        };
+        let mut arrivals = Arrivals {
+            index: Some(3),
+            lookup: |_| match INDEX.load(Ordering::SeqCst) {
+                0 => None,
+                index => Some(index as u32),
+            },
+            ..Arrivals::default()
+        };
+        // The first on index 7 looks the interface up again, and adopts it.
+        assert_eq!(arrivals.hear(from, Some(7), 0), Heard::Yes);
+        assert_eq!(arrivals.index, Some(7));
+        assert_eq!(arrivals.hear(from, Some(7), 1), Heard::Yes);
+        // Another interface's is still not heard; looked up at most once a
+        // second.
+        assert_eq!(arrivals.hear(from, Some(4), 2), Heard::OtherInterface);
+        assert_eq!(arrivals.hear(from, Some(4), 3), Heard::OtherInterface);
+        // Back from away: looked up at once, here to index 9.
+        INDEX.store(9, Ordering::SeqCst);
+        arrivals.link_back();
+        assert_eq!(arrivals.hear(from, Some(9), 4), Heard::Yes);
+        assert_eq!(arrivals.index, Some(9));
+        // The interface not found: heard (this check fails open), counted.
+        INDEX.store(0, Ordering::SeqCst);
+        assert_eq!(
+            arrivals.hear(from, Some(5), 2_000_000_000),
+            Heard::Unchecked
+        );
+        assert_eq!(
+            arrivals.hear(from, Some(5), 2_000_000_001),
+            Heard::Unchecked
+        );
+        // Found again: checked again.
+        INDEX.store(9, Ordering::SeqCst);
+        assert_eq!(
+            arrivals.hear(from, Some(5), 4_000_000_000),
+            Heard::OtherInterface
+        );
+        assert_eq!(arrivals.hear(from, Some(9), 4_000_000_001), Heard::Yes);
+    }
+
+    #[test]
     fn by_default_only_the_interface_is_checked_and_on_link_only_is_opt_in() {
         let from = |a, b, c, d| net::Addressing {
             source: Some(SocketAddrV4::new(Ipv4Addr::new(a, b, c, d), 319)),
@@ -1481,6 +1649,7 @@ mod tests {
             on_link_only: false,
             subnets: vec![(Ipv4Addr::new(192, 0, 2, 3), Ipv4Addr::new(255, 255, 255, 0))],
             read_at_ns: Some(0),
+            ..Arrivals::default()
         };
         assert!(here.admit(from(192, 0, 2, 9), Some(3)));
         assert!(here.admit(from(169, 254, 10, 20), Some(3)));

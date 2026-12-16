@@ -1143,8 +1143,8 @@ What Paradiso bounds:
 - A master that announces but sends no Sync is dropped and barred.
 - PTP is heard only from the interface it runs on (Linux and macOS; not
   checked on Windows), and with `--ptp-on-link-only` only from that
-  interface's subnets or link-local addresses; at most 256 Syncs a
-  second from the master are processed; a path delay is bounded, and
+  interface's subnets or link-local addresses; at most 256 new Syncs
+  and 256 exact copies a second from the master are processed; a path delay is bounded, and
   a large change of it is said and relocked on; a grandmaster change is
   taken at most once in 10 s; Delay_Reqs are answered at a bounded rate.
   PTP is unauthenticated: a host on the network that sends Syncs under

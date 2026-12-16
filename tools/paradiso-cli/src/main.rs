@@ -1356,6 +1356,11 @@ fn ptp_counted_line(status: &ClockStatus) -> Option<String> {
             status.off_link_discarded,
             "messages from another interface or subnet",
         ),
+        (
+            status.arrivals_unchecked,
+            "messages heard unchecked (interface not found)",
+        ),
+        (status.path_delay_changes, "path delay changes"),
         (status.delay_reqs_refused, "Delay_Reqs unanswered"),
         (status.master_contested, "times the master was contested"),
     ];
