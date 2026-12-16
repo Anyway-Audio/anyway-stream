@@ -3910,6 +3910,8 @@ mod tests {
     }
 }
 
+/// Clocks whose machines sleep: the local clock of a sleeping clock stops
+/// while the others' run on, as on a real network.
 #[cfg(test)]
 mod sleep_tests {
     use super::*;
