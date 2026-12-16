@@ -190,7 +190,9 @@ enum Command {
         /// Announced stream name
         #[arg(long, default_value = "Paradiso tone")]
         name: String,
-        /// Multicast group (default: 239.69.x.y from this machine's address)
+        /// Multicast group (default: 239.69.x.y from this machine's address),
+        /// or a unicast address (ST 2110-10 clause 6.5): a stream to a
+        /// unicast address is not announced over SAP; see --sdp-out
         #[arg(long)]
         dest: Option<Ipv4Addr>,
         #[arg(long, default_value_t = 5004)]
@@ -256,6 +258,12 @@ enum Command {
         /// The second leg's port (default: --port)
         #[arg(long, value_name = "PORT")]
         secondary_port: Option<u16>,
+        /// Write the stream's description (SDP) to this file, or to
+        /// standard output for `-`, when the stream starts and again at
+        /// each new version (a new grandmaster). For a receiver given the
+        /// description by hand, such as with `receive --sdp`
+        #[arg(long, value_name = "FILE")]
+        sdp_out: Option<std::path::PathBuf>,
     },
     /// Put streams on the Mac sound card's inputs and send its outputs,
     /// with the card on the network's clock (macOS)
@@ -473,6 +481,7 @@ fn run(cli: Cli) -> Result<()> {
             secondary_interface,
             secondary_dest,
             secondary_port,
+            sdp_out,
         } => {
             let secondary = secondary_leg(
                 interface,
@@ -500,7 +509,7 @@ fn run(cli: Cli) -> Result<()> {
             };
             send(
                 interface, options, name, dest, port, channels, format, source, free_run, seconds,
-                secondary,
+                secondary, sdp_out,
             )
         }
         #[cfg(target_os = "macos")]
@@ -2045,6 +2054,18 @@ fn send_format(
     })
 }
 
+/// Writes a sent stream's description to `path`, whole, replacing what was
+/// there; `-` is standard output.
+fn write_description(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    if path == std::path::Path::new("-") {
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        out.write_all(text.as_bytes())?;
+        return out.flush();
+    }
+    std::fs::write(path, text)
+}
+
 /// The second leg `send` is asked for, if any: one of the three flags
 /// given makes one, from `--secondary-interface` or else `--interface`.
 fn secondary_leg(
@@ -2130,6 +2151,7 @@ fn send(
     free_run: bool,
     seconds: Option<u64>,
     secondary: Option<SecondaryLeg>,
+    sdp_out: Option<std::path::PathBuf>,
 ) -> Result<()> {
     send_session::check_format(format.rate, format.encoding, channels, format.frames)?;
 
@@ -2164,6 +2186,9 @@ fn send(
     eprintln!("Sending {}", session.stream());
     if let Some(line) = legs_line(&session, ptp.is_some()) {
         eprintln!("{line}");
+    }
+    if let Some(path) = &sdp_out {
+        write_description(path, session.description())?;
     }
     let two_legs = session.leg_count() > 1;
 
@@ -2283,6 +2308,11 @@ fn send(
         over_quarter += (sent.late_ns > packet_ns / 4) as u32;
         if sent.grandmaster_changed {
             eprintln!("The grandmaster changed. Now sending {}", session.stream());
+            if let Some(path) = &sdp_out {
+                if let Err(error) = write_description(path, session.description()) {
+                    eprintln!("The new description could not be written: {error}");
+                }
+            }
         }
 
         if local_now_ns() >= next_report {
@@ -3514,6 +3544,44 @@ mod tests {
             "198.51.100.10"
         ])
         .is_err());
+    }
+
+    #[test]
+    fn the_description_is_written_where_sdp_out_says() {
+        let cli = Cli::try_parse_from(["paradiso", "send", "--sdp-out", "-"]).unwrap();
+        let Command::Send { sdp_out, .. } = cli.command else {
+            panic!("not send");
+        };
+        assert_eq!(sdp_out.as_deref(), Some(std::path::Path::new("-")));
+        let Command::Send { sdp_out, .. } =
+            Cli::try_parse_from(["paradiso", "send"]).unwrap().command
+        else {
+            panic!("not send");
+        };
+        assert_eq!(sdp_out, None);
+
+        // Written to a file, whole, and again over it for a new version.
+        let stream = paradiso::proto::sdp::Sdp::parse(
+            "v=0\r\no=- 1 2 IN IP4 192.0.2.10\r\ns=Out\r\nc=IN IP4 239.69.1.2/32\r\nt=0 0\r\n\
+             m=audio 5004 RTP/AVP 97\r\na=rtpmap:97 L24/48000/2\r\na=ptime:1\r\n",
+        )
+        .unwrap()
+        .streams()
+        .remove(0);
+        let path =
+            std::env::temp_dir().join(format!("paradiso-sdp-out-{}.sdp", std::process::id()));
+        let mut newer = stream.clone();
+        newer.session_version = 3;
+        for version in [&stream, &newer] {
+            write_description(&path, &version.to_sdp()).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let read = paradiso::proto::sdp::Sdp::parse(&text)
+                .unwrap()
+                .streams()
+                .remove(0);
+            assert_eq!(&read, version);
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

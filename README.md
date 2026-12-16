@@ -116,6 +116,13 @@ duplicates a stream over two or more paths with `a=group:DUP`
 (ST 2110-10 clause 8.5). Existing items, and the text the existing writer
 makes, do not change. Details in [CHANGELOG.md](CHANGELOG.md).
 
+Not yet released (`paradiso`): a stream can be sent to a unicast address
+(ST 2110-10 clause 6.5; not announced over SAP); `SendSession::description`
+and `paradiso send --sdp-out FILE` give the stream's description; after a
+stall of the sending thread the RTP sequence numbers skip as far as the
+timestamps (ST 2110-10 clause 7.7.1), so a receiver counts the packets
+not sent as lost. Details in [CHANGELOG.md](CHANGELOG.md).
+
 Not yet released (`paradiso`, additions only): a stream can be sent on two
 legs (SMPTE ST 2022-7): `SendConfig::secondary` with
 `send_session::SecondaryLeg`, `SendError::Legs`, and on `SendSession`
@@ -922,8 +929,10 @@ is asked directly; in both cases nothing is sent to or heard from a
 multicast group. Tried against a real DNS server on the internet and an
 independent DNS server (dnslib) holding session records. The audio and
 the clock are another matter: a stream described as unicast is received
-as it is, but asking a device to send unicast (RTSP SETUP or SIP), and
-unicast PTP, are not built.
+as it is, and `paradiso send --dest` takes a unicast address (tested on
+loopback only; such a stream is not announced over SAP, so give its
+receiver the description from `--sdp-out`), but asking a device to send
+unicast (RTSP SETUP or SIP), and unicast PTP, are not built.
 
 Tried against one real device, a Dante AVIO USB-C adapter in AES67
 mode, from macOS and from Linux: following its PTP clock, finding its
@@ -1088,7 +1097,8 @@ samples (no registered RTP payload carries them), ST 2110-31's AM824
 (AES3 carried transparently), sending at 352.8 or 384 kHz, sending from a
 sound card at a rate other than 48 kHz, listing its own streams the RAVENNA way, unicast stream
 setup and unicast PTP, following PTP over Wi-Fi, kernel or hardware
-transmit timestamps, redundant streams (ST 2022-7), control (AES70, NMOS),
+transmit timestamps, receiving redundant streams (ST 2022-7; sending is
+built, see "Sending on two networks"), control (AES70, NMOS),
 and Windows support, which is planned and in flight (see Windows below).
 
 ## Windows

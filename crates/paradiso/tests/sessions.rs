@@ -220,11 +220,12 @@ fn a_tone_sent_is_received() {
 }
 
 /// Through real sockets: the counts are read without the receiver's lock,
-/// a sender that stalls and rejoins the present (its sequence in order,
-/// its timestamps jumping) is a restart and not loss, and a playout reading
-/// the ring says so of the silence.
+/// a sender that stalls and rejoins the present skips its sequence numbers
+/// as far as its timestamps (ST 2110-10 clause 7.7.1: regular steps), so
+/// the packets not sent are counted lost, not a restart, and a playout
+/// reading the ring says the silence was missing audio.
 #[test]
-fn a_senders_rejoin_is_counted_as_a_restart_and_its_silence_said() {
+fn a_senders_rejoin_after_a_stall_is_counted_as_loss_and_its_silence_said() {
     use paradiso::delivery::SilenceCause;
     use paradiso::playout::Playout;
 
@@ -258,14 +259,16 @@ fn a_senders_rejoin_is_counted_as_a_restart_and_its_silence_said() {
 
     let got = counts.read();
     assert!(got.packets > 1000, "received {}", got.packets);
-    assert_eq!((got.lost, got.duplicates, got.late), (0, 0, 0), "{got:?}");
+    // 250 ms stalled: about 250 packets skipped, one packet time each.
+    assert!((200..400).contains(&got.lost), "{got:?}");
+    assert_eq!((got.duplicates, got.late), (0, 0), "{got:?}");
     assert_eq!(
         (got.timestamp_jumps, got.sequence_restarts, got.ssrc_changes),
-        (1, 0, 0),
+        (0, 0, 0),
         "{got:?}"
     );
     assert_eq!(receiver.counts(), got);
-    assert_eq!(receiver.stats().lost, 0);
+    assert_eq!(receiver.stats().lost, got.lost);
 
     // Play the last second of the ring, after the fact.
     let mut reader = receiver.reader();
@@ -281,7 +284,7 @@ fn a_senders_rejoin_is_counted_as_a_restart_and_its_silence_said() {
     let mut runs = log.cursor();
     let run = runs.next_run().expect("the rejoin played as silence");
     assert_eq!(runs.next_run(), None);
-    assert_eq!(run.cause, SilenceCause::SenderRestart, "{run:?}");
+    assert_eq!(run.cause, SilenceCause::Missing, "{run:?}");
     assert_eq!(run.frames, run.media_frames as u64);
     let ms = run.frames as f64 / 48.0;
     assert!((200.0..400.0).contains(&ms), "{ms} ms of silence");
@@ -308,12 +311,14 @@ fn bad_send_requests_are_refused() {
     assert_eq!(
         text(SendSession::open(
             interface,
-            config(Some(Ipv4Addr::new(192, 0, 2, 9)), 2),
+            config(Some(Ipv4Addr::UNSPECIFIED), 2),
             None,
             free_running()
         )),
-        "192.0.2.9 is not a multicast address"
+        "0.0.0.0 is neither a multicast group nor a unicast address a stream can be sent to"
     );
+    // A unicast address is taken (ST 2110-10 clause 6.5): see
+    // `a_stream_sent_to_a_unicast_address_arrives_bit_for_bit`.
 }
 
 #[test]
@@ -836,4 +841,124 @@ fn a_sent_stream_carries_a_source_filter() {
         .expect("parses")
         .streams();
     assert_eq!(parsed[0].source, Some(interface));
+}
+
+/// A value for each sample of each frame, unlike its neighbours.
+fn sample_at(frame: i64, channel: usize) -> f32 {
+    let mixed = (frame as u32)
+        .wrapping_mul(2_654_435_761)
+        .wrapping_add(channel as u32 * 40_503);
+    ((mixed >> 16) as f32 / 32_768.0 - 1.0) * 0.5
+}
+
+/// Samples settled by their frame alone, so a packet's audio is known
+/// from its timestamp.
+struct Known(usize);
+
+impl PacketSource for Known {
+    fn fill(
+        &mut self,
+        frame: i64,
+        _: &ClockModel,
+        _: &paradiso::clock::MediaClock,
+        samples: &mut [f32],
+    ) -> i64 {
+        for (n, frame_samples) in samples.chunks_exact_mut(self.0).enumerate() {
+            for (channel, sample) in frame_samples.iter_mut().enumerate() {
+                *sample = sample_at(frame + n as i64, channel);
+            }
+        }
+        frame
+    }
+}
+
+/// ST 2110-10 clause 6.5: a stream may be sent to an IPv4 unicast
+/// address. Sent to a socket on 127.0.0.1, every packet arrives bit for
+/// bit; its description's `c=` line names the address with no time to
+/// live (that is for multicast); and it is not announced over SAP.
+#[test]
+fn a_stream_sent_to_a_unicast_address_arrives_bit_for_bit() {
+    let listener = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut sender = SendSession::open(
+        Ipv4Addr::LOCALHOST,
+        with(config(Some(Ipv4Addr::LOCALHOST), 2), |c| {
+            c.name = "unicast test".to_string();
+            c.port = port;
+        }),
+        None,
+        free_running(),
+    )
+    .expect("a stream to a unicast address opens");
+    let description = sender.description().to_string();
+    assert!(
+        description.contains("\r\nc=IN IP4 127.0.0.1\r\n"),
+        "{description}"
+    );
+    let parsed = paradiso::proto::sdp::Sdp::parse(&description).unwrap();
+    let mut read_back = parsed.streams().remove(0);
+    read_back.ttl = sender.stream().ttl;
+    assert_eq!(&read_back, sender.stream());
+
+    let mut source = Known(2);
+    for _ in 0..50 {
+        assert!(!sender.send_next(&mut source).failed);
+    }
+    assert_eq!(sender.announced(), 0, "not announced over SAP");
+    let mut buf = [0u8; 2048];
+    let mut heard = 0;
+    while heard < 50 {
+        let length = listener.recv(&mut buf).expect("a packet arrives");
+        let packet = paradiso::proto::rtp::RtpPacket::parse(&buf[..length]).unwrap();
+        let first = packet.header.timestamp as i64;
+        let samples: Vec<f32> = (0..48)
+            .flat_map(|n| (0..2).map(move |channel| sample_at(first + n, channel)))
+            .collect();
+        let mut expected = vec![0u8; 48 * 2 * 3];
+        paradiso::proto::pcm::encode_f32(Encoding::L24, &samples, &mut expected);
+        assert_eq!(packet.payload, &expected[..], "packet {heard}");
+        heard += 1;
+    }
+    // Withdrawing a stream never announced sends nothing, and is fine.
+    sender.withdraw();
+}
+
+/// The description a session gives (`SendSession::description`) is the
+/// one it announces, and for a multicast stream sent once it is what
+/// `StreamInfo::to_sdp` writes, byte for byte, as before.
+#[test]
+fn the_description_given_is_the_one_announced() {
+    let Some(interface) = interface() else { return };
+    let listener = net::open_receiver(sap::MULTICAST, sap::PORT, interface, true)
+        .expect("the announcements can be heard");
+    let mut sender = SendSession::open(
+        interface,
+        with(config(Some(Ipv4Addr::new(239, 69, 253, 50)), 2), |c| {
+            c.name = "description given".to_string();
+        }),
+        None,
+        free_running(),
+    )
+    .expect("the sender opens");
+    assert_eq!(sender.description(), sender.stream().to_sdp());
+    let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
+    sender.send_next(&mut tone);
+    let until = Instant::now() + Duration::from_secs(1);
+    let mut buf = [0u8; 2048];
+    let mut heard = None;
+    while heard.is_none() && Instant::now() < until {
+        let Ok(length) = listener.recv(&mut buf) else {
+            continue;
+        };
+        if let Ok(packet) = SapPacket::parse(&buf[..length]) {
+            if !packet.deletion && packet.payload.contains("s=description given\r\n") {
+                heard = Some(packet.payload.to_string());
+            }
+        }
+    }
+    assert_eq!(heard.as_deref(), Some(sender.description()));
+    sender.withdraw();
 }

@@ -31,6 +31,27 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Changes
 
+- `paradiso`: a stream can be sent to an IPv4 unicast address (ST 2110-10
+  clause 6.5): `SendConfig::destination` (and `SecondaryLeg::destination`)
+  take one, and `paradiso send --dest` too. Such a stream is not announced
+  over SAP, and its description has no time to live on the `c=` line
+  (RFC 4566 clause 5.7 gives one to multicast addresses only). Multicast
+  descriptions are unchanged, byte for byte. `SendError::NotMulticast` now
+  means an address no stream is sent to (0.0.0.0, 240.0.0.0/4 and
+  255.255.255.255), and says so. Tested on loopback only.
+- `paradiso`: `SendSession::description` gives the stream's description
+  as announced (or, for a unicast stream, as it would be), so that a host
+  can give it another way (ST 2110-10 clause 8.1). `paradiso send
+  --sdp-out FILE` (`-` for standard output) writes it at the start and at
+  each new version.
+- `paradiso`: a stream that rejoins the present after its sending thread
+  stalled (over 100 ms) now skips its RTP sequence numbers as far as its
+  timestamps, by the packets not sent (up to half the sequence space), so
+  sequence and timestamp keep regular steps (ST 2110-10 clause 7.7.1) and
+  a receiver counts those packets lost. Before, the sequence went on by
+  one and the timestamps jumped, which a receiver took for a sender
+  restart. New `sender::Packetizer::skip`. A clock stepped back still
+  jumps the timestamps back with the sequence going on.
 - `paradiso` (additions only): a stream can be sent on two legs, as SMPTE
   ST 2022-7 describes (clause 6). New `SendConfig::secondary`, an
   `Option<send_session::SecondaryLeg>` (`SecondaryLeg::new(interface)`,

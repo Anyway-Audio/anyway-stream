@@ -589,7 +589,7 @@ fn a_secondary_leg_alike_in_source_and_destination_is_refused() {
     let mut config = SendConfig::new("two legs unicast", 2);
     config.destination = Some(group);
     let mut secondary = SecondaryLeg::new(LEG_A);
-    secondary.destination = Some(Ipv4Addr::new(192, 0, 2, 1));
+    secondary.destination = Some(Ipv4Addr::UNSPECIFIED);
     config.secondary = Some(secondary);
     assert!(matches!(
         SendSession::open(LEG_A, config, None, free_running()),

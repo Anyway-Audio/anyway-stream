@@ -302,8 +302,12 @@ impl PacketSource for Tone {
 #[non_exhaustive]
 pub struct SendConfig {
     pub name: String,
-    /// The multicast address to send to; by default one settled by the
-    /// sender's address and the stream's name (see [default_group]).
+    /// The address to send to; by default a multicast group settled by
+    /// the sender's address and the stream's name (see [default_group]).
+    /// A unicast address may be given (ST 2110-10 clause 6.5): the stream
+    /// is then not announced over SAP, and its description
+    /// ([`SendSession::description`]) has no time to live on its `c=`
+    /// line.
     pub destination: Option<Ipv4Addr>,
     pub port: u16,
     pub channels: u16,
@@ -372,7 +376,8 @@ pub struct SendConfig {
 pub struct SecondaryLeg {
     /// The address the second leg is sent from (its interface).
     pub interface: Ipv4Addr,
-    /// The multicast address it is sent to; by default the one settled by
+    /// The address it is sent to (a multicast group, or a unicast
+    /// address as [`SendConfig::destination`] may be); by default the one settled by
     /// its own address and the stream's name ([`default_group`]), which is
     /// the first leg's group when both legs are on one address: give one
     /// then.
@@ -419,6 +424,9 @@ impl SendConfig {
 #[non_exhaustive]
 pub enum SendError {
     Channels,
+    /// An address no stream is sent to: neither a multicast group nor a
+    /// unicast address (0.0.0.0, 255.255.255.255, 240.0.0.0/4). The name
+    /// is from when only multicast was sent.
     NotMulticast(Ipv4Addr),
     /// The destination is in 224.0.0.0/24 or 224.0.1.0/24, the multicast
     /// control blocks, which a media sender must not send to (ST 2110-10
@@ -456,7 +464,11 @@ impl fmt::Display for SendError {
                 "channels must be 1 to 8 (the most a 1 ms L24 packet interoperates with)",
             ),
             SendError::NotMulticast(destination) => {
-                write!(f, "{destination} is not a multicast address")
+                write!(
+                    f,
+                    "{destination} is neither a multicast group nor a unicast address a stream \
+                     can be sent to"
+                )
             }
             SendError::ControlBlock(destination) => write!(
                 f,
@@ -689,6 +701,41 @@ struct Announcement {
     refused: Option<ClockIdentity>,
 }
 
+/// Takes the time to live off each `c=` line of the description in
+/// `sdp[..len]` whose address is not multicast: RFC 4566 clause 5.7 gives
+/// a TTL to IPv4 multicast addresses only, and `StreamInfo::write_sdp`
+/// writes one always. Gives the new length. No allocation; a multicast
+/// description is left byte for byte as it was.
+fn drop_unicast_ttl(sdp: &mut [u8], mut len: usize) -> usize {
+    const PREFIX: &[u8] = b"c=IN IP4 ";
+    let mut start = 0;
+    while start < len {
+        let end = sdp[start..len]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(len, |at| start + at + 1);
+        let line = &sdp[start..end];
+        if let Some(rest) = line.strip_prefix(PREFIX) {
+            if let Some(slash) = rest.iter().position(|&b| b == b'/') {
+                let address = std::str::from_utf8(&rest[..slash])
+                    .ok()
+                    .and_then(|text| text.parse::<Ipv4Addr>().ok());
+                if address.is_some_and(|address| !address.is_multicast()) {
+                    // From the slash to the end of the line's text.
+                    let from = start + PREFIX.len() + slash;
+                    let to = start + line.iter().position(|&b| b == b'\r').unwrap_or(line.len());
+                    sdp.copy_within(to..len, from);
+                    len -= to - from;
+                    start = from;
+                    continue;
+                }
+            }
+        }
+        start = end;
+    }
+    len
+}
+
 /// `stream` as the largest description it can come to have: the longest
 /// version number, and a PTP grandmaster in place of any other named
 /// clock's text.
@@ -771,7 +818,8 @@ impl Announcement {
         if written.is_err() {
             return false;
         }
-        let length = writer.len;
+        let written_len = writer.len;
+        let length = drop_unicast_ttl(&mut self.spare[sap::HEADER_LEN..], written_len);
         let hash = sap::id_hash_of_bytes(&self.spare[sap::HEADER_LEN..][..length]);
         sap::write_header(&mut self.spare, false, hash, self.interface);
         std::mem::swap(&mut self.live, &mut self.spare);
@@ -1122,6 +1170,10 @@ pub struct SendSession {
     /// The newest version of this session announced in this process.
     announced_version: Arc<AtomicU64>,
     sap_to: SocketAddrV4,
+    /// Whether it is announced over SAP: every leg's destination is a
+    /// multicast group. A stream to a unicast address is not (its
+    /// description is [`SendSession::description`]).
+    announce: bool,
     /// The legs it is sent on: one, or two (SMPTE ST 2022-7), the first
     /// the primary.
     legs: Vec<LegOut>,
@@ -1171,10 +1223,15 @@ pub struct SendSession {
     stale_for_test: bool,
 }
 
-/// Refuses a destination a stream may not be sent to.
+/// Refuses a destination a stream may not be sent to: one that is
+/// neither a multicast group nor a unicast address (ST 2110-10 clause 6.5
+/// allows both), or a multicast control block.
 fn check_destination(destination: Ipv4Addr) -> Result<(), SendError> {
     if !destination.is_multicast() {
-        return Err(SendError::NotMulticast(destination));
+        if destination.is_unspecified() || destination.octets()[0] >= 240 {
+            return Err(SendError::NotMulticast(destination));
+        }
+        return Ok(());
     }
     if destination.octets()[..2] == [224, 0] && destination.octets()[2] <= 1 {
         return Err(SendError::ControlBlock(destination));
@@ -1273,6 +1330,8 @@ impl SendSession {
         };
         let ttl = stream.ttl as u32;
         let two = secondary.is_some();
+        let announce =
+            destination.is_multicast() && secondary.is_none_or(|(_, to, _)| to.is_multicast());
         let (first, dscp_warning) = LegOut::open(
             interface,
             SocketAddrV4::new(destination, config.port),
@@ -1309,6 +1368,7 @@ impl SendSession {
             announcement,
             announced_version,
             sap_to: SocketAddrV4::new(sap::MULTICAST, sap::PORT),
+            announce,
             legs: legs_out,
             packetizer,
             media: MediaClock {
@@ -1358,6 +1418,20 @@ impl SendSession {
     /// at least one ([`SendSession::leg_sent`] counts each leg's).
     pub fn sent(&self) -> u64 {
         self.sent
+    }
+
+    /// The stream's description (SDP) as it is announced, or would be: what
+    /// a receiver needs to take the stream, for a host to give through
+    /// another channel than SAP (ST 2110-10 clause 8.1), such as a file. It
+    /// changes with each new version (a new grandmaster: see
+    /// [`Sent::grandmaster_changed`]). For a multicast stream sent once it
+    /// is what [`StreamInfo::to_sdp`] writes of [`SendSession::stream`];
+    /// a stream to a unicast address has no time to live on its `c=` line,
+    /// and one sent on two legs is [`SendSession::duplicates`]'s. No
+    /// allocation.
+    pub fn description(&self) -> &str {
+        let announcement = &self.announcement;
+        std::str::from_utf8(&announcement.live[sap::HEADER_LEN..announcement.len]).unwrap_or("")
     }
 
     /// The stream's legs as announced, when it is sent on two
@@ -1791,7 +1865,18 @@ impl SendSession {
         let now = local_now_ns();
         if (now - due).abs() > RESYNC_NS {
             // This machine stalled, or the clock stepped: rejoin the present.
-            self.frame = Some(self.next_packet(now));
+            let next = self.next_packet(now);
+            // Forward, the packets not sent are skipped in the sequence
+            // numbers too, so that sequence and timestamp keep step (ST
+            // 2110-10 clause 7.7.1) and a receiver counts them lost. Not
+            // past half the sequence space, where a receiver could not
+            // tell a skip from a packet out of order; nor back (a clock
+            // stepped back), where no step is regular.
+            let skipped = (next - frame) / self.frames;
+            if (1..i64::from(u16::MAX / 2)).contains(&skipped) {
+                self.packetizer.skip(skipped as u16);
+            }
+            self.frame = Some(next);
             return Sent {
                 late_ns: 0,
                 resynced: true,
@@ -1844,7 +1929,7 @@ impl SendSession {
             (self.next_sap, self.announcements) = (0, 0);
             grandmaster_changed = true;
         }
-        if now >= self.next_sap {
+        if self.announce && now >= self.next_sap {
             let wait = SAP_BURST_S
                 .get(self.announcements)
                 .map(|s| s * 1_000_000_000 / self.time_scale);
@@ -2242,6 +2327,48 @@ pub(crate) mod tests {
         assert!(
             jumped >= slept - 2 * FRAMES && jumped <= slept + passed + 2 * FRAMES,
             "jumped {jumped} frames: the sleep is {slept}, {passed} passed meanwhile"
+        );
+    }
+
+    /// The RTP header's sequence number and timestamp of the packet last
+    /// built.
+    fn last_header(session: &SendSession) -> (u16, u32) {
+        let packet = crate::proto::rtp::RtpPacket::parse(&session.packet).unwrap();
+        (packet.header.sequence, packet.header.timestamp)
+    }
+
+    /// ST 2110-10 clause 7.7.1: timestamps step by one packet time per
+    /// packet. After a stall of the sending thread (150 ms here, past the
+    /// 100 ms at which the stream rejoins the present) the timestamp skips
+    /// the packets not sent, and the sequence number skips as many, so a
+    /// receiver sees packets lost, not a timestamp out of step with the
+    /// sequence.
+    #[test]
+    fn after_a_stall_the_sequence_skips_as_far_as_the_timestamp() {
+        let mut config = SendConfig::new("stall test", 2);
+        config.destination = Some(Ipv4Addr::new(239, 69, 253, 51));
+        let _member = member_on(Ipv4Addr::LOCALHOST, Ipv4Addr::new(239, 69, 253, 51));
+        let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
+        let mut session = SendSession::open(Ipv4Addr::LOCALHOST, config, None, model).unwrap();
+        let mut tone = Tone::new(1000.0, -20.0, SAMPLE_RATE, 2);
+        for _ in 0..20 {
+            session.send_next(&mut tone);
+        }
+        let (sequence, timestamp) = last_header(&session);
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            session.send_next(&mut tone).resynced,
+            "rejoined the present"
+        );
+        let sent = session.send_next(&mut tone);
+        assert!(!sent.resynced && !sent.failed, "{sent:?}");
+        let (after_sequence, after_timestamp) = last_header(&session);
+        let packets = after_timestamp.wrapping_sub(timestamp) / FRAMES as u32;
+        assert!(packets >= 150, "{packets} packet times skipped");
+        assert_eq!(
+            u32::from(after_sequence.wrapping_sub(sequence)),
+            packets,
+            "the sequence number keeps step with the timestamp"
         );
     }
 

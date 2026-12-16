@@ -50,6 +50,12 @@ impl Packetizer {
         pcm::encode_f32(self.encoding, samples, &mut out[HEADER_LEN..]);
         self.sequence = self.sequence.wrapping_add(1);
     }
+
+    /// Skips `packets` sequence numbers, for packets not sent, so that the
+    /// next packet's number is as far on as its timestamp.
+    pub fn skip(&mut self, packets: u16) {
+        self.sequence = self.sequence.wrapping_add(packets);
+    }
 }
 
 #[cfg(test)]
