@@ -3,6 +3,29 @@
 AES67 audio over IP in Rust: an open, full-stack implementation of the
 standard, built to be a library first. Early days; see State below.
 
+What is different about it:
+
+- **It receives over Wi-Fi.** A stream can be received and played without
+  PTP, timed from its own packets, so a laptop on Wi-Fi can listen to an
+  AES67 stream (`paradiso receive "name" --stream-clock`; see "State").
+  Sending, and following PTP, stay on a wired link.
+- **It is written against the text of the standards.** The code has been
+  read clause by clause against AES67-2023, SMPTE ST 2110-30 (Level A) and
+  ST 2059-2, and IEEE 1588-2019. Nobody has certified it, it does not meet
+  every clause yet, and what is not built is listed under "State".
+- **It is tested against real hardware:** Dante devices in AES67 mode, with
+  the figures under "Measured".
+- **It is a library first,** with a command and a sound card (macOS and
+  Linux) built on it.
+
+It is one of three open projects that fit together:
+
+- **Paradiso** (this one): AES67, the audio.
+- [Primo Mobile](https://github.com/TheChaseFiore/primo-mobile): AES70 (OCA), the control.
+- [Cielo](https://github.com/TheChaseFiore/cielo): patching, built on both.
+  Subscriptions live in the device, come back by themselves after a power
+  cut or a pulled cable, and are set over AES70.
+
 The name: Dante wrote the *Inferno* first. This is the other end of the poem.
 
 Licensed under the [Mozilla Public License 2.0](LICENSE) (releases up to
@@ -65,7 +88,7 @@ and [docs/linux-sound-card.md](docs/linux-sound-card.md).
 **Versions.** The path was alpha.N, now `0.1.0-beta.1`, then release
 candidates, then 1.0. 1.0 needs ST 2110-30, ST 2022-7 and Windows support;
 none of the three is built yet. What is frozen at beta 1:
-[docs/stability.md](docs/stability.md).
+[docs/stability.md](docs/stability.md). Severity of defects: [docs/SEVERITY.md](docs/SEVERITY.md). Every command and flag: [docs/COMMAND.md](docs/COMMAND.md).
 
 ## Help wanted: hardware and setups we could not test
 
@@ -74,12 +97,23 @@ devices, other makers' AES67 devices, IGMP-snooping or PTP-aware
 switches, boundary clocks, 96 kHz and up, other Linux distributions and
 macOS versions, Intel Macs, Windows machines), a report helps more than
 anything: [docs/HELP-WANTED.md](docs/HELP-WANTED.md) says what to run and
-what to send. When something does not work:
+what to send. Paradiso cannot play encrypted (SRTP) streams: one is
+marked `!` in `discover` and refused by `receive`, not played as noise.
+When something does not work:
 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md). Bugs and hardware
 reports go through the issue forms; security reports privately (see
 [SECURITY.md](SECURITY.md)).
 
 ## Changes
+
+Not yet released (`paradiso-proto`, additions only): `sdp::Group`,
+`Sdp::groups`, `Media::mid`, `sdp::Duplicates` (`Sdp::duplicates`,
+`new`, `mids`, `streams`, `into_parts`, `write_sdp`, `to_sdp`,
+`follow_grandmaster`), `sdp::DupError`,
+`sdp::DupField` and `sdp::MAX_MID_LEN` read and write a description that
+duplicates a stream over two or more paths with `a=group:DUP`
+(ST 2110-10 clause 8.5). Existing items, and the text the existing writer
+makes, do not change. Details in [CHANGELOG.md](CHANGELOG.md).
 
 What changed in 0.1.0-beta.1 (`paradiso-proto` and `paradiso-dns` are
 released with it, as 0.1.0-beta.1; crate by crate in
@@ -938,7 +972,61 @@ the receiver accepts (L24 to L16 on one channel, 48 frames, for example)
 and its offset is neither refused nor impossible, so it plays as wrong
 audio until the session is restarted.
 
-Not built yet: listing its own streams the RAVENNA way, unicast stream
+Sample rates, encodings and packet times. Tested on loopback only (one
+machine sending to itself, `crates/paradiso/tests/rates.rs`); no device at
+these rates has been tried: the bench's Dante adapters do 48 kHz AES67
+only, so only 48 kHz L24 1 ms has been tried against hardware.
+
+| | Receive | Send (`paradiso send --rate --encoding --packet-time`) |
+|---|---|---|
+| 48 kHz, L24, 1 ms, up to 8 channels | tried against hardware | tried against hardware |
+| 44.1, 48, 96 kHz, L16 or L24, 125, 250, 333 µs, 1 ms, 4 ms | loopback, bit for bit | loopback, bit for bit |
+| 88.2, 176.4, 192 kHz, the same packet times | loopback, bit for bit | loopback, bit for bit (4 ms only where one channel fits 1,440 bytes) |
+| 125 µs, more than 8 channels (ST 2110-30 levels C, CX) | taken up to 1,440 bytes of audio a packet; tested at 9, 32 and 64 channels at 48 kHz and 9, 16 and 32 at 96 kHz | the same; pacing measured by hand (an ignored test): lateness about 39 µs on average, up to 0.2 to 1.8 ms without real-time priority |
+| 352.8, 384 kHz | taken, untested | refused |
+| more than 1,440 bytes of audio a packet | taken up to 8,952 bytes of UDP payload, untested | refused (AES67 clause 6.3) |
+
+Up to 8 channels at every packet time, and more only in packets shorter
+than 1 ms, as far as 1,440 bytes of audio a packet allows (80 channels of
+L24 at 48 kHz in 125 µs packets); above 64 at 48 kHz and 32 at 96 kHz is
+untested. `a=ptime` is written in microseconds ("1.088" for 48 frames at
+44.1 kHz, where AES67's Table 4 example shows "1.09"; both are within half
+a frame, as its clause 8.1 asks, and both are read).
+
+At 44.1 kHz AES67's "1 ms" is 48 frames (about 1.088 ms), and its other
+packet times likewise count the frames of the 48 kHz packet. A sound card
+input (`send --input`), the PipeWire `--card`, and the Mac and card-bridge
+paths send and receive at 48 kHz in 1 ms packets only; a received stream at
+another rate is resampled to the card's.
+
+A stream whose description has an include-mode source filter naming IPv4
+addresses is joined for those sources only (IGMPv3
+`IP_ADD_SOURCE_MEMBERSHIP`), so a network that honours it delivers nothing
+from other senders, and packets from other addresses are dropped on arrival
+as well. Where the system refuses the join, or more than 8 sources are
+named, the group is joined for any source, as for a stream without a
+filter, and `ReceiveSession::source_warning` (printed by `paradiso
+receive`) says so. A filter in exclude mode, or one naming a source by host
+name, is not acted on: the group is joined for any source and nothing is
+dropped on arrival. `paradiso receive` takes the filter from a description
+file or one fetched over RTSP, not from a stream found by name. A
+description read again (PTP-timed streams only) that names other sources
+makes the receiver join for them, if it was announced from the address the
+stream's packets are arriving from (as for any announcement of the stream;
+nothing is followed before the first packet) or fetched from the device. A
+sender that moves to a new address is therefore followed only if the old
+address announces the move; otherwise the receiver reports the silent sender
+and stays as it is. Where both a media-level and a session-level filter
+cover the group, the media-level one is read alone (RFC 4570, section 3.1). This has been tested on loopback only
+(on Linux the kernel gave the socket nothing from a second loopback source);
+no routed network with IGMPv3 snooping has been tried, and macOS and Windows
+have been built for but not run.
+
+Not built yet: L20 and other encodings than L16 and L24 (no standard
+Paradiso follows asks a receiver for them), 32-bit or floating-point
+samples (no registered RTP payload carries them), ST 2110-31's AM824
+(AES3 carried transparently), sending at 352.8 or 384 kHz, sending from a
+sound card at a rate other than 48 kHz, listing its own streams the RAVENNA way, unicast stream
 setup and unicast PTP, following PTP over Wi-Fi, kernel or hardware
 transmit timestamps, redundant streams (ST 2022-7), control (AES70, NMOS),
 and Windows support, which is planned and in flight (see Windows below).
@@ -1043,6 +1131,14 @@ not run it on an untrusted or public network. The readers, the limits and
 what a hostile host can still do are in
 [docs/robustness.md](docs/robustness.md). Security reports: see
 [SECURITY.md](SECURITY.md).
+
+## Sponsoring
+
+The Sponsor button at the top of this page supports the maintainer. The
+money goes to three things: hardware to test against (AES67 and AES70
+devices from more makers than the few on the bench today), the
+certificate and accounts needed to sign a Windows driver, and the
+development tools the project is built with.
 
 ## Licence
 

@@ -7,6 +7,41 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ## Unreleased
 
+### Documentation
+
+- New policy pages, documentation only: `docs/stability.md` now holds the
+  Rust-version (MSRV) and deprecation policies (proposed) and the ruling
+  that the command's flags and exit codes may change during beta;
+  `docs/SEVERITY.md` (S1, S2, S3); `docs/COMMAND.md` (every subcommand,
+  flag, default and exit code); `docs/RELEASING.md` has the release order,
+  the branch and tag rules, the hardware checks and a list of steps still
+  to confirm.
+### Added
+
+- `fuzz/`: a `cargo fuzz` target for each parser of network input (RTP, SDP, SAP, PTP, RTSP, DNS), with a seed corpus and a CI job that runs each for 60 s. No crate's API changed.
+
+### Fixes
+
+- A protected (encrypted) stream is no longer taken for plain audio.
+  A media line naming a profile other than `RTP/AVP` (`RTP/SAVP`,
+  `RTP/SAVPF`, ...), or a description carrying an `a=crypto` (RFC 4568)
+  or `a=key-mgmt` (RFC 4567) line, was read as an ordinary stream, and
+  `receive` would have played its encrypted payloads as full-scale
+  noise. Such a stream is now not offered: `paradiso-proto`'s
+  `Sdp::streams` leaves it out and `Sdp::left_out` lists it, with the
+  new `Limit::Protected` (`Limit` is `#[non_exhaustive]`); `discover`
+  prints it marked `!` ("protected (SRTP): this build cannot read it"),
+  and `receive` (by name, `--sdp` or `--rtsp`) refuses it with that
+  reason. A description with plain and protected streams still offers
+  the plain ones. Paradiso cannot play SRTP. A media line naming
+  another, unsecured profile (`RTP/AVPF`) is left out as
+  `Limit::Profile`, said by name, not called encrypted
+  (`LeftOut::profile`, new). A playing stream whose description is read
+  again from its sender and has turned protected goes silent at once,
+  with that reason said, and plays again if a readable description from
+  the sender follows; it ends only if the stream stops or the
+  description stays protected for 120 s.
+
 ### Changes
 
 - `paradiso`: **Breaking.** `net::hardware_address` is no longer public.
@@ -15,6 +50,177 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   called it. A PTP clock identity is made as before, and the rule for it
   on macOS (the card's address on a wired link only; a wired link with
   no address found gets none) is now tested on every system.
+- DSCP marking (AES67: AF41 for the stream, EF for PTP) that the system
+  refuses is no longer swallowed: `SendSession::dscp_warning` and
+  `PtpService::dscp_warning` say so, and the command line prints it once.
+  Sending goes on unmarked, as before.
+- `paradiso-proto` (additions only; nothing existing changes): a session
+  description that duplicates a stream over two or more paths, with a
+  session-level `a=group:DUP` naming media sections by `a=mid` (RFC 5888,
+  RFC 7104; ST 2110-10 clause 8.5), can now be read and written. New:
+  `sdp::Group` and `Sdp::groups`; `Media::mid`; `sdp::Duplicates` (built by
+  `Sdp::duplicates` or `Duplicates::new`, read through `mids()`,
+  `streams()` and `into_parts()`, written by `write_sdp` and `to_sdp`,
+  and `follow_grandmaster`); `sdp::DupError` and `sdp::DupField`, which say why
+  a group is refused (a mid that no section has, fewer than two legs, legs
+  that differ in rate, channels, payload type, encoding, packet time or
+  media clock offset, or two legs with one destination and one source);
+  and `sdp::MAX_MID_LEN` (64 bytes). A group over the bounds (16 mids,
+  64 bytes each) is left out of `Sdp::groups` and refused by
+  `Sdp::duplicates`; the description still parses. `Sdp::parse`,
+  `Sdp::streams`, `Sdp::left_out` and `StreamInfo::write_sdp` are
+  unchanged: a description with no group is read and written as before.
+  The group word `DUP` is matched in any ASCII case, and (RFC 5888
+  clause 6) a description with a section that has no `a=mid` is not
+  grouped. At most 16 DUP groups and 16 legs in all are read; the result
+  then ends with `DupError::TooMany`. Legs to one group and port need a
+  source filter each that tells them apart. Nothing in `paradiso` uses
+  these yet.
+- `paradiso`: streams can be sent at 44.1, 48, 88.2, 96, 176.4 and 192 kHz,
+  as L16 or L24, at AES67's packet times (125, 250, 333 µs, 1 and 4 ms):
+  new `SendConfig` fields `sample_rate`, `encoding` and `frames_per_packet`
+  (defaults: 48 kHz, L24, 48 frames, as before), checked at open by the new
+  `send_session::check_format` (at most 1,440 bytes of audio a packet, AES67
+  clause 6.3; more than 8 channels only in packets under 1 ms, as ST 2110-30
+  levels C and CX send), refused with the new `SendError::Format` saying
+  why; `send_session::frames_for_packet_time` counts a packet time as AES67
+  does (48 frames for "1 ms" at 44.1 kHz). `paradiso send` takes `--rate`,
+  `--encoding` and `--packet-time`. Tested on loopback only, bit for bit at
+  each rate, encoding and packet time; not tried against hardware (the
+  bench's Dante adapters do 48 kHz AES67 only). 48 kHz L24 1 ms is sent as
+  before.
+- `paradiso`: a received stream's datagrams are read whole up to 8,952
+  bytes (ST 2110-10's extended size); before, one over 2,048 bytes was cut,
+  and taken as a shorter packet when what was left was whole frames. A
+  longer one is refused and counted as rejected.
+- `paradiso`: the playout offset's times (its settling, ceilings and
+  windows) are whole times at 44.1, 88.2 and 176.4 kHz; they were 0.2 %
+  short there. Unchanged at 48 kHz.
+- `paradiso`: a capture source (48 kHz only) sends silence, counted as
+  mismatched, into a stream at another rate, rather than audio at the
+  wrong pitch.
+
+- `paradiso`: groundwork for authenticated audio, not reachable by users
+  and making no security claim yet: behind a new cargo feature `srtp`, off
+  by default (the default build and its dependencies are unchanged), a
+  crate-internal SRTP packet transform, `AEAD_AES_128_GCM` (RFC 3711 with
+  RFC 7714), with no I/O and no allocation per packet. It derives session
+  keys (RFC 3711 4.3), protects and unprotects RTP packets in place
+  (headers, CSRCs and header extensions authenticated, not encrypted),
+  estimates the packet index (RFC 3711 Appendix A) and keeps a
+  1024-packet replay list. A joining receiver searches from the index key
+  management gives and fixes it only when a second packet confirms it;
+  once following, the highest verified index wins: a packet that fails
+  the ordinary estimate is also tried ahead with probability 1/16, chosen
+  by a secret random coin an attacker cannot steer, and a confirmed stream
+  ahead is moved to, so neither a gap of more than 2^15 packets nor a
+  replayed old stream holds the receiver back; at most 8 tag checks per
+  packet. No freshness yet: that needs the session's check of the RTP
+  timestamp against PTP time, a later stage. A sender makes its own
+  random master key and
+  refuses any packet whose index is not the next one, and stops at the
+  key's 2^48-packet limit. The AEAD is RustCrypto's `aes-gcm`. Checked
+  against the RFC 3711 B.2 and B.3 and RFC 7714 16.1 test vectors and one
+  packet protected by libsrtp. Nothing sends or receives with it yet; key
+  management and its use by sessions are later stages.
+- `paradiso` (feature `srtp`, crate-internal, not yet used by any send or
+  receive path): key management for authenticated audio. A pre-shared key
+  file (`paradiso-key 1`, a name and 32 random bytes in hex; created mode
+  0600, never overwritten; refused when other users may read or write
+  it, when it is a symbolic link or not a regular file, or when another
+  user owns it; the key wiped on drop and never printed); a MIKEY subset (RFC 3830
+  pre-shared key method, one way) that carries a stream's master key,
+  SSRC and ROC with an `AEAD_AES_128_GCM` policy (RFC 7714), refusing any
+  other policy by name, with a bounded parser that allocates nothing,
+  the MAC checked in constant time first, a ±10 min timestamp window and a
+  (CSB ID, T) replay list per stream (128 streams of 48 messages; the
+  stream silent longest is forgotten first); and an HMAC-SHA-256 tag, keyed by HKDF
+  (RFC 5869), over a protected stream's format lines
+  (`a=x-paradiso-sdp-auth`). New dependencies, with the feature only:
+  `hmac`, `sha1`, `sha2`, `hkdf`. `paradiso-proto`, additions only:
+  `Sdp::protected_streams`, `Sdp::media_of`, `Sdp::protocol_of`,
+  `Sdp::key_mgmt`, `Sdp::attribute_of`, `StreamInfo::write_sdp_secure`,
+  and the constants `SECURE_PROFILE` and `SDP_AUTH_ATTRIBUTE`;
+  `Sdp::streams` still leaves protected streams out.
+- `paradiso` receive: a stream whose description has an include-mode
+  source filter (`a=source-filter: incl IN IP4 <group> <sources>`, RFC
+  4570) with one or more IPv4 sources is joined for those sources only
+  (IGMPv3, `IP_ADD_SOURCE_MEMBERSHIP`; left with the matching drop),
+  and packets from other addresses are still left out on arrival. New:
+  `ReceiveSession::start_filtered`, `ReceiveSession::source_warning`,
+  `ReceiveEvent::SourcesFollowed`, `net::open_receiver_from`,
+  `net::join_group`, `net::leave_group`, `Membership::joined_from`, and in
+  `paradiso-proto` `Sdp::include_sources` (an addition). If the system
+  refuses the join for a source, or there are more than 8, the group is
+  joined for any source as before and `source_warning` says so; `paradiso
+  receive` prints it. Exclude-mode filters and sources named by host name
+  are received as before (any source, no check). The command reads the
+  filter of a description from a file or fetched over RTSP; a stream found
+  by name is still joined for any source. A description read again (a
+  PTP-timed stream, from SAP or RTSP) that names other sources makes the
+  session join for them, but only if it was announced from the address the
+  stream's packets arrive from (or fetched from the device): a sender that
+  moves is followed only if its old address announces the move. A
+  media-level filter overrides a session-level one (RFC 4570, 3.1). Tested on loopback only (Linux: the kernel gave
+  the socket nothing from the other source); no routed network with IGMPv3
+  snooping has been tried, and macOS and Windows have been compiled for
+  but not run.
+- `paradiso`: a serving clock now sends the Follow_Up of every two-step
+  Sync, stamped with the middle of its send however long the send took;
+  before, it withheld the Follow_Up after a send over 200 µs, which broke
+  the promise the Sync's two-step flag had made and left followers with
+  a Sync they discard. A slow send is not hidden instead: each is counted
+  in the new `ClockStatus::late_sync_stamps` (on the `paradiso` status
+  line as `serving; N slow Sync sends`) and said in the new
+  `PtpEvent::LateSyncStamps` at most every 10 s; `follow_ups_withheld`
+  and `follow_ups_withheld_beyond_run` stay, always 0.
+  `OrdinaryClock::sent_between` (the send's start and end) does this for
+  a host that sends its own messages.
+- `paradiso` and the `paradiso` command: PTP version 2.1 (IEEE
+  1588-2019) as an option, off by default. `PtpConfig::ptp_minor_version`
+  and `ClockConfig::ptp_minor_version` (and `--ptp-minor-version 1` for
+  `ptp`, `receive` and `send`) set minorVersionPTP to 1 in every PTP
+  message sent, so the header's second octet is 0x12 instead of 0x02.
+  It is not yet tried against hardware: 2008-era devices should ignore
+  those bits, but one that does not would drop every message, which is
+  why the default stays 0 (PTP 2.0). Received messages are accepted
+  whatever their minor version, as before, and any version other than 2
+  is still dropped. When following, `ClockStatus::master_minor_version`
+  gives the master's minor version from its Announce, and the status
+  line shows it after the grandmaster (`(v2.0)` or `(v2.1)`).
+- `paradiso`: the PTP follower counts a foreign master's Announces by
+  `sequenceId`, so one Announce heard twice (by two paths, or replayed)
+  does not qualify it. Two Announces naming the same grandmaster are
+  now told apart by fewer `stepsRemoved`, then the lower sender port
+  identity (IEEE 1588-2019 9.3.4, simplified); before, the master
+  already followed was kept. The first master heard is still followed
+  on its first Announce.
+- `paradiso`: PTP messages whose majorSdoId (the high four bits of the first
+  octet, once transportSpecific) is not 0 are dropped on receipt, as are
+  Announce, Sync, Follow_Up and Delay_Resp marked as from an alternate
+  master. Neither is used for election or following. Hardware that sends 0
+  there, as the devices tried so far do, is unaffected.
+- `paradiso`: the PTP follower spaces its Delay_Req messages at random, each
+  wait drawn evenly from 0 to twice the interval in force, so the mean
+  is that interval (IEEE 1588-2019 9.5.11.2) and followers do not ask in
+  step. The interval itself, the 125 ms floor on it, and the retry after
+  1 s while no path delay is held are as before. A request is held back
+  (up to 100 ms) while the last one's answer is awaited.
+- `paradiso`: a Delay_Resp sent by unicast (the reply to a follower that asked
+  by unicast) now has the unicast flag set in its header, as IEEE 1588
+  asks of a unicast message. Replies to the group are as before.
+- `paradiso` send: a stream is no longer sent to the multicast control
+  blocks 224.0.0.0/24 and 224.0.1.0/24 (ST 2110-10 clause 6.5): opening a
+  send session with such a destination is refused, with an error that says
+  why (`SendError::ControlBlock`). The default group (239.69.x.x) is never
+  in them.
+- `paradiso` send: the stream's SDP, and so its SAP announcement, carries a
+  media-level source filter (`a=source-filter: incl IN IP4 <group>
+  <sender address>`, RFC 4570; ST 2110-10 clause 8.4). A Dante device in
+  AES67 mode was seen to take and play such a stream.
+- Tested: receive of 1 to 8 channels (L24, 48 kHz, 1 ms) and of L16 (1, 2
+  and 8 channels) on loopback, every frame of every channel exact and none
+  lost.
 - `paradiso`: the PTP follower never sends Delay_Req more often than the
   master's Delay_Resp allows, up to 1588's slowest, one every 32 s (log
   5). The interval was held to log -3..3, so a master stating log 4 or 5

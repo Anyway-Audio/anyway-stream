@@ -59,6 +59,13 @@ jobs:
           cargo clippy -p paradiso-dns --all-targets --features test-hooks -- -D warnings
           cargo clippy -p paradiso-audio --all-targets --features test-hooks -- -D warnings
           cargo clippy -p paradiso-bench --all-targets --features test-hooks -- -D warnings
+      # The SRTP packet transform (crates/paradiso/src/srtp.rs), behind the
+      # feature `srtp`, which is off by default: its lints, and its tests
+      # (published vectors, no network).
+      - name: Lints and tests, the SRTP transform
+        run: |
+          cargo clippy -p paradiso --all-targets --features srtp -- -D warnings
+          cargo test -p paradiso --features srtp --lib srtp::
       # The tests that send multicast (crates/paradiso/tests/sessions.rs)
       # are told to use the loopback interface: with the variable unset they
       # probe it and, if multicast does not work there, skip themselves and
@@ -287,6 +294,45 @@ jobs:
       - name: Tests, paradiso-bench's Windows versions of its Unix calls
         if: ${{ !cancelled() }}
         run: cargo test -p paradiso-bench --lib 'portable::'
+
+  # A cargo-fuzz target for each parser of network input (fuzz/README.md),
+  # built and run 60 s each on the seed corpus. Nightly Rust and cargo-fuzz
+  # are installed with rustup and cargo (no third-party action). Memory in
+  # a fuzz run only: nothing touches the network. New job; whether it is a
+  # required check is set in the repository's rulesets, not here.
+  fuzz:
+    name: Fuzz targets (60 s each)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Nightly toolchain and cargo-fuzz
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo install cargo-fuzz --version 0.13.2 --locked
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: fuzz
+      - name: Build every target
+        working-directory: fuzz
+        run: cargo +nightly fuzz build
+      # Each runs on a scratch copy of its seeds, so the checked-in corpus
+      # stays the seeds. A crash fails the step and prints its input.
+      - name: Run each target for 60 s
+        working-directory: fuzz
+        run: |
+          for target in rtp sdp sap ptp rtsp dns_wire dns_message; do
+            mkdir -p "$RUNNER_TEMP/corpus/$target"
+            cargo +nightly fuzz run "$target" "$RUNNER_TEMP/corpus/$target" "corpus/$target" -- -max_total_time=60
+          done
+      - name: The crashing inputs, if any
+        if: ${{ failure() }}
+        working-directory: fuzz
+        run: |
+          for f in artifacts/*/*; do
+            [ -f "$f" ] && { echo "::group::$f"; xxd "$f" | head -50; echo "::endgroup::"; }
+          done
+          true
 
   sign-off:
     name: Commits are signed off

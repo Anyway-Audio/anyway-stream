@@ -707,6 +707,32 @@ mod tests {
     }
 
     #[test]
+    fn a_protected_stream_is_said_not_offered_and_a_plain_one_of_its_name_is_chosen() {
+        let (secret, plain) = (Ipv4Addr::new(192, 0, 2, 5), Ipv4Addr::new(192, 0, 2, 6));
+        let mut browser = browser();
+        let mut events = Vec::new();
+        let protected = sdp("Stage", secret).replace("RTP/AVP", "RTP/SAVP");
+        browser.take_sap(
+            Some(&sap::write(false, 1, secret, &protected)),
+            0,
+            &mut events,
+        );
+        let [StreamEvent::LeftOut { left_out, .. }] = events.as_slice() else {
+            panic!("{events:?}")
+        };
+        assert_eq!(left_out.limit, paradiso_proto::sdp::Limit::Protected);
+        // Alone, it is not found: said when asked for, not played.
+        assert!(browser.find("stage").is_none());
+        assert!(browser.choose("stage").unwrap().is_none());
+        assert_eq!(browser.left_out_named("stage").map(|l| l.port), Some(5004));
+        // The same name from an unprotected sender is the one chosen.
+        browser.take_sap(Some(&announce("Stage", plain)), 0, &mut events);
+        let found = browser.choose("stage").unwrap().unwrap().0;
+        assert_eq!(found.origin, plain);
+        assert_eq!(browser.left_out(), 1);
+    }
+
+    #[test]
     fn streams_over_a_limit_are_said_and_counted_not_offered() {
         let origin = Ipv4Addr::new(192, 0, 2, 5);
         let mut browser = browser();

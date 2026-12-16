@@ -1128,6 +1128,37 @@ pub fn open_receiver(
     interface: Ipv4Addr,
     bind_group: bool,
 ) -> io::Result<UdpSocket> {
+    open_receiver_from(destination, port, interface, bind_group, &[]).map(|(socket, _)| socket)
+}
+
+/// The most sources joined for one group at once. Linux allows 10 by
+/// default for a socket and group (`igmp_max_msf`); more than this are
+/// not joined source by source (see [`join_group`]).
+pub const MAX_SSM_SOURCES: usize = 8;
+
+/// How a group was joined (see [`join_group`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupJoin {
+    /// Whether the join was for the sources given (`IP_ADD_SOURCE_MEMBERSHIP`,
+    /// IGMPv3 include mode), not for any source.
+    pub source_specific: bool,
+    /// Why a join for the sources was not made, if it was asked for: the
+    /// group was joined for any source instead, and what arrives from
+    /// other sources is left to a check after arrival.
+    pub warning: Option<String>,
+}
+
+/// As [`open_receiver`], joining a multicast `destination` for the given
+/// `sources` only when there are any (see [`join_group`]): the socket is
+/// then sent by the system only what those sources send to the group.
+/// With no sources this is [`open_receiver`].
+pub fn open_receiver_from(
+    destination: Ipv4Addr,
+    port: u16,
+    interface: Ipv4Addr,
+    bind_group: bool,
+    sources: &[Ipv4Addr],
+) -> io::Result<(UdpSocket, GroupJoin)> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_reuse_address(true)?;
     #[cfg(unix)]
@@ -1138,34 +1169,138 @@ pub fn open_receiver(
         Ipv4Addr::UNSPECIFIED
     };
     socket.bind(&SockAddr::from(SocketAddrV4::new(bind_to, port)))?;
+    let mut joined = GroupJoin {
+        source_specific: false,
+        warning: None,
+    };
     if destination.is_multicast() {
-        socket.join_multicast_v4(&destination, &interface)?;
+        joined = join_group(&socket, &destination, &interface, sources)?;
     }
     let _ = socket.set_recv_buffer_size(1 << 20);
     socket.set_read_timeout(Some(Duration::from_millis(50)))?;
-    Ok(socket.into())
+    Ok((socket.into(), joined))
 }
 
-/// Opens a socket for sending multicast out of `interface`.
+/// Joins `group` on `interface`. With `sources`, for those sources only
+/// (`IP_ADD_SOURCE_MEMBERSHIP`: IGMPv3 include mode, so the network can
+/// deliver by source and the system drops other sources' packets before
+/// the socket); with none, for any source. If the system refuses a join
+/// for a source (or there are more than [`MAX_SSM_SOURCES`]), what was
+/// joined is left again and the group is joined for any source, with
+/// the reason in [`GroupJoin::warning`]; only a failing any-source join
+/// is an error.
+pub fn join_group(
+    socket: &Socket,
+    group: &Ipv4Addr,
+    interface: &Ipv4Addr,
+    sources: &[Ipv4Addr],
+) -> io::Result<GroupJoin> {
+    let mut why = None;
+    if sources.len() > MAX_SSM_SOURCES {
+        why = Some(format!(
+            "{} sources are more than the {MAX_SSM_SOURCES} joined one by one",
+            sources.len()
+        ));
+    } else if !sources.is_empty() {
+        for (done, source) in sources.iter().enumerate() {
+            if let Err(error) = socket.join_ssm_v4(source, group, interface) {
+                for joined in &sources[..done] {
+                    let _ = socket.leave_ssm_v4(joined, group, interface);
+                }
+                why = Some(format!("the system refused it for {source} ({error})"));
+                break;
+            }
+        }
+        if why.is_none() {
+            return Ok(GroupJoin {
+                source_specific: true,
+                warning: None,
+            });
+        }
+    }
+    socket.join_multicast_v4(group, interface)?;
+    Ok(GroupJoin {
+        source_specific: false,
+        warning: why.map(|why| {
+            format!(
+                "could not join {group} for its sender only: {why}; joined for any \
+                 source, and packets from other sources are dropped after arrival"
+            )
+        }),
+    })
+}
+
+/// Leaves what [`join_group`] joined: the sources' memberships if it was
+/// `source_specific` (to be given the same `sources`), else the group's.
+pub fn leave_group(
+    socket: &Socket,
+    group: &Ipv4Addr,
+    interface: &Ipv4Addr,
+    sources: &[Ipv4Addr],
+    source_specific: bool,
+) -> io::Result<()> {
+    if !source_specific {
+        return socket.leave_multicast_v4(group, interface);
+    }
+    let mut result = Ok(());
+    for source in sources {
+        if let Err(error) = socket.leave_ssm_v4(source, group, interface) {
+            result = Err(error);
+        }
+    }
+    result
+}
+
+/// Opens a socket for sending multicast out of `interface`. A refused
+/// DSCP marking is not reported here: see [`open_sender_reporting`].
 pub fn open_sender(interface: Ipv4Addr, ttl: u32, dscp: u8) -> io::Result<UdpSocket> {
+    open_sender_reporting(interface, ttl, dscp).map(|(socket, _)| socket)
+}
+
+/// As [`open_sender`], and with it the warning, if any, that the DSCP
+/// marking was refused (see `dscp_marking_warning`). The socket sends
+/// either way.
+pub fn open_sender_reporting(
+    interface: Ipv4Addr,
+    ttl: u32,
+    dscp: u8,
+) -> io::Result<(UdpSocket, Option<String>)> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     socket.bind(&SockAddr::from(SocketAddrV4::new(interface, 0)))?;
-    configure_sending(&socket, interface, ttl, dscp)?;
-    Ok(socket.into())
+    let warning = configure_sending(&socket, interface, ttl, dscp)?;
+    Ok((socket.into(), warning))
 }
 
+/// Sets `socket` to send multicast out of `interface` and marks it with
+/// `dscp`. Marking is best effort, as some systems refuse it without
+/// privileges: when it is refused the socket still sends, and the warning
+/// says so (see [`dscp_marking_warning`]).
 pub(crate) fn configure_sending(
     socket: &Socket,
     interface: Ipv4Addr,
     ttl: u32,
     dscp: u8,
-) -> io::Result<()> {
+) -> io::Result<Option<String>> {
     socket.set_multicast_if_v4(&interface)?;
     socket.set_multicast_ttl_v4(ttl)?;
     socket.set_multicast_loop_v4(true)?;
-    // Marking is best effort: some systems refuse it without privileges.
-    let _ = socket.set_tos((dscp as u32) << 2);
-    Ok(())
+    Ok(dscp_marking_warning(dscp, |tos| socket.set_tos(tos)))
+}
+
+/// Marks with `dscp` through `set_tos` (given the whole type-of-service
+/// byte), and says in words if that is refused, so that a caller can show
+/// it once; a refusal is never an error, as sending goes on unmarked.
+/// `None` when it worked or when `dscp` is 0 (no marking asked for).
+pub(crate) fn dscp_marking_warning(
+    dscp: u8,
+    set_tos: impl FnOnce(u32) -> io::Result<()>,
+) -> Option<String> {
+    if dscp == 0 {
+        return None;
+    }
+    set_tos((dscp as u32) << 2).err().map(|error| {
+        format!("could not mark packets with DSCP {dscp} ({error}); they go out unmarked")
+    })
 }
 
 /// True for the errors a socket read returns when its timeout passes.
@@ -1634,6 +1769,31 @@ mod stamps {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_refused_dscp_marking_is_reported_not_swallowed() {
+        let refused = |_: u32| Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        let warning = dscp_marking_warning(DSCP_MEDIA, refused).expect("a warning");
+        assert!(warning.contains("DSCP 34"), "{warning}");
+        assert!(warning.contains("unmarked"), "{warning}");
+        // A marking that works says nothing.
+        let mut asked = None;
+        let ok = |tos: u32| {
+            asked = Some(tos);
+            Ok(())
+        };
+        assert_eq!(dscp_marking_warning(DSCP_MEDIA, ok), None);
+        assert_eq!(asked, Some(34 << 2));
+        // No marking asked for, none tried, nothing to say.
+        let never = |_: u32| panic!("not to be called");
+        assert_eq!(dscp_marking_warning(0, never), None);
+    }
+
+    #[test]
+    fn a_sender_that_marks_fine_has_no_warning() {
+        let (_socket, warning) = open_sender_reporting(Ipv4Addr::LOCALHOST, 0, DSCP_MEDIA).unwrap();
+        assert_eq!(warning, None);
+    }
+
     use super::*;
     use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -2574,5 +2734,184 @@ mod tests {
             .unwrap();
         let error = recv_timestamped(&socket, &mut [0u8; 16]).unwrap_err();
         assert!(is_timeout(&error));
+    }
+
+    // ---- source-specific joins (loopback only, groups of the tests' own)
+
+    const OTHER_LOOPBACK: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+
+    /// A socket to send to a group from `from`, out of loopback, with a
+    /// time to live of 0 (it cannot leave this machine). `None` where the
+    /// system will not bind that address.
+    fn loopback_sender(from: Ipv4Addr) -> Option<UdpSocket> {
+        let socket = UdpSocket::bind((from, 0)).ok()?;
+        let options = socket2::SockRef::from(&socket);
+        options.set_multicast_if_v4(&Ipv4Addr::LOCALHOST).ok()?;
+        options.set_multicast_ttl_v4(0).ok()?;
+        Some(socket)
+    }
+
+    /// What `socket` is told it may receive for `group` (Linux
+    /// `IP_MSFILTER`): whether in include mode, and the sources.
+    #[cfg(target_os = "linux")]
+    fn source_filter_of(socket: &UdpSocket, group: Ipv4Addr) -> (bool, Vec<Ipv4Addr>) {
+        use std::os::fd::AsRawFd;
+        // struct ip_msfilter: multiaddr, interface, fmode, numsrc, slist[].
+        const IP_MSFILTER: libc::c_int = 41;
+        const MCAST_INCLUDE: u32 = 1;
+        let mut words = [0u32; 4 + 8];
+        words[0] = u32::from_ne_bytes(group.octets());
+        words[1] = u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets());
+        // How many sources there is room for; the system says how many
+        // there are (and fills in no more than there is room for).
+        words[3] = 8;
+        let mut length = std::mem::size_of_val(&words) as libc::socklen_t;
+        let result = unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IP,
+                IP_MSFILTER,
+                words.as_mut_ptr().cast(),
+                &mut length,
+            )
+        };
+        assert_eq!(result, 0, "{}", io::Error::last_os_error());
+        let sources = words[4..4 + words[3] as usize]
+            .iter()
+            .map(|word| Ipv4Addr::from(word.to_ne_bytes()))
+            .collect();
+        (words[2] == MCAST_INCLUDE, sources)
+    }
+
+    #[test]
+    fn a_group_is_joined_for_its_source_not_for_any() {
+        // Runs wherever the system accepts the join on loopback: the join
+        // for a source is the one that was made, not the any-source one.
+        let group = Ipv4Addr::new(239, 255, 83, 210);
+        let (socket, how) =
+            open_receiver_from(group, 0, Ipv4Addr::LOCALHOST, true, &[Ipv4Addr::LOCALHOST])
+                .expect("a socket");
+        if !how.source_specific {
+            eprintln!("skipped: the system refused a source-specific join ({how:?})");
+            return;
+        }
+        assert_eq!(how.warning, None);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            source_filter_of(&socket, group),
+            (true, vec![Ipv4Addr::LOCALHOST]),
+            "the system holds an include filter of the one source"
+        );
+        // The matching drop leaves it; there is nothing to leave twice.
+        let handle = socket2::SockRef::from(&socket);
+        leave_group(
+            &handle,
+            &group,
+            &Ipv4Addr::LOCALHOST,
+            &[Ipv4Addr::LOCALHOST],
+            true,
+        )
+        .expect("left by the matching drop");
+        assert!(leave_group(
+            &handle,
+            &group,
+            &Ipv4Addr::LOCALHOST,
+            &[Ipv4Addr::LOCALHOST],
+            true
+        )
+        .is_err());
+        // With no sources the join is the any-source one, as before.
+        let (_any, how) = open_receiver_from(group, 0, Ipv4Addr::LOCALHOST, true, &[]).unwrap();
+        assert_eq!((how.source_specific, how.warning), (false, None));
+    }
+
+    #[test]
+    fn more_sources_than_can_be_joined_fall_back_to_any_source_and_say_so() {
+        let group = Ipv4Addr::new(239, 255, 83, 211);
+        let sources: Vec<Ipv4Addr> = (1..=MAX_SSM_SOURCES as u8 + 1)
+            .map(|n| Ipv4Addr::new(198, 51, 100, n))
+            .collect();
+        let (_socket, how) =
+            open_receiver_from(group, 0, Ipv4Addr::LOCALHOST, true, &sources).unwrap();
+        assert!(!how.source_specific);
+        let warning = how.warning.expect("a warning the caller can show");
+        assert!(warning.contains("239.255.83.211"), "{warning}");
+        assert!(warning.contains("any source"), "{warning}");
+        assert!(warning.contains("after arrival"), "{warning}");
+    }
+
+    #[test]
+    fn a_join_that_cannot_be_made_is_an_error_and_a_refused_source_is_said() {
+        // 192.0.2.254 is no machine's address: the system refuses a join
+        // on it, for a source as for any source, so the fallback fails
+        // as well and the error is the join's.
+        let group = Ipv4Addr::new(239, 255, 83, 212);
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        let refused = Ipv4Addr::new(192, 0, 2, 254);
+        let result = join_group(&socket, &group, &refused, &[Ipv4Addr::LOCALHOST]);
+        assert!(result.is_err(), "{result:?}");
+        // A source the system refuses on a working interface: an address
+        // that is not a unicast source (the group itself).
+        let how = join_group(&socket, &group, &Ipv4Addr::LOCALHOST, &[group]);
+        match how {
+            Ok(how) if !how.source_specific => {
+                assert!(how.warning.expect("said").contains("refused"));
+            }
+            // Some systems accept it: nothing to say then.
+            Ok(_) => {}
+            Err(error) => panic!("the any-source fallback failed: {error}"),
+        }
+    }
+
+    #[test]
+    fn only_the_joined_source_is_delivered_to_the_socket() {
+        let group = Ipv4Addr::new(239, 255, 83, 213);
+        let (socket, how) =
+            open_receiver_from(group, 0, Ipv4Addr::LOCALHOST, true, &[Ipv4Addr::LOCALHOST])
+                .unwrap();
+        if !how.source_specific {
+            eprintln!(
+                "skipped: the system joined for any source ({:?})",
+                how.warning
+            );
+            return;
+        }
+        let port = socket.local_addr().unwrap().port();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let (Some(ours), Some(other)) = (
+            loopback_sender(Ipv4Addr::LOCALHOST),
+            loopback_sender(OTHER_LOOPBACK),
+        ) else {
+            eprintln!("skipped: no second loopback address here");
+            return;
+        };
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 8];
+        for n in 0..5u8 {
+            ours.send_to(&[n], (group, port)).unwrap();
+            other.send_to(&[100 + n], (group, port)).unwrap();
+        }
+        while let Ok((length, from)) = socket.recv_from(&mut buf) {
+            seen.push((from.ip(), buf[..length].to_vec()));
+        }
+        if !seen.iter().any(|(from, _)| *from == Ipv4Addr::LOCALHOST) {
+            eprintln!("skipped: multicast sent on loopback is not heard here");
+            return;
+        }
+        let from_other = seen
+            .iter()
+            .filter(|(from, _)| *from == OTHER_LOOPBACK)
+            .count();
+        // Measured on Linux: the kernel filters by source, so the socket
+        // is not given the other source's packets at all. Elsewhere this
+        // says what the system did, and fails nothing: the check after
+        // arrival is what the session relies on there.
+        if cfg!(target_os = "linux") {
+            assert_eq!(from_other, 0, "the kernel delivered {seen:?}");
+        } else if from_other > 0 {
+            eprintln!("this system delivers {from_other} packets of the other source on loopback");
+        }
     }
 }

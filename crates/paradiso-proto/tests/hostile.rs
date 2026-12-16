@@ -25,11 +25,13 @@ struct Counting;
 thread_local! {
     static LIVE: Cell<usize> = const { Cell::new(0) };
     static PEAK: Cell<usize> = const { Cell::new(0) };
+    static TOTAL: Cell<usize> = const { Cell::new(0) };
 }
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let _ = LIVE.try_with(|live| {
+            let _ = TOTAL.try_with(|total| total.set(total.get() + layout.size()));
             live.set(live.get() + layout.size());
             let _ = PEAK.try_with(|peak| peak.set(peak.get().max(live.get())));
         });
@@ -53,6 +55,16 @@ fn peak_of<T>(f: impl FnOnce() -> T) -> usize {
     let peak = PEAK.with(Cell::get) - base;
     drop(result);
     peak
+}
+
+/// The bytes `f` asks for in all, whether or not it holds them at once:
+/// a measure of the work it does (each copy of a string counts).
+fn total_of<T>(f: impl FnOnce() -> T) -> usize {
+    let base = TOTAL.with(Cell::get);
+    let result = f();
+    let total = TOTAL.with(Cell::get) - base;
+    drop(result);
+    total
 }
 
 /// What reading `len` bytes may set aside: every reader here makes at
@@ -249,6 +261,7 @@ fn sdp_never_panics_and_holds_no_more_than_its_length() {
     hammer("SDP", valid, 0x5eed_0003, |bytes| {
         let text = String::from_utf8_lossy(bytes);
         if let Ok(sdp) = Sdp::parse(&text) {
+            read_groups(&sdp);
             for stream in sdp.streams() {
                 assert!(stream.sample_rate >= 1 && stream.sample_rate <= sdp::MAX_SAMPLE_RATE);
                 assert!(stream.channels >= 1);
@@ -263,6 +276,186 @@ fn sdp_never_panics_and_holds_no_more_than_its_length() {
             }
         }
     });
+}
+
+/// Reads what the description says of groups, checking the bounds.
+fn read_groups(sdp: &Sdp) {
+    for group in sdp.groups() {
+        assert!(group.mids.len() <= sdp::MAX_MEDIA);
+        assert!(group.mids.iter().all(|m| m.len() <= sdp::MAX_MID_LEN));
+    }
+    for d in sdp.duplicates().into_iter().flatten() {
+        assert!(d.streams().len() >= 2 && d.streams().len() <= sdp::MAX_MEDIA);
+        assert_eq!(d.mids().len(), d.streams().len());
+        // What was read is written, and reads back the same.
+        let text = d.to_sdp();
+        assert_eq!(Sdp::parse(&text).unwrap().duplicates(), [Ok(d)], "{text}");
+    }
+    for media in &sdp.media {
+        let _ = media.mid();
+    }
+}
+
+const DUP_TEXT: &str = "v=0\r\n\
+    o=- 77 5 IN IP4 192.0.2.50\r\n\
+    s=Pair\r\n\
+    t=0 0\r\n\
+    a=group:DUP primary secondary\r\n\
+    m=audio 5004 RTP/AVP 97\r\n\
+    c=IN IP4 239.69.1.1/32\r\n\
+    a=rtpmap:97 L24/48000/2\r\n\
+    a=ptime:1\r\n\
+    a=mediaclk:direct=1000\r\n\
+    a=source-filter: incl IN IP4 239.69.1.1 192.0.2.50\r\n\
+    a=mid:primary\r\n\
+    m=audio 5006 RTP/AVP 97\r\n\
+    c=IN IP4 239.69.2.1/32\r\n\
+    a=rtpmap:97 L24/48000/2\r\n\
+    a=ptime:1\r\n\
+    a=mediaclk:direct=1000\r\n\
+    a=source-filter: incl IN IP4 239.69.2.1 198.51.100.50\r\n\
+    a=mid:secondary\r\n";
+
+#[test]
+fn sdp_groups_never_panic_and_hold_no_more_than_their_length() {
+    assert_eq!(Sdp::parse(DUP_TEXT).unwrap().duplicates().len(), 1);
+    assert!(Sdp::parse(DUP_TEXT).unwrap().duplicates()[0].is_ok());
+    hammer("SDP DUP", DUP_TEXT.as_bytes(), 0x5eed_0013, |bytes| {
+        if let Ok(sdp) = Sdp::parse(&String::from_utf8_lossy(bytes)) {
+            read_groups(&sdp);
+        }
+    });
+}
+
+const SECURE_TEXT: &str = "v=0\r\n\
+    o=- 7 9 IN IP4 192.0.2.10\r\n\
+    s=Studio A\r\n\
+    c=IN IP4 239.69.1.2/32\r\n\
+    t=0 0\r\n\
+    m=audio 5004 RTP/SAVP 97\r\n\
+    a=rtpmap:97 L24/48000/2\r\n\
+    a=ptime:1\r\n\
+    a=key-mgmt:mikey AQAFgBEiM0QBAA==\r\n\
+    a=x-paradiso-sdp-auth:QUJD\r\n";
+
+/// Reads what the description says of its protected streams, checking
+/// that each maps back to a section and its key lines are slices of it.
+fn read_protected(sdp: &Sdp) {
+    let lines = sdp.attributes.len() + sdp.media.iter().map(|m| m.attributes.len()).sum::<usize>();
+    for stream in sdp.protected_streams().iter().chain(&sdp.streams()) {
+        assert!(sdp.media_of(stream).is_some());
+        assert!(sdp.protocol_of(stream).is_some());
+        let keys = sdp.key_mgmt(stream);
+        assert!(keys.len() <= lines);
+        for (id, data) in keys {
+            assert!(!id.is_empty() && !data.is_empty());
+        }
+        let _ = sdp.attribute_of(stream, sdp::SDP_AUTH_ATTRIBUTE);
+        // Written back, with the key line if it is one the writer takes.
+        let mut out = String::new();
+        let _ = stream.write_sdp_secure(&mut out, "QUJD", "QUJD");
+    }
+}
+
+#[test]
+fn sdp_protected_readers_never_panic_and_hold_no_more_than_their_length() {
+    assert_eq!(
+        Sdp::parse(SECURE_TEXT).unwrap().protected_streams().len(),
+        1
+    );
+    hammer("SDP SAVP", SECURE_TEXT.as_bytes(), 0x5eed_0023, |bytes| {
+        if let Ok(sdp) = Sdp::parse(&String::from_utf8_lossy(bytes)) {
+            read_protected(&sdp);
+        }
+    });
+}
+
+#[test]
+fn sdp_oversized_and_malformed_key_mgmt_lines() {
+    let with = |lines: &str| SECURE_TEXT.replace("a=key-mgmt:mikey AQAFgBEiM0QBAA==\r\n", lines);
+    // One line of a megabyte: read as it came, a slice of the text.
+    let huge = format!("a=key-mgmt:mikey {}\r\n", "A".repeat(1 << 20));
+    let text = with(&huge);
+    let peak = peak_of(|| {
+        let sdp = Sdp::parse(&text).unwrap();
+        let stream = &sdp.protected_streams()[0];
+        assert_eq!(sdp.key_mgmt(stream)[0].1.len(), 1 << 20);
+    });
+    assert!(peak <= allowed(text.len()), "held {peak}");
+    // Malformed lines: no protocol id, no data, odd spacing, a colon.
+    for lines in [
+        "a=key-mgmt\r\n",
+        "a=key-mgmt:\r\n",
+        "a=key-mgmt:mikey\r\n",
+        "a=key-mgmt: mikey\r\n",
+        "a=key-mgmt:mikey \r\n",
+        "a=key-mgmt:\u{0}\u{0} \u{0}\r\n",
+        "a=key-mgmt:mikey ::::\r\n",
+    ] {
+        let sdp = Sdp::parse(&with(lines)).unwrap();
+        assert!(sdp.streams().is_empty(), "{lines:?}");
+        read_protected(&sdp);
+    }
+    // Many lines: as many pairs as lines, no more.
+    let many = "a=key-mgmt:mikey QUJD\r\n".repeat(10_000);
+    let sdp = Sdp::parse(&with(&many)).unwrap();
+    let stream = &sdp.protected_streams()[0];
+    assert_eq!(sdp.key_mgmt(stream).len(), 10_000);
+}
+
+#[test]
+fn sdp_groups_over_their_bounds_are_left_out_holding_little() {
+    let section =
+        |mid: &str| format!("m=audio 5004 RTP/AVP 97\na=rtpmap:97 L24/48000/2\na=mid:{mid}\n");
+    let long = "L".repeat(sdp::MAX_MID_LEN);
+    let sections: String = (0..sdp::MAX_MEDIA)
+        .map(|i| section(&format!("{}{i}", &long[..sdp::MAX_MID_LEN - 2])))
+        .collect();
+    // Sixteen sections with the longest mids, a group naming all of them
+    // and one naming a seventeenth: the first is a group of 16 legs, the
+    // second is over the bound.
+    let all: String = (0..sdp::MAX_MEDIA)
+        .map(|i| format!(" {}{i}", &long[..sdp::MAX_MID_LEN - 2]))
+        .collect();
+    let text = description(&format!("a=group:DUP{all}\n{sections}"));
+    let sdp = Sdp::parse(&text).unwrap();
+    assert_eq!(sdp.groups()[0].mids.len(), sdp::MAX_MEDIA);
+    read_groups(&sdp);
+
+    // 10,000 mids, in one line and in as many lines; and long tokens.
+    let mids: String = (0..10_000).map(|i| format!(" m{i}")).collect();
+    for lines in [
+        format!("a=group:DUP{mids}\n"),
+        (0..10_000)
+            .map(|i| format!("a=group:DUP m{i} n{i}\n"))
+            .collect(),
+        format!("a=group:DUP {} b\n", "x".repeat(60_000)),
+        format!("a=group:{} a b\n", "x".repeat(60_000)),
+    ] {
+        let text = description(&format!("{lines}{}", section("a")));
+        let peak = peak_of(|| {
+            let sdp = Sdp::parse(&text).unwrap();
+            read_groups(&sdp);
+            let _ = sdp.duplicates();
+        });
+        assert!(peak <= allowed(text.len()), "held {peak}");
+    }
+    let text = description(&format!("a=group:DUP{mids}\n{}", section("a")));
+    let sdp = Sdp::parse(&text).unwrap();
+    assert!(sdp.groups().is_empty());
+    assert_eq!(sdp.duplicates(), [Err(sdp::DupError::GroupTooLarge)]);
+
+    // Session-level mids, a mid on every section, and groups in sections.
+    let text = format!(
+        "v=0\no=- 1 1 IN IP4 192.0.2.1\ns=x\nc=IN IP4 239.69.0.1/32\na=mid:a\n\
+         a=group:DUP a b\n{}a=group:DUP a b\n{}",
+        section("a"),
+        section("a")
+    );
+    let sdp = Sdp::parse(&text).unwrap();
+    assert!(sdp.groups().len() == 1);
+    assert_eq!(sdp.duplicates().len(), 1);
+    assert!(sdp.duplicates()[0].is_err());
 }
 
 fn description(media: &str) -> String {
@@ -545,4 +738,40 @@ fn rtsp_content_lengths_past_what_a_length_holds() {
         Err(RtspError::Malformed)
     );
     assert_eq!(Response::parse(b""), Ok(None));
+}
+
+#[test]
+fn many_valid_groups_over_sixteen_sections_hold_and_do_little() {
+    // A short line per group, each naming two sections that decode, the
+    // sections stating nothing of their own (so each stream is read from
+    // the session's lines), and the longest name.
+    let sections: String = (0..sdp::MAX_MEDIA)
+        .map(|i| {
+            format!(
+                "m=audio {} RTP/AVP 97\na=rtpmap:97 L24/48000/2\nc=IN IP4 239.69.{i}.1/32\na=mid:m{i}\n",
+                5004 + i
+            )
+        })
+        .collect();
+    let session_lines: String = (0..200).map(|i| format!("a=x-pad{i}:1\n")).collect();
+    for groups in [5, 100, 3000] {
+        let lines: String = (0..groups)
+            .map(|i| format!("a=group:DUP m{} m{}\n", i % 16, (i + 1) % 16))
+            .collect();
+        let text = format!(
+            "v=0\no=- 1 1 IN IP4 192.0.2.1\ns={}\n{session_lines}{lines}{sections}",
+            "n".repeat(sdp::MAX_NAME_LEN)
+        );
+        let sdp = Sdp::parse(&text).unwrap();
+        let (mut count, mut peak, mut total) = (0, 0, 0);
+        peak = peak.max(peak_of(|| {
+            total = total_of(|| count = sdp.duplicates().len());
+        }));
+        assert!(count <= sdp::MAX_MEDIA + 1, "{groups} groups gave {count}");
+        assert!(peak <= allowed(text.len()), "{groups}: held {peak}");
+        // Work: what it asks of the allocator in all is bounded too, and
+        // does not grow with the number of groups.
+        assert!(total <= allowed(text.len()), "{groups}: asked for {total}");
+        read_groups(&sdp);
+    }
 }

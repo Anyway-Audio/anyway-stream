@@ -135,6 +135,10 @@ const STATED_LOG_DELAY_REQ: std::ops::RangeInclusive<i8> = -7..=5;
 /// held, so that a lost first response cannot hold the lock back.
 const DELAY_REQ_START_NS: i64 = 1_000_000_000;
 
+/// How long a Delay_Req waits for the previous one's Delay_Resp before it is
+/// sent regardless: 100 ms.
+const DELAY_RESP_PATIENCE_NS: i64 = 100_000_000;
+
 /// The Delay_Req interval for the logMessageInterval of a Delay_Resp
 /// (see [`STATED_LOG_DELAY_REQ`]).
 fn delay_req_interval_ns(stated_log: i8) -> i64 {
@@ -143,6 +147,49 @@ fn delay_req_interval_ns(stated_log: i8) -> i64 {
     } else {
         DELAY_REQ_START_NS
     }
+}
+
+/// How a master stands among others, lower is better: the data set
+/// comparison of [`Announce::rank`], then, for two Announces naming the same
+/// grandmaster, the fewer `stepsRemoved`, then the lower sender port
+/// identity (IEEE 1588-2019 9.3.4, Figure 35, simplified: a hop's slack and
+/// the receiver's identity are not weighed). [`Announce::rank`] ends in the
+/// grandmaster, so these only decide between equals.
+fn standing(announce: &Announce, sender: PortIdentity) -> impl Ord {
+    (
+        announce.rank(),
+        announce.steps_removed,
+        sender.clock,
+        sender.port,
+    )
+}
+
+/// Whether a message is none of this instance's business: its majorSdoId
+/// (the high nibble of octet 0, once transportSpecific) is not 0, as the
+/// domain's must match (IEEE 1588-2019 7.1.3.1); or it says it came from an
+/// alternate master (flagField octet 0 bit 0), which Announce, Sync,
+/// Follow_Up and Delay_Resp are not to be used for (9.3.2.2 e, 9.1).
+pub(crate) fn not_for_us(buf: &[u8], header: &Header) -> bool {
+    const ALTERNATE_MASTER: u16 = 0x0100;
+    let alternate = header.flags & ALTERNATE_MASTER != 0
+        && matches!(
+            header.message_type,
+            ptp::ANNOUNCE | ptp::SYNC | ptp::FOLLOW_UP | ptp::DELAY_RESP
+        );
+    buf.first().is_some_and(|octet| octet >> 4 != 0) || alternate
+}
+
+/// A starting state for a follower's generator of waits between
+/// Delay_Reqs, from its port identity: fixed for one clock, so a run can be
+/// repeated, and unlike another clock's, so followers do not ask in step.
+fn seed_from(identity: &PortIdentity) -> u64 {
+    identity
+        .clock
+        .0
+        .iter()
+        .fold(u64::from(identity.port), |seed, &b| {
+            (seed ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
 }
 
 /// The path delay measurements kept: at most [`DELAY_WINDOW`], none older
@@ -548,6 +595,9 @@ struct Foreign {
     announce: Announce,
     /// Arrivals of its recent Announces, oldest first.
     arrivals: VecDeque<i64>,
+    /// The `sequenceId` of each of those (`None` if not known), so that an
+    /// Announce heard twice counts once.
+    sequences: VecDeque<Option<u16>>,
     window_ns: i64,
     /// How long after its last Announce it is still taken to be there.
     timeout_ns: i64,
@@ -597,6 +647,10 @@ pub struct Follower {
     domain: u8,
     identity: PortIdentity,
     master: Option<Master>,
+    /// minorVersionPTP (the high four bits of header octet 1) of the last
+    /// Announce of the master followed, and that master. Shown only; no
+    /// rule reads it.
+    master_minor: Option<(PortIdentity, u8)>,
     /// Better clocks heard but not yet qualified to be followed.
     foreign: Vec<Foreign>,
     /// The grandmaster of a master dropped at its receipt time-out, until
@@ -633,6 +687,8 @@ pub struct Follower {
     pending_delay: Option<(u16, i64)>,
     next_delay_req_ns: i64,
     delay_interval_ns: i64,
+    /// State of the generator for the waits between Delay_Reqs.
+    delay_req_rng: u64,
     sync_count: u64,
     /// When (local time) the lock was last claimed: [`LOCK_AGREEING`] of
     /// the last [`LOCK_SAMPLES`] measurements agreeing; `None` while not,
@@ -670,6 +726,7 @@ impl Follower {
             domain,
             identity,
             master: None,
+            master_minor: None,
             foreign: Vec::new(),
             lost: None,
             candidate: None,
@@ -687,6 +744,7 @@ impl Follower {
             pending_delay: None,
             next_delay_req_ns: 0,
             delay_interval_ns: DELAY_REQ_START_NS,
+            delay_req_rng: seed_from(&identity),
             sync_count: 0,
             agreed_at: None,
             ever_agreed: false,
@@ -710,11 +768,18 @@ impl Follower {
         let Ok((header, message)) = ptp::parse(buf) else {
             return;
         };
-        if header.domain != self.domain || header.source == self.identity {
+        if header.domain != self.domain
+            || header.source == self.identity
+            || not_for_us(buf, &header)
+        {
             return;
         }
         if let Message::Announce(announce) = message {
             self.handle_announce(&header, announce, rx_local_ns);
+            if self.master.as_ref().map(|m| m.port) == Some(header.source) {
+                // `parse` read octet 1's low four bits as versionPTP 2.
+                self.master_minor = Some((header.source, buf[1] >> 4));
+            }
             return;
         }
         if self.candidate.as_ref().map(|c| c.0.port) == Some(header.source) {
@@ -827,6 +892,7 @@ impl Follower {
                     port: source,
                     announce,
                     arrivals: VecDeque::new(),
+                    sequences: VecDeque::new(),
                     window_ns: MIN_FOREIGN_WINDOW_NS,
                     timeout_ns: MIN_RECEIPT_TIMEOUT_NS,
                     gaps: Gaps::default(),
@@ -843,6 +909,18 @@ impl Follower {
         let window_ns = (FOREIGN_MASTER_WINDOW
             * announce_interval_ns(header.log_interval, record.gaps.largest()))
         .max(MIN_FOREIGN_WINDOW_NS);
+        // The same Announce again (a copy by another path, a replay) is not
+        // a second one: qualifying counts distinct sequenceIds (9.3.2.5).
+        let again = record
+            .arrivals
+            .iter()
+            .zip(&record.sequences)
+            .any(|(&at, &sequence)| {
+                sequence == Some(header.sequence_id) && now_ns.saturating_sub(at) <= window_ns
+            });
+        if again {
+            return record.qualified();
+        }
         if let Some(&last) = record.arrivals.back() {
             if !record.dropped || record.gaps.0.len() < GAPS_TO_TRUST {
                 record.gaps.push(now_ns.saturating_sub(last));
@@ -854,15 +932,18 @@ impl Follower {
         record.stated_log = header.log_interval;
         record.window_ns = window_ns;
         record.arrivals.push_back(now_ns);
+        record.sequences.push_back(Some(header.sequence_id));
         while record
             .arrivals
             .front()
             .is_some_and(|&t| now_ns - t > record.window_ns)
         {
             record.arrivals.pop_front();
+            record.sequences.pop_front();
         }
         while record.arrivals.len() > FOREIGN_MASTER_THRESHOLD {
             record.arrivals.pop_front();
+            record.sequences.pop_front();
         }
         record.arrivals.len() >= FOREIGN_MASTER_THRESHOLD
     }
@@ -969,7 +1050,7 @@ impl Follower {
             let better = self
                 .master
                 .as_ref()
-                .is_none_or(|m| announce.rank() < m.announce.rank());
+                .is_none_or(|m| standing(&announce, header.source) < standing(&m.announce, m.port));
             if !better {
                 return;
             }
@@ -977,6 +1058,7 @@ impl Follower {
             // (or, for a clock that is serving, before it is followed at
             // all): so that a better identity heard once, as from a sender
             // that changes its identity at each Announce, unseats nobody.
+            // Known departure from 9.3.2.5: with no master yet, the first Announce heard is followed, for lock time.
             if (self.master.is_some() || self.qualify_first) && !qualified {
                 return;
             }
@@ -997,10 +1079,9 @@ impl Follower {
             // better one waits for its first Sync, the lock kept meanwhile
             // (only one waits: the best).
             if self.healthy(now_ns) {
-                let best_waiting = self
-                    .candidate
-                    .as_ref()
-                    .is_none_or(|(c, _)| announce.rank() < c.announce.rank());
+                let best_waiting = self.candidate.as_ref().is_none_or(|(c, _)| {
+                    standing(&announce, header.source) < standing(&c.announce, c.port)
+                });
                 if best_waiting {
                     self.foreign.retain(|f| f.port != header.source);
                     self.candidate = Some((next, None));
@@ -1491,6 +1572,7 @@ impl Follower {
                 port: dropped.port,
                 announce: dropped.announce,
                 arrivals: VecDeque::from([dropped.last_seen_ns]),
+                sequences: VecDeque::from([None]),
                 window_ns: MIN_FOREIGN_WINDOW_NS,
                 timeout_ns: dropped.timeout_ns,
                 gaps: dropped.gaps,
@@ -1534,12 +1616,22 @@ impl Follower {
         if self.fit.is_none() || now_local_ns < self.next_delay_req_ns {
             return None;
         }
+        // Only one request is tracked: a short draw waits for the last
+        // one's answer, up to [`DELAY_RESP_PATIENCE_NS`]; then it goes at once.
+        if self
+            .pending_delay
+            .is_some_and(|(_, tx)| now_local_ns.saturating_sub(tx) < DELAY_RESP_PATIENCE_NS)
+        {
+            return None;
+        }
         // No path delay held yet: ask again within 1 s if this one's
         // response is lost.
         let wait_ns = if self.delay_ns.is_none() {
             self.delay_interval_ns.min(DELAY_REQ_START_NS)
         } else {
-            self.delay_interval_ns
+            // Spread at random, with the interval as the mean (IEEE
+            // 1588-2019 9.5.11.2), so followers do not ask in step.
+            self.draw_delay_req_wait(self.delay_interval_ns)
         };
         self.next_delay_req_ns = now_local_ns + wait_ns;
         self.delay_sequence = self.delay_sequence.wrapping_add(1);
@@ -1556,13 +1648,33 @@ impl Follower {
         Some((bytes, self.delay_sequence))
     }
 
+    /// The wait to the next Delay_Req: uniform from 0 to twice `interval_ns`,
+    /// so its mean is `interval_ns`.
+    fn draw_delay_req_wait(&mut self, interval_ns: i64) -> i64 {
+        self.delay_req_rng = self.delay_req_rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut x = self.delay_req_rng;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        // 0 to 2 x interval, both ends included.
+        let span = (2 * interval_ns.max(0)) as u128 + 1;
+        ((x as u128 * span) >> 64) as i64
+    }
+
+    /// Sets the generator for the waits between Delay_Reqs, so that a test
+    /// sees the same ones each run.
+    #[cfg(test)]
+    fn seed_delay_req_wait(&mut self, seed: u64) {
+        self.delay_req_rng = seed;
+    }
+
     /// The best other clock still heard that has qualified and is not
     /// barred.
     fn best_foreign(&self, now_ns: i64) -> Option<&Foreign> {
         self.foreign
             .iter()
             .filter(|f| f.qualified() && f.present(now_ns) && !self.barred(f.port, now_ns))
-            .min_by_key(|f| f.announce.rank())
+            .min_by_key(|f| standing(&f.announce, f.port))
     }
 
     /// Follows [`Follower::best_foreign`], if there is one, at once.
@@ -1620,6 +1732,14 @@ impl Follower {
             && self.samples.len() >= LOCK_SAMPLES
             && self.agreed_at.is_some()
             && self.delay_ns.is_some()
+    }
+
+    /// minorVersionPTP of the master followed (0 for IEEE 1588-2008, 1 for
+    /// 1588-2019), from its last Announce; `None` with no master, or until
+    /// a new master's first Announce after it is followed.
+    pub(crate) fn master_minor_version(&self) -> Option<u8> {
+        let (port, minor) = self.master_minor?;
+        (self.master.as_ref()?.port == port).then_some(minor)
     }
 
     pub fn status(&self) -> Status {
@@ -1690,6 +1810,8 @@ pub(crate) mod tests {
         delay_reqs: u32,
         /// Which Delay_Resps are lost, by request number from 1.
         drop_delay_resp: fn(u32) -> bool,
+        /// Whether the test runs the delay exchanges itself.
+        manual_delay: bool,
         /// The path delay each way.
         path_ns: i64,
         sequence: u16,
@@ -1709,6 +1831,7 @@ pub(crate) mod tests {
                 log_delay_req: 0,
                 delay_reqs: 0,
                 drop_delay_resp: |_| false,
+                manual_delay: false,
                 path_ns: DELAY_NS,
                 sequence: 0,
                 seed: 0x9e37_79b9_7f4a_7c15,
@@ -1745,7 +1868,9 @@ pub(crate) mod tests {
         fn send_announce(&self, follower: &mut Follower, now: i64) {
             let message = Message::Announce(announce(self.priority1, self.master));
             // Announced once a second; the Sync interval is in the others.
-            let mut header = self.header(ptp::ANNOUNCE, 0);
+            // Numbered by the second, as a master announcing once a second
+            // would number them.
+            let mut header = self.header(ptp::ANNOUNCE, (now / 1_000_000_000) as u16);
             header.log_interval = 0;
             let bytes = ptp::write(&header, &message).unwrap();
             follower.handle_message(&bytes, now);
@@ -1785,6 +1910,9 @@ pub(crate) mod tests {
                 follower.handle_message(&sync, arrival);
             }
 
+            if self.manual_delay {
+                return;
+            }
             if let Some((request, sequence)) = follower.poll_delay_req(arrival) {
                 let (request_header, _) = ptp::parse(&request).unwrap();
                 assert_eq!(request_header.message_type, ptp::DELAY_REQ);
@@ -1826,6 +1954,67 @@ pub(crate) mod tests {
 
     fn error_ns(follower: &Follower, network: &Network, local_ns: i64) -> i64 {
         follower.clock().unwrap().ptp_ns(local_ns) - network.ptp_at(local_ns)
+    }
+
+    /// A clean link of 10 s at 8 Syncs a second, but for the Sync of
+    /// tick `late_tick`, whose Follow_Up says it left 300 µs later than it
+    /// did (as from a master whose send was slow). Gives the tick it
+    /// locked at, the largest error of the time given from then on, and the
+    /// error at the end.
+    fn with_one_late_stamp(late_tick: usize, jitter_ns: i64) -> (usize, i64, i64) {
+        let mut network = Network::new(port(1));
+        network.jitter_ns = jitter_ns;
+        let mut follower = Follower::new(0, port(9));
+        let (mut locked_at, mut worst) = (None, 0i64);
+        let mut now = 0;
+        for tick in 0..80 {
+            if tick % 8 == 0 {
+                network.send_announce(&mut follower, now);
+            }
+            if tick == late_tick {
+                let origin = network.ptp_at(now) + 300_000;
+                sync_pair(&mut network, &mut follower, origin, now + DELAY_NS);
+            } else {
+                network.tick(&mut follower, now);
+            }
+            if follower.locked() {
+                locked_at.get_or_insert(tick);
+                worst = worst.max(error_ns(&follower, &network, now).abs());
+            } else {
+                assert!(locked_at.is_none(), "lock lost at tick {tick}");
+            }
+            now += 125_000_000;
+        }
+        let end = error_ns(&follower, &network, now);
+        (locked_at.expect("locked"), worst, end)
+    }
+
+    /// Pins what the follower does today with one Follow_Up stamped
+    /// 300 µs late (what a serving Paradiso may now send after a slow
+    /// send, where it once sent none): before the first lock and after
+    /// it, the lock comes at the same tick and holds. On a clean link the
+    /// point lies far outside the fit's scatter and is left out: the time
+    /// given is exactly as without it. With 20 µs of jitter it moves the
+    /// time given by under 5 µs (measured: about 2 µs).
+    #[test]
+    fn one_follow_up_stamped_300_us_late_moves_the_time_little() {
+        // Tick 2 is before the first lock (tick 7), tick 60 after it.
+        for late_tick in [2, 60] {
+            let clean = with_one_late_stamp(usize::MAX, 0);
+            assert_eq!(with_one_late_stamp(late_tick, 0), clean, "tick {late_tick}");
+
+            let (clean_lock, clean_worst, clean_end) = with_one_late_stamp(usize::MAX, 20_000);
+            let (lock, worst, end) = with_one_late_stamp(late_tick, 20_000);
+            assert_eq!(lock, clean_lock, "tick {late_tick}");
+            assert!(
+                worst < clean_worst + 5_000,
+                "tick {late_tick}: {worst} {clean_worst}"
+            );
+            assert!(
+                (end - clean_end).abs() < 5_000,
+                "tick {late_tick}: {end} {clean_end}"
+            );
+        }
     }
 
     #[test]
@@ -1892,9 +2081,11 @@ pub(crate) mod tests {
         assert!(follower.locked());
         let early = network.delay_reqs;
         assert!((2..=3).contains(&early), "{early}");
-        network.run(&mut follower, now, 200);
-        // Then one each 32 s: 6 more in the next 200 s.
-        assert_eq!(network.delay_reqs - early, 200 / 32);
+        network.run(&mut follower, now, 3200);
+        // Then one each 32 s on average, spaced at random: about 100 in
+        // the next 3200 s.
+        let more = network.delay_reqs - early;
+        assert!((80..=120).contains(&more), "{more}");
         assert!(follower.locked());
     }
 
@@ -1935,6 +2126,228 @@ pub(crate) mod tests {
         for unstated in [0x7f, -128, 6, -8] {
             assert_eq!(delay_req_interval_ns(unstated), 1_000_000_000);
         }
+    }
+
+    #[test]
+    fn delay_req_waits_are_drawn_uniformly_from_0_to_twice_the_interval() {
+        let mut follower = Follower::new(0, port(9));
+        let interval = 1_000_000_000i64;
+        let waits: Vec<i64> = (0..20_000)
+            .map(|_| follower.draw_delay_req_wait(interval))
+            .collect();
+        assert!(waits.iter().all(|w| (0..=2 * interval).contains(w)));
+        let mean = waits.iter().sum::<i64>() as f64 / waits.len() as f64;
+        assert!((mean / interval as f64 - 1.0).abs() < 0.02, "mean {mean}");
+        // Spread over the whole range, not clustered.
+        for tenth in 0..10 {
+            let low = tenth * interval / 5;
+            let n = waits
+                .iter()
+                .filter(|&&w| w >= low && w < low + interval / 5)
+                .count();
+            assert!((1_600..2_400).contains(&n), "bin {tenth}: {n}");
+        }
+        // The same clock draws the same waits; another clock others.
+        let draw = |id| {
+            let mut f = Follower::new(0, port(id));
+            (0..5)
+                .map(|_| f.draw_delay_req_wait(interval))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(draw(9), draw(9));
+        assert_ne!(draw(9), draw(10));
+        // An injected seed gives a fixed sequence.
+        follower.seed_delay_req_wait(1);
+        let a = follower.draw_delay_req_wait(interval);
+        follower.seed_delay_req_wait(1);
+        assert_eq!(a, follower.draw_delay_req_wait(interval));
+    }
+
+    #[test]
+    fn delay_reqs_are_spaced_irregularly_with_the_stated_interval_as_the_mean() {
+        let mut network = Network::new(port(1));
+        let mut follower = Follower::new(0, port(9));
+        let now = network.run(&mut follower, 0, 5);
+        let before = network.delay_reqs;
+        network.run(&mut follower, now, 400);
+        let sent = network.delay_reqs - before;
+        // One a second on average; polls come each 125 ms, so a little
+        // fewer.
+        assert!((350..=400).contains(&sent), "{sent} in 400 s");
+    }
+
+    #[test]
+    fn delay_req_waits_at_log_minus_7_are_not_below_the_125_ms_mean() {
+        let mut follower = Follower::new(0, port(9));
+        let interval = delay_req_interval_ns(-7);
+        assert_eq!(interval, 125_000_000);
+        let total: i64 = (0..20_000)
+            .map(|_| follower.draw_delay_req_wait(interval))
+            .sum();
+        let mean = total as f64 / 20_000.0;
+        assert!(mean > 0.98 * interval as f64, "mean {mean}");
+    }
+
+    /// `announce` with `sequenceId` `n`: an Announce sent again is a new one
+    /// only if numbered anew.
+    fn numbered(announce: &[u8], n: u16) -> Vec<u8> {
+        let mut bytes = announce.to_vec();
+        bytes[30..32].copy_from_slice(&n.to_be_bytes());
+        bytes
+    }
+
+    /// An Announce from `sender` (port number `sender`) naming the
+    /// grandmaster `gm`, `steps` away, numbered `sequence`.
+    fn announce_from(sender: u8, gm: u8, steps: u16, priority1: u8, sequence: u16) -> Vec<u8> {
+        let source = port(sender);
+        let mut message = announce(priority1, port(gm));
+        message.steps_removed = steps;
+        let header = Header {
+            message_type: ptp::ANNOUNCE,
+            domain: 0,
+            flags: 0,
+            correction: 0,
+            source,
+            sequence_id: sequence,
+            log_interval: 0,
+        };
+        ptp::write(&header, &Message::Announce(message)).unwrap()
+    }
+
+    /// A follower locked to `port(1)` (priority1 128, its own grandmaster).
+    fn locked_to_one() -> (Follower, i64) {
+        let mut network = Network::new(port(1));
+        let mut follower = Follower::new(0, port(99));
+        let now = network.run(&mut follower, 0, 5);
+        assert!(follower.locked());
+        (follower, now)
+    }
+
+    #[test]
+    fn a_duplicated_announce_does_not_qualify_a_master() {
+        let (mut follower, now) = locked_to_one();
+        let better = announce_from(2, 2, 0, 100, 7);
+        follower.handle_message(&better, now);
+        follower.handle_message(&better, now + 1_000_000);
+        assert!(follower.candidate.is_none(), "one Announce twice");
+        // A replay later within the window is no more than the same one.
+        follower.handle_message(&better, now + 500_000_000);
+        assert!(follower.candidate.is_none());
+        // The next one, numbered next, qualifies it.
+        follower.handle_message(&announce_from(2, 2, 0, 100, 8), now + 1_000_000_000);
+        assert!(follower.candidate.is_some());
+    }
+
+    #[test]
+    fn a_master_announcing_with_gaps_in_its_numbers_still_qualifies() {
+        let (mut follower, now) = locked_to_one();
+        follower.handle_message(&announce_from(2, 2, 0, 100, 65_535), now);
+        follower.handle_message(&announce_from(2, 2, 0, 100, 0), now + 1_000_000_000);
+        assert!(follower.candidate.is_some());
+    }
+
+    /// Follows `first`'s Announce (`gm`, `steps`), then hears `other` twice
+    /// (distinct numbers): whether it was taken as better.
+    fn takes_over(first: (u8, u8, u16), other: (u8, u8, u16)) -> bool {
+        let mut follower = Follower::new(0, port(99));
+        // Priority 100 for both: the same grandmaster, the same data.
+        follower.handle_message(&announce_from(first.0, first.1, first.2, 100, 1), 0);
+        assert_eq!(follower.status().master, Some(port(first.0)));
+        let mut network = Network::new(port(first.0));
+        let mut now = 0;
+        for _ in 0..40 {
+            network.tick(&mut follower, now);
+            now += 125_000_000;
+        }
+        follower.handle_message(&announce_from(other.0, other.1, other.2, 100, 1), now);
+        follower.handle_message(
+            &announce_from(other.0, other.1, other.2, 100, 2),
+            now + 1_000_000_000,
+        );
+        follower.candidate.as_ref().map(|(c, _)| c.port) == Some(port(other.0))
+            || follower.status().master == Some(port(other.0))
+    }
+
+    #[test]
+    fn of_two_paths_to_one_grandmaster_the_shorter_is_followed() {
+        // Same grandmaster 5; sender 3 is 2 steps away, sender 4 is 1.
+        assert!(takes_over((3, 5, 2), (4, 5, 1)));
+        assert!(!takes_over((4, 5, 1), (3, 5, 2)));
+    }
+
+    #[test]
+    fn of_two_equal_paths_to_one_grandmaster_the_lower_sender_is_followed() {
+        assert!(takes_over((6, 5, 1), (4, 5, 1)));
+        assert!(!takes_over((4, 5, 1), (6, 5, 1)));
+    }
+
+    #[test]
+    fn a_different_grandmaster_is_still_compared_by_the_data_set_first() {
+        // Grandmaster 3 (lower identity) beats 5 whatever the steps.
+        assert!(takes_over((9, 5, 0), (8, 3, 4)));
+        assert!(!takes_over((8, 3, 4), (9, 5, 0)));
+    }
+
+    #[test]
+    fn an_unqualified_first_master_is_still_followed_on_its_first_announce() {
+        // Known departure from 9.3.2.5: kept for lock time.
+        let mut follower = Follower::new(0, port(99));
+        follower.handle_message(&announce_from(2, 2, 0, 100, 1), 0);
+        assert_eq!(follower.status().master, Some(port(2)));
+    }
+
+    #[test]
+    fn a_delay_req_waits_for_the_last_ones_answer_up_to_100_ms() {
+        // The master answers 20 ms after the request, and states the
+        // fastest interval (8 a second). A short draw must not send the
+        // next request before that answer: only one is tracked.
+        let mut network = Network::new(port(1));
+        network.log_sync = -7;
+        network.log_delay_req = -3;
+        let mut follower = Follower::new(0, port(9));
+        let mut now = network.run(&mut follower, 0, 5);
+        network.manual_delay = true;
+        let (mut sent, mut abandoned) = (0u32, 0u32);
+        let mut answers: Vec<(i64, Vec<u8>)> = Vec::new();
+        let end = now + 100_000_000_000;
+        let mut next_sync = now;
+        while now < end {
+            if now >= next_sync {
+                if (now / 1_000_000_000) != ((now - 8_000_000) / 1_000_000_000) {
+                    network.send_announce(&mut follower, now);
+                }
+                network.tick(&mut follower, now);
+                next_sync += 8_000_000;
+            }
+            while answers.first().is_some_and(|(due, _)| *due <= now) {
+                let (due, bytes) = answers.remove(0);
+                follower.handle_message(&bytes, due);
+            }
+            if let Some((request, seq)) = follower.poll_delay_req(now) {
+                if follower.pending_delay.is_some() {
+                    abandoned += 1;
+                }
+                follower.delay_req_sent(seq, now);
+                sent += 1;
+                let (request_header, _) = ptp::parse(&request).unwrap();
+                let mut header = network.header(ptp::DELAY_RESP, seq);
+                header.log_interval = network.log_delay_req;
+                let bytes = ptp::write(
+                    &header,
+                    &Message::DelayResp {
+                        receive_ns: network.ptp_at(now + network.path_ns),
+                        requesting: request_header.source,
+                    },
+                )
+                .unwrap();
+                answers.push((now + 20_000_000, bytes));
+            }
+            now += 1_000_000;
+        }
+        assert_eq!(abandoned, 0, "{abandoned} of {sent} exchanges abandoned");
+        // Not faster than 8 a second on average.
+        assert!(sent <= 830, "{sent} in 100 s");
+        assert!(sent >= 500, "{sent} in 100 s");
     }
 
     #[test]
@@ -2005,8 +2418,10 @@ pub(crate) mod tests {
         let now = network.run(&mut follower, 0, 2);
         let before = network.delay_reqs;
         network.run(&mut follower, now, 10);
+        network.run(&mut follower, now + 10_000_000_000, 90);
         let sent = network.delay_reqs - before;
-        assert!((79..=81).contains(&sent), "{sent} in 10 s");
+        // 8 a second on average, at random: about 800 in 100 s.
+        assert!((720..=880).contains(&sent), "{sent} in 100 s");
     }
 
     #[test]
@@ -2151,7 +2566,10 @@ pub(crate) mod tests {
     /// just after: for tests of Announce timing, whose masters are not to
     /// be dropped for sending no Sync.
     fn announced(follower: &mut Follower, announce: &[u8], now: i64) {
-        follower.handle_message(announce, now);
+        // The same bytes each time, numbered by the second.
+        let mut announce = announce.to_vec();
+        announce[30..32].copy_from_slice(&((now / 1_000_000_000) as u16).to_be_bytes());
+        follower.handle_message(&announce, now);
         let mut network = Network::new(port(1));
         network.two_step = false;
         let mut header = network.header(ptp::SYNC, 1);
@@ -2289,12 +2707,12 @@ pub(crate) mod tests {
             let mut follower = Follower::new(0, port(9));
             follower.set_qualify_first(serving);
             if !serving {
-                follower.handle_message(&a, 0);
-                follower.handle_message(&a, 1_000_000_000);
+                follower.handle_message(&numbered(&a, 1), 0);
+                follower.handle_message(&numbered(&a, 2), 1_000_000_000);
             }
-            follower.handle_message(&b, 1_500_000_000);
+            follower.handle_message(&numbered(&b, 1), 1_500_000_000);
             let first = follower.status().master;
-            follower.handle_message(&b, 2_500_000_000);
+            follower.handle_message(&numbered(&b, 2), 2_500_000_000);
             let second = follower.status().master;
             if serving {
                 assert_eq!((first, second), (None, Some(port(2))));
@@ -2679,7 +3097,7 @@ pub(crate) mod tests {
                 master.send_announce(&mut follower, now);
             }
             if step % 56 == 0 {
-                follower.handle_message(&stray, now);
+                follower.handle_message(&numbered(&stray, (step / 56) as u16), now);
             }
             master.tick(&mut follower, now);
             follower.poll_delay_req(now);
@@ -2844,15 +3262,15 @@ pub(crate) mod tests {
         };
         let mut now = master.run(&mut follower, 0, 3);
         // The backup qualifies while the master is followed.
-        follower.handle_message(&backup, now - 2_000_000_000);
-        follower.handle_message(&backup, now - 1_000_000_000);
+        follower.handle_message(&numbered(&backup, 1000), now - 2_000_000_000);
+        follower.handle_message(&numbered(&backup, 1001), now - 1_000_000_000);
         // The master goes quiet. The backup announces every second, and
         // between its Announces come 50 from identities never heard before
         // or after (to the follower, each a new foreign master).
         let mut strangers = 0u32;
         let mut followed = None;
         for second in 0..12 {
-            follower.handle_message(&backup, now);
+            follower.handle_message(&numbered(&backup, second as u16), now);
             for _ in 0..50 {
                 strangers += 1;
                 let stranger = PortIdentity {

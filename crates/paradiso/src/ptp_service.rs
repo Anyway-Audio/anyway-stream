@@ -29,7 +29,10 @@
 //! processes over loopback (`tests/ptp_master.rs`, 2026-12-13): `send_to`
 //! of a Sync takes 2.4 to 3.0 µs (median), 4 to 6 µs (99th percentile),
 //! up to 69 µs, so a stamp is off by about 1 to 3 µs and rarely by 35 µs;
-//! the follower's offset stayed within 11 µs. Loopback hides the wire and
+//! the follower's offset stayed within 11 µs. A send that takes longer
+//! than [`crate::ordinary_clock::LATE_SEND_NS`] (200 µs) still gets its
+//! Follow_Up, as a two-step Sync must, and is counted
+//! ([`ClockStatus::late_sync_stamps`]). Loopback hides the wire and
 //! the network card (a packet is delivered inside the `send_to` call, so
 //! the measured path delay is 0): on a wire, expect tens to a few hundred
 //! microseconds, inside the 1 to 2 ms link offsets AES67 receivers use;
@@ -84,7 +87,7 @@ use crate::clock::{ClockModel, ClockSource};
 use crate::link::{LinkChange, Membership, Retry};
 use crate::net::{self, local_now_ns, LinkKind};
 use crate::ordinary_clock::{
-    ClockConfig, ClockStatus, NotServing, OrdinaryClock, Port, Sent, Timed, Transmit,
+    ClockConfig, ClockStatus, NotServing, OrdinaryClock, Port, Timed, Transmit,
 };
 use crate::ring::Snapshot;
 use crate::sleep::{self, SleepCursor, SleepMonitor};
@@ -185,6 +188,11 @@ pub struct PtpConfig {
     /// kept by a time service (on Linux with glibc and on macOS, the
     /// kernel's NTP state); never for a time given here.
     pub own_time: Option<ClockModel>,
+    /// minorVersionPTP to write in every message sent: 0 (IEEE 1588-2008,
+    /// the default) or 1 (IEEE 1588-2019). 1 is not yet tried against
+    /// hardware; see [`ClockConfig::ptp_minor_version`]. Messages of PTP
+    /// version 2 are accepted whatever their minor version either way.
+    pub ptp_minor_version: u8,
 }
 
 impl PtpConfig {
@@ -195,6 +203,7 @@ impl PtpConfig {
             serve: Serve::Never,
             identity: None,
             own_time: None,
+            ptp_minor_version: 0,
         }
     }
 
@@ -271,6 +280,10 @@ impl Plan {
                 clock
             }
             _ => ClockConfig::follow_only(config.domain, identity),
+        };
+        let clock = ClockConfig {
+            ptp_minor_version: config.ptp_minor_version,
+            ..clock
         };
         Plan {
             clock,
@@ -591,7 +604,6 @@ pub struct PtpService {
     /// See [`Plan::refused`].
     refused: Option<NotServing>,
     link: LinkKind,
-    withholding: Arc<Withholding>,
     /// Whether its interface is away now, and times its groups were joined
     /// again after it came back (see [`crate::link`]).
     away: Arc<AtomicBool>,
@@ -600,6 +612,8 @@ pub struct PtpService {
     resets: Arc<Resets>,
     /// See [`PtpService::identity_is_for_this_run_only`].
     identity_this_run_only: bool,
+    /// See [`PtpService::dscp_warning`].
+    dscp_warning: Option<String>,
 }
 
 /// This clock's identity on the network: the one `given`, else, when
@@ -647,115 +661,32 @@ fn reply_to(message: &[u8], addressing: net::Addressing) -> Option<Ipv4Addr> {
     }
 }
 
-/// A send call that takes longer than this leaves a Sync's departure too
-/// uncertain to report: 200 µs.
-///
-/// Why 200 µs: the departure is taken as the midpoint of the call, so a
-/// call of T can be off by up to T/2. On one Linux machine the call took
-/// 2 to 3 µs (median), at worst 69 µs over 3000 calls; a stall past
-/// 200 µs is the thread being preempted or the system under load, and it
-/// could put up to half of itself into a follower's time. Withholding past
-/// 200 µs keeps what a stamp can add under 100 µs, well inside the 1 to
-/// 2 ms link offsets AES67 receivers use, while a healthy call is far
-/// below it. A follower would take a larger error out of its fit only past
-/// its step limit (50 ms), so it is withheld here instead.
-const LATE_SEND_NS: i64 = 200_000;
+/// `unicastFlag` (flagField octet 0 bit 2; IEEE 1588-2019 13.3.2.8) as
+/// this program holds `flagField`, a big-endian `u16`.
+const UNICAST_FLAG: u16 = 0x0400;
 
-/// Follow_Ups withheld in a row before a slower send is stamped: the next
-/// Sync gets its Follow_Up if its send took at most
-/// [`FORCED_LATE_SEND_NS`].
-const MAX_WITHHELD_IN_A_ROW: u32 = 3;
-
-/// The slowest send stamped at all, once [`MAX_WITHHELD_IN_A_ROW`] were
-/// withheld: 1 ms, so the stamp is at most 500 µs off. Why: these stamps
-/// come at most one in four, and the follower's fit leaves out a point
-/// past twice the scatter (RMS) of its window only while such points are
-/// fewer than a quarter of it (k bad points of n, each off by e, give an
-/// RMS near e·√(k/n), and e > 2e·√(k/n) only for k/n < 1/4). So it may
-/// keep them all, and they can move its line by up to a quarter of their
-/// error: 125 µs at most, of the order of what [`LATE_SEND_NS`] allows a
-/// single stamp, and under the 1 ms shortest link offset AES67 receivers
-/// use. A slower send is never stamped (its pair is missing to the
-/// follower, not wrong): 5 ms, as first proposed, would let a quarter of
-/// the samples move the fit by up to 625 µs.
-const FORCED_LATE_SEND_NS: i64 = 1_000_000;
-
-/// Whether to report the departure of a message that took `took_ns` to
-/// send, `withheld` Follow_Ups having been withheld in a row before it. A
-/// Sync sent too slowly ([`LATE_SEND_NS`]) gets no Follow_Up, and a
-/// two-step follower then discards the Sync, unless
-/// [`MAX_WITHHELD_IN_A_ROW`] were withheld just before it and its send
-/// took no more than [`FORCED_LATE_SEND_NS`].
-///
-/// Why not withhold them all: a follower that measures no Sync for 8 of
-/// its intervals (at least 2 s) while this master announces says so
-/// ([`crate::ordinary_clock::PtpEvent::NoSync`]): it claims no lock, and,
-/// if another qualified master is there, leaves this one for it and bars
-/// it 10 s or more. A machine whose sends take 200 µs to 1 ms still
-/// stamps one Sync in four, so its followers measure one at least every
-/// 4 intervals: a margin of 4 intervals (500 ms at 8 a second; 1.5 s or
-/// more where the 2 s floor applies) before the time-out, and then an
-/// Announce and a window more. Where sends take longer than 1 ms for 8
-/// Syncs in a row (at least 2 s) nothing is stamped and followers say
-/// `NoSync`: this machine cannot tell them its time then. Each withheld
-/// one is counted in [`ClockStatus::follow_ups_withheld`], and those
-/// beyond the run of three in
-/// [`ClockStatus::follow_ups_withheld_beyond_run`], which a host should
-/// watch.
-///
-/// A Delay_Req's departure is always reported, however slow its send:
-/// without it the follower's exchange is left open. So up to half of a
-/// stall in that send enters the follower's delay measurement.
-fn follow_up_due(report: Sent, took_ns: i64, withheld: u32) -> bool {
-    match report {
-        Sent::Sync(_) => {
-            took_ns <= LATE_SEND_NS
-                || (withheld >= MAX_WITHHELD_IN_A_ROW && took_ns <= FORCED_LATE_SEND_NS)
-        }
-        Sent::DelayReq(_) => true,
+/// A message about to go to one address: a Delay_Resp gets the unicast
+/// flag; anything else is as it was.
+fn to_unicast(mut bytes: Vec<u8>) -> Vec<u8> {
+    if bytes.len() >= ptp::HEADER_LEN && bytes[0] & 0x0f == ptp::DELAY_RESP {
+        bytes[6] |= (UNICAST_FLAG >> 8) as u8;
     }
-}
-
-/// What a service withheld ([`follow_up_due`]).
-#[derive(Default)]
-struct Withholding {
-    /// See [`ClockStatus::follow_ups_withheld`].
-    withheld: AtomicU64,
-    /// See [`ClockStatus::follow_ups_withheld_beyond_run`].
-    beyond_run: AtomicU64,
-    /// Follow_Ups withheld since the last Sync stamped.
-    in_a_row: AtomicU32,
-}
-
-impl Withholding {
-    /// Whether to report the departure of `report`, whose send took
-    /// `took_ns`, counting it if withheld.
-    fn stamp(&self, report: Sent, took_ns: i64) -> bool {
-        let withheld = self.in_a_row.load(Ordering::Relaxed);
-        if follow_up_due(report, took_ns, withheld) {
-            if matches!(report, Sent::Sync(_)) {
-                self.in_a_row.store(0, Ordering::Relaxed);
-            }
-            return true;
-        }
-        if withheld >= MAX_WITHHELD_IN_A_ROW {
-            self.beyond_run.fetch_add(1, Ordering::Relaxed);
-        }
-        self.in_a_row
-            .store(withheld.saturating_add(1), Ordering::Relaxed);
-        self.withheld.fetch_add(1, Ordering::Relaxed);
-        false
-    }
+    bytes
 }
 
 /// Sets up a PTP socket to send on `interface`: multicast with the
 /// network's time to live, and unicast (replies to hybrid followers) with
 /// a time to live of 1, so that PTP stays on its link and a forged
 /// Delay_Req cannot make this machine send beyond it.
-fn configure_socket(socket: &UdpSocket, interface: Ipv4Addr, network: Network) -> io::Result<()> {
+fn configure_socket(
+    socket: &UdpSocket,
+    interface: Ipv4Addr,
+    network: Network,
+) -> io::Result<Option<String>> {
     let socket = SockRef::from(socket);
-    net::configure_sending(&socket, interface, network.ttl, net::DSCP_CLOCK)?;
-    socket.set_ttl(1)
+    let warning = net::configure_sending(&socket, interface, network.ttl, net::DSCP_CLOCK)?;
+    socket.set_ttl(1)?;
+    Ok(warning)
 }
 
 /// Sets up both PTP sockets to send on `interface` ([`configure_socket`]):
@@ -765,11 +696,13 @@ fn configure_sockets(
     sockets: [&UdpSocket; 2],
     interface: Ipv4Addr,
     network: Network,
-) -> io::Result<()> {
+) -> io::Result<Option<String>> {
+    let mut warning = None;
     for socket in sockets {
-        configure_socket(socket, interface, network)?;
+        let this = configure_socket(socket, interface, network)?;
+        warning = warning.or(this);
     }
-    Ok(())
+    Ok(warning)
 }
 
 /// Setting the sockets' sending interface again after the interface came
@@ -808,6 +741,7 @@ impl Resets {
             interface,
             sockets.network,
         )
+        .map(|_| ())
     }
 }
 
@@ -815,7 +749,6 @@ struct Sockets {
     event: UdpSocket,
     general: UdpSocket,
     network: Network,
-    withholding: Arc<Withholding>,
 }
 
 impl Sockets {
@@ -832,19 +765,18 @@ impl Sockets {
                     Port::Event => (&self.event, self.network.event_port),
                     Port::General => (&self.general, self.network.general_port),
                 };
-                let to = match (transmit.port, reply_to) {
-                    (Port::General, Some(address)) => address,
-                    _ => self.network.group,
+                let (to, bytes) = match (transmit.port, reply_to) {
+                    (Port::General, Some(address)) => (address, to_unicast(transmit.bytes)),
+                    _ => (self.network.group, transmit.bytes),
                 };
                 let before = local_now_ns();
-                let sent = socket.send_to(&transmit.bytes, SocketAddrV4::new(to, port));
+                let sent = socket.send_to(&bytes, SocketAddrV4::new(to, port));
                 let after = local_now_ns();
                 if let (Ok(_), Some(report)) = (sent, transmit.report) {
-                    if self.withholding.stamp(report, after - before) {
-                        // The packet left somewhere inside the call.
-                        let departure = (before + after) / 2;
-                        next.extend(clock.with(|clock| clock.sent(report, departure)));
-                    }
+                    // The packet left somewhere inside the call. A Sync's
+                    // Follow_Up goes however long it took; a slow one is
+                    // counted by the clock.
+                    next.extend(clock.with(|clock| clock.sent_between(report, before, after)));
                 }
             }
             pending = next;
@@ -984,7 +916,7 @@ impl PtpService {
         // Messages leave from the sockets bound to the PTP ports, so they
         // carry those ports as their source. Loopback stays on so that
         // other programs on this machine hear them.
-        configure_sockets([&event, &general], interface, network)?;
+        let dscp_warning = configure_sockets([&event, &general], interface, network)?;
         for socket in [&event, &general] {
             // To tell a request sent to this machine alone from one sent
             // to the group; without it, every reply goes to the group.
@@ -1004,12 +936,10 @@ impl PtpService {
             monitor,
         ));
         let stop = Arc::new(AtomicBool::new(false));
-        let withholding = Arc::new(Withholding::default());
         let sockets = Arc::new(Sockets {
             event: event.try_clone()?,
             general: general.try_clone()?,
             network,
-            withholding: withholding.clone(),
         });
 
         spawn_receiver("ptp-event", Port::Event, event, &clock, &sockets, &stop)?;
@@ -1093,11 +1023,11 @@ impl PtpService {
             domain: config.domain,
             refused: plan.refused,
             link: plan.link,
-            withholding,
             away,
             rejoins,
             resets,
             identity_this_run_only: false,
+            dscp_warning,
         })
     }
 
@@ -1205,8 +1135,6 @@ impl PtpService {
         if self.refused.is_some() {
             status.not_serving = self.refused;
         }
-        status.follow_ups_withheld = self.withholding.withheld.load(Ordering::Relaxed);
-        status.follow_ups_withheld_beyond_run = self.withholding.beyond_run.load(Ordering::Relaxed);
         status.resumes = self.clock.acked.load(Ordering::SeqCst);
         status.stale_discarded = self.clock.discarded.load(Ordering::Relaxed);
         status
@@ -1266,6 +1194,13 @@ impl PtpService {
         self.identity_this_run_only
     }
 
+    /// Why this clock's packets go out without the DSCP marking AES67
+    /// asks for (EF for PTP), if the system refused it when the sockets
+    /// were set up: a host should show it once. Sending is not affected.
+    pub fn dscp_warning(&self) -> Option<&str> {
+        self.dscp_warning.as_deref()
+    }
+
     /// The PTP domain this clock follows (or serves), as it was started.
     pub fn domain(&self) -> u8 {
         self.domain
@@ -1292,11 +1227,11 @@ impl PtpService {
             domain,
             refused: None,
             link: LinkKind::Unknown,
-            withholding: Arc::default(),
             away: Arc::default(),
             rejoins: Arc::default(),
             resets: Arc::default(),
             identity_this_run_only: false,
+            dscp_warning: None,
         }
     }
 }
@@ -1351,7 +1286,7 @@ fn spawn_receiver(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ordinary_clock::{PtpEvent, Sent};
+    use crate::ordinary_clock::PtpEvent;
 
     #[test]
     fn a_refused_ptp_port_says_which_port_and_what_to_do() {
@@ -1391,11 +1326,11 @@ mod tests {
             domain: 0,
             refused: None,
             link: LinkKind::Unknown,
-            withholding: Arc::default(),
             away: Arc::default(),
             rejoins: Arc::default(),
             resets: Arc::default(),
             identity_this_run_only: false,
+            dscp_warning: None,
         };
         let _ = service.status();
         // Updates through the lock carry on too.
@@ -1432,6 +1367,29 @@ mod tests {
             clock: ClockIdentity([byte; 8]),
             port: 1,
         }
+    }
+
+    #[test]
+    fn the_minor_version_asked_reaches_the_clock() {
+        for config in [
+            PtpConfig::follow(0),
+            PtpConfig::serve_if_alone(0),
+            PtpConfig::prefer(0, 100),
+        ] {
+            // IEEE 1588-2008 unless asked.
+            assert_eq!(config.ptp_minor_version, 0);
+            for link in [LinkKind::Wired, LinkKind::Wireless] {
+                let plan = Plan::new(&config, link, port_identity(3), true);
+                assert_eq!(plan.clock.ptp_minor_version, 0);
+                let mut asked = config;
+                asked.ptp_minor_version = 1;
+                let plan = Plan::new(&asked, link, port_identity(3), true);
+                assert_eq!(plan.clock.ptp_minor_version, 1, "{config:?} {link:?}");
+            }
+        }
+        // The older start, from `PtpOptions`, has no such setting.
+        let legacy = Plan::legacy(&PtpOptions::follow(0), port_identity(3));
+        assert_eq!(legacy.clock.ptp_minor_version, 0);
     }
 
     #[test]
@@ -1547,11 +1505,11 @@ mod tests {
             domain: plan.clock.domain,
             refused: plan.refused,
             link: plan.link,
-            withholding: Arc::default(),
             away: Arc::default(),
             rejoins: Arc::default(),
             resets: Arc::default(),
             identity_this_run_only: false,
+            dscp_warning: None,
         }
     }
 
@@ -1716,6 +1674,42 @@ mod tests {
     }
 
     #[test]
+    fn a_unicast_delay_resp_carries_the_unicast_flag_and_a_multicast_one_does_not() {
+        let resp = ptp::write(
+            &ptp::Header {
+                message_type: ptp::DELAY_RESP,
+                domain: 0,
+                flags: 0,
+                correction: 0,
+                source: port_identity(8),
+                sequence_id: 1,
+                log_interval: 0,
+            },
+            &ptp::Message::DelayResp {
+                receive_ns: 5,
+                requesting: port_identity(9),
+            },
+        )
+        .unwrap();
+        let (header, _) = ptp::parse(&resp).unwrap();
+        assert_eq!(header.flags & UNICAST_FLAG, 0);
+        let unicast = to_unicast(resp.clone());
+        let (header, message) = ptp::parse(&unicast).unwrap();
+        assert_eq!(header.flags, UNICAST_FLAG);
+        assert_eq!(unicast[6] & 0x04, 0x04, "octet 0 bit 2");
+        assert_eq!(unicast[7], 0);
+        assert!(matches!(message, ptp::Message::DelayResp { .. }));
+        // Only the flag differs.
+        assert_eq!(&unicast[8..], &resp[8..]);
+        assert_eq!(&unicast[..6], &resp[..6]);
+        // Other messages, and short ones, are left as they are.
+        let mut sync = resp.clone();
+        sync[0] = (sync[0] & 0xf0) | ptp::SYNC;
+        assert_eq!(to_unicast(sync.clone()), sync);
+        assert_eq!(to_unicast(vec![0x09]), vec![0x09]);
+    }
+
+    #[test]
     fn a_unicast_delay_req_is_answered_unicast() {
         let delay_req = ptp::write(
             &ptp::Header {
@@ -1776,85 +1770,6 @@ mod tests {
             assert_eq!(id[0] & 0x03, 0x02, "{id:02x?}");
             assert_eq!((id[3], id[4]), (0xff, 0xfe));
         }
-    }
-
-    #[test]
-    fn a_sync_whose_send_was_slow_gets_no_follow_up() {
-        assert!(follow_up_due(Sent::Sync(1), 0, 0));
-        assert!(follow_up_due(Sent::Sync(1), LATE_SEND_NS, 0));
-        assert!(!follow_up_due(Sent::Sync(1), LATE_SEND_NS + 1, 0));
-        assert!(!follow_up_due(Sent::Sync(1), 10_000_000, 0));
-        // A Delay_Req's departure is always reported.
-        assert!(follow_up_due(Sent::DelayReq(1), 10_000_000, 0));
-    }
-
-    #[test]
-    fn follow_ups_are_not_withheld_long_enough_for_followers_to_say_no_sync() {
-        // A loaded machine whose every Sync send takes 1 ms: of each run of
-        // MAX_WITHHELD_IN_A_ROW + 1 Syncs, the last gets its Follow_Up.
-        let mut run = 0;
-        let mut sent = Vec::new();
-        for _ in 0..12 {
-            let due = follow_up_due(Sent::Sync(1), FORCED_LATE_SEND_NS, run);
-            run = if due { 0 } else { run + 1 };
-            sent.push(due);
-        }
-        let every = MAX_WITHHELD_IN_A_ROW as usize + 1;
-        for (index, due) in sent.iter().enumerate() {
-            assert_eq!(*due, index % every == every - 1, "Sync {index}");
-        }
-        // So a follower measures a Sync at least every 4 intervals, half
-        // its time-out of 8 (follower::SYNC_RECEIPT_TIMEOUT): 4 intervals
-        // of margin, and the Announce and window after it.
-        assert!(2 * every as i64 <= crate::follower::SYNC_RECEIPT_TIMEOUT);
-    }
-
-    #[test]
-    fn a_stamp_past_the_forced_bound_is_never_sent() {
-        // However many were withheld before it, a send slower than the
-        // forced bound gets no Follow_Up: its departure could be off by
-        // half of it. The pair is missing to the follower, not wrong.
-        for run in 0..20 {
-            assert!(!follow_up_due(Sent::Sync(1), FORCED_LATE_SEND_NS + 1, run));
-            assert!(!follow_up_due(Sent::Sync(1), 50_000_000, run));
-        }
-        // A stamp sent is off by at most half its call: 100 µs, or 500 µs
-        // for one forced after three withheld.
-        assert_eq!(LATE_SEND_NS / 2, 100_000);
-        assert_eq!(FORCED_LATE_SEND_NS / 2, 500_000);
-    }
-
-    #[test]
-    fn syncs_left_unstamped_past_the_run_are_counted() {
-        // Five slow sends: three withheld within the run, two beyond it
-        // (each one more interval in which followers measure nothing from
-        // here).
-        let counts = Withholding::default();
-        for _ in 0..5 {
-            assert!(!counts.stamp(Sent::Sync(1), 10_000_000));
-        }
-        assert_eq!(counts.withheld.load(Ordering::Relaxed), 5);
-        assert_eq!(counts.beyond_run.load(Ordering::Relaxed), 2);
-        // A fast one ends the run.
-        assert!(counts.stamp(Sent::Sync(1), 1_000));
-        assert!(!counts.stamp(Sent::Sync(1), 10_000_000));
-        assert_eq!(counts.beyond_run.load(Ordering::Relaxed), 2);
-        // A Delay_Req's departure is always reported and leaves the run.
-        assert!(counts.stamp(Sent::DelayReq(1), 10_000_000));
-        assert_eq!(counts.in_a_row.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn withheld_follow_ups_are_counted_in_status() {
-        let service = PtpService::unstarted(0);
-        assert_eq!(service.status().follow_ups_withheld, 0);
-        service.withholding.withheld.fetch_add(2, Ordering::Relaxed);
-        service
-            .withholding
-            .beyond_run
-            .fetch_add(1, Ordering::Relaxed);
-        assert_eq!(service.status().follow_ups_withheld, 2);
-        assert_eq!(service.status().follow_ups_withheld_beyond_run, 1);
     }
 
     #[test]

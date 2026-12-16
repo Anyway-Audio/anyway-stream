@@ -52,6 +52,9 @@ pub const MAX_SAMPLE_RATE: u32 = 384_000;
 /// [`MAX_SAMPLE_RATE`]'s are.
 pub const MAX_RING_BYTES: u64 = 64 << 20;
 
+/// The most characters of a transport profile [`LeftOut::profile`] keeps.
+pub const MAX_PROFILE_LEN: usize = 48;
+
 /// The bytes of samples a receive buffer holding one second of a stream
 /// takes: the rate rounded up to a power of two frames (at least 64), a
 /// 32-bit word per channel each. (Each frame also has a flag byte, a
@@ -60,7 +63,8 @@ pub fn ring_bytes(sample_rate: u32, channels: u16) -> u64 {
     u64::from(sample_rate.max(64)).next_power_of_two() * 4 * u64::from(channels)
 }
 
-/// Which limit a stream left out passed.
+/// Why a stream is left out: which limit it passed, or that it is
+/// protected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Limit {
@@ -68,10 +72,21 @@ pub enum Limit {
     SampleRate,
     /// [`MAX_RING_BYTES`].
     RingBytes,
+    /// The stream is protected (SRTP, RFC 3711), or says it is: its media
+    /// line names a secure profile (`RTP/SAVP`, `RTP/SAVPF`, ...), or its
+    /// description carries an `a=crypto` (RFC 4568) or `a=key-mgmt`
+    /// (RFC 4567) line. Its payloads are encrypted, and this crate cannot
+    /// decrypt them; played as audio they would be full-scale noise. Its
+    /// rate and channels are as stated, and no limit is checked.
+    Protected,
+    /// The media line names a transport profile other than `RTP/AVP` that
+    /// is not a secure one (`RTP/AVPF`, say): not one this crate reads.
+    /// [`LeftOut::profile`] names it.
+    Profile,
 }
 
-/// An audio stream a description offers that is not taken because it is
-/// over a limit ([`Sdp::left_out`]).
+/// An audio stream a description offers that is not taken ([`Sdp::left_out`]):
+/// it is over a limit, or it is protected ([`Limit::Protected`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LeftOut {
@@ -85,14 +100,35 @@ pub struct LeftOut {
     pub sample_rate: u32,
     /// The stream's channel count.
     pub channels: u16,
-    /// The limit it passed.
+    /// The limit it passed, or [`Limit::Protected`] or [`Limit::Profile`].
     pub limit: Limit,
+    /// The media line's transport profile as written, cut to
+    /// [`MAX_PROFILE_LEN`] characters.
+    pub profile: String,
 }
 
 impl fmt::Display for LeftOut {
-    /// `"name" (port P) left out: over the limit: ...`, the name shown
+    /// `"name" (port P) left out: over the limit: ...` (or `left out:
+    /// protected (SRTP): this build cannot read it`), the name shown
     /// escaped.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.limit == Limit::Profile {
+            return write!(
+                f,
+                "\"{}\" (port {}) left out: transport profile \"{}\" is one this build cannot read",
+                shown(&self.name),
+                self.port,
+                shown(&self.profile)
+            );
+        }
+        if self.limit == Limit::Protected {
+            return write!(
+                f,
+                "\"{}\" (port {}) left out: protected (SRTP): this build cannot read it",
+                shown(&self.name),
+                self.port
+            );
+        }
         write!(
             f,
             "\"{}\" (port {}) left out: over the limit: ",
@@ -100,6 +136,7 @@ impl fmt::Display for LeftOut {
             self.port
         )?;
         match self.limit {
+            Limit::Protected | Limit::Profile => Ok(()),
             Limit::SampleRate => write!(f, "{} Hz, over {MAX_SAMPLE_RATE} Hz", self.sample_rate),
             Limit::RingBytes => write!(
                 f,
@@ -330,8 +367,8 @@ impl Sdp {
     /// The audio streams this description offers that use an encoding this
     /// crate handles. Other media sections are skipped, as are streams of
     /// no channels or of a rate of 0, and those over a limit
-    /// ([`MAX_SAMPLE_RATE`], [`MAX_RING_BYTES`]), which [`Sdp::left_out`]
-    /// gives.
+    /// ([`MAX_SAMPLE_RATE`], [`MAX_RING_BYTES`]) and protected ones
+    /// ([`Limit::Protected`]), which [`Sdp::left_out`] gives.
     pub fn streams(&self) -> Vec<StreamInfo> {
         self.media
             .iter()
@@ -340,7 +377,7 @@ impl Sdp {
     }
 
     /// The audio streams this description offers that are left out of
-    /// [`Sdp::streams`] for being over a limit, to be said rather than
+    /// [`Sdp::streams`] for being over a limit or protected, to be said rather than
     /// dropped without a word.
     pub fn left_out(&self) -> Vec<LeftOut> {
         self.media
@@ -349,7 +386,80 @@ impl Sdp {
             .collect()
     }
 
+    /// The sources an include-mode source filter (RFC 4570,
+    /// `a=source-filter: incl IN IP4 <group> <sources>`) allows for
+    /// `group`, in the order given and without repeats.
+    ///
+    /// As RFC 4570 section 3.1 says, a media-level filter that covers
+    /// `group` (on a media section whose connection address is `group`)
+    /// completely overrides a session-level one: the session-level lines
+    /// are read only when no media-level line covers `group`.
+    ///
+    /// `Some` only when the description has such a filter for `group` and
+    /// every filter line that applies to it is an include filter naming
+    /// IPv4 addresses (not host names), so that a receiver can join the
+    /// group for exactly those sources. `None` for no filter, for any
+    /// `excl` filter on the group, for a source named by host name, and
+    /// for a line that cannot be read: a receiver then does as it does for
+    /// a description without a filter. A line for another group, or for a
+    /// network or address type other than `IN IP4` (or `*`), is not one
+    /// that applies. [`StreamInfo::source`] does not tell these apart.
+    pub fn include_sources(&self, group: Ipv4Addr) -> Option<Vec<Ipv4Addr>> {
+        let covers = |a: &&Attribute| {
+            let mut words = a.value.as_deref().unwrap_or("").split_whitespace();
+            let (_, net, kind, destination) =
+                (words.next(), words.next(), words.next(), words.next());
+            net == Some("IN")
+                && matches!(kind, Some("IP4" | "*"))
+                && (destination == Some("*")
+                    || destination.and_then(|d| d.parse().ok()) == Some(group))
+        };
+        let media_level: Vec<&Attribute> = self
+            .media
+            .iter()
+            .filter(|m| m.connection.or(self.connection).map(|c| c.address) == Some(group))
+            .flat_map(|m| m.attributes.iter())
+            .filter(|a| a.name == "source-filter")
+            .filter(covers)
+            .collect();
+        let lines = if media_level.is_empty() {
+            self.attributes
+                .iter()
+                .filter(|a| a.name == "source-filter")
+                .filter(covers)
+                .collect()
+        } else {
+            media_level
+        };
+        let mut sources: Vec<Ipv4Addr> = Vec::new();
+        for line in lines {
+            let mut words = line.value.as_deref().unwrap_or("").split_whitespace();
+            if words.next() != Some("incl") {
+                return None;
+            }
+            // Past the network type, address type and destination.
+            for word in words.skip(3) {
+                let source: Ipv4Addr = word.parse().ok()?;
+                if !sources.contains(&source) {
+                    sources.push(source);
+                }
+            }
+        }
+        (!sources.is_empty()).then_some(sources)
+    }
+
     fn stream(&self, media: &Media) -> Option<Result<StreamInfo, LeftOut>> {
+        self.stream_seeing(media, false)
+    }
+
+    /// [`Sdp::stream`]; with `see_protected`, a section on `RTP/AVP` or
+    /// `RTP/SAVP` is read whether or not it is protected (the other limits
+    /// still hold), for [`Sdp::protected_streams`] and [`Sdp::media_of`].
+    fn stream_seeing(
+        &self,
+        media: &Media,
+        see_protected: bool,
+    ) -> Option<Result<StreamInfo, LeftOut>> {
         if media.kind != "audio" {
             return None;
         }
@@ -376,7 +486,32 @@ impl Sdp {
         if sample_rate == 0 || channels == 0 {
             return None;
         }
-        let limit = if sample_rate > MAX_SAMPLE_RATE {
+        // Protected: encrypted payloads this crate cannot read: a secure
+        // profile (`...SAVP...`), or crypto lines on any profile, as RFC
+        // 4568 says an endpoint that does not understand `a=crypto` "will
+        // not correctly process the particular media stream". Any other
+        // profile than `RTP/AVP` is not one this crate reads.
+        let crypto = media.attributes.iter().chain(&self.attributes).any(|a| {
+            a.name.eq_ignore_ascii_case("crypto") || a.name.eq_ignore_ascii_case("key-mgmt")
+        });
+        let plain = media.protocol.eq_ignore_ascii_case("RTP/AVP");
+        let secure = media.protocol.to_ascii_uppercase().contains("SAVP");
+        let srtp = media.protocol.eq_ignore_ascii_case(SECURE_PROFILE);
+        let limit = if see_protected {
+            if !(plain || srtp) {
+                Some(Limit::Profile)
+            } else if sample_rate > MAX_SAMPLE_RATE {
+                Some(Limit::SampleRate)
+            } else if ring_bytes(sample_rate, channels) > MAX_RING_BYTES {
+                Some(Limit::RingBytes)
+            } else {
+                None
+            }
+        } else if crypto || secure {
+            Some(Limit::Protected)
+        } else if !plain {
+            Some(Limit::Profile)
+        } else if sample_rate > MAX_SAMPLE_RATE {
             Some(Limit::SampleRate)
         } else if ring_bytes(sample_rate, channels) > MAX_RING_BYTES {
             Some(Limit::RingBytes)
@@ -391,6 +526,7 @@ impl Sdp {
                 sample_rate,
                 channels,
                 limit,
+                profile: media.protocol.chars().take(MAX_PROFILE_LEN).collect(),
             }));
         }
 
@@ -539,6 +675,10 @@ pub struct StreamInfo {
     /// RTP timestamp at the reference clock's epoch (`mediaclk:direct=`).
     pub media_clock_offset: Option<u32>,
     /// The sender's address when the description restricts the source.
+    /// It is the last word of the first `source-filter` line that reads as
+    /// an address, and does not tell an include filter from an exclude
+    /// filter, nor give more than one source: [`Sdp::include_sources`] is
+    /// the reader to use to join a group for its sources.
     pub source: Option<Ipv4Addr>,
 }
 
@@ -609,6 +749,12 @@ impl StreamInfo {
     /// piece by piece: into a fixed buffer, it needs no allocation. Stops
     /// with an error, leaving a part written, if `out` does.
     pub fn write_sdp(&self, out: &mut dyn fmt::Write) -> fmt::Result {
+        self.write_sdp_profile(out, "RTP/AVP")
+    }
+
+    /// [`StreamInfo::write_sdp`] with the media line's transport profile
+    /// given.
+    fn write_sdp_profile(&self, out: &mut dyn fmt::Write, profile: &str) -> fmt::Result {
         write!(out, "v=0\r\n")?;
         write!(
             out,
@@ -620,7 +766,7 @@ impl StreamInfo {
         write!(out, "t=0 0\r\n")?;
         write!(
             out,
-            "m=audio {} RTP/AVP {}\r\n",
+            "m=audio {} {profile} {}\r\n",
             self.port, self.payload_type
         )?;
         write!(
@@ -682,6 +828,680 @@ impl fmt::Display for StreamInfo {
             RefClock::Other(text) => write!(f, "  clock {}", shown(text)),
             RefClock::Unknown => write!(f, "  clock not stated"),
         }
+    }
+}
+
+// Duplicated streams (ST 2110-10 clause 8.5; RFC 7104; RFC 5888).
+//
+// Everything here is added to the module: nothing above it is changed,
+// and `Sdp::parse` does not look at a group at all, so what it takes and
+// refuses is what it was.
+
+/// The longest group identification (`a=mid` value, or the group's
+/// semantics token) taken, in bytes. A group with a longer one is left out
+/// of [`Sdp::groups`] and refused by [`Sdp::duplicates`]
+/// ([`DupError::GroupTooLarge`]); the description is still read.
+pub const MAX_MID_LEN: usize = 64;
+
+/// A session-level `a=group` line (RFC 5888 clause 5): a semantics token
+/// and the `a=mid` values it names, in the order written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Group {
+    /// The semantics token as written (`DUP`, `LS`, ...).
+    pub semantics: String,
+    /// The identification tags, in order; at most [`MAX_MEDIA`], each at
+    /// most [`MAX_MID_LEN`] bytes.
+    pub mids: Vec<String>,
+}
+
+/// The streams of one `a=group:DUP` (ST 2110-10 clause 8.5; RFC 7104
+/// clause 3.1): copies of one stream sent over different paths. The first
+/// is the primary.
+///
+/// What it holds is always writable and reads back equal: two to
+/// [`MAX_MEDIA`] legs, unique mids that can be written, one session (name,
+/// origin, id and version), legs that agree on payload type, encoding,
+/// rate, channels, packet time and media clock offset, and no two legs
+/// that could receive each other's packets. It is built by
+/// [`Sdp::duplicates`] or by [`Duplicates::new`], which run the same
+/// checks, and its parts are read through accessors so that they stay so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Duplicates {
+    mids: Vec<String>,
+    streams: Vec<StreamInfo>,
+}
+
+/// A property the legs of a duplicated stream must share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DupField {
+    /// The session: its name, origin address, id and version (the
+    /// description is one session; its `o=` line is written once).
+    Session,
+    /// The RTP payload type.
+    PayloadType,
+    /// The sample encoding.
+    Encoding,
+    /// The sample rate.
+    SampleRate,
+    /// The channel count.
+    Channels,
+    /// The packet time.
+    PacketTime,
+    /// The `mediaclk` offset (the same timestamps need the same offset).
+    MediaClock,
+}
+
+impl fmt::Display for DupField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            DupField::Session => "session",
+            DupField::PayloadType => "payload type",
+            DupField::Encoding => "encoding",
+            DupField::SampleRate => "sample rate",
+            DupField::Channels => "channel count",
+            DupField::PacketTime => "packet time",
+            DupField::MediaClock => "media clock offset",
+        })
+    }
+}
+
+/// Why an `a=group:DUP` does not give a [`Duplicates`]
+/// ([`Sdp::duplicates`], [`Duplicates::new`]). Names that came from the
+/// description are shown escaped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DupError {
+    /// The group names fewer than two legs.
+    TooFewLegs {
+        /// How many it names.
+        legs: usize,
+    },
+    /// The group has more than [`MAX_MEDIA`] mids, or a token longer than
+    /// [`MAX_MID_LEN`].
+    GroupTooLarge,
+    /// More DUP groups, or more legs in all of them, than
+    /// [`Sdp::duplicates`] reads: [`MAX_MEDIA`] of each. It is the last
+    /// result, and the groups after it were not read.
+    TooMany,
+    /// A section has no `a=mid`. RFC 5888 clause 6 allows no grouping then,
+    /// whether the section is in the group or not.
+    SectionWithoutMid,
+    /// No media section has this mid (a mid at session level names none).
+    /// RFC 5888 clause 6 has such a group ignored: a caller that does so
+    /// reads the description as if the group were absent.
+    MissingMid(String),
+    /// This mid is on more than one media section, or is listed twice in
+    /// the group.
+    DuplicateMid(String),
+    /// This mid is empty, or over [`MAX_MID_LEN`] bytes, or has whitespace
+    /// or a control character, so that it could not be written and read
+    /// back ([`Duplicates::new`] only).
+    BadMid(String),
+    /// [`Duplicates::new`] was given a different number of mids and
+    /// streams.
+    LegCountDiffers,
+    /// The section with this mid is not audio this crate handles.
+    NotDecodable(String),
+    /// The section with this mid is audio over a limit
+    /// ([`Sdp::left_out`] says which).
+    OverLimit(String),
+    /// A leg differs from the first in a property the legs must share.
+    Mismatch {
+        /// The leg's mid.
+        mid: String,
+        /// What differs.
+        field: DupField,
+    },
+    /// Two legs have the same destination address and port, and either has
+    /// no source filter or both name one source: a receiver of one leg
+    /// would take the other's packets too (ST 2110-10 clause 8.5 bars
+    /// legs alike in both destination and source; RFC 7104 clause 4.1
+    /// separates a shared group by source).
+    SameDestinationAndSource {
+        /// The first leg's mid.
+        first: String,
+        /// The second leg's mid.
+        second: String,
+    },
+}
+
+impl fmt::Display for DupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DupError::TooFewLegs { legs } => {
+                write!(f, "DUP group names {legs} leg(s), needs at least 2")
+            }
+            DupError::GroupTooLarge => write!(
+                f,
+                "DUP group has more than {MAX_MEDIA} mids or one over {MAX_MID_LEN} bytes"
+            ),
+            DupError::TooMany => write!(
+                f,
+                "more than {MAX_MEDIA} DUP groups or {MAX_MEDIA} legs in all: the rest are not read"
+            ),
+            DupError::SectionWithoutMid => {
+                write!(f, "a media section has no mid, so nothing is grouped")
+            }
+            DupError::MissingMid(mid) => {
+                write!(
+                    f,
+                    "DUP group names mid \"{}\", no section has it",
+                    shown(mid)
+                )
+            }
+            DupError::DuplicateMid(mid) => {
+                write!(
+                    f,
+                    "mid \"{}\" is named twice or on two sections",
+                    shown(mid)
+                )
+            }
+            DupError::BadMid(mid) => {
+                write!(f, "mid \"{}\" cannot be written and read back", shown(mid))
+            }
+            DupError::LegCountDiffers => write!(f, "different numbers of mids and streams"),
+            DupError::NotDecodable(mid) => {
+                write!(
+                    f,
+                    "section \"{}\" is not audio this crate handles",
+                    shown(mid)
+                )
+            }
+            DupError::OverLimit(mid) => {
+                write!(f, "section \"{}\" is over a stream limit", shown(mid))
+            }
+            DupError::Mismatch { mid, field } => {
+                write!(f, "leg \"{}\" differs in {field}", shown(mid))
+            }
+            DupError::SameDestinationAndSource { first, second } => write!(
+                f,
+                "legs \"{}\" and \"{}\" could receive each other's packets",
+                shown(first),
+                shown(second)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DupError {}
+
+impl Media {
+    /// The section's `a=mid` (RFC 5888 clause 4): the value of its first
+    /// `mid` attribute, trimmed; `None` if it has none or it is empty. A
+    /// `mid` before the first `m=` line is session-level and belongs to no
+    /// section.
+    pub fn mid(&self) -> Option<&str> {
+        let mid = find(&self.attributes, "mid")?.value.as_deref()?.trim();
+        (!mid.is_empty()).then_some(mid)
+    }
+}
+
+/// Reads the value of an `a=group`: `None` if it has no semantics token,
+/// `Some(Err(()))` if over the bounds (nothing is copied before that is
+/// known), else the group.
+fn read_group(value: &str) -> Option<Result<Group, ()>> {
+    let mut tokens = value.split_whitespace();
+    let semantics = tokens.next()?;
+    if semantics.len() > MAX_MID_LEN {
+        return Some(Err(()));
+    }
+    let mut mids = Vec::new();
+    for mid in tokens {
+        if mids.len() >= MAX_MEDIA || mid.len() > MAX_MID_LEN {
+            return Some(Err(()));
+        }
+        mids.push(mid.to_string());
+    }
+    Some(Ok(Group {
+        semantics: semantics.to_string(),
+        mids,
+    }))
+}
+
+impl Sdp {
+    /// The session-level `a=group` lines (RFC 5888 clause 5), in order. A
+    /// line with no semantics token is skipped, and so is one over the
+    /// bounds ([`MAX_MEDIA`] mids, each and the semantics at most
+    /// [`MAX_MID_LEN`] bytes); [`Sdp::duplicates`] says so for a DUP one.
+    /// The mids are not checked against the sections.
+    pub fn groups(&self) -> Vec<Group> {
+        self.attributes
+            .iter()
+            .filter(|a| a.name == "group")
+            .filter_map(|a| read_group(a.value.as_deref()?)?.ok())
+            .collect()
+    }
+
+    /// One result for each session-level `a=group:DUP` (RFC 7104 clause
+    /// 3.1), in order: the group's legs in the group's order, the first
+    /// being the primary, or why it is not usable. The semantics token is
+    /// matched without regard to ASCII case (RFC 5888 clause 5 writes its
+    /// semantics as ABNF quoted strings, which RFC 5234 clause 2.3 makes
+    /// case-insensitive). Other groups are not looked at; a description
+    /// with no DUP group gives an empty vector. A mid may be in more than
+    /// one group (RFC 5888 clause 6). Never panics.
+    ///
+    /// A group is refused for: fewer than two legs; being over the bounds
+    /// of [`Sdp::groups`]; a section with no mid (RFC 5888 clause 6: no
+    /// grouping then); a mid that no section has or that is not unique; a
+    /// leg that is not audio taken by [`Sdp::streams`]; a leg that differs
+    /// from the first in payload type, encoding, rate, channels, packet
+    /// time or `mediaclk` offset (RFC 7104 does not ask this, and its
+    /// examples differ in payload type; the legs of an ST 2022-7 stream
+    /// carry the same RTP packets, so this crate asks it); and two legs
+    /// that could receive each other's packets ([`DupError::SameDestinationAndSource`]).
+    /// The `ts-refclk` of the legs may differ (two grandmasters).
+    ///
+    /// What is built is bounded: at most [`MAX_MEDIA`] groups and
+    /// [`MAX_MEDIA`] legs in all are read, and the result then ends with
+    /// [`DupError::TooMany`]; each section is read once, however many
+    /// groups name it.
+    pub fn duplicates(&self) -> Vec<Result<Duplicates, DupError>> {
+        let mut results = Vec::new();
+        let mut built: Option<Vec<Option<Result<StreamInfo, LeftOut>>>> = None;
+        let mut legs_left = MAX_MEDIA;
+        let values = self
+            .attributes
+            .iter()
+            .filter(|a| a.name == "group")
+            .filter_map(|a| a.value.as_deref())
+            .filter(|v| {
+                v.split_whitespace()
+                    .next()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("DUP"))
+            });
+        for value in values {
+            if results.len() >= MAX_MEDIA {
+                results.push(Err(DupError::TooMany));
+                break;
+            }
+            let Some(group) = read_group(value) else {
+                continue;
+            };
+            let streams =
+                built.get_or_insert_with(|| self.media.iter().map(|m| self.stream(m)).collect());
+            let result = match group {
+                Err(()) => Err(DupError::GroupTooLarge),
+                Ok(group) => self.duplicate(group, streams),
+            };
+            if let Ok(d) = &result {
+                if d.streams.len() > legs_left {
+                    results.push(Err(DupError::TooMany));
+                    break;
+                }
+                legs_left -= d.streams.len();
+            }
+            results.push(result);
+        }
+        results
+    }
+
+    fn duplicate(
+        &self,
+        group: Group,
+        built: &[Option<Result<StreamInfo, LeftOut>>],
+    ) -> Result<Duplicates, DupError> {
+        let legs = group.mids.len();
+        if legs < 2 {
+            return Err(DupError::TooFewLegs { legs });
+        }
+        if self.media.iter().any(|m| m.mid().is_none()) {
+            return Err(DupError::SectionWithoutMid);
+        }
+        let mut streams: Vec<StreamInfo> = Vec::with_capacity(legs);
+        for (at, mid) in group.mids.iter().enumerate() {
+            if group.mids[..at].contains(mid) {
+                return Err(DupError::DuplicateMid(mid.clone()));
+            }
+            let mut sections = (0..self.media.len()).filter(|&i| self.media[i].mid() == Some(mid));
+            let section = sections
+                .next()
+                .ok_or_else(|| DupError::MissingMid(mid.clone()))?;
+            if sections.next().is_some() {
+                return Err(DupError::DuplicateMid(mid.clone()));
+            }
+            match &built[section] {
+                Some(Ok(stream)) => streams.push(stream.clone()),
+                Some(Err(_)) => return Err(DupError::OverLimit(mid.clone())),
+                None => return Err(DupError::NotDecodable(mid.clone())),
+            }
+        }
+        Duplicates::new(group.mids, streams)
+    }
+}
+
+/// Whether a receiver of `a` would also take `b`'s packets: one
+/// destination address and port, and no source filter on either that
+/// tells them apart.
+fn could_hear_each_other(a: &StreamInfo, b: &StreamInfo) -> bool {
+    (a.destination, a.port) == (b.destination, b.port)
+        && match (a.source, b.source) {
+            (Some(x), Some(y)) => x == y,
+            _ => true,
+        }
+}
+
+impl Duplicates {
+    /// Makes the legs of a duplicated stream from their mids and streams,
+    /// in order (the first is the primary), after the checks
+    /// [`Sdp::duplicates`] makes of a description, and these: as many mids
+    /// as streams, each mid writable ([`DupError::BadMid`]), and one
+    /// session (name, origin, id and version) over all legs, since the
+    /// description is written with one `o=` line. The `ts-refclk` of the
+    /// legs may differ.
+    pub fn new(mids: Vec<String>, streams: Vec<StreamInfo>) -> Result<Duplicates, DupError> {
+        if mids.len() != streams.len() {
+            return Err(DupError::LegCountDiffers);
+        }
+        if mids.len() < 2 {
+            return Err(DupError::TooFewLegs { legs: mids.len() });
+        }
+        if mids.len() > MAX_MEDIA {
+            return Err(DupError::GroupTooLarge);
+        }
+        for (at, mid) in mids.iter().enumerate() {
+            if mid.is_empty()
+                || mid.len() > MAX_MID_LEN
+                || mid.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err(DupError::BadMid(mid.clone()));
+            }
+            if mids[..at].contains(mid) {
+                return Err(DupError::DuplicateMid(mid.clone()));
+            }
+        }
+        let first = &streams[0];
+        for (at, leg) in streams.iter().enumerate().skip(1) {
+            let field = if (&leg.name, leg.origin, leg.session_id, leg.session_version)
+                != (
+                    &first.name,
+                    first.origin,
+                    first.session_id,
+                    first.session_version,
+                ) {
+                Some(DupField::Session)
+            } else if leg.payload_type != first.payload_type {
+                Some(DupField::PayloadType)
+            } else if leg.encoding != first.encoding {
+                Some(DupField::Encoding)
+            } else if leg.sample_rate != first.sample_rate {
+                Some(DupField::SampleRate)
+            } else if leg.channels != first.channels {
+                Some(DupField::Channels)
+            } else if leg.frames_per_packet != first.frames_per_packet {
+                Some(DupField::PacketTime)
+            } else if leg.media_clock_offset != first.media_clock_offset {
+                Some(DupField::MediaClock)
+            } else {
+                None
+            };
+            if let Some(field) = field {
+                return Err(DupError::Mismatch {
+                    mid: mids[at].clone(),
+                    field,
+                });
+            }
+            if let Some(earlier) = streams[..at]
+                .iter()
+                .position(|other| could_hear_each_other(other, leg))
+            {
+                return Err(DupError::SameDestinationAndSource {
+                    first: mids[earlier].clone(),
+                    second: mids[at].clone(),
+                });
+            }
+        }
+        Ok(Duplicates { mids, streams })
+    }
+
+    /// The legs' mids, in the group's order.
+    pub fn mids(&self) -> &[String] {
+        &self.mids
+    }
+
+    /// The legs' streams, in the same order as [`Duplicates::mids`].
+    pub fn streams(&self) -> &[StreamInfo] {
+        &self.streams
+    }
+
+    /// The mids and streams, as [`Duplicates::new`] takes them.
+    pub fn into_parts(self) -> (Vec<String>, Vec<StreamInfo>) {
+        (self.mids, self.streams)
+    }
+
+    /// Records that the clock of every leg that names a PTP grandmaster
+    /// now comes from `grandmaster`. Returns whether that changed the
+    /// description; if so every leg's session version is raised to one more
+    /// than the highest held (the description is one session, and its `o=`
+    /// line is written from the first leg), and it must be announced
+    /// again.
+    pub fn follow_grandmaster(&mut self, grandmaster: ClockIdentity) -> bool {
+        let mut changed = false;
+        for stream in &mut self.streams {
+            if let RefClock::Ptp {
+                grandmaster: named, ..
+            } = &mut stream.ref_clock
+            {
+                if *named != grandmaster {
+                    *named = grandmaster;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let version = self
+                .streams
+                .iter()
+                .map(|s| s.session_version)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            for stream in &mut self.streams {
+                stream.session_version = version;
+            }
+        }
+        changed
+    }
+
+    /// Writes the description: [`Duplicates::write_sdp`] into a `String`.
+    pub fn to_sdp(&self) -> String {
+        let mut sdp = String::new();
+        // Writing to a `String` does not fail.
+        let _ = self.write_sdp(&mut sdp);
+        sdp
+    }
+
+    /// Writes the description to `out`, piece by piece (into a fixed
+    /// buffer it allocates nothing): at session level `v=`, `o=` and `s=`
+    /// from the first leg, `t=0 0` and `a=group:DUP` with the mids (RFC
+    /// 7104 clause 3.1); then for each leg its `m=`, its own `c=`,
+    /// `rtpmap`, `recvonly`, `ptime`, `ts-refclk`, `mediaclk`,
+    /// `source-filter` and `a=mid` (RFC 5888 clause 4). What it writes is
+    /// what [`Sdp::duplicates`] gives back as an equal value: a
+    /// [`Duplicates`] holds only what that accepts. It stops with an error,
+    /// leaving a part written, if `out` does.
+    pub fn write_sdp(&self, out: &mut dyn fmt::Write) -> fmt::Result {
+        let first = &self.streams[0];
+        write!(out, "v=0\r\n")?;
+        write!(
+            out,
+            "o=- {} {} IN IP4 {}\r\n",
+            first.session_id, first.session_version, first.origin
+        )?;
+        write!(out, "s={}\r\n", first.name)?;
+        write!(out, "t=0 0\r\n")?;
+        write!(out, "a=group:DUP")?;
+        for mid in &self.mids {
+            write!(out, " {mid}")?;
+        }
+        write!(out, "\r\n")?;
+        for (mid, s) in self.mids.iter().zip(&self.streams) {
+            write!(out, "m=audio {} RTP/AVP {}\r\n", s.port, s.payload_type)?;
+            write!(out, "c=IN IP4 {}/{}\r\n", s.destination, s.ttl)?;
+            write!(
+                out,
+                "a=rtpmap:{} {}/{}/{}\r\n",
+                s.payload_type,
+                s.encoding.name(),
+                s.sample_rate,
+                s.channels
+            )?;
+            write!(out, "a=recvonly\r\n")?;
+            write!(out, "a=ptime:")?;
+            s.write_ptime(out)?;
+            write!(out, "\r\n")?;
+            if s.ref_clock != RefClock::Unknown {
+                write!(out, "a=ts-refclk:{}\r\n", s.ref_clock)?;
+            }
+            if let Some(offset) = s.media_clock_offset {
+                write!(out, "a=mediaclk:direct={offset}\r\n")?;
+            }
+            if let Some(source) = s.source {
+                write!(
+                    out,
+                    "a=source-filter: incl IN IP4 {} {}\r\n",
+                    s.destination, source
+                )?;
+            }
+            write!(out, "a=mid:{mid}\r\n")?;
+        }
+        Ok(())
+    }
+}
+
+// Protected streams: SRTP (RFC 3711) with its keys carried in the
+// description by `a=key-mgmt` (RFC 4567).
+//
+// Everything here is added to the module: what `Sdp::parse`,
+// `Sdp::streams` and `Sdp::left_out` give is what it was, and a protected
+// stream is still left out of `streams`. These read such a stream for a
+// receiver that holds a key, and write one for a sender.
+
+/// The transport profile of SRTP over RTP/AVP (RFC 3711 section 12; RFC
+/// 8866 section 5.14), as the secure writer puts it on the media line.
+pub const SECURE_PROFILE: &str = "RTP/SAVP";
+
+/// The attribute that carries a protected stream's description
+/// authentication: a Paradiso extension (RFC 8866 section 5.13 leaves an
+/// attribute it does not know to be ignored by a reader), its value in
+/// base64.
+pub const SDP_AUTH_ATTRIBUTE: &str = "x-paradiso-sdp-auth";
+
+impl Sdp {
+    /// The audio streams left out of [`Sdp::streams`] only for being
+    /// protected ([`Limit::Protected`]) whose transport profile is one this
+    /// version reads (now `RTP/AVP` and [`SECURE_PROFILE`]; a later version
+    /// may read more): read as [`Sdp::streams`] reads a plain one, within
+    /// the same limits. Whether such a stream can be
+    /// played is for a receiver that holds its key to decide, from
+    /// [`Sdp::protocol_of`] and [`Sdp::key_mgmt`].
+    pub fn protected_streams(&self) -> Vec<StreamInfo> {
+        self.media
+            .iter()
+            .filter(|m| {
+                matches!(
+                    self.stream(m),
+                    Some(Err(LeftOut {
+                        limit: Limit::Protected,
+                        ..
+                    }))
+                )
+            })
+            .filter_map(|m| self.stream_seeing(m, true)?.ok())
+            .collect()
+    }
+
+    /// The media section `stream` was read from: the first one that reads
+    /// as a stream equal to it, from [`Sdp::streams`] or
+    /// [`Sdp::protected_streams`]. `None` for a stream this description
+    /// does not offer.
+    pub fn media_of(&self, stream: &StreamInfo) -> Option<&Media> {
+        self.media
+            .iter()
+            .find(|m| matches!(self.stream_seeing(m, true), Some(Ok(s)) if s == *stream))
+    }
+
+    /// The transport profile of the media section `stream` was read from
+    /// ([`Media::protocol`], as written: `RTP/AVP`, `RTP/SAVP`).
+    pub fn protocol_of(&self, stream: &StreamInfo) -> Option<&str> {
+        self.media_of(stream).map(|m| m.protocol.as_str())
+    }
+
+    /// The `a=key-mgmt` lines (RFC 4567 section 3.1) that apply to
+    /// `stream`, as (protocol identifier, data) pairs in the order written:
+    /// those of its media section first, then those of the session. A line
+    /// that is not exactly two words (a protocol identifier and its data,
+    /// which has no spaces) is skipped whole, never cut. The data is
+    /// a slice of the description, not decoded; its length is the
+    /// caller's to bound.
+    pub fn key_mgmt(&self, stream: &StreamInfo) -> Vec<(&str, &str)> {
+        let Some(media) = self.media_of(stream) else {
+            return Vec::new();
+        };
+        media
+            .attributes
+            .iter()
+            .chain(&self.attributes)
+            .filter(|a| a.name == "key-mgmt")
+            .filter_map(|a| {
+                let mut words = a.value.as_deref()?.split_whitespace();
+                let (id, data) = (words.next()?, words.next()?);
+                // A third word: not a key-mgmt line; skipped whole.
+                words.next().is_none().then_some((id, data))
+            })
+            .collect()
+    }
+
+    /// The value of the attribute `name` that applies to `stream`: the
+    /// first in its media section, else the first at session level. `None`
+    /// when neither has it, or the line has no value.
+    pub fn attribute_of(&self, stream: &StreamInfo, name: &str) -> Option<&str> {
+        let media = self.media_of(stream)?;
+        find(&media.attributes, name)
+            .or_else(|| find(&self.attributes, name))
+            .and_then(|a| a.value.as_deref())
+    }
+}
+
+/// Whether `text` is one or more characters of the base64 alphabet (RFC
+/// 4648 section 4), so that it cannot end a line or start another.
+fn is_base64(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
+impl StreamInfo {
+    /// Writes the description of [`StreamInfo::write_sdp`] for a protected
+    /// stream: the media line names [`SECURE_PROFILE`], and two lines
+    /// follow the others, `a=key-mgmt:mikey <mikey>` (RFC 4567 section
+    /// 3.1; a MIKEY message, RFC 3830, in base64) and
+    /// `a=x-paradiso-sdp-auth:<sdp_auth>` ([`SDP_AUTH_ATTRIBUTE`]).
+    /// [`StreamInfo::write_sdp`] is unchanged.
+    ///
+    /// It writes MIKEY only, the one key management protocol RFC 4567
+    /// defines for SDP, and always the authentication line: it is the
+    /// writer of a Paradiso protected stream, not of key management in
+    /// general.
+    ///
+    /// Both values must be base64 (letters, digits, `+`, `/`, `=`), at
+    /// least one character: anything else, which could end the line, is
+    /// refused with an error before anything is written.
+    pub fn write_sdp_secure(
+        &self,
+        out: &mut dyn fmt::Write,
+        mikey: &str,
+        sdp_auth: &str,
+    ) -> fmt::Result {
+        if !is_base64(mikey) || !is_base64(sdp_auth) {
+            return Err(fmt::Error);
+        }
+        self.write_sdp_profile(out, SECURE_PROFILE)?;
+        write!(out, "a=key-mgmt:mikey {mikey}\r\n")?;
+        write!(out, "a={SDP_AUTH_ATTRIBUTE}:{sdp_auth}\r\n")
     }
 }
 
@@ -782,6 +1602,88 @@ mod tests {
     }
 
     #[test]
+    fn include_sources_are_given_only_for_an_include_filter_of_addresses() {
+        let group = Ipv4Addr::new(239, 1, 2, 3);
+        let with = |filters: &str| {
+            let text = format!(
+                "v=0\no=- 5 7 IN IP4 198.51.100.9\ns=S\nt=0 0\n\
+                 m=audio 5004 RTP/AVP 98\nc=IN IP4 239.1.2.3/15\n{filters}\
+                 a=rtpmap:98 L24/48000/2\n"
+            );
+            Sdp::parse(&text).unwrap().include_sources(group)
+        };
+        let a = Ipv4Addr::new(198, 51, 100, 9);
+        let b = Ipv4Addr::new(198, 51, 100, 10);
+        assert_eq!(with(""), None);
+        assert_eq!(
+            with("a=source-filter: incl IN IP4 239.1.2.3 198.51.100.9\n"),
+            Some(vec![a])
+        );
+        // Several sources, and several lines, are one list without repeats.
+        assert_eq!(
+            with(
+                "a=source-filter: incl IN IP4 239.1.2.3 198.51.100.9 198.51.100.10\n\
+                 a=source-filter: incl IN IP4 * 198.51.100.10\n"
+            ),
+            Some(vec![a, b])
+        );
+        // Not an include filter, or not addresses: no source-specific join.
+        assert_eq!(
+            with("a=source-filter: excl IN IP4 239.1.2.3 198.51.100.9\n"),
+            None
+        );
+        assert_eq!(
+            with(
+                "a=source-filter: incl IN IP4 239.1.2.3 198.51.100.9\n\
+                 a=source-filter: excl IN IP4 239.1.2.3 198.51.100.10\n"
+            ),
+            None
+        );
+        assert_eq!(
+            with("a=source-filter: incl IN IP4 239.1.2.3 sender.example.com\n"),
+            None
+        );
+        assert_eq!(with("a=source-filter: incl IN IP4 239.1.2.3\n"), None);
+        // A media-level filter completely overrides a session-level one
+        // (RFC 4570 section 3.1), whichever mode either is.
+        let overriding = |session: &str, media: &str| {
+            let text = format!(
+                "v=0\no=- 5 7 IN IP4 198.51.100.9\ns=S\nt=0 0\n{session}\
+                 m=audio 5004 RTP/AVP 98\nc=IN IP4 239.1.2.3/15\n{media}\
+                 a=rtpmap:98 L24/48000/2\n"
+            );
+            Sdp::parse(&text).unwrap().include_sources(group)
+        };
+        assert_eq!(
+            overriding(
+                "a=source-filter: excl IN IP4 239.1.2.3 198.51.100.9\n",
+                "a=source-filter: incl IN IP4 239.1.2.3 198.51.100.10\n"
+            ),
+            Some(vec![b])
+        );
+        assert_eq!(
+            overriding(
+                "a=source-filter: incl IN IP4 239.1.2.3 198.51.100.9\n",
+                "a=source-filter: excl IN IP4 239.1.2.3 198.51.100.10\n"
+            ),
+            None
+        );
+        assert_eq!(
+            overriding("a=source-filter: incl IN IP4 239.1.2.3 198.51.100.9\n", ""),
+            Some(vec![a])
+        );
+        // A filter for another group, or for IPv6, does not apply.
+        assert_eq!(
+            with("a=source-filter: incl IN IP4 239.9.9.9 198.51.100.9\n"),
+            None
+        );
+        assert_eq!(
+            with("a=source-filter: incl IN IP6 239.1.2.3 2001:db8::1\n"),
+            None
+        );
+    }
+
+    #[test]
     fn reads_a_ravenna_announcement() {
         let streams = Sdp::parse(RAVENNA).unwrap().streams();
         assert_eq!(streams.len(), 1, "the video section is skipped");
@@ -863,6 +1765,121 @@ mod tests {
             .to_string()
             .ends_with("over the limit: 768000 Hz, over 384000 Hz"));
         assert_eq!(ring_bytes(48_000, 2), 65_536 * 8);
+    }
+
+    fn description(media_line: &str, extra: &str) -> String {
+        format!(
+            "v=0\r\no=- 9 1 IN IP4 192.0.2.1\r\ns=Secret\r\nc=IN IP4 239.69.0.1/32\r\nt=0 0\r\n\
+             {media_line}\r\na=rtpmap:97 L24/48000/2\r\na=ptime:1\r\n{extra}"
+        )
+    }
+
+    #[test]
+    fn a_protected_stream_is_left_out_and_said_not_offered() {
+        for profile in ["RTP/SAVP", "RTP/SAVPF", "rtp/savp", "UDP/TLS/RTP/SAVP"] {
+            let text = description(&format!("m=audio 5004 {profile} 97"), "");
+            let sdp = Sdp::parse(&text).unwrap();
+            assert!(sdp.streams().is_empty(), "{profile}");
+            let left_out = sdp.left_out();
+            assert_eq!(left_out.len(), 1, "{profile}");
+            assert_eq!(left_out[0].limit, Limit::Protected);
+            assert_eq!(
+                left_out[0].to_string(),
+                "\"Secret\" (port 5004) left out: protected (SRTP): this build cannot read it"
+            );
+        }
+    }
+
+    #[test]
+    fn a_profile_that_is_not_srtp_is_said_by_name_not_called_encrypted() {
+        let text = description("m=audio 5004 RTP/AVPF 97", "");
+        let sdp = Sdp::parse(&text).unwrap();
+        assert!(sdp.streams().is_empty());
+        let left_out = sdp.left_out();
+        assert_eq!(left_out[0].limit, Limit::Profile);
+        assert_eq!(left_out[0].profile, "RTP/AVPF");
+        assert_eq!(
+            left_out[0].to_string(),
+            "\"Secret\" (port 5004) left out: transport profile \"RTP/AVPF\" is one this build cannot read"
+        );
+        // Long and hostile tokens are bounded and escaped.
+        let text = description(
+            &format!("m=audio 5004 {}\u{1b}[2J 97", "X".repeat(5000)),
+            "",
+        );
+        let said = Sdp::parse(&text).unwrap().left_out()[0].to_string();
+        assert!(said.len() < 300, "{}", said.len());
+        assert!(!said.contains('\u{1b}'), "{said:?}");
+        // With crypto lines it is protected all the same.
+        let text = description("m=audio 5004 RTP/AVPF 97", "a=crypto:1 x inline:y\r\n");
+        assert_eq!(
+            Sdp::parse(&text).unwrap().left_out()[0].limit,
+            Limit::Protected
+        );
+    }
+
+    #[test]
+    fn a_stream_with_crypto_or_key_management_is_not_offered() {
+        let key = "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:d0RmdmcmVCspeEc3QGZiNWpVLFJhQX1cfHAwJSoj\r\n";
+        let mgmt = "a=key-mgmt:mikey AQAFgM0XflABAAAAAAAAAAAAAAsAyONQ6gAAAAAA\r\n";
+        for extra in [key, mgmt, "a=CRYPTO:1 x inline:y\r\n"] {
+            // On the media section, and at the session level.
+            let on_media = description("m=audio 5004 RTP/AVP 97", extra);
+            let on_session = on_media.replace("t=0 0\r\n", &format!("t=0 0\r\n{extra}"));
+            for text in [on_media, on_session] {
+                let sdp = Sdp::parse(&text).unwrap();
+                assert!(sdp.streams().is_empty(), "{text}");
+                assert_eq!(sdp.left_out().len(), 1, "{text}");
+                assert_eq!(sdp.left_out()[0].limit, Limit::Protected);
+            }
+        }
+        // Without them the same description is offered.
+        let plain = description("m=audio 5004 RTP/AVP 97", "");
+        assert_eq!(Sdp::parse(&plain).unwrap().streams().len(), 1);
+    }
+
+    #[test]
+    fn a_protected_and_a_plain_stream_of_one_description_are_told_apart() {
+        let text = description("m=audio 5004 RTP/SAVP 97", "")
+            + "m=audio 5006 RTP/AVP 97\r\na=rtpmap:97 L24/48000/2\r\n";
+        let sdp = Sdp::parse(&text).unwrap();
+        assert_eq!(
+            sdp.streams().iter().map(|s| s.port).collect::<Vec<_>>(),
+            [5006]
+        );
+        assert_eq!(
+            sdp.left_out().iter().map(|s| s.port).collect::<Vec<_>>(),
+            [5004]
+        );
+    }
+
+    #[test]
+    fn odd_profile_tokens_never_panic() {
+        let long = "R".repeat(100_000);
+        for profile in [
+            "RTP/AVP".to_string(),
+            "Rtp/Avp".to_string(),
+            "RTP/AVP ".to_string(),
+            "\u{1b}[2J".to_string(),
+            "\u{0}".to_string(),
+            "RTP/\u{10ffff}".to_string(),
+            long,
+        ] {
+            let text = description(&format!("m=audio   5004    {profile}   97"), "");
+            if let Ok(sdp) = Sdp::parse(&text) {
+                let (streams, left_out) = (sdp.streams(), sdp.left_out());
+                // Offered, or left out: never both, never neither.
+                assert_eq!(streams.len() + left_out.len(), 1);
+                for l in &left_out {
+                    let _ = l.to_string();
+                }
+            }
+        }
+        // The plain profile, in any case, is still offered.
+        for profile in ["RTP/AVP", "rtp/avp"] {
+            let text = description(&format!("m=audio 5004 {profile} 97"), "");
+            assert_eq!(Sdp::parse(&text).unwrap().streams().len(), 1, "{profile}");
+        }
     }
 
     #[test]
