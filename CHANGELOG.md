@@ -7,7 +7,23 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ## Unreleased
 
-Nothing yet.
+### Changes
+
+- `receive`: on a status line, in a second in which no packet arrived the
+  margin reads `n/a`, as transit does, with no "(audio arrived late)"
+  note: it was measured against the last packet before the outage and
+  grew by a second each second (`margin -13226.1 ms`). Totals are
+  unchanged.
+- `paradiso`: a description of a stream with a changed media clock
+  offset, heard from its sender while the stream is stopped (no packet
+  for 1 s), is kept, the newest only, for at most 120 s
+  (`anchor::STOPPED_DESCRIPTION_KEPT_NS`). If the stream's packets
+  return not following the offset played by but following the kept one,
+  it is re-anchored on at once (new `ReceiveEvent::ReanchoredOnReturn`,
+  and `ReceiveEvent::DescriptionKeptWhileStopped` when it is kept),
+  instead of holding until the next announcement. Packets that return
+  following the old offset drop it. While the stream plays a changed
+  description is still ignored.
 
 ## `paradiso` 0.1.0-beta.1 and the crates released with it (2026-12-16)
 
