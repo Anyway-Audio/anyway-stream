@@ -376,3 +376,115 @@ fn formats_that_are_not_sent_are_refused_with_a_reason() {
         );
     }
 }
+
+/// ST 2110-30 clause 7, Table 3: a receiver of level C takes 48 kHz in
+/// 125 µs packets at 1 to 64 channels, of level CX also 96 kHz at 125 µs
+/// at 1 to 32 (levels B and BX are the same up to 8). And Table 2: a sender
+/// of level C or CX sends 9 to 64 or 9 to 32. Sent from a [`SendSession`]
+/// and received bit for bit, in L24 (and L16 at the widest).
+#[test]
+fn level_c_and_cx_streams_of_up_to_64_and_32_channels_are_exact() {
+    if interface().is_none() {
+        return;
+    }
+    let mut group = 0;
+    for (rate, counts) in [(48_000, [1, 8, 9, 32, 64]), (96_000, [1, 8, 9, 16, 32])] {
+        for channels in counts {
+            let mode = Mode {
+                rate,
+                encoding: Encoding::L24,
+                channels,
+                packet_us: 125,
+            };
+            loop_back(Ipv4Addr::new(239, 69, 244, group), mode, 0.3);
+            group += 1;
+        }
+        let widest = Mode {
+            rate,
+            encoding: Encoding::L16,
+            channels: counts[4],
+            packet_us: 125,
+        };
+        loop_back(Ipv4Addr::new(239, 69, 244, group), widest, 0.3);
+        group += 1;
+    }
+}
+
+/// The CPU time this thread has used, in nanoseconds.
+#[cfg(unix)]
+fn thread_cpu_ns() -> i64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: fills in one timespec.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+    now.tv_sec as i64 * 1_000_000_000 + now.tv_nsec as i64
+}
+
+/// What 8,000 packets a second cost, measured and printed (run with
+/// `--nocapture` to read it): the sending thread's CPU time per packet
+/// and how late packets left, for 64 channels of L24 at 48 kHz in 125 µs
+/// packets; and the time [`paradiso::receiver::Receiver::push`] takes for
+/// one such packet. Asserted only loosely (the machine running the tests
+/// may be busy): every packet sent arrives, exact, and the sender uses
+/// less than the whole of its thread.
+#[cfg(unix)]
+#[test]
+fn eight_thousand_packets_a_second_are_measured() {
+    use paradiso::receiver::{Receiver, ReceiverConfig};
+    if interface().is_none() {
+        return;
+    }
+    let mode = Mode {
+        rate: 48_000,
+        encoding: Encoding::L24,
+        channels: 64,
+        packet_us: 125,
+    };
+    // As `paradiso send` asks: granted where the user may (an rtprio
+    // limit, or CAP_SYS_NICE), refused elsewhere.
+    let realtime = paradiso::realtime::promote_current_thread(125_000, 20_000);
+    let (cpu_before, wall) = (thread_cpu_ns(), Instant::now());
+    let (worst, mean, sent) = loop_back(Ipv4Addr::new(239, 69, 245, 1), mode, 2.0);
+    let cpu = thread_cpu_ns() - cpu_before;
+    let wall = wall.elapsed().as_nanos() as i64;
+    eprintln!(
+        "send 48 kHz L24 64 ch 125 µs (real-time scheduling {}): {sent} packets, sending \
+         thread CPU {:.1} µs a packet ({:.0} % of the thread), lateness mean {:.1} µs, worst \
+         {:.1} µs",
+        if realtime { "granted" } else { "refused" },
+        cpu as f64 / sent as f64 / 1e3,
+        100.0 * cpu as f64 / wall as f64,
+        mean as f64 / 1e3,
+        worst as f64 / 1e3
+    );
+    assert!(cpu < wall, "the sender used {cpu} ns of CPU in {wall} ns");
+
+    let mut receiver = Receiver::new(ReceiverConfig {
+        payload_type: 97,
+        encoding: Encoding::L24,
+        channels: 64,
+        sample_rate: 48_000,
+        capacity_frames: 24_000,
+    });
+    let mut packet = vec![0u8; 12 + 6 * 64 * 3];
+    let n = 40_000u32;
+    let began = Instant::now();
+    for p in 0..n {
+        paradiso::proto::rtp::RtpHeader {
+            marker: false,
+            payload_type: 97,
+            sequence: p as u16,
+            timestamp: p * 6,
+            ssrc: 7,
+        }
+        .write(&mut packet);
+        receiver
+            .push(&packet, p as i64 * 125_000, None)
+            .expect("taken");
+    }
+    let push_ns = began.elapsed().as_nanos() as f64 / n as f64;
+    eprintln!("receive 48 kHz L24 64 ch 125 µs: Receiver::push {push_ns:.0} ns a packet");
+    assert_eq!(receiver.stats().packets, n as u64);
+}
