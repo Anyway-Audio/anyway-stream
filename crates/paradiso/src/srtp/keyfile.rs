@@ -24,6 +24,10 @@
 //! printed, never in `Debug` output, never taken from a command line (a
 //! path is), and wiped from memory when dropped, as is every buffer that
 //! held its text.
+//!
+//! For operators: the file must be owned by the user that runs the
+//! program. Even root cannot read a service user's key file this way;
+//! run the program as the file's owner, or give it a copy it owns.
 
 #![cfg_attr(not(test), allow(dead_code))]
 

@@ -1391,9 +1391,10 @@ pub const SDP_AUTH_ATTRIBUTE: &str = "x-paradiso-sdp-auth";
 
 impl Sdp {
     /// The audio streams left out of [`Sdp::streams`] only for being
-    /// protected ([`Limit::Protected`]) whose transport profile is
-    /// `RTP/AVP` or [`SECURE_PROFILE`]: read as [`Sdp::streams`] reads a
-    /// plain one, within the same limits. Whether such a stream can be
+    /// protected ([`Limit::Protected`]) whose transport profile is one this
+    /// version reads (now `RTP/AVP` and [`SECURE_PROFILE`]; a later version
+    /// may read more): read as [`Sdp::streams`] reads a plain one, within
+    /// the same limits. Whether such a stream can be
     /// played is for a receiver that holds its key to decide, from
     /// [`Sdp::protocol_of`] and [`Sdp::key_mgmt`].
     pub fn protected_streams(&self) -> Vec<StreamInfo> {

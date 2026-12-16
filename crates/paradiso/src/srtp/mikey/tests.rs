@@ -588,6 +588,21 @@ fn any_other_security_policy_is_refused_by_name() {
     }
     // The parameters this build takes, in another order and with the
     // optional ones (salt length, encryption and authentication on).
+    // Without the salt length (as messages before it was sent): taken.
+    let no_salt = with_policy(&[0, 1, 6, 1, 1, 16, 20, 1, 16, 5, 1, 0, 6, 4, 0, 0, 0, 0]);
+    assert!(MikeyReceiver::new()
+        .receive(&keys(), no_salt.as_bytes(), NOW)
+        .is_ok());
+    // RFC 3711's 14-byte (112-bit) salt is not this transform's: refused.
+    let got = refusal(&with_policy(&[0, 1, 6, 4, 1, 14]));
+    assert_eq!(
+        got,
+        Refused::Policy(PolicyRefusal::Param { kind: 4, value: 14 })
+    );
+    assert!(
+        got.to_string().contains("session salt key length 14"),
+        "{got}"
+    );
     let ok = with_policy(&[20, 1, 16, 0, 1, 6, 4, 1, 12, 7, 1, 1, 10, 1, 1, 6, 1, 0]);
     assert!(MikeyReceiver::new()
         .receive(&keys(), ok.as_bytes(), NOW)

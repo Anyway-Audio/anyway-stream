@@ -45,6 +45,15 @@
 //! check against Wireshark's MIKEY dissector (`tshark -V`) is still owed,
 //! as the tool was not installed where this was written. The layout is
 //! checked field by field against the figures of RFC 3830 section 6 only.
+//!
+//! The replay list alone does not stop an old key coming back: a key
+//! holder that fills the stream table can have a stream's list forgotten,
+//! then replay an older message of it inside the window. So whoever
+//! installs a verified message's key (Stage 4) must accept, per (key
+//! name, SSRC), only a message whose T is newer than the newest T already
+//! installed, and keep that T in the SRTP context, which outlives
+//! eviction from the replay table; otherwise an old key and rollover
+//! counter can be reinstalled.
 
 #![cfg_attr(not(test), allow(dead_code))]
 
@@ -1028,6 +1037,9 @@ impl MikeyReceiver {
 
         // Remembered only once it verified (RFC 3830 5.3).
         self.remember(p.name, ssrc, (p.csb_id, p.t), now)?;
+        // TODO(stage 4): the installer of this key must take it only if
+        // `t` is newer than the newest T installed for (key name, SSRC),
+        // and keep that T in the SRTP context (see the module docs).
         Ok(Keyed {
             key,
             ssrc,
