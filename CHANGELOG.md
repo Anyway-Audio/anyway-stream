@@ -21,14 +21,16 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   carrying it has got to (allowing for the time since that leg's newest
   packet), and none may take it to another SSRC or a restart unless
   another leg agrees or has been silent for 50 ms; until then its packets
-  are held back. Copies with other bytes: by default the primary's win
-  and the other leg is held down until 50 copies in a row agree; an
+  are held back. A leg whose true copies come more than the bound late
+  is out of the class and never holds back the other. Copies with other
+  bytes: by default the primary's win and the other leg is held down
+  until 50 copies in a row agree; an
   option stops handing anything on from the first such copy until reset.
   With two legs and nothing authenticated a lying primary can still
   substitute audio; the module documents what is and is not guaranteed.
   A sender restart starts the merge afresh, so no packet is handed on
   twice. It counts each per leg. Memory
-  is fixed when it is made (37 KiB for two legs at Class A, 205 KiB at
+  is fixed when it is made (46 KiB for two legs at Class A, 270 KiB at
   Class C with 125 µs packets) and it allocates nothing per packet. Tested
   by unit tests only, with no network.
 - `paradiso`: the PTP follower counts a foreign master's Announces by
