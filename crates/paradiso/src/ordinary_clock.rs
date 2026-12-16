@@ -294,6 +294,15 @@ pub enum PtpEvent {
     /// step: whatever was timed from the old map must be timed again.
     /// [`ClockStatus::resumes`] counts these events.
     Resumed { slept_ns: i64 },
+    /// While serving, Syncs whose send took over [`LATE_SEND_NS`]: `count`
+    /// of them since this event was last sent, the slowest send taking
+    /// `slowest_send_ns`. Each still got its Follow_Up, with the departure
+    /// taken as the middle of its send, which may be off by up to half of
+    /// it; followers fold such a time into theirs. Sent at the first such
+    /// Sync, then at most once every 10 s while they go on (the
+    /// count gathers the ones between); [`ClockStatus::late_sync_stamps`]
+    /// counts every one.
+    LateSyncStamps { count: u64, slowest_send_ns: i64 },
 }
 
 /// An event, when it happened, and its number.
@@ -584,6 +593,23 @@ pub struct Transmit {
 /// [`ClockStatus::lesser_heard`].
 const LESSER_HEARD_NS: i64 = 6_000_000_000;
 
+/// A send call that takes longer than this leaves a Sync's departure
+/// uncertain by more than 100 µs: 200 µs. Such a Sync still gets its
+/// Follow_Up (IEEE 1588-2019 7.3.8.3: a Sync flagged two-step is followed
+/// by one), stamped with the middle of the call, and is counted
+/// ([`ClockStatus::late_sync_stamps`], [`PtpEvent::LateSyncStamps`]).
+///
+/// Why 200 µs: the departure is taken as the midpoint of the call, so a
+/// call of T can be off by up to T/2. On one Linux machine the call took 2
+/// to 3 µs (median), at worst 69 µs over 3000 calls; a stall past 200 µs
+/// is the thread being preempted or the system under load, and it can put
+/// up to half of itself into a follower's time, against the 1 to 2 ms link
+/// offsets AES67 receivers use.
+pub const LATE_SEND_NS: i64 = 200_000;
+
+/// The least time between two [`PtpEvent::LateSyncStamps`].
+const LATE_SYNC_EVENT_INTERVAL_NS: i64 = 10_000_000_000;
+
 /// A snapshot of a clock for display and for hosts; more fields may come.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
@@ -605,27 +631,20 @@ pub struct ClockStatus {
     pub generation: u64,
     /// Why this clock will not become master, or not yet, if so.
     pub not_serving: Option<NotServing>,
-    /// Syncs sent with no Follow_Up, because the send took too long for
-    /// its departure to be known (see `PtpService`). Counted by
-    /// `PtpService`; 0 from an [`OrdinaryClock`] itself. A serving host
-    /// should watch it: while it climbs, followers get fewer Syncs from
-    /// this clock. After three in a row withheld, the next is stamped if
-    /// its send took at most 1 ms (at most 500 µs off), so followers still
-    /// measure one Sync in four and do not say [`PtpEvent::NoSync`] of it;
-    /// a slower send is never stamped.
+    /// Always 0. Up to 0.1.0-beta.1 a `PtpService` sent no Follow_Up for
+    /// a Sync whose send was slow, and counted those here; every two-step
+    /// Sync now gets its Follow_Up, and slow sends are counted in
+    /// [`ClockStatus::late_sync_stamps`].
     pub follow_ups_withheld: u64,
-    /// Of [`ClockStatus::follow_ups_withheld`], those withheld after three
-    /// in a row already were (their send took over 1 ms): each one is one
-    /// more interval in which followers measure no Sync from this clock.
-    /// If every send takes over 1 ms, no Follow_Up is stamped at all:
-    /// after 8 intervals (at least 2 s) followers report no Sync
-    /// ([`PtpEvent::NoSync`]) and, where another qualified master is known,
-    /// leave this clock and bar it. The margin of 4 intervals holds only
-    /// while the fourth send takes 1 ms or less. Standard two-step
-    /// followers drop a Sync without its Follow_Up; what Dante devices do
-    /// with one is not verified.
-    /// Counted by `PtpService`; 0 from an [`OrdinaryClock`] itself.
+    /// Always 0, as [`ClockStatus::follow_ups_withheld`].
     pub follow_ups_withheld_beyond_run: u64,
+    /// Syncs this clock sent while serving whose send took over
+    /// [`LATE_SEND_NS`], as reported to [`OrdinaryClock::sent_between`]:
+    /// each got its Follow_Up all the same, with a departure that may be
+    /// off by up to half its send. A serving host should watch it (and
+    /// [`PtpEvent::LateSyncStamps`]): while it climbs, followers are given
+    /// times less exact than this clock's usual. Starts at 0.
+    pub late_sync_stamps: u64,
     /// Sleeps of the machine this clock was told of
     /// ([`PtpEvent::Resumed`]); starts at 0. From `PtpService::status`
     /// instead: the count of the process's record of sleeps
@@ -732,6 +751,13 @@ pub struct OrdinaryClock {
     next_sync: i64,
     announce_sequence: u16,
     sync_sequence: u16,
+    /// See [`ClockStatus::late_sync_stamps`].
+    late_sync_stamps: u64,
+    /// Late stamps not yet in a [`PtpEvent::LateSyncStamps`], and the
+    /// slowest of their sends.
+    late_unsaid: (u64, i64),
+    /// When the last [`PtpEvent::LateSyncStamps`] was sent.
+    late_said_at: Option<i64>,
 }
 
 /// Where this clock's Announce numbers start: from its seed time, so that
@@ -816,6 +842,9 @@ impl OrdinaryClock {
             next_sync: 0,
             announce_sequence: first_sequence(&own_time, config.sequence_seed),
             sync_sequence: 0,
+            late_sync_stamps: 0,
+            late_unsaid: (0, 0),
+            late_said_at: None,
         }
     }
 
@@ -1300,6 +1329,38 @@ impl OrdinaryClock {
         out
     }
 
+    /// Reports a message's send, by the local times just before and just
+    /// after the call that sent it, and returns anything that must follow
+    /// it: as [`OrdinaryClock::sent`], with the departure taken as the
+    /// middle of the two. A Sync's Follow_Up is returned however long the
+    /// send took; one that took over [`LATE_SEND_NS`] is counted
+    /// ([`ClockStatus::late_sync_stamps`]) and said
+    /// ([`PtpEvent::LateSyncStamps`]). This is what `PtpService` calls.
+    pub fn sent_between(&mut self, what: Sent, before_ns: i64, after_ns: i64) -> Vec<Transmit> {
+        let took_ns = after_ns.saturating_sub(before_ns);
+        let out = self.sent(what, before_ns.saturating_add(took_ns / 2));
+        if let (Sent::Sync(_), false, true) = (what, out.is_empty(), took_ns > LATE_SEND_NS) {
+            self.late_sync_stamps += 1;
+            let (count, slowest) = self.late_unsaid;
+            self.late_unsaid = (count + 1, slowest.max(took_ns));
+            let due = self
+                .late_said_at
+                .is_none_or(|at| after_ns.saturating_sub(at) >= LATE_SYNC_EVENT_INTERVAL_NS);
+            if due {
+                let (count, slowest_send_ns) = std::mem::take(&mut self.late_unsaid);
+                self.late_said_at = Some(after_ns);
+                self.push(
+                    after_ns,
+                    PtpEvent::LateSyncStamps {
+                        count,
+                        slowest_send_ns,
+                    },
+                );
+            }
+        }
+        out
+    }
+
     /// Reports when a message left. Returns anything that must follow it.
     pub fn sent(&mut self, what: Sent, tx_local_ns: i64) -> Vec<Transmit> {
         match what {
@@ -1352,6 +1413,7 @@ impl OrdinaryClock {
             generation: self.generation,
             follow_ups_withheld: 0,
             follow_ups_withheld_beyond_run: 0,
+            late_sync_stamps: self.late_sync_stamps,
             resumes: self.resumes,
             stale_discarded: 0,
             no_sync: self.no_sync,
@@ -3621,6 +3683,129 @@ mod tests {
                 network.clocks[1].status().follower.grandmaster,
                 Some(identity(3).clock)
             );
+        }
+    }
+
+    /// A Sync whose send was slow: its Follow_Up still goes, counted.
+    mod slow_sends {
+        use super::*;
+
+        const S: i64 = 1_000_000_000;
+
+        /// A clock serving its own time, 1000 s at local time 0, and the
+        /// number of the Sync it sends at `LISTEN_NS`.
+        fn serving() -> (OrdinaryClock, u16) {
+            let mut clock =
+                OrdinaryClock::new(config(1, true, 128), ClockModel::fixed(0, 1_000 * S));
+            assert!(clock.poll(0).is_empty());
+            let due = clock.poll(LISTEN_NS);
+            let Some(Sent::Sync(sequence)) = due[1].report else {
+                panic!("expected a Sync to report")
+            };
+            (clock, sequence)
+        }
+
+        /// The Follow_Up's number and time, from what `sent_between` gave.
+        fn follow_up(out: &[Transmit]) -> (u16, i64) {
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].port, Port::General);
+            let (header, message) = ptp::parse(&out[0].bytes).unwrap();
+            let Message::FollowUp { precise_origin_ns } = message else {
+                panic!("expected a Follow_Up, got {message:?}")
+            };
+            (header.sequence_id, precise_origin_ns)
+        }
+
+        fn late_events(clock: &OrdinaryClock) -> Vec<PtpEvent> {
+            clock
+                .events(&mut 0)
+                .into_iter()
+                .map(|timed| timed.event)
+                .filter(|event| matches!(event, PtpEvent::LateSyncStamps { .. }))
+                .collect()
+        }
+
+        #[test]
+        fn a_slow_sync_send_still_gets_its_follow_up_with_the_software_time() {
+            let (mut clock, sequence) = serving();
+            // Sent 5 ms slowly: the departure is taken as the middle of
+            // the send, as for any other.
+            let before = LISTEN_NS + 1_000;
+            let out = clock.sent_between(Sent::Sync(sequence), before, before + 5_000_000);
+            assert_eq!(follow_up(&out), (sequence, 1_000 * S + before + 2_500_000));
+            let status = clock.status();
+            assert_eq!(status.late_sync_stamps, 1);
+            assert_eq!(status.follow_ups_withheld, 0);
+            assert_eq!(
+                late_events(&clock),
+                [PtpEvent::LateSyncStamps {
+                    count: 1,
+                    slowest_send_ns: 5_000_000
+                }]
+            );
+        }
+
+        #[test]
+        fn a_send_within_the_bound_is_not_counted() {
+            let (mut clock, sequence) = serving();
+            let before = LISTEN_NS;
+            let out = clock.sent_between(Sent::Sync(sequence), before, before + LATE_SEND_NS);
+            assert_eq!(
+                follow_up(&out),
+                (sequence, 1_000 * S + before + LATE_SEND_NS / 2)
+            );
+            assert_eq!(clock.status().late_sync_stamps, 0);
+            assert!(late_events(&clock).is_empty());
+        }
+
+        #[test]
+        fn every_slow_send_is_counted_and_said_at_most_every_ten_seconds() {
+            let (mut clock, mut sequence) = serving();
+            let mut now = LISTEN_NS;
+            let slow = |clock: &mut OrdinaryClock, now: i64, sequence: u16, took: i64| {
+                let out = clock.sent_between(Sent::Sync(sequence), now, now + took);
+                assert_eq!(follow_up(&out).0, sequence);
+            };
+            slow(&mut clock, now, sequence, 300_000);
+            // Ten more in the next 10 s (less a tick): counted, not said.
+            for took in [
+                400_000, 2_000_000, 300_000, 300_000, 300_000, 300_000, 300_000, 300_000, 300_000,
+                300_000,
+            ] {
+                now += SYNC_INTERVAL_NS;
+                let due = clock.poll(now);
+                if let Some(Sent::Sync(next)) = due.iter().find_map(|t| t.report) {
+                    sequence = next;
+                }
+                slow(&mut clock, now, sequence, took);
+            }
+            assert_eq!(clock.status().late_sync_stamps, 11);
+            assert_eq!(late_events(&clock).len(), 1);
+            // The next, 11 s after the first said: it and the ten before
+            // it, and the slowest of them.
+            now = LISTEN_NS + 11 * S;
+            let due = clock.poll(now);
+            if let Some(Sent::Sync(next)) = due.iter().find_map(|t| t.report) {
+                sequence = next;
+            }
+            slow(&mut clock, now, sequence, 250_000);
+            assert_eq!(clock.status().late_sync_stamps, 12);
+            assert_eq!(
+                late_events(&clock)[1],
+                PtpEvent::LateSyncStamps {
+                    count: 11,
+                    slowest_send_ns: 2_000_000
+                }
+            );
+        }
+
+        #[test]
+        fn a_slow_delay_req_send_is_reported_and_not_counted() {
+            let mut clock = OrdinaryClock::new(config(2, false, 128), ClockModel::fixed(0, 0));
+            assert!(clock
+                .sent_between(Sent::DelayReq(1), S, S + 5_000_000)
+                .is_empty());
+            assert_eq!(clock.status().late_sync_stamps, 0);
         }
     }
 

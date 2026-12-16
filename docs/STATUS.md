@@ -637,9 +637,9 @@ research behind the route is not in the repository.
   and both followers lock again within a second, with no step), not on
   a wire. The numbers are the owner's to confirm. Before, such a master
   was kept with the follower locked on its old fit for as long as it
-  announced. A serving clock withholding Follow_Ups under load (see "PTP
-  serving under load") withholds at most three in a row, so its
-  followers do not take it for one that sends no Sync.
+  announced. A serving clock under load (see "PTP serving under load")
+  sends every Follow_Up, so its followers do not take it for one that
+  sends no Sync.
 - PTP serve-when-alone, following: for a follow-only user it is as in
   0.1.0-alpha.4, pinned by tests against alpha.4's measured figures (a
   master dropped 6 s after its last Announce at 1 s, 8 s at 2 s, 16 s at
@@ -747,18 +747,18 @@ research behind the route is not in the repository.
   `link_kind_of_every_interface`: the iPhone tether itself with this
   rule, an Android tether, a Thunderbolt Bridge, a Thunderbolt Ethernet
   port, Internet Sharing.
-- PTP serving under load: a Sync whose send takes over 200 µs gets no
-  Follow_Up (`ClockStatus::follow_ups_withheld` counts them). After
-  three in a row the next is stamped if its send took at most 1 ms (at
-  most 500 µs off; a quarter of the fit's points so off move it 125 µs
-  at most), never if slower (`follow_ups_withheld_beyond_run` counts
-  those; `ptp-handover`, merged in #32). So followers measure at least one Sync
-  in four (margin 4 intervals before their time-out of 8) while sends
-  take up to 1 ms, and say `NoSync` only when sends take over 1 ms for 8
-  Syncs in a row: then the server cannot give its time. Not measured
-  under real load. A host should watch both counters. A slow
-  Delay_Req send is still reported, so up to half of its stall enters
-  the delay measurement.
+- PTP serving under load: every two-step Sync gets its Follow_Up
+  (IEEE 1588-2019 7.3.8.3), stamped with the middle of its send call. A
+  send over 200 µs (`ordinary_clock::LATE_SEND_NS`) can put up to half of
+  itself into a follower's time; each is counted
+  (`ClockStatus::late_sync_stamps`, shown on the `paradiso` status line
+  as `serving; N slow Sync sends`) and said in a
+  `PtpEvent::LateSyncStamps` at most every 10 s. Before, such a Sync got
+  no Follow_Up (up to three in a row, then one stamped if its send took
+  up to 1 ms), which left standard followers with a Sync they discard and
+  contradicted the two-step flag already sent. Not measured under real
+  load. A slow Delay_Req send is still reported, so up to half of its
+  stall enters the delay measurement.
 - `net::link_kind` limits on Linux: a bridge holding a real card and a
   VM's tap reads `Unknown`, so a host that refuses links that are not
   wired (Cielo's sends) refuses there; a virtual card inside a VM

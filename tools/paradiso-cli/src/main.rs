@@ -624,6 +624,9 @@ fn why_not_serving(why: NotServing, link: LinkKind) -> &'static str {
 /// serve, and why.
 fn ptp_serve_line(status: &ClockStatus, link: LinkKind) -> String {
     let serving = match (status.serving(), status.role, status.not_serving) {
+        (true, ..) if status.late_sync_stamps > 0 => {
+            format!("serving; {} slow Sync sends", status.late_sync_stamps)
+        }
         (true, ..) => "serving".to_string(),
         (_, Role::Follower, None) => "following; serves if the master goes".to_string(),
         (_, Role::Follower, Some(why)) => {
@@ -1235,6 +1238,15 @@ impl PtpNarration {
                 self.serving = false;
                 format!("PTP: not serving: {}", why_not_serving(why, link))
             }
+            PtpEvent::LateSyncStamps {
+                count,
+                slowest_send_ns,
+            } => format!(
+                "PTP: {count} Sync{} sent slowly (up to {}); their Follow_Ups went, their \
+                 times less exact",
+                if count == 1 { "" } else { "s" },
+                time_words(slowest_send_ns.unsigned_abs())
+            ),
             PtpEvent::Resumed { slept_ns } => {
                 let then = if self.serving {
                     "stopped serving, listening again"
@@ -2309,6 +2321,38 @@ fn send_failed_entirely(sent: u64, failed: u64) -> bool {
 mod tests {
     use super::*;
     use paradiso::ptp_service::Serve;
+
+    #[test]
+    fn slow_sync_sends_are_said() {
+        use paradiso::ordinary_clock::{ClockConfig, OrdinaryClock};
+        use paradiso::proto::ptp::PortIdentity;
+        let own = PortIdentity {
+            clock: ClockIdentity([2, 0, 0, 0xff, 0xfe, 0, 0, 1]),
+            port: 1,
+        };
+        let clock = OrdinaryClock::new(
+            ClockConfig::last_resort(0, own, false),
+            paradiso::clock::ClockModel::fixed(0, 0),
+        );
+        let mut status = clock.status();
+        status.role = Role::Master;
+        assert!(ptp_serve_line(&status, LinkKind::Wired).ends_with("(serving)"));
+        status.late_sync_stamps = 3;
+        let line = ptp_serve_line(&status, LinkKind::Wired);
+        assert!(line.ends_with("(serving; 3 slow Sync sends)"), "{line}");
+        let event = PtpEvent::LateSyncStamps {
+            count: 2,
+            slowest_send_ns: 1_500_000,
+        };
+        assert_eq!(
+            PtpNarration::default().event(&event, LinkKind::Wired),
+            Some(
+                "PTP: 2 Syncs sent slowly (up to 1.500 ms); their Follow_Ups went, \
+                 their times less exact"
+                    .to_string()
+            )
+        );
+    }
 
     #[test]
     fn a_listening_clock_says_what_lesser_clock_it_hears() {
