@@ -842,6 +842,96 @@ impl Foreign {
     }
 }
 
+/// How old the reference of [`Sums`] may grow before the sums are made
+/// afresh: four windows.
+const SUMS_REBASE_NS: i64 = 4 * WINDOW_NS;
+
+/// Running sums over the samples held, exact (integers), so that adding or
+/// dropping one costs the same whatever the window holds: each sample is
+/// taken as (x − x_ref, y − y_ref) from a reference set by the first
+/// sample after the sums were last empty.
+#[derive(Clone, Copy, Debug, Default)]
+struct Sums {
+    reference: Option<(i64, i64)>,
+    n: i128,
+    sx: i128,
+    sy: i128,
+    sxx: i128,
+    sxy: i128,
+    syy: i128,
+}
+
+impl Sums {
+    fn offsets(&mut self, (x, y): (i64, i64)) -> (i128, i128) {
+        let (xr, yr) = *self.reference.get_or_insert((x, y));
+        (
+            i128::from(x) - i128::from(xr),
+            i128::from(y) - i128::from(yr),
+        )
+    }
+
+    fn add(&mut self, sample: (i64, i64)) {
+        let (x, y) = self.offsets(sample);
+        self.n += 1;
+        self.sx += x;
+        self.sy += y;
+        self.sxx += x * x;
+        self.sxy += x * y;
+        self.syy += y * y;
+    }
+
+    fn remove(&mut self, sample: (i64, i64)) {
+        let (x, y) = self.offsets(sample);
+        self.n -= 1;
+        self.sx -= x;
+        self.sy -= y;
+        self.sxx -= x * x;
+        self.sxy -= x * y;
+        self.syy -= y * y;
+        if self.n == 0 {
+            *self = Sums::default();
+        }
+    }
+
+    fn of<'a>(samples: impl Iterator<Item = &'a (i64, i64)>) -> Sums {
+        let mut sums = Sums::default();
+        for &sample in samples {
+            sums.add(sample);
+        }
+        sums
+    }
+
+    /// The line through the points summed, as (slope, value at local time
+    /// `at` less `base`), and the RMS of the points about it. The slope is
+    /// 0 unless `with_drift`, and held to [`DRIFT_LIMIT`]. Values are near
+    /// 1.8e18 ns, beyond what an f64 holds to the nanosecond, so they are
+    /// given from `base`.
+    fn line(&self, with_drift: bool, at: i64, base: i64) -> (f64, f64, f64) {
+        let (xr, yr) = self.reference.unwrap_or((at, 0));
+        let n = self.n.max(1);
+        // Centred sums times n, exact: n·Σ(x−x̄)² and so on.
+        let cxx = n * self.sxx - self.sx * self.sx;
+        let cxy = n * self.sxy - self.sx * self.sy;
+        let cyy = n * self.syy - self.sy * self.sy;
+        let slope = if with_drift && cxx > 0 {
+            (cxy as f64 / cxx as f64).clamp(-DRIFT_LIMIT, DRIFT_LIMIT)
+        } else {
+            0.0
+        };
+        let (nf, mean_x, mean_y) = (
+            n as f64,
+            self.sx as f64 / n as f64,
+            self.sy as f64 / n as f64,
+        );
+        // Σ(y − ȳ − s(x − x̄))² = Cyy − 2s·Cxy + s²·Cxx, all over n.
+        let residual = (cyy as f64 - 2.0 * slope * cxy as f64 + slope * slope * cxx as f64) / nf;
+        let rms = (residual.max(0.0) / nf).sqrt();
+        let x_at = (i128::from(at) - i128::from(xr)) as f64;
+        let value = (i128::from(yr) - i128::from(base)) as f64 + mean_y + slope * (x_at - mean_x);
+        (slope, value, rms)
+    }
+}
+
 /// A least-squares line through (arrival time, origin time − arrival time).
 #[derive(Clone, Copy)]
 struct Fit {
@@ -894,6 +984,8 @@ pub struct Follower {
     /// (arrival, origin − arrival) for each Sync. Not corrected for path
     /// delay, so the fit through them reads low by exactly that delay.
     samples: VecDeque<(i64, i64)>,
+    /// Running sums over `samples`, kept with them.
+    sums: Sums,
     fit: Option<Fit>,
     step_strikes: u32,
     delays: DelayFilter,
@@ -963,6 +1055,7 @@ impl Follower {
             pending_sync: None,
             early_follow_ups: VecDeque::new(),
             samples: VecDeque::new(),
+            sums: Sums::default(),
             fit: None,
             step_strikes: 0,
             delays: DelayFilter::default(),
@@ -1462,6 +1555,7 @@ impl Follower {
         self.early_follow_ups.clear();
         self.pending_delay = None;
         self.samples.clear();
+        self.sums = Sums::default();
         self.fit = None;
         self.step_strikes = 0;
         self.delays.clear();
@@ -1633,6 +1727,7 @@ impl Follower {
             index += 1;
             keep
         });
+        self.sums = Sums::of(self.samples.iter());
         self.fit = Some(self.compute_fit());
         if fresh {
             self.delays.clear();
@@ -1694,69 +1789,61 @@ impl Follower {
         }
         self.sync_count += 1;
         self.samples.push_back((rx_ns, y));
+        self.sums.add((rx_ns, y));
+        // Summed from a reference over a minute old: summed afresh from
+        // the oldest held (a pass every minute), so the sums stay small.
+        if self
+            .sums
+            .reference
+            .is_some_and(|(xr, _)| rx_ns.saturating_sub(xr) > SUMS_REBASE_NS)
+        {
+            self.sums = Sums::of(self.samples.iter());
+        }
         while self.samples.len() > MAX_SAMPLES
             || self
                 .samples
                 .front()
                 .is_some_and(|&(x, _)| rx_ns - x > WINDOW_NS)
         {
-            self.samples.pop_front();
+            if let Some(old) = self.samples.pop_front() {
+                self.sums.remove(old);
+            }
         }
         self.fit = Some(self.compute_fit());
         self.judge_agreement(rx_ns);
     }
 
+    /// The least-squares line through the samples held, then again
+    /// without those more than twice the scatter from it (a packet delayed
+    /// in a switch or in this machine's network stack lands far from the
+    /// line). The first line comes from the running sums, at no cost that
+    /// grows with the window; only the second reads the samples, once.
     fn compute_fit(&self) -> Fit {
-        let &(x0, y_base) = self.samples.back().expect("at least one sample");
-        let points: Vec<(f64, f64)> = self
-            .samples
-            .iter()
-            .map(|&(x, y)| ((x - x0) as f64, y.saturating_sub(y_base) as f64))
-            .collect();
+        let &(x0, y_last) = self.samples.back().expect("at least one sample");
         let span_ns = x0 - self.samples.front().map_or(x0, |&(x, _)| x);
-        let with_drift = points.len() >= 4 && span_ns >= DRIFT_MIN_SPAN_NS;
+        let with_drift = self.samples.len() >= 4 && span_ns >= DRIFT_MIN_SPAN_NS;
 
-        let line = |points: &[(f64, f64)]| -> (f64, f64) {
-            let n = points.len() as f64;
-            let mean_x = points.iter().map(|p| p.0).sum::<f64>() / n;
-            let mean_y = points.iter().map(|p| p.1).sum::<f64>() / n;
-            let sxx: f64 = points.iter().map(|p| (p.0 - mean_x).powi(2)).sum();
-            let sxy: f64 = points.iter().map(|p| (p.0 - mean_x) * (p.1 - mean_y)).sum();
-            let slope = if with_drift && sxx > 0.0 {
-                (sxy / sxx).clamp(-DRIFT_LIMIT, DRIFT_LIMIT)
-            } else {
-                0.0
-            };
-            (slope, mean_y - slope * mean_x)
-        };
-        let rms = |points: &[(f64, f64)], (slope, intercept): (f64, f64)| -> f64 {
-            let sum: f64 = points
-                .iter()
-                .map(|p| (p.1 - (intercept + slope * p.0)).powi(2))
-                .sum();
-            (sum / points.len() as f64).sqrt()
-        };
-
-        let mut fitted = line(&points);
-        let mut scatter = rms(&points, fitted);
-        // Fit again without the stragglers: a packet delayed in a switch or
-        // in this machine's network stack lands far from the line.
+        let (mut slope, mut value, mut scatter) = self.sums.line(with_drift, x0, y_last);
         if scatter > 0.0 {
-            let (slope, intercept) = fitted;
-            let kept: Vec<(f64, f64)> = points
-                .iter()
-                .copied()
-                .filter(|p| (p.1 - (intercept + slope * p.0)).abs() <= 2.0 * scatter)
-                .collect();
-            if kept.len() >= 4 && kept.len() < points.len() {
-                fitted = line(&kept);
-                scatter = rms(&kept, fitted);
+            // One pass: the points within twice the scatter, summed.
+            let mut kept = Sums {
+                reference: self.sums.reference,
+                ..Sums::default()
+            };
+            for &(x, y) in &self.samples {
+                let off = y.saturating_sub(y_last) as f64 - value - slope * (x - x0) as f64;
+                if off.abs() <= 2.0 * scatter {
+                    kept.add((x, y));
+                }
+            }
+            if kept.n >= 4 && (kept.n as usize) < self.samples.len() {
+                (slope, value, scatter) = kept.line(with_drift, x0, y_last);
             }
         }
         Fit {
             x0,
-            y0: y_base.saturating_add(fitted.1.round() as i64),
-            drift: fitted.0,
+            y0: y_last.saturating_add(value.round() as i64),
+            drift: slope,
             rms_ns: scatter,
         }
     }
@@ -5137,6 +5224,58 @@ pub(crate) mod tests {
                 (0, 4, false)
             );
             assert!(a.allows_domain(255));
+        }
+    }
+
+    /// The work each accepted Sync costs on the receiving thread, with the
+    /// fit's window full (2048 Syncs, 16 s at 128 a second).
+    mod work_per_sync {
+        use super::*;
+
+        /// Mean time per Sync handled (and the fit refitted), in ns, over
+        /// `count` Syncs once the window is full.
+        fn mean_ns(count: u32) -> f64 {
+            let mut network = Network::new(port(1));
+            network.log_sync = -7;
+            network.jitter_ns = 20_000;
+            let mut follower = Follower::new(0, port(99));
+            let now = network.run(&mut follower, 0, 17);
+            assert_eq!(follower.samples.len(), MAX_SAMPLES);
+            let step = 1_000_000_000 >> 7;
+            let started = std::time::Instant::now();
+            let mut at = now;
+            for _ in 0..count {
+                network.tick(&mut follower, at);
+                at += step;
+            }
+            started.elapsed().as_nanos() as f64 / f64::from(count)
+        }
+
+        #[test]
+        fn a_sync_with_the_window_full_costs_a_bounded_time() {
+            let mean = mean_ns(512);
+            println!("measured: {mean:.0} ns per Sync with 2048 samples held");
+            // Generous for an unoptimised build on a loaded machine; the
+            // figure printed is what to compare.
+            assert!(mean < 2_000_000.0, "{mean:.0} ns per Sync");
+        }
+
+        #[test]
+        fn the_running_sums_agree_with_sums_made_afresh() {
+            let mut network = Network::new(port(1));
+            network.log_sync = -7;
+            network.jitter_ns = 50_000;
+            let mut follower = Follower::new(0, port(99));
+            // Past several rebases of the reference.
+            network.run(&mut follower, 0, 300);
+            let fresh = Sums::of(follower.samples.iter());
+            let held = follower.sums;
+            let at = follower.samples.back().unwrap().0;
+            let base = follower.samples.back().unwrap().1;
+            let (a, b) = (held.line(true, at, base), fresh.line(true, at, base));
+            assert!((a.0 - b.0).abs() < 1e-12, "{a:?} {b:?}");
+            assert!((a.1 - b.1).abs() < 1.0, "{a:?} {b:?}");
+            assert_eq!(held.n, follower.samples.len() as i128);
         }
     }
 }
