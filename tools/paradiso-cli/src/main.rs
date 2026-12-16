@@ -1912,13 +1912,6 @@ fn send_format(
 ) -> std::result::Result<SendFormat, String> {
     let encoding =
         Encoding::from_name(encoding).ok_or(format!("{encoding:?} is not L16 or L24"))?;
-    if !tone_only && (rate != send_session::SAMPLE_RATE || packet_time_us != 1000) {
-        return Err(format!(
-            "a sound card input or --card is sent at {} Hz in 1 ms packets only; \
-             {rate} Hz at {packet_time_us} µs is sent as a tone",
-            send_session::SAMPLE_RATE
-        ));
-    }
     if !send_session::SEND_RATES.contains(&rate) {
         return Err(format!(
             "--rate {rate}: the rates sent are 44100, 48000, 88200, 96000, 176400 and 192000"
@@ -1927,6 +1920,13 @@ fn send_format(
     let frames = send_session::frames_for_packet_time(rate, packet_time_us).ok_or(format!(
         "--packet-time {packet_time_us}: the packet times sent are 125, 250, 333, 1000 and 4000 µs"
     ))?;
+    if !tone_only && (rate != send_session::SAMPLE_RATE || packet_time_us != 1000) {
+        return Err(format!(
+            "a sound card input or --card is sent at {} Hz in 1 ms packets only; \
+             {rate} Hz at {packet_time_us} µs can be sent as a tone only",
+            send_session::SAMPLE_RATE
+        ));
+    }
     send_session::check_format(rate, encoding, channels, frames).map_err(|e| e.to_string())?;
     Ok(SendFormat {
         rate,
@@ -3084,6 +3084,9 @@ mod tests {
         let refused = send_format(96_000, "L24", 1000, 2, false).unwrap_err();
         assert!(refused.contains("1 ms packets only"), "{refused}");
         assert!(send_format(48_000, "L24", 125, 2, false).is_err());
+        // A rate never sent is said to be so, card or not.
+        let refused = send_format(32_000, "L24", 1000, 2, false).unwrap_err();
+        assert!(refused.contains("--rate 32000"), "{refused}");
         // The flags parse, and their defaults are the old stream's.
         let cli = Cli::try_parse_from([
             "paradiso",

@@ -85,7 +85,8 @@ pub fn frames_for_packet_time(sample_rate: u32, packet_time_us: u32) -> Option<u
 /// to 32 channels in 125 µs packets); and no more than
 /// [`MAX_PAYLOAD_BYTES`] of audio in a packet. A 48 kHz L24 1 ms stream
 /// of 0 or more than 8 channels is refused as [`check_channels`] refuses
-/// it.
+/// it ([`SendError::Channels`]); more than 8 at another 1 ms or longer
+/// format is a [`SendError::Format`] that says shorter packets allow more.
 pub fn check_format(
     sample_rate: u32,
     encoding: Encoding,
@@ -109,7 +110,17 @@ pub fn check_format(
         )));
     }
     if channels > 8 && frames_per_packet >= one_ms {
-        return Err(SendError::Channels);
+        // 48 kHz L24 1 ms keeps the refusal it always had, word for word.
+        if (sample_rate, encoding, frames_per_packet)
+            == (SAMPLE_RATE, Encoding::L24, FRAMES_PER_PACKET)
+        {
+            return Err(SendError::Channels);
+        }
+        return Err(SendError::Format(format!(
+            "{channels} channels in packets of {frames_per_packet} frames at {sample_rate} Hz: \
+             more than 8 channels are sent only in packets shorter than 1 ms ({one_ms} frames), \
+             as ST 2110-30 levels C and CX send them; 1 to 8 at this packet time"
+        )));
     }
     let bytes = frames_per_packet as usize * channels as usize * encoding.bytes_per_sample();
     if bytes > MAX_PAYLOAD_BYTES {
