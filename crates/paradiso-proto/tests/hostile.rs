@@ -327,6 +327,82 @@ fn sdp_groups_never_panic_and_hold_no_more_than_their_length() {
     });
 }
 
+const SECURE_TEXT: &str = "v=0\r\n\
+    o=- 7 9 IN IP4 192.0.2.10\r\n\
+    s=Studio A\r\n\
+    c=IN IP4 239.69.1.2/32\r\n\
+    t=0 0\r\n\
+    m=audio 5004 RTP/SAVP 97\r\n\
+    a=rtpmap:97 L24/48000/2\r\n\
+    a=ptime:1\r\n\
+    a=key-mgmt:mikey AQAFgBEiM0QBAA==\r\n\
+    a=x-paradiso-sdp-auth:QUJD\r\n";
+
+/// Reads what the description says of its protected streams, checking
+/// that each maps back to a section and its key lines are slices of it.
+fn read_protected(sdp: &Sdp) {
+    let lines = sdp.attributes.len() + sdp.media.iter().map(|m| m.attributes.len()).sum::<usize>();
+    for stream in sdp.protected_streams().iter().chain(&sdp.streams()) {
+        assert!(sdp.media_of(stream).is_some());
+        assert!(sdp.protocol_of(stream).is_some());
+        let keys = sdp.key_mgmt(stream);
+        assert!(keys.len() <= lines);
+        for (id, data) in keys {
+            assert!(!id.is_empty() && !data.is_empty());
+        }
+        let _ = sdp.attribute_of(stream, sdp::SDP_AUTH_ATTRIBUTE);
+        // Written back, with the key line if it is one the writer takes.
+        let mut out = String::new();
+        let _ = stream.write_sdp_secure(&mut out, "QUJD", "QUJD");
+    }
+}
+
+#[test]
+fn sdp_protected_readers_never_panic_and_hold_no_more_than_their_length() {
+    assert_eq!(
+        Sdp::parse(SECURE_TEXT).unwrap().protected_streams().len(),
+        1
+    );
+    hammer("SDP SAVP", SECURE_TEXT.as_bytes(), 0x5eed_0023, |bytes| {
+        if let Ok(sdp) = Sdp::parse(&String::from_utf8_lossy(bytes)) {
+            read_protected(&sdp);
+        }
+    });
+}
+
+#[test]
+fn sdp_oversized_and_malformed_key_mgmt_lines() {
+    let with = |lines: &str| SECURE_TEXT.replace("a=key-mgmt:mikey AQAFgBEiM0QBAA==\r\n", lines);
+    // One line of a megabyte: read as it came, a slice of the text.
+    let huge = format!("a=key-mgmt:mikey {}\r\n", "A".repeat(1 << 20));
+    let text = with(&huge);
+    let peak = peak_of(|| {
+        let sdp = Sdp::parse(&text).unwrap();
+        let stream = &sdp.protected_streams()[0];
+        assert_eq!(sdp.key_mgmt(stream)[0].1.len(), 1 << 20);
+    });
+    assert!(peak <= allowed(text.len()), "held {peak}");
+    // Malformed lines: no protocol id, no data, odd spacing, a colon.
+    for lines in [
+        "a=key-mgmt\r\n",
+        "a=key-mgmt:\r\n",
+        "a=key-mgmt:mikey\r\n",
+        "a=key-mgmt: mikey\r\n",
+        "a=key-mgmt:mikey \r\n",
+        "a=key-mgmt:\u{0}\u{0} \u{0}\r\n",
+        "a=key-mgmt:mikey ::::\r\n",
+    ] {
+        let sdp = Sdp::parse(&with(lines)).unwrap();
+        assert!(sdp.streams().is_empty(), "{lines:?}");
+        read_protected(&sdp);
+    }
+    // Many lines: as many pairs as lines, no more.
+    let many = "a=key-mgmt:mikey QUJD\r\n".repeat(10_000);
+    let sdp = Sdp::parse(&with(&many)).unwrap();
+    let stream = &sdp.protected_streams()[0];
+    assert_eq!(sdp.key_mgmt(stream).len(), 10_000);
+}
+
 #[test]
 fn sdp_groups_over_their_bounds_are_left_out_holding_little() {
     let section =

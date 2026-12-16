@@ -988,5 +988,11 @@ fn index_of(roc: u32, v: u32, seq: u16) -> Option<u64> {
     (!wrapped).then(|| (u64::from(v) << 16) | u64::from(seq))
 }
 
+// Key management for it (Stage 2): not yet used by any session either.
+mod base64;
+pub(crate) mod keyfile;
+pub(crate) mod mikey;
+pub(crate) mod sdp_auth;
+
 #[cfg(test)]
 mod tests;

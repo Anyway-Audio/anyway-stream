@@ -27,6 +27,14 @@ aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "z
 aes = { version = "0.9", features = ["zeroize"], optional = true }
 zeroize = { version = "1.9", default-features = false, optional = true }
 getrandom = { version = "0.4", optional = true }
+# Key management for it (same feature): HMAC-SHA-1 for MIKEY's PRF and
+# MAC (RFC 3830 4.1.2, 4.2.4), and HKDF-SHA-256 with HMAC-SHA-256 for the
+# key that authenticates a description's format lines (RFC 5869).
+# RustCrypto, on the digest 0.11 / crypto-common 0.2 already in the tree.
+hmac = { version = "0.13", features = ["zeroize"], optional = true }
+sha1 = { version = "0.11", default-features = false, optional = true }
+sha2 = { version = "0.11", default-features = false, optional = true }
+hkdf = { version = "0.13", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -55,7 +63,16 @@ test-hooks = ["paradiso-dns/test-hooks"]
 # (src/srtp.rs), built and tested on its own. Nothing a user can reach
 # uses it yet; off by default, so the default build and its dependencies
 # are unchanged.
-srtp = ["dep:aes-gcm", "dep:aes", "dep:zeroize", "dep:getrandom"]
+srtp = [
+    "dep:aes-gcm",
+    "dep:aes",
+    "dep:zeroize",
+    "dep:getrandom",
+    "dep:hmac",
+    "dep:sha1",
+    "dep:sha2",
+    "dep:hkdf",
+]
 
 [[test]]
 name = "ptp_master"
