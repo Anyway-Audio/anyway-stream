@@ -40,14 +40,15 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   10 ms, by default; B, 50 ms, and C, 450 ms or 150 ms at 270 Mbit/s and
   over, as options) still repairs and is counted, its lag measured. A
   packet that continues the stream within the ring goes on at once,
-  whatever the other leg does. It does as a single-leg receiver given
-  the same packets would, but for residuals around a sender restart and
-  a stray during the other leg's absence that the module documents:
-  another SSRC, or a jump beyond the
-  ring, is followed only after 50 such packets in a row on one leg (a
-  lone stray is counted and ignored), and a restart under the same SSRC
-  at once; either only while no other leg delivers the stream (has
-  brought it within 8 packet times, and at least 10 ms). The first leg to
+  whatever the other leg does. In steady state it is never worse than a
+  single-leg receiver given the same packets: another SSRC, or a jump
+  beyond the ring, is followed only after 50 such packets in a row on one
+  leg (a lone stray is counted and ignored), and a restart under the same
+  SSRC at once; either only while no other leg delivers the stream (has
+  brought it within 8 packet times, and at least 10 ms). A sender restart
+  is outside the hitless guarantee: the merger settles on the new stream,
+  may lose its packets for at most the larger of the path difference and
+  that window, and never goes back to the old stream. The first leg to
   deliver opens the stream; the wiring stage is to filter each leg by
   the stream's description, since a leg on the wrong group whose packets
   come first is followed. The first copy of a
