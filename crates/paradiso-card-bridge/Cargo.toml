@@ -30,4 +30,4 @@ paradiso = { path = "../paradiso", version = "=0.1.0-beta.1" }
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-paradiso-card = { path = "../../macos-driver/card", version = "=0.1.0-alpha.4" }
+paradiso-card = { path = "../../macos-driver/card", version = "=0.1.0-alpha.5" }
