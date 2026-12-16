@@ -217,6 +217,17 @@ const STATED_LOG_DELAY_REQ: std::ops::RangeInclusive<i8> = -7..=5;
 /// held, so that a lost first response cannot hold the lock back.
 const DELAY_REQ_START_NS: i64 = 1_000_000_000;
 
+/// A change of grandmaster named by the master followed (the same port)
+/// is taken once named in this many Announces in a row, and at most once
+/// in [`GRANDMASTER_CHANGE_NS`]: each taken is a new description of every
+/// stream sent (a new session version, announced again), so a master that
+/// names another grandmaster at each Announce costs one such change in
+/// 10 s at most, not one an Announce. The first change after a quiet 10 s
+/// waits only for its second Announce. A change of master (another port)
+/// is bounded by qualification and the receipt time-out instead.
+const GRANDMASTER_NAMED: u32 = 2;
+const GRANDMASTER_CHANGE_NS: i64 = 10_000_000_000;
+
 /// The largest path delay taken from a Delay_Resp: 10 ms, the widest lock
 /// bound. One way across a LAN, through several switches and a busy
 /// host's software timestamps, is well under a millisecond to a few; a
@@ -817,6 +828,9 @@ struct Master {
     sync: SyncWatch,
     /// The mode, interval and rate its Syncs are held to.
     gate: SyncGate,
+    /// Another grandmaster its last Announces named, and how many in a
+    /// row, until it is taken ([`GRANDMASTER_CHANGE_NS`]).
+    named: Option<(ClockIdentity, u32)>,
 }
 
 /// What is known of a master's Syncs, for [`SYNC_RECEIPT_TIMEOUT`].
@@ -1149,6 +1163,8 @@ pub struct Follower {
     /// [`Follower::take_path_delay_change`] reads it.
     delay_reference: Option<i64>,
     delay_change: Option<(i64, i64)>,
+    /// When the master followed last had its grandmaster change taken.
+    grandmaster_taken_at: Option<i64>,
 }
 
 impl Follower {
@@ -1204,6 +1220,7 @@ impl Follower {
             delay_resps_refused: 0,
             delay_reference: None,
             delay_change: None,
+            grandmaster_taken_at: None,
         }
     }
 
@@ -1559,6 +1576,7 @@ impl Follower {
                 gaps,
                 sync: SyncWatch::new(now_ns),
                 gate: SyncGate::default(),
+                named: None,
             };
             // Make before break: while the master followed is healthy, the
             // better one waits for its first Sync, the lock kept meanwhile
@@ -1590,9 +1608,29 @@ impl Follower {
             return;
         };
         master.receipt_extra_ns = extra;
-        master.announce = announce;
         master.last_seen_ns = now_ns;
         master.sync.announced(now_ns);
+        if announce.grandmaster == master.announce.grandmaster {
+            master.named = None;
+            master.announce = announce;
+            return;
+        }
+        // Another grandmaster named: taken (with the rest of the Announce)
+        // once named twice in a row, and at most once in
+        // GRANDMASTER_CHANGE_NS; until then the Announces naming it wait.
+        let count = match master.named {
+            Some((named, count)) if named == announce.grandmaster => count + 1,
+            _ => 1,
+        };
+        master.named = Some((announce.grandmaster, count));
+        let spaced = self
+            .grandmaster_taken_at
+            .is_none_or(|at| now_ns.saturating_sub(at) >= GRANDMASTER_CHANGE_NS);
+        if count >= GRANDMASTER_NAMED && spaced {
+            master.named = None;
+            master.announce = announce;
+            self.grandmaster_taken_at = Some(now_ns);
+        }
     }
 
     /// After the machine slept: everything measured is on a local clock
@@ -2259,6 +2297,7 @@ impl Follower {
                 gaps,
                 sync: SyncWatch::new(now_ns),
                 gate: SyncGate::default(),
+                named: None,
             });
         }
     }
@@ -5734,6 +5773,90 @@ pub(crate) mod tests {
             let _ = now;
             // A small change (under the lock bound) is applied as before.
             assert_eq!(follower.take_path_delay_change(), None);
+        }
+    }
+
+    /// A change of grandmaster named by the master followed is taken only
+    /// once it is named twice in a row, and at most once in 10 s.
+    mod grandmaster_changes {
+        use super::*;
+
+        /// An Announce from the master followed naming `grandmaster`.
+        fn announce_naming(follower: &mut Follower, network: &Network, grandmaster: u8, now: i64) {
+            let mut body = announce(network.priority1, network.master);
+            body.grandmaster = ClockIdentity([0xaa, 0, 0, 0, 0, 0, 0, grandmaster]);
+            let mut header = network.header(ptp::ANNOUNCE, (now / 1_000_000_000) as u16);
+            header.log_interval = 0;
+            let bytes = ptp::write(&header, &Message::Announce(body)).unwrap();
+            follower.handle_message(&bytes, now);
+        }
+
+        /// Announces once a second for `seconds` from `start`, naming
+        /// `name(n)` at the nth, with Syncs between; counts the changes of
+        /// the grandmaster followed.
+        fn changes(
+            follower: &mut Follower,
+            network: &mut Network,
+            start: i64,
+            seconds: i64,
+            name: impl Fn(i64) -> u8,
+        ) -> (u32, i64) {
+            let mut changes = 0;
+            let mut last = follower.status().grandmaster;
+            let mut now = start;
+            for n in 0..seconds {
+                announce_naming(follower, network, name(n), now);
+                let named = follower.status().grandmaster;
+                if named != last {
+                    changes += 1;
+                    last = named;
+                }
+                for k in 0..8 {
+                    network.tick(follower, now + k * 125_000_000);
+                }
+                now += 1_000_000_000;
+            }
+            (changes, now)
+        }
+
+        fn locked() -> (Follower, Network, i64) {
+            let mut network = Network::new(port(1));
+            let mut follower = Follower::new(0, port(99));
+            let now = network.run(&mut follower, 0, 5);
+            assert!(follower.locked());
+            (follower, network, now)
+        }
+
+        #[test]
+        fn a_genuine_change_is_taken_at_its_second_announce() {
+            let (mut follower, mut network, now) = locked();
+            let before = follower.status().grandmaster;
+            announce_naming(&mut follower, &network, 7, now);
+            assert_eq!(follower.status().grandmaster, before);
+            let (changes, _) = changes(&mut follower, &mut network, now + 1_000_000_000, 1, |_| 7);
+            assert_eq!(changes, 1);
+            assert_eq!(
+                follower.status().grandmaster,
+                Some(ClockIdentity([0xaa, 0, 0, 0, 0, 0, 0, 7]))
+            );
+            assert!(follower.locked());
+        }
+
+        #[test]
+        fn a_grandmaster_named_once_between_others_is_not_taken() {
+            let (mut follower, mut network, now) = locked();
+            let (changes, _) = changes(&mut follower, &mut network, now, 60, |n| (n % 2) as u8 + 7);
+            assert_eq!(changes, 0);
+        }
+
+        #[test]
+        fn changes_are_taken_at_most_once_in_10_s() {
+            let (mut follower, mut network, now) = locked();
+            // A new one every two Announces, for a minute: 30 named.
+            let (changes, _) = changes(&mut follower, &mut network, now, 60, |n| {
+                (n / 2 % 2) as u8 + 7
+            });
+            assert!((5..=7).contains(&changes), "{changes} changes");
         }
     }
 }
