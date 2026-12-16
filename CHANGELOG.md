@@ -19,8 +19,14 @@ frozen until the 1.0 release candidate (see
 their own track. Windows is planned and not yet supported.
 
 Released at 0.1.0-beta.1: `paradiso`, `paradiso-audio`,
-`paradiso-card-bridge` and `paradiso-cli`. `paradiso-dns` and
-`paradiso-proto` are unchanged.
+`paradiso-card-bridge`, `paradiso-cli`, `paradiso-proto` (was
+0.1.0-alpha.4) and `paradiso-dns` (was 0.1.0-alpha.3).
+
+**Breaking**, `paradiso-proto` and `paradiso-dns`, since their last
+alphas: 20 public types are marked `#[non_exhaustive]`, so a `match` on
+them needs a wildcard arm and a struct literal of one no longer builds
+outside the crate; and `deny(missing_docs)` is on. They are frozen from
+this release: a further break needs a new minor version.
 
 ### Known issues
 

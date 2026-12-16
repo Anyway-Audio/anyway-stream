@@ -13,7 +13,7 @@ and `paradiso-dns` are frozen, while `paradiso` and `paradiso-audio` may
 still change before the 1.0 release candidate (see
 [docs/stability.md](docs/stability.md)); the sound cards stay alpha. The
 library: `paradiso = "0.1.0-beta.1"` (with `paradiso-audio` 0.1.0-beta.1,
-`paradiso-proto` 0.1.0-alpha.4 and `paradiso-dns` 0.1.0-alpha.3). What changed, crate by crate:
+`paradiso-proto` 0.1.0-beta.1 and `paradiso-dns` 0.1.0-beta.1). What changed, crate by crate:
 [CHANGELOG.md](CHANGELOG.md).
 
 The command: `cargo install paradiso-cli@0.1.0-beta.1`, or build it from
@@ -81,8 +81,24 @@ reports go through the issue forms; security reports privately (see
 
 ## Changes
 
-What changed in 0.1.0-beta.1 (with `paradiso-proto` 0.1.0-alpha.4 and
-`paradiso-dns` 0.1.0-alpha.3 unchanged): see [CHANGELOG.md](CHANGELOG.md).
+What changed in 0.1.0-beta.1 (`paradiso-proto` and `paradiso-dns` are
+released with it, as 0.1.0-beta.1; crate by crate in
+[CHANGELOG.md](CHANGELOG.md)):
+
+- Breaking, `paradiso-proto` (since 0.1.0-alpha.4): 16 public types are
+  `#[non_exhaustive]` (`Encoding`, `Message`, `RtpError`, `RtpPacket`,
+  `RtspError`, `Response`, `SapError`, `SapPacket`, `Limit`, `LeftOut`,
+  `Origin`, `Connection`, `Attribute`, `Media`, `Sdp`, `RefClock`): a
+  `match` on an enum needs a wildcard arm, and a struct is no longer
+  built by literal outside the crate. `missing_docs` is denied.
+- Breaking, `paradiso-dns` (since 0.1.0-alpha.3): 4 public types are
+  `#[non_exhaustive]` (`SocketPlan`, `Received`, `DnsError`,
+  `RecordData`), with the same consequences. `missing_docs` is denied.
+- Both crates are frozen from this release: a further break needs a new
+  minor version ([docs/stability.md](docs/stability.md)).
+- `paradiso`, `paradiso-audio` and the `paradiso` command: the changes
+  since 0.1.0-alpha.5 are listed under "Changes" in
+  [CHANGELOG.md](CHANGELOG.md).
 
 What changed in 0.1.0-alpha.4, for a user of the library:
 

@@ -847,7 +847,7 @@ dependencies = [
 
 [[package]]
 name = "paradiso-dns"
-version = "0.1.0-alpha.3"
+version = "0.1.0-beta.1"
 dependencies = [
  "if-addrs",
  "libc",
@@ -856,7 +856,7 @@ dependencies = [
 
 [[package]]
 name = "paradiso-proto"
-version = "0.1.0-alpha.4"
+version = "0.1.0-beta.1"
 dependencies = [
  "paradiso-dns",
 ]

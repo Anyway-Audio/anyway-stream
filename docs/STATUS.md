@@ -61,7 +61,7 @@ Published: `0.1.0-alpha.5` (`paradiso`, `paradiso-audio`,
 0.1.0-alpha.4. Tags `paradiso-dns-v0.1.0-alpha.3`,
 `paradiso-proto-v0.1.0-alpha.4`, `paradiso-card-v0.1.0-alpha.4`,
 `v0.1.0-alpha.5`. `0.1.0-beta.1` is prepared on the branch
-`release-beta1`, not yet published or tagged.
+`release-beta1` (with `paradiso-proto` and `paradiso-dns` at 0.1.0-beta.1 too), not yet published or tagged.
 
 ## The sound cards' own track
 
