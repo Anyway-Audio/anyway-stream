@@ -649,6 +649,19 @@ fn reply_to(message: &[u8], addressing: net::Addressing) -> Option<Ipv4Addr> {
     }
 }
 
+/// `unicastFlag` (flagField octet 0 bit 2; IEEE 1588-2019 13.3.2.8) as
+/// this program holds `flagField`, a big-endian `u16`.
+const UNICAST_FLAG: u16 = 0x0400;
+
+/// A message about to go to one address: a Delay_Resp gets the unicast
+/// flag; anything else is as it was.
+fn to_unicast(mut bytes: Vec<u8>) -> Vec<u8> {
+    if bytes.len() >= ptp::HEADER_LEN && bytes[0] & 0x0f == ptp::DELAY_RESP {
+        bytes[6] |= (UNICAST_FLAG >> 8) as u8;
+    }
+    bytes
+}
+
 /// A send call that takes longer than this leaves a Sync's departure too
 /// uncertain to report: 200 µs.
 ///
@@ -842,12 +855,12 @@ impl Sockets {
                     Port::Event => (&self.event, self.network.event_port),
                     Port::General => (&self.general, self.network.general_port),
                 };
-                let to = match (transmit.port, reply_to) {
-                    (Port::General, Some(address)) => address,
-                    _ => self.network.group,
+                let (to, bytes) = match (transmit.port, reply_to) {
+                    (Port::General, Some(address)) => (address, to_unicast(transmit.bytes)),
+                    _ => (self.network.group, transmit.bytes),
                 };
                 let before = local_now_ns();
-                let sent = socket.send_to(&transmit.bytes, SocketAddrV4::new(to, port));
+                let sent = socket.send_to(&bytes, SocketAddrV4::new(to, port));
                 let after = local_now_ns();
                 if let (Ok(_), Some(report)) = (sent, transmit.report) {
                     if self.withholding.stamp(report, after - before) {
@@ -1734,6 +1747,42 @@ mod tests {
             false,
         ));
         assert_eq!(never.status().not_serving, Some(NotServing::FollowOnly));
+    }
+
+    #[test]
+    fn a_unicast_delay_resp_carries_the_unicast_flag_and_a_multicast_one_does_not() {
+        let resp = ptp::write(
+            &ptp::Header {
+                message_type: ptp::DELAY_RESP,
+                domain: 0,
+                flags: 0,
+                correction: 0,
+                source: port_identity(8),
+                sequence_id: 1,
+                log_interval: 0,
+            },
+            &ptp::Message::DelayResp {
+                receive_ns: 5,
+                requesting: port_identity(9),
+            },
+        )
+        .unwrap();
+        let (header, _) = ptp::parse(&resp).unwrap();
+        assert_eq!(header.flags & UNICAST_FLAG, 0);
+        let unicast = to_unicast(resp.clone());
+        let (header, message) = ptp::parse(&unicast).unwrap();
+        assert_eq!(header.flags, UNICAST_FLAG);
+        assert_eq!(unicast[6] & 0x04, 0x04, "octet 0 bit 2");
+        assert_eq!(unicast[7], 0);
+        assert!(matches!(message, ptp::Message::DelayResp { .. }));
+        // Only the flag differs.
+        assert_eq!(&unicast[8..], &resp[8..]);
+        assert_eq!(&unicast[..6], &resp[..6]);
+        // Other messages, and short ones, are left as they are.
+        let mut sync = resp.clone();
+        sync[0] = (sync[0] & 0xf0) | ptp::SYNC;
+        assert_eq!(to_unicast(sync.clone()), sync);
+        assert_eq!(to_unicast(vec![0x09]), vec![0x09]);
     }
 
     #[test]

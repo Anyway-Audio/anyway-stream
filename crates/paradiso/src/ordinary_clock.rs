@@ -888,7 +888,7 @@ impl OrdinaryClock {
         let Ok((header, message)) = ptp::parse(buf) else {
             return Vec::new();
         };
-        if header.domain != self.config.domain {
+        if header.domain != self.config.domain || crate::follower::not_for_us(buf, &header) {
             return Vec::new();
         }
         if let (true, Message::Announce(_)) =
@@ -3075,6 +3075,60 @@ mod tests {
         assert!(status.locked());
         assert_eq!(status.grandmaster(), Some(status.identity));
         assert_eq!(network.time(0), 1_000_000_000_000 + network.now);
+    }
+
+    /// `buf` with the sdoId nibble (octet 0 high) or alternateMasterFlag
+    /// (octet 0 bit 0, so the high byte of flagField) set.
+    fn with_sdo(mut buf: Vec<u8>) -> Vec<u8> {
+        buf[0] |= 0x10;
+        buf
+    }
+
+    fn with_alternate_master(mut buf: Vec<u8>) -> Vec<u8> {
+        buf[6] |= 0x01;
+        buf
+    }
+
+    #[test]
+    fn messages_of_another_sdo_or_marked_alternate_master_are_not_used() {
+        let announce = foreign_announce(7, 100, 1);
+        let sync = foreign_sync(7, 1, 0);
+        for (case, announce, sync) in [
+            ("plain", announce.clone(), sync.clone()),
+            ("sdo", with_sdo(announce.clone()), with_sdo(sync.clone())),
+            (
+                "alternate",
+                with_alternate_master(announce.clone()),
+                with_alternate_master(sync.clone()),
+            ),
+        ] {
+            let heard = case == "plain";
+            // Followed (or not) by a follower.
+            let mut c = clock(1, false, 128, 1_000);
+            c.handle_message(&announce, 0);
+            assert_eq!(c.status().follower.master.is_some(), heard, "{case}");
+            // A Sync of a master followed is not measured either.
+            let mut c = clock(1, false, 128, 1_000);
+            c.handle_message(&foreign_announce(7, 100, 1), 0);
+            let before = c.status().follower.sync_count;
+            c.handle_message(&sync, 1_000);
+            let after = c.status().follower.sync_count;
+            assert_eq!(after > before, heard, "sync {case}");
+        }
+    }
+
+    #[test]
+    fn a_worse_announce_of_another_sdo_or_marked_alternate_master_is_not_remembered() {
+        let worse = foreign_announce(7, 255, 1);
+        for (case, bytes, heard) in [
+            ("plain", worse.clone(), true),
+            ("sdo", with_sdo(worse.clone()), false),
+            ("alternate", with_alternate_master(worse.clone()), false),
+        ] {
+            let mut c = clock(1, true, 100, 1_000);
+            c.handle_message(&bytes, 0);
+            assert_eq!(c.status().lesser_heard.is_some(), heard, "{case}");
+        }
     }
 
     #[test]
