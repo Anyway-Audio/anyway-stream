@@ -44,6 +44,39 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Changes
 
+- `paradiso`: groundwork for receiving one stream over two networks (SMPTE
+  ST 2022-7), not yet reachable by users: nothing public changed and
+  nothing a session does changed. A crate-internal merger takes the copies
+  of each RTP packet from two or more legs and hands the receiver the first
+  copy only. It drops later copies and packets older than the receiver's
+  ring can hold; a leg later than the receiver class allows (Class A,
+  10 ms, by default; B, 50 ms, and C, 450 ms or 150 ms at 270 Mbit/s and
+  over, as options) still repairs and is counted, its lag measured. A
+  packet that continues the stream within the ring goes on at once,
+  whatever the other leg does. In steady state it is never worse than a
+  single-leg receiver given the same packets: another SSRC, or a jump
+  beyond the ring, is followed only after 50 such packets in a row on one
+  leg (a lone stray is counted and ignored), and a restart under the same
+  SSRC at once; either only while no other leg delivers the stream (has
+  brought it within 8 packet times, and at least 10 ms). A sender restart
+  is outside the hitless guarantee: alone, it loses at most the larger
+  of the path difference and that window of the new stream; a second
+  fault while settling extends it: a loss by its length, a stray of the
+  new stream ahead of it by its lead less the ring. The merger never
+  goes back to the old stream. Known limit: a stray on one leg during a
+  burst loss on the other costs up to 10 ms (or 8 packet times). The first leg to deliver opens the stream; the wiring stage is to filter each leg by
+  the stream's description, since a leg on the wrong group whose packets
+  come first is followed. The first copy of a
+  packet to arrive is the one handed on: a later copy with other bytes is
+  counted and nothing is held, so a stray packet plays its own audio; an
+  option stops handing anything on from the first such copy until reset.
+  It does not defend against a leg that lies: such a leg can substitute
+  audio and carry the stream ahead; the module documents what is and is
+  not guaranteed. A sender restart starts the merge afresh, so no packet is
+  handed on twice. It counts each per leg. Memory is fixed when it is
+  made (37 KiB for two legs at Class A, 205 KiB at Class C with 125 µs
+  packets) and it allocates nothing per packet. Tested by unit tests and
+  an exhaustive search of small cases, with no network.
 - DSCP marking (AES67: AF41 for the stream, EF for PTP) that the system
   refuses is no longer swallowed: `SendSession::dscp_warning` and
   `PtpService::dscp_warning` say so, and the command line prints it once.
