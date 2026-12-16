@@ -348,12 +348,13 @@ pub enum PtpEvent {
         from_ns: i64,
         to_ns: i64,
     },
-    /// Two streams of Syncs, each numbering its own, came under the port
-    /// identity of the master followed: no single master sends that, so
-    /// another host is sending in its name. Which is the master's cannot
-    /// be told; each stream is held to the rate the master states, and
-    /// what the other can pull is bounded (`docs/robustness.md`). Said at
-    /// most once a minute; [`ClockStatus::master_contested`] counts each.
+    /// Syncs came under the port identity of the master followed that no
+    /// single master sends (two numberings at once, Syncs numbered at
+    /// random, or many numbered as ones already heard), so another host
+    /// is sending in its name. Only the numbering heard alone first is
+    /// measured; where that cannot be told, none is, and the lock is
+    /// withdrawn (`docs/robustness.md`). Said at most once a minute;
+    /// [`ClockStatus::master_contested`] counts each.
     MasterContested { master: PortIdentity },
     /// The master followed went on announcing itself, but its Syncs (or
     /// the Follow_Ups that give their times) did not come for 8 of its Sync
@@ -845,8 +846,9 @@ pub struct ClockStatus {
     /// 10 ms or under -1 ms, or an answer over 1 s after its request
     /// ([`crate::follower::Follower::delay_resps_refused`]).
     pub delay_resps_refused: u64,
-    /// Times the master followed was found contested: two streams of
-    /// Syncs under its one port identity ([`PtpEvent::MasterContested`]).
+    /// Times the master followed was found contested: Syncs under its
+    /// one port identity that no single master sends
+    /// ([`PtpEvent::MasterContested`]).
     pub master_contested: u64,
     /// What the Announce of the master followed says of its grandmaster's
     /// time (traceability, timescale, UTC offset, class, accuracy, time

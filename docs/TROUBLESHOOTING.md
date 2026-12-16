@@ -169,16 +169,20 @@ not a LAN's), nor an answer more than 1 s after its request:
 `ClockStatus::delay_resps_refused` counts them.
 
 **Another host sending as the master.** `PTP: another host is sending
-Syncs as master {identity} port {n}` means two streams of Syncs came under
-one master's identity, which no single master sends: a misconfigured
-device cloned from another, or a host sending PTP in its name. The time
-given can be moved by it, by at most the lock bound (`docs/robustness.md`);
-find the second sender (a capture of port 319 shows two sequence
-numberings from one clock identity).
+Syncs as master {identity} port {n}` means Syncs came under one master's
+identity that no single master sends: two numberings at once, Syncs
+numbered at random, or many numbered as ones already heard. A
+misconfigured device cloned from another does this, or a host sending
+PTP in its name. Only the numbering heard alone first is measured; if
+the master's Syncs had stopped long enough for another to take its
+place, or Syncs come numbered as the master's own, nothing is measured
+and the lock is withdrawn until one is heard alone again
+(`docs/robustness.md`). Find the second sender (a capture of port 319
+shows the Syncs of one clock identity from two addresses).
 
 **Messages not heard.** `paradiso ptp` prints a line beginning
 `not measured:` when any of these counts changes. `ClockStatus` counts
-what the follower does not measure: Syncs beyond twice the rate the master states or sends (at most 256 a second), or in another
+what the follower does not measure: Syncs of no numbering heard alone (the first 3 after a master restarts, and the next until 17 intervals have passed), beyond twice the rate the master states or sends (at most 256 a second), or in another
 mode (one-step, two-step) or interval than its own until such a change
 has lasted 1 s (`syncs_refused`; the master is then measured afresh);
 Syncs far from the fit while locked (`sync_outliers`); messages that came

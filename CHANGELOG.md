@@ -47,10 +47,13 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   timeSource), in `ClockStatus::grandmaster_quality`,
   `Follower::grandmaster_quality`, and lock-free in
   `PtpService::try_grandmaster_quality`; `paradiso ptp` prints it.
-- `paradiso`: a master followed that is contested (two streams of
-  Syncs under its one port identity) is said: new
+- `paradiso`: only one numbering (stream) of a master's Syncs is
+  measured: the one heard alone for 4 Syncs and 17 intervals. A master
+  followed that is contested (two streams at once, Syncs numbered at
+  random, or 8 a second numbered as ones already heard) is said: new
   `PtpEvent::MasterContested` (once a minute) and
-  `ClockStatus::master_contested`; each stream's Sync rate is kept apart.
+  `ClockStatus::master_contested`; where which stream is the master's
+  cannot be told, nothing is measured and the lock is withdrawn.
 - `paradiso`: PTP bounds (stated in `docs/robustness.md`). Heard only
   from the service's interface (Linux and macOS), with `IP_MULTICAST_ALL`
   off on Linux; with the new `PtpConfig::on_link_only` (the command's

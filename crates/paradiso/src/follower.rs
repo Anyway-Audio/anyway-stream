@@ -499,18 +499,33 @@ const GATE_OPEN_NS: i64 = 1_000_000_000;
 const OUTLIER_FLOOR_NS: i64 = 250_000;
 
 /// What the Syncs of the master followed are held to: the mode
-/// (one-step or two-step) and interval of its first ones, and a rate for
-/// each stream of them.
+/// (one-step or two-step) and interval of its first ones, and a rate.
 ///
-/// A stream is a run of Syncs whose sequenceId rises by exactly one from
-/// each to the next, as one master numbers them. Each stream is measured
-/// twice the rate stated (or, while it is the only one, twice the rate it
-/// is measured to keep over its current run, so that a device stating one
-/// interval and keeping a shorter one is measured whole), 4 at once, at
-/// most 256 a second. Two streams at once under one port identity are not
-/// one master: the master is then contested ([`Follower::master_contested`]),
-/// and every stream is held to the rate stated (once a second when none
-/// is stated), so another host's stream cannot crowd out the master's.
+/// A stream is a run of Syncs numbered as one master numbers them: each
+/// sequenceId one more than the last, or up to [`SYNC_GAP`] more when
+/// Syncs were lost (if no sooner than that many intervals allow), or one
+/// of the last 32 not yet heard (a Sync come out of order). It is
+/// established at [`SYNC_ESTABLISHED`] in a row, and trusted once it has
+/// been heard alone (no Sync of any other numbering) for
+/// [`SYNC_ESTABLISHED`] Syncs and [`SYNC_GAP`] + 1 intervals: longer than
+/// the master's own Syncs can stop and still continue their stream. Only
+/// the trusted stream is measured (and, once, a new master's first
+/// [`SYNC_ESTABLISHED`] less one, before any stream is established).
+/// So, whatever their numbering, Syncs of other origin are measured only
+/// once the master's own have stopped for that long, and none while they
+/// come.
+///
+/// The trusted stream's allowance is twice the rate stated, or, while
+/// uncontested, twice the rate it keeps if faster (so that a device
+/// stating one interval and keeping a shorter one is measured whole), 4 at
+/// once, at most 256 a second. The master is contested
+/// ([`Follower::master_contested`]) when an established stream advances
+/// while another has advanced since it began, or [`SYNC_STRAYS`] Syncs of
+/// no established stream come in a second. A
+/// trusted stream that took the place of another (a master restarted, or
+/// one whose Syncs stopped) within [`SYNC_DOUBT_NS`] loses its trust if
+/// the master is then contested: neither is measured, what was measured
+/// is dropped and the lock goes, until one is heard alone again.
 #[derive(Debug, Clone, Default)]
 struct SyncGate {
     /// (two-step, stated log interval) of the Syncs admitted.
@@ -519,21 +534,109 @@ struct SyncGate {
     other: Option<((bool, i8), i64, u32)>,
     /// The streams heard lately, at most [`SYNC_STREAMS`].
     streams: Vec<SyncStream>,
-    /// Arrivals continuing no stream: their own rate, as one stream's.
-    stray: Bucket,
-    /// When two streams were last heard within a second of each other.
+    /// When the last Sync placed in a stream came.
+    last_at: Option<i64>,
+    /// When the trusted stream took the place of another.
+    replaced_at: Option<i64>,
+    /// Syncs of no established stream, in the second from `.1`.
+    strays: (u32, i64),
+    /// Copies of Syncs heard (numbered as one heard), in the second from
+    /// `.1`.
+    copies: (u32, i64),
+    /// Syncs of no trusted stream measured (a new master's first, before
+    /// its stream is established): at most [`SYNC_ESTABLISHED`] less one,
+    /// once for this master and kind.
+    strays_measured: u32,
+    /// When the master was last found contested.
     contested_at: Option<i64>,
+    /// Trust was withdrawn: what was measured is no longer the master's
+    /// for sure (taken by [`Follower::handle_message`]).
+    revoked: bool,
 }
 
 /// A stream of Syncs ([`SyncGate`]).
 #[derive(Debug, Clone, Copy)]
 struct SyncStream {
-    last_sequence: u16,
+    /// The highest sequenceId heard, and which of the 32 up to it were
+    /// (bit n: the one n below).
+    highest: u16,
+    heard: u32,
+    first_at: i64,
     last_at: i64,
-    /// When the current run began, and how many Syncs it holds.
-    run_from: i64,
-    run_count: u32,
+    /// Syncs in a row.
+    run: u32,
+    /// When a Sync of another stream was last heard, and this one's
+    /// since.
+    interrupted_at: i64,
+    alone: u32,
+    trusted: bool,
+    /// Since when, and over how many Syncs, its rate is measured (from
+    /// the last gap).
+    measured_from: i64,
+    measured_count: u32,
     bucket: Bucket,
+}
+
+impl SyncStream {
+    fn new(sequence: u16, at: i64, interrupted_at: i64) -> Self {
+        SyncStream {
+            highest: sequence,
+            heard: 1,
+            first_at: at,
+            last_at: at,
+            run: 1,
+            interrupted_at,
+            alone: 1,
+            trusted: false,
+            measured_from: at,
+            measured_count: 1,
+            bucket: Bucket::default(),
+        }
+    }
+
+    fn established(&self) -> bool {
+        self.run >= SYNC_ESTABLISHED
+    }
+
+    /// Whether a Sync numbered `sequence` at `at` continues this stream,
+    /// Syncs coming an `interval` apart; a copy of one heard is `None`.
+    fn continued_by(&self, sequence: u16, at: i64, interval: i64) -> Option<bool> {
+        let ahead = sequence.wrapping_sub(self.highest);
+        let behind = self.highest.wrapping_sub(sequence);
+        if (1..=SYNC_GAP).contains(&ahead) {
+            // No sooner than the Syncs missing allow, if any are.
+            let soon = at.saturating_sub(self.last_at)
+                >= i64::from(ahead - 1).saturating_mul(interval / 2);
+            Some(ahead == 1 || soon)
+        } else if behind < 32 {
+            if self.heard & (1 << behind) != 0 {
+                None
+            } else {
+                Some(true)
+            }
+        } else {
+            Some(false)
+        }
+    }
+
+    fn take(&mut self, sequence: u16, at: i64) {
+        let ahead = sequence.wrapping_sub(self.highest);
+        if (1..=SYNC_GAP).contains(&ahead) {
+            self.heard = (self.heard << ahead) | 1;
+            self.highest = sequence;
+            if ahead == 1 {
+                self.measured_count += 1;
+            } else {
+                self.measured_from = at;
+                self.measured_count = 1;
+            }
+        } else {
+            self.heard |= 1 << self.highest.wrapping_sub(sequence);
+        }
+        self.run += 1;
+        self.alone += 1;
+        self.last_at = at;
+    }
 }
 
 /// A token bucket of Syncs, in thousandths of one.
@@ -569,12 +672,24 @@ impl Bucket {
 /// A contested master ([`Follower::take_contested`]) is said at most
 /// once in this long.
 const CONTEST_SAID_NS: i64 = 60_000_000_000;
-
-/// Streams of Syncs kept apart ([`SyncGate`]); past this, the one heard
-/// longest ago gives way.
+/// Streams of Syncs kept apart ([`SyncGate`]). Past this one not trusted
+/// gives way: first one too long quiet to go on, else the newest of the
+/// shortest runs, so that a stream begun before many new ones keeps its
+/// place.
 const SYNC_STREAMS: usize = 4;
-/// A stream unheard this long is no longer counted as heard lately.
-const SYNC_STREAM_QUIET_NS: i64 = 1_000_000_000;
+/// Syncs in a row that establish a stream.
+const SYNC_ESTABLISHED: u32 = 4;
+/// SequenceIds that may be missing (lost) between two Syncs of a stream.
+const SYNC_GAP: u16 = 16;
+/// Syncs of no established stream, in a second, that make the master
+/// contested.
+const SYNC_STRAYS: u32 = 8;
+/// How long the master stays contested after it was last found so, and
+/// how long the trusted stream is taken as heard after its last Sync.
+const CONTESTED_NS: i64 = 1_000_000_000;
+/// How long after taking another's place a trusted stream loses its trust
+/// if the master is contested.
+const SYNC_DOUBT_NS: i64 = 60_000_000_000;
 
 /// What [`SyncGate::admit`] decides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -604,103 +719,190 @@ impl SyncGate {
                 self.kind = Some(kind);
                 self.other = None;
                 self.streams.clear();
-                self.stray = Bucket::default();
+                self.strays_measured = 0;
+                self.replaced_at = None;
                 verdict = Admit::Changed;
             }
         }
         let stated = (log != 0x7f).then(|| interval_of(log.clamp(FASTEST_LOG_SYNC, MAX_LOG_SYNC)));
-        let fastest = interval_of(FASTEST_LOG_SYNC);
-        // Which stream this continues: the one whose last Sync numbered
-        // one less. A small gap forward (Syncs lost) continues it too,
-        // its run measured afresh.
-        let found = self
-            .streams
-            .iter()
-            .position(|s| s.last_sequence.wrapping_add(1) == sequence)
-            .map(|i| (i, true))
-            .or_else(|| {
-                self.streams
-                    .iter()
-                    .position(|s| {
-                        let ahead = sequence.wrapping_sub(s.last_sequence);
-                        (2..16).contains(&ahead)
-                    })
-                    .map(|i| (i, false))
-            });
-        let index = match found {
-            Some((i, consecutive)) => {
-                let stream = &mut self.streams[i];
-                if consecutive {
-                    stream.run_count += 1;
-                } else {
-                    stream.run_from = at;
-                    stream.run_count = 1;
+        let index = self.place(sequence, at, stated.unwrap_or(interval_of(0)));
+        let trusted = index.filter(|&i| self.streams[i].trusted);
+        let Some(i) = trusted else {
+            let beside = self
+                .streams
+                .iter()
+                .any(|s| s.trusted && at.saturating_sub(s.last_at) < CONTESTED_NS);
+            let established = index.is_some_and(|i| self.streams[i].established());
+            if !established {
+                if at.saturating_sub(self.strays.1) >= 1_000_000_000 {
+                    self.strays = (0, at);
                 }
-                stream.last_sequence = sequence;
-                stream.last_at = at;
-                Some(i)
-            }
-            None if self.streams.iter().any(|s| s.last_sequence == sequence) => None,
-            None => {
-                if self.streams.len() >= SYNC_STREAMS {
-                    let oldest = (0..self.streams.len())
-                        .min_by_key(|&i| self.streams[i].last_at)
-                        .unwrap_or(0);
-                    self.streams.swap_remove(oldest);
+                self.strays.0 += 1;
+                if self.strays.0 >= SYNC_STRAYS {
+                    self.contest(at);
                 }
-                self.streams.push(SyncStream {
-                    last_sequence: sequence,
-                    last_at: at,
-                    run_from: at,
-                    run_count: 1,
-                    bucket: Bucket::default(),
-                });
-                Some(self.streams.len() - 1)
             }
+            if index.is_none() {
+                // Numbered as Syncs already heard: another host numbering
+                // its own as the master's, which may have come first and
+                // been measured. None is trusted.
+                if at.saturating_sub(self.copies.1) >= 1_000_000_000 {
+                    self.copies = (0, at);
+                }
+                self.copies.0 += 1;
+                if self.copies.0 >= SYNC_STRAYS {
+                    self.replaced_at = Some(at);
+                    self.contest(at);
+                }
+            }
+            // A new master's first Syncs, before its stream is
+            // established, and nothing beside it: measured, as many as
+            // establishing it takes, once.
+            if verdict == Admit::Yes
+                && !beside
+                && !established
+                && index.is_some()
+                && self.strays_measured < SYNC_ESTABLISHED - 1
+            {
+                self.strays_measured += 1;
+                return Admit::Yes;
+            }
+            // A change of kind is taken.
+            return if verdict == Admit::Changed {
+                verdict
+            } else {
+                Admit::No
+            };
         };
-        let lately = self
-            .streams
-            .iter()
-            .filter(|s| at.saturating_sub(s.last_at) < SYNC_STREAM_QUIET_NS && s.run_count >= 4)
-            .count();
-        if lately >= 2 {
-            self.contested_at = Some(at);
-        }
-        let contested = self
-            .contested_at
-            .is_some_and(|then| at.saturating_sub(then) < SYNC_STREAM_QUIET_NS);
-        let interval = match index {
-            Some(i) => {
-                let stream = &self.streams[i];
-                // Measured over its current run (4 Syncs at least), only
-                // while uncontested.
-                let measured = (!contested && stream.run_count >= 4)
-                    .then(|| at.saturating_sub(stream.run_from) / i64::from(stream.run_count - 1));
-                match (stated, measured) {
-                    (Some(a), Some(b)) => a.min(b),
-                    (Some(a), None) => a,
-                    (None, Some(b)) => b,
-                    (None, None) if contested => interval_of(0),
-                    (None, None) => fastest,
-                }
-            }
-            None => stated.unwrap_or(interval_of(0)),
+        let contested = self.contested(at);
+        let fastest = interval_of(FASTEST_LOG_SYNC);
+        let stream = &self.streams[i];
+        let measured = (!contested && stream.measured_count >= 4).then(|| {
+            at.saturating_sub(stream.measured_from) / i64::from(stream.measured_count - 1)
+        });
+        let interval = match (stated, measured) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) if contested => interval_of(0),
+            (None, None) => fastest,
         }
         .max(fastest);
-        let bucket = match index {
-            Some(i) => &mut self.streams[i].bucket,
-            None => &mut self.stray,
-        };
-        if !bucket.take(interval, at) && verdict == Admit::Yes {
+        if !self.streams[i].bucket.take(interval, at) && verdict == Admit::Yes {
             return Admit::No;
         }
         verdict
     }
 
-    /// Whether two streams were heard within the last second, at `at`.
+    /// Puts a Sync numbered `sequence` into the stream it continues, or
+    /// a new one; gives which, or `None` for a copy of one already heard.
+    fn place(&mut self, sequence: u16, at: i64, interval: i64) -> Option<usize> {
+        // The trusted, else the longest run it continues; a copy of one
+        // heard in any is none.
+        let mut continued: Option<usize> = None;
+        for (i, stream) in self.streams.iter().enumerate() {
+            match stream.continued_by(sequence, at, interval) {
+                None => {
+                    // A copy of one heard: none is heard alone.
+                    for stream in &mut self.streams {
+                        stream.interrupted_at = at;
+                        stream.alone = 0;
+                    }
+                    return None;
+                }
+                Some(true) => {
+                    let better = continued.is_none_or(|c| {
+                        let c = &self.streams[c];
+                        (stream.trusted, stream.run) > (c.trusted, c.run)
+                    });
+                    if better {
+                        continued = Some(i);
+                    }
+                }
+                Some(false) => {}
+            }
+        }
+        let quiet = interval.saturating_mul(i64::from(SYNC_GAP) + 1);
+        let index = match continued {
+            Some(i) => {
+                self.streams[i].take(sequence, at);
+                i
+            }
+            None => {
+                if self.streams.len() >= SYNC_STREAMS {
+                    let gives = (0..self.streams.len())
+                        .filter(|&i| !self.streams[i].trusted)
+                        .min_by_key(|&i| {
+                            let stream = &self.streams[i];
+                            let gone = at.saturating_sub(stream.last_at) > quiet;
+                            (!gone, stream.run, std::cmp::Reverse(stream.first_at))
+                        })
+                        .unwrap_or(0);
+                    self.streams.swap_remove(gives);
+                }
+                let interrupted_at = self.last_at.unwrap_or(i64::MIN);
+                self.streams
+                    .push(SyncStream::new(sequence, at, interrupted_at));
+                self.streams.len() - 1
+            }
+        };
+        self.last_at = Some(at);
+        for (i, stream) in self.streams.iter_mut().enumerate() {
+            if i != index {
+                stream.interrupted_at = at;
+                stream.alone = 0;
+            }
+        }
+        let stream = self.streams[index];
+        if !stream.established() {
+            return Some(index);
+        }
+        // Another stream advanced since this one began: two senders.
+        let overlapping = self
+            .streams
+            .iter()
+            .enumerate()
+            .any(|(i, s)| i != index && s.established() && s.last_at >= stream.first_at);
+        if overlapping {
+            self.contest(at);
+        }
+        let alone =
+            stream.alone >= SYNC_ESTABLISHED && at.saturating_sub(stream.interrupted_at) >= quiet;
+        if !stream.trusted && alone {
+            // Heard alone longer than the trusted stream's Syncs could
+            // stop and go on: it takes the place of every other.
+            if self.streams.iter().any(|s| s.trusted) {
+                self.replaced_at = Some(at);
+            }
+            let first_at = stream.first_at;
+            self.streams
+                .retain(|s| s.first_at == first_at && s.highest == stream.highest);
+            self.streams[0].trusted = true;
+            return Some(0);
+        }
+        Some(index)
+    }
+
+    /// Finds the master contested; a trusted stream that took another's
+    /// place lately loses its trust.
+    fn contest(&mut self, at: i64) {
+        self.contested_at = Some(at);
+        if self
+            .replaced_at
+            .is_some_and(|then| at.saturating_sub(then) < SYNC_DOUBT_NS)
+        {
+            for stream in &mut self.streams {
+                stream.trusted = false;
+            }
+            self.replaced_at = None;
+            self.revoked = true;
+        }
+    }
+
+    /// Whether the master was found contested within the last second.
     fn contested(&self, at: i64) -> bool {
         self.contested_at
-            .is_some_and(|then| at.saturating_sub(then) < SYNC_STREAM_QUIET_NS)
+            .is_some_and(|then| at.saturating_sub(then) < CONTESTED_NS)
     }
 }
 
@@ -1538,6 +1740,15 @@ impl Follower {
                     ),
                     None => Admit::No,
                 };
+                if self
+                    .master
+                    .as_mut()
+                    .is_some_and(|m| std::mem::take(&mut m.gate.revoked))
+                {
+                    // What was measured since the trusted stream took
+                    // another's place may be another host's: the lock goes.
+                    self.reset_measurements();
+                }
                 match admitted {
                     Admit::No => {
                         self.syncs_refused += 1;
@@ -2826,9 +3037,10 @@ impl Follower {
         Some(GrandmasterQuality::of(&master.announce, master.flags))
     }
 
-    /// How many times the master followed was found contested: two
-    /// streams of Syncs (each numbering its own) under its one port
-    /// identity, as no single master sends.
+    /// How many times the master followed was found contested: Syncs
+    /// under its one port identity that no single master sends (two
+    /// numberings at once, Syncs numbered at random, or many numbered as
+    /// ones already heard; `docs/robustness.md`).
     pub fn master_contested(&self) -> u64 {
         self.contested_count
     }
@@ -2932,6 +3144,8 @@ pub(crate) mod tests {
         step_ns: i64,
         /// The Sync interval stated, when not the one sent at.
         stated_log: Option<i8>,
+        /// Which Syncs are lost on the way, by sequence number and time.
+        drop_sync: fn(u16, i64) -> bool,
         /// From local time `.0` on, the master's time runs `.1` faster
         /// (a change of drift: a ramp from there).
         ramp: (i64, f64),
@@ -2956,6 +3170,7 @@ pub(crate) mod tests {
                 seed: 0x9e37_79b9_7f4a_7c15,
                 step_ns: 0,
                 stated_log: None,
+                drop_sync: |_, _| false,
                 ramp: (i64::MAX, 0.0),
             }
         }
@@ -3009,7 +3224,8 @@ pub(crate) mod tests {
             self.sequence = self.sequence.wrapping_add(1);
             let origin = self.ptp_at(now);
             let arrival = now + self.path_ns + self.lateness();
-            if self.two_step {
+            if (self.drop_sync)(self.sequence, now) {
+            } else if self.two_step {
                 let sync = ptp::write(
                     &self.header(ptp::SYNC, self.sequence),
                     &Message::Sync { origin_ns: 0 },
@@ -6125,7 +6341,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn a_flood_of_syncs_is_held_to_256_a_second_and_far_ones_kept_out() {
+        fn a_flood_of_syncs_is_held_to_256_a_second_and_not_measured() {
             let mut network = Network::new(port(1));
             network.two_step = false;
             let mut follower = Follower::new(0, port(99));
@@ -6133,14 +6349,13 @@ pub(crate) mod tests {
             assert!(follower.locked());
             // 31 forged Syncs between each two real ones (256 a second in
             // all, the master stating 8), 800 us ahead of its time: a
-            // stream of their own, held to the stated rate, and kept out
-            // of the fit; the master is said to be contested.
+            // stream of their own, never trusted while the master's come,
+            // so none measured; the master is said to be contested.
             let end = run_with_forged(&mut follower, &mut network, now, 20, 31, 800_000, -3);
             let error = error_ns(&follower, &network, end);
             assert!(follower.locked());
             assert!(error.abs() < 50_000, "pulled {error} ns");
-            assert!(follower.syncs_refused() > 20 * 200);
-            assert!(follower.sync_outliers() > 0);
+            assert!(follower.syncs_refused() >= 20 * 8 * 31);
             assert!(follower.master_contested() > 0);
             // 512 a second: at most 256 a second measured.
             let mut follower = Follower::new(0, port(99));
@@ -6500,30 +6715,64 @@ pub(crate) mod tests {
     mod contested {
         use super::*;
 
+        /// How another host numbers the Syncs it sends.
+        #[derive(Clone, Copy)]
+        enum Numbering {
+            /// As a stream of its own.
+            Stream,
+            /// At random.
+            Random,
+            /// As the master's next, sent before it (by a host that sees
+            /// the master's).
+            Ahead,
+        }
+
+        /// What a run under attack came to: the end, the largest error
+        /// from the master's time while the follower said it was locked,
+        /// the share of the time it was locked, and whether it was at the
+        /// end.
+        struct Outcome {
+            end: i64,
+            worst: i64,
+            locked_share: f64,
+            locked_at_end: bool,
+        }
+
         /// Runs the master (8 Syncs a second, one-step) for `seconds` from
         /// `start`, with `per_sync` Syncs of another host between each two
-        /// of its own, numbered as a stream of their own, giving the
-        /// master's time plus `offset(t)` (t in seconds from `start`).
-        /// Gives the end and the largest error while locked.
+        /// of its own, numbered as `numbering` says, giving the master's
+        /// time plus `offset(t)` (t in seconds from `start`).
         fn run(
             follower: &mut Follower,
             network: &mut Network,
             start: i64,
             seconds: i64,
             per_sync: i64,
+            numbering: Numbering,
             offset: impl Fn(f64) -> i64,
-        ) -> (i64, i64) {
+        ) -> Outcome {
             let step = 125_000_000;
             let mut now = start;
-            let mut sequence = 30_000u16;
-            let mut worst = 0i64;
+            // Numbered on from an earlier run that ended at `start`.
+            let mut sequence = 30_000u16.wrapping_add((start / step * per_sync) as u16);
+            let mut seed = 0x2545_f491_4f6c_dd1du64 ^ (start as u64);
+            let (mut worst, mut locked) = (0i64, 0u32);
             for n in 0..seconds * 8 {
                 if n % 8 == 0 {
                     network.send_announce(follower, now);
                 }
                 network.tick(follower, now);
                 for k in 1..=per_sync {
-                    sequence = sequence.wrapping_add(1);
+                    sequence = match numbering {
+                        Numbering::Stream => sequence.wrapping_add(1),
+                        Numbering::Random => {
+                            seed ^= seed << 13;
+                            seed ^= seed >> 7;
+                            seed ^= seed << 17;
+                            (seed >> 48) as u16
+                        }
+                        Numbering::Ahead => network.sequence.wrapping_add(1),
+                    };
                     let at = now + k * step / (per_sync + 1);
                     let t = (at - start) as f64 / 1e9;
                     let mut header = network.header(ptp::SYNC, sequence);
@@ -6539,10 +6788,16 @@ pub(crate) mod tests {
                 }
                 now += step;
                 if follower.locked() {
+                    locked += 1;
                     worst = worst.max(error_ns(follower, network, now).abs());
                 }
             }
-            (now, worst)
+            Outcome {
+                end: now,
+                worst,
+                locked_share: f64::from(locked) / (seconds * 8) as f64,
+                locked_at_end: follower.locked(),
+            }
         }
 
         fn locked() -> (Follower, Network, i64) {
@@ -6555,35 +6810,58 @@ pub(crate) mod tests {
             (follower, network, now)
         }
 
-        #[test]
-        fn a_walk_at_31_to_1_pulls_by_at_most_the_lock_bound() {
-            // 31 Syncs of another host to each of the master's, walking
-            // away from its time at 100 us a second, for a minute.
+        /// The bound robustness.md states for the error while another host
+        /// sends under the master's identity beside it: the test link's
+        /// jitter (20 us) and a little; the same as with no other host.
+        const ATTACKED_BOUND_NS: i64 = 25_000;
+
+        fn attacked(per_sync: i64, numbering: Numbering, offset: impl Fn(f64) -> i64) -> Outcome {
             let (mut follower, mut network, now) = locked();
-            let (_, worst) = run(&mut follower, &mut network, now, 60, 31, |t| {
-                (t * 100_000.0) as i64
-            });
-            assert!(worst <= LOCK_BOUND_NS + 50_000, "pulled {worst} ns");
+            let outcome = run(
+                &mut follower,
+                &mut network,
+                now,
+                60,
+                per_sync,
+                numbering,
+                offset,
+            );
+            assert!(follower.master_contested() > 0, "not said to be contested");
+            outcome
+        }
+
+        fn walk(t: f64) -> i64 {
+            (t * 100_000.0) as i64
         }
 
         #[test]
-        fn a_walk_at_1_to_1_pulls_by_at_most_the_lock_bound() {
-            let (mut follower, mut network, now) = locked();
-            let (_, worst) = run(&mut follower, &mut network, now, 60, 1, |t| {
-                (t * 100_000.0) as i64
-            });
-            assert!(worst <= LOCK_BOUND_NS + 50_000, "pulled {worst} ns");
-        }
-
-        #[test]
-        fn a_fixed_offset_from_outside_the_gate_pulls_by_at_most_half_the_bound() {
-            for offset in [-900_000, 600_000, 900_000] {
-                let (mut follower, mut network, now) = locked();
-                let (_, worst) = run(&mut follower, &mut network, now, 30, 1, |_| offset);
+        fn a_walk_is_not_measured_and_the_lock_stands() {
+            for (per_sync, numbering) in ATTACKS {
+                let outcome = attacked(per_sync, numbering, walk);
                 assert!(
-                    worst <= LOCK_BOUND_NS / 2 + 50_000,
-                    "{offset}: pulled {worst} ns"
+                    outcome.worst <= ATTACKED_BOUND_NS,
+                    "{per_sync}: pulled {} ns",
+                    outcome.worst
                 );
+                assert_eq!(outcome.locked_share, 1.0, "{per_sync}");
+                assert!(outcome.locked_at_end);
+            }
+        }
+
+        #[test]
+        fn a_fixed_offset_is_not_measured_and_the_lock_stands() {
+            for offset in [-900_000i64, 100_000, 200_000, 600_000, 900_000] {
+                for (per_sync, numbering) in ATTACKS {
+                    let outcome = attacked(per_sync, numbering, |_| offset);
+                    assert!(
+                        outcome.worst <= ATTACKED_BOUND_NS,
+                        "{offset} at {per_sync} {}: pulled {} ns",
+                        matches!(numbering, Numbering::Random),
+                        outcome.worst
+                    );
+                    assert_eq!(outcome.locked_share, 1.0, "{offset} at {per_sync}");
+                    assert!(outcome.locked_at_end);
+                }
             }
         }
 
@@ -6593,15 +6871,210 @@ pub(crate) mod tests {
             // its old time, one between each two of the master's.
             let (mut follower, mut network, now) = locked();
             network.step_ns = 600_000;
-            let (now, _) = run(&mut follower, &mut network, now, 20, 1, |_| -600_000);
+            let first = run(
+                &mut follower,
+                &mut network,
+                now,
+                20,
+                1,
+                Numbering::Stream,
+                |_| -600_000,
+            );
             // The master's Syncs are no longer all kept out: the gate has
             // opened to them.
             let outliers = follower.sync_outliers();
-            let (end, _) = run(&mut follower, &mut network, now, 10, 1, |_| -600_000);
+            let then = run(
+                &mut follower,
+                &mut network,
+                first.end,
+                10,
+                1,
+                Numbering::Stream,
+                |_| -600_000,
+            );
             let kept_out = follower.sync_outliers() - outliers;
-            let error = error_ns(&follower, &network, end);
+            let error = error_ns(&follower, &network, then.end);
             assert!(kept_out < 40, "{kept_out} of 160 kept out in 10 s");
             assert!(error.abs() <= 300_000 + 50_000, "{error} ns off");
+            assert!(then.locked_at_end);
+        }
+
+        /// The ways of attack the tests below go through: Syncs of another
+        /// host, so many to each of the master's, numbered so.
+        const ATTACKS: [(i64, Numbering); 4] = [
+            (1, Numbering::Stream),
+            (31, Numbering::Stream),
+            (1, Numbering::Random),
+            (31, Numbering::Random),
+        ];
+
+        #[test]
+        fn a_host_numbering_its_syncs_as_the_masters_next_withdraws_the_lock() {
+            // Sent just before the master's own, numbered as them: those of
+            // the master come as copies, and which is whose cannot be told.
+            // 8 copies in a second: contested, nothing trusted or measured,
+            // the lock withdrawn; once the other host stops, the master is
+            // followed again.
+            for offset in [100_000i64, 900_000] {
+                let (mut follower, mut network, mut now) = locked();
+                for second in 0..20 {
+                    let outcome = run(
+                        &mut follower,
+                        &mut network,
+                        now,
+                        1,
+                        1,
+                        Numbering::Ahead,
+                        |_| offset,
+                    );
+                    now = outcome.end;
+                    assert!(
+                        outcome.worst <= ATTACKED_BOUND_NS,
+                        "{offset}: {} ns off",
+                        outcome.worst
+                    );
+                    if second > 0 {
+                        assert_eq!(outcome.locked_share, 0.0, "{offset} at {second} s");
+                    }
+                }
+                assert!(follower.master_contested() > 0);
+                let after = run(
+                    &mut follower,
+                    &mut network,
+                    now,
+                    20,
+                    0,
+                    Numbering::Ahead,
+                    |_| 0,
+                );
+                assert!(after.locked_at_end);
+                assert!(after.worst <= ATTACKED_BOUND_NS);
+            }
+        }
+
+        #[test]
+        fn a_follower_starting_under_attack_never_says_it_is_locked_and_locks_after() {
+            // The other host there from the first Sync: no stream is heard
+            // alone, none is trusted, nothing past the first 3 Syncs is
+            // measured; once it stops, the master is followed.
+            for (per_sync, numbering) in ATTACKS {
+                for offset in [-900_000i64, 200_000, 900_000] {
+                    let mut network = Network::new(port(1));
+                    network.two_step = false;
+                    network.jitter_ns = 20_000;
+                    let mut follower = Follower::new(0, port(99));
+                    let attack = run(
+                        &mut follower,
+                        &mut network,
+                        0,
+                        60,
+                        per_sync,
+                        numbering,
+                        |_| offset,
+                    );
+                    assert_eq!(attack.locked_share, 0.0, "{offset} at {per_sync}");
+                    assert!(follower.master_contested() > 0);
+                    let after = run(
+                        &mut follower,
+                        &mut network,
+                        attack.end,
+                        20,
+                        0,
+                        numbering,
+                        |_| 0,
+                    );
+                    assert!(after.locked_at_end);
+                    assert!(after.worst <= 25_000, "{} ns off", after.worst);
+                }
+            }
+        }
+
+        #[test]
+        fn while_the_masters_syncs_stop_another_host_is_followed_until_they_come_again() {
+            // The master's Syncs stop for 5 s (from 25 s); another host's
+            // go on. 17 intervals on (2.1 s), its stream has been heard
+            // alone and is trusted, as a master restarted would be. Within
+            // 4 Syncs of the master's coming again, the master is
+            // contested, trust and what was measured go, and the lock with
+            // them; nothing is measured while both come. Once the other
+            // host stops, the master is followed again.
+            for (per_sync, numbering) in ATTACKS {
+                for walking in [false, true] {
+                    let (mut follower, mut network, mut now) = locked();
+                    network.drop_sync = |_, at| (25_000_000_000..30_000_000_000).contains(&at);
+                    let (mut off_since, mut off_until) = (None, None);
+                    for second in 0..30 {
+                        let outcome = run(
+                            &mut follower,
+                            &mut network,
+                            now,
+                            1,
+                            per_sync,
+                            numbering,
+                            |t| {
+                                if walking {
+                                    ((t + f64::from(second)) * 100_000.0) as i64
+                                } else {
+                                    900_000
+                                }
+                            },
+                        );
+                        now = outcome.end;
+                        if outcome.worst > 25_000 {
+                            off_since.get_or_insert(now);
+                            off_until = Some(now);
+                        }
+                    }
+                    // Off the master's time while locked: only from 2.1 s
+                    // after its Syncs stopped to 1 s after they came again.
+                    if let (Some(since), Some(until)) = (off_since, off_until) {
+                        assert!(since > 27_000_000_000, "{per_sync}: from {since}");
+                        assert!(until <= 31_000_000_000, "{per_sync}: until {until}");
+                    }
+                    assert!(!follower.locked(), "{per_sync}");
+                    assert!(follower.master_contested() > 0);
+                    let after = run(&mut follower, &mut network, now, 20, 0, numbering, |_| 0);
+                    assert!(after.locked_at_end, "{per_sync}");
+                    assert!(after.worst <= 25_000, "{per_sync}: {} ns off", after.worst);
+                }
+            }
+        }
+
+        #[test]
+        fn a_master_stating_once_a_second_keeps_its_lock_when_contested() {
+            // Held to twice the stated rate (2 a second, 4 at once) while
+            // another stream comes: 8 a second sent, fewer measured, the
+            // lock kept.
+            let mut network = Network::new(port(1));
+            network.two_step = false;
+            network.stated_log = Some(0);
+            network.jitter_ns = 20_000;
+            let mut follower = Follower::new(0, port(99));
+            let now = network.run(&mut follower, 0, 20);
+            assert!(follower.locked());
+            let outcome = run(
+                &mut follower,
+                &mut network,
+                now,
+                60,
+                1,
+                Numbering::Stream,
+                |_| 0,
+            );
+            assert!(follower.master_contested() > 0);
+            assert_eq!(outcome.locked_share, 1.0);
+            assert!(outcome.locked_at_end);
+            assert!(
+                outcome.worst <= ATTACKED_BOUND_NS,
+                "{} ns off",
+                outcome.worst
+            );
+            // Held to 2 a second (4 at once) of the 8 sent while contested.
+            assert!(
+                follower.syncs_refused() >= 60 * 5,
+                "{}",
+                follower.syncs_refused()
+            );
         }
 
         #[test]
@@ -6609,10 +7082,26 @@ pub(crate) mod tests {
             let (mut follower, mut network, now) = locked();
             assert_eq!(follower.master_contested(), 0);
             assert_eq!(follower.take_contested(), None);
-            let (now, _) = run(&mut follower, &mut network, now, 5, 3, |_| 0);
+            let first = run(
+                &mut follower,
+                &mut network,
+                now,
+                5,
+                3,
+                Numbering::Stream,
+                |_| 0,
+            );
             assert!(follower.master_contested() > 0);
             assert_eq!(follower.take_contested(), Some(port(1)));
-            run(&mut follower, &mut network, now, 30, 3, |_| 0);
+            run(
+                &mut follower,
+                &mut network,
+                first.end,
+                30,
+                3,
+                Numbering::Stream,
+                |_| 0,
+            );
             assert_eq!(
                 follower.take_contested(),
                 None,
@@ -6621,13 +7110,58 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn an_honest_master_is_never_contested() {
+        fn an_honest_master_losing_syncs_is_never_contested() {
             let mut network = Network::new(port(1));
             network.jitter_ns = 20_000;
-            // Some Syncs lost on the way.
+            // One Sync in 7 lost, and 3 in a row every 64.
+            network.drop_sync = |sequence, _| sequence % 7 == 3 || sequence % 64 < 3;
             let mut follower = Follower::new(0, port(99));
             network.run(&mut follower, 0, 60);
+            assert!(follower.locked());
             assert_eq!(follower.master_contested(), 0);
+        }
+
+        #[test]
+        fn a_fast_master_after_a_200_ms_dropout_is_not_contested() {
+            let mut network = Network::new(port(1));
+            network.log_sync = -7;
+            network.jitter_ns = 5_000;
+            // 200 ms lost, every 10 s.
+            network.drop_sync = |_, now| now % 10_000_000_000 < 200_000_000;
+            let mut follower = Follower::new(0, port(99));
+            network.run(&mut follower, 0, 60);
+            assert!(follower.locked());
+            assert_eq!(follower.master_contested(), 0);
+            // Measured at its rate, as it states: but for the first 3 after
+            // each of the 6 dropouts, before their stream is established.
+            assert!(
+                follower.syncs_refused() <= 6 * 3,
+                "{}",
+                follower.syncs_refused()
+            );
+        }
+
+        #[test]
+        fn a_master_that_restarts_its_numbering_is_not_contested() {
+            let mut network = Network::new(port(1));
+            network.jitter_ns = 20_000;
+            let mut follower = Follower::new(0, port(99));
+            let mut now = network.run(&mut follower, 0, 20);
+            for restart in [0u16, 40_000, 7] {
+                network.sequence = restart;
+                for _ in 0..5 {
+                    now = network.run(&mut follower, now, 1);
+                    assert!(follower.locked());
+                }
+            }
+            assert_eq!(follower.master_contested(), 0);
+            // Not measured after each: 17 intervals, until the new
+            // numbering has been heard alone that long.
+            assert!(
+                follower.syncs_refused() <= 3 * 17,
+                "{}",
+                follower.syncs_refused()
+            );
         }
     }
 
