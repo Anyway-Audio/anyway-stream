@@ -961,7 +961,31 @@ the receiver accepts (L24 to L16 on one channel, 48 frames, for example)
 and its offset is neither refused nor impossible, so it plays as wrong
 audio until the session is restarted.
 
-Not built yet: listing its own streams the RAVENNA way, unicast stream
+Sample rates, encodings and packet times. Tested on loopback only (one
+machine sending to itself, `crates/paradiso/tests/rates.rs`); no device at
+these rates has been tried: the bench's Dante adapters do 48 kHz AES67
+only, so only 48 kHz L24 1 ms has been tried against hardware.
+
+| | Receive | Send (`paradiso send --rate --encoding --packet-time`) |
+|---|---|---|
+| 48 kHz, L24, 1 ms, up to 8 channels | tried against hardware | tried against hardware |
+| 44.1, 48, 96 kHz, L16 or L24, 125, 250, 333 µs, 1 ms, 4 ms | loopback, bit for bit | loopback, bit for bit |
+| 88.2, 176.4, 192 kHz, the same packet times | loopback, bit for bit | loopback, bit for bit (4 ms only where one channel fits 1,440 bytes) |
+| 125 µs, 9 to 64 channels at 48 kHz, 9 to 32 at 96 kHz (ST 2110-30 levels C, CX) | loopback, bit for bit | loopback, bit for bit; pacing measured: lateness about 39 µs on average, up to 0.2 to 1.8 ms without real-time priority |
+| 352.8, 384 kHz | taken, untested | refused |
+| more than 1,440 bytes of audio a packet | taken up to 8,952 bytes of UDP payload, untested | refused (AES67 clause 6.3) |
+
+At 44.1 kHz AES67's "1 ms" is 48 frames (about 1.088 ms), and its other
+packet times likewise count the frames of the 48 kHz packet. A sound card
+input (`send --input`), the PipeWire `--card`, and the Mac and card-bridge
+paths send and receive at 48 kHz in 1 ms packets only; a received stream at
+another rate is resampled to the card's.
+
+Not built yet: L20 and other encodings than L16 and L24 (no standard
+Paradiso follows asks a receiver for them), 32-bit or floating-point
+samples (no registered RTP payload carries them), ST 2110-31's AM824
+(AES3 carried transparently), sending at 352.8 or 384 kHz, sending from a
+sound card at a rate other than 48 kHz, listing its own streams the RAVENNA way, unicast stream
 setup and unicast PTP, following PTP over Wi-Fi, kernel or hardware
 transmit timestamps, redundant streams (ST 2022-7), control (AES70, NMOS),
 and Windows support, which is planned and in flight (see Windows below).

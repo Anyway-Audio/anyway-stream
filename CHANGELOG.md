@@ -9,6 +9,30 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Changes
 
+- `paradiso`: streams can be sent at 44.1, 48, 88.2, 96, 176.4 and 192 kHz,
+  as L16 or L24, at AES67's packet times (125, 250, 333 µs, 1 and 4 ms):
+  new `SendConfig` fields `sample_rate`, `encoding` and `frames_per_packet`
+  (defaults: 48 kHz, L24, 48 frames, as before), checked at open by the new
+  `send_session::check_format` (at most 1,440 bytes of audio a packet, AES67
+  clause 6.3; more than 8 channels only in packets under 1 ms, as ST 2110-30
+  levels C and CX send), refused with the new `SendError::Format` saying
+  why; `send_session::frames_for_packet_time` counts a packet time as AES67
+  does (48 frames for "1 ms" at 44.1 kHz). `paradiso send` takes `--rate`,
+  `--encoding` and `--packet-time`. Tested on loopback only, bit for bit at
+  each rate, encoding and packet time; not tried against hardware (the
+  bench's Dante adapters do 48 kHz AES67 only). 48 kHz L24 1 ms is sent as
+  before.
+- `paradiso`: a received stream's datagrams are read whole up to 8,952
+  bytes (ST 2110-10's extended size); before, one over 2,048 bytes was cut,
+  and taken as a shorter packet when what was left was whole frames. A
+  longer one is refused and counted as rejected.
+- `paradiso`: the playout offset's times (its settling, ceilings and
+  windows) are whole times at 44.1, 88.2 and 176.4 kHz; they were 0.2 %
+  short there. Unchanged at 48 kHz.
+- `paradiso`: a capture source (48 kHz only) sends silence, counted as
+  mismatched, into a stream at another rate, rather than audio at the
+  wrong pitch.
+
 - `paradiso`: the PTP follower counts a foreign master's Announces by
   `sequenceId`, so one Announce heard twice (by two paths, or replayed)
   does not qualify it. Two Announces naming the same grandmaster are
