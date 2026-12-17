@@ -34,6 +34,7 @@ use paradiso_proto::ptp::ClockIdentity;
 use paradiso_proto::sdp::{RefClock, StreamInfo};
 
 use crate::media_clock::MediaClockKind;
+pub use crate::merge::LegDisagreement;
 use crate::receive_session::Why;
 use crate::ring::Snapshot;
 use crate::sleep::{SleepCursor, SleepMonitor};
@@ -659,6 +660,64 @@ pub enum ReceiveEvent {
     /// here all the same; a description that names its sender's address
     /// as the destination looks so.
     NotThisMachinesAddress { address: Ipv4Addr },
+    /// A stream received on two or more legs (SMPTE ST 2022-7; see
+    /// [`crate::receive_session::ReceiveSession::start_redundant`]) is no
+    /// longer protected: a loss on the legs still heard would be heard.
+    /// `leg` (an index into the legs given, from 0) is the leg whose
+    /// state took the protection away, and `reason` what that is.
+    /// Playback goes on from the other legs.
+    ProtectionLost { leg: usize, reason: ProtectionLoss },
+    /// It is protected again: two or more legs bring the stream within
+    /// the receiver class's bound.
+    ProtectionRestored,
+    /// Leg `leg` has not been heard for the leg-silent time (50 ms, or 20
+    /// packet times if longer) while another leg plays: nothing in
+    /// playback changes.
+    LegSilent { leg: usize },
+    /// Leg `leg` is heard again after `silent_ns` without packets.
+    LegBack { leg: usize, silent_ns: i64 },
+    /// Leg `leg`'s packets come `behind_ns` behind where the stream was
+    /// due (smoothed), more than the receiver class's bound on the path
+    /// differential: it repairs only losses that its delay still fits
+    /// in, and does not count as protecting the stream.
+    LegTooLate { leg: usize, behind_ns: i64 },
+    /// Leg `leg` carries what does not continue the stream the other legs
+    /// bring (`what`), for a second: its packets are not played while
+    /// another leg brings the stream. A misconfigured sender, or two
+    /// senders that are not a pair.
+    LegsDisagree { leg: usize, what: LegDisagreement },
+    /// Copies on leg `leg` carried other bytes than the copy played under
+    /// the same SSRC, sequence number and timestamp (`copies` of them so
+    /// far): the first copy to arrive is played. Said at most once a
+    /// minute.
+    LegPayloadDiffers { leg: usize, copies: u64 },
+    /// The network interface of leg `leg` went away while another leg's
+    /// is there: playback is not held, and the leg's missing packets are
+    /// counted as its `away`. When every leg's interface is gone,
+    /// [`ReceiveEvent::InterfaceGone`] follows and playback holds.
+    LegInterfaceGone { leg: usize },
+    /// It is back after `away_ns`, and its group is joined again.
+    LegInterfaceBack { leg: usize, away_ns: i64 },
+}
+
+/// Why a stream received on two or more legs is no longer protected (see
+/// [`ReceiveEvent::ProtectionLost`]).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtectionLoss {
+    /// The leg has not been heard since the stream started.
+    NeverHeard,
+    /// The leg fell silent.
+    Silent,
+    /// The leg is later than the receiver class's bound.
+    TooLate,
+    /// The leg carries another stream.
+    Disagrees,
+}
+
+/// A leg's name in a sentence: A for the first, B for the second.
+fn leg_name(leg: usize) -> char {
+    (b'A' + leg.min(25) as u8) as char
 }
 
 fn seconds(ns: i64) -> f64 {
@@ -840,6 +899,73 @@ impl fmt::Display for ReceiveEvent {
                  still played from the packets' arrival. Receive the stream again to play it \
                  by PTP."
             ),
+            ReceiveEvent::ProtectionLost { leg, reason } => {
+                let leg = leg_name(*leg);
+                match reason {
+                    ProtectionLoss::NeverHeard => write!(
+                        f,
+                        "warning: not protected: leg {leg} has not been heard since the stream \
+                         started. Playing from the other leg."
+                    ),
+                    ProtectionLoss::Silent => write!(
+                        f,
+                        "warning: not protected: leg {leg} is silent. Playing from the other leg."
+                    ),
+                    ProtectionLoss::TooLate => write!(
+                        f,
+                        "warning: not protected: leg {leg} is later than the receiver class \
+                         allows. Playing from the other leg."
+                    ),
+                    ProtectionLoss::Disagrees => write!(
+                        f,
+                        "warning: not protected: leg {leg} carries another stream. Playing from \
+                         the other leg."
+                    ),
+                }
+            }
+            ReceiveEvent::ProtectionRestored => {
+                f.write_str("Protected again: two legs bring the stream.")
+            }
+            ReceiveEvent::LegSilent { leg } => {
+                write!(f, "Leg {} is silent; the other leg plays.", leg_name(*leg))
+            }
+            ReceiveEvent::LegBack { leg, silent_ns } => write!(
+                f,
+                "Leg {} is heard again after {:.1} s.",
+                leg_name(*leg),
+                seconds(*silent_ns)
+            ),
+            ReceiveEvent::LegTooLate { leg, behind_ns } => write!(
+                f,
+                "warning: leg {}'s packets come {:.1} ms behind the stream, more than the \
+                 receiver class allows: it repairs only short losses.",
+                leg_name(*leg),
+                *behind_ns as f64 / 1e6
+            ),
+            ReceiveEvent::LegsDisagree { leg, what } => write!(
+                f,
+                "warning: leg {} carries {what}: it is not played while the other leg brings \
+                 the stream.",
+                leg_name(*leg)
+            ),
+            ReceiveEvent::LegPayloadDiffers { leg, copies } => write!(
+                f,
+                "warning: {copies} cop{} on leg {} carried other audio than the copy played \
+                 (the first to arrive is played).",
+                if *copies == 1 { "y" } else { "ies" },
+                leg_name(*leg)
+            ),
+            ReceiveEvent::LegInterfaceGone { leg } => write!(
+                f,
+                "Leg {}'s network interface went away; the other leg plays.",
+                leg_name(*leg)
+            ),
+            ReceiveEvent::LegInterfaceBack { leg, away_ns } => write!(
+                f,
+                "Leg {}'s network interface is back after {:.1} s: its group is joined again.",
+                leg_name(*leg),
+                seconds(*away_ns)
+            ),
         }
     }
 }
@@ -987,6 +1113,9 @@ pub(crate) struct Reanchoring {
     last_transit: Option<i32>,
     /// Where the stream's packets come from.
     sender: Option<IpAddr>,
+    /// Where each leg's copies of the stream come from, for a stream
+    /// received on two or more legs (see [`Reanchoring::set_senders`]).
+    senders: [Option<IpAddr>; crate::merge::MAX_LEGS],
     source: SourceKind,
     last_request_ns: Option<i64>,
     last_restart_ns: Option<i64>,
@@ -1050,6 +1179,7 @@ impl Reanchoring {
             stopped_pending: None,
             last_transit: None,
             sender: None,
+            senders: [None; crate::merge::MAX_LEGS],
             source,
             last_request_ns: None,
             last_restart_ns: None,
@@ -1688,7 +1818,24 @@ impl Reanchoring {
     pub(crate) fn vouched(&self, from: IpAddr) -> Result<(), Option<IpAddr>> {
         match self.sender {
             Some(sender) if sender == from => Ok(()),
+            _ if self.senders.contains(&Some(from)) => Ok(()),
             sender => Err(sender),
+        }
+    }
+
+    /// For a stream received on two or more legs: where each leg's copies
+    /// of the stream come from (a copy of a packet played, or the packet
+    /// played), by leg, none for a leg not heard. An announcement from
+    /// any of them is the sender's own, as one from the address the
+    /// packet played last came from is ([`Reanchoring::vouched`]): with
+    /// legs sent from different addresses, the leg whose copy comes first
+    /// changes from packet to packet, and a sender restart must be
+    /// followed whichever it is. At most [`crate::merge::MAX_LEGS`] are
+    /// kept. Never called for a stream on one leg.
+    pub(crate) fn set_senders(&mut self, senders: &[Option<IpAddr>]) {
+        self.senders = [None; crate::merge::MAX_LEGS];
+        for (kept, sender) in self.senders.iter_mut().zip(senders) {
+            *kept = *sender;
         }
     }
 
@@ -2203,6 +2350,47 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// ST 2022-7, two legs sent from two addresses: the announcement
+    /// comes from leg A's address while leg B's copies are the ones
+    /// played. Told both legs' senders, it re-anchors; not told, it would
+    /// wait for an announcement from leg B's address, which never comes.
+    #[test]
+    fn a_restart_reanchors_from_either_legs_sender() {
+        const LEG_B: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 6));
+        let new = 1000u32.wrapping_sub(HALF_DAY as u32);
+        for told in [true, false] {
+            let mut r = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
+            let mut events = Vec::new();
+            run(&mut r, 0, 2_000, Some(53), 0, &mut events);
+            if told {
+                r.set_senders(&[Some(SENDER), Some(LEG_B)]);
+            }
+            r.restarted(2_000 * MS, RestartKind::NewSequence, &mut events);
+            // Leg B's copies come first from here.
+            let mut actions = Vec::new();
+            for t in 2_000..5_000 {
+                actions.extend(r.packet(
+                    t * MS,
+                    Some(HALF_DAY.wrapping_add(53)),
+                    0,
+                    Some(LEG_B),
+                    &mut events,
+                ));
+            }
+            assert!(r.holding());
+            assert_eq!(r.vouched(SENDER).is_ok(), told);
+            assert!(r.vouched(LEG_B).is_ok());
+            assert!(r.vouched(STRANGER).is_err());
+            let actions = described(&mut r, 5_000, sap(new), &mut events);
+            if told {
+                assert_eq!(actions, [Action::Reanchor(new)]);
+            } else {
+                assert!(actions.is_empty(), "{actions:?}");
+                assert!(r.holding());
+            }
+        }
     }
 
     #[test]

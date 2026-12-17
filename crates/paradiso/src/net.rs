@@ -1476,7 +1476,6 @@ const MAX_WAITED: usize = crate::merge::MAX_LEGS;
 /// signal is made again for what is left of the time. No allocation, so
 /// a receiving thread can wait on its legs' sockets together; more than
 /// [`MAX_WAITED`] sockets, or none, is InvalidInput.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn wait_readable(
     sockets: &[&UdpSocket],
     timeout: Duration,

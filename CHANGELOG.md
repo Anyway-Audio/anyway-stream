@@ -7,7 +7,36 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ## Unreleased
 
-Nothing yet.
+### Added
+
+- `paradiso` (additions; the library is not frozen): receiving one stream
+  sent on two to four legs (SMPTE ST 2022-7), in the library only; the
+  command does not take a second leg for `receive` yet.
+  `ReceiveSession::start_redundant` takes the legs (`receive_session::Leg`,
+  each with its own interface, address, port and sources:
+  `Leg::new`, `Leg::from_sdp`, `Leg::sources`, `Leg::only_from`) and
+  `RedundancyOptions` (`ReceiverClass::A`, the default, or `B`; Class C is
+  refused for now), and plays each packet from whichever leg brings it
+  first. New on `ReceiveSession`: `leg_count`, `leg_counts` and
+  `leg_counts_reader` (`LegCounts`, `LegCountsReader`), `leg_state`
+  (`LegState`), `leg_health`, `protected`, `take_leg_transit`,
+  `leg_foreign_packets` and `leg_source_warning`. New `ReceiveEvent`
+  variants: `ProtectionLost` (with `anchor::ProtectionLoss`),
+  `ProtectionRestored`, `LegSilent`, `LegBack`, `LegTooLate`,
+  `LegsDisagree` (with `anchor::LegDisagreement`), `LegPayloadDiffers`,
+  `LegInterfaceGone` and `LegInterfaceBack`.
+  `RedundancyOptions::network_allowance_ms` and
+  `playout::LinkOffset::redundant` give a player an offset fixed at the
+  start, which late audio does not raise. Tested on loopback only.
+
+### Changed
+
+- `paradiso`: `link::interface_present` takes a loopback address inside a
+  loopback interface's network as present (on Linux, 127.0.0.2 and the
+  rest of 127.0.0.0/8), as the system does when binding or joining on it.
+- `paradiso`, one-leg receive: unchanged. A stream on two or more legs is
+  held for its interface only when every leg's interface is gone, and
+  fails (`health`) only when every leg fails.
 
 ## `paradiso` 0.1.0-beta.2 and the crates released with it (2026-12-17)
 

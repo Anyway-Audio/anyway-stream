@@ -93,3 +93,7 @@ required-features = ["test-hooks"]
 [[test]]
 name = "send_two_legs"
 required-features = ["test-hooks"]
+
+[[test]]
+name = "redundant_receive"
+required-features = ["test-hooks"]

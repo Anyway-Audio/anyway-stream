@@ -87,8 +87,9 @@ and [docs/linux-sound-card.md](docs/linux-sound-card.md).
 
 **Versions.** The path was alpha.N, now `0.1.0-beta.2`, then release
 candidates, then 1.0. 1.0 needs ST 2110-30, ST 2022-7 and Windows support.
-Of these, only the sending side of ST 2022-7 is built so far, tested on
-loopback only (see "Sending on two networks" below). What is frozen at beta 1:
+Of these, ST 2022-7 is built so far for sending and, in the library only,
+for receiving, tested on loopback only (see "Sending on two networks"
+below). What is frozen at beta 1:
 [docs/stability.md](docs/stability.md). Severity of defects: [docs/SEVERITY.md](docs/SEVERITY.md). Every command and flag: [docs/COMMAND.md](docs/COMMAND.md).
 
 ## Help wanted: hardware and setups we could not test
@@ -922,9 +923,42 @@ Limits, plainly:
   second leg, free-running at this machine's crystal's error until PTP
   returns (tested on loopback with the master stopped and the first leg's
   sends failing).
-- Receiving both legs and merging them is not built yet; a receiver that
-  reads only the first section of the description takes the first leg.
+- Receiving both legs and merging them is built in the library
+  (`ReceiveSession::start_redundant`, Classes A and B of ST 2022-7
+  clause 7), tested on loopback only; `paradiso receive` does not take a
+  second leg yet, and reads only the first section of the description, so
+  it takes the first leg. See "Receiving on two networks" below.
 - `paradiso card` and the sound-card bridges send on one leg only.
+
+## Receiving on two networks (ST 2022-7), library only
+
+`ReceiveSession::start_redundant` receives one stream on two to four legs
+and plays each packet from whichever leg brings it first (ST 2022-7
+Annex A: copies are matched by sequence number and timestamp). A loss on
+one leg is filled from another; a leg that stops, or whose interface goes
+away, costs nothing while another brings the stream within the receiver
+class's bound on the difference between the legs (clause 7, Table 1:
+10 ms for Class A, the default, 50 ms for Class B). Each leg has its own
+counts (`leg_counts`; ST 2022-7 Annex B), state and failure, and the
+session says when a leg falls silent, comes back, is later than its class
+allows, carries another stream, or when the stream is no longer protected.
+A player should allow `RedundancyOptions::network_allowance_ms` (20 ms for
+Class A, 60 ms for Class B) with `LinkOffset::redundant`, fixed at the
+start: raising it once a leg fails would be the gap the second leg is
+there to prevent.
+
+Limits, plainly:
+
+- Library only; the command and the sound cards do not receive two legs
+  yet. Class C (450 ms) is refused, and the stream clock (`--stream-clock`
+  in the command) is not yet tuned for a slower leg taking over.
+- Tested on loopback only: two groups on the loopback interface, and two
+  loopback addresses on Linux for one leg's interface going away. No
+  hardware, no second network and no other maker's ST 2022-7 sender has
+  been tried.
+- The description is read again (SAP) on the first leg's interface only.
+- Two legs at the same group and port must name sources that tell them
+  apart; the same group from the same source on two networks is refused.
 
 ## On a fresh Linux machine
 
@@ -1229,8 +1263,9 @@ samples (no registered RTP payload carries them), ST 2110-31's AM824
 (AES3 carried transparently), sending at 352.8 or 384 kHz, sending from a
 sound card at a rate other than 48 kHz, listing its own streams the RAVENNA way, unicast stream
 setup and unicast PTP, following PTP over Wi-Fi, kernel or hardware
-transmit timestamps, receiving redundant streams (ST 2022-7; sending is
-built, see "Sending on two networks"), control (AES70, NMOS),
+transmit timestamps, receiving redundant streams from the command
+(ST 2022-7; sending is built, and receiving in the library: see "Sending
+on two networks"), control (AES70, NMOS),
 and Windows support, which is planned and in flight (see Windows below).
 
 ## Windows

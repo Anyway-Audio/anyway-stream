@@ -563,6 +563,10 @@ pub struct LinkOffset {
     spare: u32,
     /// Whether lateness is told rather than judged from late audio.
     told: bool,
+    /// Whether the network's allowance is fixed when the card is learned:
+    /// neither late audio nor lateness told raises it (see
+    /// [`LinkOffset::redundant`]).
+    fixed_network: bool,
     /// Stream frames of blocks still to pass before late audio counts
     /// again, after a discontinuity.
     hold_left: u32,
@@ -615,6 +619,26 @@ impl LinkOffset {
         }
     }
 
+    /// For a stream received on two or more legs (SMPTE ST 2022-7): as
+    /// [`LinkOffset::automatic`], the card's delay plus `network_frames`,
+    /// which should cover the faster leg's trip and the receiver class's
+    /// bound on the difference between the legs
+    /// ([`crate::receive_session::RedundancyOptions::network_allowance_ms`]),
+    /// and no more than `ceiling_frames` in all. The network's part is
+    /// fixed once the card is learned: late audio raises nothing, nor does
+    /// [`LinkOffset::cover_network`]. Late audio there shows only once
+    /// every leg is late, by when a raise (and the restart it asks for)
+    /// would be the very gap the second leg is there to prevent
+    /// (ST 2022-7:2019 clause 7: the delay is set at the start). The
+    /// card's own delay still raises it, as for any offset.
+    pub fn redundant(sample_rate: u32, network_frames: u32, ceiling_frames: u32) -> Self {
+        LinkOffset {
+            fixed_network: true,
+            ceiling: ceiling_frames,
+            ..Self::automatic(sample_rate, network_frames)
+        }
+    }
+
     /// The offset given, raised only if the card cannot meet it.
     pub fn fixed(sample_rate: u32, frames: u32) -> Self {
         Self::new(sample_rate, frames, None)
@@ -634,6 +658,7 @@ impl LinkOffset {
             late_window: ms(LATE_MS),
             spare: ms(SPARE_MS),
             told: false,
+            fixed_network: false,
             hold_left: 0,
             last_late_raise: None,
             hold_window: ms(HOLD_MS),
@@ -716,7 +741,7 @@ impl LinkOffset {
             self.late = Late::default();
             return false;
         }
-        if margin_frames >= 0 || self.settle_left > 0 || self.told {
+        if margin_frames >= 0 || self.settle_left > 0 || self.told || self.fixed_network {
             self.late = Late::default();
             self.beyond_streak = 0;
             return false;
@@ -795,7 +820,7 @@ impl LinkOffset {
     /// nothing arrives while a block waits. Returns whether the offset was
     /// raised.
     pub fn cover_network(&mut self, late_frames: u32) -> bool {
-        let Some(network) = self.network else {
+        let Some(network) = self.network.filter(|_| !self.fixed_network) else {
             return false;
         };
         // Only once what is allowed has been outrun, and then with room,
@@ -860,6 +885,34 @@ mod tests {
         // measured), so its ceiling is twice as high.
         assert!(told.cover_network(48_000));
         assert_eq!(told.frames(), 24_000);
+    }
+
+    #[test]
+    fn a_redundant_offset_is_set_at_the_start_and_only_the_card_raises_it() {
+        // Class A: 10 ms for the trip and 10 ms for the legs' difference.
+        let mut offset = LinkOffset::redundant(48_000, 960, 48_000);
+        for _ in 0..25 {
+            offset.before_block(752, 480);
+        }
+        assert_eq!(offset.frames(), 752 + 960);
+        // Late audio while the stream arrives: no raise.
+        for _ in 0..25 {
+            assert!(!offset.after_block(-480, 480, 480));
+        }
+        // Nor lateness told.
+        assert!(!offset.cover_network(5000));
+        assert_eq!((offset.frames(), offset.raises()), (752 + 960, 0));
+        // The card needing more still raises it, to its ceiling at most.
+        assert_eq!(
+            offset.before_block(2000, 480),
+            OffsetStep::Play { raised: true }
+        );
+        assert_eq!(offset.frames(), 2000 + 960);
+        let mut capped = LinkOffset::redundant(48_000, 960, 1000);
+        for _ in 0..25 {
+            capped.before_block(752, 480);
+        }
+        assert_eq!(capped.frames(), 1000);
     }
 
     #[test]
