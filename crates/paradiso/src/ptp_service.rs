@@ -1760,7 +1760,7 @@ mod tests {
         assert!(unmasked.admit(from(169, 254, 10, 20), Some(3)));
         let mixed = Arrivals {
             subnets: vec![
-                (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::UNSPECIFIED),
+                (Ipv4Addr::new(198, 51, 100, 1), Ipv4Addr::UNSPECIFIED),
                 (Ipv4Addr::new(192, 0, 2, 3), Ipv4Addr::new(255, 255, 255, 0)),
             ],
             ..strict.clone()
