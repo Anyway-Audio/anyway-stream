@@ -7,6 +7,16 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ## Unreleased
 
+- `paradiso`: `send_session::check_destination(destination, interface)` and
+  `send_session::kept_group(group)` are public, for a host that checks a
+  destination when it is typed in, before a send is opened (Cielo).
+  `check_destination` is the check `SendSession::open` makes
+  (`SendError::NotMulticast` or `SendError::ControlBlock`);
+  `kept_group` says what a multicast group is kept for (the local
+  network's protocols, PTP, SAP), as the sound card's bridge refused
+  them. Both have examples that are tested. `kept_group` moved from
+  `paradiso-card-bridge`, which now calls it; its behaviour is unchanged.
+  Additions only.
 - **Breaking**, `paradiso` and `paradiso-audio` (not frozen until the 1.0
   release candidate): an audit of the public API for types that will grow.
   These are now `#[non_exhaustive]`, so a later release can add a variant or

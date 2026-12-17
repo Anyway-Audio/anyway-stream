@@ -12,7 +12,7 @@ use std::net::Ipv4Addr;
 
 use paradiso::playout::MAX_TOLD_OFFSET_MS;
 use paradiso::proto::sdp::StreamInfo;
-use paradiso::send_session::check_channels;
+use paradiso::send_session::{check_channels, kept_group};
 
 use crate::line::NO_INPUT;
 use crate::main_thread::Told;
@@ -671,7 +671,7 @@ pub(crate) fn feed_map(map: &[Option<u16>], inputs: usize) -> Result<Box<[u16]>,
 /// [`SendSpec::MOST_NAME_BYTES`] or holds a control character (it is a
 /// line of the stream's description), a port of 0, a session id of 0 or
 /// past 32 bits, a destination that is not an IPv4 multicast address, or a
-/// group or port the network keeps for itself ([`kept_group`],
+/// group or port the network keeps for itself ([`paradiso::send_session::kept_group`],
 /// [`kept_port`]).
 /// Its outputs are [`send_outputs`]'s.
 pub(crate) fn check_send(spec: &SendSpec) -> Result<(), BridgeError> {
@@ -723,20 +723,6 @@ pub(crate) fn check_send(spec: &SendSpec) -> Result<(), BridgeError> {
         }
     }
     Ok(())
-}
-
-/// What a multicast group is kept for, if a send may not use it: the
-/// local network's own protocols (224.0.0.0/24, PTP's peer delay group
-/// 224.0.0.107 among them), PTP (224.0.1.129 to 224.0.1.132) and the
-/// announcements (SAP: 239.255.255.255, and 224.2.127.254 of SAPv1).
-fn kept_group(group: Ipv4Addr) -> Option<&'static str> {
-    let [a, b, c, d] = group.octets();
-    match (a, b, c, d) {
-        (224, 0, 0, _) => Some("the local network's own protocols (224.0.0.0/24)"),
-        (224, 0, 1, 129..=132) => Some("PTP"),
-        (239, 255, 255, 255) | (224, 2, 127, 254) => Some("announcements (SAP)"),
-        _ => None,
-    }
 }
 
 /// What a UDP port is kept for, if a send may not use it: PTP's event and
