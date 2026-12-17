@@ -40,7 +40,7 @@ use paradiso::proto::sdp::{LeftOut, Limit, RefClock, Sdp, StreamInfo};
 use paradiso::proto::text::shown;
 use paradiso::ptp_service::{GrandmasterQuality, PtpConfig, PtpOptions, PtpProfile, PtpService};
 use paradiso::receive_session::{
-    Health, ReadCursor, ReceiveClock, ReceiveOptions, ReceiveSession, ReceiveTarget,
+    Health, OnSyncFailure, ReadCursor, ReceiveClock, ReceiveOptions, ReceiveSession, ReceiveTarget,
     StreamDescription, Timing, Why, NETWORK_ALLOWANCE_MS, STREAM_ALLOWANCE_MS,
     STREAM_RECORD_BEHIND_MS,
 };
@@ -222,6 +222,13 @@ enum Command {
         /// times more slowly
         #[arg(long)]
         hold_delay: bool,
+        /// What to do when a stream timed by PTP turns out to have a sender
+        /// whose clock is not this network's PTP time (its packets drift
+        /// against it by more than 10 ppm, the floor moved more than 2 ms,
+        /// over two minutes): "retime" times it from its own packets from
+        /// then on, until its description changes; "report" only says so
+        #[arg(long, value_name = "WHAT", default_value = "retime", value_parser = ["retime", "report"])]
+        sync_failure: String,
         /// Make a sound card in PipeWire that programs can record the
         /// stream from, clocked by the stream; the card takes this name
         /// (Linux, in builds with the `pipewire` feature). It asks for the
@@ -515,6 +522,7 @@ fn run(cli: Cli) -> Result<()> {
             device,
             stream_clock,
             hold_delay,
+            sync_failure,
             card,
             card_cycle_ms,
             card_headroom,
@@ -543,6 +551,7 @@ fn run(cli: Cli) -> Result<()> {
                 output,
                 stream_clock,
                 hold_delay,
+                on_sync_failure(&sync_failure),
                 card.map(|name| (name, card_cycle_ms)),
                 card_headroom,
             )
@@ -867,6 +876,14 @@ fn ptp_serve_line(status: &ClockStatus, link: LinkKind) -> String {
 }
 
 /// The tool's words for why a stream is timed from its own packets.
+/// `--sync-failure`'s word as the library's choice.
+fn on_sync_failure(word: &str) -> OnSyncFailure {
+    match word {
+        "report" => OnSyncFailure::Report,
+        _ => OnSyncFailure::Retime,
+    }
+}
+
 fn why_words(why: &Why) -> String {
     match why {
         Why::Asked => "--stream-clock".to_string(),
@@ -1691,6 +1708,7 @@ fn receive(
     output: Output,
     stream_clock: bool,
     hold_delay: bool,
+    sync_failure: OnSyncFailure,
     card: Option<(String, u32)>,
     card_headroom: bool,
 ) -> Result<()> {
@@ -1763,6 +1781,7 @@ fn receive(
             options.stream_clock = stream_clock;
             options.hold_delay = hold_delay;
             options.read_behind_frames = link_offset_ms.map(ms_to_frames);
+            options.on_sync_failure = sync_failure;
             options
         },
         described,
@@ -1955,7 +1974,9 @@ fn receive(
             match event {
                 ReceiveEvent::InterfaceGone => interface_away = true,
                 ReceiveEvent::InterfaceBack { .. } => interface_away = false,
-                ReceiveEvent::RetimedFromPackets { .. } | ReceiveEvent::RetimedByPtp { .. } => {
+                ReceiveEvent::RetimedFromPackets { .. }
+                | ReceiveEvent::RetimedByPtp { .. }
+                | ReceiveEvent::SyncFailure { retimed: true, .. } => {
                     // Read as the stream would have been read had it
                     // started so; the sound card keeps the mode it began
                     // with (an automatic offset raises itself on late
@@ -4903,6 +4924,30 @@ mod tests {
     }
 
     #[test]
+    fn receive_retimes_on_a_sync_failure_unless_asked_only_to_report() {
+        let parsed = |args: &[&str]| match Cli::try_parse_from(args).map(|cli| cli.command) {
+            Ok(Command::Receive { sync_failure, .. }) => on_sync_failure(&sync_failure),
+            _ => panic!("not parsed as receive"),
+        };
+        assert_eq!(parsed(&["paradiso", "receive", "x"]), OnSyncFailure::Retime);
+        assert_eq!(
+            parsed(&["paradiso", "receive", "x", "--sync-failure", "report"]),
+            OnSyncFailure::Report
+        );
+        assert_eq!(
+            parsed(&["paradiso", "receive", "x", "--sync-failure", "retime"]),
+            OnSyncFailure::Retime
+        );
+        assert!(
+            Cli::try_parse_from(["paradiso", "receive", "x", "--sync-failure", "off"]).is_err()
+        );
+        assert_eq!(
+            why_words(&Why::SyncFailure { ppm: -50.0 }),
+            "its clock drifted -50.0 ppm from this network's PTP: sync failure"
+        );
+    }
+
+    #[test]
     fn the_card_is_guarded_unless_headroom_is_asked_for() {
         let parsed = |args: &[&str]| match Cli::try_parse_from(args).map(|cli| cli.command) {
             Ok(Command::Receive { card_headroom, .. }) => card_headroom,
@@ -4993,6 +5038,7 @@ mod tests {
             Output::None,
             false,
             false,
+            OnSyncFailure::Retime,
             None,
             false,
         );
