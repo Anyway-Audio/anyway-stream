@@ -35,6 +35,7 @@ on:
 
 permissions:
   actions: write
+  checks: read
 
 concurrency:
   group: ci-retry-${{ github.event.workflow_run.id }}
