@@ -146,7 +146,10 @@ Since 0.1.0-beta.2 (unreleased; see [CHANGELOG.md](CHANGELOG.md)):
   fast and 1,000 ppm slow, every pair of rates from 44.1 to 768 kHz in and
   44.1 to 192 kHz out is flat (0.0000 dB) to 20 kHz with nothing that
   folds below 20 kHz above -116 dBFS. A 44.1 kHz family source on a 48 kHz
-  output is halved to 44.1 kHz and keeps that pair's -0.0136 dB at 20 kHz.
+  output is halved to 44.1 kHz and keeps that pair's -0.0136 dB at 20 kHz
+  (the 64-tap 44.1 to 48 kHz kernel, kept so that pair plays exactly what
+  it did; the library's test allows 0.0137 dB for these paths, 0.01 dB
+  for every other).
   The cost: such a source is read further ahead, 141 frames at 96 kHz
   (1.47 ms, was 0.50 ms), 295 at 192 kHz (1.54 ms, was 0.25 ms), 177 at
   88.2 kHz (2.01 ms) and 367 at 176.4 kHz (2.08 ms), and the delay to a
