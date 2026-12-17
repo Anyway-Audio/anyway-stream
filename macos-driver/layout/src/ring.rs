@@ -33,7 +33,7 @@
 //!
 //! Nothing here locks, allocates or makes a system call.
 
-use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 
 use crate::region::{Region, HEADER_BYTES, RING_BYTES, RING_SAMPLES};
 use crate::RING_FRAMES;
@@ -55,21 +55,30 @@ fn tag(gen: u32, frame: u64) -> u64 {
 }
 
 #[derive(Clone, Copy)]
-enum Dir {
+pub(crate) enum Dir {
     Output,
     Input,
 }
 
-struct Ring<'a> {
+pub(crate) struct Ring<'a> {
     samples: &'a [AtomicU32],
     stamps: &'a [AtomicU64],
-    head: &'a AtomicU64,
     channels: usize,
     gen: u32,
 }
 
+/// Silence for a sample that is not a finite number: what a reader that
+/// does not trust the writer stores in place of NaN and ±Inf.
+fn finite_or_zero(x: f32) -> f32 {
+    if x.is_finite() {
+        x
+    } else {
+        0.0
+    }
+}
+
 impl Region {
-    fn ring(&self, dir: Dir, gen: u32, channels: u32) -> Ring<'_> {
+    pub(crate) fn ring(&self, dir: Dir, gen: u32, channels: u32) -> Ring<'_> {
         let offset = HEADER_BYTES
             + match dir {
                 Dir::Output => 0,
@@ -81,21 +90,16 @@ impl Region {
         let (samples, stamps) = unsafe {
             let base = self.ptr.add(offset);
             (
-                std::slice::from_raw_parts(base as *const AtomicU32, RING_SAMPLES),
-                std::slice::from_raw_parts(
+                core::slice::from_raw_parts(base as *const AtomicU32, RING_SAMPLES),
+                core::slice::from_raw_parts(
                     base.add(RING_SAMPLES * 4) as *const AtomicU64,
                     RING_FRAMES,
                 ),
             )
         };
-        let h = self.header();
         Ring {
             samples,
             stamps,
-            head: match dir {
-                Dir::Output => &h.output_head,
-                Dir::Input => &h.input_head,
-            },
             channels: channels as usize,
             gen,
         }
@@ -110,11 +114,19 @@ impl Region {
         }
     }
 
+    /// Moves `head` up to `end` if that is newer (the heads saturate).
+    fn raise(head: &AtomicU64, end: u64) {
+        if end > head.load(Ordering::Relaxed) {
+            head.store(end, Ordering::Release);
+        }
+    }
+
     /// Plug-in side: writes interleaved output frames starting at `frame`.
     /// Does nothing if the card is no longer at generation `gen`.
     pub fn put_output(&self, gen: u32, frame: u64, samples: &[f32]) {
         if let Some((_, outputs)) = self.channels_at(gen) {
-            self.ring(Dir::Output, gen, outputs).put(frame, samples);
+            let end = self.ring(Dir::Output, gen, outputs).put(frame, samples);
+            Region::raise(&self.header().output_head, end);
         }
     }
 
@@ -129,7 +141,7 @@ impl Region {
             return 0;
         };
         let ring = self.ring(Dir::Input, gen, inputs);
-        let missing = ring.frames(out.len()) - ring.take(frame, out);
+        let missing = ring.frames(out.len()) - ring.take(frame, out, false);
         if missing > 0 {
             self.header()
                 .input_missing
@@ -141,7 +153,8 @@ impl Region {
     /// Program side: writes interleaved input frames starting at `frame`.
     pub fn put_input(&self, gen: u32, frame: u64, samples: &[f32]) -> Result<(), Reconfigured> {
         let (inputs, _) = self.channels_at(gen).ok_or(Reconfigured)?;
-        self.ring(Dir::Input, gen, inputs).put(frame, samples);
+        let end = self.ring(Dir::Input, gen, inputs).put(frame, samples);
+        Region::raise(&self.header().input_head, end);
         Ok(())
     }
 
@@ -154,7 +167,7 @@ impl Region {
         out: &mut [f32],
     ) -> Result<usize, Reconfigured> {
         let (_, outputs) = self.channels_at(gen).ok_or(Reconfigured)?;
-        Ok(self.ring(Dir::Output, gen, outputs).take(frame, out))
+        Ok(self.ring(Dir::Output, gen, outputs).take(frame, out, false))
     }
 
     /// One past the newest frame the plug-in has written (saturating).
@@ -176,65 +189,80 @@ impl Region {
 
 impl Ring<'_> {
     /// Whole frames in `len` samples; a partial frame at the end is ignored.
-    fn frames(&self, len: usize) -> usize {
-        len / self.channels
+    pub(crate) fn frames(&self, len: usize) -> usize {
+        len.checked_div(self.channels).unwrap_or(0)
     }
 
     /// Writes whole frames of `samples`, the newest RING_FRAMES only.
-    fn put(&self, frame: u64, samples: &[f32]) {
+    /// Returns one past the last frame written (saturating). Never panics:
+    /// every index is taken with `get`.
+    pub(crate) fn put(&self, frame: u64, samples: &[f32]) -> u64 {
         let ch = self.channels;
-        debug_assert_eq!(samples.len() % ch, 0, "partial frame");
+        debug_assert_eq!(samples.len() % ch.max(1), 0, "partial frame");
         let n = self.frames(samples.len());
         let skip = n.saturating_sub(RING_FRAMES);
         let first = frame.wrapping_add(skip as u64);
         for i in 0..n - skip {
             let f = first.wrapping_add(i as u64);
             let slot = (f % RING_FRAMES as u64) as usize;
-            let stamp = &self.stamps[slot];
+            let k = skip + i;
+            let (Some(stamp), Some(src), Some(dst)) = (
+                self.stamps.get(slot),
+                samples.get(k * ch..(k + 1) * ch),
+                self.samples.get(slot * ch..(slot + 1) * ch),
+            ) else {
+                continue;
+            };
             stamp.store(EMPTY, Ordering::Relaxed);
             fence(Ordering::Release);
-            let src = &samples[(skip + i) * ch..(skip + i + 1) * ch];
-            for (dst, &x) in self.samples[slot * ch..(slot + 1) * ch].iter().zip(src) {
-                dst.store(x.to_bits(), Ordering::Relaxed);
+            for (d, &x) in dst.iter().zip(src) {
+                d.store(x.to_bits(), Ordering::Relaxed);
             }
             // A frame whose tag equals EMPTY cannot be stored; it reads as missing.
             stamp.store(tag(self.gen, f), Ordering::Release);
         }
-        let end = frame.saturating_add(n as u64);
-        if end > self.head.load(Ordering::Relaxed) {
-            self.head.store(end, Ordering::Release);
-        }
+        frame.saturating_add(n as u64)
     }
 
     /// Fills `out`; returns how many whole frames the ring held. Samples of
     /// missing frames, frames older than the newest RING_FRAMES of the call,
-    /// and any partial frame at the end are 0.0.
-    fn take(&self, frame: u64, out: &mut [f32]) -> usize {
+    /// and any partial frame at the end are 0.0. With `sanitize`, a sample
+    /// that is NaN or ±Inf reads as 0.0 (each is loaded once). Never panics.
+    pub(crate) fn take(&self, frame: u64, out: &mut [f32], sanitize: bool) -> usize {
         let ch = self.channels;
-        debug_assert_eq!(out.len() % ch, 0, "partial frame");
+        debug_assert_eq!(out.len() % ch.max(1), 0, "partial frame");
         let n = self.frames(out.len());
-        out[n * ch..].fill(0.0);
+        if let Some(tail) = out.get_mut(n * ch..) {
+            tail.fill(0.0);
+        }
         let skip = n.saturating_sub(RING_FRAMES);
-        out[..skip * ch].fill(0.0);
+        if let Some(old) = out.get_mut(..skip * ch) {
+            old.fill(0.0);
+        }
         let first = frame.wrapping_add(skip as u64);
         let mut held = 0;
         for i in 0..n - skip {
             let f = first.wrapping_add(i as u64);
             let t = tag(self.gen, f);
             let slot = (f % RING_FRAMES as u64) as usize;
-            let stamp = &self.stamps[slot];
-            let dst = &mut out[(skip + i) * ch..(skip + i + 1) * ch];
-            if t != EMPTY && stamp.load(Ordering::Acquire) == t {
-                for (d, s) in dst
-                    .iter_mut()
-                    .zip(&self.samples[slot * ch..(slot + 1) * ch])
-                {
-                    *d = f32::from_bits(s.load(Ordering::Relaxed));
-                }
-                fence(Ordering::Acquire);
-                if stamp.load(Ordering::Relaxed) == t {
-                    held += 1;
-                    continue;
+            let k = skip + i;
+            let Some(dst) = out.get_mut(k * ch..(k + 1) * ch) else {
+                continue;
+            };
+            if let (Some(stamp), Some(src)) = (
+                self.stamps.get(slot),
+                self.samples.get(slot * ch..(slot + 1) * ch),
+            ) {
+                if t != EMPTY && stamp.load(Ordering::Acquire) == t {
+                    for (d, s) in dst.iter_mut().zip(src) {
+                        let x = f32::from_bits(s.load(Ordering::Relaxed));
+                        *d = if sanitize { finite_or_zero(x) } else { x };
+                    }
+                    fence(Ordering::Acquire);
+                    if stamp.load(Ordering::Relaxed) == t {
+                        held += 1;
+                        continue;
+                    }
                 }
             }
             dst.fill(0.0);

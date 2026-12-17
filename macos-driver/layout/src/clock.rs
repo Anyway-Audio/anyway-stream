@@ -63,7 +63,7 @@
 //! `Region::card_time_rt` run on the plug-in's real-time thread: nothing here
 //! locks, allocates or makes a system call.
 
-use std::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, Ordering};
 
 use crate::region::Region;
 use crate::SAMPLE_RATE;
@@ -118,6 +118,7 @@ pub struct ClockTarget {
 /// A zero timestamp: the card was at `frame` at `host_ticks`, and each frame
 /// until the next one lasts `ticks_per_frame` host ticks.
 #[derive(Clone, Copy, PartialEq, Debug)]
+#[repr(C)]
 pub struct CardTime {
     pub host_ticks: u64,
     pub frame: u64,
@@ -132,7 +133,10 @@ impl CardTime {
     }
 }
 
-/// The card's frame count. Plain data; the plug-in keeps one.
+/// The card's frame count. Plain data; the plug-in keeps one. `repr(C)`
+/// so that a C caller (the Windows driver) can hold one in storage of
+/// the right size.
+#[repr(C)]
 pub struct CardClock {
     ticks_per_second: f64,
     /// The latest zero timestamp, in host ticks: `host` plus `host_frac`.
@@ -203,7 +207,7 @@ impl CardClock {
         }
         let period = ZERO_PERIOD as f64 * self.ticks_per_frame();
         let since = (now_ticks - self.host) as f64 - self.host_frac;
-        let mut n = (since / period).floor().max(0.0) as u64;
+        let mut n = floor(since / period).max(0.0) as u64;
         // Rounding must not put the zero timestamp after now.
         while n > 0
             && self
@@ -220,7 +224,7 @@ impl CardClock {
     fn step(&mut self, n: u64) {
         let period = ZERO_PERIOD as f64 * self.ticks_per_frame();
         let span = n as f64 * period + self.host_frac;
-        let whole = span.floor();
+        let whole = floor(span);
         self.host += whole as u64;
         self.host_frac = span - whole;
         self.frame += n * ZERO_PERIOD as u64;
@@ -266,11 +270,33 @@ fn correction(error: f64) -> f64 {
     // gain (see the module notes). An offset of one step or less can always
     // be dropped in the next period, so the brake never asks for less than s.
     let room = (e / ZERO_PERIOD as f64 - s / 8.0).max(0.0);
-    let brake = ((-s + (s * s + 8.0 * s * room).sqrt()) / 2.0).max(s);
+    let brake = ((-s + sqrt(s * s + 8.0 * s * room)) / 2.0).max(s);
     over_time
         .min(brake)
         .min(MAX_CORRECTION_PPM * 1e-6)
         .copysign(error)
+}
+
+/// `f64::floor`; through `libm` without the standard library. Both are
+/// exact (a test checks the clock's golden vectors under both).
+#[cfg(feature = "std")]
+fn floor(x: f64) -> f64 {
+    x.floor()
+}
+#[cfg(not(feature = "std"))]
+fn floor(x: f64) -> f64 {
+    libm::floor(x)
+}
+
+/// `f64::sqrt`; through `libm` without the standard library. Both are
+/// correctly rounded (IEEE 754), so they agree bit for bit.
+#[cfg(feature = "std")]
+fn sqrt(x: f64) -> f64 {
+    x.sqrt()
+}
+#[cfg(not(feature = "std"))]
+fn sqrt(x: f64) -> f64 {
+    libm::sqrt(x)
 }
 
 /// Seqlock read attempts before a reader on the real-time thread gives up.
@@ -300,6 +326,7 @@ impl Region {
     /// Unsets the target, as if never published: a generation that never
     /// matches. Only the owner (or whoever just took the card from it) calls
     /// this, as the target's one writer.
+    #[cfg(feature = "std")]
     pub(crate) fn clear_target(&self) {
         let h = self.header();
         let s = h.target_seq.load(Ordering::Relaxed);
@@ -312,11 +339,13 @@ impl Region {
 
     /// Host time of the owner's latest heartbeat: the last `publish_target`
     /// or fresh claim. 0 after init.
+    #[cfg(feature = "std")]
     pub(crate) fn heartbeat(&self) -> u64 {
         self.header().heartbeat.load(Ordering::Acquire)
     }
 
     /// Stamps the heartbeat without publishing a target (a fresh claim).
+    #[cfg(feature = "std")]
     pub(crate) fn set_heartbeat(&self, now_ticks: u64) {
         self.header().heartbeat.store(now_ticks, Ordering::Release);
     }
@@ -326,14 +355,26 @@ impl Region {
     /// or more than `HEARTBEAT_AHEAD_SECS` in the future, or the owner is in
     /// the middle of writing it.
     pub fn target(&self, now_ticks: u64, ticks_per_second: f64) -> Option<ClockTarget> {
+        self.target_for(self.generation(), now_ticks, ticks_per_second)
+    }
+
+    /// [`Region::target`] for a reader that keeps the generation itself
+    /// (the Windows driver: it never reads back what it wrote). Each shared
+    /// field is loaded once per try. Never panics.
+    pub(crate) fn target_for(
+        &self,
+        gen: u32,
+        now_ticks: u64,
+        ticks_per_second: f64,
+    ) -> Option<ClockTarget> {
         let h = self.header();
         for _ in 0..RT_TRIES {
             let before = h.target_seq.load(Ordering::Acquire);
             if before % 2 == 1 {
-                std::hint::spin_loop();
+                core::hint::spin_loop();
                 continue;
             }
-            let gen = h.target_gen.load(Ordering::Relaxed);
+            let target_gen = h.target_gen.load(Ordering::Relaxed);
             let t = ClockTarget {
                 host_ticks: h.target_host.load(Ordering::Relaxed),
                 frame: f64::from_bits(h.target_frame.load(Ordering::Relaxed)),
@@ -345,7 +386,7 @@ impl Region {
                 continue;
             }
             let fresh = heartbeat_fresh(beat, now_ticks, ticks_per_second, STALE_TICKS_SECS);
-            return (gen == self.generation() && fresh).then_some(t);
+            return (target_gen == gen && fresh).then_some(t);
         }
         None
     }
@@ -353,15 +394,23 @@ impl Region {
     /// Plug-in side: publishes the latest zero timestamp. Only the plug-in
     /// calls this, from one thread.
     pub fn publish_card_time(&self, t: CardTime) {
+        let s = self.header().card_seq.load(Ordering::Relaxed);
+        self.publish_card_time_seq(t, s);
+    }
+
+    /// Writes the card time under the seqlock whose current (even) value
+    /// is `seq`, without reading it from the header; returns the next one.
+    pub(crate) fn publish_card_time_seq(&self, t: CardTime, seq: u32) -> u32 {
         let h = self.header();
-        let s = h.card_seq.load(Ordering::Relaxed);
-        h.card_seq.store(s.wrapping_add(1) | 1, Ordering::Relaxed);
+        h.card_seq.store(seq.wrapping_add(1) | 1, Ordering::Relaxed);
         fence(Ordering::Release);
         h.card_host.store(t.host_ticks, Ordering::Relaxed);
         h.card_frame.store(t.frame, Ordering::Relaxed);
         h.card_ticks_per_frame
             .store(t.ticks_per_frame.to_bits(), Ordering::Relaxed);
-        h.card_seq.store((s | 1).wrapping_add(1), Ordering::Release);
+        let next = (seq | 1).wrapping_add(1);
+        h.card_seq.store(next, Ordering::Release);
+        next
     }
 
     /// For a real-time thread: the plug-in's latest zero timestamp, or None
@@ -396,7 +445,7 @@ impl Region {
                     return Some(t);
                 }
             }
-            std::hint::spin_loop();
+            core::hint::spin_loop();
         }
         None
     }
