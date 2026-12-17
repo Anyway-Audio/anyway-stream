@@ -8,7 +8,7 @@ use crate::abi::{self, AttachIn, CardInfo};
 use crate::plan::{copy_from, Rng, Schedule};
 use crate::{FuzzArgs, LoopArgs};
 use paradiso_card_layout::{
-    offsets, ClockTarget, Region, HOST_CLOCK_QPC, REGION_BYTES, RING_FRAMES, SAMPLE_RATE,
+    offsets, ClockTarget, OpenError, Region, HOST_CLOCK_QPC, REGION_BYTES, RING_FRAMES, SAMPLE_RATE,
 };
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -298,7 +298,7 @@ impl Attachment {
         // SAFETY: REGION_BYTES of page-aligned memory, alive as long as the
         // Attachment; used only after the check below.
         let region = unsafe { Region::from_init(pages.ptr) };
-        let attachment = Attachment {
+        let mut attachment = Attachment {
             ov,
             event,
             pages,
@@ -307,11 +307,30 @@ impl Attachment {
             info,
             done: None,
         };
-        // The driver initialised the region before keeping the request.
-        // SAFETY: as above.
-        unsafe { Region::open_with_clock(attachment.pages.ptr, HOST_CLOCK_QPC) }
-            .map_err(|e| AttachError::Other(format!("the attached region: {e:?}")))?;
-        Ok(attachment)
+        // ERROR_IO_PENDING does not by itself mean the driver kept the
+        // request: the framework can return it for a request it has not
+        // presented to the driver yet, which the driver may then refuse
+        // (gate 2 saw this when attaching during a device restart). The
+        // driver initialises the region before it keeps the request, so
+        // wait for the mark, or for the request to end, which is a refusal.
+        let waited = Instant::now();
+        loop {
+            // SAFETY: as above.
+            match unsafe { Region::open_with_clock(attachment.pages.ptr, HOST_CLOCK_QPC) } {
+                Ok(_) => return Ok(attachment),
+                Err(OpenError::NotACard) => {}
+                Err(e) => return Err(AttachError::Other(format!("the attached region: {e:?}"))),
+            }
+            if let Some(code) = attachment.ended() {
+                return Err(AttachError::Refused(code));
+            }
+            if waited.elapsed() > Duration::from_secs(1) {
+                return Err(AttachError::Other(
+                    "ATTACH pending for 1 s without a region".into(),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// The ATTACH's Win32 status if it has completed (the attachment ended).

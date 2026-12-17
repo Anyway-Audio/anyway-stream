@@ -51,6 +51,11 @@ struct Args {
     /// rate: also write every packet's QPC time (100 ns) and position here.
     #[arg(long)]
     csv: Option<std::path::PathBuf>,
+    /// Open both endpoints in exclusive mode at float32 with this many
+    /// channels (no channel mask) instead of shared mode at the mix format:
+    /// for channel counts the shared-mode engine has not taken up.
+    #[arg(long)]
+    exclusive: Option<u16>,
     /// Seconds to run (the gates are 600).
     #[arg(long, default_value_t = 600)]
     seconds: u64,
@@ -177,15 +182,16 @@ mod wasapi {
     use super::rate::Rate;
     use super::{print_report, Args, Mode};
     use std::io::Write;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
     use windows::core::GUID;
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::Media::Audio::{
-        eCapture, eRender, EDataFlow, IAudioCaptureClient, IAudioClient, IAudioRenderClient,
-        IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED,
-        DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+        eCapture, eRender, EDataFlow, IAudioCaptureClient, IAudioClient, IAudioClock,
+        IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+        AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
+        WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
     };
     use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
     use windows::Win32::System::Com::{
@@ -198,6 +204,10 @@ mod wasapi {
     const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
     /// Shared-mode buffer: one second, so a slow poll never loses data.
     const BUFFER_100NS: i64 = 10_000_000;
+    /// Exclusive-mode buffer: 200 ms.
+    const EXCLUSIVE_BUFFER_100NS: i64 = 2_000_000;
+    /// `--exclusive`: the channel count, or 0 for shared mode.
+    pub static EXCLUSIVE: AtomicUsize = AtomicUsize::new(0);
     /// AUDCLNT_BUFFERFLAGS_SILENT.
     const FLAG_SILENT: u32 = 0x2;
 
@@ -324,16 +334,68 @@ mod wasapi {
         }
         let device = chosen.ok_or_else(|| format!("no active endpoint named like \"{name}\""))?;
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None).map_err(err("Activate"))?;
+        let exclusive = EXCLUSIVE.load(Ordering::Relaxed);
+        if exclusive > 0 {
+            let channels = exclusive as u16;
+            let block = channels * 4;
+            let ext = WAVEFORMATEXTENSIBLE {
+                Format: WAVEFORMATEX {
+                    wFormatTag: WAVE_FORMAT_EXTENSIBLE,
+                    nChannels: channels,
+                    nSamplesPerSec: 48_000,
+                    nAvgBytesPerSec: 48_000 * u32::from(block),
+                    nBlockAlign: block,
+                    wBitsPerSample: 32,
+                    cbSize: 22,
+                },
+                Samples: WAVEFORMATEXTENSIBLE_0 {
+                    wValidBitsPerSample: 32,
+                },
+                dwChannelMask: 0,
+                // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT (ksmedia.h).
+                SubFormat: GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71),
+            };
+            let pointer = &ext as *const WAVEFORMATEXTENSIBLE as *const WAVEFORMATEX;
+            let format = format_of(pointer)?;
+            if let Err(e) = client.Initialize(
+                AUDCLNT_SHAREMODE_EXCLUSIVE,
+                0,
+                EXCLUSIVE_BUFFER_100NS,
+                0,
+                pointer,
+                None,
+            ) {
+                let supported =
+                    client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, pointer, None);
+                let (mut default, mut minimum) = (0i64, 0i64);
+                let _ = client.GetDevicePeriod(Some(&mut default), Some(&mut minimum));
+                return Err(format!(
+                    "Initialize (exclusive): {e}; IsFormatSupported {:#x}; device period {default} min {minimum}",
+                    supported.0
+                ));
+            }
+            println!(
+                "exclusive format      {:?}, {} Hz, {} channels",
+                format.sample, format.rate, format.channels
+            );
+            return Ok(Some((client, format)));
+        }
         let mix = client.GetMixFormat().map_err(err("GetMixFormat"))?;
         let format = format_of(mix);
+        let mask = if (*mix).wFormatTag == WAVE_FORMAT_EXTENSIBLE {
+            let ext = &*(mix as *const WAVEFORMATEXTENSIBLE);
+            std::ptr::addr_of!(ext.dwChannelMask).read_unaligned()
+        } else {
+            0
+        };
         let init = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_100NS, 0, mix, None);
         CoTaskMemFree(Some(mix as *const _));
         let format = format?;
-        init.map_err(err("Initialize"))?;
         println!(
-            "mix format            {:?}, {} Hz, {} channels",
+            "mix format            {:?}, {} Hz, {} channels, mask {mask:#x}",
             format.sample, format.rate, format.channels
         );
+        init.map_err(err("Initialize"))?;
         Ok(Some((client, format)))
     }
 
@@ -388,6 +450,7 @@ mod wasapi {
     }
 
     pub fn run(args: &Args) -> Result<i32, String> {
+        EXCLUSIVE.store(usize::from(args.exclusive.unwrap_or(0)), Ordering::Relaxed);
         unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED)
                 .ok()
@@ -598,15 +661,45 @@ mod wasapi {
         };
         let nominal = f64::from(format.rate);
         let mut shown = 0;
+        // IAudioClock::GetPosition with its QPC time, sampled once per
+        // packet: the stream position as the engine reports it, in units of
+        // GetFrequency per second, logged beside the packet's own.
+        let clock: IAudioClock = client
+            .GetService()
+            .map_err(err("GetService(IAudioClock)"))?;
+        let frequency = clock.GetFrequency().map_err(err("GetFrequency"))?;
+        println!("clock frequency       {frequency}");
+        let mut clock_rate = Rate::new(args.window);
+        let mut clock_shown = 0;
         capture_loop(
             client,
             format,
             args.seconds,
             |position, qpc, _flags, _n, _bytes| {
                 rate.packet(qpc, position);
-                if let Some(w) = csv.as_mut() {
-                    let _ = writeln!(w, "{qpc},{position}");
+                let (mut clock_position, mut clock_qpc) = (0u64, 0u64);
+                if clock
+                    .GetPosition(&mut clock_position, Some(&mut clock_qpc))
+                    .is_ok()
+                    && frequency > 0
+                {
+                    let frames = (u128::from(clock_position) * u128::from(format.rate)
+                        / u128::from(frequency)) as u64;
+                    clock_rate.packet(clock_qpc, frames);
                 }
+                if let Some(w) = csv.as_mut() {
+                    let _ = writeln!(w, "{qpc},{position},{clock_qpc},{clock_position}");
+                }
+                for w in &clock_rate.windows[clock_shown..] {
+                    println!(
+                        "clock window          qpc100ns {} samples {} rate {:.4} Hz ppm {:+.3}",
+                        w.start_100ns,
+                        w.packets,
+                        w.rate,
+                        w.ppm(nominal)
+                    );
+                }
+                clock_shown = clock_rate.windows.len();
                 for w in &rate.windows[shown..] {
                     println!(
                         "window                qpc100ns {} packets {} rate {:.4} Hz ppm {:+.3}",
@@ -620,6 +713,7 @@ mod wasapi {
             },
         )?;
         rate.finish();
+        clock_rate.finish();
         if let Some(mut w) = csv {
             w.flush().map_err(|e| e.to_string())?;
         }
