@@ -3,7 +3,7 @@
 
 # What CONTRIBUTING.md asks for, run on both systems, so the half a
 # contributor's own machine cannot build is still checked: the PipeWire
-# sound card on Linux, and the Mac sound card and `paradiso card` on macOS.
+# sound card on Linux, and the Mac sound card and `anyway card` on macOS.
 # A third job builds, lints and tests for Windows.
 name: CI
 
@@ -48,43 +48,43 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
-          # A target with no standard library, to build paradiso-dns on.
+          # A target with no standard library, to build anyway-dns on.
           targets: thumbv7em-none-eabihf
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # By package: `--all` would also take in macos-driver/, which is
       # another workspace (see the macOS job).
       - name: Format
-        run: cargo fmt --check -p paradiso-dns -p paradiso-proto -p paradiso -p paradiso-audio -p paradiso-cli -p paradiso-card-bridge -p paradiso-bench -p paradiso-wincapture
+        run: cargo fmt --check -p anyway-dns -p anyway-stream-proto -p anyway-stream -p anyway-stream-audio -p anyway-cli -p anyway-card-bridge -p anyway-bench -p anyway-wincapture
       - name: Lints
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Lints, with the PipeWire card
-        run: cargo clippy --workspace --all-targets --features paradiso-cli/pipewire -- -D warnings
+        run: cargo clippy --workspace --all-targets --features anyway-cli/pipewire -- -D warnings
       - name: Lints, with the test hooks
         run: |
-          cargo clippy -p paradiso --all-targets --features test-hooks -- -D warnings
-          cargo clippy -p paradiso-dns --all-targets --features test-hooks -- -D warnings
-          cargo clippy -p paradiso-audio --all-targets --features test-hooks -- -D warnings
-          cargo clippy -p paradiso-bench --all-targets --features test-hooks -- -D warnings
-          cargo clippy -p paradiso-card-bridge --all-targets --features test-hooks -- -D warnings
-      # The SRTP packet transform (crates/paradiso/src/srtp.rs), behind the
+          cargo clippy -p anyway-stream --all-targets --features test-hooks -- -D warnings
+          cargo clippy -p anyway-dns --all-targets --features test-hooks -- -D warnings
+          cargo clippy -p anyway-stream-audio --all-targets --features test-hooks -- -D warnings
+          cargo clippy -p anyway-bench --all-targets --features test-hooks -- -D warnings
+          cargo clippy -p anyway-card-bridge --all-targets --features test-hooks -- -D warnings
+      # The SRTP packet transform (crates/anyway-stream/src/srtp.rs), behind the
       # feature `srtp`, which is off by default: its lints, and its tests
       # (published vectors, no network).
       - name: Lints and tests, the SRTP transform
         run: |
-          cargo clippy -p paradiso --all-targets --features srtp -- -D warnings
-          cargo test -p paradiso --features srtp --lib srtp::
-      # The tests that send multicast (crates/paradiso/tests/sessions.rs)
+          cargo clippy -p anyway-stream --all-targets --features srtp -- -D warnings
+          cargo test -p anyway-stream --features srtp --lib srtp::
+      # The tests that send multicast (crates/anyway-stream/tests/sessions.rs)
       # are told to use the loopback interface: with the variable unset they
       # probe it and, if multicast does not work there, skip themselves and
       # pass, so that a broken loopback would go unnoticed. Set, they fail.
       - name: Tests, with the PipeWire card
-        run: cargo test --workspace --features paradiso-cli/pipewire
+        run: cargo test --workspace --features anyway-cli/pipewire
         env:
           PARADISO_TEST_INTERFACE: 127.0.0.1
-      # A sleep of the machine faked in paradiso's record of sleeps: a
+      # A sleep of the machine faked in anyway-stream's record of sleeps: a
       # stream received on loopback through it, and the feed that plays it
       # allocating nothing meanwhile.
-      # And the interface faked away and back (paradiso::link's hook), and
+      # And the interface faked away and back (anyway_stream::link's hook), and
       # a stream sent on two legs with one leg made to fail, on loopback
       # only.
       # And the card bridge's real-time thread, over its fake card, with a
@@ -94,30 +94,30 @@ jobs:
       # s; its PTP half is in the PTP step below).
       - name: Tests, with a faked sleep
         run: |
-          cargo test -p paradiso-audio --features test-hooks --test restart --test no_alloc
-          cargo test -p paradiso --features test-hooks --test interface_away
-          cargo test -p paradiso --features test-hooks --test send_two_legs
-          cargo test -p paradiso-card-bridge --features test-hooks --test rt_no_alloc
+          cargo test -p anyway-stream-audio --features test-hooks --test restart --test no_alloc
+          cargo test -p anyway-stream --features test-hooks --test interface_away
+          cargo test -p anyway-stream --features test-hooks --test send_two_legs
+          cargo test -p anyway-card-bridge --features test-hooks --test rt_no_alloc
         env:
           PARADISO_TEST_INTERFACE: 127.0.0.1
       # Every one of the 2^32 binary32 patterns through the F32 wire rules
-      # (paradiso-proto's pcm), in release: about 11 s.
+      # (anyway-stream-proto's pcm), in release: about 11 s.
       - name: F32 wire rules, every pattern
-        run: cargo test -p paradiso-proto --release --lib -- --ignored --exact pcm::tests::f32_every_pattern
+        run: cargo test -p anyway-stream-proto --release --lib -- --ignored --exact pcm::tests::f32_every_pattern
       # Every pair of rates through the playout's resampler (halfbands and
       # kernel), flat to 20 kHz and no alias below it, in release: the debug
       # test run has only the hardest pairs.
       - name: Resampler, every pair of rates
-        run: cargo test -p paradiso --release --lib -- --ignored playout::response::every_
+        run: cargo test -p anyway-stream --release --lib -- --ignored playout::response::every_
       # Two processes serving and following PTP on loopback only (high
       # ports, a group of their own, multicast time to live 0), about 35 s.
       # With PARADISO_PTP_TESTS=1 they fail, not skip, if loopback
       # multicast does not work here.
-      # Then multicast DNS drivers the same way (paradiso-dns's driver, and
+      # Then multicast DNS drivers the same way (anyway-dns's driver, and
       # RavennaBrowser on it), about 20 s: loopback only, 239.255.83.x and
       # ports 47300 and up, never 224.0.0.251 or 5353, time to live 0. With
       # PARADISO_MDNS_TESTS=1 they fail, not skip.
-      # Then paradiso-bench's two roles in one process on loopback, PTP
+      # Then anyway-bench's two roles in one process on loopback, PTP
       # through the same hook, one test at a time (each is timed to the
       # millisecond), about 110 s.
       # Then a receive's sync-failure detection end to end on loopback
@@ -130,30 +130,30 @@ jobs:
           # the bench's tests fail if a sending thread is refused it.
           PARADISO_EXPECT_REALTIME: "1"
         run: |
-          cargo test -p paradiso --features test-hooks --lib a_test_clock_refuses_an_interface_other_than_loopback
-          cargo test -p paradiso --features test-hooks --lib a_packet_dropped_for_a_test_is_counted_as_sent_and_never_arrives
-          cargo test -p paradiso --features test-hooks --lib a_session_started_from_one_source_ignores_every_other_and_counts_them
-          cargo test -p paradiso --features test-hooks --test ptp_master -- --ignored --nocapture
-          cargo test -p paradiso --features test-hooks --test send_no_alloc_clock -- --ignored --nocapture
-          cargo test -p paradiso-card-bridge --features test-hooks --test rt_no_alloc -- --ignored --nocapture
-          cargo test -p paradiso --features test-hooks --test send_two_legs -- --ignored --nocapture
-          cargo test -p paradiso-dns --features test-hooks --test driver_loopback -- --include-ignored --nocapture
-          cargo test -p paradiso --features test-hooks --test ravenna_loopback -- --ignored --nocapture
-          cargo test -p paradiso-bench --features test-hooks --test loopback -- --ignored --nocapture --test-threads=1
-          cargo test -p paradiso --test sync_failure -- --ignored --nocapture
-      - name: paradiso-dns builds without the standard library
-        run: cargo build -p paradiso-dns --target thumbv7em-none-eabihf
+          cargo test -p anyway-stream --features test-hooks --lib a_test_clock_refuses_an_interface_other_than_loopback
+          cargo test -p anyway-stream --features test-hooks --lib a_packet_dropped_for_a_test_is_counted_as_sent_and_never_arrives
+          cargo test -p anyway-stream --features test-hooks --lib a_session_started_from_one_source_ignores_every_other_and_counts_them
+          cargo test -p anyway-stream --features test-hooks --test ptp_master -- --ignored --nocapture
+          cargo test -p anyway-stream --features test-hooks --test send_no_alloc_clock -- --ignored --nocapture
+          cargo test -p anyway-card-bridge --features test-hooks --test rt_no_alloc -- --ignored --nocapture
+          cargo test -p anyway-stream --features test-hooks --test send_two_legs -- --ignored --nocapture
+          cargo test -p anyway-dns --features test-hooks --test driver_loopback -- --include-ignored --nocapture
+          cargo test -p anyway-stream --features test-hooks --test ravenna_loopback -- --ignored --nocapture
+          cargo test -p anyway-bench --features test-hooks --test loopback -- --ignored --nocapture --test-threads=1
+          cargo test -p anyway-stream --test sync_failure -- --ignored --nocapture
+      - name: anyway-dns builds without the standard library
+        run: cargo build -p anyway-dns --target thumbv7em-none-eabihf
       # Every published crate that builds here, each with the features it
-      # documents (paradiso-dns with and without `std`; the command with
+      # documents (anyway-dns with and without `std`; the command with
       # the PipeWire card). The card bridge has its own step below.
       - name: Docs
         run: |
-          cargo doc -p paradiso-proto --no-deps
-          cargo doc -p paradiso-dns --no-deps
-          cargo doc -p paradiso-dns --no-deps --features std
-          cargo doc -p paradiso --no-deps
-          cargo doc -p paradiso-audio --no-deps
-          cargo doc -p paradiso-cli --no-deps --features pipewire
+          cargo doc -p anyway-stream-proto --no-deps
+          cargo doc -p anyway-dns --no-deps
+          cargo doc -p anyway-dns --no-deps --features std
+          cargo doc -p anyway-stream --no-deps
+          cargo doc -p anyway-stream-audio --no-deps
+          cargo doc -p anyway-cli --no-deps --features pipewire
         env:
           RUSTDOCFLAGS: -D warnings
       # The card bridge's documentation is written for macOS (docs.rs
@@ -161,8 +161,8 @@ jobs:
       # item breaks it elsewhere.
       - name: Docs, the card bridge
         run: |
-          cargo doc -p paradiso-card-bridge --no-deps
-          cargo doc -p paradiso-card-bridge --no-deps --features test-support
+          cargo doc -p anyway-card-bridge --no-deps
+          cargo doc -p anyway-card-bridge --no-deps --features test-support
         env:
           RUSTDOCFLAGS: -D warnings
 
@@ -184,8 +184,8 @@ jobs:
             macos-driver
       - name: Lints
         run: cargo clippy --workspace --all-targets -- -D warnings
-      # Six tests in crates/paradiso/tests/sessions.rs, and the three of
-      # crates/paradiso-audio/tests/restart.rs, send a stream to a
+      # Six tests in crates/anyway-stream/tests/sessions.rs, and the three of
+      # crates/anyway-stream-audio/tests/restart.rs, send a stream to a
       # multicast group and expect to hear it on the same interface. GitHub's
       # macOS runners do not deliver that, so they are left out here; the
       # Linux job runs them, and so does a Mac on a real network.
@@ -208,7 +208,7 @@ jobs:
           --skip a_sender_restarted_on_a_new_offset_is_waited_for_and_played_again
           --skip a_sender_restarted_with_no_new_description_is_held_quietly
           --skip a_sender_restarted_in_another_format_ends_the_session
-      # paradiso-dns's driver on loopback, as the Linux job runs it: XNU's
+      # anyway-dns's driver on loopback, as the Linux job runs it: XNU's
       # IP_PKTINFO, joins and IP_MULTICAST_IF by address, on lo0 only, a
       # group 239.255.83.x and ports 47300 and up of the tests' own
       # (never 224.0.0.251 or 5353), multicast time to live 0. Not yet
@@ -222,13 +222,13 @@ jobs:
         env:
           PARADISO_MDNS_TESTS: "1"
         run: >
-          cargo test -p paradiso-dns --features test-hooks --test driver_loopback --
+          cargo test -p anyway-dns --features test-hooks --test driver_loopback --
           --include-ignored --nocapture
-          || { echo "::error::paradiso-dns driver_loopback failed on macOS loopback (lo0, TTL 0): see the output above"; exit 1; }
+          || { echo "::error::anyway-dns driver_loopback failed on macOS loopback (lo0, TTL 0): see the output above"; exit 1; }
       - name: Docs, the card bridge
         run: |
-          cargo doc -p paradiso-card-bridge --no-deps
-          cargo doc -p paradiso-card-bridge --no-deps --features test-support
+          cargo doc -p anyway-card-bridge --no-deps
+          cargo doc -p anyway-card-bridge --no-deps --features test-support
         env:
           RUSTDOCFLAGS: -D warnings
       - name: Lints, the sound card's workspace
@@ -244,13 +244,13 @@ jobs:
         run: sh macos-driver/tests/install_sandbox.sh
 
   # Windows (#25). It builds and lints, for Windows, every package of this
-  # workspace that Windows can build: paradiso-proto, paradiso-dns (with
-  # and without `std`), paradiso, paradiso-audio (cpal's WASAPI host),
-  # paradiso-card-bridge (a dependency of the command; its card is macOS
-  # only and compiles away), the `paradiso` command without its PipeWire
+  # workspace that Windows can build: anyway-stream-proto, anyway-dns (with
+  # and without `std`), anyway-stream, anyway-stream-audio (cpal's WASAPI host),
+  # anyway-card-bridge (a dependency of the command; its card is macOS
+  # only and compiles away), the `anyway` command without its PipeWire
   # card (a Linux feature) and without the Mac card (a macOS dependency,
-  # which Cargo leaves out here), and paradiso-bench. Left out:
-  # macos-driver/, a workspace of its own (paradiso-card and the Core Audio
+  # which Cargo leaves out here), and anyway-bench. Left out:
+  # macos-driver/, a workspace of its own (anyway-card and the Core Audio
   # plug-in), which needs macOS's frameworks.
   # Then the workspace's tests, as the Linux job runs them, and the
   # loopback tests behind the `test-hooks` feature. The same steps passed
@@ -280,21 +280,21 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Lints
-        run: cargo clippy -p paradiso-proto -p paradiso-dns -p paradiso -p paradiso-audio -p paradiso-card-bridge -p paradiso-cli -p paradiso-bench --all-targets -- -D warnings
-      # On its own, so that `std` is not switched on by paradiso's use of it.
-      - name: Lints, paradiso-dns without the standard library
-        run: cargo clippy -p paradiso-dns --all-targets -- -D warnings
+        run: cargo clippy -p anyway-stream-proto -p anyway-dns -p anyway-stream -p anyway-stream-audio -p anyway-card-bridge -p anyway-cli -p anyway-bench --all-targets -- -D warnings
+      # On its own, so that `std` is not switched on by anyway-stream's use of it.
+      - name: Lints, anyway-dns without the standard library
+        run: cargo clippy -p anyway-dns --all-targets -- -D warnings
       - name: Lints, with the test hooks
         run: |
-          cargo clippy -p paradiso --all-targets --features test-hooks -- -D warnings
-          cargo clippy -p paradiso-dns --all-targets --features test-hooks -- -D warnings
-          cargo clippy -p paradiso-audio --all-targets --features test-hooks -- -D warnings
-          cargo clippy -p paradiso-bench --all-targets --features test-hooks -- -D warnings
-          cargo clippy -p paradiso-card-bridge --all-targets --features test-hooks -- -D warnings
+          cargo clippy -p anyway-stream --all-targets --features test-hooks -- -D warnings
+          cargo clippy -p anyway-dns --all-targets --features test-hooks -- -D warnings
+          cargo clippy -p anyway-stream-audio --all-targets --features test-hooks -- -D warnings
+          cargo clippy -p anyway-bench --all-targets --features test-hooks -- -D warnings
+          cargo clippy -p anyway-card-bridge --all-targets --features test-hooks -- -D warnings
       - name: Build
-        run: cargo build -p paradiso-proto -p paradiso-dns -p paradiso -p paradiso-audio -p paradiso-card-bridge -p paradiso-cli -p paradiso-bench
-      - name: paradiso-dns builds without the standard library
-        run: cargo build -p paradiso-dns
+        run: cargo build -p anyway-stream-proto -p anyway-dns -p anyway-stream -p anyway-stream-audio -p anyway-card-bridge -p anyway-cli -p anyway-bench
+      - name: anyway-dns builds without the standard library
+        run: cargo build -p anyway-dns
       # Each test step runs even after another failed (the job still
       # fails), so one run shows every failure.
       # The three tests whose answers on Windows are worth reading, with
@@ -308,7 +308,7 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 10
         run: |
-          cargo test -p paradiso --lib -- --exact --nocapture \
+          cargo test -p anyway-stream --lib -- --exact --nocapture \
             windows::mmcss::tests::a_thread_is_told_the_same_each_time_it_asks \
             windows::timer::tests::a_millisecond_wait_takes_about_a_millisecond \
             send_session::tests::a_session_sends_on_loopback_to_a_heard_and_an_unheard_group \
@@ -328,7 +328,7 @@ jobs:
       #   machine for that reason; the Linux job runs it, and the RAVENNA
       #   browser is tested on loopback on a port of its own below
       #   (ravenna_loopback).
-      # About 4 min of tests there (paradiso's library 136 s, silence
+      # About 4 min of tests there (anyway-stream's library 136 s, silence
       # accounting 63 s), after the workspace's test build.
       - name: Tests, the workspace
         if: ${{ !cancelled() }}
@@ -342,7 +342,7 @@ jobs:
           --skip windows::mmcss::tests::a_thread_is_told_the_same_each_time_it_asks
           --skip windows::timer::tests::a_millisecond_wait_takes_about_a_millisecond
           --skip send_session::tests::a_session_sends_on_loopback_to_a_heard_and_an_unheard_group
-      # As in the Linux job: a sleep faked in paradiso's record of sleeps,
+      # As in the Linux job: a sleep faked in anyway-stream's record of sleeps,
       # the interface faked away and back, a stream on two legs with one
       # made to fail; loopback only.
       # About 50 s of tests there.
@@ -352,14 +352,14 @@ jobs:
         env:
           PARADISO_TEST_INTERFACE: 127.0.0.1
         run: |
-          cargo test -p paradiso-audio --features test-hooks --test restart --test no_alloc
-          cargo test -p paradiso --features test-hooks --test interface_away
-          cargo test -p paradiso --features test-hooks --test send_two_legs
+          cargo test -p anyway-stream-audio --features test-hooks --test restart --test no_alloc
+          cargo test -p anyway-stream --features test-hooks --test interface_away
+          cargo test -p anyway-stream --features test-hooks --test send_two_legs
       # As in the Linux job: PTP served and followed between two processes
       # on loopback (high ports, a group of their own, multicast time to
       # live 0; on Windows the sockets are bound to 127.0.0.1), multicast
       # DNS drivers on loopback (239.255.83.x, ports 47300 and up, never
-      # 224.0.0.251 or 5353), and paradiso-bench's two roles in one
+      # 224.0.0.251 or 5353), and anyway-bench's two roles in one
       # process. Without PARADISO_EXPECT_REALTIME: whether MMCSS is
       # granted on the runner is printed above, not required.
       # About 3 min of tests there (ptp_master 35 s, the bench's loopback
@@ -371,15 +371,15 @@ jobs:
           PARADISO_PTP_TESTS: "1"
           PARADISO_MDNS_TESTS: "1"
         run: |
-          cargo test -p paradiso --features test-hooks --lib a_test_clock_refuses_an_interface_other_than_loopback
-          cargo test -p paradiso --features test-hooks --lib a_packet_dropped_for_a_test_is_counted_as_sent_and_never_arrives
-          cargo test -p paradiso --features test-hooks --lib a_session_started_from_one_source_ignores_every_other_and_counts_them
-          cargo test -p paradiso --features test-hooks --test ptp_master -- --ignored --nocapture
-          cargo test -p paradiso --features test-hooks --test send_no_alloc_clock -- --ignored --nocapture
-          cargo test -p paradiso --features test-hooks --test send_two_legs -- --ignored --nocapture
-          cargo test -p paradiso-dns --features test-hooks --test driver_loopback -- --include-ignored --nocapture
-          cargo test -p paradiso --features test-hooks --test ravenna_loopback -- --ignored --nocapture
-          cargo test -p paradiso-bench --features test-hooks --test loopback -- --ignored --nocapture --test-threads=1
+          cargo test -p anyway-stream --features test-hooks --lib a_test_clock_refuses_an_interface_other_than_loopback
+          cargo test -p anyway-stream --features test-hooks --lib a_packet_dropped_for_a_test_is_counted_as_sent_and_never_arrives
+          cargo test -p anyway-stream --features test-hooks --lib a_session_started_from_one_source_ignores_every_other_and_counts_them
+          cargo test -p anyway-stream --features test-hooks --test ptp_master -- --ignored --nocapture
+          cargo test -p anyway-stream --features test-hooks --test send_no_alloc_clock -- --ignored --nocapture
+          cargo test -p anyway-stream --features test-hooks --test send_two_legs -- --ignored --nocapture
+          cargo test -p anyway-dns --features test-hooks --test driver_loopback -- --include-ignored --nocapture
+          cargo test -p anyway-stream --features test-hooks --test ravenna_loopback -- --ignored --nocapture
+          cargo test -p anyway-bench --features test-hooks --test loopback -- --ignored --nocapture --test-threads=1
 
   # A cargo-fuzz target for each parser of network input (fuzz/README.md),
   # built and run 60 s each on the seed corpus. Nightly Rust and cargo-fuzz
@@ -541,11 +541,13 @@ jobs:
 
   # Each published crate builds on the rust-version it declares: 1.88 for
   # the workspace (`rust-version` in Cargo.toml's [workspace.package]),
-  # 1.85 for paradiso-dns (its own, so that crates held to 1.85 can use
+  # 1.85 for anyway-dns (its own, so that crates held to 1.85 can use
   # it). Every feature and every target, the PipeWire card included. Not
   # covered here: the macos-driver/ workspace, whose crates declare no
-  # rust-version (paradiso-card-layout and paradiso-card are checked on
-  # 1.88 in the macOS MSRV job only as dependencies of paradiso-cli).
+  # rust-version (anyway-card-layout and anyway-card are checked on
+  # 1.88 in the macOS MSRV job only as dependencies of anyway-cli).
+  # The job name keeps the old crate name: a required check, renamed last by
+  # the owner with the ruleset.
   msrv-linux:
     name: MSRV, Linux (1.88; paradiso-dns 1.85)
     runs-on: ubuntu-latest
@@ -574,11 +576,11 @@ jobs:
       # `+` overrides rust-toolchain.toml's `stable`.
       - name: The workspace on 1.88, every feature and target
         run: cargo +1.88 check --workspace --all-targets --all-features
-      - name: paradiso-dns on 1.85, with and without the standard library
+      - name: anyway-dns on 1.85, with and without the standard library
         run: |
-          cargo +1.85 check -p paradiso-dns --all-targets --all-features
-          cargo +1.85 check -p paradiso-dns --all-targets
-          cargo +1.85 check -p paradiso-dns --target thumbv7em-none-eabihf
+          cargo +1.85 check -p anyway-dns --all-targets --all-features
+          cargo +1.85 check -p anyway-dns --all-targets
+          cargo +1.85 check -p anyway-dns --target thumbv7em-none-eabihf
 
   # cargo-deny against deny.toml, for both workspaces: advisories
   # (RustSec: a vulnerability, an unmaintained or unsound crate, a yanked
@@ -607,7 +609,7 @@ jobs:
 
   # cargo-semver-checks against the last version of each published library
   # crate on crates.io (scripts/semver-report.sh says which and why).
-  # BLOCKING for paradiso-proto and paradiso-dns, the two crates whose API
+  # BLOCKING for anyway-stream-proto and anyway-dns, the two crates whose API
   # is frozen at beta 1, once the crate's version is a beta or later and so
   # is its baseline's (the latest on crates.io): between alphas, and for
   # the first beta (whose baseline is an alpha), any change is allowed, so
@@ -616,13 +618,15 @@ jobs:
   # tool is never read as "nothing found". The run's summary has a row for
   # each crate: its version here, its baseline and the result. From the
   # release candidates, set SEMVER_BLOCKING in the step below to the stable
-  # crates (see scripts/semver-report.sh) so that paradiso and
-  # paradiso-audio block too; the baseline is the latest version on
+  # crates (see scripts/semver-report.sh) so that anyway-stream and
+  # anyway-stream-audio block too; the baseline is the latest version on
   # crates.io, which is the last beta until a release candidate is out.
+  # The job name below keeps the old crate names: it is a required check, and
+  # the owner renames it with the ruleset, last (design 4.2).
   semver:
     name: Semver (blocking for paradiso-proto and paradiso-dns from beta)
     runs-on: ubuntu-latest
-    # Fedora, for the ALSA headers paradiso-audio's cpal builds against.
+    # Fedora, for the ALSA headers anyway-stream-audio's cpal builds against.
     # Pinned by digest (the tag is for people; the digest is what is pulled). To
     # update: `skopeo inspect docker://docker.io/library/fedora:<release>` (or
     # `docker buildx imagetools inspect fedora:<release>`), copy the top

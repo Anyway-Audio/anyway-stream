@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-//! `paradiso::receiver::Receiver`: AM824 and F32 streams of arbitrary
+//! `anyway_stream::receiver::Receiver`: AM824 and F32 streams of arbitrary
 //! payloads, with arbitrary sequence numbers, timestamps and SSRCs (the
 //! reorderings, duplicates, restarts and other senders a network can
 //! bring), and, for AM824, a `StatusReader` read between packets. Never
@@ -13,9 +13,9 @@
 
 #![no_main]
 
+use anyway_stream::proto::pcm::Encoding;
+use anyway_stream::receiver::{Receiver, ReceiverConfig};
 use libfuzzer_sys::fuzz_target;
-use paradiso::proto::pcm::Encoding;
-use paradiso::receiver::{Receiver, ReceiverConfig};
 
 const RING_FRAMES: usize = 1024;
 

@@ -6,14 +6,14 @@
 //! examples (documentation addresses and made-up clock identities only),
 //! written as the crates themselves write it where a writer exists.
 
-use paradiso_dns::{self as message, wire};
-use paradiso_proto::ptp::{self, Announce, ClockIdentity, Header, Message, PortIdentity};
-use paradiso_proto::rtp::{RtpHeader, HEADER_LEN};
-use paradiso_proto::sap;
+use anyway_dns::{self as message, wire};
+use anyway_stream_proto::ptp::{self, Announce, ClockIdentity, Header, Message, PortIdentity};
+use anyway_stream_proto::rtp::{RtpHeader, HEADER_LEN};
+use anyway_stream_proto::sap;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
-// From paradiso-proto's src/sdp.rs tests and tests/hostile.rs.
+// From anyway-stream-proto's src/sdp.rs tests and tests/hostile.rs.
 const DANTE: &str = "v=0\r\n\
     o=- 1311738121 1311738121 IN IP4 192.0.2.50\r\n\
     s=Stagebox : 2\r\n\
@@ -67,7 +67,7 @@ const DUP: &str = "v=0\r\n\
 
 const SAP_SDP: &str = "v=0\r\no=- 1 1 IN IP4 192.0.2.5\r\ns=Test\r\n";
 
-// From paradiso-proto's src/rtsp.rs tests.
+// From anyway-stream-proto's src/rtsp.rs tests.
 const RTSP_TWO: &[u8] = b"RTSP/1.0 200 OK\r\nCSeq: 3\r\ncontent-type: application/sdp\r\n\
     Content-Length: 9\r\n\r\nv=0\r\ns=x\nRTSP/1.0 404 Not Found\r\nCSeq: 4\r\n\r\n";
 
@@ -203,7 +203,7 @@ fn main() {
         b"RTSP/1.0 200 OK\r\nContent-Length: x\r\n\r\n",
     );
 
-    // From paradiso-dns's src/wire.rs tests: a RAVENNA browse answer.
+    // From anyway-dns's src/wire.rs tests: a RAVENNA browse answer.
     let service = wire::Name::new("_ravenna_session._sub._rtsp._tcp.local");
     let instance = wire::Name::instance("Stage Left. Mix 1", &wire::Name::new("_rtsp._tcp.local"));
     let host = wire::Name::new("console.example");
@@ -260,7 +260,7 @@ fn main() {
     put(&root, "dns_wire", "looping_name", &looping);
     put(&root, "dns_message", "looping_name", &looping);
 
-    // paradiso-dns's own codec, with an AAAA, an NSEC and a TXT.
+    // anyway-dns's own codec, with an AAAA, an NSEC and a TXT.
     let name = |t: &str| message::Name::new(t).unwrap();
     let mut full = message::Message::response();
     full.questions.push(message::Question::new(

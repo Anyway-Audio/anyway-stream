@@ -9,8 +9,8 @@ use crate::abi::{
 };
 use crate::props::{Names, Snapshot, DEVICE, SEL_NAMES};
 use crate::{io, shm, ticker};
-use paradiso_card_layout::names::{parse_edit, NamesEdit};
-use paradiso_card_layout::{valid_channels, Region, REGION_BYTES, SHM_NAME};
+use anyway_card_layout::names::{parse_edit, NamesEdit};
+use anyway_card_layout::{valid_channels, Region, REGION_BYTES, SHM_NAME};
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering::*};
 use std::sync::Mutex;

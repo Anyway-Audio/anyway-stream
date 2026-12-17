@@ -3,6 +3,45 @@
 version = 4
 
 [[package]]
+name = "anyway-dns"
+version = "0.1.0-beta.1"
+dependencies = [
+ "if-addrs",
+ "libc",
+ "socket2",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "anyway-stream"
+version = "0.1.0-beta.2"
+dependencies = [
+ "anyway-dns",
+ "anyway-stream-proto",
+ "if-addrs",
+ "libc",
+ "socket2",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "anyway-stream-fuzz"
+version = "0.0.0"
+dependencies = [
+ "anyway-dns",
+ "anyway-stream",
+ "anyway-stream-proto",
+ "libfuzzer-sys",
+]
+
+[[package]]
+name = "anyway-stream-proto"
+version = "0.1.0-beta.2"
+dependencies = [
+ "anyway-dns",
+]
+
+[[package]]
 name = "arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -77,45 +116,6 @@ checksum = "a9fd2f41a1cba099f79a0b6b6c35656cf7c03351a7bae8ff0f28f25270f929d2"
 dependencies = [
  "arbitrary",
  "cc",
-]
-
-[[package]]
-name = "paradiso"
-version = "0.1.0-beta.2"
-dependencies = [
- "if-addrs",
- "libc",
- "paradiso-dns",
- "paradiso-proto",
- "socket2",
- "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "paradiso-dns"
-version = "0.1.0-beta.1"
-dependencies = [
- "if-addrs",
- "libc",
- "socket2",
- "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "paradiso-fuzz"
-version = "0.0.0"
-dependencies = [
- "libfuzzer-sys",
- "paradiso",
- "paradiso-dns",
- "paradiso-proto",
-]
-
-[[package]]
-name = "paradiso-proto"
-version = "0.1.0-beta.2"
-dependencies = [
- "paradiso-dns",
 ]
 
 [[package]]

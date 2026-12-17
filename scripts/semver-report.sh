@@ -5,8 +5,8 @@
 # Runs `cargo semver-checks` on each published library crate that this
 # machine can build, against its latest version on crates.io, and says
 # what it finds. It is a report (exit 0 whatever breaking change is
-# found) except for the crates frozen at beta, paradiso-proto and
-# paradiso-dns (or the crates named in SEMVER_BLOCKING, below), which
+# found) except for the crates frozen at beta, anyway-stream-proto and
+# anyway-dns (or the crates named in SEMVER_BLOCKING, below), which
 # BLOCK (exit 1) when both the crate's version in this
 # tree and the baseline's (the latest on crates.io) are beta or later:
 # not an alpha, between which any change is allowed, so the first beta
@@ -16,18 +16,18 @@
 # baseline version cannot be read from the tool's output.
 #
 # Checked, with the features a user gets:
-#   paradiso-dns          default features and `std` (the socket driver)
-#   paradiso-proto, paradiso, paradiso-audio   default features
-#   paradiso-card-layout  default features (macos-driver/'s workspace)
-# Not checked: paradiso-card (macOS only; it does not build here),
-# paradiso-card-bridge (never published), paradiso-cli (a program, no
+#   anyway-dns          default features and `std` (the socket driver)
+#   anyway-stream-proto, anyway-stream, anyway-stream-audio   default features
+#   anyway-card-layout  default features (macos-driver/'s workspace)
+# Not checked: anyway-card (macOS only; it does not build here),
+# anyway-card-bridge (never published), anyway-cli (a program, no
 # library), and the `test-hooks` / `test-support` features, which are not
 # covered by any stability promise.
 #
 # SEMVER_BLOCKING: the crates whose breaking change blocks, separated by
-# spaces. Default: paradiso-proto paradiso-dns. For the 1.0 release
+# spaces. Default: anyway-stream-proto anyway-dns. For the 1.0 release
 # candidates and after 1.0.0 (gate P-1-13) the stable crates are added:
-# SEMVER_BLOCKING="paradiso-proto paradiso-dns paradiso paradiso-audio"
+# SEMVER_BLOCKING="anyway-stream-proto anyway-dns anyway-stream anyway-stream-audio"
 # (the list D18 rules stable, 2026-12-17). Each
 # crate's row in the summary names the version in the tree and the
 # baseline it was checked against.
@@ -37,7 +37,7 @@
 
 set -uo pipefail
 # The crates whose breaking change blocks; the others only report.
-frozen=" ${SEMVER_BLOCKING:-paradiso-proto paradiso-dns} "
+frozen=" ${SEMVER_BLOCKING:-anyway-stream-proto anyway-dns} "
 root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
 cd "$root"
 
@@ -118,11 +118,11 @@ check() { # $1 = crate, rest = arguments for cargo semver-checks
   rm -f "$out"
 }
 
-check paradiso-dns --default-features --features std
-check paradiso-proto --default-features
-check paradiso --default-features
-check paradiso-audio --default-features
-check paradiso-card-layout --manifest-path macos-driver/Cargo.toml --default-features
+check anyway-dns --default-features --features std
+check anyway-stream-proto --default-features
+check anyway-stream --default-features
+check anyway-stream-audio --default-features
+check anyway-card-layout --manifest-path macos-driver/Cargo.toml --default-features
 
 {
   echo "## Semver report"
@@ -136,9 +136,9 @@ check paradiso-card-layout --manifest-path macos-driver/Cargo.toml --default-fea
   fi
   if [ ${#broken[@]} -gt 0 ]; then
     echo "Breaking changes in: ${broken[*]}. Each must be marked \"Breaking\""
-    echo "in the README's change list. Known false finding: paradiso-proto's"
-    echo "\`dns\` module, re-exported whole from paradiso-dns (\`pub use"
-    echo "paradiso_dns::wire as dns\`), is reported as removed with its items."
+    echo "in the README's change list. Known false finding: anyway-stream-proto's"
+    echo "\`dns\` module, re-exported whole from anyway-dns (\`pub use"
+    echo "anyway_dns::wire as dns\`), is reported as removed with its items."
   fi
   if [ ${#failed[@]} -gt 0 ]; then
     echo "Could not run for: ${failed[*]} (see the log)."

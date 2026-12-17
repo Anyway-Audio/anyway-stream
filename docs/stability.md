@@ -21,7 +21,7 @@ not, nothing checks it.
 
 The path: `0.1.0-alpha.N`, then `0.1.0-beta.N` (betas 1 and 2 are out), then
 release candidates, then 1.0. 1.0 requires ST 2110-30, ST 2022-7 and
-Windows support. ST 2022-7 is built: `paradiso send` sends on two legs, and
+Windows support. ST 2022-7 is built: `anyway send` sends on two legs, and
 the library receives on two to four legs, tested on loopback only (README,
 "Sending on two networks (ST 2022-7)" and "Receiving on two networks (ST
 2022-7), library only"). ST 2110-30 does not yet meet every clause, and
@@ -30,8 +30,8 @@ Windows support is still in flight.
 | Stage | What it promises |
 |---|---|
 | Alpha | Nothing. Any release may break any API, and each break is marked **Breaking** in the README's change list. |
-| Beta | Wire behaviour and the `paradiso` command are what testers can rely on. Two crates are frozen (below). The rest may still change. A change to the command's flags or exit codes is named in the CHANGELOG. |
-| 1.0 | The crates named as stable follow semver: a break needs a new major version. The command's flags and exit codes freeze (at the 1.0 release candidate). The stable crates are `paradiso-proto`, `paradiso-dns`, `paradiso` and `paradiso-audio` (ruled 2026-12-17, D18). |
+| Beta | Wire behaviour and the `anyway` command are what testers can rely on. Two crates are frozen (below). The rest may still change. A change to the command's flags or exit codes is named in the CHANGELOG. |
+| 1.0 | The crates named as stable follow semver: a break needs a new major version. The command's flags and exit codes freeze (at the 1.0 release candidate). The stable crates are `anyway-stream-proto`, `anyway-dns`, `anyway-stream` and `anyway-stream-audio` (ruled 2026-12-17, D18). |
 
 "Frozen" before 1.0 means semver's pre-release rules: a breaking change
 needs a new minor version (`0.2.0`), and there is none between betas.
@@ -40,18 +40,18 @@ needs a new minor version (`0.2.0`), and there is none between betas.
 
 | Crate or part | State today |
 |---|---|
-| `paradiso-proto` | Frozen since `0.1.0-beta.1`: additions only. **Checked**: the CI job "Semver (blocking for paradiso-proto and paradiso-dns from beta)" fails on a breaking change once the crate's version and its baseline on crates.io are both beta or later (`scripts/semver-report.sh`). |
-| `paradiso-dns` | Frozen, as `paradiso-proto`. |
-| `paradiso` (the session API) | Not frozen. It may change until the 1.0 release candidate. The semver job reports its breaks and does not fail on them. |
-| `paradiso-audio` | Not frozen, as `paradiso`. |
-| `paradiso-cli` (the `paradiso` command) | See "The command" below. |
-| `paradiso-card`, `paradiso-card-layout`, `paradiso-card-bridge`, and the PipeWire card | Alpha, on the sound cards' own track. They change on their own schedule. The version number of `paradiso-card-bridge` is the workspace's, and does not make it beta. |
-| `paradiso-bench` | Not published, not covered. |
+| `anyway-stream-proto` | Frozen since `0.1.0-beta.1`: additions only. **Checked**: the CI job "Semver (blocking for paradiso-proto and paradiso-dns from beta)" (the job keeps its old name until the owner renames it in the ruleset) fails on a breaking change once the crate's version and its baseline on crates.io are both beta or later (`scripts/semver-report.sh`). |
+| `anyway-dns` | Frozen, as `anyway-stream-proto`. |
+| `anyway-stream` (the session API) | Not frozen. It may change until the 1.0 release candidate. The semver job reports its breaks and does not fail on them. |
+| `anyway-stream-audio` | Not frozen, as `anyway-stream`. |
+| `anyway-cli` (the `anyway` command) | See "The command" below. |
+| `anyway-card`, `anyway-card-layout`, `anyway-card-bridge`, and the PipeWire card | Alpha, on the sound cards' own track. They change on their own schedule. The version number of `anyway-card-bridge` is the workspace's, and does not make it beta. |
+| `anyway-bench` | Not published, not covered. |
 | Windows | Planned, not yet supported. CI builds, lints and tests the workspace there. Its tests pass on one real Windows 11 machine, on loopback only (2026-12-16); nothing has run there on a real network. |
 
 Not covered at any stage:
 
-- The low-level modules of `paradiso`.
+- The low-level modules of `anyway-stream`.
 - The features `test-hooks` and `test-support`.
 - The text the command prints. It may change in any release.
 
@@ -62,7 +62,7 @@ variants and fields can be added without a break. A new variant or field is an a
 ## The command
 
 The owner's ruling of 2026-12-16: the flags and exit codes of the
-`paradiso` command may change during beta. Each such change is named in the
+`anyway` command may change during beta. Each such change is named in the
 CHANGELOG, in the release that makes it. They freeze at the 1.0 release
 candidate (the ruling of 2026-12-17: they did not freeze at beta 1).
 
@@ -85,9 +85,9 @@ What is declared, from the manifests and CI:
 
 | Crate | `rust-version` | Where |
 |---|---|---|
-| Every crate of the workspace except `paradiso-dns` | 1.88 | `[workspace.package]` in `Cargo.toml` |
-| `paradiso-dns` | 1.85 | its own `Cargo.toml`, so that crates held to 1.85 can use it |
-| `paradiso-card-layout`, `paradiso-card` | none declared | `macos-driver/` is a workspace of its own |
+| Every crate of the workspace except `anyway-dns` | 1.88 | `[workspace.package]` in `Cargo.toml` |
+| `anyway-dns` | 1.85 | its own `Cargo.toml`, so that crates held to 1.85 can use it |
+| `anyway-card-layout`, `anyway-card` | none declared | `macos-driver/` is a workspace of its own |
 
 The rules:
 
@@ -100,7 +100,7 @@ The rules:
 
 Checked: the CI jobs "MSRV, Linux (1.88; paradiso-dns 1.85)" and "MSRV,
 macOS (1.88, with the Mac card)" build the workspace on 1.88 and
-`paradiso-dns` on 1.85, both required checks. The Linux job's step "The
+`anyway-dns` on 1.85, both required checks. The Linux job's step "The
 Rust-version policy" (`scripts/check-msrv.sh`) fails if a manifest's
 `rust-version` and the toolchain in either MSRV job of `ci.yml` differ
 (rule 4), or if the
@@ -131,7 +131,7 @@ names. No item is deprecated today.
 
 ## What these rules need in the code (not done)
 
-- The stable crates are ruled (D18). `paradiso` and `paradiso-audio` now
+- The stable crates are ruled (D18). `anyway-stream` and `anyway-stream-audio` now
   carry `#![deny(missing_docs)]` and `#[non_exhaustive]` on the public
   types that will grow (CHANGELOG, "Unreleased"); what is left is the
   release-candidate freeze itself.
@@ -139,7 +139,7 @@ names. No item is deprecated today.
   exist; the six-month rule is checked (`scripts/check-msrv.sh`).
 - The semver job blocks only for two crates. Ruled, a planned step: when
   the release candidate is cut, `SEMVER_BLOCKING` becomes all four stable
-  crates (`paradiso-proto paradiso-dns paradiso paradiso-audio`; see
+  crates (`anyway-stream-proto anyway-dns anyway-stream anyway-stream-audio`; see
   `scripts/semver-report.sh`) and the job becomes a required check. Neither
   is done yet.
 

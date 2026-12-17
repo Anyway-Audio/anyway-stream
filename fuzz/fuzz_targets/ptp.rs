@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-//! `paradiso_proto::ptp::parse`, with a round trip through `ptp::write`.
+//! `anyway_stream_proto::ptp::parse`, with a round trip through `ptp::write`.
 
 #![no_main]
 
+use anyway_stream_proto::ptp;
 use libfuzzer_sys::fuzz_target;
-use paradiso_proto::ptp;
 
 fuzz_target!(|data: &[u8]| {
     let Ok((header, message)) = ptp::parse(data) else {

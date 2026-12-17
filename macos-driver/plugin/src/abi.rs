@@ -3,8 +3,8 @@
 
 //! The C layouts from CoreAudio/AudioServerPlugIn.h that the plug-in and its
 //! tests share, and the few CoreFoundation and Mach calls they need.
+use anyway_card_layout::names::MAX_TEXT_UNITS;
 use libc::{c_char, c_int};
-use paradiso_card_layout::names::MAX_TEXT_UNITS;
 use std::ffi::{c_void, CStr, CString};
 
 pub type OSStatus = i32;

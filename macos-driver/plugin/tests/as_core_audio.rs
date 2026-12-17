@@ -2,11 +2,11 @@
 // Copyright (C) 2026 Chase Fiore
 
 //! Calls the plug-in the way Core Audio does, in this process.
-use paradiso_card_layout::{CardClock, CardTime, ClockTarget, Region, REGION_BYTES, ZERO_PERIOD};
-use paradiso_card_plugin::abi::*;
-use paradiso_card_plugin::io::Claim;
-use paradiso_card_plugin::state::parse_channels;
-use paradiso_card_plugin::{
+use anyway_card_layout::{CardClock, CardTime, ClockTarget, Region, REGION_BYTES, ZERO_PERIOD};
+use anyway_card_plugin::abi::*;
+use anyway_card_plugin::io::Claim;
+use anyway_card_plugin::state::parse_channels;
+use anyway_card_plugin::{
     clock_waiters_for_tests, hold_clock_for_tests, panic_ticker_for_tests,
     refuse_ticker_spawn_for_tests, reset_for_tests, set_host_clock_for_tests,
     set_region_name_for_tests, set_ticker_wake_for_tests, ticker_counts_for_tests,
@@ -564,7 +564,7 @@ fn bad_names_change_nothing() {
 
 #[test]
 fn the_shared_table_of_names_values_is_refused_and_accepted_alike() {
-    use paradiso_card_layout::names::{BAD, GOOD};
+    use anyway_card_layout::names::{BAD, GOOD};
     let _turn = serial();
     let card = Card::start();
     assert_eq!(card.set_names("i1=Keep"), 0);
@@ -720,7 +720,7 @@ fn the_version_property_gives_the_crate_version_and_the_layout_range() {
     let card = Card::start();
     let a = addr("pdVr", "glob", 0);
     assert!(card.has(2, &a));
-    let layout = paradiso_card_layout::LAYOUT_VERSION;
+    let layout = anyway_card_layout::LAYOUT_VERSION;
     assert_eq!(
         card.get_text(2, &a),
         format!("{} layout {layout}-{layout}", env!("CARGO_PKG_VERSION"))

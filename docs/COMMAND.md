@@ -3,10 +3,10 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 Copyright (C) 2026 Chase Fiore
 -->
 
-# The `paradiso` command
+# The `anyway` command
 
 A reference for every subcommand, flag, default and exit code of the
-`paradiso` command (crate `paradiso-cli`), version 0.1.0-beta.2.
+`anyway` command (crate `anyway-cli`), version 0.1.0-beta.2.
 
 **The flags are not frozen during beta.** By the owner's ruling of
 2026-12-16 they may change in any beta, each time with a note in the
@@ -15,8 +15,8 @@ A reference for every subcommand, flag, default and exit code of the
 at any stage.
 
 This page was written from the program's argument definitions
-(`tools/paradiso-cli/src/main.rs`) and its `--help`. Nothing in CI checks
-that the two agree. If they differ, `paradiso --help` is right.
+(`tools/anyway-cli/src/main.rs`) and its `--help`. Nothing in CI checks
+that the two agree. If they differ, `anyway --help` is right.
 
 ## What goes on the network, and PTP in particular
 
@@ -58,9 +58,9 @@ Read them before running the command on a network that carries live audio.
 | `card` (macOS) | follows | does not serve unless `--grandmaster` | `--no-serve`, `--ptp-minor-version 1`, `--ptp-profile st2059-2` refused |
 
 Where each rule is in the code: serving when alone is `serve_if_alone`
-unless `--no-serve` (`tools/paradiso-cli/src/main.rs:672-679`); ST 2059-2
+unless `--no-serve` (`tools/anyway-cli/src/main.rs:672-679`); ST 2059-2
 forces follow-only (`main.rs:733`); the 6 s listen is `LISTEN_NS`
-(`crates/paradiso/src/ordinary_clock.rs:44`); `send` waits 15 s for a time
+(`crates/anyway-stream/src/ordinary_clock.rs:44`); `send` waits 15 s for a time
 and errors (`main.rs:2614-2625`); `receive` starts PTP only under the three
 conditions above and takes the domain from the description
 (`main.rs:1661-1669`), and does not stop when the 15 s wait ends
@@ -71,14 +71,14 @@ conditions above and takes the domain from the description
   queries to 224.0.0.251 port 5353, or, with `--dns-domain`, unicast DNS
   and RTSP to the addresses the DNS server gives.
 
-Usage: `paradiso [OPTIONS] <COMMAND>`. The options of the next section may
+Usage: `anyway-stream [OPTIONS] <COMMAND>`. The options of the next section may
 come before or after the subcommand.
 
 ## Options for every subcommand
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--interface <ADDR>` | the first interface with an IPv4 address; the command says which | IPv4 address of the interface to use. `paradiso interfaces` lists them. |
+| `--interface <ADDR>` | the first interface with an IPv4 address; the command says which | IPv4 address of the interface to use. `anyway interfaces` lists them. |
 | `--domain <N>` | 0; 127 with `--ptp-profile st2059-2` | **PTP.** PTP domain (0 to 255; 0 to 127 with `st2059-2`). Domain 0 is where AES67 devices usually are. **By default, on domain 0 and without `--no-serve`, a wired machine that hears no master serves as a clock of last resort** (see the table above); pass `--no-serve` on a network with other gear. `receive` uses the domain in the stream's description instead. |
 | `--grandmaster` | off | **PTP, serves time.** Serve as PTP grandmaster at `--priority1` when no better clock is on the network, on a wired link only. Without it, the command still serves when it hears no master at all, as a clock of last resort (priority 255), on a wired link only. Conflicts with `--no-serve`. |
 | `--no-serve` | off | **PTP.** Follow PTP only; never serve time, even when no master is heard. For `ptp`, `receive` and `send`; `card` refuses it. Conflicts with `--grandmaster`. |
@@ -96,24 +96,24 @@ The global options mean nothing to `interfaces` and `devices`, which
 read none of them. `discover` reads `--interface`, `--dns-domain` and
 `--dns-server` only.
 
-## `paradiso interfaces`
+## `anyway interfaces`
 
 Lists the network interfaces that can be used, one per line: name,
 IPv4 address, and the link as one word: `wired`, `wifi` or `unknown`. No
 other flag.
 
-## `paradiso devices`
+## `anyway devices`
 
 Lists the sound card inputs and outputs. No other flag.
 
-## `paradiso discover`
+## `anyway discover`
 
 Lists the streams announced on the network (SAP and multicast DNS, or DNS
 with `--dns-domain`). Streams it cannot read are listed marked `!` with the
 reason; one in an encoding this build does not read says so with the
 name it was given (`left out: encoding "L32" is one this build cannot
 read`). A stream outside AES67 is labelled after where it is from:
-`[F32 (Paradiso only)]` for Paradiso's float, which other makers' gear
+`[F32 (Anyway Stream only)]` for Anyway Stream's float, which other makers' gear
 refuses, and `[L20 (not AES67)]`. `receive` and `card` say the same of
 such a stream when they start on it.
 
@@ -121,7 +121,7 @@ such a stream when they start on it.
 |---|---|---|
 | `--seconds <N>` | 35 | How long to listen, in seconds of real time (machine sleep counts). Devices repeat announcements about every 30 s. |
 
-## `paradiso ptp`
+## `anyway ptp`
 
 Follows the PTP grandmaster and reports how well. It serves time when
 allowed to (see `--grandmaster`, `--no-serve`).
@@ -130,7 +130,7 @@ allowed to (see `--grandmaster`, `--no-serve`).
 |---|---|---|
 | `--seconds <N>` | until Ctrl-C | Stop after this many seconds of real time. |
 
-## `paradiso receive [STREAM]`
+## `anyway receive [STREAM]`
 
 Receives a stream and reports its health. `STREAM` is part of the stream's
 announced name. The description comes from the first of these that is
@@ -150,23 +150,23 @@ command stops with an error.
 | `--stream-clock` | off | Time the stream from its own packets and ignore PTP. For Wi-Fi. The delay is steady but not tied to the network's clock. |
 | `--hold-delay` | off | With `--stream-clock`, follow changes in the network's delay ten times more slowly. |
 | `--sync-failure <retime\|report>` | retime | What to do when a stream timed by PTP turns out to have a sender whose clock is not this network's PTP time: its packets' transit by PTP drifts by more than 10 ppm (median of 30 s slopes over a full 120 s history) and has moved more than 2 ms (both thresholds provisional). It is said either way (`Sync failure: the sender's clock runs +x.x ppm from this network's PTP time; ...`). `retime` times it from its own packets from then on, with the stream clock that followed it all along (`Now reading the stream N ms behind its clock.`), until its sender gives a changed description; `report` leaves it timed by PTP. |
-| `--card [NAME]` | off; `Paradiso in` if given with no name | Make a PipeWire sound card that programs can record the stream from, clocked by the stream. Linux, in builds with the `pipewire` feature. Conflicts with `--play` and `--device`. The card asks for the stream's rate; when PipeWire's graph runs at another rate PipeWire resamples, and the status line says so. |
+| `--card [NAME]` | off; `Anyway Stream in` if given with no name | Make a PipeWire sound card that programs can record the stream from, clocked by the stream. Linux, in builds with the `pipewire` feature. Conflicts with `--play` and `--device`. The card asks for the stream's rate; when PipeWire's graph runs at another rate PipeWire resamples, and the status line says so. |
 | `--card-cycle-ms <MS>` | 5 | With `--card`, the length of each cycle. 1 to 20. |
 | `--card-headroom` | off | Let samples beyond full scale through to a float sound card (`--play`, `--device`, `--card`) unclamped. Refused for a card of integer samples, which is always clamped to its full scale, and refused without `--play`, `--device` or `--card`. By default every card output is clamped to full scale, and samples that are not numbers are made silence; the status line says `N samples clamped, M non-finite` when either happened. |
 
-## `paradiso send`
+## `anyway send`
 
 Sends a stream, announced over SAP when its destination is multicast: a test tone by default,
 or a sound card input, or what programs play to a PipeWire card.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--name <NAME>` | `Paradiso tone` | Announced stream name. |
+| `--name <NAME>` | `Anyway Stream tone` | Announced stream name. |
 | `--dest <ADDR>` | `239.69.x.y`, from this machine's address | Multicast group, or a unicast address (ST 2110-10 clause 6.5). A stream to a unicast address is not announced over SAP: use `--sdp-out` to give the receiver its description. |
 | `--port <N>` | 5004 | UDP port. |
-| `--channels <N>` | 2 | Number of channels: 1 to 8 for the default 48 kHz L24 1 ms packets. More are allowed only in packets shorter than 1 ms (`--packet-time` 125, 250 or 333), up to the payload limit (`crates/paradiso/src/send_session.rs:84-93`). |
+| `--channels <N>` | 2 | Number of channels: 1 to 8 for the default 48 kHz L24 1 ms packets. More are allowed only in packets shorter than 1 ms (`--packet-time` 125, 250 or 333), up to the payload limit (`crates/anyway-stream/src/send_session.rs:84-93`). |
 | `--rate <HZ>` | 48000 | One of 44100, 48000, 88200, 96000, 176400, 192000, for a tone, `--input` and `--card` alike. Rates other than 48000 are tested on loopback only, not against hardware. |
-| `--encoding <L16\|L24\|L20\|F32>` | L24 | Sample encoding, in either case. L20 is RFC 3190, not AES67: AES67 and ST 2110-30 receivers may refuse it. F32 is Paradiso's 32-bit float (`x.paradiso-F32`), Paradiso to Paradiso only, not AES67: other makers' gear will refuse it. F32 fits 7 channels at 48 kHz in 1 ms packets. |
+| `--encoding <L16\|L24\|L20\|F32>` | L24 | Sample encoding, in either case. L20 is RFC 3190, not AES67: AES67 and ST 2110-30 receivers may refuse it. F32 is Anyway Stream's 32-bit float (`x.paradiso-F32`), Anyway Stream to Anyway Stream only, not AES67: other makers' gear will refuse it. F32 fits 7 channels at 48 kHz in 1 ms packets. |
 | `--payload-type <PT>` | 97 for L16 and L24, 120 for L20, 122 for F32 | RTP payload type, 96 to 127. A receiver set up by hand rather than from the description matches packets by payload type alone (AES67 8.4): giving an L20 or F32 stream another type, 97 above all, takes away what keeps such a receiver from reading it as L24 or L16. |
 | `--packet-time <US>` | 1000 | Packet time in microseconds: 125, 250, 333, 1000 or 4000. |
 | `--tone <HZ>` | 1000 | Tone frequency. |
@@ -175,9 +175,9 @@ or a sound card input, or what programs play to a PipeWire card.
 | `--input` | off | Send the default sound card input instead of a tone. Opened at `--rate` when the input offers it, else at its own rate and resampled; it says which at start. Only an ALSA `hw:` input is said to convert nothing; for any other (a PipeWire or PulseAudio plug-in) it says a sound server may convert. Even at the same rate the card's drift is steered out, so the samples are not the card's own bit for bit. |
 | `--input-device <ID\|NAME>` | none | Send this input: an id, or part of a name that fits one device. |
 | `--capture-delay-ms <MS>` | 25 | How long after capture a sample is sent. Must cover the sound card's block size and the resampler's look-ahead of 48 card frames (1.09 ms at 44.1 kHz, 1.00 ms at 48 kHz; 32 frames, 0.33 to 0.36 ms less, up to 0.1.0-beta.2). A card at about 1.84 times the stream's rate or more is halved first and read further ahead: for a 44.1 or 48 kHz stream, 1.47 to 1.57 ms from a 96, 192, 384 or 768 kHz card, 2.01 to 2.12 ms from 88.2, 176.4, 352.8 or 705.6 kHz. |
-| `--card [NAME]` | off; `Paradiso` if given with no name | Send what programs play to a PipeWire sound card clocked by the network. Linux, in builds with the `pipewire` feature. The card asks PipeWire's graph for `--rate`; when the graph runs at another rate (it moves only to a rate in `default.clock.allowed-rates`, with nothing else playing) PipeWire resamples, and the status line ends "resampled by PipeWire" rather than "native rate", with what would make it native said once. |
+| `--card [NAME]` | off; `Anyway Stream` if given with no name | Send what programs play to a PipeWire sound card clocked by the network. Linux, in builds with the `pipewire` feature. The card asks PipeWire's graph for `--rate`; when the graph runs at another rate (it moves only to a rate in `default.clock.allowed-rates`, with nothing else playing) PipeWire resamples, and the status line ends "resampled by PipeWire" rather than "native rate", with what would make it native said once. |
 | `--card-cycle-ms <MS>` | 5 | With `--card`, the length of each cycle, which is also the delay added: the whole number of packets nearest it. 1 to 20. 1 leaves a program no room to wake late. |
-| `--secondary-interface <ADDR>` | none | Send every packet a second time, on a second leg from this interface address (SMPTE ST 2022-7), announced as one duplicated stream. PTP runs on `--interface` only. Tested on loopback, Paradiso to Paradiso only. |
+| `--secondary-interface <ADDR>` | none | Send every packet a second time, on a second leg from this interface address (SMPTE ST 2022-7), announced as one duplicated stream. PTP runs on `--interface` only. Tested on loopback, Anyway Stream to Anyway Stream only. |
 | `--secondary-dest <GROUP>` | `239.69.x.y` from the second leg's address | The second leg's destination: a multicast group, or a unicast address when `--dest` is one too (one leg multicast and the other unicast is refused). Without `--secondary-interface` the second leg is sent from `--interface` and needs a destination of its own: another port is not enough (ST 2110-10 clause 8.5). |
 | `--secondary-port <N>` | the value of `--port` | The second leg's UDP port. |
 | `--sdp-out <FILE>` | none | Write the stream's SDP description to this file, or to standard output for `-`, when the stream starts and again at each new version (a new grandmaster). A file is replaced whole (written beside it, then renamed over it). With `-`, standard output carries the description only and the status lines go to standard error. |
@@ -189,7 +189,7 @@ time and stops with an error that names `--grandmaster` and `--free-run` only
 when it cannot serve: with `--no-serve`, `--ptp-profile st2059-2`, or on a
 wifi or unknown link.
 
-## `paradiso card`
+## `anyway card`
 
 macOS only: puts streams on the Mac sound card's inputs and sends its
 outputs, with the card on the network's clock. It needs the sound card's
@@ -215,7 +215,7 @@ On other systems it stops with an error.
 
 ## Exit codes
 
-From `main` in `tools/paradiso-cli/src/main.rs`, and from running the
+From `main` in `tools/anyway-cli/src/main.rs`, and from running the
 program with bad arguments:
 
 | Code | When |
@@ -250,28 +250,28 @@ on the network: run them on a test network first.
 
 ```sh
 # The interfaces, the sound card, and what is announced for 10 s
-paradiso interfaces
-paradiso devices
-paradiso discover --interface 192.0.2.10 --seconds 10
+anyway interfaces
+anyway devices
+anyway discover --interface 192.0.2.10 --seconds 10
 
 # Follow PTP for a minute and never serve time
-paradiso ptp --interface 192.0.2.10 --no-serve --seconds 60
+anyway ptp --interface 192.0.2.10 --no-serve --seconds 60
 
 # Receive a stream by part of its name and record it to a WAV file
-paradiso receive --interface 192.0.2.10 --no-serve "Mixer" --wav out.wav
+anyway receive --interface 192.0.2.10 --no-serve "Mixer" --wav out.wav
 
 # Receive from a description file, with no discovery
-paradiso receive --interface 192.0.2.10 --sdp stream.sdp --play
+anyway receive --interface 192.0.2.10 --sdp stream.sdp --play
 
 # Find streams through a DNS server instead of multicast
-paradiso discover --interface 192.0.2.10 \
+anyway discover --interface 192.0.2.10 \
     --dns-domain audio.example.com --dns-server 198.51.100.53
 
 # Send a tone to a unicast address, write its description for the receiver
 # (`--no-serve`: follows PTP, and without a master stops after 15 s)
-paradiso send --interface 192.0.2.10 --no-serve --dest 198.51.100.20 \
+anyway send --interface 192.0.2.10 --no-serve --dest 198.51.100.20 \
     --sdp-out tone.sdp --seconds 30
 
 # Send a tone with no PTP at all, to a multicast group
-paradiso send --interface 192.0.2.10 --free-run --dest 239.255.1.1 --seconds 30
+anyway send --interface 192.0.2.10 --free-run --dest 239.255.1.1 --seconds 30
 ```

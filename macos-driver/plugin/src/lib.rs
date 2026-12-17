@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-//! Paradiso sound card: the Core Audio plug-in (an AudioServerPlugIn driver).
+//! Anyway Card: the Core Audio plug-in (an AudioServerPlugIn driver).
 //! One device (object 2) with one input stream (3) and one output stream (4),
 //! owned by the plug-in object (1).
 #![allow(clippy::missing_safety_doc, clippy::too_many_arguments)]

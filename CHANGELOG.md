@@ -5,7 +5,36 @@ What a user of each crate will notice, release by release. The README's
 0.1.0-beta.1 are alphas: any release may break the API, and each break is
 marked **Breaking**. From beta 1 see "What beta means" below.
 
+Paradiso was renamed Anyway Stream (the library and the `anyway` command)
+and Anyway Card (the sound cards) on 2026-12-17. Entries below this note
+that name `paradiso`, `paradiso-proto` and the other old names were written
+under them and stay as written.
+
 ## Unreleased
+
+### Renamed
+
+| Old | New |
+|---|---|
+| `paradiso` | `anyway-stream` (lib `anyway_stream`) |
+| `paradiso-proto` | `anyway-stream-proto` (`anyway_stream_proto`), still frozen |
+| `paradiso-dns` | `anyway-dns` (`anyway_dns`), still frozen |
+| `paradiso-audio` | `anyway-stream-audio` (`anyway_stream_audio`) |
+| `paradiso-card-bridge` | `anyway-card-bridge` (`anyway_card_bridge`) |
+| `paradiso-card-layout` | `anyway-card-layout` (`anyway_card_layout`) |
+| `paradiso-card` | `anyway-card` (`anyway_card`) |
+| `paradiso-card-plugin` (not published) | `anyway-card-plugin` |
+| `paradiso-card-tool` (not published), command `paradiso-card` | `anyway-card-tool`, command `anyway-card` |
+| `paradiso-cli`, command `paradiso` | `anyway-cli`, command `anyway` |
+| `paradiso-bench`, `paradiso-wincapture`, `paradiso-fuzz` (not published) | `anyway-bench`, `anyway-wincapture`, `anyway-stream-fuzz` |
+| repository `TheChaseFiore/paradiso` | `Anyway-Audio/anyway-stream` (after the transfer) |
+
+`anyway-stream-proto` and `anyway-dns` continue `paradiso-proto` and
+`paradiso-dns`: the frozen API of beta.1 and beta.2 carries over unchanged,
+and the only differences are the crate names and the values listed under
+"Changed" below. Every `PARADISO_*` environment variable has a new name; see
+"Changed". The old crates will get a last release that re-exports the new
+ones. `docs/migrating-to-1.0.md` has a "Renamed" section for callers.
 
 ### Changed (licence)
 

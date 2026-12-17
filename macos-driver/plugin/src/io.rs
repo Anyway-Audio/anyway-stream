@@ -46,7 +46,7 @@
 use crate::abi::{now_ticks, CycleInfo, OP_READ_INPUT, OP_WRITE_MIX};
 use crate::props::{STREAM_IN, STREAM_OUT};
 use crate::state;
-use paradiso_card_layout::{CardClock, CardTime, Region, SAMPLE_RATE, ZERO_PERIOD};
+use anyway_card_layout::{CardClock, CardTime, Region, SAMPLE_RATE, ZERO_PERIOD};
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};

@@ -4,7 +4,7 @@ Written 2026-12-15. Not yet tried by someone following only this page.
 
 This page takes you from a fresh Linux or Mac account to two things: you
 hear a hardware device's AES67 stream, and a hardware device plays a tone
-that Paradiso sends. Every command here is in the `--help` of the command
+that Anyway Stream sends. Every command here is in the `--help` of the command
 it names. Where a step has a known problem, a link goes to
 [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 
@@ -35,11 +35,11 @@ it names. Where a step has a known problem, a link goes to
    (`cargo install` skips pre-releases otherwise) (the current one is at
    the top of the [README](../README.md)):
 
-       cargo install paradiso-cli@0.1.0-beta.2
+       cargo install anyway-cli@0.1.0-beta.2
 
    The first install takes minutes: it downloads the crates and the
-   crates.io index. The program is `~/.cargo/bin/paradiso`.
-4. Check it runs: `paradiso --help` lists `interfaces`, `discover`,
+   crates.io index. The program is `~/.cargo/bin/anyway`.
+4. Check it runs: `anyway --help` lists `interfaces`, `discover`,
    `receive`, `send` and `ptp`.
 
 ### Linux only: permission, and the firewall
@@ -47,7 +47,7 @@ it names. Where a step has a known problem, a link goes to
 PTP uses UDP ports 319 and 320, which Linux keeps for root, and `send`
 wants real-time scheduling. Give the installed program both:
 
-    sudo setcap cap_net_bind_service,cap_sys_nice+ep ~/.cargo/bin/paradiso
+    sudo setcap cap_net_bind_service,cap_sys_nice+ep ~/.cargo/bin/anyway
 
 **Repeat this after every reinstall**: a new install removes it, and a
 second `setcap` replaces the first, so always give both in one line.
@@ -70,23 +70,23 @@ last until the firewall reloads or the machine restarts.
 ### macOS
 
 The command needs no `setcap`. No firewall step has been needed on the
-test Mac. The Mac sound card (`paradiso card`) is a separate matter and is not used
+test Mac. The Mac sound card (`anyway card`) is a separate matter and is not used
 on this page.
 
 ## Find your interface
 
-    paradiso interfaces
+    anyway interfaces
 
 Each line is `{name}  {address}  {link}`. Pick the line whose link is
 `wired`, and note its address. The rest of this page writes it as
 `ADDR`; replace it with your interface's address (the documentation
-examples use `192.0.2.10`). If you leave `--interface` out, Paradiso
+examples use `192.0.2.10`). If you leave `--interface` out, Anyway Stream
 takes the first interface with an IPv4 address, which on a laptop with
 Wi-Fi and a wired adapter may be the wrong one: say which one every time.
 
 ## See streams
 
-    paradiso discover --interface ADDR
+    anyway discover --interface ADDR
 
 It listens for up to 35 s and prints one line per stream:
 `+ {stream}  from {address}`. Wait for the whole time: devices repeat
@@ -103,10 +103,10 @@ If the list is empty:
 
 ## Listen
 
-    paradiso receive "NAME" --interface ADDR --no-serve --play
+    anyway receive "NAME" --interface ADDR --no-serve --play
 
 `NAME` is part of the name `discover` printed. If it fits more than one
-stream, Paradiso lists them and stops: use more of the name. The audio
+stream, Anyway Stream lists them and stops: use more of the name. The audio
 plays on the default sound output.
 
 Once a second it prints a status line. This one was measured on
@@ -135,7 +135,7 @@ Stop with Ctrl-C.
 
 ## Send a tone
 
-    paradiso send --interface ADDR --name "My Tone" --no-serve --tone 440 --level -20 --channels 2
+    anyway send --interface ADDR --name "My Tone" --no-serve --tone 440 --level -20 --channels 2
 
 It announces the stream "My Tone" and sends a 440 Hz sine at -20 dBFS on
 two channels, as L24 at 48 kHz with 1 ms packets. In Dante Controller,
@@ -150,18 +150,18 @@ Stop with Ctrl-C.
 With two network interfaces, `--secondary-interface ADDR_B` sends every
 packet on the second network too (SMPTE ST 2022-7), announced as one
 stream of two legs; PTP stays on `--interface`. This has been tested on
-loopback only, against Paradiso only, and never on hardware: see
+loopback only, against Anyway Stream only, and never on hardware: see
 "Sending on two networks" in the README.
 
 ## What `--no-serve` means
 
 PTP is the network's clock; AES67 needs everyone on the same one. Normally
-a device on the network is the clock and Paradiso only follows it. With
-`--no-serve`, Paradiso only ever follows: it never offers time, which makes
+a device on the network is the clock and Anyway Stream only follows it. With
+`--no-serve`, Anyway Stream only ever follows: it never offers time, which makes
 it a slave-only ordinary clock in IEEE 1588's terms (2019, 9.2.2.1).
 
 Leave `--no-serve` off when no other PTP clock is on the network. Then
-Paradiso serves time as a clock of last resort (the lowest priority, 255),
+Anyway Stream serves time as a clock of last resort (the lowest priority, 255),
 but only on a wired link, and only if it hears no master at all. A Dante
 device with AES67 mode on normally is the clock, so on this page
 `--no-serve` is the safe choice. If the commands above say `PTP no master`
@@ -187,7 +187,7 @@ for more than a few seconds, drop `--no-serve` and try again.
 
 Say which section of this page or of TROUBLESHOOTING.md you tried, then
 open an issue with the bug report form at
-<https://github.com/TheChaseFiore/paradiso/issues/new/choose>. It asks for
+<https://github.com/Anyway-Audio/anyway-stream/issues/new/choose>. It asks for
 the version, the system, the network, the command and its closing lines.
 Replace addresses, host names and clock identities you want to keep
 private before you paste. If you tried this page, say whether it worked:

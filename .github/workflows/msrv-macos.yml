@@ -26,9 +26,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # The same workspace on 1.88 on macOS, where paradiso-card-bridge and
-  # paradiso-cli build against the Mac card (paradiso-card and
-  # paradiso-card-layout, which state no rust-version of their own).
+  # The same workspace on 1.88 on macOS, where anyway-card-bridge and
+  # anyway-cli build against the Mac card (anyway-card and
+  # anyway-card-layout, which state no rust-version of their own).
   msrv-macos:
     name: MSRV, macOS (1.88, with the Mac card)
     runs-on: macos-latest

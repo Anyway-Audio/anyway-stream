@@ -5,7 +5,7 @@
 //! property set is the trial plug-in's, which Core Audio on macOS 27.2.1 loaded
 //! and listed.
 use crate::abi::{fcc, Addr};
-use paradiso_card_layout::{LAYOUT_VERSION, SAMPLE_RATE};
+use anyway_card_layout::{LAYOUT_VERSION, SAMPLE_RATE};
 use std::collections::BTreeMap;
 
 pub const PLUGIN: u32 = 1;

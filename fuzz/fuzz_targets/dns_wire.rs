@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-//! `paradiso_dns::wire::Message::parse` (also `paradiso_proto::dns`), with
+//! `anyway_dns::wire::Message::parse` (also `anyway_stream_proto::dns`), with
 //! a round trip through `Message::write`.
 
 #![no_main]
 
+use anyway_dns::wire::{Message, RecordData};
 use libfuzzer_sys::fuzz_target;
-use paradiso_dns::wire::{Message, RecordData};
 
 fuzz_target!(|data: &[u8]| {
     let Ok((message, skipped)) = Message::parse_counting_skipped(data) else {

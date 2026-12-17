@@ -7,11 +7,11 @@
 # toolchains installed (the Linux MSRV job installs them).
 #
 # 1. The versions in the manifests: `rust-version` in the workspace's
-#    Cargo.toml and in crates/paradiso-dns/Cargo.toml, read from the files.
+#    Cargo.toml and in crates/anyway-dns/Cargo.toml, read from the files.
 # 2. The CI jobs build on those versions: the job msrv-linux of
 #    .github/workflows/ci.yml has a `cargo +<workspace version> check
-#    --workspace` and a `cargo +<paradiso-dns version> check -p
-#    paradiso-dns` line, and the job msrv-macos of
+#    --workspace` and a `cargo +<anyway-dns version> check -p
+#    anyway-dns` line, and the job msrv-macos of
 #    .github/workflows/msrv-macos.yml the first, so a raise in a
 #    manifest that leaves a job behind fails here.
 # 3. Their age: the commit date `rustc +<version> -V -v` reports is no
@@ -31,11 +31,11 @@ version_of() { # $1 = manifest
 }
 
 workspace=$(version_of Cargo.toml)
-dns=$(version_of crates/paradiso-dns/Cargo.toml)
+dns=$(version_of crates/anyway-dns/Cargo.toml)
 fail=0
 for v in "$workspace" "$dns"; do
   if [ -z "$v" ]; then
-    echo "check-msrv: no rust-version found in Cargo.toml or crates/paradiso-dns/Cargo.toml"
+    echo "check-msrv: no rust-version found in Cargo.toml or crates/anyway-dns/Cargo.toml"
     exit 1
   fi
 done
@@ -52,7 +52,7 @@ needs() { # $1 = workflow file, $2 = job key, $3 = the command text it must hold
   fi
 }
 needs ci.yml msrv-linux "cargo +$workspace check --workspace"
-needs ci.yml msrv-linux "cargo +$dns check -p paradiso-dns"
+needs ci.yml msrv-linux "cargo +$dns check -p anyway-dns"
 needs msrv-macos.yml msrv-macos "cargo +$workspace check --workspace"
 
 # GNU date, else BSD date (macOS).

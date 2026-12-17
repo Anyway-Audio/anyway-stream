@@ -1,0 +1,58 @@
+[package]
+name = "anyway-dns"
+description = "DNS and multicast DNS messages, browser and responder for DNS-SD (RFC 1035, RFC 6762, RFC 6763): no I/O and no_std with alloc by default; the std feature adds a socket driver."
+edition.workspace = true
+license.workspace = true
+# Its own version line, released only when it changes: Anyway Stream and
+# Primo Mobile both pin it, and one build may hold both.
+version = "0.1.0-beta.1"
+# Below the workspace's 1.88, so that crates held to 1.85 can use it.
+rust-version = "1.85"
+repository.workspace = true
+homepage.workspace = true
+keywords = ["dns", "mdns", "dns-sd", "zeroconf", "no-std"]
+categories = ["network-programming", "parser-implementations", "no-std"]
+readme = "README.md"
+
+# Nothing by default: the codec and the state machines need only `alloc`
+# and build for targets with no standard library (CI builds them for
+# thumbv7em-none-eabihf). The socket driver (`driver`) needs the
+# standard library and these, all already pinned the same way by the
+# `anyway-stream` crate: socket2 for the socket options it offers, if-addrs
+# to list interfaces, libc for the options socket2 does not offer
+# (`IP_PKTINFO`, `IP_MULTICAST_IF` by index), and on Windows windows-sys
+# for the same (`IP_PKTINFO` read with `WSARecvMsg`, and
+# `SIO_UDP_CONNRESET` off).
+[dependencies]
+socket2 = { version = "0.5", features = ["all"], optional = true }
+if-addrs = { version = "0.13", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_System_IO",
+] }
+
+[features]
+# The `driver` module: an `Mdns` thread that runs the browser and the
+# responder on real IPv4 UDP sockets.
+std = ["dep:socket2", "dep:if-addrs", "dep:libc", "dep:windows-sys"]
+# For this crate's own tests only (tests/driver_loopback.rs): a way to run
+# the driver on loopback, on a group and port of a test's own, with a
+# multicast time to live of 0. Not a stable interface, off by default,
+# and not for library users.
+test-hooks = ["std"]
+
+[[test]]
+name = "driver_loopback"
+required-features = ["test-hooks"]
+
+# On port 5353 beside the system's responder: run by hand only (see the
+# file).
+[[test]]
+name = "driver_system"
+required-features = ["std"]

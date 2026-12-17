@@ -1,6 +1,6 @@
 # Robustness against the network
 
-Paradiso is for a trusted LAN: anyone on it can announce streams, forge
+Anyway Stream is for a trusted LAN: anyone on it can announce streams, forge
 PTP and multicast DNS, and send audio, and the protocols give no way to
 tell a forged packet from a real one. What it does promise is that no
 packet, however malformed, makes it panic, and that nothing it holds
@@ -17,17 +17,17 @@ framework). None panics; each refuses with a typed error or reads.
 
 | Reader | What it reads | Tests |
 |---|---|---|
-| `paradiso_proto::rtp::RtpPacket::parse` | RTP header, CSRCs, extension, padding | `paradiso-proto/tests/hostile.rs`; `receiver::tests::hostile_packets_are_refused_or_taken_without_a_panic` |
-| `paradiso_proto::sap::SapPacket::parse` | SAP header, origin, authentication, payload type | `paradiso-proto/tests/hostile.rs` |
-| `paradiso_proto::sdp::Sdp::parse`, `Sdp::streams` | session descriptions | `paradiso-proto/tests/hostile.rs` |
-| `paradiso_proto::ptp::parse` | PTPv2 header and the five messages used | `paradiso-proto/tests/hostile.rs`; `follower::tests::hostile_timestamps_do_not_panic` |
-| `paradiso_proto::rtsp::Response::parse` | RTSP DESCRIBE responses | `paradiso-proto/tests/hostile.rs` |
-| `paradiso_dns::Message`, `paradiso_dns::wire` (also `paradiso_proto::dns`) | DNS and mDNS messages, names and compression | `paradiso-dns/tests/hostile.rs`, `responder_fuzz.rs`, `allocation.rs` |
-| `paradiso-bench` control lines (`wire::Request`, `wire::Reply`) | the bench tool's own protocol | `wire::tests::hostile_lines_are_refused_without_a_panic`, `random_changes_to_every_line_are_read_or_refused` |
+| `anyway_stream_proto::rtp::RtpPacket::parse` | RTP header, CSRCs, extension, padding | `anyway-stream-proto/tests/hostile.rs`; `receiver::tests::hostile_packets_are_refused_or_taken_without_a_panic` |
+| `anyway_stream_proto::sap::SapPacket::parse` | SAP header, origin, authentication, payload type | `anyway-stream-proto/tests/hostile.rs` |
+| `anyway_stream_proto::sdp::Sdp::parse`, `Sdp::streams` | session descriptions | `anyway-stream-proto/tests/hostile.rs` |
+| `anyway_stream_proto::ptp::parse` | PTPv2 header and the five messages used | `anyway-stream-proto/tests/hostile.rs`; `follower::tests::hostile_timestamps_do_not_panic` |
+| `anyway_stream_proto::rtsp::Response::parse` | RTSP DESCRIBE responses | `anyway-stream-proto/tests/hostile.rs` |
+| `anyway_dns::Message`, `anyway_dns::wire` (also `anyway_stream_proto::dns`) | DNS and mDNS messages, names and compression | `anyway-dns/tests/hostile.rs`, `responder_fuzz.rs`, `allocation.rs` |
+| `anyway-bench` control lines (`wire::Request`, `wire::Reply`) | the bench tool's own protocol | `wire::tests::hostile_lines_are_refused_without_a_panic`, `random_changes_to_every_line_are_read_or_refused` |
 
 What reading one message sets aside is at most 64 bytes per input byte
-plus 8 KiB for the readers in `paradiso-proto` (counted by a test
-allocator), and is stated per message in `paradiso-dns`'s README for DNS.
+plus 8 KiB for the readers in `anyway-stream-proto` (counted by a test
+allocator), and is stated per message in `anyway-dns`'s README for DNS.
 
 ## Two-leg receive (ST 2022-7)
 
@@ -77,8 +77,8 @@ states are not evidence of which network a packet came from there.
 | SAP session lifetime | `discovery::EXPIRY_NS` = 300 s unheard | removed | announcements repeat about every 30 s |
 | RAVENNA sessions, DNS-server browse | `ravenna::MAX_ENTRIES` = 1024 | new one dropped and counted | as SAP |
 | RAVENNA host addresses, DNS-server browse | `ravenna::MAX_HOSTS` = 1024; only hosts a session is at, forgotten with the last | dropped and counted | never more hosts than sessions |
-| mDNS browse state | `BrowseLimits` (3.46 MB at the defaults) | see `paradiso-dns` README | stated there |
-| mDNS responder state | `ResponderLimits` (428 432 bytes at the defaults) | see `paradiso-dns` README | stated there |
+| mDNS browse state | `BrowseLimits` (3.46 MB at the defaults) | see `anyway-dns` README | stated there |
+| mDNS responder state | `ResponderLimits` (428 432 bytes at the defaults) | see `anyway-dns` README | stated there |
 | PTP foreign masters | 16 | an unqualified one heard longest ago goes first; a qualified one only if all are | a LAN has a few masters |
 | PTP records kept | 64 s after the last Announce | forgotten | four of the profile's longest intervals |
 | PTP clocks waited for before serving | 16 | the one heard fewest times goes | as foreign masters |
@@ -104,7 +104,7 @@ starts.
 
 Streams left out for a limit are not dropped without a word:
 `Sdp::left_out` gives them, `StreamEvent::LeftOut` says each once per
-session version, `Browser::left_out` counts them, and `paradiso
+session version, `Browser::left_out` counts them, and `anyway-stream
 discover` prints them marked `!` with the limit passed.
 
 ## Text from the network on a terminal
@@ -112,7 +112,7 @@ discover` prints them marked `!` with the limit passed.
 Names and other text from the network (SDP `s=` and clock values, RAVENNA
 session names, RTSP reasons, DNS names, and errors that quote what they
 read) are shown escaped by every `Display` of the library and every line
-the command prints: `paradiso_proto::text::shown` writes C0, DEL and C1
+the command prints: `anyway_stream_proto::text::shown` writes C0, DEL and C1
 characters (the 8-bit CSI, U+009B, among them), the bidirectional
 embeddings, overrides, isolates and marks (U+202A to U+202E, U+2066 to
 U+2069, U+200E, U+200F, U+061C), the line and paragraph separators, and
@@ -135,7 +135,7 @@ only when no stream is named exactly the whole text (a stream named
 `Desk@192.0.2.1` is chosen by that name). One stream found both by SAP
 and as a RAVENNA session (same sender, group, port and format) is one
 choice, described from SAP. Never the first of different streams
-(`Browser::choose`; `Browser::find` gives `None` then, and `paradiso
+(`Browser::choose`; `Browser::find` gives `None` then, and `anyway-stream
 card` says so once for the receive). It chooses among what has been heard when one first matches: a
 second sender of the name not heard yet is not known. Card channel
 names made from a stream's name turn these characters into spaces, and
@@ -189,7 +189,7 @@ known:
   sends forged Syncs is followed.
 - PTP is unauthenticated. A host on the same network that sends Syncs
   (or Follow_Ups or Delay_Resps) under the grandmaster's identity can
-  pull the time given, by as much as it likes; Paradiso does not prevent
+  pull the time given, by as much as it likes; Anyway Stream does not prevent
   this. What it does: it says when the master looks contested
   (`PtpEvent::MasterContested`, once a minute;
   `ClockStatus::master_contested`), which changes nothing measured;
@@ -362,13 +362,13 @@ at the Announce receipt time-out exactly as before (6 s at 1 s); one
 back from an outage sends its Sync soon after its first Announce and is
 kept.
 
-A serving Paradiso sends the Follow_Up of every two-step Sync, as IEEE
+A serving Anyway Stream sends the Follow_Up of every two-step Sync, as IEEE
 1588-2019 7.3.8.3 requires of a Sync flagged two-step, stamped with the
 middle of its send call. A send that took over 200 µs
 (`ordinary_clock::LATE_SEND_NS`) gives a stamp that may be off by up to
 half of it; it is sent all the same, and counted
 (`ClockStatus::late_sync_stamps`) and said (`PtpEvent::LateSyncStamps`,
-at most every 10 s), so a host sees it. A Paradiso follower takes such a
+at most every 10 s), so a host sees it. A Anyway Stream follower takes such a
 time like any other: once locked, one beyond the lock's bound (1 ms, or
 wider where the scatter is wider) does not pull the time given, and
 counts towards withdrawing the lock (as for any outlier); before

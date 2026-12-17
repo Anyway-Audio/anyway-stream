@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-//! `paradiso::am824::Am824Reader`: AM824 payloads at arbitrary
+//! `anyway_stream::am824::Am824Reader`: AM824 payloads at arbitrary
 //! timestamps, with resets and stale packets among them, as a receiver
 //! feeds it. A payload is either raw bytes or synthesised from a few bytes:
 //! conforming AES3 (whole 192-frame blocks carrying PCM, data or consumer
@@ -23,12 +23,12 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Arc;
 
-use libfuzzer_sys::fuzz_target;
-use paradiso::am824::{
+use anyway_stream::am824::{
     Am824Counts, Am824Reader, Am824Writer, ChannelStatus, PairReason, PairState, StatusBoard,
     StatusReader, FALLBACK_FRAMES,
 };
-use paradiso::proto::am824::Subframe;
+use anyway_stream::proto::am824::Subframe;
+use libfuzzer_sys::fuzz_target;
 
 thread_local! {
     static COUNTING: Cell<bool> = const { Cell::new(false) };

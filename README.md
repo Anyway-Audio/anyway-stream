@@ -1,4 +1,9 @@
-# Paradiso
+# Anyway Stream
+
+Anyway Stream, with its sound card Anyway Card, was called Paradiso until
+2026-12. The crates, the `anyway` command and the sound card's names changed
+with it; see "Renamed" under "Changes" and
+[docs/migrating-to-1.0.md](docs/migrating-to-1.0.md).
 
 AES67 audio over IP in Rust: an open, full-stack implementation of the
 standard, built to be a library first. Early days; see State below.
@@ -7,7 +12,7 @@ What is different about it:
 
 - **It receives over Wi-Fi.** A stream can be received and played without
   PTP, timed from its own packets, so a laptop on Wi-Fi can listen to an
-  AES67 stream (`paradiso receive "name" --stream-clock`; see "State").
+  AES67 stream (`anyway receive "name" --stream-clock`; see "State").
   Sending, and following PTP, stay on a wired link.
 - **It is written against the text of the standards.** The code has been
   read clause by clause against AES67-2023, SMPTE ST 2110-30 (Level A) and
@@ -20,9 +25,9 @@ What is different about it:
 
 It is one of three open projects that fit together:
 
-- **Paradiso** (this one): AES67, the audio.
-- [Primo Mobile](https://github.com/TheChaseFiore/primo-mobile): AES70 (OCA), the control.
-- [Cielo](https://github.com/TheChaseFiore/cielo): patching, built on both.
+- **Anyway Stream** (this one): AES67, the audio.
+- [Anyway Control](https://github.com/Anyway-Audio/anyway-control) (called Primo Mobile until renamed there): AES70 (OCA), the control.
+- [Anyway Route](https://github.com/Anyway-Audio/anyway-route) (called Cielo until renamed there): patching, built on both.
   Subscriptions live in the device, come back by themselves after a power
   cut or a pulled cable, and are set over AES70.
 
@@ -35,17 +40,17 @@ later](LICENSE) (AGPL-3.0-or-later) from the next release on, the first after
 licences are offered too ([COMMERCIAL.md](COMMERCIAL.md)); see "Licence" at
 the end.
 
-On crates.io as beta 1 while it is tested against hardware: `paradiso-proto`
-and `paradiso-dns` are frozen, while `paradiso` and `paradiso-audio` may
+On crates.io as beta 1 while it is tested against hardware: `anyway-stream-proto`
+and `anyway-dns` are frozen, while `anyway-stream` and `anyway-stream-audio` may
 still change before the 1.0 release candidate (see
 [docs/stability.md](docs/stability.md)); the sound cards stay alpha. The
-library: `paradiso = "0.1.0-beta.2"` (with `paradiso-audio` 0.1.0-beta.2,
-`paradiso-proto` 0.1.0-beta.2 and `paradiso-dns` 0.1.0-beta.1). What changed, crate by crate:
+library: `anyway-stream = "0.1.0-beta.2"` (with `anyway-stream-audio` 0.1.0-beta.2,
+`anyway-stream-proto` 0.1.0-beta.2 and `anyway-dns` 0.1.0-beta.1). What changed, crate by crate:
 [CHANGELOG.md](CHANGELOG.md).
 
-The command: `cargo install paradiso-cli@0.1.0-beta.2`, or build it from
-this repository with `cargo build --release -p paradiso-cli` (the program
-is `target/release/paradiso`). The first `cargo install` takes minutes: it
+The command: `cargo install anyway-cli@0.1.0-beta.2`, or build it from
+this repository with `cargo build --release -p anyway-cli` (the program
+is `target/release/anyway`). The first `cargo install` takes minutes: it
 downloads the crates and the crates.io index. The compile itself takes
 under a minute on a recent machine. The project's own crates are held to exact
 versions, so a later library cannot break an earlier command.
@@ -53,23 +58,23 @@ versions, so a later library cannot break an earlier command.
 New to it? [docs/first-hour.md](docs/first-hour.md) goes from a fresh account to
 hearing a device and sending it a tone.
 
-`paradiso card` on macOS also needs the sound card's plug-in, which
+`anyway card` on macOS also needs the sound card's plug-in, which
 `cargo install` does not provide. It is built and installed from a clone
 of this repository:
 
-    git clone https://github.com/TheChaseFiore/paradiso && cd paradiso
+    git clone https://github.com/Anyway-Audio/anyway-stream && cd anyway-stream
     macos-driver/build.sh
     sudo macos-driver/install.sh      # restarts Core Audio: all sound stops for a moment
 
-then, for example, `paradiso card --send "Mac Out@1-2"`. More in
+then, for example, `anyway card --send "Mac Out@1-2"`. More in
 [macos-driver/docs/sound-card.md](macos-driver/docs/sound-card.md).
 
 ## Platforms
 
-| | The library (`paradiso`, `paradiso-audio`, `paradiso-proto`, `paradiso-dns`) | The command (`paradiso`) | The sound card |
+| | The library (`anyway-stream`, `anyway-stream-audio`, `anyway-stream-proto`, `anyway-dns`) | The command (`anyway`) | The sound card |
 |---|---|---|---|
-| Linux | In beta 1. Run on real hardware on one machine, an x86-64 laptop with a USB network adapter, kernel 7.3, PipeWire 1.6: on Fedora 44 for the checks of 2026-12-12, on Fedora 45 from 2026-12-13 (the 8-hour receive included). CI: the container image `fedora:45` (pinned by digest), on x86-64. A Raspberry Pi 5 (Debian 13, aarch64, kernel 6.18) has received a hardware sender's stream for ten minutes and a Paradiso stream for five with nothing lost (receive only so far). | In beta 1, as the library. | The PipeWire card (`send --card`, `receive --card`, build feature `pipewire`): on its own track, first version, tried on that one machine. |
-| macOS | In beta 1. Run on real hardware on one Mac, on macOS 27.2.1 and 27.3, Apple silicon. Intel Macs never run. CI: GitHub's macOS runner. | In beta 1, as the library. | The Core Audio card (`paradiso card`, plug-in in `macos-driver/`): on its own track, single-user Macs only for now. |
+| Linux | In beta 1. Run on real hardware on one machine, an x86-64 laptop with a USB network adapter, kernel 7.3, PipeWire 1.6: on Fedora 44 for the checks of 2026-12-12, on Fedora 45 from 2026-12-13 (the 8-hour receive included). CI: the container image `fedora:45` (pinned by digest), on x86-64. A Raspberry Pi 5 (Debian 13, aarch64, kernel 6.18) has received a hardware sender's stream for ten minutes and a Anyway Stream stream for five with nothing lost (receive only so far). | In beta 1, as the library. | The PipeWire card (`send --card`, `receive --card`, build feature `pipewire`): on its own track, first version, tried on that one machine. |
+| macOS | In beta 1. Run on real hardware on one Mac, on macOS 27.2.1 and 27.3, Apple silicon. Intel Macs never run. CI: GitHub's macOS runner. | In beta 1, as the library. | The Core Audio card (`anyway card`, plug-in in `macos-driver/`): on its own track, single-user Macs only for now. |
 | Windows | Planned, not yet supported (#25). The workspace's tests, the loopback PTP and multicast DNS tests included, pass on one real machine (Windows 11 Pro, x86-64, MSVC toolchain, 2026-12-16), on loopback only; CI runs the same. Never run on a real network. | Planned, not yet supported. Sent and received a stream on loopback on that machine (2026-12-16); never run on a real network. | Planned. Stage 1 of the kernel driver (`windows-driver/`) builds with the EWDK and passed its first gate in a test-signed virtual machine (2026-12-17: loaded, 10 min render and capture, 20 install cycles, Driver Verifier on); not signed for release, no link to the engine yet. |
 
 Other Linux distributions: the code builds there in principle, but none has
@@ -103,7 +108,7 @@ devices, other makers' AES67 devices, IGMP-snooping or PTP-aware
 switches, boundary clocks, 96 kHz and up, other Linux distributions and
 macOS versions, Intel Macs, Windows machines), a report helps more than
 anything: [docs/HELP-WANTED.md](docs/HELP-WANTED.md) says what to run and
-what to send. Paradiso cannot play encrypted (SRTP) streams: one is
+what to send. Anyway Stream cannot play encrypted (SRTP) streams: one is
 marked `!` in `discover` and refused by `receive`, not played as noise.
 When something does not work:
 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md). Bugs and hardware
@@ -112,7 +117,20 @@ reports go through the issue forms; security reports privately (see
 
 ## Changes
 
+Older entries below use the names of their time (`paradiso`, `paradiso-proto`,
+`paradiso-dns`, `paradiso-audio`, the `paradiso` command); the names are
+listed under "Renamed" in [CHANGELOG.md](CHANGELOG.md).
+
 Since 0.1.0-beta.2 (unreleased; see [CHANGELOG.md](CHANGELOG.md)):
+
+- Renamed: Paradiso is now Anyway Stream, and its sound card Anyway Card.
+  Crates: `paradiso` to `anyway-stream`, `paradiso-proto` to
+  `anyway-stream-proto`, `paradiso-dns` to `anyway-dns`, `paradiso-audio` to
+  `anyway-stream-audio`, `paradiso-card-bridge` to `anyway-card-bridge`,
+  `paradiso-card-layout` to `anyway-card-layout`, `paradiso-card` to
+  `anyway-card`, `paradiso-cli` to `anyway-cli` (the command is now `anyway`),
+  `paradiso-bench` to `anyway-bench`. The frozen API of `anyway-stream-proto`
+  and `anyway-dns` is that of `paradiso-proto` and `paradiso-dns`, unchanged.
 
 - Added: a stream timed by PTP whose sender's clock is not this
   network's PTP time is detected (AES67 PICS 8.2-6), said
@@ -126,8 +144,8 @@ Since 0.1.0-beta.2 (unreleased; see [CHANGELOG.md](CHANGELOG.md)):
   to just under +1.0 wrapped, its sign possibly flipped: +1.0 played as
   full-scale negative, and just below -1.0 as full-scale positive.
   `cpal`'s 24-bit conversion has no range check. Every card output
-  (`receive --play`/`--device`, `receive --card`, `paradiso card`, the
-  bench tool's `paradiso-card loop`) is now
+  (`receive --play`/`--device`, `receive --card`, `anyway card`, the
+  bench tool's `anyway-card loop`) is now
   clamped to the card's full scale first, with samples that are not
   numbers made silence, and the status line counts both
   (`N samples clamped, M non-finite`). `--card-headroom` lets a float
@@ -182,7 +200,7 @@ Since 0.1.0-beta.2 (unreleased; see [CHANGELOG.md](CHANGELOG.md)):
   `playout::Playout::with_max_block` sets aside room for the largest block
   at the given pair of rates; `Playout::new` covers blocks up to
   `playout::MAX_BLOCK_FRAMES` (8,192).
-- New, `paradiso`: `Playout::reach_ahead`, the stream frames past the read
+- New, `anyway-stream`: `Playout::reach_ahead`, the stream frames past the read
   position a block needs (`TAPS / 2`, 48, with no halving). Code that
   added `TAPS / 2` for the look-ahead should use it.
   `FrameSource::newest`, `FrameSource::generation` and
@@ -192,7 +210,7 @@ Since 0.1.0-beta.2 (unreleased; see [CHANGELOG.md](CHANGELOG.md)):
   under way); a source without them is halved afresh every block. A
   playout writes its buffers once when made, up to
   `playout::MAX_TOUCHED_BYTES` (32 MiB).
-- Breaking, `paradiso` (and so `paradiso-audio` callers that size
+- Breaking, `anyway-stream` (and so `anyway-stream-audio` callers that size
   buffers by it): `resample::TAPS`, the resampler's reach and the number of
   frames `SincKernel::interpolate` must be given, is 96, not 64; the frame
   read from is `TAPS / 2 - 1`, now 47. `SincKernel::for_rates` picks the
@@ -872,7 +890,7 @@ For a user of the `paradiso` command:
   tunnels, bridges and built-in Ethernet are still untried.
 
 New tool, not published (`publish = false`): `paradiso-bench`
-([tools/paradiso-bench/README.md](tools/paradiso-bench/README.md)). Two
+([tools/anyway-bench/README.md](tools/anyway-bench/README.md)). Two
 machines on one network test each other: one runs `paradiso-bench listen
 --interface <addr>`, the other `paradiso-bench run --interface <addr>
 --peer <addr>`, which drives a plan (`quick`, `standard`, `soak`) over
@@ -896,20 +914,20 @@ counts a packet as sent and does not hand it to the network.
 
 | Crate | What it is |
 |---|---|
-| `crates/paradiso-proto` | Wire formats with no I/O: RTP, L16/L24/L20 and Paradiso's F32 PCM, the ST 2110-31 AM824 subframe layout, SDP (with the RFC 7273 clock attributes), SAP, PTPv2 messages, RTSP DESCRIBE, and multicast DNS (`dns`, re-exported from `paradiso-dns`) |
-| `crates/paradiso-dns` | DNS and multicast DNS messages for DNS-SD discovery (sections apart; A, AAAA, PTR, SRV, binary TXT, NSEC, other types kept as bytes; compression; the probe tiebreak), with no I/O, no dependencies, `no_std` with `alloc`; a DNS-SD browser and a multicast DNS responder as state machines; and, with the `std` feature, a thread that drives them on sockets; its own version line, 0.1.0-alpha.2. Shared by RAVENNA discovery here and AES70 discovery in Primo Mobile |
-| `crates/paradiso` | The engine: PTP ordinary clock (follower and grandmaster), clock model, receiver, packetizer, SAP directory, RAVENNA session browser, discovery of both as one library type (`browse`), clock-locked sound card playout and capture, plus sockets and real-time threads, and a session each for receiving and for sending a whole stream whose health can be read (`receive_session`, `send_session`) |
-| `crates/paradiso-audio` | Sound devices through the system's audio API (cpal): lists them, plays a received stream on one, captures one for sending. `Output` runs a `Mixer` on a device (several feeds, each on chosen channels; `start_playback` is one feed on one). What it plays is guarded on the way to the card (`paradiso::output_guard`): clamped to the card's full scale, samples that are not numbers silenced, both counted (`Output::guarded`) |
-| `macos-driver/layout` (`paradiso-card-layout`) | The layout of the Mac sound card's shared memory, shared by the plug-in and the program that owns it |
-| `macos-driver/card` (`paradiso-card`) | The library of the program that owns the Mac sound card: puts streams on the card's inputs and outputs and follows the network's clock (see [macos-driver/docs/sound-card.md](macos-driver/docs/sound-card.md)) |
+| `crates/anyway-stream-proto` | Wire formats with no I/O: RTP, L16/L24/L20 and Anyway Stream's F32 PCM, the ST 2110-31 AM824 subframe layout, SDP (with the RFC 7273 clock attributes), SAP, PTPv2 messages, RTSP DESCRIBE, and multicast DNS (`dns`, re-exported from `anyway-dns`) |
+| `crates/anyway-dns` | DNS and multicast DNS messages for DNS-SD discovery (sections apart; A, AAAA, PTR, SRV, binary TXT, NSEC, other types kept as bytes; compression; the probe tiebreak), with no I/O, no dependencies, `no_std` with `alloc`; a DNS-SD browser and a multicast DNS responder as state machines; and, with the `std` feature, a thread that drives them on sockets; its own version line, 0.1.0-alpha.2. Shared by RAVENNA discovery here and AES70 discovery in Primo Mobile |
+| `crates/anyway-stream` | The engine: PTP ordinary clock (follower and grandmaster), clock model, receiver, packetizer, SAP directory, RAVENNA session browser, discovery of both as one library type (`browse`), clock-locked sound card playout and capture, plus sockets and real-time threads, and a session each for receiving and for sending a whole stream whose health can be read (`receive_session`, `send_session`) |
+| `crates/anyway-stream-audio` | Sound devices through the system's audio API (cpal): lists them, plays a received stream on one, captures one for sending. `Output` runs a `Mixer` on a device (several feeds, each on chosen channels; `start_playback` is one feed on one). What it plays is guarded on the way to the card (`anyway_stream::output_guard`): clamped to the card's full scale, samples that are not numbers silenced, both counted (`Output::guarded`) |
+| `macos-driver/layout` (`anyway-card-layout`) | The layout of the Mac sound card's shared memory, shared by the plug-in and the program that owns it |
+| `macos-driver/card` (`anyway-card`) | The library of the program that owns the Mac sound card: puts streams on the card's inputs and outputs and follows the network's clock (see [macos-driver/docs/sound-card.md](macos-driver/docs/sound-card.md)) |
 | `windows-driver` | The Windows sound card's kernel driver (C, ACX/KMDF; not a crate). Stage 1, builds with the EWDK, gate-tested in a test-signed virtual machine: one render and one capture endpoint, a test tone, no link to the engine yet (see [windows-driver/README.md](windows-driver/README.md)) |
-| `tools/paradiso-cli` | The `paradiso` command: `interfaces`, `devices`, `discover`, `ptp`, `receive`, `send`, `card` |
-| `tools/paradiso-bench` | `paradiso-bench` (not published): two machines on one network test each other's PTP, sending and receiving, and print one report (see [its README](tools/paradiso-bench/README.md)) |
-| `tools/paradiso-wincapture` | `paradiso-wincapture` (not published, Windows): captures from the Paradiso Windows card through WASAPI and measures the stage 1 test tone and every discontinuity against QPC (see [windows-driver/README.md](windows-driver/README.md), "Stage 1 gate checklist") |
+| `tools/anyway-cli` | The `anyway` command: `interfaces`, `devices`, `discover`, `ptp`, `receive`, `send`, `card` |
+| `tools/anyway-bench` | `anyway-bench` (not published): two machines on one network test each other's PTP, sending and receiving, and print one report (see [its README](tools/anyway-bench/README.md)) |
+| `tools/anyway-wincapture` | `anyway-wincapture` (not published, Windows): captures from the Anyway Card through WASAPI and measures the stage 1 test tone and every discontinuity against QPC (see [windows-driver/README.md](windows-driver/README.md), "Stage 1 gate checklist") |
 
 ## Trying it against hardware
 
-Use a wired interface on the same switch as the devices (`paradiso interfaces`
+Use a wired interface on the same switch as the devices (`anyway interfaces`
 lists addresses; pass one with `--interface`). Dante devices need AES67 mode
 switched on in Dante Controller.
 
@@ -935,40 +953,40 @@ tried, and the profile's management messages and its synchronization
 metadata TLV are not read.
 
 ```
-target/release/paradiso ptp --ptp-profile st2059-2     # follow an ST 2059-2 grandmaster in domain 127
+target/release/anyway ptp --ptp-profile st2059-2     # follow an ST 2059-2 grandmaster in domain 127
 ```
 
 ```
 cargo build --release
-target/release/paradiso discover                      # streams announced over SAP or listed by RAVENNA devices
-target/release/paradiso ptp                           # follow the grandmaster
-target/release/paradiso receive "name" --wav out.wav  # record a stream, report its health
-target/release/paradiso send                           # announce and send a 1 kHz tone
-target/release/paradiso devices                        # sound card inputs and outputs
-target/release/paradiso receive "name" --play          # play a stream on the default output
-target/release/paradiso send --input                   # send the default input
-target/release/paradiso send --grandmaster             # also serve the PTP clock if nothing better does
-target/release/paradiso card --send "Paradiso Mac@1-2" --receive "name@3-4"   # streams on the Mac sound card (macOS)
+target/release/anyway discover                      # streams announced over SAP or listed by RAVENNA devices
+target/release/anyway ptp                           # follow the grandmaster
+target/release/anyway receive "name" --wav out.wav  # record a stream, report its health
+target/release/anyway send                           # announce and send a 1 kHz tone
+target/release/anyway devices                        # sound card inputs and outputs
+target/release/anyway receive "name" --play          # play a stream on the default output
+target/release/anyway send --input                   # send the default input
+target/release/anyway send --grandmaster             # also serve the PTP clock if nothing better does
+target/release/anyway card --send "Anyway Stream Mac@1-2" --receive "name@3-4"   # streams on the Mac sound card (macOS)
 ```
 
 On a network that keeps multicast down, streams can be found without it:
 
 ```
-target/release/paradiso discover --dns-domain audio.example.com         # ask the DNS server for the sessions in a domain
-target/release/paradiso receive "name" --dns-domain audio.example.com   # the same, then receive one
-target/release/paradiso receive --rtsp rtsp://192.0.2.20/by-name/Mix    # no searching: ask the device itself
-target/release/paradiso receive --sdp stream.sdp                        # no network at all: a description on file
+target/release/anyway discover --dns-domain audio.example.com         # ask the DNS server for the sessions in a domain
+target/release/anyway receive "name" --dns-domain audio.example.com   # the same, then receive one
+target/release/anyway receive --rtsp rtsp://192.0.2.20/by-name/Mix    # no searching: ask the device itself
+target/release/anyway receive --sdp stream.sdp                        # no network at all: a description on file
 ```
 
 ## Sending on two networks (ST 2022-7)
 
-`paradiso send` can send every packet twice, once on each of two networks,
+`anyway send` can send every packet twice, once on each of two networks,
 as SMPTE ST 2022-7 describes (clause 6: the copies carry the same RTP
 header and payload):
 
 ```
-target/release/paradiso send --interface ADDR_A --secondary-interface ADDR_B
-target/release/paradiso send --interface ADDR_A --secondary-dest GROUP_B   # two groups from one interface: for testing
+target/release/anyway send --interface ADDR_A --secondary-interface ADDR_B
+target/release/anyway send --interface ADDR_A --secondary-dest GROUP_B   # two groups from one interface: for testing
 ```
 
 The second form sends both copies out of one interface, onto one network:
@@ -1011,7 +1029,7 @@ Limits, plainly:
   card on a machine with two is not verified on hardware, nor the macOS
   and Windows forms of that option (built for, never run). No hardware has been
   tried, on one network or two, and no other maker's ST 2022-7 receiver:
-  it implements ST 2022-7 and is tested Paradiso to Paradiso only.
+  it implements ST 2022-7 and is tested Anyway Stream to Anyway Stream only.
 - PTP runs on one interface, the first leg's (`--interface`); there is no
   `--ptp-interface` to choose another. Both legs name its grandmaster. If
   that network fails, the stream goes on from the last clock model on the
@@ -1020,10 +1038,10 @@ Limits, plainly:
   sends failing).
 - Receiving both legs and merging them is built in the library
   (`ReceiveSession::start_redundant`, Classes A and B of ST 2022-7
-  clause 7), tested on loopback only; `paradiso receive` does not take a
+  clause 7), tested on loopback only; `anyway receive` does not take a
   second leg yet, and reads only the first section of the description, so
   it takes the first leg. See "Receiving on two networks" below.
-- `paradiso card` and the sound-card bridges send on one leg only.
+- `anyway card` and the sound-card bridges send on one leg only.
 
 ## Receiving on two networks (ST 2022-7), library only
 
@@ -1111,7 +1129,7 @@ Limits, plainly:
 - Building needs the ALSA development files (`alsa-lib-devel` on Fedora).
 - PTP uses ports 319 and 320, which Linux reserves for root, and
   `send` wants real-time scheduling. Give the binary both:
-  `sudo setcap cap_net_bind_service,cap_sys_nice+ep target/release/paradiso`.
+  `sudo setcap cap_net_bind_service,cap_sys_nice+ep target/release/anyway`.
   A rebuild removes it, so run it again after each build.
 - The firewall must allow UDP 319-320 and IGMP
   (`sudo firewall-cmd --add-protocol=igmp`). Without IGMP the network's
@@ -1149,10 +1167,10 @@ with the network threads through atomics, so it never waits on them.
 Sound cards with 16-, 24- or 32-bit integer samples work as well as float
 ones (tried on one 32-bit card on Linux; 16- and 24-bit by test only).
 
-On Linux, `paradiso send --card` makes a sound card in PipeWire that
+On Linux, `anyway send --card` makes a sound card in PipeWire that
 programs can play to and that runs at the network's rate, so nothing is
 resampled while PipeWire's graph runs at the stream's rate (see the
-formats below for another rate), and `paradiso receive --card` makes one that programs can
+formats below for another rate), and `anyway receive --card` makes one that programs can
 record a stream from. Both are a first version behind the `pipewire`
 build feature, tried on one machine. Capture into a stream
 has been measured through the `send --card` card; a hardware input
@@ -1160,7 +1178,7 @@ has been measured through the `send --card` card; a hardware input
 [docs/linux-sound-card.md](docs/linux-sound-card.md).
 
 A stream can be received without PTP, which is what a laptop on Wi-Fi
-needs: `paradiso receive "name" --stream-clock` times the stream from its
+needs: `anyway receive "name" --stream-clock` times the stream from its
 own packets, following the earliest arrivals, and plays or records it at
 a delay that is steady but not tied to the network's clock. It will not
 play in step with other devices, and does not try to. The same clock is
@@ -1176,7 +1194,7 @@ clock, so no offset turns PTP time into its timestamps, whatever
 (`Timing from the stream's own packets: its description says its media
 clock is the sender's own (mediaclk:sender), not derived from PTP.`).
 With `mediaclk:direct=` the stream is played by PTP at that offset, as
-before. A `mediaclk` form Paradiso does not know is played from arrival
+before. A `mediaclk` form Anyway Stream does not know is played from arrival
 too, as `sender` is (`Why::OtherMediaClock`). A description with no
 `mediaclk` line is played as `direct=0`, as it always was: ST 2110-10
 and AES67 (clause 8.3 of each) oblige senders to include the line and
@@ -1230,7 +1248,7 @@ stream is re-anchored; a second during which the lock's jitter is over
 1 ms is left out. At 50 ppm that is about 122 s, before audio is late at
 a 10 ms allowance (about 200 s); a drift under 10 ppm is not reported.
 These thresholds are provisional, chosen for a LAN and not yet measured
-on wide-area paths (`paradiso::sync_watch`). On a failure, `receive`
+on wide-area paths (`anyway_stream::sync_watch`). On a failure, `receive`
 says `Sync failure: the sender's clock runs -50.0 ppm from this network's
 PTP time; played from its own packets from here, until its description
 changes`, and plays or records the stream from its own packets with the
@@ -1252,9 +1270,9 @@ RAVENNA sessions are found over multicast DNS and their descriptions
 fetched over RTSP, so `discover` and `receive` see devices that do not
 announce over SAP. This was tried against macOS's own DNS responder
 and a stand-in RTSP server, not yet against a RAVENNA device, before the
-multicast DNS side moved onto `paradiso-dns`'s driver; since that move
-it has been run on Linux loopback only, against `paradiso-dns`'s own
-responder. Paradiso's own streams are still announced over SAP only.
+multicast DNS side moved onto `anyway-dns`'s driver; since that move
+it has been run on Linux loopback only, against `anyway-dns`'s own
+responder. Anyway Stream's own streams are still announced over SAP only.
 
 Fetching descriptions is bounded so that sessions that never answer
 cannot hold back one that does: at most 16 fetches run at once, each
@@ -1280,7 +1298,7 @@ is asked directly; in both cases nothing is sent to or heard from a
 multicast group. Tried against a real DNS server on the internet and an
 independent DNS server (dnslib) holding session records. The audio and
 the clock are another matter: a stream described as unicast is received
-as it is, and `paradiso send --dest` takes a unicast address (tested on
+as it is, and `anyway send --dest` takes a unicast address (tested on
 loopback only; such a stream is not announced over SAP, so give its
 receiver the description from `--sdp-out`: a file is replaced whole, and
 with `--sdp-out -` standard output carries only the description, the
@@ -1299,8 +1317,8 @@ than copy them. Untried with a device.
 Tried against one real device, a Dante AVIO USB-C adapter in AES67
 mode, from macOS and from Linux: following its PTP clock, finding its
 stream, and receiving it with nothing lost. From Linux on a wired
-network the adapter also played a stream Paradiso sent (five minutes,
-a clean tone with no breaks), and followed Paradiso as grandmaster when
+network the adapter also played a stream Anyway Stream sent (five minutes,
+a clean tone with no breaks), and followed Anyway Stream as grandmaster when
 given a better priority. On Linux its stream was received for eight
 hours on 2026-12-14 with no packet lost or late and the clock locked
 throughout (a build of main at ea01724, Fedora 45, the laptop busy with
@@ -1321,8 +1339,8 @@ announces a new version of its stream that names the new one.
 Arrival times come from the kernel, on macOS and on Linux. Departure times are still read by the program, which is
 now the larger share of the clock's noise.
 
-On macOS, `paradiso card` puts streams on a sound card every program
-sees, "Paradiso" (a Core Audio plug-in in `macos-driver/`, installed
+On macOS, `anyway card` puts streams on a sound card every program
+sees, "Anyway Stream" (a Core Audio plug-in in `macos-driver/`, installed
 separately): each receive on a range of the card's inputs, each send from
 a range of its outputs, named from the command line or a TOML file, with
 the card following the network's PTP clock so nothing is resampled. On a
@@ -1336,15 +1354,15 @@ domain, 12 s on the AVIO's clock). On the Wi-Fi network tried, the PTP lock was
 too noisy for the card to follow and sends stayed silent. The card's shared
 memory is open to every local user account (mode 0666), so it is for
 single-user Macs for now. The bridge between the card and the network is a
-library, `crates/paradiso-card-bridge`, that a host drives to add and remove
+library, `crates/anyway-card-bridge`, that a host drives to add and remove
 streams while audio runs (proved on the card over Wi-Fi on 2026-12-13: a
 looped stream stayed bit-exact through every add and remove). Not yet tried with a program other than a test client, or with
 the AVIO playing a stream from the card. See
 [macos-driver/docs/sound-card.md](macos-driver/docs/sound-card.md).
 
 **When the machine sleeps** (a laptop's lid closed, suspend, macOS
-sleep), the clock Paradiso times everything by stops, while the network's
-time runs on. Paradiso notices on waking (Linux: `CLOCK_BOOTTIME` against
+sleep), the clock Anyway Stream times everything by stops, while the network's
+time runs on. Anyway Stream notices on waking (Linux: `CLOCK_BOOTTIME` against
 `CLOCK_MONOTONIC`; macOS: `CLOCK_MONOTONIC_RAW` against
 `CLOCK_UPTIME_RAW`; Windows, untested on a real machine: interrupt time
 against unbiased interrupt time; elsewhere nothing is noticed) and stops trusting what
@@ -1359,12 +1377,12 @@ included. A send holds, sending nothing (not even the packet it was
 waiting to send when the machine slept), until PTP has a time given
 after the sleep, then times the stream afresh, and says so; free-running,
 it carries on with its time moved on by the sleep. A false report of a
-sleep (unlikely: see `paradiso::sleep`) costs a following machine a
+sleep (unlikely: see `anyway_stream::sleep`) costs a following machine a
 second's relock and a serving one 6 s of silence, in which its followers
-lose it. `paradiso ptp` prints
+lose it. `anyway ptp` prints
 each such event as it happens (took over, yielded, stepped or slewed,
 resumed after sleeping, lock lost and regained), and `--seconds` counts
-real time, the time asleep included (except `paradiso card`, which still
+real time, the time asleep included (except `anyway card`, which still
 counts awake time). A receive holds its playout from the sleep (silence
 counted as the sleep's, and the packets missed then as `slept`, not
 lost), and once PTP has a time after it checks the stream's timestamps
@@ -1382,7 +1400,7 @@ joins the stream's group again once the interface's address is back,
 within about a second; PTP and SAP rejoin their groups the same way. A
 send holds its packets, keeping the stream's time, says so, and
 announces the stream again once it can send. Tested on loopback with a
-faked loss only (see `paradiso::link` for what that cannot prove).
+faked loss only (see `anyway_stream::link` for what that cannot prove).
 Until the interface is seen gone (two looks, up to about 1.25 s), the
 silence is counted missing. Needs hardware, not seen: on Linux, the
 memberships of an unplugged adapter may outlive it (the leave by address
@@ -1404,17 +1422,17 @@ and its offset is neither refused nor impossible, so it plays as wrong
 audio until the session is restarted.
 
 Sample rates, encodings and packet times. Tested on loopback only (one
-machine sending to itself, `crates/paradiso/tests/rates.rs`); no device at
+machine sending to itself, `crates/anyway-stream/tests/rates.rs`); no device at
 these rates has been tried: the bench's Dante adapters do 48 kHz AES67
 only, so only 48 kHz L24 1 ms has been tried against hardware.
 
-| | Receive | Send (`paradiso send --rate --encoding --packet-time`) |
+| | Receive | Send (`anyway send --rate --encoding --packet-time`) |
 |---|---|---|
 | 48 kHz, L24, 1 ms, up to 8 channels | tried against hardware | tried against hardware |
 | 44.1, 48, 96 kHz, L16 or L24, 125, 250, 333 µs, 1 ms, 4 ms | loopback, bit for bit | loopback, bit for bit |
 | 88.2, 176.4, 192 kHz, the same packet times | loopback, bit for bit | loopback, bit for bit (4 ms only where one channel fits 1,440 bytes) |
-| L20 (RFC 3190, not AES67), the same rates and packet times | loopback, bit for bit (20-bit values); a packet whose odd sample count leaves the last byte half used is unit-tested only (Paradiso never sends one) | loopback, bit for bit; `--payload-type` 120 by default |
-| F32, Paradiso's 32-bit float (`x.paradiso-F32`): Paradiso to Paradiso only | loopback, bit for bit at 48, 96 and 192 kHz, 125 µs and 1 ms | loopback, bit for bit; payload type 122 by default |
+| L20 (RFC 3190, not AES67), the same rates and packet times | loopback, bit for bit (20-bit values); a packet whose odd sample count leaves the last byte half used is unit-tested only (Anyway Stream never sends one) | loopback, bit for bit; `--payload-type` 120 by default |
+| F32, Anyway Stream's 32-bit float (`x.paradiso-F32`): Anyway Stream to Anyway Stream only | loopback, bit for bit at 48, 96 and 192 kHz, 125 µs and 1 ms | loopback, bit for bit; payload type 122 by default |
 | AM824 (SMPTE ST 2110-31, AES3), 44.1, 48, 96 kHz, 1 ms or 125 µs, whole AES3 signals | loopback, bit for bit (24-bit values) once each signal plays; muted while its channel status says it is not PCM (see below) | loopback; payload type 121 by default; other rates, packet times and odd channel counts refused |
 | 125 µs, more than 8 channels (ST 2110-30 levels C, CX) | taken up to 1,440 bytes of audio a packet; tested at 9, 32 and 64 channels at 48 kHz and 9, 16 and 32 at 96 kHz | the same; pacing measured by hand (an ignored test): lateness about 39 µs on average, up to 0.2 to 1.8 ms without real-time priority |
 | 352.8, 384 kHz | taken, untested | refused |
@@ -1429,18 +1447,18 @@ rates (3 at 96 kHz, 1 at 192 kHz). L20 packs two samples in 5 bytes
 (RFC 3190 clause 4).
 
 L20 and F32 are not AES67 encodings. AES67 and ST 2110-30 receivers may
-refuse an L20 stream. **F32 is Paradiso's own and is not AES67**: its
+refuse an L20 stream. **F32 is Anyway Stream's own and is not AES67**: its
 name, `x.paradiso-F32`, is in the RFC 6838 `x.` tree, whose names cannot
 be registered (RFC 6838 section 3.4), so other makers' gear will refuse it; send L24 to them.
-`paradiso send` and `receive` say so when used with either, and
-`discover` labels them `[F32 (Paradiso only)]` and `[L20 (not AES67)]`.
+`anyway send` and `receive` say so when used with either, and
+`discover` labels them `[F32 (Anyway Stream only)]` and `[L20 (not AES67)]`.
 A description of an encoding this build does not read is left out with
 its name ("encoding \"L32\" is one this build cannot read").
 
 **AM824** (SMPTE ST 2110-31) carries AES3 signals whole: each subframe
 with its validity, user, channel-status and parity bits, two subframes a
 signal. It is not AES67, and AES67 and ST 2110-30 receivers may refuse
-it; `discover` labels such a stream `[AM824 n×AES3]`. Paradiso sends PCM
+it; `discover` labels such a stream `[AM824 n×AES3]`. Anyway Stream sends PCM
 in it, each signal's channel status saying professional use, linear PCM,
 24-bit words and the rate (AES3-2 5.5.0 to 5.5.4, with the CRCC of
 5.5.11). A receiver starts each AES3 signal muted, plays it once both its
@@ -1450,7 +1468,7 @@ below), and mutes it, as silence, while anything says it carries data. Not tried
 What the receiver reads of channel status (AES3-2 5.4 asks for it to be
 stated): byte 0 bits 0 and 1 (professional use; linear PCM or not), the
 sampling frequency in byte 0 and byte 4, and the byte 23 CRCC. The rest
-of each block is kept as received (`paradiso::am824::StatusReader`) and
+of each block is kept as received (`anyway_stream::am824::StatusReader`) and
 not interpreted; consumer-mode blocks are not interpreted past bit 1.
 It also mutes a signal on 192 frames running with the validity bit set,
 and on an SMPTE ST 337 data-burst preamble. A preamble of the 16-bit
@@ -1529,7 +1547,7 @@ another rate has been tried.
   graph heard 51.5% silence (measured with its own command and PipeWire
   1.6.12); fixed. Details in
   [docs/linux-sound-card.md](docs/linux-sound-card.md).
-- The card bridge (`paradiso-card-bridge`) runs its card and every stream
+- The card bridge (`anyway-card-bridge`) runs its card and every stream
   on it at one rate, 44.1 to 192 kHz, in 125, 250, 333 µs or 1 ms packets
   (`BridgeConfig::rate`, `packet_time_us`); it converts no rate: a card
   that will not run at the rate fails the start, and a stream at another
@@ -1539,8 +1557,8 @@ another rate has been tried.
   resampled, which was wrong. On loopback over the test card,
   sends at 44.1, 96 and 192 kHz carry the card's outputs bit for bit, and
   streams at those rates land on its inputs bit for bit
-  (`crates/paradiso-card-bridge/tests/native_rates.rs`).
-- The Mac card (`paradiso card`) stays at 48 kHz and 1 ms, the plug-in's
+  (`crates/anyway-card-bridge/tests/native_rates.rs`).
+- The Mac card (`anyway card`) stays at 48 kHz and 1 ms, the plug-in's
   only rate.
 - `receive --play` is unchanged: a stream at another rate than the
   output's is resampled to it.
@@ -1551,13 +1569,13 @@ addresses is joined for those sources only (IGMPv3
 from other senders, and packets from other addresses are dropped on arrival
 as well. Where the system refuses the join, or more than 8 sources are
 named, the group is joined for any source, as for a stream without a
-filter, and `ReceiveSession::source_warning` (printed by `paradiso
+filter, and `ReceiveSession::source_warning` (printed by `anyway-stream
 receive`) says so. More than 64 sources (`MAX_SOURCES`) are not taken:
 such a description is refused at start, and one read again is not
 followed (counted in `ReceiveSession::refused_source_lists`). A filter in
 exclude mode, or one naming a source by host
 name, is not acted on: the group is joined for any source and nothing is
-dropped on arrival. `paradiso receive` takes the filter from a description
+dropped on arrival. `anyway receive` takes the filter from a description
 file or one fetched over RTSP, not from a stream found by name. A
 description read again (PTP-timed streams only) that names other sources
 makes the receiver join for them, if it was announced from the address the
@@ -1571,7 +1589,7 @@ cover the group, the media-level one is read alone (RFC 4570, section 3.1). This
 no routed network with IGMPv3 snooping has been tried, and macOS and Windows
 have been built for but not run.
 
-Not built yet: encodings other than L16, L24, L20, AM824 and Paradiso's
+Not built yet: encodings other than L16, L24, L20, AM824 and Anyway Stream's
 F32 (32-bit integer samples, and a registered float payload, of which
 there is none), sending data (non-PCM) in AM824, sending at 352.8 or 384 kHz, the Mac sound card
 at a rate other than 48 kHz, listing its own streams the RAVENNA way, unicast stream
@@ -1584,13 +1602,13 @@ and Windows support, which is planned and in flight (see Windows below).
 ## Windows
 
 Windows support is planned, not yet supported, and in flight: tracked in
-[#25](https://github.com/TheChaseFiore/paradiso/issues/25).
+[#25](https://github.com/Anyway-Audio/anyway-stream/issues/25).
 
 What exists today:
 
-- CI builds and lints the library (`paradiso`, `paradiso-proto`,
-  `paradiso-dns`, `paradiso-audio`), the `paradiso` command (without the
-  PipeWire card, which is Linux's) and `paradiso-bench` for Windows, on
+- CI builds and lints the library (`anyway-stream`, `anyway-stream-proto`,
+  `anyway-dns`, `anyway-stream-audio`), the `anyway` command (without the
+  PipeWire card, which is Linux's) and `anyway-bench` for Windows, on
   GitHub's Windows runner, and runs the workspace's tests there, with the
   loopback tests behind the `test-hooks` feature (PTP served and
   followed between two processes, multicast DNS drivers, the bench
@@ -1602,8 +1620,8 @@ What exists today:
   browse test that would bind port 5353 on every interface), and the
   `test-hooks` loopback tests passed (run on the tree just before the
   last merge, which changed only two test files outside them). At that time the machine accepted
-  loopback sends to groups nobody had joined (see below). `paradiso send --free-run` and
-  `paradiso receive --sdp ... --stream-clock` on 127.0.0.1 carried a
+  loopback sends to groups nobody had joined (see below). `anyway send --free-run` and
+  `anyway receive --sdp ... --stream-clock` on 127.0.0.1 carried a
   stream for 6 s: 6,003 packets, none lost (a debug build).
 - Windows pieces of the library: real-time scheduling for the threads
   that keep time (MMCSS, the "Pro Audio" task), a local clock that stops
@@ -1622,7 +1640,7 @@ What exists today:
   datagram's (one longer than the buffer, `WSAEMSGSIZE`; an ICMP report
   of an earlier send, `WSAECONNRESET`, which is also turned off with
   `SIO_UDP_CONNRESET`) no longer pauses a receive thread. On loopback,
-  `paradiso`'s PTP, RTP and SAP receivers are bound to 127.0.0.1, not
+  `anyway-stream`'s PTP, RTP and SAP receivers are bound to 127.0.0.1, not
   0.0.0.0 (the multicast DNS socket still is). Multicast DNS on more than
   one interface at once has not been run on Windows.
 
@@ -1632,7 +1650,7 @@ What does not exist yet:
   has been sent, received or timed there except on loopback. On
   loopback, Windows may refuse a send to a multicast group that no
   socket of the machine has joined: the send fails with
-  `WSAENETUNREACH` (10051), which Paradiso reads as a gone interface.
+  `WSAENETUNREACH` (10051), which Anyway Stream reads as a gone interface.
   CI's runner and the real machine above showed this; later the same
   machine sent to any group on loopback. The tests join the group first.
   A real sender on a real interface sends to groups that only other
@@ -1672,7 +1690,7 @@ promise.
 
 ## Trust and the network
 
-Paradiso is for a trusted LAN only, as AES67 is. AES67 has no
+Anyway Stream is for a trusted LAN only, as AES67 is. AES67 has no
 authentication and no encryption, and none of the protocols used here
 says who sent a packet. Anyone on the network can:
 
@@ -1682,7 +1700,7 @@ says who sent a packet. Anyone on the network can:
 - forge multicast DNS answers;
 - send audio to a stream's address.
 
-What Paradiso bounds:
+What Anyway Stream bounds:
 
 - No packet makes it panic.
 - A sample rate above 384 kHz is refused, and a stream's receive ring is
@@ -1697,7 +1715,7 @@ What Paradiso bounds:
   a large change of it is said and relocked on; a grandmaster change is
   taken at most once in 10 s; Delay_Reqs are answered at a bounded rate.
   PTP is unauthenticated: a host on the network that sends Syncs under
-  the grandmaster's identity can pull the time given. Paradiso does not
+  the grandmaster's identity can pull the time given. Anyway Stream does not
   prevent this; it says when the master looks contested.
 - PTP serving is refused on Wi-Fi and on a link not known to be wired.
   Otherwise it serves only as a clock of last resort (priority 255/255)
@@ -1737,7 +1755,7 @@ development tools the project is built with.
 
 Copyright (C) 2026 Chase Fiore.
 
-**From the next release on** (the first after `paradiso` 0.1.0-beta.2, and
+**From the next release on** (the first after `anyway-stream` 0.1.0-beta.2, and
 every crate of this repository released with it or later), this project is
 licensed under the GNU Affero General Public License, version 3, or (at your
 option) any later version: AGPL-3.0-or-later. The text is in
@@ -1745,7 +1763,7 @@ option) any later version: AGPL-3.0-or-later. The text is in
 
 **Releases already published keep the licence they were published under.**
 Every version on crates.io or in this repository's releases up to and
-including `paradiso` 0.1.0-beta.2 (and each crate's version released with
+including `anyway-stream` 0.1.0-beta.2 (and each crate's version released with
 it or before) is under the Mozilla Public License 2.0, and those up to
 `0.1.0-alpha.2` under MIT or Apache-2.0. The source on the main branch before
 the relicensing commit (every commit that does not contain this change) is

@@ -1,14 +1,14 @@
-# An example mapping for `paradiso card --file`: a 9.1.6 mix (16
+# An example mapping for `anyway card --file`: a 9.1.6 mix (16
 # channels) arriving as two 8-channel AES67 streams, put on the card's
 # inputs 1-16 with the speaker names, and the card's outputs 1-8 sent back
 # as one 8-channel stream (a 7.1 monitor feed, say).
 #
-#     paradiso --interface <address> card --file atmos-resolve.toml
+#     anyway --interface <address> card --file atmos-resolve.toml
 #
 # The stream names are examples: put the names your sending device
-# announces (see `paradiso discover`). The names below are what Resolve or
-# a DAW shows for each channel of the Paradiso device once the command
-# runs; they stay on the card after it stops (`paradiso-card names clear`
+# announces (see `anyway discover`). The names below are what Resolve or
+# a DAW shows for each channel of the Anyway Card device once the command
+# runs; they stay on the card after it stops (`anyway-card names clear`
 # removes them).
 
 inputs = 16

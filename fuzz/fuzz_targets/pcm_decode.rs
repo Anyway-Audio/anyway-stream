@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-//! `paradiso_proto::pcm`: any encoding and channel count, and any payload,
+//! `anyway_stream_proto::pcm`: any encoding and channel count, and any payload,
 //! through `Encoding::whole_frames` and `decode_f32_counted`, as a receiver
 //! takes a packet. Never panics; the frames counted fit the payload; and no
 //! NaN, infinity or subnormal comes out of F32, each one replaced being
@@ -9,8 +9,8 @@
 
 #![no_main]
 
+use anyway_stream_proto::pcm::{decode_f32_counted, encode_f32_counted, Encoding};
 use libfuzzer_sys::fuzz_target;
-use paradiso_proto::pcm::{decode_f32_counted, encode_f32_counted, Encoding};
 
 const ENCODINGS: [Encoding; 4] = [Encoding::L16, Encoding::L24, Encoding::L20, Encoding::F32];
 

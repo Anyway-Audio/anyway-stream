@@ -4,9 +4,9 @@
 //! The card library against shared memory made here, set up the way the
 //! plug-in sets it up (named object, `Region::init`).
 
-use paradiso_card::control::{set_channels, ControlError};
-use paradiso_card::{AttachError, Card};
-use paradiso_card_layout::{CardTime, ClockTarget, Reconfigured, Region, REGION_BYTES};
+use anyway_card::control::{set_channels, ControlError};
+use anyway_card::{AttachError, Card};
+use anyway_card_layout::{CardTime, ClockTarget, Reconfigured, Region, REGION_BYTES};
 use std::ffi::CString;
 
 /// A named shared memory object holding an initialised region, unlinked and

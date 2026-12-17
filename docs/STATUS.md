@@ -1,4 +1,4 @@
-# Status across Paradiso, Primo Mobile and Cielo
+# Status across Anyway Stream, Primo Mobile and Cielo
 
 Kept by the project manager session (the Linux laptop). Every session
 working on any of the three repositories reads this first and says here,
@@ -9,9 +9,9 @@ through a pull request, what it has in flight. Last updated 2026-12-17
 
 | Area | Owner |
 |---|---|
-| `macos-driver/` in Paradiso (the Core Audio plug-in, its layout, card library and bench tool) | the Mac driver session |
-| `crates/paradiso-card-bridge` and `tools/paradiso-cli/src/mac_card.rs` in Paradiso (proposed by the Mac driver session as #45 of the old repository, merged as #1 of the recreated one; shared, API changes written here first) | the Mac driver session |
-| Everything else in Paradiso | the project manager session |
+| `macos-driver/` in Anyway Stream (the Core Audio plug-in, its layout, card library and bench tool) | the Mac driver session |
+| `crates/anyway-card-bridge` and `tools/anyway-cli/src/mac_card.rs` in Anyway Stream (proposed by the Mac driver session as #45 of the old repository, merged as #1 of the recreated one; shared, API changes written here first) | the Mac driver session |
+| Everything else in Anyway Stream | the project manager session |
 | Primo Mobile | the project manager session (handed over 2026-12-13) |
 | Cielo | the project manager session |
 | The bench (a Linux laptop and a Mac on a wired network through one managed switch, with one Dante device in AES67 mode) | one test at a time; say here before a long run |
@@ -51,33 +51,33 @@ batches #69 `batch-2026-12-16`, #70 `batch-2026-12-16b`, #71
 
 | Repository | Branch or pull request | What | State |
 |---|---|---|---|
-| Paradiso | issue #25 | Windows support (tracking) | open; planned, not yet supported |
-| Paradiso | issue #26 | card bridge: the first pass after a clock relock is slow with many sends | open |
-| Paradiso | `linux-card` (local worktree) | `paradiso card` on Linux | not on the remote; 2 commits (the pure parts) |
-| Paradiso | `card-output-guard` (local worktree) | Safety: every card output clamped to the card's full scale, non-finite samples silenced, both counted; `--card-headroom` for float cards. Fixes +1.0 wrapping to full-scale negative on 24-bit integer cards (`cpal`'s conversion has no range check) | in integration PR batch-2026-12-17d (#77) |
-| Paradiso | `card-native-rates` (local worktree) | sound cards at the stream's own rate (F-1) | not on the remote; see below |
-| Paradiso | `more-encodings` (local worktree) | Encodings batch 1: L20 (RFC 3190, not AES67) and Paradiso's 32-bit float `x.paradiso-F32` (Paradiso to Paradiso only, not AES67) in `paradiso-proto` (additions only), `paradiso` and the command | reviewed; in integration batch-2026-12-17e, after `card-output-guard` (#77). The Mac card bridge will then receive L20 and F32 through the shared `Receiver` and `pcm` (the Mac session has been told) |
+| Anyway Stream | issue #25 | Windows support (tracking) | open; planned, not yet supported |
+| Anyway Stream | issue #26 | card bridge: the first pass after a clock relock is slow with many sends | open |
+| Anyway Stream | `linux-card` (local worktree) | `anyway card` on Linux | not on the remote; 2 commits (the pure parts) |
+| Anyway Stream | `card-output-guard` (local worktree) | Safety: every card output clamped to the card's full scale, non-finite samples silenced, both counted; `--card-headroom` for float cards. Fixes +1.0 wrapping to full-scale negative on 24-bit integer cards (`cpal`'s conversion has no range check) | in integration PR batch-2026-12-17d (#77) |
+| Anyway Stream | `card-native-rates` (local worktree) | sound cards at the stream's own rate (F-1) | not on the remote; see below |
+| Anyway Stream | `more-encodings` (local worktree) | Encodings batch 1: L20 (RFC 3190, not AES67) and Anyway Stream's 32-bit float `x.paradiso-F32` (Anyway Stream to Anyway Stream only, not AES67) in `anyway-stream-proto` (additions only), `anyway-stream` and the command | reviewed; in integration batch-2026-12-17e, after `card-output-guard` (#77). The Mac card bridge will then receive L20 and F32 through the shared `Receiver` and `pcm` (the Mac session has been told) |
 | Cielo | unknown | | not read from this repository |
 | Primo Mobile | unknown | | not read from this repository |
 
-Published: `0.1.0-beta.1` on 2026-12-16 (`paradiso`, `paradiso-audio`,
-`paradiso-cli`, `paradiso-card-bridge`, `paradiso-proto`,
-`paradiso-dns`), with the sound cards' crates at `paradiso-card`
-0.1.0-alpha.5 and `paradiso-card-layout` 0.1.0-alpha.4. Tags `v0.1.0-beta.1`,
+Published: `0.1.0-beta.1` on 2026-12-16 (`anyway-stream`, `anyway-stream-audio`,
+`anyway-cli`, `anyway-card-bridge`, `anyway-stream-proto`,
+`anyway-dns`), with the sound cards' crates at `anyway-card`
+0.1.0-alpha.5 and `anyway-card-layout` 0.1.0-alpha.4. Tags `v0.1.0-beta.1`,
 `paradiso-dns-v0.1.0-beta.1`, `paradiso-proto-v0.1.0-beta.1`,
 `paradiso-card-v0.1.0-alpha.5` and `paradiso-card-layout-v0.1.0-alpha.4`.
-`0.1.0-beta.2` is released (2026-12-17; CHANGELOG): `paradiso`, `paradiso-audio`,
-`paradiso-card-bridge`, `paradiso-cli` and `paradiso-proto` at 0.1.0-beta.2;
-`paradiso-dns` stays 0.1.0-beta.1, the Mac card crates stay as they are.
+`0.1.0-beta.2` is released (2026-12-17; CHANGELOG): `anyway-stream`, `anyway-stream-audio`,
+`anyway-card-bridge`, `anyway-cli` and `anyway-stream-proto` at 0.1.0-beta.2;
+`anyway-dns` stays 0.1.0-beta.1, the Mac card crates stay as they are.
 Tags `v0.1.0-beta.2` and `paradiso-proto-v0.1.0-beta.2` are on origin, and
-`cargo search paradiso-cli` shows 0.1.0-beta.2 on crates.io.
+`cargo search anyway-cli` shows 0.1.0-beta.2 on crates.io.
 
 ## The sound cards' own track
 
 The virtual sound cards, the macOS Core Audio card (`macos-driver/`,
-`paradiso card`) and the Linux PipeWire card (`send --card`,
-`receive --card`, and `paradiso card` on Linux when it lands), with
-`paradiso-card-bridge`, are on their own track, ruled by the maintainer:
+`anyway card`) and the Linux PipeWire card (`send --card`,
+`receive --card`, and `anyway card` on Linux when it lands), with
+`anyway-card-bridge`, are on their own track, ruled by the maintainer:
 they are not part of the first beta of the library and the command, and
 stay alpha. Their build and use are documented as before.
 
@@ -90,11 +90,11 @@ From `v0.1.0-beta.2`, not pushed. `send --input` and `send --card` take
 `packet_time_us`). Tested:
 
 - unit tests of the rate and packet choices and of the fallback, in
-  `paradiso` (capture), `paradiso-audio` (choosing an input's
+  `anyway-stream` (capture), `anyway-stream-audio` (choosing an input's
   configuration), the command (PipeWire graph rate, cycle) and the
   bridge (`CardFormat`, margins, a card that refuses a rate);
 - on loopback over the bridge's test card, bit for bit at 44.1, 96 and
-  192 kHz both ways (`crates/paradiso-card-bridge/tests/native_rates.rs`), with a 50 ms lead on the
+  192 kHz both ways (`crates/anyway-card-bridge/tests/native_rates.rs`), with a 50 ms lead on the
   test card; with its own 3 ms lead, 48 kHz (the control) and 192 kHz pass
   alone and fail alike beside the other tests, so the longer lead covers
   a debug build's load, not a rate (two ignored tests keep the 3 ms runs);
@@ -120,10 +120,10 @@ From `v0.1.0-beta.2`, not pushed. `send --input` and `send --card` take
 Not covered: any hardware card at another rate; the Mac card, which
 stays at 48 kHz (its rate is a constant, `MAC_RATE`, and the bridge asks
 the card for the rate, so the Mac work is the plug-in and `MacCard`'s
-`set_rate`). Breaking in `paradiso-card-bridge`: `Silence::Rate` gains
+`set_rate`). Breaking in `anyway-card-bridge`: `Silence::Rate` gains
 `card`.
 
-## `paradiso card` on Linux
+## `anyway card` on Linux
 
 Decided 2026-12-13: Linux gets the whole command, with the same flags,
 TOML file, channel names, status wording and silence reasons as macOS.
@@ -135,7 +135,7 @@ command has passed the bench runs they passed, then go.
 
 **From the Mac driver session, 2026-12-13: the second task below is
 already done another way.** #45 moved the platform-neutral half of
-`mac_card.rs` into the crate `paradiso-card-bridge` (the engine generic
+`mac_card.rs` into the crate `anyway-card-bridge` (the engine generic
 over a `CardIo` trait, the queues, the main-thread rules, the wording left
 in `card_report.rs`). Please read #45's description before writing
 `card_main.rs`: the proposal there is that the Linux card implements
@@ -145,9 +145,9 @@ questions back.
 **Two tasks touch files the macOS command uses, and wait for the Mac
 driver session to say its work in them is merged:**
 
-- `tools/paradiso-cli/src/card_report.rs`: the status line gains a part
+- `tools/anyway-cli/src/card_report.rs`: the status line gains a part
   that differs by system; the macOS text stays byte for byte.
-- `tools/paradiso-cli/src/mac_card.rs`: its platform-neutral half (the
+- `tools/anyway-cli/src/mac_card.rs`: its platform-neutral half (the
   main loop, the queues, the mapping and send set-up) moves to a new
   `card_main.rs` so both systems run the same code. It needs one loop run
   on a Mac before release.
@@ -155,28 +155,28 @@ driver session to say its work in them is merged:**
 ## The Mac as a Cielo endpoint
 
 Design approved 2026-12-13: `docs/design/mac-endpoint-service-design.md`.
-The Cielo engine becomes a login service on the Mac that owns the Paradiso
+The Cielo engine becomes a login service on the Mac that owns the Anyway Stream
 card; six pieces. For the project manager session: **its "Piece 2" section
 is what the Mac needs from Cielo's send side** (the card as the engine's
 device, the default send of outputs 1-2, the states the Mac adds), and its
-"Piece 4" (resampled receives onto the card) touches `paradiso-audio`'s
+"Piece 4" (resampled receives onto the card) touches `anyway-stream-audio`'s
 mixer. Piece 1 is #45.
 
 ## Breaking: a send's identity and its clock (`send-identity`, P1)
 
-For Cielo's send side. Release 0.1.0-alpha.4 of `paradiso`,
-`paradiso-audio` and `paradiso-cli` carries these (`paradiso-proto` is
+For Cielo's send side. Release 0.1.0-alpha.4 of `anyway-stream`,
+`anyway-stream-audio` and `anyway-cli` carries these (`anyway-stream-proto` is
 unchanged and stays at 0.1.0-alpha.3):
 
 - `SendConfig` gains `session_id: Option<u64>` and is now
   `#[non_exhaustive]`, so it can no longer be built by a struct literal
-  outside `paradiso`. Build it with `SendConfig::new(name, channels)`
+  outside `anyway-stream`. Build it with `SendConfig::new(name, channels)`
   (destination `None`, port 5004, domain 0, session id `None`: what
   callers got before), then set fields. It has no `Default`: a name and a
   channel count have no honest default. Callers that must follow:
-  - `tools/paradiso-cli/src/mac_card.rs` (`open_sends`, macOS only):
+  - `tools/anyway-cli/src/mac_card.rs` (`open_sends`, macOS only):
     done on this branch (b9f64d7, `SendConfig::new`).
-  - `crates/paradiso-card-bridge` on #45: its `open_send` must use
+  - `crates/anyway-card-bridge` on #45: its `open_send` must use
     `SendConfig::new` and pass `spec.session_id`.
   - Cielo: `crates/cielo/src/runner.rs` and
     `crates/cielo/tests/whole_engine.rs` build `SendConfig` by literal.
@@ -196,7 +196,7 @@ Added, not breaking: `PtpService::domain`, `Clone for CaptureReader`,
 `capture::CaptureSource` (with `take_margin_ms` and `mismatched_packets`,
 which the command's status line uses, beside the brief's `take_peak` and
 `correction_ppm`) and `DEFAULT_CAPTURE_DELAY_MS`, `net::LinkKind`
-(`#[non_exhaustive]`) and `net::link_kind`, `paradiso_audio::Input` (with
+(`#[non_exhaustive]`) and `net::link_kind`, `anyway_stream_audio::Input` (with
 `open_reporting`, whose callback gets a `DeviceError` saying fatal or
 passing).
 
@@ -212,7 +212,7 @@ stays present but holds no address, so `link_kind` of the address it had is
 **On 2026-12-15 an iPhone on a cable with Personal Hotspot on read
 `Wired`** under that rule, and so did the second, link-local interface the
 phone brings. The rule is now stricter (see `mac_link_kind` in
-`crates/paradiso/src/net.rs`): `Wired` also needs the system to list the
+`crates/anyway-stream/src/net.rs`): `Wired` also needs the system to list the
 interface as a hardware port of the Ethernet type, and no sign of a tether
 (the expensive or constrained flag, or a port named for an iPhone or
 iPad); a port the system gives no name, and a Thunderbolt port itself
@@ -227,7 +227,7 @@ bench Mac has no Thunderbolt port), a VPN tunnel, a bridge, Internet
 Sharing. Known gap: an Android phone tethering over USB probably reads
 `Wired` (not verified). To run it again:
 
-    cargo test -p paradiso --lib link_kind_of_every_interface -- --ignored --nocapture
+    cargo test -p anyway-stream --lib link_kind_of_every_interface -- --ignored --nocapture
 
 ## Added, not breaking: what was played (`receive-silence`)
 
@@ -263,10 +263,10 @@ the release after 0.1.0-alpha.4; nothing published or pinned changes:
 ## Mostly additive: when the machine sleeps (`fix-sleep`)
 
 Fix steps 1, 2, 6 and 7 of the suspend findings, for the release after
-0.1.0-alpha.4. What happens now when a machine running Paradiso sleeps
+0.1.0-alpha.4. What happens now when a machine running Anyway Stream sleeps
 and wakes:
 
-- **Noticed**: `paradiso::sleep` reads a clock that runs through sleep
+- **Noticed**: `anyway_stream::sleep` reads a clock that runs through sleep
   beside the local one (Linux `CLOCK_BOOTTIME` less `CLOCK_MONOTONIC`;
   macOS `CLOCK_MONOTONIC_RAW` less `CLOCK_UPTIME_RAW`; elsewhere
   nothing). A growth of over 50 ms is a sleep (`SLEEP_THRESHOLD_NS`).
@@ -307,10 +307,10 @@ and wakes:
   CLI's still-waiting line shows. `held()` and `resumes()` count. Free-run moves
   its time on by the sleep. A follow-only send whose master never comes
   back holds for good, and the CLI says so once a minute after 10 s.
-- **CLI**: `paradiso ptp` prints the clock's events as they happen;
-  `paradiso send` says when a hold begins and ends and counts holds apart
+- **CLI**: `anyway ptp` prints the clock's events as they happen;
+  `anyway send` says when a hold begins and ends and counts holds apart
   from resyncs; `--seconds` of `discover`, `ptp`, `receive` and `send`
-  count real time, sleep included. `paradiso card` (macOS) still counts
+  count real time, sleep included. `anyway card` (macOS) still counts
   awake time.
 
 Not done here: receive and play (`receive_session.rs`, the player) do
@@ -331,11 +331,11 @@ after a sleep, and `Sent::resynced` is also set on each call that holds.
 kernel stamps and the socket backlog look like after resume, link-up and
 IGMP rejoin, whether `CLOCK_BOOTTIME` is read through the vDSO here, how
 exact the kernel's measure of a suspend is (it can come from the RTC, to
-a second). macOS: nothing of `paradiso::sleep` has run on a Mac.
+a second). macOS: nothing of `anyway_stream::sleep` has run on a Mac.
 
 ## Additive: the interface going away, and follow-ups (`follow-up`)
 
-- `paradiso::link` (new): `interface_present`, `LinkWatch`,
+- `anyway_stream::link` (new): `interface_present`, `LinkWatch`,
   `Membership`, `LinkChange`, `is_gone`, `CHECK_NS`, and the test hook
   `set_away_for_test` behind `test-hooks`.
 - `SilenceCause::InterfaceAway` (so `SilenceCause::ALL` has 9 entries:
@@ -351,7 +351,7 @@ a second). macOS: nothing of `paradiso::sleep` has run on a Mac.
 - Behaviour: `net::local_now_ns` on Linux is `CLOCK_MONOTONIC` as read
   (was counted from first use); a receive's sleep gap ends a second
   after the sleep was noticed if none came; a sleep being recorded holds
-  a send's packet and a PTP message for that call; `paradiso receive`'s
+  a send's packet and a PTP message for that call; `anyway receive`'s
   `Done:` line gives audio received and the run apart.
 - Review round: gone only after two looks in a row miss the address
   (`link::CONFIRM_NS`, `MISSES_FOR_GONE`), nothing left on gone; a send
@@ -367,7 +367,7 @@ a second). macOS: nothing of `paradiso::sleep` has run on a Mac.
   interface index, which over many plug cycles could reach
   `igmp_max_memberships` (a join then fails with `ENOBUFS`); PTP carries
   its fit through an outage until the master is lost (6 s).
-- `paradiso-bench` counts packets missed while its interface was away as
+- `anyway-bench` counts packets missed while its interface was away as
   lost (for a bench of the network that is the network's loss); its
   protocol is unchanged.
 
@@ -402,15 +402,15 @@ a second). macOS: nothing of `paradiso::sleep` has run on a Mac.
   `IP_MULTICAST_IF` set by address, kept across the unplug is the
   guess); the errors a Mac's sends give meanwhile.
 
-## `paradiso-dns` (plan 5b: discovery)
+## `anyway-dns` (plan 5b: discovery)
 
 The DNS code shared by RAVENNA discovery and AES70 discovery lives in a
-new crate, `crates/paradiso-dns`, with its own version line
+new crate, `crates/anyway-dns`, with its own version line
 (0.1.0-alpha.2), MSRV 1.85, `no_std` with `alloc`, no dependencies.
 
-- `paradiso_proto::dns` is now `paradiso_dns::wire`, re-exported: the
+- `anyway_stream_proto::dns` is now `anyway_dns::wire`, re-exported: the
   same items under the same path, so nothing that uses it changes.
-  `paradiso-proto` pins `paradiso-dns` at `=0.1.0-alpha.2`.
+  `anyway-stream-proto` pins `anyway-dns` at `=0.1.0-alpha.2`.
 - New at the crate's root (not breaking: nothing used it before):
   `Message`, `Question`, `Record` and `Edns`, non-exhaustive with public
   fields (made by `new`, `query`, `response` or `default`, then set field
@@ -425,7 +425,7 @@ new crate, `crates/paradiso-dns`, with its own version line
   end can be found, is skipped and counted, as is one that could not be
   written again (data of the wrong length for its type, or of a type
   that may hold compressed names and is not read here).
-- `wire` (`paradiso_proto::dns`) is unchanged in its interface and reads
+- `wire` (`anyway_stream_proto::dns`) is unchanged in its interface and reads
   through the root's reader. It now refuses what it used to read only
   in these ways: a compression pointer that does not lead back to an
   earlier name, or leads into the header; a name of 256 bytes; an OPT
@@ -444,14 +444,14 @@ new crate, `crates/paradiso-dns`, with its own version line
   out as the whole list, so nothing is lost for it. `wire` is not safe
   to read and write back (AAAA, NSEC and other types are kept only as
   their type), as it never was. No known sender is affected.
-- `paradiso-dns` changes again on `ptp-handover` (`text::is_hidden` takes
+- `anyway-dns` changes again on `ptp-handover` (`text::is_hidden` takes
   invisible characters and bidirectional marks): to go out in its
   0.1.0-alpha.3 with the rest.
-- `paradiso-proto`'s sources now differ from its published 0.1.0-alpha.3
+- `anyway-stream-proto`'s sources now differ from its published 0.1.0-alpha.3
   (one module became a re-export and it gained a dependency). Its next
-  publication needs a new version, and `paradiso`'s pin on it must
-  follow; `paradiso-dns` must be published first.
-- Browser (plan 5b, task 3, branch `dns-browser`): `paradiso_dns::browser`,
+  publication needs a new version, and `anyway-stream`'s pin on it must
+  follow; `anyway-dns` must be published first.
+- Browser (plan 5b, task 3, branch `dns-browser`): `anyway_dns::browser`,
   a sans-IO DNS-SD browser over IPv4 only. It browses types and
   subtypes per interface, resolves SRV, TXT and A, refreshes at 80-95 %
   of TTL, and reports Found, Updated and Lost. All state is bounded by
@@ -463,7 +463,7 @@ new crate, `crates/paradiso-dns`, with its own version line
   AAAA/IPv6. Nothing uses it yet, and
   it has not met a real network: only simulated responders in tests.
 - Responder (plan 5b, task 4, branch `dns-responder`):
-  `paradiso_dns::responder`, a sans-IO multicast DNS responder for
+  `anyway_dns::responder`, a sans-IO multicast DNS responder for
   DNS-SD over IPv4 only.
   - It probes, settles simultaneous probes, renames on a conflict,
     announces, answers (additionals, NSEC, known answers, QU, legacy
@@ -497,7 +497,7 @@ new crate, `crates/paradiso-dns`, with its own version line
     - an attacker under both rate rules gets about 18 probes a minute
       from us.
   - Nothing uses it yet; it has not met a real network.
-- Driver (plan 5b, task 5, branch `dns-driver`): `paradiso_dns::driver`,
+- Driver (plan 5b, task 5, branch `dns-driver`): `anyway_dns::driver`,
   behind the new `std` feature (the default build is still `no_std` and
   builds for thumbv7em).
   - What it does: `Mdns`, one thread and one IPv4 UDP socket running the
@@ -520,7 +520,7 @@ new crate, `crates/paradiso-dns`, with its own version line
     browser; registration events are dropped and counted, with the
     current name and liveness kept readable). Shutdown and the last
     drop send the goodbyes and join the thread.
-  - `RavennaBrowser::start` now runs on it (with `paradiso_dns`'s
+  - `RavennaBrowser::start` now runs on it (with `anyway_dns`'s
     browser for `_rtsp._tcp` / `_ravenna_session`); its API, and the DNS
     server path, are unchanged; its existing tests pass unmodified. Its
     behaviour differences are listed in the README's changes.
@@ -536,7 +536,7 @@ new crate, `crates/paradiso-dns`, with its own version line
     `tests/driver_loopback.rs` (register, browse and resolve; TXT
     update; unregister seen as lost; a name conflict between two drivers
     ends in "Mix" and "Mix (2)"; shutdown and drop; a slow consumer) and
-    `crates/paradiso/tests/ravenna_loopback.rs` (a RAVENNA session
+    `crates/anyway-stream/tests/ravenna_loopback.rs` (a RAVENNA session
     registered and served over RTSP is added, then removed). Measured
     here: browse to resolve 0.9 s; unregister to lost 1.05 s; shutdown
     and drop 0.30 s; a browsing driver's drop 0.05 s; with a consumer
@@ -549,7 +549,7 @@ new crate, `crates/paradiso-dns`, with its own version line
     socket code (`IP_PKTINFO`, join and `IP_MULTICAST_IF` by address,
     bound to 0.0.0.0, flags from `getifaddrs`) is compiled for
     aarch64-apple-darwin, not run. Windows: CI's "Windows" job (not a
-    required check) builds and lints `paradiso-dns` with and without
+    required check) builds and lints `anyway-dns` with and without
     `std` and runs its tests, `driver_loopback` included; the driver
     reads `IP_PKTINFO` with `WSARecvMsg`, and the browsers take only
     packets whose destination is the group. Run on loopback on one
@@ -584,7 +584,7 @@ new crate, `crates/paradiso-dns`, with its own version line
   - Idle cost: about 20 wakeups a second per driver (the 50 ms command
     poll).
   - The plain workspace test `a_sent_stream_is_found_and_lost`
-    (`crates/paradiso/tests/sessions.rs`, run with
+    (`crates/anyway-stream/tests/sessions.rs`, run with
     `PARADISO_TEST_INTERFACE=127.0.0.1`) starts a production driver on
     port 5353 on loopback, through `Browser::start`: as before this
     branch (the old browser bound 5353 too), but now bound to the group.
@@ -601,7 +601,7 @@ research behind the route is not in the repository.
 - **CI.** The job "Windows" on `windows-latest`, not a required check,
   every step in bash (`-e -o pipefail`): `cargo clippy --all-targets -D
   warnings` (also with `test-hooks`) and `cargo build` of every package
-  Windows builds (`paradiso-cli` without `pipewire`; not `macos-driver/`),
+  Windows builds (`anyway-cli` without `pipewire`; not `macos-driver/`),
   then `cargo test --workspace` with `PARADISO_TEST_INTERFACE=127.0.0.1`
   (left out: `worst_case_memory_at_large_configurations`, 14 minutes, and
   `a_sent_stream_is_found_and_lost`, which would bind 5353 on every
@@ -623,7 +623,7 @@ research behind the route is not in the repository.
   above). The machine then accepted loopback sends to groups nobody had
   joined, so CI's runner, which refuses them, is the stricter check.
   Linux, same tree: 1,374 passed, 0 failed, 16 ignored.
-  `paradiso send --free-run` and `receive --sdp --stream-clock` on
+  `anyway send --free-run` and `receive --sdp --stream-clock` on
   127.0.0.1: 6,003 packets in 6 s, none lost.
 - **In the library, run under its tests on that one machine only** (never
   on a real network): `realtime::promote_current_thread` joins MMCSS's
@@ -634,7 +634,7 @@ research behind the route is not in the repository.
   sockets are drained after a sleep (`ioctlsocket(FIONREAD)`, then
   reads that cannot wait); `link::is_gone` takes Winsock's codes;
   `sleep_until`'s naps wait on a high-resolution waitable timer. All in
-  `crates/paradiso/src/windows/`. Unknown: whether Modern Standby counts
+  `crates/anyway-stream/src/windows/`. Unknown: whether Modern Standby counts
   as sleep for the unbiased count.
 - **Found.** On loopback, Windows may refuse a send to a group that no
   socket of the machine has joined: `WSAENETUNREACH` (10051), which
@@ -670,8 +670,8 @@ research behind the route is not in the repository.
    playing our stream for 10 minutes.
 2. The Mac's checks (sleep, adapter out and back, the device playing a
    stream sent from the Mac, the runs #20 waits on), and the two
-   machines against each other with `paradiso-bench`.
-3. `paradiso card` on Linux: the PipeWire nodes, then the laptop checks,
+   machines against each other with `anyway-bench`.
+3. `anyway card` on Linux: the PipeWire nodes, then the laptop checks,
    then the bench (on the sound cards' own track).
 4. Cielo and Primo Mobile, as in their own repositories.
 
@@ -690,7 +690,7 @@ research behind the route is not in the repository.
   one (with the version property) that is not installed.
 - The files under `macos-driver/` are not rustfmt-clean in a fresh
   checkout, so CI's format check leaves that workspace out.
-- PTP, seen in paradiso-bench's loopback tests under heavy load (other
+- PTP, seen in anyway-bench's loopback tests under heavy load (other
   test runs taking about six cores): with both sides allowed to serve, the
   side that served first and then yielded to the other followed it (path
   delay measured) but did not lock again within 30 s. Seen in two serial
@@ -795,7 +795,7 @@ research behind the route is not in the repository.
 - PTP serve-when-alone, wired into `PtpService::start_with` and the
   command (`ptp-service`, merged). Measured between two processes on one
   Linux machine, over loopback on high ports and a group of their own
-  (time to live 0, unprivileged; `crates/paradiso/tests/ptp_master.rs`,
+  (time to live 0, unprivileged; `crates/anyway-stream/tests/ptp_master.rs`,
   `--features test-hooks`, `PARADISO_PTP_TESTS=1`, three runs; CI's Linux
   job runs it too): a clock of last resort serves
   6.0 s after it starts; a follower started beside it locks in 1.9 to
@@ -834,7 +834,7 @@ research behind the route is not in the repository.
   (IEEE 1588-2019 7.3.8.3), stamped with the middle of its send call. A
   send over 200 µs (`ordinary_clock::LATE_SEND_NS`) can put up to half of
   itself into a follower's time; each is counted
-  (`ClockStatus::late_sync_stamps`, shown on the `paradiso` status line
+  (`ClockStatus::late_sync_stamps`, shown on the `anyway-stream` status line
   as `serving; N slow Sync sends`) and said in a
   `PtpEvent::LateSyncStamps` at most every 10 s. Before, such a Sync got
   no Follow_Up (up to three in a row, then one stamped if its send took
@@ -854,7 +854,7 @@ research behind the route is not in the repository.
   session to check besides the list above: an `en` Thunderbolt port
   outside the bridge, an iPhone USB tether, Internet Sharing's bridge,
   a third-party USB Wi-Fi driver.
-- PTP serving by default in the command: two `paradiso` commands on one
+- PTP serving by default in the command: two `anyway` commands on one
   machine with no master both serve when alone, each under an identity
   unique to the run; the lower one wins and the other follows it. The
   card bridge and Cielo still start PTP as before (task 8).
@@ -865,7 +865,7 @@ research behind the route is not in the repository.
   not planned.
 - Hostile input (`hostile-input`, merged in #31; `docs/robustness.md` has the
   readers and the limits): every reader of network bytes in
-  `paradiso-proto` (RTP, SAP, SDP, PTP, RTSP), the receiver, and the
+  `anyway-stream-proto` (RTP, SAP, SDP, PTP, RTSP), the receiver, and the
   bench's control lines are fed cuts at every byte, lying lengths and
   counts, extreme values and a few thousand fixed-seed random changes in
   normal tests: no panic. Defects found and fixed: an RTSP

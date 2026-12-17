@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-//! `paradiso_dns::Message::parse`, the full codec, with a round trip
+//! `anyway_dns::Message::parse`, the full codec, with a round trip
 //! through `Message::write`.
 
 #![no_main]
 
+use anyway_dns::Message;
 use libfuzzer_sys::fuzz_target;
-use paradiso_dns::Message;
 
 fuzz_target!(|data: &[u8]| {
     let Ok(mut message) = Message::parse(data) else {

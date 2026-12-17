@@ -9,8 +9,8 @@
 //! apply the counts and start it again; an owner then sees `Reconfigured`.
 //! Not for a real-time thread.
 
-use paradiso_card_layout::names::{self, parse_line, MAX_LINES, MAX_NAMED_CHANNEL, MAX_NAME_BYTES};
-use paradiso_card_layout::{valid_channels, MAX_CHANNELS, MIN_CHANNELS};
+use anyway_card_layout::names::{self, parse_line, MAX_LINES, MAX_NAMED_CHANNEL, MAX_NAME_BYTES};
+use anyway_card_layout::{valid_channels, MAX_CHANNELS, MIN_CHANNELS};
 use std::ffi::{c_char, c_void, CStr, CString};
 
 /// The card's device UID.
@@ -75,7 +75,7 @@ pub type NameLists = (Vec<(u32, String)>, Vec<(u32, String)>);
 /// The text the card's names property takes: one line "i<N>=<name>" or
 /// "o<N>=<name>" per entry, inputs first, channels from 1; names are trimmed
 /// and an empty name clears the channel. Each line goes through the rules
-/// the plug-in uses (paradiso_card_layout::names), so nothing is built that
+/// the plug-in uses (anyway_card_layout::names), so nothing is built that
 /// the card would refuse.
 pub fn names_text(
     inputs: &[(u32, String)],

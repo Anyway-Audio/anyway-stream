@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-//! `paradiso_proto::rtp::RtpPacket::parse`, with a header round trip.
+//! `anyway_stream_proto::rtp::RtpPacket::parse`, with a header round trip.
 
 #![no_main]
 
+use anyway_stream_proto::rtp::{RtpPacket, HEADER_LEN};
 use libfuzzer_sys::fuzz_target;
-use paradiso_proto::rtp::{RtpPacket, HEADER_LEN};
 
 fuzz_target!(|data: &[u8]| {
     let Ok(packet) = RtpPacket::parse(data) else {

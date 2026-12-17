@@ -2,9 +2,9 @@
 
 [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) (libFuzzer) targets
 for every parser of network input. A workspace of its own, not published;
-it uses only the public API of `paradiso-proto` and `paradiso-dns`, which
-hold every parser (nothing in `paradiso` parses bytes from a socket
-except by calling them), and of `paradiso` for what interprets them
+it uses only the public API of `anyway-stream-proto` and `anyway-dns`, which
+hold every parser (nothing in `anyway-stream` parses bytes from a socket
+except by calling them), and of `anyway-stream` for what interprets them
 statefully (the AM824 reader and the receiver).
 
 ## Run
@@ -36,16 +36,16 @@ the two values must be equal.
 | `sap` | `sap::SapPacket::parse` | `sap::write` (IPv4 origins) |
 | `ptp` | `ptp::parse` | `ptp::write` (not `Message::Other`) |
 | `rtsp` | `rtsp::Response::parse` | none (no writer) |
-| `dns_wire` | `dns::Message::parse_counting_skipped` (paradiso-dns `wire`) | `Message::write` |
-| `dns_message` | `paradiso_dns::Message::parse` | `Message::write` |
-| `am824_reader` | `paradiso::am824::Am824Reader::read`, with resets, at any timestamps | none; counters never go down, samples are finite PCM, nothing allocates |
-| `receiver` | `paradiso::receiver::Receiver::push` of AM824 and F32 packets, any sequence numbers, timestamps and SSRCs, with a `StatusReader` read between them | none; the ring holds finite samples (F32 never subnormal, AM824 in -1.0..1.0), the packet count never goes down |
+| `dns_wire` | `dns::Message::parse_counting_skipped` (anyway-dns `wire`) | `Message::write` |
+| `dns_message` | `anyway_dns::Message::parse` | `Message::write` |
+| `am824_reader` | `anyway_stream::am824::Am824Reader::read`, with resets, at any timestamps | none; counters never go down, samples are finite PCM, nothing allocates |
+| `receiver` | `anyway_stream::receiver::Receiver::push` of AM824 and F32 packets, any sequence numbers, timestamps and SSRCs, with a `StatusReader` read between them | none; the ring holds finite samples (F32 never subnormal, AM824 in -1.0..1.0), the packet count never goes down |
 
 ## Seeds
 
 `corpus/<target>/` holds the repository's own unit-test examples
 (documentation addresses and made-up clock identities, as in the tests):
-the Dante, RAVENNA and DUP descriptions of `paradiso-proto`'s SDP tests
+the Dante, RAVENNA and DUP descriptions of `anyway-stream-proto`'s SDP tests
 and `tests/hostile.rs`, the RTSP responses of `rtsp.rs`'s tests, and the
 DNS-SD answer and EDNS query of `wire.rs`'s tests. Binary seeds are
 written by the crates' own writers. No capture of a real network is
