@@ -2570,7 +2570,18 @@ impl ReceiveSession {
                                 actions.extend(reanchoring.restarted(arrival, kind, &mut noticed));
                             }
                             if return_asked.swap(false, Ordering::Relaxed) {
-                                actions.extend(reanchoring.return_to_ptp(&mut noticed));
+                                // Judged now, without waiting: a lock with a
+                                // time and no more jitter than a wire gives.
+                                let trusted =
+                                    ptp_clock.as_ref().is_some_and(|c| c.clock().is_some())
+                                        && status
+                                            .as_ref()
+                                            .is_none_or(|ptp| ptp.jitter_ns_now() <= NOISY_LOCK_NS);
+                                reanchoring.set_ptp_ready(trusted);
+                                // Refused: said as an event.
+                                if let Ok(back) = reanchoring.return_to_ptp(&mut noticed) {
+                                    actions.extend(back);
+                                }
                             }
                             if let Ok(Some(timestamp)) = taken {
                                 // A sleep is told above, from the record the
@@ -2721,11 +2732,22 @@ impl ReceiveSession {
     /// The operator's way back: a stream retimed from its packets for a
     /// synchronisation failure ([`Why::SyncFailure`]) is played by PTP
     /// again, at the offset it was played by, with the next packet
-    /// ([`ReceiveEvent::RetimedByPtp`]). Nothing for a stream retimed for
-    /// any other reason, or not retimed. Should its clock still not be PTP
+    /// ([`ReceiveEvent::RetimedByPtp`]). Should its clock still not be PTP
     /// time, it is found again after a full history (about two minutes).
-    pub fn return_to_ptp(&self) {
+    ///
+    /// False, and nothing asked, for a stream not retimed for a sync
+    /// failure (`timing_now` is not [`Why::SyncFailure`]). True when asked;
+    /// the receiving thread may still refuse, under the guards of the way
+    /// back on a changed description, and then says why
+    /// ([`ReceiveEvent::ReturnToPtpRefused`]): the stream is held or silent
+    /// for a protected description, there is no PTP lock with a time and
+    /// jitter under 1 ms, or its packets do not follow PTP at its offset.
+    pub fn return_to_ptp(&self) -> bool {
+        if self.timing_now.load(Ordering::Acquire) != RETIMED_SYNC {
+            return false;
+        }
         self.return_asked.store(true, Ordering::Relaxed);
+        true
     }
 
     /// Whether it was timed from its own packets when the session started.

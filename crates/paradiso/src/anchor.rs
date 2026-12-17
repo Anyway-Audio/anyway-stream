@@ -840,8 +840,10 @@ pub enum ReceiveEvent {
     /// A synchronisation failure (AES67-2023 clause 8.2, PICS 8.2-6): the
     /// stream is timed by this network's PTP, but its sender's clock runs
     /// at another rate, `ppm` (see [`crate::sync_watch`] for the test and
-    /// its thresholds). Said once until the PTP time steps, relocks or
-    /// changes grandmaster, or the stream restarts, and counted
+    /// its thresholds). Said once until the watch starts again (the PTP
+    /// time steps, relocks, loses its lock or changes grandmaster; the
+    /// sender restarts; the stream is re-anchored on another offset, held,
+    /// or retimed), and counted
     /// ([`crate::receive_session::ReceiveSession::sync_failures`]).
     ///
     /// `retimed`: played from its packets' arrival from here, by the
@@ -858,6 +860,16 @@ pub enum ReceiveEvent {
         ppm: f64,
         /// Whether the stream is played from its packets' arrival from here.
         retimed: bool,
+    },
+    /// Asked to play a stream retimed for a sync failure by PTP again
+    /// ([`crate::receive_session::ReceiveSession::return_to_ptp`]), the
+    /// session would not, for this reason (`why`): it is held or silent
+    /// for a protected description, it has no PTP lock it trusts, or the
+    /// stream's packets do not follow PTP at its offset. Still played from
+    /// its own packets.
+    ReturnToPtpRefused {
+        /// Why, as a phrase.
+        why: String,
     },
 }
 
@@ -1047,6 +1059,10 @@ impl fmt::Display for ReceiveEvent {
                 f,
                 "Its media clock is derived from PTP again: played by PTP at media clock \
                  offset {offset} from here."
+            ),
+            ReceiveEvent::ReturnToPtpRefused { why } => write!(
+                f,
+                "Not played by PTP again as asked: {why}. Still played from its own packets."
             ),
             ReceiveEvent::SyncFailure { ppm, retimed } => write!(
                 f,
@@ -1421,17 +1437,52 @@ impl Reanchoring {
     /// Asked to play a stream retimed for a synchronisation failure by PTP
     /// again (the operator's way back): at the offset it was played by.
     /// Nothing for any other stream.
-    pub(crate) fn return_to_ptp(&mut self, events: &mut Vec<ReceiveEvent>) -> Vec<Action> {
-        if !self.sync_retimed {
-            return Vec::new();
+    ///
+    /// Refused, with the reason said ([`ReceiveEvent::ReturnToPtpRefused`])
+    /// and given back, under the same guards as the way back on a changed
+    /// description: while the stream is held or silent for a protected
+    /// description (neither is overridden), without a PTP lock the session
+    /// trusts, or when its packets do not follow PTP at the offset.
+    pub(crate) fn return_to_ptp(
+        &mut self,
+        events: &mut Vec<ReceiveEvent>,
+    ) -> Result<Vec<Action>, String> {
+        let why = if !self.sync_retimed {
+            Some("it is not timed from its own packets for a sync failure".to_string())
+        } else {
+            self.ptp_refusal(self.current.media_clock_offset.unwrap_or(0))
+        };
+        if let Some(why) = why {
+            events.push(ReceiveEvent::ReturnToPtpRefused { why: why.clone() });
+            return Err(why);
         }
         let offset = self.current.media_clock_offset.unwrap_or(0);
-        self.back_by_ptp(offset, events)
+        Ok(self.back_by_ptp(offset, events))
+    }
+
+    /// Why a stream retimed for a synchronisation failure cannot be played
+    /// by PTP at `offset` now, if it cannot: held, silent for a protected
+    /// description, no PTP lock trusted, or packets that do not follow PTP
+    /// there.
+    fn ptp_refusal(&self, offset: u32) -> Option<String> {
+        if self.protected_since_ns.is_some() {
+            Some("it is silent for a protected description".to_string())
+        } else if self.holding() {
+            Some("it is held".to_string())
+        } else if !self.ptp_ready {
+            Some("this receiver has no PTP lock it trusts for it".to_string())
+        } else if !self.possible(self.transit_at(offset)) {
+            Some(format!("its packets do not follow PTP at offset {offset}"))
+        } else {
+            None
+        }
     }
 
     /// Plays a stream retimed for a synchronisation failure by PTP again,
-    /// at `offset`.
+    /// at `offset`: only once [`Reanchoring::ptp_refusal`] finds nothing,
+    /// so it is playing and not protected, and its state is left as it is.
     fn back_by_ptp(&mut self, offset: u32, events: &mut Vec<ReceiveEvent>) -> Vec<Action> {
+        debug_assert!(self.protected_since_ns.is_none() && !self.holding());
         self.sync_retimed = false;
         self.arrival = false;
         self.kept_said = false;
@@ -1439,7 +1490,6 @@ impl Reanchoring {
         self.stopped_pending = None;
         self.last_transit = None;
         self.current.media_clock_offset = Some(offset);
-        self.state = State::Playing;
         self.watch.rearm();
         events.push(ReceiveEvent::RetimedByPtp { offset });
         vec![Action::Retime(Retime::Ptp(offset))]
@@ -1476,12 +1526,8 @@ impl Reanchoring {
                 "it names another reference clock ({})",
                 clock_words(&fresh.ref_clock)
             ))
-        } else if !self.ptp_ready {
-            Some("this receiver has no PTP lock it trusts for it".to_string())
-        } else if !self.possible(self.transit_at(offset)) {
-            Some(format!("its packets do not follow PTP at offset {offset}"))
         } else {
-            None
+            self.ptp_refusal(offset)
         };
         if let Some(why) = why {
             if !self.kept_said {
@@ -2046,6 +2092,7 @@ impl Reanchoring {
         });
         self.kind = kind;
         self.arrival = !self.arrival;
+        self.sync_retimed = false;
         self.kept_said = false;
         self.clock_said = false;
         self.pending = None;
@@ -3921,22 +3968,100 @@ mod tests {
         assert!(r.arrival());
     }
 
+    /// After `sync_failed(true)`, packets played from arrival whose transit
+    /// by PTP at offset 0 fits offset 1000 (53 frames there).
+    const FITS: Option<i32> = Some(53 - 1000);
+
     #[test]
     fn after_a_sync_failure_the_operator_brings_ptp_back() {
         let (mut r, _, mut events) = sync_failed(true);
+        r.set_ptp_ready(true);
+        run(&mut r, 2_000, 100, FITS, 0, &mut events);
         events.clear();
         assert_eq!(
             r.return_to_ptp(&mut events),
-            [Action::Retime(Retime::Ptp(1000))]
+            Ok(vec![Action::Retime(Retime::Ptp(1000))])
         );
         assert_eq!(events, [ReceiveEvent::RetimedByPtp { offset: 1000 }]);
         assert!(!r.arrival());
-        // Asked again, or of a stream never retimed for one: nothing.
-        events.clear();
-        assert!(r.return_to_ptp(&mut events).is_empty());
+        // Judged by PTP as ever from here.
+        let actions = run(&mut r, 2_200, 2_000, Some(HALF_DAY), 0, &mut events);
+        assert_eq!(actions, [Action::Hold(1000), Action::Request]);
+    }
+
+    fn refused(r: &mut Reanchoring, why: &str) {
+        let mut events = Vec::new();
+        assert_eq!(r.return_to_ptp(&mut events), Err(why.to_string()));
+        assert_eq!(
+            events,
+            [ReceiveEvent::ReturnToPtpRefused { why: why.into() }]
+        );
+        assert!(events[0]
+            .to_string()
+            .starts_with("Not played by PTP again as asked: "));
+    }
+
+    #[test]
+    fn the_operator_cannot_bring_back_a_stream_not_retimed_for_a_sync_failure() {
+        let why = "it is not timed from its own packets for a sync failure";
         let mut plain = Reanchoring::new(&stream(1000), SourceKind::Sap, BEHIND);
-        assert!(plain.return_to_ptp(&mut events).is_empty());
-        assert!(events.is_empty());
+        refused(&mut plain, why);
+        // Nor one only reported.
+        let (mut reported, _, _) = sync_failed(false);
+        refused(&mut reported, why);
+        // Nor twice.
+        let (mut r, _, mut events) = sync_failed(true);
+        r.set_ptp_ready(true);
+        run(&mut r, 2_000, 100, FITS, 0, &mut events);
+        assert!(r.return_to_ptp(&mut events).is_ok());
+        refused(&mut r, why);
+    }
+
+    #[test]
+    fn the_operator_cannot_bring_back_a_stream_with_no_ptp_lock_trusted() {
+        let (mut r, _, mut events) = sync_failed(true);
+        run(&mut r, 2_000, 100, FITS, 0, &mut events);
+        refused(&mut r, "this receiver has no PTP lock it trusts for it");
+        assert!(r.arrival());
+    }
+
+    #[test]
+    fn the_operator_cannot_bring_back_a_stream_whose_packets_do_not_follow_ptp() {
+        let (mut r, _, mut events) = sync_failed(true);
+        r.set_ptp_ready(true);
+        run(&mut r, 2_000, 100, Some(HALF_DAY), 0, &mut events);
+        refused(&mut r, "its packets do not follow PTP at offset 1000");
+        assert!(r.arrival());
+    }
+
+    #[test]
+    fn the_operator_cannot_bring_back_a_stream_silent_for_a_protected_description() {
+        let (mut r, _, mut events) = sync_failed(true);
+        r.set_ptp_ready(true);
+        run(&mut r, 2_000, 100, FITS, 0, &mut events);
+        r.described_protected(2_100 * MS, Some(SENDER), "SRTP".into(), &mut events);
+        refused(&mut r, "it is silent for a protected description");
+        assert!(r.arrival());
+        // A readable description from the sender ends the silence (it
+        // plays again, from arrival); then it may come back.
+        described(&mut r, 2_200, sap(1000), &mut events);
+        assert!(r.arrival());
+        assert!(r.return_to_ptp(&mut events).is_ok());
+    }
+
+    #[test]
+    fn the_operator_cannot_bring_back_a_held_stream() {
+        let (mut r, _, mut events) = sync_failed(true);
+        r.set_ptp_ready(true);
+        run(&mut r, 2_000, 100, FITS, 0, &mut events);
+        r.state = State::Holding {
+            since_ns: 2_100 * MS,
+            told: false,
+            reported_ns: 2_100 * MS,
+            gave_up: false,
+        };
+        refused(&mut r, "it is held");
+        assert!(r.holding() && r.arrival());
     }
 
     #[test]

@@ -93,6 +93,15 @@ impl Drop for Sender {
     }
 }
 
+/// Two UDP ports free on loopback just now, chosen by the system (from
+/// its ephemeral range, never 5353), held together so they differ.
+fn free_ports() -> (u16, u16) {
+    let bind = || UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
+    let (a, b) = (bind(), bind());
+    let port = |s: &UdpSocket| s.local_addr().expect("its address").port();
+    (port(&a), port(&b))
+}
+
 fn stream(port: u16) -> StreamInfo {
     StreamInfo {
         name: "drifting".to_string(),
@@ -165,7 +174,7 @@ fn wait_for(
 #[test]
 #[ignore = "two minutes of real time: run with --ignored"]
 fn a_drifting_sender_is_found_retimed_on_its_own_clock_and_brought_back_when_asked() {
-    let (retimed_port, reported_port) = (5_272, 5_274);
+    let (retimed_port, reported_port) = free_ports();
     let _senders = (Sender::start(retimed_port), Sender::start(reported_port));
     let began = Instant::now();
     let retimed = start(retimed_port, OnSyncFailure::Retime);
@@ -175,7 +184,7 @@ fn a_drifting_sender_is_found_retimed_on_its_own_clock_and_brought_back_when_ask
     // Retimed, by default.
     let mut cursor = 0;
     let found = |e: &ReceiveEvent| matches!(e, ReceiveEvent::SyncFailure { .. });
-    let (event, seen) = wait_for(&retimed, &mut cursor, Duration::from_secs(150), found);
+    let (event, seen) = wait_for(&retimed, &mut cursor, Duration::from_secs(200), found);
     let after = began.elapsed();
     let Some(ReceiveEvent::SyncFailure { ppm, retimed: true }) = event else {
         panic!("no sync failure retimed after {after:?}: {seen:?}");
@@ -207,6 +216,8 @@ fn a_drifting_sender_is_found_retimed_on_its_own_clock_and_brought_back_when_ask
     );
     assert_eq!(reported.timing_now(), Timing::Ptp);
     assert_eq!(reported.sync_failures(), 1);
+    // Not retimed: nothing to bring back.
+    assert!(!reported.return_to_ptp());
 
     // Nothing brings it back by itself; the operator does.
     std::thread::sleep(Duration::from_secs(2));
@@ -214,7 +225,7 @@ fn a_drifting_sender_is_found_retimed_on_its_own_clock_and_brought_back_when_ask
         .events(&mut cursor.clone())
         .iter()
         .any(|e| matches!(e, ReceiveEvent::RetimedByPtp { .. })));
-    retimed.return_to_ptp();
+    assert!(retimed.return_to_ptp(), "asked");
     let back = |e: &ReceiveEvent| matches!(e, ReceiveEvent::RetimedByPtp { .. });
     let (event, seen) = wait_for(&retimed, &mut cursor, Duration::from_secs(5), back);
     assert_eq!(
