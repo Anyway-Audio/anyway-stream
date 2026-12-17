@@ -56,6 +56,9 @@ struct Args {
     /// for channel counts the shared-mode engine has not taken up.
     #[arg(long)]
     exclusive: Option<u16>,
+    /// --exclusive: the buffer to ask for, in ms.
+    #[arg(long, default_value_t = 100)]
+    exclusive_buffer_ms: u32,
     /// Seconds to run (the gates are 600).
     #[arg(long, default_value_t = 600)]
     seconds: u64,
@@ -81,6 +84,12 @@ struct Args {
     /// List the active capture endpoints and exit.
     #[arg(long)]
     list: bool,
+    /// Write this channel count (float32, 48 kHz, no channel mask) as the
+    /// shared-mode device format (PKEY_AudioEngine_DeviceFormat) of every
+    /// active render and capture endpoint named like --device, and exit.
+    /// Needs an administrator (IMMDevice::OpenPropertyStore, STGM_READWRITE).
+    #[arg(long)]
+    set_device_format: Option<u16>,
 }
 
 fn main() {
@@ -187,26 +196,27 @@ mod wasapi {
     use std::time::{Duration, Instant};
     use windows::core::GUID;
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+    use windows::Win32::Media::Audio::PKEY_AudioEngine_DeviceFormat;
     use windows::Win32::Media::Audio::{
         eCapture, eRender, EDataFlow, IAudioCaptureClient, IAudioClient, IAudioClock,
         IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
         AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
         WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
     };
-    use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+    use windows::Win32::System::Com::StructuredStorage::{PropVariantToStringAlloc, PROPVARIANT};
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
-        STGM_READ,
+        CoCreateInstance, CoInitializeEx, CoTaskMemAlloc, CoTaskMemFree, BLOB, CLSCTX_ALL,
+        COINIT_MULTITHREADED, STGM_READ, STGM_READWRITE,
     };
+    use windows::Win32::System::Variant::VT_BLOB;
 
     const WAVE_FORMAT_PCM: u16 = 1;
     const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
     const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
     /// Shared-mode buffer: one second, so a slow poll never loses data.
     const BUFFER_100NS: i64 = 10_000_000;
-    /// Exclusive-mode buffer: 100 ms, within the driver's 200 ms packet
-    /// cap (the driver allocates twice a timer-driven packet).
-    const EXCLUSIVE_BUFFER_100NS: i64 = 1_000_000;
+    /// `--exclusive-buffer-ms`, in 100 ns units.
+    static EXCLUSIVE_BUFFER_100NS: AtomicU64 = AtomicU64::new(1_000_000);
     /// `--exclusive`: the channel count, or 0 for shared mode.
     pub static EXCLUSIVE: AtomicUsize = AtomicUsize::new(0);
     /// AUDCLNT_BUFFERFLAGS_SILENT.
@@ -305,6 +315,103 @@ mod wasapi {
         }
     }
 
+    /// Float32, 48 kHz, `channels` channels, no channel mask.
+    fn float_format(channels: u16) -> WAVEFORMATEXTENSIBLE {
+        let block = channels * 4;
+        WAVEFORMATEXTENSIBLE {
+            Format: WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_EXTENSIBLE,
+                nChannels: channels,
+                nSamplesPerSec: 48_000,
+                nAvgBytesPerSec: 48_000 * u32::from(block),
+                nBlockAlign: block,
+                wBitsPerSample: 32,
+                cbSize: 22,
+            },
+            Samples: WAVEFORMATEXTENSIBLE_0 {
+                wValidBitsPerSample: 32,
+            },
+            dwChannelMask: 0,
+            // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT (ksmedia.h).
+            SubFormat: GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71),
+        }
+    }
+
+    /// `--set-device-format`: writes the shared-mode device format of
+    /// every active endpoint named like `name`, both directions, and reads
+    /// it back. PKEY_AudioEngine_DeviceFormat is a VT_BLOB holding a
+    /// WAVEFORMATEX(TENSIBLE) (Learn, PKEY_AudioEngine_DeviceFormat).
+    unsafe fn set_device_format(name: &str, channels: u16) -> Result<i32, String> {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .map_err(err("MMDeviceEnumerator"))?;
+        let mut done = 0;
+        for flow in [eRender, eCapture] {
+            let devices = enumerator
+                .EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)
+                .map_err(err("EnumAudioEndpoints"))?;
+            for i in 0..devices.GetCount().map_err(err("GetCount"))? {
+                let device = devices.Item(i).map_err(err("Item"))?;
+                let n = friendly_name(&device).unwrap_or_default();
+                if !n.contains(name) {
+                    continue;
+                }
+                // The blob is CoTaskMemAlloc memory, as a PROPVARIANT's
+                // own data is (PropVariantClear frees it so): with a
+                // pointer to the stack instead, this process hit heap
+                // corruption (0xC0000374) when the store was released.
+                // It is not freed here; the process exits next.
+                let bytes = size_of::<WAVEFORMATEXTENSIBLE>();
+                let blob = CoTaskMemAlloc(bytes) as *mut WAVEFORMATEXTENSIBLE;
+                if blob.is_null() {
+                    return Err("CoTaskMemAlloc failed".into());
+                }
+                blob.write_unaligned(float_format(channels));
+                let mut value = PROPVARIANT::default();
+                {
+                    let inner = &mut *value.Anonymous.Anonymous;
+                    inner.vt = VT_BLOB;
+                    inner.Anonymous.blob = BLOB {
+                        cbSize: bytes as u32,
+                        pBlobData: blob.cast(),
+                    };
+                }
+                let store = device
+                    .OpenPropertyStore(STGM_READWRITE)
+                    .map_err(err("OpenPropertyStore (read/write; run elevated)"))?;
+                store
+                    .SetValue(&PKEY_AudioEngine_DeviceFormat, &value)
+                    .map_err(err("SetValue"))?;
+                store.Commit().map_err(err("Commit"))?;
+                let back = device
+                    .OpenPropertyStore(STGM_READ)
+                    .and_then(|s| s.GetValue(&PKEY_AudioEngine_DeviceFormat))
+                    .map_err(err("GetValue"))?;
+                let inner = &*back.Anonymous.Anonymous;
+                let read = if inner.vt == VT_BLOB
+                    && inner.Anonymous.blob.cbSize as usize >= size_of::<WAVEFORMATEX>()
+                {
+                    let f = &*(inner.Anonymous.blob.pBlobData as *const WAVEFORMATEX);
+                    format!(
+                        "{} channels, {} Hz, {} bits",
+                        std::ptr::addr_of!(f.nChannels).read_unaligned(),
+                        std::ptr::addr_of!(f.nSamplesPerSec).read_unaligned(),
+                        std::ptr::addr_of!(f.wBitsPerSample).read_unaligned()
+                    )
+                } else {
+                    format!("type {}", inner.vt.0)
+                };
+                let direction = if flow == eRender { "render" } else { "capture" };
+                println!("device format set     {direction} {n}: now {read}");
+                done += 1;
+            }
+        }
+        if done == 0 {
+            return Err(format!("no active endpoint named like \"{name}\""));
+        }
+        Ok(0)
+    }
+
     /// Activates the first active endpoint of `flow` whose friendly name
     /// contains `name`, initialised in shared mode at its mix format.
     unsafe fn open(
@@ -337,31 +444,13 @@ mod wasapi {
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None).map_err(err("Activate"))?;
         let exclusive = EXCLUSIVE.load(Ordering::Relaxed);
         if exclusive > 0 {
-            let channels = exclusive as u16;
-            let block = channels * 4;
-            let ext = WAVEFORMATEXTENSIBLE {
-                Format: WAVEFORMATEX {
-                    wFormatTag: WAVE_FORMAT_EXTENSIBLE,
-                    nChannels: channels,
-                    nSamplesPerSec: 48_000,
-                    nAvgBytesPerSec: 48_000 * u32::from(block),
-                    nBlockAlign: block,
-                    wBitsPerSample: 32,
-                    cbSize: 22,
-                },
-                Samples: WAVEFORMATEXTENSIBLE_0 {
-                    wValidBitsPerSample: 32,
-                },
-                dwChannelMask: 0,
-                // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT (ksmedia.h).
-                SubFormat: GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71),
-            };
+            let ext = float_format(exclusive as u16);
             let pointer = &ext as *const WAVEFORMATEXTENSIBLE as *const WAVEFORMATEX;
             let format = format_of(pointer)?;
             if let Err(e) = client.Initialize(
                 AUDCLNT_SHAREMODE_EXCLUSIVE,
                 0,
-                EXCLUSIVE_BUFFER_100NS,
+                EXCLUSIVE_BUFFER_100NS.load(Ordering::Relaxed) as i64,
                 0,
                 pointer,
                 None,
@@ -452,10 +541,17 @@ mod wasapi {
 
     pub fn run(args: &Args) -> Result<i32, String> {
         EXCLUSIVE.store(usize::from(args.exclusive.unwrap_or(0)), Ordering::Relaxed);
+        EXCLUSIVE_BUFFER_100NS.store(
+            u64::from(args.exclusive_buffer_ms) * 10_000,
+            Ordering::Relaxed,
+        );
         unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED)
                 .ok()
                 .map_err(err("CoInitializeEx"))?;
+            if let Some(channels) = args.set_device_format {
+                return set_device_format(&args.device, channels);
+            }
             let Some((client, format)) = open(eCapture, &args.device, args.list)? else {
                 return Ok(0);
             };

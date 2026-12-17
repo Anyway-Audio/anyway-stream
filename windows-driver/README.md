@@ -483,8 +483,10 @@ builds it inside the EWDK with the C runtime linked statically):
 `paradiso-wincapture --exclusive N` opens both endpoints in exclusive mode
 at float32, N channels, no channel mask, instead of shared mode: the way to
 reach channel counts the shared-mode engine has not taken up (see
-"Unverified", item 11). `rate` also logs `IAudioClock::GetPosition` beside
-the packet positions.
+"Unverified", item 11). `--exclusive-buffer-ms` sets the buffer it asks
+for (default 100). `rate` also logs `IAudioClock::GetPosition` beside
+the packet positions. `--set-device-format N` (elevated) writes N-channel
+float32 as both endpoints' shared-mode device format and exits.
 
 The stage 2 gate (design note, "Gate 2") with these tools. Run in the
 Hyper-V VM with Driver Verifier and HVCI on; the figures are kept outside
@@ -712,21 +714,34 @@ below with what gate 1 did not show.
     the service key is readable with `WdfDriverOpenParametersRegistryKey`
     before the device has an interface. (e) Above 8 channels the channel
     mask is 0. After a channel change the endpoints keep the device format
-    the audio engine stored for them (2-channel float), so shared mode
-    refuses to open them (`AUDCLNT_E_UNSUPPORTED_FORMAT`) until that format
-    is changed; re-creating the endpoint devices did not change it. In
-    exclusive mode a 64-channel capture stream opens and runs, but a
-    64-channel render stream does not (`Initialize` returns
-    `AUDCLNT_E_UNSUPPORTED_FORMAT` although `IsFormatSupported` accepts the
-    format); not explained yet. (f) WPR DPC events (kernel `DPC` keyword)
-    did not show the stream timer's callback as a routine of its own, so
-    the tick's duration comes from the driver's own QPC measure
-    (QUERY's longest tick), which in a VM includes any preemption of the
-    virtual processor. (g) Owners must not take `ERROR_IO_PENDING` from
-    ATTACH as proof the region is ready: during a device restart it came
-    back while the region was still blank (whether the request was then
-    kept or refused is not known); `paradiso-card-win` waits for the
-    region's mark or the request's end.
+    the audio engine stored for them (`PKEY_AudioEngine_DeviceFormat`,
+    2-channel float), so shared mode refuses to open them
+    (`AUDCLNT_E_UNSUPPORTED_FORMAT`). Learn says the user picks that
+    format in Mmsys.cpl ("Device Formats"), the INF can set a default
+    (`PKEY_AudioEngine_OEMFormat`, a fixed value, so no help when the count
+    is a runtime setting), and an administrator may write the endpoint's
+    property store (`IMMDevice::OpenPropertyStore`, `STGM_READWRITE`).
+    `paradiso-wincapture --set-device-format N` does the last. Observed in
+    the VM (fix round 1): after a channel change, exclusive mode failed on
+    both endpoints (`Initialize` 0x80070032) until the VM was rebooted;
+    neither `pnputil /restart-device`, restarting the audio services nor
+    re-creating the endpoint devices was enough. With the device format
+    written as 64-channel float and a reboot, 64-channel exclusive render
+    and capture both open and a 64-channel exclusive round trip is
+    sample-exact (so the stage 2 render failure is not seen any more; which
+    of the two steps cured it was not separated). Shared mode at 64
+    channels then reports a 64-channel mix format, but `Initialize` fails
+    with `E_INVALIDARG` (0x80070057); not explained. (f) WPR DPC events (kernel `DPC` keyword)
+    did not show the stream timer's callback as a routine of its own (stage 2); since
+    fix round 1 the callback only signals the copy thread, and QUERY
+    reports the callback's and the copy thread's longest times separately,
+    each the driver's own QPC measure (in a VM these include any preemption
+    of the virtual processor). (g) Owners must not take `ERROR_IO_PENDING`
+    from ATTACH as proof of success: the framework can return it for a
+    request the driver then refuses. Since fix round 1 the driver stores
+    the region's mark only once it has kept the request, and `ioctl.h`
+    gives the full rule (the mark, then a QUERY naming the attach), which
+    `paradiso-card-win` follows.
 
 ## References
 
