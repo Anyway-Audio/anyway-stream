@@ -233,9 +233,8 @@ impl Playout {
     /// `stream_rate` is the rate of the source being read and `device_rate`
     /// the rate of the output being produced.
     pub fn new(channels: usize, stream_rate: u32, device_rate: u32) -> Self {
-        let cutoff = (device_rate as f64 / stream_rate as f64).min(1.0);
         Playout {
-            kernel: SincKernel::new(cutoff),
+            kernel: SincKernel::for_rates(stream_rate, device_rate),
             channels,
             stream_rate: stream_rate as f64,
             device_rate: device_rate as f64,

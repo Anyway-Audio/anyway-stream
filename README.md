@@ -120,6 +120,25 @@ Since 0.1.0-beta.2 (unreleased; see [CHANGELOG.md](CHANGELOG.md)):
   numbers made silence, and the status line counts both
   (`N samples clamped, M non-finite`). `--card-headroom` lets a float
   card have samples beyond full scale; an integer card is always clamped.
+- Fixed, sound: at a 44.1 kHz output (a card, or a 44.1 kHz stream sent
+  from an input) a tone near 20 kHz, read at a drifting position, left an
+  image as loud as -57 dBFS (-98 at 19.5 kHz, -73 at 19.75 kHz). The
+  resampler now uses 96 taps there: the worst is -121 dBFS and the
+  response is flat (0.0000 dB) to 20 kHz. 48 and 96 kHz outputs play
+  exactly what they did (64 taps, the same arithmetic). The cost: the
+  resampler reads 16 frames further ahead at every rate, so the delay to a
+  card and the capture delay needed grow by 0.36 ms at 44.1 kHz, 0.33 ms
+  at 48 kHz and 0.17 ms at 96 kHz (at a fixed `--capture-delay-ms`, the
+  capture margin shrinks by as much); and a 44.1 kHz output takes 1.5
+  times the resampler's arithmetic. A 44.1 kHz source played at 48 kHz
+  keeps 64 taps: -0.0136 dB at 20 kHz, and the image of a 20 kHz tone
+  lands at 23.9 kHz, above the audible band, at -57.1 dBFS.
+- Breaking, `paradiso` (and so `paradiso-audio` callers that size
+  buffers by it): `resample::TAPS`, the resampler's reach and the number of
+  frames `SincKernel::interpolate` must be given, is 96, not 64; the frame
+  read from is `TAPS / 2 - 1`, now 47. `SincKernel::for_rates` picks the
+  kernel for a pair of rates; `SincKernel::new` is still the 64-tap one;
+  `resample::SHORT_TAPS` (64) is new.
 
 What changed in 0.1.0-beta.2 (`paradiso-proto` is released with it, as
 0.1.0-beta.2, additions only; `paradiso-dns` is unchanged at 0.1.0-beta.1;
@@ -1052,8 +1071,12 @@ against a simulated master, the receiver under loss and reordering, a
 send → discover → receive loop on one machine, playing a received stream
 on a real sound card, and a PTP-timed stream between two processes with
 one serving as grandmaster. Sound card clocks are matched to the network
-by reading at a steered fractional rate through a 64-tap windowed sinc
-(error below -110 dB to 21 kHz), so no sample is ever skipped or repeated.
+by reading at a steered fractional rate through a windowed sinc (96 taps
+for a 44.1 kHz output, 64 for the others; flat within 0.01 dB to 20 kHz,
+and what is left of a tone up to 20 kHz read at a drifting position below
+-120 dBFS at 44.1 and 48 kHz), so no sample is ever skipped or repeated.
+It reads 48 frames ahead of the play position (1.09 ms at 44.1 kHz,
+1.00 ms at 48 kHz), which the delay to the card includes.
 The sound card's callback takes no lock: it shares the audio and the clock
 with the network threads through atomics, so it never waits on them.
 Sound cards with 16-, 24- or 32-bit integer samples work as well as float

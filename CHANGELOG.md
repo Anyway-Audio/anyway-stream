@@ -19,6 +19,15 @@ Batch 1 of the encodings work (L20 and 32-bit float): see
 `Silence::Rate` gains `card`, the rate the card runs at, and the
 test-support constructor `Silence::rate` takes it.
 
+**Breaking**, `paradiso` (beta, not frozen until the 1.0 release
+candidate), and through it `paradiso-audio`'s callers:
+`resample::TAPS` changed value, from 64 to 96. It is the resampler's
+reach and `SincKernel::interpolate`'s slice contract: the caller passes
+`TAPS` interleaved frames (fewer now panic, whatever the kernel), read
+from frame `TAPS / 2 - 1`, now 47 (was 31). Code that sizes a buffer or a
+margin by `TAPS` follows by recompiling; code that wrote 64, 32 or 31 for
+it does not. See "Fixed: the 44.1 kHz top octave" below.
+
 ### Fixed: safety, what reaches a sound card
 
 - **On a 24-bit integer sound card, any sample outside -1.0 to just under
@@ -56,6 +65,37 @@ test-support constructor `Silence::rate` takes it.
 - The status line says `N samples clamped, M non-finite` (since the card
   opened) when either is not nought: on `receive` in the card's part, and
   on `paradiso card` in the card's part.
+
+### Fixed: the 44.1 kHz top octave
+
+- **At a 44.1 kHz output, a tone near 20 kHz left an image up to
+  -57 dBFS.** The resampler's 64-tap kernel reaches 20 kHz at 0.907 of
+  Nyquist there, too close to its transition band: a tone 1 dB below full
+  scale, read at a position drifting by +100 or -1,000 ppm, left -98 dBFS
+  at 19.5 kHz, -73 at 19.75 kHz and -57 at 20 kHz, and its level was
+  -0.0136 dB at 20 kHz. Outputs at 44.1 kHz are a card (`receive --play`,
+  `--device`) at 44.1 kHz, and a 44.1 kHz stream sent from an input
+  (`send --input`). The kernel for a 44.1 kHz output now has 96 taps:
+  measured the same way, flat (0.0000 dB) from 997 Hz to 20 kHz, and the
+  worst left over -121.3 dBFS (at 19.5 kHz). The 48 and 96 kHz kernels
+  keep their 64 taps and compute exactly what they did, bit for bit
+  (tested against a frozen copy, and by the pinned playout hashes); a
+  44.1 kHz output does 1.5 times the resampler's arithmetic.
+- A 44.1 kHz source played at 48 kHz (a 44.1 kHz stream on a 48 kHz card,
+  or a 44.1 kHz input sent as a 48 kHz stream) keeps the 64-tap kernel, as
+  every 48 kHz output does. Measured the same way: flat to 19.5 kHz
+  (-0.0001 dB), -0.0136 dB at 20 kHz, and the image of a 20 kHz tone at
+  23.9 kHz, -57.1 dBFS, above the audible band; with that image left out,
+  the worst left over is -130.2 dBFS.
+- The resampler's reach, `resample::TAPS`, is 96 frames at every rate (the
+  64-tap kernels sit in its middle 64), so it reads 48 frames ahead of the
+  play position, not 32. What adds that look-ahead grows: the delay to a
+  card when playing (`--link-offset-ms`'s default), and what a capture
+  delay must cover, by 0.36 ms at 44.1 kHz, 0.33 ms at 48 kHz and 0.17 ms
+  at 96 kHz. `SincKernel::for_rates` is new and picks the kernel for a
+  source and an output rate; `SincKernel::taps` says how many are not
+  zero; `resample::SHORT_TAPS` (64) is new, the non-zero taps of every
+  kernel but the 44.1 kHz output's.
 
 ### Fixed: the PTP domain a received stream names
 
