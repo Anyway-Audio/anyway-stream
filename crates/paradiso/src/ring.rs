@@ -357,7 +357,8 @@ impl RingReader {
     /// `out.len()` a multiple of the channel count). Frames that have not
     /// been written, or that the ring no longer holds, come out as silence.
     pub fn read(&mut self, position: u32, out: &mut [f32]) {
-        self.read_into(position, out, None);
+        let frames = out.len() / self.shared.channels;
+        self.read_into(position, frames, out, None);
     }
 
     /// [`RingReader::read`], also saying in `marks` what each frame was
@@ -368,13 +369,27 @@ impl RingReader {
     /// frame being written at the very moment it is read may be marked as
     /// it was just before or just after.
     pub fn read_marked(&mut self, position: u32, out: &mut [f32], marks: &mut [FrameState]) {
-        self.read_into(position, out, Some(marks));
+        let frames = out.len() / self.shared.channels;
+        self.read_into(position, frames, out, Some(marks));
     }
 
-    fn read_into(&mut self, position: u32, out: &mut [f32], mut marks: Option<&mut [FrameState]>) {
+    /// [`RingReader::read_marked`] without the audio: only what each frame
+    /// is, one entry of `marks` each. Counts underruns as a read does.
+    pub fn marks(&mut self, position: u32, marks: &mut [FrameState]) {
+        let frames = marks.len();
+        self.read_into(position, frames, &mut [], Some(marks));
+    }
+
+    /// Reads `frames` frames into `out`, or none if `out` is empty.
+    fn read_into(
+        &mut self,
+        position: u32,
+        frames: usize,
+        out: &mut [f32],
+        mut marks: Option<&mut [FrameState]>,
+    ) {
         let shared = &*self.shared;
         let channels = shared.channels;
-        let frames = out.len() / channels;
         let mut mark = |index: usize, state: FrameState| {
             if let Some(slot) = marks.as_deref_mut().and_then(|m| m.get_mut(index)) {
                 *slot = state;
@@ -389,7 +404,12 @@ impl RingReader {
             return;
         };
         let head = head_number as u32;
-        for (index, frame) in out.chunks_exact_mut(channels).enumerate() {
+        let audio = !out.is_empty();
+        for index in 0..frames {
+            let frame = match audio {
+                true => &mut out[index * channels..(index + 1) * channels],
+                false => &mut [][..],
+            };
             let at = position.wrapping_add(index as u32);
             let age = head.wrapping_sub(at) as i32;
             if age > 0 && age as usize <= shared.capacity() {
@@ -399,7 +419,7 @@ impl RingReader {
                 // jump skipped, or older) is silence, whatever it holds.
                 let written =
                     shared.written[frame_slot].load(ORDER) == head_number - age as u64 + 1;
-                if written {
+                if written && audio {
                     for (sample, cell) in
                         frame.iter_mut().zip(&shared.samples[slot..slot + channels])
                     {
@@ -433,7 +453,9 @@ impl RingReader {
         let stale = floor.wrapping_sub(position) as i32;
         if stale > 0 {
             let stale = (stale as usize).min(frames);
-            out[..stale * channels].fill(0.0);
+            if audio {
+                out[..stale * channels].fill(0.0);
+            }
             for index in 0..stale {
                 mark(index, FrameState::NotHeld);
             }
@@ -580,6 +602,10 @@ impl FrameSource for RingReader {
 
     fn arrived_late_frames(&mut self) -> u64 {
         RingReader::arrived_late_frames(self)
+    }
+
+    fn read_marks(&mut self, position: u32, marks: &mut [FrameState]) {
+        self.marks(position, marks);
     }
 
     fn newest(&mut self) -> Option<u32> {
@@ -844,6 +870,11 @@ mod tests {
         reader.read(96, &mut plain);
         assert_eq!(marked, plain);
         assert_eq!(reader.underrun_frames(), 12);
+        // Marks alone: the same, and the same underruns.
+        let mut alone = [Audio; 32];
+        reader.marks(96, &mut alone);
+        assert_eq!(alone, marks);
+        assert_eq!(reader.underrun_frames(), 16);
         // Beyond what the ring holds.
         writer.put(300, &block(300, 8));
         let mut marks = [Audio; 8];

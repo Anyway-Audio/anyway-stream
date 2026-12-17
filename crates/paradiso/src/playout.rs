@@ -76,6 +76,15 @@ pub trait FrameSource {
         0
     }
 
+    /// [`FrameSource::read_frames_marked`] without the audio. A playout
+    /// asks it only of a source that says [`FrameSource::newest`], for
+    /// frames it has read before. By default every frame is audio, as
+    /// `read_frames_marked` says by default: a source that marks frames
+    /// otherwise, and says `newest`, must give this too.
+    fn read_marks(&mut self, _position: u32, marks: &mut [FrameState]) {
+        marks.fill(FrameState::Audio);
+    }
+
     /// One past the newest frame the source holds, if it can tell. Saying
     /// it promises that a frame before it which
     /// [`FrameSource::read_frames_marked`] marks as audio keeps that audio,
@@ -280,8 +289,6 @@ pub struct Playout {
     /// counts of frames that are not.
     unfinal: Vec<u32>,
     unfinal_too: Vec<u32>,
-    /// Audio of played frames read again only for their marks.
-    spare: Vec<f32>,
     /// Halved frames taken from the cache rather than halved again.
     #[cfg(test)]
     cache_hits: u64,
@@ -379,8 +386,7 @@ impl Playout {
             });
         }
         let fade_frames = stream_rate as usize / 1000;
-        let stages_empty = stages.is_empty();
-        let counts = match stages_empty {
+        let counts = match stages.is_empty() {
             true => 0,
             false => needed + 2 * fade_frames + 1,
         };
@@ -396,12 +402,6 @@ impl Playout {
             cache_restarts: 0,
             unfinal: Vec::with_capacity(counts),
             unfinal_too: Vec::with_capacity(counts),
-            spare: match stages_empty {
-                true => Vec::new(),
-                false => Vec::with_capacity(
-                    ((max_block as f64 * step * factor as f64).ceil() as usize + 2) * channels,
-                ),
-            },
             #[cfg(test)]
             cache_hits: 0,
             channels,
@@ -700,11 +700,8 @@ impl Playout {
         };
         let played = ahead_of_first..(ahead_of_first + end.floor() as usize + 1).min(skip);
         if !played.is_empty() {
-            self.spare.resize(played.len() * channels, 0.0);
-            let audio = &mut self.spare[..];
-            source.read_frames_marked(
+            source.read_marks(
                 first.wrapping_add(played.start as u32),
-                audio,
                 &mut self.marks[played],
             );
         }
@@ -2523,6 +2520,12 @@ mod cache {
         fn lost_frames(&mut self, position: u32, lost: &mut [bool]) {
             for (index, lost) in lost.iter_mut().enumerate() {
                 *lost = self.state(position.wrapping_add(index as u32)) == FrameState::Lost;
+            }
+        }
+
+        fn read_marks(&mut self, position: u32, marks: &mut [FrameState]) {
+            for (index, mark) in marks.iter_mut().enumerate() {
+                *mark = self.state(position.wrapping_add(index as u32));
             }
         }
 
