@@ -15,9 +15,24 @@
 //!
 //! The `paradiso` command's PipeWire cards (`receive --card`, `send
 //! --card`) use the same code.
+//!
+//! With the feature, on Linux, it also has the Linux bridge host:
+//! [`PwCard`] (a [`CardHost`](crate::CardHost)) and its real-time side
+//! [`PwIo`], a sound card that exists only in PipeWire, timed by the
+//! bridge.
 
+#[cfg(all(target_os = "linux", feature = "pipewire"))]
+mod card;
+// The host's pure parts: built and tested everywhere, used by the host.
+#[cfg_attr(not(all(target_os = "linux", feature = "pipewire")), allow(dead_code))]
+mod pacing;
 mod probe;
 mod survey;
+#[cfg_attr(not(all(target_os = "linux", feature = "pipewire")), allow(dead_code))]
+mod watch;
+
+#[cfg(all(target_os = "linux", feature = "pipewire"))]
+pub use card::{PwCard, PwCardConfig, PwIo, MATCH_DISCONNECTS};
 
 pub use probe::{
     MatchProbe, NotDriving, ProbeEvent, MATCH_PROBE_NS, NOT_DRIVING_RUN, START_DEADLINE_NS,
