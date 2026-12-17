@@ -96,7 +96,9 @@ impl ReadCursor {
 pub enum Why {
     /// It was asked for, whatever clock the stream names.
     Asked,
-    /// The stream names no PTP clock.
+    /// The stream names no PTP clock the PTP service given follows: none
+    /// at all, or PTP in another domain than the service's
+    /// ([`PtpService::domain`]).
     NoPtpNamed,
     /// The PTP service had no lock when the stream was started.
     NoLock,
@@ -921,10 +923,21 @@ impl ReceiveSession {
         // The stream's timestamps mean something only against the clock it
         // names. Where that clock cannot be had, or cannot be trusted (over
         // Wi-Fi, say), the stream is timed from its own packets instead.
-        let names_ptp = matches!(
-            stream.ref_clock,
-            RefClock::Ptp { .. } | RefClock::PtpTraceable
-        );
+        let names_ptp = match stream.ref_clock {
+            // PTP in another domain than the service's is another clock
+            // (AES67 clause 8.2). The grandmaster it names is not compared:
+            // within a domain the service follows whichever master the
+            // network elects, and 8.2 lets a receiver take the stream.
+            RefClock::Ptp { domain, .. } => ptp.as_ref().is_none_or(|ptp| ptp.domain() == domain),
+            // Accepted whatever the grandmaster followed announces. 8.2
+            // connects on traceability only when both ends are traceable,
+            // but checking it here would silence streams that play right
+            // today: on a one-grandmaster LAN during a GNSS loss before
+            // senders re-announce, and from senders whose `traceable` line
+            // is stale. It waits for detection of a synchronisation failure.
+            RefClock::PtpTraceable => true,
+            _ => false,
+        };
         let ptp = ptp.filter(|_| names_ptp && !options.stream_clock);
         let locked = ptp.as_ref().is_some_and(|ptp| ptp.clock().is_some());
         let jitter_ns = ptp
@@ -1771,6 +1784,49 @@ mod tests {
         assert_eq!(why(false, false, false, 0.0), Some(Why::NoPtpNamed));
         // Asked for, it wins over a good lock.
         assert_eq!(why(true, true, true, 60_000.0), Some(Why::Asked));
+    }
+
+    /// The library's own decision at the start, on loopback, with a PTP
+    /// service in domain 0 that never locks: a stream naming its domain
+    /// (or traceable time, not yet checked) waits as with no lock; one
+    /// naming another domain is timed from its packets. Without a service
+    /// any PTP named is one there is no lock on, as before.
+    #[test]
+    fn a_stream_naming_another_ptp_domain_is_timed_from_its_packets() {
+        let ptp_in = |domain| RefClock::Ptp {
+            grandmaster: crate::proto::ptp::ClockIdentity([0xaa, 0, 0, 0xff, 0xfe, 0, 0, 1]),
+            domain,
+        };
+        let service = || Some(Arc::new(PtpService::unstarted(0)));
+        let cases = [
+            (ptp_in(0), service(), Why::NoLock),
+            (ptp_in(3), service(), Why::NoPtpNamed),
+            (RefClock::PtpTraceable, service(), Why::NoLock),
+            (ptp_in(3), None, Why::NoLock),
+            (RefClock::Local, service(), Why::NoPtpNamed),
+        ];
+        for (n, (ref_clock, ptp, why)) in cases.into_iter().enumerate() {
+            let mut stream = wide_stream(2);
+            stream.destination = Ipv4Addr::new(239, 69, 250, 40 + n as u8);
+            stream.ref_clock = ref_clock.clone();
+            let session = match ReceiveSession::start(
+                Ipv4Addr::LOCALHOST,
+                &stream,
+                ptp,
+                ReceiveOptions::default(),
+            ) {
+                Ok(session) => session,
+                Err(error) => {
+                    eprintln!("no multicast here ({error}): skipped");
+                    return;
+                }
+            };
+            assert_eq!(
+                *session.timing(),
+                Timing::Stream { why },
+                "a stream naming {ref_clock:?}"
+            );
+        }
     }
 
     /// A stream that names more channels than any receiver here is built for.

@@ -54,6 +54,24 @@ test-support constructor `Silence::rate` takes it.
   opened) when either is not nought: on `receive` in the card's part, and
   on `paradiso card` in the card's part.
 
+### Fixed: the PTP domain a received stream names
+
+- **The library timed a stream naming PTP in another domain by its PTP
+  service all the same.** `ReceiveSession::start` and the constructors
+  like it never compared the domain in the stream's `ts-refclk` with the
+  service's (`PtpService::domain`): a caller that passed a service in
+  domain 0 played a domain-127 stream by domain 0's clock, the wrong one
+  (AES67 clause 8.2). Now such a stream is timed from its own packets,
+  `Why::NoPtpNamed`, as one that names no PTP clock. `paradiso receive`
+  and the card bridge already matched the domain (the command starts PTP
+  in the stream's domain; the bridge silences it, `Silence::OtherDomain`),
+  and are unchanged. Not changed either: a stream naming another
+  grandmaster in the same domain is timed by the one followed (8.2 allows
+  it), and a stream naming only traceable time (`ptp=…:traceable`) is still
+  accepted whatever the grandmaster followed announces; checking that
+  waits for detection of a synchronisation failure, since on its own it
+  would silence streams that play correctly during a GNSS loss.
+
 ### Changes
 
 - `paradiso send --input` and `--card` take `--rate` and `--packet-time`

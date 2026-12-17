@@ -989,7 +989,10 @@ needs: `paradiso receive "name" --stream-clock` times the stream from its
 own packets, following the earliest arrivals, and plays or records it at
 a delay that is steady but not tied to the network's clock. It will not
 play in step with other devices, and does not try to. The same clock is
-used on its own account when a stream names no PTP clock, when no lock
+used on its own account when a stream names no PTP clock, or PTP in
+another domain than the PTP service given to the library
+(`PtpService::domain`; `receive` starts PTP in the stream's own domain,
+and the card bridge silences a stream in another), when no lock
 comes, when the lock is too noisy to trust, or when the stream's
 description says its media clock is the sender's own (`a=mediaclk:sender`,
 ST 2110-10 clause 8.3: the sender's clock is not locked to the reference
