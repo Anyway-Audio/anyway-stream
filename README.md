@@ -958,7 +958,14 @@ Limits, plainly:
   been tried.
 - The description is read again (SAP) on the first leg's interface only.
 - Two legs at the same group and port must name sources that tell them
-  apart; the same group from the same source on two networks is refused.
+  apart (each leg's are read from its own media section, as RFC 7104
+  section 4.1 writes them); the same group from the same source on two
+  networks is refused.
+- Two unicast legs on one port must each be sent to one of this machine's
+  addresses: each leg's socket is bound to its own. On Windows a leg does
+  not check the address each packet was sent to (the system does not say
+  it there); whether Windows hands one group's packets to a socket that
+  joined another on the same port is not yet checked.
 
 ## On a fresh Linux machine
 

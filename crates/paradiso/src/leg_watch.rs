@@ -30,6 +30,12 @@ const BACK_IN_TIME: f64 = 0.8;
 /// the smoothed lag has reached the path's by then.
 const LATE_FOR_NS: i64 = 200_000_000;
 
+/// How long after the first leg is heard another may take to be heard
+/// before it is said never to have been (1 s): behind a switch that
+/// snoops IGMP, a join on the second network commonly takes longer than
+/// the leg-silent time.
+const START_GRACE_NS: i64 = 1_000_000_000;
+
 /// What a leg was last seen as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Seen {
@@ -58,6 +64,8 @@ struct Leg {
     /// Copies with other bytes when last said, and when.
     payload_said: u64,
     payload_said_at: Option<i64>,
+    /// Since when it has been seen heard, while it is.
+    heard_since: Option<i64>,
 }
 
 impl Leg {
@@ -69,6 +77,7 @@ impl Leg {
         held: [0; 3],
         payload_said: 0,
         payload_said_at: None,
+        heard_since: None,
     };
 }
 
@@ -131,7 +140,7 @@ impl LegWatch {
         }
         let started_long_ago = self
             .started
-            .is_some_and(|at| now_ns.saturating_sub(at) > grace);
+            .is_some_and(|at| now_ns.saturating_sub(at) > grace.max(START_GRACE_NS));
         for leg in 0..self.count {
             let seen = match states[leg] {
                 LegState::Absent if started_long_ago => Seen::NeverHeard,
@@ -153,6 +162,14 @@ impl LegWatch {
                         .last_heard(other)
                         .is_some_and(|at| at.saturating_sub(mine) > grace)
             });
+            // Another leg has been heard again for the leg-silent time
+            // (a pause of the sender is over, and this leg is not back).
+            let resumed_without = (0..self.count).any(|other| {
+                other != leg
+                    && self.legs[other]
+                        .heard_since
+                        .is_some_and(|at| now_ns.saturating_sub(at) > grace)
+            });
             let counts = merger.leg_counts(leg);
             let l = &mut self.legs[leg];
             // Silent while another leg is heard but has not yet outlasted
@@ -160,7 +177,16 @@ impl LegWatch {
             // or a path failing. Judged at a later look.
             let undecided =
                 seen == Seen::Silent && l.seen != Seen::Silent && another_heard && !outlasted;
-            if seen != l.seen && !undecided {
+            // Fallen silent with every other leg (the sender stopped), then
+            // left behind when the stream came back on another: its silence
+            // is a path's after all.
+            // (Not a leg whose interface went: its own events said that.)
+            let left_behind = seen == Seen::Silent
+                && l.silent_said.is_none()
+                && outlasted
+                && resumed_without
+                && !merger.noted_away(leg);
+            if (seen != l.seen || left_behind) && !undecided {
                 if let Some(since) = l.silent_said.take() {
                     say(ReceiveEvent::LegBack {
                         leg,
@@ -185,6 +211,11 @@ impl LegWatch {
                 }
                 l.seen = seen;
             }
+            if l.seen != Seen::Heard {
+                l.heard_since = None;
+            } else if l.heard_since.is_none() {
+                l.heard_since = Some(now_ns);
+            }
             l.held = [
                 counts.ssrc_differs,
                 counts.timestamp_differs,
@@ -205,8 +236,11 @@ impl LegWatch {
                 }
             } else if l.too_late
                 && seen == Seen::Heard
+                && another_heard
                 && counts.lag_ns < self.bound_ns * BACK_IN_TIME
             {
+                // In time again behind another leg. (Alone, a leg is the
+                // stream and lags nothing: that is no news of its path.)
                 l.too_late = false;
             }
             if counts.payload_differs > l.payload_said
@@ -231,9 +265,12 @@ impl LegWatch {
             return;
         }
         self.settled = false;
+        // Heard but held back for another stream, not yet found to
+        // disagree, a leg repairs nothing: it does not protect.
         let good = self.legs[..self.count]
             .iter()
-            .filter(|l| l.seen == Seen::Heard && !l.too_late)
+            .enumerate()
+            .filter(|(leg, l)| l.seen == Seen::Heard && !l.too_late && !merger.held_back(*leg))
             .count();
         self.protected = good >= 2;
         if self.protected {
@@ -248,7 +285,9 @@ impl LegWatch {
                 .find_map(|(leg, l)| {
                     let reason = match l.seen {
                         Seen::NeverHeard => ProtectionLoss::NeverHeard,
-                        Seen::Silent => ProtectionLoss::Silent,
+                        // Said once its silence is (see `left_behind`).
+                        Seen::Silent if l.silent_said.is_some() => ProtectionLoss::Silent,
+                        Seen::Silent => return None,
                         Seen::Disagrees => ProtectionLoss::Disagrees,
                         Seen::Heard if l.too_late => ProtectionLoss::TooLate,
                         Seen::Heard | Seen::Waiting => return None,
@@ -379,10 +418,18 @@ mod tests {
 
     #[test]
     fn a_leg_never_heard_then_starting() {
+        // Heard within the start's grace: nothing said.
         let (events, _, _) = run(
             1_000,
             [0, 0],
-            |leg, i| leg == 0 || i >= 500,
+            |leg, i| leg == 0 || i >= 800,
+            |_, i| packet(1, i, 0),
+        );
+        assert!(events.is_empty(), "{events:?}");
+        let (events, _, _) = run(
+            3_000,
+            [0, 0],
+            |leg, i| leg == 0 || i >= 2_000,
             |_, i| packet(1, i, 0),
         );
         assert_eq!(
@@ -393,6 +440,28 @@ mod tests {
                     reason: ProtectionLoss::NeverHeard
                 },
                 ReceiveEvent::ProtectionRestored,
+            ]
+        );
+    }
+
+    /// Both legs stop (the sender paused), and the stream comes back on
+    /// one only: the other's silence is said then.
+    #[test]
+    fn a_leg_left_behind_after_a_pause_is_said_silent() {
+        let (events, _, _) = run(
+            3_000,
+            [0, 2],
+            |leg, i| i < 1_000 || (leg == 0 && i >= 1_500),
+            |_, i| packet(1, i, 0),
+        );
+        assert_eq!(
+            events,
+            [
+                ReceiveEvent::LegSilent { leg: 1 },
+                ReceiveEvent::ProtectionLost {
+                    leg: 1,
+                    reason: ProtectionLoss::Silent
+                },
             ]
         );
     }

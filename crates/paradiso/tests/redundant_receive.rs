@@ -4,38 +4,55 @@
 
 //! A stream received on two legs (SMPTE ST 2022-7), on loopback only.
 //!
-//! The sender is scripted here: each packet is made once and sent to two
-//! groups on the loopback interface, with a time to live of 0, so nothing
-//! leaves the machine. Leg A's copy of packet `i` goes at `i` ms, leg B's
-//! a fixed number of milliseconds later; packets dropped on a leg are
-//! simply not sent there. So loss, the delay between the legs and cuts
-//! are exact. The session merges the two into one stream, and the tests
-//! read back what its ring holds, sample by sample, against what was sent.
+//! The sender is scripted here: each packet is made once and sent on two
+//! legs on the loopback interface (two groups with a time to live of 0, or
+//! two of the machine's loopback addresses), so nothing leaves the
+//! machine. Leg A's copy of packet `i` goes at `i` ms, leg B's a fixed
+//! number of milliseconds later; packets dropped on a leg are simply not
+//! sent there. So loss, the delay between the legs, reordering and cuts
+//! are exact.
 //!
-//! Where a leg's interface must go away the legs are on two loopback
-//! addresses (Linux only: the whole of 127.0.0.0/8 is the loopback
-//! interface's there), and the hook `paradiso::link::set_away_for_test`
-//! takes one away. The hook is the whole process's, so the tests here
-//! take turns.
+//! The session merges the two into one stream, and the test plays it as a
+//! player at a fixed offset would: packet `i` is marked played and read
+//! back from the ring [`PLAY_BEHIND_MS`] after leg A's copy was sent, the
+//! network allowance of Class A (`RedundancyOptions::network_allowance_ms`,
+//! 20 ms), and compared sample by sample with what was sent. A copy that
+//! comes later than that is too late for the player, and counted `late` by
+//! the receiver.
+//!
+//! Where a leg's interface must go away, or legs are told apart by their
+//! addresses, a second loopback address is used (Linux only: the whole of
+//! 127.0.0.0/8 is the loopback interface's there), and the hook
+//! `paradiso::link::set_away_for_test` takes one away. The hook is the
+//! whole process's, so the tests here take turns.
 //!
 //! `cargo test -p paradiso --features test-hooks --test redundant_receive`
 
 use std::collections::HashSet;
-use std::net::{Ipv4Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use paradiso::anchor::{LegDisagreement, ProtectionLoss, ReceiveEvent};
+use paradiso::anchor::{LegDisagreement, ProtectionLoss, ReceiveEvent, RestartKind};
+use paradiso::clock::{ClockModel, MediaClock};
 use paradiso::link;
-use paradiso::net;
+use paradiso::media_clock::MediaClockKind;
+use paradiso::net::{self, local_now_ns};
+use paradiso::playout::LinkOffset;
 use paradiso::proto::pcm::Encoding;
-use paradiso::proto::sdp::{RefClock, StreamInfo};
+use paradiso::proto::ptp::ClockIdentity;
+use paradiso::proto::rtp::RtpHeader;
+use paradiso::proto::sap;
+use paradiso::proto::sdp::{RefClock, Sdp, StreamInfo};
 use paradiso::receive_session::{
     Leg, ReceiveClock, ReceiveOptions, ReceiveSession, ReceiverClass, RedundancyOptions,
     StreamDescription,
 };
+use paradiso::redescribe::DescriptionSource;
+use paradiso::ring::RingReader;
 use paradiso::sender::Packetizer;
+use paradiso::stream_clock::SharedStreamClock;
 
 const RATE: u32 = 48_000;
 const FRAMES: u32 = 48;
@@ -43,6 +60,13 @@ const CHANNELS: usize = 2;
 const PT: u8 = 97;
 const PORT: u16 = 5004;
 const SSRC: u32 = 0x2022_0007;
+/// Where the test's player reads, behind leg A's copy: Class A's network
+/// allowance.
+const PLAY_BEHIND_MS: u32 = 20;
+const MS: i64 = 1_000_000;
+
+const LO: Ipv4Addr = Ipv4Addr::LOCALHOST;
+const LO2: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
 
 fn one_at_a_time() -> MutexGuard<'static, ()> {
     static TURN: Mutex<()> = Mutex::new(());
@@ -51,13 +75,13 @@ fn one_at_a_time() -> MutexGuard<'static, ()> {
 
 fn loopback_multicast() -> bool {
     let group = Ipv4Addr::new(239, 69, 252, 250);
-    let Ok(listener) = net::open_receiver(group, 0, Ipv4Addr::LOCALHOST, true) else {
+    let Ok(listener) = net::open_receiver(group, 0, LO, true) else {
         return false;
     };
     let Ok(port) = listener.local_addr().map(|address| address.port()) else {
         return false;
     };
-    let Ok(sender) = net::open_sender(Ipv4Addr::LOCALHOST, 0, 0) else {
+    let Ok(sender) = net::open_sender(LO, 0, 0) else {
         return false;
     };
     let mut buf = [0u8; 16];
@@ -71,14 +95,28 @@ fn loopback_multicast() -> bool {
     false
 }
 
-fn stream(name: &str, group: Ipv4Addr) -> StreamInfo {
+/// Whether the test can run: multicast on loopback, and, if `second`, a
+/// second loopback address (Linux). Said when not.
+fn can_run(second: bool) -> bool {
+    if second && !cfg!(target_os = "linux") {
+        eprintln!("needs a second loopback address (Linux): skipped");
+        return false;
+    }
+    if !loopback_multicast() {
+        eprintln!("no multicast on loopback here: skipped");
+        return false;
+    }
+    true
+}
+
+fn stream_on(name: &str, destination: Ipv4Addr, port: u16) -> StreamInfo {
     StreamInfo {
         name: name.to_string(),
-        origin: Ipv4Addr::LOCALHOST,
+        origin: LO,
         session_id: 1,
         session_version: 1,
-        destination: group,
-        port: PORT,
+        destination,
+        port,
         ttl: 0,
         payload_type: PT,
         encoding: Encoding::L24,
@@ -91,6 +129,10 @@ fn stream(name: &str, group: Ipv4Addr) -> StreamInfo {
     }
 }
 
+fn stream(name: &str, group: Ipv4Addr) -> StreamInfo {
+    stream_on(name, group, PORT)
+}
+
 /// The audio of packet `i`: never zero (a frame never written reads as
 /// zero), and exact in 24 bits.
 fn samples(i: u32) -> Vec<f32> {
@@ -99,18 +141,23 @@ fn samples(i: u32) -> Vec<f32> {
         .collect()
 }
 
-fn packets(n: u32, ssrc: u32) -> Vec<Vec<u8>> {
+/// Packets 0..`n` under `ssrc`, their timestamps `timestamp_offset` on.
+fn packets(n: u32, ssrc: u32, timestamp_offset: u32) -> Vec<Vec<u8>> {
     let mut packetizer = Packetizer::new(PT, Encoding::L24, CHANNELS, ssrc, 1000);
     (0..n)
         .map(|i| {
             let mut out = Vec::new();
-            packetizer.packet(i * FRAMES, &samples(i), &mut out);
+            packetizer.packet(
+                (i * FRAMES).wrapping_add(timestamp_offset),
+                &samples(i),
+                &mut out,
+            );
             out
         })
         .collect()
 }
 
-/// Which copies go out.
+/// Which copies go out, and how the played stream is judged.
 struct Script {
     n: u32,
     /// Leg B's copies go this many milliseconds after leg A's.
@@ -119,6 +166,16 @@ struct Script {
     drop_b: HashSet<u32>,
     /// Leg B's packets carry this SSRC.
     b_ssrc: u32,
+    /// Leg B's timestamps are this many frames from leg A's.
+    b_timestamp_offset: u32,
+    /// Leg B sends nothing before this packet.
+    b_from: u32,
+    /// On leg B, packet `i` goes after `i + 1` for each `i` here.
+    swap_b: HashSet<u32>,
+    /// Whether every packet played must be exactly what was sent, or
+    /// silent where no copy came in time; else only what is played is
+    /// checked, and the gaps returned.
+    exact: bool,
 }
 
 impl Script {
@@ -129,30 +186,48 @@ impl Script {
             drop_a: HashSet::new(),
             drop_b: HashSet::new(),
             b_ssrc: SSRC,
+            b_timestamp_offset: 0,
+            b_from: 0,
+            swap_b: HashSet::new(),
+            exact: true,
         }
+    }
+
+    fn b_sends(&self, i: u32) -> bool {
+        i >= self.b_from && !self.drop_b.contains(&i)
+    }
+
+    /// Whether a copy of packet `i` the receiver can play reaches it by
+    /// the time the player reads it.
+    fn in_time(&self, i: u32) -> bool {
+        let b_at = self.b_behind_ms + u32::from(self.swap_b.contains(&i));
+        let b_plays = self.b_ssrc == SSRC && self.b_timestamp_offset == 0;
+        !self.drop_a.contains(&i) || (b_plays && b_at < PLAY_BEHIND_MS && self.b_sends(i))
     }
 }
 
-/// Two legs, A and B, to two groups.
+/// Two legs, A and B, each sent from its own socket to its own address.
 struct Pair {
     session: ReceiveSession,
-    groups: [Ipv4Addr; 2],
-    socket: UdpSocket,
+    /// Each leg's socket and where it sends.
+    sends: [(UdpSocket, SocketAddrV4); 2],
+    reader: RingReader,
+    /// Packets due in time that were not there when played.
+    stalled: Vec<u32>,
     cursor: u64,
     events: Vec<ReceiveEvent>,
 }
 
 impl Pair {
-    /// Receives on `interfaces`; `None` (said) where this machine cannot.
-    fn start(groups: [Ipv4Addr; 2], interfaces: [Ipv4Addr; 2]) -> Option<Pair> {
-        let a = stream("pair", groups[0]);
-        let b = stream("pair", groups[1]);
+    /// Receives `legs`; `None` (said) where this machine cannot. Leg A is
+    /// sent from `from[0]` to its stream's address, leg B from `from[1]`.
+    fn start(legs: [Leg; 2], from: [Ipv4Addr; 2]) -> Option<Pair> {
         let session = match ReceiveSession::start_redundant(
-            &[Leg::new(interfaces[0], &a), Leg::new(interfaces[1], &b)],
+            &legs,
             ReceiveClock::Ptp(None),
             ReceiveOptions::default(),
             RedundancyOptions::new(ReceiverClass::A),
-            StreamDescription::of(&a),
+            StreamDescription::of(&legs[0].stream),
         ) {
             Ok(session) => session,
             Err(error) => {
@@ -160,66 +235,144 @@ impl Pair {
                 return None;
             }
         };
-        let socket = net::open_sender(Ipv4Addr::LOCALHOST, 0, 0).ok()?;
+        let send = |leg: &Leg, from: Ipv4Addr| {
+            let to = SocketAddrV4::new(leg.stream.destination, leg.stream.port);
+            net::open_sender(from, 0, 0).ok().map(|socket| (socket, to))
+        };
+        let reader = session.reader();
         Some(Pair {
+            sends: [send(&legs[0], from[0])?, send(&legs[1], from[1])?],
             session,
-            groups,
-            socket,
+            reader,
+            stalled: Vec::new(),
             cursor: 0,
             events: Vec::new(),
         })
     }
 
-    /// Sends `script`, paced at a packet a millisecond. `b_on` (read at
-    /// each tick) says whether leg B is sent at all. Checks, as it goes,
-    /// that the ring holds every packet sent 300 ms or more before.
-    fn send(&mut self, script: &Script, b_on: &AtomicBool) {
-        let a = packets(script.n, SSRC);
-        let b = if script.b_ssrc == SSRC {
+    /// Two groups on `interfaces`, sent from 127.0.0.1.
+    fn groups(groups: [Ipv4Addr; 2], interfaces: [Ipv4Addr; 2]) -> Option<Pair> {
+        Pair::start(
+            [
+                Leg::new(interfaces[0], &stream("pair", groups[0])),
+                Leg::new(interfaces[1], &stream("pair", groups[1])),
+            ],
+            [LO, LO],
+        )
+    }
+
+    /// Sends `script`, paced at a packet a millisecond, and plays it: the
+    /// gaps played (packets read as silence).
+    fn send(&mut self, script: &Script) -> Vec<u32> {
+        let a = packets(script.n, SSRC, 0);
+        let b = if (script.b_ssrc, script.b_timestamp_offset) == (SSRC, 0) {
             a.clone()
         } else {
-            packets(script.n, script.b_ssrc)
+            packets(script.n, script.b_ssrc, script.b_timestamp_offset)
         };
         let start = Instant::now();
-        let mut checked = 0;
-        for tick in 0..script.n + script.b_behind_ms {
+        let mut played = 0;
+        let mut gaps = Vec::new();
+        // When each packet's copy on each leg went: the player reads a
+        // packet the allowance after its copy due in time went, so that
+        // this thread running late sending is not taken for the session
+        // running late.
+        let mut sent: Vec<[Option<Instant>; 2]> = vec![[None; 2]; script.n as usize];
+        let end = script.n + script.b_behind_ms.max(PLAY_BEHIND_MS) + 2;
+        for tick in 0..end {
             let due = start + Duration::from_millis(tick as u64);
             while Instant::now() < due {
                 std::thread::sleep(Duration::from_micros(200));
             }
             if tick < script.n && !script.drop_a.contains(&tick) {
-                let _ = self
-                    .socket
-                    .send_to(&a[tick as usize], (self.groups[0], PORT));
+                let (socket, to) = &self.sends[0];
+                let _ = socket.send_to(&a[tick as usize], to);
+                sent[tick as usize][0] = Some(Instant::now());
             }
-            if let Some(i) = tick.checked_sub(script.b_behind_ms) {
-                if i < script.n && !script.drop_b.contains(&i) && b_on.load(Ordering::Relaxed) {
-                    let _ = self.socket.send_to(&b[i as usize], (self.groups[1], PORT));
+            if let Some(slot) = tick.checked_sub(script.b_behind_ms) {
+                // Packet `slot` goes here, or its neighbour where they
+                // are swapped.
+                let i = if script.swap_b.contains(&slot) {
+                    slot + 1
+                } else if slot > 0 && script.swap_b.contains(&(slot - 1)) {
+                    slot - 1
+                } else {
+                    slot
+                };
+                if i < script.n && script.b_sends(i) {
+                    let (socket, to) = &self.sends[1];
+                    let _ = socket.send_to(&b[i as usize], to);
+                    sent[i as usize][1] = Some(Instant::now());
                 }
             }
-            if tick >= checked + 300 && script.b_ssrc == SSRC {
-                self.check_ring(checked, tick - 300, script);
-                checked = tick - 300;
+            while played < script.n && played + PLAY_BEHIND_MS <= tick {
+                // Its copy due in time went at most the allowance (less
+                // the leg's own delay) before this.
+                let allowance = Duration::from_millis(PLAY_BEHIND_MS as u64);
+                let i = played as usize;
+                let b_delay = Duration::from_millis(script.b_behind_ms as u64);
+                let went = match sent[i] {
+                    [Some(a), _] => Some(a + allowance),
+                    [None, Some(b)] if script.in_time(played) => {
+                        Some(b + allowance.saturating_sub(b_delay))
+                    }
+                    _ => None,
+                };
+                if let Some(at) = went {
+                    while Instant::now() < at {
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                }
+                if !self.play(played, script) {
+                    gaps.push(played);
+                }
+                played += 1;
             }
         }
-        std::thread::sleep(Duration::from_millis(300));
-        if script.b_ssrc == SSRC {
-            self.check_ring(checked, script.n, script);
+        // Whatever comes after its play is late, and counted.
+        std::thread::sleep(Duration::from_millis(100));
+        // A copy sent in time and not there when played: on a machine
+        // where the receiving thread has no real-time priority, a moment
+        // it was not run (seen here once in several runs, one packet). It
+        // must have come late, not been lost, and be rare.
+        let counts = self.session.counts();
+        if !self.stalled.is_empty() {
+            println!(
+                "measured: {} packet(s) due but not yet stored when played: {:?}",
+                self.stalled.len(),
+                self.stalled
+            );
         }
+        assert!(self.stalled.len() <= 5, "{:?}", self.stalled);
+        assert!(
+            counts.late >= self.stalled.len() as u64,
+            "due packets missing, not late: {:?} {counts:?}",
+            self.stalled
+        );
+        gaps
     }
 
-    /// Every packet in `from..to` that either leg carried is in the ring,
-    /// sample for sample.
-    fn check_ring(&self, from: u32, to: u32, script: &Script) {
-        let mut reader = self.session.reader();
+    /// Plays packet `i`: marks it played and reads it. Whether it was
+    /// there.
+    fn play(&mut self, i: u32, script: &Script) -> bool {
         let mut out = vec![0.0f32; FRAMES as usize * CHANNELS];
-        for i in from..to {
-            if script.drop_a.contains(&i) && script.drop_b.contains(&i) {
-                continue;
-            }
-            reader.read(i * FRAMES, &mut out);
-            assert_eq!(out, samples(i), "packet {i} is not in the ring as sent");
+        self.reader.mark_played((i + 1) * FRAMES);
+        self.reader.read(i * FRAMES, &mut out);
+        let there = out.iter().any(|s| *s != 0.0);
+        if !there && script.exact && script.in_time(i) {
+            // Due and not there: judged after the run (see `send`).
+            self.stalled.push(i);
+            return true;
         }
+        if there || script.exact {
+            let want = if script.exact && !script.in_time(i) {
+                vec![0.0f32; out.len()]
+            } else {
+                samples(i)
+            };
+            assert_eq!(out, want, "packet {i} as played, {PLAY_BEHIND_MS} ms on");
+        }
+        there
     }
 
     fn take_events(&mut self) -> &[ReceiveEvent] {
@@ -252,6 +405,16 @@ impl Pair {
             .collect()
     }
 
+    fn restarts(&mut self) -> Vec<RestartKind> {
+        self.take_events()
+            .iter()
+            .filter_map(|e| match e {
+                ReceiveEvent::SenderRestarted { kind } => Some(*kind),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Waits up to `seconds` for an event `wanted` picks out.
     fn wait_for(&mut self, seconds: u64, wanted: impl Fn(&ReceiveEvent) -> bool) -> bool {
         let until = Instant::now() + Duration::from_secs(seconds);
@@ -262,6 +425,13 @@ impl Pair {
             std::thread::sleep(Duration::from_millis(20));
         }
         false
+    }
+
+    fn legs(&self) -> [paradiso::receive_session::LegCounts; 2] {
+        [
+            self.session.leg_counts(0).unwrap(),
+            self.session.leg_counts(1).unwrap(),
+        ]
     }
 }
 
@@ -276,27 +446,22 @@ fn every(n: u32, period: u32, at: u32) -> HashSet<u32> {
 #[test]
 fn identical_legs_play_each_packet_once() {
     let _turn = one_at_a_time();
-    if !loopback_multicast() {
-        eprintln!("no multicast on loopback here: skipped");
+    if !can_run(false) {
         return;
     }
-    let lo = Ipv4Addr::LOCALHOST;
-    let Some(mut pair) = Pair::start([group(1), group(2)], [lo, lo]) else {
+    let Some(mut pair) = Pair::groups([group(1), group(2)], [LO, LO]) else {
         return;
     };
     let script = Script::new(1000, 2);
-    pair.send(&script, &AtomicBool::new(true));
+    pair.send(&script);
     let counts = pair.session.counts();
-    let (a, b) = (
-        pair.session.leg_counts(0).unwrap(),
-        pair.session.leg_counts(1).unwrap(),
-    );
+    let [a, b] = pair.legs();
     assert_eq!(counts.packets, 1000, "{counts:?}");
     assert_eq!(
         (
             counts.lost,
             counts.duplicates,
-            counts.late,
+            counts.late - pair.stalled.len() as u64,
             counts.restarts()
         ),
         (0, 0, 0, 0),
@@ -310,15 +475,14 @@ fn identical_legs_play_each_packet_once() {
     assert_eq!(pair.session.leg_count(), 2);
 }
 
+/// Design test 1.
 #[test]
 fn a_loss_on_either_leg_is_filled_from_the_other() {
     let _turn = one_at_a_time();
-    if !loopback_multicast() {
-        eprintln!("no multicast on loopback here: skipped");
+    if !can_run(false) {
         return;
     }
-    let lo = Ipv4Addr::LOCALHOST;
-    let Some(mut pair) = Pair::start([group(3), group(4)], [lo, lo]) else {
+    let Some(mut pair) = Pair::groups([group(3), group(4)], [LO, LO]) else {
         return;
     };
     // 2 % on each leg, never the same packet; leg B 9 ms behind, inside
@@ -328,14 +492,15 @@ fn a_loss_on_either_leg_is_filled_from_the_other() {
     script.drop_a = every(n, 50, 7);
     script.drop_b = every(n, 50, 31);
     let (lost_a, lost_b) = (script.drop_a.len() as u64, script.drop_b.len() as u64);
-    pair.send(&script, &AtomicBool::new(true));
+    assert_eq!(pair.send(&script), [], "no gap played");
     let counts = pair.session.counts();
     assert_eq!(counts.packets, n as u64, "{counts:?}");
-    assert_eq!((counts.lost, counts.late), (0, 0), "{counts:?}");
-    let (a, b) = (
-        pair.session.leg_counts(0).unwrap(),
-        pair.session.leg_counts(1).unwrap(),
+    assert_eq!(
+        (counts.lost, counts.late - pair.stalled.len() as u64),
+        (0, 0),
+        "{counts:?}"
     );
+    let [a, b] = pair.legs();
     assert_eq!((a.lost, b.lost), (lost_a, lost_b));
     // Booked once the stream stopped on both legs.
     assert_eq!((a.only_here, b.only_here), (lost_b, lost_a));
@@ -349,29 +514,60 @@ fn a_loss_on_either_leg_is_filled_from_the_other() {
     assert_eq!(pair.leg_events(), [], "both legs protected throughout");
 }
 
+/// Design test 2: what both legs lost, and only that, is lost.
+#[test]
+fn a_loss_on_both_legs_is_lost_and_only_it() {
+    let _turn = one_at_a_time();
+    if !can_run(false) {
+        return;
+    }
+    let Some(mut pair) = Pair::groups([group(15), group(16)], [LO, LO]) else {
+        return;
+    };
+    let n = 2000;
+    let both = every(n, 100, 77);
+    let mut script = Script::new(n, 5);
+    script.drop_a = every(n, 50, 7).union(&both).copied().collect();
+    script.drop_b = every(n, 50, 31).union(&both).copied().collect();
+    let gaps = pair.send(&script);
+    let mut want: Vec<u32> = both.iter().copied().collect();
+    want.sort();
+    assert_eq!(gaps, want, "silent where both legs lost, nowhere else");
+    let counts = pair.session.counts();
+    assert_eq!(
+        (counts.lost, counts.late - pair.stalled.len() as u64),
+        (both.len() as u64, 0),
+        "{counts:?}"
+    );
+}
+
+/// Design test 3.
 #[test]
 fn a_leg_cut_for_two_seconds_and_back_leaves_no_gap() {
     let _turn = one_at_a_time();
-    if !loopback_multicast() {
-        eprintln!("no multicast on loopback here: skipped");
+    if !can_run(false) {
         return;
     }
-    let lo = Ipv4Addr::LOCALHOST;
-    let Some(mut pair) = Pair::start([group(5), group(6)], [lo, lo]) else {
+    let Some(mut pair) = Pair::groups([group(5), group(6)], [LO, LO]) else {
         return;
     };
     let n = 3500;
     let mut script = Script::new(n, 9);
     script.drop_a = (500..2500).collect();
-    pair.send(&script, &AtomicBool::new(true));
+    assert_eq!(pair.send(&script), [], "no gap played");
     let counts = pair.session.counts();
     assert_eq!(counts.packets, n as u64, "{counts:?}");
     assert_eq!(
-        (counts.lost, counts.late, counts.restarts(), counts.away),
+        (
+            counts.lost,
+            counts.late - pair.stalled.len() as u64,
+            counts.restarts(),
+            counts.away
+        ),
         (0, 0, 0, 0),
         "{counts:?}"
     );
-    let a = pair.session.leg_counts(0).unwrap();
+    let [a, _] = pair.legs();
     // The cut is the leg's silence, not its loss.
     assert_eq!((a.lost, a.away, a.silent), (0, 0, 2000), "{a:?}");
     let events = pair.leg_events();
@@ -388,29 +584,25 @@ fn a_leg_cut_for_two_seconds_and_back_leaves_no_gap() {
         (1_950_000_000..2_200_000_000).contains(&silent_ns),
         "{silent_ns}"
     );
-    assert!(!pair
-        .take_events()
-        .iter()
-        .any(|e| matches!(e, ReceiveEvent::SenderRestarted { .. })));
+    assert_eq!(pair.restarts(), []);
     // Never held.
     assert!(pair.session.anchor().read().playing && !pair.session.anchor().away());
 }
 
+/// Design test 4, first half.
 #[test]
 fn a_leg_later_than_its_class_is_said_and_does_not_protect() {
     let _turn = one_at_a_time();
-    if !loopback_multicast() {
-        eprintln!("no multicast on loopback here: skipped");
+    if !can_run(false) {
         return;
     }
-    let lo = Ipv4Addr::LOCALHOST;
-    let Some(mut pair) = Pair::start([group(7), group(8)], [lo, lo]) else {
+    let Some(mut pair) = Pair::groups([group(7), group(8)], [LO, LO]) else {
         return;
     };
-    // 15 ms: beyond Class A's 10 ms.
+    // 15 ms: beyond Class A's 10 ms, within the player's 20.
     let mut script = Script::new(1000, 15);
     script.drop_a = every(1000, 100, 50);
-    pair.send(&script, &AtomicBool::new(true));
+    assert_eq!(pair.send(&script), []);
     let events = pair.leg_events();
     assert!(
         matches!(
@@ -426,25 +618,142 @@ fn a_leg_later_than_its_class_is_said_and_does_not_protect() {
         "{events:?}"
     );
     assert!(!pair.session.protected());
-    // Still within the ring: its copies still repair.
-    assert_eq!(pair.session.counts().lost, 0);
+    let counts = pair.session.counts();
+    assert_eq!(
+        (counts.lost, counts.late - pair.stalled.len() as u64),
+        (0, 0),
+        "{counts:?}"
+    );
     assert!(pair.session.leg_counts(1).unwrap().beyond_bound > 0);
 }
 
+/// Design test 4, second half: with leg A cut, leg B's copies come later
+/// than the player reads; the silence is counted late, the offset a
+/// player keeps is not raised, and the events say why.
+#[test]
+fn a_cut_with_the_other_leg_too_late_is_late_and_raises_no_offset() {
+    let _turn = one_at_a_time();
+    if !can_run(false) {
+        return;
+    }
+    let Some(mut pair) = Pair::groups([group(17), group(18)], [LO, LO]) else {
+        return;
+    };
+    // 30 ms: beyond Class A, and beyond the 20 ms the player allows.
+    let n = 3000;
+    let mut script = Script::new(n, 30);
+    script.drop_a = (1000..2000).collect();
+    let gaps = pair.send(&script);
+    assert_eq!(gaps, (1000..2000).collect::<Vec<_>>());
+    let counts = pair.session.counts();
+    assert_eq!(
+        (
+            counts.lost,
+            counts.late - pair.stalled.len() as u64,
+            counts.late_frames,
+            counts.restarts()
+        ),
+        (0, 1000, 1000 * FRAMES as u64, 0),
+        "{counts:?}"
+    );
+    // A player's redundant offset, settled: the late audio raises nothing.
+    let allowance = RedundancyOptions::new(ReceiverClass::A).network_allowance_ms();
+    let mut offset = LinkOffset::redundant(RATE, (allowance * 48.0) as u32, RATE);
+    for _ in 0..25 {
+        offset.before_block(480, 480);
+    }
+    assert!(!offset.cover_network(counts.late_frames as u32));
+    assert_eq!(offset.raises(), 0);
+    let events = pair.leg_events();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                ReceiveEvent::LegTooLate { leg: 1, .. },
+                ReceiveEvent::ProtectionLost {
+                    leg: 1,
+                    reason: ProtectionLoss::TooLate
+                },
+                ReceiveEvent::LegSilent { leg: 0 },
+                ReceiveEvent::LegBack { leg: 0, .. },
+            ]
+        ),
+        "{events:?}"
+    );
+}
+
+/// Design test 5.
+#[test]
+fn packets_swapped_on_one_leg_are_counted_reordered_and_play_in_order() {
+    let _turn = one_at_a_time();
+    if !can_run(false) {
+        return;
+    }
+    let Some(mut pair) = Pair::groups([group(19), group(20)], [LO, LO]) else {
+        return;
+    };
+    let n = 2000;
+    let mut script = Script::new(n, 2);
+    script.swap_b = every(n, 100, 40);
+    // Leg A lost both of each pair: leg B's, swapped, are the stream's.
+    script.drop_a = script.swap_b.iter().flat_map(|&i| [i, i + 1]).collect();
+    assert_eq!(pair.send(&script), []);
+    let swaps = script.swap_b.len() as u64;
+    let [a, b] = pair.legs();
+    assert_eq!((b.reordered, b.lost), (swaps, 0), "{b:?}");
+    assert_eq!((a.reordered, a.lost), (0, 2 * swaps), "{a:?}");
+    let counts = pair.session.counts();
+    assert_eq!(
+        (counts.lost, counts.late - pair.stalled.len() as u64),
+        (0, 0),
+        "{counts:?}"
+    );
+    // At the receiver each swapped pair comes after the packet past it
+    // (leg A's, in time): both are counted reordered there.
+    assert_eq!(counts.reordered, 2 * swaps, "{counts:?}");
+}
+
+/// Design test 6.
+#[test]
+fn a_leg_absent_from_the_start_is_said_once_and_its_coming_restores() {
+    let _turn = one_at_a_time();
+    if !can_run(false) {
+        return;
+    }
+    let Some(mut pair) = Pair::groups([group(21), group(22)], [LO, LO]) else {
+        return;
+    };
+    let mut script = Script::new(4000, 2);
+    script.b_from = 3000;
+    assert_eq!(pair.send(&script), []);
+    assert_eq!(
+        pair.leg_events(),
+        [
+            ReceiveEvent::ProtectionLost {
+                leg: 1,
+                reason: ProtectionLoss::NeverHeard
+            },
+            ReceiveEvent::ProtectionRestored,
+        ]
+    );
+    let [a, b] = pair.legs();
+    assert_eq!((a.packets, b.packets), (4000, 1000));
+    assert_eq!(pair.session.counts().lost, 0);
+}
+
+/// Design test 7, first half.
 #[test]
 fn a_leg_on_another_ssrc_is_said_to_disagree_and_not_played() {
     let _turn = one_at_a_time();
-    if !loopback_multicast() {
-        eprintln!("no multicast on loopback here: skipped");
+    if !can_run(false) {
         return;
     }
-    let lo = Ipv4Addr::LOCALHOST;
-    let Some(mut pair) = Pair::start([group(9), group(10)], [lo, lo]) else {
+    let Some(mut pair) = Pair::groups([group(9), group(10)], [LO, LO]) else {
         return;
     };
     let mut script = Script::new(1500, 1);
     script.b_ssrc = SSRC + 1;
-    pair.send(&script, &AtomicBool::new(true));
+    assert_eq!(pair.send(&script), []);
     let counts = pair.session.counts();
     assert_eq!(
         (counts.packets, counts.other_senders, counts.restarts()),
@@ -452,16 +761,197 @@ fn a_leg_on_another_ssrc_is_said_to_disagree_and_not_played() {
         "{counts:?}"
     );
     let events = pair.leg_events();
-    assert!(
-        events.contains(&ReceiveEvent::LegsDisagree {
-            leg: 1,
-            what: LegDisagreement::Ssrc
-        }),
-        "{events:?}"
+    assert_eq!(
+        events,
+        [
+            ReceiveEvent::LegsDisagree {
+                leg: 1,
+                what: LegDisagreement::Ssrc
+            },
+            ReceiveEvent::ProtectionLost {
+                leg: 1,
+                reason: ProtectionLoss::Disagrees
+            },
+        ]
     );
-    let b = pair.session.leg_counts(1).unwrap();
+    let [_, b] = pair.legs();
     assert_eq!(b.first, 0);
     assert!(b.ssrc_differs > 1000, "{b:?}");
+}
+
+/// Design test 7, second half, the degrade ruled in the design (Q3):
+/// with the stream's own leg cut, the other leg's stream is taken, as a
+/// sender restart, after a gap.
+#[test]
+fn with_its_leg_cut_a_leg_on_another_ssrc_is_taken_as_a_restart() {
+    let _turn = one_at_a_time();
+    if !can_run(false) {
+        return;
+    }
+    let Some(mut pair) = Pair::groups([group(23), group(24)], [LO, LO]) else {
+        return;
+    };
+    let n = 3000;
+    let mut script = Script::new(n, 1);
+    script.b_ssrc = SSRC + 1;
+    script.drop_a = (1500..n).collect();
+    script.exact = false;
+    let gaps = pair.send(&script);
+    // Timed from its packets, the session tells a restart in its counts
+    // (the event is a PTP-timed session's).
+    let counts = pair.session.counts();
+    assert_eq!(
+        (counts.ssrc_changes, counts.restarts(), counts.lost),
+        (1, 1, 0),
+        "{counts:?}"
+    );
+    // A gap from the cut until leg B's stream was taken, played as
+    // silence, and nothing missing after it.
+    assert!(!gaps.is_empty(), "a gap at the restart");
+    assert_eq!(gaps[0], 1500, "{gaps:?}");
+    assert!(
+        gaps.windows(2).all(|w| w[1] == w[0] + 1),
+        "one gap: {gaps:?}"
+    );
+    assert!(gaps.len() < 1000, "taken within a second: {gaps:?}");
+    println!(
+        "measured: leg B's stream taken {} ms after leg A was cut",
+        gaps.len()
+    );
+    let [_, b] = pair.legs();
+    assert!(b.first > 1000, "{b:?}");
+}
+
+/// Design test 8.
+#[test]
+fn a_leg_with_its_timestamps_offset_is_said_to_disagree_and_not_played() {
+    let _turn = one_at_a_time();
+    if !can_run(false) {
+        return;
+    }
+    let Some(mut pair) = Pair::groups([group(25), group(26)], [LO, LO]) else {
+        return;
+    };
+    let mut script = Script::new(1500, 1);
+    script.b_timestamp_offset = 12_345;
+    assert_eq!(pair.send(&script), []);
+    let events = pair.leg_events();
+    assert_eq!(
+        events,
+        [
+            ReceiveEvent::LegsDisagree {
+                leg: 1,
+                what: LegDisagreement::Timestamps
+            },
+            ReceiveEvent::ProtectionLost {
+                leg: 1,
+                reason: ProtectionLoss::Disagrees
+            },
+        ]
+    );
+    let counts = pair.session.counts();
+    assert_eq!((counts.restarts(), counts.lost), (0, 0), "{counts:?}");
+    let [_, b] = pair.legs();
+    assert_eq!(b.first, 0);
+    assert!(b.timestamp_differs > 1000, "{b:?}");
+}
+
+/// RFC 7104 section 4.1: one stream sent twice to one group from two
+/// sources, each media section naming its own; started from the
+/// description through `Leg::from_sdp`, each leg takes only its own
+/// source's copies.
+#[test]
+fn one_group_from_two_sources_is_two_legs_from_the_description() {
+    let _turn = one_at_a_time();
+    if !can_run(true) {
+        return;
+    }
+    let g = group(40);
+    let section = |mid: &str, source: Ipv4Addr| {
+        format!(
+            "m=audio {PORT} RTP/AVP 97\r\nc=IN IP4 {g}/0\r\n\
+             a=source-filter: incl IN IP4 {g} {source}\r\n\
+             a=rtpmap:97 L24/48000/2\r\na=ptime:1\r\na=mediaclk:direct=0\r\n\
+             a=ts-refclk:local\r\na=mid:{mid}\r\n"
+        )
+    };
+    let text = format!(
+        "v=0\r\no=- 7104 1 IN IP4 {LO}\r\ns=Two sources\r\nt=0 0\r\na=group:DUP A B\r\n{}{}",
+        section("A", LO),
+        section("B", LO2)
+    );
+    let sdp = Sdp::parse(&text).unwrap();
+    let dup = sdp.duplicates().remove(0).expect("a DUP group");
+    let legs: Vec<Leg> = dup
+        .streams()
+        .iter()
+        .map(|stream| Leg::from_sdp(LO, &sdp, stream))
+        .collect();
+    assert_eq!(
+        (legs[0].sources.as_slice(), legs[1].sources.as_slice()),
+        (&[LO][..], &[LO2][..])
+    );
+    let Some(mut pair) = Pair::start([legs[0].clone(), legs[1].clone()], [LO, LO2]) else {
+        panic!("refused: two sources tell the legs apart");
+    };
+    let n = 1500;
+    let mut script = Script::new(n, 3);
+    script.drop_a = every(n, 50, 7);
+    script.drop_b = every(n, 50, 31);
+    assert_eq!(pair.send(&script), []);
+    let [a, b] = pair.legs();
+    // Each leg's socket had its own source's copies, and only those.
+    assert_eq!(
+        (a.packets, b.packets),
+        (
+            (n as usize - script.drop_a.len()) as u64,
+            (n as usize - script.drop_b.len()) as u64
+        ),
+        "{a:?} {b:?}"
+    );
+    assert_eq!((a.lost, b.lost), (30, 30));
+    assert_eq!(
+        (
+            pair.session.leg_foreign_packets(0),
+            pair.session.leg_foreign_packets(1)
+        ),
+        (0, 0)
+    );
+    let counts = pair.session.counts();
+    assert_eq!((counts.packets, counts.lost), (n as u64, 0), "{counts:?}");
+}
+
+/// Two unicast legs to two of this machine's addresses on one port: each
+/// leg's socket gets its own leg's copies only.
+#[test]
+fn unicast_legs_on_one_port_each_get_their_own_copies() {
+    let _turn = one_at_a_time();
+    if !can_run(true) {
+        return;
+    }
+    let port = 5014;
+    let legs = [
+        Leg::new(LO, &stream_on("unicast", LO, port)),
+        Leg::new(LO2, &stream_on("unicast", LO2, port)),
+    ];
+    let Some(mut pair) = Pair::start(legs, [LO, LO]) else {
+        panic!("two unicast legs on one port are received");
+    };
+    let n = 1500;
+    let mut script = Script::new(n, 3);
+    script.drop_a = every(n, 50, 7);
+    script.drop_b = every(n, 50, 31);
+    assert_eq!(pair.send(&script), []);
+    let [a, b] = pair.legs();
+    assert_eq!(
+        (a.packets, b.packets, a.lost, b.lost),
+        (1470, 1470, 30, 30),
+        "{a:?} {b:?}"
+    );
+    assert_eq!(a.first + b.first, n as u64);
+    let counts = pair.session.counts();
+    assert_eq!((counts.packets, counts.lost), (n as u64, 0), "{counts:?}");
+    assert_eq!(pair.session.foreign_packets(), 0);
 }
 
 /// Sends packets 0..`n` on a thread of its own, a packet a millisecond,
@@ -474,9 +964,9 @@ fn send_in_background(
     on: [Arc<AtomicBool>; 2],
     stop: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
-    let socket = net::open_sender(Ipv4Addr::LOCALHOST, 0, 0).unwrap();
+    let socket = net::open_sender(LO, 0, 0).unwrap();
     std::thread::spawn(move || {
-        let all = packets(n, SSRC);
+        let all = packets(n, SSRC, 0);
         let start = Instant::now();
         for tick in 0..n + b_behind_ms {
             if stop.load(Ordering::Relaxed) {
@@ -498,20 +988,15 @@ fn send_in_background(
     })
 }
 
+/// Design test 9.
 #[test]
 fn one_legs_interface_gone_holds_nothing_and_both_gone_hold() {
     let _turn = one_at_a_time();
-    if !cfg!(target_os = "linux") {
-        eprintln!("needs a second loopback address (Linux): skipped");
+    if !can_run(true) {
         return;
     }
-    if !loopback_multicast() {
-        eprintln!("no multicast on loopback here: skipped");
-        return;
-    }
-    let lo = Ipv4Addr::LOCALHOST;
-    let leg_b = Ipv4Addr::new(127, 0, 0, 2);
-    let Some(mut pair) = Pair::start([group(11), group(12)], [lo, leg_b]) else {
+    let groups = [group(11), group(12)];
+    let Some(mut pair) = Pair::groups(groups, [LO, LO2]) else {
         return;
     };
     // Leg B's interface goes at 0.5 s and B's copies stop with it; they
@@ -522,14 +1007,14 @@ fn one_legs_interface_gone_holds_nothing_and_both_gone_hold() {
         Arc::new(AtomicBool::new(true)),
     ];
     let stop = Arc::new(AtomicBool::new(false));
-    let sender = send_in_background(pair.groups, 20_000, 9, on.clone(), stop.clone());
+    let sender = send_in_background(groups, 20_000, 9, on.clone(), stop.clone());
     std::thread::sleep(Duration::from_millis(500));
-    link::set_away_for_test(leg_b, true);
+    link::set_away_for_test(LO2, true);
     on[1].store(false, Ordering::Relaxed);
     let gone = pair.wait_for(5, |e| *e == ReceiveEvent::LegInterfaceGone { leg: 1 });
     std::thread::sleep(Duration::from_millis(200));
     let held = pair.session.anchor().away();
-    link::set_away_for_test(leg_b, false);
+    link::set_away_for_test(LO2, false);
     assert!(gone, "{:?}", pair.leg_events());
     assert!(!held, "one leg's interface gone holds nothing");
     let back = pair.wait_for(5, |e| {
@@ -567,7 +1052,8 @@ fn one_legs_interface_gone_holds_nothing_and_both_gone_hold() {
 
     // Both legs on one interface: it going holds the stream, as one leg's
     // does, and the gap is the interface's.
-    let Some(mut pair) = Pair::start([group(13), group(14)], [lo, lo]) else {
+    let groups = [group(13), group(14)];
+    let Some(mut pair) = Pair::groups(groups, [LO, LO]) else {
         return;
     };
     let on = [
@@ -575,15 +1061,15 @@ fn one_legs_interface_gone_holds_nothing_and_both_gone_hold() {
         Arc::new(AtomicBool::new(true)),
     ];
     let stop = Arc::new(AtomicBool::new(false));
-    let sender = send_in_background(pair.groups, 20_000, 0, on.clone(), stop.clone());
+    let sender = send_in_background(groups, 20_000, 0, on.clone(), stop.clone());
     std::thread::sleep(Duration::from_millis(500));
-    link::set_away_for_test(lo, true);
+    link::set_away_for_test(LO, true);
     for leg in &on {
         leg.store(false, Ordering::Relaxed);
     }
     let gone = pair.wait_for(5, |e| *e == ReceiveEvent::InterfaceGone);
     let held = pair.session.anchor().away();
-    link::set_away_for_test(lo, false);
+    link::set_away_for_test(LO, false);
     assert!(gone, "{:?}", pair.leg_events());
     assert!(held, "every leg's interface gone holds");
     let back = pair.wait_for(5, |e| matches!(e, ReceiveEvent::InterfaceBack { .. }));
@@ -620,10 +1106,196 @@ fn one_legs_interface_gone_holds_nothing_and_both_gone_hold() {
     }
 }
 
+/// "PTP" for the PTP-timed test: this machine's own clock, which the
+/// sender stamps by too.
+fn local_clock() -> Arc<SharedStreamClock> {
+    let clock = Arc::new(SharedStreamClock::new());
+    clock.publish(Some(ClockModel::fixed(0, 0)));
+    clock
+}
+
+/// What the PTP-timed sender stamps its packets with, changed at a
+/// restart.
+#[derive(Clone, Copy)]
+struct Stamping {
+    offset: u32,
+    ssrc: u32,
+    sequence_base: u16,
+    quiet_until: i64,
+}
+
+/// Sends L24 stereo 1 ms packets in real time, each stamped with the
+/// offset plus the frame "PTP" time had at its first sample: leg B's copy
+/// when its last sample is due, from `from[1]` to `to[1]`, and leg A's
+/// copy `a_behind_ms` later, from `from[0]` to `to[0]`.
+fn send_timed(
+    from: [Ipv4Addr; 2],
+    to: [SocketAddrV4; 2],
+    a_behind_ms: i64,
+    stamping: Arc<Mutex<Stamping>>,
+    stop: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    let sockets = [
+        net::open_sender(from[0], 0, 0).unwrap(),
+        net::open_sender(from[1], 0, 0).unwrap(),
+    ];
+    std::thread::spawn(move || {
+        let media = MediaClock {
+            sample_rate: RATE,
+            offset: 0,
+        };
+        let first = media.frame(local_now_ns()) / FRAMES as i64 * FRAMES as i64;
+        // Packets made and sent on leg B, waiting to go on leg A.
+        let mut waiting: std::collections::VecDeque<(i64, Vec<u8>)> = Default::default();
+        let mut frame = first;
+        let mut packet = vec![0u8; 12 + FRAMES as usize * CHANNELS * 3];
+        while !stop.load(Ordering::Relaxed) {
+            let due = media.ptp_ns(frame + FRAMES as i64);
+            let next_a = waiting.front().map_or(i64::MAX, |w| w.0);
+            net::sleep_until(due.min(next_a));
+            let now = local_now_ns();
+            while waiting.front().is_some_and(|w| w.0 <= now) {
+                let (_, copy) = waiting.pop_front().unwrap();
+                let _ = sockets[0].send_to(&copy, to[0]);
+            }
+            if now < due {
+                continue;
+            }
+            let stamp = *stamping.lock().unwrap();
+            if now >= stamp.quiet_until {
+                let index = ((frame - first) / FRAMES as i64) as u16;
+                let timestamp = (frame as u32).wrapping_add(stamp.offset);
+                RtpHeader {
+                    marker: false,
+                    payload_type: PT,
+                    sequence: stamp.sequence_base.wrapping_add(index),
+                    timestamp,
+                    ssrc: stamp.ssrc,
+                }
+                .write(&mut packet);
+                for (k, byte) in packet[12..].iter_mut().enumerate() {
+                    *byte = (timestamp as usize + k) as u8 | 1;
+                }
+                let _ = sockets[1].send_to(&packet, to[1]);
+                waiting.push_back((now + a_behind_ms * MS, packet.clone()));
+            }
+            frame += FRAMES as i64;
+        }
+    })
+}
+
+/// Design test 10: timed by "PTP", a sender restart at a new offset is
+/// re-anchored once, from an announcement sent from leg A's source, while
+/// leg B's copies (from another address) are the ones played. Without
+/// `Reanchoring::set_senders` the announcement is not the sender's (the
+/// address of the copies played is leg B's) and the stream stays held.
+#[test]
+fn timed_by_ptp_a_restart_is_reanchored_from_leg_as_announcement() {
+    let _turn = one_at_a_time();
+    if !can_run(true) {
+        return;
+    }
+    const OLD: u32 = 1_000;
+    // Half a day of timestamps away: impossible at the old offset.
+    const NEW: u32 = 0x7d00_0000;
+    const SESSION: u64 = 2022_7010;
+    let described = |destination: Ipv4Addr, offset: u32| StreamInfo {
+        session_id: SESSION,
+        ref_clock: RefClock::Ptp {
+            grandmaster: ClockIdentity([0x00, 0x11, 0x22, 0xff, 0xfe, 0x33, 0x44, 0x55]),
+            domain: 0,
+        },
+        media_clock_offset: Some(offset),
+        ..stream("timed", destination)
+    };
+    let (a, b) = (described(group(30), OLD), described(group(31), OLD));
+    let session = ReceiveSession::start_redundant(
+        &[Leg::new(LO, &a), Leg::new(LO, &b)],
+        ReceiveClock::Host(local_clock()),
+        ReceiveOptions::default(),
+        RedundancyOptions::new(ReceiverClass::A),
+        StreamDescription::of(&a)
+            .media_clock(MediaClockKind::Direct { offset: OLD })
+            .read_again_from(DescriptionSource::Sap {
+                origin: IpAddr::V4(LO),
+                session_id: SESSION,
+            }),
+    )
+    .expect("the session starts");
+    let stamping = Arc::new(Mutex::new(Stamping {
+        offset: OLD,
+        ssrc: 0x5eed_0001,
+        sequence_base: 1000,
+        quiet_until: 0,
+    }));
+    let stop = Arc::new(AtomicBool::new(false));
+    let to = [
+        SocketAddrV4::new(a.destination, PORT),
+        SocketAddrV4::new(b.destination, PORT),
+    ];
+    let sender = send_timed([LO, LO2], to, 5, stamping.clone(), stop.clone());
+    let wait = |done: &mut dyn FnMut() -> bool| {
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until && !done() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        done()
+    };
+    assert!(wait(&mut || session.counts().packets > 500));
+    assert!(session.anchor().read().playing);
+    let (mut cursor, mut seen) = (0, Vec::new());
+
+    // The sender restarts at the new offset: held, its packets impossible
+    // at the old.
+    {
+        let mut stamp = stamping.lock().unwrap();
+        stamp.offset = NEW;
+        stamp.ssrc = stamp.ssrc.wrapping_add(0x1111);
+        stamp.sequence_base = stamp.sequence_base.wrapping_add(20_000);
+        stamp.quiet_until = local_now_ns() + 100 * MS;
+    }
+    assert!(wait(&mut || !session.anchor().read().playing));
+    // And says so, announced from leg A's address.
+    let announcer = net::open_sender(LO, 0, 0).unwrap();
+    let text = described(a.destination, NEW).to_sdp();
+    let announcement = sap::write(false, 0x7010, LO, &text);
+    let reanchored = wait(&mut || {
+        let _ = announcer.send_to(&announcement, (sap::MULTICAST, sap::PORT));
+        seen.extend(session.events(&mut cursor));
+        seen.iter()
+            .any(|e| matches!(e, ReceiveEvent::Reanchored { offset: NEW, .. }))
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    seen.extend(session.events(&mut cursor));
+    stop.store(true, Ordering::Relaxed);
+    sender.join().unwrap();
+    assert!(reanchored, "{seen:?}");
+    let reanchors = seen
+        .iter()
+        .filter(|e| matches!(e, ReceiveEvent::Reanchored { .. }))
+        .count();
+    assert_eq!(reanchors, 1, "{seen:?}");
+    // The sender's pause at its restart is no leg's silence.
+    assert!(
+        !seen
+            .iter()
+            .any(|e| matches!(e, ReceiveEvent::LegSilent { .. })),
+        "{seen:?}"
+    );
+    assert!(session.anchor().read().playing);
+    assert_eq!(session.anchor().read().offset, NEW);
+    // Leg B's copies were the ones played: the announcement's address
+    // was not theirs.
+    let (la, lb) = (
+        session.leg_counts(0).unwrap(),
+        session.leg_counts(1).unwrap(),
+    );
+    assert!(lb.first > 10 * la.first.max(1), "{la:?} {lb:?}");
+}
+
 #[test]
 fn legs_that_do_not_agree_or_cannot_be_told_apart_are_refused() {
-    let lo = Ipv4Addr::LOCALHOST;
-    let a = stream("pair", group(20));
+    let a = stream("pair", group(32));
     let start = |legs: &[Leg], class: ReceiverClass| {
         ReceiveSession::start_redundant(
             legs,
@@ -640,29 +1312,40 @@ fn legs_that_do_not_agree_or_cannot_be_told_apart_are_refused() {
         assert_eq!(kind, std::io::ErrorKind::InvalidInput);
         assert!(said.contains(says), "{said}");
     };
-    refused(&[Leg::new(lo, &a)], ReceiverClass::A, "1 legs given");
-    let mut other = stream("pair", group(21));
+    refused(&[Leg::new(LO, &a)], ReceiverClass::A, "1 legs given");
+    let mut other = stream("pair", group(33));
     other.channels = 8;
     refused(
-        &[Leg::new(lo, &a), Leg::new(lo, &other)],
+        &[Leg::new(LO, &a), Leg::new(LO, &other)],
         ReceiverClass::A,
         "channels",
     );
-    let mut other = stream("pair", group(21));
+    let mut other = stream("pair", group(33));
     other.frames_per_packet = 6;
     refused(
-        &[Leg::new(lo, &a), Leg::new(lo, &other)],
+        &[Leg::new(LO, &a), Leg::new(LO, &other)],
         ReceiverClass::A,
         "packet time",
     );
     refused(
-        &[Leg::new(lo, &a), Leg::new(lo, &a)],
+        &[Leg::new(LO, &a), Leg::new(LO, &a)],
         ReceiverClass::A,
         "no sources that tell them apart",
     );
     refused(
-        &[Leg::new(lo, &a), Leg::new(lo, &stream("pair", group(21)))],
+        &[Leg::new(LO, &a), Leg::new(LO, &stream("pair", group(33)))],
         ReceiverClass::C,
         "not received yet",
+    );
+    // Two unicast legs on one port, one to an address not this
+    // machine's: its packets could not be told from the other's.
+    let elsewhere = Ipv4Addr::new(192, 0, 2, 1);
+    refused(
+        &[
+            Leg::new(LO, &stream_on("unicast", LO, 5015)),
+            Leg::new(LO, &stream_on("unicast", elsewhere, 5015)),
+        ],
+        ReceiverClass::A,
+        "cannot be told from another leg",
     );
 }

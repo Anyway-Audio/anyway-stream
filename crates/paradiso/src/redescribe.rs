@@ -26,7 +26,7 @@ use crate::link::Membership;
 use crate::media_clock::MediaClockKind;
 use crate::net;
 use crate::ravenna;
-use crate::receive_session::{source_filter_addresses, MAX_SOURCES};
+use crate::receive_session::{leg_section, section_sources, source_filter_addresses, MAX_SOURCES};
 
 /// How long a request to a device over RTSP may take.
 const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -242,18 +242,36 @@ pub(crate) fn sources_offered(
         .and_then(|found| include_sources_in(text, found, refused))
 }
 
-/// The sources a description read again offers a leg of the stream other
-/// than the first (ST 2022-7), whose group is `group`: those of the
-/// include filter for that group (a per-media `source-filter`, RFC 4570),
-/// and only when the description gave the stream to go on with.
+/// Where a leg of a stream received on two or more (ST 2022-7) is
+/// described in a description read again: the media section whose
+/// `a=mid` is `mid`, when the leg was read from one; else the only
+/// section sent to `group`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LegSection {
+    pub(crate) mid: Option<String>,
+    pub(crate) group: Ipv4Addr,
+}
+
+/// The sources a description read again offers one leg of a stream
+/// received on two or more: those of the include filter of the leg's own
+/// media section (else the session's), not of every section sent to its
+/// group (RFC 7104 section 4.1 sends two to one group, each from its own
+/// source); and only when the description gave the stream to go on with
+/// and the leg's section is found in it. One naming more than
+/// [`MAX_SOURCES`] addresses gives none, counted in `refused`.
 pub(crate) fn leg_sources_offered(
-    text: &str,
+    sdp: &Sdp,
     described: &Result<StreamInfo, Unreadable>,
-    group: Ipv4Addr,
+    leg: &LegSection,
     refused: &AtomicU64,
 ) -> Option<Vec<Ipv4Addr>> {
     described.as_ref().ok()?;
-    included_sources(&Sdp::parse(text).ok()?, group, refused)
+    if source_filter_addresses(sdp) > MAX_SOURCES {
+        refused.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let media = leg_section(sdp, leg.mid.as_deref(), leg.group)?;
+    section_sources(sdp, media, leg.group)
 }
 
 /// The media clock the description `text` gives the stream read from it
@@ -349,16 +367,17 @@ impl DescriptionWatch {
     /// asked on the receiving thread, which reads it in
     /// [`DescriptionWatch::ptp_trusted`].
     ///
-    /// `other_legs`: the groups of the stream's other legs, for a stream
-    /// received on two or more (ST 2022-7), whose sources are offered
-    /// each in its own queue (see [`DescriptionWatch::take_sources`]);
-    /// none for a stream on one leg.
+    /// `legs`: where each leg of a stream received on two or more (ST
+    /// 2022-7) is described, its sources offered each in its own queue
+    /// from its own section (see [`DescriptionWatch::take_sources`]);
+    /// none for a stream on one leg, whose sources are those its stream's
+    /// group is given.
     pub(crate) fn start_trusting(
         interface: Ipv4Addr,
         source: &DescriptionSource,
         stream: &StreamInfo,
         trust: Option<Trust>,
-        other_legs: &[Ipv4Addr],
+        legs: &[LegSection],
     ) -> io::Result<DescriptionWatch> {
         let found = Arc::new(Mutex::new(Mailbox::default()));
         let give = found.clone();
@@ -372,10 +391,10 @@ impl DescriptionWatch {
                 }
             }
         };
-        let (give_sources, sources): (Vec<_>, Vec<_>) = (0..=other_legs.len())
+        let (give_sources, sources): (Vec<_>, Vec<_>) = (0..legs.len().max(1))
             .map(|_| mpsc::sync_channel::<Offered>(1))
             .unzip();
-        let other_legs = other_legs.to_vec();
+        let legs = legs.to_vec();
         let stop = Arc::new(AtomicBool::new(false));
         let wanted = Arc::new(AtomicBool::new(false));
         let dropped = Arc::new(AtomicU64::new(0));
@@ -438,6 +457,7 @@ impl DescriptionWatch {
                                 let asked = !news && wanted.swap(false, Ordering::Relaxed);
                                 let refused_now = AtomicU64::new(0);
                                 let mut looked = false;
+                                let mut parsed = None;
                                 for (leg, give) in give_sources.iter().enumerate() {
                                     if !(news
                                         || asked
@@ -446,14 +466,19 @@ impl DescriptionWatch {
                                         continue;
                                     }
                                     looked = true;
-                                    let offered_now = match leg {
-                                        0 => sources_offered(&text, &described, &refused_now),
-                                        _ => leg_sources_offered(
-                                            &text,
-                                            &described,
-                                            other_legs[leg - 1],
-                                            &refused_now,
-                                        ),
+                                    let offered_now = match legs.get(leg) {
+                                        None => sources_offered(&text, &described, &refused_now),
+                                        Some(section) => parsed
+                                            .get_or_insert_with(|| Sdp::parse(&text).ok())
+                                            .as_ref()
+                                            .and_then(|sdp| {
+                                                leg_sources_offered(
+                                                    sdp,
+                                                    &described,
+                                                    section,
+                                                    &refused_now,
+                                                )
+                                            }),
                                     };
                                     if let Some(sources) = offered_now {
                                         if offer_sources(give, Some(from), sources) {
@@ -512,12 +537,21 @@ impl DescriptionWatch {
                                     })
                                     .and_then(|sdp| {
                                         let found = read(&sdp, &stream)?;
-                                        let groups = std::iter::once(found.destination)
-                                            .chain(other_legs.iter().copied());
-                                        for (give, group) in give_sources.iter().zip(groups) {
-                                            if let Some(sources) =
-                                                included_sources(&sdp, group, &refused_now)
-                                            {
+                                        for (leg, give) in give_sources.iter().enumerate() {
+                                            let offered = match legs.get(leg) {
+                                                None => included_sources(
+                                                    &sdp,
+                                                    found.destination,
+                                                    &refused_now,
+                                                ),
+                                                Some(section) => leg_sources_offered(
+                                                    &sdp,
+                                                    &Ok(found.clone()),
+                                                    section,
+                                                    &refused_now,
+                                                ),
+                                            };
+                                            if let Some(sources) = offered {
                                                 let _ = offer_sources(give, None, sources);
                                             }
                                         }
@@ -747,6 +781,40 @@ mod tests {
             Some(vec![sender])
         );
         assert_eq!(include_sources_in("junk", &described, &refused), None);
+    }
+
+    /// A description read again of a stream sent twice to one group from
+    /// two sources (RFC 7104 section 4.1): each leg is offered its own
+    /// section's source, found by its mid, not both.
+    #[test]
+    fn each_leg_is_offered_its_own_sections_sources_when_read_again() {
+        use crate::receive_session::tests::one_group_two_sources_sdp;
+        let (s1, s3) = (Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 3));
+        let sdp = Sdp::parse(&one_group_two_sources_sdp([s1, s3])).unwrap();
+        let found = Ok(sdp.streams().remove(0));
+        let group = Ipv4Addr::new(239, 69, 252, 40);
+        let refused = AtomicU64::new(0);
+        let leg = |mid: &str| LegSection {
+            mid: Some(mid.to_string()),
+            group,
+        };
+        assert_eq!(
+            leg_sources_offered(&sdp, &found, &leg("A"), &refused),
+            Some(vec![s1])
+        );
+        assert_eq!(
+            leg_sources_offered(&sdp, &found, &leg("B"), &refused),
+            Some(vec![s3])
+        );
+        // A mid the description no longer has, or no stream to go on
+        // with: nothing offered.
+        assert_eq!(leg_sources_offered(&sdp, &found, &leg("C"), &refused), None);
+        let unreadable = Err(Unreadable::Failed("gone".into()));
+        assert_eq!(
+            leg_sources_offered(&sdp, &unreadable, &leg("A"), &refused),
+            None
+        );
+        assert_eq!(refused.load(Ordering::Relaxed), 0);
     }
 
     #[test]

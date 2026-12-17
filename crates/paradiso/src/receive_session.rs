@@ -27,7 +27,7 @@ use crate::net;
 use crate::proto::sdp::{RefClock, StreamInfo};
 use crate::ptp_service::PtpService;
 use crate::receiver::{CountsReader, ReceiveCounts, Receiver, ReceiverConfig, ReceiverStats};
-use crate::redescribe::{DescriptionSource, DescriptionWatch, Trust, Unreadable};
+use crate::redescribe::{DescriptionSource, DescriptionWatch, LegSection, Trust, Unreadable};
 use crate::ring::{RingReader, Snapshot};
 use crate::sleep;
 use crate::stream_clock::{SharedStreamClock, StreamClock};
@@ -474,6 +474,46 @@ pub(crate) fn source_filter_addresses(sdp: &paradiso_proto::sdp::Sdp) -> usize {
         .sum()
 }
 
+/// The media section of `sdp` that a leg of a stream sent twice or more
+/// (ST 2022-7) is described by: the one whose `a=mid` is `mid`, when the
+/// leg has one; else the only section sent to `group`, if just one is.
+/// Two sections to one group, told apart only by their sources (RFC 7104
+/// section 4.1), need the mid.
+pub(crate) fn leg_section<'a>(
+    sdp: &'a paradiso_proto::sdp::Sdp,
+    mid: Option<&str>,
+    group: Ipv4Addr,
+) -> Option<&'a paradiso_proto::sdp::Media> {
+    if let Some(mid) = mid {
+        return sdp.media.iter().find(|m| m.mid() == Some(mid));
+    }
+    let mut to_group = sdp
+        .media
+        .iter()
+        .filter(|m| m.connection.or(sdp.connection).map(|c| c.address) == Some(group));
+    match (to_group.next(), to_group.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
+}
+
+/// The sources the include-mode source filter of one media section of
+/// `sdp`, `media`, allows for `group`: that section's own `source-filter`
+/// lines, else the session's, as
+/// [`paradiso_proto::sdp::Sdp::include_sources`] reads them for a
+/// description of that section alone. The other sections' lines are not
+/// read: in a description of a stream sent twice to one group from two
+/// sources, each section names its own (RFC 7104 section 4.1).
+pub(crate) fn section_sources(
+    sdp: &paradiso_proto::sdp::Sdp,
+    media: &paradiso_proto::sdp::Media,
+    group: Ipv4Addr,
+) -> Option<Vec<Ipv4Addr>> {
+    let mut alone = sdp.clone();
+    alone.media = vec![media.clone()];
+    alone.include_sources(group)
+}
+
 /// `sources` as a session keeps them: sorted, each once, so that a
 /// packet's source is found by a binary search; `None` for more than
 /// [`MAX_SOURCES`].
@@ -548,6 +588,17 @@ struct LegPlan {
     destination: Ipv4Addr,
     port: u16,
     check: SourceCheck,
+    /// One leg of two or more (see [`LegPlan::of_redundant`]).
+    redundant: Option<RedundantLeg>,
+}
+
+/// How a leg of a stream received on two or more is told from the others.
+#[derive(Debug, Clone)]
+struct RedundantLeg {
+    /// The `a=mid` of its media section, if it was read from one.
+    mid: Option<String>,
+    /// Whether another leg is sent to the same port (on any address).
+    port_shared: bool,
 }
 
 impl LegPlan {
@@ -558,6 +609,21 @@ impl LegPlan {
             destination: stream.destination,
             port: stream.port,
             check,
+            redundant: None,
+        }
+    }
+
+    /// The same, as one leg of two or more: its socket takes only what
+    /// is sent to its own address (see [`LegSocket::open`]).
+    fn of_redundant(
+        interface: Ipv4Addr,
+        stream: &StreamInfo,
+        check: SourceCheck,
+        leg: RedundantLeg,
+    ) -> LegPlan {
+        LegPlan {
+            redundant: Some(leg),
+            ..LegPlan::of(interface, stream, check)
         }
     }
 }
@@ -574,11 +640,17 @@ pub struct Leg {
     pub interface: Ipv4Addr,
     /// The stream as described for this leg.
     pub stream: StreamInfo,
-    /// The sources the leg's packets are taken from (none: any). See
-    /// [`Leg::sources`] and [`Leg::only_from`].
+    /// The sources the leg's packets are taken from (none: any). Set
+    /// through [`Leg::sources`] (which also joins the group for them) or
+    /// [`Leg::only_from`] (which joins for any source): set here directly,
+    /// the group is joined as the leg was made, for any source after
+    /// [`Leg::new`].
     pub sources: Vec<Ipv4Addr>,
     /// Whether the group is joined for those sources.
     join: bool,
+    /// The `a=mid` of the media section the leg was read from, by which
+    /// its sources are read again from a description read again.
+    mid: Option<String>,
 }
 
 impl Leg {
@@ -589,22 +661,32 @@ impl Leg {
             stream: stream.clone(),
             sources: Vec::new(),
             join: false,
+            mid: None,
         }
     }
 
-    /// The leg described by `sdp` for `stream` (one of its media sections),
-    /// received on `interface`: with the sources its include-mode source
-    /// filter allows for the stream's group, which may differ from leg to
-    /// leg (ST 2022-7 descriptions give each section its own,
-    /// [`paradiso_proto::sdp::Sdp::include_sources`]), joined for as
-    /// [`Leg::sources`] says.
+    /// The leg described by `sdp` for `stream` (one of its media sections,
+    /// as [`paradiso_proto::sdp::Sdp::duplicates`] gives them), received
+    /// on `interface`: with the sources that section's own include-mode
+    /// source filter allows for its group (else the session's), joined
+    /// for as [`Leg::sources`] says. Each leg's are its section's only, so
+    /// that two legs sent to one group from two sources (RFC 7104 section
+    /// 4.1) are told apart. The section's `a=mid` is kept, to read the
+    /// leg's sources from the same section when the description is read
+    /// again.
     pub fn from_sdp(
         interface: Ipv4Addr,
         sdp: &paradiso_proto::sdp::Sdp,
         stream: &StreamInfo,
     ) -> Leg {
-        let sources = sdp.include_sources(stream.destination).unwrap_or_default();
-        Leg::new(interface, stream).sources(sources)
+        let section = sdp.media_of(stream);
+        let sources = match section {
+            Some(media) => section_sources(sdp, media, stream.destination),
+            None => sdp.include_sources(stream.destination),
+        };
+        let mut leg = Leg::new(interface, stream).sources(sources.unwrap_or_default());
+        leg.mid = section.and_then(|m| m.mid()).map(str::to_string);
+        leg
     }
 
     /// The same, joined for these sources only and taking packets from
@@ -726,6 +808,10 @@ struct LegSocket {
     membership: Membership,
     /// The addresses packets are taken from; none: from any.
     allowed: Vec<Ipv4Addr>,
+    /// The address packets are taken only when sent to, when the system
+    /// says where each was sent: a leg of two or more, whose socket could
+    /// otherwise be handed another leg's packets.
+    sent_to: Option<Ipv4Addr>,
     /// Whether the group is joined for those sources.
     ssm: bool,
     /// When the interface went away, while it is away.
@@ -741,12 +827,58 @@ struct LegSocket {
 impl LegSocket {
     /// Opens `leg`'s socket and joins its group; with what to say of the
     /// sources joined for, if anything.
+    ///
+    /// A leg of two or more takes only what is sent to its own address:
+    /// a unicast leg's socket is bound to that address, not to any, so
+    /// that two legs sent to two of this machine's addresses on one port
+    /// each get their own (bound to any address, the system may hand
+    /// either leg's packets to either socket). One whose address is not
+    /// this machine's is bound to any address, as one leg is, unless
+    /// another leg uses its port: refused then, as the two could not be
+    /// told apart. Where the system says the address each packet was sent
+    /// to (Linux, macOS), a packet sent elsewhere (another leg's group,
+    /// handed to this socket as Linux hands every group joined on the
+    /// machine to a socket bound to the port) is left out too.
     fn open(leg: &LegPlan) -> io::Result<(LegSocket, Option<String>)> {
         let SourceCheck { allowed, join: ssm } = leg.check.clone();
         let joined_for: &[Ipv4Addr] = if ssm { &allowed } else { &[] };
-        let (socket, how) =
-            net::open_receiver_from(leg.destination, leg.port, leg.interface, true, joined_for)?;
+        let own = match &leg.redundant {
+            Some(tell) if !leg.destination.is_multicast() => {
+                match net::open_unicast_receiver_at(leg.destination, leg.port) {
+                    Ok(socket) => Some(socket),
+                    Err(error) if tell.port_shared => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "the leg sent to {}:{} cannot be told from another leg on that \
+                                 port: that address is not one of this machine's ({error})",
+                                leg.destination, leg.port
+                            ),
+                        ));
+                    }
+                    Err(_) => None,
+                }
+            }
+            _ => None,
+        };
+        let bound_to_own = own.is_some();
+        let (socket, how) = match own {
+            Some(socket) => (
+                socket,
+                net::GroupJoin {
+                    source_specific: false,
+                    warning: None,
+                },
+            ),
+            None => {
+                net::open_receiver_from(leg.destination, leg.port, leg.interface, true, joined_for)?
+            }
+        };
         net::enable_rx_timestamps(&socket);
+        let sent_to = (leg.redundant.is_some()
+            && (leg.destination.is_multicast() || bound_to_own)
+            && net::enable_destination_address(&socket))
+        .then_some(leg.destination);
         let membership = if ssm {
             Membership::joined_from(leg.destination, leg.interface, &allowed, &how)
         } else {
@@ -757,6 +889,7 @@ impl LegSocket {
                 socket,
                 membership,
                 allowed,
+                sent_to,
                 ssm,
                 away_since: None,
                 failing: false,
@@ -768,11 +901,18 @@ impl LegSocket {
 
     /// Whether a packet from `addressing` is left out for its source (see
     /// [`ReceiveSession::start_from`]).
+    ///
+    /// On a leg of two or more, also a packet said to be sent to another
+    /// address than the leg's (see [`LegSocket::open`]).
     fn foreign(&self, addressing: &net::Addressing) -> bool {
-        !self.allowed.is_empty()
-            && addressing
-                .source
-                .is_none_or(|source| self.allowed.binary_search(source.ip()).is_err())
+        let elsewhere = self
+            .sent_to
+            .is_some_and(|own| addressing.destination.is_some_and(|to| to != own));
+        elsewhere
+            || !self.allowed.is_empty()
+                && addressing
+                    .source
+                    .is_none_or(|source| self.allowed.binary_search(source.ip()).is_err())
     }
 
     /// Tells `failure` when a join again starts or stops failing.
@@ -912,7 +1052,8 @@ impl Merging {
     /// resting after a failed read), and reads one from the first that
     /// has: the leg read from, with the datagram. `None` and a timeout
     /// when none had one; `None` and the error when the wait itself
-    /// failed. With every leg resting, waits for the first to be done.
+    /// failed, after waiting 50 ms (so that a wait that keeps failing is
+    /// not a spin). With every leg resting, waits for the first to be done.
     /// Allocates nothing.
     fn read(
         &mut self,
@@ -947,7 +1088,12 @@ impl Merging {
                 (Some(leg), net::recv_addressed(&legs[leg].socket, buf))
             }
             Ok(None) => (None, Err(io::ErrorKind::TimedOut.into())),
-            Err(error) => (None, Err(error)),
+            // Not a spin either: a wait that keeps failing (the system out
+            // of memory for it, say) is tried again every 50 ms.
+            Err(error) => {
+                std::thread::sleep(Duration::from_millis(REST_NS as u64 / 1_000_000));
+                (None, Err(error))
+            }
         }
     }
 }
@@ -1221,7 +1367,15 @@ impl ReceiveSession {
     ///   ([`ReceiveSession::leg_health`]);
     /// - a recording reads [`RedundancyOptions::network_allowance_ms`]
     ///   behind the clock by default, and a player should allow that
-    ///   much ([`crate::playout::LinkOffset::redundant`]).
+    ///   much: [`crate::playout::LinkOffset::redundant`], with
+    ///   `network_frames` that many milliseconds of the stream's rate. The
+    ///   session does not make the player's offset; a host that uses
+    ///   [`crate::playout::LinkOffset::automatic`] instead lets late audio
+    ///   raise it, which is the gap the second leg is there to prevent;
+    /// - each unicast leg's socket is bound to its own address (it must
+    ///   be one of this machine's when another leg uses its port), and
+    ///   where the system says where each packet was sent (Linux, macOS)
+    ///   a leg takes only what was sent to its own address or group.
     pub fn start_redundant(
         legs: &[Leg],
         clock: ReceiveClock,
@@ -1295,7 +1449,7 @@ impl ReceiveSession {
             }
         }
         let mut plans = Vec::with_capacity(legs.len());
-        for leg in legs {
+        for (n, leg) in legs.iter().enumerate() {
             let count = leg.sources.len();
             let Some(allowed) = source_list(leg.sources.clone()) else {
                 return refuse(format!(
@@ -1306,7 +1460,20 @@ impl ReceiveSession {
                 allowed,
                 join: leg.join,
             };
-            plans.push(LegPlan::of(leg.interface, &leg.stream, check));
+            let port_shared = legs
+                .iter()
+                .enumerate()
+                .any(|(other, l)| other != n && l.stream.port == leg.stream.port);
+            let tell = RedundantLeg {
+                mid: leg.mid.clone(),
+                port_shared,
+            };
+            plans.push(LegPlan::of_redundant(
+                leg.interface,
+                &leg.stream,
+                check,
+                tell,
+            ));
         }
         Self::start_on(
             &plans,
@@ -1625,14 +1792,19 @@ impl ReceiveSession {
                 let status = status.clone();
                 Arc::new(move || ptp_trusted(Some(clock.as_ref()), status.as_deref())) as Trust
             });
-            // Each other leg's sources are read from its own section.
-            let other_legs: Vec<Ipv4Addr> = legs[1..].iter().map(|l| l.destination).collect();
+            // Each leg's sources are read from its own section.
+            let sections: Vec<LegSection> = legs
+                .iter()
+                .filter_map(|l| {
+                    let tell = l.redundant.as_ref()?;
+                    Some(LegSection {
+                        mid: tell.mid.clone(),
+                        group: l.destination,
+                    })
+                })
+                .collect();
             let watch = match DescriptionWatch::start_trusting(
-                interface,
-                &source,
-                stream,
-                trust,
-                &other_legs,
+                interface, &source, stream, trust, &sections,
             ) {
                 Ok(watch) => Some(watch),
                 Err(error) => {
@@ -1957,6 +2129,7 @@ impl ReceiveSession {
                                 }
                             }
                         }
+                        let waited_from = read_from;
                         let read_from = read_from.unwrap_or(0);
                         let (received, addressing) = match result {
                             // Left out for its source (see `start_from`).
@@ -1972,10 +2145,13 @@ impl ReceiveSession {
                             Err(_) => {
                                 // Not a spin: a socket that stays broken is
                                 // asked again every 50 ms. On two or more
-                                // legs it rests alone, the others read on.
-                                match &mut merging {
-                                    Some(merging) => merging.rest(read_from, now),
-                                    None => std::thread::sleep(Duration::from_millis(50)),
+                                // legs it rests alone while the others read
+                                // on; a wait over them all that failed
+                                // waits 50 ms itself (see `Merging::read`).
+                                match (&mut merging, waited_from) {
+                                    (Some(merging), Some(leg)) => merging.rest(leg, now),
+                                    (Some(_), None) => {}
+                                    (None, _) => std::thread::sleep(Duration::from_millis(50)),
                                 }
                                 continue;
                             }
@@ -2432,7 +2608,7 @@ impl Drop for ReceiveSession {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2955,6 +3131,7 @@ mod tests {
                 membership: Membership::joined(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST),
                 socket,
                 allowed: Vec::new(),
+                sent_to: None,
                 ssm: false,
                 away_since: None,
                 failing: false,
@@ -3015,6 +3192,55 @@ mod tests {
         assert!(net::is_timeout(&result.unwrap_err()));
         // Rested: read again.
         assert_eq!(merging.read(&legs, &mut buf, now + REST_NS).0, Some(0));
+    }
+
+    /// RFC 7104 section 4.1: one stream sent twice to one group, from two
+    /// sources, each media section naming its own in its source filter.
+    pub(crate) fn one_group_two_sources_sdp(sources: [Ipv4Addr; 2]) -> String {
+        let section = |mid: &str, source: Ipv4Addr| {
+            format!(
+                "m=audio 5004 RTP/AVP 97\r\nc=IN IP4 239.69.252.40/0\r\n\
+                 a=source-filter: incl IN IP4 239.69.252.40 {source}\r\n\
+                 a=rtpmap:97 L24/48000/2\r\na=ptime:1\r\na=mediaclk:direct=0\r\n\
+                 a=ts-refclk:local\r\na=mid:{mid}\r\n"
+            )
+        };
+        format!(
+            "v=0\r\no=- 7104 1 IN IP4 {}\r\ns=Two sources\r\nt=0 0\r\n\
+             a=group:DUP A B\r\n{}{}",
+            sources[0],
+            section("A", sources[0]),
+            section("B", sources[1])
+        )
+    }
+
+    #[test]
+    fn each_leg_takes_the_sources_of_its_own_section() {
+        let (s1, s2) = (Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2));
+        let sdp = paradiso_proto::sdp::Sdp::parse(&one_group_two_sources_sdp([s1, s2])).unwrap();
+        // The proto reader joins every section's filter for the group.
+        let group = Ipv4Addr::new(239, 69, 252, 40);
+        assert_eq!(sdp.include_sources(group), Some(vec![s1, s2]));
+        let dup = sdp.duplicates().remove(0).expect("a DUP group");
+        let legs: Vec<Leg> = dup
+            .streams()
+            .iter()
+            .map(|stream| Leg::from_sdp(Ipv4Addr::LOCALHOST, &sdp, stream))
+            .collect();
+        assert_eq!(legs[0].sources, [s1]);
+        assert_eq!(legs[1].sources, [s2]);
+        assert_eq!(
+            (legs[0].mid.as_deref(), legs[1].mid.as_deref()),
+            (Some("A"), Some("B"))
+        );
+        assert!(legs.iter().all(|l| l.join));
+        // And read again by the section's mid, not by the group.
+        for (leg, source) in [("A", s1), ("B", s2)] {
+            let media = leg_section(&sdp, Some(leg), group).unwrap();
+            assert_eq!(section_sources(&sdp, media, group), Some(vec![source]));
+        }
+        // Without a mid, two sections to the group are not told apart.
+        assert!(leg_section(&sdp, None, group).is_none());
     }
 
     #[test]

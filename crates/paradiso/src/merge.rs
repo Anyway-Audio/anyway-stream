@@ -1024,6 +1024,20 @@ impl Merger {
         }
     }
 
+    /// Whether leg `leg`'s interface was said to go away
+    /// ([`Merger::note_away`]) since it was last heard.
+    pub(crate) fn noted_away(&self, leg: usize) -> bool {
+        self.legs[leg].away
+    }
+
+    /// Whether leg `leg` is held back for another stream (another SSRC,
+    /// other timestamps, a jump) with nothing of the stream since: heard,
+    /// it repairs nothing, though not yet found to disagree
+    /// ([`LegState::Disagrees`] comes after a second of it).
+    pub(crate) fn held_back(&self, leg: usize) -> bool {
+        self.legs[leg].differs_since.is_some()
+    }
+
     /// How leg `leg` is doing at local time `now_ns`.
     pub(crate) fn leg_state(&self, leg: usize, now_ns: i64) -> LegState {
         let l = &self.legs[leg];
@@ -1244,7 +1258,9 @@ impl Merger {
 
     /// The leg's lag behind where the stream is due, a statistic only.
     fn measure(&mut self, leg: usize, h: Head, rel: Rel, now: i64) {
-        if !matches!(rel, Rel::Ahead(_) | Rel::Behind(_)) {
+        // Alone, a leg is the stream and lags nothing: its lag is kept
+        // as it was behind the others, until one delivers again.
+        if !matches!(rel, Rel::Ahead(_) | Rel::Behind(_)) || !self.another_delivers(leg, now) {
             return;
         }
         let Some((newest, due)) = self.due(now) else {
@@ -1305,9 +1321,13 @@ impl Merger {
         Offer::Stale
     }
 
-    /// Whether `slot` may take another packet: not while it holds one
-    /// handed on in this epoch that the ring could still hold.
-    fn free(&self, slot: usize) -> bool {
+    /// Whether `slot` may take `h`: not while it holds a packet handed on
+    /// in this epoch that the ring could still hold once `h` is handed on
+    /// (its head is then `h`, if `h` is ahead of the stream). So a packet
+    /// ahead of the stream by more than the table's slack over the ring,
+    /// which a leg faster than the one delivering brings when that one
+    /// runs later than the class allows, still finds its slot.
+    fn free(&self, slot: usize, h: Head) -> bool {
         let e = self.table[slot];
         if e.first_by == EMPTY || e.epoch != self.epoch {
             return true;
@@ -1315,7 +1335,9 @@ impl Merger {
         let Some(newest) = self.merged.newest else {
             return true;
         };
-        let late = newest.timestamp.wrapping_sub(e.timestamp) as i32 as i64;
+        let ahead = h.timestamp.wrapping_sub(newest.timestamp) as i32 > 0;
+        let head = if ahead { h } else { newest };
+        let late = head.timestamp.wrapping_sub(e.timestamp) as i32 as i64;
         !(0..=self.window_frames).contains(&late)
     }
 
@@ -1347,7 +1369,7 @@ impl Merger {
         // are dead. Otherwise, only a stream that does not hold together
         // in its own numbers finds its slot taken: never hand on what may
         // come again, nor move the stream for it.
-        if !matches!(rel, Rel::Start | Rel::Disc) && !self.free(slot) {
+        if !matches!(rel, Rel::Start | Rel::Disc) && !self.free(slot, h) {
             if let Rel::Behind(_) = rel {
                 self.merged.take(rel, h);
             }

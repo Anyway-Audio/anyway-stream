@@ -95,7 +95,13 @@ pub fn interface_present(interface: Ipv4Addr) -> bool {
     match if_addrs::get_if_addrs() {
         Ok(all) => all.iter().any(|i| match &i.addr {
             if_addrs::IfAddr::V4(v4) => {
-                v4.ip == interface || (interface.is_loopback() && on_loopback(v4, interface))
+                // On Linux the whole loopback network is the loopback
+                // interface's (127.0.0.2 answers with no alias); macOS
+                // answers only for the addresses it lists.
+                v4.ip == interface
+                    || (cfg!(target_os = "linux")
+                        && interface.is_loopback()
+                        && on_loopback(v4, interface))
             }
             _ => false,
         }),

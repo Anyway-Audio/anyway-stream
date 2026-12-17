@@ -27,13 +27,22 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   `LegInterfaceGone` and `LegInterfaceBack`.
   `RedundancyOptions::network_allowance_ms` and
   `playout::LinkOffset::redundant` give a player an offset fixed at the
-  start, which late audio does not raise. Tested on loopback only.
+  start, which late audio does not raise. Each leg's sources are its own
+  media section's (`Leg::from_sdp`, and again when the description is read
+  again, by the section's `a=mid`), so one stream sent twice to one group
+  from two sources (RFC 7104 section 4.1) is two legs. A unicast leg's
+  socket is bound to its own address, so two unicast legs on one port each
+  get their own packets; where the system says where a packet was sent
+  (Linux, macOS), a leg also leaves out packets sent to another leg's
+  address or group. Tested on loopback only.
 
 ### Changed
 
-- `paradiso`: `link::interface_present` takes a loopback address inside a
-  loopback interface's network as present (on Linux, 127.0.0.2 and the
-  rest of 127.0.0.0/8), as the system does when binding or joining on it.
+- `paradiso`: `link::interface_present`, on Linux only, takes a loopback
+  address inside the loopback interface's network as present (127.0.0.2
+  and the rest of 127.0.0.0/8), as Linux does when binding or joining on
+  it. macOS answers only for the loopback addresses it lists, and is
+  unchanged.
 - `paradiso`, one-leg receive: unchanged. A stream on two or more legs is
   held for its interface only when every leg's interface is gone, and
   fails (`health`) only when every leg fails.
