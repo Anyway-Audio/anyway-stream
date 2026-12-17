@@ -100,7 +100,7 @@ impl CardFormat {
     /// (96 frames at 48 kHz in 1 ms packets, as always), so that shorter
     /// packets do not shrink it below a pass's lateness.
     pub(crate) fn margin_frames(self) -> u32 {
-        (2 * self.packet_frames).max(self.rate / 500)
+        (2 * self.packet_frames).max(self.rate.div_ceil(500))
     }
 
     /// The media clock the card's line counts in: frames since the PTP
@@ -614,7 +614,8 @@ mod tests {
         // Short packets keep 2 ms.
         assert_eq!(margin(48_000, 125), 96);
         assert_eq!(margin(192_000, 125), 384);
-        assert_eq!(margin(44_100, 125), 88);
+        // 2 ms at 44.1 kHz is 88.2 frames: 89, never under.
+        assert_eq!(margin(44_100, 125), 89);
         assert_eq!(CardFormat::new(96_000, 250).unwrap().frames_in_ms(2.5), 240);
     }
 

@@ -419,6 +419,39 @@ What this does not show:
 - A raise of the delay repeats a few milliseconds of sound.
 - `--card` cannot be used with `--play` or `--device`.
 
+### Rates other than 48 kHz (2026-12-17)
+
+Both cards run at the stream's rate (`send --card --rate`, and the
+received stream's rate for `receive --card`) and ask PipeWire's graph for
+it (`node.rate`, not forced). PipeWire moves its graph only to a rate in
+`default.clock.allowed-rates`, with nothing else playing; otherwise its
+converter resamples between the card and the graph. The card reads the
+graph's rate in its callback and forces its cycle (`node.force-quantum`)
+in the graph's frames, the nearest to its own cycle, again whenever the
+graph's rate changes. The status line ends "native rate" or "resampled by
+PipeWire", and says once why and what would change it.
+
+Measured with PipeWire 1.6.12 on one machine (allowed rates 48 and
+96 kHz; the ignored tests in `tools/paradiso-cli/src/card.rs`):
+
+| Card | Graph | Forced cycle | What was measured |
+|---|---|---|---|
+| 48 kHz, 5 ms | 48 kHz | 240 | playing: 240 frames a cycle; recording: no gap |
+| 96 kHz, 5 ms | 96 kHz (moved) | 480 | playing: 480 frames a cycle; recording: no gap |
+| 44.1 kHz, 240 frames | 48 kHz | 261 (`pw-top`: QUANT 261) | playing: 239.793 frames a cycle, so about 0.79 packets a second sent silent; recording: no gap, a cycle dropped about every 6.3 s (720 frames in 20 s, 759 planned) |
+| 192 kHz, 5 ms | 96 kHz | 480 | recording: no gap |
+
+A recording card must hand PipeWire's converter exactly what it asks
+for (`pw_buffer.requested`), not a whole cycle. Handing it a cycle, as
+0.1.0-beta.2 did, left a few frames in PipeWire's buffer; PipeWire then
+skipped the card's next callback and played that cycle from the few
+frames left, so a program recording a card whose rate the graph did not
+run at heard about half of every cycle as silence (measured before the
+fix: 54% at 44.1 kHz, 53% at 192 kHz; none at 48 or 96 kHz, where the
+graph ran at the card's rate). The card now hands on what is asked, from
+where the last cycle ended, and counts frames dropped and handed on as
+silence on the status line.
+
 ## 2 and 3. What exists, and what the maintainers would take
 
 Read on 2026-12-12 from mirrors of the kernel mailing lists (marc.info,

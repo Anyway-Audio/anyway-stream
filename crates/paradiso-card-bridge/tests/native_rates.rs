@@ -24,7 +24,7 @@ use paradiso::net::{self, local_now_ns};
 use paradiso::send_session::{PacketSource, SendConfig, SendSession};
 use paradiso_card_bridge::fake::FakeHost;
 use paradiso_card_bridge::{
-    BridgeConfig, Capacity, CardFormat, ClockPolicy, FeedSpec, Owned, SendSpec,
+    BridgeConfig, Capacity, CardFormat, ClockPolicy, FeedSpec, FeedState, Owned, SendSpec, Silence,
 };
 
 /// The rates tried, each with a multicast group of its own so that the
@@ -203,6 +203,16 @@ fn a_send_at_192_khz_carries_the_cards_outputs_bit_for_bit() {
 }
 
 #[test]
+fn a_send_at_88_2_khz_carries_the_cards_outputs_bit_for_bit() {
+    a_send_carries_the_cards_outputs_bit_for_bit(88_200, 1000, 5);
+}
+
+#[test]
+fn a_send_at_176_4_khz_carries_the_cards_outputs_bit_for_bit() {
+    a_send_carries_the_cards_outputs_bit_for_bit(176_400, 1000, 6);
+}
+
+#[test]
 fn a_send_at_96_khz_in_250_us_packets_carries_the_cards_outputs_bit_for_bit() {
     a_send_carries_the_cards_outputs_bit_for_bit(96_000, 250, 4);
 }
@@ -357,4 +367,54 @@ fn a_stream_at_48_khz_lands_bit_for_bit_with_the_cards_own_3_ms_lead() {
 #[ignore = "timing: run alone (--ignored --test-threads 1); beside the other tests a debug build misses a 3 ms lead at any rate"]
 fn a_stream_at_192_khz_lands_bit_for_bit_with_the_cards_own_3_ms_lead() {
     a_stream_lands_on_the_cards_inputs_bit_for_bit(192_000, 3, 8);
+}
+
+/// A stream at 48 kHz on a bridge whose card runs at 96 kHz: not heard,
+/// and the feed's state says why, with both rates.
+#[test]
+fn a_stream_at_another_rate_than_the_cards_is_silent_with_both_rates() {
+    let lo = interface();
+    let mut config = SendConfig::new("Rate mismatch", 2);
+    config.destination = Some(Ipv4Addr::new(239, 69, 211, 9));
+    config.port = free_port(lo);
+    let mut session = SendSession::open(
+        lo,
+        config,
+        None,
+        ClockModel::fixed(local_now_ns(), net::system_tai_ns()),
+    )
+    .unwrap();
+    let stream = session.stream().clone();
+    let sending = Arc::new(AtomicBool::new(true));
+    let sender = std::thread::spawn({
+        let sending = sending.clone();
+        move || {
+            while sending.load(Ordering::Relaxed) {
+                session.send_next(&mut Numbered);
+            }
+            session.withdraw();
+        }
+    });
+    let (host, _card) = FakeHost::new();
+    let mut owned = Owned::new(host);
+    owned.set_channels(2, 2).unwrap();
+    let mut bridge_config =
+        BridgeConfig::new(lo, ClockPolicy::StreamClock, Capacity::new(1, 0).unwrap());
+    bridge_config.rate = 96_000;
+    let bridge = owned.start(bridge_config).unwrap();
+    let mut spec = FeedSpec::new("Rate mismatch", vec![Some(0), Some(1)]);
+    spec.description = Some(stream);
+    bridge.add_feed(spec).unwrap();
+    let mut seen = None;
+    wait_until("the feed to be silent for its rate", 10, || {
+        seen = bridge.state().feeds.first().map(|(_, state)| state.clone());
+        matches!(seen, Some(FeedState::Silent(Silence::Rate { .. })))
+    });
+    let Some(FeedState::Silent(Silence::Rate { rate, card, .. })) = seen else {
+        unreachable!()
+    };
+    assert_eq!((rate, card), (48_000, 96_000));
+    sending.store(false, Ordering::Relaxed);
+    sender.join().unwrap();
+    assert_eq!(bridge.stop(), Ok(()));
 }

@@ -1222,10 +1222,16 @@ another rate has been tried.
   follows it. At 44.1 kHz in a 48 kHz graph the card's cycle is not a
   whole number of graph frames: a 5 ms `send --card` cycle (240 frames)
   is forced to the nearest, 261 graph frames, so about 0.79 packets a
-  second are sent silent (computed; counted on the status line). A
-  `receive --card` card at 44.1 kHz in a 48 kHz graph counts what
-  PipeWire asks of it beyond and short of each cycle; measured once, about
-  1,900 frames a second short (PipeWire 1.6.12), which is said at start.
+  second are sent silent (counted on the status line; measured with
+  PipeWire 1.6.12: 239.793 frames handed over a cycle). A `receive --card`
+  card hands PipeWire's converter exactly the frames it asks for, from
+  where the last cycle ended; at 44.1 kHz in a 48 kHz graph it drops a
+  cycle of the stream about every 6.3 s (counted; measured 720 frames in
+  20 s, 759 planned). 0.1.0-beta.2 handed a whole cycle instead, and a
+  program recording a card whose rate the graph did not run at heard
+  about half of every cycle as silence (measured 54% at 44.1 kHz and 53%
+  at 192 kHz with PipeWire 1.6.12); fixed. Details in
+  [docs/linux-sound-card.md](docs/linux-sound-card.md).
 - The card bridge (`paradiso-card-bridge`) runs its card and every stream
   on it at one rate, 44.1 to 192 kHz, in 125, 250, 333 µs or 1 ms packets
   (`BridgeConfig::rate`, `packet_time_us`); it converts no rate: a card

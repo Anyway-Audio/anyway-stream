@@ -2054,7 +2054,7 @@ fn receive(
                         " | card: {} cycles with nothing new, {}{}",
                         card.empty(),
                         graph.short(),
-                        asked_words(card.asked())
+                        tap_words(card.dropped_padded())
                     )
                 }
                 None => String::new(),
@@ -2249,15 +2249,13 @@ fn input_pick(channels: u16, device_channels: usize) -> Vec<u16> {
         .collect()
 }
 
-/// What `receive --card`'s status line adds of the frames PipeWire's
-/// converter asked of the card beyond the cycles the stream gave, and short
-/// of them (`card::Source::asked`): nothing while both are 0.
-fn asked_words((beyond, short): (u64, u64)) -> String {
-    match (beyond, short) {
+/// What `receive --card`'s status line adds of the stream's frames never
+/// handed to PipeWire, and those handed on as silence
+/// (`card::Source::dropped_padded`): nothing while both are 0.
+fn tap_words((dropped, padded): (u64, u64)) -> String {
+    match (dropped, padded) {
         (0, 0) => String::new(),
-        _ => format!(
-            ", PipeWire asked for {beyond} frames more and {short} fewer than the stream gave"
-        ),
+        _ => format!(", {dropped} frames dropped and {padded} silent for PipeWire's converter"),
     }
 }
 

@@ -37,9 +37,17 @@ test-support constructor `Silence::rate` takes it.
   `--card-cycle-ms`; in a graph at another rate the cycle forced is the
   nearest in the graph's frames, and is set again whenever the graph's
   rate changes. Where the two rates do not divide evenly (44.1 kHz in a
-  48 kHz graph) the words give the packets a second `send --card` loses,
-  and `receive --card` counts what PipeWire asks beyond and short of a
-  cycle on its status line.
+  48 kHz graph) the words give the packets a second `send --card` loses
+  (0.79 at 44.1 kHz in 1 ms packets and 5 ms cycles).
+- Fixed, `receive --card`: a card whose rate PipeWire's graph did not run
+  at (a stream at 96 kHz in a 48 kHz graph, say) handed the converter a
+  whole cycle when it asked for a little less. PipeWire kept the rest,
+  skipped the card's next callback and played that cycle short: a
+  recording program heard about half of every cycle as silence (measured
+  with PipeWire 1.6.12; in 0.1.0-beta.2 as well). The card now hands on
+  exactly what is asked (`pw_buffer.requested`), from where the last
+  cycle ended, and its status line counts frames dropped (the stream
+  gave more than was asked, a cycle at a time) and handed on as silence.
 - `paradiso-card-bridge`: the card and its streams run at one rate,
   44.1, 48, 88.2, 96, 176.4 or 192 kHz, in 125, 250, 333 µs or 1 ms
   packets: `BridgeConfig::rate` and `packet_time_us` (defaults 48 kHz,

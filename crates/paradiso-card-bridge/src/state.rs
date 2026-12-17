@@ -119,6 +119,9 @@ pub struct BridgeConfig {
     /// ([`CardHost::set_rate`](crate::CardHost::set_rate)), which may
     /// refuse it. Streams at another rate are not heard
     /// ([`Silence::Rate`](crate::Silence::Rate)): nothing is converted.
+    /// A send's packet holds at most 1,440 bytes of audio (AES67 clause
+    /// 6.3), so in 1 ms packets of L24 a send carries at most 5 channels
+    /// at 96 kHz and 2 at 192 kHz; a wider one is refused when added.
     pub rate: u32,
     /// The sends' packet time, in µs, as AES67 counts it (default 1000):
     /// one of [`CardFormat::PACKET_TIMES_US`].

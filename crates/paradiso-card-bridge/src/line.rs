@@ -571,7 +571,9 @@ pub(crate) fn assemble_inputs(
     skipped
 }
 
-/// Frames of the card's output an [`OutputHistory`] holds: 200 ms.
+/// Frames of the card's output an [`OutputHistory`] holds: 200 ms at
+/// 48 kHz, 50 ms at 192 kHz (still far more than a send is cut behind,
+/// plus four packets of catching up).
 pub(crate) const HISTORY_FRAMES: usize = 9_600;
 
 /// The card's recent output, kept so that packets can be cut from it by

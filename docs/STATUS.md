@@ -97,12 +97,16 @@ From `v0.1.0-beta.2`, not pushed. `send --input` and `send --card` take
 - with PipeWire 1.6.12 on this machine (`default.clock.allowed-rates`
   `[ 48000 96000 ]`), three ignored tests: a 96 kHz card finds the graph
   at 96 kHz (native); a 44.1 kHz card finds it at 48 kHz and forces 261
-  graph frames (seen in `pw-top`); a 44.1 kHz recording card is asked
-  about 1,900 frames a second fewer than it gives (measured, not
-  explained). Packet loss on the send side in those runs was dominated by
-  the test's own pacing (5 missed, 3 passed over a second even at the
-  native rate), so the computed 0.79 packets a second at 44.1 kHz is not
-  shown by measurement.
+  graph frames (seen in `pw-top`) and is handed 239.793 frames a cycle
+  (so 0.79 packets a second sent silent, as planned); a program
+  recording a card at 48, 96, 44.1 and 192 kHz hears no gap in six runs
+  of all four (in the first run after the fix, 192 kHz had about 1,000
+  silent frames, the tap dropping 4,744 and padding 1,976: a late
+  trigger from the test's thread, which has no real-time priority, is
+  the likely cause, not shown; not seen again in eight 192 kHz runs); a 44.1 kHz recording card
+  drops 720 frames in 20 s (759 planned). Before the fix a recording card
+  at a rate the graph did not run at was silent about half the time (see
+  docs/linux-sound-card.md).
 
 Not covered: any hardware card at another rate; the Mac card, which
 stays at 48 kHz (its rate is a constant, `MAC_RATE`, and the bridge asks
