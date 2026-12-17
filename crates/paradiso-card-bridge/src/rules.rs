@@ -378,6 +378,11 @@ pub(crate) fn may_hear(
         // A PTP-timed stream while the card is not on PTP: PTP has just
         // locked, and the card is about to take it.
         (CardClock::Waiting | CardClock::Stream, Timing::Ptp) => Hearing::Later,
+        // A way of timing a newer library added: not one this bridge knows
+        // how to hear.
+        (_, other) => Hearing::No(Silence::Failed(format!(
+            "timed in a way this bridge does not know ({other:?})"
+        ))),
     }
 }
 

@@ -697,6 +697,7 @@ where
 
 /// Why an [`Output`] refused a feed.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AddError {
     /// The feed's map has the wrong length for the device, or names a
     /// channel the stream does not have; the text says which.

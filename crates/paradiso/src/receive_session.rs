@@ -93,6 +93,7 @@ impl ReadCursor {
 
 /// Why a stream is timed from its own packets.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Why {
     /// It was asked for, whatever clock the stream names.
     Asked,
@@ -160,6 +161,7 @@ const RETIMED_OTHER: u8 = 3;
 
 /// What a received stream is timed by.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Timing {
     /// The PTP clock the stream names.
     Ptp,
@@ -172,6 +174,7 @@ pub enum Timing {
 
 /// How a receiving session is doing.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Health {
     /// Receiving, or waiting for packets.
     Running,
@@ -357,6 +360,7 @@ impl ReceiveTarget {
 
 /// How a stream is to be received.
 #[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
 pub struct ReceiveOptions {
     /// Time the stream from its own packets whatever clock it names.
     pub stream_clock: bool,

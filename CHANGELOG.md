@@ -132,6 +132,56 @@ test-support constructor `Silence::rate` takes it.
 
 ### Added
 
+- `paradiso`: `send_session::check_destination(destination, interface)` and
+  `send_session::kept_group(group)` are public, for a host that checks a
+  destination when it is typed in, before a send is opened (Cielo).
+  `check_destination` is the check `SendSession::open` makes
+  (`SendError::NotMulticast` or `SendError::ControlBlock`);
+  `kept_group` says what a multicast group is kept for (the local
+  network's protocols, PTP, SAP), as the sound card's bridge refused
+  them. Both have examples that are tested. `kept_group` moved from
+  `paradiso-card-bridge`, which now calls it; its behaviour is unchanged.
+  Additions only.
+- **Breaking**, `paradiso` and `paradiso-audio` (not frozen until the 1.0
+  release candidate): an audit of the public API for types that will grow.
+  These are now `#[non_exhaustive]`, so a later release can add a variant or
+  a field without breaking a caller. Outside the crate a `match` on one of
+  the enums needs a `_` arm; the structs can no longer be built with a
+  struct literal (the ones that hosts configure have a `Default`, or, for
+  `ReceiverConfig`, the new `ReceiverConfig::new`; the others are only ever
+  given to a host, which reads their fields as before).
+  - Enums: `browse::Lookup`, `browse::Via`, `browse::SessionKey`,
+    `browse::StreamEvent`, `discovery::Event`, `follower::LockState`,
+    `ordinary_clock::Role`, `ordinary_clock::Sent`, `ravenna::BrowseEvent`,
+    `ravenna::RavennaEvent`, `receive_session::Why`,
+    `receive_session::Timing`, `receive_session::Health`;
+    `paradiso_audio::AddError`, `paradiso_audio::MixerCommand`.
+  - Structs: `discovery::Session`, `follower::Status`, `net::GroupJoin`,
+    `net::Received`, `ordinary_clock::Transmit`, `playout::PlayoutStats`,
+    `ravenna::FoundSession`, `ravenna::RavennaSession`,
+    `receive_session::ReceiveOptions` (change a field of
+    `ReceiveOptions::default()` instead of a struct literal),
+    `receiver::ReceiverConfig`, `receiver::ReceiverStats` and
+    `send_session::Sent`.
+  - Added: `ReceiverConfig::new(payload_type, encoding, channels,
+    sample_rate, capacity_frames)`.
+  - Also non_exhaustive, each with a way to build it: `ptp_service::PtpOptions`
+    (now with `Default`: domain 0, not grandmaster, priority1 255; or
+    `PtpOptions::follow`; then set fields) and `paradiso_audio::FeedConfig`
+    (new `FeedConfig::new(reader, clock, media, link_offset,
+    stream_channels, map)`, with `running_late` a fresh counter to replace
+    if needed). `PtpOptions` is not deprecated: `PtpService::start` and
+    `PtpService::start_with` (with `PtpConfig`) are both ways to start PTP.
+  - Left as they are, on purpose: `clock::ClockModel` and `clock::MediaClock`
+    (complete value types hosts build by literal), `net::ClockReading` (three
+    timestamps taken around one read), `ordinary_clock::Port` (PTP has
+    exactly two UDP ports), `ordinary_clock::Timed` (a pair of when and
+    what, built by tests of other crates), `paradiso_audio::FeedId` (an id
+    newtype) and `playout::OffsetStep` (a two-way decision the one caller
+    must handle each way).
+  - `paradiso-card-bridge` and `paradiso-cli` are changed to match; the
+    bridge says a stream timed in a way it does not know is not heard
+    (`Silence::Failed`).
 - `paradiso`: `PtpService::receive_counts` (a `ReceiveCounts`: datagrams
   received, discarded off-link, arrivals unchecked, discarded after a sleep,
   malformed, for another domain, not for this kind of clock, Announces

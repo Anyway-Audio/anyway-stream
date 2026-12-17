@@ -142,13 +142,13 @@ fn hash_of(
     device_rate: u32,
     block: usize,
 ) -> (u64, u64) {
-    let mut receiver = Receiver::new(ReceiverConfig {
-        payload_type: 97,
-        encoding: Encoding::L24,
+    let mut receiver = Receiver::new(ReceiverConfig::new(
+        97,
+        Encoding::L24,
         channels,
-        sample_rate: RATE,
-        capacity_frames: 24_000,
-    });
+        RATE,
+        24_000,
+    ));
     let mut reader = receiver.reader();
     let mut playout = Playout::new(channels, RATE, device_rate);
     packets.sort_by(|a, b| a.arrival_s.total_cmp(&b.arrival_s));

@@ -138,6 +138,7 @@ const RESERVED_FRAMES: usize = 16_384;
 
 #[derive(Debug, Clone, Copy, Default)]
 /// Counters a [`Playout`] keeps, read with [`Playout::stats`].
+#[non_exhaustive]
 pub struct PlayoutStats {
     /// Times the read position was jumped to the target.
     pub resyncs: u64,

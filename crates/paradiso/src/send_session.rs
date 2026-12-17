@@ -664,6 +664,7 @@ impl fmt::Debug for SendCountsReader {
 
 /// What one call of [SendSession::send_next] did.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct Sent {
     /// How long after it was due the packet left.
     pub late_ns: i64,
@@ -1392,12 +1393,56 @@ pub struct SendSession {
     stale_for_test: bool,
 }
 
-/// Refuses a destination a stream may not be sent to from `interface`:
-/// one that is neither a multicast group nor a unicast address (ST
-/// 2110-10 clause 6.5 allows both): 0.0.0.0/8, 240.0.0.0/4 with the
-/// limited broadcast address, and the subnet broadcast address of
-/// `interface`'s subnet; or a multicast control block.
-fn check_destination(destination: Ipv4Addr, interface: Ipv4Addr) -> Result<(), SendError> {
+/// Refuses a destination a stream may not be sent to from `interface`,
+/// as [`SendSession::open`] does before it opens anything: the check a
+/// host can make earlier, when a destination is typed in.
+///
+/// Allowed: a multicast group, and a unicast address (ST 2110-10 clause
+/// 6.5 allows both). Refused:
+///
+/// * [`SendError::NotMulticast`] for an address that is neither: 0.0.0.0/8,
+///   240.0.0.0/4 (the limited broadcast address 255.255.255.255 among
+///   them), and the subnet broadcast address of the subnet `interface`
+///   has, if the system has an interface with that address;
+/// * [`SendError::ControlBlock`] for a group in 224.0.0.0/24 or
+///   224.0.1.0/24, the multicast control blocks.
+///
+/// It reads the system's interface list for the broadcast check and opens
+/// no socket, sends nothing. It does not refuse a group the network keeps
+/// for a protocol outside those blocks, such as SAP's 239.255.255.255: see
+/// [`kept_group`] for those. The result for an address is the same
+/// each call unless the interface's address or netmask changes.
+///
+/// # Examples
+///
+/// The example leaves out the subnet broadcast address (127.255.255.255
+/// for the loopback interface): it is refused only on a system that lists
+/// an interface with the address given, which a test cannot rely on.
+///
+/// ```
+/// use std::net::Ipv4Addr;
+/// use paradiso::send_session::{check_destination, SendError};
+///
+/// let interface = Ipv4Addr::LOCALHOST;
+/// // An administratively scoped group, and a unicast address.
+/// assert!(check_destination(Ipv4Addr::new(239, 69, 1, 1), interface).is_ok());
+/// assert!(check_destination(Ipv4Addr::new(192, 0, 2, 7), interface).is_ok());
+/// // The local network control block.
+/// assert!(matches!(
+///     check_destination(Ipv4Addr::new(224, 0, 0, 251), interface),
+///     Err(SendError::ControlBlock(_))
+/// ));
+/// // Not a destination at all.
+/// assert!(matches!(
+///     check_destination(Ipv4Addr::BROADCAST, interface),
+///     Err(SendError::NotMulticast(_))
+/// ));
+/// assert!(matches!(
+///     check_destination(Ipv4Addr::UNSPECIFIED, interface),
+///     Err(SendError::NotMulticast(_))
+/// ));
+/// ```
+pub fn check_destination(destination: Ipv4Addr, interface: Ipv4Addr) -> Result<(), SendError> {
     if !destination.is_multicast() {
         if destination.octets()[0] == 0
             || destination.octets()[0] >= 240
@@ -1411,6 +1456,45 @@ fn check_destination(destination: Ipv4Addr, interface: Ipv4Addr) -> Result<(), S
         return Err(SendError::ControlBlock(destination));
     }
     Ok(())
+}
+
+/// What a multicast group is kept for, if a send may not use it: the local
+/// network's own protocols (224.0.0.0/24, PTP's peer delay group
+/// 224.0.0.107 among them), PTP (224.0.1.129 to 224.0.1.132) and the
+/// announcements (SAP: 239.255.255.255, and 224.2.127.254 of SAPv1). `None`
+/// for any other address, a unicast one included.
+///
+/// The text names what the group is kept for, to be put in a message after
+/// "which is kept for". It is a different check from [`check_destination`],
+/// which refuses the control blocks (all of 224.0.1.0/24, where this names
+/// only PTP's four groups) and what is no destination, while this also names
+/// SAP's groups, which that does not. A host that lets a user pick a group
+/// (a sound card's bridge, for one) uses both. [`SendSession::open`] uses only [`check_destination`]. It looks
+/// at the address alone: no system call, no allocation.
+///
+/// # Examples
+///
+/// ```
+/// use std::net::Ipv4Addr;
+/// use paradiso::send_session::kept_group;
+///
+/// assert_eq!(kept_group(Ipv4Addr::new(224, 0, 1, 129)), Some("PTP"));
+/// assert_eq!(
+///     kept_group(Ipv4Addr::new(239, 255, 255, 255)),
+///     Some("announcements (SAP)")
+/// );
+/// assert!(kept_group(Ipv4Addr::new(224, 0, 0, 251)).is_some());
+/// // A group a stream may use.
+/// assert_eq!(kept_group(Ipv4Addr::new(239, 69, 1, 1)), None);
+/// ```
+pub fn kept_group(group: Ipv4Addr) -> Option<&'static str> {
+    let [a, b, c, d] = group.octets();
+    match (a, b, c, d) {
+        (224, 0, 0, _) => Some("the local network's own protocols (224.0.0.0/24)"),
+        (224, 0, 1, 129..=132) => Some("PTP"),
+        (239, 255, 255, 255) | (224, 2, 127, 254) => Some("announcements (SAP)"),
+        _ => None,
+    }
 }
 
 impl SendSession {

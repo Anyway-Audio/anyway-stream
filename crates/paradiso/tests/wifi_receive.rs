@@ -107,13 +107,7 @@ struct Bench {
 
 impl Bench {
     fn new(trouble: Trouble) -> Self {
-        let receiver = Receiver::new(ReceiverConfig {
-            payload_type: 97,
-            encoding: Encoding::L24,
-            channels: 1,
-            sample_rate: RATE,
-            capacity_frames: 48_000,
-        });
+        let receiver = Receiver::new(ReceiverConfig::new(97, Encoding::L24, 1, RATE, 48_000));
         Bench {
             trouble,
             rng: Lcg(11),
