@@ -43,15 +43,18 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Changed
 
-- `paradiso`: on two or more legs, a leg that has never brought the
-  stream (another SSRC, or the stream's SSRC with another timestamp base)
-  is followed only after a run of at least 50 of its packets and 50 ms of
-  media with no leg bringing the stream between them. Before, the run
-  went on counting while the other leg delivered, and a timestamp base
-  needed no run, so a 10 ms pause of the leg played was enough to move
-  the stream to a misconfigured or unpaired sender. A new stream that two
-  legs both bring is still taken as soon as no leg delivers the old one. With 1 ms packets, a switch to a sender only one leg brings now
-  takes about 100 ms (it was about 60 ms).
+- `paradiso`: on two or more legs, another SSRC (or a jump beyond the
+  ring) is followed only after a run of at least 50 packets and 50 ms of
+  media with no leg bringing the stream between them, on any leg; and
+  the stream's SSRC with another timestamp base needs the same run on a
+  leg that never brought the stream or was since said to disagree (1 s
+  held), went away or was joined again. Before, the run went on counting
+  while the other leg delivered, and a timestamp base needed no run, so
+  a 10 ms pause of the leg played was enough to move the stream to a
+  misconfigured or unpaired sender. A new stream that two legs both
+  bring is still taken as soon as no leg delivers the old one. With 1 ms
+  packets, a switch to a sender only one leg brings now takes about
+  100 ms (it was about 60 ms); with 125 us packets, about 56 ms.
 
 - `paradiso`: `link::interface_present`, on Linux only, takes a loopback
   address inside the loopback interface's network as present (127.0.0.2

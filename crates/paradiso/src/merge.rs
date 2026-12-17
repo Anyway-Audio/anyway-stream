@@ -62,21 +62,23 @@
 //!   packet of another stream (another SSRC, or the stream's SSRC with
 //!   numbers that do not continue it), or one jumping further ahead than
 //!   the ring, is followed as follows (stage 4 PM rulings):
-//!   - On a leg that has itself brought the stream (handed on, or a copy
-//!     of one), as a single-leg receiver: another SSRC or a jump as the
-//!     last of [`FOLLOW_AFTER`] (50) such packets in a row; the stream's
-//!     SSRC with other numbers at once. Either only while no other leg
-//!     delivers the stream. That leg's path carries the stream, so this
-//!     is its sender restarting.
-//!   - On a leg that never has (a misconfigured or unpaired sender, or
-//!     the other leg's stream while it was cut): as the last of a run of
-//!     at least [`FOLLOW_AFTER`] packets and [`FOLLOW_FLOOR_NS`] (50 ms)
-//!     of media, with no leg bringing the stream between them (each
-//!     packet of the stream handed on, or a copy of one, starts every
-//!     other leg's run over), and no other leg delivering at the last.
-//!     So a pause or burst loss of the leg played shorter than 50 ms and
-//!     50 packet times, whatever the packet time, does not move the
-//!     stream to it.
+//!   - Another SSRC or a jump, on any leg: as the last of a run of at
+//!     least [`FOLLOW_AFTER`] (50) packets and [`FOLLOW_FLOOR_NS`]
+//!     (50 ms) of media, with no leg bringing the stream between them
+//!     (each packet of the stream handed on, or a copy of one, starts
+//!     every other leg's run over), and no other leg delivering at the
+//!     last. So a pause or burst loss of the leg played shorter than
+//!     50 ms and 50 packet times, whatever the packet time, never moves
+//!     the stream to another SSRC. (At packet times under 1 ms this is
+//!     slower than one leg alone, which takes a new SSRC after 50
+//!     packets: the ruled cost.)
+//!   - The stream's SSRC with numbers that do not continue it, on a leg
+//!     whose path carries the stream (it brought the stream, and has not
+//!     since been said to disagree, gone away or been joined again): at
+//!     once while no other leg delivers the stream, as a single-leg
+//!     receiver takes it, being that path's sender restarting. On any
+//!     other leg (a misconfigured or unpaired sender, or one said to
+//!     disagree since): the run above.
 //!   - At once, either kind, when no leg (this one included) delivers the
 //!     stream and another leg's latest packet, within the down time, was
 //!     held back for the same stream: both paths bring that restart. The
@@ -131,9 +133,18 @@
 //! packets not past the newest handed on before the stray (as when that
 //! leg stalled rather than lost them). After it, every packet is handed
 //! on again. A leg that never brought the stream needs the run above, so
-//! its lone stray is held. And a leg that carried the stream and then,
-//! alone, took another timestamp base under its SSRC is taken as its
-//! sender restarting: followed once the leg played is down.
+//! its lone stray is held.
+//!
+//! The same, for a leg re-patched: a leg that brought the stream and then
+//! alone takes another timestamp base under its SSRC is taken as its
+//! sender restarting, followed once the leg played has been silent for
+//! the down time, until that leg is said to disagree: [`DISAGREE_AFTER_NS`]
+//! (1 s) held with nothing agreeing, or sooner if its interface goes away
+//! or its group is joined again. After that it needs the run. Likewise,
+//! one leg carrying both the stream and another sender under the same
+//! SSRC (a second sender on that path) is followed on such a packet once
+//! no other leg delivers; within that second, a stream so followed
+//! stays, as the leg played's packets are then held.
 //!
 //! The wiring stage must filter each leg before the merger, by what the
 //! stream's description says (source address, a source-specific join, the
@@ -1063,6 +1074,15 @@ impl Merger {
         let l = &mut self.legs[leg];
         l.away = true;
         l.held_mark = None;
+        l.brought = None;
+    }
+
+    /// Leg `leg`'s group was joined again (its interface back): what it
+    /// brings now has to bring the stream again to count as its path.
+    pub(crate) fn note_rejoined(&mut self, leg: usize) {
+        let l = &mut self.legs[leg];
+        l.held_mark = None;
+        l.brought = None;
     }
 
     /// When leg `leg` was last heard, by the caller's clock.
@@ -1342,19 +1362,23 @@ impl Merger {
     /// needs, and no other leg delivers the stream.
     fn run_followed(&self, leg: usize, h: Head, now: i64) -> bool {
         let l = &self.legs[leg];
-        // On a leg whose path brings the stream, a restart of that
-        // path's sender: as a single-leg receiver, by packets alone. On
-        // another leg, a switch of path: the time floor too.
-        let long_enough = self.brings(leg) || l.run_frames + h.frames as u64 >= self.follow_frames;
-        l.run + 1 >= FOLLOW_AFTER && long_enough && !self.another_delivers(leg, now)
+        // FOLLOW_AFTER packets, as a single-leg receiver needs, and the
+        // time floor on any leg (stage 4 ruling): at short packet times a
+        // restart under a new SSRC on one path is taken after 50 ms, where
+        // one leg alone takes it after 50 packets.
+        l.run + 1 >= FOLLOW_AFTER
+            && l.run_frames + h.frames as u64 >= self.follow_frames
+            && !self.another_delivers(leg, now)
     }
 
-    /// Whether leg `leg` itself has brought the stream (since the merger
-    /// was made or reset), after any pause: a new stream on it is then a
-    /// restart of its own path's sender, taken as a single-leg receiver
-    /// would (G4). A leg misconfigured or unpaired from the start never
-    /// has. (A leg that carried the stream and then alone took another
-    /// timestamp base is still taken as restarting: the known limit.)
+    /// Whether leg `leg` itself has brought the stream, after any pause:
+    /// a new stream under the stream's SSRC on it is then a restart of its
+    /// own path's sender, taken as a single-leg receiver would (G4). The
+    /// mark is set when the leg hands on or copies a packet of the stream,
+    /// and cleared when the stream follows a restart, when the leg is
+    /// said to disagree (held [`DISAGREE_AFTER_NS`] with nothing agreeing),
+    /// when its interface goes away or its group is joined again, and on
+    /// reset. A leg misconfigured or unpaired from the start never has it.
     fn brings(&self, leg: usize) -> bool {
         self.legs[leg].brought.is_some()
     }
@@ -1524,6 +1548,11 @@ impl Merger {
         if !l.told && now.saturating_sub(since) >= DISAGREE_AFTER_NS {
             l.told = true;
             l.counts.disagreements += 1;
+            // Held a second with nothing agreeing: whatever it brought
+            // before, its path no longer carries the stream (re-patched,
+            // another sender). A sender restart on it is decided within
+            // its run, long before.
+            l.brought = None;
         }
         Offer::HeldBack
     }
@@ -3665,6 +3694,126 @@ mod tests {
             assert_eq!(followed, Some(stop - 1 + run - 1), "{what}");
             assert_eq!(m.counts().restarts, 1, "{what}");
         }
+    }
+
+    /// The documented limit (module docs), pinned: steady state, leg 0
+    /// has brought the stream (its copies), then one leg loses a burst
+    /// longer than the delivering time while leg 0, quiet since, brings
+    /// one stray under the stream's SSRC with other numbers. Leg 0's path
+    /// carries the stream, so the stray is taken as its sender restarting
+    /// (as one leg alone): followed, and the merger keeps the stream from
+    /// going back for the down time (10 ms here): leg 1's packets within
+    /// it are held, and every packet after it is handed on again.
+    #[test]
+    fn a_lone_stray_on_a_leg_that_brought_the_stream_costs_at_most_the_down_time() {
+        let frames = 48;
+        let s = stream(0x10, 1, 0, frames, 60);
+        let stray = stream(0x10, 20_000, 400_000, frames, 1);
+        let mut m = Merger::new(config(ReceiverClass::A, false, frames));
+        for (i, p) in s[..20].iter().enumerate() {
+            assert_eq!(m.offer(1, p, i as i64 * MS), Offer::First);
+            assert_eq!(m.offer(0, p, i as i64 * MS + MS / 4), Offer::Copy);
+        }
+        // Packets 20 to 34 lost on leg 1; leg 0 quiet; the stray on leg 0
+        // at 33 ms.
+        assert_eq!(m.offer(0, &stray[0], 33 * MS), Offer::First);
+        for (i, p) in s.iter().enumerate().skip(35) {
+            let o = m.offer(1, p, i as i64 * MS);
+            let within = i as i64 * MS - 33 * MS <= DOWN_FLOOR_NS;
+            let want = if within {
+                Offer::HeldBack
+            } else {
+                Offer::First
+            };
+            assert_eq!(o, want, "packet {i}");
+        }
+    }
+
+    /// Stage 4, I4: a leg that brought the stream (copies, for half a
+    /// second), then re-patched to a misconfigured sender (another SSRC,
+    /// or the stream's SSRC with another timestamp base), at 1 ms and at
+    /// 125 us packets. Once it is said to disagree (held a second with
+    /// nothing agreeing), it no longer counts as the stream's path: a
+    /// pause of 10, 20 or 30 ms of the leg played moves nothing.
+    #[test]
+    fn a_leg_repatched_after_bringing_the_stream_cannot_take_it_once_said_to_disagree() {
+        for frames in [48, 6] {
+            let p = packet_ns(frames);
+            let per_ms = (MS / p) as usize;
+            let n = 3000 * per_ms;
+            let repatch = 500 * per_ms;
+            // Pauses of the leg played, all after the leg is said to
+            // disagree (a second after the re-patch).
+            let pauses =
+                [(1700, 1710), (2000, 2020), (2400, 2430)].map(|(a, b)| (a * per_ms, b * per_ms));
+            let s = stream(0x10, 1, 0, frames, n);
+            for (what, other) in [
+                ("ssrc", stream(0x20, 1, 0, frames, n)),
+                ("timestamp", stream(0x10, 1, 77_777, frames, n)),
+            ] {
+                let mut m = Merger::new(config(ReceiverClass::A, false, frames));
+                let mut said = false;
+                for i in 0..n {
+                    let at = i as i64 * p;
+                    let paused = pauses.iter().any(|&(a, b)| (a..b).contains(&i));
+                    if !paused {
+                        assert_eq!(m.offer(0, &s[i], at), Offer::First, "{what} {frames} {i}");
+                    }
+                    let b = if i < repatch { &s[i] } else { &other[i] };
+                    let o = m.offer(1, b, at + p / 2);
+                    if i >= repatch {
+                        assert_eq!(o, Offer::HeldBack, "{what} {frames} {i}");
+                    }
+                    if i == pauses[0].0 {
+                        said = m.leg_state(1, at) == LegState::Disagrees;
+                    }
+                }
+                assert!(said, "{what} {frames}: said to disagree before the pauses");
+                assert_eq!(m.counts().restarts, 0, "{what} {frames}");
+                assert_eq!(m.leg_counts(1).disagreements, 1, "{what} {frames}");
+            }
+        }
+    }
+
+    /// Stage 4, I4 (b): after a 7b degrade at 125 us packets (leg 0 cut,
+    /// leg 1's other SSRC followed), leg 0 comes back with the old stream.
+    /// Repeated 10 ms pauses of leg 1, now the leg played, do not move
+    /// the stream back and forth: leg 0's run is started over by each of
+    /// leg 1's packets and never reaches 50 ms.
+    #[test]
+    fn after_a_degrade_the_returning_leg_does_not_flap_on_short_pauses() {
+        let frames = 6;
+        let p = packet_ns(frames);
+        let per_ms = (MS / p) as usize;
+        let n = 1500 * per_ms;
+        let (cut, back) = (200 * per_ms, 400 * per_ms);
+        let pauses: Vec<(usize, usize)> = (0..8)
+            .map(|k| (500 + 100 * k) * per_ms)
+            .map(|a| (a, a + 10 * per_ms))
+            .collect();
+        let s = stream(0x10, 1, 0, frames, n);
+        let x = stream(0x20, 1, 0, frames, n);
+        let mut m = Merger::new(config(ReceiverClass::A, false, frames));
+        let mut followed_x = None;
+        for i in 0..n {
+            let at = i as i64 * p;
+            if i < cut || i >= back {
+                let o = m.offer(0, &s[i], at);
+                if i >= back {
+                    assert_eq!(o, Offer::HeldBack, "leg 0 back: {i}");
+                }
+            }
+            if !pauses.iter().any(|&(a, b)| (a..b).contains(&i)) {
+                let o = m.offer(1, &x[i], at + p / 2);
+                if o == Offer::First && followed_x.is_none() {
+                    followed_x = Some(i);
+                }
+            }
+        }
+        // Leg 1 followed once, at the end of its 50 ms run after the cut.
+        let run = (FOLLOW_FLOOR_NS / p) as usize;
+        assert_eq!(followed_x, Some(cut - 1 + run - 1));
+        assert_eq!(m.counts().restarts, 1);
     }
 
     /// One leg alone: the sender restarts with the same SSRC, then goes

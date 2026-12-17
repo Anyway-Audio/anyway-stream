@@ -2195,6 +2195,8 @@ impl ReceiveSession {
                                     Some(merging) => {
                                         if away {
                                             merging.merger.note_away(n);
+                                        } else {
+                                            merging.merger.note_rejoined(n);
                                         }
                                         recover(&events).push(if away {
                                             ReceiveEvent::LegInterfaceGone { leg: n }

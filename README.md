@@ -989,16 +989,23 @@ Limits, plainly:
   does not move the stream to it. The limit, plainly: a foreign sender
   that both legs bring, or one leg bringing both streams while the other
   brings the foreign one, is taken once the leg played has been silent
-  for the down time (10 ms, or 8 packet times if longer). And a leg that
-  carried the stream and then alone took another timestamp base under
-  its SSRC is taken as its sender restarting, as one leg alone would.
+  for the down time (10 ms, or 8 packet times if longer). A leg that
+  brought the stream and then alone takes another timestamp base under
+  its SSRC (re-patched to another sender) is taken as its sender
+  restarting, as one leg alone would, once the leg played has been silent
+  for the down time: this lasts until that leg is said to disagree (1 s
+  held with nothing agreeing), or its interface goes away or its group
+  is joined again; after that it needs the run. The same holds for one
+  leg carrying two senders under one SSRC. Another SSRC always needs the
+  run, on any leg.
 - Switch times, for 1 ms packets: a sender restart that both legs bring
   is taken by the merger as soon as no leg delivers the old stream (a
-  new SSRC then still needs the receiver's 50 packets, as on one leg). A switch
-  to a sender that only one leg brings, as when the other leg is cut,
-  leaves a gap of about 100 ms: 50 ms of the merger's run and 50 packets
-  of the receiver's (96 ms measured on loopback). At 125 us packets the
-  run is 50 ms (400 packets), then the receiver's 50 packets (6.25 ms).
+  new SSRC then still needs the receiver's 50 packets, as on one leg).
+  A switch to a sender that only one leg brings, as when the other leg
+  is cut, leaves a gap of about 100 ms: 50 ms of the merger's run and 50
+  packets of the receiver's (96 ms measured on loopback). At 125 us
+  packets the run is 50 ms (400 packets), then the receiver's 50 packets
+  (6.25 ms): about 56 ms, where one leg alone would take about 6 ms.
 
 ## On a fresh Linux machine
 
