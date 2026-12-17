@@ -352,6 +352,19 @@ impl Pair {
         gaps
     }
 
+    /// For a run in which no copy should come late: every packet late is
+    /// one due and missing when played (`stalled`), and each of those
+    /// came late, so none was lost.
+    fn late_only_where_stalled(&self) {
+        let counts = self.session.counts();
+        assert_eq!(
+            counts.late,
+            self.stalled.len() as u64,
+            "late other than the stalled {:?}: {counts:?}",
+            self.stalled
+        );
+    }
+
     /// Plays packet `i`: marks it played and reads it. Whether it was
     /// there.
     fn play(&mut self, i: u32, script: &Script) -> bool {
@@ -726,6 +739,7 @@ fn a_leg_absent_from_the_start_is_said_once_and_its_coming_restores() {
     let mut script = Script::new(4000, 2);
     script.b_from = 3000;
     assert_eq!(pair.send(&script), []);
+    pair.late_only_where_stalled();
     assert_eq!(
         pair.leg_events(),
         [
@@ -754,6 +768,7 @@ fn a_leg_on_another_ssrc_is_said_to_disagree_and_not_played() {
     let mut script = Script::new(1500, 1);
     script.b_ssrc = SSRC + 1;
     assert_eq!(pair.send(&script), []);
+    pair.late_only_where_stalled();
     let counts = pair.session.counts();
     assert_eq!(
         (counts.packets, counts.other_senders, counts.restarts()),
@@ -865,7 +880,93 @@ fn with_its_leg_cut_a_leg_on_another_ssrc_is_taken_as_a_restart() {
         gaps.len()
     );
     let [_, b] = pair.legs();
-    assert!(b.first > 1000, "{b:?}");
+    // The gap counted: leg B's packets after the cut were held back in
+    // the merger for their SSRC until it followed leg B, then taken by
+    // the receiver as another sender's until the restart (the packet
+    // that confirmed it counted in both). Every other packet was played.
+    let counts = pair.session.counts();
+    println!("measured: {b:?} {counts:?}");
+    assert_eq!(b.ssrc_differs + b.first, n as u64, "{b:?}");
+    assert_eq!(
+        (b.ssrc_differs - 1500) + counts.other_senders,
+        gaps.len() as u64 + 1,
+        "{b:?} {counts:?}"
+    );
+    assert_eq!(counts.packets + gaps.len() as u64, n as u64, "{counts:?}");
+}
+
+/// Design test 7b timed by "PTP" (this machine's clock), as design
+/// section 6 asks: one `SenderRestarted{NewSsrc}` when leg A, the stream
+/// played, is cut and leg B's other SSRC is taken, and the gap counted
+/// in leg B's packets held back.
+#[test]
+fn timed_by_ptp_a_leg_on_another_ssrc_taken_after_a_cut_is_one_restart() {
+    let _turn = one_at_a_time();
+    if !can_run(false) {
+        return;
+    }
+    let (a, b) = (
+        timed_stream(group(38), 0, 7072),
+        timed_stream(group(39), 0, 7072),
+    );
+    let session = start_timed(&a, &b);
+    let stamping = Arc::new(Mutex::new(Stamping {
+        offset: 0,
+        ssrc: 0x5eed_0007,
+        sequence_base: 1,
+        quiet_until: 0,
+        b_ssrc: Some(0x5eed_0008),
+        a_cut: false,
+    }));
+    let stop = Arc::new(AtomicBool::new(false));
+    let to = [
+        SocketAddrV4::new(a.destination, PORT),
+        SocketAddrV4::new(b.destination, PORT),
+    ];
+    // Leg A heard first, so its stream is the one played.
+    let sender = send_timed([LO, LO], to, [0, 2], stamping.clone(), stop.clone());
+    let wait = |done: &mut dyn FnMut() -> bool| {
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until && !done() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        done()
+    };
+    assert!(wait(&mut || session.counts().packets > 500));
+    assert!(session.anchor().read().playing);
+    let (mut cursor, mut seen) = (0, Vec::new());
+    stamping.lock().unwrap().a_cut = true;
+    let held_at_cut = session.leg_counts(1).unwrap().ssrc_differs;
+    let restarted = wait(&mut || {
+        seen.extend(session.events(&mut cursor));
+        seen.iter()
+            .any(|e| matches!(e, ReceiveEvent::SenderRestarted { .. }))
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    seen.extend(session.events(&mut cursor));
+    stop.store(true, Ordering::Relaxed);
+    sender.join().unwrap();
+    assert!(restarted, "{seen:?}");
+    let restarts: Vec<_> = seen
+        .iter()
+        .filter(|e| matches!(e, ReceiveEvent::SenderRestarted { .. }))
+        .collect();
+    assert_eq!(
+        restarts,
+        [&ReceiveEvent::SenderRestarted {
+            kind: RestartKind::NewSsrc
+        }],
+        "{seen:?}"
+    );
+    assert!(session.anchor().read().playing);
+    // The gap: leg B's packets held back after the cut, until its stream
+    // was taken (1 ms packets), and none since.
+    let b_counts = session.leg_counts(1).unwrap();
+    let gap = b_counts.ssrc_differs - held_at_cut;
+    println!("measured: {gap} of leg B's packets held back after leg A was cut");
+    assert!((1..1000).contains(&gap), "{b_counts:?}");
+    assert!(b_counts.first > 400, "{b_counts:?}");
+    assert_eq!(session.counts().ssrc_changes, 1);
 }
 
 /// Design test 8.
@@ -881,6 +982,7 @@ fn a_leg_with_its_timestamps_offset_is_said_to_disagree_and_not_played() {
     let mut script = Script::new(1500, 1);
     script.b_timestamp_offset = 12_345;
     assert_eq!(pair.send(&script), []);
+    pair.late_only_where_stalled();
     let events = pair.leg_events();
     assert_eq!(
         events,
@@ -946,6 +1048,7 @@ fn one_group_from_two_sources_is_two_legs_from_the_description() {
     script.drop_a = every(n, 50, 7);
     script.drop_b = every(n, 50, 31);
     assert_eq!(pair.send(&script), []);
+    pair.late_only_where_stalled();
     let [a, b] = pair.legs();
     // Each leg's socket had its own source's copies, and only those.
     assert_eq!(
@@ -989,6 +1092,7 @@ fn unicast_legs_on_one_port_each_get_their_own_copies() {
     script.drop_a = every(n, 50, 7);
     script.drop_b = every(n, 50, 31);
     assert_eq!(pair.send(&script), []);
+    pair.late_only_where_stalled();
     let [a, b] = pair.legs();
     assert_eq!(
         (a.packets, b.packets, a.lost, b.lost),
@@ -1169,6 +1273,10 @@ struct Stamping {
     ssrc: u32,
     sequence_base: u16,
     quiet_until: i64,
+    /// Leg B's SSRC, where it is not `ssrc`.
+    b_ssrc: Option<u32>,
+    /// Leg A sends nothing.
+    a_cut: bool,
 }
 
 /// Sends L24 stereo 1 ms packets in real time, each stamped with the
@@ -1225,6 +1333,14 @@ fn send_timed(
                     *byte = (timestamp as usize + k) as u8 | 1;
                 }
                 for (leg, delay) in delay_ms.iter().enumerate() {
+                    if leg == 0 && stamp.a_cut {
+                        continue;
+                    }
+                    if leg == 1 {
+                        if let Some(ssrc) = stamp.b_ssrc {
+                            packet[8..12].copy_from_slice(&ssrc.to_be_bytes());
+                        }
+                    }
                     if *delay == 0 {
                         let _ = sockets[leg].send_to(&packet, to[leg]);
                     } else {
@@ -1290,6 +1406,8 @@ fn a_measured_need_beyond_the_allowance_is_capped_and_said_once() {
         ssrc: 0x5eed_0002,
         sequence_base: 1,
         quiet_until: 0,
+        b_ssrc: None,
+        a_cut: false,
     }));
     let stop = Arc::new(AtomicBool::new(false));
     let to = [
@@ -1348,6 +1466,8 @@ fn timed_by_ptp_a_restart_is_reanchored_from_leg_as_announcement() {
         ssrc: 0x5eed_0001,
         sequence_base: 1000,
         quiet_until: 0,
+        b_ssrc: None,
+        a_cut: false,
     }));
     let stop = Arc::new(AtomicBool::new(false));
     let to = [
@@ -1476,5 +1596,16 @@ fn legs_that_do_not_agree_or_cannot_be_told_apart_are_refused() {
         ],
         ReceiverClass::A,
         "cannot be told from another leg",
+    );
+    // Two unicast legs to one address and port, even from sources that
+    // differ: the system, not the source, picks the socket.
+    let one = stream_on("unicast", LO, 5016);
+    refused(
+        &[
+            Leg::new(LO, &one).only_from(LO),
+            Leg::new(LO, &one).only_from(LO2),
+        ],
+        ReceiverClass::A,
+        "cannot be told apart, even by their sources",
     );
 }

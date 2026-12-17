@@ -1025,12 +1025,19 @@ impl Merger {
     }
 
     /// The leg other than `except` that last brought the stream (a packet
-    /// of it handed on, or a copy): the one played. The first other leg
-    /// when none has.
+    /// of it handed on, or a copy): the one played. Legs held back
+    /// themselves come after those that are not (with three or four legs,
+    /// another leg may disagree too). The first other leg when none has.
     pub(crate) fn playing_leg(&self, except: usize) -> usize {
         (0..self.legs.len())
             .filter(|&leg| leg != except)
-            .max_by_key(|&leg| (self.legs[leg].delivered, std::cmp::Reverse(leg)))
+            .max_by_key(|&leg| {
+                (
+                    !self.held_back(leg),
+                    self.legs[leg].delivered,
+                    std::cmp::Reverse(leg),
+                )
+            })
             .unwrap_or(0)
     }
 

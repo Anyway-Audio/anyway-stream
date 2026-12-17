@@ -962,7 +962,10 @@ Limits, plainly:
   section 4.1 writes them); the same group from the same source on two
   networks is refused.
 - Two unicast legs on one port must each be sent to one of this machine's
-  addresses: each leg's socket is bound to its own. On Windows a leg does
+  addresses, and not to the same one: each leg's socket is bound to its
+  own. Two unicast legs to one address and port are refused even with
+  different sources, as the system, not the source, picks which socket
+  gets a packet. On Windows a leg does
   not check the address each packet was sent to (the system does not say
   it there). Two multicast legs on one port are UNVERIFIED on Windows:
   whether it hands one group's packets to a socket that joined another

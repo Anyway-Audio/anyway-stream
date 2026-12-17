@@ -847,11 +847,17 @@ impl LegSocket {
                 match net::open_unicast_receiver_at(leg.destination, leg.port) {
                     Ok(socket) => Some(socket),
                     Err(error) if tell.port_shared => {
+                        let why = if error.kind() == io::ErrorKind::AddrInUse {
+                            "that address and port are in use"
+                        } else {
+                            "that address is not one of this machine's"
+                        };
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,
                             format!(
                                 "the leg sent to {}:{} cannot be told from another leg on that \
-                                 port: that address is not one of this machine's ({error})",
+                                 port: its socket cannot be bound to its own address, as {why} \
+                                 ({error})",
                                 leg.destination, leg.port
                             ),
                         ));
@@ -981,9 +987,13 @@ const ALLOWANCE_SPARE_MS: f64 = 5.0;
 /// high-water plus the spare"), against the session's network allowance
 /// ([`RedundancyOptions::network_allowance_ms`], the cap the PM ruled on:
 /// the allowance never grows past it, so that the delay is known at the
-/// start). When the measure needs more, it is said once
-/// ([`ReceiveEvent::NetworkAllowanceCapped`]). Plain values: allocates
-/// nothing.
+/// start). When the measure needs more, it is said
+/// ([`ReceiveEvent::NetworkAllowanceCapped`]), once in the session.
+///
+/// Measured only while the stream is timed by PTP: a session timed from
+/// its packets has no transit by PTP. Each time it is timed by PTP again
+/// (at the start, or retimed), it is measured afresh. Plain values:
+/// allocates nothing.
 #[derive(Debug, Clone, Copy)]
 struct AllowanceCheck {
     /// The allowance, in frames.
@@ -991,12 +1001,16 @@ struct AllowanceCheck {
     /// The spare, in frames.
     spare_frames: i64,
     rate: i64,
-    /// When a second leg's transit was first noted.
+    /// Whether the stream is timed by PTP now.
+    by_ptp: bool,
+    /// When a second leg's transit was first noted, since timed by PTP.
     from: Option<i64>,
     /// Each leg's highest transit (frames) since then, while measuring.
     high: [Option<i32>; MAX_LEGS],
-    /// Measured and judged.
-    done: bool,
+    /// Measured and judged, since timed by PTP.
+    judged: bool,
+    /// The need beyond the allowance was said: never said again.
+    said: bool,
 }
 
 impl AllowanceCheck {
@@ -1005,22 +1019,30 @@ impl AllowanceCheck {
             cap_frames: (allowance_ms * rate as f64 / 1000.0).round() as i64,
             spare_frames: (ALLOWANCE_SPARE_MS * rate as f64 / 1000.0).round() as i64,
             rate: rate.max(1) as i64,
+            by_ptp: true,
             from: None,
             high: [None; MAX_LEGS],
-            done: false,
+            judged: false,
+            said: false,
         }
     }
 
-    /// The stream is timed from its packets, not by PTP: nothing to
-    /// measure, as no transit by PTP is had.
-    fn not_by_ptp(&mut self) {
-        self.done = true;
+    /// Whether the stream is timed by PTP (`true`) or from its packets,
+    /// as of the packet now taken. A change starts the measure over: none
+    /// while timed from packets, a fresh one once timed by PTP again.
+    fn timed_by_ptp(&mut self, by_ptp: bool) {
+        if by_ptp != self.by_ptp {
+            self.by_ptp = by_ptp;
+            self.from = None;
+            self.high = [None; MAX_LEGS];
+            self.judged = false;
+        }
     }
 
     /// Leg `leg` brought a copy at local `now_ns` `transit` frames after
     /// its timestamp.
     fn note(&mut self, leg: usize, transit: i32, now_ns: i64) {
-        if self.done || leg >= MAX_LEGS {
+        if !self.by_ptp || self.judged || self.said || leg >= MAX_LEGS {
             return;
         }
         if self
@@ -1037,16 +1059,20 @@ impl AllowanceCheck {
     }
 
     /// At local `now_ns`: once the measure is over, what to say of it,
-    /// once.
+    /// once in the session.
     fn judge(&mut self, now_ns: i64) -> Option<ReceiveEvent> {
         let from = self.from?;
-        if self.done || now_ns.saturating_sub(from) <= ALLOWANCE_SETTLE_NS {
+        if !self.by_ptp || self.judged || now_ns.saturating_sub(from) <= ALLOWANCE_SETTLE_NS {
             return None;
         }
-        self.done = true;
+        self.judged = true;
         let slower = self.high.iter().flatten().max().copied()? as i64;
         let needed = slower + self.spare_frames;
-        (needed > self.cap_frames).then(|| ReceiveEvent::NetworkAllowanceCapped {
+        if self.said || needed <= self.cap_frames {
+            return None;
+        }
+        self.said = true;
+        Some(ReceiveEvent::NetworkAllowanceCapped {
             needed_ns: needed * 1_000_000_000 / self.rate,
             allowance_ns: self.cap_frames * 1_000_000_000 / self.rate,
         })
@@ -1530,6 +1556,20 @@ impl ReceiveSession {
                 let apart = !a.sources.is_empty()
                     && !b.sources.is_empty()
                     && a.sources.iter().all(|s| !b.sources.contains(s));
+                if same && !a.stream.destination.is_multicast() {
+                    // Sockets bound to one unicast address and port share
+                    // its datagrams by the system's choice (a hash of
+                    // each flow on Linux, undetermined on Windows), not
+                    // by source: one leg's copies could go to the other's
+                    // socket, which would leave them out.
+                    return refuse(format!(
+                        "two unicast legs are sent to {}:{}; the system shares such packets \
+                         between the legs' sockets as it chooses, not by their source, so the \
+                         legs cannot be told apart, even by their sources: send each leg to its \
+                         own address or port",
+                        a.stream.destination, a.stream.port
+                    ));
+                }
                 if same && !apart {
                     return refuse(format!(
                         "two legs are sent to {}:{} with no sources that tell them apart; \
@@ -2283,11 +2323,10 @@ impl ReceiveSession {
                         // On two or more legs, only a packet's first copy
                         // goes on.
                         if let Some(merging) = &mut merging {
-                            if arrival_timed {
-                                // Timed from its packets: no PTP transit
-                                // to judge an allowance by.
-                                merging.allowance.not_by_ptp();
-                            }
+                            // Timed from its packets, there is no PTP
+                            // transit to judge an allowance by; timed by
+                            // PTP again, it is judged afresh.
+                            merging.allowance.timed_by_ptp(!arrival_timed);
                             let offer = merging.offer(
                                 read_from,
                                 &buf[..length],
@@ -3312,6 +3351,57 @@ pub(crate) mod tests {
             section("A", sources[0]),
             section("B", sources[1])
         )
+    }
+
+    /// The allowance check: off while timed from packets, measured
+    /// afresh once timed by PTP again, and its need said once.
+    #[test]
+    fn the_allowance_is_judged_again_once_timed_by_ptp_again() {
+        const MS: i64 = 1_000_000;
+        // Class A's 20 ms at 48 kHz; both legs 30 ms late (1440 frames).
+        let mut check = AllowanceCheck::new(20.0, 48_000);
+        let late = 1440;
+        // Timed from its packets from the start: nothing is measured.
+        check.timed_by_ptp(false);
+        for t in 0..400 {
+            check.note((t % 2) as usize, late, t * MS);
+            assert_eq!(check.judge(t * MS), None);
+        }
+        // Retimed to PTP: measured, and the need said after 200 ms.
+        check.timed_by_ptp(true);
+        let mut said = Vec::new();
+        for t in 400..800 {
+            check.note(t as usize % 2, late, t * MS);
+            said.extend(check.judge(t * MS));
+        }
+        assert_eq!(
+            said,
+            [ReceiveEvent::NetworkAllowanceCapped {
+                needed_ns: 35 * MS,
+                allowance_ns: 20 * MS
+            }]
+        );
+        // Retimed away mid-measure and back: measured afresh, but the
+        // need is said once in the session.
+        let mut fresh = AllowanceCheck::new(20.0, 48_000);
+        for t in 0..100 {
+            fresh.note(t as usize % 2, late, t * MS);
+        }
+        fresh.timed_by_ptp(false);
+        assert_eq!(fresh.judge(400 * MS), None);
+        fresh.timed_by_ptp(true);
+        let mut said = Vec::new();
+        for t in 500..1000 {
+            fresh.note(t as usize % 2, late, t * MS);
+            said.extend(fresh.judge(t * MS));
+        }
+        assert_eq!(said.len(), 1, "{said:?}");
+        check.timed_by_ptp(false);
+        check.timed_by_ptp(true);
+        for t in 1000..1400 {
+            check.note(t as usize % 2, late, t * MS);
+            assert_eq!(check.judge(t * MS), None);
+        }
     }
 
     #[test]
