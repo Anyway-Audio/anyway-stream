@@ -35,7 +35,7 @@ impl Packetizer {
     /// Builds the packet whose first frame has RTP timestamp `timestamp`
     /// from interleaved `samples`, replacing the contents of `out`.
     pub fn packet(&mut self, timestamp: u32, samples: &[f32], out: &mut Vec<u8>) {
-        self.packet_counted(timestamp, samples, out);
+        let _counts = self.packet_counted(timestamp, samples, out);
     }
 
     /// [`Packetizer::packet`], saying what the encoding did: for F32 how
