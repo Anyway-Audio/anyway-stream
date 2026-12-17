@@ -126,6 +126,12 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Changes
 
+- `paradiso`: **Breaking.** `net::hardware_address` is no longer public.
+  Since 0.1.0-beta.1 it returns a Mac's real Wi-Fi hardware address, the
+  one macOS keeps from each network, and nothing outside the library
+  called it. A PTP clock identity is made as before, and the rule for it
+  on macOS (the card's address on a wired link only; a wired link with
+  no address found gets none) is now tested on every system.
 - `paradiso`: groundwork for receiving one stream over two networks (SMPTE
   ST 2022-7), not yet reachable by users: nothing public changed and
   nothing a session does changed. A crate-internal merger takes the copies
