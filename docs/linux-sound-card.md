@@ -575,8 +575,17 @@ How it is made:
 When the bridge is off the card (its real-time thread stopped for a move,
 parked for a remake, attaching the card again, stopped by itself, or not
 started yet), nothing ticks. The card's thread then starts the cycles
-itself, from a timer of a cycle's period (`PwCard::fallback_cycles` counts
-them). The bridge says when it goes off (`CardIo::off_card`, at a park, a
+itself (`PwCard::fallback_cycles` counts them), woken by a timer every half
+cycle but paced by the line: the time and frame of the real-time thread's
+last cycle, run on at the card's rate. Each wake starts the next cycle once
+the line has reached it, so the fallback's cycles come one a cycle on
+average and keep the line's frames whatever its timer's lateness (more
+than two cycles behind, it starts the cycle the line is in). All of its
+times are the bridge's clock (`CLOCK_MONOTONIC_RAW`), the line's; the
+timer, on `CLOCK_MONOTONIC`, only wakes it. The line is run on at the
+nominal rate, without the line's last correction, so over a long time off
+it drifts by the clock's error (100 ppm is 24 frames in 5 s at 48 kHz,
+under a tenth of a cycle). The bridge says when it goes off (`CardIo::off_card`, at a park, a
 reattach and the end of its run), so the fallback takes over at its next
 timer; it is on again from its next tick. A stall of the real-time thread
 that says nothing (more than two cycles, 10 ms, without a tick) also hands
@@ -585,9 +594,15 @@ over to the fallback, and back at the next tick.
 Only one of the two starts a cycle at a time: each takes a claim with a
 compare-exchange and skips its cycle when the other holds it (the
 real-time side keeps its cycle due; it never waits). Neither starts one
-within a cycle of the other's last, and the side taking over goes on from
-the frame after the other's last cycle, so the cycles' frames run on
-across a handover. So while its driving stream streams, the group (and any
+within a cycle of the other's last (two of the fallback's are at least
+half a cycle apart), and the side taking over goes on from the frame after
+the other's last cycle. Each publishes its cycle's first frame before it
+triggers. The real-time thread's first start after the bridge starts
+rejoins its own line once (the fallback's cycles before it counted from
+0); after that, a handover back after a time off goes on without a jump,
+the fallback's last cycle being within two cycles of the line (tested
+under a timer late or early by up to 40 % of a cycle, over 250 cycles
+off). So while its driving stream streams, the group (and any
 device PipeWire put under it, since this card's driver priority is the
 highest) is never without cycles for more than about two cycles, plus the
 card's thread's own lateness (it is not a real-time thread). The

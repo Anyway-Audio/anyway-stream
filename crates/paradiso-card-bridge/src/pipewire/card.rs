@@ -27,7 +27,9 @@
 //! **When the bridge is off the card** (its real-time thread stopped for
 //! a move, parked for a remake, attaching the card again, or not started
 //! yet), nothing ticks: the card's thread then starts the cycles itself,
-//! from a timer of a cycle's period. The bridge says when it goes off
+//! from a timer of half a cycle's period, paced by the line (the time and
+//! frame of the real-time thread's last start, run on at the card's
+//! rate), not by the timer's fires. The bridge says when it goes off
 //! ([`CardIo::off_card`]); a stall that says nothing (no tick for two
 //! cycles) hands over too. Only one side starts a cycle at a time, each
 //! going on from the other's last frame ([`Handover`]). The group is never
@@ -775,8 +777,9 @@ impl CardIo for PwIo {
         if let Some(next) = handover.rt_back(now, cycle) {
             cycler.resume(next);
         }
+        let present = self.frame_at(now);
         let mut ticked = cycler;
-        let Some(start) = ticked.due(self.frame_at(now), cycle) else {
+        let Some(start) = ticked.due(present, cycle) else {
             self.cycler.set(ticked);
             return;
         };
@@ -787,6 +790,9 @@ impl CardIo for PwIo {
             return;
         };
         self.cycler.set(ticked);
+        // Published before the trigger: the `process` call it starts reads
+        // this cycle's frame.
+        claim.publish(start);
         let stream = self.shared.driver.load(Ordering::SeqCst);
         let streaming = !stream.is_null();
         // SAFETY: the card's thread frees the stream only after it has
@@ -800,7 +806,7 @@ impl CardIo for PwIo {
             // SAFETY: as above.
             unsafe { pw::sys::pw_stream_trigger_process(stream) };
         }
-        claim.started(now, start);
+        claim.started(now, present.max(0.0) as u64);
         let mut counter = self.not_driving.get();
         if counter.cycle(streaming, driving) {
             self.shared.not_driving_news.store(true, Ordering::Relaxed);
@@ -1231,13 +1237,17 @@ fn make_and_run(
     let _ = timer.update_timer(Some(QUANTUM_LOOK), Some(QUANTUM_LOOK));
 
     // The cycles while the bridge is off the card (see the module's
-    // notes): every cycle's time, a cycle is started here if the
-    // handover gives the claim (the real-time thread off, or no tick for
-    // two cycles; a cycle or more since the last start).
+    // notes): every half cycle, the cycle the line has reached is started
+    // here if the handover gives the claim (the real-time thread off, or
+    // no tick for two cycles; spaced from the last start). Every time
+    // compared is `local_now_ns` (CLOCK_MONOTONIC_RAW), the line's clock;
+    // this timer runs on CLOCK_MONOTONIC and only wakes the fallback, so
+    // its period and any slew of its clock never decide what is started.
     let cycle_ns = i64::from(timing.cycle) * 1_000_000_000 / i64::from(plan.rate);
     let fallback = context.mainloop.loop_().add_timer({
         let shared = shared.clone();
         let cycle = timing.cycle;
+        let rate = plan.rate;
         move |_| {
             let stream = shared.driver.load(Ordering::SeqCst);
             // SAFETY: this thread is the one that frees the stream, and it
@@ -1247,15 +1257,18 @@ fn make_and_run(
                 return;
             }
             let now = local_now_ns();
-            let Some(claim) = shared.handover.fallback_claim(now, cycle_ns) else {
+            let Some((claim, frame)) = shared.handover.fallback_claim(now, cycle, cycle_ns, rate)
+            else {
                 return;
             };
+            // Published before the trigger, as on the real-time side.
+            claim.publish(frame);
             // SAFETY: as above.
             unsafe { pw::sys::pw_stream_trigger_process(stream) };
-            claim.fallback_started(now, cycle);
+            claim.fallback_started(now);
         }
     });
-    let every = Duration::from_nanos(cycle_ns as u64);
+    let every = Duration::from_nanos(cycle_ns as u64 / 2);
     let _ = fallback.update_timer(Some(every), Some(every));
     if context.queue.borrow().is_empty() {
         context.mainloop.run();

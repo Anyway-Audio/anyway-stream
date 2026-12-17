@@ -115,7 +115,9 @@ pub trait CardIo {
     }
     /// The engine stops calling the card for a while from now: it is
     /// parked (a remake), attaching the card again, or at the end of its
-    /// run (a move, a stop). Its next call is a [`CardIo::tick`]. A card
+    /// run (a move, a stop). It is back on the card at its next
+    /// [`CardIo::tick`] (after a reattach, the reattach's own calls come
+    /// first). A card
     /// that runs its own graph when no tick comes (see the trait's notes)
     /// may take this as the word to, rather than wait to see ticks
     /// missed. Called on the real-time thread. By default it does nothing.
