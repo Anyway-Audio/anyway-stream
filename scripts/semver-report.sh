@@ -58,7 +58,7 @@ is_alpha() { case $1 in *-alpha*) return 0 ;; *) return 1 ;; esac; }
 # ...#X.Y.Z, or ...#name@X.Y.Z).
 tree_version() {
   local id
-  id=$(cargo pkgid -p "$1" 2>/dev/null) || return 1
+  id=$(cargo pkgid -p "$1" "${@:2}" 2>/dev/null) || return 1
   id=${id##*#}
   printf '%s\n' "${id##*@}"
 }
@@ -79,6 +79,11 @@ blocks() {
 check() { # $1 = crate, rest = arguments for cargo semver-checks
   local crate=$1 out status baseline
   shift
+  local manifest=() a prev=""
+  for a in "$@"; do
+    [ "$prev" = "--manifest-path" ] && manifest=(--manifest-path "$a")
+    prev=$a
+  done
   out=$(mktemp)
   echo "::group::$crate"
   cargo semver-checks --package "$crate" --release-type minor "$@" 2>&1 | tee "$out"
@@ -110,7 +115,7 @@ check() { # $1 = crate, rest = arguments for cargo semver-checks
     result="could not run"
     echo "::warning title=semver-checks::$crate: the check could not run (see the log)"
   fi
-  rows+=("| $crate | $(tree_version "$crate" || true) | ${baseline:-unknown} | $result |")
+  rows+=("| $crate | $(tree_version "$crate" "${manifest[@]}" || true) | ${baseline:-unknown} | $result |")
   rm -f "$out"
 }
 

@@ -4,15 +4,16 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 # Checks the Rust-version policy of CONTRIBUTING.md ("Minimum supported
-# Rust version"), in three parts. Needs GNU date and the two MSRV
+# Rust version"), in three parts. Works with GNU or BSD date. Needs the two MSRV
 # toolchains installed (the Linux MSRV job installs them).
 #
 # 1. The versions in the manifests: `rust-version` in the workspace's
 #    Cargo.toml and in crates/paradiso-dns/Cargo.toml, read from the files.
-# 2. The CI jobs build on those versions: .github/workflows/ci.yml has a
-#    `cargo +<workspace version> check --workspace` and a
-#    `cargo +<paradiso-dns version> check -p paradiso-dns` line, so a raise
-#    in a manifest that leaves the jobs behind fails here.
+# 2. The CI jobs build on those versions: the job msrv-linux of
+#    .github/workflows/ci.yml has a `cargo +<workspace version> check
+#    --workspace` and a `cargo +<paradiso-dns version> check -p
+#    paradiso-dns` line, and the job msrv-macos the first, so a raise in a
+#    manifest that leaves a job behind fails here.
 # 3. Their age: the commit date `rustc +<version> -V -v` reports is no
 #    later than 183 days (six months) before today. The commit date is
 #    a few days before the release date, so a version released
@@ -39,16 +40,23 @@ for v in "$workspace" "$dns"; do
   fi
 done
 
-if ! grep -q "cargo +$workspace check --workspace" .github/workflows/ci.yml; then
-  echo "check-msrv: ci.yml has no 'cargo +$workspace check --workspace' (the workspace's rust-version)"
-  fail=1
-fi
-if ! grep -q "cargo +$dns check -p paradiso-dns" .github/workflows/ci.yml; then
-  echo "check-msrv: ci.yml has no 'cargo +$dns check -p paradiso-dns' (paradiso-dns's rust-version)"
-  fail=1
-fi
+# The text of one job of ci.yml: from its key (two spaces, then the name)
+# to the next job's key.
+job() { # $1 = job key
+  awk -v key="  $1:" '$0 == key { on = 1; next } on && /^  [A-Za-z0-9_-]+:/ { exit } on' .github/workflows/ci.yml
+}
+needs() { # $1 = job key, $2 = the command text it must hold (fixed string)
+  if ! job "$1" | grep -qF -- "$2"; then
+    echo "check-msrv: job $1 of ci.yml has no '$2'"
+    fail=1
+  fi
+}
+needs msrv-linux "cargo +$workspace check --workspace"
+needs msrv-linux "cargo +$dns check -p paradiso-dns"
+needs msrv-macos "cargo +$workspace check --workspace"
 
-cutoff=$(date -u -d '183 days ago' +%F)
+# GNU date, else BSD date (macOS).
+cutoff=$(date -u -d '183 days ago' +%F 2>/dev/null || date -u -v-183d +%F)
 for v in "$workspace" "$dns"; do
   if ! info=$(rustc "+$v" -V -v 2>/dev/null); then
     echo "check-msrv: toolchain $v is not installed (rustup toolchain install $v)"

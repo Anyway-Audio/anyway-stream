@@ -9,6 +9,12 @@
 # `#[deprecated]` alone, or with only one of the two, fails. It does not
 # check the other rules (the item stays a minor release; removal only in a
 # major; the CHANGELOG names both): those are for review.
+#
+# Limits: a line comment is dropped before the search, but text inside a
+# block comment or a string is not (it can fail wrongly). A
+# `#[cfg_attr(..., deprecated(...))]` is not seen. The note passes if it
+# holds a backticked name (use `new_thing`), which is all that is
+# checked of "names its replacement": whether the name exists is not.
 
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
@@ -21,6 +27,7 @@ for name in sys.stdin.buffer.read().split(b"\0"):
         continue
     path = name.decode()
     text = open(path, encoding="utf-8").read()
+    text = re.sub(r"(?m)^\s*//.*$", lambda m: " " * len(m.group(0)), text)
     for m in re.finditer(r"#\[deprecated\b(.*?)\]\s*$", text, re.S | re.M):
         count += 1
         body = m.group(1)
@@ -31,8 +38,8 @@ for name in sys.stdin.buffer.read().split(b"\0"):
         note = re.search(r"\bnote\s*=\s*\"((?:[^\"\\]|\\.)*)\"", body, re.S)
         if not note:
             problems.append("no note")
-        elif not re.search(r"\b(use|replaced by|replace)\b", note.group(1), re.I):
-            problems.append("the note names no replacement (use ...)")
+        elif not re.search(r"`[^`]+`", note.group(1)):
+            problems.append("the note names no replacement in backticks (use `new_name`)")
         if problems:
             bad = 1
             print("check-deprecations: %s:%d: %s" % (path, line, ", ".join(problems)))

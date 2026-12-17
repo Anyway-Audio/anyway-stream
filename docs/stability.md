@@ -99,7 +99,8 @@ Checked: the CI jobs "MSRV, Linux (1.88; paradiso-dns 1.85)" and "MSRV,
 macOS (1.88, with the Mac card)" build the workspace on 1.88 and
 `paradiso-dns` on 1.85, both required checks. The Linux job's step "The
 Rust-version policy" (`scripts/check-msrv.sh`) fails if a manifest's
-`rust-version` and the toolchain in `ci.yml` differ (rule 4), or if the
+`rust-version` and the toolchain in either MSRV job of `ci.yml` differ
+(rule 4), or if the
 version's compiler was built less than 183 days ago (rule 1, with the
 compiler's commit date as the date). Nothing checks rules 2 and 3.
 Today: 1.88's compiler was built 2025-06-23 and 1.85.1's 2025-03-15
@@ -120,7 +121,7 @@ nothing at all.
 
 Checked: `scripts/check-deprecations.sh` (in the CI job "Privacy scan and
 licence notices") fails on a `#[deprecated]` with no `since`, no `note`,
-or a note naming no replacement (rule 1). Nothing checks rules 2 to 4
+or a note with no backticked replacement (rule 1). Nothing checks rules 2 to 4
 today. CI's `cargo clippy -- -D warnings` fails on the project's own use
 of a deprecated item, which keeps the crates off their own deprecated
 names. No item is deprecated today.
@@ -133,10 +134,11 @@ names. No item is deprecated today.
   release-candidate freeze itself.
 - A job that fails on a raise of the MSRV with no CHANGELOG note does not
   exist; the six-month rule is checked (`scripts/check-msrv.sh`).
-- The semver job blocks only for two crates. For the release candidates
-  and 1.0 it takes the stable crates as `SEMVER_BLOCKING` (see
-  `scripts/semver-report.sh`), and becomes a required check; neither is
-  done yet.
+- The semver job blocks only for two crates. Ruled, a planned step: when
+  the release candidate is cut, `SEMVER_BLOCKING` becomes all four stable
+  crates (`paradiso-proto paradiso-dns paradiso paradiso-audio`; see
+  `scripts/semver-report.sh`) and the job becomes a required check. Neither
+  is done yet.
 
 How releases are made, and when one is yanked: [RELEASING.md](RELEASING.md).
 How the semver check is run: "Semver checks" in

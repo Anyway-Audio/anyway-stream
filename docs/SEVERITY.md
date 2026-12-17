@@ -9,11 +9,12 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 Every defect that is reported or found gets one of three levels. The level
 decides what it blocks. This page is a policy: nothing in CI reads it.
 
-Status: written for the 1.0 gates. The wording of S1 is the proposal of
-D17 (the maintainer has ruled D17's beta length, not this wording), so it
-stays a proposal until it is confirmed. It is the scale the maintainer uses
-for triage from now on. Whether issues carry a label for it is listed
-under "Not set up yet" below.
+Status: written for the 1.0 gates, and in force. The wording of S1 was
+confirmed by the maintainer on 2026-12-17 (D17). It is the scale the
+maintainer uses for triage. The issue tracker has the labels `S1`, `S2`
+and `S3` (created 2026-12-17); the maintainer sets one on each confirmed
+bug. The bug-report form has a "How bad it is, in your view" field; the
+maintainer's rating replaces the reporter's.
 
 ## The levels
 
@@ -69,9 +70,5 @@ S1 fix in it, so a beta that carries an S1 fix is not that beta.
 
 ## Not set up yet
 
-- Labels `S1`, `S2` and `S3` exist on the issue tracker (2026-12-17);
-  the maintainer sets one on each confirmed bug. (The bug-report form has
-  a "How bad it is, in your view" field; the maintainer's rating
-  replaces the reporter's.)
 - A check that no S1 issue is open on the release commit. Today the
   maintainer reads the tracker.

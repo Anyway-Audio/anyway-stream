@@ -58,20 +58,20 @@ it). The `macos-driver/` crates declare none.
 
 The policy:
 
-1. The MSRV is no newer than the stable Rust of six months before the
-   release that sets it.
-2. A raise is a minor release, never a patch release, and is named in the
-   CHANGELOG under "Changes".
-3. A raise changes `rust-version` and the toolchain in the CI jobs "MSRV,
+1. The MSRV is no newer than the stable Rust that was current six months
+   before the release that sets it.
+2. A raise of any crate's MSRV is a minor release, never a patch release.
+3. A raise is named in the CHANGELOG, under "Changes".
+4. A raise moves `rust-version` and the toolchain in the CI jobs "MSRV,
    Linux" and "MSRV, macOS" in the same pull request.
 
 Checked: the two MSRV jobs build the workspace on 1.88 and `paradiso-dns`
 on 1.85 (required checks), and the Linux job's step "The Rust-version
 policy" runs `scripts/check-msrv.sh`, which fails if the manifests and
-`ci.yml` name different versions, or if a version's compiler was built
+`ci.yml` (the Linux job, and for the workspace the macOS job) name
+different versions, or if a version's compiler was built
 less than 183 days ago (the compiler's commit date, a few days before its
-release). Not checked: that the CHANGELOG names a raise, and that a raise
-is not in a patch release; both are for review.
+release). Not checked: rules 2 and 3, which are for review.
 [docs/stability.md](docs/stability.md) says the same under "Minimum
 supported Rust version".
 
@@ -82,7 +82,8 @@ From 1.0, for the crates named stable (ruled 2026-12-17, D18:
 command's flags and exit codes):
 
 1. An item to be removed is marked `#[deprecated(since = "...", note =
-   "...")]`, and the note names its replacement ("use ...").
+   "...")]`, and the note names its replacement in backticks (``use
+   `new_name` ``).
 2. It stays for at least one minor release.
 3. It is removed only in a major release.
 4. The CHANGELOG names it when it is deprecated and when it is removed.
@@ -146,9 +147,8 @@ A defect that fits two levels takes the higher. The maintainer rates a
 report, says the level and the reason in one line, and changes it only in
 the open. The bug-report form asks for your own view of the level; it is a
 hint, not the rating. A security hole goes through [SECURITY.md](SECURITY.md)
-and counts as S1. The labels `S1`, `S2` and `S3` are the tracker's form of
-the rating; they are not created yet (see "Not set up yet" in
-SEVERITY.md).
+and counts as S1. The labels `S1`, `S2` and `S3` on the tracker are the
+rating's form. The S1 wording was confirmed on 2026-12-17.
 
 How releases are made: [docs/RELEASING.md](docs/RELEASING.md).
 What each stage promises, and the Rust-version and deprecation rules: [docs/stability.md](docs/stability.md).
