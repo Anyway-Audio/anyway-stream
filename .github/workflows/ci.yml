@@ -1,6 +1,5 @@
-# This Source Code Form is subject to the terms of the Mozilla Public
-# License, v. 2.0. If a copy of the MPL was not distributed with this
-# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
 
 # What CONTRIBUTING.md asks for, run on both systems, so the half a
 # contributor's own machine cannot build is still checked: the PipeWire
@@ -460,6 +459,33 @@ jobs:
             exit 1
           fi
 
+  # Every author of a pull request's commits has signed the Contributor
+  # Licence Agreement (CLA.md) by adding their GitHub login to
+  # CLA-SIGNATURES; the maintainer and Dependabot are exempt. GitHub's API
+  # names each commit's author (the account its email address is linked
+  # to); scripts/check-cla.sh compares. Not yet a required check; the name
+  # is meant to stay, so that it can become one.
+  cla:
+    name: CLA signatures
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Every commit author has signed the CLA
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          gh api "repos/$REPO/pulls/$PR/commits" --paginate \
+            --jq '.[] | [.sha, (.author.login // "")] | @tsv' > "$RUNNER_TEMP/authors.tsv"
+          scripts/check-cla.sh < "$RUNNER_TEMP/authors.tsv"
+
   # No private network detail (private addresses, MACs and clock
   # identities that are not synthetic, home folders, mail addresses) in the
   # tracked files or in any crate `cargo publish` would upload. Generic
@@ -481,8 +507,8 @@ jobs:
         run: scripts/test-privacy-scan.sh
       - name: Tracked files and packaged crates
         run: scripts/privacy-scan.sh
-      - name: Every source file carries the MPL notice
-        run: scripts/check-mpl-notice.sh
+      - name: Every source file carries the licence header
+        run: scripts/check-licence-notice.sh
       - name: Every packaged crate holds LICENSE and README.md
         run: scripts/check-packages.sh
       - name: Every deprecation names its replacement

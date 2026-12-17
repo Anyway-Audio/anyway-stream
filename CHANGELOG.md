@@ -7,6 +7,24 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ## Unreleased
 
+### Changed (licence)
+
+- **From this release on, Paradiso is licensed under AGPL-3.0-or-later**
+  (the GNU Affero General Public License, version 3 or later), not MPL-2.0:
+  every crate of this repository (`paradiso`, `paradiso-audio`,
+  `paradiso-proto`, `paradiso-dns`, `paradiso-card-bridge`, `paradiso-cli`,
+  and the Mac card's `paradiso-card` and `paradiso-card-layout`). Versions
+  already published keep the licence they were published under (MPL-2.0
+  from 0.1.0-alpha.3 to 0.1.0-beta.2); nothing changes for them. What the
+  AGPL asks of someone who ships Paradiso or serves a changed version over
+  a network: the README's "Licence". Commercial licences, under conditions
+  that keep AES70 control open: `COMMERCIAL.md`. New: `CLA.md` (a
+  contributor licence agreement, signed by adding a GitHub login to
+  `CLA-SIGNATURES`, checked by a new CI job, "CLA signatures"),
+  `TRADEMARKS.md` (what "Paradiso compatible" requires). Every source file's
+  header is now `SPDX-License-Identifier: AGPL-3.0-or-later` and a copyright
+  line; `scripts/check-mpl-notice.sh` is now `scripts/check-licence-notice.sh`.
+
 Sound cards at the stream's own rate (F-1). Rates other than 48 kHz are
 tested on loopback, and with PipeWire 1.6.12 on one machine, only. The
 `pipewire` build feature now needs PipeWire 0.3.50 or later (its development

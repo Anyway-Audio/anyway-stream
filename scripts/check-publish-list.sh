@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# This Source Code Form is subject to the terms of the Mozilla Public
-# License, v. 2.0. If a copy of the MPL was not distributed with this
-# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
 
 # Checks a list of crate@version before anything is published: every name
 # is one of the eight published crates, the names are in the publish order

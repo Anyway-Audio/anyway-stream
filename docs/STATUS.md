@@ -19,7 +19,7 @@ through a pull request, what it has in flight. Last updated 2026-12-17
 ## Rules every session follows
 
 - Each commit is signed off (`git commit -s`), and each new source file
-  starts with the MPL-2.0 notice. CI now fails a pull request with an
+  starts with the AGPL-3.0-or-later licence header. CI now fails a pull request with an
   unsigned commit.
 - A pull request runs fmt, clippy and the tests on Linux and on macOS.
   A change to the library is checked on both, whichever machine wrote it.

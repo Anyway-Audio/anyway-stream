@@ -1,0 +1,54 @@
+# Commercial licences
+
+> **Draft: to be reviewed by counsel.** Not yet in force as written. Nothing here is legal advice; where this page and a signed agreement or the licence differ, those govern.
+
+Paradiso is licensed under the GNU Affero General Public License, version 3 or
+later (AGPL-3.0-or-later; see [LICENSE](LICENSE) and the README's
+"Licence"), from the next release on. Versions already published keep the
+licence they were published under. Most users need nothing more than that
+licence.
+
+For a product that cannot meet the AGPL's terms (for example, firmware whose
+source cannot be published), the copyright holder, Chase Fiore, may grant a
+**commercial exception**: a separate, paid licence to use Paradiso on other
+terms. Because every contribution comes in under the project's Contributor
+Licence Agreement ([CLA.md](CLA.md)), the whole of Paradiso can be offered this
+way.
+
+## Conditions
+
+The conditions of each commercial licence are the copyright holder's to set,
+case by case. They exist so that a closed product still keeps the network
+open. As an example, and not a promise of what any agreement will say, a
+licence may require that the product:
+
+- **keeps its AES70 control open:** any AES70 controller, from any maker,
+  can find and control the product's functions over the standard protocol,
+  without a key, account, approved-controller list or fee; access control
+  that the product's owner sets (passwords, AES70 secure sessions) is fine;
+- **has no feature locks:** no function built on Paradiso is held back behind
+  a paid unlock, a licence key or a subscription;
+- **publishes its interoperability:** the stream formats, AES70 objects and
+  any extensions it uses are documented publicly, so that other products can
+  work with it;
+- follows [TRADEMARKS.md](TRADEMARKS.md) in how it names Paradiso;
+- and anything else the copyright holder asks for, such as fees, terms and
+  reporting.
+
+A commercial licence covers the versions and the product it names. It does
+not change the AGPL licence that everyone else has, and it does not make
+the product's maker a contributor or give it any say over the project.
+
+## How to ask
+
+Through GitHub only; there is no email address for this.
+
+- **Open a discussion** in this repository's
+  [Discussions](https://github.com/TheChaseFiore/paradiso/discussions) titled "Commercial licence enquiry",
+  saying who you are and that you would like to talk. Put no confidential
+  detail there: it is public. The maintainer answers there and arranges a
+  private conversation.
+- **Or, to make first contact privately,** use the private report form on
+  this repository's Security tab (https://github.com/TheChaseFiore/paradiso/security/advisories/new) with a title
+  starting "Commercial licence enquiry (not a vulnerability)". It reaches
+  only the maintainer, who will close it once a private channel is agreed.

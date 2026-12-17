@@ -1,6 +1,5 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
 
 //! Session descriptions (RFC 4566) with the clock attributes AES67 relies
 //! on (RFC 7273): `ts-refclk` names the reference clock and `mediaclk` ties

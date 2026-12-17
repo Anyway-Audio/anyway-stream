@@ -1,6 +1,5 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
 
 //! Sample payloads: L16 (RFC 3551), L20 and L24 (RFC 3190) linear PCM,
 //! Paradiso's own 32-bit float ([`F32_NAME`]), and the SMPTE ST 2110-31

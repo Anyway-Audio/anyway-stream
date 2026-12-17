@@ -2,7 +2,7 @@
 name = "paradiso-card"
 version = "0.1.0-alpha.5"
 edition = "2021"
-license = "MPL-2.0"
+license = "AGPL-3.0-or-later"
 description = "Library for the program that owns the Paradiso virtual sound card"
 repository = "https://github.com/TheChaseFiore/paradiso"
 readme = "../../README.md"

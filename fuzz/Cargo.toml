@@ -1,6 +1,5 @@
-# This Source Code Form is subject to the terms of the Mozilla Public
-# License, v. 2.0. If a copy of the MPL was not distributed with this
-# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
 
 # cargo-fuzz targets for every parser of network input. Its own workspace:
 # it is not a member of the repository's, and has a lockfile of its own.
@@ -8,7 +7,7 @@
 name = "paradiso-fuzz"
 version = "0.0.0"
 edition = "2021"
-license = "MPL-2.0"
+license = "AGPL-3.0-or-later"
 publish = false
 description = "Fuzz targets for Paradiso's parsers of network input. Not published."
 

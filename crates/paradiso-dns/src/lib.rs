@@ -1,6 +1,5 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
 
 //! DNS messages for service discovery: the wire format of RFC 1035 as
 //! multicast DNS (RFC 6762) and DNS-SD (RFC 6763) use it. No I/O and no

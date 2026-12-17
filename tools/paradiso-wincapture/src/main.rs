@@ -1,6 +1,5 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
 
 //! `paradiso-wincapture`: the stage 1 capture gate for the Paradiso Windows
 //! sound card. Opens the Paradiso capture endpoint in WASAPI shared mode,

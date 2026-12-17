@@ -5,24 +5,44 @@ and new features.
 
 ## Licence of contributions
 
-This project is licensed under the Mozilla Public License, version 2.0
-([LICENSE](LICENSE)). By contributing you agree that your contribution is
-licensed under the same terms.
+This project is licensed under the GNU Affero General Public License,
+version 3 or later (AGPL-3.0-or-later; [LICENSE](LICENSE)), from the next
+release on. Releases already published keep their licence (MPL-2.0 from
+`0.1.0-alpha.3` to `0.1.0-beta.2`); see the README's "Licence".
 
-Every source file starts with the MPL notice:
+Two things go with every contribution:
 
-    This Source Code Form is subject to the terms of the Mozilla Public
-    License, v. 2.0. If a copy of the MPL was not distributed with this
-    file, You can obtain one at https://mozilla.org/MPL/2.0/.
+1. **The Contributor Licence Agreement ([CLA.md](CLA.md)), once.** It lets
+   the maintainer offer your contribution under the AGPL and, for the
+   commercial licences ([COMMERCIAL.md](COMMERCIAL.md)), under other terms
+   too, and it carries a patent licence. You keep the copyright in your
+   work. To sign it, add your GitHub login on a line of its own to
+   [CLA-SIGNATURES](CLA-SIGNATURES) in a commit of your first pull request,
+   a commit you author yourself. CI's "CLA signatures" job fails a pull
+   request with a commit whose author is not in that file (the maintainer's
+   own commits excepted); commits must be authored with an email address
+   linked to your GitHub account (the `users.noreply.github.com` address
+   will do) so that CI can tell whose they are.
+2. **A `Signed-off-by` line on every commit** (the DCO, next section).
 
-New files need it too.
+Every source file starts with the licence header, in the file's comment
+style:
+
+    SPDX-License-Identifier: AGPL-3.0-or-later
+    Copyright (C) 2026 Chase Fiore
+
+New files need it too (`scripts/check-licence-notice.sh` checks the first
+ten lines). In a file you create, you may name yourself as the copyright
+holder on the `Copyright` line, or add a line of your own beside it.
 
 ## Sign your commits off
 
 Each commit must carry a `Signed-off-by` line (`git commit -s`). With it you
 certify the Developer Certificate of Origin, version 1.1
 (https://developercertificate.org/): that you wrote the change or otherwise
-have the right to submit it under this project's licence.
+have the right to submit it under this project's licence. The DCO and the
+CLA work together: the sign-off says where each change came from; the CLA
+says what the project may do with it.
 
 ## Sources
 
@@ -203,7 +223,7 @@ Python 3.11 or later as `python3`):
 
     scripts/test-privacy-scan.sh     # the scan's own tests
     scripts/privacy-scan.sh          # tracked files and packaged crates
-    scripts/check-mpl-notice.sh      # the MPL notice in every source file
+    scripts/check-licence-notice.sh  # the licence header in every source file
     scripts/check-packages.sh        # LICENSE and README.md in every packaged crate
     scripts/check-deprecations.sh    # every #[deprecated] has since and a note naming its replacement
     scripts/check-msrv.sh            # rust-version, the CI jobs and the six-month rule
@@ -220,8 +240,10 @@ the same versions locally:
 
     cargo install --locked cargo-deny@0.22.3 cargo-semver-checks@0.52.0
 
-A new dependency must be under a licence in `deny.toml`'s list; a new
-licence is added there only after it is read, and never a GPL.
+A new dependency must be under a licence in `deny.toml`'s list, each one
+that may be combined with AGPL-3.0-or-later code; a new licence is added
+there only after it is read, and never GPL-2.0-only, nor one that bars
+combination with the GPL family.
 
 The tests that send multicast run on the loopback interface; to run them on
 a real one, set `PARADISO_TEST_INTERFACE` to its IPv4 address (see
