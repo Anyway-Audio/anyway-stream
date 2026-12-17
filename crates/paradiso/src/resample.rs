@@ -247,15 +247,18 @@ impl Halfband {
     /// [`Halfband::output_frames`] frames.
     pub(crate) fn decimate(&self, input: &[f32], channels: usize, output: &mut [f32]) {
         for (j, frame) in output.chunks_exact_mut(channels).enumerate() {
-            let centre = 2 * j + self.half;
-            for (channel, sample) in frame.iter_mut().enumerate() {
-                let at = |n: usize| input[n * channels + channel];
-                let mut sum = self.centre * at(centre);
-                for (i, tap) in self.odd.iter().enumerate() {
-                    let distance = 2 * i + 1;
-                    sum += tap * (at(centre - distance) + at(centre + distance));
+            let centre = (2 * j + self.half) * channels;
+            let middle = &input[centre..centre + channels];
+            for (sample, x) in frame.iter_mut().zip(middle) {
+                *sample = self.centre * x;
+            }
+            for (i, tap) in self.odd.iter().enumerate() {
+                let distance = (2 * i + 1) * channels;
+                let before = &input[centre - distance..centre - distance + channels];
+                let after = &input[centre + distance..centre + distance + channels];
+                for ((sample, a), b) in frame.iter_mut().zip(before).zip(after) {
+                    *sample += tap * (a + b);
                 }
-                *sample = sum;
             }
         }
     }
