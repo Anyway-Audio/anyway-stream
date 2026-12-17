@@ -90,12 +90,19 @@ From `v0.1.0-beta.2`, not pushed. `send --input` and `send --card` take
   configuration), the command (PipeWire graph rate, cycle) and the
   bridge (`CardFormat`, margins, a card that refuses a rate);
 - on loopback over the bridge's test card, bit for bit at 44.1, 96 and
-  192 kHz both ways (`crates/paradiso-card-bridge/tests/native_rates.rs`);
-- with PipeWire on this machine, one ignored test: a 96 kHz card in a
-  graph whose `default.clock.allowed-rates` is `[ 48000 ]` learns the
-  graph runs at 48 kHz and reports itself resampled. A graph that moves to
-  the card's rate has not been seen; the cycle set again in the graph's
-  frames when it does not move is untried beyond that test.
+  192 kHz both ways (`crates/paradiso-card-bridge/tests/native_rates.rs`), with a 50 ms lead on the
+  test card; with its own 3 ms lead, 48 kHz (the control) and 192 kHz pass
+  alone and fail alike beside the other tests, so the longer lead covers
+  a debug build's load, not a rate (two ignored tests keep the 3 ms runs);
+- with PipeWire 1.6.12 on this machine (`default.clock.allowed-rates`
+  `[ 48000 96000 ]`), three ignored tests: a 96 kHz card finds the graph
+  at 96 kHz (native); a 44.1 kHz card finds it at 48 kHz and forces 261
+  graph frames (seen in `pw-top`); a 44.1 kHz recording card is asked
+  about 1,900 frames a second fewer than it gives (measured, not
+  explained). Packet loss on the send side in those runs was dominated by
+  the test's own pacing (5 missed, 3 passed over a second even at the
+  native rate), so the computed 0.79 packets a second at 44.1 kHz is not
+  shown by measurement.
 
 Not covered: any hardware card at another rate; the Mac card, which
 stays at 48 kHz (its rate is a constant, `MAC_RATE`, and the bridge asks

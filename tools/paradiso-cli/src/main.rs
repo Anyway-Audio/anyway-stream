@@ -2045,15 +2045,16 @@ fn receive(
                 Some(card) => {
                     let graph = card.graph();
                     if graph != card_told {
-                        if let Some(words) = graph.words(rate, cycle) {
+                        if let Some(words) = graph.words(rate, cycle, card::Way::Record) {
                             eprintln!("{words}");
                         }
                         card_told = graph;
                     }
                     format!(
-                        " | card: {} cycles with nothing new, {}",
+                        " | card: {} cycles with nothing new, {}{}",
                         card.empty(),
-                        graph.short()
+                        graph.short(),
+                        asked_words(card.asked())
                     )
                 }
                 None => String::new(),
@@ -2248,14 +2249,42 @@ fn input_pick(channels: u16, device_channels: usize) -> Vec<u16> {
         .collect()
 }
 
+/// What `receive --card`'s status line adds of the frames PipeWire's
+/// converter asked of the card beyond the cycles the stream gave, and short
+/// of them (`card::Source::asked`): nothing while both are 0.
+fn asked_words((beyond, short): (u64, u64)) -> String {
+    match (beyond, short) {
+        (0, 0) => String::new(),
+        _ => format!(
+            ", PipeWire asked for {beyond} frames more and {short} fewer than the stream gave"
+        ),
+    }
+}
+
 /// What `send --input` says of the rate it captures at, for a stream at
-/// `stream_rate` from a device opened at `device_rate`.
-fn input_rate_line(device_rate: u32, stream_rate: u32) -> String {
-    if device_rate == stream_rate {
+/// `stream_rate` from a device opened at `device_rate`. Only a device
+/// known to be the card's own hardware (`hardware`; see
+/// `audio::known_hardware`) is said to convert nothing at all: any other
+/// may be a sound server's plug-in, converting from its own rate. `listed`
+/// is false when the device would not say what rates it offers.
+fn input_rate_line(device_rate: u32, stream_rate: u32, hardware: bool, listed: bool) -> String {
+    let drift = "the card's clock is not the network's, so its drift is steered out (the \
+                 samples are not the card's own, bit for bit)";
+    if device_rate == stream_rate && hardware {
         format!(
-            "The input runs at the stream's {stream_rate} Hz: nothing is converted, but the \
-             card's clock is not the network's, so its drift is steered out (the samples are \
-             not the card's own, bit for bit)."
+            "The input, a hardware device, runs at the stream's {stream_rate} Hz: nothing is \
+             converted, but {drift}."
+        )
+    } else if device_rate == stream_rate {
+        format!(
+            "The input is opened at the stream's {stream_rate} Hz: Paradiso converts no rate, \
+             but the device is not known to be hardware, and a sound server (PipeWire, \
+             PulseAudio) behind it may convert from its own rate. Also, {drift}."
+        )
+    } else if !listed {
+        format!(
+            "The input would not list the rates it offers: it is captured at its own \
+             {device_rate} Hz and resampled to the stream's {stream_rate} Hz."
         )
     } else {
         format!(
@@ -2709,7 +2738,15 @@ fn send(
                 print_input_error(&mut std::io::stderr().lock(), error)
             })?;
             eprintln!("Capturing from {}", input.description);
-            eprintln!("{}", input_rate_line(input.rate(), format.rate));
+            eprintln!(
+                "{}",
+                input_rate_line(
+                    input.rate(),
+                    format.rate,
+                    input.is_hardware(),
+                    input.listed_its_rates()
+                )
+            );
             let source = CaptureSource::for_stream(
                 input.reader(),
                 input.channels(),
@@ -2869,7 +2906,13 @@ fn send(
                     source.peak = 0.0;
                     let graph = source.card.graph();
                     if graph != source.told {
-                        if let Some(words) = graph.words(source.rate, source.cycle) {
+                        if let Some(words) = graph.words(
+                            source.rate,
+                            source.cycle,
+                            card::Way::Send {
+                                packet: source.cycle / source.cycle_packets.max(1),
+                            },
+                        ) {
                             eprintln!("{words}");
                         }
                         source.told = graph;
@@ -4208,12 +4251,22 @@ mod tests {
 
     #[test]
     fn an_input_says_whether_it_runs_at_the_streams_rate() {
-        let native = input_rate_line(96_000, 96_000);
+        let native = input_rate_line(96_000, 96_000, true, true);
         assert!(native.contains("runs at the stream's 96000 Hz"), "{native}");
+        assert!(native.contains("nothing is converted"), "{native}");
         assert!(native.contains("drift is steered out"), "{native}");
-        let converted = input_rate_line(48_000, 96_000);
+        // A device not known to be hardware is never said to convert
+        // nothing: a sound server may.
+        let plug_in = input_rate_line(96_000, 96_000, false, true);
+        assert!(!plug_in.contains("nothing is converted"), "{plug_in}");
+        assert!(plug_in.contains("may convert"), "{plug_in}");
+        assert!(plug_in.contains("drift is steered out"), "{plug_in}");
+        let converted = input_rate_line(48_000, 96_000, true, true);
         assert!(converted.contains("does not offer 96000 Hz"), "{converted}");
         assert!(converted.contains("resampled"), "{converted}");
+        let unlisted = input_rate_line(48_000, 96_000, false, false);
+        assert!(unlisted.contains("would not list"), "{unlisted}");
+        assert!(unlisted.contains("resampled"), "{unlisted}");
     }
 
     #[test]

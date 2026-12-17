@@ -1136,6 +1136,15 @@ pub struct Input {
     pub description: String,
     channels: usize,
     rate: u32,
+    hardware: bool,
+    listed: bool,
+}
+
+/// Whether a device of this id (as cpal writes it, `host:device`) is known
+/// to be a card's own hardware: an ALSA `hw:` device, which offers only
+/// what the card runs at and converts nothing.
+pub fn known_hardware(id: &str) -> bool {
+    id.starts_with("alsa:hw:")
 }
 
 impl Input {
@@ -1166,7 +1175,7 @@ impl Input {
     where
         R: FnMut(&DeviceError) + Send + 'static,
     {
-        Input::open_with(part, None, report)
+        Input::open_choosing(part, None, report)
     }
 
     /// [`Input::open_reporting`], opening the device at `rate` when it
@@ -1186,10 +1195,10 @@ impl Input {
     where
         R: FnMut(&DeviceError) + Send + 'static,
     {
-        Input::open_with(part, Some(rate), report)
+        Input::open_choosing(part, Some(rate), report)
     }
 
-    fn open_with<R>(part: Option<&str>, rate: Option<u32>, report: R) -> Result<Input>
+    fn open_choosing<R>(part: Option<&str>, rate: Option<u32>, report: R) -> Result<Input>
     where
         R: FnMut(&DeviceError) + Send + 'static,
     {
@@ -1201,12 +1210,18 @@ impl Input {
                 .ok_or("no default input device")?,
         };
         let default = device.default_input_config()?;
+        let hardware = known_hardware(&device_id(&device));
+        let mut listed = true;
         let supported = match rate {
             Some(rate) if rate != default.sample_rate() => {
-                let ranges: Vec<cpal::SupportedStreamConfigRange> = device
-                    .supported_input_configs()
-                    .map(|configs| configs.collect())
-                    .unwrap_or_default();
+                let ranges: Vec<cpal::SupportedStreamConfigRange> =
+                    match device.supported_input_configs() {
+                        Ok(configs) => configs.collect(),
+                        Err(_) => {
+                            listed = false;
+                            Vec::new()
+                        }
+                    };
                 let offered: Vec<Offered> = ranges.iter().map(Offered::of).collect();
                 match choose_input_config(&Offered::of_default(&default), &offered, rate) {
                     Some(index) => ranges[index].with_sample_rate(rate),
@@ -1245,7 +1260,26 @@ impl Input {
             description,
             channels,
             rate,
+            hardware,
+            listed,
         })
+    }
+
+    /// Whether the device is known to be a sound card's own hardware,
+    /// read with no conversion between it and this program: on Linux an
+    /// ALSA `hw:` device. False for everything else, a sound server's
+    /// plug-in (PipeWire's, PulseAudio's) above all, which may convert
+    /// from its own rate whatever rate it was opened at; and false on
+    /// other systems, where it is not known.
+    pub fn is_hardware(&self) -> bool {
+        self.hardware
+    }
+
+    /// False when the device, asked by [`Input::open_at_rate`] for the
+    /// configurations it offers, would not list them, so that it was
+    /// opened at its default without knowing whether it offers the rate.
+    pub fn listed_its_rates(&self) -> bool {
+        self.listed
     }
 
     /// The device's input channels, all of which are captured.
@@ -1283,6 +1317,23 @@ mod tests {
             min_rate,
             max_rate,
             format,
+        }
+    }
+
+    #[test]
+    fn only_an_alsa_hw_device_is_known_to_be_hardware() {
+        assert!(known_hardware("alsa:hw:CARD=PCH,DEV=0"));
+        assert!(known_hardware("alsa:hw:0,0"));
+        for id in [
+            "alsa:default",
+            "alsa:pipewire",
+            "alsa:pulse",
+            "alsa:plughw:CARD=PCH,DEV=0",
+            "alsa:sysdefault:CARD=PCH",
+            "coreaudio:BuiltInMicrophoneDevice",
+            "unknown",
+        ] {
+            assert!(!known_hardware(id), "{id}");
         }
     }
 

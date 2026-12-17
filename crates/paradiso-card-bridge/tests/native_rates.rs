@@ -147,11 +147,12 @@ fn a_send_carries_the_cards_outputs_bit_for_bit(rate: u32, packet_time_us: u32, 
     // packet received is checked whole, and packets one after another are
     // stamped a packet apart.
     let mut packets = vec![(first_sequence, first_stamp, samples)];
-    while packets.len() < 300 {
+    wait_until("300 packets of the card's audio", 10, || {
         if let Some(next) = read_packet(&socket) {
             packets.push(next);
         }
-    }
+        packets.len() >= 300
+    });
     for (_, stamp, samples) in &packets {
         assert_eq!(samples.len(), packet * 2, "{rate} Hz: a packet's frames");
         let first = (*stamp as u64).wrapping_add(card_less_stamp) % (1 << 21);
@@ -225,7 +226,7 @@ impl PacketSource for Numbered {
 /// received by the bridge on the fake card at `rate`, the card following
 /// the stream's own clock: once it has settled, the card's inputs are the
 /// stream's frames, one for one, unchanged.
-fn a_stream_lands_on_the_cards_inputs_bit_for_bit(rate: u32, group: u8) {
+fn a_stream_lands_on_the_cards_inputs_bit_for_bit(rate: u32, lead_ms: u32, group: u8) {
     let lo = interface();
     let group = Ipv4Addr::new(239, 69, 211, group);
     let mut config = SendConfig::new(format!("Rate source {rate}"), 2);
@@ -253,11 +254,10 @@ fn a_stream_lands_on_the_cards_inputs_bit_for_bit(rate: u32, group: u8) {
     });
 
     let (host, card) = FakeHost::new();
-    // Inputs written 50 ms ahead of the card, not 3: a debug build beside
-    // the other tests, with no real-time scheduling, can be a few
-    // milliseconds late to a pass, and a pass later than the lead leaves
-    // a hole in the inputs (the engine's own rule, not this test's).
-    card.set_timing(rate / 20, rate / 1000);
+    // The fake card's lead is 3 ms (its default) or `lead_ms`.
+    if lead_ms != 3 {
+        card.set_timing(rate * lead_ms / 1000, rate / 1000);
+    }
     let mut owned = Owned::new(host);
     owned.set_channels(2, 2).unwrap();
     let mut bridge_config =
@@ -324,15 +324,37 @@ fn a_stream_lands_on_the_cards_inputs_bit_for_bit(rate: u32, group: u8) {
 
 #[test]
 fn a_stream_at_44_1_khz_lands_on_the_cards_inputs_bit_for_bit() {
-    a_stream_lands_on_the_cards_inputs_bit_for_bit(RATES[0].0, RATES[0].1);
+    a_stream_lands_on_the_cards_inputs_bit_for_bit(RATES[0].0, 50, RATES[0].1);
 }
 
 #[test]
 fn a_stream_at_96_khz_lands_on_the_cards_inputs_bit_for_bit() {
-    a_stream_lands_on_the_cards_inputs_bit_for_bit(RATES[1].0, RATES[1].1);
+    a_stream_lands_on_the_cards_inputs_bit_for_bit(RATES[1].0, 50, RATES[1].1);
 }
 
 #[test]
 fn a_stream_at_192_khz_lands_on_the_cards_inputs_bit_for_bit() {
-    a_stream_lands_on_the_cards_inputs_bit_for_bit(RATES[2].0, RATES[2].1);
+    a_stream_lands_on_the_cards_inputs_bit_for_bit(RATES[2].0, 50, RATES[2].1);
+}
+
+#[test]
+fn a_stream_at_48_khz_lands_on_the_cards_inputs_bit_for_bit() {
+    a_stream_lands_on_the_cards_inputs_bit_for_bit(48_000, 50, 4);
+}
+
+// The fake card's own 3 ms lead, at 48 kHz (the control) and 192 kHz. Run
+// alone, each passes (three runs each, 2026-12-17). Run beside the rest of
+// this file, every rate failed alike, 48 kHz included (4 runs in 6), with
+// a hole in the inputs: a debug build under load is now and then later to
+// a pass than 3 ms. So the 50 ms lead above hides load, not a rate.
+#[test]
+#[ignore = "timing: run alone (--ignored --test-threads 1); beside the other tests a debug build misses a 3 ms lead at any rate"]
+fn a_stream_at_48_khz_lands_bit_for_bit_with_the_cards_own_3_ms_lead() {
+    a_stream_lands_on_the_cards_inputs_bit_for_bit(48_000, 3, 5);
+}
+
+#[test]
+#[ignore = "timing: run alone (--ignored --test-threads 1); beside the other tests a debug build misses a 3 ms lead at any rate"]
+fn a_stream_at_192_khz_lands_bit_for_bit_with_the_cards_own_3_ms_lead() {
+    a_stream_lands_on_the_cards_inputs_bit_for_bit(192_000, 3, 8);
 }

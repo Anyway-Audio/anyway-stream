@@ -188,40 +188,65 @@ pub enum GraphRate {
     Converted { graph: u32, quantum: u32 },
 }
 
+/// Which way a card's audio goes, for what is said of a graph at another
+/// rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+    /// Programs play to it, and it is sent (`send --card`), in packets of
+    /// `packet` frames.
+    Send { packet: u32 },
+    /// Programs record a received stream from it (`receive --card`).
+    Record,
+}
+
 impl GraphRate {
     /// The plan for a card at `card_rate` whose cycle is `cycle_frames`
-    /// of its own frames, in a graph at `graph_rate` (0: not known).
+    /// of its own frames, in a graph at `graph_rate` (0: not known). The
+    /// cycle forced in the graph's frames is the nearest to the card's
+    /// cycle, at least one.
     #[cfg_attr(not(all(target_os = "linux", feature = "pipewire")), allow(dead_code))]
     pub fn plan(card_rate: u32, cycle_frames: u32, graph_rate: u32) -> GraphRate {
         match graph_rate {
             0 => GraphRate::Unknown,
             graph if graph == card_rate => GraphRate::Native,
-            graph => GraphRate::Converted {
-                graph,
-                quantum: (cycle_frames as u64 * graph as u64)
-                    .div_ceil(card_rate.max(1) as u64)
-                    .max(1) as u32,
-            },
+            graph => {
+                let card = card_rate.max(1) as u64;
+                GraphRate::Converted {
+                    graph,
+                    quantum: ((cycle_frames as u64 * graph as u64 + card / 2) / card).max(1) as u32,
+                }
+            }
         }
     }
 
     /// Whether a cycle of `quantum` graph frames lasts exactly the card's
     /// cycle: true unless converted at a ratio the cycle does not divide
-    /// (44.1 kHz against 48 kHz, say), where the card falls behind or
-    /// ahead of the stream by part of a frame a cycle, and a packet is
-    /// passed over or sent silent now and then.
+    /// (44.1 kHz against 48 kHz, say); see [`GraphRate::drift`].
+    #[cfg(test)]
     pub fn exact(self, card_rate: u32, cycle_frames: u32) -> bool {
+        self.drift(card_rate, cycle_frames) == 0.0
+    }
+
+    /// The card's frames a second that PipeWire's converter moves beyond
+    /// the `cycle_frames` the card hands over or takes each cycle: each
+    /// cycle of `quantum` graph frames is `quantum × card / graph` of the
+    /// card's frames, against `cycle_frames`. Positive: more than a cycle
+    /// (programs playing to the card make more than is sent; programs
+    /// recording ask for more than the stream gives); negative: less.
+    /// Computed from the plan, not measured. Zero unless converted.
+    pub fn drift(self, card_rate: u32, cycle_frames: u32) -> f64 {
         match self {
             GraphRate::Converted { graph, quantum } => {
-                quantum as u64 * card_rate as u64 == cycle_frames as u64 * graph as u64
+                let excess = quantum as f64 * card_rate as f64 - cycle_frames as f64 * graph as f64;
+                excess / quantum.max(1) as f64
             }
-            _ => true,
+            _ => 0.0,
         }
     }
 
     /// What the command says of it, once known: for a card at `card_rate`
-    /// whose cycle is `cycle_frames`.
-    pub fn words(self, card_rate: u32, cycle_frames: u32) -> Option<String> {
+    /// whose cycle is `cycle_frames`, going `way`.
+    pub fn words(self, card_rate: u32, cycle_frames: u32, way: Way) -> Option<String> {
         match self {
             GraphRate::Unknown => None,
             GraphRate::Native => Some(format!(
@@ -235,11 +260,28 @@ impl GraphRate {
                      {card_rate} to default.clock.allowed-rates with nothing else playing, or \
                      force it (pw-metadata -n settings 0 clock.force-rate {card_rate})."
                 );
-                if !self.exact(card_rate, cycle_frames) {
-                    words.push_str(
-                        " The card's cycle is not a whole number of the graph's frames, so a \
-                         packet is passed over or sent silent now and then.",
-                    );
+                let drift = self.drift(card_rate, cycle_frames);
+                if drift != 0.0 {
+                    words.push_str(&match way {
+                        Way::Send { packet } => format!(
+                            " The card's cycle is not a whole number of the graph's frames: \
+                             about {:.2} packets a second are {} (computed; the status line \
+                             counts them).",
+                            drift.abs() / packet.max(1) as f64,
+                            if drift > 0.0 {
+                                "passed over"
+                            } else {
+                                "sent silent"
+                            }
+                        ),
+                        Way::Record => " The card's cycle is not a whole number of the \
+                             graph's frames, so PipeWire's converter does not ask for exactly a \
+                             cycle each time: what it asks for beyond what the stream gives and \
+                             short of it is counted on the status line (with PipeWire 1.6.12, \
+                             44.1 kHz in a 48 kHz graph was measured about 1,900 frames a second \
+                             short, far more than the cycles' own difference)."
+                            .to_owned(),
+                    });
                 }
                 Some(words)
             }
@@ -253,6 +295,55 @@ impl GraphRate {
             GraphRate::Native => "native rate",
             GraphRate::Converted { .. } => "resampled by PipeWire",
         }
+    }
+
+    /// The cycle to force (`node.force-quantum`, in the graph's frames)
+    /// for a card whose cycle is `cycle_frames`: the card's cycle while the
+    /// graph runs at its rate, the plan's otherwise; none while the
+    /// graph's rate is not known.
+    #[cfg_attr(not(all(target_os = "linux", feature = "pipewire")), allow(dead_code))]
+    pub fn quantum(self, cycle_frames: u32) -> Option<u32> {
+        match self {
+            GraphRate::Unknown => None,
+            GraphRate::Native => Some(cycle_frames),
+            GraphRate::Converted { quantum, .. } => Some(quantum),
+        }
+    }
+}
+
+/// The cycle a card has forced on the graph, kept in step with the
+/// graph's rate however often it changes: native, converted, native
+/// again, or a first reading taken before the graph settled.
+#[derive(Debug)]
+#[cfg_attr(not(all(target_os = "linux", feature = "pipewire")), allow(dead_code))]
+pub struct ForcedCycle {
+    card_rate: u32,
+    cycle_frames: u32,
+    /// What was set last (the card's cycle, at start).
+    set: u32,
+}
+
+#[cfg_attr(not(all(target_os = "linux", feature = "pipewire")), allow(dead_code))]
+impl ForcedCycle {
+    /// A card at `card_rate` whose cycle is `cycle_frames`, started with
+    /// that cycle forced.
+    pub fn new(card_rate: u32, cycle_frames: u32) -> Self {
+        ForcedCycle {
+            card_rate,
+            cycle_frames,
+            set: cycle_frames,
+        }
+    }
+
+    /// For the graph's rate as last read (0: not known): the cycle to
+    /// force now, when it differs from the one set last; none otherwise.
+    pub fn next(&mut self, graph_rate: u32) -> Option<u32> {
+        let plan = GraphRate::plan(self.card_rate, self.cycle_frames, graph_rate);
+        let quantum = plan.quantum(self.cycle_frames)?;
+        (quantum != self.set).then(|| {
+            self.set = quantum;
+            quantum
+        })
     }
 }
 
@@ -308,6 +399,10 @@ impl Source {
         0
     }
 
+    pub fn asked(&self) -> (u64, u64) {
+        (0, 0)
+    }
+
     pub fn graph(&self) -> GraphRate {
         GraphRate::Unknown
     }
@@ -336,7 +431,7 @@ pub fn start_source(
 
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 mod pw {
-    use std::cell::Cell;
+    use std::cell::RefCell;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::{mpsc, Arc};
     use std::thread::JoinHandle;
@@ -347,7 +442,7 @@ mod pw {
     use pipewire::properties::properties;
     use pipewire::spa;
 
-    use super::{Feed, GraphRate, Tap};
+    use super::{Feed, ForcedCycle, GraphRate, Tap};
 
     /// Above any real sound card's, so this node is the one that starts
     /// the cycles of every graph it is part of.
@@ -433,10 +528,20 @@ mod pw {
         channels: usize,
         position: u32,
         empty: Arc<AtomicU64>,
+        asked: Arc<Asked>,
         node: Node,
     }
 
     impl Source {
+        /// The card's frames PipeWire asked for beyond the cycles the
+        /// stream gave, and short of them, so far (see [`Asked`]).
+        pub fn asked(&self) -> (u64, u64) {
+            (
+                self.asked.beyond.load(Ordering::Relaxed),
+                self.asked.short.load(Ordering::Relaxed),
+            )
+        }
+
         /// Writes the audio of the next cycle (interleaved).
         pub fn put(&mut self, samples: &[f32]) {
             self.writer.put(self.position, samples);
@@ -463,8 +568,24 @@ mod pw {
 
     /// Which way the audio goes, and the card's end of it.
     enum Side {
-        Play { writer: RingWriter, position: u32 },
-        Record { tap: Tap, empty: Arc<AtomicU64> },
+        Play {
+            writer: RingWriter,
+            position: u32,
+        },
+        Record {
+            tap: Tap,
+            empty: Arc<AtomicU64>,
+            asked: Arc<Asked>,
+        },
+    }
+
+    /// What PipeWire's converter asked of a recording card (its buffers'
+    /// `requested`) beyond the cycle the stream gives, and short of it,
+    /// in the card's frames: counted, as nothing else sees it.
+    #[derive(Default)]
+    pub struct Asked {
+        beyond: AtomicU64,
+        short: AtomicU64,
     }
 
     /// Makes a card called `name` that programs can play to, with
@@ -505,9 +626,11 @@ mod pw {
     ) -> Result<Source, String> {
         let (writer, reader) = ring(channels, rate as usize);
         let empty = Arc::new(AtomicU64::new(0));
+        let asked = Arc::new(Asked::default());
         let side = Side::Record {
             tap: Tap::new(reader, channels),
             empty: empty.clone(),
+            asked: asked.clone(),
         };
         Ok(Source {
             node: launch(name, channels, rate, cycle, side)?,
@@ -520,6 +643,7 @@ mod pw {
             channels,
             position: 0,
             empty,
+            asked,
         })
     }
 
@@ -642,6 +766,9 @@ mod pw {
                 let Some(mut buffer) = stream.dequeue_buffer() else {
                     return;
                 };
+                // What the converter (or the graph) asks for this cycle,
+                // in the card's frames; 0: nothing said.
+                let requested = buffer.requested();
                 let Some(data) = buffer.datas_mut().first_mut() else {
                     return;
                 };
@@ -663,7 +790,15 @@ mod pw {
                         writer.put(*position, &scratch[..frames * channels]);
                         *position = position.wrapping_add(frames as u32);
                     }
-                    Side::Record { tap, empty } => {
+                    Side::Record { tap, empty, asked } => {
+                        // A cycle is what the stream gives, so more or
+                        // less than it asked is only counted.
+                        let given = cycle as u64;
+                        if requested > given {
+                            asked.beyond.fetch_add(requested - given, Ordering::Relaxed);
+                        } else if requested > 0 && requested < given {
+                            asked.short.fetch_add(given - requested, Ordering::Relaxed);
+                        }
                         let frames = match data.data() {
                             Some(bytes) => {
                                 let frames = (bytes.len() / stride)
@@ -732,27 +867,26 @@ mod pw {
 
         let _ = ready.send(Ok(stream.as_raw_ptr() as usize));
 
-        // Once the graph's rate is known: if it is not the card's, the
-        // cycle forced must be counted in the graph's frames, so that a
-        // cycle still lasts as long as the packets it carries. Looked at
-        // every 20 ms, on this (not real-time) thread, and set once.
+        // The cycle forced must be counted in the graph's frames, so that
+        // a cycle lasts as long as the packets it carries: the card's own
+        // cycle while the graph runs at its rate, another while it runs at
+        // another. The graph may change rate while the card runs (forced
+        // by hand, or read before it settled), so this is looked at every
+        // 20 ms, on this (not real-time) thread, and set again whenever it
+        // differs from what was set.
         let raw = stream.as_raw_ptr();
-        let set = Cell::new(false);
+        let forced = RefCell::new(ForcedCycle::new(rate, cycle));
         let timer = mainloop.loop_().add_timer(move |_| {
-            if set.get() {
+            let Some(quantum) = forced.borrow_mut().next(graph_rate.load(Ordering::Relaxed)) else {
                 return;
+            };
+            let props = properties! { "node.force-quantum" => quantum.to_string() };
+            // SAFETY: the stream outlives the timer (dropped first, at the
+            // end of this function), and this runs on the loop's own
+            // thread, where the stream is used.
+            unsafe {
+                pw::sys::pw_stream_update_properties(raw, props.dict().as_raw_ptr());
             }
-            let plan = GraphRate::plan(rate, cycle, graph_rate.load(Ordering::Relaxed));
-            if let GraphRate::Converted { quantum, .. } = plan {
-                let props = properties! { "node.force-quantum" => quantum.to_string() };
-                // SAFETY: the stream outlives the timer (dropped first, at
-                // the end of this function), and this runs on the loop's
-                // own thread, where the stream is used.
-                unsafe {
-                    pw::sys::pw_stream_update_properties(raw, props.dict().as_raw_ptr());
-                }
-            }
-            set.set(!matches!(plan, GraphRate::Unknown));
         });
         let tick = Duration::from_millis(20);
         let _ = timer.update_timer(Some(tick), Some(tick));
@@ -931,18 +1065,38 @@ mod tests {
             }
         );
         assert!(converted.exact(192_000, 960));
-        // 44.1 kHz in a 48 kHz graph: four 48-frame packets are 208.98
-        // graph frames, so not exact; rounded up.
-        let converted = GraphRate::plan(44_100, 192, 48_000);
+        // 44.1 kHz in a 48 kHz graph: five 48-frame packets are 261.22
+        // graph frames; rounded to the nearest, 261.
+        let converted = GraphRate::plan(44_100, 240, 48_000);
         assert_eq!(
             converted,
+            GraphRate::Converted {
+                graph: 48_000,
+                quantum: 261
+            }
+        );
+        assert!(!converted.exact(44_100, 240));
+        // 261 graph frames are 239.79 of the card's, against 240: short
+        // by 0.21 a cycle, 183.9 cycles a second, so 37.9 frames a second
+        // (0.79 packets of 48).
+        let drift = converted.drift(44_100, 240);
+        assert!((drift + 37.93).abs() < 0.01, "{drift}");
+        // Rounded up (262) it would have been 2.72 packets a second over.
+        let up = GraphRate::Converted {
+            graph: 48_000,
+            quantum: 262,
+        };
+        assert!((up.drift(44_100, 240) / 48.0 - 2.72).abs() < 0.01);
+        // Four packets: 208.98 graph frames, 209.
+        assert_eq!(
+            GraphRate::plan(44_100, 192, 48_000),
             GraphRate::Converted {
                 graph: 48_000,
                 quantum: 209
             }
         );
-        assert!(!converted.exact(44_100, 192));
         assert!(GraphRate::Native.exact(44_100, 192));
+        assert_eq!(GraphRate::Native.drift(44_100, 192), 0.0);
         // Never a cycle of nothing.
         assert_eq!(
             GraphRate::plan(192_000, 1, 44_100),
@@ -954,21 +1108,65 @@ mod tests {
     }
 
     #[test]
+    fn the_forced_cycle_follows_the_graph_whenever_its_rate_changes() {
+        // A 96 kHz card with a 5 ms cycle, started with 480 forced.
+        let mut forced = ForcedCycle::new(96_000, 480);
+        // Rate not known yet: nothing changes.
+        assert_eq!(forced.next(0), None);
+        // Native: 480 is already set.
+        assert_eq!(forced.next(96_000), None);
+        // Forced to 48 kHz while running: 240 of the graph's frames, once.
+        assert_eq!(forced.next(48_000), Some(240));
+        assert_eq!(forced.next(48_000), None);
+        // A reading of nothing (a cycle with no position) changes nothing.
+        assert_eq!(forced.next(0), None);
+        // Native again: back to the card's own cycle.
+        assert_eq!(forced.next(96_000), Some(480));
+        assert_eq!(forced.next(96_000), None);
+
+        // A first reading taken before the graph settled on the card's
+        // rate (48 kHz at link time, then 96 kHz).
+        let mut early = ForcedCycle::new(96_000, 480);
+        assert_eq!(early.next(48_000), Some(240));
+        assert_eq!(early.next(96_000), Some(480));
+        // And another rate after that: 44.1 kHz, nearest 220.5 → 221.
+        assert_eq!(early.next(44_100), Some(221));
+    }
+
+    #[test]
     fn the_card_says_whether_it_runs_natively_and_how_to_make_it() {
-        assert_eq!(GraphRate::Unknown.words(96_000, 480), None);
-        let native = GraphRate::Native.words(96_000, 480).unwrap();
+        let send = Way::Send { packet: 48 };
+        assert_eq!(GraphRate::Unknown.words(96_000, 480, send), None);
+        let native = GraphRate::Native.words(96_000, 480, send).unwrap();
         assert!(native.contains("nothing is resampled"), "{native}");
         let converted = GraphRate::plan(96_000, 480, 48_000)
-            .words(96_000, 480)
+            .words(96_000, 480, Way::Send { packet: 96 })
             .unwrap();
         assert!(converted.contains("runs at 48000 Hz"), "{converted}");
         assert!(converted.contains("PipeWire resamples"), "{converted}");
         assert!(converted.contains("allowed-rates"), "{converted}");
-        assert!(!converted.contains("now and then"), "{converted}");
-        let inexact = GraphRate::plan(44_100, 192, 48_000)
-            .words(44_100, 192)
+        assert!(!converted.contains("a second"), "{converted}");
+        // 44.1 kHz in a 48 kHz graph: the rate of the loss, stated.
+        let inexact = GraphRate::plan(44_100, 240, 48_000)
+            .words(44_100, 240, send)
             .unwrap();
-        assert!(inexact.contains("now and then"), "{inexact}");
+        assert!(
+            inexact.contains("about 0.79 packets a second are sent silent"),
+            "{inexact}"
+        );
+        let recorded = GraphRate::plan(44_100, 240, 48_000)
+            .words(44_100, 240, Way::Record)
+            .unwrap();
+        assert!(
+            recorded.contains("counted on the status line"),
+            "{recorded}"
+        );
+        assert!(!recorded.contains("now and then"), "{recorded}");
+        // Exact ratios say nothing of it.
+        let exact = GraphRate::plan(96_000, 480, 48_000)
+            .words(96_000, 480, Way::Record)
+            .unwrap();
+        assert!(!exact.contains("status line"), "{exact}");
         assert_eq!(GraphRate::Native.short(), "native rate");
         assert_eq!(
             GraphRate::plan(96_000, 480, 48_000).short(),
@@ -1000,22 +1198,105 @@ mod tests {
     #[test]
     #[ignore = "needs a running PipeWire, and makes a sound card in it for a second"]
     fn a_card_at_96_khz_learns_the_graphs_rate() {
-        let (_, cycle) = cycle_for(96_000, 96, 5);
-        let card = start("Paradiso rate check", 2, 96_000, 96, cycle).unwrap();
-        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while card.graph() == GraphRate::Unknown {
-            assert!(
-                std::time::Instant::now() < give_up,
-                "the graph's rate never came"
-            );
-            card.start_cycle();
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        let (packets, cycle) = cycle_for(96_000, 96, 5);
+        let mut card = start("Paradiso rate check", 2, 96_000, 96, cycle).unwrap();
+        let (graph, missed, skipped) = run_card(&mut card, 96, packets, cycle, 96_000);
         eprintln!(
-            "{:?}: {:?}",
-            card.graph(),
-            card.graph().words(96_000, cycle)
+            "{graph:?}, over the last second {missed} packets missed and {skipped} passed over: \
+             {:?}",
+            graph.words(96_000, cycle, Way::Send { packet: 96 })
         );
+        assert_ne!(graph, GraphRate::Unknown, "the graph's rate never came");
+    }
+
+    /// A card at 44.1 kHz, a rate this machine's graph is not allowed:
+    /// converted, with the cycle forced to the nearest in the graph's
+    /// frames. Not on the network: no packet is sent.
+    #[cfg(all(target_os = "linux", feature = "pipewire"))]
+    #[test]
+    #[ignore = "needs a running PipeWire, and makes a sound card in it for a few seconds"]
+    fn a_card_at_44_1_khz_in_another_graph_loses_what_its_plan_says() {
+        let (packets, cycle) = cycle_for(44_100, 48, 5);
+        let mut card = start("Paradiso rate check 44.1", 2, 44_100, 48, cycle).unwrap();
+        let (graph, missed, skipped) = run_card(&mut card, 48, packets, cycle, 44_100);
+        let planned = graph.drift(44_100, cycle) / 48.0;
+        eprintln!(
+            "{graph:?}: planned {planned:+.2} packets a second; over the last second {missed} \
+             missed and {skipped} passed over: {:?}",
+            graph.words(44_100, cycle, Way::Send { packet: 48 })
+        );
+        assert_ne!(graph, GraphRate::Unknown, "the graph's rate never came");
+    }
+
+    /// A recording card at 44.1 kHz: what PipeWire asks of it beyond and
+    /// short of each cycle, counted.
+    #[cfg(all(target_os = "linux", feature = "pipewire"))]
+    #[test]
+    #[ignore = "needs a running PipeWire, and makes a sound card in it for a few seconds"]
+    fn a_recording_card_at_44_1_khz_counts_what_pipewire_asks_beyond_a_cycle() {
+        let (_, cycle) = cycle_for(44_100, 48, 5);
+        let mut source = start_source("Paradiso rate check in", 2, 44_100, cycle).unwrap();
+        let block = vec![0.0f32; cycle as usize * 2];
+        let period = std::time::Duration::from_secs_f64(cycle as f64 / 44_100.0);
+        let began = std::time::Instant::now();
+        let mut next = began;
+        let mut at_one = (0, 0);
+        while began.elapsed() < std::time::Duration::from_secs(3) {
+            source.put(&block);
+            source.start_cycle();
+            if at_one == (0, 0) && began.elapsed() >= std::time::Duration::from_secs(2) {
+                at_one = source.asked();
+            }
+            next += period;
+            std::thread::sleep(next.saturating_duration_since(std::time::Instant::now()));
+        }
+        let graph = source.graph();
+        let (beyond, short) = source.asked();
+        eprintln!(
+            "{graph:?}: planned {:+.1} frames a second; asked {beyond} beyond and {short} short \
+             in all, {} and {} in the last second: {:?}",
+            graph.drift(44_100, cycle),
+            beyond - at_one.0,
+            short - at_one.1,
+            graph.words(44_100, cycle, Way::Record)
+        );
+        assert_ne!(graph, GraphRate::Unknown, "the graph's rate never came");
+    }
+
+    /// Runs a sending card's cycles at its own pace for three seconds,
+    /// taking its packets as a sender would; gives the graph's rate as
+    /// then known and the packets missed and passed over in the last
+    /// second.
+    #[cfg(all(target_os = "linux", feature = "pipewire"))]
+    fn run_card(
+        card: &mut Card,
+        packet: u32,
+        packets: u32,
+        cycle: u32,
+        rate: u32,
+    ) -> (GraphRate, u64, u64) {
+        let mut out = vec![0.0f32; packet as usize * 2];
+        let period = std::time::Duration::from_secs_f64(cycle as f64 / rate as f64);
+        let began = std::time::Instant::now();
+        let mut next = began;
+        let mut at_two = None;
+        while began.elapsed() < std::time::Duration::from_secs(3) {
+            card.start_cycle();
+            for _ in 0..packets {
+                card.feed.take(&mut out);
+            }
+            if at_two.is_none() && began.elapsed() >= std::time::Duration::from_secs(2) {
+                at_two = Some((card.feed.missed(), card.feed.skipped()));
+            }
+            next += period;
+            std::thread::sleep(next.saturating_duration_since(std::time::Instant::now()));
+        }
+        let (missed, skipped) = at_two.unwrap_or_default();
+        (
+            card.graph(),
+            card.feed.missed() - missed,
+            card.feed.skipped() - skipped,
+        )
     }
 
     /// Writes one cycle for a recording card: frames numbered from

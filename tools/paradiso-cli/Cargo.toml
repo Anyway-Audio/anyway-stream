@@ -39,4 +39,6 @@ pipewire = ["dep:pipewire"]
 paradiso-card = { path = "../../macos-driver/card", version = "=0.1.0-alpha.5" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-pipewire = { version = "0.10", optional = true }
+# v0_3_49: a buffer's `requested` (what the converter asks of a recording
+# card). The card needs PipeWire 0.3.49 or later (2022) for it.
+pipewire = { version = "0.10", optional = true, features = ["v0_3_49"] }
