@@ -39,7 +39,7 @@ pub const STREAM_STOPPED: u32 = 1;
 pub const STREAM_RUNNING: u32 = 2;
 pub const STATUS_STARTED: u32 = 0x1;
 
-pub const CARD_INFO_BYTES: usize = 120;
+pub const CARD_INFO_BYTES: usize = 136;
 pub const ATTACH_IN_BYTES: usize = 8;
 
 /// PARADISO_CARD_INFO.
@@ -67,6 +67,8 @@ pub struct CardInfo {
     pub input_missing: u64,
     pub attaches: u64,
     pub card_frame: u64,
+    pub max_dpc_qpc: u64,
+    pub skipped_frames: u64,
 }
 
 /// PARADISO_ATTACH_IN.
@@ -174,6 +176,8 @@ mod tests {
             "input_missing",
             "attaches",
             "card_frame",
+            "max_dpc_qpc",
+            "skipped_frames",
         ];
         assert_eq!(fields.len(), rust.len());
         let mut size = 0;

@@ -204,8 +204,9 @@ mod wasapi {
     const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
     /// Shared-mode buffer: one second, so a slow poll never loses data.
     const BUFFER_100NS: i64 = 10_000_000;
-    /// Exclusive-mode buffer: 200 ms.
-    const EXCLUSIVE_BUFFER_100NS: i64 = 2_000_000;
+    /// Exclusive-mode buffer: 100 ms, within the driver's 200 ms packet
+    /// cap (the driver allocates twice a timer-driven packet).
+    const EXCLUSIVE_BUFFER_100NS: i64 = 1_000_000;
     /// `--exclusive`: the channel count, or 0 for shared mode.
     pub static EXCLUSIVE: AtomicUsize = AtomicUsize::new(0);
     /// AUDCLNT_BUFFERFLAGS_SILENT.

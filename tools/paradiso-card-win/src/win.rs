@@ -17,13 +17,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, GENERIC_READ,
+    GENERIC_WRITE, HANDLE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::Memory::{
-    VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+    VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+    PAGE_PROTECTION_FLAGS, PAGE_READONLY, PAGE_READWRITE,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
@@ -79,11 +81,16 @@ pub struct Card(Owned);
 
 impl Card {
     pub fn open() -> Result<Card, String> {
+        Card::open_with(GENERIC_READ.0 | GENERIC_WRITE.0)
+    }
+
+    /// Opens with the given access (the fuzz also opens read-only).
+    pub fn open_with(access: u32) -> Result<Card, String> {
         // SAFETY: constant name; no security attributes or template.
         let h = unsafe {
             CreateFileW(
                 w!(r"\\.\ParadisoCard"),
-                GENERIC_READ.0 | GENERIC_WRITE.0,
+                access,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 None,
                 OPEN_EXISTING,
@@ -207,6 +214,26 @@ impl Pages {
         Ok(Pages { ptr: ptr.cast() })
     }
 
+    /// Address space reserved but not committed: no page behind it.
+    fn reserved(bytes: usize) -> Result<Pages, String> {
+        // SAFETY: a fresh reservation.
+        let ptr = unsafe { VirtualAlloc(None, bytes, MEM_RESERVE, PAGE_READWRITE) };
+        if ptr.is_null() {
+            return Err(format!("VirtualAlloc (reserve) of {bytes} bytes failed"));
+        }
+        Ok(Pages { ptr: ptr.cast() })
+    }
+
+    /// Committed pages made read-only.
+    fn read_only(bytes: usize) -> Result<Pages, String> {
+        let p = Pages::new(bytes)?;
+        let mut old = PAGE_PROTECTION_FLAGS(0);
+        // SAFETY: the pages just allocated.
+        unsafe { VirtualProtect(p.ptr.cast(), bytes, PAGE_READONLY, &mut old) }
+            .map_err(|e| format!("VirtualProtect: {e}"))?;
+        Ok(p)
+    }
+
     /// Releases the pages now (also while the driver still holds them).
     fn free(&mut self) {
         if !self.ptr.is_null() {
@@ -307,22 +334,23 @@ impl Attachment {
             info,
             done: None,
         };
-        // ERROR_IO_PENDING does not by itself mean the driver kept the
-        // request: the framework can return it for a request it has not
-        // presented to the driver yet, which the driver may then refuse
-        // (gate 2 saw this when attaching during a device restart). The
-        // driver initialises the region before it keeps the request, so
-        // wait for the mark, or for the request to end, which is a refusal.
+        // ioctl.h's success rule. ERROR_IO_PENDING alone does not mean the
+        // driver kept the request: the framework can return it for a
+        // request the driver has not run yet, which it may then refuse.
+        // The driver stores the region's mark only once it has kept the
+        // request, so wait for the mark, or for the request to end (a
+        // refusal); then confirm with QUERY that this is the attach the
+        // card names.
         let waited = Instant::now();
         loop {
-            // SAFETY: as above.
-            match unsafe { Region::open_with_clock(attachment.pages.ptr, HOST_CLOCK_QPC) } {
-                Ok(_) => return Ok(attachment),
-                Err(OpenError::NotACard) => {}
-                Err(e) => return Err(AttachError::Other(format!("the attached region: {e:?}"))),
-            }
             if let Some(code) = attachment.ended() {
                 return Err(AttachError::Refused(code));
+            }
+            // SAFETY: as above.
+            match unsafe { Region::open_with_clock(attachment.pages.ptr, HOST_CLOCK_QPC) } {
+                Ok(_) => break,
+                Err(OpenError::NotACard) => {}
+                Err(e) => return Err(AttachError::Other(format!("the attached region: {e:?}"))),
             }
             if waited.elapsed() > Duration::from_secs(1) {
                 return Err(AttachError::Other(
@@ -331,6 +359,21 @@ impl Attachment {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+        let now = attachment.card.query().map_err(AttachError::Other)?;
+        if let Some(code) = attachment.ended() {
+            return Err(AttachError::Refused(code));
+        }
+        if now.instance != attachment.region.instance() || now.owner_pid != std::process::id() {
+            return Err(AttachError::Other(format!(
+                "QUERY names another attach (instance {:#x}, pid {}; ours {:#x}, pid {})",
+                now.instance,
+                now.owner_pid,
+                attachment.region.instance(),
+                std::process::id()
+            )));
+        }
+        attachment.info = now;
+        Ok(attachment)
     }
 
     /// The ATTACH's Win32 status if it has completed (the attachment ended).
@@ -411,9 +454,14 @@ pub fn status() -> Result<i32, String> {
     println!("card frame          {}", i.card_frame);
     println!("ticks / late        {} / {}", i.ticks, i.late_ticks);
     println!(
-        "longest tick        {:.1} us",
+        "longest tick        {:.1} us (copy thread)",
         i.max_tick_qpc as f64 * 1e6 / freq
     );
+    println!(
+        "longest timer DPC   {:.1} us",
+        i.max_dpc_qpc as f64 * 1e6 / freq
+    );
+    println!("skipped frames      {}", i.skipped_frames);
     println!("input missing       {}", i.input_missing);
     println!("attaches            {}", i.attaches);
     Ok(0)
@@ -809,7 +857,7 @@ fn ioctl_fuzzer(seed: u64, stop: &AtomicBool) -> Tally {
             continue;
         };
         let wait = Some(Duration::from_millis(20));
-        match rng.below(8) {
+        match rng.below(12) {
             0 => {
                 // QUERY: right only with no input and exactly the struct.
                 let in_len = if rng.below(2) == 0 {
@@ -876,6 +924,9 @@ fn ioctl_fuzzer(seed: u64, stop: &AtomicBool) -> Tally {
                 } else {
                     0
                 };
+                // The mark word starts at 0: a refused ATTACH must leave it so.
+                // SAFETY: big's first page is ours and writable.
+                unsafe { (big.ptr.add(offset + offsets::MARK) as *mut u64).write_unaligned(0) };
                 let input = AttachIn { abi: abi_v, flags };
                 let mut inbuf = [0u8; 16];
                 // SAFETY: plain bytes.
@@ -915,6 +966,14 @@ fn ioctl_fuzzer(seed: u64, stop: &AtomicBool) -> Tally {
                 // cancelled after the wait: 995) or found it taken (170).
                 if right && !matches!(s, ERROR_BUSY | ERROR_OPERATION_ABORTED | ERROR_NOT_READY) {
                     tally.wrong.push(format!("well-formed ATTACH: {s}"));
+                }
+                // SAFETY: as above.
+                let mark =
+                    unsafe { (big.ptr.add(offset + offsets::MARK) as *const u64).read_unaligned() };
+                if s != ERROR_OPERATION_ABORTED && s != ERROR_SUCCESS && mark != 0 {
+                    tally
+                        .wrong
+                        .push(format!("refused ATTACH ({s}) left a region mark"));
                 }
                 if !right && s == ERROR_SUCCESS {
                     tally.wrong.push(format!("malformed ATTACH in {in_len} abi {abi_v} flags {flags} out {out_len} off {offset}: success"));
@@ -973,6 +1032,208 @@ fn ioctl_fuzzer(seed: u64, stop: &AtomicBool) -> Tally {
                 if s == ERROR_SUCCESS {
                     tally.wrong.push(format!("random code {code:#x}: success"));
                 }
+            }
+            8 => {
+                // Buffers the I/O manager must refuse to lock for writing:
+                // read-only pages, and reserved address space. Never kept.
+                let (case, pages) = if rng.below(2) == 0 {
+                    ("ATTACH read-only buffer", Pages::read_only(REGION_BYTES))
+                } else {
+                    ("ATTACH uncommitted buffer", Pages::reserved(REGION_BYTES))
+                };
+                let Ok(pages) = pages else {
+                    continue;
+                };
+                let input = AttachIn {
+                    abi: abi::ABI,
+                    flags: 0,
+                };
+                // SAFETY: the pages live until after the call returns.
+                let (s, _) = unsafe {
+                    c.ioctl_raw(
+                        abi::IOCTL_ATTACH,
+                        (&input as *const AttachIn).cast(),
+                        abi::ATTACH_IN_BYTES as u32,
+                        pages.ptr,
+                        REGION_BYTES as u32,
+                        wait,
+                    )
+                };
+                tally.add(case, s);
+                if s == ERROR_SUCCESS || s == ERROR_OPERATION_ABORTED {
+                    tally.wrong.push(format!("{case}: {s}"));
+                }
+            }
+            9 => {
+                // A handle opened read-only: ATTACH and DETACH need write
+                // access too (their codes say FILE_READ_ACCESS |
+                // FILE_WRITE_ACCESS), so the I/O manager refuses them.
+                let Ok(ro) = Card::open_with(GENERIC_READ.0) else {
+                    continue;
+                };
+                let input = AttachIn {
+                    abi: abi::ABI,
+                    flags: 0,
+                };
+                let (code, len, out, out_len, case) = if rng.below(2) == 0 {
+                    (
+                        abi::IOCTL_ATTACH,
+                        abi::ATTACH_IN_BYTES as u32,
+                        big.ptr,
+                        REGION_BYTES as u32,
+                        "ATTACH on a read-only handle",
+                    )
+                } else {
+                    (
+                        abi::IOCTL_DETACH,
+                        0,
+                        std::ptr::null_mut(),
+                        0,
+                        "DETACH on a read-only handle",
+                    )
+                };
+                // SAFETY: as above.
+                let (s, _) = unsafe {
+                    ro.ioctl_raw(
+                        code,
+                        (&input as *const AttachIn).cast(),
+                        len,
+                        out,
+                        out_len,
+                        wait,
+                    )
+                };
+                tally.add(case, s);
+                if s != ERROR_ACCESS_DENIED.0 {
+                    tally.wrong.push(format!("{case}: {s}"));
+                }
+            }
+            10 => {
+                // The same buffer in two ATTACHes: the second, on another
+                // handle, is refused and leaves the first's region whole.
+                let Ok(c1) = Card::open() else {
+                    continue;
+                };
+                if let Ok(mut a) = Attachment::attach(c1) {
+                    let input = AttachIn {
+                        abi: abi::ABI,
+                        flags: 0,
+                    };
+                    let s = match Card::open() {
+                        // SAFETY: a's pages stay mapped until a is dropped.
+                        Ok(c2) => unsafe {
+                            c2.ioctl_raw(
+                                abi::IOCTL_ATTACH,
+                                (&input as *const AttachIn).cast(),
+                                abi::ATTACH_IN_BYTES as u32,
+                                a.pages.ptr,
+                                REGION_BYTES as u32,
+                                wait,
+                            )
+                            .0
+                        },
+                        Err(_) => continue,
+                    };
+                    tally.add("ATTACH with an attached buffer", s);
+                    if s != ERROR_BUSY {
+                        tally
+                            .wrong
+                            .push(format!("ATTACH with an attached buffer: {s}"));
+                    }
+                    // SAFETY: as above.
+                    let whole = unsafe { Region::open_with_clock(a.pages.ptr, HOST_CLOCK_QPC) };
+                    if whole.is_err() || a.ended().is_some() {
+                        tally.wrong.push(
+                            "the first attach did not survive a second ATTACH of its buffer".into(),
+                        );
+                    }
+                }
+            }
+            11 => {
+                // ATTACH from a thread that then exits: Windows cancels the
+                // thread's pending I/O, so the ATTACH ends (995) or was
+                // refused at once; it must not stay attached.
+                let Ok(c3) = Card::open() else {
+                    continue;
+                };
+                let Ok(pages) = Pages::new(REGION_BYTES) else {
+                    continue;
+                };
+                // SAFETY: no security attributes, unnamed.
+                let Ok(event) = (unsafe { CreateEventW(None, true, false, None) }) else {
+                    continue;
+                };
+                let event = Owned(event);
+                let ov = Box::new(OVERLAPPED {
+                    hEvent: event.0,
+                    ..Default::default()
+                });
+                let input = AttachIn {
+                    abi: abi::ABI,
+                    flags: 0,
+                };
+                let (h, buf, ovp) = (
+                    c3.handle().0 as usize,
+                    pages.ptr as usize,
+                    &*ov as *const OVERLAPPED as usize,
+                );
+                let sent = std::thread::spawn(move || {
+                    // SAFETY: the handle, pages and OVERLAPPED outlive the
+                    // request: the caller waits for it before dropping them.
+                    let r = unsafe {
+                        DeviceIoControl(
+                            HANDLE(h as *mut c_void),
+                            abi::IOCTL_ATTACH,
+                            Some((&input as *const AttachIn).cast()),
+                            abi::ATTACH_IN_BYTES as u32,
+                            Some(buf as *mut c_void),
+                            REGION_BYTES as u32,
+                            None,
+                            Some(ovp as *mut OVERLAPPED),
+                        )
+                    };
+                    match r {
+                        Ok(()) => ERROR_SUCCESS,
+                        Err(e) => win32(&e),
+                    }
+                })
+                .join()
+                .unwrap_or(0);
+                if sent == ERROR_IO_PENDING.0 {
+                    // SAFETY: the OVERLAPPED of that request.
+                    let done = unsafe { WaitForSingleObject(event.0, 2000) }.0 == 0;
+                    let mut bytes = 0u32;
+                    let s = match unsafe {
+                        GetOverlappedResult(c3.handle(), &*ov, &mut bytes, !done)
+                    } {
+                        Ok(()) => ERROR_SUCCESS,
+                        Err(e) => win32(&e),
+                    };
+                    if !done {
+                        tally
+                            .wrong
+                            .push("ATTACH outlived the thread that sent it".into());
+                        // SAFETY: as above.
+                        let _ = unsafe { CancelIoEx(c3.handle(), Some(&*ov)) };
+                        let _ = unsafe { GetOverlappedResult(c3.handle(), &*ov, &mut bytes, true) };
+                    }
+                    tally.add("ATTACH from an exiting thread", s);
+                    if s == ERROR_SUCCESS {
+                        tally
+                            .wrong
+                            .push("ATTACH from an exiting thread: success".into());
+                    }
+                } else {
+                    tally.add("ATTACH from an exiting thread", sent);
+                    if sent == ERROR_SUCCESS {
+                        tally
+                            .wrong
+                            .push("ATTACH completed at once with success".into());
+                    }
+                }
+                drop(ov);
+                drop(pages);
+                drop(c3);
             }
             _ => {
                 // A second owner while one may be attached: well-formed,
