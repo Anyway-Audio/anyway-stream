@@ -4,39 +4,71 @@
 
 //! The measurement, kept free of Windows APIs so it is tested everywhere.
 //!
+//! The Paradiso card's stage 1 capture carries a 1 kHz sine on the left
+//! channel and a ramp of the card's frame counter on the right: the 24-bit
+//! value `(f mod 48000 - 24000) * 174`, so it rises by exactly
+//! 174 / 2^23 per frame and falls back once a second.
+//!
 //! The capture loop feeds every WASAPI packet in: its device position (frames
 //! from the start of the stream), its QPC time stamp (100 ns units, as
 //! `IAudioCaptureClient::GetBuffer` reports it), its buffer flags and the
 //! samples of the two channels. From those the analyser derives:
 //!
 //! - **Rate against QPC**: the least-squares slope of device position over
-//!   QPC time, in frames per second, and its error from the nominal rate in
-//!   ppm. Paradiso's card clock is QPC at 48 000 frames/s, so this should be
-//!   0 ppm up to time-stamp jitter.
+//!   QPC time, in frames per second, and its error from nominal in ppm.
 //! - **Tone frequency against QPC**: cycles per frame (from interpolated
-//!   rising zero crossings of channel 1) times the measured rate.
-//! - **Discontinuities**, three ways: WASAPI's `DATA_DISCONTINUITY` flag;
-//!   device-position gaps (a packet that does not start where the previous
-//!   one ended); and sample-level breaks of the sine. A pure tone of angular
-//!   frequency w obeys x[n] = 2 cos(w) x[n-1] - x[n-2] exactly, whatever its
-//!   amplitude and phase, so any sample whose residual exceeds a tolerance
-//!   (relative to the tone's peak) marks a break. A run of such samples
-//!   counts as one break.
+//!   rising zero crossings of the left channel) times the measured rate.
+//! - **Discontinuities**: WASAPI's `DATA_DISCONTINUITY` flag; device-position
+//!   gaps between packets; breaks of the sine (a pure tone obeys
+//!   x[n] = 2 cos(w) x[n-1] - x[n-2] whatever its amplitude and phase); and
+//!   breaks of the ramp (every step must be one frame's step, or the once-a-
+//!   period fall). The sine cannot show a splice of whole 48-frame periods;
+//!   the ramp shows any splice of one frame or more shorter than its period.
+//!   A run of bad samples counts as one break.
+//!
+//! Leading zeros (both channels exactly 0) are skipped, up to a limit, before
+//! any check starts: an engine may deliver preroll silence without the
+//! SILENT flag.
 
 /// WASAPI's `AUDCLNT_BUFFERFLAGS_*` bits (`_AUDCLNT_BUFFERFLAGS`).
 pub const FLAG_DATA_DISCONTINUITY: u32 = 0x1;
 pub const FLAG_SILENT: u32 = 0x2;
 pub const FLAG_TIMESTAMP_ERROR: u32 = 0x4;
 
+/// The card's ramp: frames per period and the per-frame step in 24-bit units
+/// (windows-driver/src/paradiso.h, `PARADISO_RAMP_*`).
+pub const RAMP_PERIOD: u32 = 48_000;
+pub const RAMP_STEP_24: u32 = 174;
+/// One least significant bit of a 24-bit sample, as a fraction of full scale.
+pub const LSB_24: f64 = 1.0 / 8_388_608.0;
+
+/// The ramp's step and its nominal peak-to-peak value, in full scale.
+pub fn ramp_step() -> f64 {
+    f64::from(RAMP_STEP_24) * LSB_24
+}
+pub fn ramp_peak_to_peak() -> f64 {
+    f64::from(RAMP_PERIOD - 1) * ramp_step()
+}
+
 /// Settings for one measurement.
 #[derive(Debug, Clone, Copy)]
 pub struct Settings {
     /// The stream's sample rate as WASAPI reports it (frames per second).
     pub rate_hz: f64,
-    /// The tone the capture should carry.
+    /// The tone the left channel should carry.
     pub tone_hz: f64,
     /// A sample breaks the sine when |residual| > tolerance * peak.
     pub tolerance: f64,
+    /// A ramp step is wrong when it is off by more than this (full scale).
+    pub ramp_tolerance: f64,
+    /// At most this many leading all-zero frames are skipped.
+    pub max_leading_silence: u64,
+}
+
+impl Settings {
+    /// 4 LSB of 24 bits: far above 24-bit and float rounding, far below the
+    /// 174-LSB step, so a jump of a single frame is seen.
+    pub const DEFAULT_RAMP_TOLERANCE: f64 = 4.0 * LSB_24;
 }
 
 /// What the analyser found. Every count is over the whole capture.
@@ -44,6 +76,8 @@ pub struct Settings {
 pub struct Report {
     pub packets: u64,
     pub frames: u64,
+    /// Leading all-zero frames skipped before the checks started.
+    pub leading_silence_frames: u64,
     /// Seconds of QPC time between the first and the last packet.
     pub qpc_seconds: f64,
     /// Least-squares frames per QPC second (None with fewer than 2 packets).
@@ -52,7 +86,7 @@ pub struct Report {
     /// Tone frequency in Hz, against QPC (None without two crossings).
     pub tone_hz: Option<f64>,
     pub tone_error_ppm: Option<f64>,
-    /// The tone's peak absolute value on channel 1, as captured.
+    /// The tone's peak absolute value on the left channel.
     pub peak: f64,
     /// `DATA_DISCONTINUITY` on the first packet (reported apart: a capture
     /// that just started has no earlier data to be continuous with).
@@ -65,11 +99,17 @@ pub struct Report {
     pub position_gaps: u64,
     /// Frames missing (or repeated, counted the same) across those gaps.
     pub position_gap_frames: u64,
-    /// Runs of samples that break the sine on channel 1.
-    pub sample_breaks: u64,
-    /// Frames whose channel 2 differs from channel 1 (the card sends the
-    /// same tone on both).
-    pub channel_mismatches: u64,
+    /// Runs of samples that break the sine on the left channel.
+    pub sine_breaks: u64,
+    /// Runs of samples whose ramp step on the right channel is wrong.
+    pub ramp_breaks: u64,
+    /// Ramp falls (one per period when nothing is lost).
+    pub ramp_wraps: u64,
+    /// Frames of the right channel checked.
+    pub ramp_frames: u64,
+    /// Lowest and highest ramp values seen (right channel).
+    pub ramp_min: f64,
+    pub ramp_max: f64,
 }
 
 impl Report {
@@ -80,9 +120,21 @@ impl Report {
         tone_ok
             && self.flagged_discontinuities == 0
             && self.position_gaps == 0
-            && self.sample_breaks == 0
+            && self.sine_breaks == 0
+            && self.ramp_breaks == 0
             && self.silent_packets == 0
             && self.timestamp_errors == 0
+    }
+
+    /// The ramp's peak-to-peak value against nominal, in percent (None
+    /// before a whole period's worth of frames was seen). Off by more than 1 % means the
+    /// signal was scaled: endpoint volume not at 100 %.
+    pub fn ramp_level_error_percent(&self) -> Option<f64> {
+        if self.ramp_frames < u64::from(RAMP_PERIOD) {
+            return None;
+        }
+        let nominal = ramp_peak_to_peak();
+        Some((self.ramp_max - self.ramp_min - nominal) / nominal * 100.0)
     }
 }
 
@@ -90,8 +142,11 @@ impl Report {
 pub struct Analyser {
     settings: Settings,
     coefficient: f64,
+    step: f64,
+    wrap_step: f64,
     report: Report,
     expected_position: Option<u64>,
+    started: bool,
     // Least-squares sums over (t = QPC seconds since the first packet,
     // p = device position since the first packet).
     first: Option<(u64, u64)>,
@@ -101,9 +156,11 @@ pub struct Analyser {
     sum_tt: f64,
     sum_tp: f64,
     last_t: f64,
-    // Sine continuity on channel 1.
+    // The left channel's last two samples, and the right channel's last one.
     previous: [Option<f64>; 2],
-    in_break: bool,
+    previous_ramp: Option<f64>,
+    in_sine_break: bool,
+    in_ramp_break: bool,
     // Interpolated rising zero crossings, in frames from the stream start.
     first_crossing: Option<f64>,
     last_crossing: Option<f64>,
@@ -114,11 +171,19 @@ pub struct Analyser {
 impl Analyser {
     pub fn new(settings: Settings) -> Self {
         let w = 2.0 * std::f64::consts::PI * settings.tone_hz / settings.rate_hz;
+        let step = ramp_step();
         Analyser {
             settings,
             coefficient: 2.0 * w.cos(),
-            report: Report::default(),
+            step,
+            wrap_step: step - f64::from(RAMP_PERIOD) * step,
+            report: Report {
+                ramp_min: f64::INFINITY,
+                ramp_max: f64::NEG_INFINITY,
+                ..Report::default()
+            },
             expected_position: None,
+            started: false,
             first: None,
             n: 0.0,
             sum_t: 0.0,
@@ -127,7 +192,9 @@ impl Analyser {
             sum_tp: 0.0,
             last_t: 0.0,
             previous: [None, None],
-            in_break: false,
+            previous_ramp: None,
+            in_sine_break: false,
+            in_ramp_break: false,
             first_crossing: None,
             last_crossing: None,
             crossings: 0,
@@ -179,32 +246,44 @@ impl Analyser {
             self.last_t = t;
         }
 
-        // A packet flagged silent carries no data to check (WASAPI: treat
-        // the buffer as silence); it is already counted above.
-        let silent = flags & FLAG_SILENT != 0;
+        // A packet flagged silent carries no data to check (it is counted
+        // above); the checks restart after it.
+        if flags & FLAG_SILENT != 0 {
+            self.sample_index += left.len() as u64;
+            self.previous = [None, None];
+            self.previous_ramp = None;
+            return;
+        }
         for (i, &x) in left.iter().enumerate() {
-            if !silent {
-                self.sample(x);
-                if right.get(i).is_some_and(|&y| y != x) {
-                    self.report.channel_mismatches += 1;
+            let y = right.get(i).copied().unwrap_or(0.0);
+            if !self.started {
+                if x == 0.0
+                    && y == 0.0
+                    && self.report.leading_silence_frames < self.settings.max_leading_silence
+                {
+                    self.report.leading_silence_frames += 1;
+                    self.sample_index += 1;
+                    continue;
                 }
+                self.started = true;
             }
+            self.sine_sample(x);
+            self.ramp_sample(y);
             self.sample_index += 1;
         }
     }
 
-    fn sample(&mut self, x: f64) {
-        let peak = &mut self.report.peak;
-        if x.abs() > *peak {
-            *peak = x.abs();
+    fn sine_sample(&mut self, x: f64) {
+        if x.abs() > self.report.peak {
+            self.report.peak = x.abs();
         }
         if let [Some(x1), Some(x2)] = self.previous {
             let residual = x - (self.coefficient * x1 - x2);
             let broken = residual.abs() > self.settings.tolerance * self.report.peak.max(1e-6);
-            if broken && !self.in_break {
-                self.report.sample_breaks += 1;
+            if broken && !self.in_sine_break {
+                self.report.sine_breaks += 1;
             }
-            self.in_break = broken;
+            self.in_sine_break = broken;
         }
         if let Some(x1) = self.previous[0] {
             if x1 < 0.0 && x >= 0.0 {
@@ -218,8 +297,35 @@ impl Analyser {
         self.previous = [Some(x), self.previous[0]];
     }
 
+    fn ramp_sample(&mut self, y: f64) {
+        self.report.ramp_frames += 1;
+        self.report.ramp_min = self.report.ramp_min.min(y);
+        self.report.ramp_max = self.report.ramp_max.max(y);
+        if let Some(y1) = self.previous_ramp {
+            let d = y - y1;
+            let tolerance = self.settings.ramp_tolerance;
+            let broken = if (d - self.step).abs() <= tolerance {
+                false
+            } else if (d - self.wrap_step).abs() <= tolerance {
+                self.report.ramp_wraps += 1;
+                false
+            } else {
+                true
+            };
+            if broken && !self.in_ramp_break {
+                self.report.ramp_breaks += 1;
+            }
+            self.in_ramp_break = broken;
+        }
+        self.previous_ramp = Some(y);
+    }
+
     pub fn finish(mut self) -> Report {
         let r = &mut self.report;
+        if !r.ramp_min.is_finite() {
+            r.ramp_min = 0.0;
+            r.ramp_max = 0.0;
+        }
         r.qpc_seconds = self.last_t;
         let denominator = self.n * self.sum_tt - self.sum_t * self.sum_t;
         if self.n >= 2.0 && denominator > 0.0 {
@@ -252,40 +358,52 @@ mod tests {
             rate_hz: RATE,
             tone_hz: 1000.0,
             tolerance: 1e-3,
+            ramp_tolerance: Settings::DEFAULT_RAMP_TOLERANCE,
+            max_leading_silence: 24_000,
         }
     }
 
-    /// Frames `start..start+len` of a tone, amplitude 0.5.
-    fn tone(start: u64, len: usize, hz: f64) -> Vec<f64> {
-        (0..len)
-            .map(|i| {
-                0.5 * (2.0 * std::f64::consts::PI * hz * (start + i as u64) as f64 / RATE).sin()
-            })
-            .collect()
+    /// The card's left channel at card frame `f`, amplitude 0.5.
+    fn sine(f: u64, hz: f64) -> f64 {
+        0.5 * (2.0 * std::f64::consts::PI * hz * f as f64 / RATE).sin()
+    }
+
+    /// The card's right channel at card frame `f`, as a float stream
+    /// (exactly what the driver writes in float, or 24-in-32 scaled).
+    fn ramp(f: u64) -> f64 {
+        let index = (f % u64::from(RAMP_PERIOD)) as i64 - i64::from(RAMP_PERIOD / 2);
+        (index * i64::from(RAMP_STEP_24)) as f64 * LSB_24
+    }
+
+    /// Card frames for the given positions, as two channels.
+    fn frames(card_frames: impl Iterator<Item = u64>, hz: f64) -> (Vec<f64>, Vec<f64>) {
+        card_frames.map(|f| (sine(f, hz), ramp(f))).unzip()
     }
 
     /// Feeds `seconds` of 10 ms packets, the QPC stamp derived from `rate`.
     fn run(analyser: &mut Analyser, seconds: u64, rate: f64, hz: f64) {
-        let packet = 480usize;
+        let packet = 480u64;
         let mut position = 0u64;
         while position < seconds * RATE as u64 {
-            let samples = tone(position, packet, hz);
+            let (l, r) = frames(position..position + packet, hz);
             let qpc = (position as f64 / rate * 1e7).round() as u64 + 1_000_000;
-            analyser.packet(position, qpc, 0, &samples, &samples);
-            position += packet as u64;
+            analyser.packet(position, qpc, 0, &l, &r);
+            position += packet;
         }
     }
 
     #[test]
-    fn clean_tone_passes() {
+    fn clean_signal_passes() {
         let mut a = Analyser::new(settings());
         run(&mut a, 10, RATE, 1000.0);
         let r = a.finish();
-        assert_eq!(r.sample_breaks, 0);
+        assert_eq!(r.sine_breaks, 0, "{r:?}");
+        assert_eq!(r.ramp_breaks, 0, "{r:?}");
+        assert_eq!(r.ramp_wraps, 9, "{r:?}");
         assert_eq!(r.position_gaps, 0);
         assert!(r.rate_error_ppm.unwrap().abs() < 1.0, "{r:?}");
         assert!(r.tone_error_ppm.unwrap().abs() < 1.0, "{r:?}");
-        assert!((r.peak - 0.5).abs() < 1e-3);
+        assert!(r.ramp_level_error_percent().unwrap().abs() < 0.01, "{r:?}");
         assert!(r.passes(1000.0, 100.0));
     }
 
@@ -300,67 +418,125 @@ mod tests {
         assert!(!r.passes(1000.0, 100.0));
     }
 
-    #[test]
-    fn dropped_packet_is_a_gap_and_a_break() {
+    /// Packets of 480 frames whose content skips `skip` card frames after
+    /// packet 50 (negative = repeat), with WASAPI positions continuous: the
+    /// engine read the wrong data on time, so only the samples show it.
+    fn spliced(skip: i64) -> Report {
         let mut a = Analyser::new(settings());
-        let packet = 480usize;
+        for k in 0..300u64 {
+            let position = k * 480;
+            let card = if k > 50 {
+                (position as i64 + skip) as u64
+            } else {
+                position
+            };
+            let (l, r) = frames(card..card + 480, 1000.0);
+            a.packet(position, position * 10_000 / 48, 0, &l, &r);
+        }
+        a.finish()
+    }
+
+    #[test]
+    fn dropped_tick_of_48_frames_breaks_the_ramp_only() {
+        let r = spliced(48);
+        assert_eq!(
+            r.sine_breaks, 0,
+            "a whole tone period is invisible to the sine"
+        );
+        assert_eq!(r.ramp_breaks, 1, "{r:?}");
+        assert_eq!(r.position_gaps, 0);
+        assert!(!r.passes(1000.0, 100.0));
+    }
+
+    #[test]
+    fn repeated_packet_of_480_frames_breaks_the_ramp_only() {
+        let r = spliced(-480);
+        assert_eq!(r.sine_breaks, 0);
+        assert_eq!(r.ramp_breaks, 1, "{r:?}");
+        assert!(!r.passes(1000.0, 100.0));
+    }
+
+    #[test]
+    fn single_frame_skip_is_seen() {
+        let r = spliced(1);
+        assert_eq!(r.ramp_breaks, 1, "{r:?}");
+        assert_eq!(r.sine_breaks, 1, "{r:?}");
+    }
+
+    #[test]
+    fn position_gap_is_counted() {
+        let mut a = Analyser::new(settings());
         for k in 0..100u64 {
             if k == 50 {
-                continue; // 10 ms of audio lost
+                continue;
             }
-            let position = k * packet as u64;
-            let samples = tone(position, packet, 1000.0);
-            // A lost packet whose device position is still reported right:
-            // the gap shows in the position, and the sine breaks unless the
-            // loss is a whole number of periods (480 frames is 10 periods,
-            // so shift the next one by a few frames to make it visible).
-            let shifted = if k > 50 {
-                tone(position + 7, packet, 1000.0)
-            } else {
-                samples
-            };
-            a.packet(position, position * 10_000 / 48, 0, &shifted, &shifted);
+            let position = k * 480;
+            let (l, r) = frames(position..position + 480, 1000.0);
+            a.packet(position, position * 10_000 / 48, 0, &l, &r);
         }
         let r = a.finish();
         assert_eq!(r.position_gaps, 1);
         assert_eq!(r.position_gap_frames, 480);
-        assert_eq!(r.sample_breaks, 1);
-        assert!(!r.passes(1000.0, 100.0));
+        assert_eq!(r.ramp_breaks, 1);
+    }
+
+    #[test]
+    fn leading_zeros_are_skipped() {
+        let mut a = Analyser::new(settings());
+        let zeros = vec![0.0; 480];
+        a.packet(0, 0, 0, &zeros, &zeros);
+        // The card's signal starts at some card frame, mid-period.
+        for k in 1..100u64 {
+            let position = k * 480;
+            let card = 12_345 + position;
+            let (l, r) = frames(card..card + 480, 1000.0);
+            a.packet(position, position * 10_000 / 48, 0, &l, &r);
+        }
+        let r = a.finish();
+        assert_eq!(r.leading_silence_frames, 480);
+        assert_eq!(r.sine_breaks, 0, "{r:?}");
+        assert_eq!(r.ramp_breaks, 0, "{r:?}");
+    }
+
+    #[test]
+    fn quantised_24_bit_and_float32_streams_do_not_break() {
+        // The engine's float32 carries 24-bit values exactly; check a
+        // float32 round trip of both channels as well.
+        let mut a = Analyser::new(settings());
+        let (l, r): (Vec<f64>, Vec<f64>) = frames(0..96_000, 1000.0);
+        let l: Vec<f64> = l.into_iter().map(|x| f64::from(x as f32)).collect();
+        let r: Vec<f64> = r.into_iter().map(|x| f64::from(x as f32)).collect();
+        a.packet(0, 0, 0, &l, &r);
+        let r = a.finish();
+        assert_eq!(r.sine_breaks, 0);
+        assert_eq!(r.ramp_breaks, 0);
+        assert_eq!(r.ramp_wraps, 1);
+    }
+
+    #[test]
+    fn low_volume_shows_in_the_ramp_level() {
+        let mut a = Analyser::new(settings());
+        let (l, r) = frames(0..96_000, 1000.0);
+        let r: Vec<f64> = r.into_iter().map(|x| x * 0.9).collect();
+        a.packet(0, 0, 0, &l, &r);
+        let report = a.finish();
+        assert!(report.ramp_breaks > 0);
+        assert!((report.ramp_level_error_percent().unwrap() + 10.0).abs() < 0.1);
     }
 
     #[test]
     fn flags_are_counted() {
         let mut a = Analyser::new(settings());
-        let s = tone(0, 480, 1000.0);
-        a.packet(0, 0, FLAG_DATA_DISCONTINUITY, &s, &s);
-        let s = tone(480, 480, 1000.0);
-        a.packet(480, 100_000, 0, &s, &s);
-        let s = tone(960, 480, 1000.0);
-        a.packet(960, 200_000, FLAG_DATA_DISCONTINUITY, &s, &s);
+        for (k, flags) in [FLAG_DATA_DISCONTINUITY, 0, FLAG_DATA_DISCONTINUITY]
+            .into_iter()
+            .enumerate()
+        {
+            let position = k as u64 * 480;
+            let (l, r) = frames(position..position + 480, 1000.0);
+            a.packet(position, position * 10_000 / 48, flags, &l, &r);
+        }
         let r = a.finish();
         assert!(r.first_packet_discontinuity);
         assert_eq!(r.flagged_discontinuities, 1);
-    }
-
-    #[test]
-    fn channel_mismatch_is_counted() {
-        let mut a = Analyser::new(settings());
-        let l = tone(0, 480, 1000.0);
-        let mut rr = l.clone();
-        rr[10] = 0.0;
-        a.packet(0, 0, 0, &l, &rr);
-        assert_eq!(a.finish().channel_mismatches, 1);
-    }
-
-    #[test]
-    fn quantised_pcm16_tone_does_not_break() {
-        // 16-bit rounding is far inside the 1e-3 tolerance.
-        let mut a = Analyser::new(settings());
-        let s: Vec<f64> = tone(0, 48_000, 1000.0)
-            .into_iter()
-            .map(|x| (x * 32768.0).round() / 32768.0)
-            .collect();
-        a.packet(0, 0, 0, &s, &s);
-        assert_eq!(a.finish().sample_breaks, 0);
     }
 }

@@ -4,8 +4,9 @@
 
 //! `paradiso-wincapture`: the stage 1 capture gate for the Paradiso Windows
 //! sound card. Opens the Paradiso capture endpoint in WASAPI shared mode,
-//! reads it for the given time, and reports the 1 kHz tone's frequency and
-//! the stream's rate, both against QPC, and every discontinuity (see
+//! reads it for the given time, and reports the 1 kHz tone's frequency (left
+//! channel) and the stream's rate, both against QPC, and every discontinuity,
+//! including any splice of the frame ramp on the right channel (see
 //! `analysis.rs` for the method). Exit status 0 = pass, 1 = fail, 2 = could
 //! not measure.
 
@@ -34,6 +35,13 @@ struct Args {
     /// A sample breaks the sine when its residual exceeds this fraction of the peak.
     #[arg(long, default_value_t = 1e-3)]
     tolerance: f64,
+    /// A ramp step (right channel) is wrong when off by more than this
+    /// (full scale; default 4 LSB of 24 bits).
+    #[arg(long, default_value_t = analysis::Settings::DEFAULT_RAMP_TOLERANCE)]
+    ramp_tolerance: f64,
+    /// Skip at most this many milliseconds of leading all-zero frames.
+    #[arg(long, default_value_t = 500)]
+    max_leading_silence_ms: u64,
     /// List the active capture endpoints and exit.
     #[arg(long)]
     list: bool,
@@ -95,8 +103,30 @@ fn print_report(report: &analysis::Report, args: &Args, rate_hz: f64) -> i32 {
         "position gaps         {} ({} frames)",
         report.position_gaps, report.position_gap_frames
     );
-    println!("sample breaks         {}", report.sample_breaks);
-    println!("L/R mismatched frames {}", report.channel_mismatches);
+    println!(
+        "leading silence       {} frames skipped before the checks",
+        report.leading_silence_frames
+    );
+    println!("sine breaks (left)    {}", report.sine_breaks);
+    println!("ramp breaks (right)   {}", report.ramp_breaks);
+    println!(
+        "ramp wraps            {} ({} frames checked)",
+        report.ramp_wraps, report.ramp_frames
+    );
+    match report.ramp_level_error_percent() {
+        Some(e) => {
+            println!(
+                "ramp peak-to-peak     {:.6} ({e:+.3} % against nominal)",
+                report.ramp_max - report.ramp_min
+            );
+            if e.abs() > 1.0 {
+                println!(
+                    "WARNING               the ramp level is off by more than 1 %: set the capture endpoint's volume to 100 %"
+                );
+            }
+        }
+        None => println!("ramp peak-to-peak     n/a (less than one ramp period captured)"),
+    }
     let pass = report.passes(args.tone_hz, args.max_ppm);
     println!(
         "RESULT                {}",
@@ -114,7 +144,7 @@ mod wasapi {
     use super::analysis::{Analyser, Settings};
     use super::{print_report, Args};
     use std::time::{Duration, Instant};
-    use windows::core::{Interface, GUID};
+    use windows::core::GUID;
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::Media::Audio::{
         eCapture, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator,
@@ -250,8 +280,8 @@ mod wasapi {
                 "mix format            {:?}, {} Hz, {} channels",
                 format.sample, format.rate, format.channels
             );
-            if format.channels < 1 {
-                return Err("mix format has no channels".into());
+            if format.channels < 2 {
+                return Err("the mix format has one channel; the card sends two".into());
             }
             let capture: IAudioCaptureClient = client.GetService().map_err(e("GetService"))?;
 
@@ -259,6 +289,8 @@ mod wasapi {
                 rate_hz: f64::from(format.rate),
                 tone_hz: args.tone_hz,
                 tolerance: args.tolerance,
+                ramp_tolerance: args.ramp_tolerance,
+                max_leading_silence: args.max_leading_silence_ms * u64::from(format.rate) / 1000,
             });
             let mut left = Vec::new();
             let mut right = Vec::new();
@@ -296,7 +328,7 @@ mod wasapi {
                         for f in 0..n {
                             let at = f * format.block_align;
                             left.push(sample_at(bytes, at, format.sample));
-                            let r = if format.channels > 1 { at + width } else { at };
+                            let r = at + width;
                             right.push(sample_at(bytes, r, format.sample));
                         }
                     }
@@ -305,8 +337,6 @@ mod wasapi {
                 }
             }
             client.Stop().map_err(e("Stop"))?;
-            // Keep the interface alive until the stream is stopped.
-            let _ = capture.cast::<IAudioCaptureClient>();
 
             let report = analyser.finish();
             Ok(print_report(&report, args, f64::from(format.rate)))

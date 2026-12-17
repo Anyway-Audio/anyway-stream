@@ -10,8 +10,9 @@
 // reads QPC, converts it to a card frame, and moves the stream position to
 // "card frame now minus the frame the run started at". Frames come from the
 // clock, not from counting ticks, so a late tick adds latency, never rate
-// error (design §2). Capture fills the frames it moved over with the 1 kHz
-// tone, chosen by card frame; render reads nothing (the audio is discarded).
+// error (design §2). Capture fills the frames it moved over, chosen by card
+// frame: the 1 kHz tone on the left, the frame ramp on the right; render
+// reads nothing (the audio is discarded).
 // Each packet boundary crossed is reported with AcxRtStreamNotifyPacketComplete,
 // stamped with the QPC of the boundary itself (the clock inverted), not the
 // QPC of the tick.
@@ -163,7 +164,36 @@ ParadisoEvtCircuitCreateStream(_In_ WDFDEVICE Device,
     return STATUS_SUCCESS;
 }
 
-// Writes the tone for stream positions [From, To) into the packet buffer.
+// The right channel's ramp value for ramp index 0..PARADISO_RAMP_PERIOD-1, as
+// a signed 24-bit sample: (index - period/2) * step. It rises by exactly
+// PARADISO_RAMP_STEP_24 per card frame and falls back once a period.
+static LONG
+ParadisoRamp24(_In_ ULONG RampIndex)
+{
+    return ((LONG)RampIndex - (LONG)(PARADISO_RAMP_PERIOD / 2u)) * (LONG)PARADISO_RAMP_STEP_24;
+}
+
+// The IEEE 754 single-precision bit pattern of Value / 2^23, for |Value| <
+// 2^24, with integer operations only (the driver does no floating point).
+// Such values are exact in a float's 24-bit significand.
+static ULONG
+ParadisoFloatBitsOf24(_In_ LONG Value)
+{
+    ULONG sign = Value < 0 ? 0x80000000u : 0u;
+    ULONG magnitude = (ULONG)(Value < 0 ? -Value : Value);
+    LONG top = 23; // bit index of the leading one
+
+    if (magnitude == 0) {
+        return 0;
+    }
+    while ((magnitude & (1u << top)) == 0) {
+        top--;
+    }
+    // value = 1.f * 2^(top - 23); exponent field = 127 + top - 23.
+    return sign | ((ULONG)(127 + top - 23) << 23) | ((magnitude << (23 - top)) & 0x007FFFFFu);
+}
+
+// Writes the capture signal for stream positions [From, To) into the packet buffer.
 // Called with the lock held, at DISPATCH_LEVEL. Integer stores only.
 static VOID
 ParadisoFillCapture(_In_ PPARADISO_STREAM_CONTEXT Context,
@@ -179,20 +209,25 @@ ParadisoFillCapture(_In_ PPARADISO_STREAM_CONTEXT Context,
         ULONG phase = (ULONG)(((cardFrame % (LONGLONG)PARADISO_TONE_PERIOD) +
                                (LONGLONG)PARADISO_TONE_PERIOD) %
                               (LONGLONG)PARADISO_TONE_PERIOD);
-        ULONG channel;
+        ULONG rampIndex = (ULONG)(((cardFrame % (LONGLONG)PARADISO_RAMP_PERIOD) +
+                                   (LONGLONG)PARADISO_RAMP_PERIOD) %
+                                  (LONGLONG)PARADISO_RAMP_PERIOD);
+        LONG ramp24 = ParadisoRamp24(rampIndex);
 
-        for (channel = 0; channel < PARADISO_CHANNELS; channel++) {
-            switch (Context->Format) {
-            case ParadisoFormatFloat32:
-                ((ULONG *)frame)[channel] = ParadisoToneFloatBits[phase];
-                break;
-            case ParadisoFormatPcm24In32:
-                ((LONG *)frame)[channel] = ParadisoTonePcm24In32[phase];
-                break;
-            default:
-                ((SHORT *)frame)[channel] = ParadisoTonePcm16[phase];
-                break;
-            }
+        // Left: the 1 kHz tone. Right: the frame ramp.
+        switch (Context->Format) {
+        case ParadisoFormatFloat32:
+            ((ULONG *)frame)[0] = ParadisoToneFloatBits[phase];
+            ((ULONG *)frame)[1] = ParadisoFloatBitsOf24(ramp24);
+            break;
+        case ParadisoFormatPcm24In32:
+            ((LONG *)frame)[0] = ParadisoTonePcm24In32[phase];
+            ((LONG *)frame)[1] = ramp24 * 256; // 24 valid bits in the top three bytes
+            break;
+        default:
+            ((SHORT *)frame)[0] = ParadisoTonePcm16[phase];
+            ((SHORT *)frame)[1] = (SHORT)(ramp24 / 256); // 16-bit: coarser than one step
+            break;
         }
     }
 }
@@ -256,9 +291,8 @@ ParadisoEvtStreamTimer(_In_ WDFTIMER Timer)
     }
 }
 
-// The one place the timer is stopped. Called at PASSIVE_LEVEL from Pause,
-// ReleaseHardware, FreeRtPackets, the stream cleanup and the timer's own
-// cleanup, in whatever order ACX and WDF call them ("This ordering isn't
+// The one place the driver stops the timer. Called at PASSIVE_LEVEL from
+// Pause, ReleaseHardware and FreeRtPackets, in whatever order ACX calls them ("This ordering isn't
 // guaranteed", ACX streaming page). Under TimerMutex only the first caller
 // after a start finds TimerArmed set and stops; the others wait on the mutex
 // until that stop has returned, so when any caller returns no tick is queued
@@ -296,12 +330,15 @@ ParadisoStopTimer(_In_ PPARADISO_STREAM_CONTEXT Context)
     ParadisoUnlockTimer(Context);
 }
 
-// The timer's own cleanup. WDF deletes children before their parent
-// (framework object life cycle: "Object deletion starts from the object
-// farthest from the parent"), so this runs before the stream's cleanup, at
-// PASSIVE_LEVEL (WdfTimerCreate page), while the timer handle is still valid.
-// It stops the timer if it is still armed and forgets the handle, so nothing
-// later can pass a deleted timer to WdfTimerStop.
+// The timer's own cleanup, called at PASSIVE_LEVEL for a WDFTIMER and before
+// its parent stream's cleanup (EVT_WDF_OBJECT_CONTEXT_CLEANUP page: "the
+// framework calls the EvtCleanupCallback routines of child objects before
+// calling those of their parent objects"). The framework has already stopped
+// the timer ("The framework stops the timer and deletes the timer object when
+// the parent is deleted", Using Timers) and "waits until all instances of the
+// timer's EvtTimerFunc event callback function have returned" before this
+// callback (cleanup page). So there is nothing to stop: it only forgets the
+// handle, so no later caller can pass a deleted timer to WdfTimerStop.
 static VOID
 ParadisoEvtTimerCleanup(_In_ WDFOBJECT Object)
 {
@@ -310,7 +347,7 @@ ParadisoEvtTimerCleanup(_In_ WDFOBJECT Object)
         ParadisoGetStreamContext((ACXSTREAM)WdfTimerGetParentObject(timer));
 
     ParadisoLockTimer(context);
-    ParadisoStopTimerLocked(context);
+    context->TimerArmed = FALSE;
     context->Timer = NULL;
     ParadisoUnlockTimer(context);
 }
@@ -527,16 +564,16 @@ ParadisoEvtStreamAllocateRtPackets(_In_ ACXSTREAM Stream,
 // set, so once the mutex is released the timer is stopped, no tick is queued
 // or running, and none can be started on this memory: the free is safe in
 // any order ACX calls FreeRtPackets, ReleaseHardware, Pause and cleanup.
+// Clears the stream's packet fields under the spin lock and frees the memory.
+// A tick that runs after the clear finds Buffer NULL under the same lock and
+// touches nothing. Callable at IRQL <= DISPATCH_LEVEL.
 static VOID
-ParadisoReleasePackets(_In_ PPARADISO_STREAM_CONTEXT Context)
+ParadisoClearAndFreePackets(_In_ PPARADISO_STREAM_CONTEXT Context)
 {
     PACX_RTPACKET packets;
     PMDL mdl;
     PUCHAR buffer;
     KIRQL irql;
-
-    ParadisoLockTimer(Context);
-    ParadisoStopTimerLocked(Context);
 
     KeAcquireSpinLock(&Context->Lock, &irql);
     packets = Context->Packets;
@@ -552,9 +589,20 @@ ParadisoReleasePackets(_In_ PPARADISO_STREAM_CONTEXT Context)
     Context->FirstPacketOffset = 0;
     Context->PacketFrames = 0;
     KeReleaseSpinLock(&Context->Lock, irql);
-    ParadisoUnlockTimer(Context);
 
     ParadisoFreePacketMemory(packets, mdl, buffer);
+}
+
+// FreeRtPackets (PASSIVE_LEVEL): stop the timer and clear the packets under
+// TimerMutex, so the timer is stopped, no tick is running and Run cannot
+// restart it on this memory before it is freed.
+static VOID
+ParadisoReleasePackets(_In_ PPARADISO_STREAM_CONTEXT Context)
+{
+    ParadisoLockTimer(Context);
+    ParadisoStopTimerLocked(Context);
+    ParadisoClearAndFreePackets(Context);
+    ParadisoUnlockTimer(Context);
 }
 
 static VOID
@@ -575,13 +623,18 @@ ParadisoEvtStreamFreeRtPackets(_In_ ACXSTREAM Stream,
 
 // "The driver should clean up system memory resources associated with the
 // ACXSTREAM object in EvtCleanupCallback if the resources aren't already
-// cleaned up" (ACX streaming page, "Stream close process").
+// cleaned up" (ACX streaming page, "Stream close process"). No mutex here:
+// an ACXSTREAM's cleanup is only guaranteed to run at IRQL <= DISPATCH_LEVEL
+// (cleanup page), where waiting on a mutex is not allowed. None is needed:
+// the timer child's cleanup ran first, after the framework had stopped the
+// timer and waited for its callback (see ParadisoEvtTimerCleanup), and the
+// spin lock alone keeps any tick off the memory being freed.
 static VOID
 ParadisoEvtStreamCleanup(_In_ WDFOBJECT Object)
 {
     PPARADISO_STREAM_CONTEXT context = ParadisoGetStreamContext((ACXSTREAM)Object);
 
-    ParadisoReleasePackets(context);
+    ParadisoClearAndFreePackets(context);
 }
 
 static NTSTATUS

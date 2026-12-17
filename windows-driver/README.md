@@ -9,8 +9,9 @@
 
 A kernel-mode ACX 1.1 (KMDF) driver that shows Windows a sound card named
 "Paradiso": one render endpoint and one capture endpoint, 48 kHz, stereo,
-in three sample formats. In this stage the capture endpoint records a 1 kHz
-sine generated from the card's frame count, and whatever is played to the
+in three sample formats. In this stage the capture endpoint records, from
+the card's frame count, a 1 kHz sine on the left channel and a frame ramp on
+the right (PM ruling, 2026-12-16), and whatever is played to the
 render endpoint is discarded. There is no data path to user mode yet; that
 is stage 2 (control device, shared region, the engine). The design is in
 the coordination notes (`windows-card-design.md`, "Stage 1").
@@ -57,8 +58,16 @@ This directory is not a Cargo crate and is not part of the Rust workspace.
   over; render reads nothing. A late tick adds latency, never rate error.
 - **Tone.** 1 kHz at 48 kHz is exactly 48 frames. Frame *f* of the card clock
   carries sample *f* mod 48 of a precomputed table, so the tone's phase
-  follows the card clock exactly. Amplitude −6 dBFS. The driver does no
-  floating-point arithmetic.
+  follows the card clock exactly. Amplitude −6 dBFS. Left channel.
+- **Frame ramp** (right channel). A sawtooth of the card frame counter, one
+  period per 48 000 frames (1 s): the 24-bit value `(f mod 48000 − 24000) ×
+  174`, peak 0.4978 (−6 dBFS, like the tone), rising by exactly 174/2²³ per
+  frame. The tone repeats every 48 frames, which is one timer tick, so a
+  dropped or repeated tick or packet can splice it seamlessly; the ramp
+  shows any splice from one frame up to just under a second. In float the
+  bit pattern is built with integer operations (exact: every value fits a
+  float's 24-bit significand); in PCM16 the ramp is the 24-bit value / 256,
+  coarser than one step. The driver does no floating-point arithmetic.
 - **Packet notifications.** Each packet boundary crossed is reported with
   `AcxRtStreamNotifyPacketComplete`, stamped with the QPC at which the card
   clock reached the boundary (the clock inverted), not the QPC of the tick.
@@ -75,21 +84,22 @@ This directory is not a Cargo crate and is not part of the Rust workspace.
 - **Lifetime.** Circuits are created and added in
   `EvtDevicePrepareHardware`, and removed in `EvtDeviceReleaseHardware`
   (the only callbacks those two calls are allowed in). Each stream's timer
-  is started and stopped only under a per-stream dispatcher mutex
-  (`KMUTEX`, which keeps IRQL at PASSIVE_LEVEL as `WdfTimerStop` with
-  `Wait = TRUE` requires). One stop routine serves Pause, ReleaseHardware,
-  FreeRtPackets, the stream's cleanup and the timer's own cleanup: the first
-  caller after a start stops the timer and waits for any queued tick; the
-  others find it stopped. So stops never run concurrently (`WdfTimerStop`
-  page, Caution), and packet memory is freed only after a stop has returned
-  and while Run can no longer start the timer on it (Run needs the buffer,
-  which is cleared under the same mutex). The timer's own cleanup callback
-  (WDF deletes a child before its parent, "Framework Object Life Cycle")
-  stops it if needed and forgets its handle, so a later call can never pass
-  a deleted timer to `WdfTimerStop`. Packet memory is freed in
-  `EvtAcxStreamFreeRtPackets`, or in the stream's cleanup callback if ACX
-  did not call that; the order of those calls does not matter ("This
-  ordering isn't guaranteed", ACX streaming page).
+  is started and stopped by the driver only under a per-stream dispatcher
+  mutex (`KMUTEX`, which keeps IRQL at PASSIVE_LEVEL as `WdfTimerStop` with
+  `Wait = TRUE` requires), from Run, Pause, ReleaseHardware and
+  FreeRtPackets, all PASSIVE_LEVEL. The first stop after a start stops the
+  timer and waits for any queued tick; later ones find it stopped. So stops
+  never run concurrently (`WdfTimerStop` page, Caution), and FreeRtPackets
+  frees packet memory only after a stop has returned and while Run can no
+  longer start the timer on it (Run needs the buffer, cleared under the same
+  mutex). On deletion WDF itself stops the timer ("Using Timers") and waits
+  for its callback before the timer's cleanup callback, which runs before
+  the stream's (`EVT_WDF_OBJECT_CONTEXT_CLEANUP`); the timer's cleanup only
+  forgets the handle. The stream's cleanup, which WDF may call at up to
+  DISPATCH_LEVEL, takes no mutex: it clears the packet fields under the spin
+  lock and frees the memory. The order of FreeRtPackets, ReleaseHardware,
+  Pause and cleanup does not matter ("This ordering isn't guaranteed", ACX
+  streaming page).
 
 ### HVCI (memory integrity)
 
@@ -321,10 +331,12 @@ is a measured pass/fail written up in a report next to the design note.
       `SecurityServicesRunning` contains 2; step 1).
 - [ ] Loads; both endpoints appear in Sound settings (output and input, "Paradiso").
 - [ ] 10 min of playback to the render endpoint with no Verifier stop.
-- [ ] A 10 min capture from the capture endpoint, measured with
-      `paradiso-wincapture` (below): `RESULT PASS`, that is tone within
-      ±100 ppm (0.01 %) of 1 kHz against QPC, and 0 discontinuities of every
-      kind it counts.
+- [ ] A 10 min capture from the capture endpoint (1 kHz on left; frame ramp
+      on right), measured with `paradiso-wincapture` (below), capture
+      endpoint volume at 100 % and its default format 48000 Hz, 24-bit or
+      float: `RESULT PASS`, that is tone within ±100 ppm (0.01 %) of 1 kHz
+      against QPC, 0 sine breaks, 0 ramp breaks, and 0 discontinuities of
+      every other kind it counts; no ramp-level warning.
 - [ ] Disable/enable the device 20 times with no stream running (no cycle
       may report "restart needed"), then uninstall: no Verifier stop, and no
       leaked pool. Before uninstalling, record `verifier /query` (the
@@ -347,10 +359,19 @@ a set time, and reports:
 - discontinuities: `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY` on any packet
   after the first (the first is shown apart), `SILENT` and
   `TIMESTAMP_ERROR` packets, device-position gaps between packets, and
-  sample-level breaks of the sine (each sample must satisfy x[n] =
+  sample-level breaks of the left sine (each sample must satisfy x[n] =
   2 cos(w) x[n-1] − x[n-2] within 1e-3 of the peak; this holds for any
-  amplitude and phase, so endpoint volume does not matter);
-- frames where the two channels differ, and the peak.
+  amplitude and phase), and breaks of the right ramp (every step must be
+  one frame's step, 174/2²³, or the once-a-second fall, within 4 LSB of
+  24 bits, so a jump of a single frame is seen). The sine alone cannot see
+  a splice of whole 48-frame periods (a tick, or a 480-frame packet); the
+  ramp can;
+- the ramp's peak-to-peak level against nominal, with a warning when it is
+  off by more than 1 % (the shared-mode engine applies the capture
+  endpoint's volume, which must be 100 %);
+- leading all-zero frames it skipped before checking (an engine may deliver
+  preroll silence without the SILENT flag; at most `--max-leading-silence-ms`,
+  default 500 ms), and the tone's peak.
 
 It exits 0 on PASS, 1 on FAIL, 2 if it could not measure. Build it on the
 build machine from the EWDK prompt, with cargo on PATH:
@@ -367,15 +388,19 @@ into the VM and run:
 In shared mode the client gets the engine's mix format; the tool prints it.
 If the endpoint's default format in Sound settings is not 48000 Hz, the
 engine resamples and the result does not measure the card: set it to
-48000 Hz first. Options: `--device <text>`, `--tone-hz`, `--max-ppm`,
-`--tolerance`. **UNVERIFIED** until the driver loads: the WASAPI path has
+48000 Hz, 24-bit (a 16-bit default would make Windows stream PCM16, whose
+ramp is coarser than one step and fails the ramp check; that is a setup
+error, not a card fault). Set the capture endpoint's volume (Sound settings
+> the Paradiso input > Volume) to 100 %. Options: `--device <text>`,
+`--tone-hz`, `--max-ppm`, `--tolerance`, `--ramp-tolerance`,
+`--max-leading-silence-ms`. **UNVERIFIED** until the driver loads: the WASAPI path has
 only been built (and its analysis unit-tested); it has not yet captured
 from a live stream.
 
 Also worth recording at this stage (not gates): which formats Windows picks
 in shared mode for each endpoint, whether event-driven (2 packets) or
 timer-driven (1 packet) streams are created, how Windows names the two
-endpoints, and the capture tone with each of the three formats forced in
+endpoints, and the capture signal with each of the three formats forced in
 exclusive mode.
 
 ## Unverified
@@ -432,15 +457,15 @@ What remains can only be settled by loading the driver, most likely first:
    calls the driver's EvtDeviceReleaseHardware callback function if the
    driver's EvtDevicePrepareHardware callback function has been called, even
    if EvtDevicePrepareHardware returned a failure code".)*
-8. **Stream teardown and the timer.** The teardown no longer depends on the
+8. **Stream teardown and the timer.** The teardown does not depend on the
    order of Pause, ReleaseHardware, FreeRtPackets and cleanup ("How it
-   works", Lifetime). What remains assumed: that WDF calls the timer's
-   cleanup callback, with the timer handle still valid, before the stream's
-   (from "Object deletion starts from the object farthest from the parent"
-   and "the object's handle remains valid until after the reference count
-   becomes zero"), and that `WdfTimerStop` may be called from the timer's
-   own cleanup callback (no page forbids or allows it; it only happens if
-   ACX deletes a stream it never paused).
+   works", Lifetime). It relies on two Learn statements, not yet seen at
+   run time: that WDF stops a timer when deleting it and waits for its
+   EvtTimerFunc before the timer's cleanup ("Using Timers";
+   `EVT_WDF_OBJECT_CONTEXT_CLEANUP`), and that a child's cleanup runs
+   before its parent's (same page; its one exception is for I/O requests
+   completed at DISPATCH_LEVEL, not streams). Even if the stream's cleanup
+   ran first, a late tick would find the buffer cleared under the spin lock.
 9. *(Settled by the first build: every macro and function exists and
    compiles with the types used.)*
 10. **Install tool**: `devcon install` is the primary route; `devgen` +

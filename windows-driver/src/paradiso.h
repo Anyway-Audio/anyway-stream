@@ -5,8 +5,9 @@
 // Paradiso Windows sound card, STAGE 1: builds with the EWDK; not yet loaded.
 //
 // Shared declarations for the ACX (KMDF) driver: one render and one capture
-// endpoint, 48 kHz stereo, three formats. Capture carries a 1 kHz tone made
-// from the card frame count; render is discarded. There is no data path to
+// endpoint, 48 kHz stereo, three formats. Capture carries, from the card
+// frame count, a 1 kHz tone on the left and a frame ramp on the right;
+// render is discarded. There is no data path to
 // user mode in this stage.
 //
 // Written from Microsoft Learn reference pages only (see ../README.md,
@@ -40,6 +41,13 @@
 #define PARADISO_SAMPLE_RATE 48000u
 #define PARADISO_CHANNELS 2u
 #define PARADISO_TONE_PERIOD 48u // frames in one period of 1 kHz at 48 kHz
+// The right channel of the capture: a ramp of the card frame counter, one
+// period per second, so that a dropped, repeated or skipped tick or packet
+// breaks its fixed per-frame step (the 48-frame tone repeats too often to
+// show whole-period splices). Peak 0.4978 (-6 dBFS, like the tone): the
+// 24-bit value runs from -24000 * 174 to 23999 * 174 and steps by 174.
+#define PARADISO_RAMP_PERIOD 48000u
+#define PARADISO_RAMP_STEP_24 174u
 
 // SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT, written out so the driver does
 // not depend on which header defines KSAUDIO_SPEAKER_STEREO.
