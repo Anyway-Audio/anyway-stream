@@ -10,10 +10,11 @@ use std::fmt;
 
 use paradiso_card_bridge::{
     BridgeState, CardClock, ClockPolicy, ClockState, FeedId, FeedState, SendId, SettleWhy, Silence,
-    Stopped, Told, CARD_RATE,
+    Stopped, Told,
 };
 
 use crate::mapping::Range;
+use paradiso::output_guard::{guard_words, GuardCounts};
 use paradiso::proto::sdp::StreamInfo;
 use paradiso::proto::text::shown;
 
@@ -79,8 +80,9 @@ pub fn told_words(told: &Told) -> String {
             as_clock,
             ..
         } => format!(
-            "Receiving {stream} onto inputs {}{}",
+            "Receiving {stream} onto inputs {}{}{}",
             Range::from(*range),
+            crate::encoding_label(stream.encoding),
             if *as_clock {
                 "; the card will follow its own clock once it settles"
             } else {
@@ -131,7 +133,9 @@ pub fn silence_words(silence: &Silence) -> String {
             "the stream has {stream} channel{}, its range {range}; it is not squeezed in or cut",
             if *stream == 1 { "" } else { "s" }
         ),
-        Silence::Rate { rate, .. } => format!("the stream runs at {rate} Hz; the card at {CARD_RATE} Hz"),
+        Silence::Rate { rate, card, .. } => {
+            format!("the stream runs at {rate} Hz; the card at {card} Hz")
+        }
         Silence::OtherDomain { stream, ours, .. } => format!(
             "the stream names PTP domain {stream}; the card follows domain {ours}"
         ),
@@ -278,6 +282,8 @@ pub struct CardLine {
     pub lead_frames: Option<i64>,
     /// Feeds left silent because a read buffer could not hold one frame.
     pub feeds_too_wide: u64,
+    /// What the guard on the card's inputs changed since it started.
+    pub guarded: GuardCounts,
     /// The card changed and is not reachable yet.
     pub waiting_for_card: bool,
     /// Something runs the card's cycles (false only for a card that knows
@@ -364,6 +370,9 @@ pub fn status_line(card: &CardLine, streams: &[StreamLine]) -> String {
             ", {} feed reads too wide to make",
             card.feeds_too_wide
         ));
+    }
+    if let Some(words) = guard_words(card.guarded) {
+        line.push_str(&format!(", {words}"));
     }
     // Only for a card that says so (never the Mac's): its line is as it was.
     if !card.driven {
@@ -558,6 +567,7 @@ impl Streams {
             input_missing: state.input_missing,
             lead_frames: state.lead_frames,
             feeds_too_wide: state.feeds_too_wide,
+            guarded: GuardCounts::new(state.inputs_clamped, state.inputs_non_finite),
             waiting_for_card: state.waiting_for_card,
             driven: state.card_driven,
             unfinished: state.card_unfinished,
@@ -707,6 +717,7 @@ mod tests {
             input_missing: 0,
             lead_frames: None,
             feeds_too_wide: 0,
+            guarded: GuardCounts::default(),
             waiting_for_card: false,
             driven: true,
             unfinished: 0,
@@ -828,6 +839,29 @@ mod tests {
         for (told, want) in cases {
             assert_eq!(told_words(&told), want, "{told:?}");
         }
+        // A stream outside AES67 is labelled, as `discover` labels it.
+        for (encoding, payload_type, label) in [
+            (Encoding::F32, 122, "  [F32 (Paradiso only)]"),
+            (Encoding::L20, 120, "  [L20 (not AES67)]"),
+        ] {
+            let stream = StreamInfo {
+                encoding,
+                payload_type,
+                ..stream.clone()
+            };
+            assert_eq!(
+                told_words(&Told::receiving(
+                    FeedId::for_tests(0),
+                    stream.clone(),
+                    span,
+                    true
+                )),
+                format!(
+                    "Receiving {stream} onto inputs 3-4{label}; the card will follow its own \
+                     clock once it settles"
+                )
+            );
+        }
         // The note at the start is the same words. (Only for a noisy lock:
         // the bridge's `Bridge::noisy_ptp_jitter_ns` judges that, tested
         // in its rules.rs.)
@@ -894,6 +928,7 @@ mod tests {
             input_missing: 12,
             lead_frames: Some(144),
             feeds_too_wide: 0,
+            guarded: GuardCounts::default(),
             waiting_for_card: false,
             driven: true,
             unfinished: 0,
@@ -976,6 +1011,13 @@ mod tests {
         assert!(text.contains("resyncs 3"), "{text}");
         assert!(text.contains("lead n/a"), "{text}");
         assert!(text.contains("2 feed reads too wide"), "{text}");
+        assert!(!text.contains("clamped"), "{text}");
+        line.guarded = GuardCounts::new(480, 2);
+        let text = status_line(&line, &[]);
+        assert!(
+            text.contains(", 480 samples clamped, 2 non-finite"),
+            "{text}"
+        );
         line.waiting_for_card = true;
         let text = status_line(&line, &[]);
         assert!(text.contains("waiting for the card"), "{text}");
@@ -1358,7 +1400,7 @@ mod tests {
     fn every_reason_for_silence_has_words() {
         for silence in [
             Silence::NotFound,
-            Silence::rate(44_100),
+            Silence::rate(44_100, 48_000),
             Silence::other_domain(1, 0),
             Silence::off_clock(Why::NoisyLock { jitter_ns: 2e6 }),
             Silence::MacClock,
@@ -1369,7 +1411,11 @@ mod tests {
         ] {
             assert!(!silence_words(&silence).is_empty());
         }
-        assert!(silence_words(&Silence::rate(44_100)).contains("44100"));
+        let words = silence_words(&Silence::rate(44_100, 96_000));
+        assert!(
+            words.contains("44100") && words.contains("96000"),
+            "{words}"
+        );
         assert!(silence_words(&Silence::Failed("address in use".into())).contains("address in use"));
     }
 }

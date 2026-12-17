@@ -12,12 +12,12 @@ use std::net::Ipv4Addr;
 
 use paradiso::playout::MAX_TOLD_OFFSET_MS;
 use paradiso::proto::sdp::StreamInfo;
-use paradiso::send_session::check_channels;
+use paradiso::send_session::{check_channels, kept_group};
 
 use crate::line::NO_INPUT;
 use crate::main_thread::Told;
 use crate::rt::Capacity;
-use crate::rules::{CardClock, SettleWhy, Silence, Stopped};
+use crate::rules::{CardClock, CardFormat, SettleWhy, Silence, Stopped, CARD_RATE};
 
 /// The card settling longer than this (10 s) is worth saying why
 /// ([`ClockState::Settling`]).
@@ -114,6 +114,26 @@ pub struct BridgeConfig {
     /// Mac's clock times the card (so they stay silent then, with the
     /// reason); always so under [`ClockPolicy::StreamClock`].
     pub stream_timed_receives: bool,
+    /// Let samples beyond full scale through to the card's inputs
+    /// unclamped, for a card that takes floats and has headroom (the Mac's
+    /// does). Off by default: every sample written to the card is clamped
+    /// to -1.0..=1.0. Samples that are not numbers are silenced either
+    /// way ([`BridgeState::inputs_non_finite`]). A card that converts to
+    /// integers must not be given headroom: see
+    /// [`CardIo::write_input`](crate::line::CardIo::write_input).
+    pub card_headroom: bool,
+    /// The rate the card and every stream on it run at, in Hz (default
+    /// [`CARD_RATE`], 48 kHz): asked of the card at start
+    /// ([`CardHost::set_rate`](crate::CardHost::set_rate)), which may
+    /// refuse it. Streams at another rate are not heard
+    /// ([`Silence::Rate`](crate::Silence::Rate)): nothing is converted.
+    /// A send's packet holds at most 1,440 bytes of audio (AES67 clause
+    /// 6.3), so in 1 ms packets of L24 a send carries at most 5 channels
+    /// at 96 kHz and 2 at 192 kHz; a wider one is refused when added.
+    pub rate: u32,
+    /// The sends' packet time, in µs, as AES67 counts it (default 1000):
+    /// one of [`CardFormat::PACKET_TIMES_US`].
+    pub packet_time_us: u32,
 }
 
 impl BridgeConfig {
@@ -134,7 +154,17 @@ impl BridgeConfig {
             hold_delay: false,
             lock_wait_secs: BridgeConfig::LOCK_WAIT_SECS,
             stream_timed_receives: false,
+            card_headroom: false,
+            rate: CARD_RATE,
+            packet_time_us: 1000,
         }
+    }
+
+    /// The card's format this asks for ([`CardFormat::new`] of
+    /// [`BridgeConfig::rate`] and [`BridgeConfig::packet_time_us`]), or
+    /// [`BridgeError::Spec`] saying why there is none.
+    pub fn format(&self) -> Result<CardFormat, BridgeError> {
+        CardFormat::new(self.rate, self.packet_time_us)
     }
 
     /// The wait for a PTP lock [`BridgeConfig::new`] sets: 15 s.
@@ -150,8 +180,10 @@ impl BridgeConfig {
     /// no network, as [`Owned::start`](crate::Owned::start) would refuse
     /// it ([`BridgeError::Spec`]): a capacity past
     /// [`Capacity::MOST_EACH`] (its fields set past it after
-    /// [`Capacity::new`]), or a link offset that is not a number of
-    /// milliseconds from 0 to [`BridgeConfig::MOST_LINK_OFFSET_MS`]. Not
+    /// [`Capacity::new`]), a link offset that is not a number of
+    /// milliseconds from 0 to [`BridgeConfig::MOST_LINK_OFFSET_MS`], or a
+    /// rate or packet time a bridge does not run at
+    /// ([`BridgeConfig::format`]). Not
     /// known here: whether the interface is this machine's (looked for at
     /// start).
     pub fn check(&self) -> Result<(), BridgeError> {
@@ -330,7 +362,9 @@ pub enum FeedState {
         /// Packets that came too late to be played, in all.
         late: u64,
         /// The loudest sample put on the card since the state was last
-        /// taken.
+        /// taken, measured before the guard that clamps what reaches the
+        /// card: above 1.0 when it was clamped
+        /// ([`BridgeState::inputs_clamped`]).
         peak: f32,
         /// The network interface it comes in on is away: the feed is kept
         /// (silent meanwhile), and the stream's group is joined again when
@@ -425,6 +459,14 @@ pub struct BridgeState {
     pub waiting_for_card: bool,
     /// Feed reads too wide for the card's thread to make, since the start.
     pub feeds_too_wide: u64,
+    /// Samples written to the card's inputs that were beyond full scale and
+    /// clamped to it, since the start (none under
+    /// [`BridgeConfig::card_headroom`]): the receives mapped onto one input
+    /// added up past it, say.
+    pub inputs_clamped: u64,
+    /// Samples bound for the card's inputs that were not numbers (NaN, or
+    /// infinite), written as silence, since the start.
+    pub inputs_non_finite: u64,
     /// The system refused the card's thread real-time scheduling: it runs
     /// unraised, and may miss frames when the machine is busy.
     pub realtime_refused: bool,
@@ -450,6 +492,8 @@ impl Default for BridgeState {
             sends: Vec::new(),
             waiting_for_card: false,
             feeds_too_wide: 0,
+            inputs_clamped: 0,
+            inputs_non_finite: 0,
             realtime_refused: false,
             stopped: None,
             ptp_error: None,
@@ -671,7 +715,7 @@ pub(crate) fn feed_map(map: &[Option<u16>], inputs: usize) -> Result<Box<[u16]>,
 /// [`SendSpec::MOST_NAME_BYTES`] or holds a control character (it is a
 /// line of the stream's description), a port of 0, a session id of 0 or
 /// past 32 bits, a destination that is not an IPv4 multicast address, or a
-/// group or port the network keeps for itself ([`kept_group`],
+/// group or port the network keeps for itself ([`paradiso::send_session::kept_group`],
 /// [`kept_port`]).
 /// Its outputs are [`send_outputs`]'s.
 pub(crate) fn check_send(spec: &SendSpec) -> Result<(), BridgeError> {
@@ -725,20 +769,6 @@ pub(crate) fn check_send(spec: &SendSpec) -> Result<(), BridgeError> {
     Ok(())
 }
 
-/// What a multicast group is kept for, if a send may not use it: the
-/// local network's own protocols (224.0.0.0/24, PTP's peer delay group
-/// 224.0.0.107 among them), PTP (224.0.1.129 to 224.0.1.132) and the
-/// announcements (SAP: 239.255.255.255, and 224.2.127.254 of SAPv1).
-fn kept_group(group: Ipv4Addr) -> Option<&'static str> {
-    let [a, b, c, d] = group.octets();
-    match (a, b, c, d) {
-        (224, 0, 0, _) => Some("the local network's own protocols (224.0.0.0/24)"),
-        (224, 0, 1, 129..=132) => Some("PTP"),
-        (239, 255, 255, 255) | (224, 2, 127, 254) => Some("announcements (SAP)"),
-        _ => None,
-    }
-}
-
 /// What a UDP port is kept for, if a send may not use it: PTP's event and
 /// general messages (319, 320) and the announcements (SAP, 9875).
 fn kept_port(port: u16) -> Option<&'static str> {
@@ -756,6 +786,7 @@ fn kept_port(port: u16) -> Option<&'static str> {
 /// where the bridge starts on a real network.)
 pub(crate) fn check_config(config: &BridgeConfig) -> Result<(), BridgeError> {
     config.capacity.checked()?;
+    config.format()?;
     if let Some(ms) = config.link_offset_ms {
         if !(0.0..=BridgeConfig::MOST_LINK_OFFSET_MS).contains(&ms) {
             return Err(BridgeError::Spec(format!(

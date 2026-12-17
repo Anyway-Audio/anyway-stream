@@ -9,7 +9,7 @@
 //! the test, so nothing is heard and no device is needed.
 
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
@@ -140,7 +140,7 @@ impl Sender {
             let socket = net::open_sender(Ipv4Addr::LOCALHOST, 1, 0).unwrap();
             std::thread::spawn(move || {
                 let mut next = media.frame(local_now_ns());
-                let mut packet = [0u8; 12 + 48 * 3];
+                let mut packet = [0u8; 12 + 48 * 4]; // room for any encoding
                 let mut samples = [0f32; 48];
                 while !stop.load(Ordering::Relaxed) {
                     let now = local_now_ns();
@@ -163,7 +163,7 @@ impl Sender {
                         }
                         .write(&mut packet);
                         let encoding = sending.encoding;
-                        let length = 12 + 48 * encoding.bytes_per_sample();
+                        let length = 12 + encoding.payload_bytes(samples.len());
                         pcm::encode_f32(encoding, &samples, &mut packet[12..length]);
                         if now >= sending.unheard_until {
                             let _ = socket.send_to(&packet[..length], to);
@@ -276,15 +276,14 @@ impl Card {
         // The retired-feed queue may go: nothing is removed.
         std::mem::forget(_retired);
         let mixer = Mixer::new(1, RATE, command_rx, retired_tx);
-        let config = FeedConfig {
-            reader: session.reader(),
-            clock: session.clock(),
-            running_late: Arc::new(AtomicU32::new(0)),
-            media: session.media(),
-            link_offset: LinkOffset::fixed(RATE, 40 * 48),
-            stream_channels: 1,
-            map: vec![Some(0)],
-        };
+        let config = FeedConfig::new(
+            session.reader(),
+            session.clock(),
+            session.media(),
+            LinkOffset::fixed(RATE, 40 * 48),
+            1,
+            vec![Some(0)],
+        );
         let mut state = feed_state(config, RATE, 1).unwrap();
         state.anchor_to(session.anchor());
         let stats = state.stats();

@@ -1,0 +1,764 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// Paradiso Windows sound card, STAGE 1: builds with the EWDK; not yet loaded.
+//
+// The RT packet stream of either endpoint (ACX streaming page).
+//
+// One periodic 1 ms high-resolution KMDF timer per running stream. Each tick
+// reads QPC, converts it to a card frame, and moves the stream position to
+// "card frame now minus the frame the run started at". Frames come from the
+// clock, not from counting ticks, so a late tick adds latency, never rate
+// error (design §2). Capture fills the frames it moved over, chosen by card
+// frame: the 1 kHz tone on the left, the frame ramp on the right; render
+// reads nothing (the audio is discarded).
+// Each packet boundary crossed is reported with AcxRtStreamNotifyPacketComplete,
+// stamped with the QPC of the boundary itself (the clock inverted), not the
+// QPC of the tick.
+//
+// Locking: the timer callback runs at DISPATCH_LEVEL; the ACX callbacks run
+// at PASSIVE_LEVEL (their reference pages). Shared fields are guarded by a
+// spin lock; ACX is called back (packet complete) only after it is released.
+
+#include "paradiso.h"
+
+// KSSTREAM_HEADER_OPTIONSF_ENDOFSTREAM, as the EVT_ACX_STREAM_SET_RENDER_PACKET
+// page gives it.
+#define PARADISO_EOS_FLAG 0x200u
+
+// Upper bound on a packet: one second of the largest format. Larger requests
+// are refused rather than allocated.
+#define PARADISO_MAX_PACKET_BYTES (PARADISO_SAMPLE_RATE * PARADISO_CHANNELS * 4u)
+
+static const GUID ParadisoModeRaw = {STATIC_AUDIO_SIGNALPROCESSINGMODE_RAW};
+static const GUID ParadisoModeDefaultStream = {STATIC_AUDIO_SIGNALPROCESSINGMODE_DEFAULT};
+
+static EVT_ACX_STREAM_PREPARE_HARDWARE ParadisoEvtStreamPrepareHardware;
+static EVT_ACX_STREAM_RELEASE_HARDWARE ParadisoEvtStreamReleaseHardware;
+static EVT_ACX_STREAM_RUN ParadisoEvtStreamRun;
+static EVT_ACX_STREAM_PAUSE ParadisoEvtStreamPause;
+static EVT_ACX_STREAM_GET_HW_LATENCY ParadisoEvtStreamGetHwLatency;
+static EVT_ACX_STREAM_ALLOCATE_RTPACKETS ParadisoEvtStreamAllocateRtPackets;
+static EVT_ACX_STREAM_FREE_RTPACKETS ParadisoEvtStreamFreeRtPackets;
+static EVT_ACX_STREAM_SET_RENDER_PACKET ParadisoEvtStreamSetRenderPacket;
+static EVT_ACX_STREAM_GET_CURRENT_PACKET ParadisoEvtStreamGetCurrentPacket;
+static EVT_ACX_STREAM_GET_CAPTURE_PACKET ParadisoEvtStreamGetCapturePacket;
+static EVT_ACX_STREAM_GET_PRESENTATION_POSITION ParadisoEvtStreamGetPresentationPosition;
+static EVT_WDF_TIMER ParadisoEvtStreamTimer;
+static EVT_WDF_OBJECT_CONTEXT_DESTROY ParadisoEvtStreamDestroy;
+static EVT_WDF_OBJECT_CONTEXT_CLEANUP ParadisoEvtTimerCleanup;
+
+static ULONG
+ParadisoBlockAlignOf(_In_ PARADISO_FORMAT Format)
+{
+    return Format == ParadisoFormatPcm16 ? PARADISO_CHANNELS * 2u : PARADISO_CHANNELS * 4u;
+}
+
+NTSTATUS
+ParadisoEvtCircuitCreateStream(_In_ WDFDEVICE Device,
+                               _In_ ACXCIRCUIT Circuit,
+                               _In_ ACXPIN Pin,
+                               _In_ PACXSTREAM_INIT StreamInit,
+                               _In_ ACXDATAFORMAT StreamFormat,
+                               _In_ const GUID *SignalProcessingMode,
+                               _In_ ACXOBJECTBAG VarArguments)
+{
+    NTSTATUS status;
+    PPARADISO_CIRCUIT_CONTEXT circuitContext = ParadisoGetCircuitContext(Circuit);
+    PPARADISO_DEVICE_CONTEXT deviceContext = ParadisoGetDeviceContext(Device);
+    PPARADISO_STREAM_CONTEXT streamContext;
+    ACX_STREAM_CALLBACKS streamCallbacks;
+    ACX_RT_STREAM_CALLBACKS rtCallbacks;
+    WDF_OBJECT_ATTRIBUTES attributes;
+    WDF_TIMER_CONFIG timerConfig;
+    WDFTIMER timer;
+    ACXSTREAM stream;
+    ULONG format;
+
+    UNREFERENCED_PARAMETER(Pin); // one streaming pin per circuit, MaxStreams = 1
+    UNREFERENCED_PARAMETER(VarArguments);
+
+    // RtlEqualMemory, not IsEqualGUID: guiddef.h's IsEqualGUID takes
+    // pointers in C and references in C++, and these files stay valid as both.
+    if (SignalProcessingMode != NULL &&
+        !RtlEqualMemory(SignalProcessingMode, &ParadisoModeRaw, sizeof(GUID)) &&
+        !RtlEqualMemory(SignalProcessingMode, &ParadisoModeDefaultStream, sizeof(GUID))) {
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    // Only the three formats this circuit offered.
+    for (format = 0; format < ParadisoFormatCount; format++) {
+        if (circuitContext->Formats[format] != NULL &&
+            AcxDataFormatIsEqual(StreamFormat, circuitContext->Formats[format])) {
+            break;
+        }
+    }
+    if (format == ParadisoFormatCount) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (AcxDataFormatGetBlockAlign(StreamFormat) != ParadisoBlockAlignOf((PARADISO_FORMAT)format)) {
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    ACX_STREAM_CALLBACKS_INIT(&streamCallbacks);
+    streamCallbacks.EvtAcxStreamPrepareHardware = ParadisoEvtStreamPrepareHardware;
+    streamCallbacks.EvtAcxStreamReleaseHardware = ParadisoEvtStreamReleaseHardware;
+    streamCallbacks.EvtAcxStreamRun = ParadisoEvtStreamRun;
+    streamCallbacks.EvtAcxStreamPause = ParadisoEvtStreamPause;
+    status = AcxStreamInitAssignAcxStreamCallbacks(StreamInit, &streamCallbacks);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    ACX_RT_STREAM_CALLBACKS_INIT(&rtCallbacks);
+    rtCallbacks.EvtAcxStreamGetHwLatency = ParadisoEvtStreamGetHwLatency;
+    rtCallbacks.EvtAcxStreamAllocateRtPackets = ParadisoEvtStreamAllocateRtPackets;
+    rtCallbacks.EvtAcxStreamFreeRtPackets = ParadisoEvtStreamFreeRtPackets;
+    rtCallbacks.EvtAcxStreamGetCurrentPacket = ParadisoEvtStreamGetCurrentPacket;
+    rtCallbacks.EvtAcxStreamGetPresentationPosition = ParadisoEvtStreamGetPresentationPosition;
+    if (circuitContext->IsCapture) {
+        rtCallbacks.EvtAcxStreamGetCapturePacket = ParadisoEvtStreamGetCapturePacket;
+    } else {
+        rtCallbacks.EvtAcxStreamSetRenderPacket = ParadisoEvtStreamSetRenderPacket;
+    }
+    status = AcxStreamInitAssignAcxRtStreamCallbacks(StreamInit, &rtCallbacks);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    // Packet completions are signalled (event-driven streaming).
+    AcxStreamInitSetAcxRtStreamSupportsNotifications(StreamInit);
+
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, PARADISO_STREAM_CONTEXT);
+    attributes.EvtDestroyCallback = ParadisoEvtStreamDestroy;
+    status = AcxRtStreamCreate(Device, Circuit, &attributes, &StreamInit, &stream);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    streamContext = ParadisoGetStreamContext(stream);
+    RtlZeroMemory(streamContext, sizeof(*streamContext));
+    streamContext->IsCapture = circuitContext->IsCapture;
+    streamContext->Format = (PARADISO_FORMAT)format;
+    streamContext->BlockAlign = ParadisoBlockAlignOf((PARADISO_FORMAT)format);
+    streamContext->Clock = deviceContext->Clock;
+    KeInitializeSpinLock(&streamContext->Lock);
+    KeInitializeMutex(&streamContext->TimerMutex, 0);
+
+    // A periodic high-resolution timer: TolerableDelay must be 0, and
+    // WdfTimerStart must be given a negative (relative) due time
+    // (WDF_TIMER_CONFIG page).
+    WDF_TIMER_CONFIG_INIT_PERIODIC(&timerConfig, ParadisoEvtStreamTimer, (LONG)PARADISO_TICK_MS);
+    timerConfig.AutomaticSerialization = FALSE;
+    timerConfig.TolerableDelay = 0;
+    timerConfig.UseHighResolutionTimer = WdfTrue;
+    // The timer carries its stream in its own context (PARADISO_TIMER_CONTEXT):
+    // its cleanup cannot reach the stream through its parent.
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, PARADISO_TIMER_CONTEXT);
+    attributes.ParentObject = stream;
+    attributes.EvtCleanupCallback = ParadisoEvtTimerCleanup;
+    status = WdfTimerCreate(&timerConfig, &attributes, &timer);
+    if (!NT_SUCCESS(status)) {
+        streamContext->Timer = NULL;
+        return status; // ACX deletes the stream it could not finish creating
+    }
+    // Set before anything can start the timer (Run needs streamContext->Timer).
+    ParadisoGetTimerContext(timer)->StreamHandle = stream;
+    ParadisoGetTimerContext(timer)->Stream = streamContext;
+    streamContext->Timer = timer;
+
+    return STATUS_SUCCESS;
+}
+
+// The right channel's ramp value for ramp index 0..PARADISO_RAMP_PERIOD-1, as
+// a signed 24-bit sample: (index - period/2) * step. It rises by exactly
+// PARADISO_RAMP_STEP_24 per card frame and falls back once a period.
+static LONG
+ParadisoRamp24(_In_ ULONG RampIndex)
+{
+    return ((LONG)RampIndex - (LONG)(PARADISO_RAMP_PERIOD / 2u)) * (LONG)PARADISO_RAMP_STEP_24;
+}
+
+// The IEEE 754 single-precision bit pattern of Value / 2^23, for |Value| <
+// 2^24, with integer operations only (the driver does no floating point).
+// Such values are exact in a float's 24-bit significand.
+static ULONG
+ParadisoFloatBitsOf24(_In_ LONG Value)
+{
+    ULONG sign = Value < 0 ? 0x80000000u : 0u;
+    ULONG magnitude = (ULONG)(Value < 0 ? -Value : Value);
+    LONG top = 23; // bit index of the leading one
+
+    if (magnitude == 0) {
+        return 0;
+    }
+    while ((magnitude & (1u << top)) == 0) {
+        top--;
+    }
+    // value = 1.f * 2^(top - 23); exponent field = 127 + top - 23.
+    return sign | ((ULONG)(127 + top - 23) << 23) | ((magnitude << (23 - top)) & 0x007FFFFFu);
+}
+
+// Writes the capture signal for stream positions [From, To) into the packet buffer.
+// Called with the lock held, at DISPATCH_LEVEL. Integer stores only.
+static VOID
+ParadisoFillCapture(_In_ PPARADISO_STREAM_CONTEXT Context,
+                    _In_ ULONGLONG From,
+                    _In_ ULONGLONG To)
+{
+    ULONGLONG position;
+
+    for (position = From; position < To; position++) {
+        ULONGLONG inBuffer = position % (Context->PacketFrames * Context->PacketCount);
+        PUCHAR frame = Context->Buffer + Context->FirstPacketOffset + inBuffer * Context->BlockAlign;
+        LONGLONG cardFrame = Context->StartFrame + (LONGLONG)position;
+        ULONG phase = (ULONG)(((cardFrame % (LONGLONG)PARADISO_TONE_PERIOD) +
+                               (LONGLONG)PARADISO_TONE_PERIOD) %
+                              (LONGLONG)PARADISO_TONE_PERIOD);
+        ULONG rampIndex = (ULONG)(((cardFrame % (LONGLONG)PARADISO_RAMP_PERIOD) +
+                                   (LONGLONG)PARADISO_RAMP_PERIOD) %
+                                  (LONGLONG)PARADISO_RAMP_PERIOD);
+        LONG ramp24 = ParadisoRamp24(rampIndex);
+
+        // Left: the 1 kHz tone. Right: the frame ramp.
+        switch (Context->Format) {
+        case ParadisoFormatFloat32:
+            ((ULONG *)frame)[0] = ParadisoToneFloatBits[phase];
+            ((ULONG *)frame)[1] = ParadisoFloatBitsOf24(ramp24);
+            break;
+        case ParadisoFormatPcm24In32:
+            ((LONG *)frame)[0] = ParadisoTonePcm24In32[phase];
+            ((LONG *)frame)[1] = ramp24 * 256; // 24 valid bits in the top three bytes
+            break;
+        default:
+            ((SHORT *)frame)[0] = ParadisoTonePcm16[phase];
+            ((SHORT *)frame)[1] = (SHORT)(ramp24 / 256); // 16-bit: coarser than one step
+            break;
+        }
+    }
+}
+
+static VOID
+ParadisoEvtStreamTimer(_In_ WDFTIMER Timer)
+{
+    PPARADISO_TIMER_CONTEXT timerContext = ParadisoGetTimerContext(Timer);
+    ACXSTREAM stream = timerContext->StreamHandle;
+    PPARADISO_STREAM_CONTEXT context = timerContext->Stream;
+    ULONGLONG notifyPacket[PARADISO_MAX_NOTIFY_PER_TICK];
+    LONGLONG notifyQpc[PARADISO_MAX_NOTIFY_PER_TICK];
+    ULONG notifyCount = 0;
+    ULONG i;
+    LONGLONG now = KeQueryPerformanceCounter(NULL).QuadPart;
+
+    KeAcquireSpinLockAtDpcLevel(&context->Lock);
+
+    if (context->Running && context->Buffer != NULL && context->PacketFrames != 0) {
+        LONGLONG elapsed = ParadisoClockFrameAt(&context->Clock, now) - context->StartFrame;
+        ULONGLONG target = elapsed > 0 ? (ULONGLONG)elapsed : 0;
+
+        if (target > context->Position) {
+            ULONGLONG bufferFrames = context->PacketFrames * context->PacketCount;
+            ULONGLONG from = context->Position;
+            ULONGLONG packetsNow;
+            ULONGLONG maxNotify = context->PacketCount < PARADISO_MAX_NOTIFY_PER_TICK
+                                      ? context->PacketCount
+                                      : PARADISO_MAX_NOTIFY_PER_TICK;
+
+            // After a very late tick only the newest buffer's worth matters.
+            if (target - from > bufferFrames) {
+                from = target - bufferFrames;
+            }
+            if (context->IsCapture) {
+                ParadisoFillCapture(context, from, target);
+            }
+            context->Position = target;
+
+            packetsNow = target / context->PacketFrames;
+            if (packetsNow - context->PacketsDone > maxNotify) {
+                context->PacketsDone = packetsNow - maxNotify;
+            }
+            while (context->PacketsDone < packetsNow && notifyCount < maxNotify) {
+                LONGLONG packetStart =
+                    context->StartFrame + (LONGLONG)(context->PacketsDone * context->PacketFrames);
+                context->LastPacketStartQpc = ParadisoClockQpcAt(&context->Clock, packetStart);
+                notifyPacket[notifyCount] = context->PacketsDone;
+                notifyQpc[notifyCount] = ParadisoClockQpcAt(
+                    &context->Clock, packetStart + (LONGLONG)context->PacketFrames);
+                notifyCount++;
+                context->PacketsDone++;
+            }
+        }
+    }
+
+    KeReleaseSpinLockFromDpcLevel(&context->Lock);
+
+    // Allowed at DISPATCH_LEVEL (AcxRtStreamNotifyPacketComplete page).
+    for (i = 0; i < notifyCount; i++) {
+        (VOID)AcxRtStreamNotifyPacketComplete(stream, notifyPacket[i], (ULONGLONG)notifyQpc[i]);
+    }
+}
+
+// The one place the driver stops the timer. Called at PASSIVE_LEVEL from
+// Pause, ReleaseHardware and FreeRtPackets, in whatever order ACX calls them ("This ordering isn't
+// guaranteed", ACX streaming page). Under TimerMutex only the first caller
+// after a start finds TimerArmed set and stops; the others wait on the mutex
+// until that stop has returned, so when any caller returns no tick is queued
+// or running (WdfTimerStop, Wait = TRUE: "does not return until all queued
+// calls to the driver's DPCs, including the driver's EvtTimerFunc callback
+// functions, have executed"). A dispatcher mutex leaves IRQL at PASSIVE_LEVEL,
+// which WdfTimerStop with Wait = TRUE requires.
+static VOID
+ParadisoLockTimer(_In_ PPARADISO_STREAM_CONTEXT Context)
+{
+    (VOID)KeWaitForSingleObject(&Context->TimerMutex, Executive, KernelMode, FALSE, NULL);
+}
+
+static VOID
+ParadisoUnlockTimer(_In_ PPARADISO_STREAM_CONTEXT Context)
+{
+    (VOID)KeReleaseMutex(&Context->TimerMutex, FALSE);
+}
+
+// Caller holds TimerMutex.
+static VOID
+ParadisoStopTimerLocked(_In_ PPARADISO_STREAM_CONTEXT Context)
+{
+    if (Context->TimerArmed && Context->Timer != NULL) {
+        (VOID)WdfTimerStop(Context->Timer, TRUE);
+    }
+    Context->TimerArmed = FALSE;
+}
+
+static VOID
+ParadisoStopTimer(_In_ PPARADISO_STREAM_CONTEXT Context)
+{
+    ParadisoLockTimer(Context);
+    ParadisoStopTimerLocked(Context);
+    ParadisoUnlockTimer(Context);
+}
+
+// The timer's own cleanup, called at PASSIVE_LEVEL for a WDFTIMER and before
+// its parent stream's cleanup (EVT_WDF_OBJECT_CONTEXT_CLEANUP page: "the
+// framework calls the EvtCleanupCallback routines of child objects before
+// calling those of their parent objects"). The framework has already stopped
+// the timer ("The framework stops the timer and deletes the timer object when
+// the parent is deleted", Using Timers) and "waits until all instances of the
+// timer's EvtTimerFunc event callback function have returned" before this
+// callback (cleanup page). So there is nothing to stop: it only forgets the
+// handle, so no later caller can pass a deleted timer to WdfTimerStop.
+static VOID
+ParadisoEvtTimerCleanup(_In_ WDFOBJECT Object)
+{
+    // Not WdfTimerGetParentObject: it returns NULL here while the stream is
+    // being deleted (gate 1, bug check 0x10D/4). The stream context is still
+    // valid: a child's cleanup runs before its parent's.
+    PPARADISO_STREAM_CONTEXT context = ParadisoGetTimerContext((WDFTIMER)Object)->Stream;
+
+    ParadisoLockTimer(context);
+    context->TimerArmed = FALSE;
+    context->Timer = NULL;
+    ParadisoUnlockTimer(context);
+}
+
+static NTSTATUS
+ParadisoEvtStreamPrepareHardware(_In_ ACXSTREAM Stream)
+{
+    UNREFERENCED_PARAMETER(Stream);
+    return STATUS_SUCCESS; // nothing to reserve: there is no hardware
+}
+
+static NTSTATUS
+ParadisoEvtStreamReleaseHardware(_In_ ACXSTREAM Stream)
+{
+    PPARADISO_STREAM_CONTEXT context = ParadisoGetStreamContext(Stream);
+    KIRQL irql;
+
+    ParadisoStopTimer(context);
+
+    // The packet number starts again from zero after release hardware
+    // (EVT_ACX_STREAM_GET_CAPTURE_PACKET page).
+    KeAcquireSpinLock(&context->Lock, &irql);
+    context->Running = FALSE;
+    context->Position = 0;
+    context->PacketsDone = 0;
+    context->LastPacketStartQpc = 0;
+    context->EndOfStream = FALSE;
+    KeReleaseSpinLock(&context->Lock, irql);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+ParadisoEvtStreamRun(_In_ ACXSTREAM Stream)
+{
+    PPARADISO_STREAM_CONTEXT context = ParadisoGetStreamContext(Stream);
+    KIRQL irql;
+    LONGLONG now;
+
+    ParadisoLockTimer(context);
+    if (context->Timer == NULL || context->Buffer == NULL) {
+        ParadisoUnlockTimer(context);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    // Position continues from where a pause froze it: the run is re-based on
+    // the card frame now (design §2, "Stream position vs card frame").
+    KeAcquireSpinLock(&context->Lock, &irql);
+    now = KeQueryPerformanceCounter(NULL).QuadPart;
+    context->StartFrame = ParadisoClockFrameAt(&context->Clock, now) - (LONGLONG)context->Position;
+    context->Running = TRUE;
+    KeReleaseSpinLock(&context->Lock, irql);
+
+    // Negative due time = relative; required for a high-resolution timer.
+    // Started under TimerMutex, so no stop can run between the flag and the start.
+    context->TimerArmed = TRUE;
+    (VOID)WdfTimerStart(context->Timer, WDF_REL_TIMEOUT_IN_MS(PARADISO_TICK_MS));
+    ParadisoUnlockTimer(context);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+ParadisoEvtStreamPause(_In_ ACXSTREAM Stream)
+{
+    PPARADISO_STREAM_CONTEXT context = ParadisoGetStreamContext(Stream);
+    KIRQL irql;
+
+    ParadisoStopTimer(context);
+
+    KeAcquireSpinLock(&context->Lock, &irql);
+    context->Running = FALSE;
+    KeReleaseSpinLock(&context->Lock, irql);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+ParadisoEvtStreamGetHwLatency(_In_ ACXSTREAM Stream, _Out_ ULONG *FifoSize, _Out_ ULONG *Delay)
+{
+    UNREFERENCED_PARAMETER(Stream);
+
+    // No FIFO; the delay is one timer tick, the time a frame can wait before
+    // the timer moves the position past it. In 100 ns units.
+    *FifoSize = 0;
+    *Delay = PARADISO_TICK_MS * 10000u;
+    return STATUS_SUCCESS;
+}
+
+// Releases whatever EvtAcxStreamAllocateRtPackets allocated. Safe on a
+// partly built set. The caller has made sure the timer no longer runs.
+static VOID
+ParadisoFreePacketMemory(_In_opt_ PACX_RTPACKET Packets, _In_opt_ PMDL Mdl, _In_opt_ PUCHAR Buffer)
+{
+    if (Mdl != NULL) {
+        IoFreeMdl(Mdl);
+    }
+    if (Buffer != NULL) {
+        ExFreePoolWithTag(Buffer, PARADISO_POOL_TAG);
+    }
+    if (Packets != NULL) {
+        ExFreePoolWithTag(Packets, PARADISO_POOL_TAG);
+    }
+}
+
+// Packet layout. PacketCount = 2 (event driven): one allocation of two
+// whole-page halves; packet 0 ends exactly at the middle page boundary and
+// packet 1 starts there, so the two are contiguous, and the second
+// ACX_RTPACKET carries no memory of its own (WdfMemoryDescriptorTypeInvalid)
+// with its offset just after packet 0 (EVT_ACX_STREAM_ALLOCATE_RTPACKETS
+// page). PacketCount = 1 (timer driven): one page-aligned, page-sized
+// buffer at offset 0, which ACX maps twice back to back (ACX streaming page);
+// the packet is the whole buffer.
+//
+// The memory is POOL_FLAG_NON_PAGED (no-execute) and zeroed by ExAllocatePool2,
+// so the user-mode mapping of whole pages shows no stale kernel data.
+static NTSTATUS
+ParadisoEvtStreamAllocateRtPackets(_In_ ACXSTREAM Stream,
+                                   _In_ ULONG PacketCount,
+                                   _In_ ULONG PacketSize,
+                                   _Out_ PACX_RTPACKET *Packets)
+{
+    PPARADISO_STREAM_CONTEXT context = ParadisoGetStreamContext(Stream);
+    PACX_RTPACKET packets = NULL;
+    PUCHAR buffer = NULL;
+    PMDL mdl = NULL;
+    ULONG halfBytes;
+    ULONG bufferBytes;
+    ULONG packetBytes;
+    ULONG firstOffset;
+    ULONG i;
+    KIRQL irql;
+
+    *Packets = NULL;
+
+    if (context->Packets != NULL) {
+        return STATUS_INVALID_DEVICE_STATE; // already allocated for this stream
+    }
+    if (PacketCount < 1 || PacketCount > 2 || PacketSize == 0 ||
+        PacketSize > PARADISO_MAX_PACKET_BYTES || PacketSize % context->BlockAlign != 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    halfBytes = (ULONG)ROUND_TO_PAGES(PacketSize); // cannot overflow: PacketSize is capped
+    if (PacketCount == 1) {
+        bufferBytes = halfBytes;
+        packetBytes = halfBytes;
+        firstOffset = 0;
+        // Every offered format's frame (4 or 8 bytes) divides a page, so the
+        // rounded-up packet is still a whole number of frames.
+        if (packetBytes % context->BlockAlign != 0) {
+            return STATUS_INVALID_PARAMETER;
+        }
+    } else {
+        bufferBytes = 2 * halfBytes;
+        packetBytes = PacketSize;
+        firstOffset = halfBytes - PacketSize;
+    }
+
+    packets = (PACX_RTPACKET)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                             sizeof(ACX_RTPACKET) * PacketCount,
+                                             PARADISO_POOL_TAG);
+    if (packets == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    // PAGE_SIZE or more from ExAllocatePool2 is page aligned (its page).
+    buffer = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, bufferBytes, PARADISO_POOL_TAG);
+    if (buffer == NULL || BYTE_OFFSET(buffer) != 0) {
+        ParadisoFreePacketMemory(packets, NULL, buffer);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    mdl = IoAllocateMdl(buffer, bufferBytes, FALSE, FALSE, NULL);
+    if (mdl == NULL) {
+        ParadisoFreePacketMemory(packets, NULL, buffer);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    MmBuildMdlForNonPagedPool(mdl);
+
+    for (i = 0; i < PacketCount; i++) {
+        ACX_RTPACKET_INIT(&packets[i]);
+        packets[i].RtPacketSize = packetBytes;
+    }
+    WDF_MEMORY_DESCRIPTOR_INIT_MDL(&packets[0].RtPacketBuffer, mdl, bufferBytes);
+    packets[0].RtPacketOffset = firstOffset;
+    if (PacketCount == 2) {
+        packets[1].RtPacketBuffer.Type = WdfMemoryDescriptorTypeInvalid;
+        packets[1].RtPacketOffset = firstOffset + packetBytes; // == halfBytes
+    }
+
+    // Under the lock, and with the position and packet count restarted: a
+    // re-allocation with a different packet size must not leave PacketsDone
+    // ahead of Position / PacketFrames ("This ordering isn't guaranteed",
+    // ACX streaming page).
+    KeAcquireSpinLock(&context->Lock, &irql);
+    context->Position = 0;
+    context->PacketsDone = 0;
+    context->LastPacketStartQpc = 0;
+    context->Packets = packets;
+    context->Buffer = buffer;
+    context->Mdl = mdl;
+    context->BufferBytes = bufferBytes;
+    context->PacketCount = PacketCount;
+    context->PacketBytes = packetBytes;
+    context->FirstPacketOffset = firstOffset;
+    context->PacketFrames = packetBytes / context->BlockAlign;
+    KeReleaseSpinLock(&context->Lock, irql);
+
+    *Packets = packets;
+    return STATUS_SUCCESS;
+}
+
+// Stops the timer (waiting for any tick to finish), clears the stream's
+// packet fields, then frees the memory. The stop and the clear happen under
+// TimerMutex, and Run starts the timer only under it and only while Buffer is
+// set, so once the mutex is released the timer is stopped, no tick is queued
+// or running, and none can be started on this memory: the free is safe in
+// any order ACX calls FreeRtPackets, ReleaseHardware, Pause and cleanup.
+// Clears the stream's packet fields under the spin lock and frees the memory.
+// A tick that runs after the clear finds Buffer NULL under the same lock and
+// touches nothing. Callable at IRQL <= DISPATCH_LEVEL.
+static VOID
+ParadisoClearAndFreePackets(_In_ PPARADISO_STREAM_CONTEXT Context)
+{
+    PACX_RTPACKET packets;
+    PMDL mdl;
+    PUCHAR buffer;
+    KIRQL irql;
+
+    KeAcquireSpinLock(&Context->Lock, &irql);
+    packets = Context->Packets;
+    mdl = Context->Mdl;
+    buffer = Context->Buffer;
+    Context->Running = FALSE;
+    Context->Packets = NULL;
+    Context->Mdl = NULL;
+    Context->Buffer = NULL;
+    Context->BufferBytes = 0;
+    Context->PacketCount = 0;
+    Context->PacketBytes = 0;
+    Context->FirstPacketOffset = 0;
+    Context->PacketFrames = 0;
+    KeReleaseSpinLock(&Context->Lock, irql);
+
+    ParadisoFreePacketMemory(packets, mdl, buffer);
+}
+
+// FreeRtPackets (PASSIVE_LEVEL): stop the timer and clear the packets under
+// TimerMutex, so the timer is stopped, no tick is running and Run cannot
+// restart it on this memory before it is freed.
+static VOID
+ParadisoReleasePackets(_In_ PPARADISO_STREAM_CONTEXT Context)
+{
+    ParadisoLockTimer(Context);
+    ParadisoStopTimerLocked(Context);
+    ParadisoClearAndFreePackets(Context);
+    ParadisoUnlockTimer(Context);
+}
+
+static VOID
+ParadisoEvtStreamFreeRtPackets(_In_ ACXSTREAM Stream,
+                               _In_ PACX_RTPACKET Packets,
+                               _In_ ULONG PacketCount)
+{
+    PPARADISO_STREAM_CONTEXT context = ParadisoGetStreamContext(Stream);
+
+    UNREFERENCED_PARAMETER(PacketCount);
+
+    // Free only what this stream handed out; anything else is not ours.
+    if (Packets == NULL || Packets != context->Packets) {
+        return;
+    }
+    ParadisoReleasePackets(context);
+}
+
+// The last resort for packet memory ACX did not hand back through
+// EvtAcxStreamFreeRtPackets. This goes against Learn's ACX advice on
+// purpose; do not move it back to the cleanup callback. acx-streaming says
+// "Don't use EvtDestroyCallback, which is called only after all references
+// to the object are released, which is indeterminate" and "The disposal of
+// the stream's resources can be done in the driver's stream context cleanup
+// (not destroy)". Gate 1 did that and got bug check 0x50 in Acx01000
+// (three times, on the NtClose stream-delete path, under Verifier special
+// pool): ACX's own cleanup of the stream runs after the driver's and still
+// read the freed memory. That memory was identified as the ACX_RTPACKET
+// array by its size and page offset only (0x28 bytes; the fault was 0x28
+// before a page end). The normal free is ACX's FreeRtPackets call; a late
+// free here is a delay, not a hazard.
+// EvtDestroyCallback runs only "after the object's reference count has been
+// decremented to zero" (Framework Object Life Cycle), so after every cleanup,
+// and the context is still valid in it. By then the timer child is deleted
+// (its EvtTimerFunc waited for), so no tick can touch the memory. No mutex:
+// the destroy callback may run at up to DISPATCH_LEVEL
+// (EVT_WDF_OBJECT_CONTEXT_DESTROY); the clear and free are spin-lock only.
+static VOID
+ParadisoEvtStreamDestroy(_In_ WDFOBJECT Object)
+{
+    PPARADISO_STREAM_CONTEXT context = ParadisoGetStreamContext((ACXSTREAM)Object);
+
+    ParadisoClearAndFreePackets(context);
+}
+
+static NTSTATUS
+ParadisoEvtStreamSetRenderPacket(_In_ ACXSTREAM Stream,
+                                 _In_ ULONG Packet,
+                                 _In_ ULONG Flags,
+                                 _In_ ULONG EosPacketLength)
+{
+    PPARADISO_STREAM_CONTEXT context = ParadisoGetStreamContext(Stream);
+    NTSTATUS status = STATUS_SUCCESS;
+    KIRQL irql;
+    ULONGLONG current;
+
+    if ((Flags & ~PARADISO_EOS_FLAG) != 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    KeAcquireSpinLock(&context->Lock, &irql);
+    if (context->EndOfStream) {
+        status = STATUS_INVALID_DEVICE_STATE;
+    } else if (context->PacketFrames == 0) {
+        status = STATUS_INVALID_DEVICE_STATE;
+    } else {
+        // The packet being played now (stage 1 reads nothing from it). While
+        // paused, the current packet itself may still be written (preroll).
+        // Bounds as in the EVT_ACX_STREAM_SET_RENDER_PACKET page: at most one
+        // packet ahead of the one playing.
+        current = context->Position / context->PacketFrames;
+        if ((ULONGLONG)Packet < current || (context->Running && (ULONGLONG)Packet == current)) {
+            status = STATUS_DATA_LATE_ERROR;
+        } else if ((ULONGLONG)Packet > current + 1) {
+            status = STATUS_DATA_OVERRUN;
+        } else if ((Flags & PARADISO_EOS_FLAG) != 0) {
+            if (EosPacketLength > context->PacketBytes) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                context->EndOfStream = TRUE;
+            }
+        }
+    }
+    KeReleaseSpinLock(&context->Lock, irql);
+    return status;
+}
+
+static NTSTATUS
+ParadisoEvtStreamGetCurrentPacket(_In_ ACXSTREAM Stream, _Out_ PULONG CurrentPacket)
+{
+    PPARADISO_STREAM_CONTEXT context = ParadisoGetStreamContext(Stream);
+    KIRQL irql;
+
+    KeAcquireSpinLock(&context->Lock, &irql);
+    *CurrentPacket = context->PacketFrames != 0
+                         ? (ULONG)(context->Position / context->PacketFrames)
+                         : 0;
+    KeReleaseSpinLock(&context->Lock, irql);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+ParadisoEvtStreamGetCapturePacket(_In_ ACXSTREAM Stream,
+                                  _Out_ PULONG LastCapturePacket,
+                                  _Out_ PULONGLONG QPCPacketStart,
+                                  _Out_ PBOOLEAN MoreData)
+{
+    PPARADISO_STREAM_CONTEXT context = ParadisoGetStreamContext(Stream);
+    NTSTATUS status = STATUS_SUCCESS;
+    KIRQL irql;
+
+    *LastCapturePacket = 0;
+    *QPCPacketStart = 0;
+    *MoreData = FALSE; // capture runs in real time
+
+    KeAcquireSpinLock(&context->Lock, &irql);
+    if (context->PacketsDone == 0) {
+        status = STATUS_DEVICE_NOT_READY; // no packet completed yet
+    } else {
+        *LastCapturePacket = (ULONG)(context->PacketsDone - 1);
+        *QPCPacketStart = (ULONGLONG)context->LastPacketStartQpc;
+    }
+    KeReleaseSpinLock(&context->Lock, irql);
+    return status;
+}
+
+// The position as of the last tick, stamped with the QPC at which the card
+// clock reached it, so position and time always agree. While paused the
+// position is frozen and the stamp is now.
+static NTSTATUS
+ParadisoEvtStreamGetPresentationPosition(_In_ ACXSTREAM Stream,
+                                         _Out_ PULONGLONG PositionInBlocks,
+                                         _Out_ PULONGLONG QPCPosition)
+{
+    PPARADISO_STREAM_CONTEXT context = ParadisoGetStreamContext(Stream);
+    KIRQL irql;
+    LONGLONG qpc;
+
+    KeAcquireSpinLock(&context->Lock, &irql);
+    *PositionInBlocks = context->Position;
+    if (context->Running) {
+        qpc = ParadisoClockQpcAt(&context->Clock,
+                                 context->StartFrame + (LONGLONG)context->Position);
+    } else {
+        qpc = KeQueryPerformanceCounter(NULL).QuadPart;
+    }
+    KeReleaseSpinLock(&context->Lock, irql);
+    *QPCPosition = (ULONGLONG)qpc;
+    return STATUS_SUCCESS;
+}

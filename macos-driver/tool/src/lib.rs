@@ -11,6 +11,35 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// The card's sample rate.
 const RATE: f64 = 48_000.0;
 
+/// Guards a block on its way back to the card's inputs, in place, as
+/// `paradiso::output_guard` does for a float card (this crate does not
+/// depend on `paradiso`): a sample that is not a number becomes 0.0, one
+/// beyond -1.0..=1.0 is clamped to it, a subnormal becomes 0.0. Gives
+/// (clamped, not numbers). Asks for no memory and takes no lock.
+pub fn guard_block(samples: &mut [f32]) -> (u64, u64) {
+    let (mut clamped, mut non_finite) = (0, 0);
+    for sample in samples {
+        let mut value = *sample;
+        if !value.is_finite() {
+            non_finite += 1;
+            *sample = 0.0;
+            continue;
+        }
+        if value > 1.0 {
+            value = 1.0;
+            clamped += 1;
+        } else if value < -1.0 {
+            value = -1.0;
+            clamped += 1;
+        }
+        if value.abs() < f32::MIN_POSITIVE {
+            value = 0.0;
+        }
+        *sample = value;
+    }
+    (clamped, non_finite)
+}
+
 /// Fills `out` (`frames` interleaved frames of `channels`) with a sine of
 /// `hz` at `level_db` dBFS peak, as it sounds from card frame
 /// `first_frame` on, so consecutive blocks join without a phase jump.
@@ -165,6 +194,24 @@ fn set_policy(flavor: u32, info: *mut c_void, count: u32) -> Result<(), i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_looped_block_is_guarded_to_full_scale() {
+        let mut block = [
+            0.5,
+            1.0,
+            -1.0,
+            1.5,
+            -2.0,
+            f32::MAX,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MIN_POSITIVE / 4.0,
+        ];
+        assert_eq!(guard_block(&mut block), (3, 3));
+        assert_eq!(block, [0.5, 1.0, -1.0, 1.0, -1.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+    }
 
     #[test]
     fn ticks_from_nanoseconds() {

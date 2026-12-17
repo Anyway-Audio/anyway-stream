@@ -111,7 +111,12 @@ Lists the sound card inputs and outputs. No other flag.
 
 Lists the streams announced on the network (SAP and multicast DNS, or DNS
 with `--dns-domain`). Streams it cannot read are listed marked `!` with the
-reason.
+reason; one in an encoding this build does not read says so with the
+name it was given (`left out: encoding "L32" is one this build cannot
+read`). A stream outside AES67 is labelled after where it is from:
+`[F32 (Paradiso only)]` for Paradiso's float, which other makers' gear
+refuses, and `[L20 (not AES67)]`. `receive` and `card` say the same of
+such a stream when they start on it.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -137,15 +142,17 @@ command stops with an error.
 |---|---|---|
 | `--sdp <FILE>` | none | Read the stream's description from an SDP file. |
 | `--rtsp <URL>` | none | Fetch the description from the device, with no searching: `rtsp://DEVICE/by-name/SESSION`. |
-| `--wav <FILE>` | none | Record to this 24-bit WAV file. |
+| `--wav <FILE>` | none | Record to this WAV file: 24-bit PCM, or 32-bit float for an F32 stream. |
+| `--record-format <pcm24\|f32>` | f32 for an F32 stream, else pcm24 | What `--wav` holds. pcm24 is clipped at full scale; f32 keeps every sample as received. Float is format tag 3 for 1 or 2 channels; either format is `WAVE_FORMAT_EXTENSIBLE` above 2. A recording stops, saying so, at the last whole frame within 4 GiB, the most a WAV file holds. Needs `--wav`. |
 | `--seconds <N>` | until Ctrl-C | Stop after this many seconds of real time. |
 | `--link-offset-ms <MS>` | 10; when playing, the sound card's own measured delay plus 10 | Delay from a sample's timestamp to its playout. 0 to 2000. Raised when playing if the card cannot meet it. |
 | `--play` | off | Play the stream on the default sound card output. |
 | `--device <ID\|NAME>` | none | Play on this output: an id, or part of a name that fits one device (see `devices`). Implies playing. |
 | `--stream-clock` | off | Time the stream from its own packets and ignore PTP. For Wi-Fi. The delay is steady but not tied to the network's clock. |
 | `--hold-delay` | off | With `--stream-clock`, follow changes in the network's delay ten times more slowly. |
-| `--card [NAME]` | off; `Paradiso in` if given with no name | Make a PipeWire sound card that programs can record the stream from, clocked by the stream. Linux, in builds with the `pipewire` feature. Conflicts with `--play` and `--device`. |
+| `--card [NAME]` | off; `Paradiso in` if given with no name | Make a PipeWire sound card that programs can record the stream from, clocked by the stream. Linux, in builds with the `pipewire` feature. Conflicts with `--play` and `--device`. The card asks for the stream's rate; when PipeWire's graph runs at another rate PipeWire resamples, and the status line says so. |
 | `--card-cycle-ms <MS>` | 5 | With `--card`, the length of each cycle. 1 to 20. |
+| `--card-headroom` | off | Let samples beyond full scale through to a float sound card (`--play`, `--device`, `--card`) unclamped. Refused for a card of integer samples, which is always clamped to its full scale, and refused without `--play`, `--device` or `--card`. By default every card output is clamped to full scale, and samples that are not numbers are made silence; the status line says `N samples clamped, M non-finite` when either happened. |
 
 ## `paradiso send`
 
@@ -158,17 +165,18 @@ or a sound card input, or what programs play to a PipeWire card.
 | `--dest <ADDR>` | `239.69.x.y`, from this machine's address | Multicast group, or a unicast address (ST 2110-10 clause 6.5). A stream to a unicast address is not announced over SAP: use `--sdp-out` to give the receiver its description. |
 | `--port <N>` | 5004 | UDP port. |
 | `--channels <N>` | 2 | Number of channels: 1 to 8 for the default 48 kHz L24 1 ms packets. More are allowed only in packets shorter than 1 ms (`--packet-time` 125, 250 or 333), up to the payload limit (`crates/paradiso/src/send_session.rs:84-93`). |
-| `--rate <HZ>` | 48000 | One of 44100, 48000, 88200, 96000, 176400, 192000. Rates other than 48000 are tested on loopback only, not against hardware. |
-| `--encoding <L16\|L24>` | L24 | Sample encoding (also `l16`, `l24`). |
+| `--rate <HZ>` | 48000 | One of 44100, 48000, 88200, 96000, 176400, 192000, for a tone, `--input` and `--card` alike. Rates other than 48000 are tested on loopback only, not against hardware. |
+| `--encoding <L16\|L24\|L20\|F32>` | L24 | Sample encoding, in either case. L20 is RFC 3190, not AES67: AES67 and ST 2110-30 receivers may refuse it. F32 is Paradiso's 32-bit float (`x.paradiso-F32`), Paradiso to Paradiso only, not AES67: other makers' gear will refuse it. F32 fits 7 channels at 48 kHz in 1 ms packets. |
+| `--payload-type <PT>` | 97 for L16 and L24, 120 for L20, 122 for F32 | RTP payload type, 96 to 127. A receiver set up by hand rather than from the description matches packets by payload type alone (AES67 8.4): giving an L20 or F32 stream another type, 97 above all, takes away what keeps such a receiver from reading it as L24 or L16. |
 | `--packet-time <US>` | 1000 | Packet time in microseconds: 125, 250, 333, 1000 or 4000. |
 | `--tone <HZ>` | 1000 | Tone frequency. |
 | `--level <DBFS>` | -20 | Tone level in dBFS. |
 | `--free-run` | off | Send without a PTP master, timed by this machine's clock. |
-| `--input` | off | Send the default sound card input instead of a tone. |
+| `--input` | off | Send the default sound card input instead of a tone. Opened at `--rate` when the input offers it, else at its own rate and resampled; it says which at start. Only an ALSA `hw:` input is said to convert nothing; for any other (a PipeWire or PulseAudio plug-in) it says a sound server may convert. Even at the same rate the card's drift is steered out, so the samples are not the card's own bit for bit. |
 | `--input-device <ID\|NAME>` | none | Send this input: an id, or part of a name that fits one device. |
 | `--capture-delay-ms <MS>` | 25 | How long after capture a sample is sent. Must cover the sound card's block size. |
-| `--card [NAME]` | off; `Paradiso` if given with no name | Send what programs play to a PipeWire sound card clocked by the network. Linux, in builds with the `pipewire` feature. |
-| `--card-cycle-ms <MS>` | 5 | With `--card`, the length of each cycle, which is also the delay added. 1 to 20. 1 leaves a program no room to wake late. |
+| `--card [NAME]` | off; `Paradiso` if given with no name | Send what programs play to a PipeWire sound card clocked by the network. Linux, in builds with the `pipewire` feature. The card asks PipeWire's graph for `--rate`; when the graph runs at another rate (it moves only to a rate in `default.clock.allowed-rates`, with nothing else playing) PipeWire resamples, and the status line ends "resampled by PipeWire" rather than "native rate", with what would make it native said once. |
+| `--card-cycle-ms <MS>` | 5 | With `--card`, the length of each cycle, which is also the delay added: the whole number of packets nearest it. 1 to 20. 1 leaves a program no room to wake late. |
 | `--secondary-interface <ADDR>` | none | Send every packet a second time, on a second leg from this interface address (SMPTE ST 2022-7), announced as one duplicated stream. PTP runs on `--interface` only. Tested on loopback, Paradiso to Paradiso only. |
 | `--secondary-dest <GROUP>` | `239.69.x.y` from the second leg's address | The second leg's destination: a multicast group, or a unicast address when `--dest` is one too (one leg multicast and the other unicast is refused). Without `--secondary-interface` the second leg is sent from `--interface` and needs a destination of its own: another port is not enough (ST 2110-10 clause 8.5). |
 | `--secondary-port <N>` | the value of `--port` | The second leg's UDP port. |
@@ -201,6 +209,7 @@ On other systems it stops with an error.
 | `--hold-delay` | off | With `--stream-clock`, follow changes in the network's delay ten times more slowly. |
 | `--link-offset-ms <MS>` | 10, or 250 when timed from the stream's packets | Delay from a received sample's timestamp to the card's input. At least 5: less is raised to 5, and said so. |
 | `--seconds <N>` | until Ctrl-C | Stop after this long. |
+| `--card-headroom` | off | Let samples beyond full scale through to the card's inputs unclamped. By default they are clamped to full scale, samples that are not numbers are made silence, and the status line says `N samples clamped, M non-finite` when either happened. |
 
 ## Exit codes
 
@@ -216,8 +225,8 @@ program with bad arguments:
 Errors that give exit 1 include: no interface with an IPv4 address; a bad
 `--clock-id` or `--dns-server`; `--dns-server` without `--dns-domain`;
 `--no-serve`, `--ptp-minor-version` 1 or `--ptp-profile st2059-2` with `card`; `--grandmaster` or a domain over 127 with `--ptp-profile st2059-2`; `receive` with no
-stream, `--sdp` or `--rtsp`; a description with no L16 or L24 audio stream,
-or a protected one; a name that fits several streams; no PTP master
+stream, `--sdp` or `--rtsp`; a description with no audio stream this build
+can read (L16, L24, L20 or F32), or a protected one; a name that fits several streams; no PTP master
 within 15 s on `send` that cannot serve (`--no-serve`, `st2059-2`, wifi or
 unknown link; see the table); every packet failing to send; a
 receive that ends because its stream stopped ("stopped receiving: ...");

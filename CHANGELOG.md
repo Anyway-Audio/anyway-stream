@@ -7,6 +7,224 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ## Unreleased
 
+Sound cards at the stream's own rate (F-1). Rates other than 48 kHz are
+tested on loopback, and with PipeWire 1.6.12 on one machine, only. The
+`pipewire` build feature now needs PipeWire 0.3.50 or later (its development
+headers); the build says so plainly when pkg-config finds an older one.
+
+Batch 1 of the encodings work (L20 and 32-bit float): see
+`paradiso-proto`'s `pcm` for the wire formats.
+
+**Breaking**, `paradiso-card-bridge` (on the sound cards' alpha track):
+`Silence::Rate` gains `card`, the rate the card runs at, and the
+test-support constructor `Silence::rate` takes it.
+
+### Fixed: safety, what reaches a sound card
+
+- **On a 24-bit integer sound card, any sample outside -1.0 to just under
+  +1.0 wrapped, and its sign could flip.** `paradiso-audio` converted
+  floats to a card's integers with `cpal`'s conversion (`dasp_sample`
+  0.11), which has no range check for 24 bits: the card keeps the low 24
+  bits of the scaled value. A sample at exactly +1.0 became -8388608, a
+  full-scale click of the wrong polarity; 1.5 became -4194304. Below -1.0
+  it mirrored: -1 - 2^-23 became +8388607 (full scale, wrong polarity) and
+  -1.5 became +4194304. Further out the result depended on the value
+  (2.5 played as +4194304; +infinity or anything from 256 up as -1). That
+  is loud, and harmful to speakers. Samples at or past full scale do reach
+  the card: feeds sharing an output add up, and (from reading the code,
+  not measured) the resampler's 64-tap sum can overshoot on a full-scale
+  signal. 16- and 32-bit cards saturated instead (no wrap), but +infinity
+  and -infinity played as full scale there.
+- Now every card output passes through a guard first, on by default:
+  samples that are not numbers (NaN, infinities) become silence and are
+  counted; samples beyond the card's full scale are clamped to it and
+  counted, the largest positive value being the format's own
+  ((2^23 - 1)/2^23 for 24 bits, 32767/32768 for 16, the largest `f32`
+  below 1.0 for 32), so the conversion can no longer overflow; subnormals
+  become zero. The guard takes no lock and asks for no memory in the
+  audio callback. It covers the `cpal` output (`receive --play` and
+  `--device`, `Output`), the PipeWire card programs record from
+  (`receive --card`), the card bridge's writes to the Mac card's inputs
+  (`paradiso card`), and the Mac card bench tool's `paradiso-card loop`,
+  which writes the card's outputs back to its inputs (it prints its
+  counts at exit).
+- A float card is clamped to -1.0..=1.0 by default. `--card-headroom`
+  (`receive` and `card`) lets samples beyond full scale through to a float
+  card; it is refused for an integer card, which is always clamped, and
+  on `receive` without a card to play to (`--play`, `--device` or
+  `--card`).
+- The status line says `N samples clamped, M non-finite` (since the card
+  opened) when either is not nought: on `receive` in the card's part, and
+  on `paradiso card` in the card's part.
+
+### Fixed: the PTP domain a received stream names
+
+- **The library timed a stream naming PTP in another domain by its PTP
+  service all the same.** `ReceiveSession::start` and the constructors
+  like it never compared the domain in the stream's `ts-refclk` with the
+  service's (`PtpService::domain`): a caller that passed a service in
+  domain 0 played a domain-127 stream by domain 0's clock, the wrong one
+  (AES67 clause 8.2). Now such a stream is timed from its own packets,
+  `Why::NoPtpNamed`, as one that names no PTP clock. `paradiso receive`
+  and the card bridge already matched the domain (the command starts PTP
+  in the stream's domain; the bridge silences it, `Silence::OtherDomain`),
+  and are unchanged. Not changed either: a stream naming another
+  grandmaster in the same domain is timed by the one followed (8.2 allows
+  it), and a stream naming only traceable time (`ptp=…:traceable`) is still
+  accepted whatever the grandmaster followed announces; checking that
+  waits for detection of a synchronisation failure, since on its own it
+  would silence streams that play correctly during a GNSS loss.
+
+### Changes
+
+- `paradiso send --input` and `--card` take `--rate` and `--packet-time`
+  as a tone does (the same values and checks; defaults 48 kHz and 1 ms).
+  `send --input` opens the input at the stream's rate when it offers it,
+  else at its own rate and resamples, and says which at start. Even at
+  the same rate the input's drift is steered out, so it is not bit for
+  bit. Only an ALSA `hw:` input is said to convert nothing; for any other
+  (PipeWire's or PulseAudio's plug-in) the line says a sound server may
+  convert. At the defaults, an input whose own rate is 44.1 kHz but that
+  offers 48 kHz is now opened at 48 kHz.
+  `Input::is_hardware`, `Input::listed_its_rates` and `known_hardware`
+  are new in `paradiso-audio`.
+- The PipeWire card (`send --card`, `receive --card`) asks the graph for
+  the stream's rate (`node.rate`). When the graph runs at another rate
+  (PipeWire moves it only to a rate in `default.clock.allowed-rates`,
+  with nothing else playing) PipeWire resamples: the status line ends
+  "resampled by PipeWire" or "native rate", and says once why and what
+  would change it. Its cycle is the whole number of packets nearest
+  `--card-cycle-ms`; in a graph at another rate the cycle forced is the
+  nearest in the graph's frames, and is set again whenever the graph's
+  rate changes. Where the two rates do not divide evenly (44.1 kHz in a
+  48 kHz graph) the words say what is lost and how often: for `send
+  --card` at 44.1 kHz in 1 ms packets and 5 ms cycles, a cycle (5
+  packets) sent silent about every 6.3 s (computed).
+- Fixed, `receive --card`: a card whose rate PipeWire's graph did not run
+  at handed the converter a whole cycle each time, whatever it asked
+  for. With a stream at 44.1 kHz in a 48 kHz graph the converter asks for
+  a little less; PipeWire kept the rest, skipped the card's next callback
+  and played that cycle short. Measured with PipeWire 1.6.12, a program
+  recording the card heard about half of the time as silence: 51.5%, in
+  526 runs of 217 to 231 frames in about 5.1 s, with 0.1.0-beta.2's own
+  command; 54% with the development code before this fix. (Other pairs
+  failed in other ways in 0.1.0-beta.2, which also forced the card's
+  cycle in the graph's frames: a 96 kHz card in a 48 kHz graph ran
+  10 ms graph cycles for each 5 ms of stream, inferred from the code,
+  not measured.) The card now hands on exactly what is asked
+  (`pw_buffer.requested`), from where the last cycle ended, half a cycle
+  behind the newest frame. A mismatch of rates shows as a whole block
+  now and then, never as lone frames: the stream giving more than is
+  taken drops a cycle, and less makes one block of silence. The status
+  line counts both, and frames asked for beyond the card's buffer.
+- `paradiso-card-bridge`: the card and its streams run at one rate,
+  44.1, 48, 88.2, 96, 176.4 or 192 kHz, in 125, 250, 333 µs or 1 ms
+  packets: `BridgeConfig::rate` and `packet_time_us` (defaults 48 kHz,
+  1 ms), `CardFormat`, `Bridge::format`. `CardHost` gains `rate` and
+  `set_rate`, with defaults (48 kHz only) so existing cards build
+  unchanged. The bridge converts no rate: a card that will not run at
+  the rate fails the start (`BridgeError::Card`), and a stream at another
+  rate is not heard (`Silence::Rate`). The Mac card stays at 48 kHz.
+  This is 0.1.0-beta.2's behaviour too (a stream not at 48 kHz was
+  silent); the README of 0.1.0-beta.2 said it was resampled, which was
+  wrong, and is corrected.
+- `paradiso`: `CaptureSource::for_stream` reads a card into a stream at
+  any rate and packet a stream is sent in (`new` stays 48 kHz, 1 ms).
+- `paradiso-audio`: `Input::open_at_rate`, and `choose_input_config` with
+  `Offered`, which picks the input configuration at a rate.
+
+- `paradiso-proto` (behaviour, no signature changed): `Encoding::from_name`
+  now knows `L20` and `x.paradiso-F32`, so `Sdp::streams()` returns L20 and
+  F32 sections that beta.2 left out without a word. A section in an
+  encoding this build does not read is now in `Sdp::left_out()`, with
+  `Limit::Encoding` and its name as written; beta.2 dropped it silently.
+- `paradiso` (behaviour): for the same reason `paradiso::browse` now
+  sends a `StreamEvent::LeftOut` for a stream in an unknown encoding, and
+  reports L20 and F32 streams as found.
+- `paradiso`: frames are sized by `Encoding::payload_bytes` and counted by
+  `Encoding::whole_frames` (the sender, the receiver, `check_format` and
+  the 2022-7 merger), not by `bytes_per_sample()` times channels. Nothing
+  changes for L16 and L24. A receiver now takes L20 (RFC 3190; its last
+  byte may be half used) and Paradiso's 32-bit float, `x.paradiso-F32`,
+  whose descriptions `paradiso-proto` now reads.
+
+- `paradiso`: on two or more legs, another SSRC (or a jump beyond the
+  ring) is followed only after a run of at least 50 packets and 50 ms of
+  media with no leg bringing the stream between them, on any leg; and
+  the stream's SSRC with another timestamp base needs the same run on a
+  leg that never brought the stream or was since said to disagree (1 s
+  held), went away or was joined again. Before, the run went on counting
+  while the other leg delivered, and a timestamp base needed no run, so
+  a 10 ms pause of the leg played was enough to move the stream to a
+  misconfigured or unpaired sender. A new stream that two legs both
+  bring is still taken as soon as no leg delivers the old one. With 1 ms
+  packets, a switch to a sender only one leg brings now takes about
+  100 ms (it was about 60 ms); with 125 us packets, about 56 ms. Two legs
+  each on one of two streams under one SSRC no longer hand the stream
+  back and forth on every packet: a return to the old stream on another
+  leg is not followed back within the down time.
+
+- `paradiso`: `link::interface_present`, on Linux only, takes a loopback
+  address inside the loopback interface's network as present (127.0.0.2
+  and the rest of 127.0.0.0/8), as Linux does when binding or joining on
+  it. macOS answers only for the loopback addresses it lists, and is
+  unchanged.
+- `paradiso`, one-leg receive: unchanged. A stream on two or more legs is
+  held for its interface only when every leg's interface is gone, and
+  fails (`health`) only when every leg fails.
+
+### Added
+
+- `paradiso`: `send_session::check_destination(destination, interface)` and
+  `send_session::kept_group(group)` are public, for a host that checks a
+  destination when it is typed in, before a send is opened (Cielo).
+  `check_destination` is the check `SendSession::open` makes
+  (`SendError::NotMulticast` or `SendError::ControlBlock`);
+  `kept_group` says what a multicast group is kept for (the local
+  network's protocols, PTP, SAP), as the sound card's bridge refused
+  them. Both have examples that are tested. `kept_group` moved from
+  `paradiso-card-bridge`, which now calls it; its behaviour is unchanged.
+  Additions only.
+- **Breaking**, `paradiso` and `paradiso-audio` (not frozen until the 1.0
+  release candidate): an audit of the public API for types that will grow.
+  These are now `#[non_exhaustive]`, so a later release can add a variant or
+  a field without breaking a caller. Outside the crate a `match` on one of
+  the enums needs a `_` arm; the structs can no longer be built with a
+  struct literal (the ones that hosts configure have a `Default`, or, for
+  `ReceiverConfig`, the new `ReceiverConfig::new`; the others are only ever
+  given to a host, which reads their fields as before).
+  - Enums: `browse::Lookup`, `browse::Via`, `browse::SessionKey`,
+    `browse::StreamEvent`, `discovery::Event`, `follower::LockState`,
+    `ordinary_clock::Role`, `ordinary_clock::Sent`, `ravenna::BrowseEvent`,
+    `ravenna::RavennaEvent`, `receive_session::Why`,
+    `receive_session::Timing`, `receive_session::Health`;
+    `paradiso_audio::AddError`, `paradiso_audio::MixerCommand`.
+  - Structs: `discovery::Session`, `follower::Status`, `net::GroupJoin`,
+    `net::Received`, `ordinary_clock::Transmit`, `playout::PlayoutStats`,
+    `ravenna::FoundSession`, `ravenna::RavennaSession`,
+    `receive_session::ReceiveOptions` (change a field of
+    `ReceiveOptions::default()` instead of a struct literal),
+    `receiver::ReceiverConfig`, `receiver::ReceiverStats` and
+    `send_session::Sent`.
+  - Added: `ReceiverConfig::new(payload_type, encoding, channels,
+    sample_rate, capacity_frames)`.
+  - Also non_exhaustive, each with a way to build it: `ptp_service::PtpOptions`
+    (now with `Default`: domain 0, not grandmaster, priority1 255; or
+    `PtpOptions::follow`; then set fields) and `paradiso_audio::FeedConfig`
+    (new `FeedConfig::new(reader, clock, media, link_offset,
+    stream_channels, map)`, with `running_late` a fresh counter to replace
+    if needed). `PtpOptions` is not deprecated: `PtpService::start` and
+    `PtpService::start_with` (with `PtpConfig`) are both ways to start PTP.
+  - Left as they are, on purpose: `clock::ClockModel` and `clock::MediaClock`
+    (complete value types hosts build by literal), `net::ClockReading` (three
+    timestamps taken around one read), `ordinary_clock::Port` (PTP has
+    exactly two UDP ports), `ordinary_clock::Timed` (a pair of when and
+    what, built by tests of other crates), `paradiso_audio::FeedId` (an id
+    newtype) and `playout::OffsetStep` (a two-way decision the one caller
+    must handle each way).
+  - `paradiso-card-bridge` and `paradiso-cli` are changed to match; the
+    bridge says a stream timed in a way it does not know is not heard
+    (`Silence::Failed`).
 - `paradiso`: `PtpService::receive_counts` (a `ReceiveCounts`: datagrams
   received, discarded off-link, arrivals unchecked, discarded after a sleep,
   malformed, for another domain, not for this kind of clock, Announces
@@ -17,6 +235,114 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   last arrival and expected interface index for both sides in the report
   and in the listener's own output. Wire protocol version 5: run the same
   build on both machines.
+- `paradiso`: module `output_guard` (`OutputLimit` with `FLOAT`,
+  `FLOAT_HEADROOM` and `integer(bits)`, `guard`, `GuardCounts`,
+  `GuardCounters`, `guard_words`).
+- `paradiso-audio`: `OutputOptions` (`card_headroom`,
+  `with_card_headroom`), `Output::open_with`, `Output::guarded`,
+  `Player::guarded`, `start_playback_with`, `start_playback_anchored_with`.
+- `paradiso-card-bridge`: `BridgeConfig::card_headroom`,
+  `BridgeState::inputs_clamped` and `BridgeState::inputs_non_finite` (both
+  types are non-exhaustive: not breaking).
+
+- `paradiso-proto` (additions only: nothing existing in it changed):
+  `pcm::Encoding::L20` (RFC 3190) and `Encoding::F32` (Paradiso's 32-bit
+  float, `x.paradiso-F32`, Paradiso to Paradiso only, not AES67), with
+  `pcm::F32_NAME`; `Encoding::bits_per_sample`, `payload_bytes`,
+  `whole_frames`, `is_extension`, `is_aes67` and `default_payload_type`;
+  `pcm::Decoded`, `pcm::Encoded`, `decode_f32_counted` and
+  `encode_f32_counted` (NaN and infinities become +0.0 and subnormals a
+  zero of their sign, counted); `sdp::Limit::Encoding` and
+  `LeftOut::encoding`. `Encoding`, `Limit` and `LeftOut` were
+  `#[non_exhaustive]` at beta.2.
+- `paradiso`: `SendConfig::payload_type: Option<u8>`. `None`, the default,
+  is the encoding's own (`Encoding::default_payload_type`: 97 for L16 and
+  L24, unchanged; 120 for L20; 122 for F32). A value outside 96 to 127 is
+  refused with the new `SendError::PayloadType`. Both types are
+  `#[non_exhaustive]`, so neither addition breaks a caller.
+- `paradiso`: `ReceiveCounts::non_finite` and `ReceiveCounts::subnormal`,
+  for float streams: samples that came as NaN or ±infinity (stored as
+  +0.0) or subnormal (stored as a zero of the same sign). A duplicate's
+  are not counted again. `ReceiveCounts` is `#[non_exhaustive]`; its
+  lock-free publication grows from 18 to 20 words.
+- `paradiso`: `SendCounts` (`packets`, the same number as
+  `SendSession::sent()`; `non_finite` and `subnormal`, float samples
+  written as zero, counted at encoding; `copy_packets`, 0 until a standard
+  copy is sent), read from any thread by `SendCountsReader` (`read`,
+  `try_read`) from `SendSession::counts_reader()`. The send loop publishes
+  them once a packet time with no allocation, lock or wait. Also
+  `SendSession::non_finite()`, `subnormal()` and `counts()`, and
+  `sender::Packetizer::packet_counted`.
+- `paradiso-cli`: `send --encoding` takes L20 and F32 (either case) as
+  well as L16 and L24, and the new `send --payload-type` (96 to 127) sets
+  the payload type, which otherwise follows the encoding. F32 is
+  Paradiso's own (`x.paradiso-F32`), Paradiso to Paradiso only and not
+  AES67; `send` and `receive` say so, and L20's "not AES67", once at the
+  start, and `discover` labels such streams. The send and receive status
+  lines add the float samples made zero once there are any.
+- `paradiso-cli`: `receive --wav` records an F32 stream as 32-bit float
+  (tag 3, or `WAVE_FORMAT_EXTENSIBLE` above 2 channels), every sample as
+  received; the new `--record-format pcm24|f32` picks either. Other
+  streams record 24-bit PCM as before.
+- `paradiso-cli`: `paradiso card` labels an F32 or L20 stream on its
+  "Receiving ... onto inputs" line, as `discover` does.
+
+- `paradiso` (additions; the library is not frozen): receiving one stream
+  sent on two to four legs (SMPTE ST 2022-7), in the library only; the
+  command does not take a second leg for `receive` yet.
+  `ReceiveSession::start_redundant` takes the legs (`receive_session::Leg`,
+  each with its own interface, address, port and sources:
+  `Leg::new`, `Leg::from_sdp`, `Leg::sources`, `Leg::only_from`) and
+  `RedundancyOptions` (`ReceiverClass::A`, the default, or `B`; Class C is
+  refused for now), and plays each packet from whichever leg brings it
+  first. New on `ReceiveSession`: `leg_count`, `leg_counts` and
+  `leg_counts_reader` (`LegCounts`, `LegCountsReader`), `leg_state`
+  (`LegState`), `leg_health`, `protected`, `take_leg_transit`,
+  `leg_foreign_packets` and `leg_source_warning`. New `ReceiveEvent`
+  variants: `ProtectionLost` (with `anchor::ProtectionLoss`),
+  `ProtectionRestored`, `LegSilent`, `LegBack`, `LegTooLate`,
+  `LegsDisagree` (with `anchor::LegDisagreement`; it names the leg that
+  disagrees and the leg played, which is the first stream heard),
+  `LegPayloadDiffers`, `LegInterfaceGone`, `LegInterfaceBack` and
+  `NetworkAllowanceCapped` (the slower leg's measured transit, plus 5 ms,
+  needs more than the class's allowance, which is kept; said once).
+  `RedundancyOptions::network_allowance_ms` and
+  `playout::LinkOffset::redundant` give a player an offset fixed at the
+  start, which late audio does not raise. Each leg's sources are its own
+  media section's (`Leg::from_sdp`, and again when the description is read
+  again, by the section's `a=mid`), so one stream sent twice to one group
+  from two sources (RFC 7104 section 4.1) is two legs. A unicast leg's
+  socket is bound to its own address, so two unicast legs on one port each
+  get their own packets (two unicast legs to one address and port are
+  refused, whatever their sources, as is a leg sent to 0.0.0.0 on
+  another leg's port); where the system says where a packet was sent
+  (Linux, macOS), a leg also leaves out packets sent to another leg's
+  address or group. Tested on loopback only.
+
+Behaviour that changed without a signature change, `paradiso-audio`: a
+card's output is clamped to its full scale, and a float card's to
+-1.0..=1.0 unless headroom is asked for; on a 32-bit integer card +1.0
+now plays as 2147483520 rather than `i32::MAX`. `paradiso-card-bridge`:
+what the bridge writes to a card's inputs (`CardIo::write_input`) is
+within -1.0..=1.0 and a number unless `BridgeConfig::card_headroom`.
+No signature changed: nothing here is breaking.
+
+### Fixed (encodings)
+
+- `paradiso-cli`: a WAV recording past 4 GiB went on writing under a
+  header that no longer described it; it now stops at the last whole
+  frame that fits and says so. A recording cut short by an error, or
+  killed, has true lengths (written with each status line, and on the way
+  out). A data chunk of odd length gets its pad byte, a 24-bit recording
+  of more than 2 channels is written as `WAVE_FORMAT_EXTENSIBLE`, and a
+  channel count the header cannot hold is refused rather than panicking.
+
+- `paradiso-cli`: `receive --sdp` on a description with no stream this
+  build reads said "no L16 or L24 audio stream"; it now says "no audio
+  stream this build can read".
+- `paradiso`: a float sample replaced in a packet from before a sender
+  restart that arrived twice was counted twice in `ReceiveCounts`.
+  (Unreleased code; never in a release.)
 
 ## `paradiso` 0.1.0-beta.2 and the crates released with it (2026-12-17)
 

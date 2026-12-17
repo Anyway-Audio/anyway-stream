@@ -46,9 +46,7 @@ use paradiso::receive_session::{
 };
 use paradiso::receiver::ReceiverStats;
 use paradiso::redescribe::DescriptionSource;
-use paradiso::send_session::{
-    self, PacketSource, SecondaryLeg, SendConfig, SendSession, Tone, FRAMES_PER_PACKET, SAMPLE_RATE,
-};
+use paradiso::send_session::{self, PacketSource, SecondaryLeg, SendConfig, SendSession, Tone};
 use paradiso::sleep::through_sleep_ns;
 use paradiso_audio as audio;
 
@@ -193,9 +191,14 @@ enum Command {
         /// no searching: `rtsp://DEVICE/by-name/SESSION`
         #[arg(long)]
         rtsp: Option<String>,
-        /// Record to this 24-bit WAV file
+        /// Record to this WAV file: 24-bit PCM, or 32-bit float for an F32
+        /// stream (see --record-format)
         #[arg(long)]
         wav: Option<PathBuf>,
+        /// What --wav holds: pcm24 (clipped at full scale) or f32 (every
+        /// sample as received). Default: f32 for an F32 stream, else pcm24
+        #[arg(long, value_name = "FORMAT", value_parser = ["pcm24", "f32"], requires = "wav")]
+        record_format: Option<String>,
         /// Stop after this many seconds of real time, any time the machine
         /// sleeps included (default: until Ctrl-C)
         #[arg(long)]
@@ -221,14 +224,23 @@ enum Command {
         hold_delay: bool,
         /// Make a sound card in PipeWire that programs can record the
         /// stream from, clocked by the stream; the card takes this name
-        /// (Linux, in builds with the `pipewire` feature)
+        /// (Linux, in builds with the `pipewire` feature). It asks for the
+        /// stream's rate; when PipeWire's graph runs at another rate
+        /// PipeWire resamples, and the status line says so
         #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "Paradiso in", conflicts_with_all = ["play", "device"])]
         card: Option<String>,
         /// With --card, how long each of the card's cycles is
         #[arg(long, value_name = "MS", default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..=20))]
         card_cycle_ms: u32,
+        /// Let samples beyond full scale through to a float sound card
+        /// (--play, --device, --card) unclamped, for a card with headroom.
+        /// Refused for a card of integer samples, which is always clamped
+        /// to its full scale
+        #[arg(long)]
+        card_headroom: bool,
     },
-    /// Send a test tone as an announced stream (by default L24, 48 kHz, 1 ms packets)
+    /// Send a test tone, a sound card input or a PipeWire card as an
+    /// announced stream (by default L24, 48 kHz, 1 ms packets)
     Send {
         /// Announced stream name
         #[arg(long, default_value = "Paradiso tone")]
@@ -242,13 +254,22 @@ enum Command {
         port: u16,
         #[arg(long, default_value_t = 2)]
         channels: u16,
-        /// Sample rate in Hz: 44100, 48000, 88200, 96000, 176400 or 192000.
-        /// Other than 48000 tested on loopback only, not against hardware
+        /// Sample rate in Hz: 44100, 48000, 88200, 96000, 176400 or 192000,
+        /// for a tone, --input and --card alike. Other than 48000 tested
+        /// on loopback only, not against hardware
         #[arg(long, default_value_t = 48_000)]
         rate: u32,
-        /// Sample encoding: L16 or L24
-        #[arg(long, default_value = "L24", value_parser = ["L16", "L24", "l16", "l24"])]
+        /// Sample encoding: L16, L24, L20 or F32 (either case). L20 is RFC
+        /// 3190, not AES67: AES67 and ST 2110-30 receivers may refuse it.
+        /// F32 is Paradiso's 32-bit float (`x.paradiso-F32`), Paradiso to
+        /// Paradiso only; other makers' gear will refuse it. Each has its
+        /// own payload type unless --payload-type is given
+        #[arg(long, default_value = "L24", value_parser = ["L16", "L24", "L20", "F32", "l16", "l24", "l20", "f32", "x.paradiso-F32"])]
         encoding: String,
+        /// RTP payload type, 96 to 127 (default: 97 for L16 and L24, 120
+        /// for L20, 122 for F32)
+        #[arg(long, value_name = "PT", value_parser = clap::value_parser!(u8).range(96..=127))]
+        payload_type: Option<u8>,
         /// Packet time as AES67 names it, in µs: 125, 250, 333, 1000 or
         /// 4000 (at 44.1 kHz, 1000 is 48 frames, about 1.088 ms)
         #[arg(long, value_name = "US", default_value_t = 1000)]
@@ -262,7 +283,9 @@ enum Command {
         /// Send without a PTP master, timed by this machine's clock
         #[arg(long)]
         free_run: bool,
-        /// Send the default sound card input instead of a tone
+        /// Send the default sound card input instead of a tone. It is
+        /// opened at --rate when it offers it; else at its own rate, and
+        /// resampled (said at start)
         #[arg(long)]
         input: bool,
         /// Send this input: an id, or part of a name that fits one device (see `paradiso devices`)
@@ -274,7 +297,9 @@ enum Command {
         capture_delay_ms: f64,
         /// Send what programs play to a sound card made in PipeWire and
         /// clocked by the network; the card takes this name (Linux, in
-        /// builds with the `pipewire` feature)
+        /// builds with the `pipewire` feature). It asks for --rate; when
+        /// PipeWire's graph runs at another rate PipeWire resamples, and
+        /// the status line says so
         #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "Paradiso")]
         card: Option<String>,
         /// With --card, how long each of the card's cycles is: the time
@@ -361,6 +386,11 @@ enum Command {
         /// Stop after this long (default: until Ctrl-C)
         #[arg(long)]
         seconds: Option<u64>,
+        /// Let samples beyond full scale through to the card's inputs
+        /// unclamped (the card takes floats; by default they are clamped
+        /// to full scale)
+        #[arg(long)]
+        card_headroom: bool,
     },
 }
 
@@ -422,12 +452,11 @@ fn run(cli: Cli) -> Result<()> {
         ),
         None => None,
     };
-    let options = PtpOptions {
-        domain,
-        grandmaster: cli.grandmaster,
-        priority1: cli.priority1,
-        identity,
-    };
+    let mut options = PtpOptions::default();
+    options.domain = domain;
+    options.grandmaster = cli.grandmaster;
+    options.priority1 = cli.priority1;
+    options.identity = identity;
     if cli.no_serve && matches!(cli.command, Command::Card { .. }) {
         return Err(
             "--no-serve is for `ptp`, `receive` and `send`. `card` does not \
@@ -479,6 +508,7 @@ fn run(cli: Cli) -> Result<()> {
             sdp,
             rtsp,
             wav,
+            record_format,
             seconds,
             link_offset_ms,
             play,
@@ -487,7 +517,9 @@ fn run(cli: Cli) -> Result<()> {
             hold_delay,
             card,
             card_cycle_ms,
+            card_headroom,
         } => {
+            headroom_has_a_card(card_headroom, play || device.is_some() || card.is_some())?;
             let output = match (play, device) {
                 (_, Some(name)) => Output::Named(name),
                 (true, None) => Output::Default,
@@ -505,13 +537,14 @@ fn run(cli: Cli) -> Result<()> {
                 interface,
                 options,
                 source,
-                wav,
+                wav.map(|path| (path, record_format)),
                 seconds,
                 link_offset_ms,
                 output,
                 stream_clock,
                 hold_delay,
                 card.map(|name| (name, card_cycle_ms)),
+                card_headroom,
             )
         }
         Command::Send {
@@ -521,6 +554,7 @@ fn run(cli: Cli) -> Result<()> {
             channels,
             rate,
             encoding,
+            payload_type,
             packet_time,
             tone,
             level,
@@ -542,8 +576,7 @@ fn run(cli: Cli) -> Result<()> {
                 secondary_dest,
                 secondary_port,
             );
-            let tone_only = card.is_none() && !input && input_device.is_none();
-            let format = send_format(rate, &encoding, packet_time, channels, tone_only)?;
+            let format = send_format(rate, &encoding, packet_time, channels)?;
             let source = if let Some(name) = card {
                 Source::Card {
                     name,
@@ -561,8 +594,19 @@ fn run(cli: Cli) -> Result<()> {
                 }
             };
             send(
-                interface, options, name, dest, port, channels, format, source, free_run, seconds,
-                secondary, sdp_out,
+                interface,
+                options,
+                name,
+                dest,
+                port,
+                channels,
+                format,
+                payload_type,
+                source,
+                free_run,
+                seconds,
+                secondary,
+                sdp_out,
             )
         }
         #[cfg(target_os = "macos")]
@@ -577,6 +621,7 @@ fn run(cli: Cli) -> Result<()> {
             hold_delay,
             link_offset_ms,
             seconds,
+            card_headroom,
         } => mac_card::run(
             interface,
             options,
@@ -592,6 +637,7 @@ fn run(cli: Cli) -> Result<()> {
                 hold_delay,
                 link_offset_ms,
                 seconds,
+                card_headroom,
             },
         ),
         #[cfg(not(target_os = "macos"))]
@@ -662,6 +708,8 @@ fn ptp_line(status: &ClockStatus) -> String {
                 None => format!("PTP locking to {grandmaster} ({syncs} syncs)"),
             }
         }
+        // A role a newer library added.
+        (_, _) => format!("PTP {grandmaster}"),
     }
 }
 
@@ -889,6 +937,8 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
             "Asking the DNS server {server} for RAVENNA sessions in {domain} for {seconds} s \
              (no multicast)..."
         ),
+        // A way of looking a newer library added.
+        _ => eprintln!("Looking for streams for {seconds} s..."),
     }
     let mut ravenna_sessions: Vec<SessionKey> = Vec::new();
     let mut events = Vec::new();
@@ -919,7 +969,7 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
     );
     if browser.left_out() > 0 {
         eprintln!(
-            "{} stream(s) left out (marked !): over a limit, protected (SRTP) or in a profile it cannot read, not offered.",
+            "{} stream(s) left out (marked !): over a limit, protected (SRTP), or in a profile or an encoding it cannot read, not offered.",
             browser.left_out()
         );
     }
@@ -969,15 +1019,16 @@ fn discovery_line(event: &StreamEvent) -> String {
             from,
             via: Via::Sap,
             ..
-        } => format!("+ {stream}  from {from}"),
+        } => format!("+ {stream}  from {from}{}", encoding_label(stream.encoding)),
         StreamEvent::Found {
             stream,
             from,
             via: Via::Ravenna { session },
             ..
         } => format!(
-            "+ {stream}  from {from} (RAVENNA session \"{}\")",
-            shown(session)
+            "+ {stream}  from {from} (RAVENNA session \"{}\"){}",
+            shown(session),
+            encoding_label(stream.encoding)
         ),
         StreamEvent::Lost {
             name,
@@ -990,6 +1041,8 @@ fn discovery_line(event: &StreamEvent) -> String {
             ..
         } => format!("- \"{}\" withdrawn (RAVENNA session)", shown(name)),
         StreamEvent::LeftOut { left_out, from, .. } => format!("! {left_out}  from {from}"),
+        // An event a newer library added.
+        other => format!("? {other:?}"),
     }
 }
 
@@ -1001,14 +1054,17 @@ fn left_out_refusal(left_out: &LeftOut) -> String {
             "the stream {left_out}; refusing to receive it: its audio is encrypted and would \
              play as noise"
         ),
-        Limit::Profile => format!("the stream {left_out}; refusing to receive it"),
+        Limit::Profile | Limit::Encoding => {
+            format!("the stream {left_out}; refusing to receive it")
+        }
         _ => format!("the stream {left_out}"),
     }
 }
 
 /// The first stream a description (an `--sdp` file, an RTSP answer) offers
-/// to be received. One that is protected or over a limit is refused, with
-/// the reason, rather than said to hold no stream.
+/// to be received. One that is protected, over a limit, or in a profile or
+/// an encoding this build cannot read is refused, with the reason, rather
+/// than said to hold no stream.
 fn description_stream(sdp: &str) -> Result<StreamInfo> {
     let sdp = Sdp::parse(sdp)?;
     if let Some(stream) = sdp.streams().into_iter().next() {
@@ -1016,7 +1072,7 @@ fn description_stream(sdp: &str) -> Result<StreamInfo> {
     }
     match sdp.left_out().first() {
         Some(left_out) => Err(left_out_refusal(left_out).into()),
-        None => Err("the description holds no L16 or L24 audio stream".into()),
+        None => Err("the description holds no audio stream this build can read".into()),
     }
 }
 
@@ -1259,6 +1315,8 @@ fn health_change(told: &mut Health, now: Health) -> Option<String> {
         }
         // Stopped does not come back.
         (_, Health::Running) => return None,
+        // A state a newer library added: not said.
+        _ => return None,
     };
     *told = now;
     Some(line)
@@ -1603,18 +1661,38 @@ enum StreamSource {
     SdpFile(PathBuf),
 }
 
+/// `receive --card-headroom` is refused when there is no card to play to
+/// (`has_card`: `--play`, `--device` or `--card`), rather than ignored.
+fn headroom_has_a_card(card_headroom: bool, has_card: bool) -> Result<()> {
+    if card_headroom && !has_card {
+        return Err(
+            "--card-headroom needs a sound card to play to: give --play, --device or --card".into(),
+        );
+    }
+    Ok(())
+}
+
+/// The guard's words for a status line, after `before`, when it changed
+/// anything on the way to the card; nothing when it did not.
+fn guard_note(counts: paradiso::output_guard::GuardCounts, before: &str) -> String {
+    paradiso::output_guard::guard_words(counts)
+        .map(|words| format!("{before}{words}"))
+        .unwrap_or_default()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn receive(
     interface: Ipv4Addr,
     options: PtpOptions,
     source: StreamSource,
-    wav_path: Option<PathBuf>,
+    wav_path: Option<(PathBuf, Option<String>)>,
     seconds: Option<u64>,
     link_offset_ms: Option<f64>,
     output: Output,
     stream_clock: bool,
     hold_delay: bool,
     card: Option<(String, u32)>,
+    card_headroom: bool,
 ) -> Result<()> {
     // The first stream (a description that offers none readable is refused
     // with the reason), and what its description says beyond it: the
@@ -1645,6 +1723,9 @@ fn receive(
         StreamSource::Named(name, lookup) => find_stream(interface, &name, &lookup)?,
     };
     eprintln!("Receiving {stream}");
+    if let Some(note) = encoding_note(stream.encoding) {
+        eprintln!("receive: {note}.");
+    }
 
     let rate = stream.sample_rate;
     let channels = stream.channels as usize;
@@ -1660,10 +1741,11 @@ fn receive(
     );
     let ptp = if names_ptp && !stream_clock && described.media_clock.follows_reference() {
         let options = match &stream.ref_clock {
-            RefClock::Ptp { domain, .. } => PtpOptions {
-                domain: *domain,
-                ..options
-            },
+            RefClock::Ptp { domain, .. } => {
+                let mut changed = options;
+                changed.domain = *domain;
+                changed
+            }
             _ => options,
         };
         Some(Arc::new(start_ptp(interface, options)?))
@@ -1676,10 +1758,12 @@ fn receive(
     let session = ReceiveSession::start_with(
         ReceiveTarget::one(interface, &stream),
         ReceiveClock::Ptp(ptp.clone()),
-        ReceiveOptions {
-            stream_clock,
-            hold_delay,
-            read_behind_frames: link_offset_ms.map(ms_to_frames),
+        {
+            let mut options = ReceiveOptions::default();
+            options.stream_clock = stream_clock;
+            options.hold_delay = hold_delay;
+            options.read_behind_frames = link_offset_ms.map(ms_to_frames);
+            options
         },
         described,
     )?;
@@ -1704,6 +1788,8 @@ fn receive(
         Timing::Stream { why } => {
             eprintln!("Timing from the stream's own packets: {}.", why_words(why))
         }
+        // A way of timing a newer library added.
+        other => eprintln!("Timing: {other:?}."),
     }
     if hold_delay && !stream_timed {
         eprintln!(
@@ -1737,7 +1823,12 @@ fn receive(
     let mut reader = session.reader();
 
     let mut wav = match &wav_path {
-        Some(path) => Some(wav::WavWriter::create(path, stream.channels, rate)?),
+        Some((path, format)) => Some(wav::WavWriter::create(
+            path,
+            stream.channels,
+            rate,
+            record_format(format.as_deref(), stream.encoding),
+        )?),
         None => None,
     };
 
@@ -1753,7 +1844,7 @@ fn receive(
                 None if stream_timed => LinkOffset::told(rate, ms_to_frames(STREAM_ALLOWANCE_MS)),
                 None => LinkOffset::automatic(rate, ms_to_frames(NETWORK_ALLOWANCE_MS)),
             };
-            let player = audio::start_playback_anchored(
+            let player = audio::start_playback_anchored_with(
                 name,
                 reader.clone(),
                 clock.clone(),
@@ -1762,6 +1853,7 @@ fn receive(
                 offset,
                 channels,
                 session.anchor(),
+                audio::OutputOptions::default().with_card_headroom(card_headroom),
             )?;
             eprintln!("Playing on {}", player.description);
             Some(player)
@@ -1826,6 +1918,9 @@ fn receive(
     let mut card = match &card {
         Some((name, _)) => {
             let card = card::start_source(name, channels, rate, cycle)?;
+            if card_headroom {
+                card.allow_headroom();
+            }
             eprintln!(
                 "Programs can record from {}, {:.0} ms behind the stream",
                 card.description,
@@ -1838,6 +1933,8 @@ fn receive(
         }
         None => None,
     };
+    // How the card meets PipeWire's graph, as last told.
+    let mut card_told = card::GraphRate::Unknown;
     // The frame, by the stream's clock, at which the card's next cycle
     // is due.
     let mut cycle_due: Option<i64> = None;
@@ -1968,7 +2065,13 @@ fn receive(
                 card.start_cycle();
             }
             if let Some(wav) = &mut wav {
-                wav.write(&audio)?;
+                if wav.write(&audio)? {
+                    eprintln!(
+                        "receive: the recording stopped after {:.1} s: a WAV file holds at \
+                         most 4 GiB. The stream is still received.",
+                        wav.seconds(rate)
+                    );
+                }
             }
             frames_written += frames as u64;
         }
@@ -2035,7 +2138,22 @@ fn receive(
                 "silent".to_string()
             };
             let recording = match &card {
-                Some(card) => format!(" | card: {} cycles with nothing new", card.empty()),
+                Some(card) => {
+                    let graph = card.graph();
+                    if graph != card_told {
+                        if let Some(words) = graph.words(rate, cycle, card::Way::Record) {
+                            eprintln!("{words}");
+                        }
+                        card_told = graph;
+                    }
+                    format!(
+                        " | card: {} cycles with nothing new, {}{}{}",
+                        card.empty(),
+                        graph.short(),
+                        tap_words(card.tap_counts()),
+                        guard_note(card.guarded(), ", ")
+                    )
+                }
                 None => String::new(),
             };
             let card = match &player {
@@ -2071,7 +2189,8 @@ fn receive(
                         Some((ms, raised)) => format!("offset {ms:.1} ms (raised {raised}x)"),
                     };
                     format!(
-                        " | card {ppm:+.1} ppm, off {error_ms:+.3} ms, resyncs {resyncs}, {offset}, margin {margin}"
+                        " | card {ppm:+.1} ppm, off {error_ms:+.3} ms, resyncs {resyncs}, {offset}, margin {margin}{}",
+                        guard_note(player.guarded(), ", ")
                     )
                 }
                 None => String::new(),
@@ -2101,9 +2220,10 @@ fn receive(
             // Appended after everything the line always said.
             let now_totals = totals(&player);
             let delivered = delivery_report::interval_text(&last_totals, &now_totals, played_rate);
+            let float = float_status(counts.non_finite, counts.subnormal);
             println!(
                 "{timed} | {} pkt/s  lost {}  late {}  reordered {} | arrival jitter {:.3} ms | \
-                 transit {transit} | gaps {:.1} ms | peak {level}{card}{others}{fades}{recording}{delivered}",
+                 transit {transit} | gaps {:.1} ms | peak {level}{card}{others}{fades}{recording}{float}{delivered}",
                 stats.packets - last.packets,
                 stats.lost,
                 stats.too_late,
@@ -2112,6 +2232,11 @@ fn receive(
                 frames_to_ms((gaps - last_gaps) as f64),
             );
             last_totals = now_totals;
+            // The recording's lengths, so it reads whole up to here if
+            // the program is killed.
+            if let Some(wav) = &mut wav {
+                wav.sync()?;
+            }
             last_report_ns = now;
             let interface_away = interface_away || !paradiso::link::interface_present(interface);
             if let Some(line) = quiet.second(stats.packets - last.packets, interface_away) {
@@ -2147,7 +2272,7 @@ fn receive(
             frames_written,
             held_frames,
             rate,
-            wav_path.as_deref(),
+            wav_path.as_ref().map(|(path, _)| path.as_path()),
         )
     );
     if last_faded > 0 {
@@ -2172,6 +2297,11 @@ fn receive(
         "{}",
         delivery_report::summary_text(&final_totals, played_rate)
     );
+    let counts = session.counts();
+    let float = float_status(counts.non_finite, counts.subnormal);
+    if !float.is_empty() {
+        eprintln!("{}.", float.trim_start_matches(" | "));
+    }
     if let Some(wav) = wav {
         wav.finish()?;
     }
@@ -2196,7 +2326,8 @@ enum Source {
     /// What programs play to a card this sender clocks (see [`card`]).
     Card {
         name: String,
-        /// The length of the card's cycle, in packets of one millisecond.
+        /// The length of the card's cycle asked for, in ms: a whole number
+        /// of packets as near it as fits ([`card::cycle_for`]).
         cycle_ms: u32,
     },
 }
@@ -2227,10 +2358,72 @@ fn input_pick(channels: u16, device_channels: usize) -> Vec<u16> {
         .collect()
 }
 
+/// What `receive --card`'s status line adds of the stream's frames never
+/// handed to PipeWire, those handed on as silence (both a whole block at a
+/// time: a cycle the receiver was late for, or PipeWire's converter at
+/// another rate), and those PipeWire asked for beyond its buffer
+/// (`card::Source::tap_counts`): nothing while all are 0.
+fn tap_words((dropped, padded, short): (u64, u64, u64)) -> String {
+    let mut words = match (dropped, padded) {
+        (0, 0) => String::new(),
+        _ => format!(
+            ", {dropped} frames dropped and {padded} silent (late cycles or rate conversion)"
+        ),
+    };
+    if short > 0 {
+        words.push_str(&format!(", {short} frames asked beyond the card's buffer"));
+    }
+    words
+}
+
+/// What `send --input` says of the rate it captures at, for a stream at
+/// `stream_rate` from a device opened at `device_rate`. Only a device
+/// known to be the card's own hardware (`hardware`; see
+/// `audio::known_hardware`) is said to convert nothing at all: any other
+/// may be a sound server's plug-in, converting from its own rate. `listed`
+/// is false when the device would not say what rates it offers.
+fn input_rate_line(device_rate: u32, stream_rate: u32, hardware: bool, listed: bool) -> String {
+    let drift = "the card's clock is not the network's, so its drift is steered out (the \
+                 samples are not the card's own, bit for bit)";
+    if device_rate == stream_rate && hardware {
+        format!(
+            "The input, a hardware device, runs at the stream's {stream_rate} Hz: nothing is \
+             converted, but {drift}."
+        )
+    } else if device_rate == stream_rate {
+        // Linux's sound servers are named; elsewhere the system's own.
+        let server = if cfg!(target_os = "linux") {
+            "a sound server (PipeWire, PulseAudio)"
+        } else {
+            "the system's audio service"
+        };
+        format!(
+            "The input is opened at the stream's {stream_rate} Hz: Paradiso converts no rate, \
+             but the device is not known to be hardware, and {server} behind it may convert \
+             from its own rate. Also, {drift}."
+        )
+    } else if !listed {
+        format!(
+            "The input would not list the rates it offers: it is captured at its own \
+             {device_rate} Hz and resampled to the stream's {stream_rate} Hz."
+        )
+    } else {
+        format!(
+            "The input does not offer {stream_rate} Hz: it is captured at {device_rate} Hz and \
+             resampled to the stream's {stream_rate} Hz."
+        )
+    }
+}
+
 /// A card in the sound server that runs when the sender says so: one
 /// cycle, and so a few packets of audio, every few packets.
 struct CardSource {
     card: card::Card,
+    /// The card's rate and cycle, in frames, and how it meets PipeWire's
+    /// graph as last told.
+    rate: u32,
+    cycle: u32,
+    told: card::GraphRate,
     /// The length of a cycle, in packets.
     cycle_packets: u32,
     /// Packets still to go before the next cycle starts.
@@ -2267,17 +2460,17 @@ struct SendFormat {
 }
 
 /// The format `--rate`, `--encoding` and `--packet-time` ask for, checked
-/// as the session will check it, or why it is refused. A sound card input
-/// or `--card` is sent at 48 kHz in 1 ms packets only (`tone_only` false).
+/// as the session will check it, or why it is refused: the same for a
+/// tone, a sound card input and `--card`, each of which runs at the rate
+/// and packet asked.
 fn send_format(
     rate: u32,
     encoding: &str,
     packet_time_us: u32,
     channels: u16,
-    tone_only: bool,
 ) -> std::result::Result<SendFormat, String> {
     let encoding =
-        Encoding::from_name(encoding).ok_or(format!("{encoding:?} is not L16 or L24"))?;
+        cli_encoding(encoding).ok_or(format!("{encoding:?} is not L16, L24, L20 or F32"))?;
     if !send_session::SEND_RATES.contains(&rate) {
         return Err(format!(
             "--rate {rate}: the rates sent are 44100, 48000, 88200, 96000, 176400 and 192000"
@@ -2286,19 +2479,70 @@ fn send_format(
     let frames = send_session::frames_for_packet_time(rate, packet_time_us).ok_or(format!(
         "--packet-time {packet_time_us}: the packet times sent are 125, 250, 333, 1000 and 4000 µs"
     ))?;
-    if !tone_only && (rate != send_session::SAMPLE_RATE || packet_time_us != 1000) {
-        return Err(format!(
-            "a sound card input or --card is sent at {} Hz in 1 ms packets only; \
-             {rate} Hz at {packet_time_us} µs can be sent as a tone only",
-            send_session::SAMPLE_RATE
-        ));
-    }
     send_session::check_format(rate, encoding, channels, frames).map_err(|e| e.to_string())?;
     Ok(SendFormat {
         rate,
         encoding,
         frames,
     })
+}
+
+/// What `receive --wav` records: as `--record-format` says, or by default
+/// float for a float stream and 24-bit PCM for the rest.
+fn record_format(asked: Option<&str>, encoding: Encoding) -> wav::WavFormat {
+    match asked {
+        Some("f32") => wav::WavFormat::F32,
+        Some(_) => wav::WavFormat::Pcm24,
+        None if encoding == Encoding::F32 => wav::WavFormat::F32,
+        None => wav::WavFormat::Pcm24,
+    }
+}
+
+/// The encoding `--encoding` names: L16, L24, L20 or F32 (Paradiso's
+/// `x.paradiso-F32`, which is also taken by that name), in either case.
+fn cli_encoding(name: &str) -> Option<Encoding> {
+    if name.eq_ignore_ascii_case("F32") {
+        return Some(Encoding::F32);
+    }
+    Encoding::from_name(name)
+}
+
+/// What to say once of an encoding that is not one of AES67's: who can
+/// receive it. `None` for L16 and L24.
+fn encoding_note(encoding: Encoding) -> Option<&'static str> {
+    match encoding {
+        Encoding::F32 => Some(
+            "F32 (x.paradiso-F32) is Paradiso's own 32-bit float, Paradiso to Paradiso only: \
+             it is not AES67, and other makers' gear will refuse it. Send L24 (the default) \
+             for them",
+        ),
+        Encoding::L20 => {
+            Some("L20 is RFC 3190, not AES67: AES67 and ST 2110-30 receivers may refuse it")
+        }
+        _ => None,
+    }
+}
+
+/// The label `discover` puts after a stream of an encoding that is not one
+/// of AES67's.
+fn encoding_label(encoding: Encoding) -> &'static str {
+    match encoding {
+        Encoding::F32 => "  [F32 (Paradiso only)]",
+        Encoding::L20 => "  [L20 (not AES67)]",
+        _ => "",
+    }
+}
+
+/// What a status line adds for a float stream's samples that came, or
+/// were given, as NaN or ±infinity, or subnormal: each written as zero.
+/// Nothing while there are none.
+fn float_status(non_finite: u64, subnormal: u64) -> String {
+    match (non_finite, subnormal) {
+        (0, 0) => String::new(),
+        (n, s) => format!(
+            " | float: {n} NaN or infinite samples made +0.0, {s} subnormal made 0.0 of their sign"
+        ),
+    }
 }
 
 /// Writes a sent stream's description to `path`, whole, replacing what was
@@ -2602,6 +2846,7 @@ fn send(
     port: u16,
     channels: u16,
     format: SendFormat,
+    payload_type: Option<u8>,
     source: Source,
     free_run: bool,
     seconds: Option<u64>,
@@ -2633,12 +2878,16 @@ fn send(
     config.encoding = format.encoding;
     config.frames_per_packet = format.frames;
     config.secondary = secondary;
+    config.payload_type = payload_type;
     let packet_ns = i64::from(format.frames) * 1_000_000_000 / i64::from(format.rate);
     let mut session = SendSession::open(interface, config, ptp.clone(), model)?;
     if let Some(warning) = session.dscp_warning() {
         eprintln!("send: {warning}");
     }
     eprintln!("Sending {}", session.stream());
+    if let Some(note) = encoding_note(format.encoding) {
+        eprintln!("send: {note}.");
+    }
     if let Some(line) = legs_line(&session, ptp.is_some()) {
         eprintln!("{line}");
     }
@@ -2669,16 +2918,27 @@ fn send(
         )),
         Source::Input { device, delay_ms } => {
             // Printed as the device reports them, fatal or passing.
-            let input = audio::Input::open_reporting(device.as_deref(), |error| {
+            let input = audio::Input::open_at_rate(device.as_deref(), format.rate, |error| {
                 print_input_error(&mut std::io::stderr().lock(), error)
             })?;
             eprintln!("Capturing from {}", input.description);
-            let source = CaptureSource::new(
+            eprintln!(
+                "{}",
+                input_rate_line(
+                    input.rate(),
+                    format.rate,
+                    input.is_hardware(),
+                    input.listed_its_rates()
+                )
+            );
+            let source = CaptureSource::for_stream(
                 input.reader(),
                 input.channels(),
                 input.rate(),
                 &input_pick(channels, input.channels()),
                 delay_ms,
+                format.rate,
+                format.frames,
             )?;
             Feeding::Input(Box::new(InputSource {
                 _input: input,
@@ -2686,12 +2946,15 @@ fn send(
             }))
         }
         Source::Card { name, cycle_ms } => {
-            let (packet, cycle) = (FRAMES_PER_PACKET, FRAMES_PER_PACKET * cycle_ms);
-            let card = card::start(&name, channels as usize, SAMPLE_RATE, packet, cycle)?;
+            let (cycle_packets, cycle) = card::cycle_for(format.rate, format.frames, cycle_ms);
+            let card = card::start(&name, channels as usize, format.rate, format.frames, cycle)?;
             eprintln!("Programs can play to {}", card.description);
             Feeding::Card(CardSource {
                 card,
-                cycle_packets: cycle_ms,
+                rate: format.rate,
+                cycle,
+                told: card::GraphRate::Unknown,
+                cycle_packets,
                 cycle_due: 0,
                 peak: 0.0,
             })
@@ -2825,10 +3088,24 @@ fn send(
                 Feeding::Card(source) => {
                     let level = level(source.peak);
                     source.peak = 0.0;
+                    let graph = source.card.graph();
+                    if graph != source.told {
+                        if let Some(words) = graph.words(
+                            source.rate,
+                            source.cycle,
+                            card::Way::Send {
+                                packet: source.cycle / source.cycle_packets.max(1),
+                            },
+                        ) {
+                            eprintln!("{words}");
+                        }
+                        source.told = graph;
+                    }
                     format!(
-                        " | card: {} packets without audio in time, {} passed over, peak {level}",
+                        " | card: {} packets without audio in time, {} passed over, peak {level}, {}",
                         source.card.feed.missed(),
-                        source.card.feed.skipped()
+                        source.card.feed.skipped(),
+                        graph.short()
                     )
                 }
                 Feeding::Tone(_) => String::new(),
@@ -2844,7 +3121,7 @@ fn send(
                 )
             };
             let line = format!(
-                "{clock} | {} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over {} ms | resyncs {resyncs}{}{}{}{input}{}{}",
+                "{clock} | {} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over {} ms | resyncs {resyncs}{}{}{}{input}{}{}{}",
                 session.sent(),
                 late_sum as f64 / late_count.max(1) as f64 / 1e6,
                 worst_late as f64 / 1e6,
@@ -2853,7 +3130,8 @@ fn send(
                 held_status(session.held()),
                 away_status(away),
                 failed_status(failed),
-                legs_status(&legs_of(&session))
+                legs_status(&legs_of(&session)),
+                float_status(session.non_finite(), session.subnormal())
             );
             if status_to_stderr {
                 eprintln!("{line}");
@@ -2881,6 +3159,10 @@ fn send(
             "{}.",
             stalled_status(session.stalled_packets()).trim_start_matches(" | ")
         );
+    }
+    let float = float_status(session.non_finite(), session.subnormal());
+    if !float.is_empty() {
+        eprintln!("{}.", float.trim_start_matches(" | "));
     }
     if two_legs {
         eprintln!(
@@ -3105,7 +3387,31 @@ fn send_failed_entirely(sent: u64, failed: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use paradiso::output_guard::GuardCounts;
     use paradiso::ptp_service::Serve;
+
+    #[test]
+    fn the_recording_cards_counts_are_said_only_when_there_are_any() {
+        assert_eq!(tap_words((0, 0, 0)), "");
+        assert_eq!(
+            tap_words((240, 0, 0)),
+            ", 240 frames dropped and 0 silent (late cycles or rate conversion)"
+        );
+        assert_eq!(
+            tap_words((0, 0, 7)),
+            ", 7 frames asked beyond the card's buffer"
+        );
+    }
+
+    #[test]
+    fn a_sound_server_is_named_only_where_it_runs() {
+        let line = input_rate_line(48_000, 48_000, false, true);
+        assert_eq!(
+            line.contains("PipeWire"),
+            cfg!(target_os = "linux"),
+            "{line}"
+        );
+    }
 
     #[test]
     fn the_grandmasters_time_is_said() {
@@ -3317,6 +3623,32 @@ mod tests {
             ),
             "{line}"
         );
+
+        // A stream of an encoding this build cannot read is said, with the
+        // name escaped, and refused.
+        let odd = sdp.replace("L24/48000/2", "L32\u{1b}[2J/48000/2");
+        let left_out = Sdp::parse(&odd).unwrap().left_out().remove(0);
+        assert_eq!(
+            left_out_refusal(&left_out),
+            format!("the stream {left_out}; refusing to receive it")
+        );
+        let line = discovery_line(&StreamEvent::LeftOut {
+            left_out,
+            from,
+            via: Via::Sap,
+            key: SessionKey::Sap {
+                origin: from,
+                session_id: 1,
+            },
+        });
+        assert!(!line.chars().any(is_hidden), "{line:?}");
+        assert!(line.starts_with("! \"Mix\\u{1b}[2J"), "{line}");
+        assert!(
+            line.ends_with(
+                "left out: encoding \"L32\\u{1b}[2J\" is one this build cannot read  from 192.0.2.1"
+            ),
+            "{line}"
+        );
     }
 
     /// During an outage the card keeps playing on and the margin, measured
@@ -3340,11 +3672,9 @@ mod tests {
     /// received is what its packets carried, the run is said apart.
     #[test]
     fn the_closing_line_says_the_audio_received_and_the_run_apart() {
-        let stats = ReceiverStats {
-            packets: 597_000,
-            lost: 2,
-            ..ReceiverStats::default()
-        };
+        let mut stats = ReceiverStats::default();
+        stats.packets = 597_000;
+        stats.lost = 2;
         assert_eq!(
             done_text(&stats, 1_000_000, 600 * 48_000, 0, 48_000, None),
             "Done: 597000 packets, 2 lost, 0 too late, 0 reordered; 597.0 s of audio received, \
@@ -4052,7 +4382,7 @@ mod tests {
 
     #[test]
     fn send_takes_the_rates_encodings_and_packet_times_it_sends() {
-        let format = |rate, encoding, us, channels| send_format(rate, encoding, us, channels, true);
+        let format = send_format;
         // The default, as before.
         assert_eq!(
             format(48_000, "L24", 1000, 2),
@@ -4083,14 +4413,6 @@ mod tests {
         assert!(format(48_000, "L24", 125, 81)
             .unwrap_err()
             .contains("1458 bytes"));
-        // A card or an input: 48 kHz, 1 ms only.
-        assert!(send_format(48_000, "L24", 1000, 2, false).is_ok());
-        let refused = send_format(96_000, "L24", 1000, 2, false).unwrap_err();
-        assert!(refused.contains("1 ms packets only"), "{refused}");
-        assert!(send_format(48_000, "L24", 125, 2, false).is_err());
-        // A rate never sent is said to be so, card or not.
-        let refused = send_format(32_000, "L24", 1000, 2, false).unwrap_err();
-        assert!(refused.contains("--rate 32000"), "{refused}");
         // The flags parse, and their defaults are the old stream's.
         let cli = Cli::try_parse_from([
             "paradiso",
@@ -4126,7 +4448,176 @@ mod tests {
             (rate, encoding.as_str(), packet_time),
             (48_000, "L24", 1000)
         );
-        assert!(Cli::try_parse_from(["paradiso", "send", "--encoding", "L20"]).is_err());
+        // L20 and F32 (Paradiso's float) are taken, in either case and by
+        // F32's SDP name; others are not.
+        for (name, encoding) in [
+            ("L20", Encoding::L20),
+            ("l20", Encoding::L20),
+            ("F32", Encoding::F32),
+            ("f32", Encoding::F32),
+            ("x.paradiso-F32", Encoding::F32),
+        ] {
+            assert_eq!(cli_encoding(name), Some(encoding), "{name}");
+        }
+        assert_eq!(cli_encoding("AM824"), None);
+        assert_eq!(
+            format(48_000, "F32", 1000, 7).unwrap().encoding,
+            Encoding::F32
+        );
+        assert_eq!(
+            format(48_000, "L20", 1000, 8).unwrap().encoding,
+            Encoding::L20
+        );
+        // Eight float channels in 1 ms packets are 1,536 bytes: refused.
+        let refused = format(48_000, "F32", 1000, 8).unwrap_err();
+        assert!(refused.contains("1536 bytes"), "{refused}");
+        // A card or an input: float up to 7 channels at 48 kHz in 1 ms.
+        assert!(send_format(48_000, "F32", 1000, 7).is_ok());
+        for name in ["L20", "F32", "l20", "f32", "x.paradiso-F32"] {
+            let cli = Cli::try_parse_from(["paradiso", "send", "--encoding", name]).unwrap();
+            let Command::Send { encoding, .. } = cli.command else {
+                panic!("not send");
+            };
+            assert_eq!(encoding, name);
+        }
+        assert!(Cli::try_parse_from(["paradiso", "send", "--encoding", "AM824"]).is_err());
+        assert!(Cli::try_parse_from(["paradiso", "send", "--encoding", "L32"]).is_err());
+        // The payload type: 96 to 127, or none (the encoding's own).
+        let pt = |args: &[&str]| {
+            let mut all = vec!["paradiso", "send"];
+            all.extend_from_slice(args);
+            Cli::try_parse_from(all).map(|cli| match cli.command {
+                Command::Send { payload_type, .. } => payload_type,
+                _ => panic!("not send"),
+            })
+        };
+        assert_eq!(pt(&[]).unwrap(), None);
+        assert_eq!(pt(&["--payload-type", "96"]).unwrap(), Some(96));
+        assert_eq!(pt(&["--payload-type", "127"]).unwrap(), Some(127));
+        for bad in ["95", "128", "0", "300"] {
+            assert!(pt(&["--payload-type", bad]).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_recording_follows_the_stream_unless_told() {
+        use wav::WavFormat::{Pcm24, F32};
+        assert_eq!(record_format(None, Encoding::F32), F32);
+        assert_eq!(record_format(None, Encoding::L24), Pcm24);
+        assert_eq!(record_format(None, Encoding::L20), Pcm24);
+        assert_eq!(record_format(Some("pcm24"), Encoding::F32), Pcm24);
+        assert_eq!(record_format(Some("f32"), Encoding::L16), F32);
+        let parsed = |args: &[&str]| {
+            let mut all = vec!["paradiso", "receive", "x"];
+            all.extend_from_slice(args);
+            Cli::try_parse_from(all).map(|cli| match cli.command {
+                Command::Receive { record_format, .. } => record_format,
+                _ => panic!("not receive"),
+            })
+        };
+        assert_eq!(parsed(&["--wav", "a.wav"]).unwrap(), None);
+        assert_eq!(
+            parsed(&["--wav", "a.wav", "--record-format", "f32"]).unwrap(),
+            Some("f32".to_string())
+        );
+        assert!(parsed(&["--record-format", "f32"]).is_err(), "needs --wav");
+        assert!(parsed(&["--wav", "a.wav", "--record-format", "f64"]).is_err());
+    }
+
+    #[test]
+    fn encodings_outside_aes67_are_said_and_labelled() {
+        assert_eq!(encoding_note(Encoding::L24), None);
+        assert_eq!(encoding_note(Encoding::L16), None);
+        let f32 = encoding_note(Encoding::F32).unwrap();
+        assert!(
+            f32.contains("x.paradiso-F32")
+                && f32.contains("Paradiso to Paradiso only")
+                && f32.contains("not AES67"),
+            "{f32}"
+        );
+        assert!(encoding_note(Encoding::L20).unwrap().contains("not AES67"));
+        assert_eq!(encoding_label(Encoding::L24), "");
+        assert_eq!(encoding_label(Encoding::F32), "  [F32 (Paradiso only)]");
+        assert_eq!(encoding_label(Encoding::L20), "  [L20 (not AES67)]");
+        assert_eq!(float_status(0, 0), "");
+        assert_eq!(
+            float_status(3, 1),
+            " | float: 3 NaN or infinite samples made +0.0, 1 subnormal made 0.0 of their sign"
+        );
+        // Discovery: a float stream is labelled after where it is from.
+        let sdp = "v=0\no=- 1 1 IN IP4 192.0.2.1\ns=Float\nc=IN IP4 239.69.0.1\n\
+                   m=audio 5004 RTP/AVP 122\na=rtpmap:122 x.paradiso-F32/48000/2\n";
+        let stream = Sdp::parse(sdp).unwrap().streams().remove(0);
+        let from = std::net::IpAddr::from(Ipv4Addr::new(192, 0, 2, 1));
+        let line = discovery_line(&StreamEvent::Found {
+            stream,
+            from,
+            via: Via::Sap,
+            key: SessionKey::Sap {
+                origin: from,
+                session_id: 1,
+            },
+        });
+        assert!(
+            line.starts_with("+ \"Float\"")
+                && line.ends_with("from 192.0.2.1  [F32 (Paradiso only)]"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_card_or_an_input_is_sent_at_every_rate_and_packet_time_a_tone_is() {
+        // One check for all three: what a tone takes, `--input` and
+        // `--card` take, and refuse what it refuses.
+        for rate in send_session::SEND_RATES {
+            for us in [125, 250, 333, 1000] {
+                let format = send_format(rate, "L24", us, 2).unwrap();
+                assert_eq!(format.rate, rate);
+                assert_eq!(
+                    Some(format.frames),
+                    send_session::frames_for_packet_time(rate, us)
+                );
+            }
+        }
+        // Parsed with --card and --input as with a tone.
+        for source in [&["--card"][..], &["--input"], &["--card", "Mine"]] {
+            let mut args = vec![
+                "paradiso",
+                "send",
+                "--rate",
+                "192000",
+                "--packet-time",
+                "125",
+            ];
+            args.extend_from_slice(source);
+            let Command::Send {
+                rate, packet_time, ..
+            } = Cli::try_parse_from(args).unwrap().command
+            else {
+                panic!("not send");
+            };
+            assert_eq!((rate, packet_time), (192_000, 125));
+        }
+    }
+
+    #[test]
+    fn an_input_says_whether_it_runs_at_the_streams_rate() {
+        let native = input_rate_line(96_000, 96_000, true, true);
+        assert!(native.contains("runs at the stream's 96000 Hz"), "{native}");
+        assert!(native.contains("nothing is converted"), "{native}");
+        assert!(native.contains("drift is steered out"), "{native}");
+        // A device not known to be hardware is never said to convert
+        // nothing: a sound server may.
+        let plug_in = input_rate_line(96_000, 96_000, false, true);
+        assert!(!plug_in.contains("nothing is converted"), "{plug_in}");
+        assert!(plug_in.contains("may convert"), "{plug_in}");
+        assert!(plug_in.contains("drift is steered out"), "{plug_in}");
+        let converted = input_rate_line(48_000, 96_000, true, true);
+        assert!(converted.contains("does not offer 96000 Hz"), "{converted}");
+        assert!(converted.contains("resampled"), "{converted}");
+        let unlisted = input_rate_line(48_000, 96_000, false, false);
+        assert!(unlisted.contains("would not list"), "{unlisted}");
+        assert!(unlisted.contains("resampled"), "{unlisted}");
     }
 
     #[test]
@@ -4411,6 +4902,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_card_is_guarded_unless_headroom_is_asked_for() {
+        let parsed = |args: &[&str]| match Cli::try_parse_from(args).map(|cli| cli.command) {
+            Ok(Command::Receive { card_headroom, .. }) => card_headroom,
+            Ok(Command::Card { card_headroom, .. }) => card_headroom,
+            _ => panic!("not parsed: {args:?}"),
+        };
+        assert!(!parsed(&["paradiso", "receive", "x", "--play"]));
+        assert!(parsed(&[
+            "paradiso",
+            "receive",
+            "x",
+            "--play",
+            "--card-headroom"
+        ]));
+        assert!(!parsed(&["paradiso", "card"]));
+        assert!(parsed(&["paradiso", "card", "--card-headroom"]));
+        // With nothing to play to, refused rather than ignored.
+        let refused = headroom_has_a_card(true, false).unwrap_err().to_string();
+        assert!(refused.contains("needs a sound card"), "{refused}");
+        assert!(headroom_has_a_card(true, true).is_ok());
+        assert!(headroom_has_a_card(false, false).is_ok());
+        assert_eq!(guard_note(GuardCounts::default(), ", "), "");
+        assert_eq!(
+            guard_note(GuardCounts::new(7, 1), ", "),
+            ", 7 samples clamped, 1 non-finite"
+        );
+    }
+
     const PROTECTED_SDP: &str = "v=0\r\no=- 3 1 IN IP4 127.0.0.1\r\ns=Secret\r\n\
         c=IN IP4 239.69.0.9/32\r\nt=0 0\r\nm=audio 5004 RTP/SAVP 97\r\n\
         a=rtpmap:97 L24/48000/2\r\na=ptime:1\r\n";
@@ -4438,11 +4958,19 @@ mod tests {
         );
         let plain = PROTECTED_SDP.replace("RTP/SAVP", "RTP/AVP");
         assert_eq!(description_stream(&plain).unwrap().name, "Secret");
+        let odd = plain.replace("L24/48000/2", "L32/48000/2");
+        let said = description_stream(&odd).unwrap_err().to_string();
+        assert!(
+            said.ends_with(
+                "left out: encoding \"L32\" is one this build cannot read; refusing to receive it"
+            ),
+            "{said}"
+        );
         let none = "v=0\r\no=- 3 1 IN IP4 127.0.0.1\r\ns=x\r\nt=0 0\r\n";
         assert!(description_stream(none)
             .unwrap_err()
             .to_string()
-            .contains("no L16"));
+            .contains("no audio stream this build can read"));
     }
 
     /// `receive --sdp` on a protected description stops before it starts a
@@ -4466,6 +4994,7 @@ mod tests {
             false,
             false,
             None,
+            false,
         );
         std::fs::remove_dir_all(&dir).ok();
         let said = result.unwrap_err().to_string();

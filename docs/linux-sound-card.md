@@ -228,7 +228,7 @@ Not good yet, and not yet known:
 A first version, behind a build feature so that the default build gains
 no dependency:
 
-    sudo dnf install -y pipewire-devel clang-devel
+    sudo dnf install -y pipewire-devel clang-devel   # PipeWire 0.3.50 or later
     cargo build --release -p paradiso-cli --features pipewire
     paradiso send --card            # the card is named "Paradiso"
     paradiso send --card "Studio"   # or as you like
@@ -386,6 +386,12 @@ later than it allows, to how late they ran plus 5 ms, up to half a
 second. It never shrinks, since a change of delay is a break in the
 sound.
 
+What programs record is guarded on the way: samples are clamped to
+-1.0..=1.0 and samples that are not numbers made silence, both counted
+on the status line (`N samples clamped, M non-finite`) when they happen.
+`--card-headroom` lets samples beyond full scale through (the card is
+float).
+
 Tried on one machine. The first two rows ran without real-time
 permission, the last two on the wire, the last of them with it:
 
@@ -418,6 +424,65 @@ What this does not show:
   least one cycle.
 - A raise of the delay repeats a few milliseconds of sound.
 - `--card` cannot be used with `--play` or `--device`.
+
+### Rates other than 48 kHz (2026-12-17)
+
+Both cards run at the stream's rate (`send --card --rate`, and the
+received stream's rate for `receive --card`) and ask PipeWire's graph for
+it (`node.rate`, not forced). PipeWire moves its graph only to a rate in
+`default.clock.allowed-rates`, with nothing else playing; otherwise its
+converter resamples between the card and the graph. The card reads the
+graph's rate in its callback and forces its cycle (`node.force-quantum`)
+in the graph's frames, the nearest to its own cycle, again whenever the
+graph's rate changes. The status line ends "native rate" or "resampled by
+PipeWire", and says once why and what would change it.
+
+Measured with PipeWire 1.6.12 on one machine (allowed rates 48 and
+96 kHz; the ignored tests in `tools/paradiso-cli/src/card.rs`):
+
+| Card | Graph | Forced cycle | What was measured |
+|---|---|---|---|
+| 48 kHz, 5 ms | 48 kHz | 240 | recording: no gap |
+| 96 kHz, 5 ms | 96 kHz (moved) | 480 | playing: 480.000 frames a cycle; recording: no gap |
+| 44.1 kHz, 240 frames | 48 kHz | 261 (`pw-top`: QUANT 261) | playing: 239.793 frames a cycle, so a cycle (5 packets) sent silent about every 6.3 s (computed from that); recording: no gap, a cycle dropped about every 6.3 s (720 frames in 20 s, 759 planned) |
+| 192 kHz, 5 ms | 96 kHz | 480 | recording: no gap |
+| 48 kHz, 5 ms | 44.1 kHz (allowed rates set to `[ 44100 ]` for the run) | 221 | recording: a block of silence (247 frames recorded) about every 2.2 s, 4 in 8.6 s, as planned; no lone silent frame |
+
+"No gap" and "no lone silent frame" are judged on a steady 0.5 written to
+the card and recorded by `pw-record`: no run of frames off it by more
+than 0.02, runs a few frames apart taken as one.
+
+A recording card must hand PipeWire's converter exactly what it asks
+for (`pw_buffer.requested`), not a whole cycle. Handing it a cycle left a
+few frames in PipeWire's buffer; PipeWire then skipped the card's next
+callback and played that cycle from the few frames left, so a program
+recording a card whose rate the graph did not run at heard about half of
+the time as silence. Measured with PipeWire 1.6.12:
+
+- 0.1.0-beta.2's own command (built from the tag), `receive --card` of a
+  44.1 kHz stream sent on loopback, the graph at 48 kHz, recorded 8 to
+  14 s in: 51.5% silent, in 526 runs of 217 to 231 frames in about 5.1 s.
+  The same with this branch's command: 0.2%, 2 blocks of 195 frames and
+  nothing else. Its cycle of 221 frames (48-frame packets) is forced to
+  241 graph frames, so the converter takes 83.4 frames a second more than
+  is written: a block of silence about every 2.6 s, as its start line
+  said; its status line counted 1,332 frames (about 6 blocks of 221) in 16 s.
+- The development code before the fix, on the test card: 54% at 44.1 kHz
+  in a 48 kHz graph, 53% at 192 kHz in a 96 kHz graph; none at 48 or
+  96 kHz, where the graph ran at the card's rate.
+
+0.1.0-beta.2 also forced the card's cycle in the graph's frames and asked
+the graph for no rate, so a 96 kHz stream in a 48 kHz graph ran 10 ms
+graph cycles for each 5 ms of stream (inferred from the code, not
+measured).
+
+The card now hands on what is asked, from where the last cycle ended,
+half a cycle behind the newest frame. When the stream gives more than
+is taken, a cycle is dropped now and then; when it gives less, the
+half-cycle cushion runs out now and then and one whole block of silence
+builds it again. Never a lone silent frame. The status line counts frames
+dropped and handed on as silence (late cycles or rate conversion), and
+frames asked for beyond the card's buffer.
 
 ## 2 and 3. What exists, and what the maintainers would take
 

@@ -39,4 +39,8 @@ pipewire = ["dep:pipewire"]
 paradiso-card = { path = "../../macos-driver/card", version = "=0.1.0-alpha.5" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-pipewire = { version = "0.10", optional = true }
+# v0_3_49: a buffer's `requested` (what the converter asks of a recording
+# card), which PipeWire's headers give from 0.3.50 (stream.h: "Since
+# 0.3.50"; the crate names the feature after 0.3.49): build.rs
+# refuses older ones with a plain message.
+pipewire = { version = "0.10", optional = true, features = ["v0_3_49"] }

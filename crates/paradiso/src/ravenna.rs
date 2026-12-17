@@ -67,6 +67,7 @@ pub const MAX_HOSTS: usize = 1024;
 
 /// A session a device lists, and where its description can be fetched.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FoundSession {
     /// The session name the device lists.
     pub name: String,
@@ -78,6 +79,7 @@ pub struct FoundSession {
 
 /// A change in the sessions one RAVENNA [`Browser`] sees.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BrowseEvent {
     /// A session, once it is known where to reach it; again if that changes.
     Found(FoundSession),
@@ -843,6 +845,7 @@ pub fn ask_over_tcp(server: SocketAddrV4, query: &[u8], timeout: Duration) -> io
 
 /// A session found on the network, with its description.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct RavennaSession {
     /// The name the device lists the session under.
     pub name: String,
@@ -860,6 +863,7 @@ pub struct RavennaSession {
 
 /// A change in the sessions found, once their descriptions are fetched.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum RavennaEvent {
     /// A session, with its description fetched.
     Added(RavennaSession),

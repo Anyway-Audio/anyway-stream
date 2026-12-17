@@ -8,13 +8,110 @@
 //! network, so it is built and tested on every system. The words that tell a
 //! person about them belong to the program that talks to one.
 
+use paradiso::clock::MediaClock;
 use paradiso::proto::sdp::RefClock;
 use paradiso::receive_session::{choose_timing, Timing, Why};
+use paradiso::send_session::{frames_for_packet_time, SEND_RATES};
 
 use crate::line::Reattached;
+use crate::state::BridgeError;
 
-/// The only rate the card runs at.
+/// The rate a card runs at unless it is asked for another
+/// ([`CardFormat::DEFAULT`], [`CardHost::rate`](crate::CardHost::rate)),
+/// and the only one the Mac's card runs at for now.
 pub const CARD_RATE: u32 = 48_000;
+
+/// The rate the card and every stream on it run at, and the packet the
+/// sends are cut in: one format for the whole bridge, since every feed
+/// and send is the card's own frames, one for one, with nothing converted
+/// between them. [`CardFormat::DEFAULT`] is 48 kHz in 1 ms packets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CardFormat {
+    rate: u32,
+    packet_frames: u32,
+}
+
+impl Default for CardFormat {
+    fn default() -> CardFormat {
+        CardFormat::DEFAULT
+    }
+}
+
+impl CardFormat {
+    /// 48 kHz in 1 ms (48-frame) packets.
+    pub const DEFAULT: CardFormat = CardFormat {
+        rate: CARD_RATE,
+        packet_frames: 48,
+    };
+
+    /// The packet times a bridge sends in, in µs: as `paradiso send`
+    /// sends, but for 4 ms. The bridge's passes follow its first send's
+    /// packets, and a pass 4 ms after the last would come later than a
+    /// card's inputs are written ahead of it.
+    pub const PACKET_TIMES_US: [u32; 4] = [125, 250, 333, 1000];
+
+    /// `rate` (one of the rates a stream is sent at: 44.1, 48, 88.2, 96,
+    /// 176.4 or 192 kHz) in packets of `packet_time_us` (one of
+    /// [`CardFormat::PACKET_TIMES_US`]; as AES67 counts it, so "1000" at
+    /// 44.1 kHz is 48 frames), or [`BridgeError::Spec`] saying why not.
+    pub fn new(rate: u32, packet_time_us: u32) -> Result<CardFormat, BridgeError> {
+        if !SEND_RATES.contains(&rate) {
+            return Err(BridgeError::Spec(format!(
+                "a card at {rate} Hz: the rates a bridge runs at are 44100, 48000, 88200, \
+                 96000, 176400 and 192000 Hz"
+            )));
+        }
+        let packet_frames = frames_for_packet_time(rate, packet_time_us)
+            .filter(|_| CardFormat::PACKET_TIMES_US.contains(&packet_time_us))
+            .ok_or_else(|| {
+                BridgeError::Spec(format!(
+                    "a packet time of {packet_time_us} µs: a bridge sends in packets of 125, \
+                     250, 333 or 1000 µs"
+                ))
+            })?;
+        Ok(CardFormat {
+            rate,
+            packet_frames,
+        })
+    }
+
+    /// The rate, in Hz.
+    pub fn rate(self) -> u32 {
+        self.rate
+    }
+
+    /// A send's packet, in frames.
+    pub fn packet_frames(self) -> u32 {
+        self.packet_frames
+    }
+
+    /// A send's packet, in nanoseconds (rounded down).
+    pub fn packet_ns(self) -> i64 {
+        self.packet_frames as i64 * 1_000_000_000 / self.rate as i64
+    }
+
+    /// Frames in `ms` milliseconds, rounded.
+    pub fn frames_in_ms(self, ms: f64) -> u32 {
+        (ms * self.rate as f64 / 1000.0).round() as u32
+    }
+
+    /// The room, in frames, the engine keeps between what the card does
+    /// and what it writes or cuts: two packets, and never less than 2 ms
+    /// (96 frames at 48 kHz in 1 ms packets, as always), so that shorter
+    /// packets do not shrink it below a pass's lateness.
+    pub(crate) fn margin_frames(self) -> u32 {
+        (2 * self.packet_frames).max(self.rate.div_ceil(500))
+    }
+
+    /// The media clock the card's line counts in: frames since the PTP
+    /// epoch at the card's rate.
+    pub(crate) fn media(self) -> MediaClock {
+        MediaClock {
+            sample_rate: self.rate,
+            offset: 0,
+        }
+    }
+}
 
 /// A PTP lock with more jitter than this is too noisy to time a received
 /// stream by: the threshold the library's `choose_timing` applies (a test
@@ -242,11 +339,13 @@ pub(crate) enum Hearing {
 }
 
 /// May this stream be heard on its channels? Only if it has exactly as
-/// many channels as its range, runs at the card's rate, and the library
-/// would time it by the clock the card follows: anything else would need
-/// squeezing, truncating or resampling.
+/// many channels as its range, runs at the card's rate (`card_rate`), and
+/// the library would time it by the clock the card follows: anything else
+/// would need squeezing, truncating or resampling, which the bridge does
+/// not do.
 pub(crate) fn may_hear(
     range_size: u32,
+    card_rate: u32,
     offer: Offer,
     domain: u8,
     card: CardClock,
@@ -258,9 +357,10 @@ pub(crate) fn may_hear(
             range: range_size,
         });
     }
-    if offer.sample_rate != CARD_RATE {
+    if offer.sample_rate != card_rate {
         return Hearing::No(Silence::Rate {
             rate: offer.sample_rate,
+            card: card_rate,
         });
     }
     match (card, timing) {
@@ -278,6 +378,11 @@ pub(crate) fn may_hear(
         // A PTP-timed stream while the card is not on PTP: PTP has just
         // locked, and the card is about to take it.
         (CardClock::Waiting | CardClock::Stream, Timing::Ptp) => Hearing::Later,
+        // A way of timing a newer library added: not one this bridge knows
+        // how to hear.
+        (_, other) => Hearing::No(Silence::Failed(format!(
+            "timed in a way this bridge does not know ({other:?})"
+        ))),
     }
 }
 
@@ -295,11 +400,13 @@ pub enum Silence {
         /// The channels of its range.
         range: u32,
     },
-    /// Not at the card's rate.
+    /// Not at the card's rate (the bridge converts no rate).
     #[non_exhaustive]
     Rate {
         /// The stream's rate, in Hz.
         rate: u32,
+        /// The card's rate, in Hz.
+        card: u32,
     },
     /// It names PTP in another domain than the one followed.
     #[non_exhaustive]
@@ -427,7 +534,7 @@ mod tests {
     #[test]
     fn a_stream_on_the_cards_ptp_clock_is_heard() {
         assert_eq!(
-            may_hear(8, PTP_HERE, 0, CardClock::Ptp, &Timing::Ptp),
+            may_hear(8, 48_000, PTP_HERE, 0, CardClock::Ptp, &Timing::Ptp),
             Hearing::Yes
         );
     }
@@ -439,9 +546,82 @@ mod tests {
             ..PTP_HERE
         };
         assert_eq!(
-            may_hear(8, offer, 0, CardClock::Ptp, &Timing::Ptp),
-            Hearing::No(Silence::Rate { rate: 96_000 })
+            may_hear(8, 48_000, offer, 0, CardClock::Ptp, &Timing::Ptp),
+            Hearing::No(Silence::Rate {
+                rate: 96_000,
+                card: 48_000
+            })
         );
+    }
+
+    #[test]
+    fn a_stream_at_the_cards_own_rate_is_heard_whatever_that_rate() {
+        for rate in SEND_RATES {
+            let offer = Offer {
+                sample_rate: rate,
+                ..PTP_HERE
+            };
+            assert_eq!(
+                may_hear(8, rate, offer, 0, CardClock::Ptp, &Timing::Ptp),
+                Hearing::Yes
+            );
+            // And one at 48 kHz is silent on a card at another rate, saying both.
+            if rate != 48_000 {
+                assert_eq!(
+                    may_hear(8, rate, PTP_HERE, 0, CardClock::Ptp, &Timing::Ptp),
+                    Hearing::No(Silence::Rate {
+                        rate: 48_000,
+                        card: rate
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_format_is_a_rate_streams_are_sent_at_in_packets_of_one_ms_or_less() {
+        assert_eq!(CardFormat::default(), CardFormat::DEFAULT);
+        assert_eq!(CardFormat::new(48_000, 1000), Ok(CardFormat::DEFAULT));
+        let f = CardFormat::new(96_000, 1000).unwrap();
+        assert_eq!(
+            (f.rate(), f.packet_frames(), f.packet_ns()),
+            (96_000, 96, 1_000_000)
+        );
+        let f = CardFormat::new(44_100, 1000).unwrap();
+        // AES67's "1 ms" at 44.1 kHz: 48 frames, about 1.088 ms.
+        assert_eq!((f.packet_frames(), f.packet_ns()), (48, 1_088_435));
+        let f = CardFormat::new(192_000, 125).unwrap();
+        assert_eq!((f.packet_frames(), f.packet_ns()), (24, 125_000));
+        assert_eq!(CardFormat::new(48_000, 333).unwrap().packet_frames(), 16);
+        for (rate, us) in [(32_000, 1000), (48_000, 4000), (96_000, 500), (0, 1000)] {
+            assert!(
+                matches!(CardFormat::new(rate, us), Err(BridgeError::Spec(_))),
+                "{rate} Hz, {us} µs"
+            );
+        }
+        let words = |rate, us| match CardFormat::new(rate, us) {
+            Err(BridgeError::Spec(words)) => words,
+            other => panic!("{other:?}"),
+        };
+        assert!(words(32_000, 1000).contains("44100, 48000"));
+        assert!(words(48_000, 4000).contains("125, 250, 333 or 1000"));
+    }
+
+    #[test]
+    fn the_engines_margin_is_two_packets_and_never_under_2_ms() {
+        let margin = |rate, us| CardFormat::new(rate, us).unwrap().margin_frames();
+        // As it always was at 48 kHz in 1 ms packets.
+        assert_eq!(margin(48_000, 1000), 96);
+        assert_eq!(margin(96_000, 1000), 192);
+        assert_eq!(margin(192_000, 1000), 384);
+        // 44.1 kHz's 48-frame packets: two packets (2.18 ms).
+        assert_eq!(margin(44_100, 1000), 96);
+        // Short packets keep 2 ms.
+        assert_eq!(margin(48_000, 125), 96);
+        assert_eq!(margin(192_000, 125), 384);
+        // 2 ms at 44.1 kHz is 88.2 frames: 89, never under.
+        assert_eq!(margin(44_100, 125), 89);
+        assert_eq!(CardFormat::new(96_000, 250).unwrap().frames_in_ms(2.5), 240);
     }
 
     #[test]
@@ -449,6 +629,7 @@ mod tests {
         assert_eq!(
             may_hear(
                 8,
+                48_000,
                 PTP_HERE,
                 0,
                 CardClock::Waiting,
@@ -458,7 +639,10 @@ mod tests {
         );
         // PTP-timed while the card is not on PTP: PTP has just locked.
         for card in [CardClock::Waiting, CardClock::Stream] {
-            assert_eq!(may_hear(8, PTP_HERE, 0, card, &Timing::Ptp), Hearing::Later);
+            assert_eq!(
+                may_hear(8, 48_000, PTP_HERE, 0, card, &Timing::Ptp),
+                Hearing::Later
+            );
         }
     }
 
@@ -638,7 +822,7 @@ mod tests {
     #[test]
     fn a_stream_with_another_channel_count_is_silent_whatever_the_clock() {
         for card in [CardClock::Ptp, CardClock::Waiting, CardClock::Mac] {
-            let hearing = may_hear(2, PTP_HERE, 0, card, &Timing::Ptp);
+            let hearing = may_hear(2, 48_000, PTP_HERE, 0, card, &Timing::Ptp);
             assert_eq!(
                 hearing,
                 Hearing::No(Silence::Channels {
@@ -655,7 +839,14 @@ mod tests {
             ptp_domain: None,
             ..PTP_HERE
         };
-        let hearing = may_hear(8, offer, 0, CardClock::Ptp, &stream_timed(Why::NoPtpNamed));
+        let hearing = may_hear(
+            8,
+            48_000,
+            offer,
+            0,
+            CardClock::Ptp,
+            &stream_timed(Why::NoPtpNamed),
+        );
         assert_eq!(
             hearing,
             Hearing::No(Silence::OffClock {
@@ -668,18 +859,33 @@ mod tests {
             ..PTP_HERE
         };
         assert_eq!(
-            may_hear(8, offer, 0, CardClock::Ptp, &stream_timed(Why::NoPtpNamed)),
+            may_hear(
+                8,
+                48_000,
+                offer,
+                0,
+                CardClock::Ptp,
+                &stream_timed(Why::NoPtpNamed)
+            ),
             Hearing::No(Silence::OtherDomain { stream: 3, ours: 0 })
         );
         // On this Mac's clock nothing received is heard.
         assert_eq!(
-            may_hear(8, PTP_HERE, 0, CardClock::Mac, &stream_timed(Why::NoLock)),
+            may_hear(
+                8,
+                48_000,
+                PTP_HERE,
+                0,
+                CardClock::Mac,
+                &stream_timed(Why::NoLock)
+            ),
             Hearing::No(Silence::MacClock)
         );
         // A second stream-timed stream.
         assert_eq!(
             may_hear(
                 8,
+                48_000,
                 PTP_HERE,
                 0,
                 CardClock::Stream,

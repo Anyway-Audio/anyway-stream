@@ -66,7 +66,7 @@ then, for example, `paradiso card --send "Mac Out@1-2"`. More in
 |---|---|---|---|
 | Linux | In beta 1. Run on real hardware on one machine, an x86-64 laptop with a USB network adapter, kernel 7.3, PipeWire 1.6: on Fedora 44 for the checks of 2026-12-12, on Fedora 45 from 2026-12-13 (the 8-hour receive included). CI: the container image `fedora:latest`, on x86-64. A Raspberry Pi 5 (Debian 13, aarch64, kernel 6.18) has received a hardware sender's stream for ten minutes and a Paradiso stream for five with nothing lost (receive only so far). | In beta 1, as the library. | The PipeWire card (`send --card`, `receive --card`, build feature `pipewire`): on its own track, first version, tried on that one machine. |
 | macOS | In beta 1. Run on real hardware on one Mac, on macOS 27.2.1 and 27.3, Apple silicon. Intel Macs never run. CI: GitHub's macOS runner. | In beta 1, as the library. | The Core Audio card (`paradiso card`, plug-in in `macos-driver/`): on its own track, single-user Macs only for now. |
-| Windows | Planned, not yet supported (#25). The workspace's tests, the loopback PTP and multicast DNS tests included, pass on one real machine (Windows 11 Pro, x86-64, MSVC toolchain, 2026-12-16), on loopback only; CI runs the same. Never run on a real network. | Planned, not yet supported. Sent and received a stream on loopback on that machine (2026-12-16); never run on a real network. | Planned, not started. |
+| Windows | Planned, not yet supported (#25). The workspace's tests, the loopback PTP and multicast DNS tests included, pass on one real machine (Windows 11 Pro, x86-64, MSVC toolchain, 2026-12-16), on loopback only; CI runs the same. Never run on a real network. | Planned, not yet supported. Sent and received a stream on loopback on that machine (2026-12-16); never run on a real network. | Planned. Stage 1 of the kernel driver (`windows-driver/`) builds with the EWDK and passed its first gate in a test-signed virtual machine (2026-12-17: loaded, 10 min render and capture, 20 install cycles, Driver Verifier on); not signed for release, no link to the engine yet. |
 
 Other Linux distributions: the code builds there in principle, but none has
 been tried. Windows is planned and not yet supported. Intel Macs have never
@@ -87,8 +87,9 @@ and [docs/linux-sound-card.md](docs/linux-sound-card.md).
 
 **Versions.** The path was alpha.N, now `0.1.0-beta.2`, then release
 candidates, then 1.0. 1.0 needs ST 2110-30, ST 2022-7 and Windows support.
-Of these, only the sending side of ST 2022-7 is built so far, tested on
-loopback only (see "Sending on two networks" below). What is frozen at beta 1:
+Of these, ST 2022-7 is built so far for sending and, in the library only,
+for receiving, tested on loopback only (see "Sending on two networks"
+below). What is frozen at beta 1:
 [docs/stability.md](docs/stability.md). Severity of defects: [docs/SEVERITY.md](docs/SEVERITY.md). Every command and flag: [docs/COMMAND.md](docs/COMMAND.md).
 
 ## Help wanted: hardware and setups we could not test
@@ -106,6 +107,19 @@ reports go through the issue forms; security reports privately (see
 [SECURITY.md](SECURITY.md)).
 
 ## Changes
+
+Since 0.1.0-beta.2 (unreleased; see [CHANGELOG.md](CHANGELOG.md)):
+
+- Fixed, safety: on a 24-bit integer sound card any sample outside -1.0
+  to just under +1.0 wrapped, its sign possibly flipped: +1.0 played as
+  full-scale negative, and just below -1.0 as full-scale positive.
+  `cpal`'s 24-bit conversion has no range check. Every card output
+  (`receive --play`/`--device`, `receive --card`, `paradiso card`, the
+  bench tool's `paradiso-card loop`) is now
+  clamped to the card's full scale first, with samples that are not
+  numbers made silence, and the status line counts both
+  (`N samples clamped, M non-finite`). `--card-headroom` lets a float
+  card have samples beyond full scale; an integer card is always clamped.
 
 What changed in 0.1.0-beta.2 (`paradiso-proto` is released with it, as
 0.1.0-beta.2, additions only; `paradiso-dns` is unchanged at 0.1.0-beta.1;
@@ -802,14 +816,16 @@ counts a packet as sent and does not hand it to the network.
 
 | Crate | What it is |
 |---|---|
-| `crates/paradiso-proto` | Wire formats with no I/O: RTP, L16/L24 PCM, SDP (with the RFC 7273 clock attributes), SAP, PTPv2 messages, RTSP DESCRIBE, and multicast DNS (`dns`, re-exported from `paradiso-dns`) |
+| `crates/paradiso-proto` | Wire formats with no I/O: RTP, L16/L24/L20 and Paradiso's F32 PCM, SDP (with the RFC 7273 clock attributes), SAP, PTPv2 messages, RTSP DESCRIBE, and multicast DNS (`dns`, re-exported from `paradiso-dns`) |
 | `crates/paradiso-dns` | DNS and multicast DNS messages for DNS-SD discovery (sections apart; A, AAAA, PTR, SRV, binary TXT, NSEC, other types kept as bytes; compression; the probe tiebreak), with no I/O, no dependencies, `no_std` with `alloc`; a DNS-SD browser and a multicast DNS responder as state machines; and, with the `std` feature, a thread that drives them on sockets; its own version line, 0.1.0-alpha.2. Shared by RAVENNA discovery here and AES70 discovery in Primo Mobile |
 | `crates/paradiso` | The engine: PTP ordinary clock (follower and grandmaster), clock model, receiver, packetizer, SAP directory, RAVENNA session browser, discovery of both as one library type (`browse`), clock-locked sound card playout and capture, plus sockets and real-time threads, and a session each for receiving and for sending a whole stream whose health can be read (`receive_session`, `send_session`) |
-| `crates/paradiso-audio` | Sound devices through the system's audio API (cpal): lists them, plays a received stream on one, captures one for sending. `Output` runs a `Mixer` on a device (several feeds, each on chosen channels; `start_playback` is one feed on one) |
+| `crates/paradiso-audio` | Sound devices through the system's audio API (cpal): lists them, plays a received stream on one, captures one for sending. `Output` runs a `Mixer` on a device (several feeds, each on chosen channels; `start_playback` is one feed on one). What it plays is guarded on the way to the card (`paradiso::output_guard`): clamped to the card's full scale, samples that are not numbers silenced, both counted (`Output::guarded`) |
 | `macos-driver/layout` (`paradiso-card-layout`) | The layout of the Mac sound card's shared memory, shared by the plug-in and the program that owns it |
 | `macos-driver/card` (`paradiso-card`) | The library of the program that owns the Mac sound card: puts streams on the card's inputs and outputs and follows the network's clock (see [macos-driver/docs/sound-card.md](macos-driver/docs/sound-card.md)) |
+| `windows-driver` | The Windows sound card's kernel driver (C, ACX/KMDF; not a crate). Stage 1, builds with the EWDK, gate-tested in a test-signed virtual machine: one render and one capture endpoint, a test tone, no link to the engine yet (see [windows-driver/README.md](windows-driver/README.md)) |
 | `tools/paradiso-cli` | The `paradiso` command: `interfaces`, `devices`, `discover`, `ptp`, `receive`, `send`, `card` |
 | `tools/paradiso-bench` | `paradiso-bench` (not published): two machines on one network test each other's PTP, sending and receiving, and print one report (see [its README](tools/paradiso-bench/README.md)) |
+| `tools/paradiso-wincapture` | `paradiso-wincapture` (not published, Windows): captures from the Paradiso Windows card through WASAPI and measures the stage 1 test tone and every discontinuity against QPC (see [windows-driver/README.md](windows-driver/README.md), "Stage 1 gate checklist") |
 
 ## Trying it against hardware
 
@@ -922,9 +938,93 @@ Limits, plainly:
   second leg, free-running at this machine's crystal's error until PTP
   returns (tested on loopback with the master stopped and the first leg's
   sends failing).
-- Receiving both legs and merging them is not built yet; a receiver that
-  reads only the first section of the description takes the first leg.
+- Receiving both legs and merging them is built in the library
+  (`ReceiveSession::start_redundant`, Classes A and B of ST 2022-7
+  clause 7), tested on loopback only; `paradiso receive` does not take a
+  second leg yet, and reads only the first section of the description, so
+  it takes the first leg. See "Receiving on two networks" below.
 - `paradiso card` and the sound-card bridges send on one leg only.
+
+## Receiving on two networks (ST 2022-7), library only
+
+`ReceiveSession::start_redundant` receives one stream on two to four legs
+and plays each packet from whichever leg brings it first (ST 2022-7
+Annex A: copies are matched by sequence number and timestamp). A loss on
+one leg is filled from another; a leg that stops, or whose interface goes
+away, costs nothing while another brings the stream within the receiver
+class's bound on the difference between the legs (clause 7, Table 1:
+10 ms for Class A, the default, 50 ms for Class B). Each leg has its own
+counts (`leg_counts`; ST 2022-7 Annex B), state and failure, and the
+session says when a leg falls silent, comes back, is later than its class
+allows, carries another stream, or when the stream is no longer protected.
+A player should allow `RedundancyOptions::network_allowance_ms` (20 ms for
+Class A, 60 ms for Class B) with `LinkOffset::redundant`, fixed at the
+start: raising it once a leg fails would be the gap the second leg is
+there to prevent.
+
+Limits, plainly:
+
+- Library only; the command and the sound cards do not receive two legs
+  yet. Class C (450 ms) is refused, and the stream clock (`--stream-clock`
+  in the command) is not yet tuned for a slower leg taking over.
+- Tested on loopback only: two groups on the loopback interface, and two
+  loopback addresses on Linux for one leg's interface going away. No
+  hardware, no second network and no other maker's ST 2022-7 sender has
+  been tried.
+- The description is read again (SAP) on the first leg's interface only.
+- Two legs at the same group and port must name sources that tell them
+  apart (each leg's are read from its own media section, as RFC 7104
+  section 4.1 writes them); the same group from the same source on two
+  networks is refused.
+- Two unicast legs on one port must each be sent to one of this machine's
+  addresses, and not to the same one: each leg's socket is bound to its
+  own. Two unicast legs to one address and port are refused even with
+  different sources, as the system, not the source, picks which socket
+  gets a packet. A leg described as sent to 0.0.0.0 is refused when another
+  leg uses its port. On Windows a leg does
+  not check the address each packet was sent to (the system does not say
+  it there). Two multicast legs on one port are UNVERIFIED on Windows:
+  whether it hands one group's packets to a socket that joined another
+  on the same port is not yet checked.
+- The network allowance is fixed by the class and is not raised: when
+  the slower leg's transit, measured while both legs are first heard,
+  needs more, the session says so once
+  (`ReceiveEvent::NetworkAllowanceCapped`) and keeps the class's
+  allowance, so that leg's copies may come too late to fill in. Measured
+  only when the stream is timed by PTP.
+- At the start the first stream heard is played, whichever leg brings
+  it. A misconfigured leg heard first is the one played;
+  `ReceiveEvent::LegsDisagree` names the leg played and the leg that
+  disagrees with it.
+- A leg that has never brought the stream (a misconfigured or unpaired
+  sender: another SSRC, or the stream's SSRC with another timestamp
+  base) is taken only after a run of at least 50 of its packets and
+  50 ms of media with no leg bringing the stream between them. A pause
+  or burst loss of the leg played shorter than that, at any packet time,
+  does not move the stream to it. The limit, plainly: a foreign sender
+  that both legs bring, or one leg bringing both streams while the other
+  brings the foreign one, is taken once the leg played has been silent
+  for the down time (10 ms, or 8 packet times if longer). A leg that
+  brought the stream and then alone takes another timestamp base under
+  its SSRC (re-patched to another sender) is taken as its sender
+  restarting, as one leg alone would, once the leg played has been silent
+  for the down time: this lasts until that leg is said to disagree (1 s
+  held with nothing agreeing), or its interface goes away or its group
+  is joined again (or joins for new sources); after that it needs the
+  run. The same holds for one leg carrying two senders under one SSRC.
+  After a degrade to such a leg, with the other leg back on the old
+  stream, the stream moves between the two legs once per pause of the
+  leg played (10 ms or longer), for as long as such pauses come less
+  than a second apart. Another SSRC always needs the
+  run, on any leg.
+- Switch times, for 1 ms packets: a sender restart that both legs bring
+  is taken by the merger as soon as no leg delivers the old stream (a
+  new SSRC then still needs the receiver's 50 packets, as on one leg).
+  A switch to a sender that only one leg brings, as when the other leg
+  is cut, leaves a gap of about 100 ms: 50 ms of the merger's run and 50
+  packets of the receiver's (96 ms measured on loopback). At 125 us
+  packets the run is 50 ms (400 packets), then the receiver's 50 packets
+  (6.25 ms): about 56 ms, where one leg alone would take about 6 ms.
 
 ## On a fresh Linux machine
 
@@ -938,7 +1038,9 @@ Limits, plainly:
   question about who still wants a multicast stream goes unanswered and the
   stream stops after about a minute.
 - The PipeWire sound card needs `--features pipewire` at build time, with
-  `pipewire-devel` and `clang-devel` installed.
+  `pipewire-devel` and `clang-devel` installed: PipeWire 0.3.50 or later
+  (the build stops with a plain message on an older one). Ubuntu 22.04's
+  0.3.48 is reported to be below it (not checked here).
 
 The rest (other ports, the checks to run, what to expect) is in
 [docs/hardware-testing.md](docs/hardware-testing.md).
@@ -959,7 +1061,8 @@ ones (tried on one 32-bit card on Linux; 16- and 24-bit by test only).
 
 On Linux, `paradiso send --card` makes a sound card in PipeWire that
 programs can play to and that runs at the network's rate, so nothing is
-resampled, and `paradiso receive --card` makes one that programs can
+resampled while PipeWire's graph runs at the stream's rate (see the
+formats below for another rate), and `paradiso receive --card` makes one that programs can
 record a stream from. Both are a first version behind the `pipewire`
 build feature, tried on one machine. Capture into a stream
 has been measured through the `send --card` card; a hardware input
@@ -971,7 +1074,10 @@ needs: `paradiso receive "name" --stream-clock` times the stream from its
 own packets, following the earliest arrivals, and plays or records it at
 a delay that is steady but not tied to the network's clock. It will not
 play in step with other devices, and does not try to. The same clock is
-used on its own account when a stream names no PTP clock, when no lock
+used on its own account when a stream names no PTP clock, or PTP in
+another domain than the PTP service given to the library
+(`PtpService::domain`; `receive` starts PTP in the stream's own domain,
+and the card bridge silences a stream in another), when no lock
 comes, when the lock is too noisy to trust, or when the stream's
 description says its media clock is the sender's own (`a=mediaclk:sender`,
 ST 2110-10 clause 8.3: the sender's clock is not locked to the reference
@@ -1180,22 +1286,100 @@ only, so only 48 kHz L24 1 ms has been tried against hardware.
 | 48 kHz, L24, 1 ms, up to 8 channels | tried against hardware | tried against hardware |
 | 44.1, 48, 96 kHz, L16 or L24, 125, 250, 333 µs, 1 ms, 4 ms | loopback, bit for bit | loopback, bit for bit |
 | 88.2, 176.4, 192 kHz, the same packet times | loopback, bit for bit | loopback, bit for bit (4 ms only where one channel fits 1,440 bytes) |
+| L20 (RFC 3190, not AES67), the same rates and packet times | loopback, bit for bit (20-bit values); a packet whose odd sample count leaves the last byte half used is unit-tested only (Paradiso never sends one) | loopback, bit for bit; `--payload-type` 120 by default |
+| F32, Paradiso's 32-bit float (`x.paradiso-F32`): Paradiso to Paradiso only | loopback, bit for bit at 48, 96 and 192 kHz, 125 µs and 1 ms | loopback, bit for bit; payload type 122 by default |
 | 125 µs, more than 8 channels (ST 2110-30 levels C, CX) | taken up to 1,440 bytes of audio a packet; tested at 9, 32 and 64 channels at 48 kHz and 9, 16 and 32 at 96 kHz | the same; pacing measured by hand (an ignored test): lateness about 39 µs on average, up to 0.2 to 1.8 ms without real-time priority |
 | 352.8, 384 kHz | taken, untested | refused |
 | more than 1,440 bytes of audio a packet | taken up to 8,952 bytes of UDP payload, untested | refused (AES67 clause 6.3) |
 
 Up to 8 channels at every packet time, and more only in packets shorter
 than 1 ms, as far as 1,440 bytes of audio a packet allows (80 channels of
-L24 at 48 kHz in 125 µs packets); above 64 at 48 kHz and 32 at 96 kHz is
-untested. `a=ptime` is written in microseconds ("1.088" for 48 frames at
+L24, 96 of L20 and 60 of F32 at 48 kHz in 125 µs packets); above 64 at
+48 kHz and 32 at 96 kHz is untested. F32 takes 4 bytes a sample, so at
+48 kHz in 1 ms packets it fits 7 channels, not 8, and fewer at higher
+rates (3 at 96 kHz, 1 at 192 kHz). L20 packs two samples in 5 bytes
+(RFC 3190 clause 4).
+
+L20 and F32 are not AES67 encodings. AES67 and ST 2110-30 receivers may
+refuse an L20 stream. **F32 is Paradiso's own and is not AES67**: its
+name, `x.paradiso-F32`, is in the RFC 6838 `x.` tree, whose names cannot
+be registered (RFC 6838 section 3.4), so other makers' gear will refuse it; send L24 to them.
+`paradiso send` and `receive` say so when used with either, and
+`discover` labels them `[F32 (Paradiso only)]` and `[L20 (not AES67)]`.
+A description of an encoding this build does not read is left out with
+its name ("encoding \"L32\" is one this build cannot read").
+
+A float stream carries every normal finite sample, and ±0.0, bit for bit
+from sender to receiver ring, and into a float WAV recording (`receive
+--wav`, which records an F32 stream as 32-bit float unless
+`--record-format pcm24` is given). That includes values above full scale
+(to about ±3.4 × 10^38). NaN, infinities and subnormals arrive as zero
+and are counted: at the sender (`SendCounts`, on `send`'s status line)
+and, for a sender that does not flush them, at the receiver
+(`ReceiveCounts`, on `receive`'s). Not claimed: more dynamic range at a
+converter. A 24-bit recording of a float stream is clipped at full scale
+and rounded to 24 bits, as L24 is. `a=ptime` is written in microseconds ("1.088" for 48 frames at
 44.1 kHz, where AES67's Table 4 example shows "1.09"; both are within half
 a frame, as its clause 8.1 asks, and both are read).
 
 At 44.1 kHz AES67's "1 ms" is 48 frames (about 1.088 ms), and its other
-packet times likewise count the frames of the 48 kHz packet. A sound card
-input (`send --input`), the PipeWire `--card`, and the Mac and card-bridge
-paths send and receive at 48 kHz in 1 ms packets only; a received stream at
-another rate is resampled to the card's.
+packet times likewise count the frames of the 48 kHz packet.
+
+Sound cards run at the stream's own rate where the card and the system
+let them; where they do not, the audio is resampled, and the command says
+so. Defaults stay 48 kHz and 1 ms. Tested on loopback, and with PipeWire
+1.6.12 on one machine (graph allowed 48 and 96 kHz); no hardware card at
+another rate has been tried.
+
+- `send --input` takes `--rate` and `--packet-time` as a tone does. The
+  input is opened at the stream's rate when it offers it, and the
+  stream's packets are read from it as they are; else it is opened at its
+  own rate and resampled. Even at the same rate the card's clock is not
+  the network's, so its drift is steered out through the same filter: the
+  samples sent are not the card's own, bit for bit. On Linux the default
+  device is often PipeWire's (or PulseAudio's) ALSA plug-in, which takes
+  any rate and may convert from its own: only an ALSA `hw:` device is
+  said to convert nothing; for any other the start line says a sound
+  server may convert.
+- `send --card` (and `receive --card`, at the stream's rate) makes a
+  PipeWire card that asks the graph for the stream's rate (`node.rate`,
+  not forced). PipeWire moves its graph only to a rate in
+  `default.clock.allowed-rates` with nothing else playing; otherwise it
+  resamples between the card and the graph. The status line says which
+  ("native rate" or "resampled by PipeWire"), and once the reason and
+  what would change it. When the graph changes rate while the card runs,
+  the card's forced cycle (`node.force-quantum`, in the graph's frames)
+  follows it. At 44.1 kHz in a 48 kHz graph the card's cycle is not a
+  whole number of graph frames: a 5 ms `send --card` cycle (240 frames)
+  is forced to the nearest, 261 graph frames, so a cycle (5 packets) is
+  sent silent about every 6.3 s (computed from the plan, and counted on
+  the status line; measured with PipeWire 1.6.12: 239.793 frames handed
+  over a cycle, which agrees). A `receive
+  --card` card hands PipeWire's converter exactly the frames it asks for,
+  half a cycle behind the newest: at 44.1 kHz in a 48 kHz graph it drops
+  a cycle of the stream about every 6.3 s (measured 720 frames in 20 s,
+  759 planned); a 48 kHz card in a 44.1 kHz graph hands on a block of
+  silence about every 2.2 s (measured: 4 blocks in 8.6 s, no lone silent
+  frame). Both are counted. 0.1.0-beta.2 handed a whole cycle each time,
+  and a program recording a 44.1 kHz stream from its card in a 48 kHz
+  graph heard 51.5% silence (measured with its own command and PipeWire
+  1.6.12); fixed. Details in
+  [docs/linux-sound-card.md](docs/linux-sound-card.md).
+- The card bridge (`paradiso-card-bridge`) runs its card and every stream
+  on it at one rate, 44.1 to 192 kHz, in 125, 250, 333 µs or 1 ms packets
+  (`BridgeConfig::rate`, `packet_time_us`); it converts no rate: a card
+  that will not run at the rate fails the start, and a stream at another
+  rate is not heard (`Silence::Rate`, which names both rates). This is
+  how 0.1.0-beta.2 already behaved: its bridge ran at 48 kHz and left a
+  stream at another rate silent; its README said such a stream was
+  resampled, which was wrong. On loopback over the test card,
+  sends at 44.1, 96 and 192 kHz carry the card's outputs bit for bit, and
+  streams at those rates land on its inputs bit for bit
+  (`crates/paradiso-card-bridge/tests/native_rates.rs`).
+- The Mac card (`paradiso card`) stays at 48 kHz and 1 ms, the plug-in's
+  only rate.
+- `receive --play` is unchanged: a stream at another rate than the
+  output's is resampled to it.
 
 A stream whose description has an include-mode source filter naming IPv4
 addresses is joined for those sources only (IGMPv3
@@ -1223,14 +1407,14 @@ cover the group, the media-level one is read alone (RFC 4570, section 3.1). This
 no routed network with IGMPv3 snooping has been tried, and macOS and Windows
 have been built for but not run.
 
-Not built yet: L20 and other encodings than L16 and L24 (no standard
-Paradiso follows asks a receiver for them), 32-bit or floating-point
-samples (no registered RTP payload carries them), ST 2110-31's AM824
-(AES3 carried transparently), sending at 352.8 or 384 kHz, sending from a
-sound card at a rate other than 48 kHz, listing its own streams the RAVENNA way, unicast stream
+Not built yet: encodings other than L16, L24, L20 and Paradiso's F32
+(32-bit integer samples, and a registered float payload, of which there
+is none), ST 2110-31's AM824 (AES3 carried transparently), sending at 352.8 or 384 kHz, the Mac sound card
+at a rate other than 48 kHz, listing its own streams the RAVENNA way, unicast stream
 setup and unicast PTP, following PTP over Wi-Fi, kernel or hardware
-transmit timestamps, receiving redundant streams (ST 2022-7; sending is
-built, see "Sending on two networks"), control (AES70, NMOS),
+transmit timestamps, receiving redundant streams from the command
+(ST 2022-7; sending is built, and receiving in the library: see "Sending
+on two networks"), control (AES70, NMOS),
 and Windows support, which is planned and in flight (see Windows below).
 
 ## Windows

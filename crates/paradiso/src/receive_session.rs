@@ -18,14 +18,17 @@ use crate::anchor::{
     Action, AnchorWriter, MediaAnchor, Reanchoring, ReceiveEvent, RestartKind, Retime, SourceKind,
 };
 use crate::clock::{ClockModel, ClockSource, MediaClock};
+use crate::leg_watch::LegWatch;
 use crate::link::{LinkChange, Membership};
 use crate::media_clock::MediaClockKind;
+use crate::merge::{Disagreement, MergeConfig, Merger, Offer, LEG_COUNT_WORDS, MAX_LEGS};
+pub use crate::merge::{LegCounts, LegCountsReader, LegState, ReceiverClass};
 use crate::net;
 use crate::proto::sdp::{RefClock, StreamInfo};
 use crate::ptp_service::PtpService;
 use crate::receiver::{CountsReader, ReceiveCounts, Receiver, ReceiverConfig, ReceiverStats};
-use crate::redescribe::{DescriptionSource, DescriptionWatch, Trust, Unreadable};
-use crate::ring::RingReader;
+use crate::redescribe::{DescriptionSource, DescriptionWatch, LegSection, Trust, Unreadable};
+use crate::ring::{RingReader, Snapshot};
 use crate::sleep;
 use crate::stream_clock::{SharedStreamClock, StreamClock};
 
@@ -93,10 +96,14 @@ impl ReadCursor {
 
 /// Why a stream is timed from its own packets.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Why {
     /// It was asked for, whatever clock the stream names.
     Asked,
-    /// The stream names no PTP clock.
+    /// The stream names no PTP clock; or, when a PTP service was given, it
+    /// names PTP in another domain than the service's
+    /// ([`PtpService::domain`]). With no service, a stream naming PTP in
+    /// any domain is [`Why::NoLock`] instead.
     NoPtpNamed,
     /// The PTP service had no lock when the stream was started.
     NoLock,
@@ -160,6 +167,7 @@ const RETIMED_OTHER: u8 = 3;
 
 /// What a received stream is timed by.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Timing {
     /// The PTP clock the stream names.
     Ptp,
@@ -172,6 +180,7 @@ pub enum Timing {
 
 /// How a receiving session is doing.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Health {
     /// Receiving, or waiting for packets.
     Running,
@@ -357,6 +366,7 @@ impl ReceiveTarget {
 
 /// How a stream is to be received.
 #[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
 pub struct ReceiveOptions {
     /// Time the stream from its own packets whatever clock it names.
     pub stream_clock: bool,
@@ -480,6 +490,46 @@ pub(crate) fn source_filter_addresses(sdp: &paradiso_proto::sdp::Sdp) -> usize {
         .sum()
 }
 
+/// The media section of `sdp` that a leg of a stream sent twice or more
+/// (ST 2022-7) is described by: the one whose `a=mid` is `mid`, when the
+/// leg has one; else the only section sent to `group`, if just one is.
+/// Two sections to one group, told apart only by their sources (RFC 7104
+/// section 4.1), need the mid.
+pub(crate) fn leg_section<'a>(
+    sdp: &'a paradiso_proto::sdp::Sdp,
+    mid: Option<&str>,
+    group: Ipv4Addr,
+) -> Option<&'a paradiso_proto::sdp::Media> {
+    if let Some(mid) = mid {
+        return sdp.media.iter().find(|m| m.mid() == Some(mid));
+    }
+    let mut to_group = sdp
+        .media
+        .iter()
+        .filter(|m| m.connection.or(sdp.connection).map(|c| c.address) == Some(group));
+    match (to_group.next(), to_group.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
+}
+
+/// The sources the include-mode source filter of one media section of
+/// `sdp`, `media`, allows for `group`: that section's own `source-filter`
+/// lines, else the session's, as
+/// [`paradiso_proto::sdp::Sdp::include_sources`] reads them for a
+/// description of that section alone. The other sections' lines are not
+/// read: in a description of a stream sent twice to one group from two
+/// sources, each section names its own (RFC 7104 section 4.1).
+pub(crate) fn section_sources(
+    sdp: &paradiso_proto::sdp::Sdp,
+    media: &paradiso_proto::sdp::Media,
+    group: Ipv4Addr,
+) -> Option<Vec<Ipv4Addr>> {
+    let mut alone = sdp.clone();
+    alone.media = vec![media.clone()];
+    alone.include_sources(group)
+}
+
 /// `sources` as a session keeps them: sorted, each once, so that a
 /// packet's source is found by a binary search; `None` for more than
 /// [`MAX_SOURCES`].
@@ -545,26 +595,222 @@ struct SourceCheck {
     join: bool,
 }
 
-/// One path a stream comes in on (a "leg", as SMPTE ST 2022-7 calls it):
-/// the interface, the address and port the stream is sent to there, and
-/// the sources taken from it. A session receives on one leg for now.
+/// One path a stream comes in on, as the receiving thread opens it: the
+/// interface, the address and port the stream is sent to there, and the
+/// sources taken from it.
 #[derive(Debug, Clone)]
-pub(crate) struct Leg {
+struct LegPlan {
     interface: Ipv4Addr,
     destination: Ipv4Addr,
     port: u16,
     check: SourceCheck,
+    /// One leg of two or more (see [`LegPlan::of_redundant`]).
+    redundant: Option<RedundantLeg>,
 }
 
-impl Leg {
+/// How a leg of a stream received on two or more is told from the others.
+#[derive(Debug, Clone)]
+struct RedundantLeg {
+    /// The `a=mid` of its media section, if it was read from one.
+    mid: Option<String>,
+    /// Whether another leg is sent to the same port (on any address).
+    port_shared: bool,
+}
+
+impl LegPlan {
     /// `stream`, received on `interface` from the sources `check` allows.
-    fn of(interface: Ipv4Addr, stream: &StreamInfo, check: SourceCheck) -> Leg {
-        Leg {
+    fn of(interface: Ipv4Addr, stream: &StreamInfo, check: SourceCheck) -> LegPlan {
+        LegPlan {
             interface,
             destination: stream.destination,
             port: stream.port,
             check,
+            redundant: None,
         }
+    }
+
+    /// The same, as one leg of two or more: its socket takes only what
+    /// is sent to its own address (see [`LegSocket::open`]).
+    fn of_redundant(
+        interface: Ipv4Addr,
+        stream: &StreamInfo,
+        check: SourceCheck,
+        leg: RedundantLeg,
+    ) -> LegPlan {
+        LegPlan {
+            redundant: Some(leg),
+            ..LegPlan::of(interface, stream, check)
+        }
+    }
+}
+
+/// One path a stream sent twice or more comes in on (a "leg", as SMPTE ST
+/// 2022-7 calls it), for [`ReceiveSession::start_redundant`]: the
+/// interface it comes in on, the stream as described for that path (its
+/// address and port; the rest must agree with the other legs), and the
+/// sources taken from it.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Leg {
+    /// The interface the leg comes in on.
+    pub interface: Ipv4Addr,
+    /// The stream as described for this leg.
+    pub stream: StreamInfo,
+    /// The sources the leg's packets are taken from (none: any). Set
+    /// through [`Leg::sources`] (which also joins the group for them) or
+    /// [`Leg::only_from`] (which joins for any source): set here directly,
+    /// the group is joined as the leg was made, for any source after
+    /// [`Leg::new`].
+    pub sources: Vec<Ipv4Addr>,
+    /// Whether the group is joined for those sources.
+    join: bool,
+    /// The `a=mid` of the media section the leg was read from, by which
+    /// its sources are read again from a description read again.
+    mid: Option<String>,
+}
+
+impl Leg {
+    /// `stream`, received on `interface` from any source.
+    pub fn new(interface: Ipv4Addr, stream: &StreamInfo) -> Leg {
+        Leg {
+            interface,
+            stream: stream.clone(),
+            sources: Vec::new(),
+            join: false,
+            mid: None,
+        }
+    }
+
+    /// The leg described by `sdp` for `stream` (one of its media sections,
+    /// as [`paradiso_proto::sdp::Sdp::duplicates`] gives them), received
+    /// on `interface`: with the sources that section's own include-mode
+    /// source filter allows for its group (else the session's), joined
+    /// for as [`Leg::sources`] says. Each leg's are its section's only, so
+    /// that two legs sent to one group from two sources (RFC 7104 section
+    /// 4.1) are told apart. The section's `a=mid` is kept, to read the
+    /// leg's sources from the same section when the description is read
+    /// again.
+    pub fn from_sdp(
+        interface: Ipv4Addr,
+        sdp: &paradiso_proto::sdp::Sdp,
+        stream: &StreamInfo,
+    ) -> Leg {
+        let section = sdp.media_of(stream);
+        let sources = match section {
+            Some(media) => section_sources(sdp, media, stream.destination),
+            None => sdp.include_sources(stream.destination),
+        };
+        let mut leg = Leg::new(interface, stream).sources(sources.unwrap_or_default());
+        leg.mid = section.and_then(|m| m.mid()).map(str::to_string);
+        leg
+    }
+
+    /// The same, joined for these sources only and taking packets from
+    /// them only (none: any), as [`ReceiveSession::start_filtered`] does.
+    pub fn sources(mut self, sources: Vec<Ipv4Addr>) -> Leg {
+        self.join = !sources.is_empty();
+        self.sources = sources;
+        self
+    }
+
+    /// The same, taking packets only from `source` (joined for any), as
+    /// [`ReceiveSession::start_from`] does.
+    pub fn only_from(mut self, source: Ipv4Addr) -> Leg {
+        self.sources = vec![source];
+        self.join = false;
+        self
+    }
+}
+
+/// How a stream sent on two or more legs is received, for
+/// [`ReceiveSession::start_redundant`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RedundancyOptions {
+    /// The receiver class (SMPTE ST 2022-7:2019 clause 7): the largest
+    /// difference between the legs' delays that is ridden through. Classes
+    /// A (10 ms, the default) and B (50 ms) are taken; C is not yet.
+    pub class: ReceiverClass,
+}
+
+impl RedundancyOptions {
+    /// Receiving as `class` claims.
+    pub fn new(class: ReceiverClass) -> RedundancyOptions {
+        RedundancyOptions { class }
+    }
+
+    /// What a player should allow the network, in milliseconds, on top of
+    /// the sound card's delay: [`NETWORK_ALLOWANCE_MS`] for the faster
+    /// leg's trip and the class's bound on the difference between the
+    /// legs, so that the slower leg's copies are in time when the faster
+    /// leg fails (20 ms for Class A, 60 ms for Class B). Fixed at the
+    /// start: see [`crate::playout::LinkOffset::redundant`]. It is also
+    /// how far behind the clock a recording reads by default.
+    pub fn network_allowance_ms(&self) -> f64 {
+        NETWORK_ALLOWANCE_MS + self.class.pd_bound_ns(false) as f64 / 1e6
+    }
+}
+
+/// What a session on two or more legs shares with its receiving thread.
+struct Legs {
+    /// Each leg's counts, published after each of its packets.
+    counts: Arc<[Snapshot<LEG_COUNT_WORDS>]>,
+    /// Each leg's earliest and latest transit since last asked, packed
+    /// (see [`pack_transit`]).
+    transit: Box<[AtomicU64]>,
+    /// Each leg's state at the last look ([`LegState`] as a byte).
+    states: Box<[AtomicU8]>,
+    /// Whether the stream was protected at the last look.
+    protected: AtomicBool,
+}
+
+/// No transit since last asked: a range whose low end is above its high.
+const NO_TRANSIT: u64 = pack_transit(i32::MAX, i32::MIN);
+
+const fn pack_transit(low: i32, high: i32) -> u64 {
+    (low as u32 as u64) << 32 | high as u32 as u64
+}
+
+fn unpack_transit(packed: u64) -> Option<(i32, i32)> {
+    let (low, high) = ((packed >> 32) as u32 as i32, packed as u32 as i32);
+    (low <= high).then_some((low, high))
+}
+
+/// Widens a leg's transit range by `transit`, from the receiving thread.
+fn note_transit(range: &AtomicU64, transit: i32) {
+    // A reader may take the range between the load and the store: then
+    // try again on what it left.
+    let mut packed = range.load(Ordering::Relaxed);
+    loop {
+        let (low, high) = unpack_transit(packed).unwrap_or((transit, transit));
+        let wider = pack_transit(low.min(transit), high.max(transit));
+        match range.compare_exchange_weak(packed, wider, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(now) => packed = now,
+        }
+    }
+}
+
+/// A leg's name in a sentence: A for the first, B for the second.
+fn leg_name(leg: usize) -> char {
+    (b'A' + leg.min(25) as u8) as char
+}
+
+fn state_byte(state: LegState) -> u8 {
+    match state {
+        LegState::Absent => 0,
+        LegState::Active => 1,
+        LegState::Silent => 2,
+        LegState::Disagrees => 3,
+    }
+}
+
+fn byte_state(byte: u8) -> LegState {
+    match byte {
+        1 => LegState::Active,
+        2 => LegState::Silent,
+        3 => LegState::Disagrees,
+        _ => LegState::Absent,
     }
 }
 
@@ -578,6 +824,10 @@ struct LegSocket {
     membership: Membership,
     /// The addresses packets are taken from; none: from any.
     allowed: Vec<Ipv4Addr>,
+    /// The address packets are taken only when sent to, when the system
+    /// says where each was sent: a leg of two or more, whose socket could
+    /// otherwise be handed another leg's packets.
+    sent_to: Option<Ipv4Addr>,
     /// Whether the group is joined for those sources.
     ssm: bool,
     /// When the interface went away, while it is away.
@@ -593,12 +843,66 @@ struct LegSocket {
 impl LegSocket {
     /// Opens `leg`'s socket and joins its group; with what to say of the
     /// sources joined for, if anything.
-    fn open(leg: &Leg) -> io::Result<(LegSocket, Option<String>)> {
+    ///
+    /// A leg of two or more takes only what is sent to its own address:
+    /// a unicast leg's socket is bound to that address, not to any, so
+    /// that two legs sent to two of this machine's addresses on one port
+    /// each get their own (bound to any address, the system may hand
+    /// either leg's packets to either socket). One whose address is not
+    /// this machine's is bound to any address, as one leg is, unless
+    /// another leg uses its port: refused then, as the two could not be
+    /// told apart. Where the system says the address each packet was sent
+    /// to (Linux, macOS), a packet sent elsewhere (another leg's group,
+    /// handed to this socket as Linux hands every group joined on the
+    /// machine to a socket bound to the port) is left out too.
+    fn open(leg: &LegPlan) -> io::Result<(LegSocket, Option<String>)> {
         let SourceCheck { allowed, join: ssm } = leg.check.clone();
         let joined_for: &[Ipv4Addr] = if ssm { &allowed } else { &[] };
-        let (socket, how) =
-            net::open_receiver_from(leg.destination, leg.port, leg.interface, true, joined_for)?;
+        let own = match &leg.redundant {
+            Some(tell) if !leg.destination.is_multicast() => {
+                match net::open_unicast_receiver_at(leg.destination, leg.port) {
+                    Ok(socket) => Some(socket),
+                    Err(error) if tell.port_shared => {
+                        let why = match error.kind() {
+                            io::ErrorKind::AddrInUse => "that address and port are in use",
+                            io::ErrorKind::AddrNotAvailable => {
+                                "that address is not one of this machine's"
+                            }
+                            _ => "the system refused it",
+                        };
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "the leg sent to {}:{} cannot be told from another leg on that \
+                                 port: its socket cannot be bound to its own address, as {why} \
+                                 ({error})",
+                                leg.destination, leg.port
+                            ),
+                        ));
+                    }
+                    Err(_) => None,
+                }
+            }
+            _ => None,
+        };
+        let bound_to_own = own.is_some();
+        let (socket, how) = match own {
+            Some(socket) => (
+                socket,
+                net::GroupJoin {
+                    source_specific: false,
+                    warning: None,
+                },
+            ),
+            None => {
+                net::open_receiver_from(leg.destination, leg.port, leg.interface, true, joined_for)?
+            }
+        };
         net::enable_rx_timestamps(&socket);
+        let sent_to = (leg.redundant.is_some()
+            && (leg.destination.is_multicast() || bound_to_own)
+            && net::enable_destination_address(&socket))
+        .then_some(leg.destination);
         let membership = if ssm {
             Membership::joined_from(leg.destination, leg.interface, &allowed, &how)
         } else {
@@ -609,6 +913,7 @@ impl LegSocket {
                 socket,
                 membership,
                 allowed,
+                sent_to,
                 ssm,
                 away_since: None,
                 failing: false,
@@ -620,11 +925,18 @@ impl LegSocket {
 
     /// Whether a packet from `addressing` is left out for its source (see
     /// [`ReceiveSession::start_from`]).
+    ///
+    /// On a leg of two or more, also a packet said to be sent to another
+    /// address than the leg's (see [`LegSocket::open`]).
     fn foreign(&self, addressing: &net::Addressing) -> bool {
-        !self.allowed.is_empty()
-            && addressing
-                .source
-                .is_none_or(|source| self.allowed.binary_search(source.ip()).is_err())
+        let elsewhere = self
+            .sent_to
+            .is_some_and(|own| addressing.destination.is_some_and(|to| to != own));
+        elsewhere
+            || !self.allowed.is_empty()
+                && addressing
+                    .source
+                    .is_none_or(|source| self.allowed.binary_search(source.ip()).is_err())
     }
 
     /// Tells `failure` when a join again starts or stops failing.
@@ -647,6 +959,276 @@ impl LegSocket {
                     .then(|| self.membership.join_failure())
                     .flatten()
             });
+        }
+    }
+}
+
+/// Least time between two looks at the legs of a merged stream (see
+/// [`LegWatch`]): 5 ms.
+const LOOK_EVERY_NS: i64 = 5_000_000;
+
+/// A transit beyond this many seconds is the stream being re-anchored,
+/// not a transit: as the receiver's own range leaves it out.
+const MAX_TRANSIT_S: i64 = 10;
+
+/// The receiving thread's own state for a stream on two or more legs.
+struct Merging {
+    merger: Merger,
+    watch: LegWatch,
+    shared: Arc<Legs>,
+    /// Each leg's packets left out for their source.
+    foreign: [u64; MAX_LEGS],
+    /// Where each leg's copies of the stream come from, as the anchor is
+    /// told ([`Reanchoring::set_senders`]).
+    senders: [Option<IpAddr>; MAX_LEGS],
+    /// The leg whose socket is looked at first on the next read.
+    next: usize,
+    /// Until when each leg's socket is left alone after a read failed.
+    rest_until: [i64; MAX_LEGS],
+    /// Since when every leg's interface is gone, while it is.
+    all_away_since: Option<i64>,
+    last_look: i64,
+    /// The slower leg's transit against the network allowance.
+    allowance: AllowanceCheck,
+}
+
+/// How long after both legs are first heard their transits are measured
+/// against the network allowance: the 200 ms a player settles in.
+const ALLOWANCE_SETTLE_NS: i64 = 200_000_000;
+
+/// Kept over the slower leg's measured transit, as a single leg's
+/// automatic offset keeps it (`playout`'s spare).
+const ALLOWANCE_SPARE_MS: f64 = 5.0;
+
+/// The slower leg's transit, measured while two or more legs are first
+/// heard (ST 2022-7 design: "at least the slower leg's measured transit
+/// high-water plus the spare"), against the session's network allowance
+/// ([`RedundancyOptions::network_allowance_ms`], the cap the PM ruled on:
+/// the allowance never grows past it, so that the delay is known at the
+/// start). When the measure needs more, it is said
+/// ([`ReceiveEvent::NetworkAllowanceCapped`]), once in the session.
+///
+/// Measured only while the stream is timed by PTP: a session timed from
+/// its packets has no transit by PTP. Each time it is timed by PTP again
+/// (at the start, or retimed), it is measured afresh. Plain values:
+/// allocates nothing.
+#[derive(Debug, Clone, Copy)]
+struct AllowanceCheck {
+    /// The allowance, in frames.
+    cap_frames: i64,
+    /// The spare, in frames.
+    spare_frames: i64,
+    rate: i64,
+    /// Whether the stream is timed by PTP now.
+    by_ptp: bool,
+    /// When a second leg's transit was first noted, since timed by PTP.
+    from: Option<i64>,
+    /// Each leg's highest transit (frames) since then, while measuring.
+    high: [Option<i32>; MAX_LEGS],
+    /// Measured and judged, since timed by PTP.
+    judged: bool,
+    /// The need beyond the allowance was said: never said again.
+    said: bool,
+}
+
+impl AllowanceCheck {
+    fn new(allowance_ms: f64, rate: u32) -> Self {
+        AllowanceCheck {
+            cap_frames: (allowance_ms * rate as f64 / 1000.0).round() as i64,
+            spare_frames: (ALLOWANCE_SPARE_MS * rate as f64 / 1000.0).round() as i64,
+            rate: rate.max(1) as i64,
+            by_ptp: true,
+            from: None,
+            high: [None; MAX_LEGS],
+            judged: false,
+            said: false,
+        }
+    }
+
+    /// Whether the stream is timed by PTP (`true`) or from its packets,
+    /// as of the packet now taken. A change starts the measure over: none
+    /// while timed from packets, a fresh one once timed by PTP again.
+    fn timed_by_ptp(&mut self, by_ptp: bool) {
+        if by_ptp != self.by_ptp {
+            self.by_ptp = by_ptp;
+            self.from = None;
+            self.high = [None; MAX_LEGS];
+            self.judged = false;
+        }
+    }
+
+    /// Leg `leg` brought a copy at local `now_ns` `transit` frames after
+    /// its timestamp.
+    fn note(&mut self, leg: usize, transit: i32, now_ns: i64) {
+        if !self.by_ptp || self.judged || self.said || leg >= MAX_LEGS {
+            return;
+        }
+        if self
+            .from
+            .is_some_and(|from| now_ns.saturating_sub(from) > ALLOWANCE_SETTLE_NS)
+        {
+            return;
+        }
+        let high = &mut self.high[leg];
+        *high = Some(high.map_or(transit, |h| h.max(transit)));
+        if self.from.is_none() && self.high.iter().filter(|h| h.is_some()).count() >= 2 {
+            self.from = Some(now_ns);
+        }
+    }
+
+    /// At local `now_ns`: once the measure is over, what to say of it,
+    /// once in the session.
+    fn judge(&mut self, now_ns: i64) -> Option<ReceiveEvent> {
+        let from = self.from?;
+        if !self.by_ptp || self.judged || now_ns.saturating_sub(from) <= ALLOWANCE_SETTLE_NS {
+            return None;
+        }
+        self.judged = true;
+        let slower = self.high.iter().flatten().max().copied()? as i64;
+        let needed = slower + self.spare_frames;
+        if self.said || needed <= self.cap_frames {
+            return None;
+        }
+        self.said = true;
+        Some(ReceiveEvent::NetworkAllowanceCapped {
+            needed_ns: needed * 1_000_000_000 / self.rate,
+            allowance_ns: self.cap_frames * 1_000_000_000 / self.rate,
+        })
+    }
+}
+
+impl Merging {
+    /// Leg `leg`'s counts, published.
+    fn publish(&self, leg: usize) {
+        let mut counts = self.merger.leg_counts(leg);
+        counts.foreign = self.foreign[leg];
+        self.shared.counts[leg].write(counts.words());
+    }
+
+    /// Looks at the legs (at most every [`LOOK_EVERY_NS`]), saying what
+    /// changed in `events`, and publishes their states and counts.
+    fn look(&mut self, now_ns: i64, events: &Mutex<EventLog>) {
+        if now_ns.saturating_sub(self.last_look) < LOOK_EVERY_NS {
+            return;
+        }
+        self.last_look = now_ns;
+        self.watch.look(now_ns, &mut self.merger, |event| {
+            recover(events).push(event)
+        });
+        if let Some(event) = self.allowance.judge(now_ns) {
+            recover(events).push(event);
+        }
+        for (leg, state) in self.shared.states.iter().enumerate() {
+            state.store(
+                state_byte(self.merger.leg_state(leg, now_ns)),
+                Ordering::Relaxed,
+            );
+            self.publish(leg);
+        }
+        self.shared
+            .protected
+            .store(self.watch.protected(), Ordering::Relaxed);
+    }
+
+    /// Offers a packet that came on leg `leg` to the merger, noting its
+    /// transit (`now`: the arrival as a media timestamp) and where it came
+    /// from for the leg, and publishing the leg's counts. Only
+    /// [`Offer::First`] and [`Offer::Pass`] go on to the receiver.
+    fn offer(
+        &mut self,
+        leg: usize,
+        packet: &[u8],
+        arrival_ns: i64,
+        now: Option<u32>,
+        source: Option<IpAddr>,
+        reanchoring: Option<&mut Reanchoring>,
+    ) -> Offer {
+        let offer = self.merger.offer(leg, packet, arrival_ns);
+        if matches!(offer, Offer::First | Offer::Copy) {
+            if let (Some(now), Some(stamp)) = (now, packet.get(4..8)) {
+                let timestamp = u32::from_be_bytes([stamp[0], stamp[1], stamp[2], stamp[3]]);
+                let transit = now.wrapping_sub(timestamp) as i32;
+                let rate = self.merger.sample_rate() as i64;
+                if (transit as i64).abs() <= MAX_TRANSIT_S * rate {
+                    note_transit(&self.shared.transit[leg], transit);
+                    self.allowance.note(leg, transit, arrival_ns);
+                }
+            }
+            if source.is_some() && self.senders[leg] != source {
+                self.senders[leg] = source;
+                if let Some(reanchoring) = reanchoring {
+                    reanchoring.set_senders(&self.senders);
+                }
+            }
+        }
+        self.publish(leg);
+        offer
+    }
+}
+
+/// How long a leg's socket is left alone after a read from it failed
+/// other than by timing out: 50 ms, as one leg's is.
+const REST_NS: i64 = 50_000_000;
+
+impl Merging {
+    /// Leg `leg`'s read failed at `now_ns`: its socket is left alone for
+    /// [`REST_NS`], so that a broken socket does not hold up the others.
+    fn rest(&mut self, leg: usize, now_ns: i64) {
+        self.rest_until[leg] = now_ns.saturating_add(REST_NS);
+    }
+
+    /// Whether leg `leg`'s socket is being left alone at `now_ns`.
+    fn resting(&self, leg: usize, now_ns: i64) -> bool {
+        now_ns < self.rest_until[leg]
+    }
+
+    /// Waits up to 50 ms for any leg's socket to have a datagram, looking
+    /// at them in turn so that no leg starves another (and not at one
+    /// resting after a failed read), and reads one from the first that
+    /// has: the leg read from, with the datagram. `None` and a timeout
+    /// when none had one; `None` and the error when the wait itself
+    /// failed, after waiting 50 ms (so that a wait that keeps failing is
+    /// not a spin). With every leg resting, waits for the first to be done.
+    /// Allocates nothing.
+    fn read(
+        &mut self,
+        legs: &[LegSocket],
+        buf: &mut [u8],
+        now_ns: i64,
+    ) -> (Option<usize>, io::Result<(net::Received, net::Addressing)>) {
+        let count = legs.len();
+        let mut order = [(0, &legs[0].socket); MAX_LEGS];
+        let mut waited = 0;
+        for k in 0..count {
+            let leg = (self.next + k) % count;
+            if !self.resting(leg, now_ns) {
+                order[waited] = (leg, &legs[leg].socket);
+                waited += 1;
+            }
+        }
+        if waited == 0 {
+            let rested = self.rest_until[..count].iter().min().copied();
+            let wait = rested.map_or(REST_NS, |until| until.saturating_sub(now_ns));
+            std::thread::sleep(Duration::from_nanos(wait.clamp(0, REST_NS) as u64));
+            return (None, Err(io::ErrorKind::TimedOut.into()));
+        }
+        let mut sockets = [&legs[0].socket; MAX_LEGS];
+        for (socket, (_, waited_on)) in sockets.iter_mut().zip(&order[..waited]) {
+            *socket = waited_on;
+        }
+        match net::wait_readable(&sockets[..waited], Duration::from_millis(50)) {
+            Ok(Some(k)) => {
+                let leg = order[k].0;
+                self.next = (leg + 1) % count;
+                (Some(leg), net::recv_addressed(&legs[leg].socket, buf))
+            }
+            Ok(None) => (None, Err(io::ErrorKind::TimedOut.into())),
+            // Not a spin either: a wait that keeps failing (the system out
+            // of memory for it, say) is tried again every 50 ms.
+            Err(error) => {
+                std::thread::sleep(Duration::from_millis(REST_NS as u64 / 1_000_000));
+                (None, Err(error))
+            }
         }
     }
 }
@@ -678,7 +1260,8 @@ pub struct ReceiveSession {
     running_late: Arc<AtomicU32>,
     settled: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
-    failure: Arc<Mutex<Option<String>>>,
+    /// Each leg's failure, if it is failing (see [`ReceiveSession::health`]).
+    failures: Arc<[Mutex<Option<String>>]>,
     last_packet: Arc<AtomicI64>,
     /// Packets left out for their source (see [`ReceiveSession::start_from`]).
     foreign: Arc<AtomicU64>,
@@ -688,8 +1271,10 @@ pub struct ReceiveSession {
     /// thread refused, and those the description's own thread did.
     refused_sources: Arc<AtomicU64>,
     refused_described: Arc<AtomicU64>,
-    /// See [`ReceiveSession::source_warning`].
-    source_warning: Arc<Mutex<Option<String>>>,
+    /// See [`ReceiveSession::source_warning`], by leg.
+    source_warnings: Arc<[Mutex<Option<String>>]>,
+    /// For a stream received on two or more legs.
+    legs: Option<Arc<Legs>>,
     /// Whether the receiving thread got real-time scheduling: unknown
     /// until it has asked (see [`ReceiveSession::realtime`]).
     realtime: Arc<AtomicU32>,
@@ -737,12 +1322,13 @@ impl ReceiveSession {
             join: false,
         };
         Self::start_checked(
-            &[Leg::of(interface, stream, check)],
+            &[LegPlan::of(interface, stream, check)],
             stream,
             &MediaClockKind::from_stream(stream),
             ptp,
             options,
             DescriptionSource::Fixed,
+            None,
         )
     }
 
@@ -877,10 +1463,207 @@ impl ReceiveSession {
             join: !sources.is_empty(),
             allowed: sources,
         };
-        let legs = [Leg::of(interface, stream, check)];
+        let legs = [LegPlan::of(interface, stream, check)];
+        Self::start_on(&legs, stream, clock, options, &media_clock, source, None)
+    }
+
+    /// Receives one stream sent on two or more legs (SMPTE ST 2022-7: the
+    /// same RTP packets over two networks, or to two groups on one), each
+    /// on its own interface, and plays each packet from whichever leg
+    /// brings it first: a loss on one leg is filled
+    /// from another, and a leg that fails costs nothing while another
+    /// brings the stream within the receiver class's bound.
+    ///
+    /// `legs` (2 to 4) normally come from the description's duplicated
+    /// sections ([`paradiso_proto::sdp::Duplicates::streams`] with
+    /// [`Leg::from_sdp`]); each has its own address, port and sources. The
+    /// legs must agree on encoding, rate, channels, payload type, packet
+    /// time and media clock offset, and two legs at the same group and
+    /// port must name sources that tell them apart: otherwise refused
+    /// (InvalidInput). So is Class C, not yet received, and a
+    /// `description` that names sources (they are each leg's). The rest
+    /// is as [`ReceiveSession::start_with`], for the first leg's stream:
+    /// what it is timed by, and where its description is read again (on
+    /// the first leg's interface).
+    ///
+    /// What changes from one leg:
+    /// - each leg's counts ([`ReceiveSession::leg_counts`]); the session's
+    ///   [`ReceiveSession::counts`] are those of the stream played, after
+    ///   the merge: `lost` is what every leg lost, and `reordered`
+    ///   includes packets one leg lost that a slower leg brought;
+    /// - each leg's state is said ([`ReceiveEvent::LegSilent`] and the
+    ///   others), and whether the stream is protected
+    ///   ([`ReceiveSession::protected`]);
+    /// - one leg's interface going away holds nothing
+    ///   ([`ReceiveEvent::LegInterfaceGone`]); only every leg's does
+    ///   ([`ReceiveEvent::InterfaceGone`]);
+    /// - the session is failing ([`ReceiveSession::health`]) only while
+    ///   every leg fails; one leg's failure is its own
+    ///   ([`ReceiveSession::leg_health`]);
+    /// - a recording reads [`RedundancyOptions::network_allowance_ms`]
+    ///   behind the clock by default, and a player should allow that
+    ///   much: [`crate::playout::LinkOffset::redundant`], with
+    ///   `network_frames` that many milliseconds of the stream's rate. The
+    ///   session does not make the player's offset; a host that uses
+    ///   [`crate::playout::LinkOffset::automatic`] instead lets late audio
+    ///   raise it, which is the gap the second leg is there to prevent;
+    /// - each unicast leg's socket is bound to its own address (it must
+    ///   be one of this machine's when another leg uses its port), and
+    ///   where the system says where each packet was sent (Linux, macOS)
+    ///   a leg takes only what was sent to its own address or group.
+    pub fn start_redundant(
+        legs: &[Leg],
+        clock: ReceiveClock,
+        options: ReceiveOptions,
+        redundancy: RedundancyOptions,
+        description: StreamDescription,
+    ) -> io::Result<ReceiveSession> {
+        let refuse = |why: String| Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+        if !(2..=MAX_LEGS).contains(&legs.len()) {
+            return refuse(format!(
+                "{} legs given; a stream sent twice is received on 2 to {MAX_LEGS}",
+                legs.len()
+            ));
+        }
+        if !matches!(redundancy.class, ReceiverClass::A | ReceiverClass::B) {
+            return refuse(format!(
+                "receiver class {:?} is not received yet: A or B",
+                redundancy.class
+            ));
+        }
+        let StreamDescription {
+            source,
+            media_clock,
+            sources,
+            too_many_sources,
+        } = description;
+        if !sources.is_empty() || too_many_sources.is_some() {
+            return refuse(
+                "the description names sources: each leg's are given on the leg (Leg::sources)"
+                    .to_string(),
+            );
+        }
+        let first = &legs[0].stream;
+        for (n, leg) in legs.iter().enumerate().skip(1) {
+            let s = &leg.stream;
+            let differs = [
+                ("encoding", s.encoding != first.encoding),
+                ("sample rate", s.sample_rate != first.sample_rate),
+                ("channels", s.channels != first.channels),
+                ("payload type", s.payload_type != first.payload_type),
+                (
+                    "packet time",
+                    s.frames_per_packet != first.frames_per_packet,
+                ),
+                (
+                    "media clock offset",
+                    s.media_clock_offset != first.media_clock_offset,
+                ),
+            ];
+            if let Some((what, _)) = differs.iter().find(|d| d.1) {
+                return refuse(format!(
+                    "leg {} differs from the first in its {what}",
+                    n + 1
+                ));
+            }
+        }
+        for (n, a) in legs.iter().enumerate() {
+            let shared = legs
+                .iter()
+                .enumerate()
+                .any(|(other, l)| other != n && l.stream.port == a.stream.port);
+            if a.stream.destination.is_unspecified() && shared {
+                // Bound to every address, its socket would take any
+                // other leg's packets on that port.
+                return refuse(format!(
+                    "a leg is sent to 0.0.0.0:{}, which takes every address on that port, and \
+                     another leg uses that port, so their packets cannot be told apart: give \
+                     the leg its own address or port",
+                    a.stream.port
+                ));
+            }
+        }
+        for (n, a) in legs.iter().enumerate() {
+            for b in &legs[n + 1..] {
+                let same =
+                    (a.stream.destination, a.stream.port) == (b.stream.destination, b.stream.port);
+                let apart = !a.sources.is_empty()
+                    && !b.sources.is_empty()
+                    && a.sources.iter().all(|s| !b.sources.contains(s));
+                if same && !a.stream.destination.is_multicast() {
+                    // Sockets bound to one unicast address and port share
+                    // its datagrams by the system's choice (a hash of
+                    // each flow on Linux, undetermined on Windows), not
+                    // by source: one leg's copies could go to the other's
+                    // socket, which would leave them out.
+                    return refuse(format!(
+                        "two unicast legs are sent to {}:{}; the system shares such packets \
+                         between the legs' sockets as it chooses, not by their source, so the \
+                         legs cannot be told apart, even by their sources: send each leg to its \
+                         own address or port",
+                        a.stream.destination, a.stream.port
+                    ));
+                }
+                if same && !apart {
+                    return refuse(format!(
+                        "two legs are sent to {}:{} with no sources that tell them apart; \
+                         that is not received in this version",
+                        a.stream.destination, a.stream.port
+                    ));
+                }
+            }
+        }
+        let mut plans = Vec::with_capacity(legs.len());
+        for (n, leg) in legs.iter().enumerate() {
+            let count = leg.sources.len();
+            let Some(allowed) = source_list(leg.sources.clone()) else {
+                return refuse(format!(
+                    "a leg names {count} sources; at most {MAX_SOURCES} are taken"
+                ));
+            };
+            let check = SourceCheck {
+                allowed,
+                join: leg.join,
+            };
+            let port_shared = legs
+                .iter()
+                .enumerate()
+                .any(|(other, l)| other != n && l.stream.port == leg.stream.port);
+            let tell = RedundantLeg {
+                mid: leg.mid.clone(),
+                port_shared,
+            };
+            plans.push(LegPlan::of_redundant(
+                leg.interface,
+                &leg.stream,
+                check,
+                tell,
+            ));
+        }
+        Self::start_on(
+            &plans,
+            first,
+            clock,
+            options,
+            &media_clock,
+            source,
+            Some(redundancy),
+        )
+    }
+
+    /// Starts receiving `stream` on `legs`, timed as `clock` allows.
+    fn start_on(
+        legs: &[LegPlan],
+        stream: &StreamInfo,
+        clock: ReceiveClock,
+        options: ReceiveOptions,
+        media_clock: &MediaClockKind,
+        source: DescriptionSource,
+        redundancy: Option<RedundancyOptions>,
+    ) -> io::Result<ReceiveSession> {
         match clock {
             ReceiveClock::Ptp(ptp) => {
-                Self::start_checked(&legs, stream, &media_clock, ptp, options, source)
+                Self::start_checked(legs, stream, media_clock, ptp, options, source, redundancy)
             }
             ReceiveClock::Host(clock) => {
                 Self::refuse_wide(stream)?;
@@ -889,7 +1672,7 @@ impl ReceiveSession {
                 } else if !media_clock.follows_reference() {
                     (
                         Timing::Stream {
-                            why: Why::from_media_clock(&media_clock),
+                            why: Why::from_media_clock(media_clock),
                         },
                         Some((clock, None)),
                     )
@@ -897,34 +1680,47 @@ impl ReceiveSession {
                     (Timing::Ptp, Some((clock, None)))
                 };
                 Self::launch(
-                    &legs,
+                    legs,
                     stream,
-                    &media_clock,
+                    media_clock,
                     timed_by,
                     timing,
                     options,
                     source,
+                    redundancy,
                 )
             }
         }
     }
 
     fn start_checked(
-        legs: &[Leg],
+        legs: &[LegPlan],
         stream: &StreamInfo,
         media_clock: &MediaClockKind,
         ptp: Option<Arc<PtpService>>,
         options: ReceiveOptions,
         source: DescriptionSource,
+        redundancy: Option<RedundancyOptions>,
     ) -> io::Result<ReceiveSession> {
         Self::refuse_wide(stream)?;
         // The stream's timestamps mean something only against the clock it
         // names. Where that clock cannot be had, or cannot be trusted (over
         // Wi-Fi, say), the stream is timed from its own packets instead.
-        let names_ptp = matches!(
-            stream.ref_clock,
-            RefClock::Ptp { .. } | RefClock::PtpTraceable
-        );
+        let names_ptp = match stream.ref_clock {
+            // PTP in another domain than the service's is another clock
+            // (AES67 clause 8.2). The grandmaster it names is not compared:
+            // within a domain the service follows whichever master the
+            // network elects, and 8.2 lets a receiver take the stream.
+            RefClock::Ptp { domain, .. } => ptp.as_ref().is_none_or(|ptp| ptp.domain() == domain),
+            // Accepted whatever the grandmaster followed announces. 8.2
+            // connects on traceability only when both ends are traceable,
+            // but checking it here would silence streams that play right
+            // today: on a one-grandmaster LAN during a GNSS loss before
+            // senders re-announce, and from senders whose `traceable` line
+            // is stale. It waits for detection of a synchronisation failure.
+            RefClock::PtpTraceable => true,
+            _ => false,
+        };
         let ptp = ptp.filter(|_| names_ptp && !options.stream_clock);
         let locked = ptp.as_ref().is_some_and(|ptp| ptp.clock().is_some());
         let jitter_ns = ptp
@@ -953,7 +1749,16 @@ impl ReceiveSession {
             }
             _ => None,
         };
-        Self::launch(legs, stream, media_clock, timed_by, timing, options, source)
+        Self::launch(
+            legs,
+            stream,
+            media_clock,
+            timed_by,
+            timing,
+            options,
+            source,
+            redundancy,
+        )
     }
 
     fn refuse_wide(stream: &StreamInfo) -> io::Result<()> {
@@ -984,24 +1789,28 @@ impl ReceiveSession {
         Ok(())
     }
 
-    /// Starts receiving `stream` on `legs`: one, until a session merges
-    /// the copies that come over two (see [`crate::merge`]).
+    /// Starts receiving `stream` on `legs`: on one as ever, or on two or
+    /// more (`redundancy` then given), merging the copies that come over
+    /// them (see [`crate::merge`]).
+    #[allow(clippy::too_many_arguments)]
     fn launch(
-        legs: &[Leg],
+        legs: &[LegPlan],
         stream: &StreamInfo,
         media_clock: &MediaClockKind,
         timed_by: Option<TimedBy>,
         timing: Timing,
         options: ReceiveOptions,
         source: DescriptionSource,
+        redundancy: Option<RedundancyOptions>,
     ) -> io::Result<ReceiveSession> {
-        let [first] = legs else {
+        let Some(first) = legs.first().filter(|_| legs.len() <= MAX_LEGS) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("{} legs given; a stream is received on one", legs.len()),
+                format!("{} legs given; from 1 to {MAX_LEGS} are taken", legs.len()),
             ));
         };
         let interface = first.interface;
+        let redundancy = redundancy.filter(|_| legs.len() > 1);
         let rate = stream.sample_rate;
         let ms_to_frames = |ms: f64| (ms * rate as f64 / 1000.0).round() as u32;
         let stream_timed = matches!(timing, Timing::Stream { .. });
@@ -1051,18 +1860,55 @@ impl ReceiveSession {
                 .unwrap_or(ms_to_frames(if stream_timed {
                     STREAM_RECORD_BEHIND_MS
                 } else {
-                    NETWORK_ALLOWANCE_MS
+                    // Behind the slower leg too, on two or more.
+                    redundancy.map_or(NETWORK_ALLOWANCE_MS, |r| r.network_allowance_ms())
                 }));
 
+        // Twice the furthest the playout offset can be raised to, which
+        // is further when the stream is timed from its own packets.
+        let capacity_frames =
+            (rate as usize / if stream_timed { 1 } else { 2 }).max(read_behind_frames as usize * 2);
         let receiver = Receiver::new(ReceiverConfig {
             payload_type: stream.payload_type,
             encoding: stream.encoding,
             channels: stream.channels as usize,
             sample_rate: rate,
-            // Twice the furthest the playout offset can be raised to, which
-            // is further when the stream is timed from its own packets.
-            capacity_frames: (rate as usize / if stream_timed { 1 } else { 2 })
-                .max(read_behind_frames as usize * 2),
+            capacity_frames,
+        });
+        // On two or more legs, the copies are merged before the receiver
+        // sees them: its ring is the merger's window.
+        let merging = redundancy.map(|redundancy| {
+            let channels = stream.channels as usize;
+            let merger = Merger::new(MergeConfig {
+                legs: legs.len(),
+                class: redundancy.class,
+                // ST 2022-7:2019 Table 1: 270 Mbit/s and up.
+                hbr: rate as u64 * stream.encoding.bits_per_sample() as u64 * channels as u64
+                    >= 270_000_000,
+                sample_rate: rate,
+                payload_type: stream.payload_type,
+                encoding: stream.encoding,
+                channels,
+                packet_frames: stream.frames_per_packet.max(1),
+                ring_frames: capacity_frames,
+                on_disagreement: Disagreement::FirstWins,
+            });
+            let watch = LegWatch::new(legs.len(), redundancy.class.pd_bound_ns(false));
+            let allowance = AllowanceCheck::new(redundancy.network_allowance_ms(), rate);
+            (merger, watch, allowance)
+        });
+        let shared_legs = merging.as_ref().map(|_| {
+            Arc::new(Legs {
+                counts: (0..legs.len())
+                    .map(|_| Snapshot::new(LegCounts::default().words()))
+                    .collect::<Vec<_>>()
+                    .into(),
+                transit: (0..legs.len())
+                    .map(|_| AtomicU64::new(NO_TRANSIT))
+                    .collect(),
+                states: (0..legs.len()).map(|_| AtomicU8::new(0)).collect(),
+                protected: AtomicBool::new(false),
+            })
         });
         // Audio is read without this lock, and the counts can be; it
         // guards only the old counters.
@@ -1070,20 +1916,21 @@ impl ReceiveSession {
         let counts = receiver.counts_reader();
         let receiver = Arc::new(Mutex::new(receiver));
 
-        // Each leg's socket, opened and its group joined; the sources
-        // warned of are the first leg's.
+        // Each leg's socket, opened and its group joined, with what it
+        // says of the sources it was joined for.
         let mut leg_sockets = Vec::with_capacity(legs.len());
-        let mut warning = None;
+        let mut warnings = Vec::with_capacity(legs.len());
         for leg in legs {
             let (leg_socket, said) = LegSocket::open(leg)?;
-            if leg_sockets.is_empty() {
-                warning = said;
-            }
             leg_sockets.push(leg_socket);
+            warnings.push(Mutex::new(said));
         }
-        let source_warning = Arc::new(Mutex::new(warning));
+        let source_warnings: Arc<[Mutex<Option<String>>]> = warnings.into();
         let stop = Arc::new(AtomicBool::new(false));
-        let failure = Arc::new(Mutex::new(None));
+        let failures: Arc<[Mutex<Option<String>>]> = (0..legs.len())
+            .map(|_| Mutex::new(None))
+            .collect::<Vec<_>>()
+            .into();
         let last_packet = Arc::new(AtomicI64::new(NO_PACKET));
         let foreign = Arc::new(AtomicU64::new(0));
         let realtime = Arc::new(AtomicU32::new(REALTIME_UNKNOWN));
@@ -1103,12 +1950,14 @@ impl ReceiveSession {
         let anchor = writer.reader();
         let events = Arc::new(Mutex::new(EventLog::default()));
         // A unicast stream is received on whatever address of this machine
-        // it is sent to; one described as sent to another machine is said.
-        if !stream.destination.is_multicast() && !crate::link::address_assigned(stream.destination)
-        {
-            recover(&events).push(ReceiveEvent::NotThisMachinesAddress {
-                address: stream.destination,
-            });
+        // it is sent to; one described as sent to another machine is said,
+        // for each leg.
+        for (n, leg) in legs.iter().enumerate() {
+            let address = leg.destination;
+            let said_before = legs[..n].iter().any(|l| l.destination == address);
+            if !address.is_multicast() && !said_before && !crate::link::address_assigned(address) {
+                recover(&events).push(ReceiveEvent::NotThisMachinesAddress { address });
+            }
         }
         let ended = Arc::new(Mutex::new(None));
         // Only a stream timed by PTP has an offset to judge; one timed from
@@ -1122,7 +1971,20 @@ impl ReceiveSession {
                 let status = status.clone();
                 Arc::new(move || ptp_trusted(Some(clock.as_ref()), status.as_deref())) as Trust
             });
-            let watch = match DescriptionWatch::start_trusting(interface, &source, stream, trust) {
+            // Each leg's sources are read from its own section.
+            let sections: Vec<LegSection> = legs
+                .iter()
+                .filter_map(|l| {
+                    let tell = l.redundant.as_ref()?;
+                    Some(LegSection {
+                        mid: tell.mid.clone(),
+                        group: l.destination,
+                    })
+                })
+                .collect();
+            let watch = match DescriptionWatch::start_trusting(
+                interface, &source, stream, trust, &sections,
+            ) {
                 Ok(watch) => Some(watch),
                 Err(error) => {
                     recover(&events).push(ReceiveEvent::DescriptionFailed {
@@ -1153,12 +2015,24 @@ impl ReceiveSession {
         let thread = {
             let refused_sources = refused_sources.clone();
             let foreign = foreign.clone();
-            let source_warning = source_warning.clone();
+            let source_warnings = source_warnings.clone();
+            let mut merging = merging.map(|(merger, watch, allowance)| Merging {
+                merger,
+                watch,
+                allowance,
+                shared: shared_legs.clone().expect("made with the merger"),
+                foreign: [0; MAX_LEGS],
+                senders: [None; MAX_LEGS],
+                next: 0,
+                rest_until: [i64::MIN; MAX_LEGS],
+                all_away_since: None,
+                last_look: i64::MIN,
+            });
             let mut legs = leg_sockets;
             let realtime = realtime.clone();
             let events = events.clone();
             let ended = ended.clone();
-            let failure = failure.clone();
+            let failures = failures.clone();
             let last_packet = last_packet.clone();
             let receiver = receiver.clone();
             let clock = clock.clone();
@@ -1304,50 +2178,96 @@ impl ReceiveSession {
                             }
                         }
                         // A description read again that names other
-                        // sources: the group is joined for them, on the
-                        // leg the description is watched on.
-                        let watched_leg = &mut legs[0];
-                        if watched_leg.ssm {
+                        // sources: the group is joined for them, each
+                        // leg's from its own section.
+                        for (n, leg) in legs.iter_mut().enumerate() {
+                            if !leg.ssm {
+                                continue;
+                            }
                             while let Some((from, sources)) =
-                                watch.as_ref().and_then(|w| w.take_sources())
+                                watch.as_ref().and_then(|w| w.take_sources(n))
                             {
-                                follow_sources(
+                                let joined = follow_sources(
                                     reanchoring.as_ref(),
-                                    &mut watched_leg.membership,
-                                    &watched_leg.socket,
-                                    &mut watched_leg.allowed,
-                                    &source_warning,
+                                    &mut leg.membership,
+                                    &leg.socket,
+                                    &mut leg.allowed,
+                                    &source_warnings[n],
                                     &events,
                                     &refused_sources,
                                     from,
                                     sources,
                                 );
+                                // Joined again for other sources: what the
+                                // leg brings now has to bring the stream
+                                // again to count as its path.
+                                if joined {
+                                    if let Some(merging) = &mut merging {
+                                        merging.merger.note_rejoined(n);
+                                    }
+                                }
                             }
                         }
                         // At most once a second: is the interface still
                         // there? Gone, the playout holds and the gap is
-                        // not loss; back, the group is joined again.
+                        // not loss; back, the group is joined again. On
+                        // two or more legs, only when every leg's is gone.
                         let now = net::local_now_ns();
-                        for leg in &mut legs {
+                        for (n, leg) in legs.iter_mut().enumerate() {
                             if let Some(change) = leg.membership.poll(&leg.socket, now) {
                                 let away = change == LinkChange::Gone;
+                                let away_ns = leg.away_since.map_or(0, |since| now - since);
+                                leg.away_since = away.then_some(now);
+                                match &mut merging {
+                                    None => {
+                                        recover(&receiver).note_away(now);
+                                        recover(&events).push(match change {
+                                            LinkChange::Gone => ReceiveEvent::InterfaceGone,
+                                            LinkChange::Back => {
+                                                ReceiveEvent::InterfaceBack { away_ns }
+                                            }
+                                        });
+                                        act(vec![Action::Away(away)], &mut media, &mut recovering);
+                                    }
+                                    Some(merging) => {
+                                        if away {
+                                            merging.merger.note_away(n);
+                                        } else {
+                                            merging.merger.note_rejoined(n);
+                                        }
+                                        recover(&events).push(if away {
+                                            ReceiveEvent::LegInterfaceGone { leg: n }
+                                        } else {
+                                            ReceiveEvent::LegInterfaceBack { leg: n, away_ns }
+                                        });
+                                    }
+                                }
+                            }
+                            leg.note_join(&failures[n]);
+                        }
+                        if let Some(merging) = &mut merging {
+                            let all_away = legs.iter().all(|l| l.away_since.is_some());
+                            if all_away != merging.all_away_since.is_some() {
                                 recover(&receiver).note_away(now);
-                                recover(&events).push(match change {
-                                    LinkChange::Gone => ReceiveEvent::InterfaceGone,
-                                    LinkChange::Back => ReceiveEvent::InterfaceBack {
-                                        away_ns: leg.away_since.map_or(0, |since| now - since),
+                                recover(&events).push(match merging.all_away_since {
+                                    None => ReceiveEvent::InterfaceGone,
+                                    Some(since) => ReceiveEvent::InterfaceBack {
+                                        away_ns: now - since,
                                     },
                                 });
-                                leg.away_since = away.then_some(now);
-                                act(vec![Action::Away(away)], &mut media, &mut recovering);
+                                merging.all_away_since = all_away.then_some(now);
+                                act(vec![Action::Away(all_away)], &mut media, &mut recovering);
                             }
-                            leg.note_join(&failure);
+                            merging.look(now, &events);
                         }
-                        // The leg read from: the only one.
-                        let leg = &mut legs[0];
                         // With where it came from: an announcement of the
                         // stream is acted on only from its sender's address.
-                        let result = net::recv_addressed(&leg.socket, &mut buf);
+                        // On two or more legs, from whichever leg has a
+                        // packet, each in turn.
+                        let (read_from, result) = match &mut merging {
+                            None => (Some(0), net::recv_addressed(&legs[0].socket, &mut buf)),
+                            Some(merging) => merging.read(&legs, &mut buf, now),
+                        };
                         // The machine slept: told before the first packet
                         // after it is counted (the gap is the sleep's, not
                         // loss), and the stream checked again once the
@@ -1394,11 +2314,27 @@ impl ReceiveSession {
                             }
                             _ => None,
                         };
-                        leg.note_read(failed, &failure);
+                        match read_from {
+                            Some(n) => legs[n].note_read(failed, &failures[n]),
+                            // No leg had anything: none waited on failed a
+                            // read (or the wait failed, for all of them).
+                            None => {
+                                for (n, leg) in legs.iter_mut().enumerate() {
+                                    if merging.as_ref().is_none_or(|m| !m.resting(n, now)) {
+                                        leg.note_read(failed.clone(), &failures[n]);
+                                    }
+                                }
+                            }
+                        }
+                        let waited_from = read_from;
+                        let read_from = read_from.unwrap_or(0);
                         let (received, addressing) = match result {
                             // Left out for its source (see `start_from`).
-                            Ok((_, addressing)) if leg.foreign(&addressing) => {
+                            Ok((_, addressing)) if legs[read_from].foreign(&addressing) => {
                                 foreign.fetch_add(1, Ordering::Relaxed);
+                                if let Some(merging) = &mut merging {
+                                    merging.foreign[read_from] += 1;
+                                }
                                 continue;
                             }
                             Ok(received) => received,
@@ -1414,8 +2350,15 @@ impl ReceiveSession {
                             }
                             Err(_) => {
                                 // Not a spin: a socket that stays broken is
-                                // asked again every 50 ms.
-                                std::thread::sleep(Duration::from_millis(50));
+                                // asked again every 50 ms. On two or more
+                                // legs it rests alone while the others read
+                                // on; a wait over them all that failed
+                                // waits 50 ms itself (see `Merging::read`).
+                                match (&mut merging, waited_from) {
+                                    (Some(merging), Some(leg)) => merging.rest(leg, now),
+                                    (Some(_), None) => {}
+                                    (None, _) => std::thread::sleep(Duration::from_millis(50)),
+                                }
                                 continue;
                             }
                         };
@@ -1450,6 +2393,25 @@ impl ReceiveSession {
                             clock.clock().filter(|_| clocked && !doubtful)
                         }
                         .map(|model| media.timestamp_at(model.ptp_ns(arrival)));
+                        // On two or more legs, only a packet's first copy
+                        // goes on.
+                        if let Some(merging) = &mut merging {
+                            // Timed from its packets, there is no PTP
+                            // transit to judge an allowance by; timed by
+                            // PTP again, it is judged afresh.
+                            merging.allowance.timed_by_ptp(!arrival_timed);
+                            let offer = merging.offer(
+                                read_from,
+                                &buf[..length],
+                                arrival,
+                                arrival_timestamp,
+                                addressing.source.map(|source| IpAddr::V4(*source.ip())),
+                                reanchoring.as_mut(),
+                            );
+                            if !matches!(offer, Offer::First | Offer::Pass) {
+                                continue;
+                            }
+                        }
                         let (taken, restarted) = {
                             let mut receiver = recover(&receiver);
                             let before = receiver.counts();
@@ -1529,13 +2491,14 @@ impl ReceiveSession {
             running_late,
             settled,
             stop,
-            failure,
+            failures,
             last_packet,
             foreign,
             dropped_descriptions,
             refused_sources,
             refused_described,
-            source_warning,
+            source_warnings,
+            legs: shared_legs,
             realtime,
             thread: Some(thread),
         })
@@ -1660,19 +2623,110 @@ impl ReceiveSession {
     /// any reason (a panic in it included), failing while the last read
     /// from the network failed other than by timing out, or while joining
     /// the stream's group again after the interface came back fails (see
-    /// [`crate::link::Membership::join_failure`]).
+    /// [`crate::link::Membership::join_failure`]). On two or more legs,
+    /// failing only while every leg fails, each leg's error said; one
+    /// leg's failure alone is [`ReceiveSession::leg_health`]'s.
     pub fn health(&self) -> Health {
-        if self
-            .thread
-            .as_ref()
-            .is_none_or(|thread| thread.is_finished())
-        {
+        if self.stopped() {
             return Health::Stopped;
         }
-        match recover(&self.failure).clone() {
+        if let [only] = &*self.failures {
+            return match recover(only).clone() {
+                Some(error) => Health::Failing { error },
+                None => Health::Running,
+            };
+        }
+        let mut errors = Vec::with_capacity(self.failures.len());
+        for (leg, failure) in self.failures.iter().enumerate() {
+            match recover(failure).clone() {
+                Some(error) => errors.push(format!("leg {}: {error}", leg_name(leg))),
+                None => return Health::Running,
+            }
+        }
+        Health::Failing {
+            error: format!("every leg fails ({})", errors.join("; ")),
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_none_or(|thread| thread.is_finished())
+    }
+
+    /// How leg `leg` (an index into the legs given, from 0) is doing:
+    /// stopped once the session's thread has ended, failing while that
+    /// leg's reads or its join fail, as [`ReceiveSession::health`] says of
+    /// one leg. `None` for a leg the session does not have.
+    pub fn leg_health(&self, leg: usize) -> Option<Health> {
+        let failure = self.failures.get(leg)?;
+        if self.stopped() {
+            return Some(Health::Stopped);
+        }
+        Some(match recover(failure).clone() {
             Some(error) => Health::Failing { error },
             None => Health::Running,
+        })
+    }
+
+    /// The legs the stream is received on: 1, or 2 to 4 for one started
+    /// with [`ReceiveSession::start_redundant`].
+    pub fn leg_count(&self) -> usize {
+        self.failures.len()
+    }
+
+    /// Whether the stream is protected now: two or more legs bring it,
+    /// agreeing, within the receiver class's bound (judged every 5 ms).
+    /// Always false on one leg.
+    pub fn protected(&self) -> bool {
+        self.legs
+            .as_ref()
+            .is_some_and(|legs| legs.protected.load(Ordering::Relaxed))
+    }
+
+    /// What came on leg `leg` of a stream on two or more legs (see
+    /// [`LegCounts`]), read without a lock; `None` on one leg, or for a
+    /// leg the session does not have.
+    pub fn leg_counts(&self, leg: usize) -> Option<LegCounts> {
+        self.leg_counts_reader(leg).map(|reader| reader.read())
+    }
+
+    /// A reader of [`ReceiveSession::leg_counts`] to keep on another
+    /// thread.
+    pub fn leg_counts_reader(&self, leg: usize) -> Option<LegCountsReader> {
+        let legs = self.legs.as_ref()?;
+        (leg < legs.counts.len()).then(|| LegCountsReader::new(legs.counts.clone(), leg))
+    }
+
+    /// How leg `leg` of a stream on two or more legs was doing at the
+    /// last look (every 5 ms); `None` on one leg.
+    pub fn leg_state(&self, leg: usize) -> Option<LegState> {
+        let states = &self.legs.as_ref()?.states;
+        Some(byte_state(states.get(leg)?.load(Ordering::Relaxed)))
+    }
+
+    /// Leg `leg`'s earliest and latest packets since last asked, in
+    /// frames (as [`ReceiveSession::take_transit`] for the stream played,
+    /// but over every copy that came on the leg, played or not): on two
+    /// or more legs, with a clock to judge transits by.
+    pub fn take_leg_transit(&self, leg: usize) -> Option<(i32, i32)> {
+        let range = self.legs.as_ref()?.transit.get(leg)?;
+        unpack_transit(range.swap(NO_TRANSIT, Ordering::Relaxed))
+    }
+
+    /// Packets left out on leg `leg` for their source (see
+    /// [`ReceiveSession::foreign_packets`], their sum over the legs).
+    pub fn leg_foreign_packets(&self, leg: usize) -> u64 {
+        match &self.legs {
+            Some(_) => self.leg_counts(leg).map_or(0, |c| c.foreign),
+            None if leg == 0 => self.foreign_packets(),
+            None => 0,
         }
+    }
+
+    /// [`ReceiveSession::source_warning`] for leg `leg` alone.
+    pub fn leg_source_warning(&self, leg: usize) -> Option<String> {
+        recover(self.source_warnings.get(leg)?).clone()
     }
 
     /// Whether the thread that receives the stream was given real-time
@@ -1692,8 +2746,9 @@ impl ReceiveSession {
     }
 
     /// Packets left out because they came from another address than the
-    /// one [`ReceiveSession::start_from`] was given; 0 for a session made
-    /// any other way.
+    /// one [`ReceiveSession::start_from`] was given, or than the sources a
+    /// source filter allows; 0 for a session that takes any source. On
+    /// two or more legs, every leg's.
     pub fn foreign_packets(&self) -> u64 {
         self.foreign.load(Ordering::Relaxed)
     }
@@ -1722,8 +2777,23 @@ impl ReceiveSession {
     /// arrival keeps other sources out. A host should show it once. The
     /// stream is received either way. Updated when the sources are
     /// followed to new ones; none for a session without a source filter.
+    /// On two or more legs, each leg's that has one, named (see
+    /// [`ReceiveSession::leg_source_warning`]).
     pub fn source_warning(&self) -> Option<String> {
-        recover(&self.source_warning).clone()
+        if let [only] = &*self.source_warnings {
+            return recover(only).clone();
+        }
+        let said: Vec<String> = self
+            .source_warnings
+            .iter()
+            .enumerate()
+            .filter_map(|(leg, warning)| {
+                recover(warning)
+                    .as_ref()
+                    .map(|w| format!("leg {}: {w}", leg_name(leg)))
+            })
+            .collect();
+        (!said.is_empty()).then(|| said.join("; "))
     }
 
     /// When the newest packet taken arrived, by [`net::local_now_ns`]'s
@@ -1748,7 +2818,7 @@ impl Drop for ReceiveSession {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1771,6 +2841,106 @@ mod tests {
         assert_eq!(why(false, false, false, 0.0), Some(Why::NoPtpNamed));
         // Asked for, it wins over a good lock.
         assert_eq!(why(true, true, true, 60_000.0), Some(Why::Asked));
+    }
+
+    fn ptp_in(domain: u8) -> RefClock {
+        RefClock::Ptp {
+            grandmaster: crate::proto::ptp::ClockIdentity([0xaa, 0, 0, 0xff, 0xfe, 0, 0, 1]),
+            domain,
+        }
+    }
+
+    /// A stream whose media clock is the sender's own keeps the PTP service
+    /// in its domain, to be timed by should its description change; in
+    /// another domain it keeps none, so no description read again can time
+    /// it by the wrong domain's clock. On loopback.
+    #[test]
+    fn a_sender_clocked_stream_in_another_domain_keeps_no_ptp_service() {
+        for (n, (domain, kept)) in [(0, true), (3, false)].into_iter().enumerate() {
+            let mut stream = wide_stream(2);
+            stream.destination = Ipv4Addr::new(239, 69, 250, 50 + n as u8);
+            stream.ref_clock = ptp_in(domain);
+            let ptp = Arc::new(PtpService::unstarted(0));
+            let session = match ReceiveSession::start_with(
+                ReceiveTarget::one(Ipv4Addr::LOCALHOST, &stream),
+                ReceiveClock::Ptp(Some(ptp.clone())),
+                ReceiveOptions::default(),
+                StreamDescription::of(&stream).media_clock(MediaClockKind::Sender),
+            ) {
+                Ok(session) => session,
+                Err(error) => {
+                    eprintln!("no multicast here ({error}): skipped");
+                    return;
+                }
+            };
+            assert_eq!(
+                *session.timing(),
+                Timing::Stream {
+                    why: Why::SenderMediaClock
+                },
+                "domain {domain}"
+            );
+            assert_eq!(Arc::strong_count(&ptp) > 1, kept, "domain {domain}");
+        }
+    }
+
+    /// A description read again that names another PTP domain is refused
+    /// (the session ends): a stream started in the service's domain is
+    /// never moved to another one mid-session.
+    #[test]
+    fn a_description_read_again_in_another_domain_is_refused() {
+        let mut old = wide_stream(2);
+        old.ref_clock = ptp_in(0);
+        let mut new = old.clone();
+        new.ref_clock = ptp_in(3);
+        let refused = crate::anchor::compare(&old, &new).expect_err("another domain");
+        assert!(refused.reason().contains("PTP domain 0 → 3"), "{refused:?}");
+        // The same domain, another grandmaster: taken, and said.
+        new.ref_clock = RefClock::Ptp {
+            grandmaster: crate::proto::ptp::ClockIdentity([0xbb, 0, 0, 0xff, 0xfe, 0, 0, 2]),
+            domain: 0,
+        };
+        let taken = crate::anchor::compare(&old, &new).expect("the same domain");
+        assert!(taken.grandmaster.is_some());
+    }
+
+    /// The library's own decision at the start, on loopback, with a PTP
+    /// service in domain 0 that never locks: a stream naming its domain
+    /// (or traceable time, not yet checked) waits as with no lock; one
+    /// naming another domain is timed from its packets. Without a service
+    /// any PTP named is one there is no lock on, as before.
+    #[test]
+    fn a_stream_naming_another_ptp_domain_is_timed_from_its_packets() {
+        let service = || Some(Arc::new(PtpService::unstarted(0)));
+        let cases = [
+            (ptp_in(0), service(), Why::NoLock),
+            (ptp_in(3), service(), Why::NoPtpNamed),
+            (RefClock::PtpTraceable, service(), Why::NoLock),
+            (ptp_in(3), None, Why::NoLock),
+            (RefClock::Local, service(), Why::NoPtpNamed),
+        ];
+        for (n, (ref_clock, ptp, why)) in cases.into_iter().enumerate() {
+            let mut stream = wide_stream(2);
+            stream.destination = Ipv4Addr::new(239, 69, 250, 40 + n as u8);
+            stream.ref_clock = ref_clock.clone();
+            let session = match ReceiveSession::start(
+                Ipv4Addr::LOCALHOST,
+                &stream,
+                ptp,
+                ReceiveOptions::default(),
+            ) {
+                Ok(session) => session,
+                Err(error) => {
+                    eprintln!("no multicast here ({error}): skipped");
+                    return;
+                }
+            };
+            assert_eq!(
+                *session.timing(),
+                Timing::Stream { why },
+                "a stream naming {ref_clock:?}"
+            );
+        }
     }
 
     /// A stream that names more channels than any receiver here is built for.
@@ -1859,7 +3029,6 @@ mod tests {
     }
 
     /// An RTP packet of 48 frames of L24 silence at 2 channels.
-    #[cfg(feature = "test-hooks")]
     fn packet(ssrc: u32, sequence: u16) -> Vec<u8> {
         let mut packet = vec![0x80, 97];
         packet.extend_from_slice(&sequence.to_be_bytes());
@@ -2166,6 +3335,304 @@ mod tests {
         let error = refused.err().expect("refused");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(error.to_string().contains("65 sources"), "{error}");
+    }
+
+    /// What the receiving thread does for each packet on two legs (the
+    /// merge, the leg's transit, sources and counts) and each look at the
+    /// legs allocates nothing, a leg's silence and return included (its
+    /// events aside, which are said once).
+    #[test]
+    fn the_work_for_each_packet_on_two_legs_allocates_nothing() {
+        use crate::send_session::tests::counting::{COUNTING, EVENTS};
+        use std::cell::Cell;
+        let stream = wide_stream(2);
+        let legs = 2;
+        let mut merging = Merging {
+            merger: Merger::new(MergeConfig {
+                legs,
+                class: ReceiverClass::A,
+                hbr: false,
+                sample_rate: 48_000,
+                payload_type: 97,
+                encoding: paradiso_proto::pcm::Encoding::L24,
+                channels: 2,
+                packet_frames: 48,
+                ring_frames: 32_768,
+                on_disagreement: Disagreement::FirstWins,
+            }),
+            watch: LegWatch::new(legs, ReceiverClass::A.pd_bound_ns(false)),
+            shared: Arc::new(Legs {
+                counts: (0..legs)
+                    .map(|_| Snapshot::new(LegCounts::default().words()))
+                    .collect::<Vec<_>>()
+                    .into(),
+                transit: (0..legs).map(|_| AtomicU64::new(NO_TRANSIT)).collect(),
+                states: (0..legs).map(|_| AtomicU8::new(0)).collect(),
+                protected: AtomicBool::new(false),
+            }),
+            foreign: [0; MAX_LEGS],
+            senders: [None; MAX_LEGS],
+            next: 0,
+            rest_until: [i64::MIN; MAX_LEGS],
+            all_away_since: None,
+            last_look: i64::MIN,
+            allowance: AllowanceCheck::new(20.0, 48_000),
+        };
+        let mut reanchoring = Reanchoring::new(&stream, SourceKind::Fixed, 480);
+        let events = Mutex::new(EventLog::default());
+        // Room for the events said once, made before counting.
+        recover(&events).events.reserve(EVENTS_KEPT + 1);
+        let sources = [
+            Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+            Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))),
+        ];
+        let packets: Vec<Vec<u8>> = (0..4000u16).map(|i| packet(7, i)).collect();
+        const MS: i64 = 1_000_000;
+        let before = EVENTS.with(Cell::get);
+        COUNTING.with(|c| c.set(true));
+        for (i, p) in packets.iter().enumerate() {
+            let at = i as i64 * MS;
+            // Leg 0 is cut from 1 s to 2 s; leg 1 runs 2 ms behind.
+            if !(1000..2000).contains(&i) {
+                merging.offer(
+                    0,
+                    p,
+                    at,
+                    Some(i as u32 * 48 + 96),
+                    sources[0],
+                    Some(&mut reanchoring),
+                );
+            }
+            merging.offer(
+                1,
+                p,
+                at + 2 * MS,
+                Some(i as u32 * 48 + 192),
+                sources[1],
+                Some(&mut reanchoring),
+            );
+            merging.look(at + 2 * MS, &events);
+        }
+        COUNTING.with(|c| c.set(false));
+        assert_eq!(EVENTS.with(Cell::get) - before, 0, "allocated");
+        assert_eq!(merging.merger.counts().lost, 0);
+        assert!(matches!(
+            recover(&events).events.front(),
+            Some(ReceiveEvent::LegSilent { leg: 0 })
+        ));
+        assert_eq!(
+            LegCounts::from_words(merging.shared.counts[0].read()).silent,
+            1000
+        );
+        let transit = unpack_transit(merging.shared.transit[1].swap(NO_TRANSIT, Ordering::Relaxed));
+        assert_eq!(transit, Some((192, 192)));
+        assert!(reanchoring.vouched(sources[0].unwrap()).is_ok());
+        assert!(reanchoring.vouched(sources[1].unwrap()).is_ok());
+    }
+
+    /// Legs are read in turn, and a leg resting after a failed read is
+    /// not waited on while the others are read.
+    #[test]
+    fn legs_are_read_in_turn_and_a_resting_leg_is_passed_over() {
+        let open = || {
+            let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            LegSocket {
+                membership: Membership::joined(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST),
+                socket,
+                allowed: Vec::new(),
+                sent_to: None,
+                ssm: false,
+                away_since: None,
+                failing: false,
+                join_failing: false,
+            }
+        };
+        let legs = [open(), open()];
+        let to = |leg: usize| legs[leg].socket.local_addr().unwrap();
+        let sender = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut merging = Merging {
+            merger: Merger::new(MergeConfig {
+                legs: 2,
+                class: ReceiverClass::A,
+                hbr: false,
+                sample_rate: 48_000,
+                payload_type: 97,
+                encoding: paradiso_proto::pcm::Encoding::L24,
+                channels: 2,
+                packet_frames: 48,
+                ring_frames: 32_768,
+                on_disagreement: Disagreement::FirstWins,
+            }),
+            watch: LegWatch::new(2, ReceiverClass::A.pd_bound_ns(false)),
+            shared: Arc::new(Legs {
+                counts: (0..2)
+                    .map(|_| Snapshot::new(LegCounts::default().words()))
+                    .collect::<Vec<_>>()
+                    .into(),
+                transit: (0..2).map(|_| AtomicU64::new(NO_TRANSIT)).collect(),
+                states: (0..2).map(|_| AtomicU8::new(0)).collect(),
+                protected: AtomicBool::new(false),
+            }),
+            foreign: [0; MAX_LEGS],
+            senders: [None; MAX_LEGS],
+            next: 0,
+            rest_until: [i64::MIN; MAX_LEGS],
+            all_away_since: None,
+            last_look: i64::MIN,
+            allowance: AllowanceCheck::new(20.0, 48_000),
+        };
+        let mut buf = [0u8; 16];
+        // Both have a datagram: each is read in turn.
+        for leg in [0, 1, 0, 1] {
+            sender.send_to(&[leg as u8], to(leg)).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let now = net::local_now_ns();
+        let order: Vec<_> = (0..4)
+            .map(|_| merging.read(&legs, &mut buf, now).0)
+            .collect();
+        assert_eq!(order, [Some(0), Some(1), Some(0), Some(1)]);
+        // Leg 0 rests: its datagram waits, leg 1's is read.
+        merging.rest(0, now);
+        sender.send_to(&[0], to(0)).unwrap();
+        sender.send_to(&[1], to(1)).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(merging.read(&legs, &mut buf, now).0, Some(1));
+        let (from, result) = merging.read(&legs, &mut buf, now);
+        assert_eq!(from, None);
+        assert!(net::is_timeout(&result.unwrap_err()));
+        // Rested: read again.
+        assert_eq!(merging.read(&legs, &mut buf, now + REST_NS).0, Some(0));
+    }
+
+    /// RFC 7104 section 4.1: one stream sent twice to one group, from two
+    /// sources, each media section naming its own in its source filter.
+    pub(crate) fn one_group_two_sources_sdp(sources: [Ipv4Addr; 2]) -> String {
+        let section = |mid: &str, source: Ipv4Addr| {
+            format!(
+                "m=audio 5004 RTP/AVP 97\r\nc=IN IP4 239.69.252.40/0\r\n\
+                 a=source-filter: incl IN IP4 239.69.252.40 {source}\r\n\
+                 a=rtpmap:97 L24/48000/2\r\na=ptime:1\r\na=mediaclk:direct=0\r\n\
+                 a=ts-refclk:local\r\na=mid:{mid}\r\n"
+            )
+        };
+        format!(
+            "v=0\r\no=- 7104 1 IN IP4 {}\r\ns=Two sources\r\nt=0 0\r\n\
+             a=group:DUP A B\r\n{}{}",
+            sources[0],
+            section("A", sources[0]),
+            section("B", sources[1])
+        )
+    }
+
+    /// The allowance check: off while timed from packets, measured
+    /// afresh once timed by PTP again, and its need said once.
+    #[test]
+    fn the_allowance_is_judged_again_once_timed_by_ptp_again() {
+        const MS: i64 = 1_000_000;
+        // Class A's 20 ms at 48 kHz; both legs 30 ms late (1440 frames).
+        let mut check = AllowanceCheck::new(20.0, 48_000);
+        let late = 1440;
+        // Timed from its packets from the start: nothing is measured.
+        check.timed_by_ptp(false);
+        for t in 0..400 {
+            check.note((t % 2) as usize, late, t * MS);
+            assert_eq!(check.judge(t * MS), None);
+        }
+        // Retimed to PTP: measured, and the need said after 200 ms.
+        check.timed_by_ptp(true);
+        let mut said = Vec::new();
+        for t in 400..800 {
+            check.note(t as usize % 2, late, t * MS);
+            said.extend(check.judge(t * MS));
+        }
+        assert_eq!(
+            said,
+            [ReceiveEvent::NetworkAllowanceCapped {
+                needed_ns: 35 * MS,
+                allowance_ns: 20 * MS
+            }]
+        );
+        // Retimed away mid-measure and back: measured afresh, but the
+        // need is said once in the session.
+        let mut fresh = AllowanceCheck::new(20.0, 48_000);
+        for t in 0..100 {
+            fresh.note(t as usize % 2, late, t * MS);
+        }
+        fresh.timed_by_ptp(false);
+        assert_eq!(fresh.judge(400 * MS), None);
+        fresh.timed_by_ptp(true);
+        let mut said = Vec::new();
+        for t in 500..1000 {
+            fresh.note(t as usize % 2, late, t * MS);
+            said.extend(fresh.judge(t * MS));
+        }
+        assert_eq!(said.len(), 1, "{said:?}");
+        // Within the allowance (10 ms late, 15 ms with the spare):
+        // nothing said.
+        let mut within = AllowanceCheck::new(20.0, 48_000);
+        for t in 0..400 {
+            within.note((t % 2) as usize, 480, t * MS);
+            assert_eq!(within.judge(t * MS), None);
+        }
+        assert!(within.judged);
+        check.timed_by_ptp(false);
+        check.timed_by_ptp(true);
+        for t in 1000..1400 {
+            check.note(t as usize % 2, late, t * MS);
+            assert_eq!(check.judge(t * MS), None);
+        }
+    }
+
+    #[test]
+    fn each_leg_takes_the_sources_of_its_own_section() {
+        let (s1, s2) = (Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2));
+        let sdp = paradiso_proto::sdp::Sdp::parse(&one_group_two_sources_sdp([s1, s2])).unwrap();
+        // The proto reader joins every section's filter for the group.
+        let group = Ipv4Addr::new(239, 69, 252, 40);
+        assert_eq!(sdp.include_sources(group), Some(vec![s1, s2]));
+        let dup = sdp.duplicates().remove(0).expect("a DUP group");
+        let legs: Vec<Leg> = dup
+            .streams()
+            .iter()
+            .map(|stream| Leg::from_sdp(Ipv4Addr::LOCALHOST, &sdp, stream))
+            .collect();
+        assert_eq!(legs[0].sources, [s1]);
+        assert_eq!(legs[1].sources, [s2]);
+        assert_eq!(
+            (legs[0].mid.as_deref(), legs[1].mid.as_deref()),
+            (Some("A"), Some("B"))
+        );
+        assert!(legs.iter().all(|l| l.join));
+        // And read again by the section's mid, not by the group.
+        for (leg, source) in [("A", s1), ("B", s2)] {
+            let media = leg_section(&sdp, Some(leg), group).unwrap();
+            assert_eq!(section_sources(&sdp, media, group), Some(vec![source]));
+        }
+        // Without a mid, two sections to the group are not told apart.
+        assert!(leg_section(&sdp, None, group).is_none());
+    }
+
+    #[test]
+    fn a_transit_range_is_kept_packed_and_taken_whole() {
+        let range = AtomicU64::new(NO_TRANSIT);
+        assert_eq!(unpack_transit(range.load(Ordering::Relaxed)), None);
+        for transit in [5, -3, 12, 0] {
+            note_transit(&range, transit);
+        }
+        assert_eq!(
+            unpack_transit(range.swap(NO_TRANSIT, Ordering::Relaxed)),
+            Some((-3, 12))
+        );
+        note_transit(&range, i32::MIN);
+        note_transit(&range, i32::MAX);
+        assert_eq!(
+            unpack_transit(range.load(Ordering::Relaxed)),
+            Some((i32::MIN, i32::MAX))
+        );
     }
 
     #[test]

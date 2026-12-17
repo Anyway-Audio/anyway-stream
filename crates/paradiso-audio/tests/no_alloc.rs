@@ -4,16 +4,17 @@
 
 //! The audio callback asks for no memory: once a mixer is built, rendering
 //! blocks, including taking in a feed and retiring one, and counting what
-//! it played and logging its runs of silence, neither allocates nor frees.
+//! it played and logging its runs of silence, neither allocates nor frees;
+//! nor does the guard every block passes through on its way to the card.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::AtomicU32;
 use std::sync::mpsc::sync_channel;
 use std::sync::Arc;
 
 use paradiso::clock::{ClockModel, MediaClock};
 use paradiso::delivery::SilenceCause;
+use paradiso::output_guard::{GuardCounters, OutputLimit};
 use paradiso::playout::LinkOffset;
 use paradiso::ring::ring;
 use paradiso::stream_clock::SharedStreamClock;
@@ -77,18 +78,17 @@ fn feed() -> FeedConfig {
     let clock = Arc::new(SharedStreamClock::new());
     clock.publish(Some(ClockModel::fixed(0, 1_797_000_000_000_000_000)));
     let (_writer, reader) = ring(1, 48_000);
-    FeedConfig {
+    FeedConfig::new(
         reader,
         clock,
-        running_late: Arc::new(AtomicU32::new(0)),
-        media: MediaClock {
+        MediaClock {
             sample_rate: 48_000,
             offset: 0,
         },
-        link_offset: LinkOffset::fixed(48_000, 2400),
-        stream_channels: 1,
-        map: vec![Some(0), Some(0)],
-    }
+        LinkOffset::fixed(48_000, 2400),
+        1,
+        vec![Some(0), Some(0)],
+    )
 }
 
 #[test]
@@ -139,18 +139,17 @@ fn counting_what_was_played_allocates_nothing() {
     let clock = Arc::new(SharedStreamClock::new());
     clock.publish(Some(ClockModel::fixed(0, 0)));
     let (mut writer, reader) = ring(1, 48_000);
-    let config = FeedConfig {
+    let config = FeedConfig::new(
         reader,
         clock,
-        running_late: Arc::new(AtomicU32::new(0)),
-        media: MediaClock {
+        MediaClock {
             sample_rate: 48_000,
             offset: 0,
         },
-        link_offset: LinkOffset::fixed(48_000, 2400),
-        stream_channels: 1,
-        map: vec![Some(0), Some(0)],
-    };
+        LinkOffset::fixed(48_000, 2400),
+        1,
+        vec![Some(0), Some(0)],
+    );
     let (commands, command_rx) = sync_channel(128);
     let (retired_tx, retired) = sync_channel(128);
     let mut mixer = Mixer::new(2, DEVICE, command_rx, retired_tx);
@@ -212,18 +211,17 @@ fn an_anchored_feed_held_and_reanchored_allocates_nothing() {
     let clock = Arc::new(SharedStreamClock::new());
     clock.publish(Some(ClockModel::fixed(0, 0)));
     let (mut writer, reader) = ring(1, 48_000);
-    let config = FeedConfig {
+    let config = FeedConfig::new(
         reader,
         clock,
-        running_late: Arc::new(AtomicU32::new(0)),
-        media: MediaClock {
+        MediaClock {
             sample_rate: 48_000,
             offset: 0,
         },
-        link_offset: LinkOffset::fixed(48_000, 2400),
-        stream_channels: 1,
-        map: vec![Some(0), Some(0)],
-    };
+        LinkOffset::fixed(48_000, 2400),
+        1,
+        vec![Some(0), Some(0)],
+    );
     let mut anchor = AnchorWriter::new(0);
     let (commands, command_rx) = sync_channel(128);
     let (retired_tx, _retired) = sync_channel(128);
@@ -270,18 +268,17 @@ fn a_resync_and_what_moved_with_it_allocate_nothing() {
     let clock = Arc::new(SharedStreamClock::new());
     clock.publish(Some(ClockModel::fixed(0, 0)));
     let (mut writer, reader) = ring(1, 48_000);
-    let config = FeedConfig {
+    let config = FeedConfig::new(
         reader,
-        clock: clock.clone(),
-        running_late: Arc::new(AtomicU32::new(0)),
-        media: MediaClock {
+        clock.clone(),
+        MediaClock {
             sample_rate: 48_000,
             offset: 0,
         },
-        link_offset: LinkOffset::fixed(48_000, 2400),
-        stream_channels: 1,
-        map: vec![Some(0), Some(0)],
-    };
+        LinkOffset::fixed(48_000, 2400),
+        1,
+        vec![Some(0), Some(0)],
+    );
     let (commands, command_rx) = sync_channel(128);
     let (retired_tx, _retired) = sync_channel(128);
     let mut mixer = Mixer::new(2, 48_000, command_rx, retired_tx);
@@ -337,18 +334,17 @@ fn a_feed_held_after_a_sleep_and_checked_again_allocates_nothing() {
     let clock = Arc::new(SharedStreamClock::new());
     clock.publish(Some(ClockModel::fixed(0, 0)));
     let (mut writer, reader) = ring(1, 48_000);
-    let config = FeedConfig {
+    let config = FeedConfig::new(
         reader,
         clock,
-        running_late: Arc::new(AtomicU32::new(0)),
-        media: MediaClock {
+        MediaClock {
             sample_rate: 48_000,
             offset: 0,
         },
-        link_offset: LinkOffset::fixed(48_000, 2400),
-        stream_channels: 1,
-        map: vec![Some(0), Some(0)],
-    };
+        LinkOffset::fixed(48_000, 2400),
+        1,
+        vec![Some(0), Some(0)],
+    );
     let mut anchor = AnchorWriter::watching(0, &sleeps);
     let (commands, command_rx) = sync_channel(128);
     let (retired_tx, _retired) = sync_channel(128);
@@ -386,4 +382,56 @@ fn a_feed_held_after_a_sleep_and_checked_again_allocates_nothing() {
     );
     assert_eq!(stats.read().2, 1, "one resync, at the check");
     assert_eq!(counts.silent_frames_for(SilenceCause::Missing), 0);
+}
+
+/// The guard at the card's output, on blocks the mixer rendered and on
+/// blocks of every edge it has to hold (full scale, beyond it, NaN, the
+/// infinities, subnormals), for each kind of card, counted as it goes:
+/// no memory asked for or given back.
+#[test]
+fn the_guard_at_the_card_allocates_nothing() {
+    let (commands, command_rx) = sync_channel(128);
+    let (retired_tx, _retired) = sync_channel(128);
+    let mut mixer = Mixer::new(2, 48_000, command_rx, retired_tx);
+    let state = feed_state(feed(), 48_000, 2).unwrap();
+    commands
+        .try_send(MixerCommand::Add(FeedId(0), state))
+        .unwrap();
+    let mut data = vec![0.0f32; 480 * 2];
+    mixer.render(&mut data, 5_000_000, 5_000_000);
+    let edges = [
+        1.0,
+        -1.0,
+        1.5,
+        f32::MAX,
+        f32::MIN,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::MIN_POSITIVE / 4.0,
+    ];
+    let limits = [
+        OutputLimit::FLOAT,
+        OutputLimit::FLOAT_HEADROOM,
+        OutputLimit::integer(16),
+        OutputLimit::integer(24),
+        OutputLimit::integer(32),
+    ];
+    let counters = GuardCounters::new();
+    let mut block = edges;
+
+    let made = counted(|| {
+        for (n, limit) in (0..200i64).zip(limits.iter().cycle()) {
+            mixer.render(&mut data, 15_000_000 + n * 10_000_000, 5_000_000);
+            counters.guard(&mut data, *limit);
+            block = edges;
+            counters.guard(&mut block, *limit);
+        }
+        std::hint::black_box(counters.read());
+    });
+
+    assert_eq!(made, (0, 0), "the guard allocated or freed memory");
+    // It did its work inside the counted blocks.
+    let counts = counters.read();
+    assert!(counts.clamped > 0 && counts.non_finite > 0, "{counts:?}");
 }

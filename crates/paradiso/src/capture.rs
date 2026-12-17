@@ -25,10 +25,11 @@ use std::sync::Arc;
 
 use crate::clock::{ClockModel, MediaClock};
 use crate::playout::{FrameSource, Playout};
+use crate::proto::pcm::Encoding;
 use crate::resample::TAPS;
 use crate::ring::{self, RingReader, RingWriter, Snapshot};
 use crate::send_session::{
-    check_channels, PacketSource, SendError, FRAMES_PER_PACKET, SAMPLE_RATE,
+    check_channels, check_format, PacketSource, SendError, FRAMES_PER_PACKET, SAMPLE_RATE,
 };
 
 /// How long after capture a sample is sent, by default: it must cover the
@@ -134,23 +135,34 @@ impl FrameSource for CaptureReader {
 /// taken from those. Once made, filling a packet asks for no memory,
 /// whatever it is asked to fill.
 ///
-/// It feeds 48 kHz streams in 1 ms packets only (the defaults of
-/// [`crate::send_session::SendConfig`]): a packet asked for at another
-/// rate is sent as silence and counted in
-/// [`CaptureSource::mismatched_packets`].
+/// It feeds streams of one rate and packet: 48 kHz in 1 ms packets (the
+/// defaults of [`crate::send_session::SendConfig`]) when made with
+/// [`CaptureSource::new`], or those given to
+/// [`CaptureSource::for_stream`]. A packet asked for at another rate is
+/// sent as silence and counted in [`CaptureSource::mismatched_packets`].
+///
+/// The card is read at the stream's rate whatever its own: from a card at
+/// another rate the audio is converted, and from one at the stream's rate
+/// only the difference between the two clocks is steered out (a card's
+/// crystal is not the network's clock), so the samples sent are never the
+/// card's own, bit for bit.
 ///
 /// The stream it feeds must have as many channels as the pick: each call
-/// of [`PacketSource::fill`] must ask for one 1 ms packet
-/// ([`FRAMES_PER_PACKET`] frames) of `pick.len()` channels, which is what
-/// a [`crate::send_session::SendSession`] whose `SendConfig::channels` is
-/// `pick.len()` asks for. Any other length is a bug in the caller: a
-/// debug build panics, and a release build sends the packet as silence
-/// and counts it in [`CaptureSource::mismatched_packets`].
+/// of [`PacketSource::fill`] must ask for one packet (its packet's frames)
+/// of `pick.len()` channels, which is what a
+/// [`crate::send_session::SendSession`] whose `SendConfig::channels` is
+/// `pick.len()`, at the same rate and packet, asks for. Any other length is
+/// a bug in the caller: a debug build panics, and a release build sends the
+/// packet as silence and counts it in
+/// [`CaptureSource::mismatched_packets`].
 pub struct CaptureSource {
     reader: CaptureReader,
     playout: Playout,
     device_channels: usize,
     device_rate: u32,
+    /// The stream's rate and its packet's frames.
+    stream_rate: u32,
+    packet_frames: u32,
     pick: Vec<u16>,
     /// One packet of every device channel, at the network's rate.
     block: Vec<f32>,
@@ -163,9 +175,10 @@ pub struct CaptureSource {
     mismatched: u64,
 }
 
-/// The fastest card a capture source takes. Its 1 ms of audio, with the
-/// resampler's reach, stays within what [`Playout`] sets aside, so that
-/// rendering never asks for memory.
+/// The fastest card a capture source takes. A packet's audio (4 ms at
+/// most, from a card up to 768 kHz feeding a 44.1 kHz stream: about 3,400
+/// frames), with the resampler's reach, stays within what [`Playout`] sets
+/// aside, so that rendering never asks for memory.
 const MAX_DEVICE_RATE: u32 = 768_000;
 
 impl CaptureSource {
@@ -187,6 +200,33 @@ impl CaptureSource {
         pick: &[u16],
         delay_ms: f64,
     ) -> Result<CaptureSource, SendError> {
+        CaptureSource::for_stream(
+            reader,
+            device_channels,
+            device_rate,
+            pick,
+            delay_ms,
+            SAMPLE_RATE,
+            FRAMES_PER_PACKET,
+        )
+    }
+
+    /// [`CaptureSource::new`] for a stream at `stream_rate` in packets of
+    /// `packet_frames`: one of the forms a stream is sent in
+    /// ([`crate::send_session::check_format`], for one channel), or
+    /// [`SendError::Format`]. The delay is counted at the stream's rate.
+    /// From a card at `stream_rate` nothing is converted, only steered
+    /// (see [`CaptureSource`]).
+    pub fn for_stream(
+        reader: CaptureReader,
+        device_channels: usize,
+        device_rate: u32,
+        pick: &[u16],
+        delay_ms: f64,
+        stream_rate: u32,
+        packet_frames: u32,
+    ) -> Result<CaptureSource, SendError> {
+        check_format(stream_rate, Encoding::L16, 1, packet_frames)?;
         let held = (reader.ring.channels(), reader.rate);
         if held != (device_channels, device_rate) {
             return Err(SendError::Capture(format!(
@@ -208,12 +248,14 @@ impl CaptureSource {
         }
         Ok(CaptureSource {
             reader,
-            playout: Playout::new(device_channels, device_rate, SAMPLE_RATE),
+            playout: Playout::new(device_channels, device_rate, stream_rate),
             device_channels,
             device_rate,
+            stream_rate,
+            packet_frames,
             pick: pick.to_vec(),
-            block: vec![0.0; FRAMES_PER_PACKET as usize * device_channels],
-            delay_frames: (delay_ms * SAMPLE_RATE as f64 / 1000.0).round() as i64,
+            block: vec![0.0; packet_frames as usize * device_channels],
+            delay_frames: (delay_ms * stream_rate as f64 / 1000.0).round() as i64,
             peak: 0.0,
             margin_frames: i32::MAX,
             mismatched: 0,
@@ -260,16 +302,17 @@ impl PacketSource for CaptureSource {
     ) -> i64 {
         let first_frame = frame - self.delay_frames;
         let channels = self.pick.len();
-        let expected = FRAMES_PER_PACKET as usize * channels;
+        let expected = self.packet_frames as usize * channels;
         debug_assert!(
             samples.len() == expected,
             "asked for {} samples, not one packet of the pick's {channels} channels ({expected}): \
              the stream's channel count must be the pick's length",
             samples.len()
         );
-        // Resampled to 48 kHz only: a stream at another rate would carry
-        // its audio at the wrong pitch, so it is sent silent and counted.
-        if samples.len() != expected || media.sample_rate != SAMPLE_RATE {
+        // Read at the stream's rate it was made for only: a stream at
+        // another rate would carry its audio at the wrong pitch, so it is
+        // sent silent and counted.
+        if samples.len() != expected || media.sample_rate != self.stream_rate {
             samples.fill(0.0);
             self.mismatched += 1;
             return first_frame;
@@ -467,6 +510,76 @@ mod tests {
         );
         assert!(samples.iter().all(|s| *s == 0.0));
         assert_eq!(source.mismatched_packets(), 1);
+    }
+
+    /// A second of a 2-channel card at `rate`, levels 0.25 and -0.5,
+    /// captured from local time 0.
+    fn level_card(rate: u32) -> CaptureReader {
+        let (mut writer, reader) = buffer(2, rate, 4 * rate as usize);
+        let block: Vec<f32> = (0..rate / 100).flat_map(|_| [0.25f32, -0.5]).collect();
+        for n in 0..100 {
+            writer.write(&block, n * 10_000_000);
+        }
+        reader
+    }
+
+    #[test]
+    fn a_source_for_a_stream_reads_the_card_at_the_streams_rate_and_packet() {
+        let model = ClockModel::fixed(0, 0);
+        // (card rate, stream rate, packet frames): the card at the stream's
+        // rate, and cards at other rates converted to it.
+        for (card, stream, packet) in [
+            (96_000, 96_000, 96),
+            (48_000, 96_000, 24),
+            (44_100, 44_100, 48),
+            (48_000, 192_000, 192),
+            (192_000, 44_100, 6),
+        ] {
+            let media = MediaClock {
+                sample_rate: stream,
+                offset: 0,
+            };
+            let mut source =
+                CaptureSource::for_stream(level_card(card), 2, card, &[1, 0], 25.0, stream, packet)
+                    .unwrap();
+            let mut samples = vec![0f32; packet as usize * 2];
+            let delay = (0.025 * stream as f64).round() as i64;
+            for n in 0..40 {
+                let frame = stream as i64 / 2 + n * packet as i64;
+                let taken = source.fill(frame, &model, &media, &mut samples);
+                assert_eq!(taken, frame - delay, "{card} -> {stream}");
+            }
+            for pair in samples.as_chunks::<2>().0 {
+                assert!((pair[0] + 0.5).abs() < 1e-3, "{card} -> {stream}: {pair:?}");
+                assert!(
+                    (pair[1] - 0.25).abs() < 1e-3,
+                    "{card} -> {stream}: {pair:?}"
+                );
+            }
+            assert_eq!(source.mismatched_packets(), 0);
+            // A packet asked at another rate than the source's: silent.
+            let other = MediaClock {
+                sample_rate: if stream == 48_000 { 96_000 } else { 48_000 },
+                offset: 0,
+            };
+            source.fill(stream as i64, &model, &other, &mut samples);
+            assert!(samples.iter().all(|s| *s == 0.0));
+            assert_eq!(source.mismatched_packets(), 1);
+        }
+    }
+
+    #[test]
+    fn a_source_for_a_stream_not_sent_in_that_form_is_refused() {
+        for (rate, packet) in [(32_000, 32), (96_000, 6), (48_000, 0), (44_100, 193)] {
+            let (_, reader) = buffer(1, 48_000, 1024);
+            assert!(
+                matches!(
+                    CaptureSource::for_stream(reader, 1, 48_000, &[0], 25.0, rate, packet),
+                    Err(SendError::Format(_))
+                ),
+                "{rate} Hz, {packet} frames"
+            );
+        }
     }
 
     #[test]

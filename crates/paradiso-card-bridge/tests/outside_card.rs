@@ -183,3 +183,49 @@ fn a_card_outside_says_how_it_is_driven_and_keeps_the_defaults_it_does_not_chang
     };
     assert_eq!(card.trouble(), None);
 }
+
+#[test]
+fn a_card_that_says_nothing_of_its_rate_runs_at_48_khz_and_refuses_another() {
+    use paradiso_card_bridge::{BridgeConfig, BridgeError, Capacity, ClockPolicy, CARD_RATE};
+    use std::net::Ipv4Addr;
+
+    let mut card = OutsideCard {
+        channels: (2, 2),
+        answer: Ok(()),
+    };
+    assert_eq!(card.rate(), CARD_RATE);
+    assert_eq!(card.set_rate(48_000), Ok(()));
+    assert_eq!(
+        card.set_rate(96_000),
+        Err(CardError::refused(
+            "this card runs at 48000 Hz only, not 96000 Hz"
+        ))
+    );
+    // A bridge asked for a rate the card will not run at does not start:
+    // it converts no rate. Refused before anything else is started.
+    let mut config = BridgeConfig::new(
+        Ipv4Addr::LOCALHOST,
+        ClockPolicy::Mac,
+        Capacity::new(1, 1).unwrap(),
+    );
+    config.rate = 96_000;
+    let refused = Owned::new(card).start(config.clone()).err();
+    assert_eq!(
+        refused,
+        Some(BridgeError::Card(
+            "the card would not run at 96000 Hz (this card runs at 48000 Hz only, not 96000 Hz); \
+             the bridge converts no rate"
+                .into()
+        ))
+    );
+    // A rate or packet time a bridge never runs at is refused by the
+    // configuration's own check.
+    config.rate = 32_000;
+    assert!(matches!(config.check(), Err(BridgeError::Spec(_))));
+    config.rate = 96_000;
+    config.packet_time_us = 4000;
+    assert!(matches!(config.check(), Err(BridgeError::Spec(_))));
+    config.packet_time_us = 333;
+    assert_eq!(config.check(), Ok(()));
+    assert_eq!(config.format().unwrap().packet_frames(), 32);
+}

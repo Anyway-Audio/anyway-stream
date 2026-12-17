@@ -36,7 +36,7 @@ use crate::rt::{
     queue_sizes, run_engine, send_behind, take_peak, Clock, Engine, HandBack, HostReceive,
     Returned, SendSlot, Sending, Shared,
 };
-use crate::rules::{noisy_jitter, settle_why, CardClock, SettleTimer, Stopped};
+use crate::rules::{noisy_jitter, settle_why, CardClock, CardFormat, SettleTimer, Stopped};
 use crate::state::{
     check_config, clock_state, grow_for_feed, grow_for_send, holds_needs, send_outputs,
     BridgeConfig, BridgeError, BridgeState, BridgeThread, ClockPolicy, Event, FeedId, FeedSpec,
@@ -77,6 +77,7 @@ pub(crate) fn open_send(
     spec: &SendSpec,
     model: ClockModel,
     most: usize,
+    format: CardFormat,
 ) -> Result<(SendSlot, StreamInfo), String> {
     let outputs =
         send_outputs(&spec.name, &spec.outputs, most).map_err(|error| error.to_string())?;
@@ -86,6 +87,9 @@ pub(crate) fn open_send(
     config.port = spec.port;
     config.domain = domain;
     config.session_id = spec.session_id;
+    // The card's own frames, at its rate, in its packets.
+    config.sample_rate = format.rate();
+    config.frames_per_packet = format.packet_frames();
     let session =
         SendSession::open(interface, config, ptp, model).map_err(|error| error.to_string())?;
     let description = session.stream().clone();
@@ -93,14 +97,16 @@ pub(crate) fn open_send(
 }
 
 /// The network as the bridge's main thread uses it: the PTP service if
-/// there is one, the descriptions the host gave, and the most outputs the
-/// card can have (its [`CardHost::most_channels`]).
+/// there is one, the descriptions the host gave, the most outputs the
+/// card can have (its [`CardHost::most_channels`]) and the card's format,
+/// which every send is opened at.
 struct HostNet {
     interface: Ipv4Addr,
     domain: u8,
     ptp: Option<Arc<PtpService>>,
     described: Vec<Option<StreamInfo>>,
     most_channels: usize,
+    format: CardFormat,
 }
 
 impl Network for HostNet {
@@ -179,6 +185,7 @@ impl Network for HostNet {
             spec,
             model,
             self.most_channels,
+            self.format,
         )
     }
 }
@@ -276,6 +283,8 @@ pub struct Bridge<H: CardHost> {
     /// The PTP service, if there is one: for [`Bridge::ptp_status`].
     ptp: Option<Arc<PtpService>>,
     started_on: CardClock,
+    /// The rate and packet the card and its streams run at.
+    format: CardFormat,
     /// The card: its owner side is held by the main thread, its real-time
     /// side by the real-time thread (in `engine`).
     card: PhantomData<fn() -> H>,
@@ -424,12 +433,14 @@ impl<H: CardHost> Owned<H> {
     ) -> Result<Bridge<H>, BridgeError> {
         let (interface, domain) = (config.interface, config.domain);
         on_this_machine(interface)?;
+        let format = config.format()?;
         self.start_on(config, watch, |ptp, most_channels| HostNet {
             interface,
             domain,
             ptp,
             described: Vec::new(),
             most_channels,
+            format,
         })
     }
 
@@ -448,8 +459,20 @@ impl<H: CardHost> Owned<H> {
         N::Send: Sending + Send + 'static,
     {
         check_config(&config)?;
+        let format = config.format()?;
         let mut host = self.host;
         host.beat();
+        if host.rate() != format.rate() {
+            // Asked before anything else is started: a card that will not
+            // run at the rate leaves nothing to undo.
+            host.set_rate(format.rate()).map_err(|error| {
+                BridgeError::Card(format!(
+                    "the card would not run at {} Hz ({error}); the bridge converts no rate",
+                    format.rate()
+                ))
+            })?;
+            host.beat();
+        }
         let (ptp, ptp_error) = start_ptp(&config)?;
         host.beat();
         let most = host.most_channels();
@@ -482,13 +505,17 @@ impl<H: CardHost> Owned<H> {
         let channels = io.channels();
         let shared = Arc::new(Shared::new(capacity));
         shared.set_channels(channels);
-        let engine =
-            Engine::new(io, engine_clock, capacity, shared.clone(), most).map_err(|_| {
+        shared
+            .card_headroom
+            .store(config.card_headroom, Ordering::Relaxed);
+        let engine = Engine::new(io, engine_clock, capacity, shared.clone(), most)
+            .map_err(|_| {
                 BridgeError::Card(format!(
                     "the card has {} in, {} out, more than the {most} a side the bridge handles",
                     channels.0, channels.1
                 ))
-            })?;
+            })?
+            .at(format);
         let (commands_room, back_room) = queue_sizes(capacity);
         let (to_engine, commands) = sync_channel(commands_room);
         let (back, returned) = sync_channel(back_room);
@@ -502,11 +529,14 @@ impl<H: CardHost> Owned<H> {
         let mut main = Main::new(
             net,
             config.domain,
-            ReceiveOptions {
-                stream_clock: config.policy == ClockPolicy::StreamClock
-                    || config.stream_timed_receives,
-                hold_delay: config.hold_delay,
-                read_behind_frames: config.link_offset_ms.map(|ms| (ms * 48.0).round() as u32),
+            {
+                let mut options = ReceiveOptions::default();
+                options.stream_clock =
+                    config.policy == ClockPolicy::StreamClock || config.stream_timed_receives;
+                options.hold_delay = config.hold_delay;
+                options.read_behind_frames =
+                    config.link_offset_ms.map(|ms| format.frames_in_ms(ms));
+                options
             },
             clock,
             Vec::new(),
@@ -514,6 +544,7 @@ impl<H: CardHost> Owned<H> {
         );
         main.capacity = capacity;
         main.card_channels = channels;
+        main.set_format(format);
         main.mac_model = mac_model;
         let mut first = Published::default();
         first.state.ptp_error = ptp_error;
@@ -549,6 +580,7 @@ impl<H: CardHost> Owned<H> {
                         main: Some(main),
                         ptp,
                         started_on: clock,
+                        format,
                         card: PhantomData,
                     })
                 }
@@ -665,6 +697,12 @@ impl<H: CardHost> Bridge<H> {
     /// [`Owned::start`].
     pub fn start(config: BridgeConfig) -> Result<Bridge<H>, BridgeError> {
         Bridge::own()?.start(config)
+    }
+
+    /// The rate and packet the card and every stream on it run at, as
+    /// started ([`BridgeConfig::rate`], [`BridgeConfig::packet_time_us`]).
+    pub fn format(&self) -> CardFormat {
+        self.format
     }
 
     /// The PTP service's status now; none with no service. (Read under the
@@ -957,12 +995,11 @@ fn start_ptp(
     let Some((priority, optional)) = ptp_to_start(config.policy) else {
         return Ok((None, None));
     };
-    let options = PtpOptions {
-        domain: config.domain,
-        grandmaster: priority.is_some(),
-        priority1: priority.unwrap_or(255),
-        identity: config.clock_id.map(ClockIdentity),
-    };
+    let mut options = PtpOptions::default();
+    options.domain = config.domain;
+    options.grandmaster = priority.is_some();
+    options.priority1 = priority.unwrap_or(255);
+    options.identity = config.clock_id.map(ClockIdentity);
     match PtpService::start(config.interface, options) {
         Ok(ptp) => Ok((Some(Arc::new(ptp)), None)),
         Err(error) if optional => Ok((None, Some(error.to_string()))),
@@ -1252,7 +1289,10 @@ impl<H: CardHost, N: Network> MainThread<H, N> {
     /// stamped by.
     fn read_card(&mut self) {
         self.main.card_channels = self.shared.channels();
-        self.main.send_behind = send_behind(self.shared.output_lag.load(Ordering::Relaxed));
+        self.main.send_behind = send_behind(
+            self.shared.output_lag.load(Ordering::Relaxed),
+            self.main.format,
+        );
     }
 
     fn reply<T>(&mut self, answer: Sender<Result<T, BridgeError>>, result: Result<T, BridgeError>) {
@@ -1373,6 +1413,7 @@ impl<H: CardHost, N: Network> MainThread<H, N> {
             (Some(kept), Some(lead)) => Some(kept.min(lead)),
             (kept, lead) => kept.or(lead),
         };
+        let guarded = shared.card_guard.read();
         published.state = BridgeState {
             clock,
             resyncs: shared.resyncs.load(Ordering::Relaxed),
@@ -1385,6 +1426,8 @@ impl<H: CardHost, N: Network> MainThread<H, N> {
             sends,
             waiting_for_card,
             feeds_too_wide: shared.too_wide.load(Ordering::Relaxed),
+            inputs_clamped: guarded.clamped,
+            inputs_non_finite: guarded.non_finite,
             realtime_refused: shared.realtime_refused.load(Ordering::Relaxed),
             stopped: published.state.stopped,
             ptp_error: published.state.ptp_error.clone(),
@@ -1510,6 +1553,7 @@ mod tests {
             main: Some(main),
             ptp: None,
             started_on: CardClock::Mac,
+            format: CardFormat::DEFAULT,
             card: PhantomData,
         }
     }
@@ -1595,6 +1639,7 @@ mod tests {
             main: Some(main),
             ptp: None,
             started_on: CardClock::Mac,
+            format: CardFormat::DEFAULT,
             card: PhantomData,
         };
         let (done, answered) = mpsc::channel();
@@ -2180,6 +2225,7 @@ mod tests {
             main: Some(main),
             ptp: None,
             started_on: CardClock::Mac,
+            format: CardFormat::DEFAULT,
             card: PhantomData,
         };
         assert_eq!(

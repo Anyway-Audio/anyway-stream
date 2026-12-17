@@ -6,7 +6,7 @@
 //! `paradiso-dns`, which holds the DNS messages.
 //!
 //! * [`rtp`]: the RTP fixed header (RFC 3550)
-//! * [`pcm`]: L16 and L24 linear PCM payloads (RFC 3551, RFC 3190)
+//! * [`pcm`]: L16, L20 and L24 linear PCM payloads (RFC 3551, RFC 3190), and Paradiso's 32-bit float
 //! * [`sdp`]: session descriptions, with the AES67 clock attributes (RFC 4566, RFC 7273)
 //! * [`sap`]: session announcements (RFC 2974)
 //! * [`ptp`]: IEEE 1588-2008 (PTPv2) messages
