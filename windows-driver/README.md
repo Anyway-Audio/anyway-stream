@@ -339,16 +339,21 @@ That is the standard classes plus 26, code integrity
 1803 "using /flags 0x209BB will no longer automatically enable WDF
 verification. Use the /standard syntax." So do not build the setting from
 `/flags`. After the restart, check that `/querysettings` lists 34 and 26
-under "Active Rule Classes". *(Not yet run: gate 1 used the `/flags` form
-below.)*
+under "Active Rule Classes". Gate 1's rerun (2026-12-17) used exactly this
+line. After the restart `/querysettings` listed active rule classes 1, 2,
+4, 5, 6, 8, 9, 12, 18, 21, 26 and 34, with memory integrity still running.
+Under it the 10 min render, the 10 min capture (`RESULT PASS`, tone
++0.05 ppm against QPC, 0 breaks), 20 disable/enable cycles (load 21 /
+unload 20, pool 0/0) and the uninstall (no 0xC4) all passed with no
+Verifier stop.
 
 What gate 1 did, and what it missed: on the gate 1 VM (build 26300), `/querysettings` after `verifier /standard
 /driver ParadisoCard.sys` showed flags `0x001209bb` and active rule classes
 1, 2, 4, 5, 6, 8, 9, 12, 18, 21, 34 and 37. Gate 1 then set `verifier
 /flags 0x021209BB /driver ParadisoCard.sys` (that value plus `0x02000000`).
 After the restart, `/querysettings` showed active rule classes 1, 2, 4, 5,
-6, 8, 9, 12, 18, 21 and 26, **without 34**. So gate 1 ran without WDF
-Verification. Special pool, pool tracking, IRQL checking, DDI compliance and
+6, 8, 9, 12, 18, 21 and 26, **without 34**. So gate 1's first run had no WDF
+Verification; the rerun above added it. Special pool, pool tracking, IRQL checking, DDI compliance and
 code integrity were on. Bit `0x00100000` and rule class 21 ("Extended
 Verifier flags (internal)") are not in Learn's tables; they are only what
 this build's `/querysettings` prints.
