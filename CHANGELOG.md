@@ -172,6 +172,19 @@ test-support constructor `Silence::rate` takes it.
   to match "Stage".` `--force-shared-rate` is refused on `card`: there is
   no shared graph on this card. `Told::MatchRefused` carries the card's
   rate (`card`).
+- `paradiso-card-bridge`: `MatchRefusal::shared_graph`, `forced_by_user`
+  and `not_taken` are public (they were test-support only), for a host or
+  command that surveys its sound server. `CardHost::offers` says that a
+  host overriding `set_rate` must override it too.
+- `paradiso` (the command), Linux with `pipewire`: the PipeWire survey
+  behind `--rate-mismatch match` (resampler-design §5.2): it binds every
+  node and the `settings` metadata, waits for two round trips, and
+  judges whether anything else uses the graph. Pure rules: a running
+  stream, a running node of no or unknown class, a node whose state never
+  came, and any other node with `node.force-rate` (0 included, in any
+  state) count; Paradiso's own nodes, driver-only nodes and devices
+  running alone do not; the settings' `clock.force-rate` refuses even
+  with `--force-shared-rate`. It writes nothing to PipeWire.
 - `paradiso`: `CaptureSource::for_stream` reads a card into a stream at
   any rate and packet a stream is sent in (`new` stays 48 kHz, 1 ms).
 - `paradiso-audio`: `Input::open_at_rate`, and `choose_input_config` with

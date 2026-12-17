@@ -15,6 +15,7 @@ mod delivery_report;
 mod mac_card;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod mapping;
+mod survey;
 mod wav;
 
 use std::error::Error;

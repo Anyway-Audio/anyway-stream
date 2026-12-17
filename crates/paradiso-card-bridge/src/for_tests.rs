@@ -252,24 +252,6 @@ impl MatchRefusal {
     pub fn sends(names: Vec<String>) -> MatchRefusal {
         MatchRefusal::Sends { names }
     }
-
-    /// [`MatchRefusal::SharedGraph`]: feature `test-support`,
-    /// outside the crate's stability promise.
-    pub fn shared_graph(running: Vec<String>) -> MatchRefusal {
-        MatchRefusal::SharedGraph { running }
-    }
-
-    /// [`MatchRefusal::ForcedByUser`]: feature `test-support`,
-    /// outside the crate's stability promise.
-    pub fn forced_by_user(rate: u32) -> MatchRefusal {
-        MatchRefusal::ForcedByUser { rate }
-    }
-
-    /// [`MatchRefusal::NotTaken`]: feature `test-support`,
-    /// outside the crate's stability promise.
-    pub fn not_taken(graph: u32) -> MatchRefusal {
-        MatchRefusal::NotTaken { graph }
-    }
 }
 
 impl Stopped {

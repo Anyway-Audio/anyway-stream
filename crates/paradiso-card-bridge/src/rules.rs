@@ -394,6 +394,28 @@ pub enum MatchRefusal {
     },
 }
 
+/// The refusals a host's sound server gives, for a host (or a command)
+/// that surveys the server itself before it moves a rate.
+impl MatchRefusal {
+    /// [`MatchRefusal::SharedGraph`]: other programs, named as the
+    /// server names them, use the server's graph.
+    pub fn shared_graph(running: Vec<String>) -> MatchRefusal {
+        MatchRefusal::SharedGraph { running }
+    }
+
+    /// [`MatchRefusal::ForcedByUser`]: the server's own settings force
+    /// `rate` Hz.
+    pub fn forced_by_user(rate: u32) -> MatchRefusal {
+        MatchRefusal::ForcedByUser { rate }
+    }
+
+    /// [`MatchRefusal::NotTaken`]: the server's graph stayed at `graph`
+    /// Hz.
+    pub fn not_taken(graph: u32) -> MatchRefusal {
+        MatchRefusal::NotTaken { graph }
+    }
+}
+
 /// What [`may_hear`] may do about a stream at another rate than the
 /// card's.
 #[derive(Clone, Debug, PartialEq)]
