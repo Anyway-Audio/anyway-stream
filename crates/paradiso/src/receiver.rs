@@ -884,7 +884,7 @@ mod tests {
         // implementation might: build the payload by hand.
         let mut packet = Vec::new();
         Packetizer::new(122, Encoding::F32, 1, 9, 100).packet(1_000, &[0.0; 8], &mut packet);
-        for (bytes, value) in packet[12..].chunks_exact_mut(4).zip(sent) {
+        for (bytes, value) in packet[12..].as_chunks_mut::<4>().0.iter_mut().zip(sent) {
             bytes.copy_from_slice(&value.to_bits().to_be_bytes());
         }
         r.push(&packet, 0, None).unwrap();

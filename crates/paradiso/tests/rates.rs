@@ -633,8 +633,8 @@ struct Specials;
 
 impl PacketSource for Specials {
     fn fill(&mut self, frame: i64, _: &ClockModel, _: &MediaClock, samples: &mut [f32]) -> i64 {
-        for frame_samples in samples.chunks_exact_mut(SENT.len()) {
-            frame_samples.copy_from_slice(&SENT);
+        for frame_samples in samples.as_chunks_mut::<{ SENT.len() }>().0 {
+            *frame_samples = SENT;
         }
         frame
     }
@@ -689,7 +689,7 @@ fn float_values_arrive_bit_for_bit_and_the_rest_as_zero_counted_at_both_ends() {
     let mut audio = vec![9f32; window * SENT.len()];
     reader.read(head.wrapping_sub(window as u32), &mut audio);
     let mut silent = 0u64;
-    for frame in audio.chunks_exact(SENT.len()) {
+    for frame in audio.as_chunks::<{ SENT.len() }>().0 {
         let bits: Vec<u32> = frame.iter().map(|s| s.to_bits()).collect();
         if bits == arrived() {
             continue;
