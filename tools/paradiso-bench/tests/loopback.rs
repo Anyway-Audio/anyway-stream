@@ -322,12 +322,23 @@ fn a_quick_plan_on_loopback_passes_with_every_sample_exact() {
         );
         // Our own Announces are not counted as heard from others.
         assert!(n("ptp_accepted") >= n("ptp_announces") + n("ptp_own_announces"));
-        // Arrival and expected interface index agree on loopback.
-        assert_eq!(
-            figure(ptp, &format!("{side}_ptp_arrival_ifindex")),
-            figure(ptp, &format!("{side}_ptp_expected_ifindex")),
-            "{side}"
-        );
+        // Arrival and expected interface index agree on loopback. Where
+        // the system does not say a datagram's arrival interface (Windows
+        // here), there is no arrival index, and what is let through is
+        // counted as unchecked instead.
+        let arrival = figure(ptp, &format!("{side}_ptp_arrival_ifindex"));
+        if arrival == "n/a" {
+            assert!(
+                n("ptp_unchecked") > 0,
+                "{side}: no arrival index, none unchecked"
+            );
+        } else {
+            assert_eq!(
+                arrival,
+                figure(ptp, &format!("{side}_ptp_expected_ifindex")),
+                "{side}"
+            );
+        }
     }
     // A followed B: it heard Syncs and measured them; B served, and heard
     // its own Announces back without counting them as another clock's.
