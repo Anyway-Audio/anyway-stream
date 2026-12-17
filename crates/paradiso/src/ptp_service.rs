@@ -689,6 +689,8 @@ pub struct PtpService {
     identity_this_run_only: bool,
     /// See [`PtpService::dscp_warning`].
     dscp_warning: Option<String>,
+    /// See [`PtpService::on_link_warning`].
+    on_link_warning: Option<String>,
 }
 
 /// This clock's identity on the network: the one `given`, else, when
@@ -851,6 +853,24 @@ impl Arrivals {
         }
         self.subnets = net::interface_addresses(index);
         self.read_at_ns = Some(now_ns);
+    }
+
+    /// A warning when on-link checking is on and every address the
+    /// interface holds has netmask 0.0.0.0: such an address gives no
+    /// subnet, so only link-local sources are heard (see `check`).
+    fn unmasked_warning(&self) -> Option<String> {
+        let unmasked = self.on_link_only
+            && self.index.is_some()
+            && !self.subnets.is_empty()
+            && self.subnets.iter().all(|(_, mask)| mask.is_unspecified());
+        unmasked.then(|| {
+            format!(
+                "on-link only: every address of the interface at {} has netmask \
+                 0.0.0.0, which says nothing of the link; only link-local sources \
+                 (169.254/16) are heard",
+                self.interface
+            )
+        })
     }
 
     /// Whether a message that came in on interface `on`, as `addressing`
@@ -1182,6 +1202,7 @@ impl PtpService {
             net::set_multicast_all(socket, false);
         }
         let arrivals = Arrivals::on(interface, plan.on_link_only);
+        let on_link_warning = arrivals.unmasked_warning();
         // Only event messages are timed, but stamping both costs nothing.
         let kernel_timestamps = net::enable_rx_timestamps(&event);
         net::enable_rx_timestamps(&general);
@@ -1299,6 +1320,7 @@ impl PtpService {
             resets,
             identity_this_run_only: false,
             dscp_warning,
+            on_link_warning,
         })
     }
 
@@ -1483,6 +1505,14 @@ impl PtpService {
         self.dscp_warning.as_deref()
     }
 
+    /// Why, with [`PtpConfig::on_link_only`], only link-local sources are
+    /// heard, if so when the service started: every address of its
+    /// interface has netmask 0.0.0.0, which says nothing of the link (as
+    /// some tunnel and VPN set-ups give). A host should show it once.
+    pub fn on_link_warning(&self) -> Option<&str> {
+        self.on_link_warning.as_deref()
+    }
+
     /// The PTP domain this clock follows (or serves), as it was started.
     pub fn domain(&self) -> u8 {
         self.domain
@@ -1514,6 +1544,7 @@ impl PtpService {
             resets: Arc::default(),
             identity_this_run_only: false,
             dscp_warning: None,
+            on_link_warning: None,
         }
     }
 }
@@ -1703,6 +1734,20 @@ mod tests {
             ..strict.clone()
         };
         assert!(!unmasked.admit(from(203, 0, 113, 1), Some(3)));
+        // Said (review round 1, M-8), and only then.
+        assert!(unmasked
+            .unmasked_warning()
+            .is_some_and(|w| w.contains("0.0.0.0") && w.contains("link-local")));
+        assert_eq!(strict.unmasked_warning(), None);
+        assert_eq!(bare.unmasked_warning(), None);
+        assert_eq!(
+            Arrivals {
+                on_link_only: false,
+                ..unmasked.clone()
+            }
+            .unmasked_warning(),
+            None
+        );
         assert!(!unmasked.admit(from(192, 0, 2, 9), Some(3)));
         assert!(unmasked.admit(from(169, 254, 10, 20), Some(3)));
         let mixed = Arrivals {
@@ -1838,6 +1883,7 @@ mod tests {
             resets: Arc::default(),
             identity_this_run_only: false,
             dscp_warning: None,
+            on_link_warning: None,
         };
         let _ = service.status();
         // Updates through the lock carry on too.
@@ -2067,6 +2113,7 @@ mod tests {
             resets: Arc::default(),
             identity_this_run_only: false,
             dscp_warning: None,
+            on_link_warning: None,
         }
     }
 

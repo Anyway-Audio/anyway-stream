@@ -750,6 +750,9 @@ fn start_ptp(interface: Ipv4Addr, options: PtpOptions) -> std::io::Result<PtpSer
     if let Some(warning) = ptp.dscp_warning() {
         eprintln!("PTP: {warning}");
     }
+    if let Some(warning) = ptp.on_link_warning() {
+        eprintln!("PTP: {warning}");
+    }
     Ok(ptp)
 }
 

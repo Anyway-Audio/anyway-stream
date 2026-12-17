@@ -494,10 +494,12 @@ const MAX_SYNCS_PER_SECOND: i64 = 512;
 const SYNC_TOKEN_NS: i64 = 1_000_000_000 / MAX_SYNCS_PER_SECOND;
 const SYNC_BURST_NS: i64 = (MAX_SYNCS_PER_SECOND - 1) * SYNC_TOKEN_NS;
 /// Two-step Syncs held for their Follow_Ups at once (each for at most
-/// [`EARLY_FOLLOW_UP_NS`]), paired by sequenceId: a few forged two-step
-/// Syncs (no Follow_Up) arriving between the master's Sync and its
-/// Follow_Up do not push the master's out.
-const PENDING_SYNCS: usize = 4;
+/// [`EARLY_FOLLOW_UP_NS`]), paired by sequenceId, in a list made once at
+/// this size: forged two-step Syncs (no Follow_Up) arriving between the
+/// master's Sync and its Follow_Up push the master's out only if 64 of
+/// them arrive in that gap. Pairing a Follow_Up scans the list: 64
+/// comparisons at most.
+const PENDING_SYNCS: usize = 64;
 
 /// A token bucket kept as the time it is next due (a generic cell rate
 /// algorithm): a measurement is allowed while that time is at most
@@ -701,10 +703,12 @@ struct PendingSync {
     copy: bool,
 }
 
-/// Follow_Ups read before their Syncs, kept at most: Sync and Follow_Up
-/// come on different sockets (ports 319 and 320), read by different
-/// threads, so either may be handed over first.
-const EARLY_FOLLOW_UPS: usize = 4;
+/// Follow_Ups read before their Syncs, kept at most, in a list made once
+/// at this size: Sync and Follow_Up come on different sockets (ports 319
+/// and 320), read by different threads, so either may be handed over
+/// first. As many as [`PENDING_SYNCS`], so that forged Follow_Ups push a
+/// master's out only if 64 of them arrive before its Sync.
+const EARLY_FOLLOW_UPS: usize = PENDING_SYNCS;
 /// A Follow_Up read before its Sync is kept this long (local time) for the
 /// Sync to come: the longest Sync interval in the media profile.
 const EARLY_FOLLOW_UP_NS: i64 = MAX_SYNC_INTERVAL_NS;
@@ -1497,8 +1501,8 @@ impl Follower {
             qualify_first: false,
             no_sync: None,
             barred: Vec::new(),
-            pending_syncs: VecDeque::new(),
-            early_follow_ups: VecDeque::new(),
+            pending_syncs: VecDeque::with_capacity(PENDING_SYNCS),
+            early_follow_ups: VecDeque::with_capacity(EARLY_FOLLOW_UPS),
             samples: VecDeque::new(),
             sums: Sums::default(),
             fit: None,
@@ -5103,8 +5107,10 @@ pub(crate) mod tests {
         assert_eq!(follower.early_follow_ups.len(), EARLY_FOLLOW_UPS);
         // The oldest went: a Sync for it is not paired; one for a kept
         // one is, and the rest of that sender's go with it.
+        // The newest kept are 100 - EARLY_FOLLOW_UPS to 99; the one before went.
+        let gone = (99 - EARLY_FOLLOW_UPS) as u16;
         let sync = ptp::write(
-            &network.header(ptp::SYNC, 95),
+            &network.header(ptp::SYNC, gone),
             &Message::Sync { origin_ns: 0 },
         )
         .unwrap();
@@ -6279,15 +6285,17 @@ pub(crate) mod tests {
             }
         }
 
-        /// A forged two-step Sync read between the master's Sync and its
-        /// Follow_Up no longer takes the place the master's was held in.
-        #[test]
-        fn a_forged_sync_between_a_sync_and_its_follow_up_does_not_lose_it() {
+        /// Forged two-step Syncs (no Follow_Up), `forged` of them, read
+        /// between each of the master's Syncs and its Follow_Up, or (with
+        /// `follow_up_first`) forged Follow_Ups read between the master's
+        /// Follow_Up and its Sync. Gives the master's Syncs measured of 80.
+        fn measured_with_forgeries_in_the_gap(forged: u16, follow_up_first: bool) -> u64 {
             let mut network = Network::new(port(1));
             let mut follower = Follower::new(0, port(99));
             let mut now = network.run(&mut follower, 0, 10);
             assert!(follower.locked());
             let count = follower.sync_count;
+            let mut next = 40_000u16;
             for k in 0..80u16 {
                 if k % 8 == 0 {
                     network.send_announce(&mut follower, now);
@@ -6307,13 +6315,148 @@ pub(crate) mod tests {
                     },
                 )
                 .unwrap();
-                follower.handle_message(&sync, arrival);
-                follower.handle_message(&forged_sync(&network, 40_000 + k), arrival + 500);
-                follower.handle_message(&follow_up, arrival + 1_000);
+                let (first, second) = if follow_up_first {
+                    (&follow_up, &sync)
+                } else {
+                    (&sync, &follow_up)
+                };
+                follower.handle_message(first, arrival);
+                for j in 0..i64::from(forged) {
+                    next = next.wrapping_add(1);
+                    let forgery = if follow_up_first {
+                        ptp::write(
+                            &network.header(ptp::FOLLOW_UP, next),
+                            &Message::FollowUp {
+                                precise_origin_ns: PTP_START,
+                            },
+                        )
+                        .unwrap()
+                    } else {
+                        forged_sync(&network, next)
+                    };
+                    follower.handle_message(&forgery, arrival + 1 + j);
+                }
+                follower.handle_message(second, arrival + 1_000);
                 now += 125_000_000;
             }
-            assert_eq!(follower.sync_count - count, 80);
+            // The held lists were made once, at their full size.
+            assert!(follower.pending_syncs.capacity() >= PENDING_SYNCS);
+            assert!(follower.early_follow_ups.capacity() >= EARLY_FOLLOW_UPS);
             assert!(follower.locked());
+            follower.sync_count - count
+        }
+
+        /// Review round 1, I-1: with 4 places held, 4 forged two-step
+        /// Syncs timed into each gap between the master's Sync and its
+        /// Follow_Up (32 a second at 8 a second) lost every measurement.
+        /// With 64, up to 63 in each gap lose none; likewise forged
+        /// Follow_Ups between a Follow_Up read first and its Sync.
+        #[test]
+        fn forgeries_timed_into_the_gap_between_sync_and_follow_up_lose_nothing() {
+            for forged in [1u16, 4, 16, 60, 63] {
+                assert_eq!(
+                    measured_with_forgeries_in_the_gap(forged, false),
+                    80,
+                    "{forged}"
+                );
+                assert_eq!(
+                    measured_with_forgeries_in_the_gap(forged, true),
+                    80,
+                    "{forged}"
+                );
+            }
+        }
+
+        /// A Sync under the master's identity that is measured: one-step
+        /// (even `n`) or two-step with its Follow_Up (odd `n`), stating
+        /// the master's true time, arriving at `at`. Gives the messages.
+        fn measurable_forgery(network: &Network, n: u16, at: i64) -> Vec<Vec<u8>> {
+            let origin = network.ptp_at(at - network.path_ns);
+            let mut header = network.header(ptp::SYNC, n);
+            if n.is_multiple_of(2) {
+                header.flags = 0;
+                return vec![ptp::write(&header, &Message::Sync { origin_ns: origin }).unwrap()];
+            }
+            header.flags = ptp::FLAG_TWO_STEP;
+            let mut follow = network.header(ptp::FOLLOW_UP, n);
+            follow.flags = ptp::FLAG_TWO_STEP;
+            vec![
+                ptp::write(&header, &Message::Sync { origin_ns: 0 }).unwrap(),
+                ptp::write(
+                    &follow,
+                    &Message::FollowUp {
+                        precise_origin_ns: origin,
+                    },
+                )
+                .unwrap(),
+            ]
+        }
+
+        /// Review round 1, I-2: forgeries that are measured, so that they
+        /// spend the bucket, at 256 and 384 a second, in a burst before
+        /// each second or spread out, beside a master at 8 and 16 a
+        /// second. The fixed window of 256 refused real Syncs every
+        /// second; the bucket of 512 refuses none, and every real Sync
+        /// is measured. The forgeries state the true time, so the lock
+        /// stands and the count of measurements tells all.
+        #[test]
+        fn measurable_forgeries_at_256_a_second_and_more_leave_every_real_sync_measured() {
+            for (log_sync, rate, burst) in [
+                (-3i8, 256i64, true),
+                (-3, 256, false),
+                (-4, 256, true),
+                (-4, 256, false),
+                (-3, 384, true),
+                (-4, 384, false),
+            ] {
+                let case = format!("log {log_sync}, {rate} a second, burst {burst}");
+                let mut network = Network::new(port(1));
+                network.log_sync = log_sync;
+                let mut follower = Follower::new(0, port(99));
+                let mut now = network.run(&mut follower, 0, 10);
+                assert!(follower.locked(), "{case}");
+                let per_second = 1i64 << -log_sync;
+                let interval = 1_000_000_000 / per_second;
+                let count = follower.sync_count;
+                let mut n = 40_000u16;
+                let mut forged = 0u64;
+                let mut send = |follower: &mut Follower, network: &Network, at: i64| {
+                    n = n.wrapping_add(1);
+                    for (i, message) in measurable_forgery(network, n, at).iter().enumerate() {
+                        follower.handle_message(message, at + i as i64 * 1_000);
+                    }
+                    forged += 1;
+                };
+                for _ in 0..20 {
+                    if burst {
+                        // Just before the second's first real Sync.
+                        for k in 0..rate {
+                            send(&mut follower, &network, now - 300_000 + k * 1_000);
+                        }
+                        now = network.run(&mut follower, now, 1);
+                    } else {
+                        network.send_announce(&mut follower, now);
+                        let step = 1_000_000_000 / rate;
+                        for _ in 0..per_second {
+                            network.tick(&mut follower, now);
+                            let mut at = now + 500_000;
+                            while at < now + interval {
+                                send(&mut follower, &network, at);
+                                at += step;
+                            }
+                            now += interval;
+                        }
+                    }
+                }
+                assert_eq!(follower.syncs_refused(), 0, "{case}");
+                assert_eq!(
+                    follower.sync_count - count,
+                    (20 * per_second) as u64 + forged,
+                    "{case}"
+                );
+                assert!(follower.locked(), "{case}");
+                assert_eq!(follower.take_contested(), Some(port(1)), "{case}");
+            }
         }
     }
 

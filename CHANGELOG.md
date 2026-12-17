@@ -23,7 +23,7 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 ### Fixes
 
 - `paradiso`: PTP hardening from security review 2, part 3 (F-24, F-25,
-  F-26, F-31). No public item changed.
+  F-26, F-31). One public item added (`PtpService::on_link_warning`).
   - The bound on Syncs from the master followed is now a token bucket
     refilled steadily (512 a second, a second's worth at once; another
     for exact copies), spent when a measurement is made: a one-step Sync,
@@ -33,18 +33,25 @@ marked **Breaking**. From beta 1 see "What beta means" below.
     and the lock was lost. Now a forger at 256 a second, in a burst or
     spread out, leaves every real Sync of a master at up to 128 a second
     measured, and two-step forgeries with no Follow_Up spend nothing.
-    Up to four two-step Syncs wait for their Follow_Ups at once, paired
-    by sequenceId, so a forged one read between the master's Sync and
-    its Follow_Up no longer loses that measurement. Which Syncs are
+    Up to 64 two-step Syncs wait for their Follow_Ups at once, and 64
+    Follow_Ups for their Syncs (4 before), paired by sequenceId, in
+    lists made once at that size, so forgeries read between the
+    master's Sync and its Follow_Up lose that measurement only if 64
+    of them land in that gap. Which Syncs are
     measured is otherwise unchanged; `MasterContested` is still said.
     `syncs_refused` now counts measurements dropped past the bucket.
-  - Serving, a follower already answered (twice, over at least 500 ms,
-    from the address it first asked from) has 4 Delay_Reqs a second of
-    its own beside the shared 1024, and its record is never pushed out
-    by new requesters (only forgotten after 64 s idle). Before, requests
-    each from a new spoofed address and identity drained the one shared
-    total and every real follower went unanswered. At most 1280 a second
-    are answered in all (1024 before).
+  - Serving, Delay_Req rates are kept per requester, a port identity
+    from one address (per identity before), for 256 requesters (64
+    before). A requester already answered (twice, over at least 500 ms)
+    has 2 Delay_Reqs a second of its own beside the shared 1024, and its
+    record is never pushed out by new requesters, only forgotten 64 s
+    after its last answered request. Before, requests each from a new
+    spoofed address and identity drained the one shared total and every
+    real follower went unanswered, and requests under a follower's
+    identity from any address spent that follower's own bucket. At most
+    1536 a second are answered in all (1024 before). Beyond 256
+    established requesters, a new one is answered from the shared total
+    alone.
   - Under ST 2059-2, the announce interval the master followed is timed
     out by lengthens at once but shortens only once every Announce from
     it has stated the shorter interval for a whole time-out; a master
@@ -58,7 +65,8 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   - `--ptp-on-link-only` (`PtpConfig::on_link_only`): an interface
     address with netmask 0.0.0.0 no longer matches every source; it is
     passed over, and an interface with only such addresses hears
-    link-local sources alone, as one with no address does. The
+    link-local sources alone, as one with no address does; new
+    `PtpService::on_link_warning` says so, and the command prints it. The
     destination and interface read from `IP_PKTINFO` are taken only from
     a control message long enough to hold them.
 - Bounded work per packet on the receiving thread. A packet whose
