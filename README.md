@@ -127,14 +127,18 @@ Since 0.1.0-beta.2 (unreleased; see [CHANGELOG.md](CHANGELOG.md)):
   response is flat (0.0000 dB) to 20 kHz. 48 and 96 kHz outputs play
   exactly what they did (64 taps, the same arithmetic). The cost: the
   resampler reads 16 frames further ahead at every rate, so the delay to a
-  card and the capture margin grow by 0.36 ms at 44.1 kHz, 0.33 ms at
-  48 kHz and 0.17 ms at 96 kHz; and a 44.1 kHz output takes 1.5 times the
-  resampler's arithmetic.
+  card and the capture delay needed grow by 0.36 ms at 44.1 kHz, 0.33 ms
+  at 48 kHz and 0.17 ms at 96 kHz (at a fixed `--capture-delay-ms`, the
+  capture margin shrinks by as much); and a 44.1 kHz output takes 1.5
+  times the resampler's arithmetic. A 44.1 kHz source played at 48 kHz
+  keeps 64 taps: -0.0136 dB at 20 kHz, and the image of a 20 kHz tone
+  lands at 23.9 kHz, above the audible band, at -57.1 dBFS.
 - Breaking, `paradiso` (and so `paradiso-audio` callers that size
   buffers by it): `resample::TAPS`, the resampler's reach and the number of
   frames `SincKernel::interpolate` must be given, is 96, not 64; the frame
   read from is `TAPS / 2 - 1`, now 47. `SincKernel::for_rates` picks the
-  kernel for a pair of rates; `SincKernel::new` is still the 64-tap one.
+  kernel for a pair of rates; `SincKernel::new` is still the 64-tap one;
+  `resample::SHORT_TAPS` (64) is new.
 
 What changed in 0.1.0-beta.2 (`paradiso-proto` is released with it, as
 0.1.0-beta.2, additions only; `paradiso-dns` is unchanged at 0.1.0-beta.1;

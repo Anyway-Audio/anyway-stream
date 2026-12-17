@@ -81,6 +81,12 @@ it does not. See "Fixed: the 44.1 kHz top octave" below.
   keep their 64 taps and compute exactly what they did, bit for bit
   (tested against a frozen copy, and by the pinned playout hashes); a
   44.1 kHz output does 1.5 times the resampler's arithmetic.
+- A 44.1 kHz source played at 48 kHz (a 44.1 kHz stream on a 48 kHz card,
+  or a 44.1 kHz input sent as a 48 kHz stream) keeps the 64-tap kernel, as
+  every 48 kHz output does. Measured the same way: flat to 19.5 kHz
+  (-0.0001 dB), -0.0136 dB at 20 kHz, and the image of a 20 kHz tone at
+  23.9 kHz, -57.1 dBFS, above the audible band; with that image left out,
+  the worst left over is -130.2 dBFS.
 - The resampler's reach, `resample::TAPS`, is 96 frames at every rate (the
   64-tap kernels sit in its middle 64), so it reads 48 frames ahead of the
   play position, not 32. What adds that look-ahead grows: the delay to a
@@ -88,7 +94,8 @@ it does not. See "Fixed: the 44.1 kHz top octave" below.
   delay must cover, by 0.36 ms at 44.1 kHz, 0.33 ms at 48 kHz and 0.17 ms
   at 96 kHz. `SincKernel::for_rates` is new and picks the kernel for a
   source and an output rate; `SincKernel::taps` says how many are not
-  zero.
+  zero; `resample::SHORT_TAPS` (64) is new, the non-zero taps of every
+  kernel but the 44.1 kHz output's.
 
 ### Fixed: the PTP domain a received stream names
 
