@@ -92,10 +92,9 @@ fn wait_for(mut done: impl FnMut() -> bool) {
 }
 
 fn stream_timed() -> ReceiveOptions {
-    ReceiveOptions {
-        stream_clock: true,
-        ..ReceiveOptions::default()
-    }
+    let mut options = ReceiveOptions::default();
+    options.stream_clock = true;
+    options
 }
 
 fn free_running() -> ClockModel {
@@ -598,13 +597,7 @@ fn eight_thousand_packets_a_second_are_measured() {
     );
     assert!(cpu < wall, "the sender used {cpu} ns of CPU in {wall} ns");
 
-    let mut receiver = Receiver::new(ReceiverConfig {
-        payload_type: 97,
-        encoding: Encoding::L24,
-        channels: 64,
-        sample_rate: 48_000,
-        capacity_frames: 24_000,
-    });
+    let mut receiver = Receiver::new(ReceiverConfig::new(97, Encoding::L24, 64, 48_000, 24_000));
     let mut packet = vec![0u8; 12 + 6 * 64 * 3];
     let n = 40_000u32;
     let began = Instant::now();
@@ -646,13 +639,13 @@ fn timestamps_wrap_cleanly_at_96_and_192_khz() {
         let to_wrap = u32::MAX - media.timestamp_at(0);
         let start_ns = media.ptp_ns(i64::from(to_wrap) + 1 - i64::from(rate / 2));
         let first_frame = media.frame(start_ns);
-        let mut receiver = Receiver::new(ReceiverConfig {
-            payload_type: 97,
-            encoding: Encoding::L24,
-            channels: 1,
-            sample_rate: rate,
-            capacity_frames: rate as usize / 2,
-        });
+        let mut receiver = Receiver::new(ReceiverConfig::new(
+            97,
+            Encoding::L24,
+            1,
+            rate,
+            rate as usize / 2,
+        ));
         let mut clock = StreamClock::new(rate, false);
         let local_offset = -5_000_000_000_000i64; // local time is PTP time less this
         let mut packet = vec![0u8; 12 + frames as usize * 3];

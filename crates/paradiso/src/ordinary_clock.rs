@@ -953,6 +953,7 @@ impl ClockConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// What a clock is doing in its domain now.
+#[non_exhaustive]
 pub enum Role {
     /// Neither following nor serving: waiting to hear whether a better
     /// clock exists, or held back from serving
@@ -975,6 +976,7 @@ pub enum Port {
 
 /// A message whose departure time must be reported back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Sent {
     /// A Sync; the number is its sequenceId.
     Sync(u16),
@@ -984,6 +986,7 @@ pub enum Sent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 /// A message to send.
+#[non_exhaustive]
 pub struct Transmit {
     /// Which UDP port to send it to.
     pub port: Port,

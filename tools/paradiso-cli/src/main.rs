@@ -662,6 +662,8 @@ fn ptp_line(status: &ClockStatus) -> String {
                 None => format!("PTP locking to {grandmaster} ({syncs} syncs)"),
             }
         }
+        // A role a newer library added.
+        (_, _) => format!("PTP {grandmaster}"),
     }
 }
 
@@ -889,6 +891,8 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
             "Asking the DNS server {server} for RAVENNA sessions in {domain} for {seconds} s \
              (no multicast)..."
         ),
+        // A way of looking a newer library added.
+        _ => eprintln!("Looking for streams for {seconds} s..."),
     }
     let mut ravenna_sessions: Vec<SessionKey> = Vec::new();
     let mut events = Vec::new();
@@ -990,6 +994,8 @@ fn discovery_line(event: &StreamEvent) -> String {
             ..
         } => format!("- \"{}\" withdrawn (RAVENNA session)", shown(name)),
         StreamEvent::LeftOut { left_out, from, .. } => format!("! {left_out}  from {from}"),
+        // An event a newer library added.
+        other => format!("? {other:?}"),
     }
 }
 
@@ -1259,6 +1265,8 @@ fn health_change(told: &mut Health, now: Health) -> Option<String> {
         }
         // Stopped does not come back.
         (_, Health::Running) => return None,
+        // A state a newer library added: not said.
+        _ => return None,
     };
     *told = now;
     Some(line)
@@ -1676,10 +1684,12 @@ fn receive(
     let session = ReceiveSession::start_with(
         ReceiveTarget::one(interface, &stream),
         ReceiveClock::Ptp(ptp.clone()),
-        ReceiveOptions {
-            stream_clock,
-            hold_delay,
-            read_behind_frames: link_offset_ms.map(ms_to_frames),
+        {
+            let mut options = ReceiveOptions::default();
+            options.stream_clock = stream_clock;
+            options.hold_delay = hold_delay;
+            options.read_behind_frames = link_offset_ms.map(ms_to_frames);
+            options
         },
         described,
     )?;
@@ -1704,6 +1714,8 @@ fn receive(
         Timing::Stream { why } => {
             eprintln!("Timing from the stream's own packets: {}.", why_words(why))
         }
+        // A way of timing a newer library added.
+        _ => {}
     }
     if hold_delay && !stream_timed {
         eprintln!(
@@ -3340,11 +3352,9 @@ mod tests {
     /// received is what its packets carried, the run is said apart.
     #[test]
     fn the_closing_line_says_the_audio_received_and_the_run_apart() {
-        let stats = ReceiverStats {
-            packets: 597_000,
-            lost: 2,
-            ..ReceiverStats::default()
-        };
+        let mut stats = ReceiverStats::default();
+        stats.packets = 597_000;
+        stats.lost = 2;
         assert_eq!(
             done_text(&stats, 1_000_000, 600 * 48_000, 0, 48_000, None),
             "Done: 597000 packets, 2 lost, 0 too late, 0 reordered; 597.0 s of audio received, \

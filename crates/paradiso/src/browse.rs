@@ -24,6 +24,7 @@ use crate::receive_session::StreamDescription;
 use crate::redescribe::DescriptionSource;
 
 /// Where to look for streams.
+#[non_exhaustive]
 pub enum Lookup {
     /// On the local network, with multicast: SAP announcements, and
     /// multicast DNS for the sessions RAVENNA devices list.
@@ -40,6 +41,7 @@ pub enum Lookup {
 
 /// How a stream was found.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Via {
     /// Announced over SAP.
     Sap,
@@ -54,6 +56,7 @@ pub enum Via {
 /// sender announces its session again, even at a new address or port, and
 /// tells apart two senders that use one name.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum SessionKey {
     /// A SAP announcement: the host that announced it, and the session id
     /// of its description's origin (`o=`) line.
@@ -89,6 +92,7 @@ impl fmt::Display for SessionKey {
 /// A change in what is on offer. (Not [`crate::ravenna::BrowseEvent`],
 /// which is one RAVENNA browser's view.)
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum StreamEvent {
     /// A stream, from a session not seen before or a new version of one.
     Found {

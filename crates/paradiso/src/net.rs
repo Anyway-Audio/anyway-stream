@@ -1140,6 +1140,7 @@ pub const MAX_SSM_SOURCES: usize = 8;
 
 /// How a group was joined (see [`join_group`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct GroupJoin {
     /// Whether the join was for the sources given (`IP_ADD_SOURCE_MEMBERSHIP`,
     /// IGMPv3 include mode), not for any source.
@@ -1628,6 +1629,7 @@ fn poll_readable(_sockets: &[&UdpSocket], _timeout_ms: i32) -> io::Result<Option
 
 /// A received datagram and when it arrived.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct Received {
     /// The datagram's length, in bytes.
     pub length: usize,

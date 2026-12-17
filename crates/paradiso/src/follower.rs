@@ -784,6 +784,7 @@ fn announce_interval_ns(profile: PtpProfile, stated_log: i8, measured_gap_ns: Op
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// Whether a [`Follower`] has a master and a time it stands behind.
+#[non_exhaustive]
 pub enum LockState {
     /// No master has announced itself in this domain.
     NoMaster,
@@ -870,6 +871,7 @@ impl GrandmasterQuality {
 
 /// A snapshot for display and logging.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct Status {
     /// Whether a master is followed, and its time trusted.
     pub state: LockState,

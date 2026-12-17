@@ -393,9 +393,10 @@ pub fn start_recv(
         interface,
         &stream,
         Some(ptp.clone()),
-        ReceiveOptions {
-            read_behind_frames: Some(link_offset),
-            ..ReceiveOptions::default()
+        {
+            let mut options = ReceiveOptions::default();
+            options.read_behind_frames = Some(link_offset);
+            options
         },
         origin,
     )?;

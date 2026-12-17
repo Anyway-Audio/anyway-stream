@@ -502,11 +502,14 @@ impl<H: CardHost> Owned<H> {
         let mut main = Main::new(
             net,
             config.domain,
-            ReceiveOptions {
-                stream_clock: config.policy == ClockPolicy::StreamClock
-                    || config.stream_timed_receives,
-                hold_delay: config.hold_delay,
-                read_behind_frames: config.link_offset_ms.map(|ms| (ms * 48.0).round() as u32),
+            {
+                let mut options = ReceiveOptions::default();
+                options.stream_clock =
+                    config.policy == ClockPolicy::StreamClock || config.stream_timed_receives;
+                options.hold_delay = config.hold_delay;
+                options.read_behind_frames =
+                    config.link_offset_ms.map(|ms| (ms * 48.0).round() as u32);
+                options
             },
             clock,
             Vec::new(),

@@ -567,6 +567,7 @@ fn chosen_session_id(
 
 /// What one call of [SendSession::send_next] did.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct Sent {
     /// How long after it was due the packet left.
     pub late_ns: i64,

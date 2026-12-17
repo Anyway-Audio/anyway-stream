@@ -15,6 +15,7 @@ pub const EXPIRY_NS: i64 = 300_000_000_000;
 
 #[derive(Debug, Clone)]
 /// One SAP-announced session held in a [`Directory`].
+#[non_exhaustive]
 pub struct Session {
     /// The address of the host that announced it (the SAP origin).
     pub origin: IpAddr,
@@ -65,6 +66,7 @@ impl Session {
 
 #[derive(Debug, Clone)]
 /// A change [`Directory::handle_packet`] made to the directory.
+#[non_exhaustive]
 pub enum Event {
     /// A session not seen before, or a new version of one.
     Added(Session),

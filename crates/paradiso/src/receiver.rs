@@ -35,6 +35,7 @@ const RESTART_AFTER: u32 = 50;
 
 #[derive(Debug, Clone, Copy)]
 /// What a [`Receiver`] is told about its stream, from its description.
+#[non_exhaustive]
 pub struct ReceiverConfig {
     /// The RTP payload type (0 to 127) of the stream's packets; packets with
     /// another are not stored.
@@ -50,10 +51,34 @@ pub struct ReceiverConfig {
     pub capacity_frames: usize,
 }
 
+impl ReceiverConfig {
+    /// A configuration for a stream of `channels` channels of `encoding`
+    /// at `sample_rate`, whose packets carry `payload_type`, kept in a
+    /// ring of `capacity_frames` frames. The struct is
+    /// `#[non_exhaustive]`, so this is how code outside the crate builds
+    /// one; fields stay public to read and to change after.
+    pub fn new(
+        payload_type: u8,
+        encoding: Encoding,
+        channels: usize,
+        sample_rate: u32,
+        capacity_frames: usize,
+    ) -> Self {
+        ReceiverConfig {
+            payload_type,
+            encoding,
+            channels,
+            sample_rate,
+            capacity_frames,
+        }
+    }
+}
+
 /// What has arrived, as counted since 0.1.0-alpha.1. Kept as it was for
 /// callers that read it; [`ReceiveCounts`] counts loss, reordering and
 /// restarts exactly, and can be read without the receiver.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
 pub struct ReceiverStats {
     /// Packets stored, counting each once.
     pub packets: u64,

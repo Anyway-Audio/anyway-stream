@@ -105,17 +105,8 @@ fn stream(origin: Ipv4Addr, destination: Ipv4Addr) -> StreamInfo {
 fn a_session_stops_when_dropped() {
     let Some(interface) = interface() else { return };
     let stream = stream(interface, Ipv4Addr::new(239, 69, 250, 1));
-    let session = ReceiveSession::start(
-        interface,
-        &stream,
-        None,
-        ReceiveOptions {
-            stream_clock: false,
-            hold_delay: false,
-            read_behind_frames: None,
-        },
-    )
-    .expect("the session starts");
+    let session = ReceiveSession::start(interface, &stream, None, ReceiveOptions::default())
+        .expect("the session starts");
     assert!(matches!(
         session.timing(),
         Timing::Stream {
@@ -185,15 +176,11 @@ fn a_tone_sent_is_received() {
     let group = Ipv4Addr::new(239, 69, 250, 2);
     let mut sender = SendSession::open(interface, config(Some(group), 2), None, free_running())
         .expect("the sender opens");
-    let receiver = ReceiveSession::start(
-        interface,
-        sender.stream(),
-        None,
-        ReceiveOptions {
-            stream_clock: true,
-            ..ReceiveOptions::default()
-        },
-    )
+    let receiver = ReceiveSession::start(interface, sender.stream(), None, {
+        let mut options = ReceiveOptions::default();
+        options.stream_clock = true;
+        options
+    })
     .expect("the receiver starts");
 
     let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
@@ -233,15 +220,11 @@ fn a_senders_rejoin_after_a_stall_is_counted_as_loss_and_its_silence_said() {
     let group = Ipv4Addr::new(239, 69, 250, 12);
     let mut sender = SendSession::open(interface, config(Some(group), 2), None, free_running())
         .expect("the sender opens");
-    let receiver = ReceiveSession::start(
-        interface,
-        sender.stream(),
-        None,
-        ReceiveOptions {
-            stream_clock: true,
-            ..ReceiveOptions::default()
-        },
-    )
+    let receiver = ReceiveSession::start(interface, sender.stream(), None, {
+        let mut options = ReceiveOptions::default();
+        options.stream_clock = true;
+        options
+    })
     .expect("the receiver starts");
     let counts = receiver.counts_reader();
 
@@ -686,15 +669,11 @@ fn level_a_l24_streams_of_1_to_8_channels_are_received_exact() {
                 free_running(),
             )
             .expect("the sender opens");
-            let receiver = ReceiveSession::start(
-                interface,
-                sender.stream(),
-                None,
-                ReceiveOptions {
-                    stream_clock: true,
-                    ..ReceiveOptions::default()
-                },
-            )
+            let receiver = ReceiveSession::start(interface, sender.stream(), None, {
+                let mut options = ReceiveOptions::default();
+                options.stream_clock = true;
+                options
+            })
             .expect("the receiver starts");
             let mut source = Pattern {
                 channels: channels as usize,
@@ -752,15 +731,11 @@ fn level_a_l16_streams_are_received_exact() {
         let mut info = stream(interface, group);
         info.encoding = Encoding::L16;
         info.channels = channels as u16;
-        let receiver = ReceiveSession::start(
-            interface,
-            &info,
-            None,
-            ReceiveOptions {
-                stream_clock: true,
-                ..ReceiveOptions::default()
-            },
-        )
+        let receiver = ReceiveSession::start(interface, &info, None, {
+            let mut options = ReceiveOptions::default();
+            options.stream_clock = true;
+            options
+        })
         .expect("the receiver starts");
         // The same stream as an SDP, as a sender announces it.
         let described = paradiso::proto::sdp::Sdp::parse(&info.to_sdp())

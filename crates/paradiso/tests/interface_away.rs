@@ -82,9 +82,10 @@ fn a_stream_held_while_its_interface_is_away_comes_back_by_itself_with_nothing_l
     let model = ClockModel::fixed(net::local_now_ns(), 1_797_000_000_000_000_000);
     let mut sender = SendSession::open(interface, config, None, model).unwrap();
     let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
-    let options = ReceiveOptions {
-        stream_clock: true,
-        ..ReceiveOptions::default()
+    let options = {
+        let mut options = ReceiveOptions::default();
+        options.stream_clock = true;
+        options
     };
     let receiver = ReceiveSession::start(interface, sender.stream(), None, options).unwrap();
     let anchor = receiver.anchor();

@@ -7,6 +7,39 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ## Unreleased
 
+- **Breaking**, `paradiso` and `paradiso-audio` (not frozen until the 1.0
+  release candidate): an audit of the public API for types that will grow.
+  These are now `#[non_exhaustive]`, so a later release can add a variant or
+  a field without breaking a caller. Outside the crate a `match` on one of
+  the enums needs a `_` arm; the structs can no longer be built with a
+  struct literal (the ones that hosts configure have a `Default`, or, for
+  `ReceiverConfig`, the new `ReceiverConfig::new`; the others are only ever
+  given to a host, which reads their fields as before).
+  - Enums: `browse::Lookup`, `browse::Via`, `browse::SessionKey`,
+    `browse::StreamEvent`, `discovery::Event`, `follower::LockState`,
+    `ordinary_clock::Role`, `ordinary_clock::Sent`, `ravenna::BrowseEvent`,
+    `ravenna::RavennaEvent`, `receive_session::Why`,
+    `receive_session::Timing`, `receive_session::Health`;
+    `paradiso_audio::AddError`, `paradiso_audio::MixerCommand`.
+  - Structs: `discovery::Session`, `follower::Status`, `net::GroupJoin`,
+    `net::Received`, `ordinary_clock::Transmit`, `playout::PlayoutStats`,
+    `ravenna::FoundSession`, `ravenna::RavennaSession`,
+    `receive_session::ReceiveOptions` (change a field of
+    `ReceiveOptions::default()` instead of a struct literal),
+    `receiver::ReceiverConfig`, `receiver::ReceiverStats` and
+    `send_session::Sent`.
+  - Added: `ReceiverConfig::new(payload_type, encoding, channels,
+    sample_rate, capacity_frames)`.
+  - Left as they are, on purpose: plain value types that are complete by
+    definition (`clock::ClockModel`, `clock::MediaClock`,
+    `net::ClockReading`, `ordinary_clock::Port`, `ordinary_clock::Timed`,
+    `paradiso_audio::FeedId`), `playout::OffsetStep` (a two-way decision
+    the one caller must handle each way), and `ptp_service::PtpOptions`
+    and `paradiso_audio::FeedConfig` (see the report: no constructor yet;
+    `PtpConfig` is the way to start PTP).
+  - `paradiso-card-bridge` and `paradiso-cli` are changed to match; the
+    bridge says a stream timed in a way it does not know is not heard
+    (`Silence::Failed`).
 - `paradiso`: `PtpService::receive_counts` (a `ReceiveCounts`: datagrams
   received, discarded off-link, arrivals unchecked, discarded after a sleep,
   malformed, for another domain, not for this kind of clock, Announces

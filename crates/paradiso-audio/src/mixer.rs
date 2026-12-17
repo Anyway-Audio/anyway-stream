@@ -69,6 +69,7 @@ pub struct FeedId(pub u32);
 
 /// What a mixer is told between blocks.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum MixerCommand {
     /// Starts playing a feed. One whose id is already playing, one beyond
     /// [`MAX_FEEDS`], or one made for another device is retired at once.
