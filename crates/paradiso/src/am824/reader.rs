@@ -200,6 +200,8 @@ struct Pair {
     data_reason: PairState,
     saw_b: bool,
     complete: bool,
+    /// A complete block's CRCC failed.
+    crc_failed: bool,
     cut: bool,
     misaligned: bool,
     /// Frame mode.
@@ -221,6 +223,7 @@ impl Default for Pair {
             data_reason: PairState::waiting(),
             saw_b: false,
             complete: false,
+            crc_failed: false,
             cut: false,
             misaligned: false,
             bursts: Bursts::default(),
@@ -378,10 +381,22 @@ impl Am824Reader {
         out.len()
     }
 
-    /// A packet behind the stream: decoded under the current mute, and
-    /// scanned for ST 337 preambles within itself, which may refresh a
-    /// standing hold but never start one.
-    fn out_of_sequence(&mut self, words: &[[u8; 4]], frames: usize, out: &mut [f32]) {
+    /// Reads a packet that is not part of the stream being followed: a
+    /// straggler from before a sender's restart, whatever its timestamp.
+    /// Its samples are decoded under the current mute (a muted signal's as
+    /// silence), and nothing else changes: no position, block, channel
+    /// status, ST 337 hold, mute or counter. Returns the samples written.
+    pub fn read_stale(&mut self, payload: &[u8], out: &mut [f32]) -> usize {
+        let channels = self.channels;
+        let frames = (payload.len() / (4 * channels)).min(out.len() / channels);
+        let words = &payload.as_chunks::<4>().0[..frames * channels];
+        let out = &mut out[..frames * channels];
+        self.decode_under_mute(words, out);
+        out.len()
+    }
+
+    /// `words` into `out`, a muted signal's as silence.
+    fn decode_under_mute(&self, words: &[[u8; 4]], out: &mut [f32]) {
         let channels = self.channels;
         for (at, (word, sample)) in words.iter().zip(out.iter_mut()).enumerate() {
             *sample = if self.pairs[at % channels / 2].muted {
@@ -390,6 +405,14 @@ impl Am824Reader {
                 pcm(Subframe::from_bytes(*word))
             };
         }
+    }
+
+    /// A packet behind the stream: decoded under the current mute, and
+    /// scanned for ST 337 preambles within itself, which may refresh a
+    /// standing hold but never start one.
+    fn out_of_sequence(&mut self, words: &[[u8; 4]], frames: usize, out: &mut [f32]) {
+        let channels = self.channels;
+        self.decode_under_mute(words, out);
         let heard = self.heard;
         let data = |frame: usize, s: usize| Subframe::from_bytes(words[frame * channels + s]).data;
         for s in 0..channels {
@@ -703,8 +726,10 @@ impl Am824Reader {
             } else if pair.mode == Mode::Waiting && pos + 1 >= FALLBACK_FRAMES {
                 let reason = if !pair.saw_b {
                     FallbackReason::NoBlockStart
-                } else if pair.complete {
+                } else if pair.crc_failed {
                     FallbackReason::CrcFailing
+                } else if pair.complete {
+                    FallbackReason::BlocksUnusable
                 } else if pair.cut {
                     FallbackReason::BlocksIncomplete
                 } else {
@@ -792,6 +817,7 @@ fn finish(
     let crc = status.crc_ok();
     if crc == Some(false) {
         counts.crc_errors += 1;
+        pair.crc_failed = true;
     }
     board.publish(s, &status, c.own, seq.blocks);
     let proved = crc == Some(true);

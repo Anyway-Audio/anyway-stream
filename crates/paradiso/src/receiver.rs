@@ -782,7 +782,13 @@ impl Receiver {
         self.scratch.resize(frames * self.config.channels, 0.0);
         if let Some(am824) = &mut self.am824 {
             // AES3 decides what is audio: muted samples come as silence.
-            am824.read(timestamp, packet.payload, &mut self.scratch);
+            if arrival == Arrival::OldStream {
+                // Not the stream being followed: it must not move or
+                // re-time the reading, whatever its timestamp.
+                am824.read_stale(packet.payload, &mut self.scratch);
+            } else {
+                am824.read(timestamp, packet.payload, &mut self.scratch);
+            }
             self.counts.am824 = Some(am824.counts());
             self.ring.put(timestamp, &self.scratch);
             return Ok(Some(timestamp));
@@ -842,13 +848,11 @@ impl Receiver {
     /// [`crate::delivery::SilenceCause::SenderRestart`].
     pub fn reset(&mut self) {
         self.counts.resets += 1;
-        self.published.write(self.counts.words());
         self.ring.note_restart();
+        // Published after forgetting: an AM824 stream's signals are
+        // waiting again.
         self.forget();
-        if self.am824.is_some() {
-            // The AES3 signals are waiting again.
-            self.published.write(self.counts.words());
-        }
+        self.published.write(self.counts.words());
     }
 
     /// A cause noticed within [`SLEEP_GAP_WITHIN_NS`] after a return was
@@ -1153,6 +1157,82 @@ mod tests {
         let after = counts.read().am824.expect("AM824 counts");
         assert_eq!((after.muted_pairs, after.blocks), (1, am824.blocks));
         assert!(!status.is_retired());
+    }
+
+    /// C-1: a sender restarts (same SSRC) to lower timestamps; a
+    /// straggler of the old stream, ahead of the new one, then arrives; the
+    /// new stream carries ST 337 data. The straggler must not re-time the
+    /// AES3 reading: none of the new stream reaches the ring as PCM, and no
+    /// fallback is counted.
+    #[test]
+    fn an_am824_old_stream_straggler_lets_no_data_through() {
+        use paradiso_proto::am824::Subframe;
+        let mut r = Receiver::new(ReceiverConfig::new(121, Encoding::Am824, 2, 48_000, 4096));
+        let audio = vec![0.5f32; FRAMES * 2];
+        let mut packet = Vec::new();
+        let mut old = Packetizer::new(121, Encoding::Am824, 2, 0x77, 1_000);
+        let mut straggler = Vec::new();
+        for n in 0..31i64 {
+            let frame = 100_000 + n * FRAMES as i64;
+            let _ = old.packet_at(frame, frame as u32, &audio, &mut packet);
+            if n == 30 {
+                straggler = packet.clone();
+            } else {
+                r.push(&packet, n * 1_000_000, None).unwrap();
+            }
+        }
+        assert_eq!(
+            r.counts().am824.unwrap().muted_pairs,
+            0,
+            "the old stream plays"
+        );
+        // The same sender, restarted: lower timestamps, ST 337 frame-mode
+        // bursts at frame 10 of every block.
+        let mut new = Packetizer::new(121, Encoding::Am824, 2, 0x77, 5_000);
+        let set = |word: &mut [u8], data: u32| {
+            let mut w = Subframe::from_bytes(word.try_into().unwrap());
+            w.data = data;
+            w.parity = (data.count_ones()
+                + u32::from(w.validity)
+                + u32::from(w.user)
+                + u32::from(w.channel_status))
+                % 2
+                == 1;
+            word.copy_from_slice(&w.to_bytes());
+        };
+        let start = 99_000i64;
+        let packets = 40i64;
+        for n in 0..packets {
+            let frame = start + n * FRAMES as i64;
+            let _ = new.packet_at(frame, frame as u32, &audio, &mut packet);
+            for f in 0..FRAMES {
+                let word = |s: usize| 12 + (f * 2 + s) * 4;
+                match (frame + f as i64).rem_euclid(192) {
+                    10 => {
+                        set(&mut packet[word(0)..word(0) + 4], 0x96_f872);
+                        set(&mut packet[word(1)..word(1) + 4], 0xa5_4e1f);
+                    }
+                    11 => {
+                        set(&mut packet[word(0)..word(0) + 4], 2 << 13 | 0x1f);
+                        set(&mut packet[word(1)..word(1) + 4], 0x400);
+                    }
+                    _ => {}
+                }
+            }
+            r.push(&packet, (40 + n) * 1_000_000, None).unwrap();
+            if n == 0 {
+                assert_eq!(r.counts().sequence_restarts, 1);
+                // The old stream's straggler, ahead of the new stream.
+                r.push(&straggler, (40 + n) * 1_000_000, None).unwrap();
+                assert_eq!(r.counts().old_stream, 1);
+            }
+        }
+        let mut heard = vec![9f32; packets as usize * FRAMES * 2];
+        r.reader().read(start as u32, &mut heard);
+        assert!(heard.iter().all(|s| *s == 0.0), "data reached the ring");
+        let am824 = r.counts().am824.unwrap();
+        assert_eq!(am824.fallbacks, 0, "{am824:?}");
+        assert!(am824.st337_bursts > 0, "{am824:?}");
     }
 
     #[test]

@@ -1099,3 +1099,37 @@ fn st337_false_matches_on_pcm() {
         );
     }
 }
+
+/// C-1: after a restart to lower timestamps, a straggler of the old stream
+/// (far ahead of the new one) goes through `read_stale`: it changes no
+/// state, so it neither starts the fallback nor re-times the reader, and
+/// the new stream's ST 337 data that follows stays muted.
+#[test]
+fn an_old_stream_straggler_ahead_changes_nothing() {
+    let old = Gen::conforming(2);
+    let mut new = Gen::conforming(2);
+    for n in 0..20 {
+        new.frame_burst(10 + n * B, 0, 0x96_f872, 0xa5_4e1f, 2);
+    }
+    let mut rig = Rig::new(2);
+    rig.play(&old, 100_000, 101_200, 48, |_| false);
+    assert_eq!(rig.pair(0).reason, PairReason::Audio);
+    // The restart: the receiver resets the reader.
+    rig.r.reset();
+    rig.play(&new, 0, 48, 48, |_| false);
+    let before = (rig.counts(), rig.pair(0));
+    // The straggler, 101,200 frames ahead of the new stream.
+    let payload = old.payload(101_200, 48);
+    let mut out = vec![9.0; 96];
+    assert_eq!(rig.r.read_stale(&payload, &mut out), 96);
+    assert!(out.iter().all(|s| *s == 0.0), "decoded under the mute");
+    assert_eq!((rig.counts(), rig.pair(0)), before, "nothing changed");
+    // The new stream goes on, in sequence, and its data stays muted.
+    let frames = rig.play(&new, 48, 20 * B, 48, |_| false);
+    assert!(
+        frames.iter().flatten().all(|f| f.iter().all(|s| *s == 0.0)),
+        "data reached the output"
+    );
+    assert_eq!(rig.counts().fallbacks, 0);
+    assert!(rig.pair(0).muted());
+}
