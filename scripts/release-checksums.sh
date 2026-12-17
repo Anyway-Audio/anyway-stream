@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# Downloads the published .crate file of each crate@version given, checks
+# its SHA-256 against the `cksum` in the registry's sparse index, and
+# writes SHA256SUMS (the format `sha256sum -c` reads) for the release
+# page. Fails, and writes nothing, if any file differs from the index.
+#
+# Usage: scripts/release-checksums.sh [-o DIR] crate@version ...
+#   e.g. scripts/release-checksums.sh paradiso-proto@0.1.0-beta.2 paradiso@0.1.0-beta.2
+#
+# Environment:
+#   CRATES_INDEX_URL  sparse index root (default https://index.crates.io)
+#   CRATES_DL_URL     download root (default: the "dl" of the index's
+#                     config.json, which is https://static.crates.io/crates
+#                     for crates.io). Files are read from
+#                     $CRATES_DL_URL/<name>/<name>-<version>.crate
+#
+# -o DIR is where the .crate files and SHA256SUMS go (default ./release-assets).
+
+set -euo pipefail
+
+index="${CRATES_INDEX_URL:-https://index.crates.io}"
+index="${index%/}"
+out="release-assets"
+
+while getopts "o:h" opt; do
+  case "$opt" in
+    o) out="$OPTARG" ;;
+    *) sed -n '8,22p' "$0"; exit 2 ;;
+  esac
+done
+shift $((OPTIND - 1))
+if [ "$#" -eq 0 ]; then
+  echo "release-checksums: give at least one crate@version" >&2
+  exit 2
+fi
+
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256() { sha256sum "$1" | cut -d' ' -f1; }
+elif command -v shasum >/dev/null 2>&1; then
+  sha256() { shasum -a 256 "$1" | cut -d' ' -f1; }
+else
+  echo "release-checksums: need sha256sum or shasum" >&2
+  exit 2
+fi
+
+fetch() { curl --fail --silent --show-error --location --retry 3 "$@"; }
+
+dl="${CRATES_DL_URL:-}"
+if [ -z "$dl" ]; then
+  dl=$(fetch "$index/config.json" | sed -n 's/.*"dl" *: *"\([^"]*\)".*/\1/p')
+  if [ -z "$dl" ]; then
+    echo "release-checksums: no \"dl\" in $index/config.json; set CRATES_DL_URL" >&2
+    exit 1
+  fi
+fi
+dl="${dl%/}"
+
+# The index path of a crate name (lower case): 1/a, 2/ab, 3/a/abc, ab/cd/name.
+index_path() {
+  local n="$1"
+  case "${#n}" in
+    1) echo "1/$n" ;;
+    2) echo "2/$n" ;;
+    3) echo "3/${n:0:1}/$n" ;;
+    *) echo "${n:0:2}/${n:2:2}/$n" ;;
+  esac
+}
+
+mkdir -p "$out"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+sums="$tmp/SHA256SUMS"
+: >"$sums"
+bad=0
+
+for spec in "$@"; do
+  name="${spec%@*}"
+  vers="${spec#*@}"
+  if [ "$name" = "$spec" ] || [ -z "$name" ] || [ -z "$vers" ] \
+    || [[ ! "$name" =~ ^[A-Za-z0-9_-]+$ ]] || [[ ! "$vers" =~ ^[0-9A-Za-z.+-]+$ ]]; then
+    echo "release-checksums: bad spec '$spec' (want crate@version)" >&2
+    exit 2
+  fi
+  lname=$(tr 'A-Z' 'a-z' <<<"$name")
+  file="$name-$vers.crate"
+
+  line=$(fetch "$index/$(index_path "$lname")" | grep -F "\"vers\":\"$vers\"" || true)
+  want=$(sed -n 's/.*"cksum":"\([0-9a-f]\{64\}\)".*/\1/p' <<<"$line" | head -n1)
+  if [ -z "$want" ]; then
+    echo "FAIL $file: no cksum for that version in the index" >&2
+    bad=1
+    continue
+  fi
+  if grep -q '"yanked":true' <<<"$line"; then
+    echo "note $file: yanked in the index"
+  fi
+
+  fetch -o "$tmp/$file" "$dl/$name/$file"
+  got=$(sha256 "$tmp/$file")
+  if [ "$got" = "$want" ]; then
+    echo "ok   $file  $got"
+    printf '%s  %s\n' "$got" "$file" >>"$sums"
+  else
+    echo "FAIL $file: downloaded $got, index says $want" >&2
+    bad=1
+  fi
+done
+
+if [ "$bad" != 0 ]; then
+  echo "release-checksums: mismatch or missing entry; nothing written" >&2
+  exit 1
+fi
+
+for spec in "$@"; do
+  f="${spec%@*}-${spec#*@}.crate"
+  mv -f "$tmp/$f" "$out/$f"
+done
+LC_ALL=C sort -k2 "$sums" >"$out/SHA256SUMS"
+echo "release-checksums: $# crate(s) match the index; wrote $out/SHA256SUMS"
+echo "check later with: (cd $out && sha256sum -c SHA256SUMS)"
