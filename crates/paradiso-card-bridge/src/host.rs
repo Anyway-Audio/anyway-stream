@@ -7,6 +7,7 @@
 //! keeping the claim alive), beside its real-time side, [`CardIo`].
 
 use std::fmt;
+use std::task::Poll;
 
 use crate::line::{CardIo, Reattach};
 use crate::rules::{MatchRefusal, CARD_RATE};
@@ -83,8 +84,12 @@ pub trait CardHost: Sized + Send + 'static {
     /// bridge's main thread, with the real-time thread stopped (nothing
     /// reads or writes the real-time side meanwhile) and no send running;
     /// the real-time side, handed over at start, is run again afterwards,
-    /// and a refusal keeps the card at its rate
-    /// ([`MatchRefusal::NotOffered`](crate::MatchRefusal::NotOffered)).
+    /// and an error keeps the card at its rate: [`CardError::Refused`] as
+    /// [`MatchRefusal::NotOffered`](crate::MatchRefusal::NotOffered) (the
+    /// card does not run at that rate), any other as
+    /// [`MatchRefusal::Failed`](crate::MatchRefusal::Failed), with its
+    /// words (the card could not be moved: a node that could not be made
+    /// again, say).
     /// It returns when the card runs at `rate` (from then on
     /// [`CardHost::rate`] gives it, and the real-time side's frames count
     /// at it), or with why not. By default only the rate the card has is
@@ -118,11 +123,45 @@ pub trait CardHost: Sized + Send + 'static {
     /// real-time thread. A host whose card shares a graph with other
     /// programs (a PipeWire node) surveys it here, at each re-rate
     /// (resampler-design §4.2, §5.2), and refuses with why
-    /// ([`MatchRefusal::shared_graph`], [`MatchRefusal::forced_by_user`]):
-    /// the card keeps its rate, the real-time thread left running. Must
-    /// not take long: the bridge's passes wait. By default yes.
-    fn may_move(&mut self, rate: u32) -> Result<(), MatchRefusal> {
+    /// ([`MatchRefusal::shared_graph`], [`MatchRefusal::forced_by_user`],
+    /// or [`MatchRefusal::failed`] when the survey itself failed): the card
+    /// keeps its rate, the real-time thread left running.
+    ///
+    /// It must return at once: the bridge's passes wait. A survey that
+    /// takes longer (a sound server's round trips, up to its own time
+    /// limit) runs elsewhere and answers [`Poll::Pending`] until it is
+    /// done: the bridge moves nothing then, and asks again on a later pass
+    /// for as long as the feed still asks for the rate (its stream heard,
+    /// no send started meanwhile: a send started while the survey runs
+    /// refuses the move, [`MatchRefusal::Sends`]). An answer is for one
+    /// move: the next move is surveyed again. By default yes, at once.
+    fn may_move(&mut self, rate: u32) -> Poll<Result<(), MatchRefusal>> {
         let _ = rate;
+        Poll::Ready(Ok(()))
+    }
+    /// Whether the host must make its card again now, with the bridge's
+    /// real-time thread kept off the card while it does
+    /// ([`CardHost::remake`]): asked by the bridge's main thread once a
+    /// pass after start, before [`CardHost::news`], so it must return at
+    /// once. For a card whose sound server did not take a move (a
+    /// PipeWire node made with a forced rate the graph did not take, made
+    /// again without the force: resampler-design §5.4). By default no.
+    fn remake_due(&mut self) -> bool {
+        false
+    }
+    /// Makes the card again, once [`CardHost::remake_due`] said so: called
+    /// on the bridge's main thread with the real-time thread **parked**,
+    /// calling nothing of the real-time side ([`CardIo`]) until this
+    /// returns, and then going on with the same real-time side (its sends
+    /// and feeds kept; to them it is a stall). So the host may free and
+    /// remake what that side uses, as long as that side finds the new
+    /// objects when it runs again. Should the real-time thread not park
+    /// in time (it is attaching the card again, say), the bridge does not
+    /// call this, and asks [`CardHost::remake_due`] again on the next pass.
+    /// A host that remakes counts it ([`CardHost::remakes`]). An error is
+    /// the host's to show ([`CardHost::trouble`]); the bridge runs on. By
+    /// default nothing.
+    fn remake(&mut self) -> Result<(), CardError> {
         Ok(())
     }
     /// Times the host made its card again since it was owned: to move it
@@ -202,6 +241,12 @@ pub enum CardNews {
     /// device's clock times it, and its drift against the network shows
     /// as dropped and padded blocks.
     NotDriving,
+    /// After a move, the card made with the forced rate did not start
+    /// within the host's deadline, so the force is taken as not taken:
+    /// the host made it again at its new rate without forcing the graph
+    /// (counted in [`CardHost::remakes`]), and the server converts
+    /// between them if their rates differ.
+    NotStarted,
 }
 
 /// Why [`CardHost::own`] could not take the card.

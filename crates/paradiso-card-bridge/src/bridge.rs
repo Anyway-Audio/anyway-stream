@@ -25,10 +25,11 @@ use std::net::Ipv4Addr;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, sync_channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::Poll;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::host::CardHost;
+use crate::host::{CardError, CardHost};
 use crate::line::CardIo;
 use crate::main_thread::{
     lock_wait, ptp_to_start, start_clock, wait_for_lock, Main, Network, Session, Told, Waited,
@@ -60,6 +61,11 @@ const PASS_NS: i64 = 50_000_000;
 /// The most pieces of [`CardHost::news`] taken in one pass: more wait for
 /// the next.
 const NEWS_A_PASS: usize = 8;
+/// How long the main thread waits for the real-time thread to park before
+/// a host's remake ([`CardHost::remake`]): a pass of the real-time thread
+/// is a millisecond, so this is only reached when it is attaching the card
+/// again (100 ms a try) or stalled.
+const PARK_WAIT_NS: i64 = 200_000_000;
 
 /// How long the card may take to change its size, once started (kept in
 /// [`Shared::resize_wait_ns`], where a test that wants the time-out sets
@@ -1157,6 +1163,7 @@ where
     /// itself, told once).
     fn pass(&mut self, now: i64) -> bool {
         self.read_card();
+        self.remake_if_due();
         self.ask_trouble();
         self.ask_news();
         self.main.housekeeping(&self.returned, now);
@@ -1205,10 +1212,19 @@ where
             return;
         };
         // The card's sound server, surveyed again now (a graph shared with
-        // other programs): its refusal also leaves the thread running.
-        if let Err(why) = self.host.may_move(rate) {
-            self.main.rerated(Err(why), false, None);
-            return;
+        // other programs): its refusal also leaves the thread running; a
+        // survey not done yet is asked again on a later pass, the feed
+        // looked after afresh then.
+        match self.host.may_move(rate) {
+            Poll::Pending => {
+                self.main.rerate_later();
+                return;
+            }
+            Poll::Ready(Err(why)) => {
+                self.main.rerated(Err(why), false, None);
+                return;
+            }
+            Poll::Ready(Ok(())) => {}
         }
         self.shared.stop.store(true, Ordering::Relaxed);
         let thread = lock_engine(&self.engine).take();
@@ -1227,9 +1243,12 @@ where
         }
         self.host.beat();
         let remakes = self.host.remakes();
+        // A refusal is the card not running at the rate; any other error
+        // is said in its words (review M7).
         let moved = match self.host.set_rate(rate) {
             Ok(()) => Ok(format),
-            Err(_) => Err(MatchRefusal::NotOffered),
+            Err(CardError::Refused(_)) => Err(MatchRefusal::NotOffered),
+            Err(error) => Err(MatchRefusal::failed(error.to_string())),
         };
         let remade = self.host.remakes() > remakes;
         self.host.beat();
@@ -1256,6 +1275,46 @@ where
         self.returned = returned;
         self.main.rerated(moved, remade, Some(to_engine));
         lock(&self.published).format = self.main.format;
+    }
+
+    /// Makes the card again if its host asks ([`CardHost::remake_due`]),
+    /// with the real-time thread parked off the card meanwhile
+    /// ([`CardHost::remake`]): stop using the card, make it again, go on.
+    /// A thread that does not park within [`PARK_WAIT_NS`] (attaching the
+    /// card again, say) is let go, and the host asked again next pass.
+    fn remake_if_due(&mut self) {
+        if self.shared.stopped().is_some() || !self.host.remake_due() {
+            return;
+        }
+        let running = lock_engine(&self.engine)
+            .as_ref()
+            .is_some_and(|engine| !engine.is_finished());
+        if !running {
+            return;
+        }
+        self.shared.park.store(true, Ordering::SeqCst);
+        let give_up = local_now_ns() + PARK_WAIT_NS;
+        let parked = loop {
+            if self.shared.parked.load(Ordering::SeqCst) {
+                break true;
+            }
+            if local_now_ns() >= give_up || self.shared.stopped().is_some() {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        if parked {
+            // An error is the host's to show (`trouble`).
+            let _ = self.host.remake();
+            self.host.beat();
+        }
+        self.shared.park.store(false, Ordering::SeqCst);
+        // Gone on before the next park is asked, so that a stale "parked"
+        // is never taken for a new one.
+        let give_up = local_now_ns() + PARK_WAIT_NS;
+        while self.shared.parked.load(Ordering::SeqCst) && local_now_ns() < give_up {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// Asks the card what its sound server did ([`CardHost::news`]), a

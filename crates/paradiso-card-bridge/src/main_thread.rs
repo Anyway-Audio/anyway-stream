@@ -418,6 +418,15 @@ pub enum Told {
         /// The graph's rate, in Hz.
         graph: u32,
     },
+    /// The card made with its new rate forced did not start within the
+    /// host's deadline ([`CardNews::NotStarted`](crate::CardNews::NotStarted)),
+    /// so the force was taken as not taken: the card, at `rate` Hz, was
+    /// made again without forcing the graph (a short gap).
+    #[non_exhaustive]
+    NotStarted {
+        /// The card's rate, in Hz.
+        rate: u32,
+    },
     /// The card's sound server moved its graph off the card's rate
     /// ([`CardNews::MatchLost`](crate::CardNews::MatchLost)), to `graph`
     /// Hz: it converts. The card keeps its rate, `card` Hz.
@@ -1433,6 +1442,17 @@ impl<N: Network> Main<N> {
         self.rerate.as_ref().map(|ask| ask.rate)
     }
 
+    /// The card's sound server has not answered yet whether the move
+    /// asked ([`Main::rerate_asked`]) may be made
+    /// ([`CardHost::may_move`](crate::CardHost::may_move) was pending):
+    /// nothing is moved, refused or fixed, and the feed is looked after
+    /// afresh on the next pass, which asks again if it still should (no
+    /// send started meanwhile, the feed still there and its stream still
+    /// at that rate).
+    pub(crate) fn rerate_later(&mut self) {
+        self.rerate = None;
+    }
+
     /// Tests only: a move to `rate` asked, for feed 0 in slot 0 (whose
     /// stream is `stream`), as [`Main::look_after`] asks one.
     #[cfg(test)]
@@ -1541,6 +1561,7 @@ impl<N: Network> Main<N> {
             },
             CardNews::MatchLost { graph } => Told::MatchLost { graph, card },
             CardNews::MatchRegained => Told::MatchRegained { rate: card },
+            CardNews::NotStarted => Told::NotStarted { rate: card },
             CardNews::NotDriving => {
                 self.not_driving += 1;
                 Told::NotDriving

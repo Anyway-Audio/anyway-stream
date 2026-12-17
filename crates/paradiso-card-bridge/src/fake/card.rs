@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::Poll;
+use std::time::Duration;
 
 use paradiso::net::local_now_ns;
 
@@ -83,6 +85,21 @@ struct State {
     surveys: Vec<u32>,
     /// What its sound server did, not yet taken ([`CardHost::news`]).
     news: VecDeque<CardNews>,
+    /// The passes a survey answers [`Poll::Pending`] for before it
+    /// answers ([`FakeCardHandle::survey_takes`]).
+    survey_passes: u32,
+    /// The pending answers left of the survey under way, if one is.
+    survey_left: Option<u32>,
+    /// What [`CardHost::set_rate`] answers in place of a move
+    /// ([`FakeCardHandle::fail_rates`]).
+    fail_rates: Option<CardError>,
+    /// The card asks to be made again ([`CardHost::remake_due`]).
+    remake_due: bool,
+    /// Calls of its real-time side so far.
+    io_calls: u64,
+    /// Remakes ([`CardHost::remake`]) during which its real-time side was
+    /// called.
+    remakes_while_running: u64,
 }
 
 struct Shared {
@@ -224,6 +241,12 @@ impl FakeCardHandle {
                 program: None,
                 surveys: Vec::new(),
                 news: VecDeque::new(),
+                survey_passes: 0,
+                survey_left: None,
+                fail_rates: None,
+                remake_due: false,
+                io_calls: 0,
+                remakes_while_running: 0,
             }),
             host_dropped: AtomicBool::new(false),
             io_dropped: AtomicBool::new(false),
@@ -346,6 +369,11 @@ impl CardHost for FakeHost {
                 ));
             }
         }
+        if let Some(error) = state.fail_rates.clone() {
+            if rate != state.rate {
+                return Err(error);
+            }
+        }
         if state.refuse_rates && rate != state.rate {
             return Err(CardError::refused(format!(
                 "this card runs at {} Hz only, not {rate} Hz",
@@ -371,19 +399,49 @@ impl CardHost for FakeHost {
     }
 
     /// Refuses ([`MatchRefusal::shared_graph`], naming it) while a program
-    /// uses the card ([`FakeCardHandle::connect_program`]); each rate asked
-    /// is recorded ([`FakeCardHandle::surveys`]).
-    fn may_move(&mut self, rate: u32) -> Result<(), MatchRefusal> {
+    /// uses the card ([`FakeCardHandle::connect_program`]); each rate
+    /// surveyed is recorded ([`FakeCardHandle::surveys`]) when the survey
+    /// answers, after the pending passes
+    /// [`FakeCardHandle::survey_takes`] set (none by default).
+    fn may_move(&mut self, rate: u32) -> Poll<Result<(), MatchRefusal>> {
         let mut state = self.shared.state();
+        let passes = state.survey_passes;
+        let left = *state.survey_left.get_or_insert(passes);
+        if left > 0 {
+            state.survey_left = Some(left - 1);
+            return Poll::Pending;
+        }
+        state.survey_left = None;
         state.surveys.push(rate);
-        match &state.program {
+        Poll::Ready(match &state.program {
             Some(program) => Err(MatchRefusal::shared_graph(vec![program.clone()])),
             None => Ok(()),
+        })
+    }
+
+    /// After a [`CardNews::NotTaken`] or [`CardNews::NotStarted`] told
+    /// ([`FakeCardHandle::tell`]), until it is made again.
+    fn remake_due(&mut self) -> bool {
+        self.shared.state().remake_due
+    }
+
+    /// Counts a remake; takes 20 ms, and counts it as made while the
+    /// real-time side ran ([`FakeCardHandle::remakes_while_running`]) if
+    /// that side was called meanwhile.
+    fn remake(&mut self) -> Result<(), CardError> {
+        let calls = self.shared.state().io_calls;
+        std::thread::sleep(Duration::from_millis(20));
+        let mut state = self.shared.state();
+        if state.io_calls != calls {
+            state.remakes_while_running += 1;
         }
+        state.remakes += 1;
+        state.remake_due = false;
+        Ok(())
     }
 
     /// Moves after start while [`FakeCardHandle::remake_on_rerate`] says
-    /// so, and each [`CardNews::NotTaken`] told.
+    /// so, and each remake ([`CardHost::remake`]).
     fn remakes(&self) -> u64 {
         self.shared.state().remakes
     }
@@ -491,12 +549,15 @@ impl CardIo for FakeIo {
     /// [`CardHealth::default`]).
     fn health(&self) -> CardHealth {
         self.note_thread();
-        self.shared.state().health
+        let mut state = self.shared.state();
+        state.io_calls += 1;
+        state.health
     }
 
     fn frame_at(&self, local_ns: i64) -> f64 {
         self.note_thread();
-        let state = self.shared.state();
+        let mut state = self.shared.state();
+        state.io_calls += 1;
         let per_ns = state.rate as f64 * 1e-9;
         match state.line {
             Some((at, frame, ratio)) => frame + (local_ns - at) as f64 * per_ns * ratio,
@@ -510,6 +571,7 @@ impl CardIo for FakeIo {
 
     fn write_input(&self, frame: u64, samples: &[f32]) -> Result<(), Stale> {
         let mut state = self.shared.state();
+        state.io_calls += 1;
         if state.stale {
             return Err(Stale);
         }
@@ -634,14 +696,34 @@ impl FakeCardHandle {
     }
 
     /// The card's sound server did this ([`CardHost::news`]). A
-    /// [`CardNews::NotTaken`] counts a remake, as the host makes the card
-    /// again without the force.
+    /// [`CardNews::NotTaken`] or [`CardNews::NotStarted`] also asks for
+    /// the card to be made again ([`CardHost::remake_due`]), as the host
+    /// makes it again without the force, counted.
     pub fn tell(&self, news: CardNews) {
         let mut state = self.state();
-        if matches!(news, CardNews::NotTaken { .. }) {
-            state.remakes += 1;
+        if matches!(news, CardNews::NotTaken { .. } | CardNews::NotStarted) {
+            state.remake_due = true;
         }
         state.news.push_back(news);
+    }
+
+    /// Each survey of its sound server ([`CardHost::may_move`]) answers
+    /// [`Poll::Pending`] `passes` times before it answers, as a survey
+    /// that takes a while does.
+    pub fn survey_takes(&self, passes: u32) {
+        self.state().survey_passes = passes;
+    }
+
+    /// [`CardHost::set_rate`] fails with `error` for any rate but its own
+    /// (`Some`), or moves as it would (`None`, the default).
+    pub fn fail_rates(&self, error: Option<CardError>) {
+        self.state().fail_rates = error;
+    }
+
+    /// Remakes ([`CardHost::remake`]) during which its real-time side was
+    /// called: 0 when the bridge kept that side off the card meanwhile.
+    pub fn remakes_while_running(&self) -> u64 {
+        self.state().remakes_while_running
     }
 
     /// Another program (or the system) resizes the card: it has `inputs`

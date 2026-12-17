@@ -102,6 +102,12 @@ impl Told {
         Told::MatchRegained { rate }
     }
 
+    /// [`Told::NotStarted`]: feature `test-support`, outside the crate's
+    /// stability promise.
+    pub fn not_started(rate: u32) -> Told {
+        Told::NotStarted { rate }
+    }
+
     /// [`Told::MatchRefused`]: feature `test-support`,
     /// outside the crate's stability promise.
     pub fn match_refused(

@@ -357,6 +357,13 @@ pub(crate) struct Shared {
     pub(crate) realtime_refused: AtomicBool,
     /// Set by the main thread: stop.
     pub(crate) stop: AtomicBool,
+    /// Set by the main thread: park (stop using the card, keep everything
+    /// else, and wait), for a host that makes its card again
+    /// ([`CardHost::remake`](crate::CardHost::remake)). Cleared to go on.
+    pub(crate) park: AtomicBool,
+    /// Set by the real-time thread while it is parked: from then until
+    /// `park` is cleared it calls nothing of the card.
+    pub(crate) parked: AtomicBool,
     /// Why the real-time thread stopped by itself: 0 it did not, 1 busy,
     /// 2 resized, 3 failed, 4 too wide.
     pub(crate) stopped: AtomicU8,
@@ -415,6 +422,8 @@ impl Shared {
                 .collect(),
             realtime_refused: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            park: AtomicBool::new(false),
+            parked: AtomicBool::new(false),
             stopped: AtomicU8::new(0),
             stopped_pid: AtomicU64::new(0),
             stopped_counts: AtomicU64::new(0),
@@ -1410,6 +1419,7 @@ fn run_engine_on<C: CardIo + Reattach, S: Sending>(
     enter_real_time(&shared);
     let mut next_tick = time.now() + TICK_NS;
     while !shared.stop.load(Ordering::Relaxed) {
+        park_while_asked(&shared, time);
         take_commands(&mut engine, &commands, &mut back);
         if pace_and_tick(&mut engine, time, &mut next_tick).is_err() {
             if let Some(stopped) = reattach(&mut engine, &shared) {
@@ -1434,6 +1444,23 @@ fn run_engine_on<C: CardIo + Reattach, S: Sending>(
     }
     drop(back);
     engine
+}
+
+/// While the main thread asks it to park ([`Shared::park`]): says so
+/// ([`Shared::parked`]) and waits, calling nothing of the card, a
+/// millisecond at a time, until it is let go or told to stop. Its sends
+/// and feeds stay as they are: to them the park is a stall of the
+/// machine, which the passes already ride out (a send catches up on its
+/// packet times, the card's line takes up from its own frames).
+fn park_while_asked(shared: &Shared, time: &impl Pace) {
+    if !shared.park.load(Ordering::SeqCst) {
+        return;
+    }
+    shared.parked.store(true, Ordering::SeqCst);
+    while shared.park.load(Ordering::SeqCst) && !shared.stop.load(Ordering::Relaxed) {
+        time.sleep_until(time.now() + TICK_NS);
+    }
+    shared.parked.store(false, Ordering::SeqCst);
 }
 
 /// Carries out the main thread's commands, as long as everything handed
