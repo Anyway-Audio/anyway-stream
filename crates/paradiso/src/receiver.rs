@@ -34,10 +34,16 @@ use crate::ring::{self, RingReader, RingWriter, Snapshot};
 const RESTART_AFTER: u32 = 50;
 
 #[derive(Debug, Clone, Copy)]
+/// What a [`Receiver`] is told about its stream, from its description.
 pub struct ReceiverConfig {
+    /// The RTP payload type (0 to 127) of the stream's packets; packets with
+    /// another are not stored.
     pub payload_type: u8,
+    /// The sample encoding of the payload.
     pub encoding: Encoding,
+    /// Channels in each frame.
     pub channels: usize,
+    /// Frames per second.
     pub sample_rate: u32,
     /// Ring size in frames; rounded up to a power of two. It bounds the link
     /// offset: audio older than this is overwritten.
@@ -49,6 +55,7 @@ pub struct ReceiverConfig {
 /// restarts exactly, and can be read without the receiver.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ReceiverStats {
+    /// Packets stored, counting each once.
     pub packets: u64,
     /// Sequence numbers that never arrived (reduced when one turns up late).
     ///
@@ -409,6 +416,8 @@ enum Unheard {
     Sender,
 }
 
+/// The writing side of a stream's ring: takes packets, stores their audio by
+/// timestamp, and counts what arrived. See the module's text.
 pub struct Receiver {
     config: ReceiverConfig,
     ring: RingWriter,
@@ -442,6 +451,8 @@ pub struct Receiver {
 }
 
 impl Receiver {
+    /// A receiver with an empty ring of `config.capacity_frames` frames (rounded
+    /// up to a power of two, at least 64) and nothing counted.
     pub fn new(config: ReceiverConfig) -> Self {
         let (ring, _) = ring::ring(config.channels, config.capacity_frames);
         Receiver {
@@ -476,6 +487,8 @@ impl Receiver {
         CountsReader(self.published.clone())
     }
 
+    /// The ring's size in frames: `config.capacity_frames` rounded up to a power
+    /// of two, at least 64.
     pub fn capacity_frames(&self) -> usize {
         self.ring.capacity_frames()
     }
@@ -775,6 +788,8 @@ impl Receiver {
         self.ring.head()
     }
 
+    /// What has arrived, by [`ReceiverStats`]'s older counting. Prefer
+    /// [`Receiver::counts`].
     pub fn stats(&self) -> ReceiverStats {
         self.stats
     }

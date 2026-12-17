@@ -31,7 +31,9 @@ pub enum Lookup {
     /// By asking a DNS server for the sessions listed in a domain. Nothing
     /// is sent to, or heard from, a multicast group.
     Dns {
+        /// The DNS server to ask (IPv4 address and UDP port).
         server: SocketAddrV4,
+        /// The DNS domain whose RAVENNA sessions are listed.
         domain: String,
     },
 }
@@ -42,7 +44,10 @@ pub enum Via {
     /// Announced over SAP.
     Sap,
     /// Listed by a RAVENNA device, under this session name.
-    Ravenna { session: String },
+    Ravenna {
+        /// The session name the device lists.
+        session: String,
+    },
 }
 
 /// Which announcement a stream came from: what stays the same while one
@@ -52,11 +57,21 @@ pub enum Via {
 pub enum SessionKey {
     /// A SAP announcement: the host that announced it, and the session id
     /// of its description's origin (`o=`) line.
-    Sap { origin: IpAddr, session_id: u64 },
+    Sap {
+        /// The address of the host that announced it.
+        origin: IpAddr,
+        /// The session id of the description's origin (`o=`) line.
+        session_id: u64,
+    },
     /// A session a RAVENNA device lists: the name it lists it under (which
     /// may differ from the name its description gives the stream) and the
     /// device's address.
-    Ravenna { session: String, address: Ipv4Addr },
+    Ravenna {
+        /// The session name the device lists it under.
+        session: String,
+        /// The device's IPv4 address.
+        address: Ipv4Addr,
+    },
 }
 
 impl fmt::Display for SessionKey {
@@ -77,8 +92,11 @@ impl fmt::Display for SessionKey {
 pub enum StreamEvent {
     /// A stream, from a session not seen before or a new version of one.
     Found {
+        /// The stream, as its description gives it.
         stream: StreamInfo,
+        /// The address the description was heard from.
         from: IpAddr,
+        /// How it was found.
         via: Via,
         /// The announcement it came from. A new version of a session is
         /// found again under the same key, with no Lost before it.
@@ -89,8 +107,11 @@ pub enum StreamEvent {
     /// address its streams were found from, which tells apart sessions of
     /// one name from different senders.
     Lost {
+        /// The session's name.
         name: String,
+        /// The address its streams were found from.
         from: IpAddr,
+        /// How it was found.
         via: Via,
         /// The announcement that went: the key its streams were found under.
         key: SessionKey,
@@ -101,9 +122,13 @@ pub enum StreamEvent {
     /// once per session or version, with the session's [`SessionKey`].
     /// [`Browser::left_out`] counts them.
     LeftOut {
+        /// The stream left out, and which limit it is over.
         left_out: LeftOut,
+        /// The address its description was heard from.
         from: IpAddr,
+        /// How it was found.
         via: Via,
+        /// The announcement it came from.
         key: SessionKey,
     },
 }
@@ -267,7 +292,15 @@ impl Browser {
                 let mut buf = [0u8; 4096];
                 let packet = match socket.recv_from(&mut buf) {
                     Ok((length, _)) => Some(length),
-                    Err(error) if net::is_timeout(&error) || net::is_interrupted(&error) => None,
+                    // One datagram's error (Windows: an announcement
+                    // longer than the buffer) is not the socket's.
+                    Err(error)
+                        if net::is_timeout(&error)
+                            || net::is_interrupted(&error)
+                            || net::is_datagram_error(&error) =>
+                    {
+                        None
+                    }
                     Err(error) => {
                         // Do not let a caller that loops spin on a socket that keeps failing.
                         std::thread::sleep(Duration::from_millis(50));

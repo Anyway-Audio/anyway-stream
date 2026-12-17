@@ -23,8 +23,9 @@ through a pull request, what it has in flight. Last updated 2026-12-17
   unsigned commit.
 - A pull request runs fmt, clippy and the tests on Linux and on macOS.
   A change to the library is checked on both, whichever machine wrote it.
-  A third job, "Windows (build and lint)", builds, lints and unit-tests
-  for Windows; it is not yet a required check (#25).
+  A third job, "Windows", builds, lints and tests for Windows (the
+  workspace and the loopback `test-hooks` tests); it is not yet a
+  required check (#25).
 - The project's own crates require each other at exact versions
   (`=0.1.0-beta.N`, `=0.1.0-alpha.N` for the sound cards). A breaking change to a library's API is written
   here before it is merged, with the crates that must follow.
@@ -501,12 +502,12 @@ new crate, `crates/paradiso-dns`, with its own version line
     `PARADISO_MDNS_SYSTEM_TESTS=1`) is for a person to run. The macOS
     socket code (`IP_PKTINFO`, join and `IP_MULTICAST_IF` by address,
     bound to 0.0.0.0, flags from `getifaddrs`) is compiled for
-    aarch64-apple-darwin, not run. Windows: CI's "Windows (build and
-    lint)" job (not a required check) builds `paradiso-dns` with and
-    without `std` and lints it with `-D warnings` on `windows-latest`,
-    and runs its tests without `std` (so not the driver's); the driver
-    there has no `IP_PKTINFO` (packets taken only while one interface is
-    in use) and has never run.
+    aarch64-apple-darwin, not run. Windows: CI's "Windows" job (not a
+    required check) builds and lints `paradiso-dns` with and without
+    `std` and runs its tests, `driver_loopback` included; the driver
+    reads `IP_PKTINFO` with `WSARecvMsg`, and the browsers take only
+    packets whose destination is the group. Run on loopback on one
+    Windows 11 machine (2026-12-16), never on a real network.
   - Fix round 1: `RavennaBrowser` tries a session's description at its
     host's addresses in order, those on a subnet of the interface first
     and link-local (169.254/16) last unless the interface is itself
@@ -551,20 +552,35 @@ new crate, `crates/paradiso-dns`, with its own version line
 Planned, not yet supported, and in flight. Tracked in issue #25; the
 research behind the route is not in the repository.
 
-- **CI.** The job "Windows (build and lint)" on `windows-latest`, not a
-  required check, every step in bash (`-e -o pipefail`) and one command
-  per step (its first run, in PowerShell, passed with a test failing): `cargo clippy --all-targets -D warnings` and `cargo
-  build` of `paradiso-proto`, `paradiso-dns` (with `std`, and on its own
-  without), `paradiso`, `paradiso-audio`, `paradiso-card-bridge`,
-  `paradiso-cli` (no `pipewire` feature; the Mac card is a macOS-only
-  dependency) and `paradiso-bench`; then `cargo test` of
-  `paradiso-proto`, `paradiso-dns` (without `std`), `paradiso --lib`
-  (with `PARADISO_TEST_INTERFACE=127.0.0.1`), and paradiso-bench's
-  `portable` module. Not built: `macos-driver/` (a workspace of its own,
-  on macOS's frameworks). Ignored on Windows: three `net.rs` tests that
-  build a fake Linux sysfs of symbolic links.
-- **In the library, UNTESTED ON A REAL MACHINE** (CI's build, lints and
-  unit tests only): `realtime::promote_current_thread` joins MMCSS's
+- **CI.** The job "Windows" on `windows-latest`, not a required check,
+  every step in bash (`-e -o pipefail`): `cargo clippy --all-targets -D
+  warnings` (also with `test-hooks`) and `cargo build` of every package
+  Windows builds (`paradiso-cli` without `pipewire`; not `macos-driver/`),
+  then `cargo test --workspace` with `PARADISO_TEST_INTERFACE=127.0.0.1`
+  (left out: `worst_case_memory_at_large_configurations`, 14 minutes, and
+  `a_sent_stream_is_found_and_lost`, which would bind 5353 on every
+  interface), and the Linux job's loopback `test-hooks` steps (PTP between
+  two processes, multicast DNS drivers, `ravenna_loopback`, the bench
+  tool's `loopback`).
+- **Run on a real machine** (Windows 11 Pro, x86-64, Rust 1.95 MSVC,
+  2026-12-16, loopback only): the first run of the workspace's tests,
+  1,353 passed and 5 failed: a datagram too long for the buffer is an
+  error of the read on Windows, which paused the receive thread (fixed,
+  F-20); three tests sent on loopback to groups nobody had joined (they
+  now hold a member, as the session tests did); and the bench listener's
+  shutdown both ways at a session limit made the peer's next send fail
+  with WSAECONNABORTED before it read the ABORT (it now ends its side,
+  and reads until the peer closes, for at most 1 s). One run of the
+  final tree: 1,367 passed, 0 failed, 18 ignored. Every `test-hooks`
+  step above passed on the tree just before the last merge (which
+  changed only `send_no_alloc.rs` and `sessions.rs`, both in the run
+  above). The machine then accepted loopback sends to groups nobody had
+  joined, so CI's runner, which refuses them, is the stricter check.
+  Linux, same tree: 1,374 passed, 0 failed, 16 ignored.
+  `paradiso send --free-run` and `receive --sdp --stream-clock` on
+  127.0.0.1: 6,003 packets in 6 s, none lost.
+- **In the library, run under its tests on that one machine only** (never
+  on a real network): `realtime::promote_current_thread` joins MMCSS's
   "Pro Audio" task; `net::local_now_ns` is unbiased interrupt time
   (`QueryUnbiasedInterruptTimePrecise`), which stops in sleep, where it
   was `Instant` (QueryPerformanceCounter, which counts sleep); `sleep`
@@ -574,17 +590,21 @@ research behind the route is not in the repository.
   `sleep_until`'s naps wait on a high-resolution waitable timer. All in
   `crates/paradiso/src/windows/`. Unknown: whether Modern Standby counts
   as sleep for the unbiased count.
-- **Found.** On loopback, Windows refuses a send to a group that no
+- **Found.** On loopback, Windows may refuse a send to a group that no
   socket of the machine has joined: `WSAENETUNREACH` (10051), which
   `link::is_gone` takes for a gone interface. A send to a joined group
-  passes (run 49231406983, `a_session_sends_on_loopback_to_a_heard_and_an_unheard_group`,
-  which now asserts both). The session tests hold a member. **Open:**
+  passes (run 49231406983, `a_session_sends_on_loopback_to_a_heard_and_an_unheard_group`).
+  The real machine refused too, then, later the same day, sent to any
+  group on loopback (its loopback join table then held some 265 groups
+  left by earlier runs, and one in use by the system's SSDP service);
+  the test now takes either answer on Windows. The session tests hold a member. **Open:**
   a real sender's groups are joined only by other machines. Loopback-only,
   the rule changes nothing for it; unproven until a real Windows machine
   sends on a real interface.
-- **Not done.** The command has never run on Windows. Arrival times are
+- **Not done.** The command has never run on Windows on a real network. Arrival times are
   read by the program (no `SIO_TIMESTAMPING`), no destination address
-  (`IP_PKTINFO`), no hardware address or link kind (so, by the code, a
+  for PTP and RTP (`IP_PKTINFO` is read for multicast DNS only, with
+  `WSARecvMsg`), no hardware address or link kind (so, by the code, a
   Windows machine only follows PTP, never serves it), DSCP marking
   unchecked. No sound card: an ASIO driver, then a kernel driver, are
   planned and not started.

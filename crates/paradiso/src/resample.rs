@@ -33,6 +33,9 @@ fn bessel_i0(x: f64) -> f64 {
     sum
 }
 
+/// A windowed-sinc interpolation table, for [`crate::playout::Playout`] and
+/// [`crate::capture`] to resample with. Build it once with
+/// [`SincKernel::new`].
 pub struct SincKernel {
     /// `PHASES + 1` rows of `TAPS` weights.
     table: Vec<f32>,

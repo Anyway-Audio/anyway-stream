@@ -22,10 +22,12 @@ The crates.io token is never pasted into a terminal log or chat.
 4. On the merge commit: the checks of "Before publishing", and the
    hardware checks.
 5. Publish in dependency order (see "Publish order").
-6. Tag (see "Tags").
-7. Verify from crates.io (see "After publishing").
+6. Tag, signed (see "Tags").
+7. Verify from crates.io (see "After publishing"), and make the checksum
+   file (see "Checksums").
 8. Write the release note: what changed, the hardware checks run, and the
-   hardware checks not run.
+   hardware checks not run. Attach the checksum file to the GitHub release
+   of the tag.
 
 ## Branch and tags
 
@@ -148,8 +150,10 @@ On the release commit, on `main` with CI green:
    together against each other, but not across the two workspaces.
 4. The semver report (`cargo semver-checks`, the "Semver report" CI job),
    read: each break it finds is marked "Breaking" in the README's list.
-5. `cargo deny check` and `cargo deny --manifest-path macos-driver/Cargo.toml
-   check --config deny.toml` pass (the "Dependency audit" CI job).
+5. `cargo deny --locked check` and `cargo deny --manifest-path
+   macos-driver/Cargo.toml --config deny.toml --locked check
+   -A license-not-encountered` pass (the "Dependency audit" CI job runs
+   exactly these).
 6. The docs build with warnings as errors, as the CI steps "Docs" and
    "Docs, the card bridge" run it: `RUSTDOCFLAGS="-D warnings" cargo doc
    --no-deps` for each published crate (`paradiso-dns` with and without
@@ -180,7 +184,8 @@ said so; it is never left out. The checks are those of
 The bench's details (addresses, host names, device serial numbers) never
 go in the release note: the privacy scan applies to it as to any file.
 
-Then `cargo publish -p <crate>` in the order above.
+Then `cargo publish -p <crate>` in the order above, by hand, or from CI
+(see "Publishing from CI"; not yet set up).
 
 ## After publishing
 
@@ -232,7 +237,7 @@ on 2026-12-16 `v0.1.0-beta.1`, `paradiso-dns-v0.1.0-beta.1`,
 `paradiso-card-layout-v0.1.0-alpha.4` (annotated). `v0.1.0-beta.1` points
 at the merge commit of the release pull request (#52) on `main`. The releases before
 0.1.0-alpha.4 were made before the repository was recreated and have no
-tag here. New tags are annotated.
+tag here. New tags are annotated and signed ("Signing a tag" below).
 
 A pushed tag never moves and is never deleted: crates.io keeps what was
 published, and the tag is the record of where it came from. A mistake is
@@ -246,6 +251,149 @@ and forbids deletion, update and non-fast-forward of tags matching
 (`paradiso-dns-v*` and the others) are covered as well as the
 workspace's.
 
+### Signing a tag
+
+By the owner's ruling D24, every new release tag is signed. SSH signing is
+used, not GPG: it needs only an SSH key, and GitHub shows a tag signed by a
+key registered on the account as "Verified" (GitHub docs, "About commit
+signature verification": signed tags may be signed with GPG, SSH or S/MIME;
+SSH verification needs Git 2.34 or later).
+
+The signing key is one the owner creates and registers once; the commands
+are in "Owner setup" below. Then, on the release commit of `main`:
+
+    git tag -s v<version> -m "Paradiso <version>" <commit>
+    git tag -v v<version>        # needs gpg.ssh.allowedSignersFile, below
+    git push origin v<version>
+
+`git tag -s` signs with `user.signingkey` in the format of `gpg.format`.
+The tagger identity is the git `user.email`, which is the owner's GitHub
+no-reply address (no personal address is ever used). Whether GitHub also
+requires the tagger email to be one of the account's emails for a tag to
+show "Verified" is not stated on the pages read: TO CONFIRM by looking at
+the first signed tag on GitHub. Check that it says "Verified" before the
+release note is written; a tag that does not is not fixed by moving it (see
+above), but by a new version.
+
+Existing tags stay as they are: unsigned, immutable.
+
+## Checksums
+
+`scripts/release-checksums.sh` makes `SHA256SUMS` for a release:
+
+    scripts/release-checksums.sh -o release-assets \
+        paradiso-proto@<v> paradiso@<v> paradiso-audio@<v> \
+        paradiso-card-bridge@<v> paradiso-cli@<v>
+
+What it checksums is the `.crate` files as crates.io serves them after the
+publish (`https://static.crates.io/crates/<name>/<name>-<version>.crate`,
+the "dl" of `https://index.crates.io/config.json`), not the output of a
+local `cargo package`: the index's `cksum` is of the uploaded file, which
+a local re-package is not promised to reproduce byte for byte (not
+checked), and a user's `cargo` fetches the crates.io file. Each download's
+SHA-256 is compared with the `cksum` of that version in the crate's
+sparse-index entry; if any differs, or a version is not in the index, the
+script writes nothing and exits 1. The index and download hosts are
+`CRATES_INDEX_URL` and `CRATES_DL_URL`.
+
+`SHA256SUMS` (the `sha256sum -c` format, one line per `.crate`) is attached
+to the GitHub release of the tag, with the `.crate` files if wanted. A
+reader checks it with `sha256sum -c SHA256SUMS`. The file is itself
+unsigned, and a release asset is not cryptographically bound to the signed
+tag. The check is of the download against the index, both served by
+crates.io: it finds a corrupted or mismatched download, not a compromise of
+crates.io. As of 2026-12-16 the script was run against the five crates
+published for 0.1.0-beta.2 (paradiso-proto, paradiso, paradiso-audio,
+paradiso-card-bridge, paradiso-cli), and all five matched the index.
+
+## Publishing from CI
+
+Not set up. The draft `.github/workflows/publish.yml` is manual only
+(`workflow_dispatch`), runs only from `main`, does nothing unless its input
+`trusted_publishing_configured` is "yes", and defaults to a dry run. It uses
+crates.io trusted publishing: the job asks GitHub for an OIDC token, the
+action `rust-lang/crates-io-auth-action` (pinned by SHA in the workflow)
+trades it for a crates.io token that lasts 30 minutes and is revoked when
+the job ends, and `cargo publish` uses it as `CARGO_REGISTRY_TOKEN`. No
+long-lived token is stored in GitHub. Sources: https://crates.io/docs/trusted-publishing and
+https://blog.rust-lang.org/2025/07/11/crates-io-development-update-2025-07/.
+
+What fits and what does not:
+
+- The feature is available, for GitHub Actions and GitLab CI. A crate must
+  already be on crates.io (the first publish needs a token); all eight were
+  on 2026-12-16 (`cargo owner --list` was not read: TO CONFIRM 1).
+- It is configured per crate, not per workspace. For each of the eight
+  crates, crates.io "Settings, Trusted Publishing, Add, GitHub": repository
+  owner `TheChaseFiore`, repository name `paradiso`, workflow filename
+  `publish.yml`, environment `release`.
+- Two jobs. `check` has no environment and no id-token: it runs
+  `scripts/check-publish-list.sh` and `cargo package --list` for each crate.
+  `publish` needs `check`, runs only for `dry_run` false and the input
+  `trusted_publishing_configured` "yes", and alone has `id-token: write` and
+  the environment `release`. A full `cargo publish --dry-run` of a crate
+  whose dependencies are not yet on crates.io cannot succeed, so it stays a
+  by-hand step ("Before publishing", 3).
+- The list must be the published crates in the publish order above, each
+  `crate@version` once, and each version must be the one in that crate's
+  Cargo.toml (`cargo metadata`); `scripts/check-publish-list.sh` fails
+  before any publish otherwise. It holds the allowlist: change it with this
+  document's "Publish order".
+- What stops a branch from publishing is the **environment `release`**:
+  required reviewers, and deployment branches limited to `main`. The
+  workflow's `github.ref == 'refs/heads/main'` test is a second line only,
+  because a branch can edit the workflow file under the same name, and
+  crates.io's trusted publisher checks the file name and environment, not
+  the ref.
+- One workflow run can publish several crates, in order: `cargo publish`
+  waits for each to reach the index. Whether one token covers every crate
+  with a matching publisher is not stated in the docs read: TO CONFIRM on
+  the first real run.
+- Two workspaces: the list's order picks each crate's manifest, so the root
+  workspace and `macos-driver/` go in one run. A macOS runner is used so
+  `paradiso-card`, and the bridge and command that depend on it on macOS,
+  are built for real.
+- The 30-minute token limit bounds one run; a long list may need two.
+- It does not tag, sign or make the release: signing needs the owner's key,
+  which stays on the owner's machine. The tag is made by hand as above.
+
+## Owner setup
+
+Once, by the owner. Nothing here is done by an agent. The order matters:
+GitHub creates a missing environment, with no rules, the first time a
+workflow names it, so the environment comes before the crates.io publishers.
+
+1. GitHub: Settings, Environments, New environment `release`, with
+   required reviewers, and "Deployment branches and tags" limited to the
+   selected branch `main`. This rule, not the workflow's own test, is what
+   keeps a branch from publishing. (Also worth a ruleset on
+   `.github/workflows/`, so the file's name cannot be reused by a branch.)
+2. A signing key (a new one, used for nothing else; give it a passphrase):
+
+       ssh-keygen -t ed25519 -f ~/.ssh/paradiso_signing -C "paradiso release signing"
+
+   GitHub's own page shows `ed25519-sk` (a hardware key) and ECDSA; plain
+   `ed25519` is from `ssh-keygen(1)`; that GitHub accepts it as a signing
+   key is from its docs saying any SSH key may be added (not read key by
+   key).
+3. Register it on GitHub as a signing key (Settings, SSH and GPG keys, New
+   SSH key, key type "Signing key"), or:
+
+       gh ssh-key add ~/.ssh/paradiso_signing.pub --type signing --title "paradiso release signing"
+
+4. Tell git, in the repository (or `--global`), the no-reply address being
+   the owner's existing one:
+
+       git config gpg.format ssh
+       git config user.signingkey ~/.ssh/paradiso_signing.pub
+       git config user.email <ID>+<username>@users.noreply.github.com
+
+   To verify tags locally (`git tag -v`), an allowed-signers file holding
+   `<that email> <contents of paradiso_signing.pub>` and
+   `git config gpg.ssh.allowedSignersFile <that file>`.
+5. crates.io, only after step 1: add the trusted publisher to each of the
+   eight crates, as in "Publishing from CI".
+
 ## TO CONFIRM
 
 Not established by this repository. Each needs the maintainer's answer
@@ -255,12 +403,17 @@ before it is written above as a rule.
    two-factor sign-in. (`cargo owner --list` per crate has not been read
    for this page.)
 2. Whether crates are published from a maintainer's machine or from a CI
-   job. Today no workflow publishes; the steps above are by hand.
+   job. Today no workflow is enabled and the steps above are by hand; the
+   draft workflow ("Publishing from CI") needs the owner's setup first,
+   and whether one token covers every crate in one run is untested.
 3. Whether the tag is made before or after `cargo publish`. The tags exist
    and point at `main`; their order against the publish is not recorded.
-4. Whether a GitHub release page is made for each tag, and what it holds.
-5. Whether tags are to be signed, and whether a checksum file is made.
-   Today they are annotated and unsigned.
+4. Whether a GitHub release page is made for each tag. D24 puts the
+   checksum file on it ("Checksums"); the rest of what it holds is open.
+5. Settled by the owner's ruling D24: tags are signed and a checksum file
+   is made per release (see "Tags" and "Checksums"). Open: whether GitHub
+   shows the first SSH-signed tag as Verified with the no-reply tagger
+   address (see "Signing a tag").
 6. How a fix for an old version is released (a patch from a branch). No
    release branch exists and none has been needed.
 7. Whether the docs.rs build of each crate is checked after publishing.

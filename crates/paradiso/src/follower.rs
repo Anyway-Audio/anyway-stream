@@ -783,11 +783,13 @@ fn announce_interval_ns(profile: PtpProfile, stated_log: i8, measured_gap_ns: Op
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Whether a [`Follower`] has a master and a time it stands behind.
 pub enum LockState {
     /// No master has announced itself in this domain.
     NoMaster,
     /// A master is present; measurements are still being gathered.
     Locking,
+    /// Enough measurements agree: see [`Follower::locked`].
     Locked,
 }
 
@@ -806,6 +808,8 @@ pub struct GrandmasterQuality {
     pub ptp_timescale: bool,
     /// flagField currentUtcOffsetValid, and currentUtcOffset.
     pub utc_offset_valid: bool,
+    /// The `currentUtcOffset` field: TAI less UTC, in seconds. Meaningful when
+    /// `utc_offset_valid`.
     pub utc_offset: i16,
     /// clockQuality.clockClass.
     pub clock_class: u8,
@@ -867,6 +871,7 @@ impl GrandmasterQuality {
 /// A snapshot for display and logging.
 #[derive(Debug, Clone, Copy)]
 pub struct Status {
+    /// Whether a master is followed, and its time trusted.
     pub state: LockState,
     /// The grandmaster the master followed names. A change it names is
     /// reported once named in two Announces in a row (one announce
@@ -874,7 +879,9 @@ pub struct Status {
     /// 10 s is reported up to 10 s late); the master's Syncs are measured
     /// all the while, so its time is followed at once.
     pub grandmaster: Option<ClockIdentity>,
+    /// The port of the master followed, if any.
     pub master: Option<PortIdentity>,
+    /// The master's last Announce, if any.
     pub announce: Option<Announce>,
     /// One-way network delay to the master.
     pub path_delay_ns: Option<i64>,
@@ -883,6 +890,8 @@ pub struct Status {
     pub jitter_ns: f64,
     /// Master rate relative to the local clock, in parts per million.
     pub drift_ppm: f64,
+    /// Sync messages from the master followed measured since the follower
+    /// started.
     pub sync_count: u64,
 }
 
@@ -1370,6 +1379,9 @@ impl Fit {
     }
 }
 
+/// A PTP follower: the state machine described in the module's text. It
+/// holds no socket and reads no clock; every time passed in is in nanoseconds
+/// of the local clock.
 pub struct Follower {
     domain: u8,
     identity: PortIdentity,
@@ -2870,6 +2882,7 @@ impl Follower {
         (self.master.as_ref()?.port == port).then_some(minor)
     }
 
+    /// A snapshot of what the follower knows now, for display and logging.
     pub fn status(&self) -> Status {
         let state = match &self.master {
             None => LockState::NoMaster,

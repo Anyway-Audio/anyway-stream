@@ -120,6 +120,7 @@ impl Clock {
     pub fn figures(&self) -> PtpFigures {
         let locked = self.locked();
         let status = self.service.status();
+        let rx = self.service.receive_counts();
         let follower = &status.follower;
         let lock_ms = self
             .locked_ns
@@ -145,7 +146,57 @@ impl Clock {
                 .map(|why| not_serving_words(why, self.service.link()).into()),
             kernel_stamps: self.service.kernel_timestamps(),
             error: None,
+            rx_received: rx.received,
+            rx_off_link: rx.off_link_discarded,
+            rx_unchecked: rx.arrivals_unchecked,
+            rx_stale: rx.stale_read,
+            rx_accepted: rx.accepted,
+            rx_syncs: rx.syncs_heard,
+            rx_follow_ups: rx.follow_ups_heard,
+            rx_delay_resps: rx.delay_resps_heard,
+            rx_own_announces: rx.own_announces,
+            arrival_ifindex: rx.last_arrival_index,
+            expected_ifindex: rx.expected_index,
+            sync_count: follower.sync_count,
+            lock_state: format!("{:?}", follower.state).to_lowercase(),
+            has_master: follower.master.is_some(),
+            has_announce: follower.announce.is_some(),
+            rx_malformed: rx.malformed,
+            rx_other_domain: rx.other_domain,
+            rx_not_for_us: rx.not_for_us,
+            rx_announces: rx.announces_heard,
+            last_refusal: rx.last_refusal.map(|why| why.as_str().into()),
         }
+    }
+}
+
+/// The line a listener logs once its PTP clock has started, or failed
+/// to: the interface address, the index and name it resolved, and the
+/// result of the bind and the join. The library opens both PTP ports and
+/// joins the group on the interface's address in one step, so one result
+/// stands for them: a service that started has bound and joined.
+pub fn start_line(interface: Ipv4Addr, started: &io::Result<Clock>) -> String {
+    match started {
+        Ok(clock) => {
+            let index = clock.service.interface_index();
+            let name = paradiso::net::interfaces()
+                .into_iter()
+                .find(|(_, address)| *address == interface)
+                .map(|(name, _)| name);
+            format!(
+                "PTP started on {interface}: interface index {}, name {}; bind of the PTP ports: \
+                 ok; join of the PTP group on {interface}: ok{}.",
+                index.map_or("not found".to_string(), |i| i.to_string()),
+                name.as_deref().unwrap_or("not found"),
+                if index.is_none() {
+                    " (arrival-interface check not made: the interface was not found by its \
+                     address)"
+                } else {
+                    ""
+                }
+            )
+        }
+        Err(error) => format!("PTP could not start on {interface}: bind or join failed: {error}."),
     }
 }
 

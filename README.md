@@ -66,7 +66,7 @@ then, for example, `paradiso card --send "Mac Out@1-2"`. More in
 |---|---|---|---|
 | Linux | In beta 1. Run on real hardware on one machine, an x86-64 laptop with a USB network adapter, kernel 7.3, PipeWire 1.6: on Fedora 44 for the checks of 2026-12-12, on Fedora 45 from 2026-12-13 (the 8-hour receive included). CI: the container image `fedora:latest`, on x86-64. A Raspberry Pi 5 (Debian 13, aarch64, kernel 6.18) has received a hardware sender's stream for ten minutes and a Paradiso stream for five with nothing lost (receive only so far). | In beta 1, as the library. | The PipeWire card (`send --card`, `receive --card`, build feature `pipewire`): on its own track, first version, tried on that one machine. |
 | macOS | In beta 1. Run on real hardware on one Mac, on macOS 27.2.1 and 27.3, Apple silicon. Intel Macs never run. CI: GitHub's macOS runner. | In beta 1, as the library. | The Core Audio card (`paradiso card`, plug-in in `macos-driver/`): on its own track, single-user Macs only for now. |
-| Windows | Planned, not yet supported. CI builds, lints and unit-tests it; it has never run on a real Windows machine (#25). | Planned, not yet supported. Builds in CI; never run. | Planned, not started. |
+| Windows | Planned, not yet supported (#25). The workspace's tests, the loopback PTP and multicast DNS tests included, pass on one real machine (Windows 11 Pro, x86-64, MSVC toolchain, 2026-12-16), on loopback only; CI runs the same. Never run on a real network. | Planned, not yet supported. Sent and received a stream on loopback on that machine (2026-12-16); never run on a real network. | Planned, not started. |
 
 Other Linux distributions: the code builds there in principle, but none has
 been tried. Windows is planned and not yet supported. Intel Macs have never
@@ -1243,8 +1243,20 @@ What exists today:
 - CI builds and lints the library (`paradiso`, `paradiso-proto`,
   `paradiso-dns`, `paradiso-audio`), the `paradiso` command (without the
   PipeWire card, which is Linux's) and `paradiso-bench` for Windows, on
-  GitHub's Windows runner, and runs the library's unit tests there. That
-  job is not yet a required check.
+  GitHub's Windows runner, and runs the workspace's tests there, with the
+  loopback tests behind the `test-hooks` feature (PTP served and
+  followed between two processes, multicast DNS drivers, the bench
+  tool's two roles). That job is not yet a required check.
+- On one real machine (Windows 11 Pro, x86-64, Rust 1.95 with the MSVC
+  toolchain, 2026-12-16 and -17), on loopback only: one run of `cargo
+  test --workspace` on this tree gave 1,367 passed, 0 failed, 18
+  ignored (two tests left out: one 14-minute memory test, and the one
+  browse test that would bind port 5353 on every interface), and the
+  `test-hooks` loopback tests passed (run on the tree just before the
+  last merge, which changed only two test files outside them). At that time the machine accepted
+  loopback sends to groups nobody had joined (see below). `paradiso send --free-run` and
+  `paradiso receive --sdp ... --stream-clock` on 127.0.0.1 carried a
+  stream for 6 s: 6,003 packets, none lost (a debug build).
 - Windows pieces of the library: real-time scheduling for the threads
   that keep time (MMCSS, the "Pro Audio" task), a local clock that stops
   while the machine sleeps (unbiased interrupt time, as on Linux and
@@ -1254,23 +1266,32 @@ What exists today:
   system's list of adapter addresses, and the errors a send gets), and
   waits between packets on a high-resolution timer, one per thread
   (`std::thread::sleep` makes and closes such a timer at each call). All
-  are untested on a real machine: only CI's build, lints and unit tests
-  have run them; no Windows machine has slept or lost an adapter under
-  them.
+  have run under their tests on that one machine; no Windows machine
+  has slept or lost an adapter under them.
+- Multicast DNS reads each packet's interface and destination
+  (`WSARecvMsg` with `IP_PKTINFO`), so the browsers take only packets
+  sent to the group, as on Linux and macOS. A read error that is one
+  datagram's (one longer than the buffer, `WSAEMSGSIZE`; an ICMP report
+  of an earlier send, `WSAECONNRESET`, which is also turned off with
+  `SIO_UDP_CONNRESET`) no longer pauses a receive thread. On loopback,
+  `paradiso`'s PTP, RTP and SAP receivers are bound to 127.0.0.1, not
+  0.0.0.0 (the multicast DNS socket still is). Multicast DNS on more than
+  one interface at once has not been run on Windows.
 
 What does not exist yet:
 
-- The command has not been run on Windows: no stream has been sent,
-  received or timed there. On loopback, Windows refuses a send to a
-  multicast group that no socket of the machine has joined: the send
-  fails with `WSAENETUNREACH` (10051), which Paradiso reads as a gone
-  interface. CI's runner shows this, and the tests join the group first.
+- The command has not been run on Windows on a real network: no stream
+  has been sent, received or timed there except on loopback. On
+  loopback, Windows may refuse a send to a multicast group that no
+  socket of the machine has joined: the send fails with
+  `WSAENETUNREACH` (10051), which Paradiso reads as a gone interface.
+  CI's runner and the real machine above showed this; later the same
+  machine sent to any group on loopback. The tests join the group first.
   A real sender on a real interface sends to groups that only other
   machines have joined. If the refusal happens only on loopback, it
   changes nothing for that sender. That is not proven until a real
   Windows machine sends on a real network. Arrival times are read by
-  the program, not stamped by the system, and only one interface at a
-  time is supported for multicast DNS.
+  the program, not stamped by the system.
 - No sound card. An ASIO driver (for programs that use ASIO), then a
   kernel driver (a card every program sees), are planned and not started.
 

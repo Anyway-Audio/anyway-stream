@@ -27,8 +27,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::clock::{self, Clock, PtpStarter};
-use crate::control::{Channel, ReadError, HELLO_TIMEOUT, IDLE_TIMEOUT};
-use crate::figures::{EventFigures, RecvFigures, SendFigures};
+use crate::control::{Channel, ReadError, FINISH_LINGER, HELLO_TIMEOUT, IDLE_TIMEOUT};
+use crate::figures::{EventFigures, PtpFigures, RecvFigures, SendFigures};
 use crate::heard::{self, Heard, PeerHeard};
 use crate::stream::{self, PreparedSend, RecvJob, SendJob};
 use crate::subnet::PeerRule;
@@ -121,6 +121,9 @@ pub struct SessionEnd {
     /// least one sent to its end without a failure, and nothing that
     /// did not.
     pub own_pass: bool,
+    /// This side's PTP figures at the end of the session, with what its
+    /// receivers counted: `None` when its clock was never asked for.
+    pub ptp: Option<PtpFigures>,
 }
 
 impl SessionEnd {
@@ -293,6 +296,7 @@ fn join(session: std::thread::JoinHandle<SessionEnd>) -> SessionEnd {
         report: Vec::new(),
         error: Some("the session's thread failed".into()),
         own_pass: false,
+        ptp: None,
     })
 }
 
@@ -303,6 +307,14 @@ fn say_end(config: &ListenConfig, end: &SessionEnd) {
         for line in &end.report {
             (config.say)(line);
         }
+    }
+    if let Some(ptp) = &end.ptp {
+        (config.say)(&format!(
+            "This side's own PTP: {}, role {}; receiver: {}.",
+            if ptp.locked { "locked" } else { "not locked" },
+            ptp.role,
+            ptp.rx_summary()
+        ));
     }
     match &end.error {
         Some(error) => (config.say)(&format!("Session with {who} ended: {error}.")),
@@ -339,6 +351,7 @@ fn serve(stream: TcpStream, config: &ListenConfig, accepted: Instant) -> Session
         report: Vec::new(),
         error: None,
         own_pass: false,
+        ptp: None,
     };
     let mut channel = match Channel::new(stream) {
         Ok(channel) => channel,
@@ -415,7 +428,14 @@ fn serve(stream: TcpStream, config: &ListenConfig, accepted: Instant) -> Session
             break;
         }
     }
-    channel.shutdown();
+    end.ptp = session.own_ptp();
+    // Ended by this side (an ABORT, an ERROR): the peer may be sending
+    // still, and should read why. After a BYE it has nothing more to say.
+    if end.error.is_some() {
+        channel.finish(FINISH_LINGER);
+    } else {
+        channel.shutdown();
+    }
     session.shutdown();
     end.report = std::mem::take(&mut session.report);
     end.own_pass = session.own_pass();
@@ -614,6 +634,15 @@ impl Session {
         }
     }
 
+    /// This side's PTP figures now, if its clock was started.
+    pub fn own_ptp(&self) -> Option<PtpFigures> {
+        match &self.clock {
+            Some(Ok(clock)) => Some(clock.figures()),
+            Some(Err(why)) => Some(clock::failed_figures(&io::Error::other(why.clone()))),
+            None => None,
+        }
+    }
+
     /// This side's own verdict: see [`SessionEnd::own_pass`].
     pub fn own_pass(&self) -> bool {
         self.locked_once
@@ -669,13 +698,12 @@ impl Session {
         match request {
             Request::Hello { .. } => error("HELLO twice"),
             Request::Ptp => {
+                let config = &self.config;
                 let clock = self.clock.get_or_insert_with(|| {
-                    Clock::start(
-                        &self.config.starter,
-                        self.config.interface,
-                        self.config.allow_serve,
-                    )
-                    .map_err(|e| e.to_string())
+                    let started =
+                        Clock::start(&config.starter, config.interface, config.allow_serve);
+                    (config.say)(&clock::start_line(config.interface, &started));
+                    started.map_err(|e| e.to_string())
                 });
                 ok(Reply::PtpState(match clock {
                     Ok(clock) => clock.figures(),
@@ -933,7 +961,7 @@ mod tests {
         }
     }
 
-    const HELLO: &[u8] = b"HELLO version=4 os=linux crate=0.1.0 link=wired serve=0";
+    const HELLO: &[u8] = b"HELLO version=5 os=linux crate=0.1.0 link=wired serve=0";
 
     /// A free TCP port on loopback, for a listener of a test.
     fn free_port() -> u16 {
@@ -1056,7 +1084,7 @@ mod tests {
         match handled.reply {
             Reply::Refused { reason } => {
                 assert!(
-                    reason.contains("protocol version 1 and this one 4"),
+                    reason.contains("protocol version 1 and this one 5"),
                     "{reason}"
                 )
             }

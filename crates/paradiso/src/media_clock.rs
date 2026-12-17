@@ -44,7 +44,10 @@ const MAX_OTHER_LEN: usize = 64;
 pub enum MediaClockKind {
     /// `direct=<offset>`: derived from the reference clock. A bare
     /// `direct` is offset 0.
-    Direct { offset: u32 },
+    Direct {
+        /// The RTP timestamp at the PTP epoch.
+        offset: u32,
+    },
     /// `sender`: the sender's own clock, not derived from the reference
     /// clock.
     Sender,

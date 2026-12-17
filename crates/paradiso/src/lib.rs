@@ -33,6 +33,8 @@
 //! [`realtime`] gets those threads scheduled on time, and [`sleep`] notices
 //! that the machine slept, which the local clock cannot.
 
+#![deny(missing_docs)]
+
 pub mod anchor;
 pub mod browse;
 pub mod capture;

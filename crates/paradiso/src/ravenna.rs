@@ -68,12 +68,15 @@ pub const MAX_HOSTS: usize = 1024;
 /// A session a device lists, and where its description can be fetched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoundSession {
+    /// The session name the device lists.
     pub name: String,
     /// The RTSP server's address and port.
     pub address: Ipv4Addr,
+    /// The RTSP server's TCP port.
     pub port: u16,
 }
 
+/// A change in the sessions one RAVENNA [`Browser`] sees.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrowseEvent {
     /// A session, once it is known where to reach it; again if that changes.
@@ -81,7 +84,12 @@ pub enum BrowseEvent {
     /// A session that was found has been withdrawn or has expired: the
     /// one of this name that was reported at this address (two devices
     /// may list one name).
-    Lost { name: String, address: Ipv4Addr },
+    Lost {
+        /// The session name the device listed.
+        name: String,
+        /// The device's address.
+        address: Ipv4Addr,
+    },
 }
 
 struct Entry {
@@ -840,20 +848,27 @@ pub struct RavennaSession {
     pub name: String,
     /// The device's RTSP server.
     pub address: Ipv4Addr,
+    /// The RTSP server's TCP port.
     pub port: u16,
+    /// The description fetched.
     pub sdp: String,
+    /// The streams it offers.
     pub streams: Vec<StreamInfo>,
     /// Its streams over a limit ([`Sdp::left_out`]): not offered, but said.
     pub left_out: Vec<LeftOut>,
 }
 
+/// A change in the sessions found, once their descriptions are fetched.
 #[derive(Debug, Clone)]
 pub enum RavennaEvent {
+    /// A session, with its description fetched.
     Added(RavennaSession),
     /// The session of this name, listed by the device at this address, is
     /// no longer offered.
     Removed {
+        /// The session name the device listed.
         name: String,
+        /// The device's address.
         address: Ipv4Addr,
     },
 }
@@ -930,6 +945,9 @@ impl RavennaBrowser {
     /// server, and every description is fetched from its device.
     pub fn start_with_server(server: SocketAddrV4, domain: &str) -> io::Result<Self> {
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        // A server not listening answers with an ICMP port-unreachable,
+        // which Windows would report on the next read.
+        net::ignore_port_unreachable(&socket2::SockRef::from(&socket));
         socket.set_read_timeout(Some(Duration::from_millis(50)))?;
         Self::run(socket, server, Browser::in_domain(domain))
     }
@@ -1043,7 +1061,11 @@ impl RavennaBrowser {
                             }
                         }
                         Ok(_) => Vec::new(),
-                        Err(error) if net::is_timeout(&error) || net::is_interrupted(&error) => {
+                        Err(error)
+                            if net::is_timeout(&error)
+                                || net::is_interrupted(&error)
+                                || net::is_datagram_error(&error) =>
+                        {
                             Vec::new()
                         }
                         Err(_) => {

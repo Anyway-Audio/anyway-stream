@@ -1121,7 +1121,9 @@ fn dns_server_in(resolv_conf: &str) -> Option<Ipv4Addr> {
 ///
 /// With `bind_group`, a multicast socket is bound to the group address so
 /// it hears that group only; without it the socket hears everything sent
-/// to the port, and can also be used to send.
+/// to the port, and can also be used to send. On Windows, which cannot
+/// bind a group address, it is bound to 0.0.0.0, or to 127.0.0.1 when
+/// `interface` is loopback.
 pub fn open_receiver(
     destination: Ipv4Addr,
     port: u16,
@@ -1160,11 +1162,19 @@ pub fn open_receiver_from(
     sources: &[Ipv4Addr],
 ) -> io::Result<(UdpSocket, GroupJoin)> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    ignore_port_unreachable(&socket);
     socket.set_reuse_address(true)?;
     #[cfg(unix)]
     socket.set_reuse_port(true)?;
     let bind_to = if destination.is_multicast() && bind_group && cfg!(unix) {
         destination
+    } else if cfg!(windows) && interface.is_loopback() {
+        // Windows cannot bind a group address. On loopback, the
+        // interface's own address instead of 0.0.0.0, so that nothing
+        // from another machine reaches the socket (a test clock serving
+        // PTP on loopback could otherwise answer one by unicast); Windows
+        // delivers loopback multicast to it (measured, 2026-12-16).
+        interface
     } else {
         Ipv4Addr::UNSPECIFIED
     };
@@ -1266,6 +1276,7 @@ pub fn open_sender_reporting(
     dscp: u8,
 ) -> io::Result<(UdpSocket, Option<String>)> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    ignore_port_unreachable(&socket);
     socket.bind(&SockAddr::from(SocketAddrV4::new(interface, 0)))?;
     let warning = configure_sending(&socket, interface, ttl, dscp)?;
     Ok((socket.into(), warning))
@@ -1423,6 +1434,58 @@ pub fn is_timeout(error: &io::Error) -> bool {
     )
 }
 
+/// True for a read error that is one datagram's, not the socket's: the
+/// read is to be made again at once, not after a pause. Windows only:
+/// a datagram longer than the buffer (WSAEMSGSIZE), which Windows
+/// reports as an error and discards, and an ICMP port-unreachable for
+/// an earlier send (WSAECONNRESET), which [`open_receiver`] and
+/// [`open_sender`] turn off. Elsewhere a long datagram is cut short and
+/// returned (Linux and macOS), and an unconnected socket gets no ICMP
+/// reports, so this is always false.
+pub(crate) fn is_datagram_error(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        crate::windows::socket::datagram_error(error).is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+/// True for a read error that is a datagram longer than the buffer,
+/// discarded (Windows' WSAEMSGSIZE; see [`is_datagram_error`]).
+pub(crate) fn is_too_long(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        crate::windows::socket::datagram_error(error)
+            == Some(crate::windows::socket::DatagramError::TooLong)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+/// Turns off, on Windows, the report of an ICMP port-unreachable as an
+/// error of a later read (`SIO_UDP_CONNRESET`). Nothing elsewhere. Best
+/// effort: a provider that refuses it (a layered provider, an emulation)
+/// leaves the socket as it was, and the error is then read past as a
+/// datagram's ([`is_datagram_error`]). The library logs nothing, so the
+/// refusal is not reported.
+pub(crate) fn ignore_port_unreachable(socket: &Socket) {
+    #[cfg(windows)]
+    {
+        let _ = crate::windows::socket::ignore_port_unreachable(socket);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = socket;
+    }
+}
+
 /// True for a socket read cut short by a signal (`EINTR`, "Interrupted
 /// system call"): nothing went wrong, and the read is to be made again.
 /// [`recv_timestamped`] makes it again itself; a loop around a plain
@@ -1566,6 +1629,7 @@ fn poll_readable(_sockets: &[&UdpSocket], _timeout_ms: i32) -> io::Result<Option
 /// A received datagram and when it arrived.
 #[derive(Debug, Clone, Copy)]
 pub struct Received {
+    /// The datagram's length, in bytes.
     pub length: usize,
     /// Arrival on the [`local_now_ns`] clock.
     pub arrival_ns: i64,

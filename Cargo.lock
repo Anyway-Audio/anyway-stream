@@ -1035,6 +1035,7 @@ dependencies = [
  "if-addrs",
  "libc",
  "socket2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

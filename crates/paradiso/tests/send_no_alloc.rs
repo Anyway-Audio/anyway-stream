@@ -18,11 +18,17 @@
 //!
 //! A session with a clock service is proved in `send_no_alloc_clock.rs`,
 //! which needs the `test-hooks` feature.
+//!
+//! Each group sent to, the announcements' included, has a member on this
+//! machine while the test runs: on Windows a send on loopback to a group
+//! no socket of the machine has joined fails (WSAENETUNREACH; see
+//! send_session's a_session_sends_on_loopback_to_a_heard_and_an_unheard_group).
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, UdpSocket};
 
 use paradiso::clock::ClockModel;
 use paradiso::net;
+use paradiso::proto::sap;
 use paradiso::send_session::{SecondaryLeg, SendConfig, SendSession, Tone};
 
 mod common;
@@ -30,6 +36,43 @@ use common::counted;
 
 #[global_allocator]
 static ALLOCATOR: common::Counting = common::Counting;
+
+/// Members on loopback of `groups` (port 5004) and of SAP's group, held
+/// for as long as the sockets are.
+fn members(groups: &[Ipv4Addr]) -> Vec<UdpSocket> {
+    let mut held = vec![
+        net::open_receiver(sap::MULTICAST, sap::PORT, Ipv4Addr::LOCALHOST, true)
+            .expect("a member of SAP's group on loopback"),
+    ];
+    for group in groups {
+        held.push(
+            net::open_receiver(*group, 5004, Ipv4Addr::LOCALHOST, true)
+                .expect("a member on loopback"),
+        );
+    }
+    held
+}
+
+/// Calls `send_next` until `want` packets have gone. A call that resyncs
+/// (the thread was descheduled for longer than the pacing tolerates, as
+/// on a loaded CI runner) sends nothing and is counted in `resyncs`: the
+/// test is about allocation, not pacing, and the resync path is inside
+/// the counted section, so it must allocate nothing either. A send that
+/// fails is still an error. The call limit only stops a session that
+/// never sends.
+fn send_packets(session: &mut SendSession, tone: &mut Tone, want: u64, resyncs: &mut u32) {
+    let target = session.sent() + want;
+    let mut calls = 0u32;
+    while session.sent() < target {
+        calls += 1;
+        assert!(calls < 100_000, "{} of {want} packets sent", session.sent());
+        let sent = session.send_next(tone);
+        assert!(!sent.failed);
+        if sent.resynced {
+            *resyncs += 1;
+        }
+    }
+}
 
 #[test]
 fn sending_a_stream_allocates_nothing() {
@@ -41,6 +84,7 @@ fn sending_a_stream_allocates_nothing() {
 
     let mut config = SendConfig::new("no alloc test", 2);
     config.destination = Some(Ipv4Addr::new(239, 69, 250, 77));
+    let _members = members(&[Ipv4Addr::new(239, 69, 250, 77)]);
     let model = ClockModel::fixed(net::local_now_ns(), net::system_tai_ns());
     let mut session = match SendSession::open(Ipv4Addr::LOCALHOST, config, None, model) {
         Ok(session) => session,
@@ -62,18 +106,16 @@ fn sending_a_stream_allocates_nothing() {
 
     // 1,500 packets: 1.5 s of waiting, and 1,500 s of announcement
     // schedule at a thousandfold speed.
+    let mut resyncs = 0u32;
     let (allocations, frees) = counted(|| {
-        for _ in 0..1_500 {
-            let sent = session.send_next(&mut tone);
-            assert!(!sent.failed && !sent.resynced);
-        }
+        send_packets(&mut session, &mut tone, 1_500, &mut resyncs);
     });
     let packets = session.sent() - sent;
     let announcements = session.announced() - announced;
     eprintln!(
-        "{packets} packets, {announcements} announcements: {allocations} allocations, {frees} frees"
+        "{packets} packets, {announcements} announcements, {resyncs} resyncs: \
+         {allocations} allocations, {frees} frees"
     );
-    assert!(packets >= 1_400, "{packets} packets");
     // Many announcements, the burst's among them: 5 in the burst's 31 s
     // and one every 30 s after, so more than two dozen in 1,500 s.
     assert!(announcements >= 25, "{announcements} announcements");
@@ -91,6 +133,10 @@ fn sending_a_stream_on_two_legs_allocates_nothing() {
     });
     secondary.destination = Some(Ipv4Addr::new(239, 69, 253, 21));
     config.secondary = Some(secondary);
+    let _members = members(&[
+        Ipv4Addr::new(239, 69, 253, 20),
+        Ipv4Addr::new(239, 69, 253, 21),
+    ]);
     let model = ClockModel::fixed(net::local_now_ns(), net::system_tai_ns());
     let mut session = match SendSession::open(Ipv4Addr::LOCALHOST, config, None, model) {
         Ok(session) => session,
@@ -106,23 +152,58 @@ fn sending_a_stream_on_two_legs_allocates_nothing() {
         session.send_next(&mut tone);
     }
     let (sent, announced) = (session.sent(), session.announced());
+    let mut resyncs = 0u32;
     let (allocations, frees) = counted(|| {
-        for _ in 0..1_500 {
-            let sent = session.send_next(&mut tone);
-            assert!(!sent.failed && !sent.resynced);
-        }
+        send_packets(&mut session, &mut tone, 1_500, &mut resyncs);
     });
     let packets = session.sent() - sent;
     let announcements = session.announced() - announced;
     eprintln!(
-        "two legs: {packets} packets ({} and {} on the legs), {announcements} announcements: \
-         {allocations} allocations, {frees} frees",
+        "two legs: {packets} packets ({} and {} on the legs), {announcements} announcements, \
+         {resyncs} resyncs: {allocations} allocations, {frees} frees",
         session.leg_sent(0),
         session.leg_sent(1)
     );
-    assert!(packets >= 1_400, "{packets} packets");
     assert_eq!(session.leg_sent(0), session.leg_sent(1));
     assert_eq!(session.leg_sent(0), session.sent());
     assert!(announcements >= 25, "{announcements} announcements");
+    assert_eq!((allocations, frees), (0, 0));
+}
+
+/// The resync path, forced: a stall longer than the sender's tolerance
+/// (100 ms) inside the counted section makes the next call resync. That
+/// call, and the packets after it, allocate and free nothing.
+#[test]
+fn resynchronising_after_a_stall_allocates_nothing() {
+    let mut config = SendConfig::new("no alloc resync", 2);
+    config.destination = Some(Ipv4Addr::new(239, 69, 250, 78));
+    let _members = members(&[Ipv4Addr::new(239, 69, 250, 78)]);
+    let model = ClockModel::fixed(net::local_now_ns(), net::system_tai_ns());
+    let mut session = match SendSession::open(Ipv4Addr::LOCALHOST, config, None, model) {
+        Ok(session) => session,
+        Err(error) => {
+            eprintln!("skipped: no multicast on the loopback interface here: {error}");
+            return;
+        }
+    };
+    session.set_time_scale_for_tests(1000);
+    let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
+    for _ in 0..20 {
+        session.send_next(&mut tone);
+    }
+    let sent = session.sent();
+    let mut resyncs = 0u32;
+    let (allocations, frees) = counted(|| {
+        send_packets(&mut session, &mut tone, 200, &mut resyncs);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        send_packets(&mut session, &mut tone, 200, &mut resyncs);
+    });
+    eprintln!(
+        "{} packets, {resyncs} resyncs, {} stalled: {allocations} allocations, {frees} frees",
+        session.sent() - sent,
+        session.stalled_packets()
+    );
+    assert!(resyncs >= 1, "the stall did not make the sender resync");
+    assert!(session.stalled_packets() >= 1);
     assert_eq!((allocations, frees), (0, 0));
 }

@@ -7,7 +7,16 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ## Unreleased
 
-Nothing yet.
+- `paradiso`: `PtpService::receive_counts` (a `ReceiveCounts`: datagrams
+  received, discarded off-link, arrivals unchecked, discarded after a sleep,
+  malformed, for another domain, not for this kind of clock, Announces
+  heard, and the last `Refusal`) and `PtpService::interface_index`, for
+  telling a PTP clock that heard nothing from one that heard and refused.
+  Additions only.
+- `paradiso-bench`: shows those counters, the follower's state and the
+  last arrival and expected interface index for both sides in the report
+  and in the listener's own output. Wire protocol version 5: run the same
+  build on both machines.
 
 ## `paradiso` 0.1.0-beta.2 and the crates released with it (2026-12-17)
 
@@ -80,6 +89,18 @@ and `SendError::NotMulticast` no longer refuses every unicast address.
 
 ### Fixes
 
+- Windows (planned, not yet supported; run on loopback on one Windows 11
+  machine): a datagram too long for the buffer, or an ICMP report of an
+  earlier send, no longer pauses a PTP, RTP, SAP or multicast DNS receive
+  thread (`SIO_UDP_CONNRESET` is also turned off, best effort). Loopback
+  receivers of `paradiso` bind 127.0.0.1.
+- `paradiso-dns` (Windows): the driver reads each packet's interface and
+  destination (`WSARecvMsg` with `IP_PKTINFO`; the driver fails to start
+  without it), and its browsers, on every system, take only packets whose
+  destination is known to be the group. New Windows-only dependency:
+  `windows-sys` 0.59, under `std`.
+- `paradiso-bench`: a listener that ends a session itself lets the peer
+  read why before the connection closes.
 - `paradiso`: PTP hardening from security review 2, part 3 (F-24, F-25,
   F-26, F-31). One public item added (`PtpService::on_link_warning`).
   - The bound on Syncs from the master followed is now a token bucket
