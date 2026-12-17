@@ -5,24 +5,30 @@
 // Paradiso Windows sound card, STAGE 2: the RT packet stream of either
 // endpoint (ACX streaming page), and the copy loop.
 //
-// One periodic 1 ms high-resolution KMDF timer per running stream. Each tick
-// reads QPC, steps the card clock (card.c) and converts QPC to a card frame
-// on the clock's line, and moves the stream position to "card frame now
-// minus the frame the run started at". Frames come from the clock, not from
+// One periodic 1 ms high-resolution KMDF timer per running stream. Its
+// callback (a DPC) only wakes the card's copy thread (card.c), which runs
+// every running stream's tick at PASSIVE_LEVEL and real-time priority. A
+// tick reads QPC, steps the card clock and converts QPC to a card frame on
+// the clock's line, and moves the stream position to "card frame now minus
+// the frame the run started at". Frames come from the clock, not from
 // counting ticks, so a late tick adds latency, never rate error (design §2).
 // The frames moved over are copied between the packet buffer and the rings
 // by the Rust core: render into the output ring, capture from the input
 // ring, each at its card frame (stream position + start frame). With no
-// owner attached, render is discarded and capture is silence.
+// owner attached, render is discarded and capture is silence. One tick
+// copies at most PARADISO_MAX_TICK_FRAMES; frames due beyond that are
+// passed over (render unread, capture zeroed) and counted.
 // Each packet boundary crossed is reported with AcxRtStreamNotifyPacketComplete,
 // stamped with the QPC of the boundary itself (the clock's line inverted),
 // not the QPC of the tick.
 //
-// Locking: the timer callback runs at DISPATCH_LEVEL; the ACX callbacks run
-// at PASSIVE_LEVEL (their reference pages). A stream's fields are guarded
-// by its spin lock; the card's (clock, attachment) by the card lock, always
-// taken after a stream's. ACX is called back (packet complete) only after
-// both are released.
+// Locking: the ACX callbacks run at PASSIVE_LEVEL (their reference pages).
+// A stream's fields are guarded by its spin lock; the card's (clock,
+// attachment) by the card lock, always taken after a stream's. A tick takes
+// both to decide what to copy and to publish the new position, but copies
+// with neither held: the stream's TickRundown keeps its buffer, and the
+// copy thread's own completion of detached ATTACHes keeps the region,
+// alive meanwhile. ACX is called back (packet complete) with no lock held.
 
 #include "paradiso.h"
 
@@ -54,12 +60,13 @@ ParadisoBlockAlignOf(_In_ PARADISO_FORMAT Format, _In_ ULONG Channels)
     return Format == ParadisoFormatPcm16 ? Channels * 2u : Channels * 4u;
 }
 
-// Upper bound on a packet: one second of the largest format. Larger requests
-// are refused rather than allocated.
+// Upper bound on a packet: PARADISO_MAX_PACKET_MS of the largest format.
+// Larger requests are refused rather than allocated.
 static ULONG
 ParadisoMaxPacketBytes(_In_ ULONG Channels)
 {
-    return PARADISO_SAMPLE_RATE * Channels * 4u; // at most 48,000 * 256 * 4
+    // At most 9,600 * 256 * 4 bytes.
+    return (PARADISO_SAMPLE_RATE / 1000u) * PARADISO_MAX_PACKET_MS * Channels * 4u;
 }
 
 NTSTATUS
@@ -154,6 +161,7 @@ ParadisoEvtCircuitCreateStream(_In_ WDFDEVICE Device,
         ParadisoBlockAlignOf((PARADISO_FORMAT)format, circuitContext->Channels);
     KeInitializeSpinLock(&streamContext->Lock);
     KeInitializeMutex(&streamContext->TimerMutex, 0);
+    ExInitializeRundownProtection(&streamContext->TickRundown);
 
     // A periodic high-resolution timer: TolerableDelay must be 0, and
     // WdfTimerStart must be given a negative (relative) due time
@@ -181,108 +189,204 @@ ParadisoEvtCircuitCreateStream(_In_ WDFDEVICE Device,
     return STATUS_SUCCESS;
 }
 
+// What one tick copies, taken under the locks and used after them.
+typedef struct _PARADISO_TICK {
+    PUCHAR Buffer;
+    ULONG FirstPacketOffset;
+    ULONG BlockAlign;
+    ULONG Channels;
+    PARADISO_FORMAT Format;
+    BOOLEAN IsCapture;
+    ULONGLONG BufferFrames;
+    LONGLONG StartFrame;
+    PPK_VIEW View; // the copy thread's view, or NULL with no owner
+} PARADISO_TICK;
+
 // Copies stream positions [From, To) between the packet buffer and the
-// rings, in pieces that do not cross the buffer's end. Called with the
-// stream's lock and the card lock held, at DISPATCH_LEVEL.
-static VOID
-ParadisoCopy(_In_ PPARADISO_STREAM_CONTEXT Context, _In_ ULONGLONG From, _In_ ULONGLONG To)
+// rings, in pieces that do not cross the buffer's end. On the copy thread,
+// no lock held. Returns the input frames the ring did not hold.
+static ULONGLONG
+ParadisoCopy(_In_ const PARADISO_TICK *Tick, _In_ ULONGLONG From, _In_ ULONGLONG To)
 {
-    ULONGLONG bufferFrames = Context->PacketFrames * Context->PacketCount;
-    PPK_VIEW view = ParadisoCard.Attached ? &ParadisoCard.View : NULL;
+    ULONGLONG position = From;
+    ULONGLONG missing = 0;
+
+    while (position < To) {
+        ULONGLONG inBuffer = position % Tick->BufferFrames;
+        ULONGLONG count = To - position;
+        PUCHAR at = Tick->Buffer + Tick->FirstPacketOffset + inBuffer * Tick->BlockAlign;
+        ULONGLONG cardFrame = (ULONGLONG)(Tick->StartFrame + (LONGLONG)position);
+
+        if (count > Tick->BufferFrames - inBuffer) {
+            count = Tick->BufferFrames - inBuffer;
+        }
+        if (Tick->IsCapture) {
+            missing += pk_capture(Tick->View, cardFrame, at, (ULONG)count, (ULONG)Tick->Format,
+                                  Tick->Channels);
+        } else {
+            pk_render(Tick->View, cardFrame, at, (ULONG)count, (ULONG)Tick->Format,
+                      Tick->Channels);
+        }
+        position += count;
+    }
+    return missing;
+}
+
+// Capture positions [From, To) passed over by a capped tick: zeros, so
+// the engine reads silence rather than what the buffer held a lap ago.
+static VOID
+ParadisoZero(_In_ const PARADISO_TICK *Tick, _In_ ULONGLONG From, _In_ ULONGLONG To)
+{
     ULONGLONG position = From;
 
     while (position < To) {
-        ULONGLONG inBuffer = position % bufferFrames;
+        ULONGLONG inBuffer = position % Tick->BufferFrames;
         ULONGLONG count = To - position;
-        PUCHAR at = Context->Buffer + Context->FirstPacketOffset + inBuffer * Context->BlockAlign;
-        ULONGLONG cardFrame = (ULONGLONG)(Context->StartFrame + (LONGLONG)position);
 
-        if (count > bufferFrames - inBuffer) {
-            count = bufferFrames - inBuffer;
+        if (count > Tick->BufferFrames - inBuffer) {
+            count = Tick->BufferFrames - inBuffer;
         }
-        if (Context->IsCapture) {
-            (VOID)pk_capture(view, cardFrame, at, (ULONG)count, (ULONG)Context->Format,
-                             Context->Channels);
-        } else {
-            pk_render(view, cardFrame, at, (ULONG)count, (ULONG)Context->Format,
-                      Context->Channels);
-        }
+        RtlZeroMemory(Tick->Buffer + Tick->FirstPacketOffset + inBuffer * Tick->BlockAlign,
+                      (SIZE_T)(count * Tick->BlockAlign));
         position += count;
     }
 }
 
+// The stream timer (DISPATCH_LEVEL): wakes the copy thread, nothing more.
 static VOID
 ParadisoEvtStreamTimer(_In_ WDFTIMER Timer)
 {
-    PPARADISO_TIMER_CONTEXT timerContext = ParadisoGetTimerContext(Timer);
-    ACXSTREAM stream = timerContext->StreamHandle;
-    PPARADISO_STREAM_CONTEXT context = timerContext->Stream;
+    LONGLONG start = KeQueryPerformanceCounter(NULL).QuadPart;
+    LONGLONG done;
+
+    UNREFERENCED_PARAMETER(Timer);
+
+    ParadisoCardWake();
+
+    done = KeQueryPerformanceCounter(NULL).QuadPart - start;
+    KeAcquireSpinLockAtDpcLevel(&ParadisoCard.Lock);
+    if (done > 0 && (ULONGLONG)done > ParadisoCard.MaxDpcQpc) {
+        ParadisoCard.MaxDpcQpc = (ULONGLONG)done;
+    }
+    KeReleaseSpinLockFromDpcLevel(&ParadisoCard.Lock);
+}
+
+// One tick of a registered stream, on the copy thread (PASSIVE_LEVEL), with
+// the stream's TickRundown held: its buffer stays allocated throughout.
+VOID
+ParadisoStreamTick(_In_ PPARADISO_STREAM_CONTEXT Context, _In_ ACXSTREAM Stream)
+{
     ULONGLONG notifyPacket[PARADISO_MAX_NOTIFY_PER_TICK];
     LONGLONG notifyQpc[PARADISO_MAX_NOTIFY_PER_TICK];
     ULONG notifyCount = 0;
     ULONG i;
+    KIRQL irql;
+    PARADISO_TICK tick;
+    BOOLEAN work = FALSE;
+    ULONGLONG skipFrom = 0;
+    ULONGLONG from = 0;
+    ULONGLONG target = 0;
+    ULONGLONG missing;
     LONGLONG now = KeQueryPerformanceCounter(NULL).QuadPart;
     LONGLONG done;
 
-    KeAcquireSpinLockAtDpcLevel(&context->Lock);
+    RtlZeroMemory(&tick, sizeof(tick));
+
+    // 1. Under both locks: step the clock, decide [from, target).
+    KeAcquireSpinLock(&Context->Lock, &irql);
     KeAcquireSpinLockAtDpcLevel(&ParadisoCard.Lock);
 
     ParadisoCardAdvanceLocked(now);
     ParadisoCard.Ticks++;
     // A tick more than one period late (2 ms after the last one).
-    if (context->LastTickQpc != 0 &&
-        now - context->LastTickQpc > 2 * ParadisoCard.QpcFrequency * PARADISO_TICK_MS / 1000) {
+    if (Context->LastTickQpc != 0 &&
+        now - Context->LastTickQpc > 2 * ParadisoCard.QpcFrequency * PARADISO_TICK_MS / 1000) {
         ParadisoCard.LateTicks++;
     }
-    context->LastTickQpc = now;
+    Context->LastTickQpc = now;
 
-    if (context->Running && context->Buffer != NULL && context->PacketFrames != 0) {
-        LONGLONG elapsed = ParadisoCardFrameAtLocked(now) - context->StartFrame;
-        ULONGLONG target = elapsed > 0 ? (ULONGLONG)elapsed : 0;
+    if (Context->Running && Context->Buffer != NULL && Context->PacketFrames != 0) {
+        LONGLONG elapsed = ParadisoCardFrameAtLocked(now) - Context->StartFrame;
 
-        if (target > context->Position) {
-            ULONGLONG bufferFrames = context->PacketFrames * context->PacketCount;
-            ULONGLONG from = context->Position;
-            ULONGLONG packetsNow;
-            ULONGLONG maxNotify = context->PacketCount < PARADISO_MAX_NOTIFY_PER_TICK
-                                      ? context->PacketCount
-                                      : PARADISO_MAX_NOTIFY_PER_TICK;
-
-            // After a very late tick only the newest buffer's worth matters.
-            if (target - from > bufferFrames) {
-                from = target - bufferFrames;
+        target = elapsed > 0 ? (ULONGLONG)elapsed : 0;
+        if (target > Context->Position) {
+            tick.BufferFrames = Context->PacketFrames * Context->PacketCount;
+            from = Context->Position;
+            // After a very late tick only the newest buffer's worth matters,
+            // and of that only PARADISO_MAX_TICK_FRAMES is copied.
+            if (target - from > tick.BufferFrames) {
+                from = target - tick.BufferFrames;
             }
-            ParadisoCopy(context, from, target);
-            context->Position = target;
-
-            packetsNow = target / context->PacketFrames;
-            if (packetsNow - context->PacketsDone > maxNotify) {
-                context->PacketsDone = packetsNow - maxNotify;
+            skipFrom = from;
+            if (target - from > PARADISO_MAX_TICK_FRAMES) {
+                from = target - PARADISO_MAX_TICK_FRAMES;
             }
-            while (context->PacketsDone < packetsNow && notifyCount < maxNotify) {
-                LONGLONG packetStart =
-                    context->StartFrame + (LONGLONG)(context->PacketsDone * context->PacketFrames);
-                context->LastPacketStartQpc = ParadisoCardQpcAtLocked(packetStart);
-                notifyPacket[notifyCount] = context->PacketsDone;
-                notifyQpc[notifyCount] =
-                    ParadisoCardQpcAtLocked(packetStart + (LONGLONG)context->PacketFrames);
-                notifyCount++;
-                context->PacketsDone++;
-            }
+            ParadisoCard.SkippedFrames += (target - Context->Position) - (target - from);
+            tick.Buffer = Context->Buffer;
+            tick.FirstPacketOffset = Context->FirstPacketOffset;
+            tick.BlockAlign = Context->BlockAlign;
+            tick.Channels = Context->Channels;
+            tick.Format = Context->Format;
+            tick.IsCapture = Context->IsCapture;
+            tick.StartFrame = Context->StartFrame;
+            tick.View = ParadisoCard.Attached ? &ParadisoCard.CopyView : NULL;
+            work = TRUE;
         }
     }
 
+    KeReleaseSpinLockFromDpcLevel(&ParadisoCard.Lock);
+    KeReleaseSpinLock(&Context->Lock, irql);
+
+    if (!work) {
+        return;
+    }
+
+    // 2. No lock held: the copy.
+    if (tick.IsCapture && skipFrom < from) {
+        ParadisoZero(&tick, skipFrom, from);
+    }
+    missing = ParadisoCopy(&tick, from, target);
+
+    // 3. Under both locks again: publish the position, then notify. Only
+    // this thread moves Position, and the stream cannot have been paused,
+    // released or re-allocated meanwhile (each unregisters the stream and
+    // waits for TickRundown first), so the run is the same one.
+    KeAcquireSpinLock(&Context->Lock, &irql);
+    KeAcquireSpinLockAtDpcLevel(&ParadisoCard.Lock);
+    if (Context->Running && Context->Buffer == tick.Buffer && target > Context->Position) {
+        ULONGLONG packetsNow;
+        ULONGLONG maxNotify = Context->PacketCount < PARADISO_MAX_NOTIFY_PER_TICK
+                                  ? Context->PacketCount
+                                  : PARADISO_MAX_NOTIFY_PER_TICK;
+
+        Context->Position = target;
+        packetsNow = target / Context->PacketFrames;
+        if (packetsNow - Context->PacketsDone > maxNotify) {
+            Context->PacketsDone = packetsNow - maxNotify;
+        }
+        while (Context->PacketsDone < packetsNow && notifyCount < maxNotify) {
+            LONGLONG packetStart =
+                Context->StartFrame + (LONGLONG)(Context->PacketsDone * Context->PacketFrames);
+            Context->LastPacketStartQpc = ParadisoCardQpcAtLocked(packetStart);
+            notifyPacket[notifyCount] = Context->PacketsDone;
+            notifyQpc[notifyCount] =
+                ParadisoCardQpcAtLocked(packetStart + (LONGLONG)Context->PacketFrames);
+            notifyCount++;
+            Context->PacketsDone++;
+        }
+    }
+    if (tick.View != NULL && ParadisoCard.Attached) {
+        ParadisoCard.InputMissing += missing;
+    }
     done = KeQueryPerformanceCounter(NULL).QuadPart - now;
     if (done > 0 && (ULONGLONG)done > ParadisoCard.MaxTickQpc) {
         ParadisoCard.MaxTickQpc = (ULONGLONG)done;
     }
-
     KeReleaseSpinLockFromDpcLevel(&ParadisoCard.Lock);
-    KeReleaseSpinLockFromDpcLevel(&context->Lock);
+    KeReleaseSpinLock(&Context->Lock, irql);
 
-    // Allowed at DISPATCH_LEVEL (AcxRtStreamNotifyPacketComplete page).
     for (i = 0; i < notifyCount; i++) {
-        (VOID)AcxRtStreamNotifyPacketComplete(stream, notifyPacket[i], (ULONGLONG)notifyQpc[i]);
+        (VOID)AcxRtStreamNotifyPacketComplete(Stream, notifyPacket[i], (ULONGLONG)notifyQpc[i]);
     }
 }
 
@@ -307,7 +411,8 @@ ParadisoUnlockTimer(_In_ PPARADISO_STREAM_CONTEXT Context)
     (VOID)KeReleaseMutex(&Context->TimerMutex, FALSE);
 }
 
-// Caller holds TimerMutex.
+// Caller holds TimerMutex. Also takes the stream off the copy thread's
+// list and waits until no tick of it runs.
 static VOID
 ParadisoStopTimerLocked(_In_ PPARADISO_STREAM_CONTEXT Context)
 {
@@ -315,6 +420,7 @@ ParadisoStopTimerLocked(_In_ PPARADISO_STREAM_CONTEXT Context)
         (VOID)WdfTimerStop(Context->Timer, TRUE);
     }
     Context->TimerArmed = FALSE;
+    ParadisoCardUnregisterStream(Context);
 }
 
 static VOID
@@ -345,6 +451,7 @@ ParadisoEvtTimerCleanup(_In_ WDFOBJECT Object)
     ParadisoLockTimer(context);
     context->TimerArmed = FALSE;
     context->Timer = NULL;
+    ParadisoCardUnregisterStream(context);
     ParadisoUnlockTimer(context);
 }
 
@@ -395,6 +502,7 @@ ParadisoEvtStreamRun(_In_ ACXSTREAM Stream)
     context->Running = TRUE;
     KeReleaseSpinLock(&context->Lock, irql);
     ParadisoCardSetStreamState(context->IsCapture, PARADISO_STREAM_RUNNING);
+    ParadisoCardRegisterStream(context, Stream);
 
     // Negative due time = relative; required for a high-resolution timer.
     // Started under TimerMutex, so no stop can run between the flag and the start.

@@ -69,16 +69,29 @@ linked into the driver).
   non-finite targets are ignored; the rate stays within ±1,000 ppm and
   slews at most `SLEW_PPM` per period), and publishes the card time.
 - **Streams.** Each running stream has a periodic 1 ms KMDF high-resolution
-  timer. Each tick steps the clock and moves the stream position to "card
-  frame now − card frame at which this run started". A late tick adds
-  latency, never rate error.
+  timer. Its callback, a DPC, only sets an event: the work is done by the
+  card's copy thread, a system thread (`PsCreateSystemThread`) at
+  real-time priority (`LOW_REALTIME_PRIORITY + 10`, `KeSetPriorityThread`)
+  that runs from device start to device stop at PASSIVE_LEVEL. Each pass
+  ticks every running stream: it steps the clock and moves the stream
+  position to "card frame now − card frame at which this run started". A
+  late tick adds latency, never rate error. One tick copies at most
+  `PARADISO_MAX_TICK_FRAMES` (960 frames, 20 ms); frames due beyond that
+  after a very late tick are passed over (render: not read; capture:
+  zeroed) and counted in QUERY's `SkippedFrames`. A packet is at most
+  200 ms (`PARADISO_MAX_PACKET_MS`); larger requests are refused. So the
+  work of one tick is bounded, and none of it runs at DISPATCH_LEVEL
+  except the event signal (review I-1; Learn, "Guidelines for Writing DPC
+  Routines").
 - **FIFO.** Each stream reports a 960-frame FIFO (`EvtAcxStreamGetHwLatency`)
   and a timer-driven stream gets a cyclic buffer twice the size asked: the
   audio engine then keeps that much written ahead of the position, which is
   slack against a late engine, and the bigger buffer keeps it from lapping
   a reader whose tick is late ("Unverified", item 11).
 - **Copy loop.** The frames a tick moves over are copied between the packet
-  buffer and the region by the Rust core, at their card frame (start frame
+  buffer and the region by the Rust core, with no spin lock held (the tick
+  decides what to copy under the stream and card locks, copies, then takes
+  them again to publish the position and report packets), at their card frame (start frame
   + position), in the stream's format and channel count: render into the
   output ring, capture from the input ring (frames the owner did not write
   in time read as exact zeros and are counted as missing). Samples are
@@ -90,12 +103,20 @@ linked into the driver).
   ATTACH (`METHOD_OUT_DIRECT`), which the driver keeps pending: the I/O
   manager has locked the pages, and the driver maps them into system space
   no-execute. The pending request is the claim: a second ATTACH fails with
-  `STATUS_DEVICE_BUSY`. The attachment ends when the request completes:
+  `STATUS_DEVICE_BUSY`. ATTACH claims the card under the lock first, then
+  writes the region's header without its mark, then keeps the request
+  (`WdfRequestMarkCancelableEx`) and only then stores the mark, so a
+  refused ATTACH never leaves a region that reads as a card; an ATTACH
+  that spans a device restart (`StartSerial` changed) is refused, and so is
+  one sent from kernel mode (`WdfRequestGetRequestorMode`). The owner's
+  success rule is in `src/ioctl.h` (the mark, then a QUERY naming its
+  instance and process). The attachment ends when the request completes:
   DETACH, the handle's cleanup, cancellation (also when the owner's thread
   or process ends), or the device stopping (`STATUS_DEVICE_REMOVED`: attach
-  again). Every path first clears the attachment under the card lock, which
-  every user of the region holds, and only then completes the request,
-  which unlocks the pages. The kernel never reads back what it wrote to the
+  again). Every path first clears the attachment under the card lock and
+  hands the request to the copy thread, the region's only user outside
+  that lock, which completes it (unlocking the pages) between two copies;
+  until then a new ATTACH is refused as busy. The kernel never reads back what it wrote to the
   region; every field the owner can write is read once and validated
   (design §4).
 - **Control device.** A KMDF control device made at device add and deleted
@@ -138,7 +159,11 @@ linked into the driver).
   mutex). On deletion WDF itself stops the timer ("Using Timers") and waits
   for its callback before the timer's cleanup callback, which runs before
   the stream's (`EVT_WDF_OBJECT_CONTEXT_CLEANUP`); the timer's cleanup only
-  forgets the handle. The timer finds its stream through its own context
+  forgets the handle. Every stop, and the timer's cleanup, also takes the
+  stream off the copy thread's list under the card lock and waits for its
+  rundown reference (`ExWaitForRundownProtectionRelease`), which the copy
+  thread holds while it ticks that stream, so no copy uses packet memory
+  that a stop or FreeRtPackets is about to free. The timer finds its stream through its own context
   (`PARADISO_TIMER_CONTEXT`), not `WdfTimerGetParentObject`, which returns
   NULL in the timer's cleanup while the stream is being deleted (gate 1, bug
   check 0x10D). Packet memory that ACX did not hand back through
@@ -170,10 +195,13 @@ linked into the driver).
   WDF object contexts are allocated by the framework.
 - The owner's region is mapped with `MmGetSystemAddressForMdlSafe(...,
   NormalPagePriority | MdlMappingNoExecute)`.
-- The Rust core is built without `-C control-flow-guard`: with it the
-  static library pulls in `__CxxFrameHandler3`, which a driver cannot link.
-  The C code calls the core directly, never through a pointer, and the
-  driver itself is still built with `/guard:cf`. The core uses SSE floating
+- The Rust core is built without `-C control-flow-guard`. It needs no CFG
+  metadata: it makes no indirect call or jump and is never called
+  indirectly (the C code calls each `pk_*` function directly), and the
+  driver itself is still built with `/guard:cf`. `core/check-panic-free.sh`
+  checks the msvc object for that in CI, and for no AVX register and no
+  reference to `__CxxFrameHandler3` (which a driver cannot link; with
+  `-C control-flow-guard` the static library pulled it in). The core uses SSE floating
   point, which x64 kernel code may use without saving state (Learn,
   "Floating-point support for 64-bit drivers"); the driver defines
   `_fltused`, the marker symbol MSVC-ABI compilers reference from objects
@@ -204,7 +232,8 @@ tools 10.0.28000.0, MSVC 14.51, KMDF 1.31): `Build succeeded. 0 Warning(s)
 0 Error(s)` for Release and Debug; InfVerif `/w`: `INF is VALID`; Inf2Cat:
 `Signability test complete`, no errors or warnings; ApiValidator: `Driver is
 'Universal'`. `dumpbin /headers` shows "NX compatible" and "Control Flow
-Guard". The Release `.sys` is 24,576 bytes and imports only from
+Guard". The Release `.sys` was 24,576 bytes then (42,496 bytes at fix
+round 1 of stage 2) and imports only from
 `ntoskrnl.exe`, `HAL.dll` and `WDFLDR.SYS` (ACX is bound through WDF's
 class-extension loader via `acxstub.lib`).
 

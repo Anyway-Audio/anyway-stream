@@ -17,6 +17,22 @@
 //           at once with STATUS_DEVICE_BUSY.
 //   DETACH  in: nothing              out: nothing; ends this handle's ATTACH.
 //
+// ATTACH succeeded when, and only when, all of these hold: DeviceIoControl
+// returned ERROR_IO_PENDING; the region's mark appears (the driver stores
+// it last, only after it has kept the request, so a refused ATTACH never
+// shows one; until then the region reads as "not a card"); and a QUERY
+// then names this attach (Instance equal to the region's instance,
+// OwnerPid equal to the caller's process). If the request completes first,
+// whatever its status, ATTACH was refused.
+//
+// The ATTACH request is the claim: send it from a thread that lives as
+// long as the attachment (Windows cancels a thread's pending I/O when the
+// thread exits, which ends the attachment) and do not duplicate the
+// handle into another process: an attachment made through a handle that
+// another process still holds open outlives its owner's exit until that
+// handle closes (memory-safe: the pages stay locked; QUERY then names a
+// dead owner).
+//
 // Every length must be exactly the size given (not merely enough), no
 // structure carries a pointer, and reserved fields and flags must be zero.
 // The Rust mirror is tools/paradiso-card-win/src/abi.rs; a Linux test there
@@ -54,7 +70,7 @@
 // PARADISO_CARD_INFO.Status bits.
 #define PARADISO_STATUS_STARTED 0x1 // the device is started: ATTACH can succeed
 
-#define PARADISO_CARD_INFO_BYTES 120
+#define PARADISO_CARD_INFO_BYTES 136
 #define PARADISO_ATTACH_IN_BYTES 8
 
 typedef struct _PARADISO_CARD_INFO {
@@ -75,10 +91,12 @@ typedef struct _PARADISO_CARD_INFO {
     ULONGLONG Instance;   // of the current attach (0: none)
     ULONGLONG LateTicks;  // stream ticks more than one period late, since start
     ULONGLONG Ticks;      // stream ticks run, since start
-    ULONGLONG MaxTickQpc; // longest stream tick (QPC ticks), since start
+    ULONGLONG MaxTickQpc; // longest stream tick on the copy thread (QPC ticks), since start
     ULONGLONG InputMissing; // of the current attach
     ULONGLONG Attaches;   // successful ATTACHes since start
     ULONGLONG CardFrame;  // the card's frame count at the time of the QUERY
+    ULONGLONG MaxDpcQpc;  // longest stream timer callback, a DPC (QPC ticks), since start
+    ULONGLONG SkippedFrames; // stream frames passed over uncopied (a tick capped), since start
 } PARADISO_CARD_INFO;
 
 typedef struct _PARADISO_ATTACH_IN {

@@ -25,15 +25,20 @@
 // MdlMappingNoExecute). That mapping, and the lock on the pages, last until
 // the request completes, so the region is used only while the request is
 // held. Teardown (DETACH, handle cleanup, cancel at process exit, device
-// stop) clears the attachment under the card lock, which every user of the
-// region holds, and only then completes the request.
+// stop) clears the attachment under the card lock and hands the request
+// to the copy thread (card.c), the region's only user outside that lock,
+// which completes it between two copies.
+//
+// ATTACH claims the card before it writes the region, and stores the
+// region's mark only once the request is kept: an ATTACH that is refused,
+// at any point, leaves a region an owner reads as "not a card".
 //
 // Cancel safety follows the WdfRequestUnmarkCancelable page: the cancel
-// callback always completes the request; any other path completes it only
-// if WdfRequestUnmarkCancelable, called under the card lock while the
-// request is still the attached one, did not return STATUS_CANCELLED. The
-// cancel callback takes the same lock before completing, so it cannot
-// complete the request between another path taking it and unmarking it.
+// callback always completes the request (through the copy thread); any
+// other path completes it only if WdfRequestUnmarkCancelable, called under
+// the card lock while the request is still the attached one, did not
+// return STATUS_CANCELLED. The cancel callback takes the same lock, so it
+// cannot act between another path taking the request and unmarking it.
 
 #include "paradiso.h"
 #include <ntstrsafe.h>
@@ -120,15 +125,34 @@ ParadisoControlCreate(_In_ WDFDRIVER Driver, _Out_ WDFDEVICE *Control)
     return STATUS_SUCCESS;
 }
 
+// Hands a detached request to the copy thread to complete with Status, or
+// completes it here when there is no copy thread (then no copy can be using
+// the region). Called with the card lock held; returns TRUE if the caller
+// must complete Request itself after releasing the lock.
+_Requires_lock_held_(ParadisoCard.Lock)
+static BOOLEAN
+ParadisoQueueCompletionLocked(_In_ WDFREQUEST Request, _In_ NTSTATUS Status)
+{
+    if (ParadisoCard.Worker == NULL) {
+        ParadisoCard.Draining = FALSE;
+        return TRUE;
+    }
+    // One slot: a new ATTACH is refused while Draining, so at most one
+    // detached request is ever waiting.
+    ParadisoCard.CompleteRequest = Request;
+    ParadisoCard.CompleteStatus = Status;
+    return FALSE;
+}
+
 // Ends the attachment, if there is one (and, with OnlyFile, if it was made
-// through that file object), completing its ATTACH request with Status.
-// Returns TRUE if it ended one. IRQL <= DISPATCH_LEVEL.
+// through that file object); its ATTACH request is completed with Status by
+// the copy thread. Returns TRUE if it ended one. IRQL <= DISPATCH_LEVEL.
 BOOLEAN
 ParadisoDetach(_In_ NTSTATUS Status, _In_opt_ WDFFILEOBJECT OnlyFile)
 {
     KIRQL irql;
     WDFREQUEST request = NULL;
-    NTSTATUS unmark = STATUS_SUCCESS;
+    BOOLEAN completeHere = FALSE;
 
     KeAcquireSpinLock(&ParadisoCard.Lock, &irql);
     if (ParadisoCard.AttachRequest != NULL &&
@@ -136,26 +160,34 @@ ParadisoDetach(_In_ NTSTATUS Status, _In_opt_ WDFFILEOBJECT OnlyFile)
         request = ParadisoCard.AttachRequest;
         ParadisoCard.AttachRequest = NULL;
         ParadisoCard.AttachFile = NULL;
-        ParadisoCard.Attached = FALSE; // no tick uses the region from here on
+        ParadisoCard.Attached = FALSE; // no tick takes the region from here on
         ParadisoCard.OwnerPid = 0;
         ParadisoCard.Instance = 0;
-        unmark = WdfRequestUnmarkCancelable(request);
+        ParadisoCard.Draining = TRUE;
+        // STATUS_CANCELLED: the cancel callback owns the request and will
+        // hand it to the copy thread itself.
+        if (WdfRequestUnmarkCancelable(request) != STATUS_CANCELLED) {
+            completeHere = ParadisoQueueCompletionLocked(request, Status);
+        }
     }
     KeReleaseSpinLock(&ParadisoCard.Lock, irql);
 
-    if (request != NULL && unmark != STATUS_CANCELLED) {
-        // Unlocks the region's pages and drops the system mapping.
+    if (completeHere) {
         WdfRequestComplete(request, Status);
+    } else if (request != NULL) {
+        ParadisoCardWake();
     }
     return request != NULL;
 }
 
 // The pending ATTACH was cancelled: the owner cancelled it, or its thread
-// or process ended (IRP cancellation). Always completes the request.
+// or process ended (IRP cancellation). Always completes the request,
+// through the copy thread.
 static VOID
 ParadisoEvtAttachCancel(_In_ WDFREQUEST Request)
 {
     KIRQL irql;
+    BOOLEAN completeHere;
 
     KeAcquireSpinLock(&ParadisoCard.Lock, &irql);
     if (ParadisoCard.AttachRequest == Request) {
@@ -165,13 +197,19 @@ ParadisoEvtAttachCancel(_In_ WDFREQUEST Request)
         ParadisoCard.OwnerPid = 0;
         ParadisoCard.Instance = 0;
     }
+    // Detached already (its unmark returned STATUS_CANCELLED) or just now:
+    // either way Draining is set until the copy thread completes it.
+    ParadisoCard.Draining = TRUE;
+    completeHere = ParadisoQueueCompletionLocked(Request, STATUS_CANCELLED);
     KeReleaseSpinLock(&ParadisoCard.Lock, irql);
 
-    WdfRequestComplete(Request, STATUS_CANCELLED);
+    if (completeHere) {
+        WdfRequestComplete(Request, STATUS_CANCELLED);
+    } else {
+        ParadisoCardWake();
+    }
 }
 
-// IRP_MJ_CLEANUP: the last handle of a file object was closed. If the
-// attachment was made through it, end it.
 static VOID
 ParadisoEvtControlFileCleanup(_In_ WDFFILEOBJECT FileObject)
 {
@@ -219,7 +257,9 @@ ParadisoQuery(_In_ WDFREQUEST Request, _In_ size_t OutputLength, _In_ size_t Inp
     info->LateTicks = ParadisoCard.LateTicks;
     info->Ticks = ParadisoCard.Ticks;
     info->MaxTickQpc = ParadisoCard.MaxTickQpc;
-    info->InputMissing = ParadisoCard.Attached ? pk_input_missing(&ParadisoCard.View) : 0;
+    info->InputMissing = ParadisoCard.Attached ? ParadisoCard.InputMissing : 0;
+    info->MaxDpcQpc = ParadisoCard.MaxDpcQpc;
+    info->SkippedFrames = ParadisoCard.SkippedFrames;
     info->Attaches = ParadisoCard.Attaches;
     if (ParadisoCard.Started) {
         now = KeQueryPerformanceCounter(NULL).QuadPart;
@@ -245,11 +285,19 @@ ParadisoAttach(_In_ WDFREQUEST Request, _In_ size_t OutputLength, _In_ size_t In
     PK_INIT init;
     PK_VIEW view;
     KIRQL irql;
-    ULONG pid;
+    ULONG pid = 0;
+    ULONG serial = 0;
     LONGLONG now;
 
+    RtlZeroMemory(&init, sizeof(init));
+    RtlZeroMemory(&view, sizeof(view));
     if (InputLength != sizeof(PARADISO_ATTACH_IN) || OutputLength != PK_REGION_BYTES) {
         return STATUS_INVALID_PARAMETER;
+    }
+    // The owner is a user-mode program (design §4 rule 1: requestor mode
+    // from WDF); a kernel-mode sender's buffer is not an owner's region.
+    if (WdfRequestGetRequestorMode(Request) != UserMode) {
+        return STATUS_ACCESS_DENIED;
     }
     status = WdfRequestRetrieveInputBuffer(Request, sizeof(PARADISO_ATTACH_IN), (PVOID *)&in,
                                            &length);
@@ -270,69 +318,76 @@ ParadisoAttach(_In_ WDFREQUEST Request, _In_ size_t OutputLength, _In_ size_t In
         return STATUS_INVALID_PARAMETER;
     }
 
-    // Quick refusals before the mapping; checked again under the lock.
+    // 1. The claim, under the lock: from here on every other ATTACH is
+    // refused (Claiming), and the configuration is the one this start read.
     KeAcquireSpinLock(&ParadisoCard.Lock, &irql);
-    status = !ParadisoCard.Started             ? STATUS_DEVICE_NOT_READY
-             : ParadisoCard.AttachRequest != NULL ? STATUS_DEVICE_BUSY
-                                                  : STATUS_SUCCESS;
+    if (!ParadisoCard.Started) {
+        status = STATUS_DEVICE_NOT_READY;
+    } else if (ParadisoCard.AttachRequest != NULL || ParadisoCard.Claiming ||
+               ParadisoCard.Draining) {
+        status = STATUS_DEVICE_BUSY;
+    } else {
+        status = STATUS_SUCCESS;
+        ParadisoCard.Claiming = TRUE;
+        serial = ParadisoCard.StartSerial;
+        init.Inputs = ParadisoCard.Inputs;
+        init.Outputs = ParadisoCard.Outputs;
+        init.InputLead = ParadisoCard.InputLead;
+        init.OutputLag = ParadisoCard.OutputLag;
+        init.TicksPerSecond = (ULONGLONG)ParadisoCard.QpcFrequency;
+    }
     KeReleaseSpinLock(&ParadisoCard.Lock, irql);
     if (!NT_SUCCESS(status)) {
         return status;
     }
 
+    // 2. The header, at PASSIVE_LEVEL, without the mark.
     // Never executable (Learn: drivers "should always specify no-execute").
     base = (PUCHAR)MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute);
     if (base == NULL) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    pid = (ULONG)IoGetRequestorProcessId(WdfRequestWdmGetIrp(Request));
-    now = KeQueryPerformanceCounter(NULL).QuadPart;
-
-    RtlZeroMemory(&init, sizeof(init));
-    init.Inputs = ParadisoCard.Inputs;
-    init.Outputs = ParadisoCard.Outputs;
-    init.Instance = (ULONGLONG)now; // distinct for every attach
-    init.HostClock = PK_HOST_CLOCK_QPC;
-    init.InputLead = ParadisoCard.InputLead;
-    init.TicksPerSecond = (ULONGLONG)ParadisoCard.QpcFrequency;
-    init.OutputLag = ParadisoCard.OutputLag;
-    init.Flags = PK_FLAG_KERNEL_CLAIM;
-    init.Owner = pid;
-    // Only stores into the region (layout crate, Region::init_with).
-    if (pk_attach_init(&view, base, PK_REGION_BYTES, &init) != 0) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    KeAcquireSpinLock(&ParadisoCard.Lock, &irql);
-    if (!ParadisoCard.Started) {
-        status = STATUS_DEVICE_NOT_READY;
-    } else if (ParadisoCard.AttachRequest != NULL) {
-        status = STATUS_DEVICE_BUSY;
+        status = STATUS_INSUFFICIENT_RESOURCES;
     } else {
-        ParadisoCard.AttachRequest = Request;
-        ParadisoCard.AttachFile = WdfRequestGetFileObject(Request);
-        ParadisoCard.View = view;
-        ParadisoCard.OwnerPid = pid;
-        ParadisoCard.Instance = init.Instance;
-        ParadisoCard.Attached = TRUE;
-        // Under the lock: a cancel callback cannot run before the request
-        // is recorded as the attachment. If it was already cancelled, the
-        // Ex form returns STATUS_CANCELLED without calling the callback.
-        status = WdfRequestMarkCancelableEx(Request, ParadisoEvtAttachCancel);
+        pid = (ULONG)IoGetRequestorProcessId(WdfRequestWdmGetIrp(Request));
+        now = KeQueryPerformanceCounter(NULL).QuadPart;
+        init.Instance = (ULONGLONG)now; // distinct for every attach
+        init.HostClock = PK_HOST_CLOCK_QPC;
+        init.Flags = PK_FLAG_KERNEL_CLAIM;
+        init.Owner = pid;
+        // Only stores into the region (layout crate, Region::init_unpublished).
+        if (pk_attach_init(&view, base, PK_REGION_BYTES, &init) != 0) {
+            status = STATUS_INVALID_PARAMETER;
+        }
+    }
+
+    // 3. Keep the request, then publish: the mark is stored only once
+    // nothing can refuse this ATTACH any more.
+    KeAcquireSpinLock(&ParadisoCard.Lock, &irql);
+    if (NT_SUCCESS(status)) {
+        if (!ParadisoCard.Started || ParadisoCard.StartSerial != serial) {
+            status = STATUS_DEVICE_NOT_READY; // stopped, or restarted with a new configuration
+        } else {
+            // Under the lock: a cancel callback cannot run before the request
+            // is recorded as the attachment. If it was already cancelled, the
+            // Ex form returns STATUS_CANCELLED without calling the callback.
+            status = WdfRequestMarkCancelableEx(Request, ParadisoEvtAttachCancel);
+        }
         if (NT_SUCCESS(status)) {
+            ParadisoCard.AttachRequest = Request;
+            ParadisoCard.AttachFile = WdfRequestGetFileObject(Request);
+            ParadisoCard.View = view;
+            ParadisoCard.CopyView = view; // no copy uses it: not attached, not draining
+            ParadisoCard.OwnerPid = pid;
+            ParadisoCard.Instance = init.Instance;
+            ParadisoCard.InputMissing = 0;
+            pk_attach_publish(&ParadisoCard.View);
+            ParadisoCard.Attached = TRUE;
             ParadisoCard.Attaches++;
             // The owner sees the card's time at once.
             ParadisoCardAdvanceLocked(KeQueryPerformanceCounter(NULL).QuadPart);
             status = STATUS_PENDING;
-        } else {
-            ParadisoCard.AttachRequest = NULL;
-            ParadisoCard.AttachFile = NULL;
-            ParadisoCard.Attached = FALSE;
-            ParadisoCard.OwnerPid = 0;
-            ParadisoCard.Instance = 0;
         }
     }
+    ParadisoCard.Claiming = FALSE;
     KeReleaseSpinLock(&ParadisoCard.Lock, irql);
     return status;
 }

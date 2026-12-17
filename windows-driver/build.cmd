@@ -35,9 +35,11 @@ if errorlevel 1 (
     exit /b 1
 )
 rem Always the release profile: panic=abort, LTO, and no panic path left
-rem (core\check-panic-free.sh). No control-flow-guard flag: with it the
-rem staticlib pulls in __CxxFrameHandler3, which a driver cannot link.
-rem The C side calls the core directly, never through a function pointer.
+rem (core\check-panic-free.sh). No control-flow-guard flag: the core needs
+rem no CFG metadata, since it makes no indirect call or jump and is never
+rem called indirectly (the C side calls it directly); check-panic-free.sh
+rem checks that in CI. With the flag the staticlib pulled in
+rem __CxxFrameHandler3, which a driver cannot link.
 rem Build scripts of dependencies (libm's) are user-mode programs: they
 rem need the SDK's user-mode libraries, which the EWDK environment does not
 rem put on LIB. Only for this step.

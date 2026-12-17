@@ -62,6 +62,24 @@
 // packet size the stack asks for (see ParadisoEvtStreamAllocateRtPackets).
 #define PARADISO_TIMER_BUFFER_FACTOR 2u
 
+// The most stream frames one tick copies. After a late tick the copy
+// thread copies only the newest PARADISO_MAX_TICK_FRAMES of what is due
+// and passes over the rest (render: not read; capture: zeros), counting
+// them in SkippedFrames, so the work of one tick stays bounded (review
+// I-1). 20 ms: more than the late ticks gate 2 saw on a loaded VM.
+#define PARADISO_MAX_TICK_FRAMES 960u
+
+// The largest packet the driver allocates: 200 ms. The shared-mode engine
+// asked for 2,560 frames (53 ms) in gate 2; exclusive-mode clients ask for
+// their buffer. Bounds the stream buffer and so the work after a late tick.
+#define PARADISO_MAX_PACKET_MS 200u
+
+// The copy thread's priority: real-time range (LOW_REALTIME_PRIORITY is
+// 16). The stream timers (DPCs) only wake it; it runs every tick's copy at
+// PASSIVE_LEVEL with no spin lock held (design note §6, Gate 2, "DPC
+// time": "move the copy to a real-time system thread").
+#define PARADISO_WORKER_PRIORITY (LOW_REALTIME_PRIORITY + 10)
+
 // The idle timer, which keeps the card clock stepped and its time
 // published while no stream runs: about a quarter of the clock's 16,384-
 // frame period (design note §2).
@@ -114,22 +132,50 @@ typedef struct _PARADISO_CARD {
     PK_CLOCK Clock;          // [lock] the card clock (Rust CardClock)
     PK_CARD_TIME Time;       // [lock] its latest zero timestamp
 
+    ULONG StartSerial;       // [lock] counts starts: an ATTACH spanning a restart is refused
+
     // The attachment ([lock]). Attached is TRUE exactly while
-    // AttachRequest is set; the region is used only under Lock while
-    // Attached, and a detach clears it under Lock before completing the
-    // request (which unlocks the pages).
+    // AttachRequest is set. Claiming is TRUE while an ATTACH that has
+    // claimed the card writes the header (other ATTACHes are refused).
+    // View is used under Lock (publishing the card time); CopyView, a copy
+    // made at attach, only by the copy thread, outside Lock. A detach
+    // clears Attached under Lock and hands the request to the copy thread
+    // (CompleteRequest), which completes it, unlocking the pages, only
+    // between two copies; Draining stays TRUE until then and refuses new
+    // ATTACHes, so CopyView is never rewritten while a copy uses it.
     BOOLEAN Attached;
+    BOOLEAN Claiming;
+    BOOLEAN Draining;
     PK_VIEW View;
+    PK_VIEW CopyView;        // [thread] written by ATTACH only while no attach and no drain
     WDFREQUEST AttachRequest;
     WDFFILEOBJECT AttachFile;
     ULONG OwnerPid;
     ULONGLONG Instance;
+    WDFREQUEST CompleteRequest; // [lock] detached, for the copy thread to complete
+    NTSTATUS CompleteStatus;    // [lock]
+
+    // The copy thread (PASSIVE_LEVEL, PARADISO_WORKER_PRIORITY), running
+    // between ParadisoCardStart and ParadisoCardStop. WorkEvent wakes it
+    // (stream timers, detaches, stop).
+    KEVENT WorkEvent;
+    PKTHREAD Worker;         // [passive] referenced object, NULL when none
+    BOOLEAN WorkerStop;      // [lock]
+    // The running streams it ticks, [0] render and [1] capture ([lock]).
+    // A stream is registered by Run and unregistered (waiting for its
+    // TickRundown) before its timer is stopped for good or its packets
+    // are freed.
+    struct _PARADISO_STREAM_CONTEXT *Streams[2];
+    ACXSTREAM StreamHandles[2];
 
     ULONG RenderState;       // [lock] PARADISO_STREAM_*
     ULONG CaptureState;      // [lock]
     ULONGLONG LateTicks;     // [lock] since start
     ULONGLONG Ticks;         // [lock] since start
-    ULONGLONG MaxTickQpc;    // [lock] since start
+    ULONGLONG MaxTickQpc;    // [lock] since start: the copy thread's longest stream tick
+    ULONGLONG MaxDpcQpc;     // [lock] since start: the longest stream timer DPC
+    ULONGLONG SkippedFrames; // [lock] since start
+    ULONGLONG InputMissing;  // [lock] of the current attach
     ULONGLONG Attaches;      // [lock] since start
 } PARADISO_CARD;
 
@@ -186,6 +232,11 @@ typedef struct _PARADISO_STREAM_CONTEXT {
     LONGLONG LastPacketStartQpc; // [lock] QPC at the start of the last completed packet
     LONGLONG LastTickQpc;      // [lock] QPC of the previous tick of this run (0: none)
     BOOLEAN EndOfStream;       // [lock] render: the client marked the last packet
+
+    // Held by the copy thread while it ticks this stream (taken under the
+    // card lock while the stream is registered), waited for when the
+    // stream is unregistered: no copy uses Buffer once that wait returns.
+    EX_RUNDOWN_REF TickRundown;
 } PARADISO_STREAM_CONTEXT, *PPARADISO_STREAM_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PARADISO_STREAM_CONTEXT, ParadisoGetStreamContext)
@@ -218,6 +269,10 @@ _Requires_lock_held_(ParadisoCard.Lock)
 LONGLONG ParadisoCardQpcAtLocked(_In_ LONGLONG Frame);
 LONGLONG ParadisoCardFrameNow(_Out_opt_ PLONGLONG Qpc);
 VOID ParadisoCardSetStreamState(_In_ BOOLEAN IsCapture, _In_ ULONG State);
+VOID ParadisoCardRegisterStream(_In_ struct _PARADISO_STREAM_CONTEXT *Context,
+                                _In_ ACXSTREAM Stream);
+VOID ParadisoCardUnregisterStream(_In_ struct _PARADISO_STREAM_CONTEXT *Context);
+VOID ParadisoCardWake(VOID);
 
 // control.c
 NTSTATUS ParadisoControlCreate(_In_ WDFDRIVER Driver, _Out_ WDFDEVICE *Control);
@@ -229,5 +284,6 @@ VOID ParadisoRemoveCircuits(_In_ WDFDEVICE Device);
 
 // stream.c
 EVT_ACX_CIRCUIT_CREATE_STREAM ParadisoEvtCircuitCreateStream;
+VOID ParadisoStreamTick(_In_ struct _PARADISO_STREAM_CONTEXT *Context, _In_ ACXSTREAM Stream);
 
 #endif // PARADISO_H
