@@ -14,7 +14,12 @@
 //           (cancelled, handle closed, process exit), STATUS_SUCCESS
 //           (DETACH) or STATUS_DEVICE_REMOVED (the device stopped or is
 //           restarting: attach again). Another pending ATTACH fails it
-//           at once with STATUS_DEVICE_BUSY.
+//           at once with STATUS_DEVICE_BUSY. BUSY is also returned for a
+//           short time after an attachment ends, until the driver has
+//           completed that ATTACH request: an owner that detached (or a
+//           new owner after the old one died) should wait for its own
+//           ATTACH to complete, or retry, before taking BUSY to mean that
+//           another owner holds the card.
 //   DETACH  in: nothing              out: nothing; ends this handle's ATTACH.
 //
 // ATTACH succeeded when, and only when, all of these hold: DeviceIoControl

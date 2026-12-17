@@ -80,9 +80,12 @@ linked into the driver).
   after a very late tick are passed over (render: not read; capture:
   zeroed) and counted in QUERY's `SkippedFrames`. A packet is at most
   200 ms (`PARADISO_MAX_PACKET_MS`); larger requests are refused. So the
-  work of one tick is bounded, and none of it runs at DISPATCH_LEVEL
-  except the event signal (review I-1; Learn, "Guidelines for Writing DPC
-  Routines").
+  work of one tick is bounded and the copy itself runs at PASSIVE_LEVEL
+  (review I-1; Learn, "Guidelines for Writing DPC Routines"). What still
+  runs at DISPATCH_LEVEL: the timer DPC (the event signal, then its own
+  counters under the card spin lock, a wait its measured time leaves out),
+  and the tick's two short sections under the stream and card spin locks
+  (clock step, owner target, publish, packet bookkeeping).
 - **FIFO.** Each stream reports a 960-frame FIFO (`EvtAcxStreamGetHwLatency`)
   and a timer-driven stream gets a cyclic buffer twice the size asked: the
   audio engine then keeps that much written ahead of the position, which is
@@ -521,8 +524,8 @@ the repository.
 - [x] Channel change: `loop` running, change `Inputs`/`Outputs`, `pnputil
       /restart-device`: the owner logs the attachment ended (device
       removed) and attaches again with the new counts.
-- [x] Linux: the CI job "Card layout and the Windows card's core" (run
-      locally; the job itself runs once the branch is pushed).
+- [ ] Linux: the CI job "Card layout and the Windows card's core".
+      Passes locally; pending until the job itself is green.
 
 ## Stage 1 gate checklist
 

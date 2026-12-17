@@ -4,8 +4,8 @@
   License, v. 2.0. If a copy of the MPL was not distributed with this
   file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-  Paradiso Windows sound card, STAGE 2: builds with the EWDK and passes
-  gate 2 in a test VM (README.md); not yet released.
+  Paradiso Windows sound card, STAGE 2: builds with the EWDK; gate 2 in
+  progress, the DPC item open (README.md); not yet released.
 
   The KMDF/ACX driver project, built with the EWDK's msbuild (build.cmd).
   x64 only. Signing is off here: README.md has the test-signing steps.
