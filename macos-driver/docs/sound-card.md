@@ -392,6 +392,24 @@ the network's PTP clock. Flags or a TOML file say which stream goes where;
     target/release/paradiso --interface <wired address> card --file macos-driver/docs/atmos-resolve.toml
     target/release/paradiso --interface <wired address> --grandmaster --domain 100 --priority1 1 card ...   # this Mac as the clock
 
+**A stream at another rate.** The card runs at 48 kHz only, and the
+command converts no rate. A received stream at another rate (44.1 kHz,
+say) is silent, and says both rates: `"Stage" is silent on inputs 1-2:
+the stream runs at 44100 Hz; the card at 48000 Hz.` That is
+`--rate-mismatch keep`, the default. Under `--rate-mismatch match` (or
+`rate_mismatch = "match"` in the mapping file) the bridge would move the
+card to the first such stream's rate, if nothing were sending; this
+card's plug-in refuses every rate but 48000 Hz (`CardHost::set_rate`'s
+default refusal), so the stream stays silent and says why: `"Stage":
+silent: the stream runs at 44100 Hz; the card at 48000 Hz, and could not
+be matched: the card runs at 48000 Hz only.` With a send running it says
+instead that the card is sending, naming the sends, since match never
+moves a card that is sending. The bridge's re-rate (the card's
+real-time thread stopped, the rate asked of the card, the thread started
+again at the new rate) is tested on the fake card only; on this card it
+never runs. `--force-shared-rate` is refused: there is no shared graph on
+this card.
+
 Global options (`--interface`, `--domain`, `--grandmaster`,
 `--priority1`) go before the word `card` or after it. Once a second it
 prints one status line: the clock, resyncs, the card's input frames missing

@@ -408,6 +408,8 @@ pub enum Told {
         name: String,
         /// The stream's rate, in Hz.
         rate: u32,
+        /// The card's rate, kept, in Hz.
+        card: u32,
         /// Why the card was not moved.
         why: MatchRefusal,
     },
@@ -1471,20 +1473,21 @@ impl<N: Network> Main<N> {
         let refused = match &silence {
             Silence::Rate {
                 rate,
+                card,
                 refused: Some(why),
-                ..
-            } => Some((*rate, why.clone())),
+            } => Some((*rate, *card, why.clone())),
             _ => None,
         };
         let told = receive.silent(silence, Some(stream));
         let newly = told.is_some();
         self.to_tell.extend(told);
-        if let (true, Some((rate, why)), Some(feed)) = (newly, refused, receive.id) {
+        if let (true, Some((rate, card, why)), Some(feed)) = (newly, refused, receive.id) {
             self.match_refusals += 1;
             self.to_tell.push(Told::MatchRefused {
                 feed,
                 name: receive.name.clone(),
                 rate,
+                card,
                 why,
             });
         }

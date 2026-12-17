@@ -49,6 +49,7 @@ use paradiso::redescribe::DescriptionSource;
 use paradiso::send_session::{self, PacketSource, SecondaryLeg, SendConfig, SendSession, Tone};
 use paradiso::sleep::through_sleep_ns;
 use paradiso_audio as audio;
+use paradiso_card_bridge::RateMismatch;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -88,6 +89,30 @@ impl ProfileArg {
         match self {
             ProfileArg::Aes67 => PtpProfile::Aes67Media,
             ProfileArg::St2059_2 => PtpProfile::St2059_2,
+        }
+    }
+}
+
+/// What `--rate-mismatch` takes: what the card does about a stream at
+/// another rate than its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum RateMismatchArg {
+    /// keep: the card keeps its rate. On the bridge a stream at another
+    /// rate is silent, with both rates. On the PipeWire cards PipeWire
+    /// converts as today
+    Keep,
+    /// match: the first stream the card's clock can carry chooses the
+    /// card's rate, once a run, if the card is not sending and offers that
+    /// rate; a stream it cannot match is silent and says why. The Mac's
+    /// card runs at 48000 Hz only
+    Match,
+}
+
+impl From<RateMismatchArg> for RateMismatch {
+    fn from(arg: RateMismatchArg) -> RateMismatch {
+        match arg {
+            RateMismatchArg::Keep => RateMismatch::Keep,
+            RateMismatchArg::Match => RateMismatch::Match,
         }
     }
 }
@@ -378,6 +403,13 @@ enum Command {
         /// to full scale)
         #[arg(long)]
         card_headroom: bool,
+        /// What the card does about a stream at another rate than its own
+        /// [default: keep; or the mapping file's rate_mismatch]
+        #[arg(long, value_enum)]
+        rate_mismatch: Option<RateMismatchArg>,
+        /// For the PipeWire cards only: refused here
+        #[arg(long)]
+        force_shared_rate: bool,
     },
 }
 
@@ -455,6 +487,9 @@ fn run(cli: Cli) -> Result<()> {
         );
     }
     if let Some(refusal) = card_minor_version_refused(&cli) {
+        return Err(refusal.into());
+    }
+    if let Some(refusal) = card_force_shared_rate_refused(&cli) {
         return Err(refusal.into());
     }
     NO_SERVE.store(cli.no_serve, Ordering::Relaxed);
@@ -597,6 +632,8 @@ fn run(cli: Cli) -> Result<()> {
             link_offset_ms,
             seconds,
             card_headroom,
+            rate_mismatch,
+            ..
         } => mac_card::run(
             interface,
             options,
@@ -613,6 +650,7 @@ fn run(cli: Cli) -> Result<()> {
                 link_offset_ms,
                 seconds,
                 card_headroom,
+                rate_mismatch: rate_mismatch.map(RateMismatch::from),
             },
         ),
         #[cfg(not(target_os = "macos"))]
@@ -711,6 +749,19 @@ fn card_minor_version_refused(cli: &Cli) -> Option<&'static str> {
          take it: its PTP is started by its own session, which writes \
          IEEE 1588-2008 (minor version 0)",
     )
+}
+
+/// Why `card` refuses `--force-shared-rate`: the Mac's card has no graph
+/// shared with other programs (resampler-design §6.1).
+fn card_force_shared_rate_refused(cli: &Cli) -> Option<&'static str> {
+    matches!(
+        cli.command,
+        Command::Card {
+            force_shared_rate: true,
+            ..
+        }
+    )
+    .then_some("--force-shared-rate: there is no shared graph on this card")
 }
 
 /// Why the PTP flags cannot be taken together under `profile`, with
@@ -3725,6 +3776,54 @@ mod tests {
         let options = PtpOptions::follow(0);
         assert_eq!(ptp_config(options, false, 1).ptp_minor_version, 1);
         assert_eq!(ptp_config(options, true, 0).ptp_minor_version, 0);
+    }
+
+    #[test]
+    fn card_takes_a_rate_mismatch_and_refuses_to_force_a_shared_graph() {
+        let card = |args: &[&str]| {
+            let cli = Cli::try_parse_from([&["paradiso", "card"], args].concat())?;
+            match cli.command {
+                Command::Card {
+                    rate_mismatch,
+                    force_shared_rate,
+                    ..
+                } => {
+                    Ok::<_, clap::Error>((rate_mismatch.map(RateMismatch::from), force_shared_rate))
+                }
+                _ => unreachable!(),
+            }
+        };
+        assert_eq!(card(&[]).unwrap(), (None, false));
+        assert_eq!(
+            card(&["--rate-mismatch", "match"]).unwrap(),
+            (Some(RateMismatch::Match), false)
+        );
+        assert_eq!(
+            card(&["--rate-mismatch", "keep"]).unwrap(),
+            (Some(RateMismatch::Keep), false)
+        );
+        assert!(card(&["--rate-mismatch", "resample"]).is_err());
+        let cli = Cli::try_parse_from(["paradiso", "card", "--force-shared-rate"]).unwrap();
+        assert_eq!(
+            card_force_shared_rate_refused(&cli),
+            Some("--force-shared-rate: there is no shared graph on this card")
+        );
+        let cli = Cli::try_parse_from(["paradiso", "card"]).unwrap();
+        assert_eq!(card_force_shared_rate_refused(&cli), None);
+        // The help gives the PM's words for keep.
+        let help = <Cli as clap::CommandFactory>::command()
+            .find_subcommand_mut("card")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains(
+                "keep: the card keeps its rate. On the bridge a stream at another rate is \
+                 silent, with both rates. On the PipeWire cards PipeWire converts as today"
+            ),
+            "{help}"
+        );
     }
 
     #[test]

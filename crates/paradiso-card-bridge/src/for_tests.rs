@@ -72,6 +72,7 @@ impl Told {
         feed: FeedId,
         name: impl Into<String>,
         rate: u32,
+        card: u32,
         why: MatchRefusal,
     ) -> Told {
         let name = name.into();
@@ -79,6 +80,7 @@ impl Told {
             feed,
             name,
             rate,
+            card,
             why,
         }
     }

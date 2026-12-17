@@ -134,6 +134,16 @@ test-support constructor `Silence::rate` takes it.
   rate after start, and can refuse rates (`FakeCardHandle::refuse_rates`,
   `rates_asked`); the network in memory can have a PTP service and
   streams (`FakeNet::serve_ptp`, `FakeNet::with_streams`).
+- `paradiso card`: `--rate-mismatch <keep|match>` (default `keep`), and
+  `rate_mismatch = "keep" | "match"` in the mapping file, for the whole
+  card (the flag replaces the file's). Under `match` a stream that cannot
+  be matched says why, once: `"Stage": silent: the stream runs at 44100
+  Hz; the card at 48000 Hz, and could not be matched: the card runs at
+  48000 Hz only.` (the Mac's card), or that the card is sending, naming
+  the sends; a card moved says `The card moved from 48000 Hz to 96000 Hz
+  to match "Stage".` `--force-shared-rate` is refused on `card`: there is
+  no shared graph on this card. `Told::MatchRefused` carries the card's
+  rate (`card`).
 - `paradiso`: `CaptureSource::for_stream` reads a card into a stream at
   any rate and packet a stream is sent in (`new` stays 48 kHz, 1 ms).
 - `paradiso-audio`: `Input::open_at_rate`, and `choose_input_config` with

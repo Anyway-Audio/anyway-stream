@@ -9,14 +9,29 @@
 use std::fmt;
 
 use paradiso_card_bridge::{
-    BridgeState, CardClock, ClockPolicy, ClockState, FeedId, FeedState, SendId, SettleWhy, Silence,
-    Stopped, Told,
+    BridgeState, CardClock, ClockPolicy, ClockState, FeedId, FeedState, MatchRefusal, SendId,
+    SettleWhy, Silence, Stopped, Told,
 };
 
 use crate::mapping::Range;
 use paradiso::output_guard::{guard_words, GuardCounts};
 use paradiso::proto::sdp::StreamInfo;
 use paradiso::proto::text::shown;
+
+/// What is printed for a thing the main thread tells, if anything: a
+/// silence for a refused match is not (the [`Told::MatchRefused`] told
+/// just after it says it, once).
+pub fn told_line(told: &Told) -> Option<String> {
+    match told {
+        Told::Silent {
+            silence: Silence::Rate {
+                refused: Some(_), ..
+            },
+            ..
+        } => None,
+        told => Some(told_words(told)),
+    }
+}
 
 /// What is printed for each thing the main thread tells, as it tells it.
 pub fn told_words(told: &Told) -> String {
@@ -95,6 +110,24 @@ pub fn told_words(told: &Told) -> String {
             format!("The card follows the clock of \"{}\".", shown(name))
         }
         Told::CardTrouble(words) => format!("The card reports trouble: {words}."),
+        Told::Matched {
+            name, rate, was, ..
+        } => format!(
+            "The card moved from {was} Hz to {rate} Hz to match \"{}\".",
+            shown(name)
+        ),
+        Told::MatchRefused {
+            name,
+            rate,
+            card,
+            why,
+            ..
+        } => format!(
+            "\"{}\": silent: the stream runs at {rate} Hz; the card at {card} Hz, and could \
+             not be matched: {}.",
+            shown(name),
+            refusal_words(why, *rate, *card)
+        ),
         other => format!("The bridge told: {other:?}."),
     }
 }
@@ -132,9 +165,21 @@ pub fn silence_words(silence: &Silence) -> String {
             "the stream has {stream} channel{}, its range {range}; it is not squeezed in or cut",
             if *stream == 1 { "" } else { "s" }
         ),
-        Silence::Rate { rate, card, .. } => {
-            format!("the stream runs at {rate} Hz; the card at {card} Hz")
-        }
+        Silence::Rate {
+            rate,
+            card,
+            refused: None,
+            ..
+        } => format!("the stream runs at {rate} Hz; the card at {card} Hz"),
+        Silence::Rate {
+            rate,
+            card,
+            refused: Some(why),
+            ..
+        } => format!(
+            "the stream runs at {rate} Hz; the card at {card} Hz, and could not be matched: {}",
+            refusal_words(why, *rate, *card)
+        ),
         Silence::OtherDomain { stream, ours, .. } => format!(
             "the stream names PTP domain {stream}; the card follows domain {ours}"
         ),
@@ -147,6 +192,41 @@ pub fn silence_words(silence: &Silence) -> String {
         Silence::ClockSettling => "its clock is settling; the card will follow it".to_string(),
         Silence::Stopped => "its packets stopped; it is joined again when it returns".to_string(),
         Silence::Failed(error) => format!("could not join it: {error}; tried again until it joins"),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Why a stream at `rate` Hz could not be matched by the card at `card`
+/// Hz, in words for the terminal.
+pub fn refusal_words(why: &MatchRefusal, rate: u32, card: u32) -> String {
+    let quoted = |names: &[String]| {
+        names
+            .iter()
+            .map(|name| format!("\"{}\"", shown(name)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match why {
+        MatchRefusal::NotOffered => format!("the card runs at {card} Hz only"),
+        MatchRefusal::Fixed { by: Some(by), .. } => format!(
+            "the card's rate was already chosen, to match \"{}\"",
+            shown(by)
+        ),
+        MatchRefusal::Fixed { by: None, .. } => "the card's rate was already chosen".into(),
+        MatchRefusal::Sends { names, .. } => format!(
+            "the card is sending ({}), and match does not move a card that is sending",
+            quoted(names)
+        ),
+        MatchRefusal::SharedGraph { running, .. } => format!(
+            "other programs are using PipeWire ({}); --force-shared-rate moves it anyway",
+            running
+                .iter()
+                .map(|name| shown(name).to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        MatchRefusal::ForcedByUser { rate, .. } => format!("PipeWire's settings force {rate} Hz"),
+        MatchRefusal::NotTaken { .. } => format!("PipeWire did not move to {rate} Hz within 2 s"),
         other => format!("{other:?}"),
     }
 }
@@ -701,6 +781,7 @@ mod tests {
         assert!(chosen_feed("Stage", ambiguous, &mut told).1.is_some());
     }
     use paradiso::receive_session::Why;
+    use paradiso_card_bridge::Span;
 
     fn range(first: u32, last: u32) -> Range {
         Range { first, last }
@@ -1370,6 +1451,146 @@ mod tests {
         let text = late_lock_too_noisy(15.3e6, CardClock::Mac);
         assert!(text.contains("PTP jitter 15.3 ms"), "{text}");
         assert!(text.contains("this Mac's clock"), "{text}");
+    }
+
+    /// T9: what a stream at another rate says under keep.
+    #[test]
+    fn under_keep_a_stream_at_another_rate_says_both_rates() {
+        let told = Told::silent(
+            FeedId::for_tests(0),
+            "Stage",
+            None,
+            Span { first: 1, size: 2 },
+            Silence::rate(44_100, 48_000),
+        );
+        assert_eq!(
+            told_words(&told),
+            "\"Stage\" is silent on inputs 1-2: the stream runs at 44100 Hz; the card at 48000 Hz."
+        );
+        assert_eq!(told_line(&told), Some(told_words(&told)));
+    }
+
+    /// T9: the card moved under match.
+    #[test]
+    fn under_match_a_moved_card_says_from_what_rate_to_what() {
+        assert_eq!(
+            told_words(&Told::matched(
+                FeedId::for_tests(0),
+                "Stage",
+                96_000,
+                48_000
+            )),
+            "The card moved from 48000 Hz to 96000 Hz to match \"Stage\"."
+        );
+    }
+
+    /// What a feed refused a match for `why` says (the stream at 44100 Hz,
+    /// the card at 48000 Hz).
+    fn refused(why: MatchRefusal) -> String {
+        told_words(&Told::match_refused(
+            FeedId::for_tests(0),
+            "Stage",
+            44_100,
+            48_000,
+            why,
+        ))
+    }
+
+    const REFUSED: &str = "\"Stage\": silent: the stream runs at 44100 Hz; the card at 48000 Hz, \
+                           and could not be matched: ";
+
+    /// T9 and the Mac hand check: the card runs at its one rate.
+    #[test]
+    fn a_match_refused_by_the_card_says_its_only_rate() {
+        assert_eq!(
+            refused(MatchRefusal::NotOffered),
+            format!("{REFUSED}the card runs at 48000 Hz only.")
+        );
+    }
+
+    #[test]
+    fn a_match_refused_once_the_rate_is_chosen_names_who_chose_it() {
+        assert_eq!(
+            refused(MatchRefusal::fixed(48_000, Some("Other".into()))),
+            format!("{REFUSED}the card's rate was already chosen, to match \"Other\".")
+        );
+        assert_eq!(
+            refused(MatchRefusal::fixed(48_000, None)),
+            format!("{REFUSED}the card's rate was already chosen.")
+        );
+    }
+
+    #[test]
+    fn a_match_refused_for_the_sends_names_them() {
+        assert_eq!(
+            refused(MatchRefusal::sends(vec!["Desk".into(), "Mon".into()])),
+            format!(
+                "{REFUSED}the card is sending (\"Desk\", \"Mon\"), and match does not move a \
+                 card that is sending."
+            )
+        );
+    }
+
+    #[test]
+    fn a_match_refused_for_the_shared_graph_names_the_programs() {
+        assert_eq!(
+            refused(MatchRefusal::shared_graph(vec![
+                "Firefox".into(),
+                "mpv".into()
+            ])),
+            format!(
+                "{REFUSED}other programs are using PipeWire (Firefox, mpv); \
+                 --force-shared-rate moves it anyway."
+            )
+        );
+    }
+
+    #[test]
+    fn a_match_refused_by_the_users_settings_says_the_rate_they_force() {
+        assert_eq!(
+            refused(MatchRefusal::forced_by_user(48_000)),
+            format!("{REFUSED}PipeWire's settings force 48000 Hz.")
+        );
+    }
+
+    #[test]
+    fn a_match_not_taken_says_the_rate_asked_and_the_wait() {
+        assert_eq!(
+            refused(MatchRefusal::not_taken(48_000)),
+            format!("{REFUSED}PipeWire did not move to 44100 Hz within 2 s.")
+        );
+    }
+
+    /// The refusal is said once, by `Told::MatchRefused`: the silence told
+    /// just before it, which carries the same refusal, is not printed.
+    #[test]
+    fn a_refused_match_is_printed_once() {
+        let silent = Told::silent(
+            FeedId::for_tests(0),
+            "Stage",
+            None,
+            Span { first: 1, size: 2 },
+            Silence::rate_refused(44_100, 48_000, MatchRefusal::NotOffered),
+        );
+        assert_eq!(told_line(&silent), None);
+        let refused = Told::match_refused(
+            FeedId::for_tests(0),
+            "Stage",
+            44_100,
+            48_000,
+            MatchRefusal::NotOffered,
+        );
+        assert_eq!(told_line(&refused), Some(told_words(&refused)));
+        // Its silence, asked for alone (the status of a feed), says why.
+        assert_eq!(
+            silence_words(&Silence::rate_refused(
+                44_100,
+                48_000,
+                MatchRefusal::NotOffered
+            )),
+            "the stream runs at 44100 Hz; the card at 48000 Hz, and could not be matched: \
+             the card runs at 48000 Hz only"
+        );
     }
 
     #[test]

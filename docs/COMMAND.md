@@ -203,6 +203,8 @@ On other systems it stops with an error.
 | `--link-offset-ms <MS>` | 10, or 250 when timed from the stream's packets | Delay from a received sample's timestamp to the card's input. At least 5: less is raised to 5, and said so. |
 | `--seconds <N>` | until Ctrl-C | Stop after this long. |
 | `--card-headroom` | off | Let samples beyond full scale through to the card's inputs unclamped. By default they are clamped to full scale, samples that are not numbers are made silence, and the status line says `N samples clamped, M non-finite` when either happened. |
+| `--rate-mismatch <keep\|match>` | `keep`, or the mapping file's `rate_mismatch` | What the card does about a stream at another rate than its own. `keep`: the card keeps its rate. On the bridge a stream at another rate is silent, with both rates. On the PipeWire cards PipeWire converts as today. `match`: the first stream the card's clock can carry chooses the card's rate, once a run: the card is moved to it if no send is running (added and not removed) and the card offers the rate; otherwise that stream, and any later one at another rate, is silent and says why it `could not be matched`. The Mac's card runs at 48000 Hz only, so under `match` a stream at another rate says `could not be matched: the card runs at 48000 Hz only`. In a mapping file: `rate_mismatch = "keep"` or `"match"`, for the whole card only; the flag replaces the file's. |
+| `--force-shared-rate` | off | For the PipeWire cards only. Refused here: `--force-shared-rate: there is no shared graph on this card`. |
 
 ## Exit codes
 
