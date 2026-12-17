@@ -49,6 +49,64 @@ fails on a file it cannot read. What it finds that is not private goes in
 `scripts/privacy-allowlist.txt` with its exact count and a reason; a new
 occurrence then fails until the count is raised.
 
+## Minimum supported Rust version
+
+Each published crate builds on the `rust-version` its manifest declares:
+1.88 for the workspace (`[workspace.package]` in `Cargo.toml`), and 1.85
+for `paradiso-dns` (its own manifest, so that crates held to 1.85 can use
+it). The `macos-driver/` crates declare none.
+
+The policy:
+
+1. The MSRV is no newer than the stable Rust that was current six months
+   before the release that sets it.
+2. A raise of any crate's MSRV is a minor release, never a patch release.
+3. A raise is named in the CHANGELOG, under "Changes".
+4. A raise moves `rust-version` and the toolchain in the CI jobs "MSRV,
+   Linux" and "MSRV, macOS" in the same pull request.
+
+Checked: the two MSRV jobs build the workspace on 1.88 and `paradiso-dns`
+on 1.85 (required checks), and the Linux job's step "The Rust-version
+policy" runs `scripts/check-msrv.sh`, which fails if the manifests and
+`ci.yml` (the Linux job, and for the workspace the macOS job) name
+different versions, or if a version's compiler was built
+less than 183 days ago (the compiler's commit date, a few days before its
+release). Not checked: rules 2 and 3, which are for review.
+[docs/stability.md](docs/stability.md) says the same under "Minimum
+supported Rust version".
+
+## Deprecation
+
+From 1.0, for the crates named stable (ruled 2026-12-17, D18:
+`paradiso-proto`, `paradiso-dns`, `paradiso` and `paradiso-audio`, and the
+command's flags and exit codes):
+
+1. An item to be removed is marked `#[deprecated(since = "...", note =
+   "...")]`, and the note names its replacement in backticks (``use
+   `new_name` ``).
+2. It stays for at least one minor release.
+3. It is removed only in a major release.
+4. The CHANGELOG names it when it is deprecated and when it is removed.
+5. Deprecating is not a break: `cargo semver-checks` does not report it.
+   Removing it is, and the semver job reports that.
+
+A command flag is deprecated the same way: it keeps working, and prints a
+warning that names its replacement, for at least one minor release.
+
+Before 1.0 nothing is promised: an alpha or beta item may go without
+notice, and each break is marked "Breaking" (see
+[docs/migrating-to-1.0.md](docs/migrating-to-1.0.md)). The alpha sound-card
+crates keep that freedom after 1.0.
+
+Checked: `scripts/check-deprecations.sh` (CI job "Privacy scan and licence
+notices") fails on a `#[deprecated]` with no `since`, no `note`, or a note
+that names no replacement (rule 1); the semver job reports a removal
+(rule 3). Not checked: rules 2 and 4, and the command's flag warnings;
+they are for review. Today the code has no `#[deprecated]` item, so
+nothing has yet been deprecated under this policy. CI's `cargo clippy -D
+warnings` fails on the project's own use of a deprecated item.
+[docs/stability.md](docs/stability.md) says the same under "Deprecation".
+
 ## Semver checks
 
 `scripts/semver-report.sh` runs `cargo semver-checks` on each published
@@ -60,8 +118,40 @@ new major, or before 1.0 minor, version). Until then, and for the other
 crates, any release may break the API: a break found is a warning in the
 run's summary and must be marked "Breaking" in the README's change list. A
 check that could not run fails the job.
+
+The run's summary has one row per crate: its version in the tree, its
+baseline (the latest version on crates.io, so the last beta until a
+release candidate is published) and the result. The crates that block are
+those in `SEMVER_BLOCKING` (default `paradiso-proto paradiso-dns`). For the
+release candidates and after 1.0.0, set it to the crates named stable
+(ruled 2026-12-17, D18: `paradiso-proto paradiso-dns paradiso
+paradiso-audio`), so that a break in any of them fails the job; the job is
+then made a required check. Until that is done a break in `paradiso` or
+`paradiso-audio` is reported, not blocked, and is listed in
+[docs/migrating-to-1.0.md](docs/migrating-to-1.0.md).
+
+## Severity of defects
+
+Every defect that is reported or found is rated S1, S2 or S3
+([docs/SEVERITY.md](docs/SEVERITY.md) has the full text, the triage steps
+and what each level blocks):
+
+- **S1**: loses audio silently, harms the network (serves a clock or joins
+  a group it should not), or reports wrong counts. Always blocks a
+  release.
+- **S2**: fails loudly, or needs a restart to recover. Blocks a release
+  unless waived in writing, with the reason.
+- **S3**: the rest. Never blocks.
+
+A defect that fits two levels takes the higher. The maintainer rates a
+report, says the level and the reason in one line, and changes it only in
+the open. The bug-report form asks for your own view of the level; it is a
+hint, not the rating. A security hole goes through [SECURITY.md](SECURITY.md)
+and counts as S1. The labels `S1`, `S2` and `S3` on the tracker are the
+rating's form. The S1 wording was confirmed on 2026-12-17.
+
 How releases are made: [docs/RELEASING.md](docs/RELEASING.md).
-What each stage promises, and the Rust-version and deprecation rules: [docs/stability.md](docs/stability.md). How defects are rated: [docs/SEVERITY.md](docs/SEVERITY.md).
+What each stage promises, and the Rust-version and deprecation rules: [docs/stability.md](docs/stability.md).
 
 ## Before you open a pull request
 
@@ -112,6 +202,8 @@ Python 3.11 or later as `python3`):
     scripts/privacy-scan.sh          # tracked files and packaged crates
     scripts/check-mpl-notice.sh      # the MPL notice in every source file
     scripts/check-packages.sh        # LICENSE and README.md in every packaged crate
+    scripts/check-deprecations.sh    # every #[deprecated] has since and a note naming its replacement
+    scripts/check-msrv.sh            # rust-version, the CI jobs and the six-month rule
     cargo +1.88 check --workspace --all-targets --all-features      # MSRV (on a Mac, without --all-features)
     cargo +1.85 check -p paradiso-dns --all-targets --all-features  # paradiso-dns's MSRV
     cargo deny check                 # advisories, licences, bans, sources

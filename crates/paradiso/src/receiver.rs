@@ -985,17 +985,28 @@ mod tests {
             r.push(&packet, 0, None).unwrap();
             let reader = r.counts_reader();
             let stop = Arc::new(AtomicBool::new(false));
+            let started = Arc::new(AtomicBool::new(false));
             let poller = {
                 let stop = stop.clone();
+                let started = started.clone();
                 std::thread::spawn(move || {
                     let mut reads = 0u64;
-                    while !stop.load(Ordering::Relaxed) {
+                    loop {
                         let _ = reader.try_read();
                         reads += 1;
+                        started.store(true, Ordering::Release);
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
                     }
                     reads
                 })
             };
+            // The poller must be reading while the packets go in; on a
+            // busy runner it may not have been scheduled yet.
+            while !started.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
             let before = EVENTS.with(Cell::get);
             COUNTING.with(|c| c.set(true));
             for n in 1..2_000u32 {

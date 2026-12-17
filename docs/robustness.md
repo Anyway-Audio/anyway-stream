@@ -29,6 +29,36 @@ What reading one message sets aside is at most 64 bytes per input byte
 plus 8 KiB for the readers in `paradiso-proto` (counted by a test
 allocator), and is stated per message in `paradiso-dns`'s README for DNS.
 
+## Two-leg receive (ST 2022-7)
+
+`ReceiveSession::start_redundant` merges two to four legs. The merger
+checks that packets are well formed and not handed on twice; it does not
+tell a lying leg from an honest one, and the two networks must both be
+trusted. What a lying leg can still do (the merger module's own list;
+`Disagreement::Stop` turns byte disagreements into a stop, and only
+authenticated audio defends fully):
+
+- Carry the stream ahead, up to the ring in one step or further by
+  chained steps, so that the honest leg's packets come behind the stream
+  and, past the ring, are stale. The honest leg then no longer delivers
+  the stream, and the liar may take it anywhere, for the rest of the
+  session, while the honest leg is healthy.
+- Substitute audio with copies that come first.
+- Take the stream elsewhere while the honest leg is down.
+
+Redundancy therefore protects against loss, not against a hostile host on
+either network: a second leg on a shared or less trusted network lets
+that network take over the stream.
+
+Each leg also takes only packets sent to its own address or group where
+the system says where a datagram was sent: on Linux and macOS. On
+Windows that check is off. A multicast leg is bound to `0.0.0.0`
+(Windows cannot bind a group address) and takes a unicast datagram to its
+port arriving on any interface, so a host on one network can feed what is
+counted as another multicast leg; a unicast leg is bound to its own
+address and is not open to this. The per-leg counts and
+states are not evidence of which network a packet came from there.
+
 ## The limits
 
 | What | Bound | At the bound | Why this number |

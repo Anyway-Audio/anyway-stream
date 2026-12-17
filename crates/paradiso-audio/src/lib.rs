@@ -311,7 +311,7 @@ impl PlayerStats {
 
     /// Stream frames the playout read before they had arrived, as it
     /// always has: every frame of each read counts, the resampler's reach
-    /// of 32 frames ahead and the overlap between one block's read and the
+    /// of 48 frames ahead and the overlap between one block's read and the
     /// next included, so it runs high while audio is late; and frames lost
     /// behind the newest one received do not count at all. Not the frames
     /// played as silence: see [`PlayerStats::delivery`] for those.

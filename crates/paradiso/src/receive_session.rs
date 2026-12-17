@@ -1511,6 +1511,34 @@ impl ReceiveSession {
     ///   be one of this machine's when another leg uses its port), and
     ///   where the system says where each packet was sent (Linux, macOS)
     ///   a leg takes only what was sent to its own address or group.
+    ///
+    /// # Trust
+    ///
+    /// Both networks must be trusted, and a leg is not a defence against
+    /// the other. A host that can send to one leg can lie on it, and one
+    /// lying leg can:
+    /// - carry the stream ahead (up to the ring in one step, or further
+    ///   in chained steps), so that the honest leg's packets come behind
+    ///   the stream and, past the ring, are stale: the honest leg then no
+    ///   longer delivers the stream, and the liar may take it anywhere,
+    ///   for the rest of the session, while the honest leg is healthy;
+    /// - substitute audio with copies that come first;
+    /// - take the stream elsewhere while the honest leg is down.
+    ///
+    /// `Disagreement::Stop` turns byte disagreements between legs into
+    /// a stop; only authenticated audio defends fully. So a second leg on
+    /// a less trusted network (a shared or contractor VLAN) does not leave
+    /// the trusted leg in charge: either leg can take over the stream.
+    ///
+    /// The check that a leg takes only what was sent to its own address
+    /// or group exists on Linux and macOS only. On Windows it is off. A
+    /// multicast leg's socket is bound to `0.0.0.0` (Windows cannot bind a
+    /// group address), so a unicast datagram to its port, arriving on any
+    /// interface, can be counted as that leg's; a unicast leg is bound to
+    /// its own address and is not open to this. A host on one network can
+    /// then feed what is counted as another multicast leg, so the per-leg
+    /// counts and states are not evidence of which network a packet came
+    /// from.
     pub fn start_redundant(
         legs: &[Leg],
         clock: ReceiveClock,

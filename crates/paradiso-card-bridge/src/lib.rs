@@ -119,6 +119,8 @@ mod bridge;
 pub mod fake;
 #[cfg(any(test, feature = "test-support"))]
 mod for_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub use for_tests::on_real_time_thread;
 mod host;
 pub mod line;
 #[cfg(target_os = "macos")]

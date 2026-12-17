@@ -86,7 +86,7 @@ pub enum SilenceCause {
     /// one of these unless its first frame is audio.
     ///
     /// Its length can read short of the silence heard by up to one block
-    /// plus 31 frames (half the resampler's reach, less one): 85 ms at
+    /// plus 47 frames (half the resampler's reach, less one): 86 ms at
     /// 4096-frame blocks at 48 kHz.
     NotStarted,
     /// Audio that was not there when it was played: when the run ended,

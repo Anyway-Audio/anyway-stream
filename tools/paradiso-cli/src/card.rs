@@ -458,6 +458,26 @@ pub fn cycle_for(rate: u32, packet_frames: u32, cycle_ms: u32) -> (u32, u32) {
     (packets, packets * packet_frames)
 }
 
+/// The most channels a PipeWire card can have: SPA_AUDIO_MAX_CHANNELS,
+/// the size of the position array in the bindings' `AudioInfoRaw`. Their
+/// conversion of a format to a pod slices that array by the channel
+/// count, so one more channel than this panics in the card's thread.
+const MAX_CARD_CHANNELS: usize = 64;
+
+/// Refuses a stream with more channels than a PipeWire card can have,
+/// before any card is made. The count comes off the network (a stream
+/// announced with up to 256), so it must never reach the bindings.
+#[cfg_attr(not(all(target_os = "linux", feature = "pipewire")), allow(dead_code))]
+fn check_channels(channels: usize) -> Result<(), String> {
+    if channels > MAX_CARD_CHANNELS {
+        return Err(format!(
+            "a PipeWire card has at most {MAX_CARD_CHANNELS} channels, and this stream \
+             has {channels}; no card was made"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 pub use self::pw::{start, start_source, Card};
 
@@ -552,6 +572,9 @@ mod pw {
     use pipewire::spa;
 
     use super::{Feed, ForcedCycle, GraphRate, Tap};
+
+    // The limit `check_channels` enforces is the bindings' own.
+    const _: () = assert!(super::MAX_CARD_CHANNELS == spa::sys::SPA_AUDIO_MAX_CHANNELS as usize);
 
     /// Above any real sound card's, so this node is the one that starts
     /// the cycles of every graph it is part of.
@@ -745,6 +768,7 @@ mod pw {
         packet: u32,
         cycle: u32,
     ) -> Result<Card, String> {
+        super::check_channels(channels)?;
         // A second of audio: far more than the two cycles ever waiting.
         let (writer, reader) = ring(channels, rate as usize);
         let handed = Arc::new(Handed::default());
@@ -774,6 +798,7 @@ mod pw {
         rate: u32,
         cycle: u32,
     ) -> Result<Source, String> {
+        super::check_channels(channels)?;
         let (writer, reader) = ring(channels, rate as usize);
         let counts = Arc::new(TapCounts::default());
         let guard = Arc::new(GuardCounters::new());
@@ -1079,6 +1104,20 @@ mod pw {
 mod tests {
     use super::*;
     use paradiso::ring::{ring, RingWriter};
+
+    /// A stream announced with more channels than PipeWire's format can
+    /// hold is refused with a message, not left to panic in the card's
+    /// thread (the bindings slice a 64-place array by the count).
+    #[test]
+    fn a_card_refuses_more_channels_than_pipewire_has() {
+        assert!(check_channels(1).is_ok());
+        assert!(check_channels(64).is_ok());
+        for channels in [65, 128, 256] {
+            let said = check_channels(channels).unwrap_err();
+            assert!(said.contains("at most 64"), "{said}");
+            assert!(said.contains(&channels.to_string()), "{said}");
+        }
+    }
 
     const BLOCK: u32 = 4;
 

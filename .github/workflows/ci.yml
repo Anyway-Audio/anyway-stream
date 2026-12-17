@@ -32,12 +32,19 @@ jobs:
     # loopback bench's sending thread was refused it, stalled 4.3 ms once,
     # and its stream played a frame or two of silence (run 49223517526).
     container:
-      image: fedora:latest
+      # Pinned by digest (the tag is for people; the digest is what is pulled). To
+      # update: `skopeo inspect docker://docker.io/library/fedora:<release>` (or
+      # `docker buildx imagetools inspect fedora:<release>`), copy the top
+      # "Digest" (the multi-arch index), and change the release tag and digest
+      # together. Packages installed by dnf below are still the current ones.
+      image: fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
       options: --cap-add=SYS_NICE --ulimit rtprio=99
     steps:
       - name: Packages
         run: dnf install -y --setopt=install_weak_deps=False git curl gcc pkgconf-pkg-config alsa-lib-devel pipewire-devel clang-devel
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: stable
@@ -59,6 +66,7 @@ jobs:
           cargo clippy -p paradiso-dns --all-targets --features test-hooks -- -D warnings
           cargo clippy -p paradiso-audio --all-targets --features test-hooks -- -D warnings
           cargo clippy -p paradiso-bench --all-targets --features test-hooks -- -D warnings
+          cargo clippy -p paradiso-card-bridge --all-targets --features test-hooks -- -D warnings
       # The SRTP packet transform (crates/paradiso/src/srtp.rs), behind the
       # feature `srtp`, which is off by default: its lints, and its tests
       # (published vectors, no network).
@@ -80,11 +88,17 @@ jobs:
       # And the interface faked away and back (paradiso::link's hook), and
       # a stream sent on two legs with one leg made to fail, on loopback
       # only.
+      # And the card bridge's real-time thread, over its fake card, with a
+      # feed and a send at 48, 96 and 44.1 kHz on this machine's clock and
+      # on a stream's, a stream's silence and its return, and a send's
+      # interface away and back, allocating and freeing nothing (about 70
+      # s; its PTP half is in the PTP step below).
       - name: Tests, with a faked sleep
         run: |
           cargo test -p paradiso-audio --features test-hooks --test restart --test no_alloc
           cargo test -p paradiso --features test-hooks --test interface_away
           cargo test -p paradiso --features test-hooks --test send_two_legs
+          cargo test -p paradiso-card-bridge --features test-hooks --test rt_no_alloc
         env:
           PARADISO_TEST_INTERFACE: 127.0.0.1
       # Every one of the 2^32 binary32 patterns through the F32 wire rules
@@ -115,6 +129,7 @@ jobs:
           cargo test -p paradiso --features test-hooks --lib a_session_started_from_one_source_ignores_every_other_and_counts_them
           cargo test -p paradiso --features test-hooks --test ptp_master -- --ignored --nocapture
           cargo test -p paradiso --features test-hooks --test send_no_alloc_clock -- --ignored --nocapture
+          cargo test -p paradiso-card-bridge --features test-hooks --test rt_no_alloc -- --ignored --nocapture
           cargo test -p paradiso --features test-hooks --test send_two_legs -- --ignored --nocapture
           cargo test -p paradiso-dns --features test-hooks --test driver_loopback -- --include-ignored --nocapture
           cargo test -p paradiso --features test-hooks --test ravenna_loopback -- --ignored --nocapture
@@ -149,6 +164,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: stable
@@ -248,6 +265,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: stable
@@ -264,6 +283,7 @@ jobs:
           cargo clippy -p paradiso-dns --all-targets --features test-hooks -- -D warnings
           cargo clippy -p paradiso-audio --all-targets --features test-hooks -- -D warnings
           cargo clippy -p paradiso-bench --all-targets --features test-hooks -- -D warnings
+          cargo clippy -p paradiso-card-bridge --all-targets --features test-hooks -- -D warnings
       - name: Build
         run: cargo build -p paradiso-proto -p paradiso-dns -p paradiso -p paradiso-audio -p paradiso-card-bridge -p paradiso-cli -p paradiso-bench
       - name: paradiso-dns builds without the standard library
@@ -365,16 +385,22 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # A dated nightly, so a new nightly cannot break or change the build. To
+      # update: pick a date that has a nightly (look at
+      # https://static.rust-lang.org/dist/<date>/channel-rust-nightly.toml)
+      # and change it in every place below, in both workflow files.
       - name: Nightly toolchain and cargo-fuzz
         run: |
-          rustup toolchain install nightly --profile minimal
+          rustup toolchain install nightly-2026-12-01 --profile minimal
           cargo install cargo-fuzz --version 0.13.2 --locked
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: fuzz
       - name: Build every target
         working-directory: fuzz
-        run: cargo +nightly fuzz build
+        run: cargo +nightly-2026-12-01 fuzz build
       # Each runs on a scratch copy of its seeds, so the checked-in corpus
       # stays the seeds. A crash fails the step and prints its input.
       - name: Run each target for 60 s
@@ -382,7 +408,7 @@ jobs:
         run: |
           for target in rtp sdp sap ptp rtsp dns_wire dns_message pcm_decode; do
             mkdir -p "$RUNNER_TEMP/corpus/$target"
-            cargo +nightly fuzz run "$target" "$RUNNER_TEMP/corpus/$target" "corpus/$target" -- -max_total_time=60
+            cargo +nightly-2026-12-01 fuzz run "$target" "$RUNNER_TEMP/corpus/$target" "corpus/$target" -- -max_total_time=60
           done
       - name: The crashing inputs, if any
         if: ${{ failure() }}
@@ -400,6 +426,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           fetch-depth: 0
       - name: Every commit of the pull request carries Signed-off-by
         env:
@@ -428,6 +455,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: stable
@@ -441,6 +470,8 @@ jobs:
         run: scripts/check-mpl-notice.sh
       - name: Every packaged crate holds LICENSE and README.md
         run: scripts/check-packages.sh
+      - name: Every deprecation names its replacement
+        run: scripts/check-deprecations.sh
 
   # Each published crate builds on the rust-version it declares: 1.88 for
   # the workspace (`rust-version` in Cargo.toml's [workspace.package]),
@@ -452,17 +483,28 @@ jobs:
   msrv-linux:
     name: MSRV, Linux (1.88; paradiso-dns 1.85)
     runs-on: ubuntu-latest
-    container: fedora:latest
+    # Pinned by digest (the tag is for people; the digest is what is pulled). To
+    # update: `skopeo inspect docker://docker.io/library/fedora:<release>` (or
+    # `docker buildx imagetools inspect fedora:<release>`), copy the top
+    # "Digest" (the multi-arch index), and change the release tag and digest
+    # together. Packages installed by dnf below are still the current ones.
+    container: fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
     steps:
       - name: Packages
         run: dnf install -y --setopt=install_weak_deps=False git curl gcc pkgconf-pkg-config alsa-lib-devel pipewire-devel clang-devel
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: "1.88"
       - name: Toolchain 1.85, with a target with no standard library
         run: rustup toolchain install 1.85 --profile minimal --target thumbv7em-none-eabihf
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # The manifests, these jobs and the six-month rule agree (CONTRIBUTING.md,
+      # "Minimum supported Rust version").
+      - name: The Rust-version policy
+        run: scripts/check-msrv.sh
       # `+` overrides rust-toolchain.toml's `stable`.
       - name: The workspace on 1.88, every feature and target
         run: cargo +1.88 check --workspace --all-targets --all-features
@@ -480,6 +522,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: "1.88"
@@ -497,6 +541,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: stable
@@ -518,16 +564,28 @@ jobs:
   # the first beta (whose baseline is an alpha), any change is allowed, so
   # a break found is a warning. The other crates only report. A check that
   # could not run (the tool, a build, crates.io) fails the job, so a broken
-  # tool is never read as "nothing found".
+  # tool is never read as "nothing found". The run's summary has a row for
+  # each crate: its version here, its baseline and the result. From the
+  # release candidates, set SEMVER_BLOCKING in the step below to the stable
+  # crates (see scripts/semver-report.sh) so that paradiso and
+  # paradiso-audio block too; the baseline is the latest version on
+  # crates.io, which is the last beta until a release candidate is out.
   semver:
     name: Semver (blocking for paradiso-proto and paradiso-dns from beta)
     runs-on: ubuntu-latest
     # Fedora, for the ALSA headers paradiso-audio's cpal builds against.
-    container: fedora:latest
+    # Pinned by digest (the tag is for people; the digest is what is pulled). To
+    # update: `skopeo inspect docker://docker.io/library/fedora:<release>` (or
+    # `docker buildx imagetools inspect fedora:<release>`), copy the top
+    # "Digest" (the multi-arch index), and change the release tag and digest
+    # together. Packages installed by dnf below are still the current ones.
+    container: fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
     steps:
       - name: Packages
         run: dnf install -y --setopt=install_weak_deps=False git curl gcc pkgconf-pkg-config alsa-lib-devel
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: stable

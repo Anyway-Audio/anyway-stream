@@ -64,7 +64,7 @@ then, for example, `paradiso card --send "Mac Out@1-2"`. More in
 
 | | The library (`paradiso`, `paradiso-audio`, `paradiso-proto`, `paradiso-dns`) | The command (`paradiso`) | The sound card |
 |---|---|---|---|
-| Linux | In beta 1. Run on real hardware on one machine, an x86-64 laptop with a USB network adapter, kernel 7.3, PipeWire 1.6: on Fedora 44 for the checks of 2026-12-12, on Fedora 45 from 2026-12-13 (the 8-hour receive included). CI: the container image `fedora:latest`, on x86-64. A Raspberry Pi 5 (Debian 13, aarch64, kernel 6.18) has received a hardware sender's stream for ten minutes and a Paradiso stream for five with nothing lost (receive only so far). | In beta 1, as the library. | The PipeWire card (`send --card`, `receive --card`, build feature `pipewire`): on its own track, first version, tried on that one machine. |
+| Linux | In beta 1. Run on real hardware on one machine, an x86-64 laptop with a USB network adapter, kernel 7.3, PipeWire 1.6: on Fedora 44 for the checks of 2026-12-12, on Fedora 45 from 2026-12-13 (the 8-hour receive included). CI: the container image `fedora:45` (pinned by digest), on x86-64. A Raspberry Pi 5 (Debian 13, aarch64, kernel 6.18) has received a hardware sender's stream for ten minutes and a Paradiso stream for five with nothing lost (receive only so far). | In beta 1, as the library. | The PipeWire card (`send --card`, `receive --card`, build feature `pipewire`): on its own track, first version, tried on that one machine. |
 | macOS | In beta 1. Run on real hardware on one Mac, on macOS 27.2.1 and 27.3, Apple silicon. Intel Macs never run. CI: GitHub's macOS runner. | In beta 1, as the library. | The Core Audio card (`paradiso card`, plug-in in `macos-driver/`): on its own track, single-user Macs only for now. |
 | Windows | Planned, not yet supported (#25). The workspace's tests, the loopback PTP and multicast DNS tests included, pass on one real machine (Windows 11 Pro, x86-64, MSVC toolchain, 2026-12-16), on loopback only; CI runs the same. Never run on a real network. | Planned, not yet supported. Sent and received a stream on loopback on that machine (2026-12-16); never run on a real network. | Planned. Stage 1 of the kernel driver (`windows-driver/`) builds with the EWDK and passed its first gate in a test-signed virtual machine (2026-12-17: loaded, 10 min render and capture, 20 install cycles, Driver Verifier on); not signed for release, no link to the engine yet. |
 
@@ -120,6 +120,25 @@ Since 0.1.0-beta.2 (unreleased; see [CHANGELOG.md](CHANGELOG.md)):
   numbers made silence, and the status line counts both
   (`N samples clamped, M non-finite`). `--card-headroom` lets a float
   card have samples beyond full scale; an integer card is always clamped.
+- Fixed, sound: at a 44.1 kHz output (a card, or a 44.1 kHz stream sent
+  from an input) a tone near 20 kHz, read at a drifting position, left an
+  image as loud as -57 dBFS (-98 at 19.5 kHz, -73 at 19.75 kHz). The
+  resampler now uses 96 taps there: the worst is -121 dBFS and the
+  response is flat (0.0000 dB) to 20 kHz. 48 and 96 kHz outputs play
+  exactly what they did (64 taps, the same arithmetic). The cost: the
+  resampler reads 16 frames further ahead at every rate, so the delay to a
+  card and the capture delay needed grow by 0.36 ms at 44.1 kHz, 0.33 ms
+  at 48 kHz and 0.17 ms at 96 kHz (at a fixed `--capture-delay-ms`, the
+  capture margin shrinks by as much); and a 44.1 kHz output takes 1.5
+  times the resampler's arithmetic. A 44.1 kHz source played at 48 kHz
+  keeps 64 taps: -0.0136 dB at 20 kHz, and the image of a 20 kHz tone
+  lands at 23.9 kHz, above the audible band, at -57.1 dBFS.
+- Breaking, `paradiso` (and so `paradiso-audio` callers that size
+  buffers by it): `resample::TAPS`, the resampler's reach and the number of
+  frames `SincKernel::interpolate` must be given, is 96, not 64; the frame
+  read from is `TAPS / 2 - 1`, now 47. `SincKernel::for_rates` picks the
+  kernel for a pair of rates; `SincKernel::new` is still the 64-tap one;
+  `resample::SHORT_TAPS` (64) is new.
 
 What changed in 0.1.0-beta.2 (`paradiso-proto` is released with it, as
 0.1.0-beta.2, additions only; `paradiso-dns` is unchanged at 0.1.0-beta.1;
@@ -1052,8 +1071,12 @@ against a simulated master, the receiver under loss and reordering, a
 send → discover → receive loop on one machine, playing a received stream
 on a real sound card, and a PTP-timed stream between two processes with
 one serving as grandmaster. Sound card clocks are matched to the network
-by reading at a steered fractional rate through a 64-tap windowed sinc
-(error below -110 dB to 21 kHz), so no sample is ever skipped or repeated.
+by reading at a steered fractional rate through a windowed sinc (96 taps
+for a 44.1 kHz output, 64 for the others; flat within 0.01 dB to 20 kHz,
+and what is left of a tone up to 20 kHz read at a drifting position below
+-120 dBFS at 44.1 and 48 kHz), so no sample is ever skipped or repeated.
+It reads 48 frames ahead of the play position (1.09 ms at 44.1 kHz,
+1.00 ms at 48 kHz), which the delay to the card includes.
 The sound card's callback takes no lock: it shares the audio and the clock
 with the network threads through atomics, so it never waits on them.
 Sound cards with 16-, 24- or 32-bit integer samples work as well as float
@@ -1541,6 +1564,18 @@ What Paradiso bounds:
   probably reads as wired (not verified), as a tether on `cdc_ether`
   does on Linux.
 - What was dropped or left out is counted.
+
+ST 2022-7 receive (`ReceiveSession::start_redundant`, library only)
+needs both networks trusted: either leg can take over the stream. One
+lying leg can carry the stream ahead until the honest leg's packets are
+stale, and then take it anywhere for the rest of the session, or
+substitute audio with copies that come first; a second leg on a less
+trusted network does not leave the trusted leg in charge. The check that
+a leg takes only what was sent to its own address or group exists on
+Linux and macOS only; on Windows it is off: a multicast leg is bound to
+`0.0.0.0` and takes a unicast datagram to its port from any interface, so
+a host on one network can feed what is counted as the other leg (a unicast
+leg is bound to its own address and is not open to this).
 
 What it does not stop: a forged Announce of a better master will be
 followed, and forged audio sent to a stream's address will be played. Do

@@ -10,6 +10,8 @@
 //! This feature is outside the crate's stability promise: when a variant
 //! gains a field, its constructor here gains an argument.
 
+use std::sync::OnceLock;
+
 use paradiso::proto::sdp::StreamInfo;
 use paradiso::receive_session::Why;
 
@@ -250,5 +252,35 @@ impl BridgeError {
     /// outside the crate's stability promise.
     pub fn too_small(asked: (u32, u32), needs: (u32, u32)) -> BridgeError {
         BridgeError::TooSmall { asked, needs }
+    }
+}
+
+/// What a test asked to be called on the bridge's real-time thread.
+static REAL_TIME_HOOK: OnceLock<fn()> = OnceLock::new();
+
+/// Has `hook` called, once, on the bridge's real-time thread as it begins
+/// its run, whichever bridge it belongs to: a test's allocator uses it to
+/// tell that thread's allocations from every other's (feature
+/// `test-support`, outside the crate's stability promise). One hook for the
+/// process: giving the same one again changes nothing.
+///
+/// # Panics
+///
+/// If a different hook was given before.
+pub fn on_real_time_thread(hook: fn()) {
+    if let Err(hook) = REAL_TIME_HOOK.set(hook) {
+        let kept = REAL_TIME_HOOK.get().map(|kept| *kept as usize);
+        assert_eq!(
+            kept,
+            Some(hook as usize),
+            "a different real-time thread hook was already set"
+        );
+    }
+}
+
+/// Called by the real-time thread as it begins.
+pub(crate) fn real_time_thread_began() {
+    if let Some(hook) = REAL_TIME_HOOK.get() {
+        hook();
     }
 }
