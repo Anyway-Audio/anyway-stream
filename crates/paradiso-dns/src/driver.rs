@@ -961,14 +961,17 @@ impl Driver {
         }
         // Sent to one of this interface's own addresses: direct unicast
         // (RFC 6762 §5.5). Only where the socket is not bound to the
-        // group (macOS): on Linux it is, and no unicast reaches it.
+        // group (macOS, Windows): on Linux it is, and no unicast reaches
+        // it.
         let direct = received
             .destination
             .is_some_and(|to| !to.is_multicast() && active.addresses.iter().any(|(a, _)| *a == to));
         // The browsers take only what was sent to the group (they never
-        // ask for unicast answers, §6), or packets whose destination the
-        // system does not say.
-        let to_group = received.destination.is_none_or(|to| to == self.plan.group);
+        // ask for unicast answers, §6). A packet whose destination the
+        // system does not say is not taken: it may be unicast from a
+        // spoofed source on the subnet, from anywhere (Linux, macOS and
+        // Windows all say it).
+        let to_group = received.destination == Some(self.plan.group);
         self.stats.accepted += 1;
         let from = self.plan.source(received.from);
         if to_group {
