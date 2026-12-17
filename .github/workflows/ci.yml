@@ -441,6 +441,8 @@ jobs:
         run: scripts/check-mpl-notice.sh
       - name: Every packaged crate holds LICENSE and README.md
         run: scripts/check-packages.sh
+      - name: Every deprecation names its replacement
+        run: scripts/check-deprecations.sh
 
   # Each published crate builds on the rust-version it declares: 1.88 for
   # the workspace (`rust-version` in Cargo.toml's [workspace.package]),
@@ -463,6 +465,10 @@ jobs:
       - name: Toolchain 1.85, with a target with no standard library
         run: rustup toolchain install 1.85 --profile minimal --target thumbv7em-none-eabihf
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # The manifests, these jobs and the six-month rule agree (CONTRIBUTING.md,
+      # "Minimum supported Rust version").
+      - name: The Rust-version policy
+        run: scripts/check-msrv.sh
       # `+` overrides rust-toolchain.toml's `stable`.
       - name: The workspace on 1.88, every feature and target
         run: cargo +1.88 check --workspace --all-targets --all-features
@@ -518,7 +524,12 @@ jobs:
   # the first beta (whose baseline is an alpha), any change is allowed, so
   # a break found is a warning. The other crates only report. A check that
   # could not run (the tool, a build, crates.io) fails the job, so a broken
-  # tool is never read as "nothing found".
+  # tool is never read as "nothing found". The run's summary has a row for
+  # each crate: its version here, its baseline and the result. From the
+  # release candidates, set SEMVER_BLOCKING in the step below to the stable
+  # crates (see scripts/semver-report.sh) so that paradiso and
+  # paradiso-audio block too; the baseline is the latest version on
+  # crates.io, which is the last beta until a release candidate is out.
   semver:
     name: Semver (blocking for paradiso-proto and paradiso-dns from beta)
     runs-on: ubuntu-latest

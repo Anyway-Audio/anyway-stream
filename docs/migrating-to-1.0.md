@@ -1,0 +1,275 @@
+<!--
+This Source Code Form is subject to the terms of the Mozilla Public
+License, v. 2.0. If a copy of the MPL was not distributed with this
+file, You can obtain one at https://mozilla.org/MPL/2.0/.
+-->
+
+# Migrating to 1.0
+
+What a caller of the library, and a user of the `paradiso` command, must
+change to move from `0.1.0-beta.1` or `0.1.0-beta.2` to `main` as it
+stands now (commit `b417247`, 2026-12-17; the tree's version is still
+0.1.0-beta.2, so these changes are unreleased). Each break has code before
+and after.
+
+Status: this page is not final. 1.0 is not released, `paradiso` and
+`paradiso-audio` may still break until the release candidate (see
+[stability.md](stability.md)), and every break merged after the commit
+above must be added here before the release candidate.
+
+## How this list was made
+
+- The public items of each library crate were read from `rustdoc`'s JSON
+  output (nightly, default features) for `0.1.0-beta.1`, `0.1.0-beta.2`
+  and `main`, and compared: items removed, struct fields, enum variants,
+  function and method signatures and generics, trait items, trait impls,
+  and the `non_exhaustive` and `deprecated` attributes. A removed item, a
+  changed signature, and a variant or field added to a type that was not
+  `#[non_exhaustive]` count as breaks.
+- `cargo semver-checks` was not run for this page. Not compared: items
+  that exist only on Windows or macOS, features other than the defaults
+  (`test-hooks`, `test-support`, `pipewire`, `srtp`), auto-trait and
+  blanket impls, and the macOS card crates.
+- The CHANGELOG and `git log v0.1.0-beta.2..main` (87 commits) were read
+  for the behaviour changes. The command's flags were compared by their
+  names in the source and in [COMMAND.md](COMMAND.md).
+- The code under "Before" compiles against `0.1.0-beta.2`, and the code
+  under "After" against `main` (checked in a scratch crate); the "Before"
+  code fails against `main` with the errors named below.
+
+## Summary
+
+| Crate | beta.1 to beta.2 | beta.2 to main |
+|---|---|---|
+| `paradiso-proto` | no break | no break (additions only) |
+| `paradiso-dns` | no break | no break |
+| `paradiso` | 2 breaks (A1, A2) | 26 types made `#[non_exhaustive]`: 13 enums (B1), 13 structs (B2) |
+| `paradiso-audio` | no break | 3 types made `#[non_exhaustive]`: `AddError`, `MixerCommand` (B1), `FeedConfig` (B2) |
+| `paradiso-card-bridge` (alpha track) | not checked | 1 break, in a `test-support` constructor (C1) |
+| `paradiso-cli` (the command) | no flag removed or renamed; defaults changed (D1) | no flag removed or renamed; behaviour changed (D2) |
+
+For `paradiso-proto` and `paradiso-dns`, nothing in this page needs a code
+change: a build that worked on beta.1 works on `main`. (Both crates'
+`Encoding`, `Limit` and `LeftOut` types were already `#[non_exhaustive]`
+at beta.1, so the new `L20` and `F32` encodings and `Limit::Encoding` are
+additions.)
+
+## From beta.1 to beta.2
+
+### A1. `paradiso::net::hardware_address` is gone (`paradiso`)
+
+Marked **Breaking** in the CHANGELOG. It returned a Mac's real Wi-Fi
+hardware address, and nothing in this project called it. There is no
+replacement: the library makes a PTP clock identity itself, and
+`PtpOptions::identity` sets one.
+
+Before (beta.1):
+
+    let mac = paradiso::net::hardware_address(interface_address);
+
+After: delete the call; to choose the clock identity, set
+`PtpOptions::identity` (or `PtpConfig`'s).
+
+### A2. `receive_session::Why` gained two variants (`paradiso`)
+
+Not marked Breaking at beta.2, and it was one: `Why` was not
+`#[non_exhaustive]` then, and `SenderMediaClock` and `OtherMediaClock` were
+added. It is `#[non_exhaustive]` on `main` (B1), so the fix is the one in B1.
+
+## From beta.2 (or beta.1) to main
+
+### B1. Enums that will grow are `#[non_exhaustive]`
+
+A `match` on one of these, from outside the crate, needs a `_` arm. The
+build fails with `error[E0004]: non-exhaustive patterns: `&_` not
+covered`.
+
+`paradiso`: `browse::Lookup`, `browse::Via`, `browse::SessionKey`,
+`browse::StreamEvent`, `discovery::Event`, `follower::LockState`,
+`ordinary_clock::Role`, `ordinary_clock::Sent`, `ravenna::BrowseEvent`,
+`ravenna::RavennaEvent`, `receive_session::Why`, `receive_session::Timing`,
+`receive_session::Health`. `paradiso-audio`: `AddError`, `MixerCommand`.
+
+Before:
+
+    use paradiso::receive_session::{Timing, Why};
+
+    fn describe(t: &Timing) -> &'static str {
+        match t {
+            Timing::Ptp => "ptp",
+            Timing::Stream { why } => match why {
+                Why::Asked => "asked",
+                Why::NoPtpNamed => "no ptp named",
+                Why::NoLock => "no lock",
+                Why::NoisyLock { .. } => "noisy",
+                Why::SenderMediaClock => "sender clock",
+                Why::OtherMediaClock => "other clock",
+            },
+        }
+    }
+
+After:
+
+    fn describe(t: &Timing) -> &'static str {
+        match t {
+            Timing::Ptp => "ptp",
+            Timing::Stream { why } => match why {
+                Why::Asked => "asked",
+                Why::NoPtpNamed => "no ptp named",
+                Why::NoLock => "no lock",
+                Why::NoisyLock { .. } => "noisy",
+                Why::SenderMediaClock => "sender clock",
+                Why::OtherMediaClock => "other clock",
+                _ => "another reason",
+            },
+            _ => "another timing",
+        }
+    }
+
+### B2. Structs that will grow are `#[non_exhaustive]`
+
+Outside the crate, one of these can no longer be built with a struct
+literal (`error[E0639]: cannot create non-exhaustive struct using struct
+expression`), and a struct pattern needs `..`. Reading a field is
+unchanged. The ones a host builds have a constructor or a `Default`:
+
+| Type | Build it with |
+|---|---|
+| `receiver::ReceiverConfig` | `ReceiverConfig::new(payload_type, encoding, channels, sample_rate, capacity_frames)` (new) |
+| `ptp_service::PtpOptions` | `PtpOptions::default()` (new: domain 0, not grandmaster, priority1 255) or `PtpOptions::follow(domain)`, then set fields |
+| `receive_session::ReceiveOptions` | `ReceiveOptions::default()`, then set fields |
+| `paradiso_audio::FeedConfig` | `FeedConfig::new(reader, clock, media, link_offset, stream_channels, map)` (new; `running_late` starts as a fresh counter; replace it if the clock is not the network's) |
+
+The rest are only ever given to a host, which reads their fields as
+before: `discovery::Session`, `follower::Status`, `net::GroupJoin`,
+`net::Received`, `ordinary_clock::Transmit`, `playout::PlayoutStats`,
+`ravenna::FoundSession`, `ravenna::RavennaSession`,
+`receiver::ReceiverStats`, `send_session::Sent`. Outside the crate,
+these have no constructor.
+
+Left as they are, on purpose (still built by literal): `clock::ClockModel`,
+`clock::MediaClock`, `net::ClockReading`, `ordinary_clock::Port`,
+`ordinary_clock::Timed`, `paradiso_audio::FeedId`, `playout::OffsetStep`.
+
+Before:
+
+    use paradiso::ptp_service::PtpOptions;
+    use paradiso::receive_session::ReceiveOptions;
+    use paradiso::receiver::ReceiverConfig;
+    use paradiso_proto::pcm::Encoding;
+
+    let config = ReceiverConfig {
+        payload_type: 97,
+        encoding: Encoding::L24,
+        channels: 2,
+        sample_rate: 48_000,
+        capacity_frames: 4800,
+    };
+    let ptp = PtpOptions { domain: 0, grandmaster: false, priority1: 255, identity: None };
+    let options = ReceiveOptions { stream_clock: true, hold_delay: false, read_behind_frames: None };
+
+After:
+
+    let config = ReceiverConfig::new(97, Encoding::L24, 2, 48_000, 4800);
+    let ptp = PtpOptions::follow(0);        // or PtpOptions::default(), then set fields
+    let mut options = ReceiveOptions::default();
+    options.stream_clock = true;
+
+`PtpOptions` is not deprecated: `PtpService::start` (with `PtpOptions`,
+writes PTP 2.0) and `PtpService::start_with` (with `PtpConfig`, writes 2.1
+by default) are both ways to start PTP.
+
+### B3. Methods and functions
+
+No public function, method or trait signature changed between beta.2 and
+`main`: the comparison found none. Items moved inside the crate
+(`ReceiveSession::start_timed_by` is the same function in a new place) are
+unchanged for callers. New items are additions: they are listed in the
+CHANGELOG under "Added" (ST 2022-7 receive on two to four legs,
+`ReceiveSession::start_redundant`; the L20 and F32 encodings; send counts;
+`output_guard`; `check_destination` and `kept_group`).
+
+## The sound cards' bridge (alpha track)
+
+### C1. `Silence::rate` takes the card's rate (`paradiso-card-bridge`)
+
+Marked **Breaking** in the CHANGELOG. The constructor `Silence::rate`, in
+the `test-support` feature (outside the crate's stability promise), takes
+the card's rate as well. The variant `Silence::Rate` gains a field `card`,
+the rate the card runs at; the variant was already `#[non_exhaustive]`, so
+that is not a break for code outside the crate. The crate is on the sound
+cards' alpha track and may break in any release.
+
+Before:
+
+    let silence = Silence::rate(96_000);
+
+After:
+
+    let silence = Silence::rate(96_000, 48_000);   // a stream at 96 kHz, a card at 48 kHz
+
+`CardHost` gained `rate` and `set_rate` with defaults, so existing cards
+build unchanged. This item was not found by the comparison above (it ran
+on default features) but by reading the diff.
+
+## Behaviour that changed without a signature change
+
+Nothing to recompile, but code or scripts that depend on the old behaviour
+need a look. Each is described in the CHANGELOG.
+
+### D1. beta.1 to beta.2
+
+- PTP version 2.1 is the default for `ptp`, `receive` and `send`, and for
+  `PtpConfig::ptp_minor_version` and `ClockConfig::ptp_minor_version`.
+  For older gear that drops 2.1 messages: `--ptp-minor-version 0`, or
+  `ptp_minor_version = 0`. `PtpService::start` and the card still write
+  2.0.
+- `SendError::NotMulticast` no longer refuses every unicast address; a
+  stream can be sent to an IPv4 unicast address.
+- A protected (SRTP) stream, and one with `a=mediaclk:sender`, are no
+  longer played as plain audio timed by PTP (`Sdp::left_out`,
+  `Limit::Protected`, `Why::SenderMediaClock`).
+
+### D2. beta.2 to main
+
+- **A stream naming another PTP domain.** `ReceiveSession::start` and the
+  constructors like it compared no domain: a caller that passed a service
+  in domain 0 played a domain-127 stream by domain 0's clock. Now such a
+  stream is timed from its own packets (`Why::NoPtpNamed`). A caller that
+  relied on the old, wrong, timing sees `Timing::Stream` where it saw
+  `Timing::Ptp`. `paradiso receive` and the card bridge already matched
+  the domain and are unchanged.
+- **L20 and F32.** `Encoding::from_name` knows `L20` and `x.paradiso-F32`,
+  so `Sdp::streams()` returns sections that beta.2 left out, and a
+  section in an encoding this build does not read is now in
+  `Sdp::left_out()` with `Limit::Encoding`. Size frames with
+  `Encoding::payload_bytes` and count them with `Encoding::whole_frames`,
+  not `bytes_per_sample() * channels` (L20 is 20 bits a sample, so that
+  product is wrong for it). L16 and L24 are unchanged. A caller that
+  matched `Encoding` already had a `_` arm.
+- **Sound card output is clamped.** `paradiso-audio` clamps what it plays
+  to the card's full scale, silences NaN and infinities, and counts both;
+  a float card is held to -1.0..=1.0 unless headroom is asked for
+  (`OutputOptions::with_card_headroom`, `--card-headroom`). On a 32-bit
+  integer card +1.0 now plays as 2147483520, not `i32::MAX`.
+- **ST 2022-7.** `ReceiveSession::start_redundant` is new and changes
+  nothing for single-leg receive. On two or more legs, a switch to another
+  SSRC waits for at least 50 packets and 50 ms with no leg bringing the
+  old stream.
+- **`link::interface_present`** on Linux takes any 127.0.0.0/8 address as
+  present.
+- **The command.** No flag was removed or renamed. `send --input` and
+  `--card` take `--rate` and `--packet-time`; `send --encoding` takes
+  L20 and F32; `send --payload-type`, `--card-headroom` and
+  `receive --record-format` are new. At the defaults, an input that offers
+  48 kHz but runs at 44.1 kHz is opened at 48 kHz. The command's flags
+  are still free to change until the 1.0 release candidate
+  ([stability.md](stability.md)).
+
+## What this page does not cover
+
+- A break added after commit `b417247`: add it here when it merges.
+- The command's printed text, which is not covered by any stability
+  promise.
+- The 1.0 changes that do not exist yet (ST 2110-30, the `paradiso` and
+  `paradiso-audio` freeze at the release candidate).
