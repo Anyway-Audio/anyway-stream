@@ -176,8 +176,10 @@ crates; #58 to #60 changed documentation and repository files only.
   contested is said (`PtpEvent::MasterContested`); and hardening against
   floods of forged Syncs, Delay_Reqs and Announces, bounded per source
   (`docs/robustness.md` says what is and is not protected).
-- Groundwork, not reachable by users: an ST 2022-7 merger (receive) and
-  an SRTP transform with key management (feature `srtp`, off by default).
+- Built in the library, not reachable from the command: two-leg receive
+  (ST 2022-7, `ReceiveSession::start_redundant`; see "Receiving on two
+  networks"). Groundwork, not reachable by users: an SRTP transform with
+  key management (feature `srtp`, off by default).
   `fuzz/` has a `cargo fuzz` target for each network parser.
 
 What changed in 0.1.0-beta.1 (`paradiso-proto` and `paradiso-dns` are
