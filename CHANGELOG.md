@@ -85,7 +85,8 @@ it does not. See "Fixed: the 44.1 kHz top octave" below.
   or a 44.1 kHz input sent as a 48 kHz stream) keeps the 64-tap kernel, as
   every 48 kHz output does. Measured the same way: flat to 19.5 kHz
   (-0.0001 dB), -0.0136 dB at 20 kHz, and the image of a 20 kHz tone at
-  23.9 kHz, -57.1 dBFS, above the audible band; with that image left out,
+  23.9 kHz, -57.1 dBFS (tone 1 dB below full scale), above the audible
+  band; with that image left out,
   the worst left over is -130.2 dBFS.
 - The resampler's reach, `resample::TAPS`, is 96 frames at every rate (the
   64-tap kernels sit in its middle 64), so it reads 48 frames ahead of the
@@ -96,6 +97,54 @@ it does not. See "Fixed: the 44.1 kHz top octave" below.
   source and an output rate; `SincKernel::taps` says how many are not
   zero; `resample::SHORT_TAPS` (64) is new, the non-zero taps of every
   kernel but the 44.1 kHz output's.
+
+### Fixed: a source at twice the output's rate or more
+
+- **A fast source drooped and folded into the top of the audible band.**
+  The kernel read a source at twice the output's rate or more on its own,
+  at a cutoff where its taps are few. Measured through the playout (tone
+  1 dB below full scale, read 100 ppm fast and 1,000 ppm slow, least
+  squares at each tone), at 20 kHz and for the worst that folds below
+  20 kHz: 96 to 48 kHz -0.043 dB and -48.1 dBFS; 192 to 48 kHz -1.03 dB
+  and -20.2 dBFS; 88.2 to 44.1 kHz -0.156 dB and -37.2 dBFS; 176.4 to
+  44.1 kHz -1.47 dB and -17.5 dBFS; 96 to 44.1 kHz -0.245 dB and
+  -33.1 dBFS; 192 to 44.1 kHz -1.69 dB and -16.4 dBFS. Capture from a
+  card faster still was worse: 384 to 48 kHz -2.78 dB and -12.3 dBFS, 768
+  to 44.1 kHz -4.51 dB and -8.8 dBFS.
+- `Playout` now halves such a source with Kaiser-windowed halfband
+  filters before the kernel, once for each halving that leaves it at least
+  44.1/48 of the output's rate, so the kernel works near 1:1. Measured the
+  same way, all 36 pairs from 44.1 to 768 kHz in and 44.1 to 192 kHz out
+  (source at least 1.5 times the output) are flat to 20 kHz (0.0000 dB)
+  and the worst that folds below 20 kHz is -116.1 dBFS; tested in the
+  library for every pair, at both drifts. A 44.1 kHz family source on a
+  48 kHz output is halved to 44.1 kHz and read by the 44.1 to 48 kHz
+  kernel, at -0.0136 dB at 20 kHz.
+- Each block halves what it reads from the stream's ring (no filter
+  state), so a jump or a late packet needs nothing new. Streams at the
+  output's rate and a 44.1 kHz stream on a 48 kHz output play exactly what
+  they did; the seven pinned pairs that halve now play the new filter.
+- The look-ahead of a halved source grows: `Playout::reach_ahead` (new)
+  is 141 frames for 96 kHz (1.47 ms, was 48 frames, 0.50 ms), 295 for
+  192 kHz (1.54 ms), 177 for 88.2 kHz (2.01 ms) and 367 for 176.4 kHz
+  (2.08 ms); at a 96 kHz output, 109 for 192 kHz (0.57 ms). The delay to
+  a card grows by as much. Code that added `TAPS / 2` for the look-ahead
+  should call `reach_ahead`. The arithmetic per output frame and channel,
+  64 or 96 multiplies before, is about 88 at 96 to 48 kHz, 104 at 192 to
+  48 kHz, 138 at 88.2 to 44.1 kHz, 154 at 176.4 to 44.1 kHz and 218 at
+  768 to 44.1 kHz, plus the filters' edges once per block (for a
+  32-frame block, about 2 to 3 times that). Counted from the filters'
+  lengths, not timed.
+
+### Fixed: real-time, a playout allocating on large blocks
+
+- **A playout's 16,384-frame reserve was too small for a 4,096-frame
+  block of a 192 kHz stream on a 48 kHz card, or of a 176.4 or 192 kHz
+  stream on a 44.1 kHz card,** so the sound card's thread allocated (three
+  times on the first such block, by test). The reserve is now sized from
+  the largest block at the pair of rates: `Playout::new` covers blocks up
+  to `playout::MAX_BLOCK_FRAMES` (8,192, new), `Playout::with_max_block`
+  (new) any other; capture uses its packet size.
 
 ### Fixed: the PTP domain a received stream names
 
