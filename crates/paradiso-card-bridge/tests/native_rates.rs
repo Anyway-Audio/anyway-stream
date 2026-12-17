@@ -27,8 +27,8 @@ use paradiso::proto::sdp::RefClock;
 use paradiso::send_session::{PacketSource, SendConfig, SendSession};
 use paradiso_card_bridge::fake::{FakeCardHandle, FakeHost, FakeNet};
 use paradiso_card_bridge::{
-    Bridge, BridgeConfig, Capacity, CardFormat, CardNews, ClockPolicy, Event, FeedId, FeedSpec,
-    FeedState, MatchRefusal, Owned, RateMismatch, SendSpec, Silence, StreamInfo, Told,
+    Bridge, BridgeConfig, Capacity, CardError, CardFormat, CardNews, ClockPolicy, Event, FeedId,
+    FeedSpec, FeedState, MatchRefusal, Owned, RateMismatch, SendSpec, Silence, StreamInfo, Told,
 };
 
 /// The rates tried, each with a multicast group of its own so that the
@@ -320,6 +320,9 @@ fn a_stream_lands_on_the_cards_inputs_bit_for_bit(rate: u32, lead_ms: u32, group
         }
         frames >= rate as usize
     });
+    // Said with a frame that differs: whether the feed lost packets, or
+    // stored some after the card had taken their frames.
+    let feed = bridge.state().feeds;
     sending.store(false, Ordering::Relaxed);
     sender.join().unwrap();
     assert_eq!(bridge.stop(), Ok(()));
@@ -352,7 +355,7 @@ fn a_stream_lands_on_the_cards_inputs_bit_for_bit(rate: u32, lead_ms: u32, group
                 assert_eq!(
                     *sample,
                     value(media, channel),
-                    "{rate} Hz: card frame {card_frame}, channel {channel}"
+                    "{rate} Hz: card frame {card_frame}, channel {channel} (feed {feed:?})"
                 );
             }
             checked += 1;
@@ -820,8 +823,8 @@ fn under_match_the_hosts_survey_refuses_when_a_program_uses_the_card() {
 
 /// What the host says of its sound server after a move is told: the
 /// graph that stayed (the force not taken: the card made again without
-/// it), a match lost and regained, and a card that does not drive its
-/// graph.
+/// it), a match lost and regained, a card that does not drive its graph,
+/// and the programs a move went ahead over.
 #[test]
 fn under_match_the_hosts_news_of_its_graph_is_told() {
     let mut log = Vec::new();
@@ -867,6 +870,16 @@ fn under_match_the_hosts_news_of_its_graph_is_told() {
     told_when(&bridge, &mut log, "Told::NotDriving", |told| {
         matches!(told, Told::NotDriving)
     });
+    card.tell(CardNews::SharedGraphOverridden {
+        programs: vec!["mpv".into()],
+    });
+    let overridden = told_when(&bridge, &mut log, "Told::SharedGraphOverridden", |told| {
+        matches!(told, Told::SharedGraphOverridden { .. })
+    });
+    assert_eq!(
+        overridden,
+        Told::shared_graph_overridden(vec!["mpv".into()], 44_100)
+    );
     wait_until("not driving counted", 10, || {
         bridge.state().not_driving == 1
     });
@@ -877,5 +890,133 @@ fn under_match_the_hosts_news_of_its_graph_is_told() {
         "Stage heard",
         receiving
     )));
+    assert_eq!(bridge.stop(), Ok(()));
+}
+
+/// A survey of the host's sound server that takes a while answers
+/// pending: the bridge asks again on later passes (no move, no refusal,
+/// no rate fixed meanwhile), and the move is made once the survey
+/// answers, surveyed once for it. That the host's own survey never makes
+/// the bridge wait is the host's: tested on its survey thread
+/// (`pipewire::watch`).
+#[test]
+fn under_match_a_survey_that_takes_a_while_does_not_hold_the_bridge() {
+    let (bridge, card) = matching(1, 0);
+    card.remake_on_rerate(true);
+    card.survey_takes(5);
+    let stage = add_feed(&bridge, described("Stage", 96_000, true), 0);
+    feed_state_when(&bridge, stage, "Stage heard", receiving);
+    // Asked pending 5 times, then answered.
+    assert!(card.may_move_asked() >= 6, "{}", card.may_move_asked());
+    assert_eq!(card.surveys(), [96_000]);
+    assert_eq!(card.rates_asked(), [96_000]);
+    let state = bridge.state();
+    assert_eq!((state.rerates, state.match_refusals), (1, 0));
+    assert_eq!(bridge.stop(), Ok(()));
+}
+
+/// A send added while the host's survey is pending holds the card's rate:
+/// the move is refused for the send when the feed is looked at again,
+/// and the card is not asked for the rate.
+#[test]
+fn under_match_a_send_added_while_the_survey_is_pending_refuses_the_move() {
+    let (bridge, card) = matching(1, 1);
+    card.survey_takes(u32::MAX);
+    let stage = add_feed(&bridge, described("Stage", 96_000, true), 0);
+    // The survey is asked, and pending: asked again pass after pass.
+    wait_until("the survey asked, and pending", 10, || {
+        card.may_move_asked() >= 3
+    });
+    assert!(card.surveys().is_empty());
+    assert_eq!(bridge.state().rerates, 0);
+    let desk = bridge.add_send(SendSpec::new("Desk", vec![0, 1])).unwrap();
+    let state = feed_state_when(&bridge, stage, "Stage refused for the send", |s| {
+        refused(s).is_some()
+    });
+    assert!(
+        matches!(&refused(&state), Some(MatchRefusal::Sends { names, .. }) if names == &["Desk"]),
+        "{state:?}"
+    );
+    assert!(card.rates_asked().is_empty());
+    assert!(card.surveys().is_empty());
+    assert_eq!(card.rate(), 48_000);
+    assert_eq!(
+        bridge.send_description(desk).map(|d| d.sample_rate),
+        Some(48_000)
+    );
+    assert_eq!(bridge.stop(), Ok(()));
+}
+
+/// A card whose move fails other than by refusing the rate
+/// (a node that could not be made again) is refused in its words, not as
+/// a rate it does not offer; the rate is fixed and the bridge runs on.
+#[test]
+fn under_match_a_move_that_fails_is_refused_in_the_cards_words() {
+    let (bridge, card) = matching(2, 0);
+    card.fail_rates(Some(CardError::other(
+        "PipeWire could not make the card's node again",
+    )));
+    let stage = add_feed(&bridge, described("Stage", 96_000, true), 0);
+    let state = feed_state_when(&bridge, stage, "Stage refused", |s| refused(s).is_some());
+    assert_eq!(
+        refused(&state),
+        Some(MatchRefusal::failed(
+            "PipeWire could not make the card's node again"
+        )),
+        "{state:?}"
+    );
+    assert_eq!(card.rates_asked(), [96_000]);
+    assert_eq!(bridge.format(), CardFormat::DEFAULT);
+    let heard = add_feed(&bridge, described("Heard", 48_000, true), 2);
+    feed_state_when(&bridge, heard, "Heard heard", receiving);
+    assert_eq!(bridge.stop(), Ok(()));
+}
+
+/// The host's remake after a move its sound server did not take
+/// is made with the bridge's real-time thread parked off the card (the
+/// review's stop, remake, resume), and the bridge goes on after it with
+/// its feed and its send: nothing is torn down for it.
+#[test]
+fn a_hosts_remake_is_made_with_the_real_time_thread_off_the_card() {
+    let mut log = Vec::new();
+    let (bridge, card) = matching(1, 1);
+    let desk = bridge.add_send(SendSpec::new("Desk", vec![0, 1])).unwrap();
+    let stage = add_feed(&bridge, described("Stage", 48_000, true), 0);
+    feed_state_when(&bridge, stage, "Stage heard", receiving);
+    let sent = |bridge: &Bridge<FakeHost>| {
+        bridge
+            .state()
+            .sends
+            .iter()
+            .find(|(id, _)| *id == desk)
+            .map_or(0, |(_, send)| send.packets)
+    };
+    wait_until("Desk sending", 10, || sent(&bridge) > 0);
+    card.tell(CardNews::NotTaken { graph: 44_100 });
+    told_when(&bridge, &mut log, "Told::GraphStayed", |told| {
+        matches!(told, Told::GraphStayed { graph: 44_100, .. })
+    });
+    wait_until("the remake shown", 10, || bridge.state().remakes == 1);
+    assert_eq!(card.remakes(), 1);
+    assert_eq!(card.remakes_while_running(), 0);
+    // The same send goes on (its description unchanged), and the feed is
+    // still heard.
+    let before = sent(&bridge);
+    wait_until("Desk still sending", 10, || sent(&bridge) > before + 100);
+    assert_eq!(
+        bridge.send_description(desk).map(|d| d.sample_rate),
+        Some(48_000)
+    );
+    feed_state_when(&bridge, stage, "Stage heard", receiving);
+    card.tell(CardNews::NotStarted);
+    told_when(&bridge, &mut log, "Told::NotStarted", |told| {
+        matches!(told, Told::NotStarted { rate: 48_000, .. })
+    });
+    wait_until("the second remake shown", 10, || {
+        bridge.state().remakes == 2
+    });
+    assert_eq!(card.remakes_while_running(), 0);
+    // Each park was announced to the card first (`CardIo::off_card`).
+    assert_eq!(card.remakes_unannounced(), 0);
     assert_eq!(bridge.stop(), Ok(()));
 }

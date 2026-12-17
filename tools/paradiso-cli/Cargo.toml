@@ -32,7 +32,7 @@ paradiso-card-bridge = { path = "../../crates/paradiso-card-bridge", version = "
 # play to (`paradiso send --card`) and one they record a stream from
 # (`paradiso receive --card`). Linux only; needs PipeWire's development files
 # and libclang to build.
-pipewire = ["dep:pipewire"]
+pipewire = ["dep:pipewire", "paradiso-card-bridge/pipewire"]
 
 # The Mac sound card (`paradiso card`): the library of the program that owns it.
 [target.'cfg(target_os = "macos")'.dependencies]

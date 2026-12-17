@@ -87,10 +87,23 @@ pub(crate) fn send_behind(output_lag: u32, format: CardFormat) -> i64 {
 
 /// The least delay, in frames, a receive is read at on a card of
 /// `input_lead` ([`crate::line::CardIo::input_lead`]) running at
-/// `format`: the input lead and the engine's margin.
-/// 240 on the Mac's card.
+/// `format`: the input lead, a packet of the card's packet time (a
+/// packet's first frame cannot arrive before its last has been sent, a
+/// packet later), and 2 ms beyond that for the packet to be late by. A
+/// feed sent in longer packets than the card's is read later by the
+/// difference ([`crate::line::feed_least_delay`]), so it keeps the same
+/// room. 288 on the Mac's card (6 ms); 480
+/// on PipeWire's at 48 kHz, 473 at 44.1 kHz.
+///
+/// Counting the packet inside the 2 ms, as the engine's margin does for
+/// sends ([`CardFormat::margin_frames`]), left 1 ms for lateness in 1 ms
+/// packets; a feed read at 44.1 kHz at its default 10 ms on PipeWire's
+/// card (441 frames, a lead of 336) had 57 frames (1.3 ms) and heard short
+/// silences where 48 kHz (2 ms) heard none.
 pub(crate) fn least_delay(input_lead: u32, format: CardFormat) -> u32 {
-    input_lead.saturating_add(format.margin_frames())
+    input_lead
+        .saturating_add(format.packet_frames())
+        .saturating_add(format.rate().div_ceil(500))
 }
 /// How often the real-time thread runs when no send times it.
 const TICK_NS: i64 = 1_000_000;
@@ -363,6 +376,13 @@ pub(crate) struct Shared {
     pub(crate) realtime_refused: AtomicBool,
     /// Set by the main thread: stop.
     pub(crate) stop: AtomicBool,
+    /// Set by the main thread: park (stop using the card, keep everything
+    /// else, and wait), for a host that makes its card again
+    /// ([`CardHost::remake`](crate::CardHost::remake)). Cleared to go on.
+    pub(crate) park: AtomicBool,
+    /// Set by the real-time thread while it is parked: from then until
+    /// `park` is cleared it calls nothing of the card.
+    pub(crate) parked: AtomicBool,
     /// Why the real-time thread stopped by itself: 0 it did not, 1 busy,
     /// 2 resized, 3 failed, 4 too wide.
     pub(crate) stopped: AtomicU8,
@@ -421,6 +441,8 @@ impl Shared {
                 .collect(),
             realtime_refused: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            park: AtomicBool::new(false),
+            parked: AtomicBool::new(false),
             stopped: AtomicU8::new(0),
             stopped_pid: AtomicU64::new(0),
             stopped_counts: AtomicU64::new(0),
@@ -977,6 +999,7 @@ impl<C: CardIo, S> Engine<C, S> {
                 block,
                 &mut self.scratch,
                 least_delay(self.input_lead, self.format),
+                self.format.packet_frames(),
             );
             if too_wide > 0 {
                 self.shared
@@ -1424,6 +1447,7 @@ fn run_engine_on<C: CardIo + Reattach, S: Sending>(
     enter_real_time(&shared);
     let mut next_tick = time.now() + TICK_NS;
     while !shared.stop.load(Ordering::Relaxed) {
+        park_while_asked(&shared, &engine.card, time);
         take_commands(&mut engine, commands, back);
         if pace_and_tick(&mut engine, time, &mut next_tick).is_err() {
             if let Some(stopped) = reattach(&mut engine, &shared) {
@@ -1442,11 +1466,30 @@ fn run_engine_on<C: CardIo + Reattach, S: Sending>(
             .card_unfinished
             .store(health.unfinished, Ordering::Relaxed);
     }
+    engine.card.off_card();
     leave_real_time();
     for send in &mut engine.sends {
         drop(send.take());
     }
     engine
+}
+
+/// While the main thread asks it to park ([`Shared::park`]): says so
+/// ([`Shared::parked`]) and waits, calling nothing of the card, a
+/// millisecond at a time, until it is let go or told to stop. Its sends
+/// and feeds stay as they are: to them the park is a stall of the
+/// machine, which the passes already ride out (a send catches up on its
+/// packet times, the card's line takes up from its own frames).
+fn park_while_asked(shared: &Shared, card: &impl CardIo, time: &impl Pace) {
+    if !shared.park.load(Ordering::SeqCst) {
+        return;
+    }
+    card.off_card();
+    shared.parked.store(true, Ordering::SeqCst);
+    while shared.park.load(Ordering::SeqCst) && !shared.stop.load(Ordering::Relaxed) {
+        time.sleep_until(time.now() + TICK_NS);
+    }
+    shared.parked.store(false, Ordering::SeqCst);
 }
 
 /// Carries out the main thread's commands, as long as everything handed
@@ -1470,6 +1513,7 @@ fn reattach<C: CardIo + Reattach, S>(
     engine: &mut Engine<C, S>,
     shared: &Shared,
 ) -> Option<Stopped> {
+    engine.card.off_card();
     leave_real_time();
     let stopped = reattach_card(engine, shared);
     if stopped.is_none() {
@@ -1570,6 +1614,10 @@ impl Session for HostReceive {
         self.session.stats()
     }
 
+    fn late_kept(&self) -> u64 {
+        self.session.counts().late
+    }
+
     fn last_packet_ns(&self) -> Option<i64> {
         self.session.last_packet_ns()
     }
@@ -1604,14 +1652,14 @@ impl Session for HostReceive {
     /// Its width is the stream's, which equals the map's (checked before
     /// it started).
     fn feed(&self, map: &[u16]) -> InputFeed {
-        InputFeed {
-            map: map.into(),
-            reader: self.session.reader(),
-            media: self.session.media(),
+        InputFeed::new(
+            map.into(),
+            self.session.reader(),
+            self.session.media(),
             // Never read nearer than the card's least delay: the engine
             // sees to that ([`least_delay`]).
-            delay_frames: self.session.read_behind_frames(),
-        }
+            self.session.read_behind_frames(),
+        )
     }
 }
 
@@ -3370,7 +3418,7 @@ mod tests {
             for (i, row) in samples.as_chunks::<6>().0.iter().enumerate() {
                 let card_frame = *first + i as u64;
                 let media_frame = bench.engine.line.media_frame(card_frame as i64).unwrap();
-                let ts = MEDIA.timestamp(media_frame).wrapping_sub(576);
+                let ts = MEDIA.timestamp(media_frame).wrapping_sub(624);
                 let want = [value(ts, 0), value(ts, 1), 0.0, 0.0, 0.0, 0.0];
                 assert_eq!(*row, want, "card frame {card_frame}");
             }
@@ -3700,7 +3748,7 @@ mod tests {
         let (writer, reader) = ring(2, 48_000);
         let mut sender = Sender::new(writer, MEDIA);
         // A feed that asks to be read nearer than the card allows: it is
-        // read at the card's least delay, its lead and two packets.
+        // read at the card's least delay: its lead, a packet and 2 ms.
         bench.command(ToEngine::Feed {
             slot: 0,
             feed: InputFeed::span(0, 2, reader, MEDIA, 0),
@@ -3741,13 +3789,13 @@ mod tests {
         let writes = bench.engine.card.take_writes();
         assert_forward(&writes, 6, Some(written));
         assert_eq!(edges(&mut bench, &mut sender), (480, 240));
-        // Heard at the new least delay, 480 + 96 frames behind.
+        // Heard at the new least delay, 480 + 48 + 96 frames behind.
         bench.run(20, Some((&mut sender, &model)));
         for (first, samples) in &bench.engine.card.take_writes() {
             for (i, row) in samples.as_chunks::<6>().0.iter().enumerate() {
                 let card_frame = *first + i as u64;
                 let media_frame = bench.engine.line.media_frame(card_frame as i64).unwrap();
-                let ts = MEDIA.timestamp(media_frame).wrapping_sub(576);
+                let ts = MEDIA.timestamp(media_frame).wrapping_sub(624);
                 let want = [value(ts, 0), value(ts, 1), 0.0, 0.0, 0.0, 0.0];
                 assert_eq!(*row, want, "card frame {card_frame}");
             }

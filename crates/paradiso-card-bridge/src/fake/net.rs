@@ -277,6 +277,9 @@ impl Session for FakeSession {
     fn stats(&self) -> ReceiverStats {
         ReceiverStats::default()
     }
+    fn late_kept(&self) -> u64 {
+        0
+    }
     fn last_packet_ns(&self) -> Option<i64> {
         Some(local_now_ns())
     }
@@ -293,12 +296,12 @@ impl Session for FakeSession {
         self.clock.clone()
     }
     fn feed(&self, map: &[u16]) -> InputFeed {
-        InputFeed {
-            map: map.into(),
-            reader: ring(self.channels, 4_800).1,
-            media: self.media,
-            delay_frames: self.media.sample_rate / 100,
-        }
+        InputFeed::new(
+            map.into(),
+            ring(self.channels, 4_800).1,
+            self.media,
+            self.media.sample_rate / 100,
+        )
     }
 }
 

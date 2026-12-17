@@ -389,16 +389,16 @@ mod tests {
     }
 
     #[test]
-    fn the_macs_card_reads_receives_at_least_240_frames_behind() {
+    fn the_macs_card_reads_receives_at_least_288_frames_behind() {
         // The command (`paradiso card`) keeps a copy of this rule for its
-        // --link-offset-ms note: the card's default input lead and two
-        // packets, 240 frames (5 ms).
+        // --link-offset-ms note: the card's default input lead, a packet
+        // and 2 ms, 288 frames (6 ms).
         assert_eq!(
             crate::rt::least_delay(
                 paradiso_card::DEFAULT_INPUT_LEAD as u32,
                 crate::CardFormat::DEFAULT
             ),
-            240
+            288
         );
     }
 

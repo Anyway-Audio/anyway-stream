@@ -189,6 +189,30 @@ it does not. See "Fixed: the 44.1 kHz top octave" below.
   to `playout::MAX_BLOCK_FRAMES` (8,192, new), `Playout::with_max_block`
   (new) any other; capture uses its packet size.
 
+### Fixed: a card bridge's late receives went uncounted
+
+- The card bridge reads each received stream's buffer itself, and never
+  said how far it had read. A packet that arrived after the bridge had
+  already given its frames to the card (as silence) was stored without a
+  word, so a feed's `late` count stayed at 0 while the card heard short
+  runs of silence. Each read now marks what it has read, and
+  `FeedState::Receiving`'s `late` counts those packets as well as the ones
+  too old to store.
+- **A card bridge's receives are read 2 ms after a packet's last frame,
+  at least**, the packet being the card's or, when longer, the feed's
+  own (its description's `ptime`): a 4 ms feed at 48 kHz on PipeWire's
+  card is read 624 frames behind (13 ms) rather than 480, which read
+  every packet 48 frames before it had all come. A feed's kept-late
+  count stays put between a restart of its stream and its next
+  description. The least delay was the card's input lead and two packets,
+  which leaves 1 ms for a 1 ms packet to be late by. On PipeWire's card
+  (a lead of 336 frames) a feed at 44.1 kHz and the default 10 ms was read
+  1.3 ms after its packets' last frames, and short runs of silence were
+  heard; 48 kHz (2 ms) heard none. The least delay is now the input lead,
+  a packet and 2 ms: 473 frames at 44.1 kHz on PipeWire's card (10.7 ms,
+  above the default), 480 at 48 kHz (unchanged), and 288 frames (6 ms) on
+  the Mac's card, whose `--link-offset-ms` is now raised to 6 (was 5).
+
 ### Fixed: the PTP domain a received stream names
 
 - **The library timed a stream naming PTP in another domain by its PTP
@@ -424,6 +448,64 @@ it does not. See "Fixed: the 44.1 kHz top octave" below.
   fake card can make itself again on a move, have a program connected,
   and tell news (`FakeCardHandle::remake_on_rerate`, `connect_program`,
   `surveys`, `tell`, `remakes`).
+- `paradiso-card-bridge`: the Linux bridge host, `pipewire::PwCard`
+  (Linux, new feature `pipewire`; `paradiso-cli`'s own `pipewire` turns it
+  on): a `CardHost` whose card exists only in PipeWire, two streams in
+  one node group (its inputs an `Audio/Source` that drives the group,
+  its outputs an `Audio/Sink`), its cycles started by the bridge's
+  real-time thread from the line the bridge publishes, 5 packets a cycle.
+  Under match it offers every rate a stream is sent at, surveys PipeWire
+  on a thread of its own at each move, makes its streams again with
+  `node.force-rate` at a move (which disconnects every program using the
+  card: `pipewire::MATCH_DISCONNECTS` is the start line's words), probes
+  the force (2 s; 5 s to start) and is made again without it when it was
+  not taken, and tells a match lost and regained and a card not driving
+  its graph, and what `force_shared_rate` went ahead over
+  (`CardNews::SharedGraphOverridden`, told as
+  `Told::SharedGraphOverridden`). While the bridge's real-time thread is
+  off the card it starts the cycles itself, so its group is never left
+  without (one side at a time, by a claim neither waits for); a card whose thread does not answer within 5 s is given up and
+  taken down, and `PwCard::new` that gives up leaves nothing in PipeWire.
+  With `test-support`, outside the stability promise, `PwCard::hooks`
+  gives a bench a handle that outlives the card's move into a bridge
+  (`PwCardHooks`: the fallback's cycle count, and `ask_remake`, which
+  makes the card again without a force, with the bridge parked, as after
+  a force not taken).
+  It shows no channel names yet, does not come back after
+  PipeWire restarts, and writes no driver clock. **Not run against
+  PipeWire**: one test that makes nodes is ignored, and
+  `examples/linux_bridge.rs` runs the bridge on it for the bench (see
+  `docs/linux-sound-card.md`).
+- `paradiso-card-bridge`: the survey of PipeWire's graph and the probe of
+  a forced rate moved from `paradiso-cli` into the bridge's new public
+  module `pipewire` (`evaluate`, `SurveyReader`, `judge`, `MatchProbe`,
+  `NotDriving` and their constants), for the host; the reader that talks
+  to PipeWire needs the feature. Nothing changes in what they do.
+- `paradiso-card-bridge`: `CardHost::may_move` (above, not yet released)
+  answers `Poll<Result<(), MatchRefusal>>`: a host
+  whose survey takes a while answers `Pending`, and the bridge asks again
+  on a later pass, applying every rule afresh then (a send started
+  meanwhile refuses the move), so its main thread never waits for a
+  survey. New `CardHost::remake_due` and `CardHost::remake`: a host that
+  must make its card again (a force its server did not take) is made
+  again by the bridge with its real-time thread parked off the card, then
+  going on with its sends and feeds. `MatchRefusal::Failed` (with
+  `MatchRefusal::failed`): a `set_rate` that fails other than by refusing
+  the rate, or a survey that could not be made, is refused in its own
+  words, said `the card could not be moved (...)`;
+  `CardError::Refused` still gives `NotOffered`. `CardNews::NotStarted`
+  and `Told::NotStarted`: the card made with a forced rate did not start
+  within 5 s and was made again without the force. The fake card's
+  survey can take passes (`FakeCardHandle::survey_takes`), its moves can
+  fail (`fail_rates`), a `NotTaken` or `NotStarted` told asks for a
+  remake, made through the bridge, and `remakes_while_running` counts
+  remakes made while its real-time side was in use.
+- `paradiso-card-bridge`: `CardIo::off_card` (default: nothing), called on
+  the real-time thread when the engine stops calling the card for a
+  while: a park, a reattach, the end of its run.
+- `paradiso receive --card` and `send --card`: the graph's rate is
+  cleared on the card's own thread before a stream is made again, so the
+  new stream's first reading is never wiped.
 - `paradiso`: `CaptureSource::for_stream` reads a card into a stream at
   any rate and packet a stream is sent in (`new` stays 48 kHz, 1 ms).
 - `paradiso-audio`: `Input::open_at_rate`, and `choose_input_config` with
@@ -471,6 +553,9 @@ it does not. See "Fixed: the 44.1 kHz top octave" below.
 
 ### Added
 
+- `paradiso`: `RingReader::restarts_settled`, the ring's restart count
+  waiting out a write under way, where `restarts` (which never waits)
+  gives its last answer again; off real-time threads.
 - `paradiso`: `send_session::check_destination(destination, interface)` and
   `send_session::kept_group(group)` are public, for a host that checks a
   destination when it is typed in, before a send is opened (Cielo).

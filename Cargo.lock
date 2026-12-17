@@ -1007,6 +1007,7 @@ dependencies = [
  "libc",
  "paradiso",
  "paradiso-card",
+ "pipewire",
 ]
 
 [[package]]
