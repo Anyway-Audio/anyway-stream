@@ -518,11 +518,11 @@ pub struct ClockConfig {
     /// two clocks that share an identity and start in the same nanosecond
     /// still number apart. 0 by default.
     pub sequence_seed: u64,
-    /// minorVersionPTP written in every message this clock sends: 0 (IEEE
-    /// 1588-2008, the default) or 1 (IEEE 1588-2019, header octet 1 then
-    /// 0x12). Not yet tried against hardware: a 2008-era device should
-    /// ignore these four bits (reserved in its edition), but one that
-    /// reads the whole octet as the version would drop every message.
+    /// minorVersionPTP written in every message this clock sends: 1 (IEEE
+    /// 1588-2019, PTP 2.1, header octet 1 then 0x12; the default) or 0
+    /// (IEEE 1588-2008, PTP 2.0). A 2008-era device should ignore these
+    /// four bits (reserved in its edition), but one that reads the whole
+    /// octet as the version would drop every message: for such gear, set 0.
     /// Only the low four bits are used. Messages received are accepted
     /// whatever their minor version, as long as versionPTP is 2.
     pub ptp_minor_version: u8,
@@ -661,7 +661,7 @@ impl ClockConfig {
             priority2: LAST_RESORT_PRIORITY,
             utc_offset_valid,
             sequence_seed: 0,
-            ptp_minor_version: 0,
+            ptp_minor_version: 1,
             profile: PtpProfile::Aes67Media,
         }
     }
@@ -682,7 +682,7 @@ impl ClockConfig {
             priority2,
             utc_offset_valid: false,
             sequence_seed: 0,
-            ptp_minor_version: 0,
+            ptp_minor_version: 1,
             profile: PtpProfile::Aes67Media,
         }
     }
@@ -698,7 +698,7 @@ impl ClockConfig {
             priority2: LAST_RESORT_PRIORITY,
             utc_offset_valid: false,
             sequence_seed: 0,
-            ptp_minor_version: 0,
+            ptp_minor_version: 1,
             profile: PtpProfile::Aes67Media,
         }
     }
@@ -4237,14 +4237,14 @@ mod tests {
         }
 
         #[test]
-        fn the_default_is_ieee_1588_2008() {
+        fn the_default_is_ieee_1588_2019() {
             let identity = identity(1);
             for config in [
                 ClockConfig::last_resort(0, identity, false),
                 ClockConfig::preferred(0, identity, 100, 128),
                 ClockConfig::follow_only(0, identity),
             ] {
-                assert_eq!(config.ptp_minor_version, 0);
+                assert_eq!(config.ptp_minor_version, 1);
             }
         }
 

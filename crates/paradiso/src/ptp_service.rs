@@ -9,7 +9,9 @@
 //! clock may serve ([`Serve`]): by default a host follows the best master
 //! it hears and, on a wired link, serves time itself when it hears none
 //! ([`PtpConfig::serve_if_alone`]). [`PtpService::start`] takes the older
-//! [`PtpOptions`] and behaves exactly as it always has.
+//! [`PtpOptions`] and behaves exactly as it always has, which includes
+//! writing PTP 2.0 (minorVersionPTP 0); [`PtpConfig`] writes PTP 2.1 by
+//! default.
 //!
 //! When serving, it sends Announce (once a second) and two-step Sync and
 //! Follow_Up (eight a second) to the PTP group, and answers each Delay_Req
@@ -98,7 +100,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(2);
 
 /// How this machine takes part in PTP, for [`PtpService::start`]. Newer
 /// hosts use [`PtpConfig`] and [`PtpService::start_with`], which can serve
-/// as a clock of last resort and refuse to serve on Wi-Fi.
+/// as a clock of last resort and refuse to serve on Wi-Fi. A clock started
+/// from these options writes PTP 2.0 (minorVersionPTP 0), as it always
+/// has; [`PtpConfig`] writes 2.1 by default.
 #[derive(Debug, Clone, Copy)]
 pub struct PtpOptions {
     pub domain: u8,
@@ -189,9 +193,9 @@ pub struct PtpConfig {
     /// kept by a time service (on Linux with glibc and on macOS, the
     /// kernel's NTP state); never for a time given here.
     pub own_time: Option<ClockModel>,
-    /// minorVersionPTP to write in every message sent: 0 (IEEE 1588-2008,
-    /// the default) or 1 (IEEE 1588-2019). 1 is not yet tried against
-    /// hardware; see [`ClockConfig::ptp_minor_version`]. Messages of PTP
+    /// minorVersionPTP to write in every message sent: 1 (IEEE 1588-2019,
+    /// PTP 2.1, the default) or 0 (IEEE 1588-2008, PTP 2.0, for older gear
+    /// that refuses 2.1); see [`ClockConfig::ptp_minor_version`]. Messages of PTP
     /// version 2 are accepted whatever their minor version either way.
     pub ptp_minor_version: u8,
     /// The profile to follow by: [`PtpProfile::Aes67Media`] by default.
@@ -218,7 +222,7 @@ impl PtpConfig {
             serve: Serve::Never,
             identity: None,
             own_time: None,
-            ptp_minor_version: 0,
+            ptp_minor_version: 1,
             profile: PtpProfile::Aes67Media,
             on_link_only: false,
         }
@@ -273,6 +277,9 @@ impl Plan {
         // As this has always announced it; whether the system clock is
         // kept to UTC is not asked.
         clock.utc_offset_valid = true;
+        // As this has always written it: PTP 2.0. Only `PtpConfig` (and
+        // so `start_with`) writes 2.1 by default.
+        clock.ptp_minor_version = 0;
         Plan {
             clock,
             refused: None,
@@ -1055,7 +1062,8 @@ impl PtpService {
     /// links of unknown kind included. This path is deliberately not gated
     /// by the link, so its existing callers behave as before. For serving
     /// when alone, and refusing Wi-Fi and unknown links, use
-    /// [`PtpService::start_with`].
+    /// [`PtpService::start_with`]. It writes PTP 2.0 (minorVersionPTP 0),
+    /// whereas a [`PtpConfig`] writes 2.1 by default.
     pub fn start(interface: Ipv4Addr, options: PtpOptions) -> io::Result<Self> {
         let (identity, stands_in) = identity_for(options.identity, options.grandmaster, || {
             net::clock_card_address(interface)
@@ -1855,18 +1863,19 @@ mod tests {
             PtpConfig::serve_if_alone(0),
             PtpConfig::prefer(0, 100),
         ] {
-            // IEEE 1588-2008 unless asked.
-            assert_eq!(config.ptp_minor_version, 0);
+            // IEEE 1588-2019 (PTP 2.1) unless asked otherwise.
+            assert_eq!(config.ptp_minor_version, 1);
             for link in [LinkKind::Wired, LinkKind::Wireless] {
                 let plan = Plan::new(&config, link, port_identity(3), true);
-                assert_eq!(plan.clock.ptp_minor_version, 0);
+                assert_eq!(plan.clock.ptp_minor_version, 1);
                 let mut asked = config;
-                asked.ptp_minor_version = 1;
+                asked.ptp_minor_version = 0;
                 let plan = Plan::new(&asked, link, port_identity(3), true);
-                assert_eq!(plan.clock.ptp_minor_version, 1, "{config:?} {link:?}");
+                assert_eq!(plan.clock.ptp_minor_version, 0, "{config:?} {link:?}");
             }
         }
-        // The older start, from `PtpOptions`, has no such setting.
+        // The older start, from `PtpOptions`, has no such setting and
+        // keeps writing PTP 2.0.
         let legacy = Plan::legacy(&PtpOptions::follow(0), port_identity(3));
         assert_eq!(legacy.clock.ptp_minor_version, 0);
     }

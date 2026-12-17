@@ -205,6 +205,12 @@ masters, or the sender was started before the master changed and has
 not announced again. Find out which device is the master (`paradiso ptp
 --no-serve --seconds 30`).
 
+**A device ignores Paradiso's PTP.** Paradiso writes PTP version 2.1
+(IEEE 1588-2019) by default. A device that does not answer it, or never
+shows Paradiso as a master or follower, may refuse 2.1: try
+`--ptp-minor-version 0` (PTP 2.0, IEEE 1588-2008) on `ptp`, `receive`
+or `send`.
+
 **No lock in time for a receive.** `receive` waits up to 15 s, then
 times the stream from its own packets and says so:
 

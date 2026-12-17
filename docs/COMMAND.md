@@ -31,7 +31,7 @@ come before or after the subcommand.
 | `--grandmaster` | off | Serve as PTP grandmaster at `--priority1` when no better clock is on the network, on a wired link only. Without it, the command still serves when it hears no master at all, as a clock of last resort (priority 255), on a wired link only. Conflicts with `--no-serve`. |
 | `--no-serve` | off | Follow PTP only; never serve time, even when no master is heard. For `ptp`, `receive` and `send`; `card` refuses it. Conflicts with `--grandmaster`. |
 | `--priority1 <N>` | 254 | Election priority when `--grandmaster` is given. Lower wins; devices default to 128, so the default yields to any of them. |
-| `--ptp-minor-version <0\|1>` | 0 | Minor version written in every PTP message sent. 0 is IEEE 1588-2008. 1 is IEEE 1588-2019 (PTP 2.1), untested against hardware. Messages of either are accepted. For `ptp`, `receive` and `send`; `card` refuses a value other than 0. |
+| `--ptp-minor-version <0\|1>` | 1 | Minor version written in every PTP message sent. 1 is IEEE 1588-2019 (PTP 2.1). 0 is IEEE 1588-2008 (PTP 2.0), for older gear that refuses 2.1. Messages of either are accepted. For `ptp`, `receive` and `send`; `card` writes 2.0 and refuses 1. |
 | `--clock-id <ID>` | from the network card when `--grandmaster` is given; otherwise made up for the run | This machine's PTP clock identity as eight hex bytes, for example `02-00-00-FF-FE-00-00-01`. Set it to run two such clocks on one machine. |
 | `--dns-domain <DOMAIN>` | off (multicast discovery) | Find streams by asking a DNS server for the RAVENNA sessions of this domain. SAP and multicast DNS are then not used. |
 | `--dns-server <ADDR[:PORT]>` | the server this machine uses | The DNS server to ask. Needs `--dns-domain`. |
