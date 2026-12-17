@@ -66,10 +66,10 @@ struct State {
     /// A rate may be set after start (while its real-time side is not
     /// running): [`FakeCardHandle::allow_rerates`].
     rerates: bool,
-    /// Calls its real-time side has had ([`CardIo::health`], each pass of
-    /// the real-time loop): how [`CardHost::set_rate`] tells that side is
-    /// running.
-    io_passes: u64,
+    /// Threads that have used its real-time side and not yet ended: that
+    /// side is running while any is ([`CardHost::set_rate`] refuses then).
+    /// Each thread is counted at its first call, and let go as it ends.
+    io_threads: usize,
 }
 
 struct Shared {
@@ -205,7 +205,7 @@ impl FakeCardHandle {
                 rates_asked: Vec::new(),
                 refuse_rates: false,
                 rerates: false,
-                io_passes: 0,
+                io_threads: 0,
             }),
             host_dropped: AtomicBool::new(false),
             io_dropped: AtomicBool::new(false),
@@ -306,8 +306,8 @@ impl CardHost for FakeHost {
 
     /// Any rate a stream is sent at, before start; after start only once
     /// a test allowed it ([`FakeCardHandle::allow_rerates`]), and never
-    /// while its real-time side runs (a call to that side within 20 ms
-    /// refuses it: the bridge stops that side before it asks). Its frame
+    /// while its real-time side runs: while a thread that used that side
+    /// has not ended (the bridge stops that thread before it asks). Its frame
     /// count runs at the new rate from then on. Every rate but its own is
     /// refused while [`FakeCardHandle::refuse_rates`] says so. Its input
     /// lead and output lag stay 3 ms and 1 ms (144 and 48 frames at 48
@@ -322,11 +322,7 @@ impl CardHost for FakeHost {
                     "the fake card's rate is set before start, unless a test allows more",
                 ));
             }
-            let passes = state.io_passes;
-            drop(state);
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            state = self.shared.state();
-            if state.io_passes != passes {
+            if state.io_threads > 0 {
                 return Err(CardError::refused(
                     "the fake card's real-time side is running",
                 ));
@@ -374,6 +370,42 @@ impl CardHost for FakeHost {
     }
 }
 
+thread_local! {
+    /// The fake cards whose real-time side this thread has used: each is
+    /// let go as the thread ends ([`IoUsers`]).
+    static IO_USERS: RefCell<IoUsers> = const { RefCell::new(IoUsers(Vec::new())) };
+}
+
+/// The fake cards a thread has used the real-time side of.
+struct IoUsers(Vec<Arc<Shared>>);
+
+impl Drop for IoUsers {
+    /// The thread ends: it no longer runs their real-time side.
+    fn drop(&mut self) {
+        for shared in self.0.drain(..) {
+            shared.state().io_threads -= 1;
+        }
+    }
+}
+
+impl FakeIo {
+    /// Counts this thread as running the card's real-time side, once,
+    /// until it ends.
+    fn note_thread(&self) {
+        let _ = IO_USERS.try_with(|users| {
+            let mut users = users.borrow_mut();
+            if !users
+                .0
+                .iter()
+                .any(|shared| Arc::ptr_eq(shared, &self.shared))
+            {
+                self.shared.state().io_threads += 1;
+                users.0.push(self.shared.clone());
+            }
+        });
+    }
+}
+
 impl Drop for FakeHost {
     fn drop(&mut self) {
         self.shared.host_dropped.store(true, Ordering::Relaxed);
@@ -414,12 +446,12 @@ impl CardIo for FakeIo {
     /// What [`FakeCardHandle::set_health`] set last (by default
     /// [`CardHealth::default`]).
     fn health(&self) -> CardHealth {
-        let mut state = self.shared.state();
-        state.io_passes += 1;
-        state.health
+        self.note_thread();
+        self.shared.state().health
     }
 
     fn frame_at(&self, local_ns: i64) -> f64 {
+        self.note_thread();
         let state = self.shared.state();
         let per_ns = state.rate as f64 * 1e-9;
         match state.line {
@@ -704,8 +736,9 @@ mod tests {
         assert_eq!(card.dropped(), (true, true));
     }
 
-    /// M6: once started, the fake takes another rate only when a test
-    /// allowed it, and never while its real-time side runs.
+    /// M6, F2: once started, the fake takes another rate only when a test
+    /// allowed it, and never while a thread running its real-time side
+    /// has not ended (told by that side, not by timing).
     #[test]
     fn the_fakes_rate_moves_after_start_only_if_allowed_and_never_while_it_runs() {
         let (mut host, card) = FakeHost::new();
@@ -721,9 +754,12 @@ mod tests {
         assert!(!host.offers(32_000));
         // Its real-time side, run as the engine's loop runs it.
         let stop = Arc::new(AtomicBool::new(false));
+        let (first, used) = std::sync::mpsc::channel();
         let running = {
             let stop = stop.clone();
             std::thread::spawn(move || {
+                let _ = io.health();
+                first.send(()).unwrap();
                 while !stop.load(Ordering::Relaxed) {
                     let _ = io.health();
                     std::thread::sleep(std::time::Duration::from_millis(1));
@@ -731,7 +767,7 @@ mod tests {
                 io
             })
         };
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        used.recv().unwrap();
         assert!(host.set_rate(48_000).is_err());
         assert_eq!(host.rate(), 96_000);
         stop.store(true, Ordering::Relaxed);

@@ -106,7 +106,9 @@ pub trait CardHost: Sized + Send + 'static {
     /// ([`MatchRefusal::NotOffered`](crate::MatchRefusal::NotOffered))
     /// with the real-time thread left running. Saying yes is not a
     /// promise: `set_rate` may still refuse. By default only the rate the
-    /// card has, as `set_rate`'s default takes.
+    /// card has, as `set_rate`'s default takes. A host that overrides
+    /// `set_rate` must override `offers` too, with the rates its card
+    /// really takes: by default match never moves it.
     fn offers(&self, rate: u32) -> bool {
         rate == self.rate()
     }
