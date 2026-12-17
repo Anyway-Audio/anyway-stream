@@ -48,9 +48,10 @@
 // The stream timer period, in milliseconds (a KMDF high-resolution timer).
 #define PARADISO_TICK_MS 1
 
-// At most this many packet completions are reported from one timer tick.
-// A tick that comes later than this many packets just moves the position on.
-#define PARADISO_MAX_NOTIFY_PER_TICK 4u
+// At most this many packet completions are reported from one timer tick
+// (and never more than the stream's packet count, so no completion names a
+// packet the ring has already overwritten). A later tick just moves on.
+#define PARADISO_MAX_NOTIFY_PER_TICK 2u
 
 // The sample formats both endpoints offer, in the order they are added to the
 // pin's format lists (the first is the default).
@@ -85,13 +86,19 @@ typedef struct _PARADISO_CIRCUIT_CONTEXT {
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PARADISO_CIRCUIT_CONTEXT, ParadisoGetCircuitContext)
 
 // One stream. Fields marked [lock] are shared between the timer DPC and the
-// PASSIVE_LEVEL ACX callbacks and are touched only under Lock.
+// PASSIVE_LEVEL ACX callbacks and are touched only under Lock. Fields marked
+// [mutex] are touched only at PASSIVE_LEVEL with TimerMutex held: every
+// WdfTimerStart / WdfTimerStop happens under it, so stops never run
+// concurrently (WdfTimerStop page, Caution) and a stop that returns has seen
+// every queued tick finish (Wait = TRUE).
 typedef struct _PARADISO_STREAM_CONTEXT {
     BOOLEAN IsCapture;
     PARADISO_FORMAT Format;
     ULONG BlockAlign;          // bytes per frame
     PARADISO_CLOCK Clock;      // a copy of the device's clock
-    WDFTIMER Timer;
+    KMUTEX TimerMutex;         // a dispatcher mutex: holding it keeps IRQL at PASSIVE_LEVEL
+    WDFTIMER Timer;            // [mutex] NULL once the timer's own cleanup has run
+    BOOLEAN TimerArmed;        // [mutex] started and not yet stopped with wait
     KSPIN_LOCK Lock;
 
     // Set by EvtAcxStreamAllocateRtPackets, cleared by EvtAcxStreamFreeRtPackets.

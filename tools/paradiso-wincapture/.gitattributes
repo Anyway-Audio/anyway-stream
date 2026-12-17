@@ -1,0 +1,2 @@
+# Windows tools read these with CRLF line ends.
+*.cmd text eol=crlf

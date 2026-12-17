@@ -782,6 +782,7 @@ counts a packet as sent and does not hand it to the network.
 | `windows-driver` | The Windows sound card's kernel driver (C, ACX/KMDF; not a crate). Stage 1, builds with the EWDK, not yet loaded: one render and one capture endpoint, a test tone, no link to the engine yet (see [windows-driver/README.md](windows-driver/README.md)) |
 | `tools/paradiso-cli` | The `paradiso` command: `interfaces`, `devices`, `discover`, `ptp`, `receive`, `send`, `card` |
 | `tools/paradiso-bench` | `paradiso-bench` (not published): two machines on one network test each other's PTP, sending and receiving, and print one report (see [its README](tools/paradiso-bench/README.md)) |
+| `tools/paradiso-wincapture` | `paradiso-wincapture` (not published, Windows): captures from the Paradiso Windows card through WASAPI and measures the stage 1 test tone and every discontinuity against QPC (see [windows-driver/README.md](windows-driver/README.md), "Stage 1 gate checklist") |
 
 ## Trying it against hardware
 

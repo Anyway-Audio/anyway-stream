@@ -248,7 +248,14 @@ ParadisoCreateCircuits(_In_ WDFDEVICE Device)
     PPARADISO_DEVICE_CONTEXT deviceContext = ParadisoGetDeviceContext(Device);
     ACXCIRCUIT circuit;
 
-    ParadisoFillKsFormats();
+    // Filled once: later prepares (rebalance) must not rewrite the formats
+    // that existing ACXDATAFORMAT objects were made from.
+    static BOOLEAN ksFormatsFilled = FALSE;
+
+    if (!ksFormatsFilled) {
+        ParadisoFillKsFormats();
+        ksFormatsFilled = TRUE;
+    }
 
     if (deviceContext->Render == NULL) {
         status = ParadisoCreateCircuit(Device, FALSE, &circuit);
@@ -267,8 +274,10 @@ ParadisoCreateCircuits(_In_ WDFDEVICE Device)
         status = ParadisoCreateCircuit(Device, TRUE, &circuit);
         if (!NT_SUCCESS(status)) {
             // The render circuit stays registered; release hardware removes
-            // it. UNVERIFIED: that WDF calls release hardware after a failed
-            // prepare hardware (see README, "Unverified").
+            // it ("The framework always calls the driver's
+            // EvtDeviceReleaseHardware callback function if the driver's
+            // EvtDevicePrepareHardware callback function has been called, even
+            // if EvtDevicePrepareHardware returned a failure code").
             return status;
         }
         status = AcxDeviceAddCircuit(Device, circuit);

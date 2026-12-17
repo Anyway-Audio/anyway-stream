@@ -74,10 +74,22 @@ This directory is not a Cargo crate and is not part of the Rust workspace.
   page-rounded buffer at offset 0.
 - **Lifetime.** Circuits are created and added in
   `EvtDevicePrepareHardware`, and removed in `EvtDeviceReleaseHardware`
-  (the only callbacks those two calls are allowed in). The timer is stopped
-  (with wait) on pause and on release hardware; packet memory is freed in
+  (the only callbacks those two calls are allowed in). Each stream's timer
+  is started and stopped only under a per-stream dispatcher mutex
+  (`KMUTEX`, which keeps IRQL at PASSIVE_LEVEL as `WdfTimerStop` with
+  `Wait = TRUE` requires). One stop routine serves Pause, ReleaseHardware,
+  FreeRtPackets, the stream's cleanup and the timer's own cleanup: the first
+  caller after a start stops the timer and waits for any queued tick; the
+  others find it stopped. So stops never run concurrently (`WdfTimerStop`
+  page, Caution), and packet memory is freed only after a stop has returned
+  and while Run can no longer start the timer on it (Run needs the buffer,
+  which is cleared under the same mutex). The timer's own cleanup callback
+  (WDF deletes a child before its parent, "Framework Object Life Cycle")
+  stops it if needed and forgets its handle, so a later call can never pass
+  a deleted timer to `WdfTimerStop`. Packet memory is freed in
   `EvtAcxStreamFreeRtPackets`, or in the stream's cleanup callback if ACX
-  did not call that.
+  did not call that; the order of those calls does not matter ("This
+  ordering isn't guaranteed", ACX streaming page).
 
 ### HVCI (memory integrity)
 
@@ -155,9 +167,15 @@ Build facts the first build confirmed:
 
 ## Test signing and install (Hyper-V VM)
 
-The VM is a Hyper-V Generation 2 VM with Secure Boot **off** and Test Mode
-on. Commands are run in an elevated prompt. Names in angle brackets are
-placeholders.
+The VM is a Hyper-V Generation 2 VM with Secure Boot **off**, Test Mode on
+and memory integrity (HVCI) on. Commands are run in an elevated prompt.
+Names in angle brackets are placeholders. Tool paths below are those of the
+EWDK 10.0.28000 build environment, checked on the build machine:
+`signtool` is on its PATH (`%WDKBinRoot%x64`); Inf2Cat is not and is
+`%WDKBinRoot%x86\inf2cat.exe`; `devcon.exe` and `devgen.exe` are in
+`%WDKToolRoot%x64`. (`%WDKBinRoot%` is `D:\Program Files\Windows
+Kits\10\bin\10.0.28000.0\` and `%WDKToolRoot%` is `D:\Program
+Files\Windows Kits\10\Tools\10.0.28000.0\` with the ISO at D:.)
 
 ### 1. The VM, once
 
@@ -165,12 +183,50 @@ On the host (PowerShell, elevated):
 
     Set-VMFirmware -VMName <vm> -EnableSecureBoot Off
 
-In the VM (elevated), then restart:
+Also on the host, while the VM is off (the PM sets this):
+
+    Set-VMProcessor -VMName <vm> -ExposeVirtualizationExtensions $true
+
+Learn's requirements for memory integrity in a Hyper-V VM list only a
+Generation 2 VM on a Windows 10 1607 / Server 2016 or later host ("Enable
+memory integrity", "Requirements for running memory integrity in Hyper-V
+virtual machines"); exposing the virtualization extensions is a precaution
+that costs nothing. Do not run `Set-VMSecurity -VirtualizationBasedSecurityOptOut
+$true`: that turns memory integrity off for the VM.
+
+In the VM (elevated):
 
     bcdedit /set testsigning on
 
-"Test Mode" then shows on the desktop. If `bcdedit` says the value is
-protected by Secure Boot policy, Secure Boot is still on.
+Then turn memory integrity on, either in Windows Security > Device security
+> Core isolation details > Memory integrity, or with the registry settings
+from Learn's "Enable memory integrity" page (without UEFI lock):
+
+    reg add "HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard" /v "EnableVirtualizationBasedSecurity" /t REG_DWORD /d 1 /f
+    reg add "HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard" /v "Locked" /t REG_DWORD /d 0 /f
+    reg add "HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity" /v "Enabled" /t REG_DWORD /d 1 /f
+    reg add "HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity" /v "Locked" /t REG_DWORD /d 0 /f
+
+Learn's recommended set also writes `RequirePlatformSecurityFeatures` = 1
+("Secure Boot"); it is left out here because this VM runs with Secure Boot
+off. Restart the VM. "Test Mode" then shows on the desktop. If `bcdedit`
+says the value is protected by Secure Boot policy, Secure Boot is still on.
+
+**Check that memory integrity is running** (elevated PowerShell), and record
+the output in the gate report:
+
+    Get-CimInstance -ClassName Win32_DeviceGuard -Namespace root\Microsoft\Windows\DeviceGuard |
+        Select-Object VirtualizationBasedSecurityStatus, SecurityServicesConfigured, SecurityServicesRunning, CodeIntegrityPolicyEnforcementStatus
+
+Pass: `VirtualizationBasedSecurityStatus` is 2 ("VBS is enabled and
+running") and `SecurityServicesRunning` contains 2 ("memory integrity is
+running"). `msinfo32` shows the same at the bottom of System Summary
+("Virtualization-based security Services Running" lists Hypervisor enforced
+Code Integrity). **UNVERIFIED**: whether VBS runs with Secure Boot off. If
+the status is 1 ("enabled but not running"), stop: the gate cannot be run
+as configured, and the PM decides (test signing needs Secure Boot off, the
+gate needs memory integrity on). Check again after installing the driver
+and at the end of the gate.
 
 ### 2. A test certificate, once (on the build machine)
 
@@ -181,8 +237,9 @@ PowerShell, elevated:
         -NotAfter (Get-Date).AddYears(2)
     Export-Certificate -Cert $cert -FilePath ParadisoTest.cer
 
-Older alternative, from the WDK tools: `makecert -r -pe -ss PrivateCertStore
--n "CN=Paradiso Test" ParadisoTest.cer` (then sign with `/s PrivateCertStore`).
+Older alternative, from the EWDK prompt (`makecert` is on its PATH, in
+`%WDKBinRoot%x64`): `makecert -r -pe -ss PrivateCertStore -n "CN=Paradiso
+Test" ParadisoTest.cer` (then sign with `/s PrivateCertStore`).
 
 ### 3. Sign the package (in the EWDK prompt)
 
@@ -190,7 +247,7 @@ Sign the driver, make the catalog over the signed driver, sign the catalog:
 
     cd windows-driver\build\Release\package
     signtool sign /v /fd sha256 /sm /s My /n "Paradiso Test" ParadisoCard.sys
-    inf2cat /driver:. /os:10_X64
+    "%WDKBinRoot%x86\inf2cat.exe" /driver:. /os:10_X64
     signtool sign /v /fd sha256 /sm /s My /n "Paradiso Test" ParadisoCard.cat
 
 (The build already ran Inf2Cat once, over the unsigned `.sys`; run it again
@@ -205,14 +262,15 @@ Copy `ParadisoTest.cer` into the VM. Elevated PowerShell:
 
 ### 5. Install
 
-Copy the package folder into the VM. A root-enumerated device must be
-created as well as the driver added, so `pnputil /add-driver` alone is not
-enough. With `devcon` from the WDK tools (`Tools\x64\devcon.exe` in the
-EWDK):
+Copy the package folder into the VM, and `devcon.exe` with it (from
+`%WDKToolRoot%x64\devcon.exe` on the EWDK; the VM has no EWDK). A
+root-enumerated device must be created as well as the driver added, so
+`pnputil /add-driver` alone is not enough:
 
     devcon install ParadisoCard.inf Root\ParadisoCard
 
-Alternative, **UNVERIFIED**: `devgen /add /bus ROOT /hardwareid Root\ParadisoCard`,
+Alternative, **UNVERIFIED** (`devgen.exe` is beside `devcon.exe`):
+`devgen /add /bus ROOT /hardwareid Root\ParadisoCard`,
 then `pnputil /add-driver ParadisoCard.inf /install`.
 
 Check: Device Manager shows "Paradiso" under "Sound, video and game
@@ -238,6 +296,11 @@ leak check in the gate).
 
     devcon disable Root\ParadisoCard
     devcon enable Root\ParadisoCard
+
+Disable only with no stream running: ACX fails query-remove while a stream
+is in RUN ("ACX device enumeration"). If `devcon disable` says a restart is
+needed, the removal was vetoed and the device was not disabled: that cycle
+fails, it does not pass.
     devcon remove Root\ParadisoCard
     pnputil /enum-drivers                       (find the oemNN.inf of ParadisoCard)
     pnputil /delete-driver oem<NN>.inf /uninstall
@@ -247,18 +310,67 @@ To turn Verifier off afterwards: `verifier /reset` and restart.
 ## Stage 1 gate checklist
 
 From the design note, "Gate 1". All in the Hyper-V Gen 2 VM, Test Mode on,
-Secure Boot off, memory integrity on, Driver Verifier on the driver with
-the standard flags plus `0x02000000` (step 6). Each item is a measured pass/fail written up in a report next
-to the design note.
+Secure Boot off, memory integrity on and checked (step 1), Driver Verifier
+on the driver with the standard flags plus `0x02000000` (step 6). Each item
+is a measured pass/fail written up in a report next to the design note.
 
 - [ ] Builds from the EWDK command line (`build.cmd`, no errors, no warnings).
 - [ ] `dumpbin /headers ParadisoCard.sys` shows "NX compatible".
+- [ ] Memory integrity is running before install and at the end
+      (`Win32_DeviceGuard`: `VirtualizationBasedSecurityStatus` 2,
+      `SecurityServicesRunning` contains 2; step 1).
 - [ ] Loads; both endpoints appear in Sound settings (output and input, "Paradiso").
 - [ ] 10 min of playback to the render endpoint with no Verifier stop.
-- [ ] A 10 min capture recording from the capture endpoint: 1 kHz ± 0.01 %
-      measured against QPC, 0 discontinuities.
-- [ ] Disable/enable the device 20 times, then uninstall: no Verifier stop,
-      no leaked pool (Verifier pool tracking, `verifier /query`).
+- [ ] A 10 min capture from the capture endpoint, measured with
+      `paradiso-wincapture` (below): `RESULT PASS`, that is tone within
+      ±100 ppm (0.01 %) of 1 kHz against QPC, and 0 discontinuities of every
+      kind it counts.
+- [ ] Disable/enable the device 20 times with no stream running (no cycle
+      may report "restart needed"), then uninstall: no Verifier stop, and no
+      leaked pool. Before uninstalling, record `verifier /query` (the
+      ParadisoCard pool counters should be back to the idle values); a
+      driver unloaded with outstanding allocations under Verifier pool
+      tracking stops with bug check 0xC4 (a leak subcode), which fails the
+      item.
+
+### Measuring the capture: `paradiso-wincapture`
+
+`tools/paradiso-wincapture` (Rust, in the workspace) opens the capture
+endpoint whose name contains "Paradiso" in WASAPI shared mode, reads it for
+a set time, and reports:
+
+- the stream's rate against QPC: the least-squares slope of the WASAPI
+  device position over the QPC time stamps `IAudioCaptureClient::GetBuffer`
+  returns, in Hz and ppm;
+- the tone's frequency against QPC: cycles per frame from interpolated
+  zero crossings, times that rate;
+- discontinuities: `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY` on any packet
+  after the first (the first is shown apart), `SILENT` and
+  `TIMESTAMP_ERROR` packets, device-position gaps between packets, and
+  sample-level breaks of the sine (each sample must satisfy x[n] =
+  2 cos(w) x[n-1] − x[n-2] within 1e-3 of the peak; this holds for any
+  amplitude and phase, so endpoint volume does not matter);
+- frames where the two channels differ, and the peak.
+
+It exits 0 on PASS, 1 on FAIL, 2 if it could not measure. Build it on the
+build machine from the EWDK prompt, with cargo on PATH:
+
+    tools\paradiso-wincapture\build-ewdk.cmd
+
+(the EWDK prompt has no Windows SDK in `LIB`; the script adds the EWDK's own
+`um` and `ucrt` import libraries). Copy `target\release\paradiso-wincapture.exe`
+into the VM and run:
+
+    paradiso-wincapture --list                 (the active capture endpoints)
+    paradiso-wincapture --seconds 600          (the gate: 10 min)
+
+In shared mode the client gets the engine's mix format; the tool prints it.
+If the endpoint's default format in Sound settings is not 48000 Hz, the
+engine resamples and the result does not measure the card: set it to
+48000 Hz first. Options: `--device <text>`, `--tone-hz`, `--max-ppm`,
+`--tolerance`. **UNVERIFIED** until the driver loads: the WASAPI path has
+only been built (and its analysis unit-tested); it has not yet captured
+from a live stream.
 
 Also worth recording at this stage (not gates): which formats Windows picks
 in shared mode for each endpoint, whether event-driven (2 packets) or
@@ -296,7 +408,14 @@ What remains can only be settled by loading the driver, most likely first:
    `Communication = AcxPinCommunicationNone`. Pins are added in data-flow
    order (capture: bridge first). The ACX pages say ACX makes the missing
    bridge pin itself if the driver adds none; if the explicit bridge pins are
-   refused, delete them and let ACX make them.
+   refused, delete them and let ACX make them. Two Learn sentences point the
+   other way and are the first things to try if the endpoints do not appear:
+   `acx-streaming`, "For a Render circuit, the Source Pin is used to control
+   the render behavior … For a Capture circuit, the Sink Pin…", and
+   `acx-summary-of-objects`, "By default ACX connects the elements starting
+   from the circuit's ACX request sink pin and ending with the circuit's
+   device bridge pin for both render and capture devices" (which reads as
+   streaming pin first for capture as well).
 4. **Timer-driven packet size.** For `PacketCount = 1` the packet is reported
    as the page-rounded size (larger than asked), following the ACX streaming
    page's 21.333 ms example. ACX may want `RtPacketSize` equal to the request.
@@ -309,16 +428,19 @@ What remains can only be settled by loading the driver, most likely first:
    `AUDIO_SIGNALPROCESSINGMODE_DEFAULT` holds the same three ACXDATAFORMAT
    objects as the RAW list. Whether one format object may be in two lists is
    not stated.
-7. **Release hardware after a failed prepare hardware** (circuit.c): the
-   render circuit stays registered if the capture circuit fails, on the
-   assumption that WDF then calls release hardware.
-8. **Stream cleanup and the timer.** The cleanup callback frees packet
-   memory without stopping the timer (the timer is a child of the stream and
-   may already be deleted); the buffer pointer is cleared under the lock
-   first, so a queued tick cannot touch freed memory. Whether a tick can
-   still call `AcxRtStreamNotifyPacketComplete` on a stream being deleted is
-   not settled (it only does so when the stream is running, and the stream
-   is paused before it is deleted).
+7. *(Closed: `EVT_WDF_DEVICE_RELEASE_HARDWARE` says "The framework always
+   calls the driver's EvtDeviceReleaseHardware callback function if the
+   driver's EvtDevicePrepareHardware callback function has been called, even
+   if EvtDevicePrepareHardware returned a failure code".)*
+8. **Stream teardown and the timer.** The teardown no longer depends on the
+   order of Pause, ReleaseHardware, FreeRtPackets and cleanup ("How it
+   works", Lifetime). What remains assumed: that WDF calls the timer's
+   cleanup callback, with the timer handle still valid, before the stream's
+   (from "Object deletion starts from the object farthest from the parent"
+   and "the object's handle remains valid until after the reference count
+   becomes zero"), and that `WdfTimerStop` may be called from the timer's
+   own cleanup callback (no page forbids or allows it; it only happens if
+   ACX deletes a stream it never paused).
 9. *(Settled by the first build: every macro and function exists and
    compiles with the types used.)*
 10. **Install tool**: `devcon install` is the primary route; `devgen` +
