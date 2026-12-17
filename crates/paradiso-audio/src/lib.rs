@@ -19,6 +19,7 @@ use paradiso::capture::{self, CaptureReader};
 use paradiso::clock::{ClockSource, MediaClock};
 use paradiso::delivery::{DeliveryCounts, DeliveryLog, RunCursor};
 use paradiso::net::local_now_ns;
+use paradiso::output_guard::{GuardCounters, GuardCounts, OutputLimit};
 use paradiso::playout::{LinkOffset, ResyncRule};
 use paradiso::ring::RingReader;
 
@@ -375,18 +376,86 @@ impl Player {
     pub fn device_rate(&self) -> u32 {
         self.output.rate()
     }
+
+    /// What the guard at the card changed (see [`Output::guarded`]).
+    pub fn guarded(&self) -> GuardCounts {
+        self.output.guarded()
+    }
 }
 
 /// The largest block, in device frames, that space is set aside for. A
 /// larger one still plays, but the callback has to ask for memory once.
 const RESERVED_FRAMES: usize = 8192;
 
-/// Writes float samples to a sound card's own sample type. Values beyond
-/// full scale clip.
+/// Writes float samples to a sound card's own sample type, as `cpal`'s
+/// conversion does, with no guard: for 16- and 32-bit integers values
+/// beyond full scale saturate, but for 24-bit ones +1.0 and above wrap
+/// (see [`paradiso::output_guard`]). Only [`to_card`] calls it.
 fn to_device<T: FromSample<f32>>(floats: &[f32], out: &mut [T]) {
     for (out, float) in out.iter_mut().zip(floats) {
         *out = T::from_sample_(*float);
     }
+}
+
+/// What an output may do beyond the defaults.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OutputOptions {
+    /// Let samples beyond full scale through to a float card unclamped, for
+    /// a card or a program after it that has headroom. Refused for an
+    /// integer card, which is always clamped to its full scale. Samples
+    /// that are not numbers are silenced either way. Off by default.
+    pub card_headroom: bool,
+}
+
+impl OutputOptions {
+    /// [`OutputOptions::card_headroom`] set to `on`.
+    pub fn with_card_headroom(mut self, on: bool) -> OutputOptions {
+        self.card_headroom = on;
+        self
+    }
+}
+
+/// The guard's limit for a card of `format`: its full scale, or none for a
+/// float card given headroom. Refused for a format no output plays, and
+/// for headroom on an integer card.
+fn card_limit(
+    format: SampleFormat,
+    options: OutputOptions,
+) -> std::result::Result<OutputLimit, String> {
+    let bits = match format {
+        SampleFormat::F32 if options.card_headroom => return Ok(OutputLimit::FLOAT_HEADROOM),
+        SampleFormat::F32 => return Ok(OutputLimit::FLOAT),
+        SampleFormat::I32 => 32,
+        SampleFormat::I24 => 24,
+        SampleFormat::I16 => 16,
+        other => {
+            return Err(format!(
+                "output device uses {other} samples; float and 16-, 24- and 32-bit integer are supported"
+            ))
+        }
+    };
+    if options.card_headroom {
+        return Err(format!(
+            "headroom above full scale needs a float card; this one takes {format} samples, \
+             and is always clamped to its full scale"
+        ));
+    }
+    Ok(OutputLimit::integer(bits))
+}
+
+/// Writes one block to a card: guards the floats in place for the card
+/// (`limit`, counted in `counters`), then converts them to its own sample
+/// type. Asks for no memory and takes no lock.
+fn to_card<T: FromSample<f32>>(
+    floats: &mut [f32],
+    out: &mut [T],
+    limit: OutputLimit,
+    counters: &GuardCounters,
+) {
+    let n = floats.len().min(out.len());
+    counters.guard(&mut floats[..n], limit);
+    to_device(&floats[..n], out);
 }
 
 /// Reads a sound card's own sample type as floats.
@@ -513,13 +582,16 @@ where
 }
 
 /// An output stream on a card of any supported sample type. `fill` always
-/// writes floats; for an integer card they are converted on the way out,
-/// through space set aside here so the callback asks for no memory. The
-/// device's errors go to `failure`.
+/// writes floats; every block is guarded to the card's full scale
+/// (`options`; counted in `guard`) and, for an integer card, converted on
+/// the way out, through space set aside here so the callback asks for no
+/// memory. The device's errors go to `failure`.
 fn output_stream<F>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     format: SampleFormat,
+    options: OutputOptions,
+    guard: Arc<GuardCounters>,
     failure: DeviceFailure,
     mut fill: F,
 ) -> Result<cpal::Stream>
@@ -529,6 +601,8 @@ where
     fn converting<T, F>(
         device: &cpal::Device,
         config: cpal::StreamConfig,
+        limit: OutputLimit,
+        guard: Arc<GuardCounters>,
         failure: DeviceFailure,
         mut fill: F,
     ) -> Result<cpal::Stream>
@@ -542,26 +616,28 @@ where
             move |data: &mut [T], info: &OutputCallbackInfo| {
                 floats.resize(data.len(), 0.0);
                 fill(&mut floats, info);
-                to_device(&floats, data);
+                to_card(&mut floats, data, limit, &guard);
             },
             move |error| failure.record(error),
             None,
         )?)
     }
+    let limit = card_limit(format, options)?;
     match format {
         SampleFormat::F32 => Ok(device.build_output_stream(
             config,
-            move |data: &mut [f32], info: &OutputCallbackInfo| fill(data, info),
+            move |data: &mut [f32], info: &OutputCallbackInfo| {
+                fill(data, info);
+                guard.guard(data, limit);
+            },
             move |error| failure.record(error),
             None,
         )?),
-        SampleFormat::I32 => converting::<i32, F>(device, config, failure, fill),
-        SampleFormat::I24 => converting::<I24, F>(device, config, failure, fill),
-        SampleFormat::I16 => converting::<i16, F>(device, config, failure, fill),
-        other => Err(format!(
-            "output device uses {other} samples; float and 16-, 24- and 32-bit integer are supported"
-        )
-        .into()),
+        SampleFormat::I32 => converting::<i32, F>(device, config, limit, guard, failure, fill),
+        SampleFormat::I24 => converting::<I24, F>(device, config, limit, guard, failure, fill),
+        SampleFormat::I16 => converting::<i16, F>(device, config, limit, guard, failure, fill),
+        // card_limit refused every other format.
+        other => Err(format!("output device uses {other} samples").into()),
     }
 }
 
@@ -764,6 +840,7 @@ pub struct Output {
     _stream: cpal::Stream,
     control: Control,
     failure: DeviceFailure,
+    guard: Arc<GuardCounters>,
     /// The device and its format, as a line to show: name, sample rate,
     /// channels and sample format.
     pub description: String,
@@ -774,8 +851,15 @@ pub struct Output {
 impl Output {
     /// Opens an output device (the default one, or the one `device_name_part`
     /// names) and starts it playing silence. The device's callback takes no
-    /// lock and, once running, asks for no memory.
+    /// lock and, once running, asks for no memory. What it plays is
+    /// guarded to the card's full scale (see [`Output::guarded`]).
     pub fn open(device_name_part: Option<&str>) -> Result<Output> {
+        Output::open_with(device_name_part, OutputOptions::default())
+    }
+
+    /// [`Output::open`], with `options`. Refused when they ask for
+    /// headroom on a card whose samples are integers.
+    pub fn open_with(device_name_part: Option<&str>, options: OutputOptions) -> Result<Output> {
         let host = cpal::default_host();
         let device = match device_name_part {
             Some(part) => find_device(host.output_devices()?, part, "output")?,
@@ -797,10 +881,13 @@ impl Output {
         );
         let (control, mut mixer) = Control::with_mixer(channels, rate);
         let failure = DeviceFailure::default();
+        let guard = Arc::new(GuardCounters::new());
         let stream = output_stream(
             &device,
             config,
             format,
+            options,
+            guard.clone(),
             failure.clone(),
             move |data: &mut [f32], info: &OutputCallbackInfo| {
                 // When this block's first frame reaches the converter.
@@ -818,6 +905,7 @@ impl Output {
             _stream: stream,
             control,
             failure,
+            guard,
             description,
             channels,
             rate,
@@ -843,6 +931,15 @@ impl Output {
     /// route followed, conditions cpal cannot classify): it played on.
     pub fn passing_errors(&self) -> u64 {
         self.failure.passed()
+    }
+
+    /// What the guard at the card changed since it opened: samples beyond
+    /// the card's full scale clamped to it (+1.0 included on an integer
+    /// card, whose largest value is just below it), and samples that were
+    /// not numbers made silence. Words for a status line:
+    /// [`paradiso::output_guard::guard_words`].
+    pub fn guarded(&self) -> GuardCounts {
+        self.guard.read()
     }
 
     /// The device's output channels.
@@ -940,6 +1037,7 @@ pub fn start_playback(
         link_offset,
         stream_channels,
         None,
+        OutputOptions::default(),
     )
 }
 
@@ -967,6 +1065,60 @@ pub fn start_playback_anchored(
         link_offset,
         stream_channels,
         Some(anchor),
+        OutputOptions::default(),
+    )
+}
+
+/// [`start_playback`], with the output's `options` (see
+/// [`Output::open_with`]).
+#[allow(clippy::too_many_arguments)]
+pub fn start_playback_with(
+    device_name_part: Option<&str>,
+    receiver: RingReader,
+    clock: Arc<dyn ClockSource>,
+    running_late: Arc<AtomicU32>,
+    media: MediaClock,
+    link_offset: LinkOffset,
+    stream_channels: usize,
+    options: OutputOptions,
+) -> Result<Player> {
+    start(
+        device_name_part,
+        receiver,
+        clock,
+        running_late,
+        media,
+        link_offset,
+        stream_channels,
+        None,
+        options,
+    )
+}
+
+/// [`start_playback_anchored`], with the output's `options` (see
+/// [`Output::open_with`]).
+#[allow(clippy::too_many_arguments)]
+pub fn start_playback_anchored_with(
+    device_name_part: Option<&str>,
+    receiver: RingReader,
+    clock: Arc<dyn ClockSource>,
+    running_late: Arc<AtomicU32>,
+    media: MediaClock,
+    link_offset: LinkOffset,
+    stream_channels: usize,
+    anchor: MediaAnchor,
+    options: OutputOptions,
+) -> Result<Player> {
+    start(
+        device_name_part,
+        receiver,
+        clock,
+        running_late,
+        media,
+        link_offset,
+        stream_channels,
+        Some(anchor),
+        options,
     )
 }
 
@@ -980,8 +1132,9 @@ fn start(
     link_offset: LinkOffset,
     stream_channels: usize,
     anchor: Option<MediaAnchor>,
+    options: OutputOptions,
 ) -> Result<Player> {
-    let mut output = Output::open(device_name_part)?;
+    let mut output = Output::open_with(device_name_part, options)?;
     let config = FeedConfig {
         reader: receiver,
         clock,
@@ -1403,6 +1556,197 @@ mod tests {
         from_device(&device, &mut back);
         assert_eq!(back, values);
         assert_eq!(device[5], 12_345 << 8);
+    }
+
+    /// What a 24-bit card makes of a sample cpal hands it: the low three
+    /// bytes of its 32-bit container (ALSA's S24_LE), sign and all.
+    fn heard_24(sample: I24) -> i32 {
+        (sample.inner() << 8) >> 8
+    }
+
+    const SUBNORMAL: f32 = f32::MIN_POSITIVE / 4.0;
+
+    /// The largest 24-bit value, as a float, and the float just above it.
+    const I24_MAX: f32 = 8_388_607.0 / 8_388_608.0;
+
+    fn above(value: f32) -> f32 {
+        f32::from_bits(value.to_bits() + 1)
+    }
+
+    /// The float just below `value`, a negative one (one more in its bits).
+    fn below(value: f32) -> f32 {
+        assert!(value < 0.0);
+        f32::from_bits(value.to_bits() + 1)
+    }
+
+    /// Every edge the guard has to hold, for a card of `T`, through the
+    /// real conversion (`cpal`'s, which is `dasp_sample`'s): the samples
+    /// that come out, and what the guard counted.
+    fn through_card<T: FromSample<f32> + Copy + Default>(
+        format: SampleFormat,
+    ) -> (Vec<T>, GuardCounts) {
+        let mut floats = vec![
+            1.0,
+            -1.0,
+            I24_MAX,
+            above(I24_MAX),
+            f32::MAX,
+            f32::MIN,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            SUBNORMAL,
+            -SUBNORMAL,
+            0.5,
+            below(-1.0),
+            -1.5,
+        ];
+        let mut out = vec![T::default(); floats.len()];
+        let counters = GuardCounters::new();
+        let limit = card_limit(format, OutputOptions::default()).unwrap();
+        to_card(&mut floats, &mut out, limit, &counters);
+        (out, counters.read())
+    }
+
+    #[test]
+    fn every_edge_reaches_a_24_bit_card_in_range_and_with_its_sign() {
+        let (out, counts) = through_card::<I24>(SampleFormat::I24);
+        let inner: Vec<i32> = out.iter().map(|s| s.inner()).collect();
+        assert_eq!(
+            inner,
+            [
+                8_388_607, -8_388_608, 8_388_607, 8_388_607, 8_388_607, -8_388_608, 0, 0, 0, 0, 0,
+                4_194_304, -8_388_608, -8_388_608
+            ]
+        );
+        for sample in &out {
+            assert!((-8_388_608..=8_388_607).contains(&sample.inner()));
+            // The card hears what was meant: nothing wrapped.
+            assert_eq!(heard_24(*sample), sample.inner());
+        }
+        // +1.0, the float above the largest value, f32::MAX, f32::MIN, the
+        // float below -1.0 and -1.5.
+        assert_eq!(counts, GuardCounts::new(6, 3));
+    }
+
+    #[test]
+    fn every_edge_reaches_a_16_bit_card_in_range_and_with_its_sign() {
+        let (out, counts) = through_card::<i16>(SampleFormat::I16);
+        assert_eq!(
+            out,
+            [
+                i16::MAX,
+                i16::MIN,
+                i16::MAX,
+                i16::MAX,
+                i16::MAX,
+                i16::MIN,
+                0,
+                0,
+                0,
+                0,
+                0,
+                16_384,
+                i16::MIN,
+                i16::MIN
+            ]
+        );
+        // I24_MAX is above 16-bit full scale too.
+        assert_eq!(counts, GuardCounts::new(7, 3));
+    }
+
+    #[test]
+    fn every_edge_reaches_a_32_bit_card_in_range_and_with_its_sign() {
+        let (out, counts) = through_card::<i32>(SampleFormat::I32);
+        let top = 2_147_483_520; // the largest f32 below 1.0, converted
+        assert_eq!(
+            out,
+            [
+                top,
+                i32::MIN,
+                8_388_607 << 8,
+                // One f32 step (2^-24) above, at 2^31 to full scale.
+                (8_388_607 << 8) + 128,
+                top,
+                i32::MIN,
+                0,
+                0,
+                0,
+                0,
+                0,
+                1 << 30,
+                i32::MIN,
+                i32::MIN
+            ]
+        );
+        // +1.0, f32::MAX, f32::MIN, the float below -1.0 and -1.5.
+        assert_eq!(counts, GuardCounts::new(5, 3));
+    }
+
+    #[test]
+    fn a_float_card_is_clamped_to_full_scale_unless_given_headroom() {
+        let edges = [
+            1.0,
+            -1.0,
+            1.5,
+            f32::MAX,
+            f32::MIN,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            SUBNORMAL,
+        ];
+        let counters = GuardCounters::new();
+        let mut block = edges;
+        let limit = card_limit(SampleFormat::F32, OutputOptions::default()).unwrap();
+        counters.guard(&mut block, limit);
+        assert_eq!(block, [1.0, -1.0, 1.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(counters.read(), GuardCounts::new(3, 3));
+
+        let mut block = edges;
+        let headroom = OutputOptions::default().with_card_headroom(true);
+        let limit = card_limit(SampleFormat::F32, headroom).unwrap();
+        counters.guard(&mut block, limit);
+        assert_eq!(
+            block,
+            [1.0, -1.0, 1.5, f32::MAX, f32::MIN, 0.0, 0.0, 0.0, 0.0]
+        );
+        assert_eq!(counters.read(), GuardCounts::new(3, 6));
+    }
+
+    #[test]
+    fn headroom_is_refused_for_an_integer_card() {
+        let headroom = OutputOptions::default().with_card_headroom(true);
+        for format in [SampleFormat::I16, SampleFormat::I24, SampleFormat::I32] {
+            let refused = card_limit(format, headroom).unwrap_err();
+            assert!(refused.contains("needs a float card"), "{refused}");
+        }
+        assert!(card_limit(SampleFormat::U8, OutputOptions::default()).is_err());
+    }
+
+    /// The bug this guard is for, through cpal's own conversion: a sample
+    /// at full scale, +1.0, wrapped to the most negative value a 24-bit
+    /// card has, and one above it to another negative one; the float just
+    /// below -1.0 wrapped to the most positive value, and -1.5 to another
+    /// positive one. Guarded, each is the full scale of its own sign.
+    #[test]
+    fn samples_beyond_full_scale_wrapped_on_a_24_bit_card_and_no_longer_do() {
+        let loud = [1.0f32, 1.5, below(-1.0), -1.5];
+        let mut unguarded = [I24::new_unchecked(0); 4];
+        to_device(&loud, &mut unguarded);
+        let heard: Vec<i32> = unguarded.iter().map(|s| heard_24(*s)).collect();
+        assert_eq!(heard, [-8_388_608, -4_194_304, 8_388_607, 4_194_304]);
+
+        let mut floats = loud;
+        let mut guarded = [I24::new_unchecked(0); 4];
+        to_card(
+            &mut floats,
+            &mut guarded,
+            OutputLimit::integer(24),
+            &GuardCounters::new(),
+        );
+        let heard: Vec<i32> = guarded.iter().map(|s| heard_24(*s)).collect();
+        assert_eq!(heard, [8_388_607, 8_388_607, -8_388_608, -8_388_608]);
     }
 
     #[test]

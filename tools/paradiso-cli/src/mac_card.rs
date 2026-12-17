@@ -43,6 +43,8 @@ pub struct CardArgs {
     pub hold_delay: bool,
     pub link_offset_ms: Option<f64>,
     pub seconds: Option<u64>,
+    /// Let samples beyond full scale through to the card's inputs.
+    pub card_headroom: bool,
 }
 
 /// What to say about a PTP service that could not start (`error`, from
@@ -218,6 +220,7 @@ pub fn run(
     config.clock_id = options.identity.map(|identity| identity.0);
     config.link_offset_ms = args.link_offset_ms;
     config.hold_delay = args.hold_delay;
+    config.card_headroom = args.card_headroom;
     config.lock_wait_secs = clocked.lock_wait_secs;
     config.stream_timed_receives = clocked.stream_timed_receives;
     // Said once, after the first look that found no lock; Ctrl-C gives the
@@ -461,6 +464,7 @@ mod tests {
             hold_delay: false,
             link_offset_ms: None,
             seconds: None,
+            card_headroom: false,
         };
         let mapping = |send: &str| {
             format!(
@@ -494,6 +498,7 @@ mod tests {
             hold_delay: false,
             link_offset_ms: Some(ms),
             seconds: None,
+            card_headroom: false,
         };
         for ms in [500.5, 1000.0, -1.0, f64::NAN] {
             let refused = checked_mapping(None, &args(ms)).unwrap_err();

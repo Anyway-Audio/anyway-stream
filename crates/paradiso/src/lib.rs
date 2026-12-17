@@ -16,6 +16,9 @@
 //!   not the network's
 //! * [`delivery`]: counts what a playout handed to the sound card, frame by
 //!   frame, and logs each run of silence with its start and its cause
+//! * [`output_guard`]: keeps what reaches a sound card within its full scale
+//!   (a sample at +1.0 wraps to full-scale negative on a 24-bit card
+//!   otherwise), and silences samples that are not numbers
 //! * [`browse`]: looks for streams over SAP and RAVENNA, as one stream of events
 //! * [`discovery`]: tracks the streams announced over SAP
 //! * [`ravenna`]: finds the streams RAVENNA devices list over DNS-SD and RTSP
@@ -47,6 +50,7 @@ pub mod media_clock;
 mod merge;
 pub mod net;
 pub mod ordinary_clock;
+pub mod output_guard;
 pub mod playout;
 pub mod ptp_service;
 pub mod ravenna;

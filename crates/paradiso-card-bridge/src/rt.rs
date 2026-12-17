@@ -53,6 +53,7 @@ use std::time::Duration;
 use paradiso::anchor::ReceiveEvent;
 use paradiso::clock::{ClockModel, ClockSource, MediaClock};
 use paradiso::net::{self, local_now_ns};
+use paradiso::output_guard::{GuardCounters, OutputLimit};
 use paradiso::receive_session::{Health, ReceiveSession, Timing};
 use paradiso::receiver::ReceiverStats;
 use paradiso::send_session::{PacketSource, SendSession};
@@ -333,6 +334,12 @@ pub(crate) struct Shared {
     /// i64::MAX when nothing was written.
     pub(crate) lead_min: AtomicI64,
     pub(crate) too_wide: AtomicU64,
+    /// What the guard on the card's inputs changed: samples beyond full
+    /// scale clamped, samples that were not numbers silenced.
+    pub(crate) card_guard: GuardCounters,
+    /// Set by the main thread before the engine runs: let samples beyond
+    /// full scale through to the card ([`crate::BridgeConfig::card_headroom`]).
+    pub(crate) card_headroom: AtomicBool,
     pub(crate) waiting_for_card: AtomicBool,
     /// The card's clock is not moving: on a plug-in without the idle ticker,
     /// no program is using it ([`CardHealth::idle`](crate::line::CardHealth::idle)).
@@ -396,6 +403,8 @@ impl Shared {
             input_missing: AtomicU64::new(0),
             lead_min: AtomicI64::new(i64::MAX),
             too_wide: AtomicU64::new(0),
+            card_guard: GuardCounters::new(),
+            card_headroom: AtomicBool::new(false),
             waiting_for_card: AtomicBool::new(false),
             card_idle: AtomicBool::new(false),
             card_driven: AtomicBool::new(true),
@@ -930,6 +939,14 @@ impl<C: CardIo, S> Engine<C, S> {
                     raise_peak(peak, feed.peak(block, inputs));
                 }
             }
+            // What reaches the card is within its full scale, and a
+            // number (see paradiso::output_guard).
+            let limit = if self.shared.card_headroom.load(Ordering::Relaxed) {
+                OutputLimit::FLOAT_HEADROOM
+            } else {
+                OutputLimit::FLOAT
+            };
+            self.shared.card_guard.guard(block, limit);
             self.card.write_input(from, block)?;
             from += n as u64;
         }
@@ -1871,6 +1888,10 @@ mod tests {
         /// On an engine built for at most `most` channels each way.
         fn on_most(card: FakeCard, clock: Clock, capacity: Capacity, most: usize) -> Bench<S> {
             let shared = Arc::new(Shared::new(capacity));
+            // The tests tell samples apart by values far beyond full
+            // scale (see `value`), which headroom lets through unchanged;
+            // the guard's own test turns it off.
+            shared.card_headroom.store(true, Ordering::Relaxed);
             let engine = Engine::new(card, clock, capacity, shared.clone(), most).unwrap();
             let (back, returned) = sync_channel(16);
             let back = HandBack::new(back, capacity);
@@ -2559,6 +2580,42 @@ mod tests {
             assert_eq!(row, want, "card frame {frame}");
         }
         assert!(take_peak(&bench.shared.receive_peaks[0]) > 0.0);
+    }
+
+    #[test]
+    fn what_reaches_the_card_is_clamped_to_full_scale_unless_given_headroom() {
+        let model = model(0.0);
+        let capacity = Capacity { feeds: 1, sends: 0 };
+        let mut bench: Bench = Bench::on(FakeCard::new(2, 0), Clock::Fixed(model), capacity);
+        bench.shared.card_headroom.store(false, Ordering::Relaxed);
+        let (writer, reader) = ring(2, 48_000);
+        // Channel 0 above full scale, channel 1 below it.
+        let mut sender = Sender::new(writer, MEDIA);
+        bench.command(ToEngine::Feed {
+            slot: 0,
+            feed: feed(0, reader, MEDIA),
+        });
+        bench.settle(Some((&mut sender, &model)));
+        bench.rows();
+        bench.run(20, Some((&mut sender, &model)));
+        let rows = bench.rows();
+        assert!(!rows.is_empty());
+        for (frame, row) in &rows {
+            assert_eq!(row, &[1.0, -1.0], "card frame {frame}");
+        }
+        let clamped = bench.shared.card_guard.read().clamped;
+        assert!(clamped >= 2 * rows.len() as u64, "{clamped}");
+        assert_eq!(bench.shared.card_guard.read().non_finite, 0);
+
+        // With headroom they reach the card as they were.
+        bench.shared.card_headroom.store(true, Ordering::Relaxed);
+        bench.run(20, Some((&mut sender, &model)));
+        let rows = bench.rows();
+        assert!(!rows.is_empty());
+        for (frame, row) in rows {
+            let ts = bench.heard(frame, MEDIA);
+            assert_eq!(row, [value(ts, 0), value(ts, 1)], "card frame {frame}");
+        }
     }
 
     #[test]

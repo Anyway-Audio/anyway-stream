@@ -201,6 +201,12 @@ impl Source {
     pub fn empty(&self) -> u64 {
         0
     }
+
+    pub fn allow_headroom(&self) {}
+
+    pub fn guarded(&self) -> paradiso::output_guard::GuardCounts {
+        paradiso::output_guard::GuardCounts::default()
+    }
 }
 
 #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
@@ -230,6 +236,7 @@ mod pw {
     use std::sync::{mpsc, Arc};
     use std::thread::JoinHandle;
 
+    use paradiso::output_guard::{GuardCounters, GuardCounts, OutputLimit};
     use paradiso::ring::{ring, RingWriter};
     use pipewire as pw;
     use pipewire::properties::properties;
@@ -303,10 +310,25 @@ mod pw {
         channels: usize,
         position: u32,
         empty: Arc<AtomicU64>,
+        guard: Arc<GuardCounters>,
+        headroom: Arc<AtomicBool>,
         node: Node,
     }
 
     impl Source {
+        /// Lets samples beyond full scale through to the programs
+        /// recording, unclamped (the card is float): `--card-headroom`.
+        pub fn allow_headroom(&self) {
+            self.headroom.store(true, Ordering::Relaxed);
+        }
+
+        /// What the guard on the card changed since it started: samples
+        /// clamped to full scale, and samples that were not numbers made
+        /// silence.
+        pub fn guarded(&self) -> GuardCounts {
+            self.guard.read()
+        }
+
         /// Writes the audio of the next cycle (interleaved).
         pub fn put(&mut self, samples: &[f32]) {
             self.writer.put(self.position, samples);
@@ -328,8 +350,16 @@ mod pw {
 
     /// Which way the audio goes, and the card's end of it.
     enum Side {
-        Play { writer: RingWriter, position: u32 },
-        Record { tap: Tap, empty: Arc<AtomicU64> },
+        Play {
+            writer: RingWriter,
+            position: u32,
+        },
+        Record {
+            tap: Tap,
+            empty: Arc<AtomicU64>,
+            guard: Arc<GuardCounters>,
+            headroom: Arc<AtomicBool>,
+        },
     }
 
     /// Makes a card called `name` that programs can play to, with
@@ -370,9 +400,13 @@ mod pw {
     ) -> Result<Source, String> {
         let (writer, reader) = ring(channels, rate as usize);
         let empty = Arc::new(AtomicU64::new(0));
+        let guard = Arc::new(GuardCounters::new());
+        let headroom = Arc::new(AtomicBool::new(false));
         let side = Side::Record {
             tap: Tap::new(reader, channels),
             empty: empty.clone(),
+            guard: guard.clone(),
+            headroom: headroom.clone(),
         };
         Ok(Source {
             node: launch(name, channels, rate, cycle, side)?,
@@ -385,6 +419,8 @@ mod pw {
             channels,
             position: 0,
             empty,
+            guard,
+            headroom,
         })
     }
 
@@ -496,7 +532,12 @@ mod pw {
                         writer.put(*position, &scratch[..frames * channels]);
                         *position = position.wrapping_add(frames as u32);
                     }
-                    Side::Record { tap, empty } => {
+                    Side::Record {
+                        tap,
+                        empty,
+                        guard,
+                        headroom,
+                    } => {
                         let frames = match data.data() {
                             Some(bytes) => {
                                 let frames = (bytes.len() / stride)
@@ -505,6 +546,14 @@ mod pw {
                                 let block = &mut scratch[..frames * channels];
                                 tap.take(block);
                                 empty.store(tap.empty(), Ordering::Relaxed);
+                                // What programs record is within full
+                                // scale, and a number.
+                                let limit = if headroom.load(Ordering::Relaxed) {
+                                    OutputLimit::FLOAT_HEADROOM
+                                } else {
+                                    OutputLimit::FLOAT
+                                };
+                                guard.guard(block, limit);
                                 let whole = bytes.as_chunks_mut::<4>().0;
                                 for (bytes, sample) in whole.iter_mut().zip(block.iter()) {
                                     *bytes = sample.to_le_bytes();

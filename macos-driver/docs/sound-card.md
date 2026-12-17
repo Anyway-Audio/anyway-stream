@@ -46,7 +46,7 @@ The bench tool, built with `cargo build --release -p paradiso-card-tool`:
     target/release/paradiso-card channels 64 64    # 2 to 256 each way; kept across Core Audio restarts (not yet checked, below)
     target/release/paradiso-card tone --level -80 --channel 64   # owns the card, feeds a sine into its inputs
     target/release/paradiso-card meter             # read-only beside any owner (or none): peak of each output
-    target/release/paradiso-card loop              # owns the card, output n comes back as input n
+    target/release/paradiso-card loop              # owns the card, output n comes back as input n (clamped to full scale)
     target/release/paradiso-card clock 500         # owns the card, runs it 500 ppm fast (within ±1000)
 
 One program owns the card at a time; a second one is told which process owns

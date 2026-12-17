@@ -107,6 +107,19 @@ reports go through the issue forms; security reports privately (see
 
 ## Changes
 
+Since 0.1.0-beta.2 (unreleased; see [CHANGELOG.md](CHANGELOG.md)):
+
+- Fixed, safety: on a 24-bit integer sound card any sample outside -1.0
+  to just under +1.0 wrapped, its sign possibly flipped: +1.0 played as
+  full-scale negative, and just below -1.0 as full-scale positive.
+  `cpal`'s 24-bit conversion has no range check. Every card output
+  (`receive --play`/`--device`, `receive --card`, `paradiso card`, the
+  bench tool's `paradiso-card loop`) is now
+  clamped to the card's full scale first, with samples that are not
+  numbers made silence, and the status line counts both
+  (`N samples clamped, M non-finite`). `--card-headroom` lets a float
+  card have samples beyond full scale; an integer card is always clamped.
+
 What changed in 0.1.0-beta.2 (`paradiso-proto` is released with it, as
 0.1.0-beta.2, additions only; `paradiso-dns` is unchanged at 0.1.0-beta.1;
 the sound cards' crates are unchanged; crate by crate in
@@ -805,7 +818,7 @@ counts a packet as sent and does not hand it to the network.
 | `crates/paradiso-proto` | Wire formats with no I/O: RTP, L16/L24 PCM, SDP (with the RFC 7273 clock attributes), SAP, PTPv2 messages, RTSP DESCRIBE, and multicast DNS (`dns`, re-exported from `paradiso-dns`) |
 | `crates/paradiso-dns` | DNS and multicast DNS messages for DNS-SD discovery (sections apart; A, AAAA, PTR, SRV, binary TXT, NSEC, other types kept as bytes; compression; the probe tiebreak), with no I/O, no dependencies, `no_std` with `alloc`; a DNS-SD browser and a multicast DNS responder as state machines; and, with the `std` feature, a thread that drives them on sockets; its own version line, 0.1.0-alpha.2. Shared by RAVENNA discovery here and AES70 discovery in Primo Mobile |
 | `crates/paradiso` | The engine: PTP ordinary clock (follower and grandmaster), clock model, receiver, packetizer, SAP directory, RAVENNA session browser, discovery of both as one library type (`browse`), clock-locked sound card playout and capture, plus sockets and real-time threads, and a session each for receiving and for sending a whole stream whose health can be read (`receive_session`, `send_session`) |
-| `crates/paradiso-audio` | Sound devices through the system's audio API (cpal): lists them, plays a received stream on one, captures one for sending. `Output` runs a `Mixer` on a device (several feeds, each on chosen channels; `start_playback` is one feed on one) |
+| `crates/paradiso-audio` | Sound devices through the system's audio API (cpal): lists them, plays a received stream on one, captures one for sending. `Output` runs a `Mixer` on a device (several feeds, each on chosen channels; `start_playback` is one feed on one). What it plays is guarded on the way to the card (`paradiso::output_guard`): clamped to the card's full scale, samples that are not numbers silenced, both counted (`Output::guarded`) |
 | `macos-driver/layout` (`paradiso-card-layout`) | The layout of the Mac sound card's shared memory, shared by the plug-in and the program that owns it |
 | `macos-driver/card` (`paradiso-card`) | The library of the program that owns the Mac sound card: puts streams on the card's inputs and outputs and follows the network's clock (see [macos-driver/docs/sound-card.md](macos-driver/docs/sound-card.md)) |
 | `tools/paradiso-cli` | The `paradiso` command: `interfaces`, `devices`, `discover`, `ptp`, `receive`, `send`, `card` |

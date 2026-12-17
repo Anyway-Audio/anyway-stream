@@ -482,6 +482,9 @@ impl<H: CardHost> Owned<H> {
         let channels = io.channels();
         let shared = Arc::new(Shared::new(capacity));
         shared.set_channels(channels);
+        shared
+            .card_headroom
+            .store(config.card_headroom, Ordering::Relaxed);
         let engine =
             Engine::new(io, engine_clock, capacity, shared.clone(), most).map_err(|_| {
                 BridgeError::Card(format!(
@@ -1373,6 +1376,7 @@ impl<H: CardHost, N: Network> MainThread<H, N> {
             (Some(kept), Some(lead)) => Some(kept.min(lead)),
             (kept, lead) => kept.or(lead),
         };
+        let guarded = shared.card_guard.read();
         published.state = BridgeState {
             clock,
             resyncs: shared.resyncs.load(Ordering::Relaxed),
@@ -1385,6 +1389,8 @@ impl<H: CardHost, N: Network> MainThread<H, N> {
             sends,
             waiting_for_card,
             feeds_too_wide: shared.too_wide.load(Ordering::Relaxed),
+            inputs_clamped: guarded.clamped,
+            inputs_non_finite: guarded.non_finite,
             realtime_refused: shared.realtime_refused.load(Ordering::Relaxed),
             stopped: published.state.stopped,
             ptp_error: published.state.ptp_error.clone(),
