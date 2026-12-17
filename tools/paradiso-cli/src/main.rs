@@ -4472,7 +4472,7 @@ mod tests {
         let refused = format(48_000, "F32", 1000, 8).unwrap_err();
         assert!(refused.contains("1536 bytes"), "{refused}");
         // A card or an input: float up to 7 channels at 48 kHz in 1 ms.
-        assert!(send_format(48_000, "F32", 1000, 7, false).is_ok());
+        assert!(send_format(48_000, "F32", 1000, 7).is_ok());
         for name in ["L20", "F32", "l20", "f32", "x.paradiso-F32"] {
             let cli = Cli::try_parse_from(["paradiso", "send", "--encoding", name]).unwrap();
             let Command::Send { encoding, .. } = cli.command else {

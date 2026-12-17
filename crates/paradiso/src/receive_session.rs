@@ -1878,15 +1878,17 @@ impl ReceiveSession {
         // On two or more legs, the copies are merged before the receiver
         // sees them: its ring is the merger's window.
         let merging = redundancy.map(|redundancy| {
-            let frame_bytes = stream.encoding.bytes_per_sample() * stream.channels as usize;
+            let channels = stream.channels as usize;
             let merger = Merger::new(MergeConfig {
                 legs: legs.len(),
                 class: redundancy.class,
                 // ST 2022-7:2019 Table 1: 270 Mbit/s and up.
-                hbr: rate as u64 * frame_bytes as u64 * 8 >= 270_000_000,
+                hbr: rate as u64 * stream.encoding.bits_per_sample() as u64 * channels as u64
+                    >= 270_000_000,
                 sample_rate: rate,
                 payload_type: stream.payload_type,
-                frame_bytes: frame_bytes.max(1),
+                encoding: stream.encoding,
+                channels,
                 packet_frames: stream.frames_per_packet.max(1),
                 ring_frames: capacity_frames,
                 on_disagreement: Disagreement::FirstWins,
@@ -3352,7 +3354,8 @@ pub(crate) mod tests {
                 hbr: false,
                 sample_rate: 48_000,
                 payload_type: 97,
-                frame_bytes: 6,
+                encoding: paradiso_proto::pcm::Encoding::L24,
+                channels: 2,
                 packet_frames: 48,
                 ring_frames: 32_768,
                 on_disagreement: Disagreement::FirstWins,
@@ -3457,7 +3460,8 @@ pub(crate) mod tests {
                 hbr: false,
                 sample_rate: 48_000,
                 payload_type: 97,
-                frame_bytes: 6,
+                encoding: paradiso_proto::pcm::Encoding::L24,
+                channels: 2,
                 packet_frames: 48,
                 ring_frames: 32_768,
                 on_disagreement: Disagreement::FirstWins,

@@ -751,21 +751,39 @@ pub enum ReceiveEvent {
     /// `leg` (an index into the legs given, from 0) is the leg whose
     /// state took the protection away, and `reason` what that is.
     /// Playback goes on from the other legs.
-    ProtectionLost { leg: usize, reason: ProtectionLoss },
+    ProtectionLost {
+        /// The leg whose state took the protection away.
+        leg: usize,
+        /// What that state is.
+        reason: ProtectionLoss,
+    },
     /// It is protected again: two or more legs bring the stream within
     /// the receiver class's bound.
     ProtectionRestored,
     /// Leg `leg` has not been heard for the leg-silent time (50 ms, or 20
     /// packet times if longer) while another leg plays: nothing in
     /// playback changes.
-    LegSilent { leg: usize },
+    LegSilent {
+        /// The leg, from 0.
+        leg: usize,
+    },
     /// Leg `leg` is heard again after `silent_ns` without packets.
-    LegBack { leg: usize, silent_ns: i64 },
+    LegBack {
+        /// The leg, from 0.
+        leg: usize,
+        /// How long it was silent, in nanoseconds.
+        silent_ns: i64,
+    },
     /// Leg `leg`'s packets come `behind_ns` behind where the stream was
     /// due (smoothed), more than the receiver class's bound on the path
     /// differential: it repairs only losses that its delay still fits
     /// in, and does not count as protecting the stream.
-    LegTooLate { leg: usize, behind_ns: i64 },
+    LegTooLate {
+        /// The leg, from 0.
+        leg: usize,
+        /// How far behind where the stream was due, smoothed, in nanoseconds.
+        behind_ns: i64,
+    },
     /// Leg `leg` carries what does not continue the stream leg `playing`
     /// brings, the one played (`what`), for a second: its packets are not
     /// played while another leg brings the stream. A misconfigured sender,
@@ -774,8 +792,11 @@ pub enum ReceiveEvent {
     /// heard first is the one played, and the leg it disagrees with is
     /// named here.
     LegsDisagree {
+        /// The leg that disagrees, from 0.
         leg: usize,
+        /// The leg played, from 0.
         playing: usize,
+        /// How it disagrees.
         what: LegDisagreement,
     },
     /// The slower leg's transit, as measured in the first 200 ms both legs
@@ -785,19 +806,37 @@ pub enum ReceiveEvent {
     /// at which it stays: the allowance is capped there so that the delay
     /// is known at the start. The slower leg's copies may then come too
     /// late to fill in for the faster leg. Said once.
-    NetworkAllowanceCapped { needed_ns: i64, allowance_ns: i64 },
+    NetworkAllowanceCapped {
+        /// The allowance the slower leg's transit needs, in nanoseconds.
+        needed_ns: i64,
+        /// The allowance kept, in nanoseconds.
+        allowance_ns: i64,
+    },
     /// Copies on leg `leg` carried other bytes than the copy played under
     /// the same SSRC, sequence number and timestamp (`copies` of them so
     /// far): the first copy to arrive is played. Said at most once a
     /// minute.
-    LegPayloadDiffers { leg: usize, copies: u64 },
+    LegPayloadDiffers {
+        /// The leg, from 0.
+        leg: usize,
+        /// Copies so far that differed.
+        copies: u64,
+    },
     /// The network interface of leg `leg` went away while another leg's
     /// is there: playback is not held, and the leg's missing packets are
     /// counted as its `away`. When every leg's interface is gone,
     /// [`ReceiveEvent::InterfaceGone`] follows and playback holds.
-    LegInterfaceGone { leg: usize },
+    LegInterfaceGone {
+        /// The leg, from 0.
+        leg: usize,
+    },
     /// It is back after `away_ns`, and its group is joined again.
-    LegInterfaceBack { leg: usize, away_ns: i64 },
+    LegInterfaceBack {
+        /// The leg, from 0.
+        leg: usize,
+        /// How long its interface was away, in nanoseconds.
+        away_ns: i64,
+    },
 }
 
 /// Why a stream received on two or more legs is no longer protected (see

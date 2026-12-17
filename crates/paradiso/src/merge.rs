@@ -369,11 +369,18 @@ pub struct LegCounts {
     /// (50 ms, or 20 packet times if longer) is booked in `silent` or
     /// `away` instead.
     pub lost: u64,
+    /// Packets that came late, after a later one of the leg's own, and filled
+    /// a gap (a loss taken back).
     pub reordered: u64,
     /// The leg's own repeats of a packet among the last it remembers.
     pub duplicates: u64,
+    /// Packets that came with another SSRC than the leg's stream had.
     pub ssrc_changes: u64,
+    /// Packets of the same SSRC whose sequence number did not continue the
+    /// leg's stream.
     pub sequence_restarts: u64,
+    /// Packets of the same SSRC with the next sequence number but a
+    /// timestamp that did not continue the leg's stream.
     pub timestamp_jumps: u64,
     /// Packets of the leg's stream as it was before its last restart.
     pub old_stream: u64,
