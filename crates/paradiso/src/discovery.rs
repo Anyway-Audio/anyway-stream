@@ -14,15 +14,23 @@ use paradiso_proto::sdp::{LeftOut, Sdp, StreamInfo};
 pub const EXPIRY_NS: i64 = 300_000_000_000;
 
 #[derive(Debug, Clone)]
+/// One SAP-announced session held in a [`Directory`].
 pub struct Session {
+    /// The address of the host that announced it (the SAP origin).
     pub origin: IpAddr,
+    /// The announcement's 16-bit message id hash (RFC 2974), which with `origin`
+    /// identifies it.
     pub id_hash: u16,
+    /// The description, as announced.
     pub sdp: String,
+    /// The streams it offers.
     pub streams: Vec<StreamInfo>,
     /// Its streams over a limit ([`Sdp::left_out`]): not offered, but said.
     /// A session whose every stream is over one is held all the same, so
     /// that it is said once, not at each repeat.
     pub left_out: Vec<LeftOut>,
+    /// When it was last heard, in nanoseconds of the local clock
+    /// ([`crate::net::local_now_ns`]).
     pub last_seen_ns: i64,
 }
 
@@ -35,6 +43,8 @@ impl Session {
             + self.left_out.iter().map(|s| s.name.len()).sum::<usize>()
     }
 
+    /// The session's name: that of its first stream, or of its first stream left
+    /// out, or empty.
     pub fn name(&self) -> &str {
         self.streams
             .first()
@@ -54,9 +64,13 @@ impl Session {
 }
 
 #[derive(Debug, Clone)]
+/// A change [`Directory::handle_packet`] made to the directory.
 pub enum Event {
     /// A session not seen before, or a new version of one.
     Added(Session),
+    /// A session its sender announced as deleted, or replaced by a new version
+    /// too big to hold (see [`MAX_DIRECTORY_BYTES`]). A session that merely stops
+    /// announcing is not reported here: [`Directory::expire`] returns it.
     Removed(Session),
 }
 
@@ -80,6 +94,9 @@ pub const MAX_SESSIONS: usize = 1024;
 pub const MAX_DIRECTORY_BYTES: usize = 4 << 20;
 
 #[derive(Default)]
+/// The sessions currently announced over SAP, with limits on how much it
+/// holds ([`MAX_SESSIONS`], [`MAX_DIRECTORY_BYTES`]). Time is passed in
+/// (`now_ns`, nanoseconds of the local clock), so it needs no clock of its own.
 pub struct Directory {
     sessions: Vec<Session>,
     /// New sessions dropped because the directory was full.
@@ -92,10 +109,12 @@ pub struct Directory {
 }
 
 impl Directory {
+    /// An empty directory.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// The sessions held, oldest version first.
     pub fn sessions(&self) -> &[Session] {
         &self.sessions
     }

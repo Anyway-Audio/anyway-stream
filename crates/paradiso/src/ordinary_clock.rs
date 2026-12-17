@@ -511,17 +511,29 @@ pub enum PtpEvent {
     /// it had been following, so nothing jumps; otherwise it serves its own
     /// time (the seed given to [`OrdinaryClock::new`], or what it served
     /// before), which also does not jump if it was giving that already.
-    Serving { carried_on: bool },
+    Serving {
+        /// True if it serves the time it had been following.
+        carried_on: bool,
+    },
     /// A master qualified and is now followed. Its time is not known until
     /// [`PtpEvent::Locked`]; meanwhile [`OrdinaryClock::clock`] gives none,
     /// and hosts carry on with the last model they had.
-    Following { grandmaster: ClockIdentity },
+    Following {
+        /// The identity of the grandmaster the master names.
+        grandmaster: ClockIdentity,
+    },
     /// The followed master's time is now given. If a time was given
     /// before, a [`PtpEvent::Slewing`] or [`PtpEvent::TimeStepped`] comes
     /// just before this, saying how the two met.
-    Locked { grandmaster: ClockIdentity },
+    Locked {
+        /// The identity of the grandmaster whose time is now given.
+        grandmaster: ClockIdentity,
+    },
     /// The master followed went quiet for the receipt time-out.
-    MasterLost { grandmaster: ClockIdentity },
+    MasterLost {
+        /// The identity of the grandmaster the master had named.
+        grandmaster: ClockIdentity,
+    },
     /// The lock just claimed (within 16 s) was a false one: two Syncs in a
     /// row were measured 50 ms or more from the time it gave, the second
     /// `off_by_ns`. The time is withdrawn at once ([`OrdinaryClock::clock`]
@@ -531,7 +543,9 @@ pub enum PtpEvent {
     /// and is joined to the time given before by the usual rule (a
     /// [`PtpEvent::TimeStepped`] for this much). Said once for each.
     LockFailed {
+        /// The identity of the grandmaster the failed lock followed.
         grandmaster: ClockIdentity,
+        /// How far the second Sync was from the time the lock gave, in nanoseconds.
         off_by_ns: i64,
     },
     /// The path delay to the master followed moved from `from_ns` to
@@ -540,8 +554,11 @@ pub enum PtpEvent {
     /// Syncs, joined to the time given before by the usual rule, so the
     /// time given never moves by it unannounced. Said once for each.
     PathDelayChanged {
+        /// The identity of the grandmaster followed.
         grandmaster: ClockIdentity,
+        /// The path delay before, in nanoseconds.
         from_ns: i64,
+        /// The path delay now, in nanoseconds.
         to_ns: i64,
     },
     /// Messages came under the port identity of the master followed that
@@ -552,7 +569,10 @@ pub enum PtpEvent {
     /// time given may be pulled by the other (`docs/robustness.md`). Said
     /// at most once a minute; [`ClockStatus::master_contested`] counts
     /// each.
-    MasterContested { master: PortIdentity },
+    MasterContested {
+        /// The port identity messages were seen under.
+        master: PortIdentity,
+    },
     /// The master followed went on announcing itself, but its Syncs (or
     /// the Follow_Ups that give their times) did not come for 8 of its Sync
     /// intervals: its stated one (held to 62.5 ms to 2 s), or the longest
@@ -586,7 +606,9 @@ pub enum PtpEvent {
     /// followed. [`ClockStatus::no_sync`] counts both kinds. No
     /// [`PtpEvent::MasterLost`] comes with it.
     NoSync {
+        /// The identity of the grandmaster whose Syncs stopped.
         grandmaster: ClockIdentity,
+        /// How long the master is barred, in nanoseconds; `None` if it was kept.
         barred_ns: Option<i64>,
     },
     /// The new master's time differs from the time given before by `by_ns`
@@ -596,7 +618,12 @@ pub enum PtpEvent {
     /// running sends and receives carry on. Until it ends, what they send
     /// is up to `by_ns` off the master's time (see [`SLEW_RATE`]). Only a
     /// followed time is slewed; a served one never is.
-    Slewing { by_ns: i64, duration_ns: i64 },
+    Slewing {
+        /// The difference, new minus old, in nanoseconds.
+        by_ns: i64,
+        /// How long the slew takes, in nanoseconds.
+        duration_ns: i64,
+    },
     /// The time given jumped by `by_ns` (new minus old), more than
     /// [`SLEW_LIMIT_NS`], and [`ClockStatus::generation`] went up by one.
     ///
@@ -606,7 +633,10 @@ pub enum PtpEvent {
     /// resynchronises its line on one over 48 frames (1 ms at 48 kHz).
     /// Smaller steps they ride through. Do not resynchronise on every step
     /// just because one was reported.
-    TimeStepped { by_ns: i64 },
+    TimeStepped {
+        /// The jump, new minus old, in nanoseconds.
+        by_ns: i64,
+    },
     /// This clock stopped serving, or will not start, for the reason given;
     /// [`ClockStatus::not_serving`] says the same from then on. Sent when it
     /// happens, not for how the clock was configured: a clock configured to
@@ -638,7 +668,10 @@ pub enum PtpEvent {
     /// [`ClockStatus::generation`] goes up by one then, however small the
     /// step: whatever was timed from the old map must be timed again.
     /// [`ClockStatus::resumes`] counts these events.
-    Resumed { slept_ns: i64 },
+    Resumed {
+        /// How long the machine slept, in nanoseconds.
+        slept_ns: i64,
+    },
     /// While serving, Syncs whose send took over [`LATE_SEND_NS`]: `count`
     /// of them since this event was last sent, the slowest send taking
     /// `slowest_send_ns`. Each still got its Follow_Up, with the departure
@@ -647,7 +680,12 @@ pub enum PtpEvent {
     /// Sync, then at most once every 10 s while they go on (the
     /// count gathers the ones between); [`ClockStatus::late_sync_stamps`]
     /// counts every one.
-    LateSyncStamps { count: u64, slowest_send_ns: i64 },
+    LateSyncStamps {
+        /// How many Syncs since the last such event.
+        count: u64,
+        /// The longest send among them, in nanoseconds.
+        slowest_send_ns: i64,
+    },
 }
 
 /// An event, when it happened, and its number.
@@ -695,13 +733,16 @@ pub const LAST_RESORT_PRIORITY: u8 = 255;
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct ClockConfig {
+    /// The PTP domain number (0 to 255) the clock takes part in.
     pub domain: u8,
+    /// This clock's port identity: its clock identity and port number.
     pub identity: PortIdentity,
     /// Whether this clock may become master. When false it only follows.
     pub master_capable: bool,
     /// First tie-breaker between candidate masters; lower wins. Devices
     /// default to 128, so a higher number makes this a clock of last resort.
     pub priority1: u8,
+    /// Second tie-breaker, after priority1 and the clock quality; lower wins.
     pub priority2: u8,
     /// Whether to announce the UTC offset (TAI − UTC, 37 s) as valid
     /// (currentUtcOffsetValid). Set it only when the time served came from
@@ -911,6 +952,7 @@ impl ClockConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a clock is doing in its domain now.
 pub enum Role {
     /// Neither following nor serving: waiting to hear whether a better
     /// clock exists, or held back from serving
@@ -925,20 +967,27 @@ pub enum Role {
 /// Which UDP port a message goes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Port {
+    /// The event port (UDP 319): Sync and Delay_Req.
     Event,
+    /// The general port (UDP 320): Announce and Follow_Up.
     General,
 }
 
 /// A message whose departure time must be reported back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sent {
+    /// A Sync; the number is its sequenceId.
     Sync(u16),
+    /// A Delay_Req; the number is its sequenceId.
     DelayReq(u16),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// A message to send.
 pub struct Transmit {
+    /// Which UDP port to send it to.
     pub port: Port,
+    /// The message, as it goes on the wire.
     pub bytes: Vec<u8>,
     /// When set, call [`OrdinaryClock::sent`] with this once it has left.
     pub report: Option<Sent>,
@@ -969,7 +1018,9 @@ const LATE_SYNC_EVENT_INTERVAL_NS: i64 = 10_000_000_000;
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct ClockStatus {
+    /// What the clock is doing.
     pub role: Role,
+    /// This clock's own clock identity.
     pub identity: ClockIdentity,
     /// State of the following side; meaningful when `role` is `Follower`.
     pub follower: Status,
@@ -1098,6 +1149,10 @@ impl ClockStatus {
     }
 }
 
+/// A PTP ordinary clock: follows the best clock heard, or serves as grandmaster
+/// when it is allowed to and none better is. A state machine with no I/O: the
+/// host passes in received messages and the local time (nanoseconds), and sends
+/// what [`OrdinaryClock::poll`] gives it.
 pub struct OrdinaryClock {
     config: ClockConfig,
     /// The address of the message being handled, when given
@@ -1857,6 +1912,7 @@ impl OrdinaryClock {
         }
     }
 
+    /// A snapshot of the clock, for display and for hosts.
     pub fn status(&self) -> ClockStatus {
         ClockStatus {
             role: self.role,

@@ -105,6 +105,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(2);
 /// has; [`PtpConfig`] writes 2.1 by default.
 #[derive(Debug, Clone, Copy)]
 pub struct PtpOptions {
+    /// The PTP domain number (0 to 255). Domain 0 is the default of AES67
+    /// devices.
     pub domain: u8,
     /// Become grandmaster when no better clock is present.
     pub grandmaster: bool,
@@ -149,7 +151,10 @@ pub enum Serve {
     /// heard: for a clock meant to be master, or to stand behind a chosen
     /// one. Only on a link known to be wired, as for
     /// [`Serve::IfAlone`].
-    Prefer { priority1: u8 },
+    Prefer {
+        /// The priority1 to announce; lower wins. Devices default to 128.
+        priority1: u8,
+    },
 }
 
 /// Why a clock asked to `serve` on a link of kind `link` will only follow,
@@ -173,7 +178,9 @@ fn refusal(serve: Serve, link: LinkKind) -> Option<NotServing> {
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct PtpConfig {
+    /// The PTP domain number (0 to 255).
     pub domain: u8,
+    /// Whether, and how, this clock may serve time.
     pub serve: Serve,
     /// This clock's identity, when the default will not do. By default a
     /// clock that serves by preference ([`Serve::Prefer`]) takes it from

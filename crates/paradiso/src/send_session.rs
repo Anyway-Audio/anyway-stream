@@ -274,6 +274,9 @@ pub struct Tone {
 }
 
 impl Tone {
+    /// A sine tone of `frequency` Hz at `level_db` dBFS (negative for below
+    /// full scale), the same on every one of `channels` channels, at
+    /// `sample_rate` frames per second.
     pub fn new(frequency: f64, level_db: f64, sample_rate: u32, channels: usize) -> Tone {
         Tone {
             amplitude: 10f64.powf(level_db / 20.0),
@@ -301,6 +304,7 @@ impl PacketSource for Tone {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct SendConfig {
+    /// The stream's name, as announced (the SDP `s=` line).
     pub name: String,
     /// The address to send to; by default a multicast group settled by
     /// the sender's address and the stream's name (see [default_group]).
@@ -309,7 +313,10 @@ pub struct SendConfig {
     /// ([`SendSession::description`]) has no time to live on its `c=`
     /// line.
     pub destination: Option<Ipv4Addr>,
+    /// The UDP port the stream is sent to; 5004 from [`SendConfig::new`].
     pub port: u16,
+    /// Channels in the stream: 1 to 8 for 48 kHz L24 in 1 ms packets (see
+    /// [`check_channels`]); more are allowed at other formats.
     pub channels: u16,
     /// The PTP domain of the clock service given with it, which must be
     /// the service's own (see [check_clock]). Unused when free-running.
@@ -423,6 +430,8 @@ impl SendConfig {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum SendError {
+    /// The channel count is not allowed for the format (see
+    /// [`check_channels`]).
     Channels,
     /// An address no stream is sent to: neither a multicast group nor a
     /// unicast address (0.0.0.0/8, 240.0.0.0/4 with 255.255.255.255, or
@@ -433,13 +442,16 @@ pub enum SendError {
     /// control blocks, which a media sender must not send to (ST 2110-10
     /// clause 6.5).
     ControlBlock(Ipv4Addr),
+    /// A socket or other operating system call failed.
     Io(io::Error),
     /// The clock service given has no lock: a stream sent now would carry
     /// timestamps no receiver could place.
     NoLock,
     /// The stream asks for a PTP domain the clock service does not follow.
     Domain {
+        /// The domain the stream asked for.
         asked: u8,
+        /// The domain the clock service follows.
         service: u8,
     },
     /// A session id of 0, or one past 32 bits, which SDP readers do not

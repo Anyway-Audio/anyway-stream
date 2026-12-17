@@ -301,6 +301,8 @@ pub struct SharedStreamClock {
 }
 
 impl SharedStreamClock {
+    /// A clock with no model: [`ClockSource::clock`] gives `None` until one
+    /// is published.
     pub fn new() -> Self {
         SharedStreamClock {
             model: Snapshot::new(ClockModel::to_words(None)),

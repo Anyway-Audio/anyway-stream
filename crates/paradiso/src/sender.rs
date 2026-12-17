@@ -7,6 +7,8 @@
 use paradiso_proto::pcm::{self, Encoding};
 use paradiso_proto::rtp::{RtpHeader, HEADER_LEN};
 
+/// Builds the RTP packets of one stream: holds the payload type, encoding,
+/// channel count, SSRC and the next sequence number.
 pub struct Packetizer {
     payload_type: u8,
     encoding: Encoding,
@@ -16,6 +18,10 @@ pub struct Packetizer {
 }
 
 impl Packetizer {
+    /// A packetizer for a stream of `channels` channels in `encoding`, with RTP
+    /// payload type `payload_type` (0 to 127) and synchronisation source
+    /// `ssrc`. The first packet carries sequence number `first_sequence`; later
+    /// ones count up, wrapping at 65,535.
     pub fn new(
         payload_type: u8,
         encoding: Encoding,

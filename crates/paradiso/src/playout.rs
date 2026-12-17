@@ -137,6 +137,7 @@ const STEP_BLOCKS: u32 = 3;
 const RESERVED_FRAMES: usize = 16_384;
 
 #[derive(Debug, Clone, Copy, Default)]
+/// Counters a [`Playout`] keeps, read with [`Playout::stats`].
 pub struct PlayoutStats {
     /// Times the read position was jumped to the target.
     pub resyncs: u64,
@@ -188,10 +189,17 @@ impl ResyncRule {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Resync {
+    /// The rule that made the resync.
     pub rule: ResyncRule,
+    /// How far the read position was from the target, in seconds; 0 when the
+    /// host asked.
     pub error_s: f64,
 }
 
+/// Reads a stream's frames out at a sound card's pace: resamples from the
+/// stream's rate to the card's, steering its read rate to keep the read
+/// position at a target on the media clock, and counts what it could not play
+/// (see [`PlayoutStats`] and [`crate::delivery`]).
 pub struct Playout {
     kernel: SincKernel,
     channels: usize,
@@ -264,6 +272,7 @@ impl Playout {
         self.last_resync
     }
 
+    /// The counters so far.
     pub fn stats(&self) -> PlayoutStats {
         self.stats
     }
@@ -589,12 +598,16 @@ struct Late {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What [`LinkOffset`] says to do with the next block.
 pub enum OffsetStep {
     /// Still learning the card: play silence.
     Settling,
     /// Play at [`LinkOffset::frames`]; `raised` asks for a
     /// [`Playout::restart`].
-    Play { raised: bool },
+    Play {
+        /// True if the offset was just raised: the caller restarts the playout.
+        raised: bool,
+    },
 }
 
 impl LinkOffset {
@@ -642,6 +655,8 @@ impl LinkOffset {
         }
     }
 
+    /// The offset now, in frames at the sample rate the [`LinkOffset`] was built
+    /// with. It is raised when the card cannot meet it, and never lowered.
     pub fn frames(&self) -> u32 {
         self.frames
     }

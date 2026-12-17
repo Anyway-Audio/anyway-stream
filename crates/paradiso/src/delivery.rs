@@ -219,6 +219,7 @@ pub struct SilenceRun {
     /// once and never changed: what comes after it ended is counted in
     /// [`DeliveryCounts::arrived_late_frames`].
     pub missing_frames: u32,
+    /// Why the run was silent, as far as the log could tell.
     pub cause: SilenceCause,
 }
 
@@ -383,6 +384,7 @@ pub enum RunLookup {
     NotYet,
     /// That run was overwritten by later ones before it was read.
     Gone,
+    /// The run, as it was written.
     Found(SilenceRun),
 }
 

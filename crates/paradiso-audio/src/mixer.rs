@@ -41,13 +41,20 @@ const FADE_MS: u32 = 10;
 
 /// What a feed plays and where.
 pub struct FeedConfig {
+    /// Where the stream's audio is read from.
     pub reader: RingReader,
+    /// The clock that maps local time to the stream's PTP time. When it
+    /// gives no model the feed plays silence.
     pub clock: Arc<dyn ClockSource>,
     /// How late packets are running, in frames (see
     /// [`crate::start_playback`]).
     pub running_late: Arc<AtomicU32>,
+    /// The stream's media clock: its sample rate and offset.
     pub media: MediaClock,
+    /// How far behind the media clock the stream is played, to cover the
+    /// network and the card (see [`LinkOffset`]).
     pub link_offset: LinkOffset,
+    /// Channels in the stream.
     pub stream_channels: usize,
     /// One entry for each output channel of the device: the stream channel
     /// that feeds it, or `None` to leave it alone. One stream channel may
