@@ -1531,12 +1531,14 @@ impl ReceiveSession {
     /// the trusted leg in charge: either leg can take over the stream.
     ///
     /// The check that a leg takes only what was sent to its own address
-    /// or group exists on Linux and macOS only. On Windows it is off: a
-    /// leg's socket is bound to `0.0.0.0` and a unicast datagram to its
-    /// port, arriving on any interface, can be counted as that leg's. A
-    /// host on one network can then feed what is counted as the other
-    /// leg, so the per-leg counts and states are not evidence of which
-    /// network a packet came from.
+    /// or group exists on Linux and macOS only. On Windows it is off. A
+    /// multicast leg's socket is bound to `0.0.0.0` (Windows cannot bind a
+    /// group address), so a unicast datagram to its port, arriving on any
+    /// interface, can be counted as that leg's; a unicast leg is bound to
+    /// its own address and is not open to this. A host on one network can
+    /// then feed what is counted as another multicast leg, so the per-leg
+    /// counts and states are not evidence of which network a packet came
+    /// from.
     pub fn start_redundant(
         legs: &[Leg],
         clock: ReceiveClock,

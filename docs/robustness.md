@@ -52,9 +52,11 @@ that network take over the stream.
 
 Each leg also takes only packets sent to its own address or group where
 the system says where a datagram was sent: on Linux and macOS. On
-Windows that check is off. A leg is bound to `0.0.0.0` and takes a
-unicast datagram to its port arriving on any interface, so a host on one
-network can feed what is counted as another leg. The per-leg counts and
+Windows that check is off. A multicast leg is bound to `0.0.0.0`
+(Windows cannot bind a group address) and takes a unicast datagram to its
+port arriving on any interface, so a host on one network can feed what is
+counted as another multicast leg; a unicast leg is bound to its own
+address and is not open to this. The per-leg counts and
 states are not evidence of which network a packet came from there.
 
 ## The limits
