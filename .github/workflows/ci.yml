@@ -518,7 +518,12 @@ jobs:
   # the first beta (whose baseline is an alpha), any change is allowed, so
   # a break found is a warning. The other crates only report. A check that
   # could not run (the tool, a build, crates.io) fails the job, so a broken
-  # tool is never read as "nothing found".
+  # tool is never read as "nothing found". The run's summary has a row for
+  # each crate: its version here, its baseline and the result. From the
+  # release candidates, set SEMVER_BLOCKING in the step below to the stable
+  # crates (see scripts/semver-report.sh) so that paradiso and
+  # paradiso-audio block too; the baseline is the latest version on
+  # crates.io, which is the last beta until a release candidate is out.
   semver:
     name: Semver (blocking for paradiso-proto and paradiso-dns from beta)
     runs-on: ubuntu-latest

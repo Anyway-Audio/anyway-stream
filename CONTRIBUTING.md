@@ -60,6 +60,17 @@ new major, or before 1.0 minor, version). Until then, and for the other
 crates, any release may break the API: a break found is a warning in the
 run's summary and must be marked "Breaking" in the README's change list. A
 check that could not run fails the job.
+
+The run's summary has one row per crate: its version in the tree, its
+baseline (the latest version on crates.io, so the last beta until a
+release candidate is published) and the result. The crates that block are
+those in `SEMVER_BLOCKING` (default `paradiso-proto paradiso-dns`). For the
+release candidates and after 1.0.0, set it to the crates named stable
+(proposed: `paradiso-proto paradiso-dns paradiso paradiso-audio`; not yet
+ruled, D18), so that a break in any of them fails the job; the job is
+then made a required check. Until that is done a break in `paradiso` or
+`paradiso-audio` is reported, not blocked, and is listed in
+[docs/migrating-to-1.0.md](docs/migrating-to-1.0.md).
 How releases are made: [docs/RELEASING.md](docs/RELEASING.md).
 What each stage promises, and the Rust-version and deprecation rules: [docs/stability.md](docs/stability.md). How defects are rated: [docs/SEVERITY.md](docs/SEVERITY.md).
 

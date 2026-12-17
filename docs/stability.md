@@ -129,8 +129,10 @@ crates off their own deprecated names.
   `#[non_exhaustive]` for their public types.
 - A job that fails on a missing MSRV note or on an MSRV newer than the
   six-month rule does not exist.
-- The semver job blocks only for two crates; for the others it must be
-  made blocking at 1.0.
+- The semver job blocks only for two crates. For the release candidates
+  and 1.0 it takes the stable crates as `SEMVER_BLOCKING` (see
+  `scripts/semver-report.sh`), and becomes a required check; neither is
+  done yet. The list of stable crates is proposed (D18), not ruled.
 
 How releases are made, and when one is yanked: [RELEASING.md](RELEASING.md).
 How the semver check is run: "Semver checks" in
