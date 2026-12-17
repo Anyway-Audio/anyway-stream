@@ -185,6 +185,21 @@ test-support constructor `Silence::rate` takes it.
   state) count; Paradiso's own nodes, driver-only nodes and devices
   running alone do not; the settings' `clock.force-rate` refuses even
   with `--force-shared-rate`. It writes nothing to PipeWire.
+- `paradiso receive --card` and `send --card`: `--rate-mismatch
+  <keep|match>` (default `keep`: PipeWire converts, as before) and
+  `--force-shared-rate`. Under `match`, when the survey allows, the card
+  is made with `node.force-rate` at the stream's rate (`send`: `--rate`);
+  if PipeWire's graph is not there within 2 s, the card is made again
+  without the force, said and counted (`made again` on the status line,
+  and at the end); a match lost and regained is said; the status line
+  says `matched`, `match lost` or `not driving` (50 cycles in a row on
+  which the card did not drive PipeWire's graph). When it cannot match it
+  says why and PipeWire converts. `receive --play`, `--device` and `send
+  --input`, `--input-device` refuse both options: `this command resamples
+  (its card runs on its own clock); --rate-mismatch is for the card
+  commands.`; without `--card` they are refused, and
+  `--force-shared-rate` needs `match`. Not yet run on a bench; see
+  `docs/linux-sound-card.md`.
 - `paradiso`: `CaptureSource::for_stream` reads a card into a stream at
   any rate and packet a stream is sent in (`new` stays 48 kHz, 1 ms).
 - `paradiso-audio`: `Input::open_at_rate`, and `choose_input_config` with

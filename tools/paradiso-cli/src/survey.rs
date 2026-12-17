@@ -13,9 +13,9 @@
 //! `pipewire` feature) talks to PipeWire. Nothing here writes to the
 //! server: it only binds and listens.
 
-// Judged by `receive --card` and `send --card` (resampler-design §8
-// task 6, next), on Linux with the `pipewire` feature only.
-#![allow(dead_code)]
+// Judged by `receive --card` and `send --card`, on Linux with the
+// `pipewire` feature only.
+#![cfg_attr(not(all(target_os = "linux", feature = "pipewire")), allow(dead_code))]
 
 use std::collections::BTreeMap;
 

@@ -484,6 +484,57 @@ builds it again. Never a lone silent frame. The status line counts frames
 dropped and handed on as silence (late cycles or rate conversion), and
 frames asked for beyond the card's buffer.
 
+### `--rate-mismatch match`: moving PipeWire's graph (not yet run on a bench)
+
+`receive --card` and `send --card` take `--rate-mismatch <keep|match>`
+(default `keep`, all of the above) and `--force-shared-rate`
+(resampler-design rev 4, §5). `receive --play` and `send --input` take
+neither: `this command resamples (its card runs on its own clock);
+--rate-mismatch is for the card commands.`
+
+Under `match`, before the card is made, Paradiso surveys the whole
+PipeWire server: it binds every node and the `settings` metadata, and
+judges after a second round trip. It writes nothing to the server. It
+leaves the graph alone, PipeWire converting as under `keep`, with the
+reason said once, when:
+
+- a stream (`Stream/*`), a node of no or unknown class, or a node whose
+  state never came is running (devices, `Audio/Sink`, `Audio/Source` and
+  `Audio/Duplex`, run because a stream does, and are not counted alone);
+  `--force-shared-rate` overrides this, naming them at start;
+- any other node carries `node.force-rate` (another Paradiso card, say),
+  in any state, with any value, 0 included; `--force-shared-rate`
+  overrides this too;
+- the `settings` metadata's `clock.force-rate` is not 0: the user's own
+  setting wins over `--force-shared-rate`;
+- PipeWire could not be surveyed within 2 s.
+
+Paradiso's own nodes, and driver-only nodes (`support.node.driver`,
+`Dummy-Driver`, `Freewheel-Driver`), are left out.
+
+Otherwise the node is made with `node.force-rate = <rate>` beside its
+`node.rate` (never 0, and never `clock.force-rate`), and probed: if the
+graph is not at the card's rate within 2 s of its first cycles, the card
+is made again without the force (`PipeWire did not move to 44100 Hz
+within 2 s; the card was made again without the force (a short gap).`),
+counted on the status line and at the end, and PipeWire converts. A
+graph moved away later (another program's force, or the user's) is said
+(`match lost: PipeWire's graph moved to 48000 Hz (another program forced
+it); PipeWire converts.`), and so is its return (`match regained`); the
+card is not stopped. The status line says `matched`, `match lost`, or
+`not driving`, the last after 50 cycles in a row on which the card,
+streaming, did not drive the graph (`pw_stream_is_driving`): another
+device's clock then times it, and its drift shows as dropped and padded
+blocks. At the end, after a match: `PipeWire may return to its own rate
+once nothing is playing.`
+
+The probe, the loss and the not-driving count are read once a second,
+with the status line, so the 2 s probe ends 2 to 3 s after the first
+cycle. None of this has been run against a real PipeWire: the survey's
+reader, the force and the remake are bench work (B1 to B8 in the
+design), and what PipeWire does with `node.force-rate` outside its
+allowed rates is still to be measured.
+
 ## 2 and 3. What exists, and what the maintainers would take
 
 Read on 2026-12-12 from mirrors of the kernel mailing lists (marc.info,
