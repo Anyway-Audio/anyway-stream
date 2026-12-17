@@ -72,6 +72,9 @@ fn counted(work: impl FnOnce()) -> (usize, usize) {
 struct Tone {
     channels: usize,
     rate: f64,
+    /// Whether it says what it holds, so that a playout keeps halved
+    /// audio between blocks.
+    tells: bool,
 }
 
 impl FrameSource for Tone {
@@ -81,17 +84,29 @@ impl FrameSource for Tone {
             frame.fill((std::f64::consts::TAU * 997.0 * t).sin() as f32 * 0.5);
         }
     }
+
+    fn newest(&mut self) -> Option<u32> {
+        // Every frame the blocks read is held.
+        self.tells.then_some(1 << 30)
+    }
 }
 
 /// Allocations and frees over `blocks` blocks of `block` card frames, after
 /// one block of 64 to warm up (what a first block may set up once is not
 /// the question).
-fn render_counts(stream_rate: u32, card_rate: u32, block: usize, blocks: usize) -> (usize, usize) {
+fn render_counts(
+    stream_rate: u32,
+    card_rate: u32,
+    block: usize,
+    blocks: usize,
+    tells: bool,
+) -> (usize, usize) {
     let channels = 2;
     let mut playout = Playout::new(channels, stream_rate, card_rate);
     let mut source = Tone {
         channels,
         rate: stream_rate as f64,
+        tells,
     };
     let step = stream_rate as f64 / card_rate as f64;
     let mut out = vec![0f32; 64 * channels];
@@ -124,11 +139,14 @@ fn rendering_allocates_nothing_at_any_rate_pair_and_block_up_to_the_largest() {
     for stream in rates {
         for card in [44_100, 48_000, 96_000] {
             for block in [32, 512, 4096, paradiso::playout::MAX_BLOCK_FRAMES] {
-                let counts = render_counts(stream, card, block, 4);
-                if counts != (0, 0) {
-                    failed.push(format!(
-                        "a {stream} Hz stream on a {card} Hz card, {block}-frame blocks: {counts:?}"
-                    ));
+                for tells in [false, true] {
+                    let counts = render_counts(stream, card, block, 4, tells);
+                    if counts != (0, 0) {
+                        failed.push(format!(
+                            "a {stream} Hz stream on a {card} Hz card, {block}-frame blocks, \
+                             kept halved audio {tells}: {counts:?}"
+                        ));
+                    }
                 }
             }
         }

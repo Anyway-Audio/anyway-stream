@@ -75,6 +75,19 @@ pub trait FrameSource {
     fn arrived_late_frames(&mut self) -> u64 {
         0
     }
+
+    /// One past the newest frame the source holds, if it can tell. Saying
+    /// it promises that a frame before it which
+    /// [`FrameSource::read_frames_marked`] marks as audio keeps that audio,
+    /// and one [`FrameSource::lost_frames`] does not mark lost holds audio
+    /// for good, until it is older than the source keeps or the stream
+    /// restarts (see [`FrameSource::restarts`]). A playout that halves a
+    /// fast source keeps what it halved from such frames for the next
+    /// block, rather than halving them again. By default `None`: every
+    /// block halves all it reads.
+    fn newest(&mut self) -> Option<u32> {
+        None
+    }
 }
 
 /// Scales `samples` (interleaved) so the audio ramps down to nothing over
@@ -200,6 +213,43 @@ pub struct Resync {
     pub error_s: f64,
 }
 
+/// What one halfband stage made for the last block, by frame: which of
+/// its frames are final, so that the next block may take them rather
+/// than halve them again.
+///
+/// A halved frame is final when every source frame it was made from was
+/// audio the source holds for good, and no frame within a fade's length
+/// of those could still turn out lost (and so fade them): each was
+/// before the source's newest frame, and not lost, when the block was
+/// read (see [`FrameSource::newest`]). A frame halved from audio that had
+/// not come, or near a gap, is made again by every block until it is
+/// final; late audio filling a gap is therefore always used.
+struct StageCache {
+    /// The source frame the stage's first frame is centred on: stage `i`'s
+    /// frames are `2^(i + 1)` source frames apart, on a grid of the
+    /// stream's timestamps.
+    first: u32,
+    /// Whether each frame in `halved` is final.
+    fin: Vec<bool>,
+}
+
+impl StageCache {
+    /// Of `made` frames `spacing` source frames apart, the first centred
+    /// on source frame `centre`: where in the last block's the first is,
+    /// and how many from there on are final, in a row.
+    fn kept(&self, centre: u32, spacing: u32, made: usize) -> (usize, usize) {
+        let ahead = centre.wrapping_sub(self.first) as i32;
+        if ahead < 0 || !(ahead as u32).is_multiple_of(spacing) {
+            return (0, 0);
+        }
+        let from = (ahead as u32 / spacing) as usize;
+        let kept = self.fin.get(from..).map_or(0, |fin| {
+            fin.iter().take(made).take_while(|fin| **fin).count()
+        });
+        (from, kept)
+    }
+}
+
 /// Reads a stream's frames out at a sound card's pace: resamples from the
 /// stream's rate to the card's, steering its read rate to keep the read
 /// position at a target on the media clock, and counts what it could not play
@@ -216,6 +266,25 @@ pub struct Playout {
     delay: u32,
     /// What each stage produced for the block being rendered.
     halved: Vec<Vec<f32>>,
+    /// For each stage, what its frames in `halved` are: kept for the next
+    /// block where they are final (see [`StageCache`]).
+    cache: Vec<StageCache>,
+    /// Whether `cache` may be used by the next block: cleared by a jump,
+    /// a restart or a resync.
+    cache_usable: bool,
+    /// The source's late frames and restarts when `cache` was made: if
+    /// either moves, the cache is dropped.
+    cache_late: u64,
+    cache_restarts: u64,
+    /// Scratch for finding the frames whose halving is final: running
+    /// counts of frames that are not.
+    unfinal: Vec<u32>,
+    unfinal_too: Vec<u32>,
+    /// Audio of played frames read again only for their marks.
+    spare: Vec<f32>,
+    /// Halved frames taken from the cache rather than halved again.
+    #[cfg(test)]
+    cache_hits: u64,
     channels: usize,
     stream_rate: f64,
     device_rate: f64,
@@ -299,18 +368,42 @@ impl Playout {
         let needed = factor as usize * (kernel_frames - 1) + 2 * delay + 1;
         let source = needed.max(RESERVED_FRAMES);
         let mut halved = Vec::new();
+        let mut cache = Vec::new();
         let mut frames = needed;
         for stage in &stages {
             frames = stage.output_frames(frames);
             halved.push(Vec::with_capacity(frames * channels));
+            cache.push(StageCache {
+                first: 0,
+                fin: Vec::with_capacity(frames),
+            });
         }
         let fade_frames = stream_rate as usize / 1000;
+        let stages_empty = stages.is_empty();
+        let counts = match stages_empty {
+            true => 0,
+            false => needed + 2 * fade_frames + 1,
+        };
         Playout {
             kernel: SincKernel::for_source(rate, device_rate),
             stages,
             factor,
             delay: delay as u32,
             halved,
+            cache,
+            cache_usable: false,
+            cache_late: 0,
+            cache_restarts: 0,
+            unfinal: Vec::with_capacity(counts),
+            unfinal_too: Vec::with_capacity(counts),
+            spare: match stages_empty {
+                true => Vec::new(),
+                false => Vec::with_capacity(
+                    ((max_block as f64 * step * factor as f64).ceil() as usize + 2) * channels,
+                ),
+            },
+            #[cfg(test)]
+            cache_hits: 0,
             channels,
             stream_rate: stream_rate as f64,
             device_rate: device_rate as f64,
@@ -409,6 +502,7 @@ impl Playout {
     /// such as a raised link offset; not counted as a resync.
     pub fn restart(&mut self) {
         self.position = None;
+        self.cache_usable = false;
     }
 
     /// Jumps to the next block's target, as [`Playout::restart`] does, and
@@ -417,6 +511,7 @@ impl Playout {
     pub fn resync(&mut self) {
         self.position = None;
         self.count_jump = true;
+        self.cache_usable = false;
     }
 
     /// The stream position of the next frame to be produced.
@@ -514,6 +609,7 @@ impl Playout {
                 }
                 self.off_blocks = 0;
                 self.count_jump = false;
+                self.cache_usable = false;
                 self.accountant.jumped();
                 self.smoothed_error_s = 0.0;
                 self.counted = None;
@@ -573,7 +669,50 @@ impl Playout {
         // receiver must see that when it stores it. Said after, it was
         // played as silence and never counted as having come late.
         source.played_to(whole.wrapping_add(end.floor() as u32));
-        source.read_frames_marked(first, &mut self.block, &mut self.marks);
+        // Asked before the read: a frame before it is held, or known
+        // lost, by the time it is read.
+        let newest = match self.stages.is_empty() {
+            true => None,
+            false => source.newest(),
+        };
+        // The halved audio kept from the last block goes with a jump, a
+        // restart, a resync, a source that cannot say what it holds, late
+        // audio, or a stream restart.
+        let mut usable = false;
+        if newest.is_some() {
+            let late = source.arrived_late_frames();
+            let restarts = source.restarts().0;
+            usable =
+                self.cache_usable && late == self.cache_late && restarts == self.cache_restarts;
+            (self.cache_late, self.cache_restarts) = (late, restarts);
+        }
+        self.cache_usable = newest.is_some();
+        // Source frames only what is kept was halved from: not read again,
+        // but for the marks of those played.
+        let skip = match usable {
+            true => {
+                let half = self.stages[0].half();
+                let made = self.stages[0].output_frames(source_frames);
+                let centre = first.wrapping_add(half as u32);
+                2 * self.cache[0].kept(centre, 2, made).1
+            }
+            false => 0,
+        };
+        let played = ahead_of_first..(ahead_of_first + end.floor() as usize + 1).min(skip);
+        if !played.is_empty() {
+            self.spare.resize(played.len() * channels, 0.0);
+            let audio = &mut self.spare[..];
+            source.read_frames_marked(
+                first.wrapping_add(played.start as u32),
+                audio,
+                &mut self.marks[played],
+            );
+        }
+        source.read_frames_marked(
+            first.wrapping_add(skip as u32),
+            &mut self.block[skip * channels..],
+            &mut self.marks[skip..],
+        );
 
         // Lost audio, looked for a fade's length either side of what was
         // read so that a gap just before or after this block still ramps.
@@ -599,13 +738,10 @@ impl Playout {
         }
 
         // Halved, stage by stage, into what the kernel reads.
-        let mut input = &self.block;
-        for (stage, output) in self.stages.iter().zip(self.halved.iter_mut()) {
-            let frames = stage.output_frames(input.len() / channels);
-            output.resize(frames * channels, 0.0);
-            stage.decimate(input, channels, output);
-            input = output;
+        if !self.stages.is_empty() {
+            self.halve(first, newest, usable);
         }
+        let input = self.halved.last().unwrap_or(&self.block);
         debug_assert_eq!(input.len(), kernel_frames * channels);
         for (index, frame) in out.chunks_exact_mut(channels).enumerate() {
             let at = kernel_start + index as f64 * kernel_step;
@@ -641,6 +777,96 @@ impl Playout {
         }
 
         self.position = Some((whole.wrapping_add(end.floor() as u32), end - end.floor()));
+    }
+
+    /// Halves `block` (read from `first`) through every stage into
+    /// `halved`, taking from the last block's what is final (see
+    /// [`StageCache`]) and halving only the rest.
+    fn halve(&mut self, first: u32, newest: Option<u32>, usable: bool) {
+        let channels = self.channels;
+        let fade = self.fade_frames;
+        let frames = self.block.len() / channels;
+
+        // Running counts of source frames that are not final: around the
+        // block (a fade's length either side), those that might yet fade
+        // what is near them; then, within it, those that are not audio or
+        // are near one of those.
+        if let Some(newest) = newest {
+            let held = |at: u32| newest.wrapping_sub(at) as i32 > 0;
+            let around = first.wrapping_sub(fade as u32);
+            self.unfinal.clear();
+            self.unfinal.push(0);
+            let mut count = 0;
+            for (index, lost) in self.lost.iter().enumerate() {
+                count += (*lost || !held(around.wrapping_add(index as u32))) as u32;
+                self.unfinal.push(count);
+            }
+            self.unfinal_too.clear();
+            self.unfinal_too.push(0);
+            let mut count = 0;
+            for (index, mark) in self.marks.iter().enumerate() {
+                let near = self.unfinal[index + 2 * fade + 1] - self.unfinal[index];
+                let at = first.wrapping_add(index as u32);
+                count += (*mark != FrameState::Audio || !held(at) || near > 0) as u32;
+                self.unfinal_too.push(count);
+            }
+        }
+
+        let mut centre = first;
+        let mut input_frames = frames;
+        for index in 0..self.stages.len() {
+            let stage = &self.stages[index];
+            let half = stage.half();
+            let span = 2 * half + 1;
+            let spacing = 2u32 << index;
+            centre = centre.wrapping_add((half as u32) << index);
+            let made = stage.output_frames(input_frames);
+            let (before, rest) = self.halved.split_at_mut(index);
+            let buffer = &mut rest[0];
+            let cache = &mut self.cache[index];
+
+            // What the last block made that this one can take, moved to
+            // the start.
+            let (from, kept) = match usable {
+                true => cache.kept(centre, spacing, made),
+                false => (0, 0),
+            };
+            buffer.copy_within(from * channels..(from + kept) * channels, 0);
+            buffer.resize(made * channels, 0.0);
+            #[cfg(test)]
+            {
+                self.cache_hits += kept as u64;
+            }
+            let source = match index {
+                0 => &self.block[..],
+                _ => &before[index - 1][..],
+            };
+            stage.decimate_from(source, channels, buffer, kept);
+
+            // Which of its frames are final: those kept, and those whose
+            // input frames all are. The counts for the next stage replace
+            // this one's.
+            cache.first = centre;
+            cache.fin.clear();
+            match newest {
+                None => cache.fin.resize(made, false),
+                Some(_) => {
+                    let counts = &self.unfinal_too;
+                    cache.fin.resize(kept, true);
+                    cache
+                        .fin
+                        .extend((kept..made).map(|j| counts[2 * j + span] == counts[2 * j]));
+                    self.unfinal_too.clear();
+                    self.unfinal_too.push(0);
+                    let mut count = 0;
+                    for fin in &cache.fin {
+                        count += !*fin as u32;
+                        self.unfinal_too.push(count);
+                    }
+                }
+            }
+            input_frames = made;
+        }
     }
 
     /// [`Playout::read`] at a fixed `step`, with no steering, from the
@@ -1896,6 +2122,12 @@ mod response {
                 *sample = (AMPLITUDE * (TAU * self.frequency * n / self.rate).sin()) as f32;
             }
         }
+
+        // Held throughout, so that what is measured is what a stream's
+        // ring gives: halved audio kept between blocks.
+        fn newest(&mut self) -> Option<u32> {
+            Some(1 << 30)
+        }
     }
 
     /// `frames` output frames of a tone at `frequency`, read from a
@@ -2218,6 +2450,241 @@ mod response {
                     );
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cache {
+    //! The halved audio a playout keeps between blocks: never a frame made
+    //! before audio it depends on had come.
+
+    use super::*;
+
+    /// A stream's ring, by hand: audio for every frame, which is held
+    /// once written; a head; and whether it says what it holds (a playout
+    /// keeps halved audio only from a source that does).
+    #[derive(Clone)]
+    struct Ring {
+        channels: usize,
+        base: u32,
+        written: Vec<bool>,
+        head: u32,
+        tells: bool,
+        late: u64,
+        restarts: u64,
+    }
+
+    impl Ring {
+        fn sample(at: u32, channel: usize) -> f32 {
+            let mut x = at.wrapping_mul(0x9e37_79b9) ^ (channel as u32).wrapping_mul(0x85eb_ca6b);
+            x ^= x >> 15;
+            x = x.wrapping_mul(0x2c1b_3c6d);
+            x ^= x >> 12;
+            (x as f32 / u32::MAX as f32 - 0.5) * 0.9
+        }
+
+        fn index(&self, at: u32) -> Option<usize> {
+            let index = at.wrapping_sub(self.base) as usize;
+            (index < self.written.len()).then_some(index)
+        }
+
+        fn state(&self, at: u32) -> FrameState {
+            if self.head.wrapping_sub(at) as i32 <= 0 {
+                FrameState::NotYet
+            } else if self.index(at).is_some_and(|i| self.written[i]) {
+                FrameState::Audio
+            } else {
+                FrameState::Lost
+            }
+        }
+    }
+
+    impl FrameSource for Ring {
+        fn read_frames(&mut self, position: u32, out: &mut [f32]) {
+            let mut marks = vec![FrameState::Audio; out.len() / self.channels];
+            self.read_frames_marked(position, out, &mut marks);
+        }
+
+        fn read_frames_marked(&mut self, position: u32, out: &mut [f32], marks: &mut [FrameState]) {
+            for (index, (frame, mark)) in out.chunks_exact_mut(self.channels).zip(marks).enumerate()
+            {
+                let at = position.wrapping_add(index as u32);
+                *mark = self.state(at);
+                for (channel, sample) in frame.iter_mut().enumerate() {
+                    *sample = match *mark {
+                        FrameState::Audio => Ring::sample(at, channel),
+                        _ => 0.0,
+                    };
+                }
+            }
+        }
+
+        fn lost_frames(&mut self, position: u32, lost: &mut [bool]) {
+            for (index, lost) in lost.iter_mut().enumerate() {
+                *lost = self.state(position.wrapping_add(index as u32)) == FrameState::Lost;
+            }
+        }
+
+        fn newest(&mut self) -> Option<u32> {
+            self.tells.then_some(self.head)
+        }
+
+        fn arrived_late_frames(&mut self) -> u64 {
+            self.late
+        }
+
+        fn restarts(&mut self) -> (u64, Option<u32>) {
+            (self.restarts, None)
+        }
+    }
+
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+    }
+
+    /// Plays the same stream through a playout that keeps halved audio and
+    /// one that halves every block afresh, with packets that go missing and
+    /// come late (none after its time, so the source never says late),
+    /// and audio read close behind the newest frame: every block must come
+    /// out the same, bit for bit.
+    fn the_same_as_halving_afresh(stream: u32, output: u32, block: usize, seed: u64) -> u64 {
+        let channels = 3;
+        let start = 0xffff_0000u32; // through the wrap
+        let packet = stream / 1000;
+        let step = stream as f64 / output as f64;
+        let blocks = (400.0f64).min(3e6 / (block as f64 * step)) as usize;
+        let frames = 100_000 + (blocks as f64 * block as f64 * step) as usize + 100_000;
+        let mut ring = Ring {
+            channels,
+            base: start.wrapping_sub(100_000),
+            written: vec![false; frames],
+            head: start.wrapping_sub(100_000),
+            tells: true,
+            late: 0,
+            restarts: 0,
+        };
+        let mut afresh = ring.clone();
+        afresh.tells = false;
+        let mut kept = Playout::new(channels, stream, output);
+        let mut plain = Playout::new(channels, stream, output);
+        let mut random = Random(seed);
+        let mut missing: Vec<u32> = Vec::new();
+        let mut target = start as f64;
+        let reach = kept.reach_ahead() as f64;
+        let mut out_kept = vec![0f32; block * channels];
+        let mut out_plain = vec![0f32; block * channels];
+        for _ in 0..blocks {
+            // Packets up to somewhere around what this block needs: now
+            // short of it, now well past it.
+            let end = target + block as f64 * step + reach;
+            let wanted =
+                (end as i64 + random.below(6 * packet as u64) as i64 - 3 * packet as i64) as u32;
+            while wanted.wrapping_sub(ring.head) as i32 > 0 {
+                let first = ring.head;
+                ring.head = first.wrapping_add(packet);
+                if random.below(6) == 0 {
+                    missing.push(first);
+                } else {
+                    for at in 0..packet {
+                        let index = ring.index(first.wrapping_add(at)).unwrap();
+                        ring.written[index] = true;
+                    }
+                }
+            }
+            // Some missing packets come, out of order, while still ahead.
+            missing.retain(|&first| {
+                let played = (target as i64 - first as i64) as i32 >= 0;
+                if !played && random.below(3) == 0 {
+                    for at in 0..packet {
+                        let index = ring.index(first.wrapping_add(at)).unwrap();
+                        ring.written[index] = true;
+                    }
+                    return false;
+                }
+                true
+            });
+            afresh.written.copy_from_slice(&ring.written);
+            afresh.head = ring.head;
+            let whole = target.floor();
+            let at = (whole as i64 as u32, target - whole);
+            kept.render(&mut ring, at, &mut out_kept);
+            plain.render(&mut afresh, at, &mut out_plain);
+            assert!(
+                out_kept
+                    .iter()
+                    .zip(&out_plain)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{stream} to {output} Hz, {block}-frame blocks: kept audio differs"
+            );
+            target += block as f64 * step * (1.0 + 30e-6);
+            if target >= u32::MAX as f64 {
+                target -= 4_294_967_296.0;
+            }
+        }
+        assert_eq!(plain.cache_hits, 0);
+        kept.cache_hits
+    }
+
+    #[test]
+    fn kept_halved_audio_is_never_older_than_audio_that_came_late() {
+        for (stream, output) in [
+            (96_000, 48_000),
+            (192_000, 48_000),
+            (176_400, 44_100),
+            (88_200, 48_000),
+            (768_000, 44_100),
+        ] {
+            for (block, seed) in [(32, 1), (256, 2), (1024, 3)] {
+                let hits = the_same_as_halving_afresh(stream, output, block, seed);
+                assert!(hits > 0, "{stream} to {output} Hz: nothing was kept");
+            }
+        }
+    }
+
+    #[test]
+    fn a_jump_a_restart_or_late_audio_drops_what_was_kept() {
+        let mut playout = Playout::new(1, 192_000, 48_000);
+        let mut ring = Ring {
+            channels: 1,
+            base: 0,
+            written: vec![true; 200_000],
+            head: 200_000,
+            tells: true,
+            late: 0,
+            restarts: 0,
+        };
+        let mut out = [0f32; 256];
+        playout.render(&mut ring, (10_000, 0.0), &mut out);
+        playout.render(&mut ring, (11_024, 0.0), &mut out);
+        assert!(playout.cache_hits > 0);
+        // The same audio after a restart, read afresh.
+        let hits = playout.cache_hits;
+        playout.restart();
+        playout.render(&mut ring, (12_048, 0.0), &mut out);
+        assert_eq!(playout.cache_hits, hits);
+        // A jump well past the steering's reach.
+        playout.render(&mut ring, (100_000, 0.0), &mut out);
+        assert_eq!(playout.cache_hits, hits);
+        playout.render(&mut ring, (101_024, 0.0), &mut out);
+        assert!(playout.cache_hits > hits);
+        // Audio stored after its time, and a restart of the stream.
+        for (late, restarts) in [(1, 0), (1, 1)] {
+            (ring.late, ring.restarts) = (late, restarts);
+            let hits = playout.cache_hits;
+            let at = playout.position().unwrap();
+            playout.render(&mut ring, at, &mut out);
+            assert_eq!(playout.cache_hits, hits);
+            let at = playout.position().unwrap();
+            playout.render(&mut ring, at, &mut out);
+            assert!(playout.cache_hits > hits);
         }
     }
 }

@@ -245,8 +245,23 @@ impl Halfband {
     /// Halves the rate of `input` (interleaved, `channels`): output frame
     /// `j` is centred on input frame `2 * j + half`. `output` holds
     /// [`Halfband::output_frames`] frames.
+    #[cfg(test)]
     pub(crate) fn decimate(&self, input: &[f32], channels: usize, output: &mut [f32]) {
-        for (j, frame) in output.chunks_exact_mut(channels).enumerate() {
+        self.decimate_from(input, channels, output, 0);
+    }
+
+    /// [`Halfband::decimate`] for output frames `from` on, leaving those
+    /// before it as they are.
+    pub(crate) fn decimate_from(
+        &self,
+        input: &[f32],
+        channels: usize,
+        output: &mut [f32],
+        from: usize,
+    ) {
+        let output = &mut output[from * channels..];
+        for (index, frame) in output.chunks_exact_mut(channels).enumerate() {
+            let j = from + index;
             let centre = (2 * j + self.half) * channels;
             let middle = &input[centre..centre + channels];
             for (sample, x) in frame.iter_mut().zip(middle) {

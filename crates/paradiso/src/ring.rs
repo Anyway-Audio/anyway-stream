@@ -581,6 +581,10 @@ impl FrameSource for RingReader {
     fn arrived_late_frames(&mut self) -> u64 {
         RingReader::arrived_late_frames(self)
     }
+
+    fn newest(&mut self) -> Option<u32> {
+        self.head()
+    }
 }
 
 /// A few words published by one thread and read, always as a set, by

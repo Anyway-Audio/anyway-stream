@@ -84,8 +84,8 @@ impl CaptureWriter {
 /// The sender's side of a capture buffer. A clone reads the same audio
 /// from its own position, and counts its own underruns from zero.
 ///
-/// As a [`FrameSource`] it gives only `read_frames` and keeps the trait's
-/// other defaults: a [`crate::playout::Playout`] over it counts every
+/// As a [`FrameSource`] it gives only `read_frames` and `newest` and
+/// keeps the trait's other defaults: a [`crate::playout::Playout`] over it counts every
 /// frame as audio, so its delivery log (see [`crate::delivery`]) says
 /// nothing about frames read before they were captured, which come out
 /// as silence.
@@ -123,6 +123,12 @@ impl CaptureReader {
 impl FrameSource for CaptureReader {
     fn read_frames(&mut self, position: u32, out: &mut [f32]) {
         self.ring.read(position, out);
+    }
+
+    // The card's audio is written in order with no gaps, so every frame
+    // before the head is audio for good.
+    fn newest(&mut self) -> Option<u32> {
+        self.ring.head()
     }
 }
 
