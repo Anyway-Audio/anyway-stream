@@ -434,7 +434,7 @@ impl<H: CardHost> Owned<H> {
         let (interface, domain) = (config.interface, config.domain);
         on_this_machine(interface)?;
         let format = config.format()?;
-        self.start_on(config, watch, |ptp, most_channels| HostNet {
+        self.start_on(config, watch, None, |ptp, most_channels| HostNet {
             interface,
             domain,
             ptp,
@@ -451,6 +451,7 @@ impl<H: CardHost> Owned<H> {
         self,
         config: BridgeConfig,
         watch: impl FnMut() -> bool,
+        ptp: Option<Arc<PtpService>>,
         net: impl FnOnce(Option<Arc<PtpService>>, usize) -> N,
     ) -> Result<Bridge<H>, BridgeError>
     where
@@ -473,7 +474,12 @@ impl<H: CardHost> Owned<H> {
             })?;
             host.beat();
         }
-        let (ptp, ptp_error) = start_ptp(&config)?;
+        // A service a test hands over takes the place of the one the policy
+        // would start ([`Owned::start_with_ptp_service`]).
+        let (ptp, ptp_error) = match ptp {
+            Some(service) => (Some(service), None),
+            None => start_ptp(&config)?,
+        };
         host.beat();
         let most = host.most_channels();
         let net = net(ptp.clone(), most);
@@ -623,7 +629,36 @@ impl<H: CardHost> Owned<H> {
             ));
         }
         net.set_interface(config.interface);
-        self.start_on(config, || true, |_, _| net)
+        self.start_on(config, || true, None, |_, _| net)
+    }
+
+    /// [`Owned::start`] with `ptp` as the PTP service instead of the one
+    /// the policy would start (feature `test-support`, outside the crate's
+    /// stability promise; for a test's clock on loopback,
+    /// `PtpService::start_for_test`): the service's domain must be
+    /// `config.domain`. The bridge's own network is the host's, as
+    /// [`Owned::start`]'s.
+    pub fn start_with_ptp_service(
+        self,
+        config: BridgeConfig,
+        ptp: Arc<PtpService>,
+    ) -> Result<Bridge<H>, BridgeError> {
+        let (interface, domain) = (config.interface, config.domain);
+        on_this_machine(interface)?;
+        let format = config.format()?;
+        self.start_on(
+            config,
+            || true,
+            Some(ptp),
+            |ptp, most_channels| HostNet {
+                interface,
+                domain,
+                ptp,
+                described: Vec::new(),
+                most_channels,
+                format,
+            },
+        )
     }
 }
 

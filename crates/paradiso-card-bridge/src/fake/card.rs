@@ -47,6 +47,8 @@ struct State {
     /// (side: 'i' or 'o', channel from 1) to name.
     names: BTreeMap<(char, u32), String>,
     writes: VecDeque<(u64, Vec<f32>)>,
+    /// Whether writes are kept in `writes` (a copy each, which allocates).
+    record_writes: bool,
     play: Option<Play>,
     /// The local time its frame count starts from, until a line is published.
     origin: i64,
@@ -183,6 +185,7 @@ impl FakeCardHandle {
                 resizes: Vec::new(),
                 names: BTreeMap::new(),
                 writes: VecDeque::new(),
+                record_writes: true,
                 play: None,
                 origin: local_now_ns(),
                 line: None,
@@ -385,6 +388,9 @@ impl CardIo for FakeIo {
         if state.stale {
             return Err(Stale);
         }
+        if !state.record_writes {
+            return Ok(());
+        }
         if state.writes.len() == KEPT_WRITES {
             state.writes.pop_front();
         }
@@ -564,6 +570,19 @@ impl FakeCardHandle {
     /// and its samples, interleaved as wide as the card's inputs then.
     pub fn written_inputs(&self) -> Vec<(u64, Vec<f32>)> {
         self.state().writes.drain(..).collect()
+    }
+
+    /// Whether the card keeps what is written to its inputs for
+    /// [`FakeCardHandle::written_inputs`] (it does, until told not to):
+    /// each kept write is a copy and a free, so a test that counts the
+    /// real-time thread's allocations turns it off. With it off,
+    /// `written_inputs` gives nothing.
+    pub fn record_inputs(&self, record: bool) {
+        let mut state = self.state();
+        state.record_writes = record;
+        if !record {
+            state.writes.clear();
+        }
     }
 
     /// The card's outputs play `play(card frame, output from 0)` from now
